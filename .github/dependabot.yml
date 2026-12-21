@@ -1,0 +1,32 @@
+# Dependabot — 의존성 보안·버전 갱신 PR(openmake_llm 의 cargo·github-actions 항목과 같은 꼴, 2026-12 저장소 분리).
+# minor/patch 는 묶어서 PR 수를 줄인다. PR 은 main 으로 올린다.
+# Dependabot 이 읽지 못하는 고정값(rust-toolchain.toml·.node-version·.npm-version)은 여기서 올리지 않는다.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    target-branch: main
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: github-actions
+    directory: "/"
+    target-branch: main
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+  - package-ecosystem: npm
+    directory: "/tools/helper-harness"
+    target-branch: main
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]

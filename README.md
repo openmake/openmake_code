@@ -1,4 +1,27 @@
-# openmake-code (Rust)
+# openmake_code
+
+OpenMake 로컬 실행 브리지의 Rust 코어다 — 보안 코어(`omk-bridge-core`)·연결부(`omk-bridge-conn`)·호스트(`omk-bridge-host`)·
+Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·macOS 앱 UniFFI 표면(`omk-ffi`)을 담은 Cargo workspace 다.
+서버·웹·TS 구현(적합성 기준)은 [openmake_llm](https://github.com/openmake/openmake_llm) 에 있다.
+
+- **분리**: 2026-12 에 openmake_llm 의 `apps/openmake-code` 에서 이 저장소로 떼어 냈다. 이력은 그대로다
+  (커밋 글의 `#번호` 는 `openmake/openmake_llm#번호` 로 바꿨다).
+- **공용 계약 사본**: `contracts/` 는 openmake_llm 의 적합성 fixture·OpenAPI·브라우저 흐름 사례 사본이다. 여기서 고치지 않는다 —
+  [contracts/README.md](contracts/README.md).
+- **검사**(CI `.github/workflows/ci.yml` 과 같은 순서, 툴체인은 `rust-toolchain.toml`):
+
+  ```bash
+  cargo fmt --check
+  cargo clippy --all-targets --locked -- -D warnings
+  cargo test --locked
+  cargo test --locked --manifest-path vendor/regress/Cargo.toml --features utf16
+  (cd tools/helper-harness && npm ci --ignore-scripts)
+  cargo build --locked -p omk-helper
+  node tools/helper-harness/harness.cjs --helper target/debug/omk-helper
+  cargo deny check advisories licenses
+  ```
+
+## openmake-code (Rust)
 
 로컬 브리지 코어를 Rust 로 옮기는 Cargo workspace 다. 지금 `omk-bridge-core` 에는 판정 순수 함수(차단 목록·exec 환경·플랫폼 분기·샌드박스 프로파일 텍스트·상수)와
 파일 kind 처리(경로 스코프·`read` `write` `list` `listAll` `delete` `folders`·`task_end`·시간 제한·요청 만료/중복 판정),
