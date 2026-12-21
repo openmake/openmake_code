@@ -1,4 +1,6 @@
 //! suite `file-kinds` — 코어 하나에 요청을 순서대로 보내고 결과·디스크 상태를 본다.
+// Windows 에서는 일부 사례 묶음을 돌리지 않아 그쪽만 쓰는 도우미가 남는다.
+#![cfg_attr(windows, allow(unused_imports, dead_code))]
 
 use std::time::Duration;
 
@@ -80,6 +82,8 @@ fn check_after(tmp: &TmpDir, after: &Value, ctx: &str) {
     }
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn file_kinds_cases() {
     let doc = load("file-kinds");

@@ -13,28 +13,19 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::json;
 use support::TmpDir;
 use support::child::{Helper, bin, command, is};
+#[cfg(unix)]
 use support::flow::started;
 use support::server::Server;
 
 const WAIT_ENV: &str = "OMK_HELPER_LOCK_WAIT_MS";
 
-#[cfg(not(windows))]
 fn support_of(home: &TmpDir) -> PathBuf {
-    home.path()
-        .join("Library")
-        .join("Application Support")
-        .join("OpenMakeCompanion")
-}
-
-#[cfg(windows)]
-fn support_of(home: &TmpDir) -> PathBuf {
-    home.path()
-        .join("AppData")
-        .join("Roaming")
-        .join("OpenMake Companion")
+    support::child::support_dir(home.path())
 }
 
 /// 테스트 프로세스가 다른 헬퍼 대신 잠금을 쥔다(내용은 다른 앱의 표시값).
@@ -52,6 +43,15 @@ fn hold_lock(home: &TmpDir, exe: &str) -> File {
     f.set_len(0).unwrap();
     write!(f, "{}", serde_json::json!({"pid": 1, "exe": exe})).unwrap();
     f
+}
+
+/// 충돌 때 보이는 잠금 주인의 실행 경로 — Windows 는 강제 잠금이라 진 쪽이 잠금 파일을 읽지 못해 빈 글이다(판정은 같다).
+fn owner_shown(exe: &str) -> String {
+    if cfg!(windows) {
+        String::new()
+    } else {
+        exe.to_owned()
+    }
 }
 
 /// 같은 홈을 쓰는 헬퍼 — `home` 은 테스트가 쥔다(헬퍼의 `home` 칸은 쓰지 않는 빈 폴더).
@@ -85,7 +85,8 @@ fn held_lock_conflicts_after_wait_and_touches_nothing() {
     h.finished_output();
     let c = h.wait_ev("instance_conflict", is_global("instance_conflict"));
     assert_eq!(
-        c["arg"], "/Applications/Other Companion.app/Contents/MacOS/omk-helper",
+        c["arg"],
+        owner_shown("/Applications/Other Companion.app/Contents/MacOS/omk-helper"),
         "잠금 주인의 실행 경로를 보인다"
     );
     assert_eq!(h.count(is_global("idle")), 0, "연결 단계로 가지 않는다");
@@ -111,10 +112,14 @@ fn released_within_wait_is_taken_over() {
     h.wait_ev("idle", is_global("idle"));
     assert_eq!(h.count(is_global("connecting")), 1, "대기 문구는 한 번");
     assert_eq!(h.count(is_global("instance_conflict")), 0);
-    let content = std::fs::read_to_string(support_of(&home).join("instance.lock")).unwrap();
-    let v: Value = serde_json::from_str(&content).unwrap();
-    assert_eq!(v["pid"], h.pid(), "잡은 헬퍼가 pid 를 적는다");
-    assert_eq!(v["exe"], omk_bridge_core::realpath::native(bin()).unwrap());
+    // Windows 의 잠금(LockFileEx)은 강제라 쥔 헬퍼 밖에서는 내용을 읽지 못한다.
+    #[cfg(not(windows))]
+    {
+        let content = std::fs::read_to_string(support_of(&home).join("instance.lock")).unwrap();
+        let v: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(v["pid"], h.pid(), "잡은 헬퍼가 pid 를 적는다");
+        assert_eq!(v["exe"], omk_bridge_core::realpath::native(bin()).unwrap());
+    }
     assert!(support_of(&home).join("device-id").exists());
 }
 
@@ -132,7 +137,10 @@ fn running_helper_blocks_second_and_kill_releases() {
         Some(omk_helper::INSTANCE_EXIT)
     );
     let c = b.wait_ev("b conflict", is_global("instance_conflict"));
-    assert_eq!(c["arg"], omk_bridge_core::realpath::native(bin()).unwrap());
+    assert_eq!(
+        c["arg"],
+        owner_shown(&omk_bridge_core::realpath::native(bin()).unwrap())
+    );
 
     // 강제 종료 — 운영체제가 잠금을 푼다(남은 잠금 파일을 치울 일이 없다)
     a.signal("KILL");
@@ -213,6 +221,7 @@ fn support_dir_failure_reports_lock_failed() {
     assert!(!support_of(&home).exists());
 }
 
+#[cfg(unix)]
 /// 정상 종료 중에는 런타임 정리(블록된 FS 작업을 기다림)가 끝날 때까지 잠금을 쥔다 — 기다리던 헬퍼는 이전 헬퍼가 끝난 뒤에야
 /// 잡는다(리뷰 r2).
 #[test]

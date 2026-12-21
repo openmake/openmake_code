@@ -195,10 +195,9 @@ mod tests {
             .unwrap();
         assert_eq!(out.status.code(), Some(super::PANIC_EXIT));
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            err.contains("omk-helper: 내부 오류 (crates/omk-helper/src/lib.rs:"),
-            "{err}"
-        );
+        // 위치는 컴파일러가 적은 경로 그대로다 — Windows 는 `crates\omk-helper\src\lib.rs`.
+        let at = format!("omk-helper: 내부 오류 ({}:", file!());
+        assert!(err.contains(&at), "{err}");
         assert!(
             !err.contains("secret-value")
                 && !String::from_utf8_lossy(&out.stdout).contains("secret-value"),

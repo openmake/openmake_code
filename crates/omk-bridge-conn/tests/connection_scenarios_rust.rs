@@ -10,7 +10,9 @@ use serde_json::json;
 use tokio::time::advance;
 
 use support::fake::{ConnectMode, ServerOpts, record_into};
-use support::scenario::{HELLO, env, feed_fifo, mkfifo, options, run, settle};
+use support::scenario::{HELLO, env, options, run, settle};
+#[cfg(unix)]
+use support::scenario::{feed_fifo, mkfifo};
 
 // ── Rust 추가 시나리오
 
@@ -80,6 +82,8 @@ fn auth_close_keeps_attempt_count() {
     });
 }
 
+// Unix 전용 — 요청을 FIFO 읽기로 붙잡아 둔다.
+#[cfg(unix)]
 /// 요청 처리 중 재연결되면 결과는 새 소켓으로 간다(§12-3).
 #[test]
 fn result_goes_to_current_socket_after_reconnect() {
@@ -128,6 +132,8 @@ fn result_goes_to_current_socket_after_reconnect() {
     });
 }
 
+// Unix 전용 — 요청을 FIFO 읽기로 붙잡아 둔다.
+#[cfg(unix)]
 /// 열린 소켓이 없을 때 끝난 결과는 버린다.
 #[test]
 fn result_dropped_when_no_open_socket() {

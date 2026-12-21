@@ -216,14 +216,16 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("omk-host-env-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let identity = DeviceIdentity::load_or_create(&tmp).unwrap();
+        // 허용 목록에 있는 이름 하나는 넘어간다 — macOS 는 `HOME`, Windows 는 `USERPROFILE`.
+        let kept = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let env = vec![
             (API_KEY_ENV.to_owned(), "omk_live_synthetic".to_owned()),
-            ("HOME".to_owned(), "/tmp".to_owned()),
+            (kept.to_owned(), "/tmp".to_owned()),
             ("LANG".to_owned(), "ko_KR.UTF-8".to_owned()),
         ];
         let host = Host::new("/tmp".into(), &tmp, identity, false, env);
         let child = build_exec_env(host.env.clone(), "/usr/bin:/bin", host.platform, &[]);
-        assert!(child.contains_key("HOME"), "{child:?}");
+        assert!(child.contains_key(kept), "{child:?}");
         assert!(!child.contains_key(API_KEY_ENV), "{child:?}");
         assert!(
             !child.values().any(|v| v.contains("omk_live_")),

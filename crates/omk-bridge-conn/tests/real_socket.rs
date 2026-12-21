@@ -26,8 +26,10 @@ fn run(f: impl std::future::Future<Output = ()>) {
         .enable_all()
         .build()
         .unwrap();
+    // Windows 의 플랫폼 검증기(CertGetCertificateChain)는 모르는 루트를 만나면 루트 갱신을 찾느라 몇 초씩 걸린다 — 한도만 늘린다.
+    let limit = Duration::from_secs(if cfg!(windows) { 30 } else { 5 });
     rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(5), f)
+        tokio::time::timeout(limit, f)
             .await
             .expect("실시간 한도 초과");
     });

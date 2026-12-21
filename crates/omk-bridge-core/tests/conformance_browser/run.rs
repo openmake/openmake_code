@@ -240,12 +240,24 @@ fn run_rule_shapes() {
     }
 }
 
+/// 보낸 CDP 에 POSIX 경로(`{{TMP}}/…`)를 적는 사례 — Windows 는 `\` 경로를 보낸다(TS 코어도 `path.sep` 를 쓴다). 판정이 아니라
+/// 표기 차이라 Windows 에서는 건너뛴다.
+const POSIX_PATH_CASES: [&str; 4] = [
+    "goto-is-download",
+    "upload-ok",
+    "upload-realpath-via-link",
+    "configure-fails",
+];
+
 #[test]
 fn run_suite() {
     let doc = load(SUITE);
     assert_eq!(groups(SUITE), ["cases"]);
     let mut failed = Vec::new();
     for (ctx, c) in cases(&doc, SUITE, "cases") {
+        if cfg!(windows) && POSIX_PATH_CASES.contains(&c["id"].as_str().unwrap_or_default()) {
+            continue;
+        }
         let (got, unmatched) = run_case(&doc["defaults"], c);
         if !unmatched.is_empty() {
             failed.push(format!("{ctx}: 규칙 없는 명령 {unmatched:?}"));

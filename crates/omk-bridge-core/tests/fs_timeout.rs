@@ -2,6 +2,8 @@
 //!
 //! 쓰기 쪽이 없는 FIFO 를 `read` 하면 `open` 이 영영 블록된다(외장 볼륨 권한 미결과 같은 꼴). 테스트 끝에
 //! FIFO 를 쓰기로 열어 블록을 풀고 런타임을 닫는다.
+// Unix 전용 — 막히는 읽기를 FIFO 로 만든다.
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;

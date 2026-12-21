@@ -257,10 +257,7 @@ mod tests {
     fn tmp(tag: &str) -> Tmp {
         let raw = std::env::temp_dir().join(format!("omk-fs-kinds-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&raw).unwrap();
-        Tmp(std::fs::canonicalize(raw)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned())
+        Tmp(crate::realpath::native(raw).unwrap())
     }
 
     /// Node readdir 와 같이 이름 바이트순 — 만든 순서와 무관하다.

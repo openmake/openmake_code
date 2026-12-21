@@ -108,14 +108,15 @@ fn second_serve_on_same_home_conflicts() {
         let second = Running::start(UNREACHABLE, &home.home());
         let (code, evs) = second.join_keep();
         assert_eq!(code, 3);
-        let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        // Windows 의 잠금은 강제라 진 쪽이 주인의 내용(실행 경로)을 읽지 못해 빈 글이다(판정은 같다).
+        let exe = if cfg!(windows) {
+            String::new()
+        } else {
+            omk_bridge_core::realpath::native(std::env::current_exe().unwrap()).unwrap()
+        };
         assert_eq!(
             evs.last().unwrap(),
-            &Event::status_global_arg(
-                INSTANCE_CONFLICT_TEXT,
-                "instance_conflict",
-                &exe.to_string_lossy()
-            )
+            &Event::status_global_arg(INSTANCE_CONFLICT_TEXT, "instance_conflict", &exe)
         );
         assert!(first.tx.send(Input::End));
         assert_eq!(first.join(), 0);
@@ -161,20 +162,26 @@ fn confirm_round_trip_and_reject_on_end() {
     h.wait("status connected", |e| {
         matches!(e, Event::Status { folder: Some(f), code, .. } if *f == root && code == "connected")
     });
+    // Windows: 셸은 cmd.exe(echo 에 -n 이 없어 CRLF 가 붙는다), exec 샌드박스가 없다(confirm.sandbox = false).
+    let (cmd, want) = if cfg!(windows) {
+        ("echo from-host", "from-host\r\n")
+    } else {
+        ("echo -n from-host", "from-host")
+    };
     let run = server.exec_start(
         &dev,
-        json!({"kind": "exec", "command": "echo -n from-host", "taskId": "task-host-000001"}),
+        json!({"kind": "exec", "command": cmd, "taskId": "task-host-000001"}),
     );
     let c = h.wait("confirm 1", |e| matches!(e, Event::Confirm { .. }));
     assert_eq!(
         c,
         Event::confirm(
             1,
-            "echo -n from-host",
+            cmd,
             Some("task-host-000001"),
             &root,
             &root,
-            true
+            !cfg!(windows)
         )
     );
     h.send(Command::Confirm {
@@ -184,7 +191,7 @@ fn confirm_round_trip_and_reject_on_end() {
     let r = server.result(&run);
     assert_eq!(
         (r["ok"].clone(), r["stdout"].clone()),
-        (json!(true), json!("from-host"))
+        (json!(true), json!(want))
     );
     let pending = server.exec_start(&dev, json!({"kind": "exec", "command": "echo never-runs"}));
     h.wait("confirm 2", |e| matches!(e, Event::Confirm { id: 2, .. }));

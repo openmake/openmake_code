@@ -214,10 +214,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&raw);
         std::fs::create_dir_all(raw.join("root")).unwrap();
         std::fs::create_dir_all(raw.join("staging")).unwrap();
-        Tmp(std::fs::canonicalize(raw)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned())
+        Tmp(crate::realpath::native(raw).unwrap())
     }
     fn errno(n: i32) -> io::Error {
         io::Error::from_raw_os_error(n)

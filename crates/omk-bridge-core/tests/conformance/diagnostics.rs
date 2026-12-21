@@ -1,4 +1,6 @@
 //! suite `diagnostics-parse` — 코어 경유(`cases`)와 PATH 를 `{{BIN}}` 하나로 준 직접 호출(`direct`).
+// Windows 에서는 일부 사례 묶음을 돌리지 않아 그쪽만 쓰는 도우미가 남는다.
+#![cfg_attr(windows, allow(unused_imports, dead_code))]
 
 use std::time::Duration;
 
@@ -30,11 +32,15 @@ pub fn direct_tool_env(tmp: &TmpDir, exec_path: &str) -> ToolEnv {
     }
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn diagnostics_cases() {
     run_core_cases("diagnostics-parse", "lsp_diagnostics");
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn diagnostics_direct() {
     let doc = load("diagnostics-parse");

@@ -14,7 +14,7 @@ use support::server::Server;
 const KEY: &str = "omk_live_roots_test";
 
 fn basename(p: &str) -> &str {
-    p.rsplit('/').next().unwrap()
+    p.rsplit(['/', '\\']).next().unwrap()
 }
 
 /// auth → connect → 그 폴더의 hello 를 기다려 deviceId.
@@ -61,11 +61,9 @@ fn connect_hello_and_file_kinds() {
         Some(format!("Bearer {KEY}").as_str())
     );
     assert_eq!(hello.origin, None);
-    let base = std::fs::read_to_string(
-        h.home
-            .join("Library/Application Support/OpenMakeCompanion/device-id"),
-    )
-    .unwrap();
+    let base =
+        std::fs::read_to_string(support::child::support_dir(h.home.path()).join("device-id"))
+            .unwrap();
     assert_eq!(hello.frame["hostId"], base.trim());
     assert!(
         dev.starts_with(&format!("{}-r-", base.trim())) && dev.len() <= 64,

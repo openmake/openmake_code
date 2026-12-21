@@ -1,4 +1,6 @@
 //! suite `exec-gate` — exec 3단 방어(차단 → 확인 → 샌드박스)와 일괄 승인. 코어 하나에 단계를 순서대로 보낸다.
+// Windows 에서는 일부 사례 묶음을 돌리지 않아 그쪽만 쓰는 도우미가 남는다.
+#![cfg_attr(windows, allow(unused_imports, dead_code))]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -304,6 +306,8 @@ fn parallel(
     }
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn exec_gate_cases() {
     let doc = load("exec-gate");

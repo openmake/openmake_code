@@ -342,16 +342,22 @@ async fn kill_group(_pgid: u32) {}
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    #[cfg(unix)]
     use std::collections::BTreeMap;
+    #[cfg(unix)]
     use std::process::Stdio;
+    #[cfg(unix)]
     use std::sync::Arc;
 
-    use super::{
-        ProcEnd, ProcSpec, Stderr, Stdin, cut_at_char_boundary, run, set_spawn_hook, spawn,
-    };
+    use super::cut_at_char_boundary;
+    #[cfg(unix)]
+    use super::{ProcEnd, ProcSpec, Stderr, Stdin, run, set_spawn_hook, spawn};
 
+    #[cfg(unix)]
     const HOOK_CHILD: &str = "OMK_SPAWN_HOOK_CHILD";
 
+    // Unix 전용 — `/usr/bin/env` 를 띄운다.
+    #[cfg(unix)]
     /// T-C2(PR-3.2 D-241(r3)) — 띄우기 훅은 exec 경로(`run`, `env_clear` 뒤)와 Chrome 경로 모양(`spawn` 직접) 둘 다에 걸리고,
     /// 두 번째 설정은 거절된다. 전역 `OnceLock` 이라 자식 프로세스(이 테스트 바이너리 재실행)에서 본다.
     #[test]

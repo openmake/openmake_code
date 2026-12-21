@@ -17,8 +17,12 @@ mod file_kinds;
 mod home_read;
 #[path = "conformance/request_guard.rs"]
 mod request_guard;
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[path = "conformance/sandbox_profile.rs"]
 mod sandbox_profile;
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[path = "conformance/scope.rs"]
 mod scope;
 mod support;

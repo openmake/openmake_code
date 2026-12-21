@@ -367,6 +367,7 @@ mod tests {
     use super::{format, null_bytes};
     use std::io::Error;
 
+    #[cfg(not(windows))]
     #[test]
     fn known_errno_with_and_without_path() {
         let e = Error::from_raw_os_error(2);
@@ -381,6 +382,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn unknown_errno_uses_node_unknown_form() {
         let e = Error::from_raw_os_error(1000);
@@ -388,6 +390,21 @@ mod tests {
             format(&e, "open", Some("/w/a")),
             "Unknown system error -1000: Unknown system error -1000, open '/w/a'"
         );
+    }
+
+    /// Windows — Win32 오류 번호를 libuv 표로 옮긴 이름과 `uv_strerror` 글자. 표에 없는 번호는 libuv 처럼 `UNKNOWN`.
+    #[cfg(windows)]
+    #[test]
+    fn win32_errors_use_libuv_names() {
+        let f = |n: i32, path: Option<&str>| format(&Error::from_raw_os_error(n), "open", path);
+        assert_eq!(
+            f(2, Some("C:\\w\\a")),
+            "ENOENT: no such file or directory, open 'C:\\w\\a'"
+        );
+        assert_eq!(f(5, None), "EPERM: operation not permitted, open");
+        assert_eq!(f(145, None), "ENOTEMPTY: directory not empty, open");
+        assert_eq!(f(1000, None), "UNKNOWN: unknown error, open");
+        assert_eq!(super::code(&Error::from_raw_os_error(1000)), None);
     }
 
     /// 기대값은 Node 24.22.2 의 `fs.promises.readFile(<경로>)` 문구다.

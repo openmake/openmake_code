@@ -475,7 +475,15 @@ mod tests {
 
     #[test]
     fn within_is_segment_based() {
-        assert!(within("/a/b", "/a/b") && within("/a/b/c", "/a/b"));
-        assert!(!within("/a/bc", "/a/b"));
+        // 구분자는 빌드 OS 의 것(Node `path.sep`)이다.
+        let p = |s: &str| {
+            if cfg!(windows) {
+                format!("C:{}", s.replace('/', "\\"))
+            } else {
+                s.to_owned()
+            }
+        };
+        assert!(within(&p("/a/b"), &p("/a/b")) && within(&p("/a/b/c"), &p("/a/b")));
+        assert!(!within(&p("/a/bc"), &p("/a/b")));
     }
 }

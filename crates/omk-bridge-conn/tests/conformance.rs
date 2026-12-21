@@ -426,7 +426,11 @@ fn conn_device_id() {
             c["id"]
         );
     }
+    // realpathSync 사례는 POSIX 경로 표기(`{{TMP}}/a/b`)라 Windows 에서는 건너뛴다 — Windows 갈래는 windows_device_id.rs 가 본다.
     for c in doc["realpathSync"].as_array().unwrap() {
+        if cfg!(windows) {
+            break;
+        }
         let tmp = TmpDir::new();
         apply_setup(&tmp, &c["setup"]);
         let got = match node_realpath_sync(&tmp.fill(c["input"]["path"].as_str().unwrap())) {

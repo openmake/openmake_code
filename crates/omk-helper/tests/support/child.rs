@@ -29,6 +29,28 @@ pub struct Helper {
     pub home: TmpDir,
 }
 
+/// 지원 폴더 — macOS `~/Library/Application Support/OpenMakeCompanion`, Windows `<USERPROFILE>\AppData\Roaming\OpenMake Companion`.
+#[cfg(not(windows))]
+pub fn support_dir(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("Library/Application Support/OpenMakeCompanion")
+}
+
+#[cfg(windows)]
+pub fn support_dir(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("AppData\\Roaming\\OpenMake Companion")
+}
+
+/// 지원 폴더의 맨 위 폴더(홈 바로 아래) — 헬퍼가 아무것도 만들지 않았는지 볼 때.
+#[cfg(not(windows))]
+pub fn support_top(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("Library")
+}
+
+#[cfg(windows)]
+pub fn support_top(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("AppData")
+}
+
 pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_omk-helper")
 }

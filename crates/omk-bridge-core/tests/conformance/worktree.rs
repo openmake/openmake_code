@@ -1,4 +1,6 @@
 //! suite `worktree` — worktree add·diff·remove, taskId 형식, git 디렉터리 탐지. worktree 는 묻지 않는다.
+// Windows 에서는 일부 사례 묶음을 돌리지 않아 그쪽만 쓰는 도우미가 남는다.
+#![cfg_attr(windows, allow(unused_imports, dead_code))]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,6 +115,8 @@ fn core_at(tmp: &TmpDir, folder: String) -> BridgeCore {
     core
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn worktree_cases() {
     let doc = load("worktree");
@@ -173,6 +177,8 @@ fn worktree_task_id() {
     rt.shutdown_timeout(Duration::from_secs(5));
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn worktree_git_dir() {
     let doc = load("worktree");
