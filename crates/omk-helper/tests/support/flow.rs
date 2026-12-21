@@ -11,7 +11,7 @@ pub const KEY: &str = "omk_live_flow_test";
 pub fn connect(h: &mut Helper, server: &Server, folder: &str) -> String {
     let n = server.hellos().len();
     h.send(&json!({"cmd": "connect", "folder": folder}));
-    let name = folder.rsplit('/').next().unwrap().to_owned();
+    let name = folder.rsplit(['/', '\\']).next().unwrap().to_owned();
     server.until("hello", |s| {
         s.hellos[n..].iter().any(|x| x.frame["folderName"] == name)
     });

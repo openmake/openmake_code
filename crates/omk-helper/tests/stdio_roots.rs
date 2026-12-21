@@ -6,6 +6,7 @@ mod support;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+#[cfg(unix)]
 use support::TmpDir;
 use support::child::{Helper, is};
 use support::server::Server;
@@ -13,7 +14,7 @@ use support::server::Server;
 const KEY: &str = "omk_live_roots_test";
 
 fn basename(p: &str) -> &str {
-    p.rsplit('/').next().unwrap()
+    p.rsplit(['/', '\\']).next().unwrap()
 }
 
 /// auth → connect → 그 폴더의 hello 를 기다려 deviceId.
@@ -37,9 +38,11 @@ fn status_of<'a>(folder: &'a str, code: &'a str) -> impl Fn(&Value) -> bool + 'a
 }
 
 fn hostname() -> String {
-    let o = std::process::Command::new("/bin/hostname")
-        .output()
-        .unwrap();
+    #[cfg(unix)]
+    let bin = "/bin/hostname";
+    #[cfg(windows)]
+    let bin = "hostname";
+    let o = std::process::Command::new(bin).output().unwrap();
     String::from_utf8(o.stdout).unwrap().trim().to_owned()
 }
 
@@ -58,11 +61,9 @@ fn connect_hello_and_file_kinds() {
         Some(format!("Bearer {KEY}").as_str())
     );
     assert_eq!(hello.origin, None);
-    let base = std::fs::read_to_string(
-        h.home
-            .join("Library/Application Support/OpenMakeCompanion/device-id"),
-    )
-    .unwrap();
+    let base =
+        std::fs::read_to_string(support::child::support_dir(h.home.path()).join("device-id"))
+            .unwrap();
     assert_eq!(hello.frame["hostId"], base.trim());
     assert!(
         dev.starts_with(&format!("{}-r-", base.trim())) && dev.len() <= 64,
@@ -133,6 +134,7 @@ fn connect_without_key_is_refused() {
     assert_eq!(h.count(|e| e["ev"] == "connected"), 1);
 }
 
+#[cfg(unix)]
 /// H5 — 폴더 열기 실패: 폴더 필드 없음, `text === '폴더 열기 실패: ' + arg`. 문구는 Node `fs.realpathSync` 와 같은 글자
 /// (단계 0 ③ — Node v24.22.2 실측: 없는 폴더·권한 없음·구간이 파일).
 #[test]
@@ -185,6 +187,7 @@ fn folder_open_failed_matches_node_messages() {
     assert!(server.hellos().is_empty());
 }
 
+#[cfg(unix)]
 /// H7 — 같은 루트를 다시 connect: 새 hello(같은 deviceId), `disconnected` 없음. 심링크로 줘도 같은 루트다.
 #[test]
 fn same_root_reconnect_replaces_session() {

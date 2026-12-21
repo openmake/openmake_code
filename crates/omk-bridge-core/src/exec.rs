@@ -341,6 +341,7 @@ pub(crate) async fn run_exec(
         max_buffer: MAX_BUFFER as usize,
         stdin: Stdin::HeldOpen,
         stderr: Stderr::Capture,
+        verbatim: cfg!(windows),
     })
     .await;
     let exit_code = out.end.exec_file_code();

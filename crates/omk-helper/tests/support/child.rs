@@ -29,6 +29,28 @@ pub struct Helper {
     pub home: TmpDir,
 }
 
+/// 지원 폴더 — macOS `~/Library/Application Support/OpenMakeCompanion`, Windows `<USERPROFILE>\AppData\Roaming\OpenMake Companion`.
+#[cfg(not(windows))]
+pub fn support_dir(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("Library/Application Support/OpenMakeCompanion")
+}
+
+#[cfg(windows)]
+pub fn support_dir(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("AppData\\Roaming\\OpenMake Companion")
+}
+
+/// 지원 폴더의 맨 위 폴더(홈 바로 아래) — 헬퍼가 아무것도 만들지 않았는지 볼 때.
+#[cfg(not(windows))]
+pub fn support_top(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("Library")
+}
+
+#[cfg(windows)]
+pub fn support_top(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("AppData")
+}
+
 pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_omk-helper")
 }
@@ -36,9 +58,11 @@ pub fn bin() -> &'static str {
 /// 기본 환경 — 키 env 는 지우고 HOME 은 임시 폴더.
 pub fn command(home: &TmpDir, args: &[&str]) -> Command {
     let mut c = Command::new(bin());
-    c.args(args)
-        .env("HOME", home.path())
-        .env_remove("OMK_COMPANION_API_KEY")
+    c.args(args).env("HOME", home.path());
+    // Windows 의 홈은 `USERPROFILE` 이다(`std::env::home_dir`) — 지원 폴더·잠금을 임시 홈 아래로 가둔다.
+    #[cfg(windows)]
+    c.env("USERPROFILE", home.path());
+    c.env_remove("OMK_COMPANION_API_KEY")
         .env_remove("OMK_COMPANION_BROWSER")
         .env_remove("OMK_BRIDGE_AUTO_APPROVE")
         .stdin(Stdio::piped())
@@ -190,6 +214,19 @@ impl Helper {
         (g.raw.clone(), g.stderr.clone())
     }
 
+    /// Windows 에는 신호가 없다 — `KILL` 만 강제 종료(`taskkill /F`)로 흉내 내고, 그 밖은 Unix 전용 시험에서만 쓴다.
+    #[cfg(windows)]
+    pub fn signal(&self, sig: &str) {
+        assert_eq!(sig, "KILL", "Windows 에는 {sig} 신호가 없다");
+        let ok = Command::new("taskkill")
+            .args(["/F", "/PID", &self.pid().to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "taskkill /F");
+    }
+
+    #[cfg(unix)]
     pub fn signal(&self, sig: &str) {
         let ok = Command::new("kill")
             .args([&format!("-{sig}"), &self.pid().to_string()])

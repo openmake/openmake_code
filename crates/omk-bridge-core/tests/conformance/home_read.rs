@@ -1,4 +1,6 @@
 //! suite `home-read` — 도구 프로파일 홈 읽기 허용의 순수 함수들(설계 2026-11-16 §8·§9): 가드·git 설정 파싱·env 위치·닿음 판정.
+// Windows 에서는 일부 사례 묶음을 돌리지 않아 그쪽만 쓰는 도우미가 남는다.
+#![cfg_attr(windows, allow(unused_imports, dead_code))]
 
 use omk_bridge_core::git_trust::parse_git_config_reads;
 use omk_bridge_core::sandbox::mise_env_dirs;
@@ -50,6 +52,8 @@ fn strs(v: &Value) -> Vec<String> {
         .collect()
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn guard() {
     let doc = load("home-read");
@@ -64,6 +68,8 @@ fn guard() {
     });
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn git_config() {
     let doc = load("home-read");
@@ -73,6 +79,8 @@ fn git_config() {
     });
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn env_dirs() {
     let doc = load("home-read");
@@ -87,6 +95,8 @@ fn env_dirs() {
     });
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn follow() {
     let doc = load("home-read");
@@ -101,6 +111,8 @@ fn follow() {
     });
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn reach() {
     let doc = load("home-read");

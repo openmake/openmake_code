@@ -20,6 +20,7 @@ pub mod node_error;
 pub mod node_path;
 pub mod platform;
 pub mod proc;
+pub mod realpath;
 pub mod request_guard;
 pub mod sandbox;
 pub mod sandbox_profile;

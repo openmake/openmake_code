@@ -18,8 +18,12 @@ pub const API_KEY_ENV: &str = "OMK_COMPANION_API_KEY";
 pub const BROWSER_ENV: &str = "OMK_COMPANION_BROWSER";
 /// 호스트 이름 조회 한도 — 넘으면 `localhost`.
 pub const HOSTNAME_TIMEOUT_MS: u64 = 2000;
+#[cfg(not(windows))]
 const HOSTNAME_BIN: &str = "/bin/hostname";
 const HOSTNAME_FALLBACK: &str = "localhost";
+/// Windows 지원 폴더 이름 — Electron 앱의 `productName`(`app.getPath('userData')` 의 마지막 구간).
+#[cfg(windows)]
+pub const WINDOWS_APP_DIR: &str = "OpenMake Companion";
 
 #[cfg(target_os = "macos")]
 const PLATFORM: (Platform, &str) = (Platform::Darwin, "darwin");
@@ -33,11 +37,44 @@ fn var(k: &str) -> Option<String> {
 }
 
 /// `<홈>/Library/Application Support/OpenMakeCompanion` — Node 헬퍼와 같은 자리(같은 device-id·브라우저 프로필).
+#[cfg(not(windows))]
 pub fn support_dir(home: &str) -> PathBuf {
     PathBuf::from(home)
         .join("Library")
         .join("Application Support")
         .join("OpenMakeCompanion")
+}
+
+/// `<홈>\AppData\Roaming\OpenMake Companion` — Windows Electron 앱의 `app.getPath('userData')`(`%APPDATA%` + `productName`)와
+/// 같은 자리(같은 device-id·브라우저 프로필). `%APPDATA%` 의 기본값(홈 아래 `AppData\Roaming`)으로 만든다 — 시험이 넘기는
+/// 임시 홈 밖으로 나가지 않게 환경은 읽지 않는다(폴더 리디렉션으로 `%APPDATA%` 를 옮긴 PC 는 자리가 달라진다).
+#[cfg(windows)]
+pub fn support_dir(home: &str) -> PathBuf {
+    PathBuf::from(home)
+        .join("AppData")
+        .join("Roaming")
+        .join(WINDOWS_APP_DIR)
+}
+
+/// 호스트 이름을 내는 실행 파일 — Windows 는 `%SystemRoot%\System32\hostname.exe`(Node `os.hostname()` 과 같은 `gethostname`).
+#[cfg(not(windows))]
+fn hostname_command() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(HOSTNAME_BIN);
+    cmd.env_clear();
+    cmd
+}
+
+/// 호스트 이름을 내는 실행 파일 — Windows 는 `%SystemRoot%\System32\hostname.exe`(Node `os.hostname()` 과 같은 `gethostname`).
+/// Winsock 이 `SystemRoot` 를 읽으므로 환경은 그것 하나만 남긴다.
+#[cfg(windows)]
+fn hostname_command() -> tokio::process::Command {
+    let root = var("SystemRoot")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "C:\\Windows".to_owned());
+    let mut cmd =
+        tokio::process::Command::new(PathBuf::from(&root).join("System32").join("hostname.exe"));
+    cmd.env_clear().env("SystemRoot", root);
+    cmd
 }
 
 /// 홈을 찾고 지원 폴더를 만든다. 실패는 기동 실패(`None` — 호출부가 고정 문구로 끝낸다).
@@ -51,9 +88,8 @@ pub fn prepare_support_dir() -> Option<(String, PathBuf)> {
 /// 기동 때 한 번 — `/bin/hostname` 자식(환경 없이, 절대경로)의 출력. 실패·시간 초과는 `localhost`.
 /// `libc::gethostname` 은 `unsafe`, 호스트 이름 크레이트는 새 패키지라 쓰지 않는다(D-107).
 pub async fn hostname() -> String {
-    let mut cmd = tokio::process::Command::new(HOSTNAME_BIN);
-    cmd.env_clear()
-        .stdin(std::process::Stdio::null())
+    let mut cmd = hostname_command();
+    cmd.stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_millis(HOSTNAME_TIMEOUT_MS), cmd.output()).await;
@@ -180,14 +216,16 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("omk-host-env-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let identity = DeviceIdentity::load_or_create(&tmp).unwrap();
+        // 허용 목록에 있는 이름 하나는 넘어간다 — macOS 는 `HOME`, Windows 는 `USERPROFILE`.
+        let kept = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let env = vec![
             (API_KEY_ENV.to_owned(), "omk_live_synthetic".to_owned()),
-            ("HOME".to_owned(), "/tmp".to_owned()),
+            (kept.to_owned(), "/tmp".to_owned()),
             ("LANG".to_owned(), "ko_KR.UTF-8".to_owned()),
         ];
         let host = Host::new("/tmp".into(), &tmp, identity, false, env);
         let child = build_exec_env(host.env.clone(), "/usr/bin:/bin", host.platform, &[]);
-        assert!(child.contains_key("HOME"), "{child:?}");
+        assert!(child.contains_key(kept), "{child:?}");
         assert!(!child.contains_key(API_KEY_ENV), "{child:?}");
         assert!(
             !child.values().any(|v| v.contains("omk_live_")),

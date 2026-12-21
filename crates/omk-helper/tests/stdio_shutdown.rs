@@ -1,5 +1,7 @@
 //! 종료 정리(D-97) — stdin 끝·`quit`·SIGTERM·SIGINT 가 같은 길: 확인 대기는 거부 결과로 서버에 도착하고, 전체 해제 이벤트 뒤
 //! exit 0(신호로 죽은 것이 아니라 스스로 끝남). 두 번째 계기는 무시. 하네스 ⑥, H9·H10.
+// SIGTERM·SIGINT 로 끝내고 신호 종료 상태를 본다 — Unix 만.
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;

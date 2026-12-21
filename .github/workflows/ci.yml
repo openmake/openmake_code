@@ -2,7 +2,8 @@
 # openmake_code Rust 코어 CI — openmake_llm 의 .github/workflows/openmake-code.yml 에서 옮겼다(2026-12 저장소 분리).
 # ==============================================================
 # 이 저장소 전체가 Rust 코어의 일이라 경로 거름 없이 돈다. workflow_dispatch 는 공용 계약 동기화(contracts-sync.yml)가 동기화 브랜치에서 부른다.
-# 코어의 검증 대상(sandbox-exec·/private/tmp realpath 등)이 macOS 고유라 macOS 러너에서 돈다.
+# 코어의 검증 대상(sandbox-exec·/private/tmp realpath 등)이 macOS 고유라 macOS 러너에서 돈다. Windows 러너(rust-core-windows)는
+# 같은 코어가 Windows 에서 빌드·시험·하네스를 통과하는지 본다(fmt·사본 지킴이·deny 는 OS 와 무관해 macOS 한 곳에서만).
 # TS 러너(conformance.test.ts)는 openmake_llm 의 CI 가 맡고, 여기서는 Rust 쪽만 본다.
 # 툴체인은 rust-toolchain.toml 로 고정한다(러너 이미지의 rustup 이 그 판을 받는다).
 # 헬퍼 하네스(tools/helper-harness/harness.cjs)는 debug omk-helper 를 여기서 돈다. 앱에 넣는 release 빌드와 Node 헬퍼는 openmake_llm 의 desktop-native.yml 이 돈다.
@@ -106,3 +107,57 @@ jobs:
         run: |
           cargo install cargo-deny --version "=${CARGO_DENY_VERSION}" --locked
           cargo deny check advisories licenses
+
+  rust-core-windows:
+    name: Rust core Windows (clippy → test → helper harness)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # fixture·소스를 저장소의 글자 그대로(LF) 받는다 — 러너 git 의 줄 끝 변환이 fixture 대조를 흔들지 않게.
+      - name: Git line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          cargo --version
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # 실패해도 나머지 묶음을 끝까지 돈다 — 한 번의 실행으로 Windows 의 실패를 다 본다.
+      - name: Test (conformance + unit)
+        run: cargo test --locked --no-fail-fast
+
+      # 아래 단계는 앞 단계가 실패해도 돈다(`!cancelled()`) — 같은 까닭이다. 어느 단계든 실패하면 job 은 그대로 실패다.
+      - name: Test (vendored regress)
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --manifest-path vendor/regress/Cargo.toml --features utf16
+
+      - name: Setup Node
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - name: npm (.npm-version)
+        if: ${{ !cancelled() }}
+        run: npm install -g --no-audit --no-fund "npm@$(tr -d '[:space:]' < .npm-version)" && npm -v
+
+      - name: Helper harness (omk-helper.exe)
+        if: ${{ !cancelled() }}
+        run: |
+          (cd tools/helper-harness && npm ci --ignore-scripts)
+          cargo build --locked -p omk-helper
+          node tools/helper-harness/harness.cjs --helper target/debug/omk-helper.exe

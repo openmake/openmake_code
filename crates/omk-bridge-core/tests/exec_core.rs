@@ -1,5 +1,8 @@
 //! exec 코어 단위 보강 — fixture 로 관찰할 수 없거나 TS 에 없는 상태(호스트 없음·Windows·샌드박스 꺼짐 일괄 승인·훅 자물쇠·
 //! PATH 캐시·확인 panic·프로파일 정리·NUL 명령·사라진 cwd·task_end 순서).
+// 호스트가 `Platform::Darwin`(셸 `/bin/bash`)이고 POSIX 명령의 결과를 견준다 — Unix 만. Windows 의 확인·'all' 한 번·
+// 명령 글자 전달은 `windows_paths.rs`·헬퍼 하네스가 본다.
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;

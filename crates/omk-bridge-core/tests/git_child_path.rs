@@ -1,6 +1,8 @@
 //! 코어가 자식에게 넘기는 PATH 는 어디서 왔든 절대경로 항목만 — 설계 2026-11-14 D-14(리뷰 r1 F1), TS `git-child-path.test.ts`.
 //! git 자식(연결 시 탐지·worktree 연산)은 exec PATH 가 아니라 호스트 PATH 를 쓴다. 거기 상대 항목(`.`·`bin`)이 있으면 cwd(연결
 //! 폴더) 기준으로 풀려 폴더의 `git` 이 확인 없이 떴다. 샌드박스 꺼짐(`sandbox_enabled: false`)이라 리눅스 CI 에서도 돈다.
+// 가짜 `git` 이 `/bin/sh` 스크립트라 Unix 만(Windows 판 가짜 도구는 아직 없다).
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;

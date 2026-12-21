@@ -1,5 +1,7 @@
 //! 읽기 전용 도구 코어 보강 — fixture 로 관찰할 수 없는 것(시간 예산·호스트 없는 코어·PATH 캐시 공유·fail-closed·
 //! 도구 시간 제한·출력 상한·민감 파일 표). ReDoS 가두기는 CPU 를 묶어 `tools_redos.rs` 로 따로 뺐다.
+// 가짜 도구가 `/bin/sh` 스크립트라 Unix 만(Windows 판 가짜 도구는 아직 없다).
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;

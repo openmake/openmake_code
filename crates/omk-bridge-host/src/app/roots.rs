@@ -299,10 +299,7 @@ mod tests {
         let (root, support) = (tmp.join("root"), tmp.join("support"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&support).unwrap();
-        let real = std::fs::canonicalize(&root)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let real = omk_bridge_core::realpath::native(&root).unwrap();
         rt.block_on(async {
             let identity = DeviceIdentity::load_or_create(&support).unwrap();
             let host = Host::new(

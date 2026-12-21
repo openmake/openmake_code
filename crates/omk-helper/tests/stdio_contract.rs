@@ -51,12 +51,7 @@ fn resolve_prints_one_line_and_exits() {
         )
     );
     assert!(err.is_empty());
-    assert!(
-        h.home
-            .path()
-            .join("Library/Application Support/OpenMakeCompanion")
-            .is_dir()
-    );
+    assert!(support::child::support_dir(h.home.path()).is_dir());
 }
 
 /// 잘못된 주소 — 넣은 글자 그대로 `discovered:false`(TS `catch`).
@@ -92,7 +87,7 @@ fn api_key_env_is_refused() {
         "{err}"
     );
     assert!(!err.contains("omk_live_env_secret"));
-    assert!(!h.home.path().join("Library").exists());
+    assert!(!support::child::support_top(h.home.path()).exists());
 
     let home = TmpDir::new();
     let mut c = command(&home, &["--server", "http://127.0.0.1:1", "--resolve"]);
@@ -197,10 +192,16 @@ fn trace_env_prints_nothing_and_key_never_leaks() {
         Some(format!("Bearer {key}").as_str())
     );
     h.wait_ev("connected", |e| e["code"] == "connected");
-    let p = server.exec_start(&dev, json!({"kind": "exec", "command": "echo -n hi"}));
+    // cmd.exe 의 echo 에는 -n 이 없다 — Windows 는 줄바꿈(CRLF)까지 받는다.
+    let (cmd, want) = if cfg!(windows) {
+        ("echo hi", "hi\r\n")
+    } else {
+        ("echo -n hi", "hi")
+    };
+    let p = server.exec_start(&dev, json!({"kind": "exec", "command": cmd}));
     let c = h.wait_ev("confirm", is("confirm"));
     h.send(&json!({"cmd": "confirm", "id": c["id"], "result": "yes"}));
-    assert_eq!(server.result(&p)["stdout"], "hi");
+    assert_eq!(server.result(&p)["stdout"], want);
     server.exec(&dev, json!({"kind": "read", "path": "nope.txt"}));
     // 잘못된 키·폴더도 오류 문구에 키가 실리지 않는다
     h.send(&json!({"cmd": "connect", "folder": h.home.join("missing")}));

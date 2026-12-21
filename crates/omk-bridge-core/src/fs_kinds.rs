@@ -231,7 +231,7 @@ pub fn folders(root: &str, path: Option<&str>) -> Result<(Vec<String>, bool), St
             truncated = true;
             break;
         }
-        entries.push(node_path::relative(
+        entries.push(node_path::relative_slash(
             root,
             &node_path::join(&[&dir_abs, &e.name]),
         ));
@@ -242,7 +242,10 @@ pub fn folders(root: &str, path: Option<&str>) -> Result<(Vec<String>, bool), St
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{folders, list, list_all, mkdir_recursive, write};
+    use super::{folders, list, list_all};
+    #[cfg(unix)]
+    use super::{mkdir_recursive, write};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     struct Tmp(String);
@@ -254,10 +257,7 @@ mod tests {
     fn tmp(tag: &str) -> Tmp {
         let raw = std::env::temp_dir().join(format!("omk-fs-kinds-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&raw).unwrap();
-        Tmp(std::fs::canonicalize(raw)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned())
+        Tmp(crate::realpath::native(raw).unwrap())
     }
 
     /// Node readdir 와 같이 이름 바이트순 — 만든 순서와 무관하다.
@@ -271,9 +271,12 @@ mod tests {
             std::fs::write(format!("{}/{f}", t.0), b"").unwrap();
         }
         assert_eq!(list(&t.0, None).unwrap(), ["B.txt", "a/", "b/", "c.txt"]);
+        // listAll 은 OS 구분자다 — TS `core.ts` 의 walk 가 `path.relative` 를 그대로 낸다(Windows 는 `a\0`). `/` 로 바꾸는 것은
+        // folders·code_nav 뿐이다.
+        let sep = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
         assert_eq!(
             list_all(&t.0).unwrap(),
-            ["B.txt", "a/0", "a/c/1", "a/z/2", "b/9", "c.txt"]
+            ["B.txt", "a/0", "a/c/1", "a/z/2", "b/9", "c.txt"].map(sep)
         );
     }
 
@@ -299,6 +302,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// 기대값은 Node 24.22.2 `fsp.mkdir(<T>/<경로>, { recursive: true })` 실측 — 실패한 **구간** 경로를 적는다.
     #[test]
     fn mkdir_recursive_reports_failed_segment_like_node() {

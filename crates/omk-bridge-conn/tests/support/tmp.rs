@@ -17,10 +17,7 @@ impl TmpDir {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let raw = std::env::temp_dir().join(format!("omk-conformance-{}-c{n}", std::process::id()));
         std::fs::create_dir_all(&raw).unwrap();
-        let path = std::fs::canonicalize(&raw)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let path = omk_bridge_core::realpath::native(&raw).unwrap();
         TmpDir { path }
     }
 
@@ -69,9 +66,32 @@ pub fn apply_setup(tmp: &TmpDir, setup: &Value) {
             std::fs::write(&p, bytes).unwrap();
         } else if let Some(link) = s["symlink"].as_str() {
             let target = tmp.fill(s["target"].as_str().unwrap());
-            std::os::unix::fs::symlink(target, tmp.join(link)).unwrap();
+            make_symlink(&target, &tmp.join(link));
         } else {
             panic!("모르는 setup: {s}");
         }
     }
+}
+
+/// Windows 의 심링크 — 대상(링크 폴더 기준으로 푼 것)이 폴더면 폴더 링크, 아니면(없는 대상 포함) 파일 링크. 대상의 `/` 는 `\\` 로
+/// 바꿔 적는다(링크 대상은 Win32 경로 변환을 거치지 않는다). 만들려면 관리자·개발자 모드가 필요하다(GitHub 러너는 관리자).
+#[cfg(windows)]
+fn make_symlink(target: &str, link: &str) {
+    let target = target.replace('/', "\\");
+    let t = std::path::Path::new(&target);
+    let resolved = if t.is_absolute() {
+        t.to_path_buf()
+    } else {
+        std::path::Path::new(link).parent().unwrap().join(t)
+    };
+    if resolved.is_dir() {
+        std::os::windows::fs::symlink_dir(&target, link).unwrap();
+    } else {
+        std::os::windows::fs::symlink_file(&target, link).unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn make_symlink(target: &str, link: &str) {
+    std::os::unix::fs::symlink(target, link).unwrap();
 }

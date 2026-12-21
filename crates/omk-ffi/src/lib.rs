@@ -9,6 +9,8 @@ uniffi::setup_scaffolding!();
 
 mod api;
 mod api_convert;
+// fork 뒤 `pre_exec` 로 fd 에 CLOEXEC 를 건다 — Unix 만. Windows 의 std 는 자식에 넘기는 핸들을 처음부터 상속 불가로 만든다.
+#[cfg(unix)]
 mod cloexec;
 mod convert;
 mod ffi;

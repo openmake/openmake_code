@@ -66,6 +66,7 @@ async fn probe(
         max_buffer: 1024 * 1024,
         stdin: Stdin::Null,
         stderr: Stderr::Null,
+        verbatim: false,
     })
     .await;
     matches!(out.end, ProcEnd::Exited(0)).then_some(out.stdout)
@@ -73,15 +74,11 @@ async fn probe(
 
 fn real(p: &str) -> Option<String> {
     // UTF-8 이 아닌 이름은 APFS 에서 생기지 않는다.
-    std::fs::canonicalize(p)
-        .ok()
-        .map(|r| r.to_string_lossy().into_owned())
+    crate::realpath::native(p).ok()
 }
 
 fn within(p: &str, dir: &str) -> bool {
-    p == dir
-        || p.strip_prefix(dir)
-            .is_some_and(|rest| rest.starts_with('/'))
+    crate::node_path::within(p, dir)
 }
 
 /// 샌드박스 밖(이 프로세스)에서 git 메타 파일을 읽는다 — **일반 파일만**(lstat), `max` 바이트 이하만. FIFO·소켓·장치를 열면
@@ -276,10 +273,8 @@ fn resolve_real(abs: &str) -> Result<(String, Vec<String>), String> {
         at = dirname(&at);
     }
     created.reverse();
-    let base = std::fs::canonicalize(&at)
-        .map_err(|e| node_error::format(&e, "realpath", Some(&at)))?
-        .to_string_lossy()
-        .into_owned();
+    let base =
+        crate::realpath::native(&at).map_err(|e| node_error::format(&e, "realpath", Some(&at)))?;
     let mut parts = vec![base.as_str()];
     parts.extend(created.iter().map(String::as_str));
     Ok((join(&parts), created))
@@ -356,7 +351,13 @@ pub struct GitGuard {
 /// `conﬁg`(U+FB01)·`config.worKtree`(U+212A)를 git 이 `config`·`config.worktree` 로 읽었다(리뷰 R1). git 디렉터리 최상위 이름은
 /// 모두 ASCII 라 접기 표 없이 막는다. 둘째 이름부터(`refs/heads/한글` 등)는 보지 않는다(TS `nonAsciiFirstName`).
 fn non_ascii_first_name(r: &str, d: &str) -> bool {
-    r != d && within(r, d) && !r[d.len() + 1..].split('/').next().unwrap_or("").is_ascii()
+    r != d
+        && within(r, d)
+        && !r[d.len() + 1..]
+            .split(crate::node_path::SEP)
+            .next()
+            .unwrap_or("")
+            .is_ascii()
 }
 
 /// git 디렉터리 하나(접은 표기)에 대해 막는 자리인가 — 자신·금지 이름·`hooks` 아래·비ASCII 첫 이름, delete 는 그것을 품은 상위 폴더도.
@@ -426,9 +427,11 @@ pub fn assert_git_path_allowed(
         fold_case(&lex_real),
         fold_case(&guard.root),
     );
-    let dot_git = [&r, &lex]
-        .iter()
-        .any(|p| relative(&root, p).split('/').any(|n| n == ".git"));
+    let dot_git = [&r, &lex].iter().any(|p| {
+        relative(&root, p)
+            .split(crate::node_path::SEP)
+            .any(|n| n == ".git")
+    });
     let head_entry = if del {
         fold_case(&basename(&lex_real)) == "head" || head_below(&lex_real)
     } else {
@@ -472,7 +475,15 @@ mod tests {
 
     #[test]
     fn within_is_segment_based() {
-        assert!(within("/a/b", "/a/b") && within("/a/b/c", "/a/b"));
-        assert!(!within("/a/bc", "/a/b"));
+        // 구분자는 빌드 OS 의 것(Node `path.sep`)이다.
+        let p = |s: &str| {
+            if cfg!(windows) {
+                format!("C:{}", s.replace('/', "\\"))
+            } else {
+                s.to_owned()
+            }
+        };
+        assert!(within(&p("/a/b"), &p("/a/b")) && within(&p("/a/b/c"), &p("/a/b")));
+        assert!(!within(&p("/a/bc"), &p("/a/b")));
     }
 }

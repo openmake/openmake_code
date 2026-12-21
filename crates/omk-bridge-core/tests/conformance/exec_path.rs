@@ -1,4 +1,6 @@
 //! suite `exec-path` — exec PATH 계산(로그인 셸 + 프로세스 PATH + 고정 4곳 + mise). 가짜 실행 파일로 본다.
+// Windows 에서는 일부 사례 묶음을 돌리지 않아 그쪽만 쓰는 도우미가 남는다.
+#![cfg_attr(windows, allow(unused_imports, dead_code))]
 
 use std::time::Duration;
 
@@ -85,6 +87,8 @@ fn env_view(env: &std::collections::BTreeMap<String, String>, want: &Value) -> V
     json!({"has": has, "lacks": lacks})
 }
 
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[test]
 fn exec_path_resolve() {
     let doc = load("exec-path");

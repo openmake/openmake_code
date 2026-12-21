@@ -5,16 +5,22 @@ mod support;
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
-use support::child::{Helper, is};
+#[cfg(unix)]
+use serde_json::Value;
+use serde_json::json;
+#[cfg(unix)]
+use support::child::Helper;
+use support::child::is;
 use support::flow::started;
 use support::server::Server;
 
+#[cfg(unix)]
 fn confirm_for<'a>(text: &'a str) -> impl Fn(&Value) -> bool + 'a {
     move |e| e["ev"] == "confirm" && e["command"].as_str().unwrap_or("").contains(text)
 }
 
 /// stdout 원문에서 그 확인 이벤트 줄 — 키 순서까지 본다.
+#[cfg(unix)]
 fn raw_line(h: &Helper, id: u64) -> String {
     let raw = String::from_utf8(h.out.0.lock().unwrap().raw.clone()).unwrap();
     raw.lines()
@@ -23,6 +29,8 @@ fn raw_line(h: &Helper, id: u64) -> String {
         .to_owned()
 }
 
+// Unix 전용 — `echo -n` 과 exec 샌드박스(confirm.sandbox = true)를 전제한다. Windows 의 확인 흐름은 하네스 ③-B·H6 가 본다.
+#[cfg(unix)]
 /// ③·H12 — 차단 목록은 확인 없이 126, yes → 실행, no → 126. 확인 이벤트의 꼴(키 순서·taskId null·sandbox·루트 표기).
 #[test]
 fn confirm_yes_no_and_denylist() {
@@ -70,6 +78,7 @@ fn confirm_yes_no_and_denylist() {
     );
 }
 
+#[cfg(unix)]
 /// `yes`·`all` 이 아닌 모든 답은 거부. id 는 JS 수 비교(1.0 == 1), 모르는 id·두 번째 답은 버린다.
 #[test]
 fn confirm_answers_follow_js_rules() {
@@ -88,6 +97,7 @@ fn confirm_answers_follow_js_rules() {
     assert_eq!(server.result(&b)["exitCode"], 126, "result 없음은 거부");
 }
 
+#[cfg(unix)]
 /// ③-B·H6 — `all`: autoApprove 1, 같은 작업은 다시 묻지 않음. `clearAutoApprove` → 0, 다시 묻는다. `task_end` → taskEnd·0.
 #[test]
 fn bulk_approval_clear_and_task_end() {

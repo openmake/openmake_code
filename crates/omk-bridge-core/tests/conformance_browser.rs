@@ -6,6 +6,8 @@
 mod constants;
 #[path = "conformance_browser/defs.rs"]
 mod defs;
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[path = "conformance_browser/download_place.rs"]
 mod download_place;
 #[path = "conformance_browser/flow.rs"]
@@ -17,6 +19,8 @@ mod site_policy;
 #[path = "conformance_browser/site_policy_block.rs"]
 mod site_policy_block;
 mod support;
+// Windows 에서는 돌리지 않는다 — fixture 가 macOS TS 의 POSIX 경로 표기를 적는다(Windows 판정은 windows_paths.rs·하네스가 본다).
+#[cfg(unix)]
 #[path = "conformance_browser/upload_files.rs"]
 mod upload_files;
 

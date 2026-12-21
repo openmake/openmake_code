@@ -2,6 +2,8 @@
 //! macOS 에는 `pipe2` 가 없어 표준 라이브러리가 `pipe()` 뒤에 따로 `FD_CLOEXEC` 를 건다. 그 사이 다른 스레드가 띄운
 //! 오래 사는 자식이 쓰는 쪽을 물려받으면, 짧은 명령은 끝났어도 파이프가 그 자식이 끝날 때까지 닫히지 않는다.
 //! 판정은 시간이 아니라 자식이 본 fd 목록으로 한다 — 남의 파이프를 물려받은 자식은 `/dev/fd` 에 fd 가 더 보인다.
+// macOS 의 pipe()·FD_CLOEXEC 경합을 `/dev/fd` 로 본다 — Unix 만.
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
@@ -22,6 +24,7 @@ fn spec(cmd: &str, stdin: Stdin, stderr: Stderr) -> ProcSpec {
         max_buffer: 1024,
         stdin,
         stderr,
+        verbatim: false,
     }
 }
 

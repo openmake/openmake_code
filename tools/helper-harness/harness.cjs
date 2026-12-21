@@ -77,11 +77,22 @@ function exitOf(child, ms = 8000) {
 // 헬퍼 홈 — 지원 폴더(device-id·instance.lock)를 사용자 것과 떼어 놓는다. 같은 Mac 에서 Companion 이 떠 있으면 omk-helper 는
 // 지원 폴더 잠금을 못 잡아 instance_conflict 로 끝난다(device-id 충돌 설계 §3.3).
 const HELPER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'omk-cpharness-home-'));
-process.on('exit', () => fs.rmSync(HELPER_HOME, { recursive: true, force: true }));
+// 임시 폴더 지우기 — Windows 는 막 끝난 자식의 핸들·파일 검사기 때문에 잠깐 EBUSY·EPERM 일 수 있어 몇 번 다시 해 본다.
+const RM_OPTS = { recursive: true, force: true, maxRetries: 5 };
+process.on('exit', () => fs.rmSync(HELPER_HOME, RM_OPTS));
+
+// Windows — exec 샌드박스가 없다: confirm.sandbox 는 false, 'all' 은 이번 명령만 허용한다(일괄 승인·autoApprove 없음, TS 코어와
+// 같다). cmd.exe 의 echo 에는 -n 이 없어 줄바꿈(CRLF)이 붙는다 — out() 이 끝의 한 줄바꿈을 뗀다.
+const IS_WIN = process.platform === 'win32';
+const SANDBOX = !IS_WIN;
+const echoN = (s) => (IS_WIN ? `echo ${s}` : `echo -n ${s}`);
+const out = (r) => (IS_WIN ? r.stdout.replace(/\r\n$/, '') : r.stdout);
 
 /** 헬퍼를 띄우는 곳은 여기 하나. API key 는 argv·env 가 아니라 stdin 의 auth 명령으로 준다. */
 function spawnHelper(args, opts = {}) {
-    const env = { ...process.env, HOME: HELPER_HOME, ...(opts.env || {}) };
+    // Windows 헬퍼의 홈은 USERPROFILE 이다(Rust std::env::home_dir) — 지원 폴더가 임시 홈 아래로 가게 둘 다 준다.
+    const home = process.platform === 'win32' ? { HOME: HELPER_HOME, USERPROFILE: HELPER_HOME } : { HOME: HELPER_HOME };
+    const env = { ...process.env, ...home, ...(opts.env || {}) };
     delete env.OMK_COMPANION_API_KEY;
     const [cmd, argv] = HELPER_BIN
         ? [HELPER_BIN, args]
@@ -166,8 +177,9 @@ function spawnHelper(args, opts = {}) {
     await execVia(dev1, { kind: 'write', path: 'subdir/out.txt', contentB64: Buffer.from('written').toString('base64') });
     assert.equal(fs.readFileSync(path.join(folder, 'subdir/out.txt'), 'utf8'), 'written', 'write');
     assert.equal((await execVia(dev1, { kind: 'read', path: '../../etc/hosts' })).ok, false, '스코프 탈출 거부');
+    // listAll 은 OS 구분자다(TS core.ts walk 의 path.relative 그대로) — Windows 는 subdir\out.txt.
     const all = await execVia(dev1, { kind: 'listAll' });
-    assert.ok(all.entries.includes('seed.txt') && all.entries.includes('subdir/out.txt'), 'listAll');
+    assert.ok(all.entries.includes('seed.txt') && all.entries.includes(path.join('subdir', 'out.txt')), 'listAll');
 
     // ②-B 서버 단방향 알림(bridge_notice) — 검증 통과분만 approvalPending 이벤트로, 응답 프레임 없음.
     //      상태 이벤트엔 다국어 표시용 code·arg 가 실린다(앱이 코드로 번역).
@@ -191,14 +203,14 @@ function spawnHelper(args, opts = {}) {
 
     // ③ exec — denylist / stdio confirm 승인 / 거부
     assert.equal((await execVia(dev1, { kind: 'exec', command: 'sudo ls' })).exitCode, 126, 'denylist 126');
-    const runP = execVia(dev1, { kind: 'exec', command: 'echo -n from-companion', taskId: 'harness-task-000000000001' });
+    const runP = execVia(dev1, { kind: 'exec', command: echoN('from-companion'), taskId: 'harness-task-000000000001' });
     const c1 = await waitEv((e) => e.ev === 'confirm');
-    assert.ok(c1.command.includes('from-companion') && c1.sandbox === true, 'confirm 이벤트 내용');
+    assert.ok(c1.command.includes('from-companion') && c1.sandbox === SANDBOX, 'confirm 이벤트 내용');
     assert.equal(c1.folder, realFolder, 'confirm 이벤트 루트 표기');
     assert.equal(c1.taskId, 'harness-task-000000000001', 'H12 confirm taskId 글자');
     send({ cmd: 'confirm', id: c1.id, result: 'yes' });
     const ran = await runP;
-    assert.deepEqual([ran.ok, ran.stdout], [true, 'from-companion'], 'confirm yes → 실행');
+    assert.deepEqual([ran.ok, out(ran)], [true, 'from-companion'], 'confirm yes → 실행');
     const denyP = execVia(dev1, { kind: 'exec', command: 'echo denied-cmd' });
     const c2 = await waitEv((e) => e.ev === 'confirm' && e.id !== c1.id);
     assert.strictEqual(c2.taskId, null, 'H12 작업 없는 exec 의 confirm.taskId 는 null');
@@ -206,34 +218,47 @@ function spawnHelper(args, opts = {}) {
     const deniedR = await denyP;
     assert.deepEqual([deniedR.ok, deniedR.exitCode], [false, 126], 'confirm no → 거부');
 
-    // ③-B 일괄 승인('all') — 같은 작업 내 재확인 없음 + task_end 회수
-    const allP = execVia(dev1, { kind: 'exec', command: 'echo -n bulk-1', taskId: 'harness-task-000000000002' });
-    const c3 = await waitEv((e) => e.ev === 'confirm' && e.id > c2.id);
-    send({ cmd: 'confirm', id: c3.id, result: 'all' });
-    assert.equal((await allP).stdout, 'bulk-1', 'all 승인 실행');
-    await waitEv((e) => e.ev === 'autoApprove' && e.count === 1);
-    const confirmsBefore = events.filter((e) => e.ev === 'confirm').length;
-    assert.equal((await execVia(dev1, { kind: 'exec', command: 'echo -n bulk-2', taskId: 'harness-task-000000000002' })).stdout, 'bulk-2', 'all 후 재확인 없이 실행');
-    assert.equal(events.filter((e) => e.ev === 'confirm').length, confirmsBefore, 'all 승인 중 confirm 미발생');
-    await execVia(dev1, { kind: 'task_end', taskId: 'harness-task-000000000002' });
-    await waitEv((e) => e.ev === 'taskEnd');
-    await waitEv((e) => e.ev === 'autoApprove' && e.count === 0);
+    if (SANDBOX) {
+        // ③-B 일괄 승인('all') — 같은 작업 내 재확인 없음 + task_end 회수
+        const allP = execVia(dev1, { kind: 'exec', command: echoN('bulk-1'), taskId: 'harness-task-000000000002' });
+        const c3 = await waitEv((e) => e.ev === 'confirm' && e.id > c2.id);
+        send({ cmd: 'confirm', id: c3.id, result: 'all' });
+        assert.equal(out(await allP), 'bulk-1', 'all 승인 실행');
+        await waitEv((e) => e.ev === 'autoApprove' && e.count === 1);
+        const confirmsBefore = events.filter((e) => e.ev === 'confirm').length;
+        assert.equal(out(await execVia(dev1, { kind: 'exec', command: echoN('bulk-2'), taskId: 'harness-task-000000000002' })), 'bulk-2', 'all 후 재확인 없이 실행');
+        assert.equal(events.filter((e) => e.ev === 'confirm').length, confirmsBefore, 'all 승인 중 confirm 미발생');
+        await execVia(dev1, { kind: 'task_end', taskId: 'harness-task-000000000002' });
+        await waitEv((e) => e.ev === 'taskEnd');
+        await waitEv((e) => e.ev === 'autoApprove' && e.count === 0);
 
-    // H6 clearAutoApprove — all 승인을 회수하면(count 0) 같은 작업의 다음 exec 가 다시 confirm 을 낸다
-    const t6 = 'harness-task-000000000006';
-    const n6 = events.length;
-    const h6P = execVia(dev1, { kind: 'exec', command: 'echo -n h6-first', taskId: t6 });
-    const c6 = await waitEv((e) => e.ev === 'confirm' && e.command.includes('h6-first'));
-    send({ cmd: 'confirm', id: c6.id, result: 'all' });
-    assert.equal((await h6P).stdout, 'h6-first', 'H6 all 승인 실행');
-    await waitEvAfter(n6, (e) => e.ev === 'autoApprove' && e.count === 1);
-    const n6b = events.length;
-    send({ cmd: 'clearAutoApprove' });
-    await waitEvAfter(n6b, (e) => e.ev === 'autoApprove' && e.count === 0);
-    const h6Q = execVia(dev1, { kind: 'exec', command: 'echo -n h6-again', taskId: t6 });
-    const c6b = await waitEv((e) => e.ev === 'confirm' && e.command.includes('h6-again'));
-    send({ cmd: 'confirm', id: c6b.id, result: 'yes' });
-    assert.equal((await h6Q).stdout, 'h6-again', 'H6 회수 뒤 다시 확인');
+        // H6 clearAutoApprove — all 승인을 회수하면(count 0) 같은 작업의 다음 exec 가 다시 confirm 을 낸다
+        const t6 = 'harness-task-000000000006';
+        const n6 = events.length;
+        const h6P = execVia(dev1, { kind: 'exec', command: echoN('h6-first'), taskId: t6 });
+        const c6 = await waitEv((e) => e.ev === 'confirm' && e.command.includes('h6-first'));
+        send({ cmd: 'confirm', id: c6.id, result: 'all' });
+        assert.equal(out(await h6P), 'h6-first', 'H6 all 승인 실행');
+        await waitEvAfter(n6, (e) => e.ev === 'autoApprove' && e.count === 1);
+        const n6b = events.length;
+        send({ cmd: 'clearAutoApprove' });
+        await waitEvAfter(n6b, (e) => e.ev === 'autoApprove' && e.count === 0);
+        const h6Q = execVia(dev1, { kind: 'exec', command: echoN('h6-again'), taskId: t6 });
+        const c6b = await waitEv((e) => e.ev === 'confirm' && e.command.includes('h6-again'));
+        send({ cmd: 'confirm', id: c6b.id, result: 'yes' });
+        assert.equal(out(await h6Q), 'h6-again', 'H6 회수 뒤 다시 확인');
+    } else {
+        // ③-B Windows — 'all' 은 이번 명령만: 실행은 되지만 자동 승인이 켜지지 않아 같은 작업의 다음 exec 가 다시 confirm 을 낸다
+        const allP = execVia(dev1, { kind: 'exec', command: echoN('bulk-1'), taskId: 'harness-task-000000000002' });
+        const c3 = await waitEv((e) => e.ev === 'confirm' && e.id > c2.id);
+        send({ cmd: 'confirm', id: c3.id, result: 'all' });
+        assert.equal(out(await allP), 'bulk-1', 'Windows all 응답 — 이번 명령 실행');
+        const againP = execVia(dev1, { kind: 'exec', command: echoN('bulk-2'), taskId: 'harness-task-000000000002' });
+        const c3b = await waitEv((e) => e.ev === 'confirm' && e.command.includes('bulk-2'));
+        send({ cmd: 'confirm', id: c3b.id, result: 'yes' });
+        assert.equal(out(await againP), 'bulk-2', 'Windows all 뒤에도 다시 확인');
+        assert.ok(!events.some((e) => e.ev === 'autoApprove' && e.count > 0), 'Windows 일괄 승인 없음');
+    }
 
     // ④ folders 열거 / browser 미지원 / worktree
     assert.deepEqual((await execVia(dev1, { kind: 'folders', path: '.' })).entries, ['subdir'], 'folders 열거');
@@ -295,11 +320,11 @@ function spawnHelper(args, opts = {}) {
     // 루트 간 상호 격리 — 루트2 연결이 루트1 파일에 닿지 못한다
     assert.equal((await execVia(dev2, { kind: 'read', path: '../' + path.basename(folder) + '/seed.txt' })).ok, false, '루트 간 스코프 격리');
     // 루트2 confirm 이벤트는 루트2 base 를 표기한다
-    const runP2 = execVia(dev2, { kind: 'exec', command: 'echo -n in-root2' });
+    const runP2 = execVia(dev2, { kind: 'exec', command: echoN('in-root2') });
     const c4 = await waitEv((e) => e.ev === 'confirm' && e.command.includes('in-root2'));
     assert.equal(c4.folder, realFolder2, '루트2 confirm 루트 표기');
     send({ cmd: 'confirm', id: c4.id, result: 'yes' });
-    assert.equal((await runP2).stdout, 'in-root2', '루트2 exec');
+    assert.equal(out(await runP2), 'in-root2', '루트2 exec');
     // H7 같은 루트 재연결 — 새 hello(같은 deviceId), disconnected 없음
     const r7 = received.length;
     const n7 = events.length;
@@ -399,8 +424,9 @@ function spawnHelper(args, opts = {}) {
         assert.deepEqual([r.ok, r.exitCode], [false, 126], 'H9 quit 시 확인 대기 거부');
     });
 
-    // H10 SIGTERM — 신호로 죽은 것이 아니라 스스로 끝난다(code 0, signal null)
-    await side(['--server', serverUrl], {}, async (d) => {
+    // H10 SIGTERM — 신호로 죽은 것이 아니라 스스로 끝난다(code 0, signal null). Windows 에는 SIGTERM 이 없다 — Node 의
+    // kill('SIGTERM') 은 TerminateProcess(강제 종료)라 볼 것이 없어 건너뛴다(헬퍼는 콘솔 Ctrl+C·Break·닫기를 입력 끝으로 받는다).
+    if (process.platform !== 'win32') await side(['--server', serverUrl], {}, async (d) => {
         const t = track(d);
         t.send({ cmd: 'auth', apiKey: 'omk_live_harness' });
         t.send({ cmd: 'connect', folder: folder2 });
@@ -410,8 +436,8 @@ function spawnHelper(args, opts = {}) {
     });
 
     wss.close();
-    fs.rmSync(folder, { recursive: true, force: true });
-    fs.rmSync(folder2, { recursive: true, force: true });
+    fs.rmSync(folder, RM_OPTS);
+    fs.rmSync(folder2, RM_OPTS);
     console.log('OK — Companion 헬퍼 하네스 전 케이스 통과 (helper=%s, frames=%d, events=%d, roots=2)', HELPER_NAME, received.length, events.length);
     process.exit(0);
 })().catch((e) => { console.error('HARNESS FAIL:', e.message); process.exit(1); });

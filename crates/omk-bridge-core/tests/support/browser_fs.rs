@@ -24,7 +24,7 @@ pub fn apply_fs_setup(tmp: &TmpDir, setup: &Value) {
             std::fs::create_dir_all(tmp.join(d)).unwrap();
         } else if let Some(link) = s["symlink"].as_str() {
             let target = fill_str(s["target"].as_str().unwrap(), tmp);
-            std::os::unix::fs::symlink(target, tmp.join(link)).unwrap();
+            super::make_symlink(&target, &tmp.join(link));
         } else if let Some(link) = s["hardlink"].as_str() {
             let target = fill_str(s["target"].as_str().unwrap(), tmp);
             std::fs::hard_link(target, tmp.join(link)).unwrap();

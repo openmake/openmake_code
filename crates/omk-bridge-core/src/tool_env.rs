@@ -100,6 +100,7 @@ impl ToolEnv {
             max_buffer: MAX_BUFFER as usize,
             stdin: Stdin::HeldOpen,
             stderr: Stderr::Capture,
+            verbatim: false,
         })
     }
 
@@ -151,6 +152,7 @@ impl ToolEnv {
 
 #[cfg(unix)]
 fn executable(p: &str) -> bool {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
@@ -163,6 +165,7 @@ fn executable(p: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::{ToolEnv, ToolSandbox};
@@ -281,6 +284,7 @@ mod tests {
         assert_eq!(path_of(win), r".;C:\w");
     }
 
+    #[cfg(unix)]
     /// 실행 비트(D-69) — 모드에 실행 비트가 하나라도 있으면(심링크는 따라간다), 폴더도 통과. 빈 구간은 건너뛴다.
     #[test]
     fn find_on_path_checks_exec_bits() {

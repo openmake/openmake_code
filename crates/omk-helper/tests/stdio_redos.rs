@@ -1,6 +1,7 @@
 //! regress D-14 ⓑⓒ 를 프로세스 수준에서(#1778 의 사본 엔진 한도가 헬퍼 경로에서 듣는지) — 예산 뒤 잘림, 스택 상한 오류,
 //! 두 경우 뒤에도 **같은 소켓**으로 다음 요청이 정상(재연결 hello 없음). 패턴·줄은 코어 `tools_redos.rs` 와 같다.
-//! 실행 내내 헬퍼의 RSS 를 200ms 마다 재어 800MB 를 넘으면 죽이고 실패한다(메모리 폭주로 장비가 멎지 않게).
+//! 실행 내내 헬퍼의 RSS 를 200ms 마다 재어 800MB 를 넘으면 죽이고 실패한다(메모리 폭주로 장비가 멎지 않게). Unix 는 `ps`,
+//! Windows 는 `tasklist`(작업 집합)로 잰다.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
@@ -16,7 +17,55 @@ use support::server::Server;
 const RSS_LIMIT_KB: u64 = 800 * 1024;
 const BUDGET_MS: &str = "500";
 
-/// `ps -o rss=` 로 200ms 마다 — 최대값(KB)과 한도 초과 표식.
+/// 프로세스의 RSS(KB) — `ps -o rss=`. 재지 못하면(끝난 프로세스 등) `None`.
+#[cfg(unix)]
+fn rss_kb(pid: u32) -> Option<u64> {
+    let o = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&o.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+/// Windows — `tasklist` CSV 의 메모리 칸(작업 집합, KB). 한 줄 `"이름","PID","세션","번호","12,345 K"` 이고 천 단위 구분자는
+/// 로캘마다 달라 숫자만 모은다. 없는 PID 면 `INFO: …` 한 줄이라 칸이 맞지 않아 `None`.
+#[cfg(windows)]
+fn rss_kb(pid: u32) -> Option<u64> {
+    let o = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&o.stdout);
+    let fields: Vec<&str> = text.trim().trim_matches('"').split("\",\"").collect();
+    match fields.as_slice() {
+        [_, p, _, _, mem] if *p == pid.to_string() => mem
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u64>()
+            .ok(),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn kill(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status();
+}
+
+#[cfg(windows)]
+fn kill(pid: u32) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .status();
+}
+
+/// 200ms 마다 RSS 를 잰다([`rss_kb`]) — 최대값(KB)과 한도 초과 표식.
 struct RssWatch {
     max_kb: Arc<AtomicU64>,
     over: Arc<AtomicBool>,
@@ -33,22 +82,11 @@ impl RssWatch {
         let (m, o, s) = (Arc::clone(&max_kb), Arc::clone(&over), Arc::clone(&stop));
         std::thread::spawn(move || {
             while !s.load(Ordering::SeqCst) {
-                let out = std::process::Command::new("ps")
-                    .args(["-o", "rss=", "-p", &pid.to_string()])
-                    .output();
-                let kb = out.ok().and_then(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                });
-                let Some(kb) = kb else { return };
+                let Some(kb) = rss_kb(pid) else { return };
                 m.fetch_max(kb, Ordering::SeqCst);
                 if kb > RSS_LIMIT_KB {
                     o.store(true, Ordering::SeqCst);
-                    let _ = std::process::Command::new("kill")
-                        .args(["-9", &pid.to_string()])
-                        .status();
+                    kill(pid);
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -120,7 +158,7 @@ fn redos_budget_and_stack_limit_keep_the_connection() {
     assert_eq!(h.count(|e| e["code"] == "reconnecting"), 0);
     assert!(!watch.over.load(Ordering::SeqCst), "RSS 800MB 초과");
     let max_kb = watch.max_kb.load(Ordering::SeqCst);
-    // 감시가 실제로 쟀다(`ps` 가 실패하면 감시 스레드가 조용히 끝나 최대값 0 으로 통과하던 것 — 리뷰 r1 L-3)
+    // 감시가 실제로 쟀다(`ps`·`tasklist` 가 실패하면 감시 스레드가 조용히 끝나 최대값 0 으로 통과하던 것 — 리뷰 r1 L-3)
     assert!(max_kb > 0, "RSS 를 재지 못했다");
     let max_mb = max_kb as f64 / 1024.0;
     println!(

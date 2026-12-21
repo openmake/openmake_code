@@ -8,7 +8,9 @@ use std::sync::Arc;
 use omk_bridge_host::command::Command;
 use omk_bridge_host::serve::{Input, Tx};
 
-use crate::{cloexec, convert, run};
+#[cfg(unix)]
+use crate::cloexec;
+use crate::{convert, run};
 
 /// 앱 설정 — 키는 넣지 않는다(생성된 Swift struct 는 `print`/`dump` 가 모든 필드를 찍는다, D-221).
 #[derive(Debug, Clone, uniffi::Record)]
@@ -157,6 +159,7 @@ impl BridgeHost {
     ) -> Result<Arc<BridgeHost>, HostStartError> {
         run::check(&api_key)?;
         run::install_panic_hook();
+        #[cfg(unix)]
         cloexec::install();
         let home = std::env::home_dir().and_then(|h| h.to_str().map(str::to_owned));
         let tx = run::start_with(config, api_key, listener, home, run::serve_product)?;

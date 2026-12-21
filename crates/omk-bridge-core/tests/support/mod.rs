@@ -24,10 +24,7 @@ impl TmpDir {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let raw = std::env::temp_dir().join(format!("omk-conformance-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&raw).unwrap();
-        let path = std::fs::canonicalize(&raw)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let path = omk_bridge_core::realpath::native(&raw).unwrap();
         TmpDir { path }
     }
 
@@ -66,7 +63,30 @@ fn mkparent(p: &str) {
 /// `{"symlink", "target"}` — target 은 `{{TMP}}` 를 채워 그대로 링크에 적는다(상대 target 가능).
 fn symlink(tmp: &TmpDir, s: &Value) {
     let target = s["target"].as_str().unwrap().replace("{{TMP}}", &tmp.path);
-    std::os::unix::fs::symlink(target, tmp.join(s["symlink"].as_str().unwrap())).unwrap();
+    make_symlink(&target, &tmp.join(s["symlink"].as_str().unwrap()));
+}
+
+/// Windows 의 심링크 — 대상(링크 폴더 기준으로 푼 것)이 폴더면 폴더 링크, 아니면(없는 대상 포함) 파일 링크. 대상의 `/` 는 `\\` 로
+/// 바꿔 적는다(링크 대상은 Win32 경로 변환을 거치지 않는다). 만들려면 관리자·개발자 모드가 필요하다(GitHub 러너는 관리자).
+#[cfg(windows)]
+pub fn make_symlink(target: &str, link: &str) {
+    let target = target.replace('/', "\\");
+    let t = std::path::Path::new(&target);
+    let resolved = if t.is_absolute() {
+        t.to_path_buf()
+    } else {
+        std::path::Path::new(link).parent().unwrap().join(t)
+    };
+    if resolved.is_dir() {
+        std::os::windows::fs::symlink_dir(&target, link).unwrap();
+    } else {
+        std::os::windows::fs::symlink_file(&target, link).unwrap();
+    }
+}
+
+#[cfg(unix)]
+pub fn make_symlink(target: &str, link: &str) {
+    std::os::unix::fs::symlink(target, link).unwrap();
 }
 
 /// fixture `setup` 을 적힌 순서대로 만든다.
@@ -104,6 +124,12 @@ pub fn apply_setup(tmp: &TmpDir, setup: &Value) {
 
 /// 가짜 도구 스크립트(TS `conformance-tools-support.ts` 와 같은 글자) — 셸 내장 명령과 절대경로만 쓴다. 불릴 때마다
 /// `<tmp>/calls/<n>` 에 기록 이름·인자 수·인자·cwd·환경을 남기고 정해 준 stdout·stderr 를 찍은 뒤 끝난다.
+#[cfg(windows)]
+fn fake_tool(_tmp: &TmpDir, s: &Value) {
+    panic!("Windows 판 가짜 도구(.cmd)는 아직 없다: {s}");
+}
+
+#[cfg(unix)]
 fn fake_tool(tmp: &TmpDir, s: &Value) {
     use std::os::unix::fs::PermissionsExt;
     let t = &tmp.path;
@@ -327,6 +353,12 @@ pub fn runner_env(tmp: &TmpDir) -> Vec<(String, String)> {
 }
 
 /// 자기 환경·cwd 를 `<tmp>/<name>.env`·`.cwd` 에 남기고 `.out` 의 글자를 찍은 뒤 code 로 끝나는 가짜 실행 파일.
+#[cfg(windows)]
+pub fn fake_bin(_tmp: &TmpDir, dir: &str, name: &str, _stdout: &str, _code: i64) -> String {
+    panic!("Windows 판 가짜 실행 파일(.cmd)은 아직 없다: {dir}/{name}");
+}
+
+#[cfg(unix)]
 pub fn fake_bin(tmp: &TmpDir, dir: &str, name: &str, stdout: &str, code: i64) -> String {
     use std::os::unix::fs::PermissionsExt;
     let p = tmp.join(&format!("{dir}/{name}"));

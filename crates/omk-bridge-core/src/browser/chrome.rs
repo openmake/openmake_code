@@ -32,7 +32,7 @@ pub fn candidates(env: &BrowserEnv) -> Vec<String> {
     match env.platform.as_str() {
         "darwin" => vec![
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_owned(),
-            node_path::join(&[
+            node_path::posix::join(&[
                 &env.home,
                 "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             ]),

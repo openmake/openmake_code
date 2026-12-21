@@ -2,6 +2,8 @@
 //! 요청 첫머리 검사와 그 git 사이에 git 3회가 낀다 — 그 사이에 `.openmake` 를 폴더 밖 심링크로 바꾸면 밖에 만들고
 //! 지울 수 있다. 가짜 git 이 첫 `rev-parse --absolute-git-dir`(git 디렉터리 대조) 때 한 번 바꿔 그 틈을 흉내 낸다.
 //! 앞 네 인자는 고정 인자(`-c core.fsmonitor=false -c core.hooksPath=/dev/null`)다.
+// 가짜 `git` 이 `/bin/sh` 스크립트라 Unix 만(Windows 판 가짜 도구는 아직 없다).
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;

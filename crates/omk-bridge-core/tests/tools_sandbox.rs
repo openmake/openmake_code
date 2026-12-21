@@ -41,10 +41,7 @@ impl Work {
         for d in ["root", "home/.ssh", "outside", "bin"] {
             std::fs::create_dir_all(format!("{raw}/{d}")).unwrap();
         }
-        let path = std::fs::canonicalize(&raw)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let path = omk_bridge_core::realpath::native(&raw).unwrap();
         let home = format!("{path}/home");
         let mut open = vec!["/private/tmp".to_owned(), "/private/var/folders".to_owned()];
         open.extend(CACHE_SUBPATHS.iter().map(|c| format!("{home}/{c}")));

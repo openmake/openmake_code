@@ -4,8 +4,10 @@
 
 mod support;
 
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use omk_bridge_conn::connection::BridgeConnection;
 use omk_bridge_core::browser::host::BrowserEnv;
@@ -65,6 +67,7 @@ fn env_with_host_path(sandbox: bool, changes: &Arc<AtomicUsize>, path: &str) -> 
     (e, prof)
 }
 
+#[cfg(unix)]
 fn profiles(dir: &str) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -74,6 +77,8 @@ fn profiles(dir: &str) -> Vec<String> {
     v
 }
 
+// Unix 전용 — Darwin 샌드박스 프로파일(POSIX 경로)이 연결 폴더의 `.git` 금지 줄을 담는지 본다.
+#[cfg(unix)]
 /// 연결할 때마다 prepare — 샌드박스 프로파일이 소켓보다 먼저 준비되고, 재연결하면 다시 만든다. 프로파일은 파일로 쓰지
 /// 않으므로(리뷰 F1) 코어가 들고 있는 텍스트로 본다 — 사이에 연결 폴더에 `.git` 디렉터리를 만들면 다음 연결의 프로파일에
 /// 그 금지 줄이 들어가야 한다(다시 준비했다는 증거).
@@ -147,6 +152,7 @@ fn disconnect_clears_bulk_approval() {
     });
 }
 
+#[cfg(unix)]
 /// prepare 가 느린 동안에도 해제·채널 닫힘을 바로 처리한다(리뷰 L1). 샌드박스 git 탐지가 3초 걸리는 가짜 `git` 으로
 /// prepare 를 붙잡는다(코어 API 를 늘리지 않는 훅). 시계는 실제 시간 — 멈춘 시계는 탐지 시간 제한을 바로 넘긴다.
 #[test]
