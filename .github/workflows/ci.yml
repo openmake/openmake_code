@@ -1,7 +1,7 @@
 # ==============================================================
 # openmake_code Rust 코어 CI — openmake_llm 의 .github/workflows/openmake-code.yml 에서 옮겼다(2026-12 저장소 분리).
 # ==============================================================
-# 이 저장소 전체가 Rust 코어의 일이라 경로 거름 없이 돈다. workflow_dispatch 는 공용 계약 동기화(contracts/)가 부른다.
+# 이 저장소 전체가 Rust 코어의 일이라 경로 거름 없이 돈다. workflow_dispatch 는 공용 계약 동기화(contracts-sync.yml)가 동기화 브랜치에서 부른다.
 # 코어의 검증 대상(sandbox-exec·/private/tmp realpath 등)이 macOS 고유라 macOS 러너에서 돈다.
 # TS 러너(conformance.test.ts)는 openmake_llm 의 CI 가 맡고, 여기서는 Rust 쪽만 본다.
 # 툴체인은 rust-toolchain.toml 로 고정한다(러너 이미지의 rustup 이 그 판을 받는다).
@@ -35,8 +35,32 @@ jobs:
       CARGO_DENY_VERSION: 0.20.2
 
     steps:
+      # pull_request 의 checkout 은 병합 커밋이라 HEAD^1 이 기준 브랜치다 — 아래 사본 지킴이가 쓴다.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      # contracts/ 의 사본은 손으로 고치지 않는다 — 원본(openmake_llm)에 PR 을 내고 동기화 PR(이 저장소의 contracts-sync/ 브랜치)로 받는다.
+      # contracts/README.md·SOURCE.json 은 이 저장소의 설명·설정이라 뺀다. 사본이 SOURCE.json 의 commit 내용과 같은지까지는 보지 않는다(네트워크·시간).
+      - name: Contracts copy guard
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          changed="$(git diff --no-renames --name-only HEAD^1 HEAD -- contracts ':!contracts/README.md' ':!contracts/SOURCE.json')"
+          if [[ -z "$changed" ]]; then
+            echo "contracts/ 사본 변경 없음"
+          elif [[ "$HEAD_REF" == contracts-sync/* && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]; then
+            echo "동기화 PR — contracts/ 사본 변경:"
+            echo "$changed"
+          else
+            echo "$changed"
+            echo "::error::contracts/ 의 원본은 openmake_llm 이다 — 거기에 먼저 PR 을 낸다"
+            exit 1
+          fi
 
       # rust-toolchain.toml 의 판·구성 요소(rustfmt·clippy)를 받는다.
       - name: Rust toolchain
@@ -67,6 +91,10 @@ jobs:
       - name: npm (.npm-version)
         shell: bash
         run: npm install -g --no-audit --no-fund "npm@$(tr -d '[:space:]' < .npm-version)" && npm -v
+
+      # 공용 계약 동기화 스크립트(tools/contracts-sync.mjs) 시험 — 로컬 임시 git 저장소만 쓴다(네트워크 없음).
+      - name: Tools tests
+        run: node --test tools/
 
       - name: Helper harness (omk-helper)
         run: |
