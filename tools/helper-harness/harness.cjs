@@ -77,7 +77,9 @@ function exitOf(child, ms = 8000) {
 // 헬퍼 홈 — 지원 폴더(device-id·instance.lock)를 사용자 것과 떼어 놓는다. 같은 Mac 에서 Companion 이 떠 있으면 omk-helper 는
 // 지원 폴더 잠금을 못 잡아 instance_conflict 로 끝난다(device-id 충돌 설계 §3.3).
 const HELPER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'omk-cpharness-home-'));
-process.on('exit', () => fs.rmSync(HELPER_HOME, { recursive: true, force: true }));
+// 임시 폴더 지우기 — Windows 는 막 끝난 자식의 핸들·파일 검사기 때문에 잠깐 EBUSY·EPERM 일 수 있어 몇 번 다시 해 본다.
+const RM_OPTS = { recursive: true, force: true, maxRetries: 5 };
+process.on('exit', () => fs.rmSync(HELPER_HOME, RM_OPTS));
 
 // Windows — exec 샌드박스가 없다: confirm.sandbox 는 false, 'all' 은 이번 명령만 허용한다(일괄 승인·autoApprove 없음, TS 코어와
 // 같다). cmd.exe 의 echo 에는 -n 이 없어 줄바꿈(CRLF)이 붙는다 — out() 이 끝의 한 줄바꿈을 뗀다.
@@ -175,8 +177,9 @@ function spawnHelper(args, opts = {}) {
     await execVia(dev1, { kind: 'write', path: 'subdir/out.txt', contentB64: Buffer.from('written').toString('base64') });
     assert.equal(fs.readFileSync(path.join(folder, 'subdir/out.txt'), 'utf8'), 'written', 'write');
     assert.equal((await execVia(dev1, { kind: 'read', path: '../../etc/hosts' })).ok, false, '스코프 탈출 거부');
+    // listAll 은 OS 구분자다(TS core.ts walk 의 path.relative 그대로) — Windows 는 subdir\out.txt.
     const all = await execVia(dev1, { kind: 'listAll' });
-    assert.ok(all.entries.includes('seed.txt') && all.entries.includes('subdir/out.txt'), 'listAll');
+    assert.ok(all.entries.includes('seed.txt') && all.entries.includes(path.join('subdir', 'out.txt')), 'listAll');
 
     // ②-B 서버 단방향 알림(bridge_notice) — 검증 통과분만 approvalPending 이벤트로, 응답 프레임 없음.
     //      상태 이벤트엔 다국어 표시용 code·arg 가 실린다(앱이 코드로 번역).
@@ -433,8 +436,8 @@ function spawnHelper(args, opts = {}) {
     });
 
     wss.close();
-    fs.rmSync(folder, { recursive: true, force: true });
-    fs.rmSync(folder2, { recursive: true, force: true });
+    fs.rmSync(folder, RM_OPTS);
+    fs.rmSync(folder2, RM_OPTS);
     console.log('OK — Companion 헬퍼 하네스 전 케이스 통과 (helper=%s, frames=%d, events=%d, roots=2)', HELPER_NAME, received.length, events.length);
     process.exit(0);
 })().catch((e) => { console.error('HARNESS FAIL:', e.message); process.exit(1); });

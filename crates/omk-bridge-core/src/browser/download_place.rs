@@ -64,6 +64,8 @@ fn staged_id(m: &std::fs::Metadata) -> StagedId {
     use std::os::unix::fs::MetadataExt;
     StagedId(m.dev(), m.ino())
 }
+/// Windows — 볼륨 일련번호·파일 인덱스·링크 수는 안정판 std 로 읽을 수 없다(`MetadataExt` 의 `windows_by_handle` 가 불안정,
+/// `unsafe`·새 의존성 없이는 길이 없다). 그래서 보통 파일 검사만 한다 — Node 의 `ino`·`nlink` 로 대조하는 TS 보다 약하다.
 #[cfg(not(unix))]
 fn staged_id(_m: &std::fs::Metadata) -> StagedId {
     StagedId(0, 0)
@@ -216,15 +218,41 @@ mod tests {
         std::fs::create_dir_all(raw.join("staging")).unwrap();
         Tmp(crate::realpath::native(raw).unwrap())
     }
+    /// 연결 폴더 `<임시>/root` 와 대기 파일 `<임시>/staging/guid-1` — OS 구분자로 잇는다. 스코프 가드는 base 를 글자로
+    /// 견주므로(TS `scope.ts` 와 같다) Windows 에서 `/` 로 이은 base 는 그 아래 경로가 전부 폴더 밖으로 판정된다.
+    fn root_and_staged(t: &Tmp) -> (String, String) {
+        (at(&t.0, "root"), at(&t.0, "staging/guid-1"))
+    }
+    fn at(dir: &str, rel: &str) -> String {
+        crate::node_path::join(&[dir, rel])
+    }
     fn errno(n: i32) -> io::Error {
         io::Error::from_raw_os_error(n)
     }
+    /// 오류 코드의 이 OS 원시 번호. Unix 쪽은 macOS errno 다(ENOTSUP 45). Windows 는 Win32 번호이고 libuv 가 그 이름으로
+    /// 옮긴다(`node_error` 의 `WIN32` 표) — ERROR_NOT_SAME_DEVICE·ERROR_ACCESS_DENIED·ERROR_NOT_SUPPORTED·ERROR_NOACCESS.
+    #[cfg(not(windows))]
+    const EXDEV: i32 = 18;
+    #[cfg(not(windows))]
+    const EPERM: i32 = 1;
+    #[cfg(not(windows))]
+    const ENOTSUP: i32 = 45;
+    #[cfg(not(windows))]
+    const EACCES: i32 = 13;
+    #[cfg(windows)]
+    const EXDEV: i32 = 17;
+    #[cfg(windows)]
+    const EPERM: i32 = 5;
+    #[cfg(windows)]
+    const ENOTSUP: i32 = 50;
+    #[cfg(windows)]
+    const EACCES: i32 = 998;
 
     /// TS `download-place.test.ts` 의 EXDEV 두 건 — link 가 EXDEV 면 복사로 옮기고, 복사도 덮어쓰지 않는다.
     #[test]
     fn copy_branch_on_exdev_and_no_overwrite() {
         let t = tmp("exdev");
-        let (root, staged) = (format!("{}/root", t.0), format!("{}/staging/guid-1", t.0));
+        let (root, staged) = root_and_staged(&t);
         let guard = GitGuard {
             root: root.clone(),
             dirs: vec![],
@@ -232,7 +260,7 @@ mod tests {
         let calls = Cell::new(0);
         let exdev = |_: &str, _: &str| {
             calls.set(calls.get() + 1);
-            Err(errno(18))
+            Err(errno(EXDEV))
         };
         std::fs::write(&staged, "copied").unwrap();
         assert_eq!(
@@ -241,7 +269,7 @@ mod tests {
         );
         assert_eq!(calls.get(), 1);
         assert_eq!(
-            std::fs::read_to_string(format!("{root}/report.txt")).unwrap(),
+            std::fs::read_to_string(at(&root, "report.txt")).unwrap(),
             "copied"
         );
         std::fs::write(&staged, "second").unwrap();
@@ -250,11 +278,11 @@ mod tests {
             Ok("report (1).txt".to_owned())
         );
         assert_eq!(
-            std::fs::read_to_string(format!("{root}/report.txt")).unwrap(),
+            std::fs::read_to_string(at(&root, "report.txt")).unwrap(),
             "copied"
         );
         assert_eq!(
-            std::fs::read_to_string(format!("{root}/report (1).txt")).unwrap(),
+            std::fs::read_to_string(at(&root, "report (1).txt")).unwrap(),
             "second"
         );
     }
@@ -263,14 +291,14 @@ mod tests {
     #[test]
     fn only_three_codes_fall_back_to_copy() {
         let t = tmp("codes");
-        let (root, staged) = (format!("{}/root", t.0), format!("{}/staging/guid-1", t.0));
+        let (root, staged) = root_and_staged(&t);
         let guard = GitGuard {
             root: root.clone(),
             dirs: vec![],
         };
         std::fs::write(&staged, "x").unwrap();
         let mut copied = vec![];
-        for (n, name) in [(18, "a"), (1, "b"), (45, "c")] {
+        for (n, name) in [(EXDEV, "a"), (EPERM, "b"), (ENOTSUP, "c")] {
             let r = place_with(&root, &guard, name, &staged, &move |_: &str, _: &str| {
                 Err(errno(n))
             });
@@ -281,17 +309,19 @@ mod tests {
             [Ok("a".to_owned()), Ok("b".to_owned()), Ok("c".to_owned())]
         );
         let eacces = place_with(&root, &guard, "d", &staged, &|_: &str, _: &str| {
-            Err(errno(13))
+            Err(errno(EACCES))
         });
         assert_eq!(
             eacces,
             Err(PlaceError::Failed(format!(
-                "EACCES: permission denied, link '{staged}' -> '{root}/d'"
+                "EACCES: permission denied, link '{staged}' -> '{}'",
+                at(&root, "d")
             )))
         );
-        assert!(std::fs::symlink_metadata(format!("{root}/d")).is_err());
+        assert!(std::fs::symlink_metadata(at(&root, "d")).is_err());
     }
 
+    #[cfg(unix)]
     const NOT_PLAIN: &str =
         "다운로드 대기 파일이 보통 파일이 아니거나 다른 곳에 연결돼 있어 저장하지 않았습니다";
 
@@ -300,7 +330,7 @@ mod tests {
     #[test]
     fn staged_symlink_is_not_placed() {
         let t = tmp("stlink");
-        let (root, staged) = (format!("{}/root", t.0), format!("{}/staging/guid-1", t.0));
+        let (root, staged) = root_and_staged(&t);
         let guard = GitGuard {
             root: root.clone(),
             dirs: vec![],
@@ -334,7 +364,7 @@ mod tests {
     #[test]
     fn staged_symlink_dangling_or_loop_is_not_placed() {
         let t = tmp("stbad");
-        let (root, staged) = (format!("{}/root", t.0), format!("{}/staging/guid-1", t.0));
+        let (root, staged) = root_and_staged(&t);
         let guard = GitGuard {
             root: root.clone(),
             dirs: vec![],
@@ -355,7 +385,7 @@ mod tests {
     #[test]
     fn staged_dir_is_not_placed() {
         let t = tmp("stdir");
-        let (root, staged) = (format!("{}/root", t.0), format!("{}/staging/guid-1", t.0));
+        let (root, staged) = root_and_staged(&t);
         let guard = GitGuard {
             root: root.clone(),
             dirs: vec![],
@@ -372,12 +402,15 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     }
 
+    // 바꿔 치기 두 건은 `dev`·`ino` 대조를 본다 — Windows 갈래는 그 값을 읽지 못해(`staged_id` 참고) 보통 파일 검사만 하므로
+    // Unix 전용이다.
+    #[cfg(unix)]
     /// 검사 뒤 link 가 대기 자리 대신 폴더 밖 파일을 링크하면(바꿔 치기) 만든 대상을 지우고 실패한다(D-6).
     #[test]
     fn swapped_after_check_link_is_undone() {
         let t = tmp("swaplink");
-        let (root, staged) = (format!("{}/root", t.0), format!("{}/staging/guid-1", t.0));
-        let victim = format!("{}/staging/victim", t.0);
+        let (root, staged) = root_and_staged(&t);
+        let victim = at(&t.0, "staging/victim");
         let guard = GitGuard {
             root: root.clone(),
             dirs: vec![],
@@ -393,11 +426,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     }
 
+    #[cfg(unix)]
     /// 복사 갈래에서 연 대기 파일이 검사한 파일과 다르면(EXDEV 직전 바꿔 치기) 대상을 만들지 않는다(D-7).
     #[test]
     fn swapped_before_copy_is_not_copied() {
         let t = tmp("swapcopy");
-        let (root, staged) = (format!("{}/root", t.0), format!("{}/staging/guid-1", t.0));
+        let (root, staged) = root_and_staged(&t);
         let guard = GitGuard {
             root: root.clone(),
             dirs: vec![],
@@ -407,7 +441,7 @@ mod tests {
             // 원본을 살려 둔다 — 지우면 Linux 는 같은 inode 번호를 새 파일에 다시 준다
             std::fs::rename(from, format!("{from}.orig"))?;
             std::fs::write(from, "swapped")?;
-            Err(errno(18))
+            Err(errno(EXDEV))
         };
         assert_eq!(
             place_with(&root, &guard, "report.txt", &staged, &swap),

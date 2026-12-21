@@ -271,9 +271,12 @@ mod tests {
             std::fs::write(format!("{}/{f}", t.0), b"").unwrap();
         }
         assert_eq!(list(&t.0, None).unwrap(), ["B.txt", "a/", "b/", "c.txt"]);
+        // listAll 은 OS 구분자다 — TS `core.ts` 의 walk 가 `path.relative` 를 그대로 낸다(Windows 는 `a\0`). `/` 로 바꾸는 것은
+        // folders·code_nav 뿐이다.
+        let sep = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
         assert_eq!(
             list_all(&t.0).unwrap(),
-            ["B.txt", "a/0", "a/c/1", "a/z/2", "b/9", "c.txt"]
+            ["B.txt", "a/0", "a/c/1", "a/z/2", "b/9", "c.txt"].map(sep)
         );
     }
 
