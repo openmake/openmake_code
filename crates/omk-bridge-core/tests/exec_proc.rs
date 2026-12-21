@@ -21,6 +21,7 @@ fn spec(cmd: &str) -> ProcSpec {
         max_buffer: 1024 * 1024,
         stdin: Stdin::HeldOpen,
         stderr: Stderr::Capture,
+        verbatim: false,
     }
 }
 

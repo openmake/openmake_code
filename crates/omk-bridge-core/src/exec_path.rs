@@ -98,6 +98,7 @@ fn probe(file: &str, args: &[&str], cwd: Option<&str>, env: BTreeMap<String, Str
         max_buffer: SYNC_MAX_BUFFER,
         stdin: Stdin::Null,
         stderr: Stderr::Null,
+        verbatim: false,
     }
 }
 

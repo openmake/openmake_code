@@ -58,6 +58,7 @@ mod tests {
             max_buffer: 1 << 20,
             stdin: Stdin::Null,
             stderr: Stderr::Capture,
+            verbatim: false,
         }
     }
 

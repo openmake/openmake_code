@@ -22,6 +22,7 @@ fn spec(cmd: &str, stdin: Stdin, stderr: Stderr) -> ProcSpec {
         max_buffer: 1024,
         stdin,
         stderr,
+        verbatim: false,
     }
 }
 

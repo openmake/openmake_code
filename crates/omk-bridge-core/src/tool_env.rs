@@ -100,6 +100,7 @@ impl ToolEnv {
             max_buffer: MAX_BUFFER as usize,
             stdin: Stdin::HeldOpen,
             stderr: Stderr::Capture,
+            verbatim: false,
         })
     }
 

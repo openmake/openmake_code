@@ -7,6 +7,9 @@
 //! 직접 자식을 아직 거두지 않았으면(`child.id()` 가 `Some`) 그 그룹 전체에 `/bin/kill` 로 SIGKILL 을 보낸다 — 손자도
 //! 끝난다. 이미 거뒀으면(명령이 끝났고 뒤에 일부러 남긴 프로세스만 있다) 아무것도 끝내지 않는다(거둔 pid 는 다시 쓰일
 //! 수 있다). TS 는 직접 자식만 끝낸다(설계 2026-11-15 D-2).
+//! Windows: 프로세스 그룹이 없다 — 같은 때(직접 자식을 아직 거두지 않았을 때) `%SystemRoot%\System32\taskkill.exe /T /F /PID`
+//! 로 자식과 그 자손 트리를 끝낸다(`unsafe`(Job Object)도 새 크레이트도 쓰지 않는다). 자식이 이미 끝나 부모를 잃은 손자는
+//! 트리에서 찾지 못한다 — Unix 의 그룹 kill 과 달리 잡히지 않는다.
 //! 시간 초과 때 직접 자식이 이미 끝나 있었으면 그 종료 코드를 [`ProcEnd::TimedOut`] 에 싣는다 — `execFile` 은 그것을
 //! 결과로 내고 `execFileSync` 는 실패로 던지므로, 판정(종료 코드를 무엇으로 볼지)은 부르는 자리가 한다.
 //! tokio 런타임(시간 + I/O)이 켜져 있어야 한다.
@@ -45,6 +48,9 @@ pub struct ProcSpec {
     pub max_buffer: usize,
     pub stdin: Stdin,
     pub stderr: Stderr,
+    /// Node `windowsVerbatimArguments` — Windows 에서 인자를 따옴표·이스케이프 없이 공백으로만 이어 명령줄에 싣는다
+    /// (`cmd.exe /d /s /c <명령>` 이 명령 글자를 그대로 받게). 다른 OS 에서는 뜻이 없다.
+    pub verbatim: bool,
 }
 
 #[derive(Debug)]
@@ -191,8 +197,8 @@ pub(crate) fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<tokio:
 
 pub async fn run(spec: ProcSpec) -> ProcOutput {
     let mut cmd = tokio::process::Command::new(&spec.file);
-    cmd.args(&spec.args)
-        .env_clear()
+    push_args(&mut cmd, &spec.args, spec.verbatim);
+    cmd.env_clear()
         .envs(&spec.env)
         .kill_on_drop(true)
         .stdout(Stdio::piped())
@@ -274,6 +280,22 @@ pub async fn run(spec: ProcSpec) -> ProcOutput {
     }
 }
 
+#[cfg(windows)]
+fn push_args(cmd: &mut tokio::process::Command, args: &[String], verbatim: bool) {
+    if verbatim {
+        for a in args {
+            cmd.raw_arg(a);
+        }
+    } else {
+        cmd.args(args);
+    }
+}
+
+#[cfg(not(windows))]
+fn push_args(cmd: &mut tokio::process::Command, args: &[String], _verbatim: bool) {
+    cmd.args(args);
+}
+
 /// 그룹 `pgid` 전체에 SIGKILL. 띄우지 못하거나 실패해도 부르는 자리의 `start_kill` 이 이어진다.
 #[cfg(unix)]
 async fn kill_group(pgid: u32) {
@@ -289,7 +311,31 @@ async fn kill_group(pgid: u32) {
     }
 }
 
-#[cfg(not(unix))]
+/// 자식 `pid` 와 그 자손 트리를 강제로 끝낸다(`taskkill /T /F`). 띄우지 못하거나 실패해도 부르는 자리의 `start_kill` 이
+/// 이어진다. 환경은 `SystemRoot` 하나만 남긴다.
+#[cfg(windows)]
+async fn kill_group(pid: u32) {
+    let root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "C:\\Windows".to_owned());
+    let bin = std::path::Path::new(&root)
+        .join("System32")
+        .join("taskkill.exe");
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+        .env_clear()
+        .env("SystemRoot", &root)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(mut k) = spawn(&mut cmd) {
+        let _ = tokio::time::timeout(REAP_WAIT, k.wait()).await;
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn kill_group(_pgid: u32) {}
 
 #[cfg(test)]
@@ -342,6 +388,7 @@ mod tests {
                 max_buffer: 1 << 20,
                 stdin: Stdin::Null,
                 stderr: Stderr::Null,
+                verbatim: false,
             })
             .await;
             assert!(matches!(exec.end, ProcEnd::Exited(0)), "{:?}", exec.end);

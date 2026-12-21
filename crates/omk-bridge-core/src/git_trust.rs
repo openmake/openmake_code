@@ -66,6 +66,7 @@ async fn probe(
         max_buffer: 1024 * 1024,
         stdin: Stdin::Null,
         stderr: Stderr::Null,
+        verbatim: false,
     })
     .await;
     matches!(out.end, ProcEnd::Exited(0)).then_some(out.stdout)
