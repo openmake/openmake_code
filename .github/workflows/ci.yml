@@ -141,17 +141,22 @@ jobs:
       - name: Test (conformance + unit)
         run: cargo test --locked --no-fail-fast
 
+      # 아래 단계는 앞 단계가 실패해도 돈다(`!cancelled()`) — 같은 까닭이다. 어느 단계든 실패하면 job 은 그대로 실패다.
       - name: Test (vendored regress)
+        if: ${{ !cancelled() }}
         run: cargo test --locked --manifest-path vendor/regress/Cargo.toml --features utf16
 
       - name: Setup Node
+        if: ${{ !cancelled() }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
       - name: npm (.npm-version)
+        if: ${{ !cancelled() }}
         run: npm install -g --no-audit --no-fund "npm@$(tr -d '[:space:]' < .npm-version)" && npm -v
 
       - name: Helper harness (omk-helper.exe)
+        if: ${{ !cancelled() }}
         run: |
           (cd tools/helper-harness && npm ci --ignore-scripts)
           cargo build --locked -p omk-helper
