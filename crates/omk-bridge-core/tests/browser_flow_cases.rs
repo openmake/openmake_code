@@ -1,4 +1,4 @@
-//! 공용 사례 파일 `infra/task-runtime/__fixtures__/browser-flow-cases.json` — `@openmake/config`·TS 해석기·서버 러너
+//! 공용 사례 파일 `contracts/browser-flow-cases.json`(openmake_llm 의 `infra/task-runtime/__fixtures__/browser-flow-cases.json` 사본) — `@openmake/config`·TS 해석기·서버 러너
 //! (`browser-flow.mjs`)가 함께 통과하는 사례를 Rust 가 네 번째로 통과한다(파일 무수정). 이 파일은 오류를 "있다/없다"로만
 //! 보므로 문구는 `browser-flow` suite 가 글자로 고정한다.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -13,7 +13,7 @@ use support::flow_hooks::fake_hooks;
 fn load() -> Value {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../../infra/task-runtime/__fixtures__/browser-flow-cases.json"
+        "/../../contracts/browser-flow-cases.json"
     );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }

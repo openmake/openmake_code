@@ -8,9 +8,10 @@
  *  - 다중 루트(0.2.0): 루트당 독립 연결·파생 deviceId·스코프 상호 격리·개별 해제
  *  - stdin 종료 = 즉시 정리 종료 (좀비 방지)
  *
- * 실행: node apps/desktop-native/helper/harness.cjs                       — Node 헬퍼(dist/helper.cjs)
- *      (사전: npm run build:packages + esbuild 번들 — build.sh 참조)
- *      node apps/desktop-native/helper/harness.cjs --helper <실행 파일>     — 그 실행 파일(예: omk-helper)을 직접 띄운다
+ * 실행: node tools/helper-harness/harness.cjs --helper <실행 파일>     — 그 실행 파일(예: target/debug/omk-helper)을 직접 띄운다
+ *      (사전: tools/helper-harness 에서 npm ci --ignore-scripts)
+ *      Node 헬퍼(dist/helper.cjs)는 이 저장소에 없다 — openmake_llm 의 apps/desktop-native/helper/harness.cjs 가 그쪽을 띄운다.
+ *      --helper 를 주지 않으면 고정 문구로 실패한다(종료코드 2).
  * 두 헬퍼가 같은 단언을 통과해야 한다 — 헬퍼별 분기는 띄우는 방법(spawnHelper) 한 곳뿐이다.
  * 종료코드 0 = 전 케이스 통과.
  */
@@ -21,11 +22,15 @@ const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const { WebSocketServer } = require('ws');
 
-// --helper <실행 파일>: 그 실행 파일을 같은 인자(--server …)로 띄운다. 없으면 Node 헬퍼 번들.
+// --helper <실행 파일>: 그 실행 파일을 같은 인자(--server …)로 띄운다. 이 저장소에는 Node 헬퍼 번들이 없어 반드시 준다.
 const HELPER_BIN = (() => {
     const i = process.argv.indexOf('--helper');
     return i >= 0 && process.argv[i + 1] ? path.resolve(process.argv[i + 1]) : null;
 })();
+if (!HELPER_BIN) {
+    console.error('harness: --helper <실행 파일> 이 필요하다 (예: node tools/helper-harness/harness.cjs --helper target/debug/omk-helper)');
+    process.exit(2);
+}
 const HELPER_NAME = HELPER_BIN ? path.basename(HELPER_BIN) : 'helper.cjs(Node)';
 
 /** 헬퍼 stdout 의 이벤트를 모은다 — 조건 대기(이미 있으면 바로)·n번째 이후 대기·stdin 명령. */

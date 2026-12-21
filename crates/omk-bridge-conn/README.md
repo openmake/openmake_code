@@ -1,7 +1,7 @@
 # omk-bridge-conn
 
-로컬 브리지 연결부 — TS `packages/local-bridge-core` 의 `connection.ts`(WS 상태기계)·`endpoints.ts`(서버 주소 찾기)와 헬퍼 `helper.mjs` 의 deviceId 계산을 옮긴다.
-서버에서 보면 Node 헬퍼와 같은 프레임·같은 재연결 간격·같은 deviceId 가 나와야 한다. 기준은 TS 의 현재 동작이고, 적합성 fixture `packages/local-bridge-core/conformance/conn-*.json`(형식은 그 폴더의 `CONN.md`)을 두 구현이 함께 통과한다.
+로컬 브리지 연결부 — openmake_llm 의 TS `packages/local-bridge-core` 에 있는 `connection.ts`(WS 상태기계)·`endpoints.ts`(서버 주소 찾기)와 헬퍼 `helper.mjs` 의 deviceId 계산을 옮긴다.
+서버에서 보면 Node 헬퍼와 같은 프레임·같은 재연결 간격·같은 deviceId 가 나와야 한다. 기준은 TS 의 현재 동작이고, 적합성 fixture `contracts/conformance/conn-*.json`(openmake_llm 의 `packages/local-bridge-core/conformance` 사본, 형식은 그 폴더의 `CONN.md`)을 두 구현이 함께 통과한다.
 
 | 모듈 | 내용 |
 |---|---|
@@ -37,7 +37,6 @@
 ## 테스트
 
 ```bash
-cd apps/openmake-code
 cargo test --locked -p omk-bridge-conn
 ```
 

@@ -1,4 +1,4 @@
-//! 적합성 fixture Rust 러너 — `packages/local-bridge-core/conformance/*.json` 을 TS 러너와 함께 통과해야 한다.
+//! 적합성 fixture Rust 러너 — `contracts/conformance/*.json`(openmake_llm 사본) 을 TS 러너와 함께 통과해야 한다.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "conformance/code_nav.rs"]
@@ -32,10 +32,7 @@ use std::path::PathBuf;
 use omk_bridge_core::platform::Platform;
 use serde_json::Value;
 
-const FIXTURE_DIR: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../../packages/local-bridge-core/conformance"
-);
+const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts/conformance");
 const KNOWN_SUITES: [&str; 16] = [
     "code-nav",
     "constants",

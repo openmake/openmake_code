@@ -1,4 +1,4 @@
-//! 브라우저 적합성 fixture Rust 러너 — `packages/local-bridge-core/conformance/browser-*.json` 을 TS 러너
+//! 브라우저 적합성 fixture Rust 러너 — `contracts/conformance/browser-*.json`(openmake_llm 사본) 을 TS 러너
 //! (`conformance-browser.test.ts`)와 함께 통과해야 한다. 형식은 `conformance/BROWSER.md`. 모양 표는 TS 러너의 `GROUPS` 와 같다.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -22,10 +22,7 @@ mod upload_files;
 
 use serde_json::Value;
 
-const FIXTURE_DIR: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../../packages/local-bridge-core/conformance"
-);
+const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts/conformance");
 /// 이 러너 몫 — `browser-` 로 시작하는 파일은 정확히 이것뿐이어야 한다.
 const KNOWN_BROWSER_SUITES: [&str; 7] = [
     "browser-constants",

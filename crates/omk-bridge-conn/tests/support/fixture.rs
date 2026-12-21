@@ -4,10 +4,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-pub const FIXTURE_DIR: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../../packages/local-bridge-core/conformance"
-);
+pub const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts/conformance");
 
 /// 이 러너가 아는 연결 suite — 파일 목록이 이것과 정확히 같아야 한다(TS `KNOWN_CONN_SUITES`).
 pub const KNOWN_CONN_SUITES: [&str; 6] = [

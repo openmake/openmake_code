@@ -1,7 +1,7 @@
 # omk-helper
 
-OpenMake Companion 헬퍼 실행 파일 — Node 헬퍼(`apps/desktop-native/helper/src/helper.mjs`)와 같은 stdio JSON-lines 계약. 띄우는 법·환경 변수·종료 순서·
-시험은 `apps/openmake-code/README.md` 의 "omk-helper" 절. 같은 하네스(`apps/desktop-native/helper/harness.cjs`)를 두 헬퍼가 같은 단언으로 통과한다.
+OpenMake Companion 헬퍼 실행 파일 — Node 헬퍼(openmake_llm 의 `apps/desktop-native/helper/src/helper.mjs`)와 같은 stdio JSON-lines 계약. 띄우는 법·환경 변수·종료 순서·
+시험은 저장소 루트 `README.md` 의 "omk-helper" 절. 같은 하네스(`tools/helper-harness/harness.cjs` — openmake_llm 의 `apps/desktop-native/helper/harness.cjs` 에서 옮김)를 두 헬퍼가 같은 단언으로 통과한다.
 
 | 파일 | 내용 |
 |---|---|

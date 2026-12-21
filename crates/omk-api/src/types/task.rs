@@ -22,7 +22,7 @@ pub struct Task {
     pub updated_at: Option<String>,
     /// 서버 판정: 재개 가능(failed/cancelled + checkpoint).
     pub resumable: Option<bool>,
-    /// worktree 격리 상태(`packages/shared-types/src/agent-task-isolation.ts`). 없음 = 해당 없음.
+    /// worktree 격리 상태(openmake_llm 의 `packages/shared-types/src/agent-task-isolation.ts`). 없음 = 해당 없음.
     pub isolation: Option<Isolation>,
 }
 

@@ -28,7 +28,7 @@ allow = [
     # omk-bridge-conn(PR-1.5): webpki-root-certs — rustls-platform-verifier 의 wasm32 대상 전용 의존(macOS 빌드에는 들어가지 않는다)
     "CDLA-Permissive-2.0",
     # omk-ffi(PR-3.2): UniFFI(uniffi·uniffi_core·uniffi_pipeline 이 앱에 정적 링크, 나머지는 빌드 시점 전용) — 파일 단위 약한
-    # copyleft. 수정 없이 링크·배포하며 소스 얻는 방법은 apps/desktop-native/THIRD_PARTY_NOTICES.md 로 알린다(D-231·D-244).
+    # copyleft. 수정 없이 링크·배포하며 소스 얻는 방법은 THIRD_PARTY_NOTICES.md 로 알린다(D-231·D-244).
     "MPL-2.0",
 ]
 # 한 크레이트에만 허용한다 — 다른 크레이트가 같은 라이선스로 들어오면 여기서 다시 걸린다.

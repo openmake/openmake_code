@@ -2,6 +2,7 @@
 
 이 폴더의 JSON 은 **서버 소스에서 재구성한 실제 응답 형상 + 합성 값**이다. 서버를 실행해 수집한 값이 아니다.
 ID·문자열·시각은 모두 합성(`*-synth-*`, `tok_SYNTH`, `viewer.invalid` 등)이며 실제 키·토큰·서버 주소·사용자 경로가 없다.
+아래와 `../contracts/exceptions-*.json` 의 근거 경로(`apps/api/…`·`apps/cli/…`·`packages/…`)는 모두 openmake_llm 저장소 기준이다.
 
 - 기준 서버 SHA: `8cbf1e4a0e64c299c298cac7b23bbc7fdc7ce4fc` (origin/dev, #1887)
 - envelope: `apps/api/src/utils/api-response.ts:91` `success()` → `{success:true, data, meta}`,

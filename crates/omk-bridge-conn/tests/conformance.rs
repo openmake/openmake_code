@@ -1,4 +1,4 @@
-//! 연결 적합성 fixture Rust 러너 — `packages/local-bridge-core/conformance/conn-*.json` 을 TS 러너
+//! 연결 적합성 fixture Rust 러너 — `contracts/conformance/conn-*.json`(openmake_llm 사본) 을 TS 러너
 //! (`conformance-conn.test.ts`)와 함께 통과해야 한다. 형식은 `conformance/CONN.md`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

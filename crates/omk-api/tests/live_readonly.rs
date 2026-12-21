@@ -18,7 +18,7 @@ use omk_api::{ApiClient, ApiKey, RequestLimits};
 fn live_readonly_smoke() {
     let path = std::env::var("OMK_API_SMOKE_CONFIG").expect("OMK_API_SMOKE_CONFIG 필요");
     let manifest = env!("CARGO_MANIFEST_DIR");
-    let repo_root = std::path::Path::new(manifest).join("../../../..");
+    let repo_root = std::path::Path::new(manifest).join("../..");
     let repo_root = repo_root.canonicalize().expect("저장소 경로");
     let cfg_path = std::path::Path::new(&path)
         .canonicalize()

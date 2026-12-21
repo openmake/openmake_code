@@ -3,7 +3,7 @@
 //! 패턴은 ECMAScript 정규식 엔진(`regress`)으로 컴파일한다. Rust `regex` 는 `\s`·`\b`·대소문자 무시의 범위가
 //! JS 와 달라 같은 명령에 다른 판정이 난다. 패턴 문자열은 TS `re.source`·`re.flags` 와 글자 단위로 같다(fixture 가 확인).
 //! 알려진 차이: `regress` 는 `u` 없는 `i` 에서 U+017F→s, U+212A→k 로 접어 JS 보다 더 막는다
-//! (`packages/local-bridge-core/conformance/README.md`).
+//! (`contracts/conformance/README.md`).
 
 use std::sync::LazyLock;
 

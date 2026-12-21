@@ -152,7 +152,7 @@ fn linked_mpl_crates_are_noticed() {
         .copied()
         .collect();
     assert_eq!(in_lock, known);
-    let notices = read(&crate_dir().join("../../../desktop-native/THIRD_PARTY_NOTICES.md"));
+    let notices = read(&crate_dir().join("../../THIRD_PARTY_NOTICES.md"));
     for name in LINKED_MPL {
         let (_, ver) = pkgs.iter().find(|(n, _)| n == name).unwrap();
         assert!(

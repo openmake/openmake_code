@@ -4,7 +4,7 @@
 파일 kind 처리(경로 스코프·`read` `write` `list` `listAll` `delete` `folders`·`task_end`·시간 제한·요청 만료/중복 판정),
 `exec`(차단 → 사용자 확인 → macOS 샌드박스의 3단 방어·일괄 승인·exec PATH 계산·샌드박스 프로파일 파일)와 `worktree`(`add`·`diff`·`remove`),
 읽기 전용 도구 `code_nav`(grep·files)·`lsp_diagnostics`(tsc·py_compile)·`test_runner`(탐지)가 있다.
-기준은 TS 구현(`packages/local-bridge-core`)의 현재 동작이며, 두 구현이 같은 적합성 fixture 를 통과해야 한다.
+기준은 TS 구현(openmake_llm 의 `packages/local-bridge-core`)의 현재 동작이며, 두 구현이 같은 적합성 fixture 를 통과해야 한다.
 능력 목록은 `BRIDGE_KINDS` 12종이고, 호스트가 전용 프로필 브라우저를 얹고 Chrome 이 있으면 끝에 `browser`·`browser_upload` 가 붙는다(아래 "로컬 브라우저").
 브라우저(`browser::`)는 기기 쪽 판정·파일 경계(사이트 정책·제어 흐름·요청 도우미·차단 표식·업로드 파일 검사·다운로드 저장, PR-1.6a)와
 CDP·Chrome 기동·실행 조정·다운로드 추적·`LocalBrowser`·액션 14종(PR-1.6b)이다.
@@ -54,9 +54,9 @@ CDP·Chrome 기동·실행 조정·다운로드 추적·`LocalBrowser`·액션 1
 
 ## omk-helper (PR-1.7)
 
-`crates/omk-helper` — Node 헬퍼(`apps/desktop-native/helper/src/helper.mjs`)와 **같은 stdio JSON-lines 계약**의 실행 파일이다. 계약의 원본은
+`crates/omk-helper` — Node 헬퍼(openmake_llm 의 `apps/desktop-native/helper/src/helper.mjs`)와 **같은 stdio JSON-lines 계약**의 실행 파일이다. 계약의 원본은
 `helper.mjs` 머리 주석(이벤트 10종·명령 8종)이고, 이벤트 줄은 `JSON.stringify` 의 키 순서까지 같다. 판정 로직은 없다 — 코어·연결을 호스트 값으로 잇는다.
-Node 와 다른 점·그대로 옮긴 점은 `crates/omk-helper/README.md`. 앱 0.4.0 부터 이 실행 파일을 쓴다(`apps/desktop-native/build.sh`).
+Node 와 다른 점·그대로 옮긴 점은 `crates/omk-helper/README.md`. 앱 0.4.0 부터 이 실행 파일을 쓴다(openmake_llm 의 `apps/desktop-native/build.sh`).
 
 - **띄우기**: `omk-helper --server <주소>`(없으면 `http://localhost:52416`) — 첫 줄 `status idle`, 주소 찾기 뒤 `endpoints` 한 번. 키는 stdin 의
   `{"cmd":"auth","apiKey":…}` 로만 받는다. `omk-helper --server <주소> --resolve` 는 `{"bridgeUrl","webUrl","discovered"}` 한 줄만 내고 끝낸다(stdin 을 읽지 않는다).
@@ -86,28 +86,28 @@ Node 와 다른 점·그대로 옮긴 점은 `crates/omk-helper/README.md`. 앱 
   `-- --test-threads=1 --nocapture`). 같은 하네스를 두 헬퍼로:
 
   ```bash
-  node apps/desktop-native/helper/harness.cjs                                                    # Node 헬퍼(사전: build:packages + esbuild 번들)
-  (cd apps/openmake-code && cargo build -j 2 --locked -p omk-helper)
-  node apps/desktop-native/helper/harness.cjs --helper apps/openmake-code/target/debug/omk-helper  # omk-helper
+  # Node 헬퍼: openmake_llm 에서 node apps/desktop-native/helper/harness.cjs(사전: build:packages + esbuild 번들)
+  (cd tools/helper-harness && npm ci --ignore-scripts)
+  cargo build -j 2 --locked -p omk-helper
+  node tools/helper-harness/harness.cjs --helper target/debug/omk-helper   # omk-helper
   ```
 
 ## 검사
 
 ```bash
-cd apps/openmake-code
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo deny check advisories licenses   # cargo-deny 필요(CI 는 버전 고정 설치)
 ```
 
-툴체인은 `rust-toolchain.toml` 로 고정한다. CI 는 `.github/workflows/openmake-code.yml`(macOS) 이다.
+툴체인은 `rust-toolchain.toml` 로 고정한다. CI 는 `.github/workflows/ci.yml`(macOS) 이다.
 
 ## 적합성 fixture
 
-- 위치: `packages/local-bridge-core/conformance/*.json` (형식·알려진 차이는 그 폴더의 `README.md`)
+- 위치: `contracts/conformance/*.json` — openmake_llm 의 `packages/local-bridge-core/conformance` 사본(형식·알려진 차이는 그 폴더의 `README.md`, 사본 규칙은 `contracts/README.md`)
 - Rust 러너: `crates/omk-bridge-core/tests/conformance.rs`
-- TS 러너: `packages/local-bridge-core/src/__tests__/conformance.test.ts`(exec·worktree 계열은 `conformance-exec.test.ts`)
+- TS 러너: openmake_llm 의 `packages/local-bridge-core/src/__tests__/conformance.test.ts`(exec·worktree 계열은 `conformance-exec.test.ts`)
 - 브라우저: fixture `browser-*.json`(형식·넣지 않는 차이는 `BROWSER.md`), 러너 `tests/conformance_browser.rs`(TS 는 `conformance-browser.test.ts`·`conformance-browser-run.test.ts`), 공용 흐름 사례 `tests/browser_flow_cases.rs`, JS 값 변환·Rust 전용 사례 `tests/browser_js_value.rs`.
 - 시간·크기에 기대는 프로세스 동작은 `tests/exec_proc.rs`, 샌드박스가 실제로 막는 것은 `tests/exec_sandbox.rs`(macOS, 실제 `sandbox-exec`)가 본다.
 - 읽기 전용 도구: 러너 `tests/conformance/code_nav.rs`·`diagnostics.rs`·`test_runner.rs`(TS 는 `conformance-tools.test.ts`), fixture 밖은

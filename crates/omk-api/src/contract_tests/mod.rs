@@ -1,4 +1,4 @@
-//! OpenAPI 계약 대조(D-208) — 네트워크·SDK 생성 없이 저장소의 `packages/api-contracts/openapi.v1.json` 을 읽는다.
+//! OpenAPI 계약 대조(D-208) — 네트워크·SDK 생성 없이 저장소의 `contracts/openapi.v1.json`(openmake_llm 사본) 을 읽는다.
 //!
 //! - 문서화된 operation(현재 작업 생성 POST 하나)은 사용하는 요청·응답 필드의 type/enum/required/pattern 을 대조하고,
 //!   실제 Idempotency-Key 를 schema pattern(regress)으로 검사한다.
@@ -32,7 +32,7 @@ fn load(rel: &str) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{rel} JSON 아님: {e}"))
 }
 
-const OPENAPI: &str = "../../../../packages/api-contracts/openapi.v1.json";
+const OPENAPI: &str = "../../contracts/openapi.v1.json";
 const FIELDS: &str = "tests/contracts/fields.json";
 const EXCEPTIONS: [&str; 4] = [
     "tests/contracts/exceptions-tasks.json",

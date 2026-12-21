@@ -1,7 +1,7 @@
 # omk-ffi
 
 OpenMake Code(macOS 앱)가 같은 프로세스 안에서 브리지 호스트를 돌리는 UniFFI 표면(PR-3.2). 호스트 로직은 `omk-bridge-host` 그대로이고,
-여기는 값 옮기기·스레드·패닉 경계만 둔다. Swift 바인딩·XCFramework 는 `bash apps/desktop-native/lib/ffi.sh` 가 만든다(`omk-ffi-bindgen` → `Generated/`, 커밋 안 함).
+여기는 값 옮기기·스레드·패닉 경계만 둔다. Swift 바인딩·XCFramework 는 openmake_llm 의 `bash apps/desktop-native/lib/ffi.sh` 가 만든다(`omk-ffi-bindgen` → `Generated/`, 커밋 안 함).
 
 | 표면 | 뜻 |
 |---|---|
@@ -21,4 +21,4 @@ OpenMake Code(macOS 앱)가 같은 프로세스 안에서 브리지 호스트를
 
 **unsafe 예외:** 워크스페이스는 `unsafe_code = "forbid"` 다. 이 크레이트만 `deny` 로 두고 `lib.rs` 의 `#![allow(unsafe_code)]` 로 UniFFI 매크로가
 만드는 코드와 `cloexec.rs`(`pre_exec`·`fcntl`)만 허용한다. `run.rs`·`convert.rs`·`api_convert.rs` 는 `#![forbid(unsafe_code)]`(내보내는 선언 `ffi.rs`·`api.rs` 는 export 생성 코드 때문에 면제). `tests/ffi_guard.rs` 가 이 규칙과
-MPL-2.0 고지(`apps/desktop-native/THIRD_PARTY_NOTICES.md` ↔ `Cargo.lock`)를 대조한다.
+MPL-2.0 고지(저장소 루트 `THIRD_PARTY_NOTICES.md` ↔ `Cargo.lock`)를 대조한다.
