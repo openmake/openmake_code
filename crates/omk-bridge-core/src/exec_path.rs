@@ -34,8 +34,9 @@ pub fn merge_exec_path(
     home: &str,
     mise: Option<&str>,
 ) -> String {
-    let local_bin = node_path::join(&[home, ".local/bin"]);
-    let shims = node_path::join(&[home, ".local/share/mise/shims"]);
+    // POSIX 갈래에서만 부른다(Windows 는 `resolve_exec_path` 가 먼저 돌아간다) — 빌드 OS 와 상관없이 POSIX 경로.
+    let local_bin = node_path::posix::join(&[home, ".local/bin"]);
+    let shims = node_path::posix::join(&[home, ".local/share/mise/shims"]);
     let mut parts: Vec<&str> = Vec::new();
     if let Some(out) = login {
         parts.extend(js_trim(out).split(':'));
@@ -167,7 +168,9 @@ pub async fn resolve_exec_path(
 
 #[cfg(test)]
 mod tests {
-    use super::{login_shell, merge_exec_path};
+    use super::login_shell;
+    #[cfg(unix)]
+    use super::merge_exec_path;
 
     /// fixture 에 넣지 않는다 — macOS 는 실제 zsh 가 돌고 Linux CI 에는 없다.
     #[test]
@@ -181,6 +184,8 @@ mod tests {
         assert_eq!(login_shell(&env(Some("/bin/fish"))), "/bin/fish");
     }
 
+    // POSIX 갈래 전용(Windows 는 PATH 를 합치지 않는다) — `:` 구분자.
+    #[cfg(unix)]
     #[test]
     fn merge_order_dedupe_and_mise_first() {
         let fixed = "/opt/homebrew/bin:/usr/local/bin:/h/.local/bin:/h/.local/share/mise/shims";
@@ -197,6 +202,8 @@ mod tests {
         assert!(merge_exec_path(None, "", "/h/", None).contains(":/h/.local/bin:"));
     }
 
+    // POSIX 갈래 전용(Windows 는 PATH 를 합치지 않는다) — `:` 구분자.
+    #[cfg(unix)]
     /// 설계 D-5 — 상대 항목(`.`·`bin`·`./x`)은 자식 cwd(연결 폴더) 기준으로 풀리므로 세 입력 모두에서 버린다.
     #[test]
     fn merge_drops_relative_segments() {

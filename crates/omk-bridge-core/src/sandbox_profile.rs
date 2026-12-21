@@ -9,7 +9,8 @@ use crate::constants::{
     TOOL_ANCESTOR_READ_NAMES, TOOL_HOME_READ_SUBPATHS, TOOL_READ_EXTRA_MAX, TOOL_SECRET_SUBPATHS,
 };
 use crate::git_trust::GitPaths;
-use crate::node_path;
+// macOS(`sandbox-exec`) 전용이라 빌드 OS 와 상관없이 POSIX 경로다.
+use crate::node_path::posix as node_path;
 
 /// SBPL 문자열 리터럴 escape — 경로 속 `\`·`"` 로 프로파일 문법을 깨지 못하게 한다.
 pub fn sbq(p: &str) -> String {

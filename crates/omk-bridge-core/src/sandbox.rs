@@ -4,7 +4,8 @@
 use crate::constants::{LINK_HOP_MAX, PATH_PROBE_ENV_EXTRA_POSIX, TOOL_HOME_READ_SUBPATHS};
 use crate::exec_path::env_get;
 use crate::git_trust::GitPaths;
-use crate::node_path;
+// macOS(`sandbox-exec`) 전용이라 빌드 OS 와 상관없이 POSIX 경로다.
+use crate::node_path::posix as node_path;
 use crate::platform::Platform;
 use crate::sandbox_profile::{
     ReadScope, ToolRead, build_sandbox_profile, build_sandbox_profile_with, link_followable,
@@ -176,7 +177,8 @@ pub fn sandbox_profiles(
     })
 }
 
-#[cfg(test)]
+// Unix 전용 — macOS exec 샌드박스(POSIX 경로·홈 realpath).
+#[cfg(all(test, unix))]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::{profile_file_name, sandbox_profile};
