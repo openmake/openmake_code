@@ -1,0 +1,10 @@
+{
+  "repo": "openmake/openmake_llm",
+  "commit": "54fa53e54fea436c0642f84d71ae93ba7dfdd0bd",
+  "syncedAt": "2026-12-21T20:45:07Z",
+  "paths": {
+    "packages/local-bridge-core/conformance/": "contracts/conformance/",
+    "packages/api-contracts/openapi.v1.json": "contracts/openapi.v1.json",
+    "infra/task-runtime/__fixtures__/browser-flow-cases.json": "contracts/browser-flow-cases.json"
+  }
+}
