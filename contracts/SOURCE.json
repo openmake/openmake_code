@@ -6,5 +6,9 @@
     "packages/local-bridge-core/conformance/": "contracts/conformance/",
     "packages/api-contracts/openapi.v1.json": "contracts/openapi.v1.json",
     "infra/task-runtime/__fixtures__/browser-flow-cases.json": "contracts/browser-flow-cases.json"
-  }
+  },
+  "follow": [
+    ".node-version",
+    ".npm-version"
+  ]
 }

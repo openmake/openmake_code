@@ -7,7 +7,7 @@ Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·m
 - **분리**: 2026-12 에 openmake_llm 의 `apps/openmake-code` 에서 이 저장소로 떼어 냈다. 이력은 그대로다
   (커밋 글의 `#번호` 는 `openmake/openmake_llm#번호` 로 바꿨다).
 - **공용 계약 사본**: `contracts/` 는 openmake_llm 의 적합성 fixture·OpenAPI·브라우저 흐름 사례 사본이다. 여기서 고치지 않는다 —
-  [contracts/README.md](contracts/README.md).
+  매일 동기화 PR 로 받는다([contracts/README.md](contracts/README.md)).
 - **검사**(CI `.github/workflows/ci.yml` 과 같은 순서, 툴체인은 `rust-toolchain.toml`):
 
   ```bash
@@ -15,6 +15,7 @@ Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·m
   cargo clippy --all-targets --locked -- -D warnings
   cargo test --locked
   cargo test --locked --manifest-path vendor/regress/Cargo.toml --features utf16
+  node --test tools/
   (cd tools/helper-harness && npm ci --ignore-scripts)
   cargo build --locked -p omk-helper
   node tools/helper-harness/harness.cjs --helper target/debug/omk-helper
