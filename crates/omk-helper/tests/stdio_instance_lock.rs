@@ -21,11 +21,20 @@ use support::server::Server;
 
 const WAIT_ENV: &str = "OMK_HELPER_LOCK_WAIT_MS";
 
+#[cfg(not(windows))]
 fn support_of(home: &TmpDir) -> PathBuf {
     home.path()
         .join("Library")
         .join("Application Support")
         .join("OpenMakeCompanion")
+}
+
+#[cfg(windows)]
+fn support_of(home: &TmpDir) -> PathBuf {
+    home.path()
+        .join("AppData")
+        .join("Roaming")
+        .join("OpenMake Companion")
 }
 
 /// 테스트 프로세스가 다른 헬퍼 대신 잠금을 쥔다(내용은 다른 앱의 표시값).
@@ -105,10 +114,7 @@ fn released_within_wait_is_taken_over() {
     let content = std::fs::read_to_string(support_of(&home).join("instance.lock")).unwrap();
     let v: Value = serde_json::from_str(&content).unwrap();
     assert_eq!(v["pid"], h.pid(), "잡은 헬퍼가 pid 를 적는다");
-    assert_eq!(
-        v["exe"],
-        std::fs::canonicalize(bin()).unwrap().to_str().unwrap()
-    );
+    assert_eq!(v["exe"], omk_bridge_core::realpath::native(bin()).unwrap());
     assert!(support_of(&home).join("device-id").exists());
 }
 
@@ -126,10 +132,7 @@ fn running_helper_blocks_second_and_kill_releases() {
         Some(omk_helper::INSTANCE_EXIT)
     );
     let c = b.wait_ev("b conflict", is_global("instance_conflict"));
-    assert_eq!(
-        c["arg"],
-        std::fs::canonicalize(bin()).unwrap().to_str().unwrap()
-    );
+    assert_eq!(c["arg"], omk_bridge_core::realpath::native(bin()).unwrap());
 
     // 강제 종료 — 운영체제가 잠금을 푼다(남은 잠금 파일을 치울 일이 없다)
     a.signal("KILL");

@@ -24,10 +24,7 @@ impl TmpDir {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let raw = std::env::temp_dir().join(format!("omk-conformance-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&raw).unwrap();
-        let path = std::fs::canonicalize(&raw)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let path = omk_bridge_core::realpath::native(&raw).unwrap();
         TmpDir { path }
     }
 

@@ -66,9 +66,9 @@ pub fn acquire(support: &Path, on_wait: impl FnOnce()) -> Outcome {
 }
 
 fn write_owner(f: &mut File) -> std::io::Result<()> {
+    // Windows 도 `\\?\` 없는 글자(Node realpath 와 같은 꼴)로 남긴다.
     let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map(|p| p.to_string_lossy().into_owned())
+        .and_then(omk_bridge_core::realpath::native)
         .unwrap_or_default();
     let line = serde_json::json!({"pid": std::process::id(), "exe": exe}).to_string();
     f.set_len(0)?;

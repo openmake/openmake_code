@@ -137,8 +137,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      # 실패해도 나머지 묶음을 끝까지 돈다 — 한 번의 실행으로 Windows 의 실패를 다 본다.
       - name: Test (conformance + unit)
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
       - name: Test (vendored regress)
         run: cargo test --locked --manifest-path vendor/regress/Cargo.toml --features utf16

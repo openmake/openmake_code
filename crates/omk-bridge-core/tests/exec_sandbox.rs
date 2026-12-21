@@ -33,10 +33,7 @@ impl Work {
         );
         let _ = std::fs::remove_dir_all(&raw);
         std::fs::create_dir_all(format!("{raw}/home")).unwrap();
-        let path = std::fs::canonicalize(&raw)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let path = omk_bridge_core::realpath::native(&raw).unwrap();
         let home = format!("{path}/home");
         let mut open = vec![
             "/private/tmp".to_owned(),

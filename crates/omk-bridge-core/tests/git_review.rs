@@ -37,18 +37,12 @@ impl Work {
         for d in ["home", "outside"] {
             std::fs::create_dir_all(format!("{raw}/{d}")).unwrap();
         }
-        let path = std::fs::canonicalize(&raw)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let path = omk_bridge_core::realpath::native(&raw).unwrap();
         let prof_raw =
             std::env::temp_dir().join(format!("omk-git-rev-prof-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&prof_raw);
         std::fs::create_dir_all(&prof_raw).unwrap();
-        let prof = std::fs::canonicalize(prof_raw)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let prof = omk_bridge_core::realpath::native(prof_raw).unwrap();
         Work { path, prof }
     }
 

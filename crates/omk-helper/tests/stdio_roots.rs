@@ -6,6 +6,7 @@ mod support;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+#[cfg(unix)]
 use support::TmpDir;
 use support::child::{Helper, is};
 use support::server::Server;
@@ -37,9 +38,11 @@ fn status_of<'a>(folder: &'a str, code: &'a str) -> impl Fn(&Value) -> bool + 'a
 }
 
 fn hostname() -> String {
-    let o = std::process::Command::new("/bin/hostname")
-        .output()
-        .unwrap();
+    #[cfg(unix)]
+    let bin = "/bin/hostname";
+    #[cfg(windows)]
+    let bin = "hostname";
+    let o = std::process::Command::new(bin).output().unwrap();
     String::from_utf8(o.stdout).unwrap().trim().to_owned()
 }
 
@@ -133,6 +136,7 @@ fn connect_without_key_is_refused() {
     assert_eq!(h.count(|e| e["ev"] == "connected"), 1);
 }
 
+#[cfg(unix)]
 /// H5 — 폴더 열기 실패: 폴더 필드 없음, `text === '폴더 열기 실패: ' + arg`. 문구는 Node `fs.realpathSync` 와 같은 글자
 /// (단계 0 ③ — Node v24.22.2 실측: 없는 폴더·권한 없음·구간이 파일).
 #[test]

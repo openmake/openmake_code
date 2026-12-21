@@ -36,7 +36,9 @@ impl TmpDir {
         ));
         std::fs::create_dir_all(&p).unwrap();
         // macOS 임시 폴더는 /var → /private/var 심링크 — 루트 realpath 와 맞대기 위해 푼 글자를 쓴다.
-        TmpDir(std::fs::canonicalize(&p).unwrap())
+        TmpDir(PathBuf::from(
+            omk_bridge_core::realpath::native(&p).unwrap(),
+        ))
     }
 
     pub fn path(&self) -> &Path {

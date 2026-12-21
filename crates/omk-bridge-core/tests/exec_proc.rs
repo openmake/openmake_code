@@ -1,5 +1,7 @@
 //! `proc::run` — 시간·크기에 기대는 동작(Node `execFile` 실측과 같은 끝 조건, 설계 D-30~D-32).
 //! 시간 제한은 200~500ms 로 준다 — 파일 전체가 10초 안에 끝난다.
+// `/bin/bash` 로 Node `execFile` 의 끝 조건·신호·그룹 종료를 잰다 — Unix 만(Windows 판은 `windows_paths.rs`).
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
