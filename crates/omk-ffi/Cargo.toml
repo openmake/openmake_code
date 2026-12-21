@@ -17,11 +17,13 @@ omk-bridge-conn = { path = "../omk-bridge-conn" }
 omk-bridge-core = { path = "../omk-bridge-core" }
 # 판 고정 — omk-ffi-bindgen 과 같은 글자(PR-3.2 D-230·T0 U-1). MPL-2.0(D-231·D-244, THIRD_PARTY_NOTICES.md).
 uniffi = "=0.33.0"
-# cloexec.rs 의 fcntl·getdtablesize(PR-3.2 D-241(r3) ①) — 이미 Cargo.lock 에 있는 판.
-libc = "0.2"
 # 작업 목록·상세 읽기(PR-3.3 D-250) — 워크스페이스 크레이트, 새 링크 크레이트 없음(T0 ①). 런타임은 TaskApi 가 소유(D-251).
 omk-api = { path = "../omk-api" }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "time"] }
+
+# cloexec.rs 의 fcntl·getdtablesize(PR-3.2 D-241(r3) ①) — 이미 Cargo.lock 에 있는 판. Unix 만(Windows 에는 cloexec 가 없다).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # T-F7 — 호스트 런타임에 패닉하는 태스크를 넣는다. PR-3.3 — omk-api 목 서버(tests/support)를 별도 multi-thread 런타임에서 돌린다.

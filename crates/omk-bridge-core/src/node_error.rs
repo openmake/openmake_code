@@ -84,30 +84,185 @@ const PLATFORM: [(i32, &str, &str); 35] = [
     (96, "ENODATA", "no data available"),
     (100, "EPROTO", "protocol error"),
 ];
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 const PLATFORM: [(i32, &str, &str); 0] = [];
+
+/// Windows — `raw_os_error()` 는 Win32 오류 번호다. libuv `uv_translate_sys_error`(src/win/error.c)가 errno 이름으로 바꾸고
+/// Node 는 그 이름·`uv_strerror` 글자를 쓴다. 표에 없는 번호는 libuv 처럼 `UNKNOWN`.
+#[cfg(windows)]
+const WIN32: [(i32, &str); 100] = [
+    (998, "EACCES"),
+    (10013, "EACCES"),
+    (740, "EACCES"),
+    (1920, "EACCES"),
+    (1227, "EADDRINUSE"),
+    (10048, "EADDRINUSE"),
+    (10049, "EADDRNOTAVAIL"),
+    (10047, "EAFNOSUPPORT"),
+    (10035, "EAGAIN"),
+    (10037, "EALREADY"),
+    (1004, "EBADF"),
+    (6, "EBADF"),
+    (33, "EBUSY"),
+    (231, "EBUSY"),
+    (32, "EBUSY"),
+    (995, "ECANCELED"),
+    (10004, "ECANCELED"),
+    (1113, "ECHARSET"),
+    (1236, "ECONNABORTED"),
+    (10053, "ECONNABORTED"),
+    (1225, "ECONNREFUSED"),
+    (10061, "ECONNREFUSED"),
+    (64, "ECONNRESET"),
+    (10054, "ECONNRESET"),
+    (183, "EEXIST"),
+    (80, "EEXIST"),
+    (111, "EFAULT"),
+    (10014, "EFAULT"),
+    (1232, "EHOSTUNREACH"),
+    (10065, "EHOSTUNREACH"),
+    (122, "EINVAL"),
+    (13, "EINVAL"),
+    (87, "EINVAL"),
+    (1464, "EINVAL"),
+    (10022, "EINVAL"),
+    (10046, "EINVAL"),
+    (1102, "EIO"),
+    (1111, "EIO"),
+    (23, "EIO"),
+    (1166, "EIO"),
+    (1165, "EIO"),
+    (1393, "EIO"),
+    (1129, "EIO"),
+    (1101, "EIO"),
+    (31, "EIO"),
+    (1106, "EIO"),
+    (1117, "EIO"),
+    (1104, "EIO"),
+    (205, "EIO"),
+    (110, "EIO"),
+    (1103, "EIO"),
+    (156, "EIO"),
+    (10056, "EISCONN"),
+    (1921, "ELOOP"),
+    (4, "EMFILE"),
+    (10024, "EMFILE"),
+    (10040, "EMSGSIZE"),
+    (206, "ENAMETOOLONG"),
+    (1231, "ENETUNREACH"),
+    (10051, "ENETUNREACH"),
+    (10055, "ENOBUFS"),
+    (161, "ENOENT"),
+    (267, "ENOENT"),
+    (203, "ENOENT"),
+    (2, "ENOENT"),
+    (123, "ENOENT"),
+    (15, "ENOENT"),
+    (4392, "ENOENT"),
+    (126, "ENOENT"),
+    (3, "ENOENT"),
+    (11001, "ENOENT"),
+    (11004, "ENOENT"),
+    (8, "ENOMEM"),
+    (14, "ENOMEM"),
+    (82, "ENOSPC"),
+    (112, "ENOSPC"),
+    (277, "ENOSPC"),
+    (1100, "ENOSPC"),
+    (39, "ENOSPC"),
+    (2250, "ENOTCONN"),
+    (10057, "ENOTCONN"),
+    (145, "ENOTEMPTY"),
+    (10038, "ENOTSOCK"),
+    (50, "ENOTSUP"),
+    (109, "EOF"),
+    (5, "EPERM"),
+    (1314, "EPERM"),
+    (230, "EPIPE"),
+    (232, "EPIPE"),
+    (233, "EPIPE"),
+    (10058, "EPIPE"),
+    (10043, "EPROTONOSUPPORT"),
+    (19, "EROFS"),
+    (121, "ETIMEDOUT"),
+    (10060, "ETIMEDOUT"),
+    (17, "EXDEV"),
+    (1, "EISDIR"),
+    (208, "E2BIG"),
+    (10044, "ESOCKTNOSUPPORT"),
+    (193, "EFTYPE"),
+];
+
+/// [`WIN32`] 의 이름 가운데 [`COMMON`] 에 없는 것의 `uv_strerror` 글자(Node 26.15 `util.getSystemErrorMap`).
+#[cfg(windows)]
+const WIN32_DESC: [(&str, &str); 24] = [
+    ("EADDRINUSE", "address already in use"),
+    ("EADDRNOTAVAIL", "address not available"),
+    ("EAFNOSUPPORT", "address family not supported"),
+    ("EAGAIN", "resource temporarily unavailable"),
+    ("EALREADY", "connection already in progress"),
+    ("ECANCELED", "operation canceled"),
+    ("ECHARSET", "invalid Unicode character"),
+    ("ECONNABORTED", "software caused connection abort"),
+    ("ECONNREFUSED", "connection refused"),
+    ("ECONNRESET", "connection reset by peer"),
+    ("EHOSTUNREACH", "host is unreachable"),
+    ("EISCONN", "socket is already connected"),
+    ("ELOOP", "too many symbolic links encountered"),
+    ("EMSGSIZE", "message too long"),
+    ("ENAMETOOLONG", "name too long"),
+    ("ENETUNREACH", "network is unreachable"),
+    ("ENOBUFS", "no buffer space available"),
+    ("ENOTCONN", "socket is not connected"),
+    ("ENOTEMPTY", "directory not empty"),
+    ("ENOTSOCK", "socket operation on non-socket"),
+    ("ENOTSUP", "operation not supported on socket"),
+    ("EOF", "end of file"),
+    ("EPROTONOSUPPORT", "protocol not supported"),
+    ("ETIMEDOUT", "connection timed out"),
+];
+
+/// errno(Windows 는 Win32 오류 번호) → Node 의 `(code, 설명)`. 모르는 번호는 `None`.
+#[cfg(not(windows))]
+fn lookup(errno: i32) -> Option<(&'static str, &'static str)> {
+    COMMON
+        .iter()
+        .chain(PLATFORM.iter())
+        .find(|(n, _, _)| *n == errno)
+        .map(|(_, code, desc)| (*code, *desc))
+}
+
+/// errno(Windows 는 Win32 오류 번호) → Node 의 `(code, 설명)`. 모르는 번호는 libuv 처럼 `UNKNOWN`.
+#[cfg(windows)]
+fn lookup(errno: i32) -> Option<(&'static str, &'static str)> {
+    let name = WIN32
+        .iter()
+        .find(|(n, _)| *n == errno)
+        .map_or("UNKNOWN", |(_, name)| *name);
+    let desc = COMMON
+        .iter()
+        .find(|(_, c, _)| *c == name)
+        .map(|(_, _, d)| *d)
+        .or_else(|| WIN32_DESC.iter().find(|(c, _)| *c == name).map(|(_, d)| *d))
+        .unwrap_or("unknown error");
+    Some((name, desc))
+}
 
 /// Node `err.code` — 표에 있는 errno 의 이름(`EXDEV` 등), 없으면 `None`. 브라우저 다운로드 저장이 복사 갈래를 가른다
 /// (`ErrorKind` 는 `EPERM`·`EACCES` 를 함께 `PermissionDenied` 로 묶어 쓰지 않는다).
 pub fn code(err: &io::Error) -> Option<&'static str> {
     let errno = err.raw_os_error()?;
-    COMMON
-        .iter()
-        .chain(PLATFORM.iter())
-        .find(|(n, _, _)| *n == errno)
-        .map(|(_, code, _)| *code)
+    lookup(errno)
+        .map(|(code, _)| code)
+        .filter(|c| *c != "UNKNOWN")
 }
 
 /// Node 형식 문구. `path` 가 없는 호출 자리(예: 폴더를 `read`)는 `, syscall` 로 끝난다.
 /// 표에 없는 errno 는 Node 가 모르는 errno 에 쓰는 `Unknown system error -N` 꼴이다.
 pub fn format(err: &io::Error, syscall: &str, path: Option<&str>) -> String {
     let errno = err.raw_os_error().unwrap_or(0);
-    let known = COMMON
-        .iter()
-        .chain(PLATFORM.iter())
-        .find(|(n, _, _)| *n == errno);
-    let (code, desc) = match known {
-        Some((_, code, desc)) => ((*code).to_owned(), (*desc).to_owned()),
+    let (code, desc) = match lookup(errno) {
+        Some((code, desc)) => (code.to_owned(), desc.to_owned()),
         None => {
             let unknown = format!("Unknown system error -{errno}");
             (unknown.clone(), unknown)

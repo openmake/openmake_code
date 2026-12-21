@@ -94,11 +94,11 @@ fn unsupported(kind_text: &str) -> String {
 
 impl BridgeCore {
     pub fn new(opts: BridgeCoreOptions) -> Result<BridgeCore, String> {
-        let root = std::fs::canonicalize(&opts.folder)
+        let root = crate::realpath::native(&opts.folder)
             .map_err(|e| node_error::format(&e, "realpath", Some(&opts.folder)))?;
         Ok(BridgeCore {
             // UTF-8 이 아닌 이름은 APFS 에서 생기지 않는다.
-            folder_root: root.to_string_lossy().into_owned(),
+            folder_root: root,
             gate: FsGate::new(opts.fs_timeout_ms),
             nav_gate: FsGate::with_permits(opts.fs_timeout_ms, CODE_NAV_MAX_CONCURRENT),
             gate_ms: opts.fs_timeout_ms,

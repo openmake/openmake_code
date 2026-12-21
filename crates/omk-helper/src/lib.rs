@@ -16,6 +16,7 @@ use omk_bridge_conn::runtime::host_runtime;
 use omk_bridge_host::event::{Emit, Event, INSTANCE_LOCK_FAILED_TEXT};
 use omk_bridge_host::host;
 use omk_bridge_host::serve::{self, Input, ServeArgs, Tx};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
 /// 종료 직전 stdout 을 비우는 한도.
@@ -45,6 +46,7 @@ pub fn install_panic_hook() {
 
 /// SIGTERM·SIGINT → actor 의 입력 끝(stdin 끝과 같은 종료). 처리기를 달지 못하면 그 신호는 기본 동작(죽음)대로 둔다.
 /// 신호 처리기는 헬퍼(사이드카 프로세스)만 단다 — 호스트 크레이트는 앱 프로세스 안에서도 돌기 때문이다(PR-3.2 D-228).
+#[cfg(unix)]
 fn forward_signals(tx: &Tx) {
     for kind in [SignalKind::terminate(), SignalKind::interrupt()] {
         if let Ok(mut s) = signal(kind) {
@@ -58,6 +60,32 @@ fn forward_signals(tx: &Tx) {
             });
         }
     }
+}
+
+/// Windows — 콘솔 제어 이벤트(Ctrl+C·Ctrl+Break·창 닫기·로그오프·종료)를 SIGINT·SIGTERM 과 같이 입력 끝으로 받는다.
+/// 콘솔이 없는 사이드카에는 오지 않는다 — 앱은 stdin 끝·`quit` 으로 끝낸다(Unix 와 같은 길).
+#[cfg(windows)]
+fn forward_signals(tx: &Tx) {
+    use tokio::signal::windows;
+    macro_rules! forward {
+        ($made:expr) => {
+            if let Ok(mut s) = $made {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    while s.recv().await.is_some() {
+                        if !tx.send(Input::End) {
+                            return;
+                        }
+                    }
+                });
+            }
+        };
+    }
+    forward!(windows::ctrl_c());
+    forward!(windows::ctrl_break());
+    forward!(windows::ctrl_close());
+    forward!(windows::ctrl_shutdown());
+    forward!(windows::ctrl_logoff());
 }
 
 /// 프로그램 이름을 뺀 인자로 실행하고 종료 코드를 돌려준다.

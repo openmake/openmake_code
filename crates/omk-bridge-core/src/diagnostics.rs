@@ -90,7 +90,7 @@ struct Plan {
 fn plan(base: &str, abs_paths: &[String]) -> Plan {
     // base 의 엄격한 하위만 — 대상이 연결 폴더 자신이면(`paths: ['.']`, 이름이 `.ts` 로 끝나는 폴더) 위로 찾기가 폴더 **밖**에서
     // 시작해 조상의 tsconfig·tsc 를 실행했다(설계 D-9). 그 밖은 조용히 건너뛴다(디렉터리는 진단 대상이 아니다).
-    let under = format!("{base}/");
+    let under = format!("{base}{}", node_path::SEP);
     let abs_paths: Vec<&String> = abs_paths
         .iter()
         .filter(|p| p.as_str() != base && p.starts_with(&under))
@@ -138,7 +138,7 @@ fn parse_tsc(out: &str, base: &str, cwd: &str) -> Vec<Diagnostic> {
             "error"
         };
         diags.push(Diagnostic {
-            path: node_path::relative(base, &abs),
+            path: node_path::relative_slash(base, &abs),
             line,
             col,
             severity,
@@ -171,7 +171,7 @@ fn parse_py_compile(out: &str, base: &str, file: &str) -> Vec<Diagnostic> {
     }
     let last = trimmed.split('\n').rfind(|l| !l.is_empty()).unwrap_or(out);
     vec![Diagnostic {
-        path: node_path::relative(base, file),
+        path: node_path::relative_slash(base, file),
         line: first_line_number(out).unwrap_or(1),
         col: 1,
         severity: "error",
@@ -236,8 +236,7 @@ fn py_unchecked(out: &str, ok: bool) -> bool {
 /// FS 를 보므로 관문 안에서 부른다.
 fn unreachable_link(tsc: &str, scope: &ReadScope) -> bool {
     let modules = node_path::dirname(&node_path::dirname(tsc));
-    let unreachable =
-        |p: &str| std::fs::canonicalize(p).is_ok_and(|r| !reachable(scope, &r.to_string_lossy()));
+    let unreachable = |p: &str| crate::realpath::native(p).is_ok_and(|r| !reachable(scope, &r));
     if unreachable(tsc) || unreachable(&modules) {
         return true;
     }
@@ -258,8 +257,8 @@ fn unreachable_link(tsc: &str, scope: &ReadScope) -> bool {
                     return false;
                 }
                 seen += 1;
-                let real = std::fs::canonicalize(&p).ok();
-                if real.is_some_and(|r| !reachable(scope, &r.to_string_lossy())) {
+                let real = crate::realpath::native(&p).ok();
+                if real.is_some_and(|r| !reachable(scope, &r)) {
                     return true;
                 }
             } else if top && t.is_dir() && name.starts_with('@') {

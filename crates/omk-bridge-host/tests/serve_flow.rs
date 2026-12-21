@@ -4,6 +4,7 @@
 
 mod support;
 
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::time::{Duration, Instant};
 
@@ -198,8 +199,10 @@ fn confirm_round_trip_and_reject_on_end() {
     );
 }
 
+#[cfg(unix)]
 const SIG_CHILD: &str = "OMK_HOST_SIG_CHILD";
 
+#[cfg(unix)]
 /// T-H7 — `serve` 는 SIGTERM·SIGINT 처리기를 달지 않는다(PR-3.2 D-228): 호스트가 도는 자식 프로세스에 신호를 보내면 기본
 /// 동작대로 그 신호로 죽는다. 처리기가 있으면 살아서 정상 종료한다.
 #[test]

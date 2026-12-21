@@ -85,9 +85,7 @@ pub struct Profiles {
 }
 
 fn real(p: &str) -> Option<String> {
-    std::fs::canonicalize(p)
-        .ok()
-        .map(|r| r.to_string_lossy().into_owned())
+    crate::realpath::native(p).ok()
 }
 
 /// 심링크를 hop 단위로 푼다(설계 D-15 보완 2, 코드 검증 R2 A1-R2) — 끝 대상(심링크가 아닌 것)의 경로, 아니면 `None`.

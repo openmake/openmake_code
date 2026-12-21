@@ -1,6 +1,8 @@
 //! worktree remove — status 가 실패하면(출력 상한·시간 초과 포함) 지우지 않는다(설계 2026-11-18 ignored-cleanup K4·F2).
 //! TS `worktree-status-fail.test.ts`. 호스트 PATH 맨 앞(연결 폴더 밖)에 `status` 에서만 실패하는 가짜 `git` 을 둔다.
 //! 샌드박스 꺼짐이라 리눅스 CI 에서도 돈다.
+// 가짜 `git` 이 `/bin/sh` 스크립트라 Unix 만(Windows 판 가짜 도구는 아직 없다).
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;

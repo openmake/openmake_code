@@ -147,6 +147,7 @@ fn disconnect_clears_bulk_approval() {
     });
 }
 
+#[cfg(unix)]
 /// prepare 가 느린 동안에도 해제·채널 닫힘을 바로 처리한다(리뷰 L1). 샌드박스 git 탐지가 3초 걸리는 가짜 `git` 으로
 /// prepare 를 붙잡는다(코어 API 를 늘리지 않는 훅). 시계는 실제 시간 — 멈춘 시계는 탐지 시간 제한을 바로 넘긴다.
 #[test]

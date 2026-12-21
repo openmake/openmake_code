@@ -1,22 +1,16 @@
 //! 경로 스코프 가드 — TS `scope.ts` `safeFromAsync`. base 밖 경로·심링크 탈출을 막는다.
 //!
 //! 컨테이너 없는 로컬에서는 심링크가 유일한 탈출로라, 존재하는 최근접 조상의 realpath 까지 본다.
-//! 경로는 문자열로 비교한다(`abs == base || abs.starts_with(base + "/")`) — TS 와 같다.
-//! base 끝에 `/` 가 붙으면 하위 경로가 전부 거부되는 것도 TS 그대로다.
+//! 경로는 문자열로 비교한다(`abs == base || abs.starts_with(base + path.sep)`) — TS 와 같다.
+//! base 끝에 구분자가 붙으면 하위 경로가 전부 거부되는 것도 TS 그대로다. Windows 는 `path.win32`·커널 realpath(`\\?\` 를 뗀 글자)로
+//! 견준다 — junction·심링크·8.3 짧은 이름은 realpath 가 디스크의 긴 이름으로 풀고, 대소문자만 다른 경로는 글자로 견줘 밖이면 거부한다.
 
 use crate::node_error;
-use crate::node_path::{dirname, resolve};
+use crate::node_path::{dirname, resolve, within};
 
 /// 거부 문구에 넣는 `rel` 표기 — TS 의 `${rel}` 이라 없으면 `undefined` 다.
 fn rel_text(rel: Option<&str>) -> &str {
     rel.unwrap_or("undefined")
-}
-
-fn within(abs: &str, base: &str) -> bool {
-    abs == base
-        || abs
-            .strip_prefix(base)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// 어휘 검사만 한다(파일 시스템을 보지 않는다). 통과하면 어휘적 절대 경로를 돌려준다.
@@ -29,9 +23,9 @@ pub fn lexical_resolve(base: &str, rel: Option<&str>) -> Result<String, String> 
 }
 
 fn realpath(p: &str) -> Result<String, String> {
-    match std::fs::canonicalize(p) {
+    match crate::realpath::native(p) {
         // UTF-8 이 아닌 이름은 APFS 에서 생기지 않는다.
-        Ok(real) => Ok(real.to_string_lossy().into_owned()),
+        Ok(real) => Ok(real),
         Err(e) => Err(node_error::format(&e, "realpath", Some(p))),
     }
 }

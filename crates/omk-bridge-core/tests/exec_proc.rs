@@ -191,6 +191,7 @@ fn spawn_failures() {
     assert!(matches!(o.end, ProcEnd::SpawnFailed(_)), "{:?}", o.end);
 }
 
+#[cfg(unix)]
 /// 환경은 통째로 바뀐다 — 부모의 변수가 보이지 않는다. 실행 파일은 넘긴 PATH 에서 찾는다.
 #[test]
 fn env_is_replaced_and_path_lookup_uses_it() {

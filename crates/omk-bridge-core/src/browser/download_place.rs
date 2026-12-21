@@ -198,7 +198,9 @@ mod tests {
     use std::cell::Cell;
     use std::io;
 
-    use super::{PlaceError, candidate, place_download, place_with};
+    #[cfg(unix)]
+    use super::place_download;
+    use super::{PlaceError, candidate, place_with};
     use crate::git_trust::GitGuard;
 
     struct Tmp(String);
@@ -296,6 +298,7 @@ mod tests {
     const NOT_PLAIN: &str =
         "다운로드 대기 파일이 보통 파일이 아니거나 다른 곳에 연결돼 있어 저장하지 않았습니다";
 
+    #[cfg(unix)]
     /// 대기 자리가 심링크면(폴더 밖 파일·상대 경로·링크의 링크) 옮기지 않는다 — 링크만 지우고 대상 파일은 그대로(D-5).
     #[test]
     fn staged_symlink_is_not_placed() {
@@ -329,6 +332,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// 끊긴·순환 심링크도 같은 문구로 실패하고 아무것도 만들지 않는다.
     #[test]
     fn staged_symlink_dangling_or_loop_is_not_placed() {
@@ -349,6 +353,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     /// 대기 자리가 폴더(또는 폴더로 가는 심링크)면 같은 문구로 실패한다 — 대상이 있어도 다음 이름을 보지 않는다. 폴더는 남는다.
     #[test]
     fn staged_dir_is_not_placed() {

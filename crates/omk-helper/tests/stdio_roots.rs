@@ -185,6 +185,7 @@ fn folder_open_failed_matches_node_messages() {
     assert!(server.hellos().is_empty());
 }
 
+#[cfg(unix)]
 /// H7 — 같은 루트를 다시 connect: 새 hello(같은 deviceId), `disconnected` 없음. 심링크로 줘도 같은 루트다.
 #[test]
 fn same_root_reconnect_replaces_session() {

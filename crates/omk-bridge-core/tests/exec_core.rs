@@ -12,6 +12,7 @@ use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions, TaskEndHook};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn, ExecHost};
 use omk_bridge_core::msg::BridgeMsg;
 use omk_bridge_core::platform::Platform;
+#[cfg(unix)]
 use omk_bridge_core::timed_fs::FsGate;
 use serde_json::{Value, json};
 use support::{TmpDir, runtime};
@@ -250,6 +251,7 @@ fn confirm_panic_is_refusal() {
     }
 }
 
+#[cfg(unix)]
 /// PATH 캐시 — 동시에 온 exec 2개에 로그인 셸 탐지는 1번, prepare 뒤에는 다시 계산.
 #[test]
 fn path_cache_probes_once_and_resets_on_prepare() {
@@ -355,12 +357,14 @@ fn vanished_cwd_is_exit_code_one() {
     );
 }
 
+#[cfg(unix)]
 const SECRETS: [(&str, &str); 3] = [
     ("OMK_COMPANION_API_KEY", "omk-conformance-secret-1"),
     ("GITHUB_TOKEN", "omk-conformance-secret-2"),
     ("OMK_BRIDGE_AUTO_APPROVE", "1"),
 ];
 
+#[cfg(unix)]
 /// 자기 환경을 `<tmp>/<name>.env` 에 남기고 stdout 을 찍은 뒤 code 로 끝나는 가짜 실행 파일.
 fn fake(tmp: &TmpDir, name: &str, stdout: &str, code: i32) {
     use std::os::unix::fs::PermissionsExt;
@@ -375,6 +379,7 @@ fn fake(tmp: &TmpDir, name: &str, stdout: &str, code: i32) {
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[cfg(unix)]
 fn env_of(path: &str) -> Vec<(String, String)> {
     std::fs::read_to_string(path)
         .unwrap()
@@ -384,6 +389,7 @@ fn env_of(path: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(unix)]
 fn assert_no_secrets(env: &[(String, String)], home: &str, what: &str) {
     for (k, _) in SECRETS {
         assert!(!env.iter().any(|(e, _)| e == k), "{what}: {k} 가 넘어갔다");
@@ -395,6 +401,7 @@ fn assert_no_secrets(env: &[(String, String)], home: &str, what: &str) {
     assert!(env.iter().any(|(k, _)| k == "PATH"), "{what}: PATH");
 }
 
+#[cfg(unix)]
 /// 비밀을 심은 호스트 환경 — PATH 맨 앞에 가짜 실행 파일 폴더.
 fn secret_host(tmp: &TmpDir, confirm: ConfirmFn) -> ExecHost {
     let mut h = host(tmp, confirm);
@@ -408,6 +415,7 @@ fn secret_host(tmp: &TmpDir, confirm: ConfirmFn) -> ExecHost {
     h
 }
 
+#[cfg(unix)]
 /// 빈 커밋 하나가 있는 레포 — 사용자 설정이 끼어들지 않는 git.
 fn init_repo(repo: &str) {
     std::fs::create_dir_all(repo).unwrap();
@@ -428,6 +436,7 @@ fn init_repo(repo: &str) {
     }
 }
 
+#[cfg(unix)]
 /// 실제 git 앞에 끼우는 가짜 git — `body` 를 먼저 돌리고 실제 git 으로 넘어간다.
 fn wrap_git(tmp: &TmpDir, body: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -442,6 +451,7 @@ fn wrap_git(tmp: &TmpDir, body: &str) {
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[cfg(unix)]
 /// worktree 의 git 자식 — 허용 목록 환경만(fixed-command-env.test.ts "worktree git").
 #[test]
 fn worktree_git_child_gets_no_secrets() {
@@ -461,6 +471,7 @@ fn worktree_git_child_gets_no_secrets() {
     assert_no_secrets(&env_of(&env_file), &tmp.join("home"), "worktree git");
 }
 
+#[cfg(unix)]
 /// 샌드박스 git 탐지 — 허용 목록 환경만(fixed-command-env.test.ts "샌드박스 git 탐지").
 #[test]
 fn sandbox_git_probe_child_gets_no_secrets() {
@@ -479,6 +490,7 @@ fn sandbox_git_probe_child_gets_no_secrets() {
     assert_no_secrets(&env_of(&tmp.join("git.env")), &tmp.join("home"), "git 탐지");
 }
 
+#[cfg(unix)]
 /// worktree add 는 사용자 레포의 post-checkout 훅을 돌리지 않는다(core.hooksPath=/dev/null — 설계 2026-11-14 D-2).
 #[test]
 fn post_checkout_hook_does_not_run() {
@@ -606,6 +618,7 @@ fn exec_overflow_notice_and_plain_results() {
     );
 }
 
+#[cfg(unix)]
 /// worktree 의 git 도 `execFile` — git 이 파이프를 쥔 데몬을 남겨 시간 초과가 되어도 git 이 0 으로 끝났으면 성공(TS 그대로).
 /// 훅은 더 돌지 않으므로(D-2) `worktree add` 때만 데몬을 남기는 가짜 git 으로 흉내 낸다(앞 네 인자는 고정 인자).
 #[test]
@@ -639,6 +652,7 @@ fn worktree_git_timeout_after_exit_zero_is_success() {
     );
 }
 
+#[cfg(unix)]
 /// 탐지는 `execFileSync` — 직접 자식이 0 으로 끝났어도 시간 초과면 실패(실측: `execFileSync('/bin/bash',
 /// ['-c','sleep 3 >&1 & echo fg'],{timeout:400})` 는 `ETIMEDOUT` 을 던진다). git 탐지 시간 제한 5초를 그대로 기다린다.
 #[test]

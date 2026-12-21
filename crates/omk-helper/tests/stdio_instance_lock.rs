@@ -7,6 +7,7 @@ mod support;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -158,6 +159,7 @@ fn resolve_ignores_lock() {
     assert!(s.contains("\"bridgeUrl\""), "{s}");
 }
 
+#[cfg(unix)]
 #[test]
 fn lock_failure_stops_without_retry_or_identity() {
     let server = Server::start();
@@ -187,6 +189,7 @@ fn lock_failure_stops_without_retry_or_identity() {
     assert!(!dir.join("device-id").exists());
 }
 
+#[cfg(unix)]
 /// 지원 폴더를 만들지 못하면(상위 폴더 권한) 잠금 실패와 같은 신호로 끝난다 — 앱이 안내와 "다시 시도" 를 보인다(리뷰 r2).
 #[test]
 fn support_dir_failure_reports_lock_failed() {

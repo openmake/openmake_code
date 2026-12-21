@@ -4,7 +4,10 @@
 //! 결과다. Node 의 동기 realpath 는 JS 로 구현돼 심링크만 풀고 **입력의 글자(대소문자·유니코드 정규화 형태)를 그대로
 //! 둔다.** `fs::canonicalize` 는 디스크의 글자로 바꾸므로, 그것으로 계산하면 같은 폴더가 서버에 새 기기로 등록된다(D-47).
 
-use std::collections::{HashMap, HashSet};
+#[cfg(not(windows))]
+use std::collections::HashMap;
+use std::collections::HashSet;
+#[cfg(not(windows))]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
@@ -22,6 +25,7 @@ pub fn root_device_id(base: &str, root: &str) -> String {
 }
 
 /// 앞의 `/` 들 — Node `splitRoot`(POSIX).
+#[cfg(not(windows))]
 fn split_root(p: &str) -> &str {
     let n = p.len() - p.trim_start_matches('/').len();
     &p[..n]
@@ -38,6 +42,7 @@ fn lossy(p: &Path) -> String {
 /// `stat`(끊긴 링크·고리는 여기서 오류) → `readlink` → 대상(절대면 그대로, 상대면 앞 경로 뒤에 글자로)에 남은 구간을 붙여
 /// 처음부터 다시. 마지막으로 푼 링크가 FIFO·소켓을 가리켰으면 이미 아는 구간을 만났을 때 멈춘다. 끝에 한 번 정규화한다.
 /// 오류는 Node 문구다.
+#[cfg(not(windows))]
 pub fn node_realpath_sync(path: &str) -> Result<String, String> {
     if path.contains('\0') {
         return Err(node_error::null_bytes(path));
@@ -127,6 +132,124 @@ pub fn node_realpath_sync(path: &str) -> Result<String, String> {
     Ok(node_path::resolve(&p, ""))
 }
 
+/// Node `splitRoot`(Windows) — 정규식 `^(?:[a-zA-Z]:|[\\/]{2}[^\\/]+[\\/][^\\/]+)?[\\/]*` 와 같은 앞머리.
+#[cfg(any(windows, test))]
+fn split_root_win32(p: &str) -> &str {
+    let is_sep = |c: u8| c == b'/' || c == b'\\';
+    let b = p.as_bytes();
+    let mut i = 0;
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        i = 2;
+    } else if b.len() >= 2 && is_sep(b[0]) && is_sep(b[1]) {
+        let mut j = 2;
+        while j < b.len() && !is_sep(b[j]) {
+            j += 1;
+        }
+        if j > 2 && j < b.len() {
+            let mut k = j + 1;
+            while k < b.len() && !is_sep(b[k]) {
+                k += 1;
+            }
+            if k > j + 1 {
+                i = k;
+            }
+        }
+    }
+    while i < b.len() && is_sep(b[i]) {
+        i += 1;
+    }
+    &p[..i]
+}
+
+/// Node `getRealpathRootLstatPath` — `\\?\C:\` 는 `C:\` 로 본다(끝 구분자를 잃지 않게).
+#[cfg(windows)]
+fn root_lstat_path(base: &str) -> &str {
+    let b = base.as_bytes();
+    if b.len() == 7
+        && base.starts_with("\\\\?\\")
+        && b[4].is_ascii_alphabetic()
+        && b[5] == b':'
+        && b[6] == b'\\'
+    {
+        &base[4..]
+    } else {
+        base
+    }
+}
+
+/// Node 26.15 `fs.realpathSync`(JS 구현)의 Windows 갈래 — Electron 앱이 deviceId 를 계산할 때 쓰는 바로 그 함수다.
+/// 입력을 `path.win32.resolve` 로 먼저 접고(`..` 는 Windows 에서 글자로 접힌다), 루트(`C:\`·`\\서버\공유\`)가 있는지 `lstat`,
+/// 앞에서부터 구간마다 `lstat` → 링크(심링크·junction)면 `stat`(끊긴 링크는 여기서 오류) → `readlink` → `path.win32.resolve(앞 경로,
+/// 대상)` 에 남은 구간을 붙여 처음부터 다시. dev·ino 는 Windows 에서 늘 0 이라 Node 도 고리 기억을 쓰지 않는다. 글자는 입력 그대로
+/// 둔다(대소문자·8.3 짧은 이름을 디스크 글자로 바꾸지 않는다 — 커널 realpath 와 다르다). 오류는 Node 문구다.
+#[cfg(windows)]
+pub fn node_realpath_sync(path: &str) -> Result<String, String> {
+    use node_path::win32;
+    if path.contains('\0') {
+        return Err(node_error::null_bytes(path));
+    }
+    let lstat = |p: &str| {
+        std::fs::symlink_metadata(p).map_err(|e| node_error::format(&e, "lstat", Some(p)))
+    };
+    let mut p = win32::resolve_args(&[path]);
+    let mut known_hard: HashSet<String> = HashSet::new();
+    let mut current = split_root_win32(&p).to_owned();
+    let mut pos = current.len();
+    lstat(root_lstat_path(&current))?;
+    known_hard.insert(current.clone());
+    while pos < p.len() {
+        let previous = current.clone();
+        let next = p[pos..].find(['\\', '/']).map(|i| pos + i);
+        let (part, base) = match next {
+            None => {
+                let last = p[pos..].to_owned();
+                current.push_str(&last);
+                pos = p.len();
+                let b = format!("{previous}{last}");
+                (last, b)
+            }
+            Some(end) => {
+                current.push_str(&p[pos..=end]);
+                let part = p[pos..end].to_owned();
+                let b = format!("{previous}{part}");
+                pos = end + 1;
+                (part, b)
+            }
+        };
+        if part.is_empty() || part == "." {
+            current = previous;
+            continue;
+        }
+        if part == ".." {
+            current = win32::dirname(&previous);
+            if !current.ends_with(['/', '\\']) {
+                current.push('\\');
+            }
+            continue;
+        }
+        if known_hard.contains(&base) {
+            continue;
+        }
+        let st = lstat(&base)?;
+        if !st.file_type().is_symlink() {
+            known_hard.insert(base);
+            continue;
+        }
+        std::fs::metadata(&base).map_err(|e| node_error::format(&e, "stat", Some(&base)))?;
+        let target = std::fs::read_link(&base)
+            .map_err(|e| node_error::format(&e, "readlink", Some(&base)))?;
+        let resolved_link = win32::resolve(&previous, &lossy(&target));
+        p = win32::resolve(&resolved_link, &p[pos..]);
+        current = split_root_win32(&p).to_owned();
+        pos = current.len();
+        if !known_hard.contains(&current) {
+            lstat(root_lstat_path(&current))?;
+            known_hard.insert(current.clone());
+        }
+    }
+    Ok(win32::resolve_args(&[&p]))
+}
+
 /// UUID v4(소문자 16진) — Node `crypto.randomUUID()` 와 같은 꼴.
 pub fn uuid_v4() -> Result<String, String> {
     let mut b = [0u8; 16];
@@ -176,6 +299,33 @@ impl DeviceIdentity {
     /// 루트(`node_realpath_sync` 결과)의 deviceId.
     pub fn root_device_id(&self, root: &str) -> String {
         root_device_id(&self.base, root)
+    }
+}
+
+#[cfg(test)]
+mod win32_root_tests {
+    use super::split_root_win32;
+
+    /// Node 26.15 의 Windows `splitRoot` 정규식과 같은 앞머리(정규식을 macOS Node 에서 돌린 값).
+    #[test]
+    fn split_root_matches_node_regex() {
+        for (input, want) in [
+            ("C:\\work\\repo", "C:\\"),
+            ("c:", "c:"),
+            ("C:work", "C:"),
+            ("\\\\srv\\share\\x", "\\\\srv\\share\\"),
+            ("\\\\srv\\share", "\\\\srv\\share"),
+            ("\\\\srv", "\\\\"),
+            ("\\\\srv\\\\share", "\\\\"),
+            ("\\\\\\srv\\share", "\\\\\\"),
+            ("\\\\?\\C:\\x", "\\\\?\\C:\\"),
+            ("//srv/share/x", "//srv/share/"),
+            ("\\x", "\\"),
+            ("x\\y", ""),
+            ("", ""),
+        ] {
+            assert_eq!(split_root_win32(input), want, "{input:?}");
+        }
     }
 }
 

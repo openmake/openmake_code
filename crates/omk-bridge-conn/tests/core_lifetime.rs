@@ -1,4 +1,6 @@
 //! 코어 수명과 blocking 스레드 상한(I2, D-46) — 막힌 폴더(FIFO 읽기)로 재현한다.
+// FIFO 로 블록되는 FS 호출을 만든다 — Unix 만.
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;

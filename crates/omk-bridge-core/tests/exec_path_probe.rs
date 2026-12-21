@@ -1,5 +1,7 @@
 //! exec PATH 계산의 두 자식(로그인 셸·mise)이 어디서·무엇에 싸여 뜨는가 — TS `exec-path.test.ts`(설계 2026-11-14 D-13·D-6).
 //! 병합 규칙(순서·중복·상대 항목)은 적합성 fixture `exec-path` 가 본다.
+// 로그인 셸·mise 탐지는 Unix 만 한다(Windows 는 TS 처럼 호스트 PATH 그대로).
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;

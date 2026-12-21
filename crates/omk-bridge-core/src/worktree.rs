@@ -94,11 +94,7 @@ async fn git_dirs_of(cx: &Ctx<'_>, cwd: &str, gate: &FsGate) -> Result<Option<Gi
         return Ok(None);
     }
     let (g, c) = (g.to_owned(), c.to_owned());
-    let real = |p: &str| {
-        std::fs::canonicalize(p)
-            .ok()
-            .map(|r| r.to_string_lossy().into_owned())
-    };
+    let real = |p: &str| crate::realpath::native(p).ok();
     fs_op(gate, move || {
         Some(GitPaths {
             git_dir: real(&g)?,
@@ -109,9 +105,7 @@ async fn git_dirs_of(cx: &Ctx<'_>, cwd: &str, gate: &FsGate) -> Result<Option<Gi
 }
 
 fn within(p: &str, dir: &str) -> bool {
-    p == dir
-        || p.strip_prefix(dir)
-            .is_some_and(|rest| rest.starts_with('/'))
+    node_path::within(p, dir)
 }
 
 /// base 의 레포 — 연결 때 믿기로 한 것과 같으면 그것, 다르거나(폴더 선택으로 고른 중첩 레포) 보관한 git 이 없으면 base 의
@@ -260,10 +254,8 @@ async fn meta_dir(
     }
     let raw = js_trim(&r.stdout).to_owned();
     let parent = node_path::join(&[&repo.common_dir, "worktrees"]);
-    let real = fs_op(gate, move || std::fs::canonicalize(raw).ok()).await?;
-    Ok(real
-        .map(|m| m.to_string_lossy().into_owned())
-        .filter(|m| node_path::dirname(m) == parent))
+    let real = fs_op(gate, move || crate::realpath::native(raw).ok()).await?;
+    Ok(real.filter(|m| node_path::dirname(m) == parent))
 }
 
 /// diff 기준점(생성 시점 커밋) 기록 — 심링크를 따라가지 않는다. 실패는 무시한다(HEAD 폴백) — 프로파일 없음만 올려 보낸다.

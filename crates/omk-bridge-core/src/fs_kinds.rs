@@ -231,7 +231,7 @@ pub fn folders(root: &str, path: Option<&str>) -> Result<(Vec<String>, bool), St
             truncated = true;
             break;
         }
-        entries.push(node_path::relative(
+        entries.push(node_path::relative_slash(
             root,
             &node_path::join(&[&dir_abs, &e.name]),
         ));
@@ -242,7 +242,10 @@ pub fn folders(root: &str, path: Option<&str>) -> Result<(Vec<String>, bool), St
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{folders, list, list_all, mkdir_recursive, write};
+    use super::{folders, list, list_all};
+    #[cfg(unix)]
+    use super::{mkdir_recursive, write};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     struct Tmp(String);
@@ -299,6 +302,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// 기대값은 Node 24.22.2 `fsp.mkdir(<T>/<경로>, { recursive: true })` 실측 — 실패한 **구간** 경로를 적는다.
     #[test]
     fn mkdir_recursive_reports_failed_segment_like_node() {

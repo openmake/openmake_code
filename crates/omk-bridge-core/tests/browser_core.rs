@@ -179,6 +179,7 @@ fn envelope_carries_stdout_exit_code_and_marks() {
     assert!(!b.core.browser_user_control());
 }
 
+#[cfg(unix)]
 #[test]
 fn screenshot_goes_through_the_write_guard() {
     let b = bed(true);

@@ -29,7 +29,7 @@ fn not_relative(rel: &str) -> bool {
 }
 
 fn realpath(p: &str) -> Result<String, std::io::Error> {
-    std::fs::canonicalize(p).map(|r| r.to_string_lossy().into_owned())
+    crate::realpath::native(p)
 }
 
 fn resolve_one(base_real: &str, rel: &Value, max_file_bytes: u64) -> Result<String, String> {
@@ -48,11 +48,12 @@ fn resolve_one(base_real: &str, rel: &Value, max_file_bytes: u64) -> Result<Stri
     if is_hidden(segs.iter().copied()) {
         return Err(format!("숨김 파일은 올릴 수 없습니다: {rel}"));
     }
-    let abs = scope::safe_from(base_real, Some(&segs.join("/")))?;
+    let abs = scope::safe_from(base_real, Some(&segs.join(&node_path::SEP.to_string())))?;
     let real = realpath(&abs).map_err(|_| format!("파일이 없습니다: {rel}"))?;
     let inside = node_path::relative(base_real, &real);
-    // TS `inside.startsWith('..')` — `..a` 같은 이름도 밖으로 본다(글자 비교 그대로)
-    if inside.is_empty() || inside.starts_with("..") || inside.starts_with('/') {
+    // TS `inside.startsWith('..') || path.isAbsolute(inside)` — `..a` 같은 이름도 밖으로 본다(글자 비교 그대로).
+    // Windows 는 다른 드라이브면 `relative` 가 `D:\…` 절대 경로를 돌려준다.
+    if inside.is_empty() || inside.starts_with("..") || node_path::is_absolute(&inside) {
         return Err(format!("폴더 밖 파일은 올릴 수 없습니다: {rel}"));
     }
     if is_hidden(segments(&inside)) {
