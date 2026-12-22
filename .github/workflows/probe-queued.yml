@@ -1,0 +1,44 @@
+# 임시 — 줄에 선 확인의 재현(main 과 이 브랜치를 견준다). PR 을 열기 전에 지운다.
+name: probe-queued
+on:
+  push:
+    branches: [fix/queued-confirm-deny-1223]
+permissions:
+  contents: read
+concurrency:
+  group: probe-queued
+  cancel-in-progress: true
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install && (cd tools/helper-harness && npm ci)
+      - name: Build
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target"
+          X=; [ "$RUNNER_OS" = Windows ] && X=.exe
+          cargo build --locked -p omk-app --features smoke
+          cp target/debug/omk-app$X app-fixed$X
+          git worktree add ../base origin/main
+          (cd ../base && cargo build --locked -p omk-app --features smoke)
+          cp target/debug/omk-app$X app-base$X
+      - name: Probe
+        run: |
+          X=; [ "$RUNNER_OS" = Windows ] && X=.exe
+          if [ "$RUNNER_OS" = Windows ]; then sed -i '1s/^/\xEF\xBB\xBF/' tools/app-smoke/probe/hand.ps1; else swiftc -O tools/app-smoke/probe/hand.swift -o hand; export HAND="$PWD/hand"; fi
+          for r in 1 2; do
+            node tools/app-smoke/probe/probe.cjs "$PWD/app-base$X" "main $r" || true
+            node tools/app-smoke/probe/probe.cjs "$PWD/app-fixed$X" "고침 $r" || true
+          done
