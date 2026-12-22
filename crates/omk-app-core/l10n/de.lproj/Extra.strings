@@ -9,6 +9,7 @@
 "confirm.lines" = "Mehrzeiliger Befehl (%ld Zeilen)";
 "confirm.long" = "Das ist ein langer Befehl (%ld Zeichen). Scrollen Sie zum Prüfen bis zum Ende.";
 "confirm.sandboxOff.windows" = "⚠️ Unter Windows lassen sich Befehle nicht in einer Sandbox ausführen. Dieser Befehl kann mit den Rechten Ihres Kontos auf Dateien außerhalb des Ordners und auf das Netzwerk zugreifen.";
+"notify.execAbandoned.body" = "Die Anfrage war abgelaufen, daher wurde der Befehl nicht ausgeführt";
 "dialog.ok" = "OK";
 "update.none.body.windows" = "Es gibt noch keine Windows-Version oder kein Manifest. (aktuell v%@)";
 "update.available.body.windows" = "Jetzt laden und installieren? Die App wird beendet, sobald das Installationsprogramm geöffnet ist.";

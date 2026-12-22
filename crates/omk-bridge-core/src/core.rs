@@ -20,11 +20,12 @@ use crate::constants::{
     WORKTREE_KEEP_IGNORED_CAPABILITY, code_nav_budget_ms,
 };
 use crate::diagnostics;
-use crate::exec::{self, ExecHost, ExecState};
+use crate::exec::{self, ExecAbandonedFn, ExecHost, ExecState};
 use crate::fs_kinds;
 use crate::git_trust::GitGuard;
 use crate::msg::{BridgeMsg, BridgeResult, Kind, ToolOutput};
 use crate::node_error;
+use crate::pending_exec::{PendingExecs, Ticket};
 use crate::scope::safe_from;
 use crate::test_runner;
 use crate::timed_fs::FsGate;
@@ -34,8 +35,9 @@ use crate::worktree;
 #[path = "core_browser.rs"]
 mod browser_kind;
 
-/// `task_end` 때 부르는 호스트 정리 훅(데스크톱 = 브라우저 패널 닫기).
-pub type TaskEndHook = Box<dyn Fn(Option<&str>) + Send + Sync>;
+/// `task_end` 때 부르는 호스트 정리 훅(데스크톱 = 브라우저 패널 닫기) — 작업 번호, 앞서 온 종료의 되풀이인가(취소한 작업은 서버가 두 번
+/// 끝낸다).
+pub type TaskEndHook = Box<dyn Fn(Option<&str>, bool) + Send + Sync>;
 
 pub struct BridgeCoreOptions {
     /// 연결 폴더 — 코어가 realpath 로 확정한다.
@@ -65,6 +67,8 @@ pub struct BridgeCore {
     timeouts: ToolTimeouts,
     on_task_end: Option<TaskEndHook>,
     exec: Option<ExecState>,
+    pending: PendingExecs,
+    on_exec_abandoned: Option<ExecAbandonedFn>,
     /// 전용 프로필 브라우저 — 프로필이 없거나 Chrome 이 없으면 없다
     browser: Option<Arc<LocalBrowser>>,
 }
@@ -108,6 +112,8 @@ impl BridgeCore {
             },
             on_task_end: opts.on_task_end,
             exec: None,
+            pending: PendingExecs::default(),
+            on_exec_abandoned: None,
             browser: None,
         })
     }
@@ -116,6 +122,12 @@ impl BridgeCore {
     /// `BridgeCoreOptions` 는 그대로 두고 얹는다 — 병행 PR 의 구조체 리터럴이 어느 쪽이 먼저 머지돼도 컴파일된다(§10-3).
     pub fn with_exec_host(mut self, host: ExecHost) -> BridgeCore {
         self.exec = Some(ExecState::new(host));
+        self
+    }
+
+    /// 허용한 명령이 만료·취소로 실행되지 않았을 때의 알림을 얹는다. 없으면 알리지 않는다.
+    pub fn on_exec_abandoned(mut self, f: ExecAbandonedFn) -> BridgeCore {
+        self.on_exec_abandoned = Some(f);
         self
     }
 
@@ -138,6 +150,12 @@ impl BridgeCore {
         if let Some(e) = &self.exec {
             e.clear();
         }
+    }
+
+    /// 아직 실행하지 않은 exec 를 모두 취소한다 — 연결이 끊기면 서버는 이 기기의 요청을 모두 포기한다(연결부가 부른다). 떠 있는 확인 창은
+    /// 닫지 않는다. 나중에 허용해도 실행하지 않는다. 일괄 승인도 회수하는 쪽은 이것을 **먼저** 부른다.
+    pub fn cancel_pending_execs(&self) {
+        self.pending.cancel_all();
     }
 
     /// 일괄 승인 중인 작업 수 — 호스트 UI 표시용.
@@ -186,10 +204,23 @@ impl BridgeCore {
     /// 요청 하나를 처리해 결과 하나를 돌려준다. TS 가 예외로 내던 실패도 연결부가 바꾸던 모양
     /// `{ok:false, error}` 로 돌려준다(D-19). 어떤 kind 든 먼저 `folder` 를 푼다(TS 와 같은 순서).
     pub async fn handle_exec(&self, m: &BridgeMsg) -> BridgeResult {
-        self.dispatch(m).await.unwrap_or_else(BridgeResult::failure)
+        self.handle_arrived(m, &self.arrive(m)).await
     }
 
-    async fn dispatch(&self, m: &BridgeMsg) -> Result<BridgeResult, String> {
+    /// 요청이 도착했다 — 처리를 태스크로 띄우는 쪽은 띄우기 **전에** 온 차례대로 부르고 [`BridgeCore::handle_arrived`] 에 넘긴다. 그
+    /// 사이에 온 취소도 놓치지 않는다.
+    pub fn arrive(&self, m: &BridgeMsg) -> Ticket {
+        self.pending.arrive(m)
+    }
+
+    /// [`BridgeCore::handle_exec`] 와 같다 — 도착은 이미 알렸다.
+    pub async fn handle_arrived(&self, m: &BridgeMsg, ticket: &Ticket) -> BridgeResult {
+        self.dispatch(m, ticket)
+            .await
+            .unwrap_or_else(BridgeResult::failure)
+    }
+
+    async fn dispatch(&self, m: &BridgeMsg, ticket: &Ticket) -> Result<BridgeResult, String> {
         // code_nav 시간 예산의 시작점 — TS 와 같이 요청을 받은 때(관문 자리를 기다린 시간도 센다).
         let received = Instant::now();
         if let Some(field) = m.invalid_field {
@@ -278,15 +309,21 @@ impl BridgeCore {
             Kind::TaskEnd => {
                 // 호스트 정리를 먼저, 그다음 그 작업의 일괄 승인 회수, 그 작업의 브라우저 탭 닫기(기다리지 않는다 — TS 순서 그대로).
                 if let Some(hook) = &self.on_task_end {
-                    hook(m.task_id.as_deref());
+                    hook(m.task_id.as_deref(), ticket.repeated);
                 }
+                // 확인을 기다리던 이 작업의 exec 를 취소한다 — 일괄 승인 회수보다 먼저여야 늦은 'all' 이 회수 뒤에 등록되지 않는다.
+                ticket.end_task();
                 if let (Some(e), Some(t)) = (&self.exec, &m.task_id) {
                     e.revoke(t);
                 }
                 self.close_browser_task(m.task_id.as_deref());
                 Ok(ok)
             }
-            Kind::Exec => exec::run_exec(self.exec.as_ref(), &self.folder_root, &base, m).await,
+            Kind::Exec => {
+                let (st, root) = (self.exec.as_ref(), &self.folder_root);
+                let on_abandoned = self.on_exec_abandoned.as_ref();
+                exec::run_exec(st, root, &base, m, ticket, on_abandoned).await
+            }
             Kind::Worktree => {
                 let st = self.exec.as_ref();
                 Ok(worktree::handle(st, &self.folder_root, &base, m, &self.gate).await)
@@ -437,7 +474,8 @@ mod tests {
     fn task_end_calls_host_hook_with_task_id() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let hook = Box::new(move |t: Option<&str>| sink.lock().unwrap().push(t.map(str::to_owned)));
+        let hook =
+            Box::new(move |t: Option<&str>, _| sink.lock().unwrap().push(t.map(str::to_owned)));
         let c = core(Some(hook));
         assert_eq!(
             run(&c, json!({"kind": "task_end", "taskId": "t-1"})),

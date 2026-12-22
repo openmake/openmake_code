@@ -14,6 +14,8 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use tokio::sync::oneshot;
+
 use crate::constants::{ExecStop, MAX_BUFFER, SANDBOX_BIN, exec_stop_notice};
 use crate::denylist::match_denylist;
 use crate::exec_env::build_exec_env;
@@ -21,9 +23,10 @@ use crate::exec_path::resolve_exec_path;
 use crate::git_trust::{GitPaths, detect_git_top, git_config_reads, protected_git_dirs};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_error;
+use crate::pending_exec::Ticket;
 use crate::platform::{Platform, bulk_approval_allowed, shell_invocation};
 use crate::proc::{self, ProcEnd, ProcSpec, Stderr, Stdin};
-use crate::request_guard::{expired, wall_clock_ms};
+use crate::request_guard::{abandoned, expired, wall_clock_ms};
 use crate::sandbox::{ReadInputs, mise_env_dirs, sandbox_profiles};
 use crate::sandbox_profile::ReadScope;
 use crate::timed_fs::FsGate;
@@ -41,14 +44,30 @@ pub struct ConfirmRequest {
     pub command: String,
     pub task_id: Option<String>,
     pub base: String,
+    /// 답을 받은 코어가 실행할지 정하면 닫힌다(값은 오지 않는다). 정하기 전에 [`ExecAbandonedFn`] 을 부르므로, 이때까지 다음 질문을 미루면
+    /// 실행하지 않았다는 안내가 그 질문보다 먼저 보인다. 기다리지 않아도 된다.
+    pub settled: oneshot::Receiver<()>,
 }
 
-/// 사용자 확인(비우회 관문)의 호스트 구현. 시간 제한이 없다(사용자가 답할 때까지 기다린다 — TS 와 같다). 그동안 만료된 요청은
-/// 허용해도 실행하지 않는다(`run_exec`).
+/// 사용자 확인(비우회 관문)의 호스트 구현. 시간 제한이 없다(사용자가 답할 때까지 기다린다 — TS 와 같다). 그동안 만료되거나
+/// 취소된(작업이 끝났거나 연결이 끊긴) 요청은 허용해도 실행하지 않는다(`run_exec`).
 /// 돌려준 future 가 panic 하거나 취소되면 거부로 본다.
 pub type ConfirmFn = Box<
     dyn Fn(ConfirmRequest) -> Pin<Box<dyn Future<Output = ConfirmAnswer> + Send>> + Send + Sync,
 >;
+
+/// 사용자가 허용했는데 만료·취소로 실행하지 않았다(TS `onExecAbandoned`). 받는 글은 서버로 보내는 응답의 `error` 와 같고, 응답을 보내기 바로
+/// 앞에 요청마다 많아야 한 번 부른다. 묻지 않고 지나간 요청과 거부에는 부르지 않는다. 기다리지 않아야 한다.
+pub type ExecAbandonedFn = Box<dyn Fn(&str) + Send + Sync>;
+
+/// 확인 관문을 지난 결과.
+enum Gate {
+    Refused,
+    /// 묻지 않고 지나갔다(일괄 승인·자동 승인).
+    Unasked,
+    /// 사용자가 허용했다 — 이 값을 버리면 [`ConfirmRequest::settled`] 가 닫힌다.
+    Allowed(oneshot::Sender<()>),
+}
 
 /// exec·worktree 를 처리하는 호스트가 주는 것.
 pub struct ExecHost {
@@ -222,17 +241,25 @@ impl ExecState {
         }
     }
 
-    async fn confirm(&self, command: &str, task_id: Option<&str>, base: &str) -> bool {
+    async fn confirm(
+        &self,
+        command: &str,
+        task_id: Option<&str>,
+        base: &str,
+        ticket: &Ticket,
+    ) -> Gate {
         if self.host.auto_approve_all {
-            return true;
+            return Gate::Unasked;
         }
         if task_id.is_some_and(|t| lock(&self.auto_tasks).contains(t)) {
-            return true;
+            return Gate::Unasked;
         }
+        let (deciding, settled) = oneshot::channel();
         let req = ConfirmRequest {
             command: command.to_owned(),
             task_id: task_id.map(str::to_owned),
             base: base.to_owned(),
+            settled,
         };
         let answer = match std::panic::catch_unwind(AssertUnwindSafe(|| (self.host.confirm)(req))) {
             // 따로 돌려 panic·취소를 거부로 바꾼다.
@@ -245,16 +272,22 @@ impl ExecState {
             (ConfirmAnswer::All, _)
                 if !bulk_approval_allowed(self.host.platform, self.host.sandbox_enabled) =>
             {
-                true
+                Gate::Allowed(deciding)
             }
             (ConfirmAnswer::All, Some(t)) => {
-                lock(&self.auto_tasks).insert(t.to_owned());
-                self.changed();
-                true
+                // 기다리는 동안 취소됐으면 등록하지 않는다 — 회수(task_end·해제)가 이미 지나가, 같은 작업 번호로 재개된 작업이 묻지 않고
+                // 실행하게 된다. 취소 표시는 언제나 회수보다 먼저 서므로 집합의 자물쇠 안에서 보면 그 사이로 새지 않는다.
+                let mut tasks = lock(&self.auto_tasks);
+                if !ticket.cancelled() {
+                    tasks.insert(t.to_owned());
+                    drop(tasks);
+                    self.changed();
+                }
+                Gate::Allowed(deciding)
             }
             // 'all' 인데 작업이 없으면 TS 는 거부로 끝난다(`ans === 'yes'` 만 남는다) — 그대로 옮긴다.
-            (ConfirmAnswer::All, None) | (ConfirmAnswer::No, _) => false,
-            (ConfirmAnswer::Yes, _) => true,
+            (ConfirmAnswer::All, None) | (ConfirmAnswer::No, _) => Gate::Refused,
+            (ConfirmAnswer::Yes, _) => Gate::Allowed(deciding),
         }
     }
 
@@ -283,7 +316,7 @@ impl ExecState {
     }
 }
 
-/// exec 요청 하나 — 순서: (폴더는 코어가 먼저) → 명령 유무 → 차단 → 확인 → 만료 재확인 → fail-closed → PATH → 실행.
+/// exec 요청 하나 — 순서: (폴더는 코어가 먼저) → 명령 유무 → 차단 → 확인 → 취소·만료 재확인 → fail-closed → PATH → 실행.
 /// 호스트가 없는 코어는 확인을 "거부"로 본다(D-37, 비대화형 fail-safe). 실행 결과는 언제나 `ok: true` 이고
 /// 종료 코드로만 성패를 알린다(띄우기 실패·시간 초과·상한 초과·신호는 1 — TS 그대로).
 pub(crate) async fn run_exec(
@@ -291,6 +324,8 @@ pub(crate) async fn run_exec(
     root: &str,
     base: &str,
     m: &BridgeMsg,
+    ticket: &Ticket,
+    on_abandoned: Option<&ExecAbandonedFn>,
 ) -> Result<BridgeResult, String> {
     // 명령이 없으면(JS 거짓 값) 확인 창 앞에서 거절한다. 지난 뒤로는 차단·확인·실행이 같은 글자 하나를 쓴다.
     let Some(command) = m.command.as_deref() else {
@@ -302,14 +337,26 @@ pub(crate) async fn run_exec(
     let Some(st) = state else {
         return Ok(refused(REJECTED));
     };
-    if !st.confirm(command, m.task_id.as_deref(), base).await {
-        return Ok(refused(REJECTED));
-    }
-    // 확인 창이 떠 있는 동안 서버가 이 요청을 포기했을 수 있다 — 도착 때와 같은 조건을 다시 보고 같은 응답으로 거절한다. 묻지 않고
-    // 지나온 경로도 가르지 않는다. 'all' 의 일괄 승인은 위에서 이미 기록됐고 남는다: 거절하는 것은 이 명령뿐이다(TS 와 같다).
-    if let Some(gone) = expired(m, wall_clock_ms()) {
+    let task_id = m.task_id.as_deref();
+    let deciding = match st.confirm(command, task_id, base, ticket).await {
+        Gate::Refused => return Ok(refused(REJECTED)),
+        Gate::Unasked => None,
+        Gate::Allowed(d) => Some(d),
+    };
+    // 확인 창이 떠 있는 동안 서버가 이 요청을 포기했을 수 있다 — 취소와 도착 때의 만료 조건을 보고 같은 응답으로 거절한다. 묻지 않고
+    // 지나온 경로도 가르지 않는다. 만료만 됐으면 'all' 의 일괄 승인은 남는다: 거절하는 것은 이 명령뿐이다(TS 와 같다).
+    let gone = if ticket.cancelled() {
+        Some(abandoned())
+    } else {
+        expired(m, wall_clock_ms())
+    };
+    if let Some(gone) = gone {
+        if let (Some(_), Some(f), Some(error)) = (&deciding, on_abandoned, &gone.error) {
+            f(error);
+        }
         return Ok(gone);
     }
+    drop(deciding);
     let profile = lock(&st.profile).clone();
     if st.host.sandbox_enabled && profile.is_none() {
         return Ok(refused(FAIL_CLOSED));

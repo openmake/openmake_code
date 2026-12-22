@@ -572,6 +572,54 @@ fn terminal_confirm_shows_what_runs() {
     cli.kill();
 }
 
+/// 답하기 전에 작업이 끝났으면 허용해도 실행하지 않고 한 줄로 알린다 — 열려 있던 질문이 끝난 뒤, 기다리던 다음 질문보다 먼저.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_allowed_command_that_is_abandoned_says_so_before_the_next_question() {
+    const NOTICE: &str = "  \x1b[33m만료된 요청이라 실행하지 않았습니다\x1b[0m";
+    const ROUNDS: usize = 5;
+    if on_node() {
+        return;
+    }
+    let (s, pc) = setup(Hello::Ready);
+    let mut cli = pc.terminal(&["connect"]);
+    s.wait_hello();
+    for round in 0..ROUNDS {
+        let (late, next) = (format!("late{round}"), format!("next{round}"));
+        s.send_exec(&late, &format!("echo x> {late}.txt"));
+        cli.until(&late);
+        s.task_end(&format!("end{round}"));
+        // 둘째 질문은 첫 질문 뒤에서 기다린다.
+        s.send_exec(&next, &format!("echo {next}"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let from = cli.seen.len();
+        cli.answer("n=거부: ", "y");
+        cli.until(&format!("echo {next}"));
+        let after = &cli.seen[from..];
+        let at = |text: &str| after.iter().position(|l| l.contains(text));
+        assert_eq!(
+            after.iter().filter(|l| *l == NOTICE).count(),
+            1,
+            "{after:?}"
+        );
+        assert!(at(NOTICE) < at("⚠ 에이전트가"), "{after:?}");
+        let r = s.result(&late);
+        assert_eq!(
+            (&r["ok"], &r["rejected"]),
+            (&json!(false), &json!("expired"))
+        );
+        assert!(!pc.work.join(format!("{late}.txt")).exists());
+
+        // 실행한 명령에는 알리지 않는다.
+        cli.answer("n=거부: ", "y");
+        assert_eq!(s.result(&next)["stdout"], format!("{next}\n"));
+    }
+    // 신호를 `script` 에 보내면 셸이 뒤에서 돌린 시험에서는 닿지 않는다(INT 무시를 물려받는다) — 사용자처럼 터미널에서 끈다.
+    cli.keys("\x03");
+    let out = cli.end().out;
+    assert_eq!(out.matches(NOTICE).count(), ROUNDS, "{out}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn terminal_question_is_visible_and_answered_with_the_original() {

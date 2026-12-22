@@ -13,6 +13,7 @@
 use std::io;
 
 use super::constants::{BROWSER_DOWNLOAD_FALLBACK_NAME, BROWSER_DOWNLOAD_NAME_TRIES};
+use crate::fs_kinds::unlink;
 use crate::git_trust::{GitGuard, assert_git_path_allowed};
 use crate::node_error;
 use crate::node_path;
@@ -110,20 +111,6 @@ fn fstat(file: &std::fs::File) -> io::Result<Seen> {
 
 fn same_file(s: &Seen, id: StagedId) -> bool {
     s.meta.file_type().is_file() && s.id == id
-}
-
-/// 대기 자리를 비운다(TS 의 `unlink`) — 심링크는 링크만 지우고 폴더는 남긴다. Windows 의 `remove_file` 은 폴더 링크를 지우지
-/// 못하므로(libuv 의 `unlink` 는 지운다) 폴더 링크일 때만 `remove_dir` 로 링크를 지운다 — 가리키는 폴더는 그대로다.
-fn remove_staged(staged: &str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        if std::fs::symlink_metadata(staged).is_ok_and(|m| m.file_type().is_symlink_dir()) {
-            let _ = std::fs::remove_dir(staged);
-            return;
-        }
-    }
-    let _ = std::fs::remove_file(staged);
 }
 
 /// 연 대기 파일이 검사한 파일이면 그 핸들에서 배타적으로 만든 대상으로 복사한다 — 대상이 이미 있으면 `Ok(false)`. 도중에
@@ -230,7 +217,8 @@ pub fn place_download(
     let out = place_with(base, guard, suggested, staged, &|a, b| {
         std::fs::hard_link(a, b)
     });
-    remove_staged(staged);
+    // 심링크는 링크만 지우고 폴더는 남긴다.
+    let _ = unlink(staged);
     out
 }
 

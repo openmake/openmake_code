@@ -3,9 +3,11 @@
 
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 use omk_bridge_host::visible;
+use tokio::sync::oneshot;
 
+use crate::out;
 use crate::text::{head16, len16};
-use crate::tty::{self, Terminal, Tty};
+use crate::tty::{self, Dialog, Terminal, Tty};
 
 /// 먼저 보이는 명령 글자 수 — 넘으면 전체 보기(v)를 안내한다.
 const PREVIEW_CHARS: usize = 800;
@@ -46,11 +48,28 @@ fn answer(ans: &str, allow_all: bool) -> ConfirmAnswer {
     }
 }
 
-pub(crate) async fn ask(tty: &Tty, req: &ConfirmRequest, bulk: bool) -> ConfirmAnswer {
+pub(crate) async fn ask(tty: &Tty, req: ConfirmRequest, bulk: bool) -> ConfirmAnswer {
     if !tty::interactive() {
         return ConfirmAnswer::No;
     }
-    ask_on(&mut tty.dialog().await, req, bulk).await
+    let mut dialog = tty.dialog().await;
+    let answer = ask_on(&mut dialog, &req, bulk).await;
+    hold(dialog, req.settled);
+    answer
+}
+
+/// 코어가 실행할지 정할 때까지 차례를 쥔다 — 그 안에 나오는 안내([`abandoned`])가 기다리던 다음 질문보다 먼저 찍힌다.
+fn hold(dialog: Dialog, settled: oneshot::Receiver<()>) {
+    tokio::spawn(async move {
+        let _ = settled.await;
+        drop(dialog);
+    });
+}
+
+/// 허용한 명령을 코어가 실행하지 않았다(기다리는 동안 만료·취소) — 확인 창 아래에 이어 찍는다. 코어는 그 확인 창의 차례([`ask`])가 끝나기
+/// 전에 부르므로 다른 질문의 한가운데에 끼어들지 않는다.
+pub(crate) fn abandoned(error: &str) {
+    out::say(&format!("  \x1b[33m{error}\x1b[0m"));
 }
 
 async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> ConfirmAnswer {
@@ -89,14 +108,20 @@ async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> C
 mod tests {
     use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 
-    use super::{answer, ask_on, choices, command};
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
+    use super::{answer, ask_on, choices, command, hold};
     use crate::pending::testing::{FakeTerm, run};
+    use crate::tty::Tty;
 
     fn req(command: &str, task: Option<&str>) -> ConfirmRequest {
         ConfirmRequest {
             command: command.into(),
             task_id: task.map(str::to_owned),
             base: "/w".into(),
+            settled: oneshot::channel().1,
         }
     }
 
@@ -153,6 +178,21 @@ mod tests {
             t.asked[0],
             "  y=실행 / a=이 작업 동안 모두 / n=거부 / v=전체 보기: "
         );
+    }
+
+    #[test]
+    fn the_next_question_waits_until_the_core_has_decided() {
+        run(async {
+            let tty = Tty::default();
+            let (deciding, settled) = oneshot::channel();
+            hold(tty.dialog().await, settled);
+            let next = tty.dialog();
+            tokio::pin!(next);
+            let early = tokio::time::timeout(Duration::from_millis(50), next.as_mut()).await;
+            assert!(early.is_err(), "정하기 전에 차례가 넘어갔다");
+            drop(deciding);
+            next.await;
+        });
     }
 
     /// 확인 창에 찍힌 글.

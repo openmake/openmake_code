@@ -188,6 +188,19 @@ pub fn list_all(base: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// 파일이나 링크 하나를 지운다(TS 의 `unlink`) — 링크는 가리키는 것을 두고 링크만 지우고, 폴더는 지우지 않는다. Windows 의
+/// `remove_file` 은 폴더 링크(junction·디렉터리 심링크)를 거절하므로(libuv 의 `unlink` 는 지운다) 그때만 `remove_dir` 로 링크를 지운다.
+pub(crate) fn unlink(path: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink_dir()) {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
+}
+
 /// 파일·폴더(재귀) 삭제. 없는 경로는 성공이다. 연결 폴더 루트(= base)는 지우지 않는다.
 /// 심링크는 링크만 지운다 — 밖을 가리키는 링크는 스코프 검사가 대상을 보므로 지울 수 없다(TS 그대로).
 /// `git`: `write` 와 같은 git 금지 경로 + git 디렉터리를 품은 상위 폴더.
@@ -206,7 +219,7 @@ pub fn delete(base: &str, path: Option<&str>, git: &GitGuard) -> Result<(), Stri
     let (removed, syscall) = if meta.is_dir() {
         (fs::remove_dir_all(&abs), "rmdir")
     } else {
-        (fs::remove_file(&abs), "unlink")
+        (unlink(&abs), "unlink")
     };
     match removed {
         Err(e) if e.kind() != ErrorKind::NotFound => {

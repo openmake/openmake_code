@@ -5,10 +5,19 @@ use omk_bridge_core::browser::upload_files::resolve_upload_files;
 use serde_json::{Value, json};
 
 use super::{cases, groups, load};
-use crate::support::browser_fs::{apply_fs_setup, fill_str};
-use crate::support::{TmpDir, fill_tmp};
+use crate::support::TmpDir;
+use crate::support::browser_fs::{apply_fs_setup, fill, fill_str, os_path};
 
 const SUITE: &str = "browser-upload-files";
+const ESCAPE: &str = "심링크 스코프 탈출 거부: ";
+
+/// 이 문구의 경로는 받은 이름이 아니라 코어가 이 OS 의 구분자로 다시 이은 것이다(TS `segments.join(path.sep)`).
+fn os_escape(mut want: Value) -> Value {
+    if let Some(rel) = want["error"].as_str().and_then(|e| e.strip_prefix(ESCAPE)) {
+        want["error"] = json!(format!("{ESCAPE}{}", os_path(rel)));
+    }
+    want
+}
 
 #[test]
 fn upload_files_suite() {
@@ -27,7 +36,7 @@ fn upload_files_suite() {
                 Ok(paths) => json!({"paths": paths}),
                 Err(e) => json!({"error": e}),
             };
-        let want = fill_tmp(&c["expect"], &tmp.path);
+        let want = os_escape(fill(&c["expect"], &tmp));
         if got != want {
             failed.push(format!("{ctx}: 기대 {want} 실제 {got}"));
         }

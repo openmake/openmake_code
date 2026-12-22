@@ -8,8 +8,52 @@ use serde_json::{Value, json};
 
 use super::TmpDir;
 
+/// `{{TMP}}` 와 거기 이어지는 경로(닫는 따옴표나 글 끝까지)를 이 OS 의 경로로 바꾼다 — Windows 에서는 그 경로의 `/` 가 `\\` 다. 받은
+/// 이름을 되풀이하는 문구(`…: docs/a.pdf`)는 경로가 아니라 글이므로 그대로 둔다.
 pub fn fill_str(s: &str, tmp: &TmpDir) -> String {
-    s.replace("{{TMP}}", &tmp.path)
+    let mut parts = s.split("{{TMP}}");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (path, rest) = part.split_at(part.find('\'').unwrap_or(part.len()));
+        out.push_str(&os_path(&format!("{}{path}", tmp.path)));
+        out.push_str(rest);
+    }
+    out
+}
+
+/// 값 안의 모든 글에 [`fill_str`].
+pub fn fill(v: &Value, tmp: &TmpDir) -> Value {
+    match v {
+        Value::String(s) => json!(fill_str(s, tmp)),
+        Value::Array(a) => a.iter().map(|x| fill(x, tmp)).collect(),
+        Value::Object(o) => o.iter().map(|(k, x)| (k.clone(), fill(x, tmp))).collect(),
+        other => other.clone(),
+    }
+}
+
+/// `/` 로 적은 경로를 이 OS 의 표기로.
+pub fn os_path(p: &str) -> String {
+    if cfg!(windows) {
+        p.replace('/', "\\")
+    } else {
+        p.to_owned()
+    }
+}
+
+/// 이 OS 에서 돌릴 수 없는 사례를 뺀다 — `skips` 는 `(id, 이유)` 이고 fixture 에 없는 id 가 남아 있으면 실패한다.
+pub fn runnable<'a>(
+    cases: Vec<(String, &'a Value)>,
+    skips: &[(&str, &str)],
+) -> Vec<(String, &'a Value)> {
+    let skipped = |c: &Value| skips.iter().any(|(id, _)| c["id"] == *id);
+    let total = cases.len();
+    let run: Vec<_> = cases.into_iter().filter(|(_, c)| !skipped(c)).collect();
+    assert_eq!(
+        run.len() + skips.len(),
+        total,
+        "fixture 에 없는 사례를 뺐다"
+    );
+    run
 }
 
 fn mkparent(p: &str) {
@@ -69,6 +113,11 @@ pub fn walk(tmp: &TmpDir) -> Value {
                     .unwrap()
                     .to_string_lossy()
                     .replace(&tmp.path, "{{TMP}}");
+                let t = if cfg!(windows) {
+                    t.replace('\\', "/")
+                } else {
+                    t
+                };
                 json!({"symlink": t})
             } else if md.is_dir() {
                 stack.push(r.clone());

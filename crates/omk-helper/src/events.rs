@@ -86,7 +86,9 @@ pub fn line(e: &Event) -> String {
             ],
         ),
         Event::AutoApprove { count } => ev("autoApprove", vec![("count", count.to_string())]),
-        Event::TaskEnd { task_id, folder } => ev(
+        Event::TaskEnd {
+            task_id, folder, ..
+        } => ev(
             "taskEnd",
             vec![("taskId", opt(task_id.as_deref())), ("folder", s(folder))],
         ),
@@ -172,7 +174,7 @@ fn auto_approve(count: usize) -> String {
 
 #[cfg(test)]
 fn task_end(task_id: Option<&str>, folder: &str) -> String {
-    line(&Event::task_end(task_id, folder))
+    line(&Event::task_end(task_id, folder, false))
 }
 
 #[cfg(test)]

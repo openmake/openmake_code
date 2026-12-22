@@ -239,6 +239,20 @@ pub fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// exec 자식의 호스트 환경 — Windows 는 cmd.exe 를 찾을 값(ComSpec·SystemRoot)이 있어야 한다. Unix 는 사용자의 셸 설정을 읽지 않게 고정한다.
+pub fn shell_env(tmp: &TmpDir) -> Vec<(String, String)> {
+    if cfg!(windows) {
+        return std::env::vars().collect();
+    }
+    [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", tmp.path.as_str()),
+        ("SHELL", "/bin/sh"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .to_vec()
+}
+
 /// `{"file": …, "content"|"contentB64"|"repeat": …}` — setup 과 요청이 아닌 단계가 같이 쓴다.
 pub fn write_file(tmp: &TmpDir, s: &Value) {
     let p = tmp.join(s["file"].as_str().unwrap());
