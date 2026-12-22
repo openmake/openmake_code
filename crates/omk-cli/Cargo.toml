@@ -26,9 +26,15 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-mu
 # 작업 시각을 이 PC 의 시간대로 보인다(Node `Date` 의 현지 시각) — std 에는 시간대가 없다. rcgen(시험)으로 lock 에 이미 있는 판이다.
 time = { version = "0.3.55", default-features = false, features = ["std", "parsing", "local-offset"] }
 
+[target.'cfg(unix)'.dependencies]
+# 질문을 띄우기 직전에 이미 친 글을 버린다(tcflush) — std 에는 없고 직접 부르면 unsafe 다. 상주 앱(omk-app-core)이 쓰는 판이다.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "termios"] }
+
 [target.'cfg(windows)'.dependencies]
 # 콘솔의 ANSI 색 해석을 켠다(SetConsoleMode) — 켜지 않으면 cmd.exe 창에 `←[36m` 글자가 그대로 보인다. Node 는 libuv 가 한다.
 anstyle-query = "1.1.5"
+# 질문을 띄우기 직전에 콘솔에 쌓인 입력을 읽어 버린다 — 비우기(FlushConsoleInputBuffer)는 안전한 함수로 내주는 곳이 마땅치 않다.
+crossterm_winapi = "0.9.1"
 
 [dev-dependencies]
 # 가짜 서버(tests/support — REST 와 브리지 소켓을 한 포트에서) — 호스트 크레이트의 시험과 같은 버전·기능.

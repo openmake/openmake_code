@@ -169,6 +169,13 @@ impl Server {
         self.result(id)
     }
 
+    /// 이미 온 결과 — 기다리지 않는다.
+    pub fn arrived(&self, id: &str) -> Option<Value> {
+        let g = self.state.0.lock().unwrap();
+        let r = g.results.iter().find(|r| r["reqId"] == id)?;
+        Some(r["result"].clone())
+    }
+
     /// 시킨 명령의 결과를 기다린다.
     pub fn result(&self, id: &str) -> Value {
         self.until("exec 결과", |s| {
@@ -437,7 +444,8 @@ impl Pc {
         Live::spawn(c)
     }
 
-    fn dress(&self, mut c: Command) -> Command {
+    /// 이 PC 의 홈·작업 폴더로, 사용자의 설정 없이.
+    pub fn dress(&self, mut c: Command) -> Command {
         c.current_dir(&self.work)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
@@ -520,12 +528,31 @@ impl Live {
         }
     }
 
-    /// 터미널에서 한 줄을 친다.
+    /// 줄바꿈 없이 끝나는 글(질문·친 글자의 메아리)이 나올 때까지 읽는다.
     #[cfg(target_os = "macos")]
-    pub fn enter(&mut self, line: &str) {
+    pub fn shown(&mut self, text: &str) {
+        let mut got = Vec::new();
+        while !got.ends_with(text.as_bytes()) {
+            let mut b = [0];
+            let n = self.lines.read(&mut b).unwrap();
+            assert!(n > 0, "'{text}' 전에 끝났다: {:?}", self.seen);
+            got.push(b[0]);
+        }
+    }
+
+    /// 터미널에서 글자를 친다.
+    #[cfg(target_os = "macos")]
+    pub fn keys(&mut self, text: &str) {
         let stdin = self.child.stdin.as_mut().unwrap();
-        stdin.write_all(format!("{line}\n").as_bytes()).unwrap();
+        stdin.write_all(text.as_bytes()).unwrap();
         stdin.flush().unwrap();
+    }
+
+    /// `question` 이 뜬 뒤에 한 줄을 친다 — 그 전에 친 글은 답이 아니다.
+    #[cfg(target_os = "macos")]
+    pub fn answer(&mut self, question: &str, line: &str) {
+        self.shown(question);
+        self.keys(&format!("{line}\n"));
     }
 
     pub fn pid(&self) -> u32 {
