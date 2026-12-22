@@ -23,6 +23,11 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 
+[target.'cfg(windows)'.dependencies]
+# 다운로드 저장의 하드링크·바꿔 치기 검사 — 링크 수·볼륨 일련번호·파일 인덱스(안정판 std 는 읽지 못한다). tauri 아래(walkdir)로
+# 이미 잠금 파일에 있던 판이다.
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 # 가짜 CDP 시나리오의 멈춘 시계(PR-1.6 D-73).
 tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }

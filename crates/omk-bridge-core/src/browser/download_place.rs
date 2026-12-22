@@ -8,7 +8,7 @@
 //! 대기 자리는 옮기기 전에 `symlink_metadata`(lstat) 한다 — 보통 파일이고 링크 수가 1 일 때만 옮긴다(심링크·폴더·하드링크면 폴더 밖
 //! 파일이 같은 inode 로 들어올 수 있다). 옮긴 뒤 대상(link)·연 핸들(복사)이 그때 본 파일(`dev`·`ino`)인지 다시 확인해 검사와 사용
 //! 사이 틈을 닫는다 — 검사한 파일이 살아 있는 동안의 바꿔 치기는 거절로 끝난다. inode 번호를 다시 쓰는 파일시스템(Linux ext4
-//! 등)에서 지우고 다시 만드는 경우는 남는 한계다(unix 가 아니면 보통 파일 검사만).
+//! 등)에서 지우고 다시 만드는 경우는 남는 한계다. Windows 의 `dev`·`ino` 는 볼륨 일련번호·파일 인덱스다(libuv 와 같다).
 
 use std::io;
 
@@ -59,28 +59,71 @@ fn two_path_error(e: &io::Error, syscall: &str, from: &str, to: &str) -> String 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StagedId(u64, u64);
 
-#[cfg(unix)]
-fn staged_id(m: &std::fs::Metadata) -> StagedId {
-    use std::os::unix::fs::MetadataExt;
-    StagedId(m.dev(), m.ino())
-}
-/// Windows — 볼륨 일련번호·파일 인덱스·링크 수는 안정판 std 로 읽을 수 없다(`MetadataExt` 의 `windows_by_handle` 가 불안정,
-/// `unsafe`·새 의존성 없이는 길이 없다). 그래서 보통 파일 검사만 한다 — Node 의 `ino`·`nlink` 로 대조하는 TS 보다 약하다.
-#[cfg(not(unix))]
-fn staged_id(_m: &std::fs::Metadata) -> StagedId {
-    StagedId(0, 0)
-}
-#[cfg(unix)]
-fn link_count(m: &std::fs::Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::nlink(m)
-}
-#[cfg(not(unix))]
-fn link_count(_m: &std::fs::Metadata) -> u64 {
-    1
+/// 파일 하나를 한 번 본 것 — 종류·권한(`meta`), 정체, 링크 수.
+struct Seen {
+    meta: std::fs::Metadata,
+    id: StagedId,
+    links: u64,
 }
 
-fn same_file(m: &std::fs::Metadata, id: StagedId) -> bool {
-    m.file_type().is_file() && staged_id(m) == id
+#[cfg(unix)]
+fn seen(meta: std::fs::Metadata) -> Seen {
+    use std::os::unix::fs::MetadataExt;
+    Seen {
+        id: StagedId(meta.dev(), meta.ino()),
+        links: meta.nlink(),
+        meta,
+    }
+}
+#[cfg(unix)]
+fn lstat(path: &str) -> io::Result<Seen> {
+    std::fs::symlink_metadata(path).map(seen)
+}
+#[cfg(unix)]
+fn fstat(file: &std::fs::File) -> io::Result<Seen> {
+    file.metadata().map(seen)
+}
+
+/// Windows — 볼륨 일련번호·파일 인덱스·링크 수는 안정판 std 로 읽을 수 없어(`windows_by_handle` 불안정) `winapi-util` 로
+/// 읽는다(`GetFileInformationByHandle`). 링크를 따라가지 않고 연 핸들 하나에서 종류까지 함께 읽는다 — 경로로 두 번 보면 그 사이에
+/// 바뀔 수 있다. 여는 방식은 std 의 `symlink_metadata` 와 같다(접근 권한 0, 폴더도 연다).
+#[cfg(windows)]
+fn lstat(path: &str) -> io::Result<Seen> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    fstat(&file)
+}
+#[cfg(windows)]
+fn fstat(file: &std::fs::File) -> io::Result<Seen> {
+    let info = winapi_util::file::information(file)?;
+    Ok(Seen {
+        meta: file.metadata()?,
+        id: StagedId(info.volume_serial_number(), info.file_index()),
+        links: info.number_of_links(),
+    })
+}
+
+fn same_file(s: &Seen, id: StagedId) -> bool {
+    s.meta.file_type().is_file() && s.id == id
+}
+
+/// 대기 자리를 비운다(TS 의 `unlink`) — 심링크는 링크만 지우고 폴더는 남긴다. Windows 의 `remove_file` 은 폴더 링크를 지우지
+/// 못하므로(libuv 의 `unlink` 는 지운다) 폴더 링크일 때만 `remove_dir` 로 링크를 지운다 — 가리키는 폴더는 그대로다.
+fn remove_staged(staged: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if std::fs::symlink_metadata(staged).is_ok_and(|m| m.file_type().is_symlink_dir()) {
+            let _ = std::fs::remove_dir(staged);
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(staged);
 }
 
 /// 연 대기 파일이 검사한 파일이면 그 핸들에서 배타적으로 만든 대상으로 복사한다 — 대상이 이미 있으면 `Ok(false)`. 도중에
@@ -89,10 +132,8 @@ fn copy_exclusive(staged: &str, dest: &str, id: StagedId) -> Result<bool, String
     use std::io::{Read, Write};
     let mut from =
         std::fs::File::open(staged).map_err(|e| node_error::format(&e, "open", Some(staged)))?;
-    let meta = from
-        .metadata()
-        .map_err(|e| node_error::format(&e, "fstat", None))?;
-    if !same_file(&meta, id) {
+    let opened = fstat(&from).map_err(|e| node_error::format(&e, "fstat", None))?;
+    if !same_file(&opened, id) {
         return Err(NOT_PLAIN.to_owned());
     }
     let mut to = match std::fs::OpenOptions::new()
@@ -111,7 +152,7 @@ fn copy_exclusive(staged: &str, dest: &str, id: StagedId) -> Result<bool, String
             .map_err(|e| node_error::format(&e, "read", None))?;
         if n == 0 {
             return to
-                .set_permissions(meta.permissions())
+                .set_permissions(opened.meta.permissions())
                 .map_err(|e| node_error::format(&e, "fchmod", None));
         }
         to.write_all(buf.get(..n).unwrap_or_default())
@@ -143,8 +184,7 @@ fn move_exclusive(
         }
         return copy_exclusive(staged, dest, id);
     }
-    let placed =
-        std::fs::symlink_metadata(dest).map_err(|e| node_error::format(&e, "lstat", Some(dest)))?;
+    let placed = lstat(dest).map_err(|e| node_error::format(&e, "lstat", Some(dest)))?;
     if !same_file(&placed, id) {
         let _ = std::fs::remove_file(dest);
         return Err(NOT_PLAIN.to_owned());
@@ -160,12 +200,12 @@ fn place_with(
     link: &dyn Fn(&str, &str) -> io::Result<()>,
 ) -> Result<String, PlaceError> {
     let name = download_name(suggested);
-    let st = std::fs::symlink_metadata(staged)
+    let st = lstat(staged)
         .map_err(|e| PlaceError::Failed(node_error::format(&e, "lstat", Some(staged))))?;
-    if !st.file_type().is_file() || link_count(&st) != 1 {
+    if !st.meta.file_type().is_file() || st.links != 1 {
         return Err(PlaceError::Failed(NOT_PLAIN.to_owned()));
     }
-    let id = staged_id(&st);
+    let id = st.id;
     for n in 0..BROWSER_DOWNLOAD_NAME_TRIES {
         let rel = candidate(name, n);
         let abs = scope::safe_from(base, Some(&rel))
@@ -190,7 +230,7 @@ pub fn place_download(
     let out = place_with(base, guard, suggested, staged, &|a, b| {
         std::fs::hard_link(a, b)
     });
-    let _ = std::fs::remove_file(staged);
+    remove_staged(staged);
     out
 }
 
