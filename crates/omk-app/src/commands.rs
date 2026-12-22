@@ -61,6 +61,8 @@ pub async fn dialog_current(
     }
     let id = v.as_ref().map_or(0, |v| v.id);
     app.on_screen.store(id, Ordering::SeqCst);
+    #[cfg(feature = "smoke")]
+    println!("dialog view={id}");
     Ok(v)
 }
 

@@ -26,6 +26,8 @@ const SHOTS = shotsAt > 0 ? process.argv[shotsAt + 1] : null;
 const KEY = 'omk_live_smoke_key';
 const RLO = String.fromCodePoint(0x202e);
 const LIMIT_MS = 20000;
+/** 웹뷰의 첫 기동. 새 Windows 러너에서는 보통 6~12초지만 열에 하나쯤 18~34초가 걸렸다 — 창은 늦게라도 뜨고 물음은 그대로다. */
+const FIRST_WINDOW_MS = 60000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // 릴리스 검사가 이 글로 연기 시험 빌드를 가려낸다 — 켠 빌드에 없으면 그 검사가 헛것이다.
 assert.ok(fs.readFileSync(EXE).includes(SMOKE_MARK), 'smoke 기능을 켜고 빌드한다');
@@ -74,13 +76,14 @@ async function fakeServer() {
   s.url = `http://127.0.0.1:${app.address().port}`;
   let seq = 0;
   /** 서버가 기기에 시키는 일 하나 — 결과를 기다린다. */
-  s.exec = async (folder, m) => {
+  s.exec = (folder, m) => {
     const reqId = `s-${++seq}`;
     s.sockets.get(folder).send(JSON.stringify({ type: 'bridge_exec', reqId, ...m }));
     // 화면을 기다리는 쪽이 먼저 실패하게 더 길게 기다린다.
-    const done = until(`결과 ${reqId}`, () => s.frames.find((f) => f.type === 'bridge_result' && f.reqId === reqId), 3 * LIMIT_MS);
+    const done = until(`결과 ${reqId}`, () => s.frames.find((f) => f.type === 'bridge_result' && f.reqId === reqId), FIRST_WINDOW_MS + 2 * LIMIT_MS).then((f) => f.result);
+    // 앞 단계가 먼저 실패하면 아무도 기다리지 않는다 — 돌려주는 바로 그 약속에 달아야 시험이 여기서 죽지 않고 앱 출력을 찍는다.
     done.catch(() => {});
-    return (await done).result;
+    return done;
   };
   s.notice = (folder, m) => s.sockets.get(folder).send(JSON.stringify({ type: 'bridge_notice', ...m }));
   s.close = () => { for (const ws of wss.clients) ws.terminate(); app.close(); };
@@ -103,33 +106,41 @@ function launch(home, env) {
     env: { ...process.env, OMK_COMPANION_ISOLATED_HOME: home, ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  const a = { child, menu: '', out: '', code: undefined };
+  // blind: 창을 읽지 못한 까닭별 횟수 — none 창 없음, failed 물음을 못 보냄, silent 창은 있는데 제때 답이 없음.
+  const a = { child, menu: '', out: '', log: [], blind: {}, code: undefined };
   const waiting = new Map();
   let seq = 0;
+  const born = Date.now();
+  const note = (l) => { a.out += `${l}\n`; if (!l.startsWith('eval ')) a.log.push(`+${((Date.now() - born) / 1000).toFixed(1)}s ${l.slice(0, 400)}`); };
   child.on('exit', (code, signal) => { a.code = code ?? signal; });
-  child.stderr.on('data', (d) => { a.out += d; });
+  readline.createInterface({ input: child.stderr }).on('line', (l) => note(`[stderr] ${l}`));
   readline.createInterface({ input: child.stdout }).on('line', (l) => {
-    a.out += `${l}\n`;
+    note(l);
     if (l.startsWith('menu ')) a.menu = l;
     const m = /^eval (\d+) (.*)$/.exec(l);
     if (m) { waiting.get(Number(m[1]))?.(m[2]); waiting.delete(Number(m[1])); }
   });
   const say = (l) => child.stdin.write(`${l}\n`);
   a.pick = (p) => say(`pick ${JSON.stringify(p)}`);
+  a.state = () => say('state');
   /** 창에서 식을 하나 돌린다. 창이 없으면 null. 페이지가 바뀌는 순간의 물음은 답이 사라지므로 되풀이해 묻는 쪽은 짧게 기다린다. */
   a.eval = async (label, js, ms = 5000) => {
     const id = ++seq;
     const got = new Promise((resolve) => { waiting.set(id, resolve); });
     say(`eval ${id} ${label} ${js}`);
-    const r = await Promise.race([got, sleep(ms).then(() => 'null')]);
+    const r = await Promise.race([got, sleep(ms).then(() => 'silent')]);
+    if (['none', 'failed', 'silent'].includes(r)) {
+      a.blind[r] = (a.blind[r] ?? 0) + 1;
+      return null;
+    }
     const v = r === '' ? null : JSON.parse(r);
     return typeof v === 'string' && /^[[{"]/.test(v) ? JSON.parse(v) : v;
   };
   /** 창이 그 글을 보일 때까지. */
-  a.sees = (label, text) => until(`${label} 창의 "${text}"`, async () => {
+  a.sees = (label, text, ms) => until(`${label} 창의 "${text}"`, async () => {
     const t = await a.eval(label, 'document.body ? document.body.innerText : ""', 1000);
     return typeof t === 'string' && t.includes(text) ? t : null;
-  });
+  }, ms);
   a.click = (label, text) => a.eval(label, `(() => { const b = [...document.querySelectorAll("button")].find((b) => b.textContent === ${JSON.stringify(text)}); if (!b || b.disabled) return false; b.click(); return true; })()`);
   /** 그 창에서 명령을 직접 부른다 — 화면을 거치지 않은 부름. */
   a.invoke = async (label, command, args = {}) => {
@@ -154,6 +165,7 @@ for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly], 0) as! [[String: Any]
 }
 
 const passed = [];
+let onFirstFail = null;
 const failed = [];
 /** 실패해도 다음 단계로 간다 — 한 번 돌려 다 본다(뒤 단계는 앞의 실패에 딸려 실패할 수 있다). */
 async function step(name, f) {
@@ -165,7 +177,20 @@ async function step(name, f) {
   } catch (e) {
     failed.push(name);
     console.log(`실패 ${name} (${Date.now() - t}ms)\n${e.stack ?? e}`);
+    if (failed.length === 1) await onFirstFail?.();
   }
+}
+
+/** 실패한 자리의 모습 — 요청이 앱에 갔는지, 창이 떴는지, 떴는데 못 읽는지, 주 스레드가 도는지. */
+async function diagnose(app, server) {
+  app.state();
+  await sleep(1500);
+  console.log(`--- 진단: 앱 ${app.code === undefined ? '살아 있음' : `끝남(${app.code})`} · 읽지 못한 까닭 ${JSON.stringify(app.blind)}`);
+  console.log(`서버가 받은 것: ${server.frames.slice(-8).map((f) => [f.type, f.reqId, f.kind].filter(Boolean).join(' ')).join(' | ')}`);
+  console.log(app.log.slice(-25).join('\n'));
+  if (!WIN) return;
+  const list = 'Get-CimInstance Win32_Process -Filter "Name=\'omk-app.exe\' or Name=\'msedgewebview2.exe\'" | ForEach-Object { "$($_.ProcessId) <- $($_.ParentProcessId) $($_.Name) $(if ($_.CommandLine -match \'--type=(\\S+)\') { $Matches[1] })" }';
+  try { console.log(execFileSync('powershell', ['-NoProfile', '-Command', list], { encoding: 'utf8', timeout: 20000 })); } catch (e) { console.log(`프로세스 목록 실패: ${e.message}`); }
 }
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -190,6 +215,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     execFileSync('/usr/bin/defaults', ['write', 'cc.openmake.code.isolated', 'lastFolders', '-array', '-string', folder]);
   }
   const app = launch(home, { OMK_COMPANION_API_KEY: KEY });
+  onFirstFail = () => diagnose(app, server);
   let ok = false;
   try {
     await step('저장된 주소·폴더로 연결하고 메뉴에 보인다', async () => {
@@ -204,7 +230,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     let run;
     await step('명령 확인 창 — 숨은 글자를 보이고, 너무 이른 허용과 남의 번호를 받지 않는다', async () => {
       run = server.exec(name, { kind: 'exec', command: hidden, taskId: 'smoke-task-000001' });
-      const text = await app.sees('dialog', 'smoke-out');
+      const text = await app.sees('dialog', 'smoke-out', FIRST_WINDOW_MS);
       assert.ok(!text.includes(RLO), '방향 바꿈 문자가 그대로 보인다');
       assert.equal(await app.eval('dialog', 'document.querySelectorAll("b, img").length'), 0, 'HTML 로 해석됐다');
       assert.equal(await app.eval('dialog', 'document.activeElement === [...document.querySelectorAll("footer button")].at(-1)'), true, '기본은 거부');
@@ -213,7 +239,8 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       assert.deepEqual(await app.invoke('dialog', 'dialog_answer', { id: 1, button: 'constructor' }), { ok: false });
     });
     await step('허용하면 실행되고 창이 닫힌다', async () => {
-      const label = await app.eval('dialog', 'document.querySelector("footer button").textContent');
+      // 창이 아직 없으면 null 이다 — 그 글로 단추를 찾으면 창이 떠도 끝까지 못 찾는다.
+      const label = await until('단추의 글', () => app.eval('dialog', 'document.querySelector("footer button")?.textContent', 1000));
       await until('허용 단추', () => app.click('dialog', label));
       const r = await run;
       assert.equal(r.exitCode, 0);
@@ -378,7 +405,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     });
     ok = failed.length === 0;
   } finally {
-    if (!ok) console.log(`--- 앱 출력 끝부분\n${app.out.slice(-3000)}`);
+    if (!ok) console.log(`--- 앱 출력 끝부분\n${app.log.slice(-40).join('\n')}`);
     if (app.code === undefined) app.child.kill('SIGKILL');
     server.close();
     if (!WIN) {

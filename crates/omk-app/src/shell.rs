@@ -132,6 +132,8 @@ impl Shell for TrayShell {
     }
 
     fn dialog(&self, open: bool) {
+        #[cfg(feature = "smoke")]
+        println!("dialog open={open}");
         if !open {
             self.close_dialog();
             return;
@@ -144,6 +146,8 @@ impl Shell for TrayShell {
             size: (560.0, 420.0),
             min: (420.0, 240.0),
         });
+        #[cfg(feature = "smoke")]
+        println!("dialog made={:?}", made.as_ref().map(Option::is_some));
         match made {
             // `on_screen` 은 화면이 다음 것을 가져갈 때까지 앞 창의 번호다 — 그 사이의 닫기는 앞 창을 닫던 손이라 버려진다.
             Ok(None) => report("dialog", self.app.emit_to(DIALOG, "dialog", ())),
