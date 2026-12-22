@@ -176,3 +176,12 @@ jobs:
           cargo clippy --locked -p omk-app --features smoke -- -D warnings
           cargo build --locked -p omk-app --features smoke
           node tools/app-smoke/smoke.cjs target/debug/omk-app.exe
+
+      # 설치 프로그램은 Windows 에서만 만들어진다 — 설정(언어·자원·이름)이 깨졌는지 여기서 안다. 게시용이 아니다(디버그, 서명 없음).
+      - name: Bundle (NSIS)
+        if: ${{ !cancelled() }}
+        run: |
+          cd crates/omk-app
+          npm ci --ignore-scripts
+          npx tauri build --debug --bundles nsis --ci -- --locked
+          ls -l ../../target/debug/bundle/nsis

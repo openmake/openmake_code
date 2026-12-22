@@ -17,7 +17,7 @@
   | 확인 | `dialog_current`·`dialog_answer` |
   | 작업 | `tasks_view`·`tasks_refresh`·`tasks_select`·`tasks_open_web`·`tasks_open_settings` |
 
-- 받은 글은 글자로만 넣는다(`textContent`). CSP 는 `default-src 'none'` 에서 시작한다.
+- 받은 글은 글자로만 넣는다(`textContent`). CSP 는 `default-src 'none'` 에서 시작하고, `sandbox` 로 팝업·내려받기도 막는다.
 - 저장된 API 키는 화면으로 가지 않는다 — 있는지만 알린다.
 - 창은 부를 때 만들고 닫으면 없앤다. 쉬는 동안 웹뷰 프로세스가 없다.
 

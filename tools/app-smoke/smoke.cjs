@@ -150,11 +150,18 @@ for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly], 0) as! [[String: Any]
 }
 
 const passed = [];
+const failed = [];
+/** 실패해도 다음 단계로 간다 — 한 번 돌려 다 본다(뒤 단계는 앞의 실패에 딸려 실패할 수 있다). */
 async function step(name, f) {
   const t = Date.now();
-  await f();
-  passed.push(name);
-  console.log(`ok ${name} (${Date.now() - t}ms)`);
+  try {
+    await f();
+    passed.push(name);
+    console.log(`ok ${name} (${Date.now() - t}ms)`);
+  } catch (e) {
+    failed.push(name);
+    console.log(`실패 ${name} (${Date.now() - t}ms)\n${e.stack ?? e}`);
+  }
 }
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -276,10 +283,12 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       }
     });
     await step('화면은 밖으로 나가지 못한다', async () => {
-      await app.eval('settings', '(fetch("' + server.url + '/smoke-fetch").catch(() => 0), location.href = "' + server.url + '/smoke-nav", window.open("' + server.url + '/smoke-open"), 1)');
-      await sleep(700);
+      for (const js of ['fetch("URL/smoke-fetch").catch(() => 0)', 'window.open("URL/smoke-open")', 'location.href = "URL/smoke-nav"']) {
+        await app.eval('settings', `(${js.replace('URL', server.url)}, 1)`);
+        await sleep(400);
+      }
       assert.ok(await app.eval('settings', 'document.querySelector("#server") !== null'), '설정 화면이 바뀌었다');
-      assert.ok(!server.calls.some((c) => c.path.startsWith('/smoke-')), '화면이 서버에 직접 붙었다');
+      assert.deepEqual(server.calls.map((c) => c.path).filter((p) => p.startsWith('/smoke-')), [], '화면이 서버에 직접 붙었다');
     });
     await step('브라우저를 켜면 다시 붙고, 제어권 항목이 생긴다', async () => {
       const n = server.hellos.length;
@@ -345,7 +354,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       assert.ok(!app.out.includes(KEY), '출력에 키가 있다');
       assert.ok(!app.out.includes('panic'), app.out);
     });
-    ok = true;
+    ok = failed.length === 0;
   } finally {
     if (!ok) console.log(`--- 앱 출력 끝부분\n${app.out.slice(-3000)}`);
     if (app.code === undefined) app.child.kill('SIGKILL');
@@ -356,6 +365,6 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     await until('앱이 사라짐', () => !alive(app.child.pid), 5000).catch(() => {});
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
-  console.log(`통과 ${passed.length}`);
-  process.exit(0);
+  console.log(`통과 ${passed.length} · 실패 ${failed.length}`);
+  process.exit(ok ? 0 : 1);
 })().catch((e) => { console.error(e); process.exit(1); });

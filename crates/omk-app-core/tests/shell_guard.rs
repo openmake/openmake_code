@@ -115,6 +115,11 @@ fn pages_load_nothing_from_outside_and_cannot_run_inline_code() {
     assert_eq!(csp["default-src"], "'none'");
     assert_eq!(csp["script-src"], "'self'");
     assert_eq!(csp["connect-src"], "ipc: http://ipc.localhost");
+    // 팝업·바깥 이동·내려받기를 열지 않는다. WebView2 는 새 창을 거절해도 그 주소의 요청이 먼저 나갈 수 있어 화면 안에서 막는다.
+    assert_eq!(
+        csp["sandbox"],
+        "allow-scripts allow-same-origin allow-forms"
+    );
     assert_eq!(
         sec["capabilities"],
         serde_json::json!(["settings", "dialog", "tasks"])
