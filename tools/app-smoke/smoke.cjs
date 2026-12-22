@@ -180,16 +180,22 @@ async function step(name, f) {
   }
 }
 
+async function tmpProbe(app, mode) { // 임시
+  const run = require('node:util').promisify(require('node:child_process').execFile);
+  try { return (await run('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'tmp-fail.ps1'), String(app.child.pid), process.env.OMK_TMP_OUT, process.env.OMK_TMP_TAG, mode], { timeout: 180000 })).stdout; } catch (e) { return `임시 진단 실패: ${e.message}`; }
+}
+
 /** 실패한 자리의 모습 — 요청이 앱에 갔는지, 창이 떴는지, 떴는데 못 읽는지, 주 스레드가 도는지. */
 async function diagnose(app, server) {
-  if (process.env.OMK_TMP_OUT) { // 임시: 멈춘 그대로 스택을 뜨고, 빈 메시지 하나만 보내 풀리는지 본다
-    const run = require('node:util').promisify(require('node:child_process').execFile);
-    try { console.log((await run('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'tmp-fail.ps1'), String(app.child.pid), process.env.OMK_TMP_OUT, process.env.OMK_TMP_TAG], { timeout: 180000 })).stdout); } catch (e) { console.log(`임시 진단 실패: ${e.message}`); }
-    await sleep(5000);
-    app.log.push('---- 스택을 뜨고 5초 뒤 (아직 아무것도 보내지 않음)');
+  if (process.env.OMK_TMP_OUT) { // 임시: 멈춘 그대로 덤프를 뜨고, 저절로 풀리는지 40초 더 본 뒤, 빈 메시지 하나를 보낸다
+    console.log(await tmpProbe(app, 'fail'));
+    const seen = () => app.log.some((l) => l.includes('dialog made'));
+    for (let i = 0; i < 40 && !seen(); i++) await sleep(1000);
+    app.log.push(`---- 보내기 전: 창 ${seen() ? '저절로 만들어짐' : '아직 없음'}`);
     app.child.stdin.write('poke\n');
-    await sleep(8000);
-    app.log.push('---- 빈 메시지를 보내고 8초 뒤');
+    await sleep(15000);
+    app.log.push('---- 빈 메시지를 보내고 15초 뒤');
+    console.log(await tmpProbe(app, 'end'));
   }
   app.state();
   await sleep(1500);
@@ -239,6 +245,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     await step('명령 확인 창 — 숨은 글자를 보이고, 너무 이른 허용과 남의 번호를 받지 않는다', async () => {
       run = server.exec(name, { kind: 'exec', command: hidden, taskId: 'smoke-task-000001' });
       const text = await app.sees('dialog', 'smoke-out');
+      if (process.env.OMK_TMP_OUT) console.log(await tmpProbe(app, 'pass')); // 임시
       assert.ok(!text.includes(RLO), '방향 바꿈 문자가 그대로 보인다');
       assert.equal(await app.eval('dialog', 'document.querySelectorAll("b, img").length'), 0, 'HTML 로 해석됐다');
       assert.equal(await app.eval('dialog', 'document.activeElement === [...document.querySelectorAll("footer button")].at(-1)'), true, '기본은 거부');

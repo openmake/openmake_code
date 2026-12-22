@@ -12,31 +12,38 @@ defaults:
   run:
     shell: bash
 jobs:
-  build:
+  short:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: never
-      CARGO_TARGET_DIR: D:\t
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
     steps:
       - run: git config --global core.autocrlf false && git config --global core.eol lf
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - run: rustup toolchain install && (cd tools/helper-harness && npm ci --ignore-scripts)
-      - run: |
-          mkdir -p out/inst
-          cargo fetch --locked
-          python tools/app-smoke/tmp-instrument.py 'D:\p'
+      - run: rustup toolchain install && (cd tools/helper-harness && npm ci --ignore-scripts) && cargo fetch --locked && python tools/app-smoke/tmp-instrument.py 'D:\p' && mkdir -p fail
+      - name: build and smoke at once
+        if: ${{ !cancelled() }}
+        env:
+          OMK_TMP_STEPS: 3
+          OMK_TMP_OUT: ${{ github.workspace }}\fail
+          OMK_TMP_TAG: short-${{ matrix.n }}
+        run: |
           cargo build -p omk-app --features smoke --config 'patch.crates-io.webview2-com.path="D:/p/webview2-com"' --config 'patch.crates-io.wry.path="D:/p/wry"'
-          cp /d/t/debug/omk-app.exe /d/t/debug/omk_app.pdb out/inst/
-          cp -r tools Cargo.toml out/
-          ls -l out/*
+          node tools/app-smoke/smoke.cjs target/debug/omk-app.exe > log.txt 2>&1 && r=PASS || r=FAIL
+          echo "RESULT $r short-${{ matrix.n }} $(date +%T) $(grep -o '확인 창.*ms)' log.txt | grep -o '([0-9]*ms)' | head -1)"
+          cat log.txt; cp log.txt fail/log.txt
+      - if: ${{ always() }}
+        shell: pwsh
+        run: tools/app-smoke/tmp-dumps.ps1 "$env:GITHUB_WORKSPACE\fail" "$env:GITHUB_WORKSPACE\target\debug"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
         with:
-          name: app
-          path: out
-          compression-level: 1
+          name: short-${{ matrix.n }}
+          path: fail
           retention-days: 3
   full:
     runs-on: windows-latest
@@ -46,58 +53,35 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - run: git config --global core.autocrlf false && git config --global core.eol lf
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
+      - run: rustup toolchain install && (cd tools/helper-harness && npm ci --ignore-scripts) && cargo fetch --locked && python tools/app-smoke/tmp-instrument.py 'D:\p' && mkdir -p fail
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked --no-fail-fast
       - if: ${{ !cancelled() }}
         run: |
-          (cd tools/helper-harness && npm ci --ignore-scripts)
           cargo build --locked -p omk-helper
           node tools/helper-harness/harness.cjs --helper target/debug/omk-helper.exe
-      - if: ${{ !cancelled() }}
-        run: |
           cargo clippy --locked -p omk-app --features smoke -- -D warnings
-          cargo build --locked -p omk-app --features smoke
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: app
-          path: app
-      - name: loop
+      - name: build and smoke at once
         if: ${{ !cancelled() }}
         env:
           OMK_TMP_STEPS: 3
           OMK_TMP_OUT: ${{ github.workspace }}\fail
-          SMOKE: tools/app-smoke/smoke.cjs
+          OMK_TMP_TAG: full-${{ matrix.n }}
         run: |
-          mkdir -p fail
-          versions() { echo "WV2 $(date +%T) $(ls "/c/Program Files (x86)/Microsoft/EdgeWebView/Application" | tr '\n' ' ') | $(tasklist //FI "IMAGENAME eq MicrosoftEdgeUpdate.exe" //NH | grep -c EdgeUpdate) updaters | $(tasklist //NH | grep -i -E 'setup.exe|MicrosoftEdge_|MicrosoftEdgeWebview' | tr '\n' ' ')"; }
-          one() { # 실행 파일 이름표
-            taskkill //F //IM msedgewebview2.exe > /dev/null 2>&1 || true
-            sleep 1; rm -rf "$LOCALAPPDATA/cc.openmake.code" || true
-            export OMK_TMP_TAG=$2
-            node "$SMOKE" $1 > log.txt 2>&1 && r=PASS || r=FAIL
-            echo "RESULT $r $2 $(date +%T) $(grep -o '확인 창.*ms)' log.txt | grep -o '([0-9]*ms)' | head -1)"
-            [ $r = PASS ] && grep -a 'WV ' log.txt || true
-            if [ $r = FAIL ]; then cat log.txt; cp log.txt fail/$2.log; fi
-          }
-          versions
-          for i in 1 2 3 4 5; do
-            [ $i = 3 ] && for k in 1 2 3 4 5 6; do (timeout 60 sh -c 'while :; do :; done' &) ; done
-            one app/inst/omk-app.exe n${{ matrix.n }}-i$i-inst
-          done
+          cargo build -p omk-app --features smoke --config 'patch.crates-io.webview2-com.path="D:/p/webview2-com"' --config 'patch.crates-io.wry.path="D:/p/wry"'
+          node tools/app-smoke/smoke.cjs target/debug/omk-app.exe > log.txt 2>&1 && r=PASS || r=FAIL
+          echo "RESULT $r full-${{ matrix.n }} $(date +%T) $(grep -o '확인 창.*ms)' log.txt | grep -o '([0-9]*ms)' | head -1)"
+          cat log.txt; cp log.txt fail/log.txt
       - if: ${{ always() }}
-        run: |
-          cp "/c/ProgramData/Microsoft/EdgeUpdate/Log/MicrosoftEdgeUpdate.log" fail/ || true
-          grep -a -i -E "install|update.*(158|159)|version" fail/MicrosoftEdgeUpdate.log | tail -40 || true
+        shell: pwsh
+        run: tools/app-smoke/tmp-dumps.ps1 "$env:GITHUB_WORKSPACE\fail" "$env:GITHUB_WORKSPACE\target\debug"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
           name: full-${{ matrix.n }}
           path: fail
-          if-no-files-found: ignore
           retention-days: 3
