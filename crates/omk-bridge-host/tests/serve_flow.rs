@@ -274,6 +274,65 @@ fn a_command_allowed_too_late_does_not_run_and_is_told() {
     assert_eq!(h.join(), 0);
 }
 
+/// 서버는 실행 중인 작업을 취소하면 `task_end` 를 바로 한 번, 정리가 끝난 뒤 또 한 번 보낸다. 확인 창이 떠 있어도 둘 다 바로 처리하고,
+/// 둘째는 되풀이로 표시한다. 같은 작업을 다시 시작해 끝내면 새 종료다.
+#[test]
+fn a_task_that_ends_twice_is_ended_once() {
+    let server = Server::start();
+    let home = TmpDir::new();
+    let root = home.dir("twice-root");
+    let h = Running::start(&server.url(), &home.home());
+    h.send(Command::Auth(KEY.into()));
+    h.send(Command::Connect(root.clone()));
+    h.wait("connected", |e| {
+        matches!(e, Event::Status { folder: Some(f), code, .. } if *f == root && code == "connected")
+    });
+    let dev = server.hellos()[0].frame["deviceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ask = |id: u64| {
+        let m = json!({"kind": "exec", "command": "echo x> twice.txt", "taskId": "task-twice"});
+        let run = server.exec_start(&dev, m);
+        h.wait(
+            "confirm",
+            |e| matches!(e, Event::Confirm { id: i, .. } if *i == id),
+        );
+        run
+    };
+    let answer = |id: u64, answer: ConfirmAnswer| h.send(Command::Confirm { id, answer });
+    let end = || {
+        let got = server.exec(&dev, json!({"kind": "task_end", "taskId": "task-twice"}));
+        assert_eq!((&got["ok"], &got["error"]), (&json!(true), &json!(null)));
+    };
+    let ends = || -> Vec<bool> {
+        let of = |e: &Event| match e {
+            Event::TaskEnd { repeated, .. } => Some(*repeated),
+            _ => None,
+        };
+        h.events().iter().filter_map(of).collect()
+    };
+
+    // 정리는 기다리던 명령의 응답을 받은 뒤에 온다.
+    let run = ask(1);
+    end();
+    answer(1, ConfirmAnswer::Yes);
+    assert_eq!(server.result(&run)["rejected"], "expired");
+    end();
+    assert_eq!(ends(), [false, true]);
+
+    // 바로 다시 시작해 끝내기를 두 번 — 새 명령이 왔으므로 매번 새 종료다.
+    for id in [2, 3] {
+        let run = ask(id);
+        answer(id, ConfirmAnswer::No);
+        assert_eq!(server.result(&run)["exitCode"], 126);
+        end();
+    }
+    assert_eq!(ends(), [false, true, false, false]);
+    assert!(h.tx.send(Input::End));
+    assert_eq!(h.join(), 0);
+}
+
 #[cfg(unix)]
 const SIG_CHILD: &str = "OMK_HOST_SIG_CHILD";
 

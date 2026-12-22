@@ -70,7 +70,7 @@ impl CliBridge {
             let tty = Arc::clone(&tty);
             Box::pin(async move { confirm::ask(&tty, req, bulk).await })
         });
-        let core = host.build_core(folder, ask, Box::new(|| {}), Box::new(|_| {}))?;
+        let core = host.build_core(folder, ask, Box::new(|| {}), Box::new(|_, _| {}))?;
         let core = Arc::new(core.on_exec_abandoned(Box::new(confirm::abandoned)));
         let auth = format!("Bearer {}", cfg.api_key);
         let mut o = ConnectionOptions::new(

@@ -313,6 +313,21 @@ fn an_allowed_but_abandoned_command_is_told_once() {
     }
 }
 
+/// 취소한 작업은 서버가 두 번 끝낸다 — 둘째는 성공으로 답하고 아무것도 바꾸지 않는다(회수할 일괄 승인도, 변화 알림도 없다).
+#[test]
+fn a_second_task_end_changes_nothing() {
+    let f = fixture(true);
+    runtime().block_on(async {
+        f.ask(&exec(Some(TASK)), ConfirmAnswer::All, async |_| {})
+            .await;
+        assert_eq!(f.bulk(), (1, 1));
+        end(&f.core, Some(TASK)).await;
+        assert_eq!(f.bulk(), (0, 2));
+        end(&f.core, Some(TASK)).await;
+        assert_eq!(f.bulk(), (0, 2));
+    });
+}
+
 /// 묻지 않고 지나간 요청, 거부, 금지 명령, 허용한 뒤 취소되지 않은 요청은 알리지 않는다.
 #[test]
 fn nothing_is_told_otherwise() {

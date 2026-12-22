@@ -35,8 +35,9 @@ use crate::worktree;
 #[path = "core_browser.rs"]
 mod browser_kind;
 
-/// `task_end` 때 부르는 호스트 정리 훅(데스크톱 = 브라우저 패널 닫기).
-pub type TaskEndHook = Box<dyn Fn(Option<&str>) + Send + Sync>;
+/// `task_end` 때 부르는 호스트 정리 훅(데스크톱 = 브라우저 패널 닫기) — 작업 번호, 앞서 온 종료의 되풀이인가(취소한 작업은 서버가 두 번
+/// 끝낸다).
+pub type TaskEndHook = Box<dyn Fn(Option<&str>, bool) + Send + Sync>;
 
 pub struct BridgeCoreOptions {
     /// 연결 폴더 — 코어가 realpath 로 확정한다.
@@ -308,7 +309,7 @@ impl BridgeCore {
             Kind::TaskEnd => {
                 // 호스트 정리를 먼저, 그다음 그 작업의 일괄 승인 회수, 그 작업의 브라우저 탭 닫기(기다리지 않는다 — TS 순서 그대로).
                 if let Some(hook) = &self.on_task_end {
-                    hook(m.task_id.as_deref());
+                    hook(m.task_id.as_deref(), ticket.repeated);
                 }
                 // 확인을 기다리던 이 작업의 exec 를 취소한다 — 일괄 승인 회수보다 먼저여야 늦은 'all' 이 회수 뒤에 등록되지 않는다.
                 ticket.end_task();
@@ -473,7 +474,8 @@ mod tests {
     fn task_end_calls_host_hook_with_task_id() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let hook = Box::new(move |t: Option<&str>| sink.lock().unwrap().push(t.map(str::to_owned)));
+        let hook =
+            Box::new(move |t: Option<&str>, _| sink.lock().unwrap().push(t.map(str::to_owned)));
         let c = core(Some(hook));
         assert_eq!(
             run(&c, json!({"kind": "task_end", "taskId": "t-1"})),

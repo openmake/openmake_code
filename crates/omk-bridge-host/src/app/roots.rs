@@ -243,8 +243,8 @@ impl App {
             let _ = tx.send(Msg::AutoApproveChanged);
         });
         let (emit, folder) = (self.emit.clone(), real.to_owned());
-        let on_task_end = Box::new(move |task: Option<&str>| {
-            emit.emit(Event::task_end(task, &folder));
+        let on_task_end = Box::new(move |task: Option<&str>, repeated| {
+            emit.emit(Event::task_end(task, &folder, repeated));
         });
         let emit = self.emit.clone();
         let core = self

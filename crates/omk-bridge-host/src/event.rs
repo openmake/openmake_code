@@ -47,6 +47,8 @@ pub enum Event {
     TaskEnd {
         task_id: Option<String>,
         folder: String,
+        /// 이미 알린 종료가 되풀이됐다 — 앱만 본다(헬퍼·FFI 의 이벤트에는 싣지 않는다).
+        repeated: bool,
     },
     /// 승인 대기 알림 — `question` 이 있으면 사람의 답을 기다리는 질문(값이 없으면 줄에 키 자체가 없다, 2026-12-20 추가).
     ApprovalPending {
@@ -136,10 +138,11 @@ impl Event {
         Event::AutoApprove { count }
     }
 
-    pub fn task_end(task_id: Option<&str>, folder: &str) -> Event {
+    pub fn task_end(task_id: Option<&str>, folder: &str, repeated: bool) -> Event {
         Event::TaskEnd {
             task_id: task_id.map(str::to_owned),
             folder: folder.to_owned(),
+            repeated,
         }
     }
 

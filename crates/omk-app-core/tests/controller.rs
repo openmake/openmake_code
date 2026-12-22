@@ -523,7 +523,7 @@ fn quitting_waits_for_the_host() {
 fn notices_and_the_task_window_follow_the_events() {
     let a = App::up();
     a.fake
-        .emit(1, HostMsg::Event(Event::task_end(Some("t9"), "/w")));
+        .emit(1, HostMsg::Event(Event::task_end(Some("t9"), "/w", false)));
     a.fake.wait("unnotify approval-t9");
     a.handle.tasks_visible(true);
     a.fake.wait("load http://a:1 List { session: 1 }");

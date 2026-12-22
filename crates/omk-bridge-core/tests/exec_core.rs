@@ -215,7 +215,7 @@ fn task_end_calls_host_hook_before_revoking() {
     let cell: Arc<OnceLock<Weak<BridgeCore>>> = Arc::new(OnceLock::new());
     let at_hook = Arc::new(Mutex::new(Vec::new()));
     let (c2, s2) = (Arc::clone(&cell), Arc::clone(&at_hook));
-    let hook: TaskEndHook = Box::new(move |t| {
+    let hook: TaskEndHook = Box::new(move |t, _| {
         let n = c2
             .get()
             .and_then(Weak::upgrade)

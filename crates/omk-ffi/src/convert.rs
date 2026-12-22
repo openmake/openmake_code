@@ -44,7 +44,9 @@ pub(crate) fn event(e: Event) -> HostEvent {
         Event::AutoApprove { count } => HostEvent::AutoApprove {
             count: u64::try_from(count).unwrap_or(u64::MAX),
         },
-        Event::TaskEnd { task_id, folder } => HostEvent::TaskEnd { task_id, folder },
+        Event::TaskEnd {
+            task_id, folder, ..
+        } => HostEvent::TaskEnd { task_id, folder },
         Event::ApprovalPending {
             task_id,
             tool_name,
@@ -168,14 +170,14 @@ mod tests {
             ),
             (Event::auto_approve(3), HostEvent::AutoApprove { count: 3 }),
             (
-                Event::task_end(None, "/r"),
+                Event::task_end(None, "/r", false),
                 HostEvent::TaskEnd {
                     task_id: None,
                     folder: "/r".into(),
                 },
             ),
             (
-                Event::task_end(Some("t1"), "/r"),
+                Event::task_end(Some("t1"), "/r", false),
                 HostEvent::TaskEnd {
                     task_id: Some("t1".into()),
                     folder: "/r".into(),

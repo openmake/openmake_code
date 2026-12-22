@@ -546,14 +546,19 @@ impl Model {
                 self.auto_approve = count;
                 self.redraw();
             }
-            Event::TaskEnd { task_id, .. } => {
+            Event::TaskEnd {
+                task_id, repeated, ..
+            } => {
                 // 이미 끝난 작업의 승인을 누르러 가지 않게 남은 알림을 거둔다.
                 if let Some(t) = &task_id {
                     self.push(Effect::RemoveNotice(notice::approval_id(t)));
                 }
-                self.notices += 1;
-                let n = notice::task_end(task_id.as_deref(), self.notices);
-                self.push(Effect::Notify(n));
+                if !repeated {
+                    self.notices += 1;
+                    let n = notice::task_end(task_id.as_deref(), self.notices);
+                    self.push(Effect::Notify(n));
+                }
+                // 되풀이여도 다시 읽는다 — 취소한 작업의 상태는 정리가 끝나야 바뀐다.
                 self.push(Effect::TasksSignal);
             }
             Event::ApprovalPending {
@@ -914,11 +919,16 @@ mod tests {
     #[test]
     fn a_finished_task_takes_its_approval_notice_away() {
         let mut m = up(&["/a"]);
-        m.event(1, Event::task_end(Some("t9"), "/a"));
+        m.event(1, Event::task_end(Some("t9"), "/a", false));
         let e = m.take_effects();
         assert_eq!(e[0], Effect::RemoveNotice("approval-t9".into()));
         assert!(matches!(&e[1], Effect::Notify(n) if n.id == "t9"));
         assert_eq!(e[2], Effect::TasksSignal);
+        // 되풀이된 종료는 알리지 않지만 목록은 다시 읽는다.
+        m.event(1, Event::task_end(Some("t9"), "/a", true));
+        let e = m.take_effects();
+        assert!(!e.iter().any(|e| matches!(e, Effect::Notify(_))), "{e:?}");
+        assert!(e.contains(&Effect::TasksSignal), "{e:?}");
         m.event(1, Event::approval_pending("t9", "exec", "/a"));
         assert!(matches!(&m.take_effects()[0], Effect::Notify(n) if n.id == "approval-t9"));
     }
