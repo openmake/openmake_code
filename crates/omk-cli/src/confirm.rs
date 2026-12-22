@@ -2,13 +2,25 @@
 //! (그때는 이 창을 부르지 않는다).
 
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
+use omk_bridge_host::visible;
 
 use crate::text::{head16, len16};
 use crate::tty::{self, Terminal, Tty};
-use crate::visible;
 
 /// 먼저 보이는 명령 글자 수 — 넘으면 전체 보기(v)를 안내한다.
 const PREVIEW_CHARS: usize = 800;
+
+/// 셸 명령. 한 줄이면 그대로, 여러 줄이면 줄 수를 알리고 줄마다 번호를 붙인다 — 앞줄이 화면 밖으로 밀려도 마지막 줄의 번호로 안다.
+/// `lines` 는 명령 전체의 줄 수다(`shown` 은 앞부분만일 수 있다).
+fn command(shown: &str, lines: usize) -> String {
+    if lines <= 1 {
+        return visible::line(shown);
+    }
+    format!(
+        "여러 줄 명령 ({lines}줄):\n{}",
+        visible::numbered(shown, lines)
+    )
+}
 
 /// 선택지 줄과 일괄 승인(a) 여부. a 는 작업이 있고 코어가 받을 때(`bulk` — exec 샌드박스가 켜진 macOS)만 안내한다. 받지 않는 환경
 /// (Windows·Linux·`OMK_BRIDGE_SANDBOX=0`)에서는 매번 확인한다.
@@ -49,10 +61,10 @@ async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> C
     let shown = if cut {
         format!(
             "{}\n  \x1b[33m… 전체 {len}자 중 {PREVIEW_CHARS}자만 표시 (v=전체 보기)\x1b[0m",
-            visible::command(&head16(&req.command, PREVIEW_CHARS), lines)
+            command(&head16(&req.command, PREVIEW_CHARS), lines)
         )
     } else {
-        visible::command(&req.command, lines)
+        command(&req.command, lines)
     };
     term.say(&format!(
         "\n\x1b[33m⚠ 에이전트가 셸 명령을 실행하려 합니다\x1b[0m (폴더: {})\n  {shown}",
@@ -66,7 +78,7 @@ async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> C
         };
         let a = a.to_lowercase();
         if a == "v" && cut {
-            term.say(&format!("\n{}\n", visible::command(&req.command, lines)));
+            term.say(&format!("\n{}\n", command(&req.command, lines)));
             continue;
         }
         return answer(&a, allow_all);
@@ -77,7 +89,7 @@ async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> C
 mod tests {
     use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 
-    use super::{answer, ask_on, choices};
+    use super::{answer, ask_on, choices, command};
     use crate::pending::testing::{FakeTerm, run};
 
     fn req(command: &str, task: Option<&str>) -> ConfirmRequest {
@@ -86,6 +98,17 @@ mod tests {
             task_id: task.map(str::to_owned),
             base: "/w".into(),
         }
+    }
+
+    #[test]
+    fn a_command_of_several_lines_says_how_many() {
+        assert_eq!(command("ls -la\t", 1), "ls -la\\t");
+        assert_eq!(
+            command("rm a\n\nls", 3),
+            "여러 줄 명령 (3줄):\n  1 │ rm a\n  2 │ \n  3 │ ls"
+        );
+        // 앞부분만 보일 때도 줄 수는 전체다.
+        assert_eq!(command("a", 12), "여러 줄 명령 (12줄):\n   1 │ a");
     }
 
     #[test]

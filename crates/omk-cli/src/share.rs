@@ -3,11 +3,12 @@
 
 use omk_api::ApiClient;
 use omk_api::types::{ShareDocument, ShareState};
+use omk_bridge_host::visible;
 
 use crate::context::{Context, Stop, fail};
 use crate::text::len16;
 use crate::tty::{self, Terminal, Tty};
-use crate::{api, out, visible};
+use crate::{api, out};
 
 /// 미리보기에 보이는 기록 수.
 const PREVIEW_STEPS: usize = 20;

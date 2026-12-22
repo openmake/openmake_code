@@ -2,6 +2,7 @@
 
 use omk_api::types::PendingApproval;
 use omk_api::{ApiClient, ApiError, ApprovalDecision};
+use omk_bridge_host::visible;
 
 use crate::approval_question::{
     self as q, APPROVAL_CHOICES, HANDOFF_CHOICES, HANDOFF_LEFT, HANDOFF_NOTICE, Kind, REJECT_HINT,
@@ -9,7 +10,6 @@ use crate::approval_question::{
 };
 use crate::ask_human;
 use crate::tty::{Terminal, Tty};
-use crate::visible;
 
 /// 사람이 정한 것.
 #[derive(Debug, PartialEq, Eq)]
