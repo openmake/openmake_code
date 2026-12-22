@@ -11,6 +11,7 @@ name: release
 
 on:
   push:
+    branches: [feat/release] # (임시) 시험 실행 — 다음 커밋에서 뺀다
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
 
@@ -195,6 +196,54 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # (임시) 아래 두 job 은 다음 커밋에서 뺀다.
+  tmp-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install
+          cargo build --locked -p omk-app --features smoke
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tmp-smoke
+          path: target/debug/omk-app.exe
+          retention-days: 1
+
+  tmp-check:
+    needs: [windows, tmp-smoke]
+    runs-on: windows-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [old, update, app]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: new
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tmp-smoke
+          path: smoke
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: old-exe
+          path: old
+          run-id: 50967175216
+          github-token: ${{ github.token }}
+      - run: cd tools/helper-harness; npm ci --ignore-scripts
+      - run: node tools/tmp-check.cjs ${{ matrix.mode }}
+
   files:
     name: Files (notices + SHA256SUMS)
     needs: [macos, windows]
@@ -212,6 +261,7 @@ jobs:
       - name: Download
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: '{macos,windows}'
           path: out
           merge-multiple: true
       - name: SHA256SUMS
