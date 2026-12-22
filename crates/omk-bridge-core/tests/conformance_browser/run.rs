@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{cases, groups, load};
 use crate::support::TmpDir;
 use crate::support::browser::{FakeHost, Out, Responder, Sent, paused};
-use crate::support::browser_fs::apply_fs_setup;
+use crate::support::browser_fs::{apply_fs_setup, fill, fill_str};
 use crate::support::browser_lab::env;
 
 const SUITE: &str = "browser-run";
@@ -167,11 +167,12 @@ fn spec_of(v: &Value) -> BrowserSpec {
     }
 }
 
-/// 사례 하나 — `{stdout, sent, saved}` 와 맞지 않은 명령. 임시 폴더 경로는 `{{TMP}}` 로 바꾼다.
-fn run_case(defaults: &Value, c: &Value) -> (Value, Vec<String>) {
+/// 사례 하나 — 나온 `{stdout, sent, saved}`, 기대값(`{{TMP}}` 를 이 OS 의 경로로 채운 것), 맞지 않은 명령.
+fn run_case(defaults: &Value, c: &Value) -> (Value, Value, Vec<String>) {
     let tmp = TmpDir::new();
     apply_fs_setup(&tmp, &c["setup"]);
-    let (profile, root) = (tmp.join("profile"), tmp.join("root"));
+    let at = |p: &str| fill_str(p, &tmp);
+    let (profile, root) = (at("{{TMP}}/profile"), at("{{TMP}}/root"));
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::create_dir_all(&root).unwrap();
     let i = &c["input"];
@@ -194,12 +195,9 @@ fn run_case(defaults: &Value, c: &Value) -> (Value, Vec<String>) {
         r.to_json_string()
     });
     let sc = script.lock().unwrap();
-    let norm = |s: &str| s.replace(&tmp.path, "{{TMP}}");
-    let sent: Value =
-        serde_json::from_str(&norm(&Value::Array(sc.sent.clone()).to_string())).unwrap();
-    let saved = Value::Array(saved.lock().unwrap().clone());
-    let got = json!({"stdout": norm(&stdout), "sent": sent, "saved": saved});
-    (got, sc.unmatched.clone())
+    let saved = saved.lock().unwrap().clone();
+    let got = json!({"stdout": stdout, "sent": sc.sent, "saved": saved});
+    (got, fill(&c["expect"], &tmp), sc.unmatched.clone())
 }
 
 fn shape(v: &Value, required: &[&str], optional: &[&str], at: &str) {
@@ -240,34 +238,19 @@ fn run_rule_shapes() {
     }
 }
 
-/// 보낸 CDP 에 POSIX 경로(`{{TMP}}/…`)를 적는 사례 — Windows 는 `\` 경로를 보낸다(TS 코어도 `path.sep` 를 쓴다). 판정이 아니라
-/// 표기 차이라 Windows 에서는 건너뛴다.
-const POSIX_PATH_CASES: [&str; 4] = [
-    "goto-is-download",
-    "upload-ok",
-    "upload-realpath-via-link",
-    "configure-fails",
-];
-
 #[test]
 fn run_suite() {
     let doc = load(SUITE);
     assert_eq!(groups(SUITE), ["cases"]);
     let mut failed = Vec::new();
     for (ctx, c) in cases(&doc, SUITE, "cases") {
-        if cfg!(windows) && POSIX_PATH_CASES.contains(&c["id"].as_str().unwrap_or_default()) {
-            continue;
-        }
-        let (got, unmatched) = run_case(&doc["defaults"], c);
+        let (got, want, unmatched) = run_case(&doc["defaults"], c);
         if !unmatched.is_empty() {
             failed.push(format!("{ctx}: 규칙 없는 명령 {unmatched:?}"));
         }
         for k in ["stdout", "sent", "saved"] {
-            if got[k] != c["expect"][k] {
-                failed.push(format!(
-                    "{ctx}/{k}:\n  기대 {}\n  실제 {}",
-                    c["expect"][k], got[k]
-                ));
+            if got[k] != want[k] {
+                failed.push(format!("{ctx}/{k}:\n  기대 {}\n  실제 {}", want[k], got[k]));
             }
         }
     }

@@ -5,8 +5,8 @@ use omk_bridge_core::browser::upload_files::resolve_upload_files;
 use serde_json::{Value, json};
 
 use super::{cases, groups, load};
-use crate::support::browser_fs::{apply_fs_setup, fill_str};
-use crate::support::{TmpDir, fill_tmp};
+use crate::support::TmpDir;
+use crate::support::browser_fs::{apply_fs_setup, fill, fill_str};
 
 const SUITE: &str = "browser-upload-files";
 
@@ -27,7 +27,7 @@ fn upload_files_suite() {
                 Ok(paths) => json!({"paths": paths}),
                 Err(e) => json!({"error": e}),
             };
-        let want = fill_tmp(&c["expect"], &tmp.path);
+        let want = fill(&c["expect"], &tmp);
         if got != want {
             failed.push(format!("{ctx}: 기대 {want} 실제 {got}"));
         }
