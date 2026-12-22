@@ -32,7 +32,7 @@ test('앱 파일 이름은 서버와 새 앱이 받는 꼴이다', () => {
   for (const p of server) assert.equal(names.filter((n) => p.test(n)).length, 1, String(p));
   // 게시 스크립트(publish-desktop.sh·publish-desktop-windows.sh)가 이름에서 판을 뽑는 식.
   assert.equal(names[0].replace(/^OpenMake-(Companion|Code)-([0-9.]+)-.*/, '$2'), version);
-  assert.equal(names[2].replace(/OpenMake-Companion-Setup-([0-9.]+)\.exe/, '$1'), version);
+  assert.equal(names.find((n) => n.endsWith('.exe')).replace(/OpenMake-Companion-Setup-([0-9.]+)\.exe/, '$1'), version);
   const app = read('crates/omk-app-core/src/update.rs');
   assert.ok(app.includes('("macos", "OpenMake-Code-", ".dmg")') && app.includes('("windows", "OpenMake-Companion-Setup-", ".exe")'));
 });
@@ -62,7 +62,7 @@ test('연기 시험 빌드와 C 런타임이 따로 있어야 하는 빌드는 �
   assert.ok(read('crates/omk-app/src/smoke.rs').includes(`println!("${SMOKE_MARK}")`));
 });
 
-test('네 파일이 다 있을 때만 sha256 을 쓴다', (t) => {
+test('두 OS 의 파일이 다 있을 때만 sha256 을 쓴다', (t) => {
   const dir = temp(t);
   for (const n of names.slice(1)) fs.writeFileSync(path.join(dir, n), 'abc');
   assert.equal(run(['sums', dir]).status, 1);
@@ -73,9 +73,11 @@ test('네 파일이 다 있을 때만 sha256 을 쓴다', (t) => {
   fs.rmSync(path.join(dir, 'extra'));
   assert.equal(run(['sums', dir]).status, 0);
   const lines = fs.readFileSync(path.join(dir, 'SHA256SUMS'), 'utf8').trimEnd().split('\n');
-  assert.equal(lines.length, 7);
+  assert.equal(lines.length, 9);
   assert.ok(lines.includes(`ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  ${names[0]}`));
-  assert.ok(lines.some((l) => l.endsWith('  THIRD_PARTY_NOTICES.md')));
+  for (const n of ['THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES-macos-arm64.txt', 'THIRD_PARTY_LICENSES-windows-x64.txt']) {
+    assert.ok(lines.some((l) => l.endsWith(`  ${n}`)), n);
+  }
 });
 
 test('릴리스 워크플로는 태그와 손 실행에만 돌고, 쓰는 권한은 릴리스 job 하나뿐이다', () => {

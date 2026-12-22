@@ -18,7 +18,7 @@ macOS(Apple Silicon):
 ```bash
 V=0.8.0
 curl -fLO "https://github.com/openmake/openmake_code/releases/download/v$V/openmake-code-$V-macos-arm64"
-curl -fsSL "https://github.com/openmake/openmake_code/releases/download/v$V/SHA256SUMS" | grep macos-arm64 | shasum -a 256 -c
+curl -fsSL "https://github.com/openmake/openmake_code/releases/download/v$V/SHA256SUMS" | grep "openmake-code-$V-macos-arm64" | shasum -a 256 -c
 mkdir -p ~/.local/bin && install -m 755 "openmake-code-$V-macos-arm64" ~/.local/bin/openmake-code
 hash -r; which -a openmake-code      # ~/.local/bin/openmake-code 하나만 나와야 한다
 ```
@@ -31,11 +31,13 @@ Windows(x64, PowerShell):
 $V = '0.8.0'; $url = "https://github.com/openmake/openmake_code/releases/download/v$V"
 $dir = "$env:LOCALAPPDATA\Programs\openmake-code"; New-Item -ItemType Directory -Force $dir | Out-Null
 curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
-(Get-FileHash "$dir\openmake-code.exe").Hash; curl.exe -fsSL "$url/SHA256SUMS" | Select-String windows-x64   # 두 값이 같아야 한다
+(Get-FileHash "$dir\openmake-code.exe").Hash; curl.exe -fsSL "$url/SHA256SUMS" | Select-String "openmake-code-$V-windows-x64"   # 두 값이 같아야 한다
 [Environment]::SetEnvironmentVariable('Path', "$dir;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
 ```
 
 새 터미널에서 `where.exe openmake-code` 로 하나만 나오는지 본다. 판을 올릴 때는 같은 자리에 덮어쓴다.
+
+실행 파일에 든 외부 소프트웨어의 라이선스 글은 같은 릴리스의 `THIRD_PARTY_LICENSES-macos-arm64.txt`·`THIRD_PARTY_LICENSES-windows-x64.txt` 에 있다.
 
 ## 명령
 

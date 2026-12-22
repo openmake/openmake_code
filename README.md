@@ -46,7 +46,10 @@ Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·m
 | `OpenMake-Code-<판>-arm64.dmg` | macOS 앱(Apple Silicon, macOS 14 이상). ad-hoc 서명 |
 | `OpenMake-Companion-Setup-<판>.exe` | Windows 앱 설치 파일(x64). 서명 없음. 이름은 서버와 옛 앱이 받는 꼴이라 옛 이름 그대로다 |
 | `openmake-code-<판>-macos-arm64`·`openmake-code-<판>-windows-x64.exe` | 터미널 CLI |
-| `SHA256SUMS`·`LICENSE`·`NOTICE`·`THIRD_PARTY_NOTICES.md` | 해시와 고지 |
+| `THIRD_PARTY_LICENSES-macos-arm64.txt`·`THIRD_PARTY_LICENSES-windows-x64.txt` | 그 OS 의 앱·CLI 에 링크되는 크레이트와 Rust 표준 라이브러리의 라이선스 글. 앱 안에도 `THIRD_PARTY_LICENSES.txt` 로 들어 있다 |
+| `SHA256SUMS`·`LICENSE`·`NOTICE`·`THIRD_PARTY_NOTICES.md` | 해시와 고지(`THIRD_PARTY_NOTICES.md` 는 MPL-2.0 크레이트의 소스 안내) |
+
+라이선스 글은 릴리스마다 `tools/licenses.mjs` 가 만든다(커밋하지 않는다). 새 의존성의 패키지에 라이선스 파일이 없으면 CI 의 `node --test tools/` 가 멈춘다 — `tools/licenses/README.md` 대로 그 글을 넣는다.
 
 ### 서버에 게시하기
 

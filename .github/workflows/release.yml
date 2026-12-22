@@ -66,13 +66,17 @@ jobs:
       - name: npm (.npm-version)
         run: npm install -g --no-audit --no-fund "npm@$(tr -d '[:space:]' < .npm-version)" && npm -v
 
+      # 링크되는 크레이트의 라이선스 글. 앱 묶음에도 넣으므로(tauri.release.conf.json) 먼저 만든다.
+      - name: Licenses
+        run: node tools/licenses.mjs make
+
       # hdiutil 은 GitHub macOS 러너에서 이유 없이 실패할 때가 있다(openmake_llm 의 옛 앱 빌드가 겪었다) — 세 번까지 해 본다.
       - name: App (dmg)
         working-directory: crates/omk-app
         run: |
           npm ci --ignore-scripts
           for n in 1 2 3; do
-            npx tauri build --bundles app,dmg --ci -- --locked && exit 0
+            npx tauri build --bundles app,dmg --ci --config tauri.release.conf.json -- --locked && exit 0
             echo "::warning::묶음 만들기 실패 ($n/3)"
             sleep 5
           done
@@ -96,11 +100,13 @@ jobs:
           test "$(plist CFBundleIdentifier)" = cc.openmake.code
           codesign --verify --deep --strict "$app"
           test -f "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+          cmp "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt" out/THIRD_PARTY_LICENSES-macos-arm64.txt
           cli="out/openmake-code-$version-macos-arm64"
           for exe in "$app/Contents/MacOS/OpenMake Code" "$cli"; do
             test "$(lipo -archs "$exe")" = arm64
             node tools/release.mjs check "$exe"
           done
+          node tools/licenses.mjs check "$app/Contents/MacOS/OpenMake Code" "$cli"
           "$cli" help
           hdiutil detach "$mnt"
 
@@ -143,11 +149,14 @@ jobs:
       - name: npm (.npm-version)
         run: npm install -g --no-audit --no-fund "npm@$(tr -d '[:space:]' < .npm-version)" && npm -v
 
+      - name: Licenses
+        run: node tools/licenses.mjs make
+
       - name: App (NSIS)
         working-directory: crates/omk-app
         run: |
           npm ci --ignore-scripts
-          npx tauri build --bundles nsis --ci -- --locked
+          npx tauri build --bundles nsis --ci --config tauri.release.conf.json -- --locked
 
       # C 런타임을 실행 파일에 넣는다 — 재배포 패키지가 없는 PC 에서도 뜨게. 앱은 Tauri 가 같은 일을 한다.
       - name: CLI
@@ -171,8 +180,11 @@ jobs:
           $app = Get-Item "$dir/OpenMake Code.exe"
           if ($app.VersionInfo.ProductVersion -ne $version) { throw "앱의 판이 다르다: $($app.VersionInfo.ProductVersion)" }
           if (-not (Test-Path "$dir/THIRD_PARTY_NOTICES.md")) { throw '고지가 없다' }
+          $licenses = "$dir/THIRD_PARTY_LICENSES.txt", 'out/THIRD_PARTY_LICENSES-windows-x64.txt' | Get-FileHash
+          if ($licenses[0].Hash -ne $licenses[1].Hash) { throw '설치본의 라이선스 글이 릴리스 파일과 다르다' }
           $cli = "out/openmake-code-$version-windows-x64.exe"
           node tools/release.mjs check $app.FullName $cli
+          node tools/licenses.mjs check $app.FullName $cli
           & $cli help
 
       - name: Upload

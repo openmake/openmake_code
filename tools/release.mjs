@@ -2,7 +2,7 @@
  * 릴리스 파일 — .github/workflows/release.yml 과 손 확인이 함께 쓴다.
  *
  *   node tools/release.mjs version              워크스페이스 판을 찍는다. 태그에서 돌면(GITHUB_REF_*) 태그와 같은지 본다.
- *   node tools/release.mjs collect <폴더>       이 OS 에서 만든 묶음과 CLI 를 릴리스 이름으로 모은다.
+ *   node tools/release.mjs collect <폴더>       이 OS 에서 만든 묶음과 CLI, 라이선스 글(tools/licenses.mjs)을 릴리스 이름으로 모은다.
  *   node tools/release.mjs check <실행 파일>…   배포해도 되는 실행 파일인지 본다.
  *   node tools/release.mjs sums <폴더>          두 OS 의 파일이 다 있는지 보고 고지와 SHA256SUMS 를 더한다.
  *
@@ -35,10 +35,12 @@ export function files(version) {
     darwin: [
       [`bundle/dmg/${app}_${version}_aarch64.dmg`, `OpenMake-Code-${version}-arm64.dmg`],
       ['openmake-code', `openmake-code-${version}-macos-arm64`],
+      ['../licenses/THIRD_PARTY_LICENSES.txt', 'THIRD_PARTY_LICENSES-macos-arm64.txt'],
     ],
     win32: [
       [`bundle/nsis/${app}_${version}_x64-setup.exe`, `OpenMake-Companion-Setup-${version}.exe`],
       ['openmake-code.exe', `openmake-code-${version}-windows-x64.exe`],
+      ['../licenses/THIRD_PARTY_LICENSES.txt', 'THIRD_PARTY_LICENSES-windows-x64.txt'],
     ],
   };
 }
