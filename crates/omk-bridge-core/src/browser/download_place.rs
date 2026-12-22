@@ -200,9 +200,7 @@ mod tests {
     use std::cell::Cell;
     use std::io;
 
-    #[cfg(unix)]
-    use super::place_download;
-    use super::{PlaceError, candidate, place_with};
+    use super::{NOT_PLAIN, PlaceError, candidate, place_download, place_with};
     use crate::git_trust::GitGuard;
 
     struct Tmp(String);
@@ -225,6 +223,17 @@ mod tests {
     }
     fn at(dir: &str, rel: &str) -> String {
         crate::node_path::join(&[dir, rel])
+    }
+    /// 심링크 — Windows 는 대상이 폴더면 폴더 링크로 만든다(관리자·개발자 모드가 필요하다, GitHub 러너는 관리자).
+    fn symlink(target: &str, link: &str) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        if std::path::Path::new(target).is_dir() {
+            std::os::windows::fs::symlink_dir(target, link).unwrap();
+        } else {
+            std::os::windows::fs::symlink_file(target, link).unwrap();
+        }
     }
     fn errno(n: i32) -> io::Error {
         io::Error::from_raw_os_error(n)
@@ -321,11 +330,6 @@ mod tests {
         assert!(std::fs::symlink_metadata(at(&root, "d")).is_err());
     }
 
-    #[cfg(unix)]
-    const NOT_PLAIN: &str =
-        "다운로드 대기 파일이 보통 파일이 아니거나 다른 곳에 연결돼 있어 저장하지 않았습니다";
-
-    #[cfg(unix)]
     /// 대기 자리가 심링크면(폴더 밖 파일·상대 경로·링크의 링크) 옮기지 않는다 — 링크만 지우고 대상 파일은 그대로(D-5).
     #[test]
     fn staged_symlink_is_not_placed() {
@@ -335,16 +339,13 @@ mod tests {
             root: root.clone(),
             dirs: vec![],
         };
-        std::fs::create_dir_all(format!("{}/outside", t.0)).unwrap();
-        std::fs::write(format!("{}/outside/s", t.0), "secret").unwrap();
-        std::os::unix::fs::symlink(format!("{}/outside/s", t.0), format!("{}/outside/l", t.0))
-            .unwrap();
-        for target in [
-            format!("{}/outside/s", t.0),
-            "../outside/s".to_owned(),
-            format!("{}/outside/l", t.0),
-        ] {
-            std::os::unix::fs::symlink(&target, &staged).unwrap();
+        let secret = at(&t.0, "outside/s");
+        let link = at(&t.0, "outside/l");
+        std::fs::create_dir_all(at(&t.0, "outside")).unwrap();
+        std::fs::write(&secret, "secret").unwrap();
+        symlink(&secret, &link);
+        for target in [secret.clone(), at("..", "outside/s"), link] {
+            symlink(&target, &staged);
             assert_eq!(
                 place_download(&root, &guard, "got.txt", &staged),
                 Err(PlaceError::Failed(NOT_PLAIN.to_owned())),
@@ -353,13 +354,9 @@ mod tests {
             assert!(std::fs::symlink_metadata(&staged).is_err());
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         }
-        assert_eq!(
-            std::fs::read_to_string(format!("{}/outside/s", t.0)).unwrap(),
-            "secret"
-        );
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "secret");
     }
 
-    #[cfg(unix)]
     /// 끊긴·순환 심링크도 같은 문구로 실패하고 아무것도 만들지 않는다.
     #[test]
     fn staged_symlink_dangling_or_loop_is_not_placed() {
@@ -369,8 +366,8 @@ mod tests {
             root: root.clone(),
             dirs: vec![],
         };
-        for target in [format!("{}/outside-none", t.0), staged.clone()] {
-            std::os::unix::fs::symlink(&target, &staged).unwrap();
+        for target in [at(&t.0, "outside-none"), staged.clone()] {
+            symlink(&target, &staged);
             assert_eq!(
                 place_download(&root, &guard, "got.txt", &staged),
                 Err(PlaceError::Failed(NOT_PLAIN.to_owned()))
@@ -380,7 +377,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     /// 대기 자리가 폴더(또는 폴더로 가는 심링크)면 같은 문구로 실패한다 — 대상이 있어도 다음 이름을 보지 않는다. 폴더는 남는다.
     #[test]
     fn staged_dir_is_not_placed() {
@@ -391,20 +387,40 @@ mod tests {
             dirs: vec![],
         };
         let not_plain = Err(PlaceError::Failed(NOT_PLAIN.to_owned()));
-        std::fs::create_dir_all(format!("{}/outside", t.0)).unwrap();
-        std::os::unix::fs::symlink(format!("{}/outside", t.0), &staged).unwrap();
+        let outside = at(&t.0, "outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, &staged);
         assert_eq!(place_download(&root, &guard, "got.txt", &staged), not_plain);
         assert!(std::fs::symlink_metadata(&staged).is_err());
+        assert!(std::fs::symlink_metadata(&outside).unwrap().is_dir());
         std::fs::create_dir(&staged).unwrap();
-        std::fs::write(format!("{root}/got.txt"), "old").unwrap();
+        std::fs::write(at(&root, "got.txt"), "old").unwrap();
         assert_eq!(place_download(&root, &guard, "got.txt", &staged), not_plain);
         assert!(std::fs::symlink_metadata(&staged).unwrap().is_dir());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     }
 
-    // 바꿔 치기 두 건은 `dev`·`ino` 대조를 본다 — Windows 갈래는 그 값을 읽지 못해(`staged_id` 참고) 보통 파일 검사만 하므로
-    // Unix 전용이다.
-    #[cfg(unix)]
+    /// 대기 자리가 폴더 밖 파일의 하드링크면(링크 수 2) 옮기지 않는다 — 대기 자리만 지우고 원래 파일은 그대로.
+    #[test]
+    fn staged_hardlink_is_not_placed() {
+        let t = tmp("sthard");
+        let (root, staged) = root_and_staged(&t);
+        let guard = GitGuard {
+            root: root.clone(),
+            dirs: vec![],
+        };
+        let victim = at(&t.0, "victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::fs::hard_link(&victim, &staged).unwrap();
+        assert_eq!(
+            place_download(&root, &guard, "got.txt", &staged),
+            Err(PlaceError::Failed(NOT_PLAIN.to_owned()))
+        );
+        assert!(std::fs::symlink_metadata(&staged).is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
     /// 검사 뒤 link 가 대기 자리 대신 폴더 밖 파일을 링크하면(바꿔 치기) 만든 대상을 지우고 실패한다(D-6).
     #[test]
     fn swapped_after_check_link_is_undone() {
@@ -426,7 +442,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     }
 
-    #[cfg(unix)]
     /// 복사 갈래에서 연 대기 파일이 검사한 파일과 다르면(EXDEV 직전 바꿔 치기) 대상을 만들지 않는다(D-7).
     #[test]
     fn swapped_before_copy_is_not_copied() {
