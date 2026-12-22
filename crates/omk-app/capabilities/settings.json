@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings",
+  "description": "설정 창 — 저장된 키는 있는지만 안다",
+  "windows": ["settings"],
+  "permissions": [
+    "allow-strings",
+    "allow-settings-get",
+    "allow-settings-save",
+    "allow-settings-check-server",
+    "allow-settings-open-api-access"
+  ]
+}

@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   rust-core:
-    name: Rust core (fmt → clippy → test → helper harness → deny)
+    name: Rust core (fmt → clippy → test → helper harness → app smoke → deny)
     runs-on: macos-latest
     timeout-minutes: 30
     env:
@@ -103,13 +103,20 @@ jobs:
           cargo build --locked -p omk-helper
           node tools/helper-harness/harness.cjs --helper target/debug/omk-helper
 
+      # 상주 앱(Tauri) — 가짜 서버에 진짜 앱을 붙여 트레이·확인 창·작업·설정·권한을 한 바퀴 돈다(tools/app-smoke). ws 는 위 하네스가 받은 것을 쓴다.
+      - name: App smoke (omk-app)
+        run: |
+          cargo clippy --locked -p omk-app --features smoke -- -D warnings
+          cargo build --locked -p omk-app --features smoke
+          node tools/app-smoke/smoke.cjs target/debug/omk-app
+
       - name: Dependency advisories and licenses
         run: |
           cargo install cargo-deny --version "=${CARGO_DENY_VERSION}" --locked
           cargo deny check advisories licenses
 
   rust-core-windows:
-    name: Rust core Windows (clippy → test → helper harness)
+    name: Rust core Windows (clippy → test → helper harness → app smoke)
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -161,3 +168,11 @@ jobs:
           (cd tools/helper-harness && npm ci --ignore-scripts)
           cargo build --locked -p omk-helper
           node tools/helper-harness/harness.cjs --helper target/debug/omk-helper.exe
+
+      # 상주 앱(Tauri) — macOS 와 같은 한 바퀴를 WebView2 로 돈다. Windows 실기를 대신하지는 않는다(트레이를 눈으로 보지 않는다).
+      - name: App smoke (omk-app.exe)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --locked -p omk-app --features smoke -- -D warnings
+          cargo build --locked -p omk-app --features smoke
+          node tools/app-smoke/smoke.cjs target/debug/omk-app.exe

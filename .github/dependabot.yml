@@ -20,6 +20,14 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 3
+  # 상주 앱의 번들 도구(@tauri-apps/cli) — 화면에는 npm 의존성이 없다. 판은 Cargo 의 tauri 와 짝을 맞춘다.
+  - package-ecosystem: npm
+    directory: "/crates/omk-app"
+    target-branch: main
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
   - package-ecosystem: npm
     directory: "/tools/helper-harness"
     target-branch: main

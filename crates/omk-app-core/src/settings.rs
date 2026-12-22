@@ -1,0 +1,372 @@
+//! 앱 설정 — 서버 주소·마지막 폴더들·브라우저 사용 허용. 자리와 형식은 옛 앱 그대로라 어느 쪽으로든 되돌아갈 수 있다.
+//!
+//! - macOS: 0.7.2 의 UserDefaults 도메인. 안전한 Rust 로는 쓰기 API 를 부를 수 없어 `/usr/bin/defaults` 로 읽고 쓴다(값은 인자로 나가지만 키는
+//!   여기 두지 않는다).
+//! - Windows: Electron 앱의 `settings.json`(`{server, browserEnabled, folders}`).
+
+use std::path::PathBuf;
+
+use serde_json::{Map, Value, json};
+
+/// 읽은 값 — `server` 가 비면 기본 주소를 쓴다는 뜻이다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub server: String,
+    pub folders: Vec<String>,
+    pub browser_enabled: bool,
+}
+
+pub trait SettingsStore: Send {
+    fn load(&mut self) -> Settings;
+    fn save_server(&mut self, server: &str);
+    fn save_folders(&mut self, folders: &[String]);
+    fn save_browser(&mut self, enabled: bool);
+}
+
+/// Electron 앱의 `settings.json`. 모르는 칸은 그대로 둔다.
+pub struct JsonSettings {
+    path: PathBuf,
+}
+
+impl JsonSettings {
+    pub fn new(path: PathBuf) -> JsonSettings {
+        JsonSettings { path }
+    }
+
+    fn raw(&self) -> Map<String, Value> {
+        std::fs::read(&self.path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// 옆에 쓰고 바꿔치기한다 — 쓰는 중 꺼져도 옛 설정이 남는다.
+    fn patch(&self, key: &str, v: Value) {
+        let mut raw = self.raw();
+        raw.insert(key.to_owned(), v);
+        let Ok(text) = serde_json::to_vec_pretty(&raw) else {
+            return;
+        };
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+impl SettingsStore for JsonSettings {
+    fn load(&mut self) -> Settings {
+        let raw = self.raw();
+        let server = raw.get("server").and_then(Value::as_str).unwrap_or("");
+        Settings {
+            // Electron 앱과 같은 판정 — http(s) 로 시작하지 않으면 없는 것으로 본다.
+            server: if server.starts_with("http://") || server.starts_with("https://") {
+                server.trim_end_matches('/').to_owned()
+            } else {
+                String::new()
+            },
+            folders: raw
+                .get("folders")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|f| f.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            browser_enabled: raw.get("browserEnabled") == Some(&Value::Bool(true)),
+        }
+    }
+
+    fn save_server(&mut self, server: &str) {
+        self.patch("server", json!(server));
+    }
+
+    fn save_folders(&mut self, folders: &[String]) {
+        self.patch("folders", json!(folders));
+    }
+
+    fn save_browser(&mut self, enabled: bool) {
+        self.patch("browserEnabled", json!(enabled));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use mac::Defaults;
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::process::{Command, Stdio};
+
+    use plist::{Dictionary, Value};
+
+    use super::{Settings, SettingsStore};
+
+    const DEFAULTS: &str = "/usr/bin/defaults";
+    /// 0.7.2 이전 설정의 "로컬" 선택지가 가리키던 주소.
+    const LEGACY_LOCAL_SERVER: &str = "http://localhost:52416";
+
+    /// UserDefaults 도메인 하나. `defaults` 는 설정 데몬(cfprefsd)을 거치므로 plist 파일을 직접 고칠 때처럼 값이 되돌아가지 않는다.
+    pub struct Defaults {
+        domain: String,
+    }
+
+    impl Defaults {
+        pub fn new(domain: &str) -> Defaults {
+            Defaults {
+                domain: domain.to_owned(),
+            }
+        }
+
+        /// 도메인 전체. 없으면 빈 값.
+        pub fn export(&self) -> Dictionary {
+            Command::new(DEFAULTS)
+                .args(["export", &self.domain, "-"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| Value::from_reader_xml(o.stdout.as_slice()).ok())
+                .and_then(Value::into_dictionary)
+                .unwrap_or_default()
+        }
+
+        fn run(&self, verb: &str, args: &[&str]) -> bool {
+            Command::new(DEFAULTS)
+                .args([verb, &self.domain])
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+
+        /// 글자·글자 배열·참거짓만 쓴다(옛 앱이 쓰던 타입 전부). 그 밖은 쓰지 않는다.
+        pub fn write(&self, key: &str, v: &Value) -> bool {
+            match v {
+                Value::String(s) => self.run("write", &[key, "-string", s]),
+                Value::Boolean(b) => {
+                    self.run("write", &[key, "-bool", if *b { "true" } else { "false" }])
+                }
+                Value::Array(a) => {
+                    let mut args = vec![key, "-array"];
+                    for s in a.iter().filter_map(Value::as_string) {
+                        args.extend(["-string", s]);
+                    }
+                    self.run("write", &args)
+                }
+                _ => false,
+            }
+        }
+
+        pub fn delete(&self, key: &str) -> bool {
+            self.run("delete", &[key])
+        }
+
+        /// 도메인을 통째로 지운다 — 시험이 만든 것을 치운다.
+        #[doc(hidden)]
+        pub fn delete_domain(&self) {
+            self.run("delete", &[]);
+        }
+    }
+
+    fn string<'a>(d: &'a Dictionary, k: &str) -> Option<&'a str> {
+        d.get(k)?.as_string().filter(|s| !s.is_empty())
+    }
+
+    pub(super) fn read(d: &Dictionary) -> Settings {
+        let folders = match d.get("lastFolders").and_then(Value::as_array) {
+            Some(a) => a
+                .iter()
+                .filter_map(|f| f.as_string().map(str::to_owned))
+                .collect(),
+            // 폴더가 하나뿐이던 판의 자리.
+            None => string(d, "lastFolder")
+                .map(|f| vec![f.to_owned()])
+                .unwrap_or_default(),
+        };
+        let server = string(d, "server")
+            .or_else(|| (string(d, "backend") == Some("local")).then_some(LEGACY_LOCAL_SERVER));
+        Settings {
+            server: server.unwrap_or("").to_owned(),
+            folders,
+            // `bool(forKey:)` 처럼 숫자 1 도 참으로 읽는다.
+            browser_enabled: d.get("browserEnabled").is_some_and(|v| {
+                v.as_boolean() == Some(true) || v.as_signed_integer().is_some_and(|n| n != 0)
+            }),
+        }
+    }
+
+    impl SettingsStore for Defaults {
+        fn load(&mut self) -> Settings {
+            read(&self.export())
+        }
+
+        fn save_server(&mut self, server: &str) {
+            self.write("server", &Value::String(server.to_owned()));
+            self.delete("backend");
+        }
+
+        fn save_folders(&mut self, folders: &[String]) {
+            let a = folders.iter().cloned().map(Value::String).collect();
+            self.write("lastFolders", &Value::Array(a));
+            self.delete("lastFolder");
+        }
+
+        fn save_browser(&mut self, enabled: bool) {
+            self.write("browserEnabled", &Value::Boolean(enabled));
+        }
+    }
+}
+
+/// 이 OS 의 설정 자리.
+#[cfg(target_os = "macos")]
+pub fn os_settings(id: &crate::identity::Identity) -> Box<dyn SettingsStore> {
+    Box::new(Defaults::new(&id.service))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn os_settings(id: &crate::identity::Identity) -> Box<dyn SettingsStore> {
+    Box::new(JsonSettings::new(id.support_dir().join("settings.json")))
+}
+
+/// 시험용 — 저장한 값을 밖에서 본다.
+#[doc(hidden)]
+pub mod testing {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::{Settings, SettingsStore};
+
+    #[derive(Debug, Clone, Default)]
+    pub struct MemorySettings(pub Arc<Mutex<Settings>>);
+
+    impl MemorySettings {
+        pub fn get(&self) -> Settings {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn edit(&self, f: impl FnOnce(&mut Settings)) {
+            f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+    }
+
+    impl SettingsStore for MemorySettings {
+        fn load(&mut self) -> Settings {
+            self.get()
+        }
+        fn save_server(&mut self, server: &str) {
+            self.edit(|s| s.server = server.to_owned());
+        }
+        fn save_folders(&mut self, folders: &[String]) {
+            self.edit(|s| s.folders = folders.to_vec());
+        }
+        fn save_browser(&mut self, enabled: bool) {
+            self.edit(|s| s.browser_enabled = enabled);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{JsonSettings, Settings, SettingsStore};
+
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("omk-app-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// Electron 앱이 쓴 파일(`JSON.stringify(next, null, 2)`)을 그대로 읽고, 고친 뒤에도 그 앱이 읽는 꼴이다.
+    #[test]
+    fn electron_settings_are_read_and_kept_readable() {
+        let d = dir("json");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("settings.json");
+        std::fs::write(
+            &p,
+            "{\n  \"server\": \"https://omk.example/\",\n  \"browserEnabled\": true,\n  \"folders\": [\n    \"C:\\\\작업\",\n    3\n  ],\n  \"later\": 1\n}",
+        )
+        .unwrap();
+        let mut s = JsonSettings::new(p.clone());
+        assert_eq!(
+            s.load(),
+            Settings {
+                server: "https://omk.example".into(),
+                folders: vec!["C:\\작업".into()],
+                browser_enabled: true,
+            }
+        );
+        s.save_folders(&["D:\\b".into()]);
+        s.save_browser(false);
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(
+            raw,
+            serde_json::json!({"server": "https://omk.example/", "browserEnabled": false, "folders": ["D:\\b"], "later": 1})
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn missing_or_broken_file_is_a_first_run() {
+        let d = dir("json-none");
+        let mut s = JsonSettings::new(d.join("settings.json"));
+        assert_eq!(s.load(), Settings::default());
+        s.save_server("http://localhost:1");
+        assert_eq!(s.load().server, "http://localhost:1");
+        std::fs::write(d.join("settings.json"), "{").unwrap();
+        assert_eq!(s.load(), Settings::default());
+        std::fs::write(d.join("settings.json"), "{\"server\":\"ftp://x\"}").unwrap();
+        assert_eq!(s.load().server, "");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 실제 `defaults` — 이 시험만의 도메인. 0.7.2 가 쓰는 키·타입으로 저장되는지 본다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn defaults_domain_round_trip() {
+        use plist::Value;
+        let domain = format!("cc.openmake.code.test.{}", std::process::id());
+        let mut d = super::Defaults::new(&domain);
+        assert_eq!(d.load(), Settings::default());
+        assert!(d.write("lastFolder", &Value::String("/one".into())));
+        assert!(d.write("backend", &Value::String("local".into())));
+        assert_eq!(
+            d.load(),
+            Settings {
+                server: "http://localhost:52416".into(),
+                folders: vec!["/one".into()],
+                browser_enabled: false,
+            }
+        );
+        let folders = vec!["/tmp/a (b), \"c\"".to_owned(), "/tmp/한글 -폴더".to_owned()];
+        d.save_folders(&folders);
+        d.save_server("https://omk.example");
+        d.save_browser(true);
+        let raw = d.export();
+        assert_eq!(raw.get("browserEnabled"), Some(&Value::Boolean(true)));
+        assert!(!raw.contains_key("lastFolder") && !raw.contains_key("backend"));
+        assert_eq!(
+            d.load(),
+            Settings {
+                server: "https://omk.example".into(),
+                folders,
+                browser_enabled: true,
+            }
+        );
+        d.save_folders(&[]);
+        assert_eq!(d.load().folders, Vec::<String>::new());
+        d.delete_domain();
+        if let Some(h) = std::env::home_dir() {
+            let _ = std::fs::remove_file(h.join(format!("Library/Preferences/{domain}.plist")));
+        }
+    }
+}

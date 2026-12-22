@@ -1,0 +1,1037 @@
+//! 앱의 조율 — 스레드 하나가 메시지를 차례로 받아 상태기계([`crate::model`])와 작업 창([`crate::tasks`])을 움직이고, 나온 할 일을 실행한다.
+//! 화면은 [`Shell`] 로, OS·서버는 [`Backend`] 로 만난다(시험은 둘 다 가짜). 오래 걸리는 일(요청·이전·다운로드)은 일꾼 스레드에서 돌고 결과를
+//! 메시지로 돌려준다 — 이 스레드는 막히지 않는다.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use omk_bridge_conn::endpoints::{is_plain_remote_http, normalize_server_address};
+use omk_bridge_host::command::Command;
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+use url::Url;
+
+use crate::dialog::{self, Button, Message, Then};
+use crate::host::{HostMsg, Sink, WORKER_THREAD};
+use crate::identity::DEFAULT_SERVER;
+use crate::key;
+use crate::keys::{KeyCache, Secret};
+use crate::l10n::{Strings, Text};
+use crate::menu::{self, Menu, Pick};
+use crate::model::{After, Effect, Model};
+use crate::notice::{Notice, task_url};
+use crate::settings::SettingsStore;
+use crate::tasks::{self, Load, Loaded, Tasks};
+use crate::update::{Choice, UpdateBlock};
+
+/// 기동 뒤 업데이트를 물어보기까지.
+pub const UPDATE_DELAY: Duration = Duration::from_secs(5);
+
+/// 화면 쪽. 부르는 스레드를 막지 않아야 한다.
+pub trait Shell: Send + 'static {
+    fn menu(&self, m: Menu);
+    /// 보일 창이 있으면 연다(내용은 화면이 [`Handle::dialog`] 로 가져간다), 없으면 닫는다.
+    fn dialog(&self, open: bool);
+    fn show_settings(&self);
+    fn show_tasks(&self);
+    /// 작업 창의 내용이 바뀌었다 — 화면이 [`Handle::tasks`] 로 다시 읽는다.
+    fn tasks_changed(&self);
+    fn request_notifications(&self);
+    fn notify(&self, n: &Notice, title: String, body: String);
+    fn remove_notice(&self, id: &str);
+    /// 기본 브라우저로 연다. http(s) 주소만 온다.
+    fn open_url(&self, url: &str);
+    fn open_folder(&self, path: &str);
+    /// 폴더 고르기 창 — 고르면 [`Handle::folder`].
+    fn pick_folder(&self, prompt: String);
+    fn trash(&self, path: &Path);
+    fn exit(&self);
+}
+
+/// 도는 호스트에 닿는 끈.
+pub trait Link: Send {
+    fn send(&self, c: Command);
+}
+
+impl Link for crate::host::Host {
+    fn send(&self, c: Command) {
+        crate::host::Host::send(self, c);
+    }
+}
+
+/// 첫 실행 이전의 결과.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Migration {
+    /// 마쳤거나 할 것이 없다. `trash` 는 휴지통으로 옮길지 한 번 물을 옛 앱, `key` 는 옮긴 키(저장이 실패했어도 이번 실행은 이것을 쓴다).
+    Proceed {
+        trash: Option<PathBuf>,
+        key: Option<Secret>,
+    },
+    /// 옛 앱이 끝나지 않았다.
+    Blocked,
+}
+
+/// 앱이 놓인 자리에서 업데이트할 수 있는가.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Ready,
+    ReadOnly,
+    /// 번들이 아니다(개발 실행).
+    NoBundle,
+}
+
+/// OS·서버 쪽. `handoff`·`start_host`·`place`·`install` 은 조율 스레드에서, 나머지는 일꾼 스레드에서 불린다.
+pub trait Backend: Send + Sync + 'static {
+    /// 업데이트한 옛 판이 넘긴 키.
+    fn handoff(&self) -> Option<Secret>;
+    fn migrate(&self) -> Migration;
+    fn start_host(
+        &self,
+        server: String,
+        browser_enabled: bool,
+        key: &Secret,
+        sink: Sink,
+    ) -> std::io::Result<Box<dyn Link>>;
+    fn tasks(&self, server: &str, key: &Secret, l: &Load) -> Loaded;
+    fn web_url(&self, server: &str) -> String;
+    fn check_update(&self, server: &str) -> Result<Choice, Text>;
+    fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<PathBuf, Text>;
+    fn place(&self) -> Place;
+    /// 바꿔 넣기를 시작한다. 성공하면 앱이 곧 끝난다.
+    fn install(&self, file: &Path, key: Option<&Secret>, s: &Strings) -> std::io::Result<()>;
+    /// 두 경로가 같은 폴더인가.
+    fn same_folder(&self, a: &str, b: &str) -> bool {
+        matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
+/// 개발·연기 시험 훅(환경 변수).
+#[derive(Debug, Clone, Default)]
+pub struct Hooks {
+    /// `OMK_COMPANION_API_KEY` — 보관함보다 앞선다. 저장하지 않는다.
+    pub key: Option<Secret>,
+    /// `OMK_COMPANION_FOLDER` — 지난번 폴더 대신 이것만 연결한다.
+    pub folder: Option<String>,
+    /// `OMK_COMPANION_AUTO_UPDATE=1` — 묻지 않고 업데이트한다.
+    pub auto_update: bool,
+}
+
+impl Hooks {
+    pub fn from_env() -> Hooks {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Hooks {
+            key: var(omk_bridge_host::host::API_KEY_ENV).and_then(|k| Secret::new(&k)),
+            folder: var("OMK_COMPANION_FOLDER"),
+            auto_update: var("OMK_COMPANION_AUTO_UPDATE").as_deref() == Some("1"),
+        }
+    }
+}
+
+pub struct Setup {
+    pub settings: Box<dyn SettingsStore>,
+    pub keys: KeyCache,
+    pub strings: Strings,
+    /// 지금 판.
+    pub version: String,
+    pub hooks: Hooks,
+    /// 보통 [`UPDATE_DELAY`].
+    pub update_delay: Duration,
+}
+
+// ── 화면이 주고받는 값 ──
+
+/// 설정 화면의 값. 키는 있는지만 알린다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsView {
+    pub server: String,
+    pub browser_enabled: bool,
+    pub has_key: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsForm {
+    pub server: String,
+    /// 비어 있으면 키를 바꾸지 않는다.
+    pub key: String,
+    /// 저장된 키를 지운다(`key` 가 비어 있을 때).
+    pub clear_key: bool,
+    pub browser_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "result")]
+pub enum Saved {
+    /// 주소가 올바르지 않아 아무것도 저장하지 않았다.
+    InvalidServer,
+    Saved {
+        view: SettingsView,
+        /// 거짓이면 보관함이 거부했다 — 이번 실행 동안만 쓴다.
+        #[serde(rename = "keyStored")]
+        key_stored: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServerCheck {
+    Ok,
+    Invalid,
+    /// 암호화 없이 이 PC 밖으로 간다.
+    Insecure,
+}
+
+/// 입력 중인 주소의 판정 — 상태를 보지 않는다.
+pub fn check_server(typed: &str) -> ServerCheck {
+    match entered(typed) {
+        None => ServerCheck::Invalid,
+        Some(s) if is_plain_remote_http(&s) => ServerCheck::Insecure,
+        Some(_) => ServerCheck::Ok,
+    }
+}
+
+/// 넣은 글 → 쓸 주소. 빈 칸은 기본 주소, 주소가 아니면 `None`.
+fn entered(typed: &str) -> Option<String> {
+    let t = typed.trim();
+    if t.is_empty() {
+        Some(DEFAULT_SERVER.to_owned())
+    } else {
+        normalize_server_address(t)
+    }
+}
+
+// ── 메시지 ──
+
+/// 웹에서 열 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Open {
+    Task(Option<String>),
+    ApiAccess,
+}
+
+enum Msg {
+    Launch,
+    Migrated(Migration),
+    Pick(Pick),
+    Folder(String),
+    NoticeClicked(Option<String>),
+    Host(u64, HostMsg),
+    Dialog(oneshot::Sender<Option<dialog::View>>),
+    Answer(u64, Button, oneshot::Sender<bool>),
+    Closed(Option<u64>),
+    Settings(oneshot::Sender<SettingsView>),
+    Save(SettingsForm, oneshot::Sender<Saved>),
+    ApiAccess(String),
+    Tasks(oneshot::Sender<tasks::View>),
+    TasksVisible(bool),
+    TasksRefresh,
+    TasksSelect(Option<String>),
+    TasksOpenWeb,
+    Loaded(Load, Loaded),
+    WebUrl(String, String, Open),
+    Checked(bool, Result<Choice, Text>),
+    Fetched(Result<PathBuf, Text>),
+    Quit,
+}
+
+/// 화면이 조율 스레드에 말하는 길. 앱이 끝난 뒤의 말은 버려진다.
+#[derive(Clone)]
+pub struct Handle(Sender<Msg>);
+
+impl Handle {
+    fn send(&self, m: Msg) {
+        let _ = self.0.send(m);
+    }
+
+    async fn ask<T>(&self, m: impl FnOnce(oneshot::Sender<T>) -> Msg) -> Option<T> {
+        let (tx, rx) = oneshot::channel();
+        self.send(m(tx));
+        rx.await.ok()
+    }
+
+    pub fn launch(&self) {
+        self.send(Msg::Launch);
+    }
+
+    pub fn pick(&self, p: Pick) {
+        self.send(Msg::Pick(p));
+    }
+
+    pub fn folder(&self, path: String) {
+        self.send(Msg::Folder(path));
+    }
+
+    pub fn notice_clicked(&self, task_id: Option<String>) {
+        self.send(Msg::NoticeClicked(task_id));
+    }
+
+    pub fn quit(&self) {
+        self.send(Msg::Quit);
+    }
+
+    pub async fn dialog(&self) -> Option<dialog::View> {
+        self.ask(Msg::Dialog).await.flatten()
+    }
+
+    /// 받아들였으면 참.
+    pub async fn answer(&self, id: u64, b: Button) -> bool {
+        self.ask(|tx| Msg::Answer(id, b, tx)).await.unwrap_or(false)
+    }
+
+    /// 창이 닫혔다(제목 줄의 닫기, 창을 못 띄움) — 거부·닫기와 같다. 화면이 아직 내용을 가져가지 않았으면 `None`: 맨 앞의 것을 닫는다.
+    pub fn dialog_closed(&self, id: Option<u64>) {
+        self.send(Msg::Closed(id));
+    }
+
+    pub async fn settings(&self) -> Option<SettingsView> {
+        self.ask(Msg::Settings).await
+    }
+
+    pub async fn save(&self, f: SettingsForm) -> Option<Saved> {
+        self.ask(|tx| Msg::Save(f, tx)).await
+    }
+
+    /// 키 발급 페이지 — 아직 저장하지 않은 주소도 따른다.
+    pub fn open_api_access(&self, typed: String) {
+        self.send(Msg::ApiAccess(typed));
+    }
+
+    pub async fn tasks(&self) -> Option<tasks::View> {
+        self.ask(Msg::Tasks).await
+    }
+
+    pub fn tasks_visible(&self, visible: bool) {
+        self.send(Msg::TasksVisible(visible));
+    }
+
+    pub fn tasks_refresh(&self) {
+        self.send(Msg::TasksRefresh);
+    }
+
+    pub fn tasks_select(&self, id: Option<String>) {
+        self.send(Msg::TasksSelect(id));
+    }
+
+    /// 고른 작업을 웹에서 연다.
+    pub fn tasks_open_web(&self) {
+        self.send(Msg::TasksOpenWeb);
+    }
+}
+
+/// 조율 스레드를 띄운다. [`Handle::launch`] 를 부르기 전에는 아무것도 연결하지 않는다.
+pub fn start(
+    setup: Setup,
+    shell: impl Shell,
+    backend: impl Backend,
+) -> std::io::Result<(Handle, std::thread::JoinHandle<()>)> {
+    let (tx, rx) = mpsc::channel();
+    let handle = Handle(tx.clone());
+    let t = std::thread::Builder::new()
+        .name("omk-app-control".to_owned())
+        .spawn(move || Controller::new(setup, shell, backend, tx).run(&rx))?;
+    Ok((handle, t))
+}
+
+struct Controller<S> {
+    shell: S,
+    backend: Arc<dyn Backend>,
+    tx: Sender<Msg>,
+    settings: Box<dyn SettingsStore>,
+    keys: KeyCache,
+    strings: Strings,
+    version: String,
+    hooks: Hooks,
+    update_delay: Duration,
+    model: Model,
+    tasks: Tasks,
+    hosts: BTreeMap<u64, Box<dyn Link>>,
+    /// 이전이 끝나기 전에 고른 폴더 — 끝난 뒤 연결한다. `None` 이면 이전이 끝났다.
+    early: Option<Vec<String>>,
+    /// 도는 읽기와, 그 사이 다시 물었는지 — 같은 것을 겹쳐 보내면 늦게 온 옛 답이 새 답을 덮는다.
+    loading: Vec<(Load, bool)>,
+    update_at: Option<Instant>,
+    /// 확인·받기가 도는 중.
+    updating: bool,
+    /// 확인한 서버 — 받기도 같은 서버에서 한다.
+    update_server: String,
+    update_file: Option<PathBuf>,
+    done: bool,
+}
+
+impl<S: Shell> Controller<S> {
+    fn new(setup: Setup, shell: S, backend: impl Backend, tx: Sender<Msg>) -> Controller<S> {
+        let mut settings = setup.settings;
+        // 키는 이전 뒤에 읽는다 — 먼저 읽으면 넘겨받은 키를 저장하기 전에 키체인 창이 뜬다.
+        let model = Model::new(settings.load(), false);
+        Controller {
+            shell,
+            backend: Arc::new(backend),
+            tx,
+            settings,
+            keys: setup.keys,
+            strings: setup.strings,
+            version: setup.version,
+            hooks: setup.hooks,
+            update_delay: setup.update_delay,
+            model,
+            tasks: Tasks::new(false),
+            hosts: BTreeMap::new(),
+            early: Some(Vec::new()),
+            loading: Vec::new(),
+            update_at: None,
+            updating: false,
+            update_server: String::new(),
+            update_file: None,
+            done: false,
+        }
+    }
+
+    fn run(mut self, rx: &Receiver<Msg>) {
+        self.draw_menu();
+        while !self.done {
+            let next = [self.update_at, self.model.deadline()]
+                .into_iter()
+                .flatten()
+                .min();
+            let msg = match next {
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
+            };
+            match msg {
+                Ok(m) => self.handle(m),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            let now = Instant::now();
+            if self.update_at.is_some_and(|t| now >= t) {
+                self.update_at = None;
+                self.check_update(false);
+            }
+            if self.model.deadline().is_some_and(|t| now >= t) {
+                self.model.tick(now);
+            }
+            self.settle();
+        }
+    }
+
+    /// 쌓인 할 일을 모두 실행한다.
+    fn settle(&mut self) {
+        loop {
+            let effects = self.model.take_effects();
+            if effects.is_empty() {
+                return;
+            }
+            for e in effects {
+                self.apply(e);
+            }
+        }
+    }
+
+    fn handle(&mut self, m: Msg) {
+        let now = Instant::now();
+        match m {
+            Msg::Launch => self.launch(),
+            Msg::Migrated(m) => self.migrated(m, now),
+            Msg::Pick(p) => self.pick(p, now),
+            Msg::Folder(f) => match &mut self.early {
+                Some(v) => v.push(f),
+                None => self.model.connect(&f),
+            },
+            Msg::NoticeClicked(id) => self.open_web(Open::Task(id)),
+            Msg::Host(g, HostMsg::Event(e)) => self.model.event(g, e),
+            Msg::Host(g, HostMsg::Exited(_)) => {
+                self.hosts.remove(&g);
+                self.model.host_exited(g, now);
+            }
+            Msg::Dialog(tx) => {
+                let _ = tx.send(self.model.dialogs().view(&self.strings, now));
+            }
+            Msg::Answer(id, b, tx) => {
+                let _ = tx.send(self.model.answer(id, b, now));
+            }
+            Msg::Closed(id) => {
+                if let Some(id) = id.or_else(|| self.model.dialogs().front_id()) {
+                    self.model.answer(id, Button::Close, now);
+                }
+            }
+            Msg::Settings(tx) => {
+                let _ = tx.send(self.settings_view());
+            }
+            Msg::Save(f, tx) => {
+                let _ = tx.send(self.save(&f, now));
+            }
+            Msg::ApiAccess(typed) => {
+                let server = entered(&typed).unwrap_or_else(|| self.model.server().to_owned());
+                self.open(server, Open::ApiAccess);
+            }
+            Msg::Tasks(tx) => {
+                let _ = tx.send(self.tasks.view(&self.strings));
+            }
+            Msg::TasksVisible(true) => {
+                let l = self.tasks.shown();
+                self.load(l);
+                self.shell.tasks_changed();
+            }
+            Msg::TasksVisible(false) => self.tasks.hidden(),
+            Msg::TasksRefresh => {
+                let l = self.tasks.refresh();
+                self.load(l);
+            }
+            Msg::TasksSelect(id) => {
+                let l = self.tasks.select(id.as_deref());
+                self.load(l);
+                self.shell.tasks_changed();
+            }
+            Msg::TasksOpenWeb => {
+                if let Some(id) = self.tasks.selected() {
+                    let id = id.to_owned();
+                    self.open_web(Open::Task(Some(id)));
+                }
+            }
+            Msg::Loaded(l, r) => self.loaded(&l, r),
+            Msg::WebUrl(server, url, what) => {
+                self.model.set_web_url(&server, &url);
+                self.open_at(&url, &what);
+            }
+            Msg::Checked(interactive, r) => self.checked(interactive, r),
+            Msg::Fetched(r) => match r {
+                Ok(file) => {
+                    self.update_file = Some(file);
+                    // 바꿔 넣기 전에 호스트를 끈다 — 교체 스크립트가 도는 앱의 번들을 바꾸지 않고, Chrome·자식이 남지 않는다.
+                    self.model.stop_all(After::Update, now);
+                }
+                Err(t) => self.update_failed(t),
+            },
+            Msg::Quit => self.model.stop_all(After::Quit, now),
+        }
+    }
+
+    fn apply(&mut self, e: Effect) {
+        match e {
+            Effect::StartHost {
+                generation,
+                server,
+                browser_enabled,
+            } => self.start_host(generation, server, browser_enabled),
+            Effect::Send(g, c) => {
+                if let Some(h) = self.hosts.get(&g) {
+                    h.send(c);
+                }
+            }
+            Effect::SaveFolders(f) => self.settings.save_folders(&f),
+            Effect::Menu => self.draw_menu(),
+            Effect::Dialog => {
+                let open = !self.model.dialogs().is_empty();
+                self.shell.dialog(open);
+            }
+            Effect::Notify(n) => {
+                let (title, body) = (self.strings.text(&n.title), self.strings.text(&n.body));
+                self.shell.notify(&n, title, body);
+            }
+            Effect::RemoveNotice(id) => self.shell.remove_notice(&id),
+            Effect::TasksSignal => {
+                let l = self.tasks.signaled();
+                self.load(l);
+            }
+            Effect::Accepted(Then::Update(b)) => self.fetch_update(b),
+            Effect::Accepted(Then::Trash(p)) => self.shell.trash(&p),
+            Effect::Accepted(Then::Nothing) => {}
+            Effect::Stopped(After::Quit) => self.exit(),
+            Effect::Stopped(After::Update) => self.install(),
+        }
+    }
+
+    fn exit(&mut self) {
+        self.done = true;
+        self.shell.exit();
+    }
+
+    fn draw_menu(&self) {
+        self.shell
+            .menu(menu::build(&self.model.menu_state(), &self.strings));
+    }
+
+    /// 일꾼 스레드에서 돌리고 결과를 메시지로 받는다.
+    fn work(&self, f: impl FnOnce(&dyn Backend) -> Msg + Send + 'static) {
+        let (backend, tx) = (Arc::clone(&self.backend), self.tx.clone());
+        let spawned = std::thread::Builder::new()
+            .name(WORKER_THREAD.to_owned())
+            .spawn(move || {
+                let _ = tx.send(f(backend.as_ref()));
+            });
+        if let Err(e) = spawned {
+            eprintln!("worker thread: {}", e.kind());
+        }
+    }
+
+    // ── 기동 ──
+
+    fn launch(&mut self) {
+        // 어떤 보관함 조회보다 먼저 — 옛 판이 넘긴 키를 이 판의 신원으로 다시 저장한다.
+        if let Some(k) = self.backend.handoff() {
+            let stored = self.keys.save(Some(&k));
+            eprintln!("launch: key handed over, stored {stored}");
+        }
+        self.work(|b| Msg::Migrated(b.migrate()));
+    }
+
+    fn migrated(&mut self, m: Migration, now: Instant) {
+        let early = self.early.take().unwrap_or_default();
+        self.update_at = Some(now + self.update_delay);
+        let (trash, key) = match m {
+            Migration::Proceed { trash, key } => (trash, key),
+            Migration::Blocked => {
+                self.model.block_migration();
+                self.model.show(Message::info(
+                    Text::key(key!("migration.quitLegacy.failed.title")),
+                    Text::key(key!("migration.quitLegacy.failed.body")),
+                ));
+                return;
+            }
+        };
+        if let Some(k) = self.hooks.key.take().or(key) {
+            self.keys.remember(k);
+        }
+        let has_key = self.keys.load().is_some();
+        // 이전이 설정을 옮겼다 — 다시 읽는다.
+        self.model.load(self.settings.load(), has_key);
+        let l = self.tasks.session_changed(has_key);
+        self.load(l);
+        self.shell.tasks_changed();
+        match self.hooks.folder.take() {
+            Some(f) => self.model.connect(&f),
+            None => self.model.reconnect(),
+        }
+        for f in early {
+            self.model.connect(&f);
+        }
+        // 연결을 먼저 시작하고 묻는다.
+        self.settle();
+        self.shell.request_notifications();
+        if let Some(p) = trash {
+            self.model.show(Message {
+                title: Text::key(key!("migration.trash.title")),
+                body: Text::key(key!("migration.trash.body")),
+                buttons: vec![
+                    Text::key(key!("migration.trash.move")),
+                    Text::key(key!("migration.trash.keep")),
+                ],
+                then: Then::Trash(p),
+            });
+        }
+    }
+
+    fn start_host(&mut self, generation: u64, server: String, browser_enabled: bool) {
+        let Some(key) = self.keys.load() else {
+            self.model.host_failed(generation, "API key");
+            return;
+        };
+        let tx = self.tx.clone();
+        let sink: Sink = Box::new(move |m| {
+            let _ = tx.send(Msg::Host(generation, m));
+        });
+        match self.backend.start_host(server, browser_enabled, &key, sink) {
+            Ok(h) => {
+                self.hosts.insert(generation, h);
+            }
+            Err(e) => self.model.host_failed(generation, &e.kind().to_string()),
+        }
+    }
+
+    // ── 메뉴 ──
+
+    fn pick(&mut self, p: Pick, now: Instant) {
+        match p {
+            Pick::OpenFolder(f) => self.shell.open_folder(&f),
+            Pick::Disconnect(f) => {
+                let b = Arc::clone(&self.backend);
+                self.model.disconnect(&f, |a, c| b.same_folder(a, c));
+            }
+            Pick::DisconnectAll => self.model.disconnect_all(),
+            Pick::Retry => self.model.retry(),
+            Pick::ChooseFolder => {
+                // macOS 의 열기 창은 제목을 보이지 않고 안내만 보인다. Windows 는 제목만 있다.
+                let prompt = if cfg!(windows) {
+                    key!("panel.title")
+                } else {
+                    key!("panel.message")
+                };
+                let prompt = self.strings.get(prompt).to_owned();
+                self.shell.pick_folder(prompt);
+            }
+            Pick::ClearAutoApprove => self.model.clear_auto_approve(),
+            Pick::BrowserControl(user) => self.model.set_user_control(user),
+            Pick::BrowserStop => self.model.stop_browser(),
+            Pick::Tasks => self.shell.show_tasks(),
+            Pick::Web => self.open_web(Open::Task(None)),
+            Pick::CheckUpdates => self.check_update(true),
+            Pick::Settings => self.shell.show_settings(),
+            Pick::Quit => self.model.stop_all(After::Quit, now),
+        }
+    }
+
+    // ── 웹 ──
+
+    fn open_web(&self, what: Open) {
+        self.open(self.model.server().to_owned(), what);
+    }
+
+    /// 웹 주소를 알면 바로, 모르면 서버에 물어 연다.
+    fn open(&self, server: String, what: Open) {
+        match self.model.known_web_url() {
+            Some(url) if server == self.model.server() => self.open_at(url, &what),
+            _ => self.work(move |b| {
+                let url = b.web_url(&server);
+                Msg::WebUrl(server, url, what)
+            }),
+        }
+    }
+
+    fn open_at(&self, web: &str, what: &Open) {
+        let url = match what {
+            Open::Task(id) => task_url(web, id.as_deref()),
+            Open::ApiAccess => format!("{web}/api-access"),
+        };
+        // 서버가 알려 준 주소다 — 브라우저가 아닌 것을 여는 주소는 받지 않는다.
+        if Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+            self.shell.open_url(&url);
+        }
+    }
+
+    // ── 설정 ──
+
+    fn settings_view(&mut self) -> SettingsView {
+        SettingsView {
+            server: self.model.server().to_owned(),
+            browser_enabled: self.model.browser_enabled,
+            has_key: self.model.has_key,
+        }
+    }
+
+    fn save(&mut self, f: &SettingsForm, now: Instant) -> Saved {
+        let Some(server) = entered(&f.server) else {
+            return Saved::InvalidServer;
+        };
+        let new = match Secret::new(&f.key) {
+            Some(k) => Some(Some(k)),
+            None if f.clear_key => Some(None),
+            None => None,
+        };
+        let (mut key_changed, mut key_stored) = (false, true);
+        if let Some(new) = new {
+            key_changed = new != self.keys.load();
+            key_stored = self.keys.save(new.as_ref());
+            self.model.has_key = new.is_some();
+        }
+        self.settings.save_server(&server);
+        self.settings.save_browser(f.browser_enabled);
+        if self
+            .model
+            .apply_settings(&server, key_changed, f.browser_enabled, now)
+        {
+            let l = self.tasks.session_changed(self.model.has_key);
+            self.load(l);
+            self.shell.tasks_changed();
+        }
+        Saved::Saved {
+            view: self.settings_view(),
+            key_stored,
+        }
+    }
+
+    // ── 작업 창 ──
+
+    fn load(&mut self, loads: Vec<Load>) {
+        for l in loads {
+            if let Some(e) = self.loading.iter_mut().find(|e| e.0 == l) {
+                e.1 = true;
+                continue;
+            }
+            let Some(key) = self.keys.load() else {
+                continue;
+            };
+            self.loading.push((l.clone(), false));
+            let server = self.model.server().to_owned();
+            self.work(move |b| {
+                let r = b.tasks(&server, &key, &l);
+                Msg::Loaded(l, r)
+            });
+        }
+    }
+
+    fn loaded(&mut self, l: &Load, r: Loaded) {
+        let again = match self.loading.iter().position(|e| e.0 == *l) {
+            Some(i) => self.loading.remove(i).1,
+            None => false,
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+        if self.tasks.loaded(l, r, now) {
+            self.shell.tasks_changed();
+        }
+        if again && self.tasks.wants(l) {
+            self.load(vec![l.clone()]);
+        }
+    }
+
+    // ── 업데이트 ──
+
+    fn check_update(&mut self, interactive: bool) {
+        if self.updating || self.model.dialogs().offers_update() {
+            return;
+        }
+        self.updating = true;
+        self.update_server = self.model.server().to_owned();
+        let server = self.update_server.clone();
+        self.work(move |b| Msg::Checked(interactive, b.check_update(&server)));
+    }
+
+    /// 새 판이 없거나 확인하지 못한 것은 사용자가 물었을 때만 알린다.
+    fn checked(&mut self, interactive: bool, r: Result<Choice, Text>) {
+        self.updating = false;
+        let v = || Text::Raw(self.version.clone());
+        let (title, body) = match r {
+            Err(t) => (Text::key(key!("update.failed.title")), t),
+            Ok(Choice::None) => (
+                Text::key(key!("update.none.title")),
+                Text::Key(key!("update.none.body"), vec![v()]),
+            ),
+            Ok(Choice::Latest) => (
+                Text::key(key!("update.latest.title")),
+                Text::Key(key!("update.latest.body"), vec![v()]),
+            ),
+            Ok(Choice::Update(b)) => {
+                self.offer(interactive, b);
+                return;
+            }
+        };
+        if interactive {
+            self.model.show(Message::info(title, body));
+        }
+    }
+
+    fn offer(&mut self, interactive: bool, b: UpdateBlock) {
+        let versions = vec![
+            Text::Raw(b.version.clone()),
+            Text::Raw(self.version.clone()),
+        ];
+        match self.backend.place() {
+            Place::Ready if self.hooks.auto_update => self.fetch_update(b),
+            Place::Ready => {
+                self.model.show(Message {
+                    title: Text::Key(key!("update.available.title"), versions),
+                    body: Text::key(key!("update.available.body")),
+                    buttons: vec![
+                        Text::key(key!("update.install")),
+                        Text::key(key!("update.later")),
+                    ],
+                    then: Then::Update(b),
+                });
+            }
+            // 받아도 바꿔 넣을 수 없으면 받지 않고 알린다.
+            Place::ReadOnly => self.model.show(Message::info(
+                Text::Key(key!("update.readOnly.title"), versions),
+                Text::key(key!("update.readOnly.body")),
+            )),
+            Place::NoBundle if interactive => {
+                self.update_failed(Text::key(key!("update.noBundle")));
+            }
+            Place::NoBundle => {}
+        }
+    }
+
+    fn fetch_update(&mut self, b: UpdateBlock) {
+        if self.updating {
+            return;
+        }
+        self.updating = true;
+        let server = self.update_server.clone();
+        self.work(move |be| Msg::Fetched(be.fetch_update(&server, &b)));
+    }
+
+    /// 받기·시작의 실패는 언제나 알린다 — 사용자가 누른 일이다.
+    fn update_failed(&mut self, why: Text) {
+        self.updating = false;
+        self.model
+            .show(Message::info(Text::key(key!("update.failed.title")), why));
+    }
+
+    /// 호스트가 모두 끝난 뒤.
+    fn install(&mut self) {
+        let Some(file) = self.update_file.take() else {
+            return;
+        };
+        let key = self.keys.load();
+        match self.backend.install(&file, key.as_ref(), &self.strings) {
+            Ok(()) => self.exit(),
+            Err(e) => {
+                eprintln!("update: {}", e.kind());
+                self.model.resume(Instant::now());
+                self.update_failed(Text::key(key!("update.launch")));
+            }
+        }
+    }
+}
+
+/// 실제 OS·서버.
+#[cfg(any(target_os = "macos", windows))]
+pub mod real {
+    use std::path::{Path, PathBuf};
+
+    use super::{Backend, Link, Migration, Place};
+    use crate::host::{self, Sink, StartArgs};
+    use crate::identity::Identity;
+    use crate::keys::Secret;
+    use crate::l10n::{Strings, Text};
+    use crate::tasks::{self, Load, Loaded};
+    use crate::update::{self, Choice, Os, UpdateBlock};
+
+    /// 도는 옛 앱(0.4.x)을 보고 끝내 달라고 하는 일 — AppKit 이 필요해 앱 크레이트가 준다. 격리 실행에서는 주지 않는다.
+    pub trait LegacyApp: Send + Sync {
+        fn running(&self) -> bool;
+        fn quit(&self);
+    }
+
+    pub struct Real {
+        pub identity: Identity,
+        pub version: String,
+        pub legacy: Option<Box<dyn LegacyApp>>,
+    }
+
+    impl Real {
+        fn update<T>(&self, f: impl Future<Output = Result<T, Text>>) -> Result<T, Text> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .thread_name(host::WORKER_THREAD)
+                .build()
+                .map_err(|_| Text::key(crate::key!("update.launch")))?;
+            let r = rt.block_on(f);
+            rt.shutdown_background();
+            r
+        }
+
+        #[cfg(target_os = "macos")]
+        fn bundle(&self) -> Option<PathBuf> {
+            update::mac::bundle(&std::env::current_exe().ok()?)
+        }
+    }
+
+    impl Backend for Real {
+        #[cfg(target_os = "macos")]
+        fn handoff(&self) -> Option<Secret> {
+            crate::handoff::consume(&crate::handoff::path(&self.identity.support_dir()))
+        }
+
+        #[cfg(windows)]
+        fn handoff(&self) -> Option<Secret> {
+            None
+        }
+
+        #[cfg(target_os = "macos")]
+        fn migrate(&self) -> Migration {
+            use crate::settings::Defaults;
+            let support = self.identity.support_dir();
+            let (store, legacy_store) = (
+                crate::keys::os_store(&self.identity.service),
+                crate::keys::os_store(&self.identity.legacy_service),
+            );
+            crate::migrate::run(&crate::migrate::Deps {
+                support: &support,
+                defaults: &Defaults::new(&self.identity.service),
+                legacy_defaults: &Defaults::new(&self.identity.legacy_service),
+                store: store.as_ref(),
+                legacy_store: legacy_store.as_ref(),
+                // 격리 실행은 깔려 있는 옛 앱을 건드리지 않는다.
+                legacy_bundle: self
+                    .bundle()
+                    .filter(|_| !self.identity.isolated)
+                    .and_then(|b| crate::migrate::legacy_bundle(&b)),
+                legacy_running: &|| self.legacy.as_ref().is_some_and(|l| l.running()),
+                quit_legacy: &|| {
+                    if let Some(l) = &self.legacy {
+                        l.quit();
+                    }
+                },
+                sleep: &std::thread::sleep,
+                look_up: &crate::migrate::look_up,
+            })
+        }
+
+        /// Windows 는 옮길 것이 없다 — Electron 앱의 저장 자리(`settings.json`·`device-id`)를 그대로 읽고 쓴다.
+        #[cfg(windows)]
+        fn migrate(&self) -> Migration {
+            Migration::Proceed {
+                trash: None,
+                key: None,
+            }
+        }
+
+        fn start_host(
+            &self,
+            server: String,
+            browser_enabled: bool,
+            key: &Secret,
+            sink: Sink,
+        ) -> std::io::Result<Box<dyn Link>> {
+            let args = StartArgs {
+                server,
+                home: self.identity.home.clone(),
+                browser_enabled,
+            };
+            Ok(Box::new(host::start(args, key, sink)?))
+        }
+
+        fn tasks(&self, server: &str, key: &Secret, l: &Load) -> Loaded {
+            tasks::fetch(server, key, l)
+        }
+
+        fn web_url(&self, server: &str) -> String {
+            host::web_url(server)
+        }
+
+        fn check_update(&self, server: &str) -> Result<Choice, Text> {
+            self.update(update::check(server, &self.version, Os::HERE))
+        }
+
+        fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<PathBuf, Text> {
+            self.update(update::fetch(server, b, &std::env::temp_dir()))
+        }
+
+        #[cfg(target_os = "macos")]
+        fn place(&self) -> Place {
+            match self.bundle() {
+                None => Place::NoBundle,
+                Some(b) if update::mac::can_replace(&b) => Place::Ready,
+                Some(_) => Place::ReadOnly,
+            }
+        }
+
+        #[cfg(windows)]
+        fn place(&self) -> Place {
+            Place::Ready
+        }
+
+        #[cfg(target_os = "macos")]
+        fn install(&self, file: &Path, key: Option<&Secret>, s: &Strings) -> std::io::Result<()> {
+            let app = self.bundle().ok_or(std::io::ErrorKind::NotFound)?;
+            update::mac::spawn_replace(&update::mac::Replace {
+                app: &app,
+                dmg: file,
+                handoff: &crate::handoff::path(&self.identity.support_dir()),
+                key,
+                strings: s,
+                pid: std::process::id(),
+            })
+        }
+
+        #[cfg(windows)]
+        fn install(&self, file: &Path, _: Option<&Secret>, _: &Strings) -> std::io::Result<()> {
+            update::launch_installer(file)
+        }
+    }
+}

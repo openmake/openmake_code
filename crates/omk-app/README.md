@@ -1,0 +1,44 @@
+# omk-app — 상주 앱 (Tauri 2)
+
+메뉴바(macOS)·트레이(Windows)에 상주하며 이 컴퓨터의 폴더를 OpenMake 서버에 연결하는 앱이다. macOS SwiftUI 앱(0.7.2)과 Windows Electron 앱(0.1.11)을 한 벌로 잇는다.
+기능 범위는 0.7.2 와 같다 — 채팅·에이전트 루프는 없다.
+
+이 크레이트는 트레이·창·알림·OS 열기만 하는 껍데기이고, 판단은 모두 [`omk-app-core`](../omk-app-core/README.md) 에 있다. 브리지 호스트(`omk-bridge-host`)는 같은 프로세스에서 돈다.
+
+## 웹뷰 경계
+
+- 화면은 `ui/` 의 파일 그대로다(프레임워크·npm 의존성 없음). 원격 콘텐츠를 띄우지 않고, 링크는 기본 브라우저가 연다. 다른 주소로의 이동과 새 창은 막는다.
+- 화면이 부를 수 있는 Rust 명령은 아래 12개뿐이고, 창마다 제 것만 연다(`capabilities/`). 임의 경로를 읽거나 명령을 실행하는 것은 없다.
+
+  | 창 | 명령 |
+  |---|---|
+  | 모두 | `strings` |
+  | 설정 | `settings_get`·`settings_save`·`settings_check_server`·`settings_open_api_access` |
+  | 확인 | `dialog_current`·`dialog_answer` |
+  | 작업 | `tasks_view`·`tasks_refresh`·`tasks_select`·`tasks_open_web`·`tasks_open_settings` |
+
+- 받은 글은 글자로만 넣는다(`textContent`). CSP 는 `default-src 'none'` 에서 시작한다.
+- 저장된 API 키는 화면으로 가지 않는다 — 있는지만 알린다.
+- 창은 부를 때 만들고 닫으면 없앤다. 쉬는 동안 웹뷰 프로세스가 없다.
+
+## 빌드
+
+```bash
+cargo build -p omk-app                                  # 실행 파일만
+cd crates/omk-app && npm ci && npx tauri build          # 묶음(.app·.dmg / NSIS)
+```
+
+macOS 알림은 `.app` 묶음에서만 뜬다. 서명은 ad-hoc 이다.
+
+## 시험
+
+판단은 `cargo test -p omk-app-core` 가 본다. 이 크레이트에는 시험이 없다 — Windows 시험 실행 파일은 공용 컨트롤 매니페스트가 없어 Tauri 를 링크하면 뜨지 않는다.
+화면은 연기 시험이 두 OS 의 CI 에서 돈다: 가짜 서버에 진짜 앱을 붙여 연결·확인 창·일괄 승인·작업·설정·브라우저·업데이트·종료를 한 바퀴 돈다.
+
+```bash
+(cd tools/helper-harness && npm ci --ignore-scripts)
+cargo build -p omk-app --features smoke
+node tools/app-smoke/smoke.cjs target/debug/omk-app [--shots <폴더>]
+```
+
+`smoke` 기능은 표준 입력으로 메뉴를 고르고 화면을 읽는 길을 연다(격리 실행에서만 듣는다). **배포 빌드에는 넣지 않는다.**

@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tasks",
+  "description": "작업 창 — 읽기만 한다",
+  "windows": ["tasks"],
+  "permissions": [
+    "allow-strings",
+    "allow-tasks-view",
+    "allow-tasks-refresh",
+    "allow-tasks-select",
+    "allow-tasks-open-web",
+    "allow-tasks-open-settings",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

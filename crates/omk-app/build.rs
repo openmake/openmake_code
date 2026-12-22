@@ -1,0 +1,23 @@
+//! 화면이 부를 수 있는 명령의 전부. 여기 없는 이름은 권한이 만들어지지 않아 어느 창에서도 부를 수 없고, 창마다 여는 것은
+//! `capabilities/<창>.json` 이 정한다.
+
+const COMMANDS: &[&str] = &[
+    "strings",
+    "settings_get",
+    "settings_save",
+    "settings_check_server",
+    "settings_open_api_access",
+    "dialog_current",
+    "dialog_answer",
+    "tasks_view",
+    "tasks_refresh",
+    "tasks_select",
+    "tasks_open_web",
+    "tasks_open_settings",
+];
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = tauri_build::AppManifest::new().commands(COMMANDS);
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))?;
+    Ok(())
+}

@@ -1,0 +1,50 @@
+[package]
+name = "omk-app"
+description = "OpenMake Code 상주 앱(Tauri 2) — 트레이·설정·확인 창·작업 창·알림. 판단은 omk-app-core 가 한다(4-C)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "omk-app"
+path = "src/main.rs"
+# 시험은 omk-app-core 에 있다 — Windows 에서 Tauri 를 링크한 시험 실행 파일은 공용 컨트롤 매니페스트가 없어 뜨지 못한다.
+test = false
+
+[features]
+# 연기 시험(tools/app-smoke)만 켠다 — 표준 입력으로 메뉴를 고르고 화면을 읽는다. 배포 빌드에는 넣지 않는다.
+smoke = []
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", default-features = false , features = [] }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+omk-app-core = { path = "../omk-app-core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# 기본 기능에서 실행 중 권한 추가(dynamic-acl)·x11 을 뺀다. custom-protocol 은 언제나 — 화면은 실행 파일에 묻은 것만 쓴다.
+tauri = { version = "2.13.1", default-features = false, features = ["wry", "compression", "common-controls-v6", "tray-icon", "custom-protocol"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "signal"] }
+# 폴더 고르기 창(네이티브) — Rust 쪽에서만 부른다.
+rfd = { version = "0.18.0", default-features = false, features = ["common-controls-v6"] }
+# OS 언어 목록.
+sys-locale = "0.3.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 알림과 클릭 — UNUserNotificationCenter 의 안전한 겉면.
+mac-usernotifications = { version = "0.3.1", default-features = false }
+
+# 앞으로 오기·옛 앱 끝내기·휴지통 — Tauri 로 이미 트리에 있는 판의 안전한 함수만.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "libc"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSFileManager", "NSString", "NSURL"] }
+
+[target.'cfg(windows)'.dependencies]
+# 기본 브라우저·탐색기로 열기(ShellExecute).
+open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
+tauri-winrt-notification = "0.8.1"
+
+[lints]
+workspace = true

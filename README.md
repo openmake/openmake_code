@@ -2,7 +2,7 @@
 
 OpenMake 로컬 실행 브리지의 Rust 코어다 — 보안 코어(`omk-bridge-core`)·연결부(`omk-bridge-conn`)·호스트(`omk-bridge-host`)·
 Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·macOS 앱 UniFFI 표면(`omk-ffi`)·터미널 CLI(`omk-cli`, 실행 파일
-`openmake-code`)를 담은 Cargo workspace 다.
+`openmake-code`)·상주 앱(`omk-app`, 화면 없는 부분은 `omk-app-core`)을 담은 Cargo workspace 다.
 서버·웹·TS 구현(적합성 기준)은 [openmake_llm](https://github.com/openmake/openmake_llm) 에 있다.
 
 - **분리**: 2026-12 에 openmake_llm 의 `apps/openmake-code` 에서 이 저장소로 떼어 냈다. 이력은 그대로다
@@ -20,8 +20,13 @@ Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·m
   (cd tools/helper-harness && npm ci --ignore-scripts)
   cargo build --locked -p omk-helper
   node tools/helper-harness/harness.cjs --helper target/debug/omk-helper
+  cargo build --locked -p omk-app --features smoke
+  node tools/app-smoke/smoke.cjs target/debug/omk-app
   cargo deny check advisories licenses
   ```
+
+- **상주 앱**: [crates/omk-app/README.md](crates/omk-app/README.md) — macOS·Windows 한 벌(Tauri 2). 옛 앱(openmake_llm 의 `apps/desktop-native`·`apps/desktop-windows`)과
+  같은 기능·같은 저장 자리다.
 
 ## openmake-code (Rust)
 

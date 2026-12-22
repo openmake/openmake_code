@@ -1,0 +1,12 @@
+{
+  "name": "omk-app",
+  "private": true,
+  "description": "상주 앱의 번들 도구 — 화면은 프레임워크·npm 의존성 없이 ui/ 의 파일 그대로다",
+  "license": "Apache-2.0",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

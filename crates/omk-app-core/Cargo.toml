@@ -1,0 +1,51 @@
+[package]
+name = "omk-app-core"
+description = "상주 앱의 화면 없는 부분 — 상태기계·확인 대기·메뉴 모델·작업 목록·설정과 키 보관·이전·업데이트 판정·5개 언어(4-C). Tauri 에 기대지 않는다"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+omk-api = { path = "../omk-api" }
+omk-bridge-conn = { path = "../omk-bridge-conn" }
+omk-bridge-core = { path = "../omk-bridge-core" }
+omk-bridge-host = { path = "../omk-bridge-host" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time"] }
+url = "2.5.8"
+# 업데이트 받기 — 연결 크레이트의 스트림·TLS 위에서 GET 한 번(새 HTTP 클라이언트를 두지 않는다). sha256 은 이미 트리에 있는 ring.
+hyper = { version = "1.12.0", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+http-body-util = "0.1.5"
+ring = "0.17.14"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 키체인 — 0.7.2 와 같은 일반 암호 항목. rustls-platform-verifier 로 이미 트리에 있는 판이다.
+security-framework = "3.7.0"
+# `defaults export` 의 출력(XML plist)을 읽는다 — 0.7.2 의 UserDefaults 를 그대로 쓴다.
+plist = { version = "1.11.0", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# 키 넘겨받기 파이프를 여는 플래그 상수(O_NONBLOCK·O_NOFOLLOW)만 쓴다.
+libc = "0.2"
+# 자식을 띄우기 직전 이 프로세스의 fd 3 이상에 FD_CLOEXEC 를 건다 — 안전한 함수만 쓴다.
+close_fds = "0.3.2"
+
+# 키 넘겨받기 파이프의 주인이 이 사용자인지 본다 — 이미 트리에 있는 판.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+# 자격 증명 관리자.
+keyring-core = "1.1.0"
+windows-native-keyring-store = "1.1.0"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["net", "io-util", "rt-multi-thread", "macros", "sync"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+
+[lints]
+workspace = true
