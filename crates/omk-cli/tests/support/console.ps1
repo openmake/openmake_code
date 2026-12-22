@@ -1,7 +1,7 @@
 # Drives a program in its own Windows console: injects key events and reads the row at the cursor.
 # The program needs a real console as stdin, and the Rust tests may not use unsafe code to make one.
 #   stdin  "keys <hex> <hex> ..." -> stdout "<events waiting in the console>"
-#   stdin  "row <text>"           -> stdout "1" when the cursor row holds the text, else "0"
+#   stdin  "row"                  -> stdout the text of the row at the cursor, non-ASCII as "?"
 param([string]$Exe, [string]$Arg, [string]$Dir)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -69,7 +69,7 @@ try {
         if ($verb -eq 'keys') {
             $out.WriteLine([Con]::Type([uint16[]]($rest -split ' ' | ForEach-Object { [Convert]::ToUInt16($_, 16) })))
         } else {
-            $out.WriteLine([int][Con]::Row().Contains($rest))
+            $out.WriteLine([regex]::Replace([Con]::Row(), '[^ -~]', '?'))
         }
     }
 } finally {

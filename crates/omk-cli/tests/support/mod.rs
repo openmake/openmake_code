@@ -169,6 +169,13 @@ impl Server {
         self.result(id)
     }
 
+    /// 이미 온 결과 — 기다리지 않는다.
+    pub fn arrived(&self, id: &str) -> Option<Value> {
+        let g = self.state.0.lock().unwrap();
+        let r = g.results.iter().find(|r| r["reqId"] == id)?;
+        Some(r["result"].clone())
+    }
+
     /// 시킨 명령의 결과를 기다린다.
     pub fn result(&self, id: &str) -> Value {
         self.until("exec 결과", |s| {

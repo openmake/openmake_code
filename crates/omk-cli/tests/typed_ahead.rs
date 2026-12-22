@@ -4,6 +4,8 @@
 
 mod support;
 
+use std::time::{Duration, Instant};
+
 use support::{Hello, Pc, Server, on_node};
 
 const QUESTION: &str = "n=";
@@ -34,9 +36,11 @@ mod term {
             self.0.keys(text);
         }
 
-        pub fn until_question(&mut self) {
+        /// 질문이 찍힐 때까지 읽는다.
+        pub fn asking(&mut self) -> Result<(), String> {
             self.0.shown(super::QUESTION);
             self.0.shown(": ");
+            Ok(())
         }
 
         /// 묻는 중의 Ctrl+C 는 답이 아니라 종료다.
@@ -51,11 +55,9 @@ mod term {
 
 #[cfg(windows)]
 mod term {
+    use super::support::Pc;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    use super::support::Pc;
 
     pub const ENTER: &str = "\r";
     const DRIVER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/console.ps1");
@@ -123,12 +125,13 @@ mod term {
             self.send(text);
         }
 
-        /// 커서가 질문 줄에 있을 때까지.
-        pub fn until_question(&mut self) {
-            let end = Instant::now() + Duration::from_secs(20);
-            while self.request(&format!("row {}", super::QUESTION)) != "1" {
-                assert!(Instant::now() < end, "질문이 뜨지 않았다");
-                std::thread::sleep(Duration::from_millis(30));
+        /// 커서가 질문 줄에 있는가.
+        pub fn asking(&mut self) -> Result<(), String> {
+            let row = self.request("row");
+            if row.contains(super::QUESTION) {
+                Ok(())
+            } else {
+                Err(row)
             }
         }
 
@@ -142,6 +145,18 @@ mod term {
             self.stdin = None;
             let _ = self.driver.wait();
         }
+    }
+}
+
+/// 시킨 명령을 물을 때까지 기다린다. 묻는 모습을 보기 전에 결과가 오면 미리 친 글이 답이 된 것이다.
+fn until_question(t: &mut term::Term, s: &Server, id: &str) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while let Err(row) = t.asking() {
+        if let Some(r) = s.arrived(id) {
+            panic!("질문이 뜨기 전에 친 글이 {id} 의 답이 됐다: {r}");
+        }
+        assert!(Instant::now() < end, "질문이 뜨지 않았다. 커서 줄: {row:?}");
+        std::thread::sleep(Duration::from_millis(30));
     }
 }
 
@@ -161,7 +176,7 @@ fn keys_typed_before_a_question_do_not_answer_it() {
     // Enter 까지 친 줄.
     t.ahead(&format!("y{enter}"));
     ask("line");
-    t.until_question();
+    until_question(&mut t, &s, "line");
     t.keys(&format!("n{enter}"));
     assert_eq!(
         (&s.result("line")["ok"], ran("line")),
@@ -171,7 +186,7 @@ fn keys_typed_before_a_question_do_not_answer_it() {
     // Enter 를 아직 치지 않은 글자 — 뜬 뒤의 Enter 는 빈 줄(거부)이다.
     t.ahead("y");
     ask("partial");
-    t.until_question();
+    until_question(&mut t, &s, "partial");
     t.keys(enter);
     assert_eq!(
         (&s.result("partial")["ok"], ran("partial")),
@@ -180,7 +195,7 @@ fn keys_typed_before_a_question_do_not_answer_it() {
 
     // 뜬 뒤에 친 글은 답이다.
     ask("after");
-    t.until_question();
+    until_question(&mut t, &s, "after");
     t.keys(&format!("y{enter}"));
     assert_eq!(
         (&s.result("after")["ok"], ran("after")),
@@ -188,7 +203,7 @@ fn keys_typed_before_a_question_do_not_answer_it() {
     );
 
     ask("interrupted");
-    t.until_question();
+    until_question(&mut t, &s, "interrupted");
     t.interrupt();
     assert!(!ran("interrupted"));
 }
