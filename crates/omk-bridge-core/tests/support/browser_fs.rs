@@ -32,7 +32,7 @@ pub fn fill(v: &Value, tmp: &TmpDir) -> Value {
 }
 
 /// `/` 로 적은 경로를 이 OS 의 표기로.
-fn os_path(p: &str) -> String {
+pub fn os_path(p: &str) -> String {
     if cfg!(windows) {
         p.replace('/', "\\")
     } else {

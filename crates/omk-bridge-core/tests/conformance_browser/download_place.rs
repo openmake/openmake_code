@@ -9,8 +9,34 @@ use crate::support::TmpDir;
 use crate::support::browser_fs::{apply_fs_setup, fill, fill_str, runnable, walk};
 
 const SUITE: &str = "browser-download-place";
-/// Windows 에서 뺀 사례와 이유.
-const SKIPS: &[(&str, &str)] = &[];
+/// 이 OS 에서 뺀 사례와 이유 — Windows 는 41건 중 39건을 돈다.
+const SKIPS: &[(&str, &str)] = if cfg!(windows) {
+    &[
+        (
+            "trailing-dot-collide",
+            "Win32 경로는 이름 끝의 점을 뗀다 — `a.` 라는 파일을 만들 수 없다",
+        ),
+        (
+            "spaces-name",
+            "Win32 경로는 이름 끝의 공백을 뗀다 — 공백뿐인 이름은 폴더 자신이다",
+        ),
+    ]
+} else {
+    &[]
+};
+
+/// 너무 긴 이름의 오류 — Windows 는 잘못된 이름(`ERROR_INVALID_NAME`)으로 답하고 libuv(TS)는 그것을 `ENOENT` 로 옮긴다.
+fn os_error(mut want: Value) -> Value {
+    if cfg!(windows)
+        && let Some(e) = want["failed"].as_str()
+    {
+        want["failed"] = json!(e.replace(
+            "ENAMETOOLONG: name too long",
+            "ENOENT: no such file or directory"
+        ));
+    }
+    want
+}
 
 #[test]
 fn download_place_suite() {
@@ -39,7 +65,7 @@ fn download_place_suite() {
                 Err(PlaceError::Rejected(e)) => json!({"rejected": e}),
                 Err(PlaceError::Failed(e)) => json!({"failed": e}),
             };
-        let want = fill(&c["expect"], &tmp);
+        let want = os_error(fill(&c["expect"], &tmp));
         if got != want {
             failed.push(format!("{ctx}: 기대 {want} 실제 {got}"));
         }
