@@ -12,6 +12,8 @@ pub fn listen(app: AppHandle) {
     if std::env::var_os(ISOLATED_HOME_ENV).is_none() {
         return;
     }
+    // 배포 파일에 이 글이 있으면 릴리스가 멈춘다(`tools/release.mjs`).
+    println!("omk-app smoke build");
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             match line.split_once(' ') {

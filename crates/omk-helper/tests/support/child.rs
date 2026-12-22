@@ -29,7 +29,7 @@ pub struct Helper {
     pub home: TmpDir,
 }
 
-/// 지원 폴더 — macOS `~/Library/Application Support/OpenMakeCompanion`, Windows `<USERPROFILE>\AppData\Roaming\OpenMake Companion`.
+/// 지원 폴더 — macOS `~/Library/Application Support/OpenMakeCompanion`, Windows `<USERPROFILE>\AppData\Roaming\openmake-companion-desktop`.
 #[cfg(not(windows))]
 pub fn support_dir(home: &std::path::Path) -> std::path::PathBuf {
     home.join("Library/Application Support/OpenMakeCompanion")
@@ -37,7 +37,7 @@ pub fn support_dir(home: &std::path::Path) -> std::path::PathBuf {
 
 #[cfg(windows)]
 pub fn support_dir(home: &std::path::Path) -> std::path::PathBuf {
-    home.join("AppData\\Roaming\\OpenMake Companion")
+    home.join("AppData\\Roaming\\openmake-companion-desktop")
 }
 
 /// 지원 폴더의 맨 위 폴더(홈 바로 아래) — 헬퍼가 아무것도 만들지 않았는지 볼 때.

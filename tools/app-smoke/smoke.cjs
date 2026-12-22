@@ -17,6 +17,7 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { WebSocketServer } = require('../helper-harness/node_modules/ws');
+const { SMOKE_MARK, workspaceVersion } = require('../release.mjs');
 
 const WIN = process.platform === 'win32';
 const EXE = process.argv[2];
@@ -26,6 +27,8 @@ const KEY = 'omk_live_smoke_key';
 const RLO = String.fromCodePoint(0x202e);
 const LIMIT_MS = 20000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// 릴리스 검사가 이 글로 연기 시험 빌드를 가려낸다 — 켠 빌드에 없으면 그 검사가 헛것이다.
+assert.ok(fs.readFileSync(EXE).includes(SMOKE_MARK), 'smoke 기능을 켜고 빌드한다');
 
 const TASKS = [
   { id: 'smoke-task-1', status: 'running', goal: '<img src=x onerror=alert(1)> 목표', folder_rel: 'web', created_at: '2026-12-22T01:00:00.000Z', updated_at: '2026-12-22T01:02:03.000Z',
@@ -64,6 +67,7 @@ async function fakeServer() {
         ws.send(JSON.stringify({ type: 'bridge_ready', deviceId: f.deviceId }));
       }
       s.frames.push(f);
+      if (f.type === 'bridge_result') s.onResult?.();
     });
   });
   await new Promise((r) => app.listen(0, '127.0.0.1', r));
@@ -178,7 +182,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
   const server = await fakeServer();
   // 저장된 설정 대신 가짜 서버 주소를 넣는다 — 앱이 읽는 자리에 미리 쓴다.
   if (WIN) {
-    const dir = path.join(home, 'AppData', 'Roaming', 'OpenMake Companion');
+    const dir = path.join(home, 'AppData', 'Roaming', 'openmake-companion-desktop');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ server: server.url, folders: [folder], keep: 1 }));
   } else {
@@ -222,6 +226,23 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       await app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
       assert.notEqual((await denied).exitCode, 0);
       await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
+    });
+
+    await step('창이 닫히는 순간에 온 다음 물음도 보인다', async () => {
+      const deny = () => app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+      for (let i = 0; i < 3; i++) {
+        // 거부의 답을 받는 그 자리에서 다음 일을 보낸다 — 앞 창은 아직 없어지는 중이다.
+        const next = new Promise((resolve) => {
+          server.onResult = () => { server.onResult = null; resolve(server.exec(name, { kind: 'exec', command: `echo next-${i}` })); };
+        });
+        server.exec(name, { kind: 'exec', command: `echo first-${i}` });
+        await app.sees('dialog', `first-${i}`);
+        await deny();
+        await app.sees('dialog', `next-${i}`);
+        await deny();
+        assert.notEqual((await next).exitCode, 0);
+        await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
+      }
     });
 
     if (!WIN) {
@@ -319,7 +340,8 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     });
     await step('업데이트 — 새 판을 묻고, 개발 실행은 바꿔 넣지 않는다', async () => {
       app.pick('CheckUpdates');
-      await app.sees('dialog', 'v0.8.0');
+      // 앱이 말하는 판은 워크스페이스 판이다.
+      await app.sees('dialog', `v${workspaceVersion()}`);
       await app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
       const body = Buffer.from('not an installer');
       const file = WIN ? 'OpenMake-Companion-Setup-9.0.0.exe' : 'OpenMake-Code-9.0.0-arm64.dmg';
@@ -344,7 +366,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       await until('연결 끊김', () => !server.sockets.has(name));
       await until('메뉴', () => app.menu.includes('connected: false'));
       if (WIN) {
-        const saved = JSON.parse(fs.readFileSync(path.join(home, 'AppData', 'Roaming', 'OpenMake Companion', 'settings.json'), 'utf8'));
+        const saved = JSON.parse(fs.readFileSync(path.join(home, 'AppData', 'Roaming', 'openmake-companion-desktop', 'settings.json'), 'utf8'));
         assert.deepEqual([saved.folders, saved.keep], [[], 1]);
       }
     });

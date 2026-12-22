@@ -14,6 +14,8 @@ OpenMake Code 실행 파일에 정적으로 링크되는 오픈소스 중 **MPL-
 |---|---|---|---|
 | `option-ext` 0.2.0 | 0.2.0 | MPL-2.0 | https://crates.io/crates/option-ext/0.2.0 · https://github.com/soc/option-ext |
 
+터미널 CLI(`omk-cli`, 실행 파일 `openmake-code`)에는 MPL-2.0 크레이트가 들어가지 않는다.
+
 MPL-2.0 전문: https://www.mozilla.org/en-US/MPL/2.0/
 
 이 목록은 `crates/omk-ffi/tests/ffi_guard.rs`(T-F11)가 `Cargo.lock` 과 대조한다 — 판을 올리면 함께 고친다. 링크 여부는 `cargo tree -p omk-ffi -e normal,no-proc-macro --target aarch64-apple-darwin --prefix none` 로 판정한다(빌드 시점 전용 `uniffi_bindgen`·`uniffi_macros` 등은 앱에 들어가지 않는다).

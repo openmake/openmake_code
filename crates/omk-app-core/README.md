@@ -12,7 +12,7 @@
 | `menu`·`status`·`notice`·`tasks` | 트레이 메뉴 모양, 상태 글, 알림 글, 작업 창의 내용 |
 | `settings`·`keys`·`identity` | 옛 앱과 같은 저장 자리, OS 보관함 |
 | `migrate`·`handoff` | macOS 0.4.x 에서의 첫 실행 이전, 업데이트 때 새 판이 키를 넘겨받는 길(FIFO) |
-| `update`·`download`·`replace.sh` | 서버 `GET /api/desktop/latest` 를 읽는 자체 업데이트 |
+| `update`·`download`·`replace.sh` | 서버 `GET /api/desktop/latest` 를 읽는 자체 업데이트. Windows 는 설치 파일을 `/P /R /UPDATE` 로 띄운다(묻지 않고 덮고 앱을 다시 켠다) |
 | `l10n` | 5개 언어(ko·en·ja·zh-Hans·de) |
 
 ## 확인 창의 판정
@@ -29,7 +29,7 @@
 
 | | macOS | Windows |
 |---|---|---|
-| 지원 폴더·기기 id | `~/Library/Application Support/OpenMakeCompanion` | `%APPDATA%\OpenMake Companion` |
+| 지원 폴더·기기 id | `~/Library/Application Support/OpenMakeCompanion` | `%APPDATA%\openmake-companion-desktop` |
 | 설정 | UserDefaults `cc.openmake.code` | 같은 폴더의 `settings.json` |
 | API 키 | 키체인 | 자격 증명 관리자 |
 

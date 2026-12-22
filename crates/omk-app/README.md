@@ -28,7 +28,15 @@ cargo build -p omk-app                                  # 실행 파일만
 cd crates/omk-app && npm ci && npx tauri build          # 묶음(.app·.dmg / NSIS)
 ```
 
-macOS 알림은 `.app` 묶음에서만 뜬다. 서명은 ad-hoc 이다.
+배포용 묶음은 외부 크레이트의 라이선스 글도 담는다: 루트에서 `node tools/licenses.mjs make` 를 돌린 뒤 `npx tauri build --config tauri.release.conf.json`. 평소의 빌드가
+그 파일을 찾지 않도록 설정을 따로 두었다.
+
+dmg 를 만들 때 Tauri 는 Finder 로 창을 꾸민다. 자동화 권한이 없으면 거기서 멈추므로 `CI=true` 를 주어 건너뛴다(릴리스도 그렇게 만든다).
+
+macOS 알림은 `.app` 묶음에서만 뜬다. 서명은 ad-hoc 이다. 판은 루트 `Cargo.toml` 에서 온다.
+
+배포 파일은 `release.yml` 이 만든다 — 루트 README "릴리스와 게시". Windows 설치 프로그램은 옛 Electron 앱을 끝내고 지운다(`windows/installer.nsh`). 설정과 기기 id 가 있는
+`%APPDATA%\openmake-companion-desktop` 은 새 앱이 이어 쓰므로 남긴다.
 
 ## 시험
 
@@ -41,4 +49,4 @@ cargo build -p omk-app --features smoke
 node tools/app-smoke/smoke.cjs target/debug/omk-app [--shots <폴더>]
 ```
 
-`smoke` 기능은 표준 입력으로 메뉴를 고르고 화면을 읽는 길을 연다(격리 실행에서만 듣는다). **배포 빌드에는 넣지 않는다.**
+`smoke` 기능은 표준 입력으로 메뉴를 고르고 화면을 읽는 길을 연다(격리 실행에서만 듣는다). **배포 빌드에는 넣지 않는다** — 켠 빌드는 표식을 찍고, 릴리스가 그 표식을 찾으면 멈춘다(`tools/release.mjs`).

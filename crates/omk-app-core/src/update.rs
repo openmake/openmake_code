@@ -372,22 +372,40 @@ pub mod mac {
     }
 }
 
+/// Tauri 설치 프로그램의 인자 — 묻지 않고 진행 막대만 보이고(`/P`), 끝나면 앱을 다시 켜고(`/R`), 전 판을 제거하지 않고 덮는다(`/UPDATE`).
+/// `/UPDATE` 없이 `/P` 만 주면 전 판의 제거 프로그램이 언어 창을 띄우고 기다릴 수 있다.
+#[cfg(any(windows, test))]
+const INSTALLER_ARGS: [&str; 3] = ["/P", "/R", "/UPDATE"];
+
+#[cfg(any(windows, test))]
+fn installer(path: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(path);
+    cmd.args(INSTALLER_ARGS);
+    crate::spawn::prepare(&mut cmd);
+    cmd
+}
+
 /// 설치 프로그램 띄우기 — Windows. 앱이 끝나도 계속 돈다.
 #[cfg(windows)]
 pub fn launch_installer(path: &Path) -> std::io::Result<()> {
-    let mut cmd = std::process::Command::new(path);
-    crate::spawn::prepare(&mut cmd);
-    cmd.spawn().map(drop)
+    installer(path).spawn().map(drop)
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{Choice, Os, UpdateBlock, decide, is_newer, is_secure_origin};
+    use super::{Choice, Os, UpdateBlock, decide, installer, is_newer, is_secure_origin};
 
     fn sha() -> String {
         "aB".repeat(32)
+    }
+
+    #[test]
+    fn the_installer_updates_in_place_and_starts_the_app_again() {
+        let cmd = installer(std::path::Path::new("OpenMake-Companion-Setup-0.8.1.exe"));
+        assert_eq!(cmd.get_program(), "OpenMake-Companion-Setup-0.8.1.exe");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["/P", "/R", "/UPDATE"]);
     }
 
     #[test]

@@ -3,6 +3,42 @@
 터미널에서 쓰는 OpenMake Code — 실행 파일 이름은 `openmake-code` 다. 기준은 Node 판(openmake_llm 의 `apps/cli`)이고 명령·옵션·문구·종료 코드·설정
 파일이 같다. 작업은 서버가 몰고, 이 실행 파일은 브리지 기기(도구 실행)와 터미널 표시만 맡는다. REST 는 `omk-api`, 브리지는 `omk-bridge-host`·`omk-bridge-conn` 을 쓴다.
 
+## 설치
+
+[릴리스](https://github.com/openmake/openmake_code/releases)의 실행 파일 하나다. 내려받아 PATH 에 둔다. 설정(`~/.openmake`)은 Node 판과 같은 것을 쓰므로 다시 로그인하지 않는다.
+
+**Node 판을 먼저 지운다.** 명령 이름이 같아 둘 다 있으면 PATH 에서 앞선 쪽이 돈다.
+
+```bash
+npm rm -g @openmake/cli      # npm link 로 깐 경우. alias 로 쓰고 있었으면 셸 설정에서 그 줄을 지운다
+```
+
+macOS(Apple Silicon):
+
+```bash
+V=0.8.0
+curl -fLO "https://github.com/openmake/openmake_code/releases/download/v$V/openmake-code-$V-macos-arm64"
+curl -fsSL "https://github.com/openmake/openmake_code/releases/download/v$V/SHA256SUMS" | grep "openmake-code-$V-macos-arm64" | shasum -a 256 -c
+mkdir -p ~/.local/bin && install -m 755 "openmake-code-$V-macos-arm64" ~/.local/bin/openmake-code
+hash -r; which -a openmake-code      # ~/.local/bin/openmake-code 하나만 나와야 한다
+```
+
+서명·공증이 없어 브라우저로 받으면 macOS 가 막는다. 위처럼 `curl` 로 받거나 `xattr -d com.apple.quarantine <파일>` 을 한 번 돌린다.
+
+Windows(x64, PowerShell):
+
+```powershell
+$V = '0.8.0'; $url = "https://github.com/openmake/openmake_code/releases/download/v$V"
+$dir = "$env:LOCALAPPDATA\Programs\openmake-code"; New-Item -ItemType Directory -Force $dir | Out-Null
+curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
+(Get-FileHash "$dir\openmake-code.exe").Hash; curl.exe -fsSL "$url/SHA256SUMS" | Select-String "openmake-code-$V-windows-x64"   # 두 값이 같아야 한다
+[Environment]::SetEnvironmentVariable('Path', "$dir;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
+```
+
+새 터미널에서 `where.exe openmake-code` 로 하나만 나오는지 본다. 판을 올릴 때는 같은 자리에 덮어쓴다.
+
+실행 파일에 든 외부 소프트웨어의 라이선스 글은 같은 릴리스의 `THIRD_PARTY_LICENSES-macos-arm64.txt`·`THIRD_PARTY_LICENSES-windows-x64.txt` 에 있다.
+
 ## 명령
 
 | 명령 | 하는 일 | 종료 코드 |

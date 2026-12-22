@@ -21,9 +21,10 @@ pub const HOSTNAME_TIMEOUT_MS: u64 = 2000;
 #[cfg(not(windows))]
 const HOSTNAME_BIN: &str = "/bin/hostname";
 const HOSTNAME_FALLBACK: &str = "localhost";
-/// Windows 지원 폴더 이름 — Electron 앱의 `productName`(`app.getPath('userData')` 의 마지막 구간).
+/// Windows 지원 폴더 이름 — Electron 앱의 `app.getPath('userData')` 의 마지막 구간. 포장된 `package.json` 에 `productName` 이 없어
+/// `name` 이 쓰인다(설치 파일의 `productName` "OpenMake Companion" 이 아니다 — 0.1.11 을 깔아 확인했다).
 #[cfg(windows)]
-pub const WINDOWS_APP_DIR: &str = "OpenMake Companion";
+pub const WINDOWS_APP_DIR: &str = "openmake-companion-desktop";
 
 #[cfg(target_os = "macos")]
 const PLATFORM: (Platform, &str) = (Platform::Darwin, "darwin");
@@ -45,7 +46,7 @@ pub fn support_dir(home: &str) -> PathBuf {
         .join("OpenMakeCompanion")
 }
 
-/// `<홈>\AppData\Roaming\OpenMake Companion` — Windows Electron 앱의 `app.getPath('userData')`(`%APPDATA%` + `productName`)와
+/// `<홈>\AppData\Roaming\openmake-companion-desktop` — Windows Electron 앱의 `app.getPath('userData')`(`%APPDATA%` + `name`)와
 /// 같은 자리(같은 device-id·브라우저 프로필). `%APPDATA%` 의 기본값(홈 아래 `AppData\Roaming`)으로 만든다 — 시험이 넘기는
 /// 임시 홈 밖으로 나가지 않게 환경은 읽지 않는다(폴더 리디렉션으로 `%APPDATA%` 를 옮긴 PC 는 자리가 달라진다).
 #[cfg(windows)]
