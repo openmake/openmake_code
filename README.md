@@ -27,6 +27,69 @@ Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·m
 
 - **상주 앱**: [crates/omk-app/README.md](crates/omk-app/README.md) — macOS·Windows 한 벌(Tauri 2). 옛 앱(openmake_llm 의 `apps/desktop-native`·`apps/desktop-windows`)과
   같은 기능·같은 저장 자리다.
+- **설치**: 앱은 서버의 다운로드 화면에서 받는다. 터미널 CLI 는 [crates/omk-cli/README.md](crates/omk-cli/README.md) "설치".
+
+## 릴리스와 게시
+
+릴리스(이 저장소)와 게시(서버)는 따로다. 사용자의 앱은 서버의 `GET /api/desktop/latest` 만 보므로 릴리스를 만들어도 업데이트는 나가지 않는다.
+
+**판**은 루트 `Cargo.toml` 의 `[workspace.package] version` 한 곳에만 적는다. 앱·CLI·설치 파일이 그것을 읽고, 태그 `vX.Y.Z` 와 다르면 릴리스가 멈춘다.
+
+### 릴리스 만들기
+
+1. 판을 올리는 PR 을 병합한다(`Cargo.toml` 을 고치고 `cargo update --workspace --offline` 로 `Cargo.lock` 을 맞춘다).
+2. 필요하면 시험 실행: `gh workflow run release.yml -R openmake/openmake_code --ref main` — 같은 파일을 만들어 실행 결과 `release-files` 로만 남긴다.
+3. 병합 커밋에 태그를 단다: `git tag vX.Y.Z <커밋> && git push origin vX.Y.Z`. `release.yml` 이 파일을 만들고 GitHub 릴리스에 올린다.
+
+| 파일 | 무엇 |
+|---|---|
+| `OpenMake-Code-<판>-arm64.dmg` | macOS 앱(Apple Silicon, macOS 14 이상). ad-hoc 서명 |
+| `OpenMake-Companion-Setup-<판>.exe` | Windows 앱 설치 파일(x64). 서명 없음. 이름은 서버와 옛 앱이 받는 꼴이라 옛 이름 그대로다 |
+| `openmake-code-<판>-macos-arm64`·`openmake-code-<판>-windows-x64.exe` | 터미널 CLI |
+| `SHA256SUMS`·`LICENSE`·`NOTICE`·`THIRD_PARTY_NOTICES.md` | 해시와 고지 |
+
+### 서버에 게시하기
+
+staging 에서 두 OS 의 업데이트를 확인한 뒤 운영에 같은 파일을 게시한다. 게시 스크립트는 openmake_llm 의 것을 그대로 쓴다. 파일 하나를 받아 게시 폴더에 복사하고
+`latest.json` 의 제 블록(`macos`·`windows`)만 바꾼다. API 를 다시 띄울 필요는 없다.
+
+```bash
+# 1) 받아서 맞춰 본다
+mkdir omk-release && cd omk-release
+gh release download vX.Y.Z -R openmake/openmake_code
+shasum -a 256 -c SHA256SUMS
+
+# 2) 그 서버의 openmake_llm 체크아웃에서. 게시 폴더는 서버 .env 의 DESKTOP_UPDATE_DIR, 없으면 <체크아웃>/data/desktop-updates
+export DESKTOP_UPDATE_DIR=<게시 폴더>
+cp "$DESKTOP_UPDATE_DIR/latest.json" "$DESKTOP_UPDATE_DIR/latest.json.before-X.Y.Z"
+bash scripts/publish-desktop.sh         <받은 폴더>/OpenMake-Code-X.Y.Z-arm64.dmg
+bash scripts/publish-desktop-windows.sh <받은 폴더>/OpenMake-Companion-Setup-X.Y.Z.exe
+
+# 3) 서버가 내주는 것을 본다 — macos·windows 블록의 version·sha256 이 SHA256SUMS 와 같아야 한다
+curl -fsS https://<서버>/api/desktop/latest
+curl -fsS https://<서버>/api/desktop/download/OpenMake-Code-X.Y.Z-arm64.dmg | shasum -a 256
+```
+
+### 되돌리기
+
+`latest.json` 의 그 블록을 이전 판으로 되돌린다. 이전 파일은 게시 폴더에 남아 있으므로, 밖으로 복사해 게시 스크립트를 한 번 더 돌리면 그 블록만 바뀐다
+(게시 폴더 안의 파일을 바로 넘기면 자기 자신에 복사하려다 멈춘다).
+
+```bash
+cp "$DESKTOP_UPDATE_DIR/OpenMake-Code-0.7.2-arm64.dmg" /tmp/ && bash scripts/publish-desktop.sh /tmp/OpenMake-Code-0.7.2-arm64.dmg
+cp "$DESKTOP_UPDATE_DIR/OpenMake-Companion-Setup-0.1.11.exe" /tmp/ && bash scripts/publish-desktop-windows.sh /tmp/OpenMake-Companion-Setup-0.1.11.exe
+```
+
+되돌리면 **아직 받지 않은 사람**에게만 듣는다. 앱은 높은 판으로만 올라가므로 이미 받은 사람은 손으로 되돌린다. 새 앱은 저장 형식을 바꾸지 않아 설정·폴더·기기 id 가 이어진다.
+
+- macOS: 앱을 끝내고 이전 dmg 의 `OpenMake Code.app` 으로 응용 프로그램 폴더의 것을 덮어쓴다. 키체인 접근을 한 번 물을 수 있다.
+- Windows: 설정의 설치된 앱에서 `OpenMake Code` 를 제거한 뒤 이전 설치 파일을 돌린다. 둘을 함께 두면 같은 기기 id 로 다툰다.
+
+### 옛 앱에서 넘어오기
+
+- macOS 0.7.x: 앱의 업데이트로 넘어온다(같은 번들 ID·같은 자리).
+- Windows 0.1.x(Electron, `OpenMake Companion`): 앱의 업데이트가 새 설치 파일을 띄운다. 설치 프로그램이 옛 앱을 끝내고 지우되 `%APPDATA%\OpenMake Companion` 은 남긴다
+  (`crates/omk-app/windows/installer.nsh`). API 키는 한 번 다시 넣는다.
 
 ## openmake-code (Rust)
 

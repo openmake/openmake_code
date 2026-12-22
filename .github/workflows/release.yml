@@ -1,0 +1,237 @@
+# ==============================================================
+# 릴리스 — 태그 vX.Y.Z 에서 두 OS 의 앱·CLI 를 만들어 GitHub 릴리스에 올린다.
+# ==============================================================
+# 손 실행(workflow_dispatch)은 같은 파일을 만들어 실행 결과(release-files)로만 남긴다 — 릴리스를 만들지 않는다.
+# PR·브랜치 push 에서는 돌지 않는다. 사용자에게 가는 업데이트는 여기서 나가지 않는다 — 서버 게시는 README "릴리스와 게시".
+# 서명: macOS 는 ad-hoc, Windows 는 없음. 무결성은 sha256 으로 본다.
+# 파일 이름·검사는 tools/release.mjs 가 정한다(시험은 tools/release.test.mjs).
+# ==============================================================
+
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  version:
+    name: Version (tag = workspace)
+    # 포크에 태그를 올려도 돌지 않는다. 뒤의 job 은 모두 이것을 기다린다.
+    if: github.repository == 'openmake/openmake_code'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - name: Version
+        run: node tools/release.mjs version
+
+  macos:
+    name: macOS arm64
+    needs: version
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - name: npm (.npm-version)
+        run: npm install -g --no-audit --no-fund "npm@$(tr -d '[:space:]' < .npm-version)" && npm -v
+
+      # hdiutil 은 GitHub macOS 러너에서 이유 없이 실패할 때가 있다(openmake_llm 의 옛 앱 빌드가 겪었다) — 세 번까지 해 본다.
+      - name: App (dmg)
+        working-directory: crates/omk-app
+        run: |
+          npm ci --ignore-scripts
+          for n in 1 2 3; do
+            npx tauri build --bundles app,dmg --ci -- --locked && exit 0
+            echo "::warning::묶음 만들기 실패 ($n/3)"
+            sleep 5
+          done
+          exit 1
+
+      - name: CLI
+        run: cargo build --release --locked -p omk-cli
+
+      - name: Collect
+        run: node tools/release.mjs collect out
+
+      # 올릴 dmg 를 붙여 그 안의 앱을 본다.
+      - name: Check
+        run: |
+          version="$(node tools/release.mjs version)"
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "out/OpenMake-Code-$version-arm64.dmg"
+          app="$mnt/OpenMake Code.app"
+          plist() { /usr/libexec/PlistBuddy -c "Print $1" "$app/Contents/Info.plist"; }
+          test "$(plist CFBundleShortVersionString)" = "$version"
+          test "$(plist CFBundleIdentifier)" = cc.openmake.code
+          codesign --verify --deep --strict "$app"
+          test -f "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+          cli="out/openmake-code-$version-macos-arm64"
+          for exe in "$app/Contents/MacOS/OpenMake Code" "$cli"; do
+            test "$(lipo -archs "$exe")" = arm64
+            node tools/release.mjs check "$exe"
+          done
+          "$cli" help
+          hdiutil detach "$mnt"
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: Windows x64
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Git line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - name: npm (.npm-version)
+        run: npm install -g --no-audit --no-fund "npm@$(tr -d '[:space:]' < .npm-version)" && npm -v
+
+      - name: App (NSIS)
+        working-directory: crates/omk-app
+        run: |
+          npm ci --ignore-scripts
+          npx tauri build --bundles nsis --ci -- --locked
+
+      # C 런타임을 실행 파일에 넣는다 — 재배포 패키지가 없는 PC 에서도 뜨게. 앱은 Tauri 가 같은 일을 한다.
+      - name: CLI
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p omk-cli
+
+      - name: Collect
+        run: node tools/release.mjs collect out
+
+      # 올릴 설치 파일로 깔아 그 안의 앱을 본다.
+      - name: Check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = node tools/release.mjs version
+          $setup = Start-Process -Wait -PassThru "out/OpenMake-Companion-Setup-$version.exe" -ArgumentList '/S'
+          if ($setup.ExitCode -ne 0) { throw "설치 실패: $($setup.ExitCode)" }
+          $dir = "$env:LOCALAPPDATA/OpenMake Code"
+          $app = Get-Item "$dir/OpenMake Code.exe"
+          if ($app.VersionInfo.ProductVersion -ne $version) { throw "앱의 판이 다르다: $($app.VersionInfo.ProductVersion)" }
+          if (-not (Test-Path "$dir/THIRD_PARTY_NOTICES.md")) { throw '고지가 없다' }
+          $cli = "out/openmake-code-$version-windows-x64.exe"
+          node tools/release.mjs check $app.FullName $cli
+          & $cli help
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  files:
+    name: Files (notices + SHA256SUMS)
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - name: Download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          node tools/release.mjs sums out
+          (cd out && sha256sum --check SHA256SUMS && ls -l)
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: GitHub release
+    needs: files
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: out
+      - name: Create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd out && sha256sum --check SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "OpenMake Code ${GITHUB_REF_NAME#v}" --generate-notes out/*

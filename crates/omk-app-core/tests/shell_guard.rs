@@ -148,6 +148,47 @@ fn pages_load_nothing_from_outside_and_cannot_run_inline_code() {
     }
 }
 
+/// 판은 루트 `Cargo.toml` 한 곳에만 있다 — 앱·CLI·설치 파일이 모두 그것을 읽는다. 릴리스 태그와는 `tools/release.mjs` 가 견준다.
+#[test]
+fn the_version_is_written_once() {
+    let conf = json("crates/omk-app/tauri.conf.json");
+    assert!(conf.get("version").is_none(), "tauri.conf.json 의 version");
+    for e in std::fs::read_dir(root().join("crates")).unwrap() {
+        let p = e.unwrap().path().join("Cargo.toml");
+        let text = std::fs::read_to_string(&p).unwrap();
+        let own: Vec<&str> = text.lines().filter(|l| l.starts_with("version")).collect();
+        assert_eq!(own, ["version.workspace = true"], "{}", p.display());
+    }
+    // 이 크레이트가 받은 판 = 루트에 적은 판.
+    let line = format!("\nversion = \"{}\"\n", env!("CARGO_PKG_VERSION"));
+    assert!(read("Cargo.toml").replace("\r\n", "\n").contains(&line));
+}
+
+/// Windows 설치 프로그램은 옛 앱을 지우되 설정·기기 id 가 있는 폴더는 남긴다. 실제로 그런지는 설치해 봐야 안다.
+#[test]
+fn the_installer_keeps_the_data_of_the_old_app() {
+    let conf = json("crates/omk-app/tauri.conf.json");
+    assert_eq!(
+        conf["bundle"]["windows"]["nsis"]["installerHooks"],
+        "windows/installer.nsh"
+    );
+    let hook = read("crates/omk-app/windows/installer.nsh");
+    let code: Vec<&str> = hook
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with(';'))
+        .collect();
+    let code = code.join("\n");
+    for bad in ["APPDATA", "delete-app-data", "RMDir", "DeleteReg"] {
+        assert!(!code.contains(bad), "{bad}");
+    }
+    let name = format!(
+        "!define OLDAPP_NAME \"{}\"",
+        omk_app_core::identity::LEGACY_APP_NAME
+    );
+    assert!(code.contains(&name));
+}
+
 /// 앱에 링크되는 MPL-2.0 크레이트의 고지 — 판을 올리고 고지를 안 고치면 실패한다.
 #[test]
 fn the_linked_mpl_crate_is_noticed() {
