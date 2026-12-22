@@ -51,21 +51,22 @@ const next = (s, n) => until(() => s.hellos.length > n);
   if (mode === 'old') {
     const OLD = one('old'); plant(named, b.url, 'C:\\work-named', crypto.randomUUID());
     const keep = show(named), first = show(real); say(`심은 것: ${first}`);
-    const same = (h) => h && h.folderName === 'work-real' && h.deviceId === id;
+    const same = (h) => h && h.folderName === 'work-real' && h.deviceId.startsWith(`${id}-r-`);
     await setup(OLD, ['/S', '/currentuser']); start(oldExe); await next(a, 0); must('옛 앱이 심은 주소·폴더·기기 id 로 붙는다', same(a.hellos.at(-1)));
-    let n = a.hellos.length; await setup(NEW, ['/S']); must('옛 앱이 지워졌다', !fs.existsSync(oldExe)); must('자료가 그대로다', show(real) === first && show(named) === keep);
-    n = a.hellos.length; start(newExe); await next(a, n); must('새 앱이 같은 주소·폴더·기기 id 로 붙는다', a.hellos.length > n && same(a.hellos.at(-1)));
+    const wire = a.hellos.at(-1).deviceId; const before = show(real); say(`옛 앱이 돈 뒤(설치 전): ${before}`);
+    let n = a.hellos.length; await setup(NEW, ['/S']); must('옛 앱이 지워졌다', !fs.existsSync(oldExe)); must('설치가 두 폴더의 자료를 바꾸지 않았다', show(real) === before && show(named) === keep);
+    n = a.hellos.length; start(newExe); await next(a, n); must('새 앱이 같은 주소·폴더·기기 id 로 붙는다', a.hellos.length > n && same(a.hellos.at(-1)) && a.hellos.at(-1).deviceId === wire);
     must('OpenMake Companion 폴더의 주소에는 아무도 붙지 않는다', b.hits === 0 && !b.hellos.length);
     say(`새 앱이 돈 뒤: ${show(real)}`); kill(newExe);
     await setup(`${L}\\OpenMake Code\\uninstall.exe`, ['/S']); await until(() => !fs.existsSync(newExe), 20000);
     must('새 앱을 지워도 두 폴더가 남는다', fs.existsSync(`${real}\\settings.json`) && fs.readFileSync(`${real}\\device-id`, 'utf8') === id && show(named) === keep);
-    n = a.hellos.length; await setup(OLD, ['/S', '/currentuser']); start(oldExe); await next(a, n); must('되돌린 옛 앱도 같은 것으로 붙는다', a.hellos.length > n && same(a.hellos.at(-1)));
+    n = a.hellos.length; await setup(OLD, ['/S', '/currentuser']); start(oldExe); await next(a, n); must('되돌린 옛 앱도 같은 것으로 붙는다', a.hellos.length > n && a.hellos.at(-1).deviceId === wire);
   } else {
     await setup(NEW, ['/S']); must('라이선스 글이 설치본에 있다', fs.existsSync(`${L}\\OpenMake Code\\THIRD_PARTY_LICENSES.txt`));
     const desk = path.join(ps("[Environment]::GetFolderPath('Desktop')"), 'OpenMake Code.lnk'); say(`바탕 화면 바로 가기: ${fs.existsSync(desk)}`); fs.rmSync(desk, { force: true });
     const again = async (what, n, before) => {
       const pids = await until(() => { const r = running(newExe).filter((p) => !before.includes(p)); return r.length ? r : null; });
-      must(`${what}: 앱이 다시 떴다 (전 ${before} → 뒤 ${pids})`, !!pids); await next(a, n); must(`${what}: 같은 설정으로 다시 붙는다`, a.hellos.length > n && a.hellos.at(-1).deviceId === id);
+      must(`${what}: 앱이 다시 떴다 (전 ${before} → 뒤 ${pids})`, !!pids); await next(a, n); must(`${what}: 같은 설정으로 다시 붙는다`, a.hellos.length > n && a.hellos.at(-1).deviceId.startsWith(`${id}-r-`));
       must(`${what}: 앱이 하나만 돈다`, running(newExe).length === 1); must(`${what}: 지운 바탕 화면 바로 가기가 되살아나지 않는다`, !fs.existsSync(desk));
       say(`     제거 항목: ${ps("(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object DisplayName -like 'OpenMake*' | ForEach-Object { $_.DisplayName + ' ' + $_.DisplayVersion }) -join ', '")}`);
     };
