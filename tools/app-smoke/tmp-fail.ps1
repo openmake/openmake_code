@@ -9,8 +9,9 @@ try {
 } catch { "screen: $_" }
 $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
 if (Test-Path $cdb) {
-  $env:_NT_SYMBOL_PATH = 'srv*C:\sym*https://msdl.microsoft.com/download/symbols'
-  & $cdb -pv -p $AppPid -c '.lines; ~*kn 60; q' > "$Out\$Tag.stacks.txt" 2>&1
+  $dir = Split-Path (Get-Process -Id $AppPid).Path
+  $env:_NT_SYMBOL_PATH = "$dir;srv*C:\sym*https://msdl.microsoft.com/download/symbols"
+  & $cdb -pv -p $AppPid -c '.lines; .reload /f omk-app.exe; ~0kn 80; ~*kn 40; q' > "$Out\$Tag.stacks.txt" 2>&1
   "stacks: $((Get-Item "$Out\$Tag.stacks.txt").Length)"
 } else {
   rundll32.exe C:\Windows\System32\comsvcs.dll, MiniDump $AppPid "$Out\$Tag.dmp" full

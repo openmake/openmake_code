@@ -28,6 +28,9 @@ pub fn listen(app: AppHandle) {
                     eval(&app, next().to_owned(), next(), next());
                 }
                 None if line == "state" => state(&app),
+                None if line == "poke" => {
+                    let _ = app.run_on_main_thread(|| println!("poke ran")); // 임시
+                }
                 _ => println!("bad {line}"),
             }
         }

@@ -182,12 +182,20 @@ async function step(name, f) {
 
 /** 실패한 자리의 모습 — 요청이 앱에 갔는지, 창이 떴는지, 떴는데 못 읽는지, 주 스레드가 도는지. */
 async function diagnose(app, server) {
+  if (process.env.OMK_TMP_OUT) { // 임시: 멈춘 그대로 스택을 뜨고, 빈 메시지 하나만 보내 풀리는지 본다
+    const run = require('node:util').promisify(require('node:child_process').execFile);
+    try { console.log((await run('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'tmp-fail.ps1'), String(app.child.pid), process.env.OMK_TMP_OUT, process.env.OMK_TMP_TAG], { timeout: 180000 })).stdout); } catch (e) { console.log(`임시 진단 실패: ${e.message}`); }
+    await sleep(5000);
+    app.log.push('---- 스택을 뜨고 5초 뒤 (아직 아무것도 보내지 않음)');
+    app.child.stdin.write('poke\n');
+    await sleep(8000);
+    app.log.push('---- 빈 메시지를 보내고 8초 뒤');
+  }
   app.state();
   await sleep(1500);
   console.log(`--- 진단: 앱 ${app.code === undefined ? '살아 있음' : `끝남(${app.code})`} · 읽지 못한 까닭 ${JSON.stringify(app.blind)}`);
   console.log(`서버가 받은 것: ${server.frames.slice(-8).map((f) => [f.type, f.reqId, f.kind].filter(Boolean).join(' ')).join(' | ')}`);
-  console.log(app.log.slice(-25).join('\n'));
-  if (process.env.OMK_TMP_OUT) { try { console.log(execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'tmp-fail.ps1'), String(app.child.pid), process.env.OMK_TMP_OUT, process.env.OMK_TMP_TAG], { encoding: 'utf8', timeout: 180000 })); } catch (e) { console.log(`임시 진단 실패: ${e.message}`); } } // 임시
+  console.log(app.log.slice(-60).join('\n'));
   if (!WIN) return;
   const list = 'Get-CimInstance Win32_Process -Filter "Name=\'omk-app.exe\' or Name=\'msedgewebview2.exe\'" | ForEach-Object { "$($_.ProcessId) <- $($_.ParentProcessId) $($_.Name) $(if ($_.CommandLine -match \'--type=(\\S+)\') { $Matches[1] })" }';
   try { console.log(execFileSync('powershell', ['-NoProfile', '-Command', list], { encoding: 'utf8', timeout: 20000 })); } catch (e) { console.log(`프로세스 목록 실패: ${e.message}`); }
@@ -404,7 +412,8 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     });
     ok = failed.length === 0;
   } finally {
-    if (!ok) console.log(`--- 앱 출력 끝부분\n${app.log.slice(-40).join('\n')}`);
+    if (ok) console.log(app.log.filter((l) => l.includes('WV ')).join('\n')); // 임시
+    if (!ok) console.log(`--- 앱 출력 끝부분\n${app.log.slice(-60).join('\n')}`);
     if (app.code === undefined) app.child.kill('SIGKILL');
     server.close();
     if (!WIN) {
