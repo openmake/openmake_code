@@ -12,7 +12,6 @@ name: release
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
-    branches: [feat/release] # (임시) 시험 실행 — 다음 커밋에서 뺀다
   workflow_dispatch:
 
 permissions:
@@ -236,44 +235,3 @@ jobs:
         run: |
           (cd out && sha256sum --check SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "OpenMake Code ${GITHUB_REF_NAME#v}" --generate-notes out/*
-
-  # (임시) 다음 커밋에서 뺀다.
-  old-app:
-    name: (임시) Electron 0.1.11 위에 설치
-    needs: windows
-    runs-on: windows-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: openmake/openmake_llm
-          ref: 0705eb9b9ad12dbda3034e9901287b423295d923
-          path: llm
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: llm/.node-version
-      - name: Old installer
-        shell: bash
-        working-directory: llm
-        run: |
-          npm ci --ignore-scripts
-          npm run build:packages
-          cd apps/desktop-windows
-          npm ci
-          npm run dist:win
-          sha256sum release/*.exe
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows
-          path: new
-      - name: Check
-        shell: pwsh
-        run: ./tools/old-app-check.ps1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: old-app-shots
-          path: shots/
-          retention-days: 3
