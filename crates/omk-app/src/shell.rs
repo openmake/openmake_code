@@ -45,7 +45,7 @@ impl TrayShell {
     /// 창을 앞으로 — 없으면 만든다. 새로 만들었으면 돌려준다.
     fn open(&self, w: &Window) -> tauri::Result<Option<WebviewWindow>> {
         if let Some(open) = self.app.get_webview_window(w.label) {
-            // 확인 창은 이미 맨 위에 있다. 다음 물음으로 넘어갈 때 초점을 또 가져오면 다른 앱에 치던 글자가 기본 단추(거부)를 누른다.
+            // 확인 창은 이미 맨 위에 있다. 다음 물음으로 넘어갈 때 초점을 또 가져오면 다른 앱에 치던 글자가 이 창으로 들어온다.
             if w.label != DIALOG {
                 open.unminimize()?;
                 open.set_focus()?;
