@@ -4,15 +4,19 @@
 //!   풀어 폴더 안인지 본다. junction·디렉터리 심링크·8.3 짧은 이름은 realpath 가 디스크의 긴 이름으로 풀고, 대소문자만 다른
 //!   경로는 글자로 견준다(대소문자를 가리지 않는 파일 시스템이어도 어휘 검사는 TS 처럼 글자 그대로다).
 //! - 자식 종료: 시간 초과로 끊은 명령은 자손까지 끝난다(`taskkill /T /F`).
+//! - 삭제: 폴더 링크(junction·디렉터리 심링크)는 링크만 지운다(TS `fsp.rm` — libuv 의 lstat 은 둘 다 링크로 본다).
 //! - exec 셸: `cmd.exe /d /s /c <명령>` 에 명령 글자를 따옴표·이스케이프 없이 넘긴다(Node `windowsVerbatimArguments`).
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::os::windows::fs::{symlink_dir, symlink_file};
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use omk_bridge_core::fs_kinds;
+use omk_bridge_core::git_trust::GitGuard;
 use omk_bridge_core::proc::{ProcEnd, ProcSpec, Stderr, Stdin, run};
 use omk_bridge_core::realpath;
 use omk_bridge_core::scope::safe_from;
@@ -216,6 +220,64 @@ fn short_names_resolve_to_long_names() {
         safe_from(&root, Some(&format!("{link_leaf}\\new.txt"))),
         ESCAPE,
     );
+}
+
+/// `delete` — 연결 폴더는 `t` 의 `root`.
+fn delete(t: &Tmp, rel: &str) -> Result<(), String> {
+    let root = t.join("root");
+    let git = GitGuard {
+        root: root.clone(),
+        dirs: vec![],
+    };
+    fs_kinds::delete(&root, Some(rel), &git)
+}
+
+fn is_gone(p: &str) -> bool {
+    std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// 연결 폴더 안에 링크가 가리킬 폴더(`real`)와 링크를 품을 폴더(`box`)를 만든다. 돌려주는 값은 남아 있어야 하는 파일이다.
+fn setup_kept(t: &Tmp) -> String {
+    std::fs::create_dir_all(t.join("root\\real")).unwrap();
+    std::fs::create_dir_all(t.join("root\\box")).unwrap();
+    let kept = t.join("root\\real\\keep.txt");
+    std::fs::write(&kept, "keep").unwrap();
+    kept
+}
+
+#[test]
+fn deleting_a_junction_removes_only_the_link() {
+    let t = Tmp::new();
+    let kept = setup_kept(&t);
+    junction(&t.join("root\\link"), &t.join("root\\real"));
+    assert_eq!(delete(&t, "link"), Ok(()));
+    assert!(is_gone(&t.join("root\\link")));
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "keep");
+}
+
+#[test]
+fn deleting_a_directory_symlink_removes_only_the_link() {
+    let t = Tmp::new();
+    let kept = setup_kept(&t);
+    symlink_dir(t.join("root\\real"), t.join("root\\link")).unwrap();
+    assert_eq!(delete(&t, "link"), Ok(()));
+    assert!(is_gone(&t.join("root\\link")));
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "keep");
+}
+
+/// 링크를 품은 폴더를 지워도 링크가 가리키는 폴더의 내용은 남는다. 파일 링크도 링크만 지운다.
+#[test]
+fn deleting_does_not_follow_links() {
+    let t = Tmp::new();
+    let kept = setup_kept(&t);
+    junction(&t.join("root\\box\\junction"), &t.join("root\\real"));
+    symlink_dir(t.join("root\\real"), t.join("root\\box\\dir")).unwrap();
+    symlink_file(&kept, t.join("root\\box\\file")).unwrap();
+    symlink_file(&kept, t.join("root\\file")).unwrap();
+    assert_eq!(delete(&t, "file"), Ok(()));
+    assert_eq!(delete(&t, "box"), Ok(()));
+    assert!(is_gone(&t.join("root\\file")) && is_gone(&t.join("root\\box")));
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "keep");
 }
 
 fn shell_spec(command: &str, timeout_ms: u64) -> ProcSpec {
