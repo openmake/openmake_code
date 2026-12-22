@@ -14,6 +14,7 @@ use omk_bridge_core::core::BridgeCore;
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult};
 use omk_bridge_core::platform::folder_name_of;
 use omk_bridge_core::request_guard::RequestGuard;
+pub use omk_bridge_core::request_guard::wall_clock_ms;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::{Sleep, sleep};
@@ -68,7 +69,8 @@ pub struct ConnectionOptions {
     /// [0, 1) 난수 — 테스트 주입용. 기본은 시스템 난수.
     pub random: Box<dyn Fn() -> f64 + Send + Sync>,
     pub on_reconnect_scheduled: Option<Box<dyn Fn(u64) + Send + Sync>>,
-    /// 벽시계(epoch ms) — 요청 만료 판정과 `durationMs`. 그 밖의 시간은 `tokio::time` 만 쓴다.
+    /// 벽시계(epoch ms) — 도착 때의 요청 만료 판정과 `durationMs`. 그 밖의 시간은 `tokio::time` 만 쓴다. exec 확인 뒤의 만료
+    /// 재확인은 코어가 [`wall_clock_ms`] 로 한다.
     pub clock: fn() -> u64,
 }
 
@@ -79,12 +81,6 @@ fn system_random() -> f64 {
         Ok(()) => f64::from(u32::from_le_bytes(b)) / 4_294_967_296.0,
         Err(_) => 1.0,
     }
-}
-
-pub fn wall_clock_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl ConnectionOptions {
