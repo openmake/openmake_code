@@ -25,6 +25,7 @@ use crate::fs_kinds;
 use crate::git_trust::GitGuard;
 use crate::msg::{BridgeMsg, BridgeResult, Kind, ToolOutput};
 use crate::node_error;
+use crate::pending_exec::{PendingExecs, Ticket};
 use crate::scope::safe_from;
 use crate::test_runner;
 use crate::timed_fs::FsGate;
@@ -65,6 +66,7 @@ pub struct BridgeCore {
     timeouts: ToolTimeouts,
     on_task_end: Option<TaskEndHook>,
     exec: Option<ExecState>,
+    pending: PendingExecs,
     /// 전용 프로필 브라우저 — 프로필이 없거나 Chrome 이 없으면 없다
     browser: Option<Arc<LocalBrowser>>,
 }
@@ -108,6 +110,7 @@ impl BridgeCore {
             },
             on_task_end: opts.on_task_end,
             exec: None,
+            pending: PendingExecs::default(),
             browser: None,
         })
     }
@@ -138,6 +141,12 @@ impl BridgeCore {
         if let Some(e) = &self.exec {
             e.clear();
         }
+    }
+
+    /// 아직 실행하지 않은 exec 를 모두 취소한다 — 연결이 끊기면 서버는 이 기기의 요청을 모두 포기한다(연결부가 부른다). 떠 있는 확인 창은
+    /// 닫지 않는다. 나중에 허용해도 실행하지 않는다. 일괄 승인도 회수하는 쪽은 이것을 **먼저** 부른다.
+    pub fn cancel_pending_execs(&self) {
+        self.pending.cancel_all();
     }
 
     /// 일괄 승인 중인 작업 수 — 호스트 UI 표시용.
@@ -186,10 +195,23 @@ impl BridgeCore {
     /// 요청 하나를 처리해 결과 하나를 돌려준다. TS 가 예외로 내던 실패도 연결부가 바꾸던 모양
     /// `{ok:false, error}` 로 돌려준다(D-19). 어떤 kind 든 먼저 `folder` 를 푼다(TS 와 같은 순서).
     pub async fn handle_exec(&self, m: &BridgeMsg) -> BridgeResult {
-        self.dispatch(m).await.unwrap_or_else(BridgeResult::failure)
+        self.handle_arrived(m, &self.arrive(m)).await
     }
 
-    async fn dispatch(&self, m: &BridgeMsg) -> Result<BridgeResult, String> {
+    /// 요청이 도착했다 — 처리를 태스크로 띄우는 쪽은 띄우기 **전에** 온 차례대로 부르고 [`BridgeCore::handle_arrived`] 에 넘긴다. 그
+    /// 사이에 온 취소도 놓치지 않는다.
+    pub fn arrive(&self, m: &BridgeMsg) -> Ticket {
+        self.pending.arrive(m)
+    }
+
+    /// [`BridgeCore::handle_exec`] 와 같다 — 도착은 이미 알렸다.
+    pub async fn handle_arrived(&self, m: &BridgeMsg, ticket: &Ticket) -> BridgeResult {
+        self.dispatch(m, ticket)
+            .await
+            .unwrap_or_else(BridgeResult::failure)
+    }
+
+    async fn dispatch(&self, m: &BridgeMsg, ticket: &Ticket) -> Result<BridgeResult, String> {
         // code_nav 시간 예산의 시작점 — TS 와 같이 요청을 받은 때(관문 자리를 기다린 시간도 센다).
         let received = Instant::now();
         if let Some(field) = m.invalid_field {
@@ -280,13 +302,17 @@ impl BridgeCore {
                 if let Some(hook) = &self.on_task_end {
                     hook(m.task_id.as_deref());
                 }
+                // 확인을 기다리던 이 작업의 exec 를 취소한다 — 일괄 승인 회수보다 먼저여야 늦은 'all' 이 회수 뒤에 등록되지 않는다.
+                ticket.end_task();
                 if let (Some(e), Some(t)) = (&self.exec, &m.task_id) {
                     e.revoke(t);
                 }
                 self.close_browser_task(m.task_id.as_deref());
                 Ok(ok)
             }
-            Kind::Exec => exec::run_exec(self.exec.as_ref(), &self.folder_root, &base, m).await,
+            Kind::Exec => {
+                exec::run_exec(self.exec.as_ref(), &self.folder_root, &base, m, ticket).await
+            }
             Kind::Worktree => {
                 let st = self.exec.as_ref();
                 Ok(worktree::handle(st, &self.folder_root, &base, m, &self.gate).await)

@@ -14,7 +14,7 @@ use omk_bridge_core::msg::BridgeMsg;
 use omk_bridge_core::platform::Platform;
 use omk_bridge_core::request_guard::{RequestGuard, wall_clock_ms};
 use serde_json::{Value, json};
-use support::{TmpDir, runtime};
+use support::{TmpDir, runtime, shell_env};
 
 /// 넉넉한 여유(ms) — 느린 러너에서도 판정이 뒤집히지 않는다.
 const MARGIN_MS: u64 = 60_000;
@@ -23,20 +23,6 @@ struct Fixture {
     tmp: TmpDir,
     core: BridgeCore,
     asked: Arc<AtomicUsize>,
-}
-
-/// Windows 는 cmd.exe 를 찾을 값(ComSpec·SystemRoot)이 있어야 한다. Unix 는 사용자의 셸 설정을 읽지 않게 고정한다.
-fn child_env(tmp: &TmpDir) -> Vec<(String, String)> {
-    if cfg!(windows) {
-        return std::env::vars().collect();
-    }
-    [
-        ("PATH", "/usr/bin:/bin"),
-        ("HOME", tmp.path.as_str()),
-        ("SHELL", "/bin/sh"),
-    ]
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .to_vec()
 }
 
 /// 실행되면 연결 폴더에 `ran.txt` 가 생긴다.
@@ -65,7 +51,7 @@ fn fixture(
                 answer
             })
         }),
-        env: child_env(&tmp),
+        env: shell_env(&tmp),
         home: tmp.path.clone(),
         platform: if cfg!(windows) {
             Platform::Win32

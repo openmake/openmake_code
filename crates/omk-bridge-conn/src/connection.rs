@@ -220,7 +220,7 @@ async fn phase_event(phase: &mut Phase) -> PhaseEvent {
     }
 }
 
-/// 코어 준비·회수(TS `connection.ts:114,247`).
+/// 코어 준비·취소·회수(TS `connection.ts` 의 `prepare`·`cancelPendingExecs`·`clearAutoApprove`).
 mod core_hooks {
     use omk_bridge_core::core::BridgeCore;
 
@@ -232,8 +232,14 @@ mod core_hooks {
         core.prepare().await;
     }
 
-    /// 해제할 때 — 일괄 승인 전체 회수.
+    /// 소켓을 잃었을 때 — 서버는 연결이 끊기면 이 기기의 요청을 모두 포기한다. 확인 창에 늦게 답해도 실행하지 않는다.
+    pub(super) fn on_lost(core: &BridgeCore) {
+        core.cancel_pending_execs();
+    }
+
+    /// 해제할 때 — 취소한 뒤 일괄 승인 전체 회수.
     pub(super) fn on_disconnect(core: &BridgeCore) {
+        core.cancel_pending_execs();
         core.clear_auto_approve();
     }
 }
@@ -249,7 +255,8 @@ impl Actor {
                 biased;
                 cmd = cmds.recv() => match cmd {
                     Some(c) => Ev::Cmd(c),
-                    None => return,
+                    // 핸들을 버렸다 — 소켓도 여기서 끊긴다.
+                    None => return core_hooks::on_lost(&self.opts.core),
                 },
                 Some(done) = results.recv() => Ev::Done(done),
                 p = phase_event(&mut self.phase) => Ev::Phase(p),
@@ -306,6 +313,7 @@ impl Actor {
     fn connect(&mut self) {
         self.closed = false;
         self.drop_phase();
+        core_hooks::on_lost(&self.opts.core);
         // 헤더 실패(예: 키 없음)는 소켓을 만들기 전이라 재연결을 걸지 않고 멈춘다.
         let headers = match (self.opts.headers)() {
             Ok(h) => h,
@@ -421,8 +429,9 @@ impl Actor {
         }
         let core = Arc::clone(&self.opts.core);
         let tx = self.results_tx.clone();
+        let ticket = core.arrive(&msg);
         tokio::spawn(async move {
-            let r = core.handle_exec(&msg).await;
+            let r = core.handle_arrived(&msg, &ticket).await;
             let _ = tx.send((req_id, clock().saturating_sub(t0), r));
         });
     }
@@ -430,6 +439,7 @@ impl Actor {
     /// TS `close` 핸들러와 같은 순서.
     fn on_close(&mut self, code: u16, reason: &str) {
         self.phase = Phase::Idle;
+        core_hooks::on_lost(&self.opts.core);
         let reconnect = !self.closed && self.opts.should_reconnect.as_ref().is_none_or(|f| f());
         if !reconnect {
             if self.closed {

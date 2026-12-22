@@ -21,9 +21,10 @@ use crate::exec_path::resolve_exec_path;
 use crate::git_trust::{GitPaths, detect_git_top, git_config_reads, protected_git_dirs};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_error;
+use crate::pending_exec::Ticket;
 use crate::platform::{Platform, bulk_approval_allowed, shell_invocation};
 use crate::proc::{self, ProcEnd, ProcSpec, Stderr, Stdin};
-use crate::request_guard::{expired, wall_clock_ms};
+use crate::request_guard::{abandoned, expired, wall_clock_ms};
 use crate::sandbox::{ReadInputs, mise_env_dirs, sandbox_profiles};
 use crate::sandbox_profile::ReadScope;
 use crate::timed_fs::FsGate;
@@ -43,8 +44,8 @@ pub struct ConfirmRequest {
     pub base: String,
 }
 
-/// 사용자 확인(비우회 관문)의 호스트 구현. 시간 제한이 없다(사용자가 답할 때까지 기다린다 — TS 와 같다). 그동안 만료된 요청은
-/// 허용해도 실행하지 않는다(`run_exec`).
+/// 사용자 확인(비우회 관문)의 호스트 구현. 시간 제한이 없다(사용자가 답할 때까지 기다린다 — TS 와 같다). 그동안 만료되거나
+/// 취소된(작업이 끝났거나 연결이 끊긴) 요청은 허용해도 실행하지 않는다(`run_exec`).
 /// 돌려준 future 가 panic 하거나 취소되면 거부로 본다.
 pub type ConfirmFn = Box<
     dyn Fn(ConfirmRequest) -> Pin<Box<dyn Future<Output = ConfirmAnswer> + Send>> + Send + Sync,
@@ -222,7 +223,13 @@ impl ExecState {
         }
     }
 
-    async fn confirm(&self, command: &str, task_id: Option<&str>, base: &str) -> bool {
+    async fn confirm(
+        &self,
+        command: &str,
+        task_id: Option<&str>,
+        base: &str,
+        ticket: &Ticket,
+    ) -> bool {
         if self.host.auto_approve_all {
             return true;
         }
@@ -248,8 +255,14 @@ impl ExecState {
                 true
             }
             (ConfirmAnswer::All, Some(t)) => {
-                lock(&self.auto_tasks).insert(t.to_owned());
-                self.changed();
+                // 기다리는 동안 취소됐으면 등록하지 않는다 — 회수(task_end·해제)가 이미 지나가, 같은 작업 번호로 재개된 작업이 묻지 않고
+                // 실행하게 된다. 취소 표시는 언제나 회수보다 먼저 서므로 집합의 자물쇠 안에서 보면 그 사이로 새지 않는다.
+                let mut tasks = lock(&self.auto_tasks);
+                if !ticket.cancelled() {
+                    tasks.insert(t.to_owned());
+                    drop(tasks);
+                    self.changed();
+                }
                 true
             }
             // 'all' 인데 작업이 없으면 TS 는 거부로 끝난다(`ans === 'yes'` 만 남는다) — 그대로 옮긴다.
@@ -283,7 +296,7 @@ impl ExecState {
     }
 }
 
-/// exec 요청 하나 — 순서: (폴더는 코어가 먼저) → 명령 유무 → 차단 → 확인 → 만료 재확인 → fail-closed → PATH → 실행.
+/// exec 요청 하나 — 순서: (폴더는 코어가 먼저) → 명령 유무 → 차단 → 확인 → 취소·만료 재확인 → fail-closed → PATH → 실행.
 /// 호스트가 없는 코어는 확인을 "거부"로 본다(D-37, 비대화형 fail-safe). 실행 결과는 언제나 `ok: true` 이고
 /// 종료 코드로만 성패를 알린다(띄우기 실패·시간 초과·상한 초과·신호는 1 — TS 그대로).
 pub(crate) async fn run_exec(
@@ -291,6 +304,7 @@ pub(crate) async fn run_exec(
     root: &str,
     base: &str,
     m: &BridgeMsg,
+    ticket: &Ticket,
 ) -> Result<BridgeResult, String> {
     // 명령이 없으면(JS 거짓 값) 확인 창 앞에서 거절한다. 지난 뒤로는 차단·확인·실행이 같은 글자 하나를 쓴다.
     let Some(command) = m.command.as_deref() else {
@@ -302,12 +316,18 @@ pub(crate) async fn run_exec(
     let Some(st) = state else {
         return Ok(refused(REJECTED));
     };
-    if !st.confirm(command, m.task_id.as_deref(), base).await {
+    let task_id = m.task_id.as_deref();
+    if !st.confirm(command, task_id, base, ticket).await {
         return Ok(refused(REJECTED));
     }
-    // 확인 창이 떠 있는 동안 서버가 이 요청을 포기했을 수 있다 — 도착 때와 같은 조건을 다시 보고 같은 응답으로 거절한다. 묻지 않고
-    // 지나온 경로도 가르지 않는다. 'all' 의 일괄 승인은 위에서 이미 기록됐고 남는다: 거절하는 것은 이 명령뿐이다(TS 와 같다).
-    if let Some(gone) = expired(m, wall_clock_ms()) {
+    // 확인 창이 떠 있는 동안 서버가 이 요청을 포기했을 수 있다 — 취소와 도착 때의 만료 조건을 보고 같은 응답으로 거절한다. 묻지 않고
+    // 지나온 경로도 가르지 않는다. 만료만 됐으면 'all' 의 일괄 승인은 남는다: 거절하는 것은 이 명령뿐이다(TS 와 같다).
+    let gone = if ticket.cancelled() {
+        Some(abandoned())
+    } else {
+        expired(m, wall_clock_ms())
+    };
+    if let Some(gone) = gone {
         return Ok(gone);
     }
     let profile = lock(&st.profile).clone();

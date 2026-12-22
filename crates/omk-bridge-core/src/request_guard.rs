@@ -17,14 +17,20 @@ pub fn wall_clock_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// 서버가 더 기다리지 않는 요청에 돌려줄 결과 — 만료됐거나, 확인을 기다리는 동안 그 작업이 끝났거나 연결이 끊겼다(`exec.rs`). 이유를
+/// 나누지 않는다: 어느 쪽이든 실행하지 않았다는 것만 뜻이 있다.
+pub fn abandoned() -> BridgeResult {
+    BridgeResult {
+        rejected: Some(Rejected::Expired),
+        ..BridgeResult::failure("만료된 요청이라 실행하지 않았습니다")
+    }
+}
+
 /// 만료됐으면 서버로 돌려줄 결과, 아니면 `None`.
 pub fn expired(m: &BridgeMsg, now_ms: u64) -> Option<BridgeResult> {
     // TS 와 같이 실수로 비교한다 — 서버가 소수점 있는 값을 보내도 같은 판정이 나온다.
     let deadline = m.expires_at? + EXPIRY_SKEW_TOLERANCE_MS as f64;
-    (now_ms as f64 > deadline).then(|| BridgeResult {
-        rejected: Some(Rejected::Expired),
-        ..BridgeResult::failure("만료된 요청이라 실행하지 않았습니다")
-    })
+    (now_ms as f64 > deadline).then(abandoned)
 }
 
 #[derive(Debug, Default)]
