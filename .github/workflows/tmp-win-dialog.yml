@@ -35,7 +35,7 @@ jobs:
       - name: build and smoke at once
         if: ${{ !cancelled() }}
         env:
-          OMK_TMP_STEPS: 3
+          OMK_TMP_STEPS: 99
           OMK_TMP_OUT: ${{ github.workspace }}\fail
           OMK_TMP_TAG: full-${{ matrix.n }}
         run: |
