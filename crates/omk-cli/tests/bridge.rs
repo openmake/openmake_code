@@ -490,7 +490,9 @@ fn browser_is_listed_only_by_the_lock_owner() {
     std::fs::create_dir(&other).unwrap();
     let start = |dir: &str| {
         let mut c = pc.command(&["connect", dir]);
-        c.env("OMK_BRIDGE_BROWSER", "1");
+        // 있는 파일이면 된다(띄우지 않는다) — 이 PC 에 Chrome 이 있는지에 기대지 않는다.
+        c.env("OMK_BRIDGE_BROWSER", "1")
+            .env("OMK_BRIDGE_CHROME", "/bin/sh");
         let mut live = Live::spawn(c);
         live.until("연결됨");
         live

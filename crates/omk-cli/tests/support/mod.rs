@@ -429,6 +429,7 @@ impl Pc {
         for k in [
             "OMK_BRIDGE_AUTO_APPROVE",
             "OMK_BRIDGE_BROWSER",
+            "OMK_BRIDGE_CHROME",
             "OMK_BRIDGE_SANDBOX",
         ] {
             c.env_remove(k);
