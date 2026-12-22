@@ -1,0 +1,77 @@
+# 임시 — 확인 창 간헐 실패의 재현. PR 에 남기지 않는다.
+name: tmp-win-dialog
+on:
+  push:
+    branches: [fix/win-dialog-smoke-1223]
+permissions:
+  contents: read
+concurrency:
+  group: tmp-win-dialog
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_TARGET_DIR: D:\t
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.eol lf
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install && (cd tools/helper-harness && npm ci --ignore-scripts)
+      - run: |
+          mkdir -p out/head out/v080
+          cargo build --locked -p omk-app --features smoke
+          cp /d/t/debug/omk-app.exe /d/t/debug/omk_app.pdb out/head/
+          git worktree add ../v080 v0.8.0
+          (cd ../v080 && cargo build --locked -p omk-app --features smoke)
+          cp /d/t/debug/omk-app.exe /d/t/debug/omk_app.pdb out/v080/
+          cp -r tools Cargo.toml out/
+          ls -l out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app
+          path: out
+          compression-level: 1
+          retention-days: 3
+  run:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app
+          path: app
+      - name: loop
+        env:
+          OMK_TMP_STEPS: 3
+          OMK_TMP_OUT: ${{ github.workspace }}\fail
+        run: |
+          mkdir -p fail
+          ls "/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe" || true
+          ls "/c/Program Files (x86)/Microsoft/EdgeWebView/Application" || true
+          for i in 1 2 3 4 5 6; do
+            if (( (${{ matrix.n }} + i) % 2 )); then exe=v080; else exe=head; fi
+            rm -rf "$LOCALAPPDATA/cc.openmake.code"
+            export OMK_TMP_TAG=n${{ matrix.n }}-i$i-$exe
+            node app/tools/app-smoke/smoke.cjs app/$exe/omk-app.exe > log.txt 2>&1 && r=PASS || r=FAIL
+            echo "RESULT $r $OMK_TMP_TAG $(grep -o '확인 창.*ms)' log.txt | grep -o '([0-9]*ms)' | head -1)"
+            if [ $r = FAIL ]; then cat log.txt; cp log.txt fail/$OMK_TMP_TAG.log; fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: fail-${{ matrix.n }}
+          path: fail
+          if-no-files-found: ignore
+          retention-days: 3

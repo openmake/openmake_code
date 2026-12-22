@@ -167,6 +167,7 @@ let onFirstFail = null;
 const failed = [];
 /** 실패해도 다음 단계로 간다 — 한 번 돌려 다 본다(뒤 단계는 앞의 실패에 딸려 실패할 수 있다). */
 async function step(name, f) {
+  if (passed.length + failed.length >= Number(process.env.OMK_TMP_STEPS ?? 99)) return; // 임시
   const t = Date.now();
   try {
     await f();
@@ -186,6 +187,7 @@ async function diagnose(app, server) {
   console.log(`--- 진단: 앱 ${app.code === undefined ? '살아 있음' : `끝남(${app.code})`} · 읽지 못한 까닭 ${JSON.stringify(app.blind)}`);
   console.log(`서버가 받은 것: ${server.frames.slice(-8).map((f) => [f.type, f.reqId, f.kind].filter(Boolean).join(' ')).join(' | ')}`);
   console.log(app.log.slice(-25).join('\n'));
+  if (process.env.OMK_TMP_OUT) { try { console.log(execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'tmp-fail.ps1'), String(app.child.pid), process.env.OMK_TMP_OUT, process.env.OMK_TMP_TAG], { encoding: 'utf8', timeout: 180000 })); } catch (e) { console.log(`임시 진단 실패: ${e.message}`); } } // 임시
   if (!WIN) return;
   const list = 'Get-CimInstance Win32_Process -Filter "Name=\'omk-app.exe\' or Name=\'msedgewebview2.exe\'" | ForEach-Object { "$($_.ProcessId) <- $($_.ParentProcessId) $($_.Name) $(if ($_.CommandLine -match \'--type=(\\S+)\') { $Matches[1] })" }';
   try { console.log(execFileSync('powershell', ['-NoProfile', '-Command', list], { encoding: 'utf8', timeout: 20000 })); } catch (e) { console.log(`프로세스 목록 실패: ${e.message}`); }
