@@ -27,7 +27,8 @@ concurrency:
 
 jobs:
   rust-core:
-    name: Rust core (fmt → clippy → test → helper harness → app smoke → deny)
+    # name 은 main 보호의 필수 검사 이름이다 — 단계를 더해도 바꾸지 않는다(이 job 에는 app smoke 도 들어 있다).
+    name: Rust core (fmt → clippy → test → helper harness → deny)
     runs-on: macos-latest
     timeout-minutes: 30
     env:
@@ -116,7 +117,8 @@ jobs:
           cargo deny check advisories licenses
 
   rust-core-windows:
-    name: Rust core Windows (clippy → test → helper harness → app smoke)
+    # 검사 이름은 단계를 더해도 바꾸지 않는다(이 job 에는 app smoke 와 NSIS 번들도 들어 있다).
+    name: Rust core Windows (clippy → test → helper harness)
     runs-on: windows-latest
     timeout-minutes: 60
     env:
