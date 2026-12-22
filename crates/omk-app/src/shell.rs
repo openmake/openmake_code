@@ -62,12 +62,19 @@ impl TrayShell {
             .on_navigation(is_ours)
             .on_new_window(|_, _| NewWindowResponse::Deny);
         #[cfg(windows)]
-        let b = b.browser_accelerator_keys(false);
+        let b = b
+            .browser_accelerator_keys(false)
+            .additional_browser_args(NO_NETWORK);
         let made = b.build()?;
         made.set_focus()?;
         Ok(Some(made))
     }
 }
+
+/// WebView2 는 이동을 취소해도 그 주소로 요청 하나를 먼저 보낸다(연기 시험에서 봤다). 화면은 망을 쓸 일이 없으니 이름 찾기를 통째로 끈다 —
+/// 실행 파일에 묻은 화면과 명령 통로는 망을 거치지 않는다. 앞 인자는 wry 의 기본값이다(이 함수를 쓰면 빠지므로 다시 적는다).
+#[cfg(windows)]
+const NO_NETWORK: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --host-resolver-rules=\"MAP * ~NOTFOUND\"";
 
 fn is_ours(u: &Url) -> bool {
     match u.scheme() {
