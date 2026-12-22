@@ -2,6 +2,7 @@
 //!
 //! 허용은 화면이 아니라 여기서 정한다. 화면이 보낸 답은 (1) 지금 보이는 그 창의 번호이고 (2) 그 창이 내놓은 단추이며 (3) 창이 보인 뒤
 //! [`ARM`] 이 지났을 때만 허용이 된다. 그 밖은 아무 일도 하지 않는다 — 창이 바뀌는 순간의 두 번째 클릭이 보지 못한 명령을 허용하지 않는다.
+//! 거부·닫기는 기다리지 않지만, 앞 창에 이어서 뜬 창이면 똑같이 기다린다 — 앞 창에 답한 손이 다음 물음까지 거부하지 않는다.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -83,6 +84,8 @@ pub enum Kind {
 struct Item {
     id: u64,
     kind: Kind,
+    /// 다른 창 뒤에 줄을 섰다 — 앞 창이 끝난 그 자리에 바로 뜬다.
+    follows: bool,
     /// 화면이 이 창을 처음 가져간 때.
     shown: Option<Instant>,
 }
@@ -191,6 +194,7 @@ impl Dialogs {
         self.queue.push_back(Item {
             id: self.seq,
             kind,
+            follows: !self.queue.is_empty(),
             shown: None,
         });
     }
@@ -264,7 +268,7 @@ impl Dialogs {
         })
     }
 
-    /// 화면의 답. 받을 수 없는 답(다른 창의 번호·내놓지 않은 단추·너무 이른 허용)은 `None` 이고 창은 그대로 남는다.
+    /// 화면의 답. 받을 수 없는 답(다른 창의 번호·내놓지 않은 단추·너무 이른 허용·이어서 뜬 창의 너무 이른 답)은 `None` 이고 창은 그대로 남는다.
     pub fn answer(&mut self, id: u64, button: Button, now: Instant) -> Option<Outcome> {
         let front = self.queue.front()?;
         if front.id != id {
@@ -273,6 +277,9 @@ impl Dialogs {
         let armed = front
             .shown
             .is_some_and(|t| now.saturating_duration_since(t) >= ARM);
+        if front.follows && !armed {
+            return None;
+        }
         let outcome = match (&front.kind, button) {
             (Kind::Confirm(c), b) => {
                 let answer = match b {
@@ -299,6 +306,18 @@ impl Dialogs {
         };
         self.queue.pop_front();
         Some(outcome)
+    }
+
+    /// 창이 내용을 보이지 못하고 끝났다(못 띄움, 빈 채로 닫힘) — 맨 앞의 것을 닫는다. 보이기를 기다리면 물음이 창 없이 남는다.
+    pub fn close_front(&mut self) -> Option<Outcome> {
+        Some(match self.queue.pop_front()?.kind {
+            Kind::Confirm(c) => Outcome::Confirm {
+                generation: c.generation,
+                id: c.id,
+                answer: Answer::No,
+            },
+            Kind::Message(_) => Outcome::Dismissed,
+        })
     }
 
     /// 조건에 맞는 확인을 거둔다 — 호스트가 끝났거나 폴더가 끊겼다. 거둔 것을 돌려준다(부르는 쪽이 거부로 답한다).
@@ -413,6 +432,42 @@ mod tests {
             yes(8, Answer::Yes)
         );
         assert!(d.is_empty());
+    }
+
+    /// 앞 창에 답한 손(두 번째 클릭·닫기, 치던 엔터)이 이어서 뜬 창까지 거부하지 않는다.
+    #[test]
+    fn the_next_in_line_waits_for_its_own_answer() {
+        let t = Instant::now();
+        for (first, again) in [
+            (Button::Run, Button::Deny),
+            (Button::Deny, Button::Deny),
+            (Button::Close, Button::Close),
+        ] {
+            let mut d = Dialogs::default();
+            d.push(Kind::Confirm(confirm(7, "ls", Some("t"), true)));
+            d.push(Kind::Confirm(confirm(8, "rm -rf x", Some("t"), true)));
+            let id = d.view(&ko(), t).unwrap().id;
+            assert!(d.answer(id, first, t + ARM).is_some());
+            let next = d.front_id().unwrap();
+            assert_eq!(d.answer(next, again, t + ARM), None, "아직 안 보였다");
+            let seen = t + ARM;
+            d.view(&ko(), seen);
+            let early = seen + ARM - Duration::from_millis(1);
+            assert_eq!(d.answer(next, again, early), None, "{again:?}");
+            assert_eq!(d.front_id(), Some(next));
+            assert_eq!(d.answer(next, again, seen + ARM), yes(8, Answer::No));
+        }
+    }
+
+    /// 창을 못 띄웠으면 보이기를 기다릴 수 없다 — 줄에 선 것까지 차례로 거부한다.
+    #[test]
+    fn a_window_that_cannot_open_denies_without_a_wait() {
+        let mut d = Dialogs::default();
+        d.push(Kind::Confirm(confirm(7, "ls", None, true)));
+        d.push(Kind::Confirm(confirm(8, "ls", None, true)));
+        assert_eq!(d.close_front(), yes(7, Answer::No));
+        assert_eq!(d.close_front(), yes(8, Answer::No));
+        assert_eq!(d.close_front(), None);
     }
 
     #[test]

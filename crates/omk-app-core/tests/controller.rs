@@ -383,8 +383,32 @@ fn only_the_confirm_on_screen_can_be_allowed() {
     assert!(say(v.id, Button::Run));
     a.fake.wait("host1 Confirm(7, Yes)");
     assert!(!say(v.id, Button::Run), "한 번만");
+    // 앞 창을 한 번 더 닫거나 아직 보이지 않은 다음 창에 온 거부는 다음 확인의 답이 아니다.
+    a.handle.dialog_closed(Some(v.id));
+    a.handle.dialog_closed(Some(v.id + 1));
+    assert!(!say(v.id + 1, Button::Deny));
+    assert_eq!(a.rt.block_on(a.handle.dialog()).unwrap().id, v.id + 1);
+    a.handle.dialog_closed(Some(v.id + 1));
+    assert!(!say(v.id + 1, Button::Deny), "너무 이르다");
+    assert!(a.fake.at("host1 Confirm(8, No)").is_none());
+    std::thread::sleep(ARM);
     // 창을 닫으면 거부다.
     a.handle.dialog_closed(Some(v.id + 1));
+    a.fake.wait("host1 Confirm(8, No)");
+}
+
+/// 창을 띄우지 못하면 줄에 선 확인까지 거부로 끝난다 — 보이지 않는 물음이 남지 않는다.
+#[test]
+fn confirms_that_cannot_be_shown_are_denied() {
+    let a = App::up();
+    for id in [7, 8] {
+        let e = Event::confirm(id, "ls", Some("t"), "/w", "/w", true);
+        a.fake.emit(1, HostMsg::Event(e));
+    }
+    a.fake.wait("dialog true");
+    a.handle.dialog_closed(None);
+    a.handle.dialog_closed(None);
+    a.fake.wait("host1 Confirm(7, No)");
     a.fake.wait("host1 Confirm(8, No)");
 }
 

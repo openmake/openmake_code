@@ -463,7 +463,18 @@ impl Model {
 
     /// 화면의 답. 받아들였으면 참.
     pub fn answer(&mut self, id: u64, button: Button, now: Instant) -> bool {
-        let Some(o) = self.dialogs.answer(id, button, now) else {
+        let o = self.dialogs.answer(id, button, now);
+        self.finish(o)
+    }
+
+    /// 창이 내용을 보이지 못하고 끝났다.
+    pub fn close_front(&mut self) {
+        let o = self.dialogs.close_front();
+        self.finish(o);
+    }
+
+    fn finish(&mut self, o: Option<Outcome>) -> bool {
+        let Some(o) = o else {
             return false;
         };
         match o {

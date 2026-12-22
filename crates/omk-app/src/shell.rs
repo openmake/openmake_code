@@ -45,8 +45,11 @@ impl TrayShell {
     /// 창을 앞으로 — 없으면 만든다. 새로 만들었으면 돌려준다.
     fn open(&self, w: &Window) -> tauri::Result<Option<WebviewWindow>> {
         if let Some(open) = self.app.get_webview_window(w.label) {
-            open.unminimize()?;
-            open.set_focus()?;
+            // 확인 창은 이미 맨 위에 있다. 다음 물음으로 넘어갈 때 초점을 또 가져오면 다른 앱에 치던 글자가 기본 단추(거부)를 누른다.
+            if w.label != DIALOG {
+                open.unminimize()?;
+                open.set_focus()?;
+            }
             return Ok(None);
         }
         let page = WebviewUrl::App(format!("{}.html", w.label).into());
@@ -136,7 +139,6 @@ impl Shell for TrayShell {
             return;
         }
         let state = self.state();
-        state.on_screen.store(0, Ordering::SeqCst);
         let made = self.open(&Window {
             label: DIALOG,
             // 무엇을 묻는지는 화면이 가져갈 때 정해진다(`dialog_current`).
@@ -147,8 +149,11 @@ impl Shell for TrayShell {
         #[cfg(feature = "smoke")]
         println!("dialog made={:?}", made.as_ref().map(Option::is_some));
         match made {
+            // `on_screen` 은 화면이 다음 것을 가져갈 때까지 앞 창의 번호다 — 그 사이의 닫기는 앞 창을 닫던 손이라 버려진다.
             Ok(None) => report("dialog", self.app.emit_to(DIALOG, "dialog", ())),
             Ok(Some(w)) => {
+                // 화면의 물음에는 이 스레드가 답하므로, 새 화면이 번호를 적는 것은 언제나 이 뒤다.
+                state.on_screen.store(0, Ordering::SeqCst);
                 let app = self.app.clone();
                 w.on_window_event(move |e| {
                     if let WindowEvent::CloseRequested { api, .. } = e {

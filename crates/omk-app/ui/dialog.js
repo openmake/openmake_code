@@ -42,6 +42,11 @@ async function draw() {
 }
 
 document.addEventListener('keydown', (e) => {
+  // 누른 채 있는 키는 한 번만 센다 — 앞 창에 답한 손이 줄에 선 다음 물음까지 답하지 않는다.
+  if (e.repeat && (e.key === 'Escape' || e.key === 'Enter')) {
+    e.preventDefault();
+    return;
+  }
   if (e.key === 'Escape' && shown !== null) answer(shown, 'close');
 });
 

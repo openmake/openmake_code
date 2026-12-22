@@ -282,7 +282,7 @@ impl Handle {
         self.ask(|tx| Msg::Answer(id, b, tx)).await.unwrap_or(false)
     }
 
-    /// 창이 닫혔다(제목 줄의 닫기, 창을 못 띄움) — 거부·닫기와 같다. 화면이 아직 내용을 가져가지 않았으면 `None`: 맨 앞의 것을 닫는다.
+    /// 창이 닫혔다(제목 줄의 닫기, 창을 못 띄움) — 거부·닫기와 같다. 창이 아직 아무것도 보인 적이 없으면 `None`: 맨 앞의 것을 닫는다.
     pub fn dialog_closed(&self, id: Option<u64>) {
         self.send(Msg::Closed(id));
     }
@@ -454,11 +454,10 @@ impl<S: Shell> Controller<S> {
             Msg::Answer(id, b, tx) => {
                 let _ = tx.send(self.model.answer(id, b, now));
             }
-            Msg::Closed(id) => {
-                if let Some(id) = id.or_else(|| self.model.dialogs().front_id()) {
-                    self.model.answer(id, Button::Close, now);
-                }
+            Msg::Closed(Some(id)) => {
+                self.model.answer(id, Button::Close, now);
             }
+            Msg::Closed(None) => self.model.close_front(),
             Msg::Settings(tx) => {
                 let _ = tx.send(self.settings_view());
             }
