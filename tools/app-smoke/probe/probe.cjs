@@ -79,6 +79,12 @@ function hand(pid) {
       return `앞=${a} 누름=${p} 답한 뒤 앞=${who} 친 글=${JSON.stringify(await say('text'))}`;
     } });
   }
+  // 단추를 화면 안에서 누르면 누르기 자체는 초점을 옮기지 않는다 — 앱이 스스로 가져오는지만 남는다.
+  for (const [what, mac, win] of [['스페이스', 49, 32], ['엔터', 36, 13]]) await run(`다른 앱에 치는 중 ${what} 하나(화면 안에서 답함)`, { act: async () => {
+    const a = await say('front'); await btn(0); await sleep(150); const who = await say('who');
+    await say(`key ${mac} ${win} 1`); await sleep(200);
+    return `앞=${a} 답한 뒤 앞=${who} 친 글=${JSON.stringify(await say('text'))}`;
+  } });
   await run('닫기 두 번(60ms)', { act: () => say('close 2 60') });
   await run('닫기 두 번(5ms)', { act: () => say('close 2 5') });
   await run('거부 두 번(150ms)', { act: async () => { await btn(-1); await sleep(150); await btn(-1); } });
