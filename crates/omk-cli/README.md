@@ -50,7 +50,8 @@
 
 ## Node 판과 대조
 
-`tests/` 의 기대값은 두 판에 같다. Node 판의 빌드 결과를 주면 같은 시험을 Node 판에 돌린다.
+Node 판의 빌드 결과를 주면 같은 시험을 Node 판에 돌린다. 기대값은 셋만 빼고 같다 — 재전송 시험
+(`creation_is_resent_with_the_same_key`)은 Node 판에 없는 동작이라 건너뛰고, Ctrl+C 시험 둘은 끝나는 방식이 판마다 다르다.
 
 ```bash
 cargo test --locked -p omk-cli
