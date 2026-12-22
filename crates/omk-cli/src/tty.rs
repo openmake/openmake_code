@@ -77,7 +77,10 @@ fn drop_typed_ahead() {
 }
 
 #[cfg(windows)]
-fn drop_typed_ahead() {}
+fn drop_typed_ahead() {
+    use crossterm_winapi::{Console, Handle};
+    let _ = Handle::input_handle().and_then(|h| Console::from(h).read_console_input());
+}
 
 /// 자기 스레드에서 읽는다 — 런타임의 blocking 스레드를 쓰면 종료가 입력을 기다린다.
 fn read_line() -> Line {
