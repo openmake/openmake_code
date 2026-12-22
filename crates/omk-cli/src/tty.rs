@@ -1,5 +1,5 @@
 //! 터미널 입력 — 한 번에 대화 하나. 셸 실행 확인(브리지)과 서버 승인 대기(폴링)는 서로 다른 태스크가 묻는다. Node 판은 둘이 함께 떠
-//! 한 줄이 두 질문에 동시에 답이 됐다 — 여기서는 앞 대화가 끝난 뒤에 다음을 보인다.
+//! 한 줄이 두 질문에 동시에 답이 됐다 — 여기서는 앞 대화가 끝난 뒤에 다음을 보인다. 질문이 뜨기 전에 친 글도 답이 아니다.
 
 use std::io::{BufRead, IsTerminal};
 
@@ -44,6 +44,10 @@ impl Terminal for Dialog<'_> {
 
     async fn ask(&mut self, question: &str) -> Option<String> {
         drop_stale(&mut self.0);
+        // Windows 에서 읽는 중이면 두 읽기가 같은 입력을 다퉈 여기서 멈출 수 있다 — 그때는 버리지 않고 그 읽기를 잇는다.
+        if cfg!(unix) || self.0.is_none() {
+            drop_typed_ahead();
+        }
         out::raw(question);
         let line = self.0.get_or_insert_with(read_line).await;
         *self.0 = None;
@@ -63,6 +67,17 @@ fn drop_stale(slot: &mut Option<Line>) {
         *slot = None;
     }
 }
+
+/// 그때까지 친 글을 버린다 — Enter 를 치지 않은 글자까지. 보지 못한 것을 허용하지 않게. 터미널 모드를 바꾸지 않으므로 되돌릴 것이 없고
+/// Ctrl+C 는 그대로 신호로 간다. 터미널이 아니거나(파이프, Windows 의 mintty) 실패하면 버리지 않고 묻는다.
+#[cfg(unix)]
+fn drop_typed_ahead() {
+    use rustix::termios::{QueueSelector, tcflush};
+    let _ = rustix::io::retry_on_intr(|| tcflush(std::io::stdin(), QueueSelector::IFlush));
+}
+
+#[cfg(windows)]
+fn drop_typed_ahead() {}
 
 /// 자기 스레드에서 읽는다 — 런타임의 blocking 스레드를 쓰면 종료가 입력을 기다린다.
 fn read_line() -> Line {

@@ -547,7 +547,7 @@ fn terminal_confirm_shows_what_runs() {
         "{:?}",
         cli.seen
     );
-    cli.enter("n");
+    cli.answer("n=거부: ", "n");
     assert_eq!(s.result("e1")["ok"], false);
 
     s.send_exec("e2", "printf %s 'a\u{202e}b\u{202c}'");
@@ -556,7 +556,7 @@ fn terminal_confirm_shows_what_runs() {
         cli.seen.last().unwrap(),
         "  printf %s 'a\\u{202e}b\\u{202c}'"
     );
-    cli.enter("y");
+    cli.answer("n=거부: ", "y");
     let r = s.result("e2");
     assert_eq!(r["stdout"], "a\u{202e}b\u{202c}", "{r}");
 
@@ -567,7 +567,7 @@ fn terminal_confirm_shows_what_runs() {
         cli.seen[n - 3..],
         ["  여러 줄 명령 (2줄):", "  1 │ echo one", "  2 │ echo two"]
     );
-    cli.enter("y");
+    cli.answer("n=거부: ", "y");
     assert_eq!(s.result("e3")["stdout"], "one\ntwo\n");
     cli.kill();
 }
@@ -608,7 +608,7 @@ fn terminal_question_is_visible_and_answered_with_the_original() {
             "  2) 두기"
         ]
     );
-    cli.enter("1");
+    cli.answer(": ", "1");
     assert_eq!(cli.end().code, Some(0));
     let sent = s.requests().into_iter().find(|r| r.line == ANSWER).unwrap();
     assert_eq!(sent.body["text"], option);
