@@ -1,0 +1,93 @@
+//! OpenMake Code CLI — 로컬 코딩 에이전트 클라이언트. 기준은 Node 판(openmake_llm 의 `apps/cli/src`)이고 명령·옵션·문구·종료 코드가
+//! 같다. 다르게 한 곳은 이 크레이트의 README 에 적는다.
+//!
+//! 턴은 서버(`AgentTaskService`)가 몬다. 이 실행 파일은 브리지 기기(도구 실행)와 터미널 표시만 맡는다 — 자체 에이전트 루프가 없다.
+
+mod api;
+mod approval_question;
+mod args;
+mod ask_human;
+mod bridge;
+mod browser_owner;
+mod config;
+mod confirm;
+mod context;
+mod login;
+mod out;
+mod pending;
+mod register;
+mod run;
+mod share;
+mod show;
+mod tasks;
+mod text;
+mod tty;
+mod visible;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use omk_bridge_conn::runtime::host_runtime;
+
+use args::Command;
+use context::{Context, Stop};
+use tty::Tty;
+
+/// 끝낼 때 남은 태스크를 버리고 블록된 작업을 기다리는 한도 — 실행 중인 exec 자식은 `kill_on_drop` 으로 꺼진다.
+const RUNTIME_SHUTDOWN_MS: u64 = 1000;
+
+/// 명령 하나를 돌고 종료 코드를 돌려준다. `args` 는 실행 파일 이름을 뺀 인자.
+pub fn run(args: Vec<String>) -> u8 {
+    out::enable_ansi();
+    let rt = match host_runtime() {
+        Ok(rt) => rt,
+        Err(_) => return report(&Stop::Error("런타임을 만들지 못했습니다".to_owned())),
+    };
+    let code = match rt.block_on(Box::pin(dispatch(args::parse(&args)))) {
+        Ok(code) => code,
+        Err(stop) => report(&stop),
+    };
+    rt.shutdown_timeout(Duration::from_millis(RUNTIME_SHUTDOWN_MS));
+    code
+}
+
+fn report(stop: &Stop) -> u8 {
+    match stop {
+        Stop::Exit(code) => *code,
+        Stop::Error(m) => {
+            out::err(&format!("\x1b[31m오류: {m}\x1b[0m"));
+            1
+        }
+    }
+}
+
+async fn dispatch(cmd: Command) -> Result<u8, Stop> {
+    let tty = Arc::new(Tty::default());
+    let ctx = match cmd {
+        Command::Help => {
+            out::say(args::HELP);
+            return Ok(0);
+        }
+        Command::Usage(text) => {
+            out::err(text);
+            return Ok(1);
+        }
+        _ => Context::new()?,
+    };
+    match cmd {
+        Command::Help | Command::Usage(_) => Ok(0),
+        Command::Login => login::login(&ctx, &tty).await,
+        Command::Status => login::status(&ctx).await,
+        Command::Connect(dirs) => run::connect(&ctx, &tty, &dirs).await,
+        Command::Tasks { all, dir } => tasks::tasks(&ctx, all, &dir).await,
+        Command::Show { task, steps, diff } => show::show(&ctx, &task, steps, diff).await,
+        Command::Share { task, opts } => share::share(&ctx, &tty, &task, &opts).await,
+        Command::Resume { task, dir, yes } => run::resume(&ctx, &tty, &task, &dir, yes).await,
+        Command::Goal {
+            goal,
+            dir,
+            yes,
+            resume,
+        } => run::goal(&ctx, &tty, &goal, &dir, yes, resume).await,
+    }
+}
