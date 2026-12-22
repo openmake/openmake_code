@@ -129,6 +129,8 @@ impl Shell for TrayShell {
     }
 
     fn dialog(&self, open: bool) {
+        #[cfg(feature = "smoke")]
+        println!("dialog open={open}");
         if !open {
             self.close_dialog();
             return;
@@ -142,6 +144,8 @@ impl Shell for TrayShell {
             size: (560.0, 420.0),
             min: (420.0, 240.0),
         });
+        #[cfg(feature = "smoke")]
+        println!("dialog made={:?}", made.as_ref().map(Option::is_some));
         match made {
             Ok(None) => report("dialog", self.app.emit_to(DIALOG, "dialog", ())),
             Ok(Some(w)) => {
