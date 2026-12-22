@@ -1,5 +1,5 @@
 //! 연결하는 명령 — connect, 목표 실행, resume, `--resume`. 브리지 소켓과 REST 를 같은 가짜 서버가 받는다.
-//! 표준 입력이 터미널이 아닌 실행이다(터미널의 확인 창은 단위 시험이 본다).
+//! 표준 입력이 터미널이 아닌 실행이다. 터미널의 확인 창은 단위 시험이 보고, 표시가 화면까지 그대로 가는지만 끝의 둘이 의사 터미널로 본다.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
@@ -15,6 +15,8 @@ const EXECUTE: &str = "POST /api/agent-tasks/t1/execute";
 const RESUME: &str = "POST /api/agent-tasks/t1/resume";
 const GET: &str = "GET /api/agent-tasks/t1";
 const AUTO: &str = "POST /api/agent-tasks/t1/approvals/auto-approve";
+#[cfg(target_os = "macos")]
+const ANSWER: &str = "POST /api/agent-tasks/approvals/a1/answer";
 const PENDING: &str = "GET /api/agent-tasks/approvals/pending";
 
 const CONNECTING: &str = "\x1b[36m[bridge]\x1b[0m 연결 중…\n";
@@ -523,4 +525,91 @@ fn browser_is_listed_only_by_the_lock_owner() {
     first.signal("INT");
     assert_eq!(first.end().code, Some(0));
     assert!(!lock.exists());
+}
+
+/// 사용자가 본 것과 실행되는 것이 같다 — 제어 문자는 보이는 꼴로 찍고, 실행은 원문으로 한다. Node 판은 그대로 찍어 건너뛴다.
+#[cfg(target_os = "macos")]
+#[test]
+fn terminal_confirm_shows_what_runs() {
+    if on_node() {
+        return;
+    }
+    let (s, pc) = setup(Hello::Ready);
+    let mut cli = pc.terminal(&["connect"]);
+    s.wait_hello();
+
+    // 그대로 찍으면 `echo bad` 를 지우고 `ls -la` 만 남는다.
+    s.send_exec("e1", "echo bad\x1b[2K\rls -la");
+    cli.until("ls -la");
+    assert_eq!(
+        cli.seen.last().unwrap(),
+        "  echo bad\\x1b[2K\\rls -la",
+        "{:?}",
+        cli.seen
+    );
+    cli.enter("n");
+    assert_eq!(s.result("e1")["ok"], false);
+
+    s.send_exec("e2", "printf %s 'a\u{202e}b\u{202c}'");
+    cli.until("printf");
+    assert_eq!(
+        cli.seen.last().unwrap(),
+        "  printf %s 'a\\u{202e}b\\u{202c}'"
+    );
+    cli.enter("y");
+    let r = s.result("e2");
+    assert_eq!(r["stdout"], "a\u{202e}b\u{202c}", "{r}");
+
+    s.send_exec("e3", "echo one\necho two");
+    cli.until("echo two");
+    let n = cli.seen.len();
+    assert_eq!(
+        cli.seen[n - 3..],
+        ["  여러 줄 명령 (2줄):", "  1 │ echo one", "  2 │ echo two"]
+    );
+    cli.enter("y");
+    assert_eq!(s.result("e3")["stdout"], "one\ntwo\n");
+    cli.kill();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn terminal_question_is_visible_and_answered_with_the_original() {
+    if on_node() {
+        return;
+    }
+    let (s, pc) = setup(Hello::Ready);
+    s.on(CREATE, 201, created("pending", false));
+    s.on(GET, 200, detail(task("t1", "running", json!({}))));
+    s.on(GET, 200, detail(task("t1", "completed", json!({}))));
+    s.reset(PENDING);
+    let option = "지우기\u{202e}\x1b[1A";
+    s.on(
+        PENDING,
+        200,
+        json!({"pending": [approval("a1", "t1", "ask_human", json!({
+            "questions": [{"question": "어떻게?\x1b[8m", "options": [option, "두기"]}]
+        }))]}),
+    );
+    s.on(PENDING, 200, json!({"pending": []}));
+    s.on(
+        ANSWER,
+        200,
+        json!({"approvalId": "a1", "answered": true, "resumed": true}),
+    );
+    let mut cli = pc.terminal(&["목표"]);
+    cli.until("2) 두기");
+    let n = cli.seen.len();
+    assert_eq!(
+        cli.seen[n - 3..],
+        [
+            "어떻게?\\x1b[8m",
+            "  1) 지우기\\u{202e}\\x1b[1A",
+            "  2) 두기"
+        ]
+    );
+    cli.enter("1");
+    assert_eq!(cli.end().code, Some(0));
+    let sent = s.requests().into_iter().find(|r| r.line == ANSWER).unwrap();
+    assert_eq!(sent.body["text"], option);
 }

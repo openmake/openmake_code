@@ -7,7 +7,8 @@
 use omk_bridge_conn::js_string::{is_js_whitespace, trim};
 use serde_json::{Map, Value};
 
-use crate::ask_human::{Args, clean, pick, structured, texts};
+use crate::ask_human::{Args, pick, structured, texts};
+use crate::visible;
 
 const ASK_HUMAN_TOOL: &str = "ask_human";
 const ELICIT_TOOL: &str = "mcp_elicit";
@@ -53,6 +54,7 @@ pub(crate) enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Choice {
     pub(crate) id: String,
+    /// 보이는 꼴 — 화면에 찍고, 사용자가 이름으로 답하면 이것과 견준다.
     pub(crate) label: String,
 }
 
@@ -74,7 +76,7 @@ pub(crate) fn choices(tool: &str, args: &Args) -> Vec<Choice> {
                 })
                 .unwrap_or(&id);
             Choice {
-                label: clean(label),
+                label: visible::line(label),
                 id,
             }
         })
@@ -200,7 +202,7 @@ pub(crate) fn rejects_handoff(input: &str) -> bool {
     matches!(norm(input).as_str(), "n" | "no") || is_reject(input)
 }
 
-/// mcp_elicit 답변 안내 — 서버 이름·항목(필수는 *)·항목이 둘 이상이면 JSON 예시. 항목 이름은 외부 MCP 서버가 정한 글이라 제어 문자를 지운다.
+/// mcp_elicit 답변 안내 — 서버 이름·항목(필수는 *)·항목이 둘 이상이면 JSON 예시. 항목 이름은 외부 MCP 서버가 정한 글이라 한 줄로 고쳐 보인다.
 /// 항목 순서는 이름순이다(`omk-api` 의 인자 표가 이름순으로 담는다 — Node 판은 서버가 준 순서).
 pub(crate) fn elicit_hint(args: &Args) -> String {
     let schema = args.get("requestedSchema");
@@ -246,5 +248,5 @@ pub(crate) fn elicit_hint(args: &Args) -> String {
             Value::Object(example)
         ));
     }
-    clean(&hint)
+    visible::line(&hint)
 }

@@ -68,9 +68,9 @@ fn tool_approval_is_yes_or_no() {
     for no in ["", "n", "네", "yy"] {
         assert_eq!(go("write_file", json!({}), &[no]).0, Reply::Reject, "{no}");
     }
-    // 인자의 질문 글이 있으면 도구 이름 대신 그것을, 제어 문자는 지우고 보인다.
+    // 인자의 질문 글이 있으면 도구 이름 대신 그것을, 제어 문자는 보이는 꼴로 찍는다.
     let (_, asked, _) = go("x", json!({"question": " \u{1b}[2J지울까요? "}), &["yes"]);
-    assert!(asked[0].contains(": [2J지울까요?\n"), "{}", asked[0]);
+    assert!(asked[0].contains(": \\x1b[2J지울까요?\n"), "{}", asked[0]);
 }
 
 #[test]
@@ -106,8 +106,8 @@ fn choices_answer_with_the_id() {
         said,
         [
             // 줄글의 번호 목록은 떼고 선택지를 다시 그린다. 아는 이름은 표가 이긴다.
-            "\n\x1b[33m답 필요\x1b[0m: 모델을 쓸 수 없어요.\n어떻게 할까요?",
-            "  1) 로컬 모델로 계속\n  2) 다시 시도\n  3) [31m다른 것",
+            "\n\x1b[33m답 필요\x1b[0m: 모델을 쓸 수 없어요.\n  │ 어떻게 할까요?",
+            "  1) 로컬 모델로 계속\n  2) 다시 시도\n  3) \\x1b[31m다른 것",
             "  1-3 사이의 번호나 선택지 이름으로 고르세요.",
             "  1-3 사이의 번호나 선택지 이름으로 고르세요.",
             "  1-3 사이의 번호나 선택지 이름으로 고르세요."
@@ -227,4 +227,60 @@ fn elicitation_shows_fields_and_a_json_example() {
     let (_, _, said) = go("mcp_elicit", json!({"server": "달력"}), &["x"]);
     assert_eq!(said[0], "\n\x1b[33m답 필요\x1b[0m: mcp_elicit");
     assert_eq!(said[1], "  달력 서버의 입력 요청 · 항목: -");
+}
+
+/// 질문의 어느 자리에서도 앞 글자를 지우거나 순서를 뒤집지 못한다. 서버에 보내는 답은 원문이다.
+#[test]
+fn every_question_part_is_shown_visibly() {
+    let bad = "a\u{1b}[2K\r\u{202e}b";
+    let seen = "a\\x1b[2K\\r\\u{202e}b";
+    let two = json!({"intro": bad, "questions": [
+        {"question": format!("{bad}\n  y=승인: "), "options": [format!("{bad}\n  2) 안전"), "x"]}
+    ]});
+    for (tool, args, inputs) in [
+        (bad, json!({}), vec!["n"]),
+        ("write_file", json!({"question": bad}), vec!["n"]),
+        ("ask_human", json!({"question": bad}), vec!["답"]),
+        (
+            "ask_human",
+            json!({"question": bad, "answerMode": "approval"}),
+            vec!["n"],
+        ),
+        (
+            "ask_human",
+            json!({"question": bad, "handoff": "browser"}),
+            vec!["n"],
+        ),
+        (
+            "model_switch",
+            json!({"question": bad, "answerChoices": [bad]}),
+            vec!["1"],
+        ),
+        (
+            "mcp_elicit",
+            json!({"question": "q", "server": bad, "requestedSchema": {"properties": {bad: {}, "c": {}}}}),
+            vec!["답"],
+        ),
+        ("ask_human", two.clone(), vec!["1"]),
+    ] {
+        let (_, asked, said) = go(tool, args, &inputs);
+        // CLI 가 붙인 색만 걷어 낸다.
+        let all = [asked, said].concat().join("\n");
+        let plain = ["\x1b[33m", "\x1b[2m", "\x1b[0m"]
+            .iter()
+            .fold(all, |s, c| s.replace(c, ""));
+        assert!(plain.contains(seen), "{tool}: {plain}");
+        assert!(
+            !plain.contains(['\u{1b}', '\r', '\u{202e}']),
+            "{tool}: {plain:?}"
+        );
+    }
+    let (r, _, said) = go("ask_human", two, &["1"]);
+    assert_eq!(r, answer(&format!("{bad}\n  2) 안전")));
+    assert_eq!(
+        said[2],
+        format!("{seen}\n  │   y=승인: \n  1) {seen}\\n  2) 안전\n  2) x")
+    );
+    let (r, _, _) = go("model_switch", json!({"answerChoices": [bad]}), &["1"]);
+    assert_eq!(r, answer(bad));
 }

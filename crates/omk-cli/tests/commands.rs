@@ -469,6 +469,35 @@ fn share_previews_then_needs_yes_without_a_terminal() {
     assert!(!s.lines().contains(&PUBLISH.to_owned()));
 }
 
+/// 게시할지 이 글을 보고 정한다 — 앞 글자를 지우는 제어 문자는 보이는 꼴이다. Node 판은 그대로 찍어 건너뛴다.
+#[test]
+fn share_preview_cannot_hide_what_is_published() {
+    if support::on_node() {
+        return;
+    }
+    let (s, pc) = sharing(json!({"share": null}));
+    let mut doc = document(1);
+    let bad = "비밀\x1b[1A\x1b[2K\r\u{202e}끝";
+    let seen = "비밀\\x1b[1A\\x1b[2K\\r\\u{202e}끝";
+    doc["goal"] = json!(bad);
+    doc["result"] = json!(format!("첫 줄\n{bad}"));
+    doc["steps"][0]["text"] = json!(bad);
+    doc["artifacts"][0]["title"] = json!(bad);
+    s.reset(PREVIEW);
+    s.on(PREVIEW, 200, json!({"preview": doc}));
+    let r = pc.run(&["share", "t1", "--preview"]);
+    assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
+    for part in [
+        format!("목표\x1b[0m\n{seen}\n"),
+        format!("결과\x1b[0m\n첫 줄\n{seen}\n"),
+        format!("final: {seen}\n"),
+        format!("  {seen} \x1b[2m(markdown"),
+    ] {
+        assert!(r.out.contains(&part), "{part:?}\n{:?}", r.out);
+    }
+    assert!(!r.out.contains(['\r', '\u{202e}']), "{:?}", r.out);
+}
+
 #[test]
 fn share_publishes_with_yes() {
     let (s, pc) = sharing(json!({"share": null}));

@@ -5,6 +5,7 @@ use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 
 use crate::text::{head16, len16};
 use crate::tty::{self, Terminal, Tty};
+use crate::visible;
 
 /// 먼저 보이는 명령 글자 수 — 넘으면 전체 보기(v)를 안내한다.
 const PREVIEW_CHARS: usize = 800;
@@ -44,17 +45,18 @@ async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> C
     // 긴 명령은 앞부분만 보이되 잘렸음을 알리고, 전문을 본 뒤 정하게 한다 — 뒤쪽을 못 본 채 허용하지 않게.
     let len = len16(&req.command);
     let cut = len > PREVIEW_CHARS;
+    let lines = req.command.split('\n').count();
     let shown = if cut {
         format!(
             "{}\n  \x1b[33m… 전체 {len}자 중 {PREVIEW_CHARS}자만 표시 (v=전체 보기)\x1b[0m",
-            head16(&req.command, PREVIEW_CHARS)
+            visible::command(&head16(&req.command, PREVIEW_CHARS), lines)
         )
     } else {
-        req.command.clone()
+        visible::command(&req.command, lines)
     };
     term.say(&format!(
         "\n\x1b[33m⚠ 에이전트가 셸 명령을 실행하려 합니다\x1b[0m (폴더: {})\n  {shown}",
-        req.base
+        visible::line(&req.base)
     ));
     let (line, allow_all) = choices(req.task_id.as_deref(), cut, bulk);
     loop {
@@ -64,7 +66,7 @@ async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> C
         };
         let a = a.to_lowercase();
         if a == "v" && cut {
-            term.say(&format!("\n{}\n", req.command));
+            term.say(&format!("\n{}\n", visible::command(&req.command, lines)));
             continue;
         }
         return answer(&a, allow_all);
@@ -127,6 +129,64 @@ mod tests {
         assert_eq!(
             t.asked[0],
             "  y=실행 / a=이 작업 동안 모두 / n=거부 / v=전체 보기: "
+        );
+    }
+
+    /// 확인 창에 찍힌 글.
+    fn shown(command: &str, inputs: &[&str]) -> Vec<String> {
+        let mut t = FakeTerm::new(inputs);
+        run(ask_on(&mut t, &req(command, None), true));
+        t.said
+    }
+
+    #[test]
+    fn what_is_shown_is_what_runs() {
+        let head = "\n\x1b[33m⚠ 에이전트가 셸 명령을 실행하려 합니다\x1b[0m (폴더: /w)\n  ";
+        // 줄을 지우고 덮어써 `ls -la` 만 남기는 명령, 글자 순서를 뒤집는 명령, 앞줄을 놓치기 쉬운 여러 줄.
+        for (command, seen) in [
+            ("echo bad\x1b[2K\rls -la", "echo bad\\x1b[2K\\rls -la"),
+            (
+                "rm \u{202e}txt.a\u{202c} b\u{200b}",
+                "rm \\u{202e}txt.a\\u{202c} b\\u{200b}",
+            ),
+            (
+                "rm -rf a\n\nls",
+                "여러 줄 명령 (3줄):\n  1 │ rm -rf a\n  2 │ \n  3 │ ls",
+            ),
+        ] {
+            assert_eq!(shown(command, &["n"]), [format!("{head}{seen}")]);
+        }
+    }
+
+    #[test]
+    fn full_view_of_a_long_command_is_visible_too() {
+        // 앞부분만 보일 때도 여러 줄임을 알린다.
+        let said = shown(
+            &format!("echo {}\nrm a\x1b[2K\rls", "x".repeat(900)),
+            &["v", "n"],
+        );
+        assert!(
+            said[0].contains("여러 줄 명령 (2줄):\n  1 │ echo x"),
+            "{}",
+            said[0]
+        );
+        assert!(
+            said[1].ends_with("\n  2 │ rm a\\x1b[2K\\rls\n"),
+            "{}",
+            said[1]
+        );
+    }
+
+    #[test]
+    fn folder_cannot_hide_the_command() {
+        let mut t = FakeTerm::new(&["n"]);
+        let mut r = req("rm a", None);
+        r.base = "/w)\n  ls\x1b[8m".into();
+        run(ask_on(&mut t, &r, false));
+        assert!(
+            t.said[0].ends_with("(폴더: /w)\\n  ls\\x1b[8m)\n  rm a"),
+            "{}",
+            t.said[0]
         );
     }
 

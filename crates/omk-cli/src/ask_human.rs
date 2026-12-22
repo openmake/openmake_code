@@ -4,6 +4,8 @@
 use omk_bridge_conn::js_string::trim;
 use serde_json::{Map, Value};
 
+use crate::visible;
+
 pub(crate) type Args = Map<String, Value>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,13 +14,6 @@ pub(crate) struct Question {
     pub(crate) options: Vec<String>,
     /// options 중 하나.
     pub(crate) recommended: Option<String>,
-}
-
-/// 터미널 제어 문자(ESC·BEL 등)를 지운다 — 질문·선택지는 모델이 쓴 글이다. 줄바꿈·탭은 둔다.
-pub(crate) fn clean(s: &str) -> String {
-    s.chars()
-        .filter(|c| !matches!(c, '\0'..='\u{8}' | '\u{b}'..='\u{1f}' | '\u{7f}'))
-        .collect()
 }
 
 /// 비어 있지 않은 글만.
@@ -59,10 +54,10 @@ pub(crate) fn structured(args: &Args) -> Option<(String, Vec<Question>)> {
     Some((intro.to_owned(), questions))
 }
 
-/// 줄글 질문(`question`) — 구조가 없을 때 보여 준다.
+/// 줄글 질문(`question`)의 원문 — 구조가 없을 때 보여 준다. 찍을 때는 `visible` 을 거친다.
 pub(crate) fn question_text(args: &Args) -> String {
     let q = args.get("question").and_then(Value::as_str).unwrap_or("");
-    trim(&clean(q)).to_owned()
+    trim(q).to_owned()
 }
 
 /// 질문 하나의 표시 글 — 선택지는 번호 목록, 권장안에는 표시. 질문이 여럿이면 순번을 앞에 붙인다.
@@ -72,14 +67,14 @@ pub(crate) fn render(q: &Question, index: usize, total: usize) -> String {
     } else {
         String::new()
     };
-    out.push_str(&clean(&q.question));
+    out.push_str(&visible::question(&q.question));
     for (i, o) in q.options.iter().enumerate() {
         let mark = if q.recommended.as_ref() == Some(o) {
             " (권장)"
         } else {
             ""
         };
-        out.push_str(&format!("\n  {}) {}{mark}", i + 1, clean(o)));
+        out.push_str(&format!("\n  {}) {}{mark}", i + 1, visible::line(o)));
     }
     out
 }

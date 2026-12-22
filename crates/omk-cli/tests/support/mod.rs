@@ -166,6 +166,11 @@ impl Server {
     /// 기기에 셸 명령을 시키고 결과를 받는다.
     pub fn exec(&self, id: &str, command: &str) -> Value {
         self.send_exec(id, command);
+        self.result(id)
+    }
+
+    /// 시킨 명령의 결과를 기다린다.
+    pub fn result(&self, id: &str) -> Value {
         self.until("exec 결과", |s| {
             s.results
                 .iter()
@@ -416,10 +421,24 @@ impl Pc {
                 c.arg(js);
                 c
             }
-            None => Command::new(env!("CARGO_BIN_EXE_openmake-code")),
+            None => Command::new(BIN),
         };
-        c.args(args)
-            .current_dir(&self.work)
+        c.args(args);
+        self.dress(c)
+    }
+
+    /// 표준 입출력이 터미널인 실행 — macOS 의 `script` 가 의사 터미널을 준다. 입력은 [`Live::enter`].
+    #[cfg(target_os = "macos")]
+    pub fn terminal(&self, args: &[&str]) -> Live {
+        let mut c = Command::new("/usr/bin/script");
+        c.args(["-q", "/dev/null", BIN]).args(args);
+        let mut c = self.dress(c);
+        c.stdin(Stdio::piped());
+        Live::spawn(c)
+    }
+
+    fn dress(&self, mut c: Command) -> Command {
+        c.current_dir(&self.work)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("TZ", "Asia/Seoul")
@@ -469,6 +488,8 @@ fn finish(child: Child) -> Run {
     }
 }
 
+const BIN: &str = env!("CARGO_BIN_EXE_openmake-code");
+
 /// 상주하는 CLI — 표준 출력을 줄 단위로 읽는다.
 pub struct Live {
     child: Child,
@@ -497,6 +518,14 @@ impl Live {
                 return;
             }
         }
+    }
+
+    /// 터미널에서 한 줄을 친다.
+    #[cfg(target_os = "macos")]
+    pub fn enter(&mut self, line: &str) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin.write_all(format!("{line}\n").as_bytes()).unwrap();
+        stdin.flush().unwrap();
     }
 
     pub fn pid(&self) -> u32 {

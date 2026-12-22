@@ -7,7 +7,7 @@ use omk_api::types::{ShareDocument, ShareState};
 use crate::context::{Context, Stop, fail};
 use crate::text::len16;
 use crate::tty::{self, Terminal, Tty};
-use crate::{api, out};
+use crate::{api, out, visible};
 
 /// 미리보기에 보이는 기록 수.
 const PREVIEW_STEPS: usize = 20;
@@ -154,12 +154,15 @@ async fn open_artifacts(api: &ApiClient, s: &ShareState) -> Result<u8, Stop> {
 }
 
 /// 무엇이 공개되는지를 게시 전에 그대로 보인다.
+/// 게시할지 이 글을 보고 정한다 — `visible` 을 거쳐 찍는다.
 fn preview(doc: &ShareDocument) {
     out::say("\x1b[1m─ 공개될 내용 ─────────────────────────\x1b[0m");
     let s = &doc.summary;
     let mut line = format!(
         "상태: {} · 턴 {} · 도구 호출 {}회",
-        doc.status, s.turns, s.tool_calls
+        visible::line(&doc.status),
+        s.turns,
+        s.tool_calls
     );
     if s.retries != 0 {
         line.push_str(&format!(" · 재시도 {}회", s.retries));
@@ -169,10 +172,16 @@ fn preview(doc: &ShareDocument) {
     }
     out::say(&line);
     if !doc.goal.is_empty() {
-        out::say(&format!("\n\x1b[1m목표\x1b[0m\n{}", doc.goal));
+        out::say(&format!(
+            "\n\x1b[1m목표\x1b[0m\n{}",
+            visible::text(&doc.goal)
+        ));
     }
     if !doc.result.is_empty() {
-        out::say(&format!("\n\x1b[1m결과\x1b[0m\n{}", doc.result));
+        out::say(&format!(
+            "\n\x1b[1m결과\x1b[0m\n{}",
+            visible::text(&doc.result)
+        ));
     }
     if !doc.steps.is_empty() {
         out::say(&format!(
@@ -183,8 +192,8 @@ fn preview(doc: &ShareDocument) {
             out::say(&format!(
                 "  \x1b[2m{}\x1b[0m {}: {}",
                 st.n,
-                st.tool.as_ref().unwrap_or(&st.step_type),
-                st.text
+                visible::line(st.tool.as_ref().unwrap_or(&st.step_type)),
+                visible::text(&st.text)
             ));
         }
         if doc.steps.len() > PREVIEW_STEPS {
@@ -202,7 +211,11 @@ fn preview(doc: &ShareDocument) {
         for a in &doc.artifacts {
             let what =
                 body(a.body.as_ref()).map_or("본문 제외".to_owned(), |n| format!("본문 {n}자"));
-            out::say(&format!("  {} \x1b[2m({}, {what})\x1b[0m", a.title, a.kind));
+            out::say(&format!(
+                "  {} \x1b[2m({}, {what})\x1b[0m",
+                visible::line(&a.title),
+                visible::line(&a.kind)
+            ));
         }
     }
     if !doc.diffs.is_empty() {

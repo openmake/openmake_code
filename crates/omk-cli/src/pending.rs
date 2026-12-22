@@ -9,6 +9,7 @@ use crate::approval_question::{
 };
 use crate::ask_human;
 use crate::tty::{Terminal, Tty};
+use crate::visible;
 
 /// 사람이 정한 것.
 #[derive(Debug, PartialEq, Eq)]
@@ -59,6 +60,7 @@ fn yes_no(input: &str) -> Reply {
     }
 }
 
+/// `text` 는 보이는 꼴이다.
 fn head(term: &mut impl Terminal, text: &str) {
     let sep = if text.is_empty() { "" } else { ": " };
     term.say(&format!("\n\x1b[33m답 필요\x1b[0m{sep}{text}"));
@@ -79,7 +81,11 @@ async fn ask_text(term: &mut impl Terminal) -> Option<Reply> {
 async fn ask(p: &PendingApproval, term: &mut impl Terminal) -> Option<Reply> {
     let (tool, args) = (p.tool_name.as_str(), &p.args);
     let text = ask_human::question_text(args);
-    let body = if text.is_empty() { tool } else { &text };
+    let body = &if text.is_empty() {
+        visible::line(tool)
+    } else {
+        visible::question(&text)
+    };
     match q::kind(tool, args) {
         Kind::Tool => {
             let line = format!("\n\x1b[33m승인 필요\x1b[0m: {body}\n  {TOOL_CHOICES}: ");
@@ -88,7 +94,7 @@ async fn ask(p: &PendingApproval, term: &mut impl Terminal) -> Option<Reply> {
         // 선택지가 곧 답이다 — 웹 카드처럼 거절은 없다(중단도 선택지 하나다).
         Kind::Choices => {
             let choices = q::choices(tool, args);
-            head(term, &q::choice_intro(&text));
+            head(term, &visible::question(&q::choice_intro(&text)));
             term.say(&q::render_choices(&choices));
             let hint = format!("  {}: ", q::choice_hint(choices.len()));
             loop {
@@ -115,7 +121,7 @@ async fn ask(p: &PendingApproval, term: &mut impl Terminal) -> Option<Reply> {
             let Some((intro, questions)) = ask_human::structured(args) else {
                 return ask_text(term).await;
             };
-            head(term, &intro);
+            head(term, &visible::question(&intro));
             term.say(&format!("  \x1b[2m{REJECT_HINT}\x1b[0m"));
             let mut picks = Vec::with_capacity(questions.len());
             for (i, one) in questions.iter().enumerate() {
