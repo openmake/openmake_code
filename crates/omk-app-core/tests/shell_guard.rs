@@ -164,7 +164,7 @@ fn the_version_is_written_once() {
     assert!(read("Cargo.toml").replace("\r\n", "\n").contains(&line));
 }
 
-/// Windows 설치 프로그램은 옛 앱을 지우되 설정·기기 id 가 있는 폴더는 남긴다. 실제로 그런지는 설치해 봐야 안다.
+/// Windows 설치 프로그램은 옛 앱을 지우되 설정·기기 id 가 있는 폴더는 남기고, 새 앱은 그 폴더를 읽는다. 실제로 그런지는 설치해 봐야 안다.
 #[test]
 fn the_installer_keeps_the_data_of_the_old_app() {
     let conf = json("crates/omk-app/tauri.conf.json");
@@ -179,7 +179,11 @@ fn the_installer_keeps_the_data_of_the_old_app() {
         .filter(|l| !l.starts_with(';'))
         .collect();
     let code = code.join("\n");
-    for bad in ["APPDATA", "delete-app-data", "RMDir", "DeleteReg"] {
+    // 옛 앱의 폴더를 새 앱이 이어 쓴다. 훅의 명령에는 그 폴더도, 폴더를 지우는 말도 없다.
+    let dir = "openmake-companion-desktop";
+    let host = read("crates/omk-bridge-host/src/host.rs");
+    assert!(host.contains(&format!("WINDOWS_APP_DIR: &str = \"{dir}\";")));
+    for bad in [dir, "APPDATA", "delete-app-data", "RMDir", "DeleteReg"] {
         assert!(!code.contains(bad), "{bad}");
     }
     let name = format!(

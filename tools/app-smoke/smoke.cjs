@@ -182,7 +182,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
   const server = await fakeServer();
   // 저장된 설정 대신 가짜 서버 주소를 넣는다 — 앱이 읽는 자리에 미리 쓴다.
   if (WIN) {
-    const dir = path.join(home, 'AppData', 'Roaming', 'OpenMake Companion');
+    const dir = path.join(home, 'AppData', 'Roaming', 'openmake-companion-desktop');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ server: server.url, folders: [folder], keep: 1 }));
   } else {
@@ -366,7 +366,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       await until('연결 끊김', () => !server.sockets.has(name));
       await until('메뉴', () => app.menu.includes('connected: false'));
       if (WIN) {
-        const saved = JSON.parse(fs.readFileSync(path.join(home, 'AppData', 'Roaming', 'OpenMake Companion', 'settings.json'), 'utf8'));
+        const saved = JSON.parse(fs.readFileSync(path.join(home, 'AppData', 'Roaming', 'openmake-companion-desktop', 'settings.json'), 'utf8'));
         assert.deepEqual([saved.folders, saved.keep], [[], 1]);
       }
     });

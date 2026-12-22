@@ -1,11 +1,11 @@
 ; 설치 프로그램 훅 — 옛 Windows 앱(Electron, OpenMake Companion 0.1.x)을 새 앱으로 바꾼다.
 ;
-; 두 앱은 식별자가 달라 설치 프로그램이 서로를 모른다. 둘이 함께 남으면 트레이에 둘이 떠 같은 PC 를 따로 연결한다.
+; 두 앱은 식별자가 달라 설치 프로그램이 서로를 모른다. 둘이 함께 남으면 같은 기기 id 로 서버에 붙어 다툰다.
 ;   PREINSTALL  : 옛 앱이 떠 있으면 묻고 끝낸다(취소하면 아무것도 바꾸지 않고 멈춘다).
 ;   POSTINSTALL : 새 앱이 다 깔린 뒤 옛 앱의 제거 프로그램을 조용히 돌린다. 못 지우면 알리고, 새 앱은 그대로 둔다.
 ;
-; 사용자 자료는 어느 쪽도 지우지 않는다: 옛 앱의 것은 %APPDATA%\openmake-companion-desktop(Electron 이 package.json 의 name 으로 정한다),
-; 새 앱의 것은 %APPDATA%\OpenMake Companion 이다. 옛 제거 프로그램은 --delete-app-data 를 줄 때만 자료를 지우므로 그 인자를 주지 않는다.
+; %APPDATA%\openmake-companion-desktop(주소·폴더·기기 id)은 새 앱이 이어 쓴다. 이 폴더도, 혹시 있을 %APPDATA%\OpenMake Companion 도
+; 지우지 않는다. 옛 제거 프로그램은 --delete-app-data 를 줄 때만 자료를 지우므로 그 인자를 주지 않는다.
 
 !define OLDAPP_NAME "OpenMake Companion"
 ; electron-builder 가 appId(cc.openmake.companion)에서 만든 값(UUID v5) — 옛 앱의 레지스트리 자리다. 옛 앱은 동결이라 바뀌지 않는다.

@@ -29,7 +29,7 @@
 
 | | macOS | Windows |
 |---|---|---|
-| 지원 폴더·기기 id | `~/Library/Application Support/OpenMakeCompanion` | `%APPDATA%\OpenMake Companion` |
+| 지원 폴더·기기 id | `~/Library/Application Support/OpenMakeCompanion` | `%APPDATA%\openmake-companion-desktop` |
 | 설정 | UserDefaults `cc.openmake.code` | 같은 폴더의 `settings.json` |
 | API 키 | 키체인 | 자격 증명 관리자 |
 

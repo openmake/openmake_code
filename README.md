@@ -80,16 +80,16 @@ cp "$DESKTOP_UPDATE_DIR/OpenMake-Code-0.7.2-arm64.dmg" /tmp/ && bash scripts/pub
 cp "$DESKTOP_UPDATE_DIR/OpenMake-Companion-Setup-0.1.11.exe" /tmp/ && bash scripts/publish-desktop-windows.sh /tmp/OpenMake-Companion-Setup-0.1.11.exe
 ```
 
-되돌리면 **아직 받지 않은 사람**에게만 듣는다. 앱은 높은 판으로만 올라가므로 이미 받은 사람은 손으로 되돌린다. 새 앱은 저장 형식을 바꾸지 않아 macOS 는 설정·폴더·기기 id 가 그대로 이어지고, Windows 는 옛 앱이 자기 자료를 그대로 다시 쓴다.
+되돌리면 **아직 받지 않은 사람**에게만 듣는다. 앱은 높은 판으로만 올라가므로 이미 받은 사람은 손으로 되돌린다. 새 앱은 저장 형식을 바꾸지 않아 설정·폴더·기기 id 가 이어진다.
 
 - macOS: 앱을 끝내고 이전 dmg 의 `OpenMake Code.app` 으로 응용 프로그램 폴더의 것을 덮어쓴다. 키체인 접근을 한 번 물을 수 있다.
-- Windows: 설정의 설치된 앱에서 `OpenMake Code` 를 제거한 뒤 이전 설치 파일을 돌린다.
+- Windows: 설정의 설치된 앱에서 `OpenMake Code` 를 제거한 뒤 이전 설치 파일을 돌린다. 둘을 함께 두면 같은 기기 id 로 다툰다.
 
 ### 옛 앱에서 넘어오기
 
 - macOS 0.7.x: 앱의 업데이트로 넘어온다(같은 번들 ID·같은 자리).
-- Windows 0.1.x(Electron, `OpenMake Companion`): 앱의 업데이트가 새 설치 파일을 띄운다. 설치 프로그램이 옛 앱을 끝내고 지운다(`crates/omk-app/windows/installer.nsh`).
-  옛 앱의 자료(`%APPDATA%\openmake-companion-desktop`)는 지우지 않지만 새 앱은 `%APPDATA%\OpenMake Companion` 을 읽는다. 그래서 서버 주소·폴더·API 키를 다시 넣고, 새 기기로 등록된다.
+- Windows 0.1.x(Electron, `OpenMake Companion`): 앱의 업데이트가 새 설치 파일을 띄운다. 설치 프로그램이 옛 앱을 끝내고 지우되 자료(`%APPDATA%\openmake-companion-desktop`)는 남긴다
+  (`crates/omk-app/windows/installer.nsh`). 새 앱이 그 폴더를 이어 써 서버 주소·폴더·기기 id 가 그대로다. API 키는 한 번 다시 넣는다.
 
 ## openmake-code (Rust)
 
