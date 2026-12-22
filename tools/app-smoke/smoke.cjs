@@ -26,8 +26,6 @@ const SHOTS = shotsAt > 0 ? process.argv[shotsAt + 1] : null;
 const KEY = 'omk_live_smoke_key';
 const RLO = String.fromCodePoint(0x202e);
 const LIMIT_MS = 20000;
-/** 웹뷰의 첫 기동. 새 러너의 WebView2 는 보통 7~11초지만 열에 하나쯤 21~25초가 걸렸다 — 창은 늦게라도 뜨고 물음은 그대로다. */
-const FIRST_WINDOW_MS = 60000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // 릴리스 검사가 이 글로 연기 시험 빌드를 가려낸다 — 켠 빌드에 없으면 그 검사가 헛것이다.
 assert.ok(fs.readFileSync(EXE).includes(SMOKE_MARK), 'smoke 기능을 켜고 빌드한다');
@@ -80,7 +78,7 @@ async function fakeServer() {
     const reqId = `s-${++seq}`;
     s.sockets.get(folder).send(JSON.stringify({ type: 'bridge_exec', reqId, ...m }));
     // 화면을 기다리는 쪽이 먼저 실패하게 더 길게 기다린다.
-    const done = until(`결과 ${reqId}`, () => s.frames.find((f) => f.type === 'bridge_result' && f.reqId === reqId), FIRST_WINDOW_MS + 2 * LIMIT_MS).then((f) => f.result);
+    const done = until(`결과 ${reqId}`, () => s.frames.find((f) => f.type === 'bridge_result' && f.reqId === reqId), 3 * LIMIT_MS).then((f) => f.result);
     // 앞 단계가 먼저 실패하면 아무도 기다리지 않는다 — 돌려주는 바로 그 약속에 달아야 시험이 여기서 죽지 않고 앱 출력을 찍는다.
     done.catch(() => {});
     return done;
@@ -137,10 +135,10 @@ function launch(home, env) {
     return typeof v === 'string' && /^[[{"]/.test(v) ? JSON.parse(v) : v;
   };
   /** 창이 그 글을 보일 때까지. */
-  a.sees = (label, text, ms) => until(`${label} 창의 "${text}"`, async () => {
+  a.sees = (label, text) => until(`${label} 창의 "${text}"`, async () => {
     const t = await a.eval(label, 'document.body ? document.body.innerText : ""', 1000);
     return typeof t === 'string' && t.includes(text) ? t : null;
-  }, ms);
+  });
   a.click = (label, text) => a.eval(label, `(() => { const b = [...document.querySelectorAll("button")].find((b) => b.textContent === ${JSON.stringify(text)}); if (!b || b.disabled) return false; b.click(); return true; })()`);
   /** 그 창에서 명령을 직접 부른다 — 화면을 거치지 않은 부름. */
   a.invoke = async (label, command, args = {}) => {
@@ -179,11 +177,6 @@ async function step(name, f) {
     console.log(`실패 ${name} (${Date.now() - t}ms)\n${e.stack ?? e}`);
     if (failed.length === 1) await onFirstFail?.();
   }
-}
-
-async function tmpProbe(app, mode) { // 임시
-  const run = require('node:util').promisify(require('node:child_process').execFile);
-  try { return (await run('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'tmp-fail.ps1'), String(app.child.pid), process.env.OMK_TMP_OUT, process.env.OMK_TMP_TAG, mode], { timeout: 180000 })).stdout; } catch (e) { return `임시 진단 실패: ${e.message}`; }
 }
 
 /** 실패한 자리의 모습 — 요청이 앱에 갔는지, 창이 떴는지, 떴는데 못 읽는지, 주 스레드가 도는지. */
@@ -235,12 +228,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     let run;
     await step('명령 확인 창 — 숨은 글자를 보이고, 너무 이른 허용과 남의 번호를 받지 않는다', async () => {
       run = server.exec(name, { kind: 'exec', command: hidden, taskId: 'smoke-task-000001' });
-      // 임시: 13초가 지나도 창이 없으면 그 순간을 뜬다
-      let probe = null;
-      const slow = setTimeout(() => { if (!app.log.some((l) => l.includes('dialog made'))) probe = tmpProbe(app, 'stall'); }, 13000);
-      const text = await app.sees('dialog', 'smoke-out', FIRST_WINDOW_MS);
-      clearTimeout(slow);
-      if (probe) { console.log(await probe); console.log(await tmpProbe(app, 'end')); console.log(app.log.filter((l) => l.includes('dialog ')).join('\n')); }
+      const text = await app.sees('dialog', 'smoke-out');
       assert.ok(!text.includes(RLO), '방향 바꿈 문자가 그대로 보인다');
       assert.equal(await app.eval('dialog', 'document.querySelectorAll("b, img").length'), 0, 'HTML 로 해석됐다');
       assert.equal(await app.eval('dialog', 'document.activeElement === [...document.querySelectorAll("footer button")].at(-1)'), true, '기본은 거부');
@@ -249,8 +237,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       assert.deepEqual(await app.invoke('dialog', 'dialog_answer', { id: 1, button: 'constructor' }), { ok: false });
     });
     await step('허용하면 실행되고 창이 닫힌다', async () => {
-      // 창이 아직 없으면 null 이다 — 그 글로 단추를 찾으면 창이 떠도 끝까지 못 찾는다.
-      const label = await until('단추의 글', () => app.eval('dialog', 'document.querySelector("footer button")?.textContent', 1000));
+      const label = await app.eval('dialog', 'document.querySelector("footer button").textContent');
       await until('허용 단추', () => app.click('dialog', label));
       const r = await run;
       assert.equal(r.exitCode, 0);
