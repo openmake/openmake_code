@@ -1,0 +1,257 @@
+//! 5개 언어 문구 — `l10n/<언어>.lproj` 의 표 둘을 실행 파일에 묻는다. `Localizable.strings` 는 0.7.2 의 표 그대로이고 새 키는
+//! `Extra.strings` 에만 둔다. 키는 코드에서 [`key!`](crate::key) 로만 적는다 — `tests/l10n.rs` 가 그것을 모아 표와 대조한다.
+
+use std::collections::BTreeMap;
+
+/// 문구 키 — 그대로 돌려준다. 이 꼴로 적은 키만 시험이 찾는다.
+#[macro_export]
+macro_rules! key {
+    ($k:literal) => {
+        $k
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Ko,
+    En,
+    Ja,
+    ZhHans,
+    De,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 5] = [Lang::Ko, Lang::En, Lang::Ja, Lang::ZhHans, Lang::De];
+
+    /// BCP 47 — 화면의 `lang` 과 날짜 표시에 쓴다.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Lang::Ko => "ko",
+            Lang::En => "en",
+            Lang::Ja => "ja",
+            Lang::ZhHans => "zh-Hans",
+            Lang::De => "de",
+        }
+    }
+
+    /// OS 의 언어 목록(앞이 먼저)에서 가진 언어 — 하나도 없으면 한국어(개발 언어).
+    pub fn pick<S: AsRef<str>>(preferred: impl IntoIterator<Item = S>) -> Lang {
+        preferred
+            .into_iter()
+            .find_map(|p| {
+                let p = p.as_ref().to_ascii_lowercase();
+                match p.split(['-', '_']).next()? {
+                    "ko" => Some(Lang::Ko),
+                    "en" => Some(Lang::En),
+                    "ja" => Some(Lang::Ja),
+                    "zh" => Some(Lang::ZhHans),
+                    "de" => Some(Lang::De),
+                    _ => None,
+                }
+            })
+            .unwrap_or(Lang::Ko)
+    }
+
+    fn sources(self) -> [&'static str; 2] {
+        macro_rules! tables {
+            ($d:literal) => {
+                [
+                    include_str!(concat!("../l10n/", $d, ".lproj/Localizable.strings")),
+                    include_str!(concat!("../l10n/", $d, ".lproj/Extra.strings")),
+                ]
+            };
+        }
+        match self {
+            Lang::Ko => tables!("ko"),
+            Lang::En => tables!("en"),
+            Lang::Ja => tables!("ja"),
+            Lang::ZhHans => tables!("zh-Hans"),
+            Lang::De => tables!("de"),
+        }
+    }
+}
+
+/// 화면 글 — 키(와 인자) 또는 원문. 그리는 순간에 [`Strings::text`] 가 글자로 바꾼다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Text {
+    Key(&'static str, Vec<Text>),
+    Raw(String),
+}
+
+impl Text {
+    pub fn key(k: &'static str) -> Text {
+        Text::Key(k, Vec::new())
+    }
+
+    pub fn with(k: &'static str, arg: impl Into<String>) -> Text {
+        Text::Key(k, vec![Text::Raw(arg.into())])
+    }
+}
+
+/// 한 언어의 표.
+#[derive(Debug, Clone)]
+pub struct Strings {
+    pub lang: Lang,
+    table: BTreeMap<String, String>,
+}
+
+impl Strings {
+    pub fn new(lang: Lang) -> Strings {
+        Strings::for_os(lang, cfg!(windows))
+    }
+
+    /// Windows 에서는 `<키>.windows` 가 있으면 그것이 `<키>` 의 문구다(Finder·키체인·샌드박스처럼 OS 마다 다른 말).
+    pub fn for_os(lang: Lang, windows: bool) -> Strings {
+        let mut table: BTreeMap<String, String> =
+            lang.sources().into_iter().flat_map(parse).collect();
+        if windows {
+            let own: Vec<(String, String)> = table
+                .iter()
+                .filter_map(|(k, v)| Some((k.strip_suffix(".windows")?.to_owned(), v.clone())))
+                .collect();
+            table.extend(own);
+        }
+        Strings { lang, table }
+    }
+
+    /// 화면(JS)에 넘기는 표.
+    pub fn table(&self) -> &BTreeMap<String, String> {
+        &self.table
+    }
+
+    /// 문구 — 없는 키는 키를 그대로 보인다(0.7.2 의 `NSLocalizedString` 과 같다. 시험이 그런 키를 막는다).
+    pub fn get<'a>(&'a self, key: &'a str) -> &'a str {
+        self.table.get(key).map_or(key, String::as_str)
+    }
+
+    pub fn text(&self, t: &Text) -> String {
+        match t {
+            Text::Raw(s) => s.clone(),
+            Text::Key(k, args) if args.is_empty() => self.get(k).to_owned(),
+            Text::Key(k, args) => {
+                let args: Vec<String> = args.iter().map(|a| self.text(a)).collect();
+                fill(self.get(k), &args)
+            }
+        }
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.table.keys().map(String::as_str)
+    }
+}
+
+/// `%@`·`%ld`(차례대로)와 `%1$@`(번호)를 채운다. 인자 안의 `%` 는 다시 해석하지 않는다.
+fn fill(format: &str, args: &[String]) -> String {
+    let mut out = String::with_capacity(format.len());
+    let mut rest = format;
+    let mut next = 0;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let spec = &rest[i + 1..];
+        let digits = spec.bytes().take_while(u8::is_ascii_digit).count();
+        let (index, tail) = match spec[digits..].strip_prefix('$') {
+            Some(t) if digits > 0 => (spec[..digits].parse::<usize>().ok(), t),
+            _ => (None, spec),
+        };
+        let Some(tail) = tail.strip_prefix('@').or_else(|| tail.strip_prefix("ld")) else {
+            out.push('%');
+            rest = spec;
+            continue;
+        };
+        let at = index.map_or(next, |n| n.saturating_sub(1));
+        if index.is_none() {
+            next += 1;
+        }
+        out.push_str(args.get(at).map_or("", String::as_str));
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Apple `.strings` — `"키" = "값";` 과 주석만. 표는 저장소 안의 것이라 깨진 줄은 건너뛰고, 시험이 개수로 잡는다.
+fn parse(src: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut it = src.char_indices().peekable();
+    let mut key: Option<String> = None;
+    while let Some((i, c)) = it.next() {
+        match c {
+            '/' if src[i..].starts_with("/*") => {
+                let end = src[i..].find("*/").map_or(src.len(), |e| i + e + 2);
+                while it.next_if(|(j, _)| *j < end).is_some() {}
+            }
+            '"' => {
+                let mut s = String::new();
+                while let Some((_, c)) = it.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => match it.next() {
+                            Some((_, 'n')) => s.push('\n'),
+                            Some((_, 't')) => s.push('\t'),
+                            Some((_, e)) => s.push(e),
+                            None => break,
+                        },
+                        c => s.push(c),
+                    }
+                }
+                match key.take() {
+                    None => key = Some(s),
+                    Some(k) => out.push((k, s)),
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lang, Strings, Text, fill, parse};
+
+    #[test]
+    fn language_follows_the_order_of_the_os_list() {
+        assert_eq!(Lang::pick(["fr-FR", "de-AT", "en-US"]), Lang::De);
+        assert_eq!(Lang::pick(["zh-Hant-TW"]), Lang::ZhHans);
+        assert_eq!(Lang::pick(["en_US.UTF-8"]), Lang::En);
+        assert_eq!(Lang::pick(["ja"]), Lang::Ja);
+        assert_eq!(Lang::pick(["fr", "eng"]), Lang::Ko);
+        assert_eq!(Lang::pick(Vec::<String>::new()), Lang::Ko);
+    }
+
+    #[test]
+    fn placeholders_are_filled_once() {
+        let a = ["%@".to_owned(), "둘".to_owned()];
+        assert_eq!(fill("가 %@ 나 %@", &a), "가 %@ 나 둘");
+        assert_eq!(fill("%2$@-%1$@", &a), "둘-%@");
+        assert_eq!(fill("%ld개 50% 100%", &a), "%@개 50% 100%");
+        assert_eq!(fill("%@ %@ %@", &a), "%@ 둘 ");
+    }
+
+    #[test]
+    fn the_table_format_is_read() {
+        let got = parse("/* \"x\" = \"y\"; */\n\"a.b\" = \"줄\\n\\\"둘\\\"\";\n\"c\"=\"\";");
+        assert_eq!(
+            got,
+            [
+                ("a.b".to_owned(), "줄\n\"둘\"".to_owned()),
+                ("c".to_owned(), String::new())
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_text_is_translated() {
+        let ko = Strings::new(Lang::Ko);
+        let t = Text::Key(
+            "notify.question.bodyAbout",
+            vec![Text::key("notify.question.modelSwitch")],
+        );
+        assert_eq!(
+            ko.text(&t),
+            "답을 기다립니다: 배정한 모델을 지금 쓸 수 없어요\n눌러서 웹에서 답하세요."
+        );
+        assert_eq!(ko.text(&Text::Raw("%@".into())), "%@");
+        assert_eq!(ko.get("없는.키"), "없는.키");
+    }
+}

@@ -29,6 +29,7 @@ allow = [
     "CDLA-Permissive-2.0",
     # omk-ffi(PR-3.2): UniFFI(uniffi·uniffi_core·uniffi_pipeline 이 앱에 정적 링크, 나머지는 빌드 시점 전용) — 파일 단위 약한
     # copyleft. 수정 없이 링크·배포하며 소스 얻는 방법은 THIRD_PARTY_NOTICES.md 로 알린다(D-231·D-244).
+    # omk-app(4-C): option-ext(tauri 의 dirs 아래)도 앱에 링크된다 — 같은 파일에 적었다.
     "MPL-2.0",
 ]
 # 한 크레이트에만 허용한다 — 다른 크레이트가 같은 라이선스로 들어오면 여기서 다시 걸린다.
@@ -36,5 +37,8 @@ exceptions = [
     # target-lexicon — uniffi_parse_rs → uniffi_bindgen(바인딩 생성기) 아래. 빌드 시점 전용, 배포물 미포함(위 cargo tree 명령 출력에 없음).
     # LLVM 예외는 Apache-2.0 의 고지 의무를 덜어 주는 추가 허락이다.
     { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
+    # foldhash — dom_query → tauri-utils(화면 파일을 실행 파일에 묻는 코드 생성) 아래. 빌드 시점 전용, 배포물 미포함
+    # (cargo tree -p omk-app -e normal,no-proc-macro 의 출력에 없음 — macOS·Windows 둘 다). Zlib 은 소스 고지만 요구하는 허용형이다.
+    { crate = "foldhash", allow = ["Zlib"] },
 ]
 confidence-threshold = 0.9

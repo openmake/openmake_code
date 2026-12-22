@@ -5,10 +5,10 @@
 //! 그래서 질문은 종류마다 답을 받는 방식을 따로 둔다. 자세한 까닭은 Node 판 `approval-question.ts` 머리 주석.
 
 use omk_bridge_conn::js_string::{is_js_whitespace, trim};
+use omk_bridge_host::visible;
 use serde_json::{Map, Value};
 
 use crate::ask_human::{Args, pick, structured, texts};
-use crate::visible;
 
 const ASK_HUMAN_TOOL: &str = "ask_human";
 const ELICIT_TOOL: &str = "mcp_elicit";

@@ -1,0 +1,16 @@
+/* Strings that the 0.7.2 table (Localizable.strings) did not have. tests/l10n.rs compares the key sets. */
+"menu.openInFinder.windows" = "Open in File Explorer";
+"settings.title" = "Settings";
+"settings.apiKey.help.windows" = "Issue a key with the bridge scope on the web's API access page and paste it here. It is stored in Windows Credential Manager.";
+"settings.apiKey.stored" = "A key is stored — type only to replace it";
+"settings.apiKey.clear" = "Delete the stored key";
+"settings.apiKey.saveFailed" = "The API key could not be stored. It is used only until the app quits.";
+"confirm.window" = "Confirm command";
+"confirm.lines" = "Command with several lines (%ld lines)";
+"confirm.long" = "This is a long command (%ld characters). Scroll to the end to check it.";
+"confirm.sandboxOff.windows" = "⚠️ Commands cannot be sandboxed on Windows. This command can access files outside the folder and the network with your account's permissions.";
+"dialog.ok" = "OK";
+"update.none.body.windows" = "There is no Windows release yet, or no manifest. (current v%@)";
+"update.available.body.windows" = "Download and install it now? The app quits when the installer opens.";
+"update.network" = "Could not connect to the server";
+"update.launch" = "Could not start the installation";

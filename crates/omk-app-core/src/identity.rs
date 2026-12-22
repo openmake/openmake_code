@@ -1,0 +1,88 @@
+//! 정체성 — 이름·번들 ID·보관함 항목·지원 폴더. 글자는 이 파일에만 둔다. 0.7.2(macOS)와 Electron 앱(Windows)의 자리를 그대로 쓴다.
+
+use std::path::PathBuf;
+
+use omk_bridge_host::host::support_dir;
+
+/// dmg 안 `<이름>.app` 과 실행 파일 이름.
+pub const APP_NAME: &str = "OpenMake Code";
+/// 번들 ID = 설정 도메인(UserDefaults) = 보관함 서비스.
+pub const BUNDLE_ID: &str = "cc.openmake.code";
+/// 보관함 항목의 계정 칸.
+pub const KEY_ACCOUNT: &str = "api-key";
+/// 0.4.x 앱(OpenMake Companion) — 첫 실행 이전에만 쓴다.
+pub const LEGACY_BUNDLE_ID: &str = "cc.openmake.companion";
+pub const LEGACY_APP_NAME: &str = "OpenMake Companion";
+/// 설정의 서버 주소를 비워 두면 쓰는 주소.
+pub const DEFAULT_SERVER: &str = "http://localhost:52416";
+
+/// 실기 확인·연기 시험용 격리 — 이 환경 변수가 있는 폴더를 가리키면 그 폴더를 홈으로 삼고(지원 폴더·잠금·deviceId) 설정 도메인과 보관함
+/// 항목에 꼬리표를 붙인다. 깔려 있는 앱의 설정·키를 읽지도 쓰지도 않는다.
+pub const ISOLATED_HOME_ENV: &str = "OMK_COMPANION_ISOLATED_HOME";
+const ISOLATED_SUFFIX: &str = ".isolated";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// 지원 폴더를 만드는 홈.
+    pub home: String,
+    /// 설정 도메인(macOS)이자 보관함 서비스.
+    pub service: String,
+    pub legacy_service: String,
+    pub isolated: bool,
+}
+
+impl Identity {
+    /// `isolated` 는 [`ISOLATED_HOME_ENV`] 의 값. 홈을 모르면 `None`.
+    pub fn new(isolated: Option<&str>, home: Option<PathBuf>) -> Option<Identity> {
+        if let Some(dir) = isolated.filter(|d| std::path::Path::new(d).is_absolute()) {
+            return Some(Identity {
+                home: dir.to_owned(),
+                service: format!("{BUNDLE_ID}{ISOLATED_SUFFIX}"),
+                legacy_service: format!("{LEGACY_BUNDLE_ID}{ISOLATED_SUFFIX}"),
+                isolated: true,
+            });
+        }
+        Some(Identity {
+            home: home?.to_str()?.to_owned(),
+            service: BUNDLE_ID.to_owned(),
+            legacy_service: LEGACY_BUNDLE_ID.to_owned(),
+            isolated: false,
+        })
+    }
+
+    pub fn from_env() -> Option<Identity> {
+        Identity::new(
+            std::env::var(ISOLATED_HOME_ENV).ok().as_deref(),
+            std::env::home_dir(),
+        )
+    }
+
+    pub fn support_dir(&self) -> PathBuf {
+        support_dir(&self.home)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::Identity;
+
+    #[test]
+    fn isolation_changes_every_place_the_app_writes() {
+        let abs = if cfg!(windows) { "C:\\t\\h" } else { "/t/h" };
+        let real = Identity::new(None, Some("/Users/x".into())).unwrap();
+        let iso = Identity::new(Some(abs), Some("/Users/x".into())).unwrap();
+        assert_eq!(real.service, "cc.openmake.code");
+        assert_eq!(real.legacy_service, "cc.openmake.companion");
+        assert_ne!(iso.service, real.service);
+        assert_ne!(iso.legacy_service, real.legacy_service);
+        assert_ne!(iso.support_dir(), real.support_dir());
+        assert!(iso.support_dir().starts_with(abs));
+        // 상대 경로는 받지 않는다(작업 폴더에 따라 자리가 바뀐다).
+        assert_eq!(
+            Identity::new(Some("h"), Some("/Users/x".into())),
+            Some(real)
+        );
+        assert_eq!(Identity::new(None, None), None);
+    }
+}

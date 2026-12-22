@@ -1,0 +1,16 @@
+/* 0.7.2 の表(Localizable.strings)になかった文言。キーの集合は tests/l10n.rs が照合する。 */
+"menu.openInFinder.windows" = "エクスプローラーで開く";
+"settings.title" = "設定";
+"settings.apiKey.help.windows" = "Web の API アクセスページで bridge スコープのキーを発行して貼り付けてください。Windows 資格情報マネージャーに保存されます。";
+"settings.apiKey.stored" = "保存済みのキーがあります — 変更するときだけ入力してください";
+"settings.apiKey.clear" = "保存済みのキーを削除";
+"settings.apiKey.saveFailed" = "API key を保存できませんでした。アプリを終了するまでこのキーを使います。";
+"confirm.window" = "コマンド実行の確認";
+"confirm.lines" = "複数行のコマンド (%ld 行)";
+"confirm.long" = "長いコマンドです(%ld 文字)。最後までスクロールして確認してください。";
+"confirm.sandboxOff.windows" = "⚠️ Windows ではコマンドをサンドボックスに閉じ込められません。このコマンドはあなたのアカウント権限でフォルダ外のファイルとネットワークにアクセスできます。";
+"dialog.ok" = "OK";
+"update.none.body.windows" = "Windows アプリの配布がまだないか、マニフェストがありません。(現在 v%@)";
+"update.available.body.windows" = "今すぐダウンロードしてインストールしますか? インストーラーが開くとアプリは終了します。";
+"update.network" = "サーバーに接続できませんでした";
+"update.launch" = "インストールを開始できませんでした";

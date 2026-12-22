@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "dialog",
+  "description": "실행 확인·안내 창 — 허용은 Rust 가 판정한다",
+  "windows": ["dialog"],
+  "permissions": [
+    "allow-strings",
+    "allow-dialog-current",
+    "allow-dialog-answer",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

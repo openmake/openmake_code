@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   rust-core:
+    # name 은 main 보호의 필수 검사 이름이다 — 단계를 더해도 바꾸지 않는다(이 job 에는 app smoke 도 들어 있다).
     name: Rust core (fmt → clippy → test → helper harness → deny)
     runs-on: macos-latest
     timeout-minutes: 30
@@ -103,12 +104,20 @@ jobs:
           cargo build --locked -p omk-helper
           node tools/helper-harness/harness.cjs --helper target/debug/omk-helper
 
+      # 상주 앱(Tauri) — 가짜 서버에 진짜 앱을 붙여 트레이·확인 창·작업·설정·권한을 한 바퀴 돈다(tools/app-smoke). ws 는 위 하네스가 받은 것을 쓴다.
+      - name: App smoke (omk-app)
+        run: |
+          cargo clippy --locked -p omk-app --features smoke -- -D warnings
+          cargo build --locked -p omk-app --features smoke
+          node tools/app-smoke/smoke.cjs target/debug/omk-app
+
       - name: Dependency advisories and licenses
         run: |
           cargo install cargo-deny --version "=${CARGO_DENY_VERSION}" --locked
           cargo deny check advisories licenses
 
   rust-core-windows:
+    # 검사 이름은 단계를 더해도 바꾸지 않는다(이 job 에는 app smoke 와 NSIS 번들도 들어 있다).
     name: Rust core Windows (clippy → test → helper harness)
     runs-on: windows-latest
     timeout-minutes: 60
@@ -161,3 +170,20 @@ jobs:
           (cd tools/helper-harness && npm ci --ignore-scripts)
           cargo build --locked -p omk-helper
           node tools/helper-harness/harness.cjs --helper target/debug/omk-helper.exe
+
+      # 상주 앱(Tauri) — macOS 와 같은 한 바퀴를 WebView2 로 돈다. Windows 실기를 대신하지는 않는다(트레이를 눈으로 보지 않는다).
+      - name: App smoke (omk-app.exe)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --locked -p omk-app --features smoke -- -D warnings
+          cargo build --locked -p omk-app --features smoke
+          node tools/app-smoke/smoke.cjs target/debug/omk-app.exe
+
+      # 설치 프로그램은 Windows 에서만 만들어진다 — 설정(언어·자원·이름)이 깨졌는지 여기서 안다. 게시용이 아니다(디버그, 서명 없음).
+      - name: Bundle (NSIS)
+        if: ${{ !cancelled() }}
+        run: |
+          cd crates/omk-app
+          npm ci --ignore-scripts
+          npx tauri build --debug --bundles nsis --ci -- --locked
+          ls -l ../../target/debug/bundle/nsis

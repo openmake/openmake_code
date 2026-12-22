@@ -2,9 +2,8 @@
 //! 내용을 줄글(`question`)로도 넣는다. 답변 글의 모양은 웹 `hitl-question.ts` 와 같아야 모델이 같은 결과를 받는다.
 
 use omk_bridge_conn::js_string::trim;
+use omk_bridge_host::visible;
 use serde_json::{Map, Value};
-
-use crate::visible;
 
 pub(crate) type Args = Map<String, Value>;
 

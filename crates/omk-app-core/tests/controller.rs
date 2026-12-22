@@ -1,0 +1,543 @@
+//! 조율 스레드를 가짜 화면·가짜 OS 로 끝까지 돌린다 — 기동 차례, 확인 왕복, 설정 저장, 업데이트, 종료.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use omk_app_core::controller::{
+    self, Backend, Handle, Hooks, Link, Migration, Place, Saved, ServerCheck, SettingsForm, Setup,
+    Shell, check_server,
+};
+use omk_app_core::dialog::{ARM, Button};
+use omk_app_core::host::{HostMsg, Sink};
+use omk_app_core::keys::testing::MemoryStore;
+use omk_app_core::keys::{KeyCache, Secret};
+use omk_app_core::l10n::{Lang, Strings, Text};
+use omk_app_core::menu::{Menu, Pick};
+use omk_app_core::notice::Notice;
+use omk_app_core::settings::testing::MemorySettings;
+use omk_app_core::tasks::{Load, Loaded};
+use omk_app_core::update::{Choice, UpdateBlock};
+use omk_bridge_host::command::Command;
+use omk_bridge_host::event::Event;
+
+const KEY: &str = "omk_live_secret";
+
+/// 일어난 일의 기록 — 화면·OS 가짜가 함께 쓴다.
+#[derive(Default)]
+struct World {
+    log: Vec<String>,
+    sinks: BTreeMap<u64, Sink>,
+    hosts: u64,
+    migration: Option<Migration>,
+    migrate_wait: Option<std::sync::mpsc::Receiver<()>>,
+    update: Option<Choice>,
+    place: Option<Place>,
+    install_fails: bool,
+    /// 끄라는 말에 바로 끝나지 않는 호스트.
+    stubborn: bool,
+    handoff: Option<Secret>,
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<World>>);
+
+impl Fake {
+    fn lock(&self) -> MutexGuard<'_, World> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn log(&self, s: impl Into<String>) {
+        self.lock().log.push(s.into());
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.lock().log.clone()
+    }
+
+    fn at(&self, what: &str) -> Option<usize> {
+        self.all().iter().position(|l| l == what)
+    }
+
+    /// 그 일이 일어날 때까지 기다린다.
+    fn wait(&self, what: &str) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.at(what).is_none() {
+            assert!(Instant::now() < end, "{what} 없음: {:#?}", self.all());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn emit(&self, g: u64, m: HostMsg) {
+        self.lock().sinks.get(&g).unwrap()(m);
+    }
+}
+
+struct FakeLink(u64, Fake);
+
+impl Link for FakeLink {
+    fn send(&self, c: Command) {
+        self.1.log(format!("host{} {c:?}", self.0));
+        if c == Command::Quit && !self.1.lock().stubborn {
+            self.1.emit(self.0, HostMsg::Exited(0));
+        }
+    }
+}
+
+impl Shell for Fake {
+    fn menu(&self, _: Menu) {}
+    fn dialog(&self, open: bool) {
+        self.log(format!("dialog {open}"));
+    }
+    fn show_settings(&self) {
+        self.log("settings");
+    }
+    fn show_tasks(&self) {
+        self.log("tasks");
+    }
+    fn tasks_changed(&self) {}
+    fn request_notifications(&self) {
+        self.log("notifications");
+    }
+    fn notify(&self, n: &Notice, title: String, _: String) {
+        self.log(format!("notify {} {title}", n.id));
+    }
+    fn remove_notice(&self, id: &str) {
+        self.log(format!("unnotify {id}"));
+    }
+    fn open_url(&self, url: &str) {
+        self.log(format!("open {url}"));
+    }
+    fn open_folder(&self, path: &str) {
+        self.log(format!("folder {path}"));
+    }
+    fn pick_folder(&self, _: String) {
+        self.log("pick");
+    }
+    fn trash(&self, path: &Path) {
+        self.log(format!("trash {}", path.display()));
+    }
+    fn exit(&self) {
+        self.log("exit");
+    }
+}
+
+struct FakeOs(Fake);
+
+impl Backend for FakeOs {
+    fn handoff(&self) -> Option<Secret> {
+        self.0.log("handoff");
+        self.0.lock().handoff.take()
+    }
+    fn migrate(&self) -> Migration {
+        let wait = self.0.lock().migrate_wait.take();
+        if let Some(w) = wait {
+            let _ = w.recv();
+        }
+        self.0.log("migrate");
+        self.0
+            .lock()
+            .migration
+            .take()
+            .unwrap_or(Migration::Proceed {
+                trash: None,
+                key: None,
+            })
+    }
+    fn start_host(
+        &self,
+        server: String,
+        browser: bool,
+        key: &Secret,
+        sink: Sink,
+    ) -> std::io::Result<Box<dyn Link>> {
+        let mut w = self.0.lock();
+        w.hosts += 1;
+        let g = w.hosts;
+        w.sinks.insert(g, sink);
+        w.log
+            .push(format!("start{g} {server} {browser} {}", key.expose()));
+        Ok(Box::new(FakeLink(g, self.0.clone())))
+    }
+    fn tasks(&self, server: &str, _: &Secret, l: &Load) -> Loaded {
+        self.0.log(format!("load {server} {l:?}"));
+        Loaded::List(Ok(vec![]))
+    }
+    fn web_url(&self, server: &str) -> String {
+        if server.contains("evil") {
+            "file:///etc".to_owned()
+        } else {
+            format!("{server}/web")
+        }
+    }
+    fn check_update(&self, server: &str) -> Result<Choice, Text> {
+        self.0.log(format!("check {server}"));
+        Ok(self.0.lock().update.clone().unwrap_or(Choice::None))
+    }
+    fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<PathBuf, Text> {
+        self.0.log(format!("fetch {server} {}", b.file));
+        Ok("/tmp/x.dmg".into())
+    }
+    fn place(&self) -> Place {
+        self.0.lock().place.unwrap_or(Place::Ready)
+    }
+    fn install(&self, file: &Path, key: Option<&Secret>, _: &Strings) -> std::io::Result<()> {
+        let key = key.map_or("", Secret::expose);
+        self.0.log(format!("install {} {key}", file.display()));
+        if self.0.lock().install_fails {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
+struct App {
+    fake: Fake,
+    handle: Handle,
+    store: MemoryStore,
+    settings: MemorySettings,
+    rt: tokio::runtime::Runtime,
+}
+
+impl App {
+    fn new(folders: &[&str], key: Option<&str>, edit: impl FnOnce(&mut World)) -> App {
+        App::hooked(folders, key, Hooks::default(), edit)
+    }
+
+    fn hooked(
+        folders: &[&str],
+        key: Option<&str>,
+        hooks: Hooks,
+        edit: impl FnOnce(&mut World),
+    ) -> App {
+        let fake = Fake::default();
+        edit(&mut fake.lock());
+        let store = key.map_or_else(MemoryStore::default, MemoryStore::with);
+        let settings = MemorySettings::default();
+        {
+            let mut s = settings.0.lock().unwrap();
+            s.server = "http://a:1".into();
+            s.folders = folders.iter().map(|f| (*f).to_owned()).collect();
+        }
+        let setup = Setup {
+            settings: Box::new(settings.clone()),
+            keys: KeyCache::new(Box::new(store.clone())),
+            strings: Strings::new(Lang::Ko),
+            version: "0.8.0".into(),
+            hooks,
+            update_delay: Duration::from_millis(300),
+        };
+        let (handle, _) = controller::start(setup, fake.clone(), FakeOs(fake.clone())).unwrap();
+        App {
+            fake,
+            handle,
+            store,
+            settings,
+            rt: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        }
+    }
+
+    /// 폴더 `/w` 하나가 연결된 앱.
+    fn up() -> App {
+        let a = App::new(&["/w"], Some(KEY), |_| {});
+        a.handle.launch();
+        a.fake.wait("host1 Connect(\"/w\")");
+        a.fake.emit(1, HostMsg::Event(Event::connected("/w")));
+        a
+    }
+
+    fn save(&self, server: &str, key: &str, clear_key: bool) -> Saved {
+        let f = SettingsForm {
+            server: server.into(),
+            key: key.into(),
+            clear_key,
+            browser_enabled: false,
+        };
+        self.rt.block_on(self.handle.save(f)).unwrap()
+    }
+
+    fn title(&self) -> String {
+        self.fake.wait("dialog true");
+        self.rt.block_on(self.handle.dialog()).unwrap().title
+    }
+
+    fn press(&self, b: Button) {
+        let id = self.rt.block_on(self.handle.dialog()).unwrap().id;
+        std::thread::sleep(ARM);
+        assert!(self.rt.block_on(self.handle.answer(id, b)));
+    }
+}
+
+fn block() -> UpdateBlock {
+    UpdateBlock {
+        version: "0.9.0".into(),
+        file: "OpenMake-Code-0.9.0.dmg".into(),
+        sha256: "ab".repeat(32),
+    }
+}
+
+#[test]
+fn a_launch_takes_the_key_moves_the_settings_connects_and_then_asks() {
+    let a = App::new(&["/w"], None, |w| {
+        w.handoff = Secret::new(KEY);
+        w.migration = Some(Migration::Proceed {
+            trash: Some("/A/old.app".into()),
+            key: None,
+        });
+    });
+    assert_eq!(a.store.lock().reads, 0);
+    a.handle.launch();
+    a.fake.wait("dialog true");
+    let order = [
+        "handoff",
+        "migrate",
+        &format!("start1 http://a:1 false {KEY}"),
+        "host1 Connect(\"/w\")",
+        "notifications",
+        "dialog true",
+    ]
+    .map(|s| {
+        a.fake
+            .at(s)
+            .unwrap_or_else(|| panic!("{s}: {:#?}", a.fake.all()))
+    });
+    assert!(order.is_sorted(), "{:#?}", a.fake.all());
+    // 넘겨받은 키를 저장했고, 그 뒤로도 보관함을 읽지 않는다(새 판이 옛 항목을 읽으면 창이 뜬다).
+    assert_eq!(a.store.value().as_deref(), Some(KEY));
+    assert_eq!(a.store.lock().reads, 0);
+    a.press(Button::Choice(0));
+    a.fake.wait("trash /A/old.app");
+    a.fake.wait("check http://a:1");
+}
+
+#[test]
+fn a_blocked_migration_only_says_so_and_checks_for_updates() {
+    let a = App::new(&["/w"], Some(KEY), |w| {
+        w.migration = Some(Migration::Blocked)
+    });
+    a.handle.launch();
+    assert_eq!(a.title(), "옛 앱 OpenMake Companion 이 끝나지 않았습니다");
+    a.fake.wait("check http://a:1");
+    let log = a.fake.all();
+    assert!(
+        !log.iter()
+            .any(|l| l.starts_with("start") || l == "notifications"),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_folder_picked_before_the_migration_ends_is_connected_after_it() {
+    let (go, wait) = std::sync::mpsc::channel();
+    let a = App::new(&[], Some(KEY), |w| w.migrate_wait = Some(wait));
+    a.handle.launch();
+    a.handle.folder("/new".into());
+    assert!(a.rt.block_on(a.handle.settings()).is_some());
+    assert!(a.fake.at("migrate").is_none() && a.settings.get().folders.is_empty());
+    go.send(()).unwrap();
+    a.fake.wait("host1 Connect(\"/new\")");
+    assert!(a.fake.at("migrate").is_some());
+    assert_eq!(a.settings.get().folders, ["/new"]);
+}
+
+#[test]
+fn a_development_key_and_folder_are_used_but_not_saved() {
+    let hooks = Hooks {
+        key: Secret::new("dev"),
+        folder: Some("/dev-folder".into()),
+        auto_update: false,
+    };
+    let a = App::hooked(&["/w"], Some(KEY), hooks, |_| {});
+    a.handle.launch();
+    a.fake.wait("host1 Connect(\"/dev-folder\")");
+    assert!(a.fake.at("start1 http://a:1 false dev").is_some());
+    assert!(a.fake.at("host1 Connect(\"/w\")").is_none());
+    assert_eq!(a.store.value().as_deref(), Some(KEY));
+}
+
+/// 허용은 지금 보이는 그 확인의 번호로, 보인 지 얼마쯤 지났을 때만 받는다.
+#[test]
+fn only_the_confirm_on_screen_can_be_allowed() {
+    let a = App::up();
+    let ask = |id, cmd: &str| Event::confirm(id, cmd, Some("t"), "/w", "/w", true);
+    a.fake.emit(1, HostMsg::Event(ask(7, "rm -rf \u{202e}x")));
+    a.fake.emit(1, HostMsg::Event(ask(8, "ls")));
+    a.fake.wait("dialog true");
+    let v = a.rt.block_on(a.handle.dialog()).unwrap();
+    let c = v.command.unwrap();
+    assert!(
+        !c.text.contains('\u{202e}') && c.text.contains("rm -rf"),
+        "{}",
+        c.text
+    );
+    let say = |id, b| a.rt.block_on(a.handle.answer(id, b));
+    assert!(!say(v.id, Button::Run), "너무 이르다");
+    std::thread::sleep(ARM);
+    assert!(!say(v.id + 1, Button::Run), "아직 보이지 않은 확인");
+    assert!(!say(7, Button::Run), "호스트의 번호는 화면의 번호가 아니다");
+    assert!(say(v.id, Button::Run));
+    a.fake.wait("host1 Confirm(7, Yes)");
+    assert!(!say(v.id, Button::Run), "한 번만");
+    // 창을 닫으면 거부다.
+    a.handle.dialog_closed(Some(v.id + 1));
+    a.fake.wait("host1 Confirm(8, No)");
+}
+
+#[test]
+fn saving_settings_restarts_the_host_and_never_shows_the_key() {
+    let a = App::up();
+    assert_eq!(a.save("ftp://x", "new", false), Saved::InvalidServer);
+    assert_eq!(a.store.value().as_deref(), Some(KEY));
+    // 바뀐 것이 없으면 다시 띄우지 않는다.
+    let same = a.save(" http://a:1/ ", " ", false);
+    let shown = serde_json::to_value(&same).unwrap();
+    assert_eq!(
+        shown,
+        serde_json::json!({"result": "saved", "keyStored": true,
+            "view": {"server": "http://a:1", "browserEnabled": false, "hasKey": true}})
+    );
+    assert!(a.fake.at("host1 Quit").is_none());
+    a.save("https://b.example/path", " omk_live_new ", false);
+    a.fake.wait("start2 https://b.example false omk_live_new");
+    a.fake.wait("host2 Connect(\"/w\")");
+    assert_eq!(a.store.value().as_deref(), Some("omk_live_new"));
+    assert_eq!(a.settings.get().server, "https://b.example");
+    // 보관함이 거부해도 이번 실행은 새 키를 쓴다.
+    a.store.lock().refuse_save = true;
+    let Saved::Saved { key_stored, .. } = a.save("https://b.example", "k3", false) else {
+        panic!("저장 안 됨");
+    };
+    assert!(!key_stored);
+    a.fake.wait("start3 https://b.example false k3");
+    // 키를 지우면 끄고 다시 띄우지 않는다.
+    a.store.lock().refuse_save = false;
+    a.save("", "", true);
+    a.fake.wait("host3 Quit");
+    let v = a.rt.block_on(a.handle.settings()).unwrap();
+    assert!(!v.has_key && v.server == "http://localhost:52416");
+    assert_eq!(a.store.value(), None);
+    assert_eq!(a.fake.lock().hosts, 3);
+}
+
+#[test]
+fn an_address_is_judged_while_it_is_typed() {
+    for (typed, want) in [
+        ("", ServerCheck::Ok),
+        ("https://a.example", ServerCheck::Ok),
+        ("http://localhost:1", ServerCheck::Ok),
+        ("http://a.example", ServerCheck::Insecure),
+        ("a.example", ServerCheck::Invalid),
+        ("javascript:alert(1)", ServerCheck::Invalid),
+    ] {
+        assert_eq!(check_server(typed), want, "{typed}");
+    }
+}
+
+#[test]
+fn links_open_only_web_addresses() {
+    let a = App::up();
+    a.handle.pick(Pick::Web);
+    a.fake.wait("open http://a:1/web");
+    a.handle.notice_clicked(Some("t 1".into()));
+    a.fake.wait("open http://a:1/web/agent-tasks?task=t+1");
+    // 아직 저장하지 않은 주소의 키 발급 페이지.
+    a.handle.open_api_access("http://c:3".into());
+    a.fake.wait("open http://c:3/web/api-access");
+    a.handle.open_api_access("http://evil".into());
+    a.handle.pick(Pick::Web);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!a.fake.all().iter().any(|l| l.contains("file:")));
+}
+
+#[test]
+fn an_update_stops_the_hosts_before_it_replaces_the_app() {
+    let a = App::up();
+    a.fake.lock().update = Some(Choice::Update(block()));
+    a.handle.pick(Pick::CheckUpdates);
+    assert_eq!(a.title(), "새 버전 v0.9.0 이 있습니다 (현재 v0.8.0)");
+    a.press(Button::Choice(0));
+    a.fake.wait("exit");
+    let order = [
+        "fetch http://a:1 OpenMake-Code-0.9.0.dmg".to_owned(),
+        "host1 Quit".to_owned(),
+        format!("install /tmp/x.dmg {KEY}"),
+        "exit".to_owned(),
+    ]
+    .map(|s| a.fake.at(&s).unwrap());
+    assert!(order.is_sorted(), "{:#?}", a.fake.all());
+}
+
+#[test]
+fn a_replacement_that_does_not_start_keeps_the_app() {
+    let a = App::up();
+    {
+        let mut w = a.fake.lock();
+        w.update = Some(Choice::Update(block()));
+        w.install_fails = true;
+    }
+    a.handle.pick(Pick::CheckUpdates);
+    a.fake.wait("dialog true");
+    a.press(Button::Choice(0));
+    a.fake.wait("host2 Connect(\"/w\")");
+    assert!(a.fake.at("exit").is_none());
+    let v = a.rt.block_on(a.handle.dialog()).unwrap();
+    assert_eq!(v.body, "설치를 시작하지 못했습니다");
+}
+
+#[test]
+fn a_place_that_cannot_be_replaced_is_told_without_a_download() {
+    let a = App::up();
+    {
+        let mut w = a.fake.lock();
+        w.update = Some(Choice::Update(block()));
+        w.place = Some(Place::ReadOnly);
+    }
+    a.handle.pick(Pick::CheckUpdates);
+    a.fake.wait("dialog true");
+    let v = a.rt.block_on(a.handle.dialog()).unwrap();
+    assert_eq!(v.buttons.len(), 1);
+    assert!(v.body.starts_with("이 위치에서는 앱을 교체할 수 없습니다"));
+    assert!(!a.fake.all().iter().any(|l| l.starts_with("fetch")));
+}
+
+#[test]
+fn quitting_waits_for_the_host() {
+    let a = App::up();
+    a.fake.lock().stubborn = true;
+    a.handle.quit();
+    a.fake.wait("host1 Quit");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(a.fake.at("exit").is_none());
+    a.fake.emit(1, HostMsg::Exited(0));
+    a.fake.wait("exit");
+    // 끝난 뒤의 물음은 답 없이 끝난다 — 막히지 않는다.
+    assert_eq!(a.rt.block_on(a.handle.settings()), None);
+}
+
+#[test]
+fn notices_and_the_task_window_follow_the_events() {
+    let a = App::up();
+    a.fake
+        .emit(1, HostMsg::Event(Event::task_end(Some("t9"), "/w")));
+    a.fake.wait("unnotify approval-t9");
+    a.handle.tasks_visible(true);
+    a.fake.wait("load http://a:1 List { session: 1 }");
+    let v = a.rt.block_on(a.handle.tasks()).unwrap();
+    assert!(v.selected.is_none());
+    let before = a.fake.all().len();
+    a.fake.emit(
+        1,
+        HostMsg::Event(Event::approval_pending("t9", "exec", "/w")),
+    );
+    a.fake.wait("notify approval-t9 에이전트 작업 — 승인 필요");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !a.fake.all()[before..].iter().any(|l| l.starts_with("load")) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="style.css">
+  <script src="common.js" defer></script>
+  <script src="settings.js" defer></script>
+</head>
+<body class="settings">
+  <form id="form" autocomplete="off">
+    <fieldset>
+      <legend data-t="settings.auth"></legend>
+      <input id="key" type="password" autocomplete="off" spellcheck="false" data-t-placeholder="settings.apiKey.placeholder" data-t-label="settings.apiKey.placeholder">
+      <p id="stored" class="note" data-t="settings.apiKey.stored" hidden></p>
+      <label id="clear-row" hidden><input id="clear" type="checkbox"> <span data-t="settings.apiKey.clear"></span></label>
+      <p class="note" data-t="settings.apiKey.help"></p>
+      <button type="button" id="api-access" data-t="settings.apiKey.open"></button>
+    </fieldset>
+    <fieldset>
+      <legend data-t="settings.backend"></legend>
+      <label for="server" data-t="settings.server"></label>
+      <input id="server" type="text" spellcheck="false" autocapitalize="off" autocorrect="off" aria-describedby="server-state">
+      <p class="note" data-t="settings.server.help"></p>
+      <p id="server-state" role="status" hidden></p>
+    </fieldset>
+    <fieldset>
+      <legend data-t="settings.browser"></legend>
+      <label><input id="browser" type="checkbox"> <span data-t="settings.browser.enable"></span></label>
+      <p class="note" data-t="settings.browser.help"></p>
+    </fieldset>
+    <div class="row">
+      <button type="submit" class="primary" data-t="settings.save"></button>
+      <span id="saved" role="status"></span>
+    </div>
+  </form>
+</body>
+</html>

@@ -1,0 +1,52 @@
+// 실행 확인·안내 — 한 번에 하나. 허용은 Rust 가 판정한다: 여기서 단추를 막는 것은 보이는 모양일 뿐이고, 이른 답·다른 번호의 답은 거기서 버린다.
+let shown = null;
+let timer = 0;
+
+function command(c) {
+  const box = el('section');
+  for (const n of c.notes) box.append(el('p', 'warn', n));
+  const pre = el('pre', 'command', c.text);
+  pre.tabIndex = 0;
+  box.append(pre, el('p', 'note', c.folder), el('p', c.sandbox ? 'note' : 'warn', c.sandboxNote));
+  if (c.allHint) box.append(el('p', 'note', c.allHint));
+  return box;
+}
+
+async function answer(id, button) {
+  // 받지 않은 답이면 창은 그대로다.
+  await invoke('dialog_answer', { id, button });
+}
+
+async function draw() {
+  const v = await invoke('dialog_current');
+  if (!v) return; // 곧 닫힌다
+  if (shown === v.id) return;
+  shown = v.id;
+  clearTimeout(timer);
+  const content = $('content');
+  content.replaceChildren(el('h1', '', v.title));
+  if (v.body) content.append(el('p', 'body', v.body));
+  if (v.command) content.append(command(v.command));
+  const buttons = v.buttons.map((b) => {
+    const e = el('button', b.arms ? '' : 'primary', b.label);
+    e.type = 'button';
+    e.disabled = b.arms && v.armMs > 0;
+    e.addEventListener('click', () => answer(v.id, b.id));
+    return e;
+  });
+  $('buttons').replaceChildren(...buttons);
+  // 기본은 거부·닫기 — 엔터를 치던 손이 허용하지 않는다.
+  buttons.at(-1)?.focus();
+  // 막는 시간은 Rust 가 잰다. 그보다 조금 늦게 푼다.
+  timer = setTimeout(() => { for (const b of buttons) b.disabled = false; }, v.armMs + 30);
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && shown !== null) answer(shown, 'close');
+});
+
+(async () => {
+  await localize();
+  await listen('dialog', draw);
+  await draw();
+})();

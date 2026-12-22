@@ -1,0 +1,116 @@
+//! 기동과 종료 — 조율 스레드를 띄우고, 어느 길로 끝나든(메뉴·신호·로그아웃) 호스트가 정리될 때까지 기다린다.
+
+use std::sync::atomic::AtomicU64;
+use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use omk_app_core::controller::real::Real;
+use omk_app_core::controller::{self, Handle, Hooks, Setup, UPDATE_DELAY};
+use omk_app_core::identity::Identity;
+use omk_app_core::keys::{KeyCache, os_store};
+use omk_app_core::l10n::{Lang, Strings};
+use omk_app_core::model::STOP_LIMIT;
+use omk_app_core::settings::os_settings;
+use tauri::{AppHandle, Manager, RunEvent};
+
+use crate::shell::TrayShell;
+use crate::{commands, os, tray};
+
+/// Tauri 가 들고 있는 상태.
+pub struct App {
+    pub handle: Handle,
+    pub strings: Strings,
+    /// 확인 창이 지금 보이는 것의 번호(0 = 아직 가져가지 않음) — 제목 줄의 닫기가 무엇을 닫는지 안다.
+    pub on_screen: AtomicU64,
+    control: Mutex<Option<JoinHandle<()>>>,
+}
+
+type Failure = Box<dyn std::error::Error>;
+
+pub fn run() -> Result<(), Failure> {
+    let identity = Identity::from_env().ok_or("홈 폴더를 알 수 없습니다")?;
+    let Some(_one) = os::only_instance(&identity)? else {
+        return Ok(());
+    };
+    let strings = Strings::new(Lang::pick(sys_locale::get_locales()));
+    let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            commands::strings,
+            commands::settings_get,
+            commands::settings_save,
+            commands::settings_check_server,
+            commands::settings_open_api_access,
+            commands::dialog_current,
+            commands::dialog_answer,
+            commands::tasks_view,
+            commands::tasks_refresh,
+            commands::tasks_select,
+            commands::tasks_open_web,
+            commands::tasks_open_settings,
+        ])
+        .on_menu_event(tray::on_pick)
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            start(app.handle(), identity, strings)
+        })
+        .build(tauri::generate_context!())?;
+    app.run(|app, event| match event {
+        // 창을 모두 닫아도 트레이에 남는다. 종료는 조율 스레드만 시킨다.
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => api.prevent_exit(),
+        RunEvent::Exit => finish(app),
+        _ => {}
+    });
+    Ok(())
+}
+
+fn start(app: &AppHandle, identity: Identity, strings: Strings) -> Result<(), Failure> {
+    let version = app.package_info().version.to_string();
+    let setup = Setup {
+        settings: os_settings(&identity),
+        keys: KeyCache::new(os_store(&identity.service)),
+        strings: strings.clone(),
+        version: version.clone(),
+        hooks: Hooks::from_env(),
+        update_delay: UPDATE_DELAY,
+    };
+    let backend = Real {
+        legacy: os::legacy_app(&identity),
+        identity,
+        version,
+    };
+    let (handle, control) = controller::start(setup, TrayShell::new(app.clone()), backend)?;
+    app.manage(App {
+        handle: handle.clone(),
+        strings,
+        on_screen: AtomicU64::new(0),
+        control: Mutex::new(Some(control)),
+    });
+    os::on_signal(handle.clone());
+    #[cfg(feature = "smoke")]
+    crate::smoke::listen(app.clone());
+    handle.launch();
+    Ok(())
+}
+
+/// 앱 루프가 끝난다. 조율 스레드가 시킨 종료면 이미 정리됐고, OS 가 끝내는 것(로그아웃·⌘Q)이면 여기서 정리를 기다린다 — 먼저 끝나면
+/// Chrome 과 명령의 자식이 남는다.
+fn finish(app: &AppHandle) {
+    let Some(state) = app.try_state::<App>() else {
+        return;
+    };
+    let control = state
+        .control
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some(control) = control else { return };
+    state.handle.quit();
+    let end = Instant::now() + STOP_LIMIT + Duration::from_secs(1);
+    while !control.is_finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
