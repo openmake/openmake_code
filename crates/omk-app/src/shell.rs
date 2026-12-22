@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use omk_app_core::controller::Shell;
 use omk_app_core::identity::APP_NAME;
@@ -69,6 +70,19 @@ impl TrayShell {
         made.set_focus()?;
         Ok(Some(made))
     }
+
+    /// 확인 창을 없애고, 없어질 때까지 기다린다. `destroy` 는 주 스레드에 맡기기만 하므로 그 사이에 다음 물음이 오면 `open` 이 사라지는 창을
+    /// 찾아 거기에 그리고, 물음은 아무에게도 보이지 않는다. 조율 스레드에서 부른다 — 주 스레드에서 기다리면 창이 없어지지 않는다.
+    fn close_dialog(&self) {
+        let Some(w) = self.app.get_webview_window(DIALOG) else {
+            return;
+        };
+        report("dialog", w.destroy());
+        let end = Instant::now() + Duration::from_secs(2);
+        while self.app.get_webview_window(DIALOG).is_some() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 /// WebView2 는 이동을 취소해도 그 주소로 요청 하나를 먼저 보낸다(연기 시험에서 봤다). 화면은 망을 쓸 일이 없으니 이름 찾기를 통째로 끈다 —
@@ -116,9 +130,7 @@ impl Shell for TrayShell {
 
     fn dialog(&self, open: bool) {
         if !open {
-            if let Some(w) = self.app.get_webview_window(DIALOG) {
-                report("dialog", w.destroy());
-            }
+            self.close_dialog();
             return;
         }
         let state = self.state();

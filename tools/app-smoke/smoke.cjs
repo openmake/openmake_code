@@ -67,6 +67,7 @@ async function fakeServer() {
         ws.send(JSON.stringify({ type: 'bridge_ready', deviceId: f.deviceId }));
       }
       s.frames.push(f);
+      if (f.type === 'bridge_result') s.onResult?.();
     });
   });
   await new Promise((r) => app.listen(0, '127.0.0.1', r));
@@ -225,6 +226,23 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       await app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
       assert.notEqual((await denied).exitCode, 0);
       await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
+    });
+
+    await step('창이 닫히는 순간에 온 다음 물음도 보인다', async () => {
+      const deny = () => app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+      for (let i = 0; i < 3; i++) {
+        // 거부의 답을 받는 그 자리에서 다음 일을 보낸다 — 앞 창은 아직 없어지는 중이다.
+        const next = new Promise((resolve) => {
+          server.onResult = () => { server.onResult = null; resolve(server.exec(name, { kind: 'exec', command: `echo next-${i}` })); };
+        });
+        server.exec(name, { kind: 'exec', command: `echo first-${i}` });
+        await app.sees('dialog', `first-${i}`);
+        await deny();
+        await app.sees('dialog', `next-${i}`);
+        await deny();
+        assert.notEqual((await next).exitCode, 0);
+        await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
+      }
     });
 
     if (!WIN) {
