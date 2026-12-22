@@ -614,7 +614,8 @@ fn an_allowed_command_that_is_abandoned_says_so_before_the_next_question() {
         cli.answer("n=거부: ", "y");
         assert_eq!(s.result(&next)["stdout"], format!("{next}\n"));
     }
-    cli.signal("INT");
+    // 신호를 `script` 에 보내면 셸이 뒤에서 돌린 시험에서는 닿지 않는다(INT 무시를 물려받는다) — 사용자처럼 터미널에서 끈다.
+    cli.keys("\x03");
     let out = cli.end().out;
     assert_eq!(out.matches(NOTICE).count(), ROUNDS, "{out}");
 }
