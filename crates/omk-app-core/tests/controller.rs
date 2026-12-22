@@ -541,3 +541,20 @@ fn notices_and_the_task_window_follow_the_events() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// 허용한 명령이 만료·취소로 실행되지 않으면 CLI 와 같은 글로 알린다. 다음 확인 창은 그대로다.
+#[test]
+fn an_abandoned_command_is_told_in_the_same_words() {
+    let a = App::up();
+    let next = Event::confirm(1, "ls", None, "/w", "/w", true);
+    a.fake.emit(1, HostMsg::Event(next));
+    a.fake.emit(1, HostMsg::ExecAbandoned);
+    a.fake.wait("notify exec-abandoned 명령 실행 확인");
+    let v = a.rt.block_on(a.handle.dialog()).unwrap();
+    assert_eq!(v.command.unwrap().text, "ls");
+    let n = omk_app_core::notice::exec_abandoned();
+    assert_eq!(
+        Some(Strings::new(Lang::Ko).text(&n.body)),
+        omk_bridge_core::request_guard::abandoned().error
+    );
+}

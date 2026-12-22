@@ -579,6 +579,11 @@ impl Model {
         }
     }
 
+    /// 새로 뜬 확인 창 앞에 안내 창을 끼우지 않는다 — 다음 명령을 보던 사람이 엉뚱한 창을 누르게 된다.
+    pub fn exec_abandoned(&mut self) {
+        self.push(Effect::Notify(notice::exec_abandoned()));
+    }
+
     fn on_status(&mut self, folder: Option<String>, text: &str, code: &str, arg: Option<String>) {
         let mut arg = arg;
         if status::is_blocked(code) {

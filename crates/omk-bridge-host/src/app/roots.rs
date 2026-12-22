@@ -246,7 +246,11 @@ impl App {
         let on_task_end = Box::new(move |task: Option<&str>| {
             emit.emit(Event::task_end(task, &folder));
         });
-        self.host.build_core(real, confirm, on_change, on_task_end)
+        let emit = self.emit.clone();
+        let core = self
+            .host
+            .build_core(real, confirm, on_change, on_task_end)?;
+        Ok(core.on_exec_abandoned(Box::new(move |_| emit.exec_abandoned())))
     }
 
     /// disconnect — 폴더가 있으면 그 루트(realpath 가 되면 그 글자로, 안 되면 준 글자로 — 이미 지워진 폴더도 해제한다),

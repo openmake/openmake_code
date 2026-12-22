@@ -176,12 +176,14 @@ impl Event {
 
 type EmitFn = Arc<dyn Fn(Event) + Send + Sync>;
 type FlushFn = Arc<dyn Fn(Duration) + Send + Sync>;
+type AbandonedFn = Arc<dyn Fn() + Send + Sync>;
 
 /// 이벤트를 내보내는 복제 가능 핸들 — 어느 스레드·콜백에서든 부른다(받는 쪽이 넣기만 하고 기다리지 않아야 한다).
 #[derive(Clone)]
 pub struct Emit {
     f: EmitFn,
     flush: FlushFn,
+    exec_abandoned: AbandonedFn,
 }
 
 impl Emit {
@@ -190,19 +192,33 @@ impl Emit {
         Emit {
             f: Arc::new(f),
             flush: Arc::new(|_| {}),
+            exec_abandoned: Arc::new(|| {}),
         }
     }
 
     /// 종료 직전 비우기 — 지금까지 낸 것이 다 나갈 때까지 최대 한도만큼 기다리는 함수.
     pub fn with_flush(self, flush: impl Fn(Duration) + Send + Sync + 'static) -> Emit {
         Emit {
-            f: self.f,
             flush: Arc::new(flush),
+            ..self
+        }
+    }
+
+    /// 사용자가 허용한 명령이 만료·취소로 실행되지 않았을 때 부를 것. 줄 계약(헬퍼·FFI)의 이벤트가 아니라서 따로 받는다 — 달지 않으면
+    /// 알리지 않는다.
+    pub fn with_exec_abandoned(self, f: impl Fn() + Send + Sync + 'static) -> Emit {
+        Emit {
+            exec_abandoned: Arc::new(f),
+            ..self
         }
     }
 
     pub fn emit(&self, e: Event) {
         (self.f)(e);
+    }
+
+    pub fn exec_abandoned(&self) {
+        (self.exec_abandoned)();
     }
 
     pub fn flush(&self, limit: Duration) {

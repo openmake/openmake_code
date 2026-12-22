@@ -163,6 +163,14 @@ impl Server {
         sock.send(Message::text(f.to_string())).unwrap();
     }
 
+    /// [`Server::send_exec`] 의 작업이 끝났다고 알리고, 기기가 처리하기를 기다린다.
+    pub fn task_end(&self, id: &str) {
+        let f = json!({"type": "bridge_exec", "reqId": id, "kind": "task_end", "taskId": "t1"});
+        let sock = self.until("소켓", |s| s.sock.clone());
+        sock.send(Message::text(f.to_string())).unwrap();
+        assert_eq!(self.result(id)["ok"], true);
+    }
+
     /// 기기에 셸 명령을 시키고 결과를 받는다.
     pub fn exec(&self, id: &str, command: &str) -> Value {
         self.send_exec(id, command);

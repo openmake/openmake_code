@@ -32,6 +32,17 @@ pub fn task_end(task_id: Option<&str>, seq: u64) -> Notice {
     }
 }
 
+/// 허용한 명령이 만료·취소로 실행되지 않았다 — 확인 창은 이미 닫혔으므로 알림으로 말한다. CLI 가 찍는 줄과 같은 글이다.
+pub fn exec_abandoned() -> Notice {
+    Notice {
+        id: "exec-abandoned".to_owned(),
+        title: Text::key(key!("confirm.window")),
+        body: Text::key(key!("notify.execAbandoned.body")),
+        sound: false,
+        task_id: None,
+    }
+}
+
 /// `question` 은 서버가 실은 질문 종류, `excerpt` 는 질문의 앞부분. 질문 정보를 싣지 않는 옛 서버의 `ask_human` 도 질문으로 본다.
 pub fn approval(
     task_id: &str,

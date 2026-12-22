@@ -6,6 +6,7 @@ mod support;
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use omk_bridge_core::exec::ConfirmAnswer;
@@ -204,6 +205,73 @@ fn confirm_round_trip_and_reject_on_end() {
         (r["ok"].clone(), r["exitCode"].clone()),
         (json!(false), json!(126))
     );
+}
+
+/// 상주 앱의 경로에서도 확인을 기다리는 동안 작업이 끝나거나 연결이 끊긴 명령은 허용해도 실행하지 않고, 그때마다 한 번 알린다.
+#[test]
+fn a_command_allowed_too_late_does_not_run_and_is_told() {
+    let server = Server::start();
+    let home = TmpDir::new();
+    let root = home.dir("late-root");
+    let h = Running::start(&server.url(), &home.home());
+    h.send(Command::Auth(KEY.into()));
+    h.send(Command::Connect(root.clone()));
+    let on_root = |e: &Event, want: &str| matches!(e, Event::Status { folder: Some(f), code, .. } if *f == root && code == want);
+    h.wait("connected", |e| on_root(e, "connected"));
+    let dev = server.hellos()[0].frame["deviceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ask = |id: u64| {
+        let run = server.exec_start(
+            &dev,
+            json!({"kind": "exec", "command": format!("echo x> late{id}.txt"), "taskId": "task-late"}),
+        );
+        h.wait(
+            "confirm",
+            |e| matches!(e, Event::Confirm { id: i, .. } if *i == id),
+        );
+        run
+    };
+    let allow = |id: u64| {
+        h.send(Command::Confirm {
+            id,
+            answer: ConfirmAnswer::Yes,
+        });
+    };
+    let told = |n: usize| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while h.abandoned.load(Ordering::SeqCst) < n {
+            assert!(Instant::now() < end, "{n}번째 알림이 없다");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(h.abandoned.load(Ordering::SeqCst), n);
+    };
+    let ran = |id: u64| {
+        std::path::Path::new(&root)
+            .join(format!("late{id}.txt"))
+            .exists()
+    };
+
+    let run = ask(1);
+    let ended = server.exec(&dev, json!({"kind": "task_end", "taskId": "task-late"}));
+    assert_eq!(ended["ok"], true);
+    allow(1);
+    let r = server.result(&run);
+    assert_eq!(
+        (&r["ok"], &r["rejected"]),
+        (&json!(false), &json!("expired"))
+    );
+    told(1);
+
+    ask(2);
+    server.close(&dev, 1001, "restart");
+    h.wait("reconnecting", |e| on_root(e, "reconnecting"));
+    allow(2);
+    told(2);
+    assert_eq!((ran(1), ran(2)), (false, false));
+    assert!(h.tx.send(Input::End));
+    assert_eq!(h.join(), 0);
 }
 
 #[cfg(unix)]

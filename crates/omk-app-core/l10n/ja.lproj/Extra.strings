@@ -9,6 +9,7 @@
 "confirm.lines" = "複数行のコマンド (%ld 行)";
 "confirm.long" = "長いコマンドです(%ld 文字)。最後までスクロールして確認してください。";
 "confirm.sandboxOff.windows" = "⚠️ Windows ではコマンドをサンドボックスに閉じ込められません。このコマンドはあなたのアカウント権限でフォルダ外のファイルとネットワークにアクセスできます。";
+"notify.execAbandoned.body" = "期限切れのリクエストのため、実行しませんでした";
 "dialog.ok" = "OK";
 "update.none.body.windows" = "Windows アプリの配布がまだないか、マニフェストがありません。(現在 v%@)";
 "update.available.body.windows" = "今すぐダウンロードしてインストールしますか? インストーラーが開くとアプリは終了します。";

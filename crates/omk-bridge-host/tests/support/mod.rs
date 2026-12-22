@@ -69,6 +69,8 @@ type Events = Arc<(Mutex<Vec<Event>>, Condvar)>;
 pub struct Running {
     pub tx: Tx,
     events: Events,
+    /// 허용한 명령을 실행하지 않았다는 알림 수.
+    pub abandoned: Arc<AtomicUsize>,
     join: Option<JoinHandle<i32>>,
 }
 
@@ -80,6 +82,11 @@ impl Running {
             let (m, cv) = &*ev;
             m.lock().unwrap().push(e);
             cv.notify_all();
+        });
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&abandoned);
+        let emit = emit.with_exec_abandoned(move || {
+            n.fetch_add(1, Ordering::SeqCst);
         });
         let (tx, rx) = channel();
         let args = ServeArgs {
@@ -93,6 +100,7 @@ impl Running {
         Running {
             tx,
             events,
+            abandoned,
             join: Some(join),
         }
     }

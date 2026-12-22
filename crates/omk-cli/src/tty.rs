@@ -2,10 +2,11 @@
 //! 한 줄이 두 질문에 동시에 답이 됐다 — 여기서는 앞 대화가 끝난 뒤에 다음을 보인다. 질문이 뜨기 전에 친 글도 답이 아니다.
 
 use std::io::{BufRead, IsTerminal};
+use std::sync::Arc;
 
 use omk_bridge_conn::js_string;
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{Mutex, MutexGuard, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
 use crate::out;
 
@@ -18,12 +19,12 @@ type Line = oneshot::Receiver<Option<String>>;
 
 /// 읽는 중인 한 줄 — 묻던 쪽이 사라져도 남겨 두어 다음 질문이 잇는다(읽기는 취소할 수 없다).
 #[derive(Default)]
-pub(crate) struct Tty(Mutex<Option<Line>>);
+pub(crate) struct Tty(Arc<Mutex<Option<Line>>>);
 
 impl Tty {
     /// 대화를 시작한다 — 돌려준 값을 쥔 동안 다른 대화는 기다린다.
-    pub(crate) async fn dialog(&self) -> Dialog<'_> {
-        Dialog(self.0.lock().await)
+    pub(crate) async fn dialog(&self) -> Dialog {
+        Dialog(Arc::clone(&self.0).lock_owned().await)
     }
 }
 
@@ -35,9 +36,9 @@ pub(crate) trait Terminal {
     fn say(&mut self, line: &str);
 }
 
-pub(crate) struct Dialog<'a>(MutexGuard<'a, Option<Line>>);
+pub(crate) struct Dialog(OwnedMutexGuard<Option<Line>>);
 
-impl Terminal for Dialog<'_> {
+impl Terminal for Dialog {
     fn interactive(&self) -> bool {
         interactive()
     }

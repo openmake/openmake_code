@@ -24,6 +24,8 @@ pub const WORKER_THREAD: &str = "omk-app-work";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostMsg {
     Event(Event),
+    /// 사용자가 허용한 명령이 만료·취소로 실행되지 않았다.
+    ExecAbandoned,
     /// 정리·잠금 해제까지 끝났다. 언제나 마지막이다.
     Exited(i32),
 }
@@ -114,11 +116,14 @@ fn start_with(
     // 닫힌 뒤에는 보내지 않는다 — 버려진 태스크의 늦은 이벤트가 끝 뒤에 오지 않게.
     let gate = Arc::new(Mutex::new(Some(sink)));
     let out = Arc::clone(&gate);
-    let emit = Emit::new(move |e| {
+    let send = Arc::new(move |m| {
         if let Some(s) = out.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            s(HostMsg::Event(e));
+            s(m);
         }
     });
+    let told = Arc::clone(&send);
+    let emit = Emit::new(move |e| send(HostMsg::Event(e)))
+        .with_exec_abandoned(move || told(HostMsg::ExecAbandoned));
     let serve_args = ServeArgs {
         server: args.server,
         home: args.home,
@@ -229,6 +234,35 @@ mod tests {
         let got = until_exit(&rx);
         assert_eq!(got.last(), Some(&HostMsg::Exited(0)), "{got:?}");
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// 허용한 명령을 실행하지 않았다는 알림도 같은 길로 오고, 끝난 뒤에는 오지 않는다.
+    #[test]
+    fn an_abandoned_command_reaches_the_app() {
+        let _one = one();
+        let h = home("abandoned");
+        let (tx, rx) = mpsc::channel();
+        let _host = start_with(
+            args(&h),
+            &Secret::new("k").unwrap(),
+            Box::new(move |m| tx.send(m).unwrap_or(())),
+            |_, e, _, _| {
+                e.exec_abandoned();
+                let late = e.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    late.exec_abandoned();
+                });
+                0
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            until_exit(&rx),
+            [HostMsg::ExecAbandoned, HostMsg::Exited(0)]
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
         let _ = std::fs::remove_dir_all(&h);
     }
 

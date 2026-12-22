@@ -20,7 +20,7 @@ use crate::constants::{
     WORKTREE_KEEP_IGNORED_CAPABILITY, code_nav_budget_ms,
 };
 use crate::diagnostics;
-use crate::exec::{self, ExecHost, ExecState};
+use crate::exec::{self, ExecAbandonedFn, ExecHost, ExecState};
 use crate::fs_kinds;
 use crate::git_trust::GitGuard;
 use crate::msg::{BridgeMsg, BridgeResult, Kind, ToolOutput};
@@ -67,6 +67,7 @@ pub struct BridgeCore {
     on_task_end: Option<TaskEndHook>,
     exec: Option<ExecState>,
     pending: PendingExecs,
+    on_exec_abandoned: Option<ExecAbandonedFn>,
     /// 전용 프로필 브라우저 — 프로필이 없거나 Chrome 이 없으면 없다
     browser: Option<Arc<LocalBrowser>>,
 }
@@ -111,6 +112,7 @@ impl BridgeCore {
             on_task_end: opts.on_task_end,
             exec: None,
             pending: PendingExecs::default(),
+            on_exec_abandoned: None,
             browser: None,
         })
     }
@@ -119,6 +121,12 @@ impl BridgeCore {
     /// `BridgeCoreOptions` 는 그대로 두고 얹는다 — 병행 PR 의 구조체 리터럴이 어느 쪽이 먼저 머지돼도 컴파일된다(§10-3).
     pub fn with_exec_host(mut self, host: ExecHost) -> BridgeCore {
         self.exec = Some(ExecState::new(host));
+        self
+    }
+
+    /// 허용한 명령이 만료·취소로 실행되지 않았을 때의 알림을 얹는다. 없으면 알리지 않는다.
+    pub fn on_exec_abandoned(mut self, f: ExecAbandonedFn) -> BridgeCore {
+        self.on_exec_abandoned = Some(f);
         self
     }
 
@@ -311,7 +319,9 @@ impl BridgeCore {
                 Ok(ok)
             }
             Kind::Exec => {
-                exec::run_exec(self.exec.as_ref(), &self.folder_root, &base, m, ticket).await
+                let (st, root) = (self.exec.as_ref(), &self.folder_root);
+                let on_abandoned = self.on_exec_abandoned.as_ref();
+                exec::run_exec(st, root, &base, m, ticket, on_abandoned).await
             }
             Kind::Worktree => {
                 let st = self.exec.as_ref();

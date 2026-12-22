@@ -9,6 +9,7 @@
 "confirm.lines" = "Command with several lines (%ld lines)";
 "confirm.long" = "This is a long command (%ld characters). Scroll to the end to check it.";
 "confirm.sandboxOff.windows" = "⚠️ Commands cannot be sandboxed on Windows. This command can access files outside the folder and the network with your account's permissions.";
+"notify.execAbandoned.body" = "The request had expired, so the command was not run";
 "dialog.ok" = "OK";
 "update.none.body.windows" = "There is no Windows release yet, or no manifest. (current v%@)";
 "update.available.body.windows" = "Download and install it now? The app quits when the installer opens.";
