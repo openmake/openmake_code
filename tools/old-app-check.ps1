@@ -20,6 +20,8 @@ function Run($exe, $a) {
   $t = Get-Date; $p = Start-Process -PassThru $exe -ArgumentList $a; $null = $p.Handle
   $done = $p.WaitForExit(90000); $script:code = if ($done) { $p.ExitCode } else { 'timeout' }
   "  $(Split-Path -Leaf $exe) $a → 종료 $script:code, $([int]((Get-Date) - $t).TotalSeconds)초"
+  # 끝난 뒤에도 남은 자식 — Start-Process -Wait 는 이것까지 기다린다
+  if ($done) { Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq $p.Id -or $_.CommandLine -match 'old-uninstall|Un_|OpenMake-Companion-Setup' } | ForEach-Object { "    남음 [$($_.ProcessId) <- $($_.ParentProcessId)] $($_.Name) $($_.CommandLine)" } }
   if (-not $done) {
     Shot "$Case-timeout"
     Get-CimInstance Win32_Process | Where-Object CommandLine -match 'OpenMake|old-uninstall|Un_|nsis|ns.*\.tmp' | ForEach-Object { "    [$($_.ProcessId) <- $($_.ParentProcessId)] $($_.CommandLine)" }
@@ -75,6 +77,10 @@ switch ($Case) {
   'user-passive' { InstallOld currentuser $true; Run $new '/P'; Check '종료 0' ($code -eq 0); Gone currentuser }
   'all-passive'  { InstallOld allusers $true; Run $new '/P'; Check '종료 0' ($code -eq 0); Gone allusers }
   'again-passive' { Run $new '/S'; Run $new '/P /UPDATE'; Check '/P /UPDATE 종료 0' ($code -eq 0); Run $new '/P'; Check '/P 종료 0' ($code -eq 0) }
+  { $_ -like 'seq-*' } {
+    InstallOld currentuser $true; Run $new '/S'; Check '종료 0' ($code -eq 0); Gone currentuser
+    InstallOld allusers $true; Run $new '/P'; Check '종료 0' ($code -eq 0); Gone allusers
+  }
   'user-gui'     { InstallOld currentuser $true; Gui currentuser }
   'all-gui'      { InstallOld allusers $true; Gui allusers }
   'locked' {
