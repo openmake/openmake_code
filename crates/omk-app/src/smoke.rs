@@ -1,5 +1,5 @@
 //! 연기 시험의 손과 눈 — 표준 입력 한 줄에 하나. `pick <Pick JSON>` 은 트레이 메뉴와 같은 길로 고르고, `eval <번호> <창> <JS>` 는 그
-//! 창에서 돌려 결과를 `eval <번호> <JSON>` 으로 찍는다(창이 없으면 `none`). `state` 는 지금 있는 창과 주 스레드가 도는지를 찍는다 — 창이 안
+//! 창에서 돌려 결과를 `eval <번호> <JSON>` 으로 찍는다(창이 없으면 `none`). `close <창>` 은 제목 줄의 닫기와 같은 물음을 낸다. `state` 는 지금 있는 창과 주 스레드가 도는지를 찍는다 — 창이 안
 //! 뜬 것과 떴는데 못 읽은 것을 가른다. 화면이 부르는 명령·권한·CSP 는 배포 빌드 그대로다. 격리 실행에서만 듣는다.
 
 use std::io::BufRead;
@@ -26,6 +26,11 @@ pub fn listen(app: AppHandle) {
                     let mut p = rest.splitn(3, ' ');
                     let mut next = || p.next().unwrap_or_default();
                     eval(&app, next().to_owned(), next(), next());
+                }
+                Some(("close", label)) => {
+                    if let Some(Err(e)) = app.get_webview_window(label).map(|w| w.close()) {
+                        println!("close {label}: {e}");
+                    }
                 }
                 None if line == "state" => state(&app),
                 _ => println!("bad {line}"),

@@ -122,6 +122,7 @@ function launch(home, env) {
   });
   const say = (l) => child.stdin.write(`${l}\n`);
   a.pick = (p) => say(`pick ${JSON.stringify(p)}`);
+  a.close = (label) => say(`close ${label}`);
   a.state = () => say('state');
   /** 창에서 식을 하나 돌린다. 창이 없으면 null. 페이지가 바뀌는 순간의 물음은 답이 사라지므로 되풀이해 묻는 쪽은 짧게 기다린다. */
   a.eval = async (label, js, ms = 5000) => {
@@ -253,6 +254,32 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       await app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
       assert.notEqual((await denied).exitCode, 0);
       await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
+    });
+
+    await step('앞 확인에 답한 손이 줄에 선 다음 확인까지 거부하지 않는다', async () => {
+      const esc = (repeat) => `document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", repeat: ${repeat} }))`;
+      const again = {
+        // 다음 물음이 그려지자마자 한 번 더 — 느린 러너에서도 0.5초 안에 들도록 화면 안에서 누른다.
+        'Esc 두 번': (next) => app.eval('dialog', `(() => { ${esc(false)}; const t = setInterval(() => { if (document.body.innerText.includes("${next}")) { clearInterval(t); ${esc(false)}; } }, 2); })()`),
+        '닫기 두 번': () => { app.close('dialog'); app.close('dialog'); },
+        '누른 채 있는 Esc': () => app.eval('dialog', `(() => { ${esc(false)}; const t = setInterval(() => ${esc(true)}, 40); setTimeout(() => clearInterval(t), 1000); })()`),
+      };
+      for (const [i, [how, press]] of Object.entries(again).entries()) {
+        const first = server.exec(name, { kind: 'exec', command: `echo front-${i}` });
+        await app.sees('dialog', `front-${i}`);
+        let answered = false;
+        const second = server.exec(name, { kind: 'exec', command: `echo queued-${i}` }).then((r) => { answered = true; return r; });
+        await sleep(500); // 둘째가 줄에 설 때까지
+        await press(`queued-${i}`);
+        assert.notEqual((await first).exitCode, 0, how);
+        await app.sees('dialog', `queued-${i}`);
+        await sleep(1200);
+        assert.equal(answered, false, `${how}: 둘째가 사람의 답 없이 끝났다`);
+        const label = await app.eval('dialog', 'document.querySelector("footer button").textContent');
+        await until('허용 단추', () => app.click('dialog', label));
+        assert.equal((await second).exitCode, 0, how);
+        await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
+      }
     });
 
     await step('창이 닫히는 순간에 온 다음 물음도 보인다', async () => {
