@@ -16,7 +16,7 @@ npm rm -g @openmake/cli      # npm link 로 깐 경우. alias 로 쓰고 있었�
 macOS(Apple Silicon):
 
 ```bash
-V=0.8.0
+V=0.8.1
 curl -fLO "https://github.com/openmake/openmake_code/releases/download/v$V/openmake-code-$V-macos-arm64"
 curl -fsSL "https://github.com/openmake/openmake_code/releases/download/v$V/SHA256SUMS" | grep "openmake-code-$V-macos-arm64" | shasum -a 256 -c
 mkdir -p ~/.local/bin && install -m 755 "openmake-code-$V-macos-arm64" ~/.local/bin/openmake-code
@@ -28,7 +28,7 @@ hash -r; which -a openmake-code      # ~/.local/bin/openmake-code 하나만 나�
 Windows(x64, PowerShell):
 
 ```powershell
-$V = '0.8.0'; $url = "https://github.com/openmake/openmake_code/releases/download/v$V"
+$V = '0.8.1'; $url = "https://github.com/openmake/openmake_code/releases/download/v$V"
 $dir = "$env:LOCALAPPDATA\Programs\openmake-code"; New-Item -ItemType Directory -Force $dir | Out-Null
 curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 (Get-FileHash "$dir\openmake-code.exe").Hash; curl.exe -fsSL "$url/SHA256SUMS" | Select-String "openmake-code-$V-windows-x64"   # 두 값이 같아야 한다
