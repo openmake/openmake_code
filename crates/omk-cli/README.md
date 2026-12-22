@@ -1,0 +1,58 @@
+# omk-cli
+
+터미널에서 쓰는 OpenMake Code — 실행 파일 이름은 `openmake-code` 다. 기준은 Node 판(openmake_llm 의 `apps/cli`)이고 명령·옵션·문구·종료 코드·설정
+파일이 같다. 작업은 서버가 몰고, 이 실행 파일은 브리지 기기(도구 실행)와 터미널 표시만 맡는다. REST 는 `omk-api`, 브리지는 `omk-bridge-host`·`omk-bridge-conn` 을 쓴다.
+
+## 명령
+
+| 명령 | 하는 일 | 종료 코드 |
+|---|---|---|
+| `login` | 서버 주소·API key 를 저장한다 | 0, 키 형식이 다르면 1 |
+| `status` | 서버의 로컬 실행 기능, PC·폴더 id, 접속 기기 | 0, 조회 실패 1 |
+| `connect [dir]` | 폴더를 상주 연결한다 | Ctrl+C 로 끝내면 0 |
+| `"목표" [--dir .] [--yes] [--resume]` | 작업을 만들어 끝까지 따라간다 | 완료 0, 그 밖 1 |
+| `tasks [--all] [--dir .]` | 이 폴더에서 만든 작업 목록 | 0 |
+| `show <taskId> [--steps] [--diff]` | 작업 기록을 다시 본다 | 0 |
+| `resume <taskId> [--dir .] [--yes]` | 이어하기(진행 중이면 따라가기) | 완료 0, 그 밖 1 |
+| `share <taskId> [--link] [--preview] [--off] [--open] [--republish] [--no-steps] [--no-diff] [--no-artifacts] [--yes]` | 읽기 전용 링크 | 0, 비대화형에서 `--yes` 없으면 1 |
+| `help`·`--help`·`-h`·인자 없음 | 도움말 | 0 |
+
+오류는 표준 오류에 내고 1 로 끝난다. 모르는 옵션은 목표 글의 일부다.
+
+## 설정 파일
+
+- `~/.openmake/config.json`(Windows `%USERPROFILE%\.openmake\config.json`) — `serverUrl`·`apiKey`, 권한 0600. Node 판에서 로그인했으면 그대로 쓴다.
+- `~/.openmake/device-id` — PC id. 폴더별 기기 id 는 `<PC id>-r-<폴더 해시>` 다.
+- `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
+
+## 확인 창
+
+셸 실행은 매번 묻는다. "이 작업 동안 모두"(`a`)는 샌드박스가 켜진 macOS 에서만 보이고, Windows 는 매번 확인한다. 표준 입력이 터미널이 아니면 셸 실행과
+승인 대기를 모두 거절한다 — 셸 실행을 묻지 않게 하는 것은 `OMK_BRIDGE_AUTO_APPROVE=1` 뿐이고 `--yes` 는 서버 도구 승인만 넘긴다.
+대화는 한 번에 하나다. 입력이 끝나면(Ctrl+D) 거절한다.
+
+## Node 판과 다른 점
+
+| 무엇 | Node 판 | 이 판 | 왜 |
+|---|---|---|---|
+| 작업 생성의 답을 못 받음(접속 끊김·시간 초과·409) | 한 번 보내고 실패 | 같은 제출 키로 두 번까지 다시 보낸다 | 서버가 키로 알아봐 작업이 둘 생기지 않는다 |
+| 따라가는 중 Ctrl+C | 신호로 죽는다 | 실행 중인 명령·연결·Chrome 을 정리하고 130 | 코어가 명령을 별도 프로세스 그룹에서 돌려 Ctrl+C 가 닿지 않는다. 셸이 보는 코드는 같다 |
+| 묻는 중 Ctrl+C | 조용히 0 | 130(신호) | 취소가 성공으로 보이지 않게 |
+| 묻는 중 Ctrl+D | 조용히 0 이거나 멈춰 있다 | 거절·취소(`login` 은 같은 0) | 답할 사람이 없으면 거절 |
+| 확인 창이 겹침 | 한 줄이 두 질문에 답이 된다 | 앞 질문이 끝난 뒤 다음을 묻는다 | 보지 못한 명령을 허용하지 않게 |
+| `login` 에 두 줄을 한꺼번에 줌 | 둘째 줄을 잃고 저장하지 않는다 | 저장한다 | 표준 입력을 줄 단위로 읽는다 |
+| 입력 줄 편집 | readline(화살표·이력) | 터미널의 기본 편집 | 의존성을 더하지 않는다 |
+| 깨진 서버 주소·키 | JS 예외 문구(주소는 스택까지) | `서버 주소가 올바르지 않습니다`·`API 키 형식이 올바르지 않습니다` | 값을 오류에 싣지 않는다 |
+| JSON 이 아닌 오류 응답 | 본문을 그대로 | `HTTP <코드>` | 프록시의 HTML 을 터미널에 쏟지 않는다 |
+| 요청 시간 상한 | 300초(undici) | 60초 | |
+| `mcp_elicit` 항목 순서 | 서버가 준 순서 | 이름순 | `omk-api` 의 인자 표가 이름순이다 |
+| 끝낼 때 남은 Chrome | 잠금을 그 pid 에 넘긴다 | Chrome 이 끝난 뒤 잠금을 놓는다 | 코어가 끝을 기다린다 |
+
+## Node 판과 대조
+
+`tests/` 의 기대값은 두 판에 같다. Node 판의 빌드 결과를 주면 같은 시험을 Node 판에 돌린다.
+
+```bash
+cargo test --locked -p omk-cli
+OMK_CLI_NODE=<openmake_llm>/apps/cli/dist/index.js cargo test --locked -p omk-cli --test commands --test bridge
+```

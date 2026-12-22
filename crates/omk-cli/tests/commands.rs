@@ -1,0 +1,558 @@
+//! 연결 없는 명령 — 도움말·인자, login, status, tasks, show, share. 표준 출력·오류와 종료 코드를 글자까지 고정한다.
+//! 기대값은 Node 판(openmake_llm 의 `apps/cli`)의 출력이다.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use serde_json::{Value, json};
+use support::{DROP, HOST_ID, Hello, KEY, Pc, Server, detail, failed, ok, task};
+
+const NOT_LOGGED_IN: &str = "먼저 `openmake-code login` 을 실행하세요.\n";
+
+fn pc() -> (Server, Pc) {
+    let s = Server::start(Hello::Ready);
+    let pc = Pc::logged_in(&s.url());
+    (s, pc)
+}
+
+#[test]
+fn help_is_shown_without_login() {
+    let pc = Pc::new();
+    for args in [&[][..], &["help"], &["--help"], &["-h"], &[""]] {
+        let r = pc.run(args);
+        assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
+        assert!(r.out.starts_with("OpenMake Code — 로컬 코딩 에이전트 CLI\n\n사용법:\n  openmake-code login              API key·서버 URL 저장\n"));
+        assert!(
+            r.out
+                .ends_with("재개 가능한 최근 작업이 있으면 그것을 이어감 (없으면 새 작업)\n")
+        );
+        for cmd in [
+            "connect [dir]",
+            "status",
+            "tasks",
+            "show",
+            "resume",
+            "share",
+        ] {
+            assert!(r.out.contains(&format!("\n  openmake-code {cmd}")), "{cmd}");
+        }
+    }
+}
+
+#[test]
+fn every_command_needs_login() {
+    let pc = Pc::new();
+    for args in [
+        &["status"][..],
+        &["connect"],
+        &["connect", "a", "b"],
+        &["tasks"],
+        &["show", "t"],
+        &["share", "t"],
+        &["resume", "t"],
+        &["목표"],
+        &["--resume"],
+    ] {
+        assert_eq!(pc.run(args), failed("", NOT_LOGGED_IN), "{args:?}");
+    }
+}
+
+#[test]
+fn missing_arguments_print_usage() {
+    let pc = Pc::new();
+    for (args, want) in [
+        (
+            &["show"][..],
+            "사용법: openmake-code show <taskId> [--steps] [--diff]\n",
+        ),
+        (
+            &["share", "--link"],
+            "사용법: openmake-code share <taskId> [--link] [--no-steps] [--no-diff] [--no-artifacts] [--preview] [--republish] [--open] [--off] [--yes]\n",
+        ),
+        (
+            &["resume", "--yes"],
+            "사용법: openmake-code resume <taskId> [--dir .] [--yes]\n",
+        ),
+        (
+            &["--yes"],
+            "목표를 입력하세요. `openmake-code help` 참고.\n",
+        ),
+    ] {
+        assert_eq!(pc.run(args), failed("", want), "{args:?}");
+    }
+}
+
+// ── login ──────────────────────────────────────────────────────
+
+#[test]
+fn login_saves_the_node_config_file() {
+    let pc = Pc::new();
+    let r = pc.run_with(&["login"], &["http://example.invalid:1//", KEY]);
+    let id = std::fs::read_to_string(pc.home.join(".openmake/device-id")).unwrap();
+    assert_eq!(
+        r,
+        ok(format!(
+            "서버 URL [http://localhost:52416]: API key (omk_live_...): \x1b[32m✓ 저장됨\x1b[0m (~/.openmake/config.json, PC id={}…)\n",
+            &id[..8]
+        ))
+    );
+    assert_eq!(
+        pc.config(),
+        format!("{{\n  \"serverUrl\": \"http://example.invalid:1\",\n  \"apiKey\": \"{KEY}\"\n}}")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(pc.home.join(".openmake/config.json")).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn login_keeps_saved_values_on_empty_input() {
+    let pc = Pc::logged_in("http://saved.invalid");
+    let before = pc.config();
+    let r = pc.run_with(&["login"], &["", ""]);
+    assert!(
+        r.out.starts_with("서버 URL [http://saved.invalid]: "),
+        "{}",
+        r.out
+    );
+    assert!(r.out.contains("PC id=aaaaaaaa…"), "{}", r.out);
+    assert!(!r.out.contains(KEY), "저장된 키를 보이지 않는다");
+    assert_eq!(pc.config(), before);
+}
+
+#[test]
+fn login_refuses_a_wrong_key_and_end_of_input() {
+    let pc = Pc::new();
+    let r = pc.run_with(&["login"], &["", "wrong"]);
+    assert_eq!(
+        r,
+        failed(
+            "서버 URL [http://localhost:52416]: API key (omk_live_...): ",
+            "\x1b[31mAPI key 형식이 올바르지 않습니다 (omk_live_ 로 시작). 설정에서 발급하세요.\x1b[0m\n"
+        )
+    );
+    assert_eq!(
+        pc.run(&["login"]),
+        ok("서버 URL [http://localhost:52416]: ")
+    );
+    assert!(!pc.home.join(".openmake/config.json").exists());
+}
+
+// ── status ─────────────────────────────────────────────────────
+
+#[test]
+fn status_shows_ids_and_devices() {
+    let (s, pc) = pc();
+    let head = format!(
+        "서버: {}\n로컬 실행 기능: 활성\n이 PC id(hostId): {HOST_ID}\n현재 폴더의 디바이스 id: {} ({})\n",
+        s.url(),
+        pc.device(),
+        pc.work_str()
+    );
+    assert_eq!(
+        pc.run(&["status"]),
+        ok(format!(
+            "{head}접속 디바이스: 없음 — `openmake-code connect` 로 연결하세요.\n"
+        ))
+    );
+    s.reset("GET /api/local-bridge/status");
+    s.on(
+        "GET /api/local-bridge/status",
+        200,
+        json!({"enabled": false, "connected": true, "devices": [
+            {"deviceId": "0123456789", "hostId": "h", "label": "PC · repo", "folderName": "repo", "connectedAt": 1}
+        ]}),
+    );
+    assert_eq!(
+        pc.run(&["status"]),
+        ok(format!(
+            "{}접속 디바이스:\n  - PC · repo (01234567…) → repo\n",
+            head.replace("활성", "비활성(LOCAL_EXECUTOR_ENABLED=false)")
+        ))
+    );
+    // 키는 헤더로만 간다.
+    let r = &s.all_requests()[0];
+    assert_eq!(r.headers["x-api-key"], KEY);
+    assert!(!r.line.contains(KEY));
+}
+
+#[test]
+fn status_failures() {
+    let (s, pc) = pc();
+    for (code, body, want) in [
+        (401, json!("인증이 필요합니다"), "인증이 필요합니다"),
+        (DROP, json!(null), "fetch failed"),
+    ] {
+        s.reset("GET /api/local-bridge/status");
+        s.on("GET /api/local-bridge/status", code, body);
+        assert_eq!(
+            pc.run(&["status"]),
+            failed("", format!("상태 조회 실패: {want}\n"))
+        );
+    }
+}
+
+// ── tasks ──────────────────────────────────────────────────────
+
+fn list_line(pc: &Pc) -> String {
+    format!(
+        "GET /api/agent-tasks?executor=local&deviceId={}",
+        pc.device()
+    )
+}
+
+#[test]
+fn tasks_lists_this_folder() {
+    let (s, pc) = pc();
+    let tasks = json!({"total": 4, "tasks": [
+        task("0123456789abcdef", "failed", json!({"resumable": true, "progress": 41.5, "folder_rel": "sub", "goal": format!("줄\n 바꿈  {}", "가".repeat(80))})),
+        task("t2", "running", json!({"progress": 7, "goal": ""})),
+        task("t3", "completed", json!({"progress": 100})),
+        task("t4", "cancelled", json!({}))
+    ]});
+    s.on(&list_line(&pc), 200, tasks);
+    let (work, device) = (pc.work_str(), &pc.device()[..8]);
+    let first = format!(
+        "  01234567…  failed     42%  -  omk-task/01234567 · 폴더 sub \x1b[32m[resume 가능]\x1b[0m\n             줄 바꿈 {}\n  t2         running     7%  -  omk-task/t2 \x1b[36m[진행 중]\x1b[0m\n",
+        "가".repeat(55)
+    );
+    let last = "  t4         cancelled   0%  -  omk-task/t4\n             합성 목표\n";
+    assert_eq!(
+        pc.run(&["tasks"]),
+        ok(format!(
+            "이 폴더({work}, 디바이스 {device}…)의 로컬 작업 3건 — 종료 작업은 --all:\n{first}{last}"
+        ))
+    );
+    assert_eq!(
+        pc.run(&["tasks", "--all"]),
+        ok(format!(
+            "이 폴더({work}, 디바이스 {device}…)의 로컬 작업 4건:\n{first}  t3         completed 100%  -  omk-task/t3\n             합성 목표\n{last}"
+        ))
+    );
+}
+
+#[test]
+fn tasks_empty_and_other_folder() {
+    let (s, pc) = pc();
+    s.on(&list_line(&pc), 200, json!({"total": 0, "tasks": []}));
+    let work = pc.work_str();
+    let none = format!(
+        "이 폴더({work})에 미종료·재개 가능한 로컬 작업이 없습니다. (`--all` 로 종료 작업 포함, 다른 폴더는 `--dir`)\n"
+    );
+    assert_eq!(pc.run(&["tasks"]), ok(none.as_str()));
+    assert_eq!(
+        pc.run(&["tasks", "--all"]),
+        ok(format!("이 폴더({work})의 로컬 작업이 없습니다.\n"))
+    );
+    // --dir 는 그 폴더의 기기 id 로 묻는다.
+    let mut c = pc.command(&["tasks", "--dir", &work]);
+    c.current_dir(&pc.home);
+    let o = c.output().unwrap();
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), none);
+
+    let missing = pc.work.join("없음").to_string_lossy().into_owned();
+    assert_eq!(
+        pc.run(&["tasks", "--dir", "없음"]),
+        failed(
+            "",
+            format!("\x1b[31m오류: 폴더가 존재하지 않습니다: {missing}\x1b[0m\n")
+        )
+    );
+}
+
+/// 같은 폴더는 심링크로 와도 같은 기기 id 다.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_folder_has_the_same_device_id() {
+    let (s, pc) = pc();
+    s.on(&list_line(&pc), 200, json!({"total": 0, "tasks": []}));
+    let link = pc.home.join("link");
+    std::os::unix::fs::symlink(&pc.work, &link).unwrap();
+    let r = pc.run(&["tasks", "--all", "--dir", &link.to_string_lossy()]);
+    assert_eq!(
+        r,
+        ok(format!(
+            "이 폴더({})의 로컬 작업이 없습니다.\n",
+            pc.work_str()
+        ))
+    );
+}
+
+/// 시각은 이 PC 의 시간대로 — `TZ` 를 따르는 OS 에서만 정한 값을 볼 수 있다.
+#[cfg(unix)]
+#[test]
+fn task_time_is_local() {
+    let (s, pc) = pc();
+    let t = json!({"created_at": "2026-01-31T15:04:05.000Z"});
+    s.on(
+        &list_line(&pc),
+        200,
+        json!({"total": 1, "tasks": [task("t1", "failed", t)]}),
+    );
+    let r = pc.run(&["tasks"]);
+    assert!(
+        r.out.contains("  0%  2/1 00:04  omk-task/t1\n"),
+        "{}",
+        r.out
+    );
+}
+
+#[test]
+fn server_error_text_is_shown() {
+    let (s, pc) = pc();
+    s.on(&list_line(&pc), 403, json!("권한이 없습니다"));
+    assert_eq!(
+        pc.run(&["tasks"]),
+        failed("", "\x1b[31m오류: 권한이 없습니다\x1b[0m\n")
+    );
+    assert_eq!(
+        pc.run(&["show", "t9"]),
+        failed("", "\x1b[31m오류: 없는 경로\x1b[0m\n")
+    );
+}
+
+// ── show ───────────────────────────────────────────────────────
+
+fn step(kind: &str, tool: Option<&str>, content: &str) -> Value {
+    json!({"step_number": 1, "step_type": kind, "tool_name": tool, "content": content, "created_at": null})
+}
+
+#[test]
+fn show_summary_steps_and_diff() {
+    let (s, pc) = pc();
+    let t = json!({"progress": 100, "goal": "나".repeat(201), "folder_rel": "sub", "result": "끝\n둘째 줄", "error": "옛 사유"});
+    s.on(
+        "GET /api/agent-tasks/0123456789abcdef",
+        200,
+        detail(task("0123456789abcdef", "completed", t)),
+    );
+    s.on(
+        "GET /api/agent-tasks/0123456789abcdef/steps",
+        200,
+        json!({"total": 8, "steps": [
+            step("assistant_tool_call", Some("read_file"), "x"),
+            step("tool_result", Some("read_file"), &format!(" a\n b {}", "다".repeat(120))),
+            step("tool_result", None, "  "),
+            step("judge", None, "통과"),
+            step("retry", None, "다시"),
+            step("hitl_degrade", None, ""),
+            step("diff", None, "--- a\n+++ b"),
+            step("diff", None, "--- c")
+        ]}),
+    );
+    s.on(
+        "GET /api/agent-tasks/0123456789abcdef/subagents",
+        200,
+        json!({"traces": [
+            {"traceId": "1", "origin": "spawn_agents", "subIndex": 1, "label": "조사", "status": "completed", "startedAt": "", "finishedAt": null, "steps": [
+                {"seq": 1, "type": "tool_call", "tool": "grep", "content": "a\nb", "at": ""},
+                {"seq": 2, "type": "final", "tool": null, "content": "끝", "at": ""}
+            ]},
+            {"traceId": "2", "origin": "delegate", "subIndex": 0, "label": null, "status": "failed", "startedAt": "", "finishedAt": null, "steps": [
+                {"seq": 1, "type": "error", "tool": null, "content": null, "at": ""}
+            ]}
+        ]}),
+    );
+    let head = format!(
+        "\x1b[1m01234567…\x1b[0m  \x1b[32mcompleted\x1b[0m 100%  -\n목표: {}… (201자)\n폴더: sub\n브랜치: omk-task/01234567\n\x1b[2m스텝 8개 · 도구 호출 1회 · 재시도 1회 · diff 2건\x1b[0m\n\n\x1b[1m결과\x1b[0m\n끝\n둘째 줄\n\n\x1b[2m(이전 시도 사유: 옛 사유)\x1b[0m\n",
+        "나".repeat(200)
+    );
+    let steps = format!(
+        "\n\x1b[1m진행 기록\x1b[0m\n  read_file: a b {}\n  \x1b[35m판정\x1b[0m: 통과\n  \x1b[33m재시도\x1b[0m: 다시\n  \x1b[33m승인 무응답 강등\x1b[0m\n\n\x1b[1m서브에이전트 활동\x1b[0m (2건)\n  \x1b[36m병렬 서브 #2\x1b[0m · 조사 (2단계)\n    \x1b[2mgrep\x1b[0m: a b\n    \x1b[32mfinal\x1b[0m: 끝\n  \x1b[36m전문가 위임\x1b[0m (1단계)\n    \x1b[31merror\x1b[0m: \n",
+        "다".repeat(96)
+    );
+    let diff = "\n\x1b[1m변경분\x1b[0m\n--- a\n+++ b\n--- c\n";
+    let id = "0123456789abcdef";
+    assert_eq!(
+        pc.run(&["show", id]),
+        ok(format!(
+            "{head}\n\x1b[2m--steps 로 진행 기록, --diff 로 변경분을 볼 수 있습니다.\x1b[0m\n"
+        ))
+    );
+    assert_eq!(
+        pc.run(&["show", id, "--steps", "--diff"]),
+        ok(format!("{head}{steps}{diff}"))
+    );
+}
+
+#[test]
+fn show_without_records() {
+    let (s, pc) = pc();
+    let t = json!({"goal": "", "error": "시간 초과", "executor": "server"});
+    s.on(
+        "GET /api/agent-tasks/t1",
+        200,
+        detail(task("t1", "failed", t)),
+    );
+    let head = "\x1b[1mt1\x1b[0m  \x1b[31mfailed\x1b[0m 0%  -\n\x1b[2m스텝 0개 · 도구 호출 0회\x1b[0m\n\n\x1b[31m오류: 시간 초과\x1b[0m\n";
+    // 기록 조회가 404 여도 작업은 보인다.
+    assert_eq!(pc.run(&["show", "t1"]), ok(head));
+    assert_eq!(
+        pc.run(&["show", "t1", "--steps", "--diff"]),
+        ok(format!(
+            "{head}\n\x1b[1m진행 기록\x1b[0m\n  (표시할 기록 없음)\n\n\x1b[1m변경분\x1b[0m\n  (변경분 없음 — worktree 격리가 없었거나 변경이 없었다)\n"
+        ))
+    );
+}
+
+// ── share ──────────────────────────────────────────────────────
+
+const SHARE: &str = "GET /api/agent-tasks/t1/share";
+const PREVIEW: &str = "POST /api/agent-tasks/t1/share/preview";
+const PUBLISH: &str = "POST /api/agent-tasks/t1/share";
+
+fn shared(visibility: &str) -> Value {
+    json!({"share": {
+        "shareId": "s1", "visibility": visibility, "shareToken": "tok", "includeSteps": true, "includeDiff": true,
+        "includeArtifacts": true, "sharedAt": null, "path": "/shared/task/s1"
+    }})
+}
+
+fn document(steps: usize) -> Value {
+    let steps: Vec<Value> = (1..=steps)
+        .map(|n| json!({"n": n, "type": "final", "text": format!("글{n}")}))
+        .collect();
+    json!({
+        "taskId": "t1", "goal": "공유 목표", "result": "공유 결과", "status": "completed",
+        "summary": {"turns": 3, "toolCalls": 5, "retries": 1, "diffs": 1, "artifacts": 3},
+        "steps": steps, "diffs": ["가나", "다"],
+        "artifacts": [
+            {"id": "a", "title": "문서", "kind": "markdown", "body": "본문"},
+            {"id": "b", "title": "화면", "kind": "html", "body": null, "viewerId": "v1"},
+            {"id": "c", "title": "그림", "kind": "svg", "viewerId": "v2"}
+        ],
+        "createdAt": null, "completedAt": null
+    })
+}
+
+fn preview_text() -> String {
+    let steps: String = (1..=20)
+        .map(|n| format!("  \x1b[2m{n}\x1b[0m final: 글{n}\n"))
+        .collect();
+    format!(
+        "\x1b[1m─ 공개될 내용 ─────────────────────────\x1b[0m\n상태: completed · 턴 3 · 도구 호출 5회 · 재시도 1회 · diff 1건\n\n\x1b[1m목표\x1b[0m\n공유 목표\n\n\x1b[1m결과\x1b[0m\n공유 결과\n\n\x1b[1m진행 기록\x1b[0m (21건)\n{steps}  \x1b[2m… 외 1건\x1b[0m\n\n\x1b[1m산출물\x1b[0m (3건)\n  문서 \x1b[2m(markdown, 본문 2자)\x1b[0m\n  화면 \x1b[2m(html, 본문 제외)\x1b[0m\n  그림 \x1b[2m(svg, 본문 제외)\x1b[0m\n\n\x1b[1m변경분\x1b[0m 2건 (3자)\n\x1b[1m──────────────────────────────────────\x1b[0m\n\x1b[2m경로·자격증명은 자동 정화되지만 완전하지 않습니다 — 위 내용을 직접 확인하세요.\x1b[0m\n"
+    )
+}
+
+fn sharing(share: Value) -> (Server, Pc) {
+    let (s, pc) = pc();
+    s.on(SHARE, 200, share);
+    s.on(PREVIEW, 200, json!({"preview": document(21)}));
+    s.on(
+        PUBLISH,
+        200,
+        json!({"shareId": "s1", "visibility": "link", "shareToken": null, "path": "/shared/task/s1"}),
+    );
+    (s, pc)
+}
+
+#[test]
+fn share_previews_then_needs_yes_without_a_terminal() {
+    let (s, pc) = sharing(json!({"share": null}));
+    assert_eq!(
+        pc.run(&["share", "t1", "--preview"]),
+        ok(format!(
+            "{}\x1b[2m(미리보기만 — 게시되지 않았습니다)\x1b[0m\n",
+            preview_text()
+        ))
+    );
+    assert_eq!(
+        pc.run(&["share", "t1"]),
+        failed(
+            preview_text(),
+            "\n비대화형에서는 --yes 가 필요합니다 (공개 범위: 이 서버에 로그인한 사용자).\n"
+        )
+    );
+    assert!(!s.lines().contains(&PUBLISH.to_owned()));
+}
+
+#[test]
+fn share_publishes_with_yes() {
+    let (s, pc) = sharing(json!({"share": null}));
+    let r = pc.run(&["share", "t1", "--link", "--no-diff", "--yes"]);
+    assert_eq!(
+        r,
+        ok(format!(
+            "{}\x1b[32m✓ 공유됨\x1b[0m (링크를 아는 누구나(로그인 불필요))\n  {}/shared/task/s1\n\x1b[2m산출물 3건 열람 URL: openmake-code share t1 --open\x1b[0m\n\x1b[2m해제: openmake-code share t1 --off\x1b[0m\n",
+            preview_text(),
+            s.url()
+        ))
+    );
+    let sent = s.requests().pop().unwrap();
+    assert_eq!(sent.line, PUBLISH);
+    assert_eq!(
+        sent.body,
+        json!({"visibility": "link", "includeSteps": true, "includeDiff": false, "includeArtifacts": true})
+    );
+}
+
+/// 이미 공유 중이면 링크만 보이고, --republish 는 지금의 공개 범위를 지킨다.
+#[test]
+fn share_again_shows_the_link_or_republishes() {
+    let (s, pc) = sharing(shared("link"));
+    assert_eq!(
+        pc.run(&["share", "t1"]),
+        ok(format!(
+            "\x1b[32m이미 공유 중\x1b[0m (link, diff 포함)\n  {}/shared/task/s1\n\x1b[2m산출물 열람: `--open` · 최신 내용으로 다시 게시: `--republish` · 해제: `--off`\x1b[0m\n",
+            s.url()
+        ))
+    );
+    assert_eq!(s.lines(), [SHARE]);
+    let r = pc.run(&["share", "t1", "--republish", "-y"]);
+    assert!(r.out.contains(
+        "\x1b[2m재게시 — 기존 링크는 그대로 유지되고 내용만 갱신됩니다.\x1b[0m\n\x1b[32m✓ 공유됨\x1b[0m (링크를 아는 누구나(로그인 불필요))\n"
+    ), "{}", r.out);
+    assert_eq!(s.requests().pop().unwrap().body["visibility"], "link");
+}
+
+#[test]
+fn share_open_lists_artifact_links() {
+    let (s, pc) = sharing(shared("link"));
+    s.on(
+        "GET /api/shared-tasks/s1?token=tok",
+        200,
+        json!({"shareId": "s1", "visibility": "link", "sharedAt": null, "document": document(0)}),
+    );
+    s.on(
+        "GET /api/shared-tasks/s1/artifacts/1/open?token=tok",
+        200,
+        json!({"url": "https://viewer.invalid/v1"}),
+    );
+    s.on(
+        "GET /api/shared-tasks/s1/artifacts/2/open?token=tok",
+        404,
+        json!("산출물이 없습니다"),
+    );
+    assert_eq!(
+        pc.run(&["share", "t1", "--open"]),
+        ok(
+            "\x1b[1m산출물 열람 URL\x1b[0m \x1b[2m(발급 토큰은 유효기간이 있습니다)\x1b[0m\n  0. 문서 \x1b[2m(markdown — 뷰어 없음, 본문 2자는 공유 페이지에서)\x1b[0m\n  1. 화면 \x1b[2m(html)\x1b[0m\n     https://viewer.invalid/v1\n  2. 그림 \x1b[31m— URL 발급 실패: 산출물이 없습니다\x1b[0m\n"
+        )
+    );
+}
+
+#[test]
+fn share_off_and_open_without_a_share() {
+    let (s, pc) = sharing(json!({"share": null}));
+    let off = "DELETE /api/agent-tasks/t1/share";
+    s.on(off, 200, json!({"unshared": true}));
+    s.on(off, 200, json!({"unshared": false}));
+    assert_eq!(
+        pc.run(&["share", "t1", "--off"]),
+        ok("\x1b[32m✓ 공유를 해제했습니다 — 링크는 더 이상 열리지 않습니다.\x1b[0m\n")
+    );
+    assert_eq!(
+        pc.run(&["share", "t1", "--off"]),
+        ok("공유 중이 아닙니다.\n")
+    );
+    assert_eq!(
+        pc.run(&["share", "t1", "--open"]),
+        failed(
+            "",
+            "공유 중이 아닙니다 — 먼저 `openmake-code share <taskId>` 로 게시하세요.\n"
+        )
+    );
+}

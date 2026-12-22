@@ -1,0 +1,205 @@
+//! 인자 해석 — Node 판 `main()` 의 갈래를 그대로 옮긴다. 모르는 옵션은 오류가 아니라 목표 글의 일부다(Node 판과 같다).
+
+use omk_bridge_conn::js_string;
+
+use crate::share::ShareOptions;
+
+pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
+
+사용법:
+  openmake-code login              API key·서버 URL 저장
+  openmake-code connect [dir]      폴더 상주 연결 (웹에서 작업을 시작할 수 있게 됨)
+  openmake-code status             연결 상태·디바이스 조회
+  openmake-code \"목표\" [--dir .] [--yes]   로컬 에이전트 작업 1회 실행
+                                   (--yes: 이 작업의 서버 도구 승인을 묻지 않고 넘김. 질문(답 필요)과
+                                    자격증명·지시 파일 쓰기, 외부 MCP 도구, 메모리 저장, 허용 목록 밖 사이트로
+                                    보내기·PC 파일 올리기는 계속 묻고, 셸 실행은 따로 확인.
+                                    비대화형 실행은 --yes 와 같고, 묻는 항목과 셸 실행은 거절됨)
+  openmake-code tasks [--all] [--dir .]   이 폴더의 로컬 작업 목록 (종료 작업은 --all)
+  openmake-code show <taskId> [--steps] [--diff]   작업 결과 다시 보기 (실행 없음·연결 불필요)
+  openmake-code resume <taskId> [--dir .] [--yes]   checkpoint 에서 이어하기 (같은 worktree 재부착, --yes 는 위와 같음)
+  openmake-code share <taskId> [--link] [--preview] [--off]   결과를 읽기 전용 링크로 공유
+                                   (미리보기 출력 → 확인 후 게시. 기본 공개 범위는 로그인 사용자,
+                                    --link 는 링크를 아는 누구나. --no-steps/--no-diff/--no-artifacts 로 범위 축소,
+                                    --open 은 공유된 산출물의 열람 URL 발급)
+  openmake-code \"목표\" --resume    재개 가능한 최근 작업이 있으면 그것을 이어감 (없으면 새 작업)";
+
+const SHOW_USAGE: &str = "사용법: openmake-code show <taskId> [--steps] [--diff]";
+const SHARE_USAGE: &str = "사용법: openmake-code share <taskId> [--link] [--no-steps] [--no-diff] [--no-artifacts] [--preview] [--republish] [--open] [--off] [--yes]";
+const RESUME_USAGE: &str = "사용법: openmake-code resume <taskId> [--dir .] [--yes]";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    Login,
+    Status,
+    Connect(Vec<String>),
+    Tasks {
+        all: bool,
+        dir: String,
+    },
+    Show {
+        task: String,
+        steps: bool,
+        diff: bool,
+    },
+    Share {
+        task: String,
+        opts: ShareOptions,
+    },
+    Resume {
+        task: String,
+        dir: String,
+        yes: bool,
+    },
+    Help,
+    /// 필수 인자가 빠졌다 — 사용법을 stderr 로 내고 1.
+    Usage(&'static str),
+    /// 나머지는 모두 목표 실행이다.
+    Goal {
+        goal: String,
+        dir: String,
+        yes: bool,
+        resume: bool,
+    },
+}
+
+pub(crate) fn parse(argv: &[String]) -> Command {
+    let has = |f: &str| argv.iter().any(|a| a == f);
+    let dir_at = argv.iter().position(|a| a == "--dir");
+    let dir = || {
+        dir_at
+            .and_then(|i| argv.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| ".".to_owned())
+    };
+    let yes = || has("--yes") || has("-y");
+    let task = || {
+        argv.get(1)
+            .filter(|t| !t.is_empty() && !t.starts_with("--"))
+            .cloned()
+    };
+    match argv.first().map(String::as_str) {
+        None | Some("" | "help" | "--help" | "-h") => Command::Help,
+        Some("login") => Command::Login,
+        Some("status") => Command::Status,
+        Some("connect") => Command::Connect(argv[1..].to_vec()),
+        Some("tasks") => Command::Tasks {
+            all: has("--all"),
+            dir: dir(),
+        },
+        Some("show") => match task() {
+            None => Command::Usage(SHOW_USAGE),
+            Some(task) => Command::Show {
+                task,
+                steps: has("--steps"),
+                diff: has("--diff"),
+            },
+        },
+        Some("share") => match task() {
+            None => Command::Usage(SHARE_USAGE),
+            Some(task) => Command::Share {
+                task,
+                opts: ShareOptions {
+                    link: has("--link"),
+                    steps: !has("--no-steps"),
+                    diff: !has("--no-diff"),
+                    artifacts: !has("--no-artifacts"),
+                    off: has("--off"),
+                    preview_only: has("--preview"),
+                    open_artifacts: has("--open"),
+                    republish: has("--republish"),
+                    yes: yes(),
+                },
+            },
+        },
+        Some("resume") => match task() {
+            None => Command::Usage(RESUME_USAGE),
+            Some(task) => Command::Resume {
+                task,
+                dir: dir(),
+                yes: yes(),
+            },
+        },
+        Some(_) => {
+            let words: Vec<&str> = argv
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| {
+                    dir_at.is_none_or(|d| *i != d + 1)
+                        && !matches!(a.as_str(), "--dir" | "--yes" | "-y" | "--resume")
+                })
+                .map(|(_, a)| a.as_str())
+                .collect();
+            Command::Goal {
+                goal: js_string::trim(&words.join(" ")).to_owned(),
+                dir: dir(),
+                yes: yes(),
+                resume: has("--resume"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, RESUME_USAGE, SHARE_USAGE, SHOW_USAGE, parse};
+
+    fn p(a: &[&str]) -> Command {
+        parse(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    }
+
+    fn goal(goal: &str, dir: &str, yes: bool, resume: bool) -> Command {
+        Command::Goal {
+            goal: goal.into(),
+            dir: dir.into(),
+            yes,
+            resume,
+        }
+    }
+
+    #[test]
+    fn goal_keeps_everything_but_known_flags() {
+        assert_eq!(p(&["파일 만들기"]), goal("파일 만들기", ".", false, false));
+        assert_eq!(
+            p(&["--dir", "w", "가", "나", "-y"]),
+            goal("가 나", "w", true, false)
+        );
+        // 값 없는 --dir 는 현재 폴더, 모르는 옵션은 목표 글이다.
+        assert_eq!(p(&["가", "--dir"]), goal("가", ".", false, false));
+        assert_eq!(p(&["가", "--모름"]), goal("가 --모름", ".", false, false));
+        assert_eq!(p(&["--resume"]), goal("", ".", false, true));
+        // 명령 이름이 목표 글 안에 있으면 명령이 아니다.
+        assert_eq!(p(&["status 확인"]), goal("status 확인", ".", false, false));
+    }
+
+    #[test]
+    fn task_id_is_the_second_word_and_not_an_option() {
+        assert_eq!(p(&["show"]), Command::Usage(SHOW_USAGE));
+        assert_eq!(p(&["show", "--steps", "t1"]), Command::Usage(SHOW_USAGE));
+        assert_eq!(p(&["share", ""]), Command::Usage(SHARE_USAGE));
+        assert_eq!(p(&["resume", "--yes"]), Command::Usage(RESUME_USAGE));
+        assert_eq!(
+            p(&["resume", "t1", "--dir", "w", "--yes"]),
+            Command::Resume {
+                task: "t1".into(),
+                dir: "w".into(),
+                yes: true
+            }
+        );
+    }
+
+    #[test]
+    fn help_forms() {
+        for a in [&[][..], &[""], &["help"], &["--help"], &["-h"]] {
+            assert_eq!(p(a), Command::Help, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn connect_takes_every_word_as_a_folder() {
+        assert_eq!(
+            p(&["connect", "a", "--dir"]),
+            Command::Connect(vec!["a".into(), "--dir".into()])
+        );
+    }
+}
