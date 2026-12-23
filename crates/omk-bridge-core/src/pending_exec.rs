@@ -27,7 +27,7 @@ impl Pending {
 }
 
 /// 도착한 요청 하나의 표 — 처리가 끝날 때까지 쥔다. 버리면 목록에서도 빠진다.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Ticket {
     /// 확인을 물을 수 있는 kind 일 때만.
     exec: Option<Arc<Pending>>,
@@ -88,7 +88,10 @@ impl PendingExecs {
 
     pub(crate) fn arrive(&self, m: &BridgeMsg) -> Ticket {
         match (m.kind, &m.task_id) {
-            (Some(Kind::Exec | Kind::LspDiagnostics | Kind::TestRunner), task_id) => {
+            (
+                Some(Kind::Exec | Kind::LspDiagnostics | Kind::TestRunner | Kind::Browser),
+                task_id,
+            ) => {
                 let p = Arc::new(Pending {
                     task_id: task_id.clone(),
                     cancelled: AtomicBool::new(false),

@@ -538,6 +538,7 @@ impl Model {
                 base,
                 folder,
                 sandbox,
+                kind,
             } => {
                 let first = self.dialogs.is_empty();
                 self.dialogs.push(Kind::Confirm(Confirm {
@@ -548,6 +549,7 @@ impl Model {
                     base,
                     folder,
                     sandbox,
+                    kind,
                 }));
                 if first {
                     self.push(Effect::Dialog);

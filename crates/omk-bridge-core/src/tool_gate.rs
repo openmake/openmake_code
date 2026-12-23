@@ -37,6 +37,14 @@ fn shown_arg(a: &str) -> String {
     }
 }
 
+/// 업로드 확인 창의 글 — 어느 사이트에 어떤 파일을 올리는지(파일은 심링크를 푼 절대 경로).
+pub(crate) fn upload_confirm_text(host: Option<&str>, paths: &[String]) -> String {
+    let site = shown_arg(host.unwrap_or("주소를 알 수 없는 페이지"));
+    let mut lines = vec![format!("# 이 파일을 웹사이트에 올립니다 — {site}")];
+    lines.extend(paths.iter().map(|p| shown_arg(p)));
+    lines.join("\n")
+}
+
 /// 확인 창의 글 — 첫 줄은 무엇을 왜 띄우는지(`#` 로 시작), 이어서 자식마다 한 줄.
 pub(crate) fn confirm_text(title: &str, commands: &[ToolCommand]) -> String {
     let mut lines = vec![format!("# {title}")];

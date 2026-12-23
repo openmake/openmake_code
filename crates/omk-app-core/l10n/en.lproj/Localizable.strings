@@ -57,6 +57,8 @@
 
 /* Shell command approval */
 "confirm.title" = "The agent wants to run this shell command on your computer";
+"confirm.titleTool" = "The agent wants to run a development tool on your computer";
+"confirm.titleUpload" = "The agent wants to upload files from this computer to a website";
 "confirm.folder" = "Working folder: %@";
 "confirm.sandboxOn" = "OS sandbox on: writes outside the folder and reads of secret files (.ssh/.aws, etc.) are blocked. Other reads and network access are allowed.";
 "confirm.sandboxOff" = "⚠️ Sandbox off: this command can access files outside the folder and the network with your account’s permissions.";

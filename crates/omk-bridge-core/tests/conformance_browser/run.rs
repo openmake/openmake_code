@@ -148,7 +148,7 @@ fn options(o: &Value, root: &str, saved: Arc<Mutex<Vec<Value>>>) -> BrowserRunOp
         ),
         resolve_upload_files: (o.get("upload") == Some(&Value::Bool(true))).then(
             || -> omk_bridge_core::browser::run::ResolveUploadFiles {
-                Arc::new(move |files| {
+                Arc::new(move |files, _| {
                     let r =
                         resolve_upload_files(&base, Some(&files), BROWSER_UPLOAD_MAX_FILE_BYTES);
                     Box::pin(async move { r })

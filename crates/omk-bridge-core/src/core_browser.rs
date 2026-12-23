@@ -14,8 +14,12 @@ use crate::browser::local_browser::LocalBrowser;
 use crate::browser::result::Json;
 use crate::browser::run::{BrowserRunOptions, ResolveUploadFiles, SaveFile};
 use crate::browser::upload_files::resolve_upload_files;
+use crate::constants::UPLOAD_FILES_CHANGED_ERROR;
+use crate::exec::{Asking, ExecAbandonedFn, ExecState};
 use crate::msg::{BridgeMsg, BridgeResult};
+use crate::pending_exec::Ticket;
 use crate::scoped_file::write_scoped;
+use crate::timed_fs::FsGate;
 
 pub(super) const NO_BROWSER_ERROR: &str =
     "이 디바이스는 브라우저를 쓸 수 없습니다(전용 프로필 미설정 또는 Chrome 없음)";
@@ -79,6 +83,7 @@ impl BridgeCore {
         &self,
         m: &BridgeMsg,
         base: String,
+        ticket: &Ticket,
     ) -> Result<BridgeResult, String> {
         let Some(browser) = &self.browser else {
             return Err(NO_BROWSER_ERROR.to_owned());
@@ -87,7 +92,12 @@ impl BridgeCore {
             task_id: m.task_id.clone(),
             save_file: self.save_file(&base),
             place_download: Some(self.place_download(&base)),
-            resolve_upload_files: Some(self.resolve_upload(&base, browser.upload_max_file_bytes())),
+            resolve_upload_files: Some(self.resolve_upload(
+                &base,
+                browser.upload_max_file_bytes(),
+                m,
+                ticket,
+            )),
         };
         let r = browser.run(&m.browser, &opts).await;
         let ok = r.truthy("ok");
@@ -131,17 +141,66 @@ impl BridgeCore {
         })
     }
 
-    /// 업로드는 실행 폴더 안의 파일만(폴더 밖·숨김·크기·개수 거절).
-    fn resolve_upload(&self, base: &str, max_bytes: u64) -> ResolveUploadFiles {
-        let (gate, base) = (self.gate.clone(), base.to_owned());
-        Arc::new(move |files: Value| {
-            let (gate, base) = (gate.clone(), base.clone());
-            Box::pin(async move {
-                gate.run("uploadFile", move || {
-                    resolve_upload_files(&base, Some(&files), max_bytes)
-                })
-                .await
-            })
+    /// 업로드는 실행 폴더 안의 파일만(폴더 밖·숨김·크기·개수 거절), 그리고 사용자가 이 기기에서 허용한 것만.
+    fn resolve_upload(
+        &self,
+        base: &str,
+        max_bytes: u64,
+        m: &BridgeMsg,
+        ticket: &Ticket,
+    ) -> ResolveUploadFiles {
+        let ask = Arc::new(UploadAsk {
+            gate: self.gate.clone(),
+            state: self.exec.clone(),
+            on_abandoned: self.on_exec_abandoned.clone(),
+            msg: m.clone(),
+            ticket: ticket.clone(),
+            base: base.to_owned(),
+            max_bytes,
+        });
+        Arc::new(move |files, host| {
+            let ask = ask.clone();
+            Box::pin(async move { ask.approved(files, host).await })
         })
     }
 }
+
+/// 업로드 확인 하나에 드는 것 — 브라우저 쪽 함수가 코어를 빌리지 않게 따로 쥔다.
+struct UploadAsk {
+    gate: FsGate,
+    state: Option<Arc<ExecState>>,
+    on_abandoned: Option<Arc<ExecAbandonedFn>>,
+    msg: BridgeMsg,
+    ticket: Ticket,
+    base: String,
+    max_bytes: u64,
+}
+
+impl UploadAsk {
+    async fn resolve(&self, files: &Value) -> Result<Vec<String>, String> {
+        let (base, files, max) = (self.base.clone(), files.clone(), self.max_bytes);
+        let job = move || resolve_upload_files(&base, Some(&files), max);
+        self.gate.run("uploadFile", job).await
+    }
+
+    /// 올릴 수 있는 파일인지 검사하고, 사이트와 파일을 보이며 묻는다. 서버가 보낸 `approvedUploads` 만 믿으면 서버가 장악됐을 때 폴더의
+    /// 파일이 아무 사이트로나 나간다. 묻는 동안 파일이 바뀌었으면 올리지 않는다.
+    async fn approved(&self, files: Value, host: Option<String>) -> Result<Vec<String>, String> {
+        let paths = self.resolve(&files).await?;
+        let asking = Asking {
+            msg: &self.msg,
+            base: &self.base,
+            ticket: &self.ticket,
+            on_abandoned: self.on_abandoned.as_deref(),
+        };
+        ExecState::approve_upload(self.state.as_deref(), host.as_deref(), &paths, &asking).await?;
+        if self.resolve(&files).await? != paths {
+            return Err(UPLOAD_FILES_CHANGED_ERROR.to_owned());
+        }
+        Ok(paths)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "core_browser_tests.rs"]
+mod tests;

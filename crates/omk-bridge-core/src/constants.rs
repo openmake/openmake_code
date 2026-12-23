@@ -365,6 +365,9 @@ pub const GIT_DIR_MISMATCH_ERROR: &str =
     "git 디렉터리가 연결할 때와 달라 worktree 연산을 거부했습니다(폴더 재연결 필요).";
 /// 파일 kind 가 git 금지 경로(git 디렉터리 자신·config·hooks, worktree 의 .git)를 쓰거나 지우려 할 때의 거절 머리.
 pub const GIT_PATH_DENIED_PREFIX: &str = "git 디렉터리 보호 경로는 쓰거나 지울 수 없습니다: ";
+/// 업로드 확인을 기다리는 사이 파일이 다른 것으로 바뀌었다(심링크 갈아 끼우기 등) — 본 것과 다른 파일은 올리지 않는다.
+pub const UPLOAD_FILES_CHANGED_ERROR: &str =
+    "확인하는 사이 파일 경로가 바뀌어 업로드하지 않았습니다";
 /// read 가 자격증명 파일을 거절하는 문구 머리 — 모델이 읽는다(TS 와 같은 글자).
 pub const SECRET_READ_DENIED_PREFIX: &str =
     "자격증명 파일로 보여 읽지 않습니다(내용이 필요하면 사용자에게 물어보세요): ";

@@ -145,6 +145,7 @@ git-lfs 같은 필터와 줄 끝 변환도 끄고, 끌 수 없는 git(2.41 미�
   `127.0.0.1` 로만 붙는다. 확인창·다운로드 이벤트는 연결마다 태스크 하나가 실행 줄기와 따로 처리한다. 공유 상태는 `std::sync::Mutex` 를 짧게만 쥔다.
 - **종료**: 띄운 Chrome 에만 `Browser.close`(1초까지) → 종료 5초 대기 → 남아 있으면 SIGKILL(workspace 가 `unsafe` 를 금지해 SIGTERM 을 보낼 안전한 API 가 없다).
   붙기만 한 Chrome 은 끄지 않는다.
+- **업로드 확인**: 파일 검사를 통과하면 exec 와 같은 확인 창에 사이트와 실제 경로를 보이고 묻는다(일괄 승인은 쓰지 않는다). 창의 제목은 `ConfirmRequest.kind` 로 정한다.
 - **저장**: 스크린샷·다운로드·업로드 파일 검사는 write 와 같은 가드(`safe_from` + `assert_git_path_allowed`)로 코어의 FS 관문 안에서 돈다 — 막힌 볼륨에서는
   `… 시간 초과` 로 끝난다(TS 는 시간 제한 없음).
 - **시험**: 가짜 CDP(멈춘 시계 + duplex) — `tests/browser_cdp.rs`·`browser_scheduler.rs`·`browser_downloads*.rs`·`browser_local.rs`·`browser_core.rs`·

@@ -57,6 +57,8 @@
 
 /* Shell 命令执行批准 */
 "confirm.title" = "智能体想在你的电脑上运行此 Shell 命令";
+"confirm.titleTool" = "智能体想在你的电脑上运行开发工具";
+"confirm.titleUpload" = "智能体想将此电脑上的文件上传到网站";
 "confirm.folder" = "运行文件夹：%@";
 "confirm.sandboxOn" = "已启用系统沙盒：在文件夹外写入和读取机密文件（.ssh/.aws 等）将被阻止。其他读取和网络访问不受限制。";
 "confirm.sandboxOff" = "⚠️ 未启用沙盒：此命令可以用你的账户权限访问文件夹外的文件和网络。";

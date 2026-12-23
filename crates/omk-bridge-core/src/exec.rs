@@ -31,7 +31,7 @@ use crate::sandbox::{ReadInputs, mise_env_dirs, sandbox_profiles};
 use crate::sandbox_profile::ReadScope;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{ToolEnv, ToolSandbox};
-use crate::tool_gate::{ToolCommand, confirm_text};
+use crate::tool_gate::{ToolCommand, confirm_text, upload_confirm_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAnswer {
@@ -40,11 +40,24 @@ pub enum ConfirmAnswer {
     No,
 }
 
+/// 확인 창이 묻는 것(제목 문구용). 명령의 글은 서버가 정할 수 있어 그것으로 구분하면 셸 명령이 업로드 안내로 보이게 꾸밀 수 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfirmKind {
+    /// 셸 명령
+    #[default]
+    Exec,
+    /// 샌드박스 없이 띄우는 개발 도구
+    Tool,
+    /// 폴더 파일을 웹사이트에 올리기 — 일괄 승인 대상이 아니라 작업 없이 묻는다.
+    Upload,
+}
+
 /// 확인 창에 보일 것 — 명령 글자 그대로, 작업, 유효 실행 폴더(어느 폴더에서 도는지 투명하게).
 pub struct ConfirmRequest {
     pub command: String,
     pub task_id: Option<String>,
     pub base: String,
+    pub kind: ConfirmKind,
     /// 답을 받은 코어가 실행할지 정하면 닫힌다(값은 오지 않는다). 정하기 전에 [`ExecAbandonedFn`] 을 부르므로, 이때까지 다음 질문을 미루면
     /// 실행하지 않았다는 안내가 그 질문보다 먼저 보인다. 기다리지 않아도 된다.
     pub settled: oneshot::Receiver<()>,
@@ -95,6 +108,7 @@ pub fn auto_approve_from_env(v: Option<&str>) -> bool {
 }
 
 pub(crate) const REJECTED: &str = "사용자가 명령 실행을 거부했습니다";
+const UPLOAD_REJECTED: &str = "사용자가 파일 업로드를 거부했습니다";
 /// `command` 가 JS 거짓 값이면 차단 검사·확인 창 앞에서 이 문구로 거절한다(TS `EXEC_NO_COMMAND_ERROR` 와 같은 글자).
 const NO_COMMAND: &str = "실행할 명령이 없습니다";
 pub(crate) const FAIL_CLOSED: &str = "exec 샌드박스 프로파일을 준비하지 못해 실행을 거부했습니다(폴더 재연결 필요). 비격리 실행이 필요하면 OMK_BRIDGE_SANDBOX=0 으로 실행하세요.";
@@ -248,6 +262,7 @@ impl ExecState {
         task_id: Option<&str>,
         base: &str,
         ticket: &Ticket,
+        kind: ConfirmKind,
     ) -> Gate {
         if self.host.auto_approve_all {
             return Gate::Unasked;
@@ -260,6 +275,7 @@ impl ExecState {
             command: command.to_owned(),
             task_id: task_id.map(str::to_owned),
             base: base.to_owned(),
+            kind,
             settled,
         };
         let answer = match std::panic::catch_unwind(AssertUnwindSafe(|| (self.host.confirm)(req))) {
@@ -329,9 +345,21 @@ pub(crate) struct Asking<'a> {
 
 impl ExecState {
     /// 띄우기 직전의 확인 — 허용이면 `None`, 아니면 서버로 돌려줄 응답.
-    async fn approve(&self, command: &str, a: &Asking<'_>) -> Option<BridgeResult> {
-        let task_id = a.msg.task_id.as_deref();
-        let deciding = match self.confirm(command, task_id, a.base, a.ticket).await {
+    async fn approve(
+        &self,
+        command: &str,
+        kind: ConfirmKind,
+        a: &Asking<'_>,
+    ) -> Option<BridgeResult> {
+        // 업로드는 언제나 따로 묻는다 — 셸 명령에 준 일괄 승인이 파일을 웹사이트에 올리는 허락은 아니다.
+        let task_id = a
+            .msg
+            .task_id
+            .as_deref()
+            .filter(|_| kind != ConfirmKind::Upload);
+        let answer = self.confirm(command, task_id, a.base, a.ticket, kind);
+        let deciding = match answer.await {
+            Gate::Refused if kind == ConfirmKind::Upload => return Some(refused(UPLOAD_REJECTED)),
             Gate::Refused => return Some(refused(REJECTED)),
             Gate::Unasked => None,
             Gate::Allowed(d) => Some(d),
@@ -364,7 +392,25 @@ impl ExecState {
         if self.host.sandbox_enabled || commands.is_empty() {
             return None;
         }
-        self.approve(&confirm_text(title, commands), a).await
+        self.approve(&confirm_text(title, commands), ConfirmKind::Tool, a)
+            .await
+    }
+
+    /// 파일을 웹사이트에 올리기 전의 확인 — 사이트와 실제 경로를 보인다. 허용이 아니면 그 사유. 호스트가 없는 코어는 거부로 본다.
+    pub(crate) async fn approve_upload(
+        state: Option<&ExecState>,
+        host: Option<&str>,
+        paths: &[String],
+        a: &Asking<'_>,
+    ) -> Result<(), String> {
+        let refused = match state {
+            Some(st) => {
+                let text = upload_confirm_text(host, paths);
+                st.approve(&text, ConfirmKind::Upload, a).await
+            }
+            None => Some(refused(UPLOAD_REJECTED)),
+        };
+        refused.map_or(Ok(()), |r| Err(r.error.unwrap_or_default()))
     }
 }
 
@@ -395,7 +441,7 @@ pub(crate) async fn run_exec(
         ticket,
         on_abandoned,
     };
-    if let Some(no) = st.approve(command, &asking).await {
+    if let Some(no) = st.approve(command, ConfirmKind::Exec, &asking).await {
         return Ok(no);
     }
     let profile = lock(&st.profile).clone();

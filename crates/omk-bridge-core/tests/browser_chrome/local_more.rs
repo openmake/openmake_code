@@ -32,7 +32,7 @@ fn with_resolver(
     calls: Arc<AtomicUsize>,
 ) -> BrowserRunOptions {
     BrowserRunOptions {
-        resolve_upload_files: Some(Arc::new(move |_| {
+        resolve_upload_files: Some(Arc::new(move |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             let r = resolved.clone();
             Box::pin(async move { r })

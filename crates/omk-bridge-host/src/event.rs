@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use omk_bridge_conn::endpoints::ServerEndpoints;
 use omk_bridge_conn::status::Status;
+use omk_bridge_core::exec::ConfirmKind;
 
 /// 기동·마지막 루트 해제의 전역 상태 글.
 pub const IDLE_TEXT: &str = "미연결";
@@ -40,6 +41,8 @@ pub enum Event {
         base: String,
         folder: String,
         sandbox: bool,
+        /// 무엇을 묻는가(제목 문구용) — 앱만 본다(헬퍼·FFI 의 이벤트에는 싣지 않는다).
+        kind: ConfirmKind,
     },
     AutoApprove {
         count: usize,
@@ -131,7 +134,17 @@ impl Event {
             base: base.to_owned(),
             folder: folder.to_owned(),
             sandbox,
+            kind: ConfirmKind::Exec,
         }
+    }
+
+    /// 확인 요청의 종류를 정한다(다른 이벤트는 그대로).
+    #[must_use]
+    pub fn asking(mut self, of: ConfirmKind) -> Event {
+        if let Event::Confirm { kind, .. } = &mut self {
+            *kind = of;
+        }
+        self
     }
 
     pub fn auto_approve(count: usize) -> Event {

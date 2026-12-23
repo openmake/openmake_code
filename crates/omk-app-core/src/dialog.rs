@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use omk_bridge_core::exec::ConfirmAnswer;
+use omk_bridge_core::exec::{ConfirmAnswer, ConfirmKind};
 use omk_bridge_host::visible;
 use serde::Serialize;
 
@@ -33,6 +33,8 @@ pub struct Confirm {
     pub base: String,
     pub folder: String,
     pub sandbox: bool,
+    /// 무엇을 묻는가 — 제목은 이것으로만 정한다(명령의 글은 서버가 정할 수 있다).
+    pub kind: ConfirmKind,
 }
 
 impl Confirm {
@@ -241,7 +243,13 @@ impl Dialogs {
                 View {
                     id: item.id,
                     window: s.get(key!("confirm.window")).to_owned(),
-                    title: s.get(key!("confirm.title")).to_owned(),
+                    title: s
+                        .get(match c.kind {
+                            ConfirmKind::Exec => key!("confirm.title"),
+                            ConfirmKind::Tool => key!("confirm.titleTool"),
+                            ConfirmKind::Upload => key!("confirm.titleUpload"),
+                        })
+                        .to_owned(),
                     body: String::new(),
                     command: Some(command_view(c, s)),
                     buttons,
@@ -384,6 +392,7 @@ mod tests {
             base: "/w".into(),
             folder: "/w".into(),
             sandbox,
+            kind: omk_bridge_core::exec::ConfirmKind::Exec,
         }
     }
 

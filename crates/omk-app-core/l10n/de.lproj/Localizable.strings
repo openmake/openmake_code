@@ -57,6 +57,8 @@
 
 /* Shell command approval */
 "confirm.title" = "Der Agent möchte diesen Shell-Befehl auf Ihrem Computer ausführen";
+"confirm.titleTool" = "Der Agent möchte ein Entwicklungswerkzeug auf Ihrem Computer ausführen";
+"confirm.titleUpload" = "Der Agent möchte Dateien von diesem Computer auf eine Website hochladen";
 "confirm.folder" = "Arbeitsordner: %@";
 "confirm.sandboxOn" = "OS-Sandbox aktiv: Schreibzugriffe außerhalb des Ordners und das Lesen geheimer Dateien (.ssh/.aws usw.) werden blockiert. Andere Lesezugriffe und Netzwerkzugriff sind erlaubt.";
 "confirm.sandboxOff" = "⚠️ Sandbox aus: Dieser Befehl kann mit den Rechten Ihres Kontos auf Dateien außerhalb des Ordners und auf das Netzwerk zugreifen.";
