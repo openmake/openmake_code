@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use omk_app_core::l10n::{Lang, Strings, Text};
 use omk_app_core::menu::{Menu, Pick};
 use omk_app_core::notice::Notice;
 use omk_app_core::settings::testing::MemorySettings;
+use omk_app_core::staging::Staged;
 use omk_app_core::tasks::{Load, Loaded};
 use omk_app_core::update::{Choice, UpdateBlock};
 use omk_bridge_host::command::Command;
@@ -35,7 +36,7 @@ struct World {
     migrate_wait: Option<std::sync::mpsc::Receiver<()>>,
     update: Option<Choice>,
     place: Option<Place>,
-    install_fails: bool,
+    install_fails: Option<std::io::ErrorKind>,
     /// 끄라는 말에 바로 끝나지 않는 호스트.
     stubborn: bool,
     handoff: Option<Secret>,
@@ -176,20 +177,23 @@ impl Backend for FakeOs {
         self.0.log(format!("check {server}"));
         Ok(self.0.lock().update.clone().unwrap_or(Choice::None))
     }
-    fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<PathBuf, Text> {
+    fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text> {
         self.0.log(format!("fetch {server} {}", b.file));
-        Ok("/tmp/x.dmg".into())
+        Ok(Staged {
+            path: "/nowhere/u/x.dmg".into(),
+            sha256: b.sha256.clone(),
+        })
     }
     fn place(&self) -> Place {
         self.0.lock().place.unwrap_or(Place::Ready)
     }
-    fn install(&self, file: &Path, key: Option<&Secret>, _: &Strings) -> std::io::Result<()> {
+    fn install(&self, file: &Staged, key: Option<&Secret>, _: &Strings) -> std::io::Result<()> {
         let key = key.map_or("", Secret::expose);
-        self.0.log(format!("install {} {key}", file.display()));
-        if self.0.lock().install_fails {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(())
+        self.0.log(format!("install {} {key}", file.path.display()));
+        self.0
+            .lock()
+            .install_fails
+            .map_or(Ok(()), |k| Err(k.into()))
     }
 }
 
@@ -489,7 +493,7 @@ fn an_update_stops_the_hosts_before_it_replaces_the_app() {
     let order = [
         "fetch http://a:1 OpenMake-Code-0.9.0.dmg".to_owned(),
         "host1 Quit".to_owned(),
-        format!("install /tmp/x.dmg {KEY}"),
+        format!("install /nowhere/u/x.dmg {KEY}"),
         "exit".to_owned(),
     ]
     .map(|s| a.fake.at(&s).unwrap());
@@ -498,19 +502,29 @@ fn an_update_stops_the_hosts_before_it_replaces_the_app() {
 
 #[test]
 fn a_replacement_that_does_not_start_keeps_the_app() {
-    let a = App::up();
-    {
-        let mut w = a.fake.lock();
-        w.update = Some(Choice::Update(block()));
-        w.install_fails = true;
+    use std::io::ErrorKind;
+    for (kind, why) in [
+        (ErrorKind::PermissionDenied, "설치를 시작하지 못했습니다"),
+        // 받은 뒤 바뀐 파일.
+        (
+            ErrorKind::InvalidData,
+            "다운로드 무결성 검증 실패(sha256 불일치)",
+        ),
+    ] {
+        let a = App::up();
+        {
+            let mut w = a.fake.lock();
+            w.update = Some(Choice::Update(block()));
+            w.install_fails = Some(kind);
+        }
+        a.handle.pick(Pick::CheckUpdates);
+        a.fake.wait("dialog true");
+        a.press(Button::Choice(0));
+        a.fake.wait("host2 Connect(\"/w\")");
+        assert!(a.fake.at("exit").is_none());
+        let v = a.rt.block_on(a.handle.dialog()).unwrap();
+        assert_eq!(v.body, why);
     }
-    a.handle.pick(Pick::CheckUpdates);
-    a.fake.wait("dialog true");
-    a.press(Button::Choice(0));
-    a.fake.wait("host2 Connect(\"/w\")");
-    assert!(a.fake.at("exit").is_none());
-    let v = a.rt.block_on(a.handle.dialog()).unwrap();
-    assert_eq!(v.body, "설치를 시작하지 못했습니다");
 }
 
 #[test]

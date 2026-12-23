@@ -23,6 +23,7 @@ pub mod model;
 pub mod notice;
 pub mod settings;
 pub mod spawn;
+pub mod staging;
 pub mod status;
 pub mod tasks;
 pub mod update;

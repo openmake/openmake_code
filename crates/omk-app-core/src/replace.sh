@@ -26,6 +26,12 @@ for _ in $(seq 100); do
 done
 sleep 1
 
+# 기다리는 동안 바뀌지 않았는지 마운트 직전에 다시 맞춰 본다.
+SUM=$(shasum -a 256 <"$OMK_DMG" | cut -d ' ' -f 1)
+if [ -L "$OMK_DMG" ] || [ -L "$OMK_DIR" ] || [ "$SUM" != "$OMK_SHA256" ]; then
+  fail "$OMK_UPD_CHECKSUM"
+fi
+
 MNT=$(hdiutil attach -nobrowse -readonly "$OMK_DMG" | grep -o '/Volumes/.*' | tail -1)
 [ -n "$MNT" ] || fail "$OMK_UPD_MOUNT"
 if [ ! -d "$MNT/$OMK_APP_NAME.app" ]; then

@@ -47,7 +47,6 @@ fn block(sha256: &str) -> UpdateBlock {
 fn temp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("omk-app-get-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
     d
 }
 
@@ -78,7 +77,9 @@ async fn the_manifest_is_asked_without_a_key() {
 async fn only_a_file_that_matches_is_kept() {
     let dir = temp("sha");
     let (url, t) = serve(reply("200 OK", "new app"));
-    let got = fetch(&url, &block(SHA), &dir).await.unwrap();
+    let staged = fetch(&url, &block(SHA), &dir).await.unwrap();
+    assert!(staged.verify().is_ok());
+    let got = staged.path;
     assert!(
         t.join()
             .unwrap()
