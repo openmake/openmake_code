@@ -15,3 +15,4 @@
 "update.available.body.windows" = "今すぐダウンロードしてインストールしますか? インストーラーが開くとアプリは終了します。";
 "update.network" = "サーバーに接続できませんでした";
 "update.launch" = "インストールを開始できませんでした";
+"update.signature" = "アップデートの署名がないか、正しくありません";

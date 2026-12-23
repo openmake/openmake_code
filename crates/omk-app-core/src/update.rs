@@ -1,5 +1,6 @@
 //! 자체 업데이트 — 서버의 `GET /api/desktop/latest` 에서 이 OS 의 블록을 읽어 새 판이면 묻고, 받은 파일의 sha256 이 맞을 때만 쓴다.
-//! 0.7.2(macOS)·Electron 앱(Windows)과 같은 계약이다. 서명 없는 배포라 https(또는 이 PC)와 sha256 이 방어선이다. 받는 자리와 설치 직전의
+//! 0.7.2(macOS)·Electron 앱(Windows)과 같은 계약이다. 서명 없는 배포라 https(또는 이 PC)와 sha256 이 방어선이고, 공개 키를 묻은 판은
+//! 서명([`crate::signature`])도 본다. 받는 자리와 설치 직전의
 //! 재확인은 [`crate::staging`].
 //!
 //! - macOS: 떨어져 도는 스크립트(`replace.sh`)가 앱이 끝난 뒤 dmg 안의 앱으로 바꿔 넣고 다시 연다. 실패하면 옛 앱으로 되돌린다.
@@ -11,14 +12,18 @@ use serde_json::Value;
 use url::Url;
 
 use crate::download::{self, Error};
+use crate::identity::UPDATE_PUBLIC_KEYS;
 use crate::key;
 use crate::l10n::Text;
+use crate::signature;
 use crate::staging::{self, Staged};
 
 /// 매니페스트 응답 상한.
 const MANIFEST_MAX: u64 = 1024 * 1024;
 /// 설치 파일 상한.
 const FILE_MAX: u64 = 1024 * 1024 * 1024;
+/// 블록 하나에서 보는 서명 수 — 키를 바꾸는 동안 여럿이다.
+const SIGNATURES_MAX: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -28,6 +33,11 @@ pub enum Os {
 
 impl Os {
     pub const HERE: Os = if cfg!(windows) { Os::Windows } else { Os::Mac };
+
+    /// 매니페스트의 블록 이름이자 서명에 들어가는 OS 이름.
+    pub(crate) fn block(self) -> &'static str {
+        self.contract().0
+    }
 
     /// (매니페스트 블록, 파일 이름 앞, 뒤). 서버의 이름 규칙(`desktop-update.ts`)과 같다.
     fn contract(self) -> (&'static str, &'static str, &'static str) {
@@ -40,10 +50,15 @@ impl Os {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateBlock {
+    pub os: Os,
     pub version: String,
     pub file: String,
     /// 소문자 16진 64자.
     pub sha256: String,
+    /// 서명한 크기(바이트). 서명을 켜기 전의 서버는 주지 않는다.
+    pub size: Option<u64>,
+    /// 16진 서명들. 꼴은 서명을 볼 때 따진다.
+    pub signatures: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,10 +93,19 @@ fn block(payload: Option<&Value>, os: Os) -> Option<UpdateBlock> {
             .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
         && sha256.len() == 64
         && sha256.bytes().all(|c| c.is_ascii_hexdigit());
+    let signatures = b.get("signatures").and_then(Value::as_array);
     ok.then(|| UpdateBlock {
+        os,
         version: version.to_owned(),
         file: file.to_owned(),
         sha256: sha256.to_ascii_lowercase(),
+        size: b.get("size").and_then(Value::as_u64),
+        signatures: signatures
+            .into_iter()
+            .flatten()
+            .take(SIGNATURES_MAX)
+            .filter_map(|s| s.as_str().map(str::to_owned))
+            .collect(),
     })
 }
 
@@ -105,8 +129,12 @@ pub fn is_secure_origin(server: &str) -> bool {
     })
 }
 
-/// 새 판이 있는지 묻는다.
+/// 새 판이 있는지 묻는다. 묻은 키로 서명을 확인하지 못한 새 판은 권하지 않고 실패로 알린다.
 pub async fn check(server: &str, current: &str, os: Os) -> Result<Choice, Text> {
+    check_with(server, current, os, UPDATE_PUBLIC_KEYS).await
+}
+
+async fn check_with(server: &str, current: &str, os: Os, keys: &[&str]) -> Result<Choice, Text> {
     if !is_secure_origin(server) {
         return Err(Text::key(key!("update.insecure")));
     }
@@ -119,21 +147,46 @@ pub async fn check(server: &str, current: &str, os: Os) -> Result<Choice, Text> 
     };
     let v: Value =
         serde_json::from_slice(&body).map_err(|_| Text::key(key!("tasks.err.decode")))?;
-    Ok(decide(v.get("data"), current, os))
+    match decide(v.get("data"), current, os) {
+        Choice::Update(b) if !signature::accepts(&b, keys) => Err(unsigned()),
+        c => Ok(c),
+    }
 }
 
-/// 받아서 sha256 을 맞춰 본다. `root`([`staging::root`]) 아래 새로 만든 폴더 안의 파일을 돌려준다. 맞지 않으면 지운다.
-pub async fn fetch(server: &str, b: &UpdateBlock, root: &Path) -> Result<Staged, Text> {
+/// 받아서 sha256 을 맞춰 본다. `root`([`staging::root`]) 아래 새로 만든 폴더 안의 파일을 돌려준다. 맞지 않으면 지운다. `keys` 가
+/// 있으면 서명이 맞을 때만 받고, 크기도 서명한 것이어야 한다. 맞춘 sha256 이 서명한 값이므로 그 뒤의 재확인은 sha256 으로 충분하다.
+pub(crate) async fn fetch(
+    server: &str,
+    b: &UpdateBlock,
+    root: &Path,
+    keys: &[&str],
+) -> Result<Staged, Text> {
+    if !signature::accepts(b, keys) {
+        return Err(unsigned());
+    }
+    // 서명을 켜기 전에는 크기를 보지 않는다.
+    let signed = b.size.filter(|_| !keys.is_empty());
+    let max = signed.map_or(FILE_MAX, |n| n.min(FILE_MAX));
     let dir = staging::fresh(root).map_err(|_| Text::key(key!("update.launch")))?;
     let path = dir.join(&b.file);
     let url = format!("{server}/api/desktop/download/{}", b.file);
-    let got = match download::to_file(&url, &path, FILE_MAX).await {
-        Ok(sha256) if sha256 == b.sha256 => return Ok(Staged { path, sha256 }),
+    let got = match download::to_file(&url, &path, max).await {
+        Ok(sha256) if sha256 == b.sha256 && signed.is_none_or(|n| is_size(&path, n)) => {
+            return Ok(Staged { path, sha256 });
+        }
         Ok(_) => Text::key(key!("update.checksum")),
         Err(e) => why(e),
     };
     let _ = std::fs::remove_dir_all(&dir);
     Err(got)
+}
+
+fn is_size(path: &Path, n: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() == n)
+}
+
+fn unsigned() -> Text {
+    Text::key(key!("update.signature"))
 }
 
 fn why(e: Error) -> Text {
@@ -449,6 +502,9 @@ pub fn launch_installer(file: &Staged) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+mod net_tests;
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
@@ -470,15 +526,19 @@ mod tests {
         let data = json!({
             "version": "9.9.9", "file": "x.dmg", "sha256": sha(),
             "native": {"version": "9.9.9", "file": "OpenMake-Companion-9.9.9.dmg", "sha256": sha()},
-            "macos": {"version": "0.9.0", "file": "OpenMake-Code-0.9.0-arm64.dmg", "sha256": sha()},
+            "macos": {"version": "0.9.0", "file": "OpenMake-Code-0.9.0-arm64.dmg", "sha256": sha(),
+                "size": 7, "signatures": ["x", 1]},
             "windows": {"version": "0.8.0", "file": "OpenMake-Companion-Setup-0.8.0.exe", "sha256": sha()},
         });
         assert_eq!(
             decide(Some(&data), "0.8.0", Os::Mac),
             Choice::Update(UpdateBlock {
                 version: "0.9.0".into(),
+                os: Os::Mac,
                 file: "OpenMake-Code-0.9.0-arm64.dmg".into(),
                 sha256: "ab".repeat(32),
+                size: Some(7),
+                signatures: vec!["x".into()],
             })
         );
         assert_eq!(decide(Some(&data), "0.8.0", Os::Windows), Choice::Latest);

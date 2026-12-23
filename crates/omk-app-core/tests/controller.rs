@@ -20,7 +20,7 @@ use omk_app_core::notice::Notice;
 use omk_app_core::settings::testing::MemorySettings;
 use omk_app_core::staging::Staged;
 use omk_app_core::tasks::{Load, Loaded};
-use omk_app_core::update::{Choice, UpdateBlock};
+use omk_app_core::update::{Choice, Os, UpdateBlock};
 use omk_bridge_host::command::Command;
 use omk_bridge_host::event::Event;
 
@@ -279,6 +279,9 @@ impl App {
 
 fn block() -> UpdateBlock {
     UpdateBlock {
+        os: Os::Mac,
+        size: None,
+        signatures: vec![],
         version: "0.9.0".into(),
         file: "OpenMake-Code-0.9.0.dmg".into(),
         sha256: "ab".repeat(32),

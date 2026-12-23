@@ -884,6 +884,9 @@ impl<S: Shell> Controller<S> {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod place_tests;
+
 /// 실제 OS·서버.
 #[cfg(any(target_os = "macos", windows))]
 pub mod real {
@@ -892,7 +895,7 @@ pub mod real {
 
     use super::{Backend, Link, Migration, Place};
     use crate::host::{self, Sink, StartArgs};
-    use crate::identity::Identity;
+    use crate::identity::{Identity, UPDATE_PUBLIC_KEYS};
     use crate::keys::Secret;
     use crate::l10n::{Strings, Text};
     use crate::staging::{self, Staged};
@@ -912,6 +915,17 @@ pub mod real {
     }
 
     impl Real {
+        /// 지원 폴더 아래로 받는다. 제품은 묻은 키([`UPDATE_PUBLIC_KEYS`])로만 부른다.
+        pub(super) fn fetch_with(
+            &self,
+            server: &str,
+            b: &UpdateBlock,
+            keys: &[&str],
+        ) -> Result<Staged, Text> {
+            let root = staging::root(&self.identity.support_dir());
+            self.update(update::fetch(server, b, &root, keys))
+        }
+
         fn update<T>(&self, f: impl Future<Output = Result<T, Text>>) -> Result<T, Text> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1009,8 +1023,7 @@ pub mod real {
         }
 
         fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text> {
-            let root = staging::root(&self.identity.support_dir());
-            self.update(update::fetch(server, b, &root))
+            self.fetch_with(server, b, UPDATE_PUBLIC_KEYS)
         }
 
         #[cfg(target_os = "macos")]

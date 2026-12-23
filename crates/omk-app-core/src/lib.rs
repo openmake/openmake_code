@@ -22,6 +22,7 @@ pub mod migrate;
 pub mod model;
 pub mod notice;
 pub mod settings;
+mod signature;
 pub mod spawn;
 pub mod staging;
 pub mod status;

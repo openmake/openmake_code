@@ -1,18 +1,17 @@
 //! 업데이트를 받는 자리 — 실제 받기(`Real`)가 지원 폴더 아래에 두고, 실제 `sandbox-exec` 로 뜬 명령이 그것을 바꾸지 못한다.
 //! 같은 명령이 임시 폴더의 파일은 바꾸는 것(대조)도 본다 — 막은 것이 자리임을 보인다.
-#![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used)]
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use omk_app_core::controller::Backend;
-use omk_app_core::controller::real::Real;
-use omk_app_core::identity::Identity;
-use omk_app_core::staging::{Staged, fresh, root};
-use omk_app_core::update::UpdateBlock;
 use omk_bridge_core::sandbox::{ReadInputs, sandbox_profiles};
+
+use super::real::Real;
+use crate::identity::Identity;
+use crate::staging::{Staged, fresh, root};
+use crate::update::{Os, UpdateBlock};
 
 /// `new app` 의 sha256.
 const SHA: &str = "3e251d279782d6b3aff8badc87bbb7c56ab11550d8441c03ae951d1c9d759274";
@@ -72,7 +71,7 @@ echo evil > "$1"; echo evil > "$1.n" && mv -f "$1.n" "$1"; ln "$1" "$2/link"; tr
 #[test]
 fn a_command_cannot_swap_the_downloaded_update() {
     // 빌드 폴더 아래 — 프로파일이 쓰기를 연 임시 폴더 밖이어야 한다.
-    let t = Tmp::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "real");
+    let t = Tmp::new(std::env::current_exe().unwrap().parent().unwrap(), "real");
     assert!(!t.0.starts_with("/private/tmp") && !t.0.starts_with("/private/var/folders"));
     let (home, work) = (t.0.join("home"), t.0.join("work"));
     std::fs::create_dir_all(&home).unwrap();
@@ -83,11 +82,14 @@ fn a_command_cannot_swap_the_downloaded_update() {
         legacy: None,
     };
     let block = UpdateBlock {
+        os: Os::Mac,
+        size: None,
+        signatures: vec![],
         version: "9.0.0".into(),
         file: "OpenMake-Code-9.0.0-arm64.dmg".into(),
         sha256: SHA.into(),
     };
-    let got = real.fetch_update(&serve(), &block).unwrap();
+    let got = real.fetch_with(&serve(), &block, &[]).unwrap();
     assert!(got.path.starts_with(root(&real.identity.support_dir())));
     attack(&home, &work, &got.path);
     assert_eq!(std::fs::read_to_string(&got.path).unwrap(), "new app");

@@ -15,3 +15,4 @@
 "update.available.body.windows" = "现在下载并安装吗? 安装程序打开后应用会退出。";
 "update.network" = "无法连接到服务器";
 "update.launch" = "无法开始安装";
+"update.signature" = "更新签名缺失或无效";

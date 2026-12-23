@@ -1,12 +1,13 @@
 // tools/release.mjs 와 release.yml 의 약속. 실행: node --test tools/
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { SMOKE_MARK, files, workspaceVersion } from './release.mjs';
+import { SMOKE_MARK, embeddedKeys, files, publicHex, signFiles, updateMessage, workspaceVersion } from './release.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
@@ -16,6 +17,7 @@ const names = Object.values(files(version)).flat().map(([, name]) => name);
 function run(args, env = {}) {
   const base = { ...process.env, ...env };
   delete base.GITHUB_ACTIONS;
+  if (!('OMK_UPDATE_SIGNING_KEY' in env)) delete base.OMK_UPDATE_SIGNING_KEY;
   if (!('GITHUB_REF_TYPE' in env)) delete base.GITHUB_REF_TYPE;
   return spawnSync(process.execPath, [path.join(ROOT, 'tools/release.mjs'), ...args], { env: base, encoding: 'utf8' });
 }
@@ -90,4 +92,98 @@ test('릴리스 워크플로는 태그와 손 실행에만 돌고, 쓰는 권한
   assert.ok(release.includes("if: github.event_name == 'push' && github.ref_type == 'tag'"));
   assert.equal(yml.split('gh release create').length, 2);
   for (const [, ref] of yml.matchAll(/uses: \S+@(\S+)/g)) assert.match(ref, /^[0-9a-f]{40}$/);
+});
+
+// ── 업데이트 서명 ──
+
+const pem = (key) => key.export({ type: 'pkcs8', format: 'pem' });
+
+function released(t) {
+  const dir = temp(t);
+  for (const n of names) fs.writeFileSync(path.join(dir, n), `file ${n}`);
+  return dir;
+}
+
+test('서명하는 바이트는 앱이 보는 것과 같다', () => {
+  // crates/omk-app-core/src/signature.rs 의 시험이 같은 파일을 본다. 공개된 시험 키다.
+  const v = JSON.parse(read('crates/omk-app-core/tests/update-signature.json'));
+  const der = Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(v.seed, 'hex')]);
+  const key = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+  assert.equal(publicHex(key), v.publicKey);
+  assert.deepEqual(v.cases.map((c) => c.os), ['macos', 'windows']);
+  for (const c of v.cases) {
+    assert.equal(updateMessage(c), c.message);
+    assert.equal(sign(null, Buffer.from(c.message), key).toString('hex'), c.signature);
+  }
+});
+
+test('키마다 OS 별 파일에 서명하고, 개인 키는 어디에도 남기지 않는다', (t) => {
+  const dir = released(t);
+  const keys = [generateKeyPairSync('ed25519').privateKey, generateKeyPairSync('ed25519').privateKey];
+  const publicKeys = signFiles(dir, keys.map(pem).join(''), [publicHex(keys[1])]);
+  assert.deepEqual(publicKeys, keys.map(publicHex));
+  const text = fs.readFileSync(path.join(dir, 'SIGNATURES.json'), 'utf8');
+  const all = JSON.parse(text);
+  assert.deepEqual(Object.keys(all).sort(), [...names].sort());
+  assert.equal(all[names[0]].os, 'macos');
+  assert.equal(all[names.find((n) => n.endsWith('.exe'))].os, 'windows');
+  for (const [file, e] of Object.entries(all)) {
+    assert.equal(e.version, version);
+    assert.equal(e.size, Buffer.byteLength(`file ${file}`));
+    const message = Buffer.from(updateMessage({ ...e, file }));
+    keys.forEach((k, i) => assert.ok(verify(null, message, createPublicKey(k), Buffer.from(e.signatures[i], 'hex'))));
+  }
+  for (const k of keys) assert.ok(!text.includes(pem(k).split('\n')[1]));
+});
+
+test('키가 없으면 건너뛰되, 앱에 공개 키를 묻었으면 멈춘다', (t) => {
+  const dir = released(t);
+  const none = path.join(dir, 'SIGNATURES.json');
+  for (const secret of [undefined, '', '\n']) assert.equal(signFiles(dir, secret, []), null);
+  assert.throws(() => signFiles(dir, undefined, ['ab']), /거절한다/);
+  // 묻은 키와 다른 키로 서명하면 앱이 모두 거절한다.
+  assert.throws(() => signFiles(dir, pem(generateKeyPairSync('ed25519').privateKey), ['ab']), /묻은 공개 키에 없다/);
+  assert.ok(!fs.existsSync(none));
+});
+
+test('읽을 수 없는 키는 그 글을 찍지 않고 멈춘다', (t) => {
+  const dir = released(t);
+  const rsa = pem(generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey);
+  const good = pem(generateKeyPairSync('ed25519').privateKey);
+  const broken = good.replace('MC4C', 'AAAA');
+  for (const secret of ['s3cret-text', rsa, broken, `${good}s3cret-text`]) {
+    const r = run(['sign', dir], { OMK_UPDATE_SIGNING_KEY: secret });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /여야 한다/);
+    for (const part of ['s3cret-text', secret.split('\n')[1]]) if (part) assert.ok(!(r.stdout + r.stderr).includes(part));
+  }
+  assert.ok(!fs.existsSync(path.join(dir, 'SIGNATURES.json')));
+});
+
+test('앱에 묻은 공개 키를 읽는다', () => {
+  assert.ok(embeddedKeys().every((k) => /^[0-9a-f]{64}$/.test(k)));
+  const at = (list) => embeddedKeys(`pub const UPDATE_PUBLIC_KEYS: &[&str] = &[${list}];`);
+  assert.deepEqual(at(''), []);
+  assert.deepEqual(at('\n    // 2027 "옛 키"\n    "AB",\n    "cd",\n'), ['ab', 'cd']);
+  assert.throws(() => embeddedKeys('다른 글'));
+});
+
+test('키 발급은 공개 키만 찍고 있는 파일을 덮지 않는다', (t) => {
+  const file = path.join(temp(t), 'key.pem');
+  const r = run(['keygen', file]);
+  assert.equal(r.status, 0);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.equal(r.stdout, `${publicHex(createPrivateKey(text))}\n`);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(run(['keygen', file]).status, 1);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  assert.equal(run(['keygen']).status, 1);
+});
+
+test('개인 키는 서명 단계의 환경에만 준다', () => {
+  const yml = read('.github/workflows/release.yml');
+  assert.equal(yml.match(/secrets\./g).length, 1);
+  const step = yml.split('\n      - ').find((s) => s.includes('secrets.'));
+  assert.ok(step.includes('OMK_UPDATE_SIGNING_KEY: ${{ secrets.OMK_UPDATE_SIGNING_KEY }}'));
+  assert.ok(step.includes('run: node tools/release.mjs sign out'));
 });
