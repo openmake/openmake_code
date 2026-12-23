@@ -64,7 +64,9 @@ pub const CACHE_SUBPATHS: &[&str] = &[
     ".pnpm-store",
     "go/pkg",
 ];
-/// 읽기를 막는 비밀 경로.
+/// 읽기를 막는 비밀 경로. `.openmake/…` 셋은 브리지(CLI) 자신의 자격이다(API 키가 든 설정, 로그인 쿠키가 든 브라우저 프로필과 그 다운로드
+/// 대기 폴더). `.openmake` 를 폴더째 막지 않는다: 이 금지는 연결 폴더 재허용 줄보다 뒤라 이기므로, 홈을 연결하면 작업이 도는
+/// `~/.openmake/worktrees/<taskId>`(`WORKTREE_DIR`)까지 못 읽게 된다(TS 같음).
 pub const SECRET_SUBPATHS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -73,6 +75,9 @@ pub const SECRET_SUBPATHS: &[&str] = &[
     ".docker",
     ".config/gcloud",
     "Library/Keychains",
+    ".openmake/config.json",
+    ".openmake/browser-profile",
+    ".openmake/browser-profile-downloads",
 ];
 /// 도구 프로파일에서만 더 막는 자격 파일 — 확인 없이 뜨는 자식(폴더의 tsc 등)은 이 파일이 필요 없다(설계 D-7).
 /// exec 프로파일에는 넣지 않는다 — 승인된 `npm install`·`gh` 가 쓴다. 목록이라 빠지는 이름이 생긴다(닫는 길은 허용 목록, PR-C).
