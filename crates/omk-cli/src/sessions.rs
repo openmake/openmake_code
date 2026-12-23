@@ -150,7 +150,8 @@ impl Store {
         private_dir(&self.dir)?;
         let path = self.file(id);
         let mut o = OpenOptions::new();
-        o.append(true).create_new(true);
+        // 읽기도 연다 — Windows 는 덧붙이기 권한만 있는 핸들을 잠그지 못한다(Access is denied).
+        o.read(true).append(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let f = o
@@ -267,7 +268,7 @@ impl Store {
         }
         // 링크이거나 남의 것이면 열지 않고 그 이름만 지운다.
         if look(&path).is_ok()
-            && let Ok(f) = OpenOptions::new().append(true).open(&path)
+            && let Ok(f) = OpenOptions::new().read(true).append(true).open(&path)
         {
             drop(lock(f)?);
         }
