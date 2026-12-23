@@ -52,6 +52,20 @@ pub fn is_plain_remote_http(address: &str) -> bool {
     })
 }
 
+/// 암호화 없는 원격 서버 주소를 거절하는 문구(연결·CLI, TS `PLAIN_REMOTE_REFUSED_ERROR`).
+pub const PLAIN_REMOTE_REFUSED_ERROR: &str = "서버 주소가 암호화되지 않은 http:// 입니다 — 인증 정보와 파일 내용이 그대로 드러나 연결하지 않습니다. https:// 주소를 쓰세요";
+
+/// 브리지가 붙을 주소가 암호화 없이 이 PC 밖으로 나가는가 — `ws://` 로 적은 주소도 `http://` 와 같게 본다.
+pub fn is_plain_remote_bridge(server_url: &str) -> bool {
+    let url = js_string::trim(server_url);
+    match url.get(..2) {
+        Some(p) if p.eq_ignore_ascii_case("ws") => {
+            is_plain_remote_http(&format!("http{}", &url[2..]))
+        }
+        _ => is_plain_remote_http(url),
+    }
+}
+
 pub fn invalid_address(address: &str) -> String {
     format!("서버 주소가 올바르지 않습니다: {address}")
 }

@@ -55,6 +55,9 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 
 오류는 표준 오류에 내고 1 로 끝난다. 모르는 옵션은 목표 글의 일부다.
 
+서버 주소가 `http://` 이고 이 PC(`localhost`·`127.0.0.1`·`[::1]`)가 아니면 로그인·조회·연결을 모두 거절한다(API key 가 그대로 드러난다). 믿을 수 있는
+망이면 명령마다 `--insecure-http` 를 붙이거나 `OMK_INSECURE_HTTP=1` 을 켠다.
+
 ## 설정 파일
 
 - `~/.openmake/config.json`(Windows `%USERPROFILE%\.openmake\config.json`) — `serverUrl`·`apiKey`, 권한 0600. Node 판에서 로그인했으면 그대로 쓴다.

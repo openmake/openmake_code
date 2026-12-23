@@ -466,6 +466,7 @@ impl Pc {
             "OMK_BRIDGE_BROWSER",
             "OMK_BRIDGE_CHROME",
             "OMK_BRIDGE_SANDBOX",
+            "OMK_INSECURE_HTTP",
         ] {
             c.env_remove(k);
         }

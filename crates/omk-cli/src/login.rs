@@ -20,9 +20,6 @@ pub(crate) async fn login(ctx: &Context, tty: &Tty) -> Result<u8, Stop> {
     let Some(url) = term.ask(&format!("서버 URL [{old_url}]: ")).await else {
         return Ok(0);
     };
-    let Some(key) = term.ask("API key (omk_live_...): ").await else {
-        return Ok(0);
-    };
     let pick = |typed: String, old: &str| {
         if typed.is_empty() {
             old.to_owned()
@@ -33,6 +30,10 @@ pub(crate) async fn login(ctx: &Context, tty: &Tty) -> Result<u8, Stop> {
     let url = match pick(url, old_url) {
         u if u.is_empty() => DEFAULT_SERVER_URL.to_owned(),
         u => u,
+    };
+    ctx.refuse_insecure_http(&url)?; // 키를 묻기 전에
+    let Some(key) = term.ask("API key (omk_live_...): ").await else {
+        return Ok(0);
     };
     let api_key = pick(key, old_key);
     if !api_key.starts_with(KEY_PREFIX) {

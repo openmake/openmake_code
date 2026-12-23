@@ -86,6 +86,7 @@ impl CliBridge {
             Arc::new(connector),
         );
         o.host_id = Some(host_id);
+        o.allow_insecure_http = ctx.insecure_http;
         let registration = Arc::new(Registration::default());
         let quiet = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(Notify::new());
