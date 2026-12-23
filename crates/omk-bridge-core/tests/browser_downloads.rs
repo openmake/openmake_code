@@ -58,7 +58,7 @@ async fn run_with<F: std::future::Future<Output = ()>>(
 #[test]
 fn configure_allow_and_name_or_deny() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let calls = Calls::default();
         lab.browser.run(&wait_spec(), &opts("A", Some(place_fn(&calls, |_, _| Ok("x".into()))))).await;
         lab.browser.run(&wait_spec(), &opts("A", None)).await;
@@ -78,7 +78,7 @@ fn configure_allow_and_name_or_deny() {
 #[test]
 fn page_channel_saved_once_without_url() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let calls = Calls::default();
         let place = place_fn(&calls, |n, _| Ok(format!("saved-{n}")));
         let r = run_with(&lab, "A", "session-target-1", Some(place), || async {
@@ -117,7 +117,7 @@ fn page_channel_saved_once_without_url() {
 #[test]
 fn browser_channel_attributed_by_frame() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let calls = Calls::default();
         let place = place_fn(&calls, |_, _| Ok("report.txt".into()));
         let r = run_with(&lab, "A", "session-target-1", Some(place), || async {
@@ -146,7 +146,7 @@ fn browser_channel_attributed_by_frame() {
 #[test]
 fn same_guid_on_both_channels_moved_once() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let calls = Calls::default();
         let place = place_fn(&calls, |_, _| Ok("report.txt".into()));
         let r = run_with(&lab, "A", "session-target-1", Some(place), || async {
@@ -195,7 +195,7 @@ fn same_guid_on_both_channels_moved_once() {
 #[test]
 fn session_id_wins_when_two_tasks_run() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let calls = Calls::default();
         let place = place_fn(&calls, |_, _| Ok("f.txt".into()));
         lab.gates.hold("session-target-1");
@@ -241,7 +241,7 @@ fn session_id_wins_when_two_tasks_run() {
 #[test]
 fn completed_after_the_call_uses_the_first_place_and_reports_next_time() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let (first, second) = (Calls::default(), Calls::default());
         let r1 = run_with(
             &lab,
@@ -287,7 +287,7 @@ fn completed_after_the_call_uses_the_first_place_and_reports_next_time() {
 #[test]
 fn canceled_and_rejected_keep_ok() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let calls = Calls::default();
         let place = place_fn(&calls, |n, staged| {
             std::fs::remove_file(staged).unwrap();
@@ -317,7 +317,7 @@ fn canceled_and_rejected_keep_ok() {
 #[test]
 fn no_download_no_field_no_wait() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let calls = Calls::default();
         let t0 = Instant::now();
         let r = lab
@@ -335,17 +335,13 @@ fn no_download_no_field_no_wait() {
 }
 
 #[test]
-fn staging_cleared_only_when_launching() {
+fn staging_cleared_when_launching() {
     paused().block_on(async {
-        let mut lab = Lab::new(false);
+        let lab = Lab::new();
         lab.stage("left");
         let calls = Calls::default();
-        let place = || Some(place_fn(&calls, |_, _| Ok("x".into())));
-        lab.browser.run(&wait_spec(), &opts("A", place())).await;
-        assert_eq!(lab.staged(), ["left"]);
-        lab.browser.dispose().await;
-        lab.reopen(true);
-        lab.browser.run(&wait_spec(), &opts("A", place())).await;
+        let place = Some(place_fn(&calls, |_, _| Ok("x".into())));
+        lab.browser.run(&wait_spec(), &opts("A", place)).await;
         assert_eq!(lab.host.launch_count(), 1);
         assert!(lab.staged().is_empty());
         lab.browser.dispose().await;
@@ -355,7 +351,7 @@ fn staging_cleared_only_when_launching() {
 #[test]
 fn in_progress_reported_once_is_not_awaited_again() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let calls = Calls::default();
         let place = || Some(place_fn(&calls, |_, _| Ok("x".into())));
         let r1 = run_with(&lab, "A", "session-target-1", place(), || async {
@@ -382,7 +378,7 @@ fn in_progress_reported_once_is_not_awaited_again() {
 #[test]
 fn reconnect_abandons_in_progress_once() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let calls = Calls::default();
         let place = || Some(place_fn(&calls, |_, _| Ok("x".into())));
         let r1 = run_with(&lab, "A", "session-target-1", place(), || async {
@@ -401,7 +397,7 @@ fn reconnect_abandons_in_progress_once() {
         lab.server().close();
         tick().await;
         let r2 = lab.browser.run(&wait_spec(), &opts("A", place())).await;
-        assert_eq!(lab.host.servers.lock().unwrap().len(), 2, "다시 붙었다");
+        assert_eq!(lab.host.servers.lock().unwrap().len(), 2, "다시 띄웠다");
         assert_eq!(
             downloads(&r2).unwrap(),
             r#"{"name":"big.bin","state":"failed","error":"브라우저 연결이 끊겨 받지 못했습니다"}"#
@@ -416,7 +412,7 @@ fn reconnect_abandons_in_progress_once() {
 #[test]
 fn close_task_then_completion_still_moves_without_report() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let saved = Calls::default();
         let mover = place_fn(&saved, |n, staged| {
             std::fs::remove_file(staged).unwrap();
@@ -464,7 +460,7 @@ fn close_task_then_completion_still_moves_without_report() {
 #[test]
 fn no_place_at_begin_is_failed_and_deleted() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         lab.stage("seed");
         std::fs::remove_file(format!("{}/seed", lab.staging)).unwrap();
         let r = run_with(&lab, "A", "session-target-1", None, || async {
@@ -495,7 +491,7 @@ fn no_place_at_begin_is_failed_and_deleted() {
 #[test]
 fn goto_ending_in_download_is_ok() {
     paused().block_on(async {
-        let lab = Lab::with_navigate(false, json!({"errorText": "net::ERR_ABORTED", "isDownload": true}));
+        let lab = Lab::with_navigate(json!({"errorText": "net::ERR_ABORTED", "isDownload": true}));
         let calls = Calls::default();
         let spec = omk_bridge_core::browser::run::BrowserSpec {
             actions: Some(json!([{"type": "goto", "url": "http://127.0.0.1:9/dl"}])),
@@ -514,7 +510,7 @@ fn goto_ending_in_download_is_ok() {
 #[test]
 fn aborted_without_download_fails_the_goto() {
     paused().block_on(async {
-        let lab = Lab::with_navigate(false, json!({"errorText": "net::ERR_ABORTED"}));
+        let lab = Lab::with_navigate(json!({"errorText": "net::ERR_ABORTED"}));
         let calls = Calls::default();
         let spec = omk_bridge_core::browser::run::BrowserSpec {
             actions: Some(json!([{"type": "goto", "url": "http://127.0.0.1:9/dl"}])),

@@ -10,21 +10,19 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use omk_bridge_core::browser::cdp::{
-    self, CDP_CLOSED_ERROR, CDP_CONNECT_TIMEOUT_ERROR, CDP_DISCONNECTED_ERROR, CDP_NOT_OPEN_ERROR,
+    self, CDP_CLOSED_ERROR, CDP_DISCONNECTED_ERROR, CDP_NOT_OPEN_ERROR, CDP_TOO_BIG_ERROR,
     CdpClient,
 };
 use serde_json::{Value, json};
 use support::browser::{
-    DUPLEX_BUF, FakeHost, Out, Responder, Sent, Server, empty_replies, pair, paused, serve,
+    DUPLEX_BUF, Out, Responder, Sent, Server, empty_replies, pair, paused, serve,
 };
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::time::Instant;
 
-const URL: &str = "ws://127.0.0.1:1/devtools/browser/x";
-
-async fn client(responder: Responder) -> (CdpClient, cdp::Events, Server) {
+fn client(responder: Responder) -> (CdpClient, cdp::Events, Server) {
     let (io, server) = pair(responder);
-    let (c, ev) = CdpClient::handshake(io, URL).await.unwrap();
+    let (c, ev) = CdpClient::new(io);
     (c, ev, server)
 }
 
@@ -47,7 +45,7 @@ fn replies_pair_with_their_own_request() {
                 vec![]
             }
         });
-        let (c, _ev, server) = client(r).await;
+        let (c, _ev, server) = client(r);
         let a = c.send("A.one", json!({"x": 1}), Some("S1"));
         let b = c.send("B.two", json!({}), None);
         let (ra, rb) = futures_util::future::join(a, b).await;
@@ -84,7 +82,7 @@ fn error_replies_and_missing_result() {
             }
             .to_string())]
         });
-        let (c, _ev, _s) = client(r).await;
+        let (c, _ev, _s) = client(r);
         assert_eq!(c.send("E.msg", json!({}), None).await.unwrap_err(), "'E.msg' wasn't found");
         assert_eq!(c.send("E.nomsg", json!({}), None).await.unwrap_err(), "CDP 오류");
         assert_eq!(c.send("E.num", json!({}), None).await.unwrap_err(), "7");
@@ -97,7 +95,7 @@ fn error_replies_and_missing_result() {
 #[test]
 fn timeout_then_late_reply_is_ignored() {
     paused().block_on(async {
-        let (c, _ev, server) = client(silent()).await;
+        let (c, _ev, server) = client(silent());
         let t0 = Instant::now();
         let err = c.send("Page.navigate", json!({}), None).await.unwrap_err();
         assert_eq!(err, "브라우저 응답 시간 초과 (Page.navigate)");
@@ -118,7 +116,7 @@ fn timeout_then_late_reply_is_ignored() {
 #[test]
 fn peer_close_fails_pending_then_send_is_refused() {
     paused().block_on(async {
-        let (c, _ev, server) = client(silent()).await;
+        let (c, _ev, server) = client(silent());
         let pending = c.send("A.b", json!({}), None);
         let closer = async {
             server.log.until("받음", |s| s.len() == 1).await;
@@ -170,7 +168,7 @@ impl AsyncWrite for HalfBroken {
 }
 
 /// 쓰기 끝만 깨져도(읽기는 살아 있음) 연결은 닫힌 것으로 본다 — 기다리던 명령은 끊김으로 끝나고 `is_open` 은 거짓
-/// (TS `ws.readyState` 와 같은 뜻 — `connect()` 가 죽은 클라이언트를 돌려주지 않고 다시 붙는다).
+/// (`connect()` 가 죽은 클라이언트를 돌려주지 않고 새로 띄운다).
 #[test]
 fn broken_write_end_closes_the_client() {
     paused().block_on(async {
@@ -181,7 +179,7 @@ fn broken_write_end_closes_the_client() {
             inner: a,
             broken: broken.clone(),
         };
-        let (c, _ev) = CdpClient::handshake(Box::new(io), URL).await.unwrap();
+        let (c, _ev) = CdpClient::new(Box::new(io));
         assert!(c.is_open());
         broken.store(true, Ordering::SeqCst);
         let t0 = Instant::now();
@@ -201,7 +199,7 @@ fn broken_write_end_closes_the_client() {
 #[test]
 fn close_fails_pending_with_its_own_message() {
     paused().block_on(async {
-        let (c, _ev, server) = client(silent()).await;
+        let (c, _ev, server) = client(silent());
         let pending = c.send("A.b", json!({}), None);
         let closer = async {
             server.log.until("받음", |s| s.len() == 1).await;
@@ -221,7 +219,7 @@ fn close_fails_pending_with_its_own_message() {
 #[test]
 fn events_arrive_in_order_and_junk_is_ignored() {
     paused().block_on(async {
-        let (_c, mut ev, server) = client(silent()).await;
+        let (_c, mut ev, server) = client(silent());
         server.emit("Page.downloadWillBegin", json!({"guid": "g1"}), Some("S1"));
         server.raw("not json");
         server.raw(&json!({"method": 5, "params": {}}).to_string());
@@ -275,7 +273,7 @@ fn wait_for_registered_before_send_sees_event_before_reply() {
                 Out::Reply(json!({"loaderId": "l1", "id": s.id})),
             ]
         });
-        let (c, _ev, _server) = client(r).await;
+        let (c, _ev, _server) = client(r);
         let loaded = c.wait_for(
             "Page.domContentEventFired",
             |_p, sid| sid == Some("S1"),
@@ -300,14 +298,14 @@ fn wait_for_registered_before_send_sees_event_before_reply() {
     });
 }
 
-/// tungstenite 기본 한도(프레임 16MiB)를 넘는 답 — 전체 화면 스크린샷 규모(단계 0 실측 63MB). 한도는 Node `ws` 와 같은 100MiB.
+/// 전체 화면 스크린샷 규모의 답(단계 0 실측 63MB) — 한도는 100MiB.
 #[test]
 fn big_frame_under_100mib() {
     paused().block_on(async {
         let big = "A".repeat(20 * 1024 * 1024);
         let reply = json!({"id": 1, "result": {"data": big}}).to_string();
         let r: Responder = Arc::new(move |_| vec![Out::Raw(reply.clone())]);
-        let (c, _ev, _s) = client(r).await;
+        let (c, _ev, _s) = client(r);
         let v = c
             .send("Page.captureScreenshot", json!({}), None)
             .await
@@ -326,7 +324,7 @@ fn lone_surrogates_become_replacement() {
                 s.id
             ))]
         });
-        let (c, _ev, _s) = client(r).await;
+        let (c, _ev, _s) = client(r);
         let v = c.send("Runtime.evaluate", json!({}), None).await.unwrap();
         assert_eq!(
             v,
@@ -341,7 +339,7 @@ fn blocked_writes_do_not_stop_reads_or_timeouts() {
     paused().block_on(async {
         let (a, b) = tokio::io::duplex(support::browser::DUPLEX_BUF);
         let server = serve(b, empty_replies(), true);
-        let (c, mut ev) = CdpClient::handshake(Box::new(a), URL).await.unwrap();
+        let (c, mut ev) = CdpClient::new(Box::new(a));
         let blob = Value::String("B".repeat(1024 * 1024));
         let t0 = Instant::now();
         let first = c.send("Big.one", json!({"blob": blob}), None);
@@ -360,70 +358,65 @@ fn blocked_writes_do_not_stop_reads_or_timeouts() {
     });
 }
 
+/// 명령은 NUL 로 끝맺고, 글자 중간에서 잘리거나 한 조각에 여럿이 와도 순서대로 읽는다(TS 같은 이름).
 #[test]
-fn endpoint_only_loopback_ws() {
-    let ok = [
-        ("ws://127.0.0.1:1234/devtools/browser/x", 1234),
-        ("ws://127.0.0.1:0080/p", 80),
-    ];
-    for (u, port) in ok {
-        assert_eq!(cdp::endpoint_port(u), Some(port), "{u}");
-    }
-    for u in [
-        "ws://localhost:1234/x",
-        "ws://127.0.0.2:1234/x",
-        "ws://[::1]:1234/x",
-        "wss://127.0.0.1:1234/x",
-        "http://127.0.0.1:1234/x",
-        "ws://127.0.0.1:1234",
-        "ws://127.0.0.1/x",
-        "ws://127.0.0.1:99999/x",
-        "ws://127.0.0.1:12a/x",
-        "ws://a@127.0.0.1:1234/x",
-        "ws://127.0.0.1:1234@example.com/x",
-        " ws://127.0.0.1:1234/x",
-    ] {
-        assert_eq!(cdp::endpoint_port(u), None, "{u}");
-    }
+fn messages_are_framed_by_nul_across_chunks() {
+    paused().block_on(async {
+        let (a, mut peer) = tokio::io::duplex(DUPLEX_BUF);
+        let (c, mut ev) = CdpClient::new(Box::new(a));
+        let first = c.send("A.one", json!({"t": "가"}), Some("S1"));
+        let second = c.send("A.two", json!({}), None);
+        let chrome = async {
+            let want = "{\"id\":1,\"method\":\"A.one\",\"params\":{\"t\":\"가\"},\"sessionId\":\"S1\"}\0{\"id\":2,\"method\":\"A.two\",\"params\":{}}\0";
+            let mut got = vec![0; want.len()];
+            peer.read_exact(&mut got).await.unwrap();
+            assert_eq!(String::from_utf8(got).unwrap(), want);
+            let wire = "{\"id\":1,\"result\":{\"v\":\"한글\"}}\0{\"method\":\"E.x\",\"params\":{\"n\":1},\"sessionId\":\"S1\"}\0{\"id\":2,\"error\":{\"message\":\"안 됨\"}}\0";
+            let cut = wire.find('글').unwrap() + 1; // '글' 의 첫 바이트 뒤
+            peer.write_all(&wire.as_bytes()[..cut]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            peer.write_all(&wire.as_bytes()[cut..]).await.unwrap();
+        };
+        let (r1, r2, ()) = futures_util::future::join3(first, second, chrome).await;
+        assert_eq!(r1.unwrap(), json!({"v": "한글"}));
+        assert_eq!(r2.unwrap_err(), "안 됨");
+        let e = ev.recv().await.unwrap();
+        assert_eq!((e.params, e.session_id.as_deref()), (json!({"n": 1}), Some("S1")));
+    });
 }
 
+/// 닫으면 두 파이프를 끊는다 — Chrome 은 읽을 것이 끝나 스스로 끝난다.
 #[test]
-fn connect_uses_port_only_and_times_out() {
+fn close_hangs_up_the_pipes() {
     paused().block_on(async {
-        let host = FakeHost::attached(empty_replies());
-        let (c, _ev) = CdpClient::connect(
-            host.as_ref(),
-            "ws://127.0.0.1:4321/devtools/browser/q",
-            2000,
-        )
-        .await
-        .unwrap();
-        assert!(c.is_open());
-        assert_eq!(*host.connects.lock().unwrap(), [4321]);
-        // 루프백 꼴이 아니면 접속하지 않는다
-        let err = CdpClient::connect(host.as_ref(), "ws://example.com:1/x", 2000)
-            .await
-            .err()
-            .unwrap();
-        assert!(err.contains("ws://example.com:1/x"), "{err}");
-        assert_eq!(host.connects.lock().unwrap().len(), 1);
-        // 접속 거절
-        *host.refuse.lock().unwrap() = 1;
-        let err = CdpClient::connect(host.as_ref(), URL, 2000)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(err, "connect ECONNREFUSED 127.0.0.1:1");
-        // 끝나지 않는 접속 → 시간 초과
-        *host.hang.lock().unwrap() = true;
-        let t0 = Instant::now();
-        let err = CdpClient::connect(host.as_ref(), URL, 2000)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(
-            (err.as_str(), t0.elapsed()),
-            (CDP_CONNECT_TIMEOUT_ERROR, Duration::from_millis(2000))
-        );
+        let (a, mut peer) = tokio::io::duplex(DUPLEX_BUF);
+        let (c, _ev) = CdpClient::new(Box::new(a));
+        c.close();
+        let read = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0; 8])).await;
+        assert_eq!(read.expect("끊기지 않았다").unwrap(), 0);
+        assert!(peer.write_all(b"x").await.is_err());
+    });
+}
+
+/// 끝(NUL)이 오지 않는 메시지가 한도를 넘으면 연결을 끊는다 — 메모리를 끝없이 쓰지 않게.
+#[test]
+fn endless_message_hangs_up() {
+    paused().block_on(async {
+        let (a, mut peer) = tokio::io::duplex(DUPLEX_BUF);
+        let (c, _ev) = CdpClient::new(Box::new(a));
+        let pending = c.send("A.one", json!({}), None);
+        let chrome = async {
+            let part = vec![b'x'; 1024 * 1024];
+            let mut sent = 0;
+            while peer.write_all(&part).await.is_ok() {
+                sent += 1;
+                assert!(sent < 110, "한도가 없다");
+            }
+            sent
+        };
+        let (r, sent) = futures_util::future::join(pending, chrome).await;
+        assert_eq!(r.unwrap_err(), CDP_TOO_BIG_ERROR);
+        assert!(sent >= 99, "{sent}MiB 만에 끊었다");
+        assert!(!c.is_open());
     });
 }

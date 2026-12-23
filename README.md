@@ -133,18 +133,20 @@ git-lfs 같은 필터와 줄 끝 변환도 끄고, 끌 수 없는 git(2.41 미�
 ## 로컬 브라우저 (PR-1.6b)
 
 - **얹기**: `BridgeCore::with_browser_profile(프로필 폴더, BrowserEnv::from_env(lookup, platform, home))` — Chrome 을 찾았을 때만 브라우저를 쥔다
-  (TS 생성자와 같은 조건). 프로필마다 `LocalBrowser` 하나(프로세스 전역 표)라 여러 연결 폴더의 코어가 같은 브라우저를 쓴다. 코어는 환경을 읽지 않는다 —
+  (TS 생성자와 같은 조건). Windows 에서는 쥐지 않는다 — 아래 "디버깅 연결". 프로필마다 `LocalBrowser` 하나(프로세스 전역 표)라 여러 연결 폴더의 코어가 같은 브라우저를 쓴다. 코어는 환경을 읽지 않는다 —
   호스트가 `OMK_BRIDGE_CHROME`·`OMK_BRIDGE_BROWSER_HEADLESS`·`OMK_BRIDGE_BROWSER_TIMEOUT_MS`·`OMK_BRIDGE_BROWSER_EXTRACT_READY_MS`·
   `OMK_BRIDGE_BROWSER_DOWNLOAD_WAIT_MS`·`OMK_BRIDGE_UPLOAD_MAX_FILE_BYTES` 와 플랫폼·홈을 넘긴다.
 - **호스트가 잇는 것**(PR-1.7, `omk-helper`): 제어권 넘기기·돌려주기 = 모든 루트에 `set_browser_user_control(on)` + 연결의 `notify_browser_control(on)`,
   중지 = `stop_browser()`. 연결은 `bridge_ready` 마다 지금 제어권을 다시 알린다(브라우저 있는 코어만). 헬퍼는 끝날 때 루트를 모두 해제한 **뒤**
-  `BridgeCore::dispose_browser()` 를 부른다 — 인스턴스 표가 `static` 이라 프로세스 종료 때 `Drop` 이 돌지 않는다. SIGKILL·패닉으로 죽으면 Chrome 이
-  남아 다음 기동이 주소 파일로 거기에 붙는다(TS 와 같다). 정리는 먼저 "정리됨" 표식을 세운다 — 띄우는 중인 연결 시도는 끊겨(띄우던 자식은
+  `BridgeCore::dispose_browser()` 를 부른다 — 인스턴스 표가 `static` 이라 프로세스 종료 때 `Drop` 이 돌지 않는다. SIGKILL·패닉으로 죽으면
+  디버깅 파이프가 닫혀 Chrome 이 스스로 끝난다(TS 와 같다). 정리는 먼저 "정리됨" 표식을 세운다 — 띄우는 중인 연결 시도는 끊겨(띄우던 자식은
   `kill_on_drop`) 1초 상한까지 그 끝을 기다리고, 이후 그 인스턴스로 온 요청은 Chrome 을 띄우지 않고 `BROWSER_DISPOSED_ERROR` 다(TS 코어도 같다).
-- **런타임**: tokio 하나(`net` 기능 추가). CDP 는 `tokio-tungstenite` 위 최소 클라이언트(읽기·쓰기 태스크, 보내기는 소켓 쓰기를 기다리지 않는다)이고
-  `127.0.0.1` 로만 붙는다. 확인창·다운로드 이벤트는 연결마다 태스크 하나가 실행 줄기와 따로 처리한다. 공유 상태는 `std::sync::Mutex` 를 짧게만 쥔다.
-- **종료**: 띄운 Chrome 에만 `Browser.close`(1초까지) → 종료 5초 대기 → 남아 있으면 SIGKILL(workspace 가 `unsafe` 를 금지해 SIGTERM 을 보낼 안전한 API 가 없다).
-  붙기만 한 Chrome 은 끄지 않는다.
+- **디버깅 연결**: `--remote-debugging-pipe` — 이 프로세스만 쥔 파이프(Chrome 의 fd 3·4)로 NUL 로 끊은 JSON 을 주고받는다. 포트를 열지 않는다: 루프백
+  포트에는 인증이 없어, 허용한 셸 명령이 붙어 로그인 쿠키를 읽을 수 있었다(2026-12-24 보안 점검 F-1). `unsafe` 없이 fd 를 넘기려고 `/bin/sh` 가 표준
+  입출력을 3·4 로 옮긴 뒤 `exec` 로 Chrome 이 된다. Windows 에는 그런 길이 없어 포트를 여는 대신 브라우저 능력을 알리지 않는다.
+- **런타임**: tokio 하나. CDP 는 최소 클라이언트(읽기·쓰기 태스크, 보내기는 파이프 쓰기를 기다리지 않는다)다. 확인창·다운로드 이벤트는 연결마다 태스크 하나가 실행 줄기와 따로 처리한다. 공유 상태는 `std::sync::Mutex` 를 짧게만 쥔다.
+- **종료**: `Browser.close`(1초까지) → 종료 5초 대기 → 남아 있으면 SIGKILL(workspace 가 `unsafe` 를 금지해 SIGTERM 을 보낼 안전한 API 가 없다).
+  연결만 끊기고 Chrome 이 남았으면 같은 순서로 끄고 새로 띄운다.
 - **업로드 확인**: 파일 검사를 통과하면 exec 와 같은 확인 창에 사이트와 실제 경로를 보이고 묻는다(일괄 승인은 쓰지 않는다). 창의 제목은 `ConfirmRequest.kind` 로 정한다.
 - **저장**: 스크린샷·다운로드·업로드 파일 검사는 write 와 같은 가드(`safe_from` + `assert_git_path_allowed`)로 코어의 FS 관문 안에서 돈다 — 막힌 볼륨에서는
   `… 시간 초과` 로 끝난다(TS 는 시간 제한 없음).

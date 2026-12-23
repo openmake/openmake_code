@@ -1,5 +1,5 @@
 //! 실제 Chrome 종료 정리(D-103, **로컬 전용**) — 헬퍼가 띄운 전용 프로필 Chrome 은 stdin 끝·`quit`·SIGTERM 어느 계기로 끝나도
-//! exit 0 뒤 7초 안에 없다. 붙기만 한 Chrome(테스트가 먼저 띄운 것)은 헬퍼가 끝나도 남는다.
+//! exit 0 뒤 7초 안에 없다. 헬퍼가 갑자기 죽어도(SIGKILL) 파이프가 닫혀 스스로 끝난다(보안 점검 F-1).
 //! 임시 `HOME` 의 프로필만 쓴다(장비의 지원 폴더를 건드리지 않는다). `--test-threads=1` 로, 다른 Chrome 시험과 겹치지 않게.
 //! 헬퍼는 `RUST_LOG=trace` 로 띄우고 끝난 뒤 stderr 가 비어 있는지 본다. 실패해도 그 프로필의 Chrome 은 정리 가드가 끈다.
 //! SKIP(local-browser): `CI=true`·Chrome 없음·GUI 로그인 세션 없음(`/dev/console` 의 소유자가 이 사용자가 아님 — 로그인 창
@@ -11,10 +11,10 @@
 mod support;
 
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-use omk_bridge_core::browser::chrome::{find_chrome, launch_args};
+use omk_bridge_core::browser::chrome::find_chrome;
 use omk_bridge_core::browser::host::BrowserEnv;
 use serde_json::json;
 use support::flow::started;
@@ -182,59 +182,18 @@ fn launched_chrome_closes_on_sigterm() {
     launched_chrome_is_gone_after("term");
 }
 
-/// ④ 붙기만 한 Chrome — 테스트가 같은 프로필로 먼저 띄운 Chrome 에 헬퍼가 주소 파일로 붙고, 헬퍼가 끝나도 Chrome 은 남는다.
+/// ④ 헬퍼가 정리하지 못하고 죽어도 Chrome 은 남지 않는다 — 디버깅 파이프가 닫히면 스스로 끝난다.
 #[test]
-fn attached_chrome_survives_helper_exit() {
+fn launched_chrome_ends_when_the_helper_is_killed() {
     skip_if_needed!();
     let server = Server::start();
-    let home = support::TmpDir::new();
-    let profile = profile_of(home.path());
-    std::fs::create_dir_all(&profile).unwrap();
-    // 앞쪽 단언이 실패해도 테스트가 띄운 Chrome 을 끈다(같은 프로필 — 리뷰 r1 L-4)
-    let _guard = KillProfileChrome(profile.clone());
-    let mut own: Child = Command::new(chrome().unwrap())
-        .args(launch_args(&profile, true))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let port_file = Path::new(&profile).join("DevToolsActivePort");
-    let end = Instant::now() + Duration::from_secs(15);
-    while !port_file.exists() {
-        assert!(
-            Instant::now() < end,
-            "Chrome 디버깅 포트 파일이 생기지 않았다"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let mut c = support::child::command(&home, &["--server", &server.url()]);
-    for (k, v) in ENV {
-        c.env(k, v);
-    }
-    let mut h = support::child::Helper::start(c, home);
-    let root = h.home.dir("attached-root");
-    h.auth_connect(support::flow::KEY, &root);
-    server.until("hello", |s| !s.hellos.is_empty());
-    let dev = server.hellos()[0].frame["deviceId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    h.wait_ev("connected", |e| e["code"] == "connected");
-    let r = server.exec(
-        &dev,
-        json!({"kind": "browser", "actions": [{"type": "wait", "ms": 0}]}),
-    );
-    assert_eq!(r["ok"], true, "{r}");
-    h.send(&json!({"cmd": "quit"}));
-    assert_eq!(h.wait_exit(Duration::from_secs(10)).code(), Some(0));
-    assert_stderr_empty(&h);
-    std::thread::sleep(Duration::from_secs(1));
-    let alive = own.try_wait().unwrap().is_none();
-    let _ = own.kill();
-    let _ = own.wait();
-    assert!(alive, "붙기만 한 Chrome 은 헬퍼 종료 뒤에도 산다");
+    let (mut h, profile, _guard) = browse_once(&server);
+    assert!(!chrome_pids(&profile).is_empty());
+    h.signal("KILL");
+    h.wait_exit(Duration::from_secs(10));
     assert!(
         wait_gone(&profile, GONE_WITHIN),
-        "테스트가 끈 Chrome 이 남았다"
+        "Chrome 이 남았다 {:?}",
+        chrome_pids(&profile)
     );
 }

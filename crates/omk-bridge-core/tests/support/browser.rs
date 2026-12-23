@@ -6,16 +6,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use omk_bridge_core::browser::cdp::CdpClient;
 use omk_bridge_core::browser::host::{BoxIo, BrowserEnv, BrowserHost, HostFut, Launched};
 use serde_json::{Map, Value, json};
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{Notify, mpsc};
-use tokio_tungstenite::tungstenite::Message;
 
 /// 기다림 한도(멈춘 시계 기준).
 const WAIT_LIMIT: Duration = Duration::from_secs(3600);
-/// duplex 버퍼 — 실제 소켓 버퍼 규모.
+/// duplex 버퍼 — 실제 파이프보다 넉넉한 규모.
 pub const DUPLEX_BUF: usize = 256 * 1024;
 
 /// 서버가 받은 명령 하나.
@@ -90,24 +89,23 @@ impl Log {
 
 /// 가짜 서버 하나(연결 하나).
 pub struct Server {
-    push: mpsc::UnboundedSender<Message>,
+    /// 보낼 메시지 — 없음(`None`)은 끊기
+    push: mpsc::UnboundedSender<Option<String>>,
     pub log: Arc<Log>,
 }
 
 impl Server {
     pub fn emit(&self, method: &str, params: Value, session: Option<&str>) {
-        let _ = self
-            .push
-            .send(Message::text(event_text(method, params, session)));
+        let _ = self.push.send(Some(event_text(method, params, session)));
     }
 
     pub fn raw(&self, text: &str) {
-        let _ = self.push.send(Message::text(text.to_owned()));
+        let _ = self.push.send(Some(text.to_owned()));
     }
 
-    /// 닫힘 프레임을 보낸다(상대가 끊은 연결).
+    /// 보내는 끝을 닫는다(상대가 끊은 연결).
     pub fn close(&self) {
-        let _ = self.push.send(Message::Close(None));
+        let _ = self.push.send(None);
     }
 }
 
@@ -146,36 +144,36 @@ fn parse_sent(text: &str) -> Sent {
     }
 }
 
-/// 가짜 서버를 띄운다 — `stalled` 면 핸드셰이크 뒤 읽지 않는다(보내기가 막힌 상대).
+/// 가짜 서버를 띄운다 — `stalled` 면 읽지 않는다(보내기가 막힌 상대).
 pub fn serve(io: DuplexStream, responder: Responder, stalled: bool) -> Server {
-    let (push, mut rx) = mpsc::unbounded_channel::<Message>();
+    let (push, mut rx) = mpsc::unbounded_channel::<Option<String>>();
     let log = Arc::new(Log::default());
     let server = Server {
         push: push.clone(),
         log: log.clone(),
     };
+    let (rd, mut wr) = tokio::io::split(io);
     tokio::spawn(async move {
-        let Ok(ws) = tokio_tungstenite::accept_async(io).await else {
-            return;
-        };
-        let (mut wr, mut rd) = ws.split();
-        tokio::spawn(async move {
-            while let Some(m) = rx.recv().await {
-                let close = matches!(m, Message::Close(_));
-                if wr.send(m).await.is_err() || close {
-                    break;
-                }
+        while let Some(Some(m)) = rx.recv().await {
+            if wr.write_all(format!("{m}\0").as_bytes()).await.is_err() {
+                return;
             }
-        });
+        }
+        let _ = wr.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let mut rd = BufReader::new(rd);
         if stalled {
-            // 읽지 않고 붙들고만 있는다 — 소켓이 닫히지 않게 끝까지 쥔다
+            // 읽지 않고 붙들고만 있는다 — 파이프가 닫히지 않게 끝까지 쥔다
             std::future::pending::<()>().await;
         }
-        while let Some(Ok(m)) = rd.next().await {
-            let Message::Text(t) = m else { continue };
-            let sent = parse_sent(&t);
+        let mut raw = Vec::new();
+        while rd.read_until(0, &mut raw).await.is_ok_and(|n| n > 0) {
+            assert_eq!(raw.pop(), Some(0), "명령은 NUL 로 끝난다");
+            let sent = parse_sent(std::str::from_utf8(&raw).unwrap());
+            raw.clear();
             for out in responder(&sent) {
-                let _ = push.send(Message::text(out_text(&sent, out)));
+                let _ = push.send(Some(out_text(&sent, out)));
             }
             log.push(sent);
         }
@@ -222,53 +220,35 @@ pub fn browser_replies(navigate: Value) -> Responder {
     })
 }
 
-/// 가짜 호스트 — 주소 파일 답·접속(연결마다 가짜 서버)·기동 기록.
+/// 가짜 호스트 — 기동마다 가짜 서버 하나에 이은 진짜 `CdpClient` 를 준다. 기동 기록.
 pub struct FakeHost {
-    pub endpoint: Mutex<Option<String>>,
     pub responder: Mutex<Responder>,
     pub servers: Mutex<Vec<Arc<Server>>>,
-    pub connects: Mutex<Vec<u16>>,
-    /// 다음 접속 n 번을 거절한다
-    pub refuse: Mutex<usize>,
-    /// 접속이 끝나지 않는다(시간 초과 확인)
-    pub hang: Mutex<bool>,
     pub launches: AtomicUsize,
-    /// 기동 결과 — `Err` 면 그 문구로 실패
-    pub launch_result: Mutex<Result<String, String>>,
+    /// 있으면 기동이 그 문구로 실패한다
+    pub launch_error: Mutex<Option<String>>,
     /// 기동 순간에 부른다(그때의 프로필 파일을 보려고)
     pub on_launch: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// 기동 때 이 명령을 실제 자식으로 띄워 `Launched.child` 로 준다(정리 절차 확인)
     pub child_cmd: Mutex<Option<Vec<String>>>,
     /// 띄운 자식들의 PID(정리 확인)
     pub child_pids: Mutex<Vec<u32>>,
-    /// 기동이 끝나지 않는다(주소 파일을 쓰지 않는 Chrome — 띄우는 중의 정리 확인)
+    /// 기동이 끝나지 않는다(답하지 않는 Chrome — 띄우는 중의 정리 확인)
     pub launch_hang: Mutex<bool>,
 }
 
 impl FakeHost {
-    /// 떠 있는 Chrome 이 있는(주소 파일이 있는) 호스트.
-    pub fn attached(responder: Responder) -> Arc<FakeHost> {
+    pub fn new(responder: Responder) -> Arc<FakeHost> {
         Arc::new(FakeHost {
-            endpoint: Mutex::new(Some("ws://127.0.0.1:1/devtools/browser/x".into())),
             responder: Mutex::new(responder),
             servers: Mutex::new(Vec::new()),
-            connects: Mutex::new(Vec::new()),
-            refuse: Mutex::new(0),
-            hang: Mutex::new(false),
             launches: AtomicUsize::new(0),
-            launch_result: Mutex::new(Ok("ws://127.0.0.1:2/devtools/browser/y".into())),
+            launch_error: Mutex::new(None),
             on_launch: Mutex::new(None),
             child_cmd: Mutex::new(None),
             child_pids: Mutex::new(Vec::new()),
             launch_hang: Mutex::new(false),
         })
-    }
-
-    /// 떠 있는 Chrome 이 없는 호스트 — 첫 요청이 기동한다.
-    pub fn launching(responder: Responder) -> Arc<FakeHost> {
-        let h = FakeHost::attached(responder);
-        *h.endpoint.lock().unwrap() = None;
-        h
     }
 
     pub fn server(&self, n: usize) -> Arc<Server> {
@@ -285,32 +265,6 @@ impl FakeHost {
 }
 
 impl BrowserHost for FakeHost {
-    fn read_endpoint(&self, _profile_dir: &str) -> Option<String> {
-        self.endpoint.lock().unwrap().clone()
-    }
-
-    fn connect(&self, port: u16) -> HostFut<'_, std::io::Result<BoxIo>> {
-        self.connects.lock().unwrap().push(port);
-        let refused = {
-            let mut r = self.refuse.lock().unwrap();
-            let yes = *r > 0;
-            *r = r.saturating_sub(1);
-            yes
-        };
-        let hang = *self.hang.lock().unwrap();
-        Box::pin(async move {
-            if hang {
-                std::future::pending::<()>().await;
-            }
-            if refused {
-                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
-            }
-            let (io, server) = pair(self.responder.lock().unwrap().clone());
-            self.servers.lock().unwrap().push(Arc::new(server));
-            Ok(io)
-        })
-    }
-
     fn launch<'a>(
         &'a self,
         _profile_dir: &'a str,
@@ -320,7 +274,7 @@ impl BrowserHost for FakeHost {
         if let Some(f) = self.on_launch.lock().unwrap().as_ref() {
             f();
         }
-        let r = self.launch_result.lock().unwrap().clone();
+        let error = self.launch_error.lock().unwrap().clone();
         let child = self.child_cmd.lock().unwrap().clone().map(|c| {
             tokio::process::Command::new(&c[0])
                 .args(&c[1..])
@@ -340,7 +294,13 @@ impl BrowserHost for FakeHost {
             }
             // 기동에 시간이 걸린다 — 동시에 들어온 요청이 이 사이에 겹친다(TS 테스트의 tick)
             tokio::time::sleep(Duration::from_millis(10)).await;
-            r.map(|ws_url| Launched { ws_url, child })
+            if let Some(e) = error {
+                return Err(e);
+            }
+            let (io, server) = pair(self.responder.lock().unwrap().clone());
+            self.servers.lock().unwrap().push(Arc::new(server));
+            let (cdp, events) = CdpClient::new(io);
+            Ok(Launched { cdp, events, child })
         })
     }
 }

@@ -49,7 +49,7 @@ fn created(lab: &Lab) -> Vec<Value> {
 #[test]
 fn concurrent_first_requests_launch_once() {
     paused().block_on(async {
-        let lab = Lab::new(true);
+        let lab = Lab::new();
         let (oa, ob, s) = (opts("A", None), opts("B", None), wait_spec());
         let (ra, rb) =
             futures_util::future::join(lab.browser.run(&s, &oa), lab.browser.run(&s, &ob)).await;
@@ -64,8 +64,8 @@ fn concurrent_first_requests_launch_once() {
 #[test]
 fn concurrent_first_requests_share_a_failed_launch() {
     paused().block_on(async {
-        let lab = Lab::new(true);
-        *lab.host.launch_result.lock().unwrap() = Err("Chrome 을 찾지 못했습니다".into());
+        let lab = Lab::new();
+        *lab.host.launch_error.lock().unwrap() = Some("Chrome 을 찾지 못했습니다".into());
         let (oa, ob, s) = (opts("A", None), opts("B", None), wait_spec());
         let (ra, rb) =
             futures_util::future::join(lab.browser.run(&s, &oa), lab.browser.run(&s, &ob)).await;
@@ -85,7 +85,7 @@ fn concurrent_first_requests_share_a_failed_launch() {
 #[test]
 fn back_window_then_plain_tab_and_attach_sequence() {
     paused().block_on(async {
-        let lab = Lab::with_responder(false, |g, f| {
+        let lab = Lab::with_responder(|g, f| {
             let inner = lab_replies(json!({}), g.clone(), f.clone());
             Arc::new(move |s: &Sent| {
                 if s.method == "Target.createTarget" && s.params.get("newWindow").is_some() {
@@ -132,7 +132,7 @@ fn back_window_then_plain_tab_and_attach_sequence() {
 #[test]
 fn tab_cap_reclaims_oldest_idle_not_running() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         lab.gates.hold("session-target-1");
         let (or, s) = (opts("R", None), wait_spec());
         let running = lab.browser.run(&s, &or);
@@ -165,7 +165,7 @@ fn tab_cap_counts_tabs_being_created() {
         let held: Arc<Mutex<Vec<u64>>> = Arc::default();
         let hold = Arc::new(AtomicUsize::new(0));
         let (h, on) = (held.clone(), hold.clone());
-        let lab = Lab::with_responder(false, move |g, f| {
+        let lab = Lab::with_responder(move |g, f| {
             let inner = lab_replies(json!({}), g.clone(), f.clone());
             Arc::new(move |s: &Sent| {
                 if s.method == "Target.createTarget" && on.load(Ordering::SeqCst) == 1 {
@@ -208,7 +208,7 @@ fn failed_tab_creation_releases_the_count() {
     paused().block_on(async {
         let fails = Arc::new(AtomicUsize::new(0));
         let left = fails.clone();
-        let lab = Lab::with_responder(false, move |g, f| {
+        let lab = Lab::with_responder(move |g, f| {
             let inner = lab_replies(json!({}), g.clone(), f.clone());
             Arc::new(move |s: &Sent| {
                 let n = left.load(Ordering::SeqCst);
@@ -234,7 +234,7 @@ fn failed_tab_creation_releases_the_count() {
 #[test]
 fn reconnect_clears_the_tab_table() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         lab.browser.run(&wait_spec(), &opts("A", None)).await;
         lab.server().close();
         tick().await;
@@ -253,7 +253,7 @@ fn reconnect_clears_the_tab_table() {
 #[test]
 fn user_control_refuses_without_attaching_then_hand_back() {
     paused().block_on(async {
-        let lab = Lab::new(true);
+        let lab = Lab::new();
         lab.browser.set_user_control(true);
         assert!(lab.browser.is_user_control());
         let r = lab.browser.run(&wait_spec(), &opts("A", None)).await;
@@ -334,7 +334,7 @@ fn stop_during_conditions() {
         let slot: Arc<Mutex<Option<Arc<LocalBrowser>>>> = Arc::default();
         let conds = Arc::new(AtomicUsize::new(0));
         let (s2, c2) = (slot.clone(), conds.clone());
-        let lab = Lab::with_responder(false, move |g, f| {
+        let lab = Lab::with_responder(move |g, f| {
             let inner = lab_replies(json!({}), g.clone(), f.clone());
             Arc::new(move |s: &Sent| {
                 let is_cond = s.method == "Runtime.evaluate" && s.params["expression"] != "location.href";
@@ -361,7 +361,7 @@ fn stop_during_conditions() {
 #[test]
 fn dialogs_default_dismiss_alert_accept_prompt_and_caps() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let sid = "session-target-1";
         lab.gates.hold(sid);
         let acts = json!([{"type": "dialog", "accept": true, "promptText": "hi"}, {"type": "wait", "ms": 0}]);
@@ -423,7 +423,7 @@ fn dialogs_default_dismiss_alert_accept_prompt_and_caps() {
 #[test]
 fn close_task_closes_its_tab_only() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         lab.browser.run(&wait_spec(), &opts("A", None)).await;
         lab.browser.run(&wait_spec(), &opts("B", None)).await;
         lab.browser.close_task(Some("A")).await;
@@ -442,7 +442,7 @@ fn close_task_closes_its_tab_only() {
 #[test]
 fn flow_shape_error_does_not_attach_and_non_array_actions_attach() {
     paused().block_on(async {
-        let lab = Lab::new(true);
+        let lab = Lab::new();
         let r = lab
             .browser
             .run(&spec(json!([{"type": "if", "then": []}])), &opts("A", None))
@@ -475,7 +475,7 @@ fn flow_shape_error_does_not_attach_and_non_array_actions_attach() {
 #[test]
 fn dropped_run_releases_the_task() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         lab.gates.hold("session-target-1");
         let (o, s) = (opts("A", None), wait_spec());
         let r = tokio::time::timeout(Duration::from_secs(1), lab.browser.run(&s, &o)).await;
@@ -489,7 +489,7 @@ fn dropped_run_releases_the_task() {
 #[test]
 fn instance_per_profile_until_dispose() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let again = LocalBrowser::for_profile_with_host(&lab.profile, env(), lab.host.clone());
         assert!(Arc::ptr_eq(&again, &lab.browser));
         lab.browser.dispose().await;
@@ -499,29 +499,17 @@ fn instance_per_profile_until_dispose() {
     });
 }
 
-/// 띄운 Chrome — `Browser.close` 를 보내고 5초 기다린 뒤 남아 있으면 끈다. 붙기만 한 Chrome 에는 보내지 않는다.
+/// `Browser.close` 를 보내고 5초 기다린 뒤 남아 있으면 끈다.
 #[test]
-fn dispose_closes_only_the_launched_chrome() {
+fn dispose_closes_the_launched_chrome() {
     paused().block_on(async {
-        let attached = Lab::new(false);
-        attached.browser.run(&wait_spec(), &opts("A", None)).await;
-        attached.browser.dispose().await;
-        assert!(
-            !attached
-                .server()
-                .log
-                .methods()
-                .contains(&"Browser.close".to_owned())
-        );
-
-        let launched = Lab::with_responder(true, |_, _| browser_replies(json!({})));
-        *launched.host.child_cmd.lock().unwrap() = Some(vec!["/bin/sleep".into(), "30".into()]);
-        launched.browser.run(&wait_spec(), &opts("A", None)).await;
+        let lab = Lab::with_responder(|_, _| browser_replies(json!({})));
+        *lab.host.child_cmd.lock().unwrap() = Some(vec!["/bin/sleep".into(), "30".into()]);
+        lab.browser.run(&wait_spec(), &opts("A", None)).await;
         let t0 = tokio::time::Instant::now();
-        launched.browser.dispose().await;
+        lab.browser.dispose().await;
         assert!(
-            launched
-                .server()
+            lab.server()
                 .log
                 .methods()
                 .contains(&"Browser.close".to_owned())
@@ -533,11 +521,38 @@ fn dispose_closes_only_the_launched_chrome() {
     });
 }
 
+/// 연결만 끊기고 Chrome 이 남았으면 끄고 나서 새로 띄운다 — 같은 프로필로 둘을 띄울 수 없고, 파이프라 다시 붙을 수도 없다(F-1).
+#[test]
+fn broken_connection_stops_the_old_chrome_before_launching_again() {
+    paused().block_on(async {
+        let lab = Lab::new();
+        *lab.host.child_cmd.lock().unwrap() = Some(vec!["/bin/sleep".into(), "30".into()]);
+        lab.browser.run(&wait_spec(), &opts("A", None)).await;
+        let old = lab.host.child_pids.lock().unwrap()[0];
+        let alive = Arc::new(Mutex::new(Vec::new()));
+        let seen = alive.clone();
+        *lab.host.on_launch.lock().unwrap() = Some(Box::new(move || {
+            let ps = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &old.to_string()])
+                .output()
+                .unwrap();
+            seen.lock().unwrap().push(!ps.stdout.is_empty());
+        }));
+        lab.server().close();
+        tick().await;
+        let r = lab.browser.run(&wait_spec(), &opts("A", None)).await;
+        assert!(r.truthy("ok"));
+        assert_eq!(lab.host.launch_count(), 2);
+        assert_eq!(*alive.lock().unwrap(), [false], "새로 띄울 때 옛 것은 없다");
+        lab.browser.dispose().await;
+    });
+}
+
 /// 사용자에게 묻는 동안 브라우저를 넘겨받았으면 올리지 않는다 — 묻는 쪽에는 지금 탭의 사이트를 준다.
 #[test]
 fn take_over_while_asking_does_not_upload() {
     paused().block_on(async {
-        let lab = Lab::new(true);
+        let lab = Lab::new();
         *lab.gates.url.lock().unwrap() = Some("http://a.test/".into());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let (seen, browser) = (asked.clone(), lab.browser.clone());

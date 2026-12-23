@@ -1,25 +1,20 @@
-//! 전용 프로필 Chrome 탐지·기동(TS `chrome.ts`, PR-1.6 D-74) — 디버깅 포트는 OS 가 고르게(0) 하고 프로필의
-//! `DevToolsActivePort` 로 읽는다. 후보 경로·실행 인자는 TS 와 같은 글자·같은 순서다(fixture `browser-constants/chrome`).
+//! 전용 프로필 Chrome 탐지·기동(TS `chrome.ts`, PR-1.6 D-74) — 디버깅 연결은 이 프로세스만 쥔 파이프(`--remote-debugging-pipe`, fd 3·4)다.
+//! 포트는 열지 않는다(`cdp.rs` 머리말). 파이프는 띄운 프로세스의 것이라 이미 떠 있는 Chrome 에 다시 붙을 수 없다. 대신 호스트가 갑자기
+//! 죽어도 파이프가 닫혀 Chrome 이 스스로 끝난다. 후보 경로·실행 인자는 TS 와 같은 글자·같은 순서다(fixture `browser-constants/chrome`).
 //! 다른 플래그를 더하지 않는다(`--no-sandbox`·`--disable-gpu` 등 — 사용자가 보는 Chrome 이다).
 
 use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
 
-use tokio::time::{Instant, sleep};
-
-use super::constants::{BROWSER_LAUNCH_TIMEOUT_MS, BROWSER_POLL_MS, BROWSER_PROFILE_DIRECTORY};
+use super::constants::BROWSER_PROFILE_DIRECTORY;
 use super::host::{BrowserEnv, Launched};
-use crate::js_text::js_trim;
-use crate::node_error;
 use crate::node_path;
 
 pub const CHROME_NOT_FOUND_ERROR: &str = "Chrome 을 찾지 못했습니다 — Google Chrome 을 설치하거나 OMK_BRIDGE_CHROME 에 실행 파일 경로를 지정하세요";
 pub const CHROME_EXITED_ERROR: &str =
     "Chrome 이 시작 직후 종료됐습니다 — 같은 전용 프로필을 쓰는 Chrome 이 이미 떠 있을 수 있습니다";
-pub const CHROME_PORT_TIMEOUT_ERROR: &str = "Chrome 디버깅 포트가 열리지 않았습니다(시간 초과)";
-
-const ACTIVE_PORT_FILE: &str = "DevToolsActivePort";
+pub const CHROME_NO_ANSWER_ERROR: &str = "Chrome 이 응답하지 않습니다(시간 초과)";
+/// Unix 밖 — 자식에 파이프를 fd 3·4 로 넘기는 길이 안전한 코드에 없다. 인증 없는 포트를 여는 대신 쓰지 않는다.
+pub const CHROME_NO_PIPE_ERROR: &str = "이 운영체제에서는 전용 브라우저를 쓸 수 없습니다 — Chrome 과 안전하게 잇는 방법이 아직 없습니다";
 
 /// win32 후보 — 뿌리마다 Chrome → Edge.
 const WIN32_FILES: [[&str; 4]; 2] = [
@@ -69,21 +64,15 @@ pub fn find_chrome(env: &BrowserEnv) -> Option<String> {
     candidates(env).into_iter().find(|p| Path::new(p).exists())
 }
 
-/// 프로필의 `DevToolsActivePort` → 브라우저 수준 WebSocket 주소. 첫 줄이 ASCII 숫자뿐이고 둘째 줄이 `/` 로 시작할 때만.
-pub fn read_devtools_endpoint(profile_dir: &str) -> Option<String> {
-    let bytes = std::fs::read(node_path::join(&[profile_dir, ACTIVE_PORT_FILE])).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines = text.split('\n').map(js_trim);
-    let port = lines.next()?;
-    let ws_path = lines.next()?;
-    let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
-    (digits && ws_path.starts_with('/')).then(|| format!("ws://127.0.0.1:{port}{ws_path}"))
+/// 이 기기에서 전용 브라우저를 쓸 수 있는가 — 실행 파일이 있고, 포트 없이 이을 수 있는 OS 일 때만.
+pub fn can_launch(env: &BrowserEnv) -> bool {
+    cfg!(unix) && find_chrome(env).is_some()
 }
 
 /// 실행 인자 — 이 순서, 이 글자. 화면 없음일 때만 `--headless=new`.
 pub fn launch_args(profile_dir: &str, headless: bool) -> Vec<String> {
     let mut args = vec![
-        "--remote-debugging-port=0".to_owned(),
+        "--remote-debugging-pipe".to_owned(),
         format!("--user-data-dir={profile_dir}"),
         // 기동 전에 Preferences 를 고친 프로필로 띄운다 — 없으면 Local State 의 마지막 사용 프로필로 뜬다(설계 B-9).
         format!("--profile-directory={BROWSER_PROFILE_DIRECTORY}"),
@@ -97,42 +86,68 @@ pub fn launch_args(profile_dir: &str, headless: bool) -> Vec<String> {
     args
 }
 
-/// 전용 프로필로 Chrome 을 띄우고 디버깅 주소가 준비될 때까지 기다린다. 자식은 `kill_on_drop` — 정리하지 못하고 놓치면 끈다.
+/// 자식의 표준 입출력(우리가 쥔 파이프)을 fd 3·4 로 옮기고 표준 입출력은 `/dev/null` 로 바꾼 뒤 그 자리에서 Chrome 이 된다(pid 가 같다).
+/// std·tokio 에는 다른 fd 를 넘기는 안전한 API 가 없다. 경로와 인자는 글자로 끼우지 않고 위치 인자로 넘긴다.
+#[cfg(unix)]
+const PIPE_EXEC: &str = r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#;
+
+/// 전용 프로필로 Chrome 을 띄우고 파이프로 첫 답이 올 때까지 기다린다. 준비되지 않으면 띄운 것을 끄고 실패한다.
+/// 자식은 `kill_on_drop` — 이 future 를 버리거나 정리하지 못하고 놓치면 끈다.
+#[cfg(unix)]
 pub async fn launch_chrome(profile_dir: &str, env: &BrowserEnv) -> Result<Launched, String> {
+    use std::process::Stdio;
+
+    use futures_util::future::{Either, select};
+
+    use super::cdp::CdpClient;
+    use super::constants::BROWSER_LAUNCH_TIMEOUT_MS;
+    use crate::node_error;
+
     let bin = find_chrome(env).ok_or(CHROME_NOT_FOUND_ERROR)?;
     std::fs::create_dir_all(profile_dir)
         .map_err(|e| node_error::format(&e, "mkdir", Some(profile_dir)))?;
-    // 지난 실행이 남긴 주소 파일은 지운다 — 새 프로세스가 쓴 값만 읽는다(Chrome 은 종료 때 지우지 않는다 — 단계 0 실측).
-    let port_file = node_path::join(&[profile_dir, ACTIVE_PORT_FILE]);
-    match std::fs::remove_file(&port_file) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(node_error::format(&e, "rm", Some(&port_file)));
-        }
-        _ => {}
-    }
     let mut child = crate::proc::spawn(
-        tokio::process::Command::new(&bin)
+        tokio::process::Command::new("/bin/sh")
+            .args(["-c", PIPE_EXEC, "sh", &bin])
             .args(launch_args(profile_dir, env.headless))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true),
     )
     // TS 는 spawn 오류를 'error' 이벤트로 받아 "시작 직후 종료" 로 끝낸다
     .map_err(|_| CHROME_EXITED_ERROR)?;
-    let deadline = Instant::now() + Duration::from_millis(BROWSER_LAUNCH_TIMEOUT_MS);
-    while Instant::now() < deadline {
-        if let Some(ws_url) = read_devtools_endpoint(profile_dir) {
-            return Ok(Launched {
-                ws_url,
-                child: Some(child),
-            });
+    let (Some(to_chrome), Some(from_chrome)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(CHROME_EXITED_ERROR.to_owned());
+    };
+    let (cdp, events) = CdpClient::new(Box::new(tokio::io::join(from_chrome, to_chrome)));
+    let ready = {
+        let answered = cdp.send_with_timeout(
+            "Browser.getVersion",
+            serde_json::json!({}),
+            None,
+            BROWSER_LAUNCH_TIMEOUT_MS,
+        );
+        match select(std::pin::pin!(answered), std::pin::pin!(child.wait())).await {
+            Either::Left((Ok(_), _)) => Ok(()),
+            Either::Left((Err(_), _)) if cdp.is_open() => Err(CHROME_NO_ANSWER_ERROR),
+            Either::Left((Err(_), _)) | Either::Right(_) => Err(CHROME_EXITED_ERROR),
         }
-        if !matches!(child.try_wait(), Ok(None)) {
-            return Err(CHROME_EXITED_ERROR.to_owned());
-        }
-        sleep(Duration::from_millis(BROWSER_POLL_MS)).await;
+    };
+    if let Err(e) = ready {
+        cdp.close();
+        let _ = child.start_kill();
+        return Err(e.to_owned());
     }
-    let _ = child.start_kill();
-    Err(CHROME_PORT_TIMEOUT_ERROR.to_owned())
+    Ok(Launched {
+        cdp,
+        events,
+        child: Some(child),
+    })
+}
+
+#[cfg(not(unix))]
+pub async fn launch_chrome(_profile_dir: &str, env: &BrowserEnv) -> Result<Launched, String> {
+    find_chrome(env).ok_or(CHROME_NOT_FOUND_ERROR)?;
+    Err(CHROME_NO_PIPE_ERROR.to_owned())
 }

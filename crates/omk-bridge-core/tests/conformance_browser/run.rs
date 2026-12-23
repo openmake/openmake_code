@@ -181,7 +181,7 @@ fn run_case(defaults: &Value, c: &Value) -> (Value, Value, Vec<String>) {
     sc.slots.extend(slots(defaults, true));
     let script = Arc::new(Mutex::new(sc));
     let sent_defaults = i.get("sentDefaults") == Some(&Value::Bool(true));
-    let host = FakeHost::attached(responder(script.clone(), sent_defaults));
+    let host = FakeHost::new(responder(script.clone(), sent_defaults));
     let browser = LocalBrowser::for_profile_with_host(&profile, env(), host);
     if i.get("userControl") == Some(&Value::Bool(true)) {
         browser.set_user_control(true);

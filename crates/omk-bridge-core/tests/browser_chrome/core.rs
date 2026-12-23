@@ -128,6 +128,24 @@ pub async fn browser_cases(s: &mut Suite) {
 
 const DL_PAGE: &str = r#"<html><body><a id="dl" href="/dl?name=report.txt">받기</a><a id="pop" target="_blank" href="/dl?name=report.txt">새 창에서 받기</a></body></html>"#;
 
+fn text_of(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// 그 프로필로 뜬 Chrome 의 본 프로세스(자식 프로세스는 `--type=` 이 있다).
+fn chrome_pid(profile: &str) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+        .ok()?;
+    let needle = format!("--user-data-dir={profile}");
+    let list = text_of(&out.stdout);
+    let line = list
+        .lines()
+        .find(|l| l.contains(&needle) && !l.contains("--type="))?;
+    line.split_whitespace().next().map(str::to_owned)
+}
+
 fn dl_pages() -> http::Handler {
     Arc::new(|r: &Req| match r.path.as_str() {
         "/dl" => {
@@ -270,24 +288,35 @@ pub async fn download_cases(s: &mut Suite) {
         eq(staged(), Vec::<String>::new(), "대기 폴더")
     }).await;
 
-    // 마지막에 둔다 — 연결을 닫는다. CDP 설정은 연결에 묶여 닫히면 Chrome 기본값으로 돌아간다(B-8).
     s.case(
-        "연결이 닫혀도 연결 폴더에 쓰지 않는다 — 기본 폴더도 대기 폴더",
+        "허용한 명령이 찾을 수 있는 열린 포트가 없다",
         async {
-            let out = browse(
-                "closed",
-                json!([{"type": "goto", "url": format!("{origin}/later?ms=1500")}]),
-            )
-            .await;
+            let pid = chrome_pid(&profile).ok_or("Chrome 없음")?;
+            let out = std::process::Command::new("lsof")
+                .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            eq(text_of(&out.stdout), String::new(), "듣는 포트")?;
+            let port_file = format!("{profile}/DevToolsActivePort");
+            yes(!std::path::Path::new(&port_file).exists(), "주소 파일 없음")
+        },
+    )
+    .await;
+
+    // 마지막에 둔다 — 연결을 닫는다. 파이프가 닫히면 Chrome 이 스스로 끝난다(보안 점검 F-1) — 호스트가 갑자기 죽었을 때와 같다.
+    s.case(
+        "내려받는 페이지를 띄워 둔 채 연결이 닫히면 Chrome 이 스스로 끝나고 연결 폴더에 쓰지 않는다",
+        async {
+            let later = json!([{"type": "goto", "url": format!("{origin}/later?ms=1500")}]);
+            let out = browse("closed", later).await;
             eq(&out["ok"], &json!(true), "ok")?;
             LocalBrowser::for_profile(&profile, real_env()).close_connection();
             tokio::time::sleep(Duration::from_millis(4000)).await;
+            eq(chrome_pid(&profile), None, "남은 Chrome")?;
             eq(listing("closed"), Vec::<String>::new(), "연결 폴더")?;
-            eq(
-                staged(),
-                vec!["report.txt".to_owned()],
-                "대기 폴더에 서버 이름 그대로",
-            )
+            // 다음 요청은 새로 띄운다
+            let again = json!([{"type": "goto", "url": format!("{origin}/")}]);
+            eq(&browse("closed", again).await["ok"], &json!(true), "다시")
         },
     )
     .await;

@@ -2437,7 +2437,6 @@ dependencies = [
  "regress",
  "serde_json",
  "tokio",
- "tokio-tungstenite",
  "url",
  "winapi-util",
 ]

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::BridgeCore;
-use crate::browser::chrome::find_chrome;
+use crate::browser::chrome::can_launch;
 use crate::browser::download_place::{PlaceError, place_download};
 use crate::browser::downloads::PlaceDownload;
 use crate::browser::host::BrowserEnv;
@@ -33,10 +33,10 @@ fn json_value(j: &Json) -> Value {
 }
 
 impl BridgeCore {
-    /// 전용 프로필 브라우저를 얹는다 — Chrome 을 찾았을 때만(TS 생성자와 같은 조건). 프로필마다 인스턴스 하나라 여러 연결 폴더의
+    /// 전용 프로필 브라우저를 얹는다 — Chrome 을 찾았을 때만(TS 생성자와 같은 조건 + 파이프로 이을 수 있는 OS). 프로필마다 인스턴스 하나라 여러 연결 폴더의
     /// 코어가 같은 브라우저를 쓴다. `BridgeCoreOptions` 는 그대로 두고 얹는다(`with_exec_host` 와 같은 방식).
     pub fn with_browser_profile(mut self, profile_dir: String, env: BrowserEnv) -> BridgeCore {
-        if find_chrome(&env).is_some() {
+        if can_launch(&env) {
             self.browser = Some(LocalBrowser::for_profile(&profile_dir, env));
         }
         self
@@ -60,7 +60,7 @@ impl BridgeCore {
         }
     }
 
-    /// 호스트 종료 정리(PR-1.7 D-100) — 이 프로세스가 띄운 Chrome 을 끄고(붙기만 한 Chrome 은 그대로) 인스턴스를 표에서 뺀다
+    /// 호스트 종료 정리(PR-1.7 D-100) — 이 프로세스가 띄운 Chrome 을 끄고 인스턴스를 표에서 뺀다
     /// ([`LocalBrowser::dispose`]). 인스턴스 표가 `static` 이라 `Drop` 이 돌지 않는다 — 호스트가 끝낼 때 불러야 한다. 브라우저가
     /// 없으면 아무것도 하지 않는다.
     pub async fn dispose_browser(&self) {

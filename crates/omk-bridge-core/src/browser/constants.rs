@@ -26,7 +26,9 @@ pub const BROWSER_UPLOAD_MAX_FILES: usize = 10;
 pub const BROWSER_UPLOAD_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// CDP 명령 1회 응답 상한(ms)
 pub const BROWSER_CDP_TIMEOUT_MS: u64 = 30_000;
-/// Chrome 기동 후 디버깅 포트가 열릴 때까지의 대기 상한(ms)
+/// CDP 메시지 하나의 크기 상한(bytes) — 페이지가 만든 큰 응답이 메모리를 끝없이 쓰지 않게. 넘으면 연결을 끊는다
+pub const BROWSER_CDP_MAX_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
+/// Chrome 기동 후 디버깅 파이프로 첫 답이 올 때까지의 대기 상한(ms)
 pub const BROWSER_LAUNCH_TIMEOUT_MS: u64 = 20_000;
 /// 정리할 때 Chrome 종료를 기다리는 상한(ms)
 pub const BROWSER_EXIT_WAIT_MS: u64 = 5000;
