@@ -12,6 +12,6 @@ mod run;
 mod sse;
 mod tools;
 
-pub use chat::{ChatClient, Completion, Message, ToolCall};
+pub use chat::{ChatClient, Completion, Message, Model, ToolCall};
 pub use run::{AgentError, AgentOptions, Event, Outcome, run};
 pub use tools::{ReadOnlyTools, ToolResult};

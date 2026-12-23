@@ -62,7 +62,16 @@ fn sse(events: &[(Value, Option<&str>)]) -> (u16, &'static str, String) {
 }
 
 fn models() -> (u16, &'static str, String) {
-    let v = json!({"object": "list", "data": [{"id": "first"}, {"id": "second"}]});
+    // 외부 모델이 앞에 와도 고르지 않는다.
+    listed(&[("hasa:x", "hasa"), ("first", "openmake")])
+}
+
+fn listed(models: &[(&str, &str)]) -> (u16, &'static str, String) {
+    let data: Vec<Value> = models
+        .iter()
+        .map(|(id, by)| json!({"id": id, "object": "model", "owned_by": by}))
+        .collect();
+    let v = json!({"object": "list", "data": data});
     (200, "application/json", v.to_string())
 }
 
@@ -95,6 +104,46 @@ fn answers_a_question_about_the_folder() {
     assert!(!pc.work.join("made").exists());
     let seen = server.join().unwrap();
     assert!(seen[1].contains("값이 뭐야") && seen[2].contains("값 7"));
+}
+
+#[test]
+fn an_external_model_is_used_only_when_named() {
+    let external = [("hasa:x", "hasa")];
+    let (url, server) = serve(vec![listed(&external)]);
+    assert_eq!(
+        Pc::logged_in(&url).run(&["agent", "가"]),
+        failed(
+            "",
+            "\u{1b}[31m오류: 서버에 자체 운영 모델이 없습니다 — 외부 모델을 쓰려면 --model 로 지정하세요\u{1b}[0m\n"
+        )
+    );
+    server.join().unwrap();
+
+    let answer = || sse(&[(json!({"content": "답"}), None), (json!({}), Some("stop"))]);
+    for (model, replies, notice) in [
+        (
+            "hasa:x",
+            vec![listed(&external), answer()],
+            "주의: 외부 모델입니다 — 읽은 파일 내용이 hasa 로 나갑니다.\n",
+        ),
+        ("first", vec![answer()], ""),
+    ] {
+        let (url, server) = serve(replies);
+        assert_eq!(
+            Pc::logged_in(&url).run(&["agent", "가", "--model", model]),
+            Run {
+                out: "답\n".into(),
+                err: format!("{notice}모델: {model}\n"),
+                code: Some(0),
+            }
+        );
+        let seen = server.join().unwrap();
+        assert!(
+            seen.last()
+                .unwrap()
+                .contains(&format!("\"model\":\"{model}\""))
+        );
+    }
 }
 
 #[test]

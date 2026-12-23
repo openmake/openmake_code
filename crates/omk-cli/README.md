@@ -58,11 +58,12 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 ### 실험: `agent "질문" [--dir .] [--model <id>]`
 
 에이전트 루프가 서버가 아니라 이 PC 에서 돈다(`crates/omk-agent`). 서버는 모델 호출(`/api/v1/chat/completions`)만 맡고 작업 기록을 만들지 않는다.
-폴더 안 파일을 읽고 찾는 도구(`read`·`code_nav`)만 있다 — 쓰기·셸 실행은 없다. 읽은 내용은 모델에 보내지므로 `--model` 로 외부
-provider 의 모델을 고르면 그쪽으로 나간다. 자격증명 이름의 파일과 `.openmake`·`.git` 은 지목해도 읽지 않는다.
+폴더 안 파일을 읽고 찾는 도구(`read`·`code_nav`)만 있다 — 쓰기·셸 실행은 없다. 자격증명 이름의 파일과 `.openmake`·`.git` 은 지목해도 읽지 않는다.
 
-- `--model` 이 없으면 서버 목록(`/api/v1/models`)의 첫 모델을 쓴다. 답은 표준 출력, 모델 이름과 도구 진행은 표준 오류.
-- API 키에 `chat` 스코프가 있어야 한다. 평문 http 서버는 `localhost`·`127.0.0.1` 만 된다.
+- `--model` 이 없으면 서버의 자체 운영 모델(`/api/v1/models` 의 `owned_by` 가 `openmake`)을 쓴다. 없으면 외부 모델을 대신 고르지 않고 오류로 끝난다.
+- 외부 provider 의 모델은 `--model` 로 지정했을 때만 쓴다. 읽은 파일 내용이 그 provider 로 나가며, 시작할 때 표준 오류로 알린다.
+- 답은 표준 출력, 모델 이름과 도구 진행은 표준 오류.
+- API 키에 `chat` 스코프가 있어야 한다. 평문 http 서버는 `localhost`·`127.0.0.1`·`[::1]` 만 된다.
 - 답하면 0, 그 밖(모델을 16번 불러도 끝나지 않음 포함)은 1. 바뀔 수 있는 명령이라 `help` 에는 나오지 않는다.
 
 ## 설정 파일

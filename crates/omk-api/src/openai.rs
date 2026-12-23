@@ -1,7 +1,7 @@
 //! OpenAI 호환 두 경로(`GET /api/v1/models`·`POST /api/v1/chat/completions`)의 전송 — 본문 해석은 소비자(`omk-agent`) 몫이다.
 //!
 //! 키를 이 크레이트 밖으로 내지 않으려고 여기에 둔다. [`crate::ApiClient`] 와 다른 점:
-//! - 평문 http 는 `localhost`·`127.0.0.1` 에만 허용한다.
+//! - 평문 http 는 이 PC(`localhost`·`127.0.0.1`·`[::1]`)에만 허용한다 — openmake_llm 의 `apps/cli/src/insecure-http.ts` 와 같은 범위.
 //! - 응답을 조각으로 받는다(SSE). 시간·크기 상한은 요청 하나 전체에 건다.
 //! - 실패 본문이 두 꼴이다 — 인증·스코프는 표준 envelope, 라우트는 OpenAI 꼴(`{error:{message,type,code?}}`).
 
@@ -41,7 +41,8 @@ fn plain_http_allowed(u: &Url) -> bool {
     match u.host() {
         Some(Host::Domain(d)) => d == "localhost",
         Some(Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
-        _ => false,
+        Some(Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
     }
 }
 
@@ -54,7 +55,7 @@ impl OpenAiClient {
         let base = parse_base(server_url)?;
         if base.scheme() != "https" && !plain_http_allowed(&base) {
             return Err(ApiError::InvalidInput(
-                "평문 http 서버는 localhost·127.0.0.1 만 쓸 수 있습니다 — https 주소를 쓰세요",
+                "평문 http 서버는 localhost·127.0.0.1·[::1] 만 쓸 수 있습니다 — https 주소를 쓰세요",
             ));
         }
         Ok(OpenAiClient {
@@ -199,6 +200,8 @@ mod tests {
         for ok in [
             "http://localhost:1",
             "http://127.0.0.1",
+            "http://[::1]:52416",
+            "http://[0:0:0:0:0:0:0:1]",
             "https://example.com",
         ] {
             assert!(make(ok).is_ok(), "{ok}");
@@ -209,6 +212,10 @@ mod tests {
             "http://localhost.example.com",
             "http://127.0.0.1.example.com",
             "http://0.0.0.0",
+            "http://[::]",
+            "http://[::2]",
+            "http://[fe80::1]",
+            "http://[::ffff:10.0.0.2]",
             "http://u:p@localhost",
         ] {
             let e = make(bad).unwrap_err();

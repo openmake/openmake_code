@@ -116,6 +116,25 @@ impl Building {
     }
 }
 
+/// 서버가 자체 운영 모델에 적는 `owned_by`. 외부 provider 의 모델에는 provider id(`openrouter` 등)가 온다.
+const OWN: &str = "openmake";
+/// 자체 운영 모델을 가리키는 fullId 접두어 — 서버 `openai-compat.routes.ts` 의 해석과 같다.
+const OWN_PREFIX: &str = "local-llm";
+
+/// 모델 목록의 항목 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    pub id: String,
+    pub owned_by: Option<String>,
+}
+
+impl Model {
+    /// 자체 운영 모델인가 — 값이 없거나 모르는 값이면 아니다.
+    pub fn is_own(&self) -> bool {
+        self.owned_by.as_deref() == Some(OWN)
+    }
+}
+
 pub struct ChatClient {
     http: OpenAiClient,
 }
@@ -125,14 +144,36 @@ impl ChatClient {
         ChatClient { http }
     }
 
-    /// 쓸 수 있는 모델 id — 서버가 준 순서(서버의 자체 모델이 먼저, 그 뒤 사용자가 등록한 외부 provider).
-    pub async fn models(&self) -> Result<Vec<String>, ApiError> {
+    /// 쓸 수 있는 모델 — 서버가 준 순서.
+    pub async fn models(&self) -> Result<Vec<Model>, ApiError> {
         let v = self.http.models().await?.json().await?;
         let list = v["data"].as_array().ok_or(ApiError::Decode)?;
         Ok(list
             .iter()
-            .filter_map(|m| m["id"].as_str().map(str::to_owned))
+            .filter_map(|m| {
+                Some(Model {
+                    id: m["id"].as_str()?.to_owned(),
+                    owned_by: m["owned_by"].as_str().map(str::to_owned),
+                })
+            })
             .collect())
+    }
+
+    /// 이 모델로 보낸 글이 나가는 외부 provider — 자체 운영 모델이면 `None`. 접두어(`provider:`)가 없으면 서버가 외부로 보내지 않는다.
+    /// 있으면 목록으로 확인하고(자체 모델의 이름에도 콜론이 있을 수 있다), 목록에 없으면 외부로 본다.
+    pub async fn external_provider(&self, model: &str) -> Result<Option<String>, ApiError> {
+        let Some((provider, _)) = model.split_once(':') else {
+            return Ok(None);
+        };
+        if provider == OWN_PREFIX {
+            return Ok(None);
+        }
+        let own = self
+            .models()
+            .await?
+            .iter()
+            .any(|m| m.id == model && m.is_own());
+        Ok((!own).then(|| provider.to_owned()))
     }
 
     /// 한 턴. `on_text` 는 글이 오는 대로 받는다(비스트리밍이면 한 번). `tools` 가 비면 도구 없이 부른다.

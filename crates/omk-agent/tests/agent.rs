@@ -538,11 +538,38 @@ fn redirects_are_not_followed_and_size_is_limited() {
 }
 
 #[test]
-fn models_are_listed_in_server_order() {
+fn own_models_are_told_from_external_ones() {
+    let list = json!({"object": "list", "data": [
+        {"id": "openrouter:a/b:free", "owned_by": "openrouter"},
+        {"x": 1},
+        {"id": "own", "owned_by": "openmake"},
+        {"id": "own:7b", "owned_by": "openmake"},
+        {"id": "unknown"},
+    ]});
     block(async {
-        let list = json!({"object": "list", "data": [{"id": "b"}, {"x": 1}, {"id": "a:1"}]});
-        let (url, seen) = serve(vec![plain("200 OK", &list)]).await;
-        assert_eq!(chat(&url, 1000).models().await.unwrap(), ["b", "a:1"]);
+        let (url, seen) = serve((0..4).map(|_| plain("200 OK", &list)).collect()).await;
+        let c = chat(&url, 1000);
+        let got = c.models().await.unwrap();
+        let got: Vec<_> = got.iter().map(|m| (m.id.as_str(), m.is_own())).collect();
+        assert_eq!(
+            got,
+            [
+                ("openrouter:a/b:free", false),
+                ("own", true),
+                ("own:7b", true),
+                ("unknown", false)
+            ]
+        );
         assert!(seen.lock().unwrap()[0].0.starts_with("get /api/v1/models "));
+        for (id, want) in [
+            ("own", None),
+            ("local-llm:own", None),
+            ("own:7b", None),
+            ("openrouter:a/b:free", Some("openrouter")),
+            ("chatgpt:없는것", Some("chatgpt")),
+        ] {
+            let got = c.external_provider(id).await.unwrap();
+            assert_eq!(got.as_deref(), want, "{id}");
+        }
     });
 }

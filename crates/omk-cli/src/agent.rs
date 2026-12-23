@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use omk_agent::{AgentError, AgentOptions, ChatClient, Event, ReadOnlyTools, run};
+use omk_agent::{AgentError, AgentOptions, ChatClient, Event, Model, ReadOnlyTools, run};
 use omk_api::{ApiError, ApiKey, OpenAiClient, RequestLimits};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
 use omk_bridge_host::visible;
@@ -61,14 +61,28 @@ pub(crate) async fn agent(
         .map(ChatClient::new)
         .map_err(|e| reason(&e))?;
     let model = match model {
-        Some(m) => m,
+        Some(m) => {
+            let provider = client.external_provider(&m).await.map_err(|e| reason(&e))?;
+            if let Some(p) = provider {
+                out::err(&format!(
+                    "주의: 외부 모델입니다 — 읽은 파일 내용이 {} 로 나갑니다.",
+                    visible::line(&p)
+                ));
+            }
+            m
+        }
+        // 외부 모델은 고르지 않는다 — 파일 내용이 밖으로 나가는 것은 사용자가 `--model` 로 정한다.
         None => client
             .models()
             .await
             .map_err(|e| reason(&e))?
             .into_iter()
-            .next()
-            .ok_or_else(|| "서버에 쓸 수 있는 모델이 없습니다".to_owned())?,
+            .find(Model::is_own)
+            .map(|m| m.id)
+            .ok_or_else(|| {
+                "서버에 자체 운영 모델이 없습니다 — 외부 모델을 쓰려면 --model 로 지정하세요"
+                    .to_owned()
+            })?,
     };
     out::err(&format!("모델: {}", visible::line(&model)));
     let opts = AgentOptions {
