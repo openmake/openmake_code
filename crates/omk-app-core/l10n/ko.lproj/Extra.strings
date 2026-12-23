@@ -5,6 +5,7 @@
 "settings.apiKey.stored" = "저장된 키가 있습니다 — 바꿀 때만 입력하세요";
 "settings.apiKey.clear" = "저장된 키 지우기";
 "settings.apiKey.saveFailed" = "API key 를 저장하지 못했습니다. 앱을 끌 때까지만 이 키를 씁니다.";
+"settings.browser.help.windows" = "Windows 에서는 아직 쓸 수 없습니다. 켜 두어도 에이전트는 브라우저를 쓰지 않습니다.";
 "confirm.window" = "명령 실행 확인";
 "confirm.lines" = "여러 줄 명령 (%ld줄)";
 "confirm.long" = "긴 명령입니다(%ld자). 끝까지 내려 확인하세요.";

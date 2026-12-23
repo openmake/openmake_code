@@ -5,6 +5,7 @@
 "settings.apiKey.stored" = "A key is stored — type only to replace it";
 "settings.apiKey.clear" = "Delete the stored key";
 "settings.apiKey.saveFailed" = "The API key could not be stored. It is used only until the app quits.";
+"settings.browser.help.windows" = "Not available on Windows yet. Even if you turn this on, the agent does not use a browser.";
 "confirm.window" = "Confirm command";
 "confirm.lines" = "Command with several lines (%ld lines)";
 "confirm.long" = "This is a long command (%ld characters). Scroll to the end to check it.";

@@ -205,7 +205,7 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
 - `~/.openmake/device-id` — PC id. 폴더별 기기 id 는 `<PC id>-r-<폴더 해시>` 다.
 - `~/.openmake/agent.json`·`AGENTS.md` — 로컬 에이전트의 사용자 설정과 지침(위 "사용자 설정"·"지침 파일").
 - `~/.openmake/sessions/` — 로컬 에이전트의 세션(위 "세션 저장").
-- `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
+- `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. Windows 에서는 켜도 브라우저를 쓰지 않는다(루트 README "로컬 브라우저"). 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
 
 ## 확인 창
 
