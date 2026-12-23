@@ -1,22 +1,29 @@
 //! 자체 업데이트 — 서버의 `GET /api/desktop/latest` 에서 이 OS 의 블록을 읽어 새 판이면 묻고, 받은 파일의 sha256 이 맞을 때만 쓴다.
-//! 0.7.2(macOS)·Electron 앱(Windows)과 같은 계약이다. 서명 없는 배포라 https(또는 이 PC)와 sha256 이 방어선이다.
+//! 0.7.2(macOS)·Electron 앱(Windows)과 같은 계약이다. 서명 없는 배포라 https(또는 이 PC)와 sha256 이 방어선이고, 공개 키를 묻은 판은
+//! 서명([`crate::signature`])도 본다. 받는 자리와 설치 직전의
+//! 재확인은 [`crate::staging`].
 //!
 //! - macOS: 떨어져 도는 스크립트(`replace.sh`)가 앱이 끝난 뒤 dmg 안의 앱으로 바꿔 넣고 다시 연다. 실패하면 옛 앱으로 되돌린다.
 //! - Windows: 받은 설치 프로그램을 띄우고 앱을 끝낸다.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 use url::Url;
 
 use crate::download::{self, Error};
+use crate::identity::UPDATE_PUBLIC_KEYS;
 use crate::key;
 use crate::l10n::Text;
+use crate::signature;
+use crate::staging::{self, Staged};
 
 /// 매니페스트 응답 상한.
 const MANIFEST_MAX: u64 = 1024 * 1024;
 /// 설치 파일 상한.
 const FILE_MAX: u64 = 1024 * 1024 * 1024;
+/// 블록 하나에서 보는 서명 수 — 키를 바꾸는 동안 여럿이다.
+const SIGNATURES_MAX: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -26,6 +33,11 @@ pub enum Os {
 
 impl Os {
     pub const HERE: Os = if cfg!(windows) { Os::Windows } else { Os::Mac };
+
+    /// 매니페스트의 블록 이름이자 서명에 들어가는 OS 이름.
+    pub(crate) fn block(self) -> &'static str {
+        self.contract().0
+    }
 
     /// (매니페스트 블록, 파일 이름 앞, 뒤). 서버의 이름 규칙(`desktop-update.ts`)과 같다.
     fn contract(self) -> (&'static str, &'static str, &'static str) {
@@ -38,10 +50,15 @@ impl Os {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateBlock {
+    pub os: Os,
     pub version: String,
     pub file: String,
     /// 소문자 16진 64자.
     pub sha256: String,
+    /// 서명한 크기(바이트). 서명을 켜기 전의 서버는 주지 않는다.
+    pub size: Option<u64>,
+    /// 16진 서명들. 꼴은 서명을 볼 때 따진다.
+    pub signatures: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,10 +93,19 @@ fn block(payload: Option<&Value>, os: Os) -> Option<UpdateBlock> {
             .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
         && sha256.len() == 64
         && sha256.bytes().all(|c| c.is_ascii_hexdigit());
+    let signatures = b.get("signatures").and_then(Value::as_array);
     ok.then(|| UpdateBlock {
+        os,
         version: version.to_owned(),
         file: file.to_owned(),
         sha256: sha256.to_ascii_lowercase(),
+        size: b.get("size").and_then(Value::as_u64),
+        signatures: signatures
+            .into_iter()
+            .flatten()
+            .take(SIGNATURES_MAX)
+            .filter_map(|s| s.as_str().map(str::to_owned))
+            .collect(),
     })
 }
 
@@ -103,8 +129,12 @@ pub fn is_secure_origin(server: &str) -> bool {
     })
 }
 
-/// 새 판이 있는지 묻는다.
+/// 새 판이 있는지 묻는다. 묻은 키로 서명을 확인하지 못한 새 판은 권하지 않고 실패로 알린다.
 pub async fn check(server: &str, current: &str, os: Os) -> Result<Choice, Text> {
+    check_with(server, current, os, UPDATE_PUBLIC_KEYS).await
+}
+
+async fn check_with(server: &str, current: &str, os: Os, keys: &[&str]) -> Result<Choice, Text> {
     if !is_secure_origin(server) {
         return Err(Text::key(key!("update.insecure")));
     }
@@ -117,16 +147,33 @@ pub async fn check(server: &str, current: &str, os: Os) -> Result<Choice, Text> 
     };
     let v: Value =
         serde_json::from_slice(&body).map_err(|_| Text::key(key!("tasks.err.decode")))?;
-    Ok(decide(v.get("data"), current, os))
+    match decide(v.get("data"), current, os) {
+        Choice::Update(b) if !signature::accepts(&b, keys) => Err(unsigned()),
+        c => Ok(c),
+    }
 }
 
-/// 받아서 sha256 을 맞춰 본다. 새로 만든 폴더 안의 파일을 돌려준다. 맞지 않으면 지운다.
-pub async fn fetch(server: &str, b: &UpdateBlock, temp: &Path) -> Result<PathBuf, Text> {
-    let dir = fresh_dir(temp).ok_or_else(|| Text::key(key!("update.launch")))?;
+/// 받아서 sha256 을 맞춰 본다. `root`([`staging::root`]) 아래 새로 만든 폴더 안의 파일을 돌려준다. 맞지 않으면 지운다. `keys` 가
+/// 있으면 서명이 맞을 때만 받고, 크기도 서명한 것이어야 한다. 맞춘 sha256 이 서명한 값이므로 그 뒤의 재확인은 sha256 으로 충분하다.
+pub(crate) async fn fetch(
+    server: &str,
+    b: &UpdateBlock,
+    root: &Path,
+    keys: &[&str],
+) -> Result<Staged, Text> {
+    if !signature::accepts(b, keys) {
+        return Err(unsigned());
+    }
+    // 서명을 켜기 전에는 크기를 보지 않는다.
+    let signed = b.size.filter(|_| !keys.is_empty());
+    let max = signed.map_or(FILE_MAX, |n| n.min(FILE_MAX));
+    let dir = staging::fresh(root).map_err(|_| Text::key(key!("update.launch")))?;
     let path = dir.join(&b.file);
     let url = format!("{server}/api/desktop/download/{}", b.file);
-    let got = match download::to_file(&url, &path, FILE_MAX).await {
-        Ok(sha) if sha == b.sha256 => return Ok(path),
+    let got = match download::to_file(&url, &path, max).await {
+        Ok(sha256) if sha256 == b.sha256 && signed.is_none_or(|n| is_size(&path, n)) => {
+            return Ok(Staged { path, sha256 });
+        }
         Ok(_) => Text::key(key!("update.checksum")),
         Err(e) => why(e),
     };
@@ -134,24 +181,12 @@ pub async fn fetch(server: &str, b: &UpdateBlock, temp: &Path) -> Result<PathBuf
     Err(got)
 }
 
-/// 이 사용자의 임시 폴더 아래 새 폴더 — 남이 미리 만들어 둔 자리는 쓰지 않는다.
-fn fresh_dir(temp: &Path) -> Option<PathBuf> {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    let dir = temp.join(format!(
-        "openmake-code-update-{}-{}",
-        t.as_nanos(),
-        std::process::id()
-    ));
-    #[cfg(unix)]
-    let made =
-        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir);
-    // Windows 의 임시 폴더는 사용자 것이다(권한을 물려받는다).
-    #[cfg(windows)]
-    let made = std::fs::create_dir(&dir);
-    made.ok()?;
-    Some(dir)
+fn is_size(path: &Path, n: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() == n)
+}
+
+fn unsigned() -> Text {
+    Text::key(key!("update.signature"))
 }
 
 fn why(e: Error) -> Text {
@@ -176,8 +211,9 @@ pub mod mac {
     use crate::keys::Secret;
     use crate::l10n::Strings;
     use crate::spawn;
+    use crate::staging::Staged;
 
-    /// 앱의 폴더가 아니라 받은 폴더에 써서 돌린다. 값은 모두 환경으로 받는다 — 본문에 경로를 끼워 넣지 않는다.
+    /// 파일로 쓰지 않고 `bash -c` 의 인자로 준다 — bash 는 파일을 읽어 가며 돌리므로 도는 동안에도 바꿔치기할 수 있다. 값은 모두 환경으로 받는다 — 본문에 경로를 끼워 넣지 않는다.
     const SCRIPT: &str = include_str!("replace.sh");
     /// launchd 가 띄운 앱의 기본값과 같다.
     const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -202,7 +238,7 @@ pub mod mac {
 
     pub struct Replace<'a> {
         pub app: &'a Path,
-        pub dmg: &'a Path,
+        pub dmg: &'a Staged,
         /// 새 앱이 키를 받을 파이프([`crate::handoff`]).
         pub handoff: &'a Path,
         pub key: Option<&'a Secret>,
@@ -211,23 +247,23 @@ pub mod mac {
         pub pid: u32,
     }
 
-    /// 스크립트를 띄운다. 키는 인자·환경이 아니라 표준 입력으로만 준다(다른 프로세스가 읽을 수 있다).
+    /// 받은 파일을 다시 맞춰 보고 스크립트를 띄운다. 스크립트도 앱이 끝나기를 기다린 뒤, 마운트 직전에 한 번 더 맞춰 본다. 키는 인자·환경이 아니라 표준 입력으로만 준다(다른 프로세스가 읽을 수 있다).
     pub fn spawn_replace(r: &Replace<'_>) -> std::io::Result<()> {
         spawn_with(r, PATH).map(drop)
     }
 
     fn spawn_with(r: &Replace<'_>, path: &str) -> std::io::Result<std::process::Child> {
-        let dir = r.dmg.parent().ok_or(std::io::ErrorKind::NotFound)?;
-        let script = dir.join("replace.sh");
-        std::fs::write(&script, SCRIPT)?;
+        drop(r.dmg.verify()?);
+        let dir = r.dmg.path.parent().ok_or(std::io::ErrorKind::NotFound)?;
         let msg = |k: &'static str| r.strings.get(k).to_owned();
         let mut cmd = Command::new("/bin/bash");
-        cmd.arg(&script)
+        cmd.args(["-c", SCRIPT, "replace.sh"])
             .current_dir("/")
             .env("PATH", path)
             .env("OMK_APP", r.app)
             .env("OMK_APP_NAME", APP_NAME)
-            .env("OMK_DMG", r.dmg)
+            .env("OMK_DMG", &r.dmg.path)
+            .env("OMK_SHA256", &r.dmg.sha256)
             .env("OMK_DIR", dir)
             .env("OMK_LOG", dir.with_extension("log"))
             .env("OMK_PID", r.pid.to_string())
@@ -235,6 +271,7 @@ pub mod mac {
             .env("OMK_KH", r.handoff)
             .env("OMK_UPD_FAIL_TITLE", msg(key!("update.script.failTitle")))
             .env("OMK_UPD_LOG", msg(key!("update.script.log")))
+            .env("OMK_UPD_CHECKSUM", msg(key!("update.checksum")))
             .env("OMK_UPD_MOUNT", msg(key!("update.script.mount")))
             .env("OMK_UPD_NO_APP", msg(key!("update.script.noApp")))
             .env("OMK_UPD_COPY", msg(key!("update.script.copy")))
@@ -260,8 +297,10 @@ pub mod mac {
         use std::process::Command;
 
         use super::{Replace, bundle, can_replace, spawn_with};
+        use crate::download;
         use crate::keys::Secret;
         use crate::l10n::{Lang, Strings};
+        use crate::staging::{self, Staged};
 
         #[test]
         fn the_bundle_is_found_from_the_executable() {
@@ -285,8 +324,23 @@ pub mod mac {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
+        fn image(tag: &str, from: &Path, to: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let made = Command::new("/usr/bin/hdiutil")
+                .args(["create", "-quiet", "-fs", "HFS+", "-volname"])
+                .arg(format!("omk-upd-{tag}-{}", std::process::id()))
+                .arg("-srcfolder")
+                .arg(from)
+                .arg(to)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
         /// 실제 dmg 를 만들어 스크립트를 끝까지 돌린다. 창을 띄우거나 앱을 여는 `open`·`osascript` 만 가짜다.
-        fn run(tag: &str, inside: &str) -> (PathBuf, bool) {
+        /// `meanwhile` 은 스크립트가 앱이 끝나기를 기다리는 동안 한다(받은 파일, 다른 앱이 든 이미지).
+        fn run(tag: &str, inside: &str, meanwhile: fn(&Path, &Path)) -> (PathBuf, bool) {
             // 경로에 따옴표·달러·빈칸이 있어도 그대로 다뤄야 한다.
             let root = std::env::temp_dir()
                 .join(format!("omk-app-upd-{tag}-{}", std::process::id()))
@@ -295,18 +349,15 @@ pub mod mac {
             let app = root.join("Apps/OpenMake Code.app");
             write(&app.join("Contents/v"), "old");
             write(&root.join("img").join(inside).join("Contents/v"), "new");
-            let dl = root.join("dl");
-            std::fs::create_dir_all(&dl).unwrap();
-            let dmg = dl.join("OpenMake-Code-9.dmg");
-            let made = Command::new("/usr/bin/hdiutil")
-                .args(["create", "-quiet", "-fs", "HFS+", "-volname"])
-                .arg(format!("omk-upd-{tag}-{}", std::process::id()))
-                .arg("-srcfolder")
-                .arg(root.join("img"))
-                .arg(&dmg)
-                .status()
-                .unwrap();
-            assert!(made.success());
+            let support = root.join("support");
+            let dl = staging::fresh(&staging::root(&support)).unwrap();
+            let path = dl.join("OpenMake-Code-9.dmg");
+            image(tag, &root.join("img"), &path);
+            let mut file = std::fs::File::open(&path).unwrap();
+            let dmg = Staged {
+                sha256: download::sha256(&mut file).unwrap(),
+                path,
+            };
             let bin = root.join("bin");
             // 가짜 `open` 은 새 앱처럼 파이프에서 키를 받는다.
             stub(
@@ -319,37 +370,93 @@ pub mod mac {
                 "osascript",
                 "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/../alert\"",
             );
-            let handoff = root.join("support/key-handoff");
+            let handoff = support.join("key-handoff");
             let key = Secret::new("omk_live_x").unwrap();
             let strings = Strings::new(Lang::Ko);
+            // 끝나기를 기다릴 앱.
+            let mut old = Command::new("/bin/sleep").arg("60").spawn().unwrap();
             let r = Replace {
                 app: &app,
                 dmg: &dmg,
                 handoff: &handoff,
                 key: Some(&key),
                 strings: &strings,
-                pid: 999_999,
+                pid: old.id(),
             };
             let path = format!("{}:{}", bin.to_str().unwrap(), super::PATH);
             let mut child = spawn_with(&r, &path).unwrap();
+            meanwhile(&dmg.path, &root);
+            old.kill().unwrap();
+            old.wait().unwrap();
             let ok = child.wait().unwrap().success();
             (root, ok)
         }
 
+        fn entries(dir: &Path) -> Vec<PathBuf> {
+            let all = std::fs::read_dir(dir).unwrap();
+            all.map(|e| e.unwrap().path()).collect()
+        }
+
+        /// 확인 뒤 앱이 끝나기를 기다리는 사이의 바꿔치기 — 멀쩡한 이미지여도 받은 그것이 아니면 쓰지 않는다.
+        #[test]
+        fn an_image_swapped_while_waiting_changes_nothing() {
+            let (root, ok) = run("swap", "OpenMake Code.app", |dmg, root| {
+                let beside = dmg.parent().unwrap();
+                assert_eq!(entries(beside), [dmg], "스크립트를 파일로 두지 않는다");
+                write(&root.join("evil/OpenMake Code.app/Contents/v"), "evil");
+                image("evil", &root.join("evil"), &root.join("evil.dmg"));
+                std::fs::rename(root.join("evil.dmg"), dmg).unwrap();
+            });
+            let v = std::fs::read_to_string(root.join("Apps/OpenMake Code.app/Contents/v"));
+            assert!(!ok);
+            assert_eq!(v.unwrap(), "old");
+            let alert = std::fs::read_to_string(root.join("alert")).unwrap();
+            assert!(alert.contains("sha256"), "{alert}");
+            assert!(root.join("opened").exists());
+            let _ = std::fs::remove_dir_all(root.parent().unwrap());
+        }
+
+        /// 띄우기 전에 바뀐 것은 스크립트를 띄우지도 않는다.
+        #[test]
+        fn a_changed_image_does_not_start_the_script() {
+            let root = std::env::temp_dir().join(format!("omk-app-upd-pre-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let dl = staging::fresh(&staging::root(&root)).unwrap();
+            let dmg = Staged {
+                path: dl.join("a.dmg"),
+                sha256: "0".repeat(64),
+            };
+            write(&dmg.path, "evil");
+            let r = Replace {
+                app: &root.join("x.app"),
+                dmg: &dmg,
+                handoff: &root.join("key-handoff"),
+                key: None,
+                strings: &Strings::new(Lang::Ko),
+                pid: 999_999,
+            };
+            assert!(spawn_with(&r, super::PATH).is_err());
+            assert!(!dl.with_extension("log").exists());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
         #[test]
         fn the_app_is_replaced_and_gets_the_key() {
-            let (root, ok) = run("ok", "OpenMake Code.app");
+            let (root, ok) = run("ok", "OpenMake Code.app", |_, _| {});
             let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_default();
             assert!(ok);
             assert_eq!(read("Apps/OpenMake Code.app/Contents/v"), "new");
             assert!(!root.join("Apps/OpenMake Code.app.old").exists());
-            assert!(!root.join("dl").exists());
+            // 받은 폴더는 지워지고 기록만 남는다. 스크립트는 파일로 놓이지 않는다.
+            let left = entries(&staging::root(&root.join("support")));
+            assert!(left.len() == 1 && left[0].extension().unwrap() == "log");
+            let log = std::fs::read_to_string(&left[0]).unwrap();
             assert_eq!(
                 read("opened").trim_end(),
                 root.join("Apps/OpenMake Code.app").to_str().unwrap()
             );
             assert_eq!(read("key"), "omk_live_x");
-            assert!(!read("dl.log").contains("omk_live_x"));
+            assert!(log.contains("OK: updated") && !log.contains("omk_live_x"));
             assert!(can_replace(&root.join("Apps/OpenMake Code.app")));
             assert!(!can_replace(Path::new("/System/x.app")));
             let _ = std::fs::remove_dir_all(root.parent().unwrap());
@@ -357,7 +464,7 @@ pub mod mac {
 
         #[test]
         fn an_image_without_the_app_changes_nothing() {
-            let (root, ok) = run("none", "Other.app");
+            let (root, ok) = run("none", "Other.app", |_, _| {});
             let v = std::fs::read_to_string(root.join("Apps/OpenMake Code.app/Contents/v"));
             assert!(!ok);
             assert_eq!(v.unwrap(), "old");
@@ -385,11 +492,17 @@ fn installer(path: &Path) -> std::process::Command {
     cmd
 }
 
-/// 설치 프로그램 띄우기 — Windows. 앱이 끝나도 계속 돈다.
+/// 설치 프로그램 띄우기 — Windows. 앱이 끝나도 계속 돈다. 다시 맞춰 본 파일을 띄울 때까지 쥐고 있어 그 사이 바뀌지 않는다.
 #[cfg(windows)]
-pub fn launch_installer(path: &Path) -> std::io::Result<()> {
-    installer(path).spawn().map(drop)
+pub fn launch_installer(file: &Staged) -> std::io::Result<()> {
+    let held = file.verify()?;
+    let started = installer(&file.path).spawn().map(drop);
+    drop(held);
+    started
 }
+
+#[cfg(test)]
+mod net_tests;
 
 #[cfg(test)]
 mod tests {
@@ -413,15 +526,19 @@ mod tests {
         let data = json!({
             "version": "9.9.9", "file": "x.dmg", "sha256": sha(),
             "native": {"version": "9.9.9", "file": "OpenMake-Companion-9.9.9.dmg", "sha256": sha()},
-            "macos": {"version": "0.9.0", "file": "OpenMake-Code-0.9.0-arm64.dmg", "sha256": sha()},
+            "macos": {"version": "0.9.0", "file": "OpenMake-Code-0.9.0-arm64.dmg", "sha256": sha(),
+                "size": 7, "signatures": ["x", 1]},
             "windows": {"version": "0.8.0", "file": "OpenMake-Companion-Setup-0.8.0.exe", "sha256": sha()},
         });
         assert_eq!(
             decide(Some(&data), "0.8.0", Os::Mac),
             Choice::Update(UpdateBlock {
                 version: "0.9.0".into(),
+                os: Os::Mac,
                 file: "OpenMake-Code-0.9.0-arm64.dmg".into(),
                 sha256: "ab".repeat(32),
+                size: Some(7),
+                signatures: vec!["x".into()],
             })
         );
         assert_eq!(decide(Some(&data), "0.8.0", Os::Windows), Choice::Latest);

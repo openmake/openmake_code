@@ -15,3 +15,4 @@
 "update.available.body.windows" = "Download and install it now? The app quits when the installer opens.";
 "update.network" = "Could not connect to the server";
 "update.launch" = "Could not start the installation";
+"update.signature" = "The update signature is missing or invalid";

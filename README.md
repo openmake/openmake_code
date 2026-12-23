@@ -47,6 +47,7 @@ Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·m
 | `OpenMake-Companion-Setup-<판>.exe` | Windows 앱 설치 파일(x64). 서명 없음. 이름은 서버와 옛 앱이 받는 꼴이라 옛 이름 그대로다 |
 | `openmake-code-<판>-macos-arm64`·`openmake-code-<판>-windows-x64.exe` | 터미널 CLI |
 | `THIRD_PARTY_LICENSES-macos-arm64.txt`·`THIRD_PARTY_LICENSES-windows-x64.txt` | 그 OS 의 앱·CLI 에 링크되는 크레이트와 Rust 표준 라이브러리의 라이선스 글. 앱 안에도 `THIRD_PARTY_LICENSES.txt` 로 들어 있다 |
+| `SIGNATURES.json` | 업데이트 서명 — 서명 키를 등록한 뒤에만 있다(아래 "업데이트 서명") |
 | `SHA256SUMS`·`LICENSE`·`NOTICE`·`THIRD_PARTY_NOTICES.md` | 해시와 고지(`THIRD_PARTY_NOTICES.md` 는 MPL-2.0 크레이트의 소스 안내) |
 
 라이선스 글은 릴리스마다 `tools/licenses.mjs` 가 만든다(커밋하지 않는다). 새 의존성의 패키지에 라이선스 파일이 없으면 CI 의 `node --test tools/` 가 멈춘다 — `tools/licenses/README.md` 대로 그 글을 넣는다.
@@ -72,6 +73,35 @@ bash scripts/publish-desktop-windows.sh <받은 폴더>/OpenMake-Companion-Setup
 curl -fsS https://<서버>/api/desktop/latest
 curl -fsS https://<서버>/api/desktop/download/OpenMake-Code-X.Y.Z-arm64.dmg | shasum -a 256
 ```
+
+### 업데이트 서명
+
+**지금은 꺼져 있다.** 앱에 묻은 공개 키(`crates/omk-app-core/src/identity.rs` 의 `UPDATE_PUBLIC_KEYS`)가 비어 있는 동안 앱은 서버가 준 sha256 만 믿는다. 공개 키를 넣은 판부터는
+서명(Ed25519)이 없거나 틀린 업데이트를 받지 않는다. 서명하는 바이트의 규칙은 `crates/omk-app-core/src/signature.rs` 맨 위에 있다(판·OS·파일 이름·sha256·크기).
+
+켜는 순서 — 순서를 바꾸면 공개 키를 넣은 앱이 업데이트를 받지 못한다.
+
+1. **서버**: `/api/desktop/latest` 와 게시 스크립트(openmake_llm)가 블록의 `size`(정수)·`signatures`(16진 글의 배열)를 그대로 내주게 한다. 이 앱이 붙는 모든 서버가 대상이다.
+2. **키 발급**: 배포하는 사람이 제 PC 에서 돌린다. 저장소 밖의 파일에 개인 키를 쓰고 공개 키(16진 64자)를 찍는다.
+
+   ```bash
+   node tools/release.mjs keygen ~/omk-update-key.pem
+   gh secret set OMK_UPDATE_SIGNING_KEY -R openmake/openmake_code < ~/omk-update-key.pem
+   ```
+
+   개인 키는 오프라인에 따로 보관하고 PC 의 파일은 지운다. 잃어버리면 이미 깔린 앱에 업데이트를 보낼 수 없다(손으로 다시 깔아야 한다).
+3. **확인**: 릴리스를 시험 실행해 `release-files` 에 `SIGNATURES.json` 이 있고, 그 단계의 로그에 찍힌 공개 키가 발급한 것과 같은지 본다.
+4. **공개 키 넣기**: `UPDATE_PUBLIC_KEYS` 에 넣고 판을 올려 릴리스한다 — `&["<공개 키>"]`. 이 판이 깔린 앱부터 검증한다.
+   같은 PR 에서 `tools/app-smoke/smoke.cjs` 의 업데이트 단계도 고친다 — 서명 없는 9.0.0 을 내주므로 Windows 에서는 받기까지 가지 못하고 서명 안내가 바로 뜬다.
+
+공개 키를 넣은 뒤에는 secret 이 없거나 다른 키면 릴리스가 멈춘다. 게시할 때는 `SIGNATURES.json` 을 설치 파일과 같은 폴더에 둔다.
+
+**키 바꾸기**: 서명과 공개 키는 여러 개를 둘 수 있고 하나만 맞으면 된다.
+
+1. 새 키를 발급하고 `UPDATE_PUBLIC_KEYS` 를 `&["<옛 키>", "<새 키>"]` 로 한다. secret 은 두 PEM 을 이은 것으로 바꾼다: `cat old.pem new.pem | gh secret set OMK_UPDATE_SIGNING_KEY -R openmake/openmake_code`.
+2. 이 판이 퍼진 뒤 `UPDATE_PUBLIC_KEYS` 에서 옛 키를 뺀다. secret 의 옛 키는 옛 키만 아는 앱이 남아 있는 동안 둔다 — 빼면 그 앱은 업데이트를 받지 못한다.
+
+옛 키가 샜으면 1·2 를 한 판에 한다(`&["<새 키>"]`, 서명은 둘 다). 그 판을 받기 전의 앱은 샌 키도 믿으므로 서둘러 내보낸다.
 
 ### 되돌리기
 

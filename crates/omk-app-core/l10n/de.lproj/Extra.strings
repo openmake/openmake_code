@@ -15,3 +15,4 @@
 "update.available.body.windows" = "Jetzt laden und installieren? Die App wird beendet, sobald das Installationsprogramm geöffnet ist.";
 "update.network" = "Keine Verbindung zum Server";
 "update.launch" = "Die Installation konnte nicht gestartet werden";
+"update.signature" = "Die Signatur des Updates fehlt oder ist ungültig";
