@@ -382,7 +382,7 @@ fn git_config_literals_keep_tool_git_working() {
             .status
             .success()
     );
-    let found = runtime().block_on(git_config_reads(&root, &env, Platform::Darwin, true, &h));
+    let found = runtime().block_on(git_config_reads(&root, &env, Platform::Darwin, &h));
     assert!(
         found.contains(&format!("{h}/.gitconfig.local")),
         "{found:?}"

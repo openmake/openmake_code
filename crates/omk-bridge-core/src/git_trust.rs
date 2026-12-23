@@ -11,7 +11,7 @@
 //! 탐지 git 은 프로파일 파일을 쓰기 전에 돌므로 고정 인라인 프로파일(쓰기·네트워크 금지)로 감싼다.
 
 use crate::constants::{
-    GIT_CONFIG_READ_MAX, GIT_FIXED_ARGS, GIT_PATH_DENIED_PREFIX, GIT_PROBE_PROFILE,
+    GIT_CHILD_ENV, GIT_CONFIG_READ_MAX, GIT_FIXED_ARGS, GIT_PATH_DENIED_PREFIX, GIT_PROBE_PROFILE,
     GIT_PROBE_TIMEOUT_MS, GITFILE_MAX_BYTES, SANDBOX_BIN,
 };
 use crate::exec_env::build_exec_env;
@@ -22,6 +22,7 @@ use crate::node_path::{basename, dirname, join, relative, resolve};
 use crate::platform::Platform;
 use crate::proc::{self, ProcEnd, ProcSpec, Stderr, Stdin};
 use crate::timed_fs::FsGate;
+use crate::tool_env::find_to_run;
 
 /// 믿기로 한 git 디렉터리(둘 다 realpath). 일반 레포·서브모듈은 둘이 같다.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,17 +31,27 @@ pub struct GitPaths {
     pub common_dir: String,
 }
 
-/// 탐지 git 하나 — 실패·시간 초과는 `None`, stderr 는 버린다. 자식 환경은 exec 와 같은 허용 목록 + 프로세스 PATH.
+/// 탐지 git 의 자식 PATH — 프로세스 PATH(없으면 `Path`)의 절대경로 항목.
+fn probe_path(env: &[(String, String)], platform: Platform) -> String {
+    let host = env_get(env, "PATH").or_else(|| env_get(env, "Path"));
+    abs_path_entries(host.unwrap_or(""), platform)
+}
+
+/// 탐지 git 하나 — 실패·시간 초과는 `None`, stderr 는 버린다. 자식 환경은 exec 와 같은 허용 목록 + 프로세스 PATH + `GIT_CHILD_ENV`.
+/// `plain` 은 샌드박스가 꺼졌을 때 띄울 git(연결 폴더 밖의 절대경로) — `None` 이면 인라인 프로파일로 감싼다. 쓰는 연산(rev-parse·config
+/// 조회)은 레포 설정의 프로그램을 실행하지 않는다(`git_config_guard` 표).
 async fn probe(
     args: &[&str],
     cwd: &str,
     env: &[(String, String)],
     platform: Platform,
-    sandbox: bool,
+    plain: Option<&str>,
 ) -> Option<String> {
     let mut argv: Vec<String> = GIT_FIXED_ARGS.iter().map(|a| (*a).to_owned()).collect();
     argv.extend(args.iter().map(|a| (*a).to_owned()));
-    let (file, args) = if sandbox {
+    let (file, args) = if let Some(git) = plain {
+        (git.to_owned(), argv)
+    } else {
         let mut wrapped = vec![
             "-p".to_owned(),
             GIT_PROBE_PROFILE.to_owned(),
@@ -48,20 +59,19 @@ async fn probe(
         ];
         wrapped.extend(argv);
         (SANDBOX_BIN.to_owned(), wrapped)
-    } else {
-        ("git".to_owned(), argv)
     };
     let pairs = env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    let mut child_env = build_exec_env(pairs, &probe_path(env, platform), platform, &[]);
+    child_env.extend(
+        GIT_CHILD_ENV
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+    );
     let out = proc::run(ProcSpec {
         file,
         args,
         cwd: Some(cwd.to_owned()),
-        env: build_exec_env(
-            pairs,
-            &abs_path_entries(env_get(env, "PATH").unwrap_or(""), platform),
-            platform,
-            &[],
-        ),
+        env: child_env,
         timeout_ms: GIT_PROBE_TIMEOUT_MS,
         max_buffer: 1024 * 1024,
         stdin: Stdin::Null,
@@ -183,7 +193,15 @@ pub async fn detect_git_top(
         "--git-common-dir",
         "--show-toplevel",
     ];
-    let out = probe(&rev, root, env, platform, sandbox).await?;
+    let plain = if sandbox {
+        None
+    } else {
+        let (path, r) = (probe_path(env, platform), root.to_owned());
+        let find = move || Ok(find_to_run("git", &path, platform, Some(&r)));
+        Some(gate.run("샌드박스 준비", find).await.ok().flatten()?)
+    };
+    let plain = plain.as_deref();
+    let out = probe(&rev, root, env, platform, plain).await?;
     let mut lines = out.split('\n');
     let (g, c, top) = (lines.next()?, lines.next()?, lines.next()?);
     if g.is_empty() || c.is_empty() || top.is_empty() {
@@ -191,7 +209,7 @@ pub async fn detect_git_top(
     }
     let cfg = join(&[g, "config"]);
     let get = ["config", "--file", &cfg, "--get", "core.worktree"];
-    let wt = probe(&get, root, env, platform, sandbox)
+    let wt = probe(&get, root, env, platform, plain)
         .await
         .map(|v| js_trim(&v).to_owned())
         .filter(|v| !v.is_empty());
@@ -249,16 +267,16 @@ pub fn parse_git_config_reads(out: &str, home: &str) -> Vec<String> {
     found
 }
 
-/// 연결 때 git 설정이 가리키는 파일 — 탐지 git 을 한 번 더 띄운다(cwd=연결 폴더, 실패·시간 초과는 빈 목록). 믿는 git 이 있을 때만 부른다.
+/// 연결 때 git 설정이 가리키는 파일 — 탐지 git 을 한 번 더 띄운다(cwd=연결 폴더, 실패·시간 초과는 빈 목록). 믿는 git 이 있고
+/// 샌드박스가 켜졌을 때만 부른다(도구 프로파일의 읽기 입력이다).
 pub async fn git_config_reads(
     root: &str,
     env: &[(String, String)],
     platform: Platform,
-    sandbox: bool,
     home: &str,
 ) -> Vec<String> {
     let args = ["config", "--includes", "--show-origin", "--list", "-z"];
-    probe(&args, root, env, platform, sandbox)
+    probe(&args, root, env, platform, None)
         .await
         .map(|out| parse_git_config_reads(&out, home))
         .unwrap_or_default()

@@ -82,8 +82,14 @@ impl Drop for Work {
     }
 }
 
+/// 샌드박스를 켠 코어는 도구 자식을 묻지 않는다(물으면 거부라 드러난다). 끄면 확인을 거치므로 허용으로 답한다(`tool_confirm.rs`).
 fn core(w: &Work, sandbox: bool) -> BridgeCore {
-    core_inner(w, sandbox, ConfirmAnswer::No)
+    let answer = if sandbox {
+        ConfirmAnswer::No
+    } else {
+        ConfirmAnswer::Yes
+    };
+    core_inner(w, sandbox, answer)
 }
 
 /// 샌드박스 켠 코어 — exec 확인에 `answer` 로 답한다.

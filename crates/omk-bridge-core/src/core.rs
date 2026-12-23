@@ -20,7 +20,7 @@ use crate::constants::{
     WORKTREE_KEEP_IGNORED_CAPABILITY, code_nav_budget_ms,
 };
 use crate::diagnostics;
-use crate::exec::{self, ExecAbandonedFn, ExecHost, ExecState};
+use crate::exec::{self, Asking, ExecAbandonedFn, ExecHost, ExecState};
 use crate::fs_kinds;
 use crate::git_trust::GitGuard;
 use crate::msg::{BridgeMsg, BridgeResult, Kind, ToolOutput};
@@ -30,6 +30,7 @@ use crate::scope::safe_from;
 use crate::test_runner;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{NO_HOST, tool_failure};
+use crate::tool_gate::{DIAG_CONFIRM_TITLE, TEST_RUNNER_CONFIRM_TITLE};
 use crate::worktree;
 
 #[path = "core_browser.rs"]
@@ -152,7 +153,7 @@ impl BridgeCore {
         }
     }
 
-    /// 아직 실행하지 않은 exec 를 모두 취소한다 — 연결이 끊기면 서버는 이 기기의 요청을 모두 포기한다(연결부가 부른다). 떠 있는 확인 창은
+    /// 확인을 기다리는 요청(exec·샌드박스 없는 도구)을 모두 취소한다 — 연결이 끊기면 서버는 이 기기의 요청을 모두 포기한다(연결부가 부른다). 떠 있는 확인 창은
     /// 닫지 않는다. 나중에 허용해도 실행하지 않는다. 일괄 승인도 회수하는 쪽은 이것을 **먼저** 부른다.
     pub fn cancel_pending_execs(&self) {
         self.pending.cancel_all();
@@ -218,6 +219,15 @@ impl BridgeCore {
         self.dispatch(m, ticket)
             .await
             .unwrap_or_else(BridgeResult::failure)
+    }
+
+    fn asking<'a>(&'a self, msg: &'a BridgeMsg, base: &'a str, ticket: &'a Ticket) -> Asking<'a> {
+        Asking {
+            msg,
+            base,
+            ticket,
+            on_abandoned: self.on_exec_abandoned.as_ref(),
+        }
     }
 
     async fn dispatch(&self, m: &BridgeMsg, ticket: &Ticket) -> Result<BridgeResult, String> {
@@ -363,8 +373,17 @@ impl BridgeCore {
                 let tool = st.tool_env(&self.folder_root).await;
                 let ms = self.timeouts.diag_ms;
                 let reach = st.tool_reach();
+                let jobs = match diagnostics::jobs(&base, &abs, &tool, &self.gate).await {
+                    Ok(j) => j,
+                    Err(e) => return Ok(tool_failure(e)),
+                };
+                let asking = self.asking(m, &base, ticket);
+                let title = DIAG_CONFIRM_TITLE;
+                if let Some(no) = st.approve_tools(title, &jobs.commands(), &asking).await {
+                    return Ok(no);
+                }
                 let collected =
-                    diagnostics::collect_with(&base, &abs, &tool, ms, &self.gate, reach.as_ref());
+                    diagnostics::run_jobs(&base, &jobs, &tool, ms, &self.gate, reach.as_ref());
                 let r = match collected.await {
                     Ok(r) => r,
                     Err(e) => return Ok(tool_failure(e)),
@@ -389,7 +408,16 @@ impl BridgeCore {
                     .await?;
                 // npm 으로 끝날 탐지에서도 exec PATH 를 먼저 계산한다(TS 그대로 — 첫 요청이면 로그인 셸이 돈다).
                 let tool = st.tool_env(&self.folder_root).await;
-                let found = match test_runner::detect(&dir, &tool, &self.gate).await {
+                let probe = match test_runner::probe(&dir, &tool, &self.gate).await {
+                    Ok(p) => p,
+                    Err(e) => return Ok(tool_failure(e)),
+                };
+                let asking = self.asking(m, &base, ticket);
+                let (title, python) = (TEST_RUNNER_CONFIRM_TITLE, probe.python.as_slice());
+                if let Some(no) = st.approve_tools(title, python, &asking).await {
+                    return Ok(no);
+                }
+                let found = match test_runner::finish(&dir, &probe, &tool, &self.gate).await {
                     Ok(f) => f,
                     Err(e) => return Ok(tool_failure(e)),
                 };

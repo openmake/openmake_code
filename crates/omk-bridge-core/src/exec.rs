@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use crate::constants::{ExecStop, MAX_BUFFER, SANDBOX_BIN, exec_stop_notice};
 use crate::denylist::match_denylist;
 use crate::exec_env::build_exec_env;
-use crate::exec_path::resolve_exec_path;
+use crate::exec_path::{resolve_exec_path, unsandboxed_exec_path};
 use crate::git_trust::{GitPaths, detect_git_top, git_config_reads, protected_git_dirs};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_error;
@@ -31,6 +31,7 @@ use crate::sandbox::{ReadInputs, mise_env_dirs, sandbox_profiles};
 use crate::sandbox_profile::ReadScope;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{ToolEnv, ToolSandbox};
+use crate::tool_gate::{ToolCommand, confirm_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAnswer {
@@ -183,7 +184,7 @@ impl ExecState {
         let sandbox = h.sandbox_enabled;
         // 도구 프로파일 홈 읽기 입력(설계 2026-11-16 D-18·D-19·§8 M2) — git 설정 탐지는 믿는 git 이 있을 때만.
         let git_config = match (&git, sandbox) {
-            (Some(_), true) => git_config_reads(root, &h.env, h.platform, sandbox, &h.home).await,
+            (Some(_), true) => git_config_reads(root, &h.env, h.platform, &h.home).await,
             _ => Vec::new(),
         };
         let inputs = ReadInputs {
@@ -309,10 +310,61 @@ impl ExecState {
             return p.clone();
         }
         let h = &self.host;
-        let sandbox = self.tool_sandbox();
-        let p = resolve_exec_path(&h.env, &h.home, h.platform, Some(root), &sandbox).await;
+        let p = match self.tool_sandbox() {
+            ToolSandbox::Off => unsandboxed_exec_path(&h.env, &h.home, h.platform).await,
+            sandbox => resolve_exec_path(&h.env, &h.home, h.platform, Some(root), &sandbox).await,
+        };
         *cache = Some(p.clone());
         p
+    }
+}
+
+/// 확인을 물을 요청 하나.
+pub(crate) struct Asking<'a> {
+    pub(crate) msg: &'a BridgeMsg,
+    pub(crate) base: &'a str,
+    pub(crate) ticket: &'a Ticket,
+    pub(crate) on_abandoned: Option<&'a ExecAbandonedFn>,
+}
+
+impl ExecState {
+    /// 띄우기 직전의 확인 — 허용이면 `None`, 아니면 서버로 돌려줄 응답.
+    async fn approve(&self, command: &str, a: &Asking<'_>) -> Option<BridgeResult> {
+        let task_id = a.msg.task_id.as_deref();
+        let deciding = match self.confirm(command, task_id, a.base, a.ticket).await {
+            Gate::Refused => return Some(refused(REJECTED)),
+            Gate::Unasked => None,
+            Gate::Allowed(d) => Some(d),
+        };
+        // 확인 창이 떠 있는 동안 서버가 이 요청을 포기했을 수 있다 — 취소와 도착 때의 만료 조건을 보고 같은 응답으로 거절한다. 묻지 않고
+        // 지나온 경로도 가르지 않는다. 만료만 됐으면 'all' 의 일괄 승인은 남는다: 거절하는 것은 이 명령뿐이다(TS 와 같다).
+        let gone = if a.ticket.cancelled() {
+            Some(abandoned())
+        } else {
+            expired(a.msg, wall_clock_ms())
+        };
+        if let (Some(_), Some(f), Some(error)) = (
+            &deciding,
+            a.on_abandoned,
+            gone.as_ref().and_then(|g| g.error.as_ref()),
+        ) {
+            f(error);
+        }
+        gone
+    }
+
+    /// 도구 자식의 확인 — 샌드박스가 꺼졌고 띄울 것이 있을 때만 exec 와 같은 확인을 한 번 거친다(`tool_gate`). 켜져 있으면 도구
+    /// 프로파일이 가두므로 묻지 않는다.
+    pub(crate) async fn approve_tools(
+        &self,
+        title: &str,
+        commands: &[ToolCommand],
+        a: &Asking<'_>,
+    ) -> Option<BridgeResult> {
+        if self.host.sandbox_enabled || commands.is_empty() {
+            return None;
+        }
+        self.approve(&confirm_text(title, commands), a).await
     }
 }
 
@@ -337,26 +389,15 @@ pub(crate) async fn run_exec(
     let Some(st) = state else {
         return Ok(refused(REJECTED));
     };
-    let task_id = m.task_id.as_deref();
-    let deciding = match st.confirm(command, task_id, base, ticket).await {
-        Gate::Refused => return Ok(refused(REJECTED)),
-        Gate::Unasked => None,
-        Gate::Allowed(d) => Some(d),
+    let asking = Asking {
+        msg: m,
+        base,
+        ticket,
+        on_abandoned,
     };
-    // 확인 창이 떠 있는 동안 서버가 이 요청을 포기했을 수 있다 — 취소와 도착 때의 만료 조건을 보고 같은 응답으로 거절한다. 묻지 않고
-    // 지나온 경로도 가르지 않는다. 만료만 됐으면 'all' 의 일괄 승인은 남는다: 거절하는 것은 이 명령뿐이다(TS 와 같다).
-    let gone = if ticket.cancelled() {
-        Some(abandoned())
-    } else {
-        expired(m, wall_clock_ms())
-    };
-    if let Some(gone) = gone {
-        if let (Some(_), Some(f), Some(error)) = (&deciding, on_abandoned, &gone.error) {
-            f(error);
-        }
-        return Ok(gone);
+    if let Some(no) = st.approve(command, &asking).await {
+        return Ok(no);
     }
-    drop(deciding);
     let profile = lock(&st.profile).clone();
     if st.host.sandbox_enabled && profile.is_none() {
         return Ok(refused(FAIL_CLOSED));
