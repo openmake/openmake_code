@@ -29,6 +29,16 @@ const NO_LINKS: i32 = if cfg!(target_vendor = "apple") {
     0
 };
 
+/// `O_NONBLOCK` — OS 의 `fcntl.h`. 모르는 OS 는 0.
+#[cfg(unix)]
+const NONBLOCK: i32 = if cfg!(target_vendor = "apple") {
+    0x4
+} else if cfg!(target_os = "linux") {
+    0x800
+} else {
+    0
+};
+
 /// 심링크를 따라가지 않고 여는 옵션(걸리면 `ELOOP` — `is_link_error`). 여는 경로는 realpath 로 푼 것이어야 하고, 연 뒤 반드시
 /// `is_opened_at` 을 본다.
 pub(crate) fn options() -> OpenOptions {
@@ -36,6 +46,15 @@ pub(crate) fn options() -> OpenOptions {
     let mut o = OpenOptions::new();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, NO_LINKS);
+    o
+}
+
+/// [`options`] 와 같되, 여는 사이 FIFO 로 바뀌어도 멈추지 않는다.
+pub(crate) fn options_nonblock() -> OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut o = options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, NO_LINKS | NONBLOCK);
     o
 }
 
