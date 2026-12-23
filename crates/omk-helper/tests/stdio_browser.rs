@@ -64,7 +64,12 @@ fn browser_on_adds_capabilities() {
     ];
     let (mut h, _root, _dev) = started(&server, &env, "browser-on");
     let c = caps(&server, 0);
-    assert_eq!(&c[c.len() - 2..], ["browser", "browser_upload"], "{c:?}");
+    if cfg!(windows) {
+        // Chrome 에 파이프를 넘길 길이 없어 켜도 알리지 않는다.
+        assert!(!c.iter().any(|c| c.starts_with("browser")), "{c:?}");
+    } else {
+        assert_eq!(&c[c.len() - 2..], ["browser", "browser_upload"], "{c:?}");
+    }
     h.send(&json!({"cmd": "disconnect"}));
     h.wait_ev("disconnected", is("disconnected"));
     h.send(&json!({"cmd": "browserControl", "user": true}));
