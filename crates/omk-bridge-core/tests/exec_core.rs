@@ -471,8 +471,11 @@ fn sandbox_git_probe_child_gets_no_secrets() {
     fake(&tmp, "git", "/some/repo/.git", 0);
     let h = secret_host(&tmp, answer(ConfirmAnswer::No));
     // 샌드박스를 끄고 본다 — 탐지 프로파일은 쓰기를 막아 가짜 git 이 환경을 남기지 못한다.
+    // 연결 폴더는 가짜 git 의 바깥이다(폴더 안의 git 은 고르지 않는다).
+    let work = tmp.join("work");
+    std::fs::create_dir_all(&work).unwrap();
     let got = runtime().block_on(omk_bridge_core::git_trust::detect_git(
-        &tmp.path,
+        &work,
         &h.env,
         Platform::Darwin,
         false,

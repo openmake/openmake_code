@@ -1,7 +1,8 @@
 //! 테스트 러너 탐지(test_runner) — TS `test-runner.ts`.
 //!
-//! 서버의 완료 관문이 "이 폴더에 돌릴 테스트가 있는가"를 묻는다. 읽기 전용이라 확인 없이 처리한다 — 서버 문자열을
-//! 실행하지 않고, 파일 확인 + 고정 인자의 `python3` 탐지 한 번뿐이다(테스트 실행은 종전대로 exec 가 확인을 거친다).
+//! 서버의 완료 관문이 "이 폴더에 돌릴 테스트가 있는가"를 묻는다. 서버 문자열을 실행하지 않고, 파일 확인 + 고정 인자의
+//! `python3` 탐지 한 번뿐이다(테스트 실행은 종전대로 exec 가 확인을 거친다). 그 python3 는 샌드박스 안에서만 확인 없이 뜬다 —
+//! 꺼진 기기에서는 코어가 확인을 거친다([`probe`] → 확인 → [`finish`], `tool_gate`).
 //! 판정 순서는 TS 그대로: npm → pytest 표식 **그리고** 탐지 성공 → go.mod **그리고** PATH 의 go → none.
 //! TS 는 표식을 게으르게 읽지만 여기서는 세 표식을 관문 안에서 한 번에 읽는다(읽기뿐이라 결과가 같다, D-64).
 //! pytest 탐지는 `import` 대신 `find_spec` 으로 — 폴더의 `pytest.py` 를 실행하지 않는다. `-I` 로 cwd·환경 변수를 무시하고
@@ -16,6 +17,7 @@ use crate::git_trust::read_regular_file;
 use crate::node_path;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{ToolEnv, exists};
+use crate::tool_gate::ToolCommand;
 
 const LABEL: &str = "test_runner";
 
@@ -98,30 +100,60 @@ fn markers(dir: &str) -> Markers {
 }
 
 /// `dir` 은 부르는 쪽이 스코프를 확정한 절대경로. 프로파일이 없는데(fail-closed) python3 를 띄워야 하면 거절한다.
+/// 테스트 전용 — 확인을 거치지 않는다(제품은 [`probe`] → 확인 → [`finish`]).
 pub async fn detect(dir: &str, tool: &ToolEnv, gate: &FsGate) -> Result<&'static str, String> {
+    let p = probe(dir, tool, gate).await?;
+    finish(dir, &p, tool, gate).await
+}
+
+/// 파일만 보고 정한 것 — 남은 일은 pytest 탐지(띄울 python3 가 있을 때)와 go 확인이다.
+#[derive(Debug)]
+pub(crate) struct Probe {
+    npm: bool,
+    pub(crate) python: Option<ToolCommand>,
+    go_mod: bool,
+}
+
+/// 띄울 python3 를 정한다 — 아무것도 띄우지 않는다.
+pub(crate) async fn probe(dir: &str, tool: &ToolEnv, gate: &FsGate) -> Result<Probe, String> {
     let d = dir.to_owned();
     let m = gate.run(LABEL, move || Ok(markers(&d))).await?;
-    if m.npm {
-        return Ok("npm");
-    }
-    if m.pytest {
+    let mut python = None;
+    if !m.npm && m.pytest {
         tool.ensure_profile()?;
         let finder = tool.clone();
-        let python = gate
-            .run(LABEL, move || Ok(finder.find_on_path("python3")))
+        python = gate
+            .run(LABEL, move || Ok(finder.find_tool("python3")))
             .await?;
-        if let Some(py) = python {
-            let args = ["-I", "-c", PYTEST_PROBE];
-            let out = tool
-                .run(&py, &args, dir, TEST_RUNNER_PROBE_TIMEOUT_MS)
-                .await?;
-            // Node `execFile` 의 `!err` — 종료 코드 0(1.3 의 M1 규칙).
-            if out.end.exec_file_code() == 0 {
-                return Ok("pytest");
-            }
+    }
+    Ok(Probe {
+        npm: m.npm,
+        python: python.map(|py| ToolCommand::new(&py, &["-I", "-c", PYTEST_PROBE])),
+        go_mod: m.go_mod,
+    })
+}
+
+/// [`probe`] 가 정한 python3 를 그대로 띄워 판정을 끝낸다. 샌드박스가 꺼졌으면 부르는 쪽이 먼저 확인을 받는다.
+pub(crate) async fn finish(
+    dir: &str,
+    p: &Probe,
+    tool: &ToolEnv,
+    gate: &FsGate,
+) -> Result<&'static str, String> {
+    if p.npm {
+        return Ok("npm");
+    }
+    if let Some(py) = &p.python {
+        let args: Vec<&str> = py.args.iter().map(String::as_str).collect();
+        let out = tool
+            .run(&py.file, &args, dir, TEST_RUNNER_PROBE_TIMEOUT_MS)
+            .await?;
+        // Node `execFile` 의 `!err` — 종료 코드 0(1.3 의 M1 규칙).
+        if out.end.exec_file_code() == 0 {
+            return Ok("pytest");
         }
     }
-    if m.go_mod {
+    if p.go_mod {
         let finder = tool.clone();
         if gate
             .run(LABEL, move || Ok(finder.find_on_path("go").is_some()))

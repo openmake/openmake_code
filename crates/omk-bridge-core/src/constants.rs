@@ -266,6 +266,8 @@ pub const FS_MAX_CONCURRENT: usize = 4;
 
 // exec·worktree (PR-1.3)
 
+/// mise shim 폴더(홈 기준 기본 위치) — exec PATH 의 폴백 항목이자, 샌드박스가 꺼진 기기에서는 맨 앞 항목(`exec_path`).
+pub const MISE_SHIMS_SUBPATH: &str = ".local/share/mise/shims";
 /// 로그인 셸·mise PATH 탐지 1회 시간 제한(ms).
 pub const PATH_PROBE_TIMEOUT_MS: u64 = 5_000;
 /// 샌드박스 git 디렉터리 탐지 시간 제한(ms).
@@ -281,6 +283,13 @@ pub const GIT_FIXED_ARGS: &[&str] = &[
     "-c",
     "core.hooksPath=/dev/null",
 ];
+/// 확인 없이 띄우는 git 의 환경에 더하는 값 — 부분 클론이 없는 객체를 내려받는 길을 닫는다(그 내려받기는 레포 설정의 `remote.*.uploadpack`·
+/// `core.sshCommand` 를 실행한다). `GIT_NO_LAZY_FETCH` 는 git 2.45 부터라, 어느 판이나 읽는 `GIT_ALLOW_PROTOCOL`(허용 목록 — 'none' 이라는
+/// 프로토콜은 없다)도 준다. 여기서 쓰는 연산은 모두 로컬이다(TS 같음).
+pub const GIT_CHILD_ENV: &[(&str, &str)] =
+    &[("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "none")];
+/// worktree diff 에 늘 붙이는 인자 — 레포 설정의 외부 diff·textconv 와, 서브모듈 안에서 그것을 다시 여는 `diff.submodule=diff` 를 끈다(TS 같음).
+pub const GIT_DIFF_FIXED_ARGS: [&str; 3] = ["--no-ext-diff", "--no-textconv", "--submodule=short"];
 /// 연결 시점 git 탐지를 감싸는 인라인 프로파일(`sandbox-exec -p`) — git 은 표준 입출력을 /dev/null 로 다시 열어 그 쓰기만 연다.
 pub const GIT_PROBE_PROFILE: &str = r#"(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))(deny network*)"#;
 /// worktree 연산 직전 대조에서 git 디렉터리가 연결 때 고정한 값과 다를 때의 거절(git 을 띄우지 않는다).
