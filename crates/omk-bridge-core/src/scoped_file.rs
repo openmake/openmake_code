@@ -2,18 +2,18 @@
 //!
 //! 스코프 검사(`scope`)와 실제 FS 호출 사이에 폴더 안의 다른 프로세스(승인된 명령이 띄워 둔 자식 등)가 경로를 심링크로 바꿔치기하면,
 //! 검사한 것과 다른 파일을 읽고 덮어썼다. 읽기 내용은 서버로 가므로 샌드박스 밖 읽기가 됐다. 그래서:
-//!  - 스코프 안으로 푼 **실경로**를 마지막 심링크를 따라가지 않게(`O_NOFOLLOW`) 연다.
-//!  - 연 파일의 `dev`·`ino` 가, 경로를 다시 풀어 스코프 안에서 찾은 파일과 같을 때만 내용을 돌려주거나 자르고 쓴다.
+//!  - 스코프 안으로 푼 **실경로**를 심링크를 따라가지 않게 연다(`open_real`).
+//!  - 연 파일이 그 실경로의 파일이고, 경로를 다시 풀어 스코프 안에서 찾은 파일과 같을 때만 내용을 돌려주거나 자르고 쓴다.
 //!
 //! 남는 틈 — TS(Node)와 같이 `openat` 을 쓰지 않아(std 에 없다) 중간 폴더를 핸들로 붙잡지 못한다:
-//!  - 읽기: 없다(폴더 밖 파일이 열려도 검증에서 떨어지고 내용은 나가지 않는다).
-//!  - 쓰기: 기존 파일은 검증 전에 건드리지 않는다. 새 파일은 여는 순간 만들어지므로 중간 폴더가 바뀌면 폴더 밖에 **빈 파일**이 생길 수
-//!    있다(바로 지운다). 상위 폴더 만들기도 폴더 밖에 빈 폴더를 만들 수 있다.
+//!  - 읽기: macOS·Linux 는 없다(폴더 밖 파일이 열려도 검증에서 떨어지고 내용은 나가지 않는다). Windows 는 `open_real` 머리말.
+//!  - 쓰기: 기존 파일은 검증 전에 건드리지 않는다. 새 파일은 여는 순간 만들어지므로 macOS 밖에서는 중간 폴더가 바뀌면 폴더 밖에
+//!    **빈 파일**이 생길 수 있다(바로 지운다). 상위 폴더 만들기도 폴더 밖에 빈 폴더를 만들 수 있다.
 //!  - 지우기: 폴더는 재확인과 지우기 사이에 상위 폴더가 바뀌면 다른 폴더가 지워질 수 있다.
 //!
 //! 모두 동기 함수다 — 호출부가 관문(`timed_fs`) 안에서 부른다.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 
 use crate::code_nav::is_read_restricted;
@@ -23,26 +23,8 @@ use crate::fs_kinds::{mkdir_recursive, no_nul, unlink};
 use crate::git_trust::{GitGuard, assert_git_path_allowed};
 use crate::node_error;
 use crate::node_path::{basename, dirname, join, within};
+use crate::open_real::{is_link_error, is_opened_at, options};
 use crate::scope::{realpath, rel_text, safe_from};
-
-/// 마지막 구간이 심링크면 열지 않는다(`ELOOP`). 값은 OS 의 `fcntl.h` — std 는 상수를 내지 않는다. 모르는 OS 는 0(TS 의
-/// `O_NOFOLLOW ?? 0` 과 같다 — 연 뒤의 비교만 남는다).
-#[cfg(unix)]
-const O_NOFOLLOW: i32 = if cfg!(target_vendor = "apple") {
-    0x0100
-} else if cfg!(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "arm")
-)) {
-    0x8000
-} else if cfg!(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "x86")
-)) {
-    0x2_0000
-} else {
-    0
-};
 
 /// 시험이 바꿔치기를 끼우는 자리 — 제품은 아무 일도 하지 않는다.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +35,8 @@ enum Step {
     Create,
     /// 연 뒤, 경로를 다시 풀기 직전
     Opened,
+    /// 경로를 다시 푼 뒤, 그 자리의 파일을 보기 직전
+    Resolved,
     /// 지울 대상을 본 뒤, 다시 확인하기 직전
     Found,
 }
@@ -65,16 +49,13 @@ fn changed(rel: Option<&str>) -> String {
     )
 }
 
-fn options() -> OpenOptions {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut o = OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, O_NOFOLLOW);
-    o
-}
-
-fn open_error(e: &std::io::Error, p: &str) -> String {
-    node_error::format(e, "open", Some(p))
+/// 여는 실패의 문구 — 푼 뒤 심링크가 끼어들었으면 경로가 바뀐 것이다.
+fn open_error(e: &std::io::Error, p: &str, rel: Option<&str>) -> String {
+    if is_link_error(e) {
+        changed(rel)
+    } else {
+        node_error::format(e, "open", Some(p))
+    }
 }
 
 /// 스코프 안으로 푼 실경로 — 있는 것은 realpath, 없는 것은 부모의 realpath + 이름(부모도 없으면 `abs` 그대로 — 여는 쪽이 `ENOENT` 를 낸다).
@@ -98,14 +79,16 @@ fn verify_opened(
     abs: &str,
     real: &str,
     rel: Option<&str>,
+    hook: Hook<'_>,
 ) -> Result<Seen, String> {
     let opened = fstat(f).map_err(|e| node_error::format(&e, "fstat", None))?;
     let again = real_in_scope(base, abs, rel)?;
     if again != real {
         return Err(changed(rel));
     }
+    hook(Step::Resolved);
     let now = lstat(&again).map_err(|e| node_error::format(&e, "stat", Some(&again)))?;
-    if now.id != opened.id {
+    if now.id != opened.id || !is_opened_at(f, real) {
         return Err(changed(rel));
     }
     Ok(opened)
@@ -132,9 +115,9 @@ fn read_with(base: &str, rel: Option<&str>, hook: Hook<'_>) -> Result<String, St
     let mut f = options()
         .read(true)
         .open(&real)
-        .map_err(|e| open_error(&e, &real))?;
+        .map_err(|e| open_error(&e, &real, rel))?;
     hook(Step::Opened);
-    verify_opened(&f, base, &abs, &real, rel)?;
+    verify_opened(&f, base, &abs, &real, rel, hook)?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)
         .map_err(|e| node_error::format(&e, "read", Some(&abs)))?;
@@ -142,19 +125,19 @@ fn read_with(base: &str, rel: Option<&str>, hook: Hook<'_>) -> Result<String, St
 }
 
 /// 기존 파일은 자르지 않고 열고, 없으면 배타적으로 만든다. 둘째 값은 새로 만들었는지.
-fn open_for_write(real: &str, hook: Hook<'_>) -> Result<(File, bool), String> {
+fn open_for_write(real: &str, rel: Option<&str>, hook: Hook<'_>) -> Result<(File, bool), String> {
     hook(Step::Open);
     match options().write(true).open(real) {
         Ok(f) => return Ok((f, false)),
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(open_error(&e, real)),
+        Err(e) => return Err(open_error(&e, real, rel)),
     }
     hook(Step::Create);
     let f = options()
         .write(true)
         .create_new(true)
         .open(real)
-        .map_err(|e| open_error(&e, real))?;
+        .map_err(|e| open_error(&e, real, rel))?;
     Ok((f, true))
 }
 
@@ -190,9 +173,9 @@ fn write_with(
         assert_git_path_allowed(git, &real, rel, false)?;
     }
     no_nul(&real)?;
-    let (mut f, created) = open_for_write(&real, hook)?;
+    let (mut f, created) = open_for_write(&real, rel, hook)?;
     hook(Step::Opened);
-    let opened = match verify_opened(&f, base, &abs, &real, rel) {
+    let opened = match verify_opened(&f, base, &abs, &real, rel, hook) {
         Ok(s) => s,
         Err(e) => {
             if let (true, Ok(made)) = (created, fstat(&f)) {
@@ -351,16 +334,22 @@ mod tests {
             }
         }
     }
+    /// macOS 는 커널이 열지 않고(경로가 바뀜), 그 밖은 연 뒤 다시 풀어 알아낸다(스코프 탈출).
+    const SWAPPED: &str = if cfg!(target_vendor = "apple") {
+        CHANGED
+    } else {
+        ESCAPED
+    };
     const NONE: &dyn Fn(Step) = &|_| {};
 
     #[test]
     fn read_refuses_swapped_path() {
         let l = Lab::new();
         let got = l.read("sub/a.txt", &at(Step::Open, || l.swap_dir()));
-        assert_eq!(got, Err(format!("{ESCAPED}sub/a.txt")));
+        assert_eq!(got, Err(format!("{SWAPPED}sub/a.txt")));
         let l = Lab::new();
         let got = l.read("sub/a.txt", &at(Step::Open, || l.swap_file()));
-        assert!(got.unwrap_err().starts_with("ELOOP: "));
+        assert_eq!(got, Err(format!("{CHANGED}sub/a.txt")));
     }
 
     #[test]
@@ -374,15 +363,73 @@ mod tests {
         assert_eq!(got, Err(format!("{CHANGED}sub/a.txt")));
     }
 
+    /// 2026-12-24 — 확인이 "다시 풀기"와 "stat" 두 번이라, 그 사이에 폴더와 심링크를 번갈아 놓으면 둘 다 지났다.
+    #[test]
+    fn read_refuses_folder_flipped_between_checks() {
+        let l = Lab::new();
+        let got = l.read("sub/a.txt", &|s| match s {
+            Step::Open | Step::Resolved => l.swap_dir(),
+            Step::Opened => l.restore_dir(),
+            _ => {}
+        });
+        assert_eq!(got, Err(format!("{CHANGED}sub/a.txt")));
+    }
+
+    /// 위의 실제 경합 — 폴더와 심링크를 쉬지 않고 번갈아 놓는 스레드 옆에서 되풀이해 읽는다. 오래 걸려 손으로만 돌린다
+    /// (`OMK_RACE_READS` 횟수, `OMK_RACE_DWELL_US` 한 상태에 머무는 최대 시간).
+    #[test]
+    #[ignore = "경합 실측 — 손으로만"]
+    fn race_read_never_leaves_the_folder() {
+        let l = Lab::new();
+        let env = |k: &str, d: u64| {
+            let v = std::env::var(k).ok();
+            v.and_then(|v| v.parse().ok()).unwrap_or(d)
+        };
+        let reads = env("OMK_RACE_READS", 100_000);
+        let dwell = env("OMK_RACE_DWELL_US", 60) + 1;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (inside, outside) = std::thread::scope(|t| {
+            t.spawn(|| {
+                // 머무는 시간을 바꿔 가며 — 쉬지 않으면 거의 모든 읽기가 "없음"으로 끝나 틈을 재지 못한다
+                let rest = |n: u64| {
+                    let t = std::time::Instant::now();
+                    while t.elapsed() < std::time::Duration::from_micros(n) {}
+                };
+                for n in 0.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    l.swap_dir();
+                    rest(n * 7 % dwell);
+                    l.restore_dir();
+                    rest(n * 13 % dwell);
+                }
+            });
+            let mut seen = (0, 0);
+            for _ in 0..reads {
+                match l.read("sub/a.txt", NONE).as_deref() {
+                    Ok("inside") => seen.0 += 1,
+                    Ok(_) => seen.1 += 1,
+                    Err(_) => {}
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            seen
+        });
+        println!("dwell<{dwell}us reads={reads} inside={inside} outside={outside}");
+        assert!(inside > 0);
+        assert_eq!(outside, 0);
+    }
+
     #[test]
     fn write_leaves_outside_file_untouched() {
         let l = Lab::new();
         let got = l.write("sub/a.txt", "x", &at(Step::Open, || l.swap_dir()));
-        assert_eq!(got, Err(format!("{ESCAPED}sub/a.txt")));
+        assert_eq!(got, Err(format!("{SWAPPED}sub/a.txt")));
         assert_eq!(l.text("out/sub/a.txt"), "OUTSIDE");
         let l = Lab::new();
         let got = l.write("sub/a.txt", "x", &at(Step::Open, || l.swap_file()));
-        assert!(got.unwrap_err().starts_with("ELOOP: "));
+        assert_eq!(got, Err(format!("{CHANGED}sub/a.txt")));
         assert_eq!(l.text("out/sub/a.txt"), "OUTSIDE");
     }
 
@@ -390,7 +437,7 @@ mod tests {
     fn new_file_made_outside_is_removed() {
         let l = Lab::new();
         let got = l.write("sub/new.txt", "x", &at(Step::Create, || l.swap_dir()));
-        assert_eq!(got, Err(format!("{ESCAPED}sub/new.txt")));
+        assert_eq!(got, Err(format!("{SWAPPED}sub/new.txt")));
         assert_eq!(fs::read_dir(l.at("out/sub")).unwrap().count(), 1);
     }
 

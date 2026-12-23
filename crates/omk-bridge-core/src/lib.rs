@@ -20,6 +20,7 @@ pub mod js_text;
 pub mod msg;
 pub mod node_error;
 pub mod node_path;
+mod open_real;
 pub mod pending_exec;
 pub mod platform;
 pub mod proc;
