@@ -27,7 +27,7 @@ use crate::pending_exec::Ticket;
 use crate::platform::{Platform, bulk_approval_allowed, shell_invocation};
 use crate::proc::{self, ProcEnd, ProcSpec, Stderr, Stdin};
 use crate::request_guard::{abandoned, expired, wall_clock_ms};
-use crate::sandbox::{ReadInputs, mise_env_dirs, sandbox_profiles};
+use crate::sandbox::{ReadInputs, ensure_cache_dirs, mise_env_dirs, sandbox_profiles};
 use crate::sandbox_profile::ReadScope;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{ToolEnv, ToolSandbox};
@@ -209,6 +209,9 @@ impl ExecState {
         let (root, home) = (root.to_owned(), h.home.clone());
         let build = move || {
             let protect = protected_git_dirs(git.as_ref(), &root);
+            if sandbox {
+                ensure_cache_dirs(&home);
+            }
             let built = sandbox
                 .then(|| sandbox_profiles(&root, git.as_ref(), &protect, &home, &inputs))
                 .flatten();
