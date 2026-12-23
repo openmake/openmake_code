@@ -82,7 +82,16 @@ pub(crate) fn locate(root: &str, path: Option<&str>) -> Result<Spot, String> {
     let abs = safe_from(root, path)?;
     let inside = |p: &Path| {
         let rel = p.strip_prefix(root).ok()?;
-        (!private_path(rel)).then(|| rel.to_string_lossy().into_owned())
+        let shown = || {
+            let s = rel.to_string_lossy();
+            // 모델과 화면에는 어느 OS 에서나 `/` 로 보인다(folders·code_nav 와 같다).
+            if cfg!(windows) {
+                s.replace('\\', "/")
+            } else {
+                s.into_owned()
+            }
+        };
+        (!private_path(rel)).then(shown)
     };
     let rel = inside(Path::new(&abs)).ok_or(PRIVATE)?;
     let real = resolved(&abs).and_then(|r| inside(&r)).ok_or(PRIVATE)?;
