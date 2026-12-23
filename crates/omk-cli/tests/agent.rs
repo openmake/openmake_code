@@ -206,7 +206,7 @@ fn refusals_before_any_request() {
     let r = Pc::logged_in("http://example.invalid").run(&["agent", "가"]);
     assert_eq!(r.code, Some(1));
     assert!(
-        r.err.contains("평문 http") && !r.err.contains(KEY),
+        r.err.contains("--insecure-http") && !r.err.contains(KEY),
         "{}",
         r.err
     );

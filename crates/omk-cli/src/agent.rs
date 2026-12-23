@@ -203,7 +203,7 @@ impl<'a> Desk<'a> {
             body_max_bytes: RESPONSE_MAX,
         };
         let client = ApiKey::new(cfg.api_key)
-            .and_then(|k| OpenAiClient::new(&cfg.server_url, k, limits))
+            .and_then(|k| OpenAiClient::new(&cfg.server_url, k, limits, ctx.insecure_http))
             .map(ChatClient::new)
             .map_err(|e| reason(&e))?;
         let models = client.models().await.map_err(|e| reason(&e))?;

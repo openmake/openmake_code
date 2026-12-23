@@ -69,6 +69,10 @@ pub(crate) fn cut_middle(text: &str, max: usize) -> String {
     )
 }
 
+fn skipped_text(n: usize) -> String {
+    format!("(자격증명 파일 {n}개 건너뜀)")
+}
+
 fn nav_text(r: &CodeNavResult) -> String {
     let (mut lines, truncated, skipped) = match r {
         CodeNavResult::Grep {
@@ -90,7 +94,7 @@ fn nav_text(r: &CodeNavResult) -> String {
     }
     // 알림은 앞에 둔다 — 뒤에 두면 크기 상한에 잘린다.
     if skipped > 0 {
-        lines.insert(0, format!("(자격증명 파일 {skipped}개 건너뜀)"));
+        lines.insert(0, skipped_text(skipped));
     }
     if truncated {
         lines.insert(0, "(상한에 걸려 일부만 나옴)".to_owned());
@@ -124,6 +128,7 @@ fn tool_text(t: &ToolOutput, truncated: bool) -> String {
         }
         ToolOutput::TestRunner("none") => "테스트 러너를 찾지 못했습니다".to_owned(),
         ToolOutput::TestRunner(name) => format!("테스트 러너: {name}"),
+        ToolOutput::Skipped(n) => skipped_text(*n),
     }
 }
 
@@ -220,14 +225,17 @@ impl Tools {
         if name == EXEC {
             return Ok(exec_result(&r));
         }
-        let text = if let Some(t) = r.tool.as_deref() {
-            tool_text(t, r.truncated == Some(true))
-        } else if let Some(entries) = &r.entries {
-            if entries.is_empty() {
+        let text = if let Some(mut lines) = r.entries {
+            if let Some(ToolOutput::Skipped(n)) = r.tool.as_deref() {
+                lines.insert(0, skipped_text(*n));
+            }
+            if lines.is_empty() {
                 "(빈 폴더)".to_owned()
             } else {
-                entries.join("\n")
+                lines.join("\n")
             }
+        } else if let Some(t) = r.tool.as_deref() {
+            tool_text(t, r.truncated == Some(true))
         } else {
             window(&r.content.unwrap_or_default(), args)?
         };

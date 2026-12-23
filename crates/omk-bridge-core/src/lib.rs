@@ -12,6 +12,7 @@ pub mod denylist;
 pub mod exec;
 pub mod exec_env;
 pub mod exec_path;
+mod file_id;
 pub mod fs_kinds;
 mod git_config_guard;
 pub mod git_trust;
@@ -27,8 +28,10 @@ pub mod request_guard;
 pub mod sandbox;
 pub mod sandbox_profile;
 pub mod scope;
+mod scoped_file;
 pub mod timed_fs;
 pub mod worktree;
+mod worktree_diff;
 pub mod worktree_status;
 // 읽기 전용 도구 (PR-1.4)
 pub mod code_nav;

@@ -532,3 +532,33 @@ fn dispose_closes_only_the_launched_chrome() {
         );
     });
 }
+
+/// 사용자에게 묻는 동안 브라우저를 넘겨받았으면 올리지 않는다 — 묻는 쪽에는 지금 탭의 사이트를 준다.
+#[test]
+fn take_over_while_asking_does_not_upload() {
+    paused().block_on(async {
+        let lab = Lab::new(true);
+        *lab.gates.url.lock().unwrap() = Some("http://a.test/".into());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (seen, browser) = (asked.clone(), lab.browser.clone());
+        let mut o = opts("A", None);
+        o.resolve_upload_files = Some(Arc::new(move |files, host| {
+            seen.lock().unwrap().push((files, host));
+            browser.set_user_control(true);
+            Box::pin(async { Ok(vec!["/w/a.txt".to_owned()]) })
+        }));
+        let mut s = spec(json!([{"type": "uploadFile", "selector": "#one", "files": ["a.txt"]}]));
+        s.approved_uploads = Some(json!([{"host": "a.test", "files": ["a.txt"]}]));
+        let r = lab.browser.run(&s, &o).await.to_value();
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [(json!(["a.txt"]), Some("a.test".to_owned()))],
+            "{r}"
+        );
+        assert_eq!(r["results"][0]["error"], BROWSER_USER_CONTROL_ERROR, "{r}");
+        assert_eq!(r["policyBlock"]["kind"], "user_control", "{r}");
+        let set = lab.server().log.params_of("DOM.setFileInputFiles");
+        assert!(set.is_empty(), "{set:?}");
+        lab.browser.dispose().await;
+    });
+}

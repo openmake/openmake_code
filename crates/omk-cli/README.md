@@ -55,6 +55,9 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 
 오류는 표준 오류에 내고 1 로 끝난다. 모르는 옵션은 목표 글의 일부다.
 
+서버 주소가 `http://` 이고 이 PC(`localhost`·`127.0.0.1`·`[::1]`)가 아니면 로그인·조회·연결을 모두 거절한다(API key 가 그대로 드러난다). 믿을 수 있는
+망이면 명령마다 `--insecure-http` 를 붙이거나 `OMK_INSECURE_HTTP=1` 을 켠다.
+
 ### 실험: `agent ["할 일"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--auto-edit] [--max-steps <n>] [--context-tokens <n>]`
 
 에이전트 루프가 서버가 아니라 이 PC 에서 돈다(`crates/omk-agent`). 서버는 모델 호출(`/api/v1/chat/completions`)만 맡고 작업 기록을 만들지 않는다.
@@ -69,7 +72,8 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 - `--model` 이 없으면 서버의 자체 운영 모델(`/api/v1/models` 의 `owned_by` 가 `openmake`)을 쓴다. 없으면 외부 모델을 대신 고르지 않고 오류로 끝난다.
 - 외부 provider 의 모델은 `--model` 로 지정했을 때만 쓴다. 읽은 파일 내용이 그 provider 로 나가며, 시작할 때 표준 오류로 알린다.
 - 답은 표준 출력, 모델 이름과 도구 진행은 표준 오류.
-- API 키에 `chat` 스코프가 있어야 한다(서버가 모는 다른 명령은 `bridge` 스코프). 평문 http 서버는 `localhost`·`127.0.0.1`·`[::1]` 만 된다.
+- API 키에 `chat` 스코프가 있어야 한다(서버가 모는 다른 명령은 `bridge` 스코프). 암호화 없는 원격 서버의 거절과
+  `--insecure-http` 는 다른 명령과 같다.
 - 한 번 묻는 꼴은 답하면 0, 그 밖(`--max-steps` 번 불러도 끝나지 않음 포함)은 1. 바뀔 수 있는 명령이라 `help` 에는 나오지 않는다.
 
 #### 대화형
@@ -128,6 +132,8 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
 승인 대기를 모두 거절한다 — 셸 실행을 묻지 않게 하는 것은 `OMK_BRIDGE_AUTO_APPROVE=1` 뿐이고 `--yes` 는 서버 도구 승인만 넘긴다.
 대화는 한 번에 하나다. 입력이 끝나면(Ctrl+D) 거절한다. 질문이 뜨기 전에 터미널에 친 글은 Enter 를 치지 않은 글자까지 버린다 — 보지 못한 것을
 허용하지 않게. 여러 답을 한꺼번에 붙여 넣어도 첫 줄만 답이 된다. 표준 입력이 파이프이거나 Windows 의 mintty(Git Bash)면 버리지 않는다.
+파일 올리기는 따로 묻는다 — 에이전트가 브라우저로 폴더의 파일을 웹사이트에 올리려 하면 사이트와 실제 파일 경로를 보이고 묻는다. `a` 로 준 일괄 승인은 여기에
+쓰이지 않는다.
 답하기 전에 요청이 만료되거나 작업·연결이 끝났으면 허용해도 실행하지 않고, 다음 질문보다 먼저 `만료된 요청이라 실행하지 않았습니다` 를 찍는다.
 
 사용자가 보고 정하는 글은 보이는 꼴로 바꿔 찍는다(`omk-bridge-host` 의 `visible` — 상주 앱과 같은 규칙) — 셸 명령과 폴더, 승인 대기의 도구 이름·질문·선택지, 외부 MCP

@@ -24,9 +24,9 @@
 "settings.server" = "サーバー";
 "settings.save" = "保存";
 "settings.saved" = "保存しました";
-"settings.server.help" = "ブラウザで OpenMake を開くアドレスをそのまま入力してください（例: https://chat.company.co.jp、http://server:3010）。空欄の場合は既定のアドレスを使います。";
+"settings.server.help" = "ブラウザで OpenMake を開くアドレスをそのまま入力してください（例: https://chat.company.co.jp、http://localhost:3010）。空欄の場合は既定のアドレスを使います。";
 "settings.server.invalid" = "サーバーアドレスが正しくありません。http:// または https:// で始まるアドレスを入力してください。";
-"settings.server.insecure" = "暗号化されていない接続（http）です。API キーと作業内容がそのまま送信されるため、社内ネットワークなど信頼できるネットワークでのみ使用してください。";
+"settings.server.insecure" = "暗号化されていない接続（http）です。API キーと作業内容がそのまま見えてしまうため、接続しません。https:// のアドレスを使用してください。";
 
 /* 接続状態 */
 "status.idle" = "未接続";
@@ -57,6 +57,8 @@
 
 /* シェルコマンドの実行承認 */
 "confirm.title" = "エージェントがこのシェルコマンドをあなたのコンピュータで実行しようとしています";
+"confirm.titleTool" = "エージェントが開発ツールをあなたのコンピュータで実行しようとしています";
+"confirm.titleUpload" = "エージェントがこのコンピュータのファイルをウェブサイトにアップロードしようとしています";
 "confirm.folder" = "実行フォルダ: %@";
 "confirm.sandboxOn" = "OS サンドボックス適用: フォルダ外への書き込みと秘密ファイル（.ssh/.aws など）の読み取りはブロックされます。それ以外の読み取りとネットワークは許可されます。";
 "confirm.sandboxOff" = "⚠️ サンドボックス未適用: このコマンドはあなたのアカウント権限でフォルダ外のファイルやネットワークにアクセスできます。";

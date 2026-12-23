@@ -233,7 +233,7 @@ pub fn chat(url: &str, body_max_bytes: usize) -> ChatClient {
         timeout: Duration::from_secs(5),
         body_max_bytes,
     };
-    ChatClient::new(OpenAiClient::new(url, ApiKey::new(KEY).unwrap(), limits).unwrap())
+    ChatClient::new(OpenAiClient::new(url, ApiKey::new(KEY).unwrap(), limits, false).unwrap())
 }
 
 pub fn block<T>(f: impl Future<Output = T>) -> T {

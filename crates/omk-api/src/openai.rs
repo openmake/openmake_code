@@ -2,6 +2,7 @@
 //!
 //! 키를 이 크레이트 밖으로 내지 않으려고 여기에 둔다. [`crate::ApiClient`] 와 다른 점:
 //! - 평문 http 는 이 PC(`localhost`·`127.0.0.1`·`[::1]`)에만 허용한다 — openmake_llm 의 `apps/cli/src/insecure-http.ts` 와 같은 범위.
+//!   사용자가 그 밖도 허용했으면(`--insecure-http`) 부르는 쪽이 `plain_remote` 로 알린다.
 //! - 응답을 조각으로 받는다(SSE). 시간·크기 상한은 요청 하나 전체에 건다.
 //! - 실패 본문이 두 꼴이다 — 인증·스코프는 표준 envelope, 라우트는 OpenAI 꼴(`{error:{message,type,code?}}`).
 
@@ -51,9 +52,10 @@ impl OpenAiClient {
         server_url: &str,
         key: ApiKey,
         limits: RequestLimits,
+        plain_remote: bool,
     ) -> Result<OpenAiClient, ApiError> {
         let base = parse_base(server_url)?;
-        if base.scheme() != "https" && !plain_http_allowed(&base) {
+        if base.scheme() != "https" && !plain_remote && !plain_http_allowed(&base) {
             return Err(ApiError::InvalidInput(
                 "평문 http 서버는 localhost·127.0.0.1·[::1] 만 쓸 수 있습니다 — https 주소를 쓰세요",
             ));
@@ -195,13 +197,22 @@ mod tests {
 
     #[test]
     fn plain_http_is_only_for_this_machine() {
-        let make = |url: &str| {
+        let make_with = |url: &str, plain_remote| {
             let limits = RequestLimits {
                 timeout: Duration::from_secs(1),
                 body_max_bytes: 1,
             };
-            OpenAiClient::new(url, ApiKey::new("omk_test_SYNTH").unwrap(), limits).map(|_| ())
+            OpenAiClient::new(
+                url,
+                ApiKey::new("omk_test_SYNTH").unwrap(),
+                limits,
+                plain_remote,
+            )
+            .map(|_| ())
         };
+        let make = |url: &str| make_with(url, false);
+        assert!(make_with("http://10.0.0.2:52416", true).is_ok());
+        assert!(make_with("http://u:p@10.0.0.2", true).is_err());
         for ok in [
             "http://localhost:1",
             "http://127.0.0.1",

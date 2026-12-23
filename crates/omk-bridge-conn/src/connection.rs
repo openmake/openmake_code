@@ -26,7 +26,7 @@ use crate::constants::{
     HANDSHAKE_TIMEOUT_MS, LIVENESS_PING_MS, LIVENESS_TIMEOUT_MS, RECONNECT_MAX_MS, RECONNECT_MS,
 };
 use crate::device_id::uuid_v4;
-use crate::endpoints::invalid_address;
+use crate::endpoints::{PLAIN_REMOTE_REFUSED_ERROR, invalid_address, is_plain_remote_bridge};
 use crate::frames::{self, ServerFrame};
 use crate::notice::Notice;
 use crate::reconnect::reconnect_delay_ms;
@@ -54,6 +54,8 @@ pub struct ConnectionOptions {
     /// 이 연결이 속한 PC 의 식별자. 비어 있으면 hello 에 싣지 않는다.
     pub host_id: Option<String>,
     pub label: String,
+    /// 이 PC 밖의 서버에 암호화 없이(http·ws) 붙는 것을 허용한다 — 사용자가 명시했을 때만 참. 기본은 거절.
+    pub allow_insecure_http: bool,
     /// 접속 헤더 — 접속할 때마다 다시 부른다. 실패하면 상태만 알리고 재연결하지 않는다.
     pub headers: HeadersFn,
     pub connector: Arc<dyn Connector>,
@@ -98,6 +100,7 @@ impl ConnectionOptions {
             device_id: device_id.into(),
             host_id: None,
             label: label.into(),
+            allow_insecure_http: false,
             headers,
             connector,
             on_status: None,
@@ -314,6 +317,12 @@ impl Actor {
         self.closed = false;
         self.drop_phase();
         core_hooks::on_lost(&self.opts.core);
+        // 소켓도 헤더도 만들지 않고 멈춘다 — 접속 헤더에 API key 가 실린다. 주소가 바뀌지 않는 한 결과가 같아 재연결도 걸지 않는다.
+        if !self.opts.allow_insecure_http && is_plain_remote_bridge(&self.opts.server_url) {
+            let why = PLAIN_REMOTE_REFUSED_ERROR;
+            self.status(why.to_owned(), StatusCode::AuthError, Some(why));
+            return;
+        }
         // 헤더 실패(예: 키 없음)는 소켓을 만들기 전이라 재연결을 걸지 않고 멈춘다.
         let headers = match (self.opts.headers)() {
             Ok(h) => h,

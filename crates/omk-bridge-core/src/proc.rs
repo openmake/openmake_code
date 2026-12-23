@@ -70,6 +70,8 @@ pub enum ProcEnd {
 
 pub struct ProcOutput {
     pub stdout: String,
+    /// stdout 의 바이트 그대로 — 글(`stdout`)은 UTF-8 이 아닌 바이트를 다른 글자로 바꾼다.
+    pub stdout_bytes: Vec<u8>,
     pub stderr: String,
     pub end: ProcEnd,
 }
@@ -114,9 +116,9 @@ impl<R: AsyncRead + Unpin> Pipe<R> {
         false
     }
 
-    fn text(mut self, max: usize) -> String {
+    fn bytes(mut self, max: usize) -> Vec<u8> {
         cut_at_char_boundary(&mut self.buf, max);
-        String::from_utf8_lossy(&self.buf).into_owned()
+        self.buf
     }
 }
 
@@ -221,6 +223,7 @@ pub async fn run(spec: ProcSpec) -> ProcOutput {
         Err(e) => {
             return ProcOutput {
                 stdout: String::new(),
+                stdout_bytes: Vec::new(),
                 stderr: String::new(),
                 end: ProcEnd::SpawnFailed(e),
             };
@@ -278,9 +281,11 @@ pub async fn run(spec: ProcSpec) -> ProcOutput {
     };
     group.0 = None;
     drop(held_stdin);
+    let stdout_bytes = out.bytes(max);
     ProcOutput {
-        stdout: out.text(max),
-        stderr: err.text(max),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stdout_bytes,
+        stderr: String::from_utf8_lossy(&err.bytes(max)).into_owned(),
         end,
     }
 }

@@ -22,10 +22,7 @@ fn help_is_shown_without_login() {
         let r = pc.run(args);
         assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
         assert!(r.out.starts_with("OpenMake Code — 로컬 코딩 에이전트 CLI\n\n사용법:\n  openmake-code login              API key·서버 URL 저장\n"));
-        assert!(
-            r.out
-                .ends_with("재개 가능한 최근 작업이 있으면 그것을 이어감 (없으면 새 작업)\n")
-        );
+        assert!(r.out.ends_with("나갑니다. OMK_INSECURE_HTTP=1 과 같음)\n"));
         for cmd in [
             "connect [dir]",
             "status",
@@ -87,7 +84,7 @@ fn missing_arguments_print_usage() {
 #[test]
 fn login_saves_the_node_config_file() {
     let pc = Pc::new();
-    let r = pc.run_with(&["login"], &["http://example.invalid:1//", KEY]);
+    let r = pc.run_with(&["login"], &["https://example.invalid:1//", KEY]);
     let id = std::fs::read_to_string(pc.home.join(".openmake/device-id")).unwrap();
     assert_eq!(
         r,
@@ -98,7 +95,7 @@ fn login_saves_the_node_config_file() {
     );
     assert_eq!(
         pc.config(),
-        format!("{{\n  \"serverUrl\": \"http://example.invalid:1\",\n  \"apiKey\": \"{KEY}\"\n}}")
+        format!("{{\n  \"serverUrl\": \"https://example.invalid:1\",\n  \"apiKey\": \"{KEY}\"\n}}")
     );
     #[cfg(unix)]
     {
@@ -110,11 +107,11 @@ fn login_saves_the_node_config_file() {
 
 #[test]
 fn login_keeps_saved_values_on_empty_input() {
-    let pc = Pc::logged_in("http://saved.invalid");
+    let pc = Pc::logged_in("https://saved.invalid");
     let before = pc.config();
     let r = pc.run_with(&["login"], &["", ""]);
     assert!(
-        r.out.starts_with("서버 URL [http://saved.invalid]: "),
+        r.out.starts_with("서버 URL [https://saved.invalid]: "),
         "{}",
         r.out
     );
@@ -139,6 +136,70 @@ fn login_refuses_a_wrong_key_and_end_of_input() {
         ok("서버 URL [http://localhost:52416]: ")
     );
     assert!(!pc.home.join(".openmake/config.json").exists());
+}
+
+// ── 암호화 없는 원격 서버 ──────────────────────────────────────
+
+const REMOTE: &str = "http://bridge.invalid:52416";
+const REFUSED: &str = "\x1b[31m서버 주소가 암호화되지 않은 http:// 입니다 — 인증 정보와 파일 내용이 그대로 드러나 연결하지 않습니다. https:// 주소를 쓰세요.\n믿을 수 있는 망이라 그대로 쓰려면 --insecure-http 를 붙이거나 OMK_INSECURE_HTTP=1 로 실행하세요.\x1b[0m\n";
+
+#[test]
+fn every_command_refuses_a_plain_remote_server() {
+    let pc = Pc::logged_in(REMOTE);
+    for args in [
+        &["status"][..],
+        &["connect"],
+        &["tasks"],
+        &["show", "x"],
+        &["share", "x"],
+        &["resume", "x"],
+        &["목표"],
+        &["목표", "--resume"],
+    ] {
+        assert_eq!(pc.run(args), failed("", REFUSED), "{args:?}");
+    }
+}
+
+/// 키를 묻기 전에 거절하고 아무것도 저장하지 않는다.
+#[test]
+fn login_refuses_a_plain_remote_server() {
+    let pc = Pc::new();
+    let r = pc.run_with(&["login"], &[REMOTE]);
+    assert_eq!(r, failed("서버 URL [http://localhost:52416]: ", REFUSED));
+    assert!(!pc.home.join(".openmake/config.json").exists());
+}
+
+#[test]
+fn the_option_or_the_variable_lets_a_plain_remote_server_through() {
+    let pc = Pc::logged_in(REMOTE);
+    for args in [
+        &["status", "--insecure-http"][..],
+        &["--insecure-http", "status"],
+    ] {
+        let r = pc.run(args);
+        assert!(r.err.starts_with("상태 조회 실패"), "{args:?}: {}", r.err);
+    }
+    for (value, through) in [("1", true), ("0", false)] {
+        let out = pc
+            .command(&["status"])
+            .env("OMK_INSECURE_HTTP", value)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(err.starts_with("상태 조회 실패"), through, "{value}: {err}");
+    }
+}
+
+#[test]
+fn https_and_this_pc_are_not_refused() {
+    for url in [
+        "https://bridge.invalid",
+        "http://127.0.0.1:1",
+        "http://localhost:1",
+    ] {
+        let r = Pc::logged_in(url).run(&["status"]);
+        assert!(r.err.starts_with("상태 조회 실패"), "{url}: {}", r.err);
+    }
 }
 
 // ── status ─────────────────────────────────────────────────────

@@ -74,6 +74,7 @@ pub fn line(e: &Event) -> String {
             base,
             folder,
             sandbox,
+            ..
         } => ev(
             "confirm",
             vec![

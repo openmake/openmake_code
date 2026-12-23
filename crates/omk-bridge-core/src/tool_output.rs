@@ -59,4 +59,6 @@ pub enum ToolOutput {
     },
     CodeNav(CodeNavResult),
     TestRunner(&'static str),
+    /// list·listAll — 자격증명 이름이라 `entries` 에서 뺀 항목 수(code_nav 의 `skipped` 와 같은 뜻).
+    Skipped(usize),
 }

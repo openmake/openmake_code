@@ -15,6 +15,7 @@ mod change_confirm;
 mod config;
 mod confirm;
 mod context;
+mod insecure_http;
 mod login;
 mod out;
 mod pending;
@@ -47,7 +48,8 @@ pub fn run(args: Vec<String>) -> u8 {
         Ok(rt) => rt,
         Err(_) => return report(&Stop::Error("런타임을 만들지 못했습니다".to_owned())),
     };
-    let code = match rt.block_on(Box::pin(dispatch(args::parse(&args)))) {
+    let (args, insecure_http) = insecure_http::take_flag(args);
+    let code = match rt.block_on(Box::pin(dispatch(args::parse(&args), insecure_http))) {
         Ok(code) => code,
         Err(stop) => report(&stop),
     };
@@ -65,7 +67,7 @@ fn report(stop: &Stop) -> u8 {
     }
 }
 
-async fn dispatch(cmd: Command) -> Result<u8, Stop> {
+async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
     let tty = Arc::new(Tty::default());
     let ctx = match cmd {
         Command::Help => {
@@ -76,7 +78,7 @@ async fn dispatch(cmd: Command) -> Result<u8, Stop> {
             out::err(text);
             return Ok(1);
         }
-        _ => Context::new()?,
+        _ => Context::new(insecure_http)?,
     };
     match cmd {
         Command::Help | Command::Usage(_) => Ok(0),
