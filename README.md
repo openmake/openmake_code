@@ -147,9 +147,10 @@ CDP·Chrome 기동·실행 조정·다운로드 추적·`LocalBrowser`·액션 1
 - **저장**: 스크린샷·다운로드·업로드 파일 검사는 write 와 같은 가드(`safe_from` + `assert_git_path_allowed`)로 코어의 FS 관문 안에서 돈다 — 막힌 볼륨에서는
   `… 시간 초과` 로 끝난다(TS 는 시간 제한 없음).
 - **시험**: 가짜 CDP(멈춘 시계 + duplex) — `tests/browser_cdp.rs`·`browser_scheduler.rs`·`browser_downloads*.rs`·`browser_local.rs`·`browser_core.rs`·
-  `browser_timeouts.rs`, fixture `browser-run.json`. 실제 Chrome 은 `tests/browser_chrome.rs` — **로컬 전용**(Chrome 없음 또는 `CI=true` 면
-  `SKIP(local-browser)`), 다른 무거운 실행과 겹치지 않게
-  `cargo test -j 2 --locked -p omk-bridge-core --test browser_chrome -- --test-threads=1 --nocapture`.
+  `browser_timeouts.rs`, fixture `browser-run.json`. 실제 Chrome 은 `tests/browser_chrome.rs` — **로컬 전용, 켰을 때만**
+  (`OMK_TEST_REAL_CHROME=1` 없음·`CI=true`·Chrome 없음이면 `SKIP(local-browser)` — 새 프로필의 Chrome 은 macOS 키체인 확인 창을 띄울 수 있다),
+  다른 무거운 실행과 겹치지 않게
+  `OMK_TEST_REAL_CHROME=1 cargo test -j 2 --locked -p omk-bridge-core --test browser_chrome -- --test-threads=1 --nocapture`.
 
 ## omk-helper (PR-1.7)
 
@@ -181,8 +182,9 @@ Node 와 다른 점·그대로 옮긴 점은 `crates/omk-helper/README.md`. 앱 
   stderr 는 고정 문구 셋뿐이다(기동 실패, 키 env 거절, 패닉 위치 — 패닉은 exit 101). `RUST_LOG=trace` 에서도 stderr 가 비어 있음을 테스트가 본다.
 - **시험**: `cargo test --locked -j 2 -p omk-helper` — 실제 프로세스·실 TCP 가짜 서버(`tests/stdio_*.rs`), ReDoS 뒤 같은 연결 유지와 RSS 800MB 감시
   (`stdio_redos.rs`), 자식이 도는 중의 종료(`stdio_browser_shutdown.rs` — 가짜 Chrome·exec 자식이라 CI 에서도 돈다), 실제 Chrome 종료 정리
-  (`helper_chrome.rs` — **로컬 전용**, `CI=true`·Chrome 없음·GUI 로그인 세션 없음이면 `SKIP(local-browser)`, `RUST_LOG=trace` 로 띄워 stderr 빈 것도 본다,
-  `-- --test-threads=1 --nocapture`). 같은 하네스를 두 헬퍼로:
+  (`helper_chrome.rs` — **로컬 전용, 켰을 때만**, `OMK_TEST_REAL_CHROME=1` 없음·`CI=true`·Chrome 없음·GUI 로그인 세션 없음이면 `SKIP(local-browser)`,
+  `RUST_LOG=trace` 로 띄워 stderr 빈 것도 본다,
+  `OMK_TEST_REAL_CHROME=1 cargo test -j 2 --locked -p omk-helper --test helper_chrome -- --test-threads=1 --nocapture`). 같은 하네스를 두 헬퍼로:
 
   ```bash
   # Node 헬퍼: openmake_llm 에서 node apps/desktop-native/helper/harness.cjs(사전: build:packages + esbuild 번들)

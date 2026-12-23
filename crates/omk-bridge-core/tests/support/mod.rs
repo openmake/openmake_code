@@ -10,6 +10,7 @@ pub mod browser;
 pub mod browser_fs;
 pub mod browser_lab;
 pub mod flow_hooks;
+pub mod real_chrome;
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 

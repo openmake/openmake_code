@@ -2,12 +2,14 @@
 //! exit 0 뒤 7초 안에 없다. 붙기만 한 Chrome(테스트가 먼저 띄운 것)은 헬퍼가 끝나도 남는다.
 //! 임시 `HOME` 의 프로필만 쓴다(장비의 지원 폴더를 건드리지 않는다). `--test-threads=1` 로, 다른 Chrome 시험과 겹치지 않게.
 //! 헬퍼는 `RUST_LOG=trace` 로 띄우고 끝난 뒤 stderr 가 비어 있는지 본다. 실패해도 그 프로필의 Chrome 은 정리 가드가 끈다.
-//! SKIP(local-browser): `CI=true`·Chrome 없음·GUI 로그인 세션 없음(`/dev/console` 의 소유자가 이 사용자가 아님 — 로그인 창
+//! SKIP(local-browser): `OMK_TEST_REAL_CHROME=1` 없음·`CI=true`·Chrome 없음·GUI 로그인 세션 없음(`/dev/console` 의 소유자가 이 사용자가 아님 — 로그인 창
 //! 상태에서는 headless Chrome 도 죽는다, 11-15 기록).
 // `/dev/console` 소유자로 GUI 세션을 보고 SIGTERM 을 넣는다 — macOS 만(CI 에서는 원래 SKIP).
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../../omk-bridge-core/tests/support/real_chrome.rs"]
+mod real_chrome;
 mod support;
 
 use std::path::Path;
@@ -32,11 +34,8 @@ fn chrome() -> Option<String> {
 }
 
 fn skip_reason() -> Option<String> {
-    if std::env::var("CI").as_deref() == Ok("true") {
-        return Some("CI=true".into());
-    }
-    if chrome().is_none() {
-        return Some("Chrome 없음".into());
+    if let Some(why) = real_chrome::skip_reason(|k| std::env::var(k).ok(), || chrome().is_some()) {
+        return Some(why.into());
     }
     let console = Command::new("stat")
         .args(["-f", "%Su", "/dev/console"])
