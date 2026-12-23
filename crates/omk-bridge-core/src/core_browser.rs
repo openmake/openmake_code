@@ -1,7 +1,6 @@
 //! 코어의 브라우저 가지(TS `core.ts` 의 `browser` 요청·`task_end` 탭 닫기·제어권, PR-1.6 D-83). 사이트 정책 판정·제어권·중지는
 //! `LocalBrowser` 가 맡고, 여기서는 저장 함수 셋을 write 와 같은 가드(`safe_from` + `assert_git_path_allowed`)와 관문(`FsGate`)으로 준다.
 
-use std::io::Write as _;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -15,10 +14,8 @@ use crate::browser::local_browser::LocalBrowser;
 use crate::browser::result::Json;
 use crate::browser::run::{BrowserRunOptions, ResolveUploadFiles, SaveFile};
 use crate::browser::upload_files::resolve_upload_files;
-use crate::git_trust::assert_git_path_allowed;
 use crate::msg::{BridgeMsg, BridgeResult};
-use crate::node_error;
-use crate::scope::safe_from;
+use crate::scoped_file::write_scoped;
 
 pub(super) const NO_BROWSER_ERROR: &str =
     "이 디바이스는 브라우저를 쓸 수 없습니다(전용 프로필 미설정 또는 Chrome 없음)";
@@ -111,12 +108,7 @@ impl BridgeCore {
             let (gate, git, base) = (gate.clone(), git.clone(), base.clone());
             Box::pin(async move {
                 gate.run("screenshot", move || {
-                    let abs = safe_from(&base, Some(&name))?;
-                    assert_git_path_allowed(&git, &abs, Some(&name), false)?;
-                    let mut f = std::fs::File::create(&abs)
-                        .map_err(|e| node_error::format(&e, "open", Some(&abs)))?;
-                    f.write_all(&data)
-                        .map_err(|e| node_error::format(&e, "write", None))
+                    write_scoped(&base, Some(&name), &data, &git, false)
                 })
                 .await
             })

@@ -1,0 +1,436 @@
+//! 파일 kind 의 읽기·쓰기·지우기 — **연 뒤에 검증한다**(TS `scoped-file.ts`).
+//!
+//! 스코프 검사(`scope`)와 실제 FS 호출 사이에 폴더 안의 다른 프로세스(승인된 명령이 띄워 둔 자식 등)가 경로를 심링크로 바꿔치기하면,
+//! 검사한 것과 다른 파일을 읽고 덮어썼다. 읽기 내용은 서버로 가므로 샌드박스 밖 읽기가 됐다. 그래서:
+//!  - 스코프 안으로 푼 **실경로**를 마지막 심링크를 따라가지 않게(`O_NOFOLLOW`) 연다.
+//!  - 연 파일의 `dev`·`ino` 가, 경로를 다시 풀어 스코프 안에서 찾은 파일과 같을 때만 내용을 돌려주거나 자르고 쓴다.
+//!
+//! 남는 틈 — TS(Node)와 같이 `openat` 을 쓰지 않아(std 에 없다) 중간 폴더를 핸들로 붙잡지 못한다:
+//!  - 읽기: 없다(폴더 밖 파일이 열려도 검증에서 떨어지고 내용은 나가지 않는다).
+//!  - 쓰기: 기존 파일은 검증 전에 건드리지 않는다. 새 파일은 여는 순간 만들어지므로 중간 폴더가 바뀌면 폴더 밖에 **빈 파일**이 생길 수
+//!    있다(바로 지운다). 상위 폴더 만들기도 폴더 밖에 빈 폴더를 만들 수 있다.
+//!  - 지우기: 폴더는 재확인과 지우기 사이에 상위 폴더가 바뀌면 다른 폴더가 지워질 수 있다.
+//!
+//! 모두 동기 함수다 — 호출부가 관문(`timed_fs`) 안에서 부른다.
+
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+
+use crate::file_id::{FileId, Seen, fstat, lstat};
+use crate::fs_kinds::{mkdir_recursive, no_nul, unlink};
+use crate::git_trust::{GitGuard, assert_git_path_allowed};
+use crate::node_error;
+use crate::node_path::{basename, dirname, join, within};
+use crate::scope::{realpath, rel_text, safe_from};
+
+/// 마지막 구간이 심링크면 열지 않는다(`ELOOP`). 값은 OS 의 `fcntl.h` — std 는 상수를 내지 않는다. 모르는 OS 는 0(TS 의
+/// `O_NOFOLLOW ?? 0` 과 같다 — 연 뒤의 비교만 남는다).
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = if cfg!(target_vendor = "apple") {
+    0x0100
+} else if cfg!(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "arm")
+)) {
+    0x8000
+} else if cfg!(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86")
+)) {
+    0x2_0000
+} else {
+    0
+};
+
+/// 시험이 바꿔치기를 끼우는 자리 — 제품은 아무 일도 하지 않는다.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// 있는 파일을 열기 직전
+    Open,
+    /// 새 파일을 만들기 직전
+    Create,
+    /// 연 뒤, 경로를 다시 풀기 직전
+    Opened,
+    /// 지울 대상을 본 뒤, 다시 확인하기 직전
+    Found,
+}
+type Hook<'a> = &'a dyn Fn(Step);
+
+fn changed(rel: Option<&str>) -> String {
+    format!(
+        "확인하는 사이 경로가 바뀌어 거부했습니다: {}",
+        rel_text(rel)
+    )
+}
+
+fn options() -> OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut o = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, O_NOFOLLOW);
+    o
+}
+
+fn open_error(e: &std::io::Error, p: &str) -> String {
+    node_error::format(e, "open", Some(p))
+}
+
+/// 스코프 안으로 푼 실경로 — 있는 것은 realpath, 없는 것은 부모의 realpath + 이름(부모도 없으면 `abs` 그대로 — 여는 쪽이 `ENOENT` 를 낸다).
+fn real_in_scope(base: &str, abs: &str, rel: Option<&str>) -> Result<String, String> {
+    let real = if std::fs::symlink_metadata(abs).is_ok() {
+        realpath(abs)?
+    } else {
+        realpath(&dirname(abs)).map_or_else(|_| abs.to_owned(), |d| join(&[&d, &basename(abs)]))
+    };
+    if !within(&real, &realpath(base)?) {
+        return Err(format!("심링크 스코프 탈출 거부: {}", rel_text(rel)));
+    }
+    Ok(real)
+}
+
+/// 연 파일이 지금도 스코프 안의 그 파일인가 — 아니면 실패다. 돌려주는 값은 연 파일을 본 것. 다시 찾은 자리는 이미 푼 실경로라
+/// `lstat` 으로 본다(그 사이 심링크가 되면 정체가 달라 거절된다).
+fn verify_opened(
+    f: &File,
+    base: &str,
+    abs: &str,
+    real: &str,
+    rel: Option<&str>,
+) -> Result<Seen, String> {
+    let opened = fstat(f).map_err(|e| node_error::format(&e, "fstat", None))?;
+    let again = real_in_scope(base, abs, rel)?;
+    if again != real {
+        return Err(changed(rel));
+    }
+    let now = lstat(&again).map_err(|e| node_error::format(&e, "stat", Some(&again)))?;
+    if now.id != opened.id {
+        return Err(changed(rel));
+    }
+    Ok(opened)
+}
+
+/// 파일 내용(UTF-8 — 깨진 바이트는 U+FFFD, Node `readFile(p, 'utf8')` 와 같은 개수). 크기 상한은 없다(TS 와 같다).
+/// 읽기 단계의 실패 문구에는 요청 경로를 붙인다(TS `withReadPath`).
+pub(crate) fn read_scoped(base: &str, rel: Option<&str>) -> Result<String, String> {
+    read_with(base, rel, &|_| {})
+}
+
+fn read_with(base: &str, rel: Option<&str>, hook: Hook<'_>) -> Result<String, String> {
+    let abs = safe_from(base, rel)?;
+    let real = real_in_scope(base, &abs, rel)?;
+    no_nul(&real)?;
+    hook(Step::Open);
+    let mut f = options()
+        .read(true)
+        .open(&real)
+        .map_err(|e| open_error(&e, &real))?;
+    hook(Step::Opened);
+    verify_opened(&f, base, &abs, &real, rel)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)
+        .map_err(|e| node_error::format(&e, "read", Some(&abs)))?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// 기존 파일은 자르지 않고 열고, 없으면 배타적으로 만든다. 둘째 값은 새로 만들었는지.
+fn open_for_write(real: &str, hook: Hook<'_>) -> Result<(File, bool), String> {
+    hook(Step::Open);
+    match options().write(true).open(real) {
+        Ok(f) => return Ok((f, false)),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(open_error(&e, real)),
+    }
+    hook(Step::Create);
+    let f = options()
+        .write(true)
+        .create_new(true)
+        .open(real)
+        .map_err(|e| open_error(&e, real))?;
+    Ok((f, true))
+}
+
+/// 내용으로 바꿔 쓴다. git 가드(exec 프로파일과 같은 git 금지 경로, 설계 D-4)는 요청 경로와 푼 실경로 둘 다 지난다. `mkdir` 이면
+/// 상위 폴더를 만든다.
+pub(crate) fn write_scoped(
+    base: &str,
+    rel: Option<&str>,
+    data: &[u8],
+    git: &GitGuard,
+    mkdir: bool,
+) -> Result<(), String> {
+    write_with(base, rel, data, git, mkdir, &|_| {})
+}
+
+fn write_with(
+    base: &str,
+    rel: Option<&str>,
+    data: &[u8],
+    git: &GitGuard,
+    mkdir: bool,
+    hook: Hook<'_>,
+) -> Result<(), String> {
+    let abs = safe_from(base, rel)?;
+    assert_git_path_allowed(git, &abs, rel, false)?;
+    if mkdir {
+        let dir = dirname(&abs);
+        no_nul(&dir)?;
+        mkdir_recursive(&dir)?;
+    }
+    let real = real_in_scope(base, &abs, rel)?;
+    if real != abs {
+        assert_git_path_allowed(git, &real, rel, false)?;
+    }
+    no_nul(&real)?;
+    let (mut f, created) = open_for_write(&real, hook)?;
+    hook(Step::Opened);
+    let opened = match verify_opened(&f, base, &abs, &real, rel) {
+        Ok(s) => s,
+        Err(e) => {
+            if let (true, Ok(made)) = (created, fstat(&f)) {
+                drop(f);
+                remove_if_same(&real, made.id);
+            }
+            return Err(e);
+        }
+    };
+    if opened.meta.is_file() {
+        f.set_len(0)
+            .map_err(|e| node_error::format(&e, "ftruncate", None))?;
+    }
+    f.write_all(data)
+        .map_err(|e| node_error::format(&e, "write", None))
+}
+
+/// 방금 만든 빈 파일을 치운다 — 그 자리에 있는 것이 그 파일일 때만.
+fn remove_if_same(p: &str, id: FileId) {
+    if lstat(p).is_ok_and(|now| now.id == id) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// 지운다 — 심링크면 링크만, 폴더면(재귀) 실경로가 스코프 안의 그 자리인지 다시 본 뒤. 없으면 성공이다. 연결 폴더 루트(= base)는
+/// 지우지 않는다. git 가드는 `write_scoped` 와 같은 금지 경로 + git 디렉터리를 품은 상위 폴더.
+pub(crate) fn delete_scoped(base: &str, rel: Option<&str>, git: &GitGuard) -> Result<(), String> {
+    delete_with(base, rel, git, &|_| {})
+}
+
+fn delete_with(
+    base: &str,
+    rel: Option<&str>,
+    git: &GitGuard,
+    hook: Hook<'_>,
+) -> Result<(), String> {
+    let abs = safe_from(base, rel)?;
+    if abs == base {
+        return Err("연결 폴더 루트는 삭제할 수 없습니다".to_owned());
+    }
+    assert_git_path_allowed(git, &abs, rel, true)?;
+    let parent = dirname(&abs);
+    if std::fs::symlink_metadata(&parent).is_err() {
+        return Ok(());
+    }
+    let target = join(&[&real_in_scope(base, &parent, rel)?, &basename(&abs)]);
+    no_nul(&target)?;
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(node_error::format(&e, "lstat", Some(&target))),
+    };
+    hook(Step::Found);
+    if target != abs {
+        assert_git_path_allowed(git, &target, rel, true)?;
+    }
+    let (removed, syscall) = if meta.is_dir() {
+        if real_in_scope(base, &target, rel)? != target {
+            return Err(changed(rel));
+        }
+        (std::fs::remove_dir_all(&target), "rmdir")
+    } else {
+        (unlink(&target), "unlink")
+    };
+    match removed {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(node_error::format(&e, syscall, Some(&target)))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{Step, delete_with, read_with, write_with};
+    use crate::git_trust::GitGuard;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    const ESCAPED: &str = "심링크 스코프 탈출 거부: ";
+    const CHANGED: &str = "확인하는 사이 경로가 바뀌어 거부했습니다: ";
+
+    /// `root`(연결 폴더)와 `out`(폴더 밖) — 둘 다 `sub/a.txt` 가 있다.
+    struct Lab {
+        dir: String,
+        root: String,
+        git: GitGuard,
+    }
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+    impl Lab {
+        fn new() -> Lab {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let raw =
+                std::env::temp_dir().join(format!("omk-scoped-file-{}-{n}", std::process::id()));
+            for (d, text) in [("root", "inside"), ("out", "OUTSIDE")] {
+                fs::create_dir_all(raw.join(d).join("sub")).unwrap();
+                fs::write(raw.join(d).join("sub/a.txt"), text).unwrap();
+            }
+            let dir = crate::realpath::native(raw).unwrap();
+            let root = format!("{dir}/root");
+            let git = GitGuard {
+                root: root.clone(),
+                dirs: Vec::new(),
+            };
+            Lab { dir, root, git }
+        }
+        fn at(&self, rel: &str) -> String {
+            format!("{}/{rel}", self.dir)
+        }
+        fn text(&self, rel: &str) -> String {
+            fs::read_to_string(self.at(rel)).unwrap()
+        }
+        /// 중간 폴더를 폴더 밖 심링크로.
+        fn swap_dir(&self) {
+            fs::rename(self.at("root/sub"), self.at("root/old")).unwrap();
+            symlink(self.at("out/sub"), self.at("root/sub")).unwrap();
+        }
+        fn restore_dir(&self) {
+            fs::remove_file(self.at("root/sub")).unwrap();
+            fs::rename(self.at("root/old"), self.at("root/sub")).unwrap();
+        }
+        /// 파일을 폴더 밖 심링크로.
+        fn swap_file(&self) {
+            fs::remove_file(self.at("root/sub/a.txt")).unwrap();
+            symlink(self.at("out/sub/a.txt"), self.at("root/sub/a.txt")).unwrap();
+        }
+        fn read(&self, rel: &str, hook: &dyn Fn(Step)) -> Result<String, String> {
+            read_with(&self.root, Some(rel), hook)
+        }
+        fn write(&self, rel: &str, text: &str, hook: &dyn Fn(Step)) -> Result<(), String> {
+            write_with(
+                &self.root,
+                Some(rel),
+                text.as_bytes(),
+                &self.git,
+                true,
+                hook,
+            )
+        }
+        fn delete(&self, rel: &str, hook: &dyn Fn(Step)) -> Result<(), String> {
+            delete_with(&self.root, Some(rel), &self.git, hook)
+        }
+    }
+
+    fn at(step: Step, f: impl Fn()) -> impl Fn(Step) {
+        move |s| {
+            if s == step {
+                f();
+            }
+        }
+    }
+    const NONE: &dyn Fn(Step) = &|_| {};
+
+    #[test]
+    fn read_refuses_swapped_path() {
+        let l = Lab::new();
+        let got = l.read("sub/a.txt", &at(Step::Open, || l.swap_dir()));
+        assert_eq!(got, Err(format!("{ESCAPED}sub/a.txt")));
+        let l = Lab::new();
+        let got = l.read("sub/a.txt", &at(Step::Open, || l.swap_file()));
+        assert!(got.unwrap_err().starts_with("ELOOP: "));
+    }
+
+    #[test]
+    fn read_refuses_other_file_even_if_path_is_restored() {
+        let l = Lab::new();
+        let got = l.read("sub/a.txt", &|s| match s {
+            Step::Open => l.swap_dir(),
+            Step::Opened => l.restore_dir(),
+            _ => {}
+        });
+        assert_eq!(got, Err(format!("{CHANGED}sub/a.txt")));
+    }
+
+    #[test]
+    fn write_leaves_outside_file_untouched() {
+        let l = Lab::new();
+        let got = l.write("sub/a.txt", "x", &at(Step::Open, || l.swap_dir()));
+        assert_eq!(got, Err(format!("{ESCAPED}sub/a.txt")));
+        assert_eq!(l.text("out/sub/a.txt"), "OUTSIDE");
+        let l = Lab::new();
+        let got = l.write("sub/a.txt", "x", &at(Step::Open, || l.swap_file()));
+        assert!(got.unwrap_err().starts_with("ELOOP: "));
+        assert_eq!(l.text("out/sub/a.txt"), "OUTSIDE");
+    }
+
+    #[test]
+    fn new_file_made_outside_is_removed() {
+        let l = Lab::new();
+        let got = l.write("sub/new.txt", "x", &at(Step::Create, || l.swap_dir()));
+        assert_eq!(got, Err(format!("{ESCAPED}sub/new.txt")));
+        assert_eq!(fs::read_dir(l.at("out/sub")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn write_refuses_git_config_through_swapped_folder() {
+        let l = Lab::new();
+        fs::create_dir(l.at("root/.git")).unwrap();
+        fs::write(l.at("root/.git/config"), "keep").unwrap();
+        let got = l.write(
+            "sub/config",
+            "x",
+            &at(Step::Open, || {
+                fs::remove_dir_all(l.at("root/sub")).unwrap();
+                symlink(l.at("root/.git"), l.at("root/sub")).unwrap();
+            }),
+        );
+        assert_eq!(got, Err(format!("{CHANGED}sub/config")));
+        assert_eq!(l.text("root/.git/config"), "keep");
+    }
+
+    #[test]
+    fn delete_rechecks_folder() {
+        let l = Lab::new();
+        for d in ["root", "out"] {
+            fs::create_dir(l.at(&format!("{d}/sub/d"))).unwrap();
+        }
+        fs::write(l.at("out/sub/d/keep"), "k").unwrap();
+        let got = l.delete("sub/d", &at(Step::Found, || l.swap_dir()));
+        assert_eq!(got, Err(format!("{ESCAPED}sub/d")));
+        assert_eq!(l.text("out/sub/d/keep"), "k");
+    }
+
+    #[test]
+    fn unswapped_paths_work_as_before() {
+        let l = Lab::new();
+        symlink(l.at("root/sub/a.txt"), l.at("root/link")).unwrap();
+        assert_eq!(l.read("link", NONE).unwrap(), "inside");
+        l.write("link", "via link", NONE).unwrap();
+        assert_eq!(l.text("root/sub/a.txt"), "via link");
+        l.delete("link", NONE).unwrap();
+        assert!(fs::symlink_metadata(l.at("root/link")).is_err());
+        l.write("sub/a.txt", "x", NONE).unwrap(); // 짧은 내용으로 덮어써도 뒤가 남지 않는다
+        l.write("n/e/w.txt", "new", NONE).unwrap();
+        assert_eq!(
+            [l.text("root/sub/a.txt"), l.text("root/n/e/w.txt")],
+            ["x", "new"]
+        );
+        l.delete("none/x", NONE).unwrap();
+        l.delete("sub", NONE).unwrap();
+        assert!(fs::symlink_metadata(l.at("root/sub")).is_err());
+    }
+}
