@@ -557,7 +557,7 @@ fn take_over_while_asking_does_not_upload() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let (seen, browser) = (asked.clone(), lab.browser.clone());
         let mut o = opts("A", None);
-        o.resolve_upload_files = Some(Arc::new(move |files, host| {
+        o.resolve_upload_files = Some(Arc::new(move |files, host, _| {
             seen.lock().unwrap().push((files, host));
             browser.set_user_control(true);
             Box::pin(async { Ok(vec!["/w/a.txt".to_owned()]) })

@@ -51,6 +51,8 @@ pub const BROWSER_POPUP_TRACK_MAX: usize = 64;
 pub const BROWSER_DOWNLOAD_NAME_TRIES: usize = 100;
 /// 다운로드 대기 폴더 = 전용 프로필 폴더 + 이 접미사
 pub const BROWSER_DOWNLOAD_STAGING_SUFFIX: &str = "-downloads";
+/// 업로드할 파일의 사본을 두는 폴더 = 전용 프로필 폴더 + 이 접미사(`upload_staging.rs`)
+pub const BROWSER_UPLOAD_STAGING_SUFFIX: &str = "-uploads";
 /// 전용 Chrome 을 띄우는 프로필
 pub const BROWSER_PROFILE_DIRECTORY: &str = "Default";
 /// 다운로드 제안 이름이 경로 글자를 품거나 빈·점 이름일 때 쓰는 이름

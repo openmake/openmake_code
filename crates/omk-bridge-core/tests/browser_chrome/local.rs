@@ -26,6 +26,8 @@ pub const UPLOAD: &str = r#"<html><body><input id="one" type="file"><input id="m
             const parts = []; for (const f of e.target.files) parts.push(f.name + '=' + (await f.text()));
             const up = document.getElementById('up'); up.textContent = id + ':' + parts.join(',');
             up.dataset.done = id + ':' + [...e.target.files].map((f) => f.name).join(','); });</script></body></html>"#;
+/// 고른 파일을 버튼을 누를 때에야 읽는다.
+const UPLOAD_LATER: &str = r#"<html><body><input id="one" type="file"><button id="read" onclick="document.querySelector('#one').files[0].text().then(t => { const p = document.createElement('p'); p.id = 'got'; p.textContent = t; document.body.appendChild(p); })">읽기</button></body></html>"#;
 const HOP: &str = r#"<html><body><script>setTimeout(() => { location.href = location.href.replace('127.0.0.1', 'localhost').replace('/hop', '/upload'); }, 300);</script></body></html>"#;
 const SLOW_HOP: &str = r#"<html><body><script>setTimeout(() => { location.href = "/slow"; }, 50);</script></body></html>"#;
 const LATE: &str = r#"<html><body><script>setTimeout(() => { const b = document.createElement("button"); b.id = "late"; b.textContent = "늦게 뜬 버튼"; b.onclick = () => document.title = "눌림"; document.body.appendChild(b); }, 400);</script></body></html>"#;
@@ -36,6 +38,7 @@ pub fn pages(other: Arc<Mutex<String>>) -> http::Handler {
         "/" => html(ROOT),
         "/form" => html(FORM),
         "/upload" => html(UPLOAD),
+        "/upload-later" => html(UPLOAD_LATER),
         "/hop" => html(HOP),
         "/slow-hop" => html(SLOW_HOP),
         "/late" => html(LATE),

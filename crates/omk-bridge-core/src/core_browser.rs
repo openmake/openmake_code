@@ -14,6 +14,7 @@ use crate::browser::local_browser::LocalBrowser;
 use crate::browser::result::Json;
 use crate::browser::run::{BrowserRunOptions, ResolveUploadFiles, SaveFile};
 use crate::browser::upload_files::resolve_upload_files;
+use crate::browser::upload_staging::{Stage, copy_uploads};
 use crate::constants::UPLOAD_FILES_CHANGED_ERROR;
 use crate::exec::{Asking, ExecAbandonedFn, ExecState};
 use crate::msg::{BridgeMsg, BridgeResult};
@@ -158,9 +159,9 @@ impl BridgeCore {
             base: base.to_owned(),
             max_bytes,
         });
-        Arc::new(move |files, host| {
+        Arc::new(move |files, host, stage| {
             let ask = ask.clone();
-            Box::pin(async move { ask.approved(files, host).await })
+            Box::pin(async move { ask.approved(files, host, stage).await })
         })
     }
 }
@@ -185,7 +186,13 @@ impl UploadAsk {
 
     /// 올릴 수 있는 파일인지 검사하고, 사이트와 파일을 보이며 묻는다. 서버가 보낸 `approvedUploads` 만 믿으면 서버가 장악됐을 때 폴더의
     /// 파일이 아무 사이트로나 나간다. 묻는 동안 파일이 바뀌었으면 올리지 않는다.
-    async fn approved(&self, files: Value, host: Option<String>) -> Result<Vec<String>, String> {
+    /// 돌려주는 것은 `stage` 폴더에 뜬 사본이다 — Chrome 은 나중에 경로로 다시 열기 때문이다(F-5).
+    async fn approved(
+        &self,
+        files: Value,
+        host: Option<String>,
+        stage: Stage,
+    ) -> Result<Vec<String>, String> {
         let paths = self.resolve(&files).await?;
         let asking = Asking {
             msg: &self.msg,
@@ -197,7 +204,9 @@ impl UploadAsk {
         if self.resolve(&files).await? != paths {
             return Err(UPLOAD_FILES_CHANGED_ERROR.to_owned());
         }
-        Ok(paths)
+        let max = self.max_bytes;
+        let job = move || copy_uploads(&stage()?, &paths, max);
+        self.gate.run("uploadFile", job).await
     }
 }
 

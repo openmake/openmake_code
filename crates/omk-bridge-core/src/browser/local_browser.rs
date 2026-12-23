@@ -10,7 +10,7 @@
 //!
 //! 보안 불변식(변경 금지): http(s)·about:blank 밖으로 이동하지 않는다 · 사이트 정책 판정을 건너뛰는 경로가 없다 ·
 //! 스크린샷은 호출부가 준 저장 함수로만, 다운로드는 그것을 시작한 탭(또는 그 탭이 연 창)의 작업이 준 저장 함수로만 쓴다(없으면 받지 않는다, 설정 실패면 실행하지 않는다) ·
-//! 업로드는 승인된 호스트·파일 목록과 같고 호출부의 파일 검사를 통과한 것만 넣는다 · 쿠키·비밀번호·프로필 파일을 돌려주지 않는다.
+//! 업로드는 승인된 호스트·파일 목록과 같고 호출부의 파일 검사를 통과한 것의 사본만 넣는다(`upload_staging.rs`) · 쿠키·비밀번호·프로필 파일을 돌려주지 않는다.
 
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -23,7 +23,8 @@ use tokio::sync::watch;
 use super::cdp::{CdpClient, CdpEvent, Events};
 use super::constants::{
     BROWSER_DIALOG_MESSAGE_MAX, BROWSER_DIALOG_RECORD_MAX, BROWSER_DOWNLOAD_STAGING_SUFFIX,
-    BROWSER_EXIT_WAIT_MS, BROWSER_MAX_TABS, BROWSER_POPUP_TRACK_MAX, DEFAULT_TAB,
+    BROWSER_EXIT_WAIT_MS, BROWSER_MAX_TABS, BROWSER_POPUP_TRACK_MAX, BROWSER_UPLOAD_STAGING_SUFFIX,
+    DEFAULT_TAB,
 };
 use super::defs::{TabIds, download_task_of, popup_task_of};
 use super::downloads::DownloadTracker;
@@ -31,6 +32,7 @@ use super::host::{BrowserEnv, BrowserHost, ChromeHost};
 use super::js_value::str_of;
 use super::result::Obj;
 use super::scheduler::BrowserScheduler;
+use super::upload_staging::UploadStaging;
 use crate::js_text::utf16_prefix;
 
 /// 띄운 Chrome 에 `Browser.close` 를 보내고 답을 기다리는 한도(D-74).
@@ -118,6 +120,8 @@ pub struct LocalBrowser {
     /// 정리됨 — 세우면 진행 중인 연결 시도가 끊기고 이후 연결은 거부한다(PR-1.7 리뷰 r1 M-1)
     disposed: watch::Sender<bool>,
     pub(super) downloads: Arc<DownloadTracker>,
+    /// 업로드할 파일의 사본 — 작업의 탭이 닫히면 지운다
+    pub(super) uploads: Arc<UploadStaging>,
     me: Weak<LocalBrowser>,
 }
 
@@ -162,6 +166,9 @@ impl LocalBrowser {
             disposed: watch::Sender::new(false),
             downloads: Arc::new(DownloadTracker::new(format!(
                 "{profile_dir}{BROWSER_DOWNLOAD_STAGING_SUFFIX}"
+            ))),
+            uploads: Arc::new(UploadStaging::new(format!(
+                "{profile_dir}{BROWSER_UPLOAD_STAGING_SUFFIX}"
             ))),
             me: me.clone(),
         });
@@ -215,17 +222,16 @@ impl LocalBrowser {
         let (tab, cdp) = {
             let mut s = self.lock();
             s.popups.retain(|(_, k)| *k != key);
-            let Some(n) = s.tabs.iter().position(|(k, _)| *k == key) else {
-                return;
-            };
-            (s.tabs.remove(n).1, s.cdp.clone())
+            let n = s.tabs.iter().position(|(k, _)| *k == key);
+            (n.map(|n| s.tabs.remove(n).1), s.cdp.clone())
         };
-        if let Some(cdp) = cdp {
+        if let (Some(tab), Some(cdp)) = (tab, cdp) {
             let target = lock_tab(&tab).target_id.clone();
             let _ = cdp
                 .send("Target.closeTarget", json!({"targetId": target}), None)
                 .await;
         }
+        self.uploads.forget(&key);
     }
 
     /// 연결을 닫고, 이 인스턴스가 띄운 Chrome 을 끈다(로그인 정보는 프로필에 남는다).
@@ -241,6 +247,7 @@ impl LocalBrowser {
         self.lock().tabs.clear();
         instances().retain(|(_, b)| !std::ptr::eq(Arc::as_ptr(b), self));
         self.stop_chrome().await;
+        self.uploads.clear();
     }
 
     /// 연결을 닫고 이 인스턴스가 띄운 Chrome 을 끈다 — `Browser.close`(1초까지) → 종료를 5초 기다림 → 남아 있으면 SIGKILL(D-74 —
@@ -333,6 +340,7 @@ impl LocalBrowser {
         // 연결만 끊기고 남은 Chrome — 같은 프로필로 둘을 띄울 수 없고, 파이프라 다시 붙을 수도 없다
         self.stop_chrome().await;
         self.downloads.clear();
+        self.uploads.clear();
         // 기본 다운로드 폴더도 대기 폴더로 — 쓰지 못하면 띄우지 않는다
         self.downloads.set_launch_defaults(&self.profile_dir)?;
         let launched = self.host.launch(&self.profile_dir, &self.env).await?;
@@ -394,14 +402,15 @@ impl LocalBrowser {
                     .filter(|(_, (k, _))| !self.scheduler.is_running(k))
                     .min_by_key(|(_, (_, t))| lock_tab(t).last_used)
                     .map(|(n, _)| n);
-                idle.map(|n| s.tabs.remove(n).1)
+                idle.map(|n| s.tabs.remove(n))
             };
             match oldest {
-                Some(old) => {
+                Some((old_key, old)) => {
                     let target = lock_tab(&old).target_id.clone();
                     let _ = cdp
                         .send("Target.closeTarget", json!({"targetId": target}), None)
                         .await;
+                    self.uploads.forget(&old_key);
                 }
                 None => wake.await,
             }

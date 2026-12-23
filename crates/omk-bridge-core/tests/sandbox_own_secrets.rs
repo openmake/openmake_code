@@ -11,17 +11,18 @@ use std::process::Command;
 use omk_bridge_core::constants::{SANDBOX_BIN, SECRET_SUBPATHS};
 use omk_bridge_core::sandbox_profile::build_sandbox_profile;
 
-const OWN: [&str; 3] = [
+const OWN: [&str; 4] = [
     ".openmake/config.json",
     ".openmake/browser-profile/Default/Cookies",
     ".openmake/browser-profile-downloads/guid",
+    ".openmake/browser-profile-uploads/u-1/0/a.txt",
 ];
 const WORK: &str = ".openmake/worktrees/task-1/a.txt";
 
 #[test]
 fn list_holds_own_secrets_but_not_worktrees() {
     let hit = |p: &str| SECRET_SUBPATHS.iter().any(|s| Path::new(p).starts_with(s));
-    assert_eq!((OWN.map(hit), hit(WORK)), ([true; 3], false));
+    assert_eq!((OWN.map(hit), hit(WORK)), ([true; 4], false));
 }
 
 /// 홈을 연결해도, 다른 폴더를 연결해도 자격은 못 읽는다. worktree 파일은 읽는다.
@@ -49,10 +50,10 @@ fn kernel_denies_own_secrets() {
     };
     for tool in [false, true] {
         let got = OWN.map(|p| readable(&home, tool, p));
-        assert_eq!(got, [false; 3], "tool={tool}");
+        assert_eq!(got, [false; 4], "tool={tool}");
         assert!(readable(&home, tool, WORK), "tool={tool}");
     }
     let project = format!("{home}/project");
-    assert_eq!(OWN.map(|p| readable(&project, false, p)), [false; 3]);
+    assert_eq!(OWN.map(|p| readable(&project, false, p)), [false; 4]);
     std::fs::remove_dir_all(&raw).unwrap();
 }

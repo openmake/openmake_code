@@ -97,6 +97,7 @@ pub const SECRET_SUBPATHS: &[&str] = &[
     ".openmake/config.json",
     ".openmake/browser-profile",
     ".openmake/browser-profile-downloads",
+    ".openmake/browser-profile-uploads",
 ];
 /// 도구 프로파일에서만 더 막는 자격 파일 — 확인 없이 뜨는 자식(폴더의 tsc 등)은 이 파일이 필요 없다(설계 D-7).
 /// exec 프로파일에는 넣지 않는다 — 승인된 `npm install`·`gh` 가 쓴다. 목록이라 빠지는 이름이 생긴다(닫는 길은 허용 목록, PR-C).
