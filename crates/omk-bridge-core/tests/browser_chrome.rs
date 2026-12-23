@@ -1,9 +1,9 @@
 //! 실제 Chrome(화면 없음) 통합 테스트 — TS `local-browser.test.ts` 의 describe 셋(LocalBrowser / 코어 경유 / 다운로드)을
-//! `#[test]` 셋으로 옮겼다(PR-1.6 D-80). **이 맥북에서만** 돈다: Chrome 이 없거나 `CI=true` 면 `SKIP(local-browser): <이유>` 를
-//! 찍고 통과한다(TS `findChrome() && CI !== 'true'` 와 같은 조건).
+//! `#[test]` 셋으로 옮겼다(PR-1.6 D-80). **켰을 때만** 돈다: `OMK_TEST_REAL_CHROME=1` 이 없거나 `CI=true` 거나
+//! Chrome 이 없으면 `SKIP(local-browser): <이유>` 를 찍고 통과한다(판정은 `support/real_chrome.rs`).
 //!
 //! 8GB: 파일 전역 자물쇠로 Chrome 을 한 번에 하나만 띄운다. 실행은
-//! `cargo test -j 2 --locked -p omk-bridge-core --test browser_chrome -- --test-threads=1 --nocapture`, 다른 무거운 실행과 겹치지 않게.
+//! `OMK_TEST_REAL_CHROME=1 cargo test -j 2 --locked -p omk-bridge-core --test browser_chrome -- --test-threads=1 --nocapture`, 다른 무거운 실행과 겹치지 않게.
 //! 묶음 안 사례는 TS 처럼 브라우저 하나를 나눠 쓰고, 실패는 사례 이름과 함께 모아 끝에 한 번 낸다. 시간은 실시간이다.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -27,6 +27,7 @@ use omk_bridge_core::browser::chrome::find_chrome;
 use omk_bridge_core::browser::host::BrowserEnv;
 use omk_bridge_core::browser::run::BrowserSpec;
 use serde_json::Value;
+use support::real_chrome::{self, REAL_CHROME_ENV};
 
 /// Chrome 은 한 번에 하나.
 static CHROME: Mutex<()> = Mutex::new(());
@@ -48,12 +49,10 @@ pub fn real_env() -> BrowserEnv {
 }
 
 fn skip_reason() -> Option<&'static str> {
-    if std::env::var("CI").as_deref() == Ok("true") {
-        return Some("CI=true — 실제 Chrome 증거는 로컬에서만(D-80)");
-    }
-    find_chrome(&real_env())
-        .is_none()
-        .then_some("Chrome 을 찾지 못했다")
+    real_chrome::skip_reason(
+        |k| std::env::var(k).ok(),
+        || find_chrome(&real_env()).is_some(),
+    )
 }
 
 /// 묶음 하나의 사례 실행기 — 실패를 모아 끝에 한 번 낸다.
@@ -191,4 +190,38 @@ fn core_download_real_chrome() {
     suite("BridgeCore — 다운로드 (실제 Chrome)", |s| {
         Box::pin(core_cases::download_cases(s))
     });
+}
+
+/// 건너뛰기 판정(Chrome 을 띄우지도 찾지도 않는다) — `1` 로 켰고 CI 가 아니고 Chrome 이 있을 때만 띄운다.
+#[test]
+fn real_chrome_runs_only_when_opted_in() {
+    let skipped = |ci: Option<&str>, opt_in: Option<&str>, found: bool| {
+        let lookup = |k: &str| match k {
+            "CI" => ci.map(str::to_owned),
+            REAL_CHROME_ENV => opt_in.map(str::to_owned),
+            other => panic!("모르는 변수 {other}"),
+        };
+        real_chrome::skip_reason(lookup, || found)
+    };
+    for opt_in in [None, Some(""), Some("0"), Some("true")] {
+        let why = skipped(None, opt_in, true).expect("켜지 않았다");
+        assert!(why.contains(REAL_CHROME_ENV), "{opt_in:?}: {why}");
+    }
+    for opt_in in [None, Some("1")] {
+        let why = skipped(Some("true"), opt_in, true).expect("CI");
+        assert!(why.starts_with("CI=true"), "{opt_in:?}: {why}");
+    }
+    assert_eq!(
+        skipped(None, Some("1"), false),
+        Some("Chrome 을 찾지 못했다")
+    );
+    assert_eq!(skipped(None, Some("1"), true), None);
+    assert_eq!(skipped(Some("false"), Some("1"), true), None);
+}
+
+/// 켜지 않았으면 Chrome 을 찾지도 않는다.
+#[test]
+fn real_chrome_is_not_looked_up_unless_opted_in() {
+    let why = real_chrome::skip_reason(|_| None, || panic!("찾았다"));
+    assert!(why.is_some());
 }
