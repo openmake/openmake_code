@@ -1,0 +1,22 @@
+[package]
+name = "omk-agent"
+description = "로컬 에이전트 루프 — openmake_llm 의 OpenAI 호환 엔드포인트로 모델을 부르고 읽기 전용 도구를 이 PC 에서 돌린다(실험)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# HTTP·TLS·API 키는 모두 omk-api 가 맡는다 — 키 글자가 이 크레이트에 들어오지 않는다.
+omk-api = { path = "../omk-api" }
+omk-bridge-core = { path = "../omk-bridge-core" }
+serde_json = "1.0.154"
+# 런타임은 소유하지 않는다 — 호출자 런타임에서 spawn_blocking·timeout 만 쓴다.
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "net", "io-util"] }
+
+[lints]
+workspace = true

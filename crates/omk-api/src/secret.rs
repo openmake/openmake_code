@@ -28,6 +28,11 @@ impl ApiKey {
         v.set_sensitive(true);
         v
     }
+
+    /// 서버가 문구에 키를 되돌려 적었으면 가린다.
+    pub(crate) fn redact(&self, text: &str) -> String {
+        text.replace(&self.0, "[REDACTED]")
+    }
 }
 
 impl fmt::Debug for ApiKey {

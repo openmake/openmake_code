@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::Bytes;
+use hyper::body::{Bytes, Incoming};
 use hyper::header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper_util::rt::TokioIo;
 use omk_bridge_conn::transport::{open_stream, tls_config};
@@ -38,7 +38,7 @@ pub(crate) struct Transport {
 }
 
 /// 연결 driver task 를 drop 때 끊는다 — future 가 취소돼도 연결이 남지 않는다.
-struct AbortOnDrop(AbortHandle);
+pub(crate) struct AbortOnDrop(AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -70,7 +70,22 @@ impl Transport {
             .map_err(|_| ApiError::Timeout)?
     }
 
+    pub(crate) fn limits(&self) -> RequestLimits {
+        self.limits
+    }
+
     async fn send_inner(&self, req: Outgoing<'_>) -> Result<RawResponse, ApiError> {
+        let (res, _driver) = self.open(req).await?;
+        let status = res.status().as_u16();
+        let body = collect(res.into_body(), status, self.limits.body_max_bytes).await?;
+        Ok(RawResponse { status, body })
+    }
+
+    /// 요청을 보내고 응답 헤더까지 받는다 — 3xx 는 오류다. 시간 제한은 부르는 쪽이 건다. 돌려준 driver 를 놓으면 연결이 끊긴다.
+    pub(crate) async fn open(
+        &self,
+        req: Outgoing<'_>,
+    ) -> Result<(hyper::Response<Incoming>, AbortOnDrop), ApiError> {
         let u = req.url;
         let tls = match u.scheme() {
             "https" => Some(&self.tls),
@@ -84,7 +99,7 @@ impl Transport {
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| ApiError::Network)?;
-        let _driver = AbortOnDrop(tokio::spawn(conn).abort_handle());
+        let driver = AbortOnDrop(tokio::spawn(conn).abort_handle());
 
         let host_str = u.host_str().ok_or(ApiError::Network)?;
         let authority = match u.port() {
@@ -118,22 +133,23 @@ impl Transport {
         if (300..400).contains(&status) {
             return Err(ApiError::from_status(ServerError::new(status, None, None)));
         }
-        let body = Limited::new(res.into_body(), self.limits.body_max_bytes)
-            .collect()
-            .await
-            .map_err(|e| {
-                if e.downcast_ref::<LengthLimitError>().is_some() {
-                    // 비-2xx 는 본문이 커도 status 범주를 지킨다(D-205).
-                    if (200..300).contains(&status) {
-                        ApiError::ResponseTooLarge
-                    } else {
-                        ApiError::from_status(ServerError::new(status, None, None))
-                    }
-                } else {
-                    ApiError::Network
-                }
-            })?
-            .to_bytes();
-        Ok(RawResponse { status, body })
+        Ok((res, driver))
     }
+}
+
+/// 본문을 상한까지 모은다.
+pub(crate) async fn collect(body: Incoming, status: u16, max: usize) -> Result<Bytes, ApiError> {
+    let body = Limited::new(body, max).collect().await.map_err(|e| {
+        if e.downcast_ref::<LengthLimitError>().is_some() {
+            // 비-2xx 는 본문이 커도 status 범주를 지킨다(D-205).
+            if (200..300).contains(&status) {
+                ApiError::ResponseTooLarge
+            } else {
+                ApiError::from_status(ServerError::new(status, None, None))
+            }
+        } else {
+            ApiError::Network
+        }
+    })?;
+    Ok(body.to_bytes())
 }

@@ -16,6 +16,7 @@ name = "openmake-code"
 path = "src/main.rs"
 
 [dependencies]
+omk-agent = { path = "../omk-agent" }
 omk-api = { path = "../omk-api" }
 omk-bridge-core = { path = "../omk-bridge-core" }
 omk-bridge-conn = { path = "../omk-bridge-conn" }

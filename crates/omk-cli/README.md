@@ -55,6 +55,16 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 
 오류는 표준 오류에 내고 1 로 끝난다. 모르는 옵션은 목표 글의 일부다.
 
+### 실험: `agent "질문" [--dir .] [--model <id>]`
+
+에이전트 루프가 서버가 아니라 이 PC 에서 돈다(`crates/omk-agent`). 서버는 모델 호출(`/api/v1/chat/completions`)만 맡고 작업 기록을 만들지 않는다.
+폴더 안 파일을 읽고 찾는 도구(`read`·`code_nav`)만 있다 — 쓰기·셸 실행은 없다. 읽은 내용은 모델에 보내지므로 `--model` 로 외부
+provider 의 모델을 고르면 그쪽으로 나간다. 자격증명 이름의 파일과 `.openmake`·`.git` 은 지목해도 읽지 않는다.
+
+- `--model` 이 없으면 서버 목록(`/api/v1/models`)의 첫 모델을 쓴다. 답은 표준 출력, 모델 이름과 도구 진행은 표준 오류.
+- API 키에 `chat` 스코프가 있어야 한다. 평문 http 서버는 `localhost`·`127.0.0.1` 만 된다.
+- 답하면 0, 그 밖(모델을 16번 불러도 끝나지 않음 포함)은 1. 바뀔 수 있는 명령이라 `help` 에는 나오지 않는다.
+
 ## 설정 파일
 
 - `~/.openmake/config.json`(Windows `%USERPROFILE%\.openmake\config.json`) — `serverUrl`·`apiKey`, 권한 0600. Node 판에서 로그인했으면 그대로 쓴다.
@@ -95,6 +105,7 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 | JSON 이 아닌 오류 응답 | 본문을 그대로 | `HTTP <코드>` | 프록시의 HTML 을 터미널에 쏟지 않는다 |
 | 요청 시간 상한 | 300초(undici) | 60초 | |
 | `mcp_elicit` 항목 순서 | 서버가 준 순서 | 이름순 | `omk-api` 의 인자 표가 이름순이다 |
+| 첫 낱말이 `agent` | 목표 글의 일부 | 실험 명령 | 그런 목표는 따옴표로 묶는다(`"agent 고치기"`) |
 | 끝낼 때 남은 Chrome | 잠금을 그 pid 에 넘긴다 | Chrome 이 끝난 뒤 잠금을 놓는다 | 코어가 끝을 기다린다 |
 
 ## Node 판과 대조
