@@ -224,10 +224,13 @@ fn parse(text: &str) -> Result<Settings, String> {
 }
 
 /// `~/.openmake` 가 작업 폴더 안에 있는가 — 홈이나 그 위를 작업 폴더로 열었을 때다.
+/// 둘 다 같은 꼴로 푼 뒤 견준다 — Windows 의 `\\?\` 접두가 한쪽에만 있으면 안의 것도 밖으로 보인다.
 fn inside(base: &Path, folder: &str) -> bool {
-    base.to_str()
-        .and_then(|b| realpath::native(b).ok())
-        .is_some_and(|b| Path::new(&b).starts_with(folder))
+    let Ok(base) = realpath::native(base) else {
+        return false;
+    };
+    let real = realpath::native(folder);
+    Path::new(&base).starts_with(real.as_deref().unwrap_or(folder))
 }
 
 /// 설정과 알릴 것. 파일이 없으면 기본값, 있는데 쓸 수 없으면 오류다 — 설정이 빠진 채 도는 것을 모르지 않게.
