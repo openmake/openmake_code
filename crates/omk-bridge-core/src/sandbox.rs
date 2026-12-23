@@ -1,7 +1,9 @@
 //! exec 샌드박스 준비 — TS `sandbox.ts`(`buildSandboxProfile`)와 `constants.ts` `SANDBOX_ENABLED`. git 디렉터리 탐지는 `git_trust`.
 //! 프로파일 텍스트는 `sandbox_profile::build_sandbox_profile` 이 만든다(TS 와 바이트 단위로 같다).
 
-use crate::constants::{LINK_HOP_MAX, PATH_PROBE_ENV_EXTRA_POSIX, TOOL_HOME_READ_SUBPATHS};
+use crate::constants::{
+    EXEC_CACHE_PINNED_DIRS, LINK_HOP_MAX, PATH_PROBE_ENV_EXTRA_POSIX, TOOL_HOME_READ_SUBPATHS,
+};
 use crate::exec_path::env_get;
 use crate::git_trust::GitPaths;
 // macOS(`sandbox-exec`) 전용이라 빌드 OS 와 상관없이 POSIX 경로다.
@@ -87,6 +89,19 @@ pub struct Profiles {
 
 fn real(p: &str) -> Option<String> {
     crate::realpath::native(p).ok()
+}
+
+/// 폴더 자신을 막은 캐시 폴더 가운데 아직 없는 것을 만든다(연결할 때 한 번, 샌드박스 밖) — 없으면 샌드박스 안의 첫 `npm install` 이
+/// `~/.npm` 을 만들지 못해 실패한다. 못 만들어도 연결은 계속한다(그 도구만 실패한다). 끊긴 심링크도 있는 것으로 보고 건드리지 않는다.
+/// FS 를 보므로 관문 안에서 부른다.
+pub fn ensure_cache_dirs(home: &str) {
+    for d in EXEC_CACHE_PINNED_DIRS {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        let _ = dir.create(node_path::join(&[home, d])); // 이미 있거나 만들 수 없다
+    }
 }
 
 /// 심링크를 hop 단위로 푼다(설계 D-15 보완 2, 코드 검증 R2 A1-R2) — 끝 대상(심링크가 아닌 것)의 경로, 아니면 `None`.

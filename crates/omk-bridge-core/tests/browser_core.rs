@@ -1,6 +1,8 @@
 //! 코어 경유 browser(가짜 CDP) — 능력 목록, 프로필 없는·Chrome 없는 코어의 거절, 결과 봉투(`stdout`·`exitCode`·`userControl`·
 //! `policyBlock`), 스크린샷·다운로드·업로드가 write 와 같은 가드를 지남, `task_end` 의 탭 닫기(PR-1.6 D-83).
 //! 코어의 FS 관문은 `spawn_blocking` 이라 멈춘 시계와 섞지 않는다(실시간 런타임) — 가짜 CDP 는 duplex 그대로.
+// Unix 밖에서는 Chrome 과 파이프로 이을 수 없어 브라우저를 얹지 않는다(보안 점검 F-1).
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
@@ -76,7 +78,7 @@ fn bed(chrome_exists: bool) -> Bed {
     if chrome_exists {
         std::fs::write(&chrome, "").unwrap();
     }
-    let host = FakeHost::attached(replies());
+    let host = FakeHost::new(replies());
     // 프로필마다 인스턴스 하나 — 코어의 with_browser_profile 은 이 인스턴스(가짜 호스트)를 받는다
     LocalBrowser::for_profile_with_host(&profile, env_with(None), host.clone());
     let opts = BridgeCoreOptions {
@@ -219,8 +221,12 @@ fn screenshot_goes_through_the_write_guard() {
 fn download_named_head_is_rejected_by_the_guard() {
     let b = bed(true);
     let staging = format!("{}-downloads", b.profile);
-    std::fs::create_dir_all(&staging).unwrap();
-    std::fs::write(format!("{staging}/g1"), "ref").unwrap();
+    // 대기 폴더는 띄우기 전에 비운다 — Chrome 이 받은 것은 그 뒤에 놓는다
+    let received = staging.clone();
+    *b.host.on_launch.lock().unwrap() = Some(Box::new(move || {
+        std::fs::create_dir_all(&received).unwrap();
+        std::fs::write(format!("{received}/g1"), "ref").unwrap();
+    }));
     let r = run(
         &b,
         json!({"kind": "browser", "taskId": "d", "actions": [{"type": "extractText"}]}),

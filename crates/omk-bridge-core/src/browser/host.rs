@@ -1,8 +1,8 @@
-//! 브라우저가 기대는 바깥 — 환경 값(`BrowserEnv`)과 주소 파일 읽기·루프백 접속·Chrome 기동(`BrowserHost`).
+//! 브라우저가 기대는 바깥 — 환경 값(`BrowserEnv`)과 Chrome 기동(`BrowserHost`).
 //!
 //! 코어는 환경 변수를 읽지 않는다(PR-1.2 D-18·1.3 D-33 과 같은 규칙) — 호스트(PR-1.7 헬퍼)가 `BrowserEnv::from_env` 로 채워 준다.
-//! 접속은 포트만 받는다: 주소 글자는 `cdp` 가 `ws://127.0.0.1:<포트><경로>` 꼴만 통과시키고, 여기서는 루프백에만 붙는다
-//! (다른 호스트로 붙는 길이 타입에 없다). 테스트는 `BrowserHost` 를 가짜(메모리 duplex)로 바꿔 끼운다.
+//! 디버깅 연결은 띄운 프로세스와 잇는 파이프뿐이다 — 주소로 붙는 길이 타입에 없다(보안 점검 F-1). 테스트는 `BrowserHost` 를
+//! 가짜(메모리 duplex)로 바꿔 끼운다.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -10,13 +10,14 @@ use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::Child;
 
+use super::cdp::{CdpClient, Events};
 use super::chrome;
 use super::constants::{
     BROWSER_ACTION_TIMEOUT_MS, BROWSER_DOWNLOAD_WAIT_MS, BROWSER_UPLOAD_MAX_FILE_BYTES,
 };
 use crate::timed_fs::ms_from_env;
 
-/// CDP 소켓 — 읽고 쓰는 바이트 스트림이면 된다(실제는 루프백 TCP, 테스트는 duplex).
+/// CDP 연결 — 읽고 쓰는 바이트 스트림이면 된다(실제는 Chrome 과 잇는 파이프 둘, 테스트는 duplex).
 pub trait CdpIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> CdpIo for T {}
 pub type BoxIo = Box<dyn CdpIo>;
@@ -84,19 +85,16 @@ impl BrowserEnv {
 }
 
 /// 띄운 Chrome — `child` 는 이 호출이 띄운 프로세스(정리할 때 끈다). 가짜 호스트는 없을 수 있다.
-#[derive(Debug)]
 pub struct Launched {
-    pub ws_url: String,
+    /// 준비를 확인한 연결과 그 이벤트
+    pub cdp: CdpClient,
+    pub events: Events,
     pub child: Option<Child>,
 }
 
-/// 주소 파일 읽기·루프백 접속·기동 — 실제는 [`ChromeHost`], 테스트는 가짜.
+/// 기동 — 실제는 [`ChromeHost`], 테스트는 가짜.
 pub trait BrowserHost: Send + Sync {
-    /// 프로필의 `DevToolsActivePort` → `ws://127.0.0.1:<포트><경로>`. 없거나 형식이 다르면 `None`.
-    fn read_endpoint(&self, profile_dir: &str) -> Option<String>;
-    /// `127.0.0.1:<port>` 에 붙는다.
-    fn connect(&self, port: u16) -> HostFut<'_, std::io::Result<BoxIo>>;
-    /// 전용 프로필로 Chrome 을 띄우고 디버깅 주소가 준비될 때까지 기다린다.
+    /// 전용 프로필로 Chrome 을 띄우고 파이프로 첫 답이 올 때까지 기다린다. 이 future 를 버리면 띄우던 것도 꺼진다.
     fn launch<'a>(
         &'a self,
         profile_dir: &'a str,
@@ -104,23 +102,10 @@ pub trait BrowserHost: Send + Sync {
     ) -> HostFut<'a, Result<Launched, String>>;
 }
 
-/// 실제 호스트 — 설치된 Chrome 과 루프백 TCP.
+/// 실제 호스트 — 설치된 Chrome.
 pub struct ChromeHost;
 
 impl BrowserHost for ChromeHost {
-    fn read_endpoint(&self, profile_dir: &str) -> Option<String> {
-        chrome::read_devtools_endpoint(profile_dir)
-    }
-
-    fn connect(&self, port: u16) -> HostFut<'_, std::io::Result<BoxIo>> {
-        Box::pin(async move {
-            let s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-            // Node `ws` 와 같이 Nagle 을 끈다 — 작은 명령이 묶여 늦지 않게.
-            s.set_nodelay(true)?;
-            Ok(Box::new(s) as BoxIo)
-        })
-    }
-
     fn launch<'a>(
         &'a self,
         profile_dir: &'a str,

@@ -31,7 +31,7 @@ fn spec(actions: Value) -> BrowserSpec {
 /// 대본을 고쳐 끼운다 — `pick` 이 답을 주면(빈 목록이면 답하지 않고 붙든다) 그것을, 아니면 기본 대본.
 fn scripted(pick: impl Fn(&Sent) -> Option<Vec<Out>> + Send + Sync + 'static) -> Lab {
     let pick = Arc::new(pick);
-    Lab::with_responder(false, move |g, f| {
+    Lab::with_responder(move |g, f| {
         let inner = lab_replies(json!({"loaderId": "l1"}), g.clone(), f.clone());
         Arc::new(move |s: &Sent| pick(s).unwrap_or_else(|| inner(s)))
     })
@@ -100,7 +100,7 @@ fn stop_cuts_navigate_reply_wait() {
 #[test]
 fn stop_cuts_load_event_wait() {
     support::browser::paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let s = spec(json!([{"type": "goto", "url": "http://a.test/"}]));
         let stop = async {
             until_sent(&lab, "navigate", |s| s.method == "Page.navigate").await;
@@ -120,7 +120,7 @@ fn stop_cuts_load_event_wait() {
 #[test]
 fn stop_cuts_wait_then_next_request_runs() {
     support::browser::paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let s = spec(json!([{"type": "wait", "ms": 10000}]));
         let stop = async {
             until_sent(&lab, "href", is_href).await;
@@ -203,7 +203,7 @@ fn take_over_cuts_navigation() {
 #[test]
 fn per_task_stop_cuts_only_that_task() {
     support::browser::paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let s = spec(json!([{"type": "wait", "ms": 10000}]));
         let on =
             |sid: &'static str| move |s: &Sent| is_href(s) && s.session.as_deref() == Some(sid);
@@ -275,7 +275,7 @@ fn stop_does_not_split_mouse_events() {
 #[test]
 fn stopped_request_does_not_wait_for_downloads() {
     support::browser::paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let o = opts("A", Some(place_fn(&calls, |_, _| Ok("big.bin".into()))));
         let s = spec(json!([{"type": "wait", "ms": 10000}]));
@@ -315,7 +315,7 @@ fn stopped_request_does_not_wait_for_downloads() {
 #[test]
 fn take_over_cuts_policy_url_check() {
     support::browser::paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         lab.gates.hold("session-target-1");
         let s = spec(json!([{"type": "press", "key": "a"}]));
         let take = async {

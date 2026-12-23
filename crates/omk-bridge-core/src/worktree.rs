@@ -20,9 +20,8 @@ use std::io::Write;
 use std::sync::LazyLock;
 
 use crate::constants::{
-    GIT_CHILD_ENV, GIT_CONFIG_EXPOSED_ERROR, GIT_DIFF_FIXED_ARGS, GIT_DIR_MISMATCH_ERROR,
-    GIT_FIXED_ARGS, GITFILE_MAX_BYTES, MAX_BUFFER, TASK_ID_RE, WORKTREE_BRANCH_PREFIX,
-    WORKTREE_DIR,
+    GIT_CHILD_ENV, GIT_CONFIG_EXPOSED_ERROR, GIT_DIR_MISMATCH_ERROR, GIT_FIXED_ARGS,
+    GITFILE_MAX_BYTES, MAX_BUFFER, TASK_ID_RE, WORKTREE_BRANCH_PREFIX, WORKTREE_DIR,
 };
 use crate::exec::ExecState;
 use crate::git_config_guard::{GitArea, GitHome, config_exposed, exposed_git_args, hooks_off_args};
@@ -33,7 +32,7 @@ use crate::node_path;
 use crate::scope;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{NO_HOST, ToolEnv, ToolSandbox, exists, find_to_run, tool_failure};
-use crate::worktree_diff::{exclude_pathspec, omitted_sections, secret_diff_paths};
+use crate::worktree_diff::{redact_diff, worktree_diff_args};
 use crate::worktree_status::{REMOVE_STATUS_ARGS, Verdict, remove_verdict};
 
 const NOT_A_REPO: &str = "git 레포가 아닙니다";
@@ -615,24 +614,13 @@ async fn diff(
     // -N: 새 파일을 '의도만' 등록해 diff 에 넣는다(스테이징·커밋은 하지 않는다). 실패는 무시한다(TS 그대로).
     git(cx, &["add", "-A", "-N", "."], abs).await?;
     let base_sha = read_base_sha(cx, abs, &repo, gate).await?;
-    let [no_ext, no_textconv, submodule] = GIT_DIFF_FIXED_ARGS;
-    let from = ["diff", no_ext, no_textconv, submodule, &base_sha];
-    // 자격증명 파일의 내용은 싣지 않는다 — 이름을 먼저 뽑아 본문에서 빼고 머리만 붙인다.
-    let names = git(cx, &[&from[..], &["--name-status", "-z"]].concat(), abs).await?;
-    let secrets = secret_diff_paths(&names.stdout);
-    let r = if names.ok {
-        let exclude = exclude_pathspec(&secrets);
-        let args = from.into_iter().chain(exclude.iter().map(String::as_str));
-        git(cx, &args.collect::<Vec<_>>(), abs).await?
-    } else {
-        names
-    };
+    let r = git(cx, &worktree_diff_args(&base_sha), abs).await?;
     if !r.ok {
         let why = utf16_prefix(js_trim(&r.stderr), 200);
         return Ok(BridgeResult::failure(format!("diff 실패: {why}")));
     }
     Ok(ok_with(|o| {
-        o.stdout = Some(r.stdout + &omitted_sections(&secrets));
+        o.stdout = Some(redact_diff(&r.bytes)); // 자격증명 파일의 내용은 싣지 않는다
         o.branch = Some(branch);
     }))
 }

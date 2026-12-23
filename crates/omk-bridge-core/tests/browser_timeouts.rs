@@ -39,7 +39,7 @@ fn base(s: &Sent) -> Vec<Out> {
 fn run_one(script: Arc<Script>, actions: Value) -> (String, Duration, Duration, Vec<String>) {
     let real = std::time::Instant::now();
     let tmp = TmpDir::new();
-    let host = FakeHost::attached(Arc::new(move |s: &Sent| {
+    let host = FakeHost::new(Arc::new(move |s: &Sent| {
         script(s).unwrap_or_else(|| base(s))
     }));
     let b = LocalBrowser::for_profile_with_host(&tmp.join("profile"), env(), host.clone());
@@ -170,7 +170,7 @@ fn unfinished_download_is_reported_in_progress_after_5s() {
     };
     let real = std::time::Instant::now();
     let tmp = TmpDir::new();
-    let host = FakeHost::attached(Arc::new(move |s: &Sent| {
+    let host = FakeHost::new(Arc::new(move |s: &Sent| {
         begin(s).unwrap_or_else(|| base(s))
     }));
     let b = LocalBrowser::for_profile_with_host(&tmp.join("profile"), env(), host);

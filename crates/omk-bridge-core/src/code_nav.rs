@@ -1,12 +1,14 @@
 //! 코드 탐색(code_nav) — TS `code-nav.ts` 의 `isSecretFile`·`walkFiles`·grep·files.
 //!
 //! 읽기 전용이라 사용자 확인 없이 처리한다 — 폭주를 막는 것은 캡(파일 수·파일 크기·매치 수·시간 예산·역추적 스택)뿐이다.
-//! 외부 실행 파일을 쓰지 않고, 훑기는 심링크를 따라가지 않는다. 자격증명 이름(파일·폴더)은 훑지 않고 수만 센다.
+//! 외부 실행 파일을 쓰지 않고, 훑기는 심링크를 따라가지 않는다. 훑은 뒤 여는 사이에 바뀐 것도 따라가지 않는다 — 시작 경로를 한 번 풀어
+//! 그 실경로 아래로만 열고(`open_real`), 열리지 않으면 뺀다(보안 점검 F-3). 자격증명 이름(파일·폴더)은 훑지 않고 수만 센다.
 //! 모두 동기 함수다 — 코어가 code_nav 전용 관문(설계 D-62) 안에서 부른다. 시간 예산은 주입한 "지났나" 함수로 본다.
 //! TS 는 예산을 파일 사이에서만 보지만, 여기서는 줄마다(판정 직전)도 본다. 한 줄 안에서도 예산·스택 상한에 멈춘다 —
 //! 판정은 한도를 둔 엔진(`js_regex::test_units_limited`)으로 하고, 예산에 멈추면 잘림, 스택 상한을 넘으면 요청 오류다.
 
 use std::fs;
+use std::io::Read;
 use std::sync::LazyLock;
 
 use crate::constants::{
@@ -19,7 +21,10 @@ use crate::glob::Glob;
 use crate::js_regex::{self, Halt};
 use crate::js_text::{js_trim, utf16_cmp, utf16_prefix};
 use crate::msg::{BridgeMsg, CodeNavResult};
+use crate::node_error;
 use crate::node_path;
+use crate::open_real::{is_opened_at, options_nonblock};
+use crate::realpath::native;
 
 /// 판정이 역추적 스택 상한을 넘었을 때의 요청 오류(TS 는 같은 자리의 스택 초과를 같은 문구로 답한다 — fixture `grep-regex-too-deep`).
 const REGEX_TOO_DEEP: &str =
@@ -60,25 +65,36 @@ fn looks_binary(buf: &[u8]) -> bool {
 /// base 아래 파일을 나열한다. TS 반복문 모양 그대로 — 스택에 넣고 뒤에서 꺼낸다, 상한 검사 두 자리, 폴더 읽기 실패는
 /// 빈 폴더, 심링크·제외 이름·민감 이름(1건으로 셈)·그 밖의 종류 건너뛰기. 폴더 한 개의 항목은 이름 바이트순이다
 /// (TS 는 OS 가 주는 순서 — 상한·예산에 걸렸을 때 남는 집합은 다를 수 있다, D-67). `start` 가 파일이면 그 파일 하나.
-pub fn walk_files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Walk {
+pub fn walk_files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<Walk, String> {
+    walk(base, start, expired).map(|(walk, _)| walk)
+}
+
+/// [`walk_files`] 와 훑기 시작 때 푼 시작 경로의 실경로 — 파일은 이 아래로만 연다. 없는 경로면 빈 문자열.
+fn walk(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<(Walk, String), String> {
     let mut walk = Walk {
         files: Vec::new(),
         truncated: false,
         skipped: 0,
     };
-    let Ok(st) = fs::metadata(start) else {
-        return walk;
+    let (Ok(start_real), Ok(base_real)) = (native(start), native(base)) else {
+        return Ok((walk, String::new()));
     };
+    let Ok(st) = fs::metadata(&start_real) else {
+        return Ok((walk, start_real));
+    };
+    // 부르는 쪽의 스코프 확인 뒤에 바뀌었을 수 있다 — 여기서 푼 값으로 다시 보고, 이 값 아래로만 연다.
+    if !node_path::within(&start_real, &base_real) {
+        let rel = node_path::relative_slash(base, start);
+        return Err(format!("심링크 스코프 탈출 거부: {rel}"));
+    }
     // 시작 경로가 심링크면 가리키는 대상의 이름으로도 판정한다 — `notes.txt → .env` 를 path 로 지목하면 받은 이름만 보고 제외를
     // 지났다(훑기 중의 심링크는 따라가지 않으므로 남은 길은 시작 경로뿐, 설계 D-10). 파일·디렉터리 모두, realpath 실패는 "없음".
-    if fs::symlink_metadata(start).is_ok_and(|m| m.file_type().is_symlink()) {
-        let Ok(real) = crate::realpath::native(start) else {
-            return walk;
-        };
-        if is_secret_file(&node_path::basename(&real)) {
-            walk.skipped = 1;
-            return walk;
-        }
+    let real_name = node_path::basename(&start_real);
+    let linked = real_name != node_path::basename(start)
+        || fs::symlink_metadata(start).is_ok_and(|m| m.file_type().is_symlink());
+    if linked && is_secret_file(&real_name) {
+        walk.skipped = 1;
+        return Ok((walk, start_real));
     }
     if st.is_file() {
         if is_secret_file(&node_path::basename(start)) {
@@ -86,9 +102,9 @@ pub fn walk_files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Walk {
         } else {
             walk.files.push(node_path::relative_slash(base, start));
         }
-        return walk;
+        return Ok((walk, start_real));
     }
-    let mut stack = vec![start.to_owned()];
+    let mut stack = vec![start_real.clone()];
     while !stack.is_empty() {
         if walk.files.len() >= CODE_NAV_MAX_FILES || expired() {
             walk.truncated = true;
@@ -111,12 +127,14 @@ pub fn walk_files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Walk {
                     walk.truncated = true;
                     break;
                 }
-                walk.files.push(node_path::relative_slash(base, &abs));
+                let asked =
+                    node_path::join(&[start, &node_path::relative_slash(&start_real, &abs)]);
+                walk.files.push(node_path::relative_slash(base, &asked));
             }
         }
     }
     walk.files.sort_by(|a, b| utf16_cmp(a, b));
-    walk
+    Ok((walk, start_real))
 }
 
 /// 매치 상한 — TS `Math.min(유한하고 0 보다 크면 그 값, 400)`. 소수는 `>=` 비교라 올림과 같다.
@@ -131,17 +149,36 @@ fn cap_of(v: Option<f64>) -> usize {
     }
 }
 
-/// 파일 내용 — 크기 상한을 넘거나 읽지 못하거나 바이너리면 `None`.
-fn read_text(abs: &str) -> Option<String> {
-    let md = fs::metadata(abs).ok()?;
-    if md.len() > CODE_NAV_MAX_FILE_BYTES {
-        return None;
+/// 훑은 파일 하나를 읽은 결과.
+enum Body {
+    /// 그 자리에 그 파일이 없다(사라졌거나 심링크로 바뀜) — 이름도 싣지 않는다.
+    Gone,
+    /// 있지만 읽지 않았다(권한 없음·크기 상한 초과·바이너리).
+    Unread,
+    Text(String),
+}
+
+/// 훑은 파일의 내용을 한 번 열어 읽는다 — 크기 확인과 읽기를 같은 핸들로 한다.
+fn read_walked(base: &str, start: &str, start_real: &str, rel: &str) -> Body {
+    let asked = node_path::join(&[base, rel]);
+    let real = node_path::join(&[start_real, &node_path::relative_slash(start, &asked)]);
+    let mut f = match options_nonblock().read(true).open(&real) {
+        Ok(f) => f,
+        Err(e) if matches!(node_error::code(&e), Some("EACCES" | "EPERM")) => return Body::Unread,
+        Err(_) => return Body::Gone,
+    };
+    let Ok(md) = f.metadata() else {
+        return Body::Gone;
+    };
+    if !md.is_file() || !is_opened_at(&f, &real) {
+        return Body::Gone;
     }
-    let buf = fs::read(abs).ok()?;
-    if looks_binary(&buf) {
-        return None;
+    let mut buf = Vec::new();
+    if md.len() > CODE_NAV_MAX_FILE_BYTES || f.read_to_end(&mut buf).is_err() || looks_binary(&buf)
+    {
+        return Body::Unread;
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    Body::Text(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn grep(
@@ -162,7 +199,7 @@ fn grep(
     let re = js_regex::compile(src, m.ignore_case)?;
     let glob = m.glob.as_deref().map(Glob::parse);
     let cap = cap_of(m.max_results);
-    let walked = walk_files(base, start, expired);
+    let (walked, start_real) = walk(base, start, expired)?;
     let mut matches: Vec<String> = Vec::new();
     let mut truncated = walked.truncated;
     let mut units: Vec<u16> = Vec::new();
@@ -181,7 +218,7 @@ fn grep(
                 continue;
             }
         }
-        let Some(text) = read_text(&node_path::join(&[base, rel])) else {
+        let Body::Text(text) = read_walked(base, start, &start_real, rel) else {
             continue;
         };
         let mut per_file = 0;
@@ -226,8 +263,8 @@ fn grep(
 }
 
 /// 줄 수 — 빈 파일 0, 끝 개행은 줄을 늘리지 않는다. 크기 초과·읽기 실패·바이너리도 0(빈 파일과 구분되지 않는다 — TS 그대로).
-fn files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> CodeNavResult {
-    let walked = walk_files(base, start, expired);
+fn files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<CodeNavResult, String> {
+    let (walked, start_real) = walk(base, start, expired)?;
     let mut out = Vec::new();
     let mut truncated = walked.truncated;
     for rel in walked.files {
@@ -235,21 +272,20 @@ fn files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> CodeNavResult {
             truncated = true;
             break;
         }
-        let abs = node_path::join(&[base, &rel]);
-        if fs::metadata(&abs).is_err() {
-            continue;
-        }
-        let lines = match read_text(&abs) {
-            Some(t) if !t.is_empty() => t.split('\n').count() - usize::from(t.ends_with('\n')),
+        let lines = match read_walked(base, start, &start_real, &rel) {
+            Body::Gone => continue,
+            Body::Text(t) if !t.is_empty() => {
+                t.split('\n').count() - usize::from(t.ends_with('\n'))
+            }
             _ => 0,
         };
         out.push((rel, lines));
     }
-    CodeNavResult::Files {
+    Ok(CodeNavResult::Files {
         files: out,
         truncated,
         skipped: walked.skipped,
-    }
+    })
 }
 
 /// code_nav 진입점. `start` 는 부르는 쪽이 스코프를 확정한 절대경로여야 한다. 연산은 `grep`·`files` 만.
@@ -261,7 +297,7 @@ pub fn run(
 ) -> Result<CodeNavResult, String> {
     match m.op.as_deref() {
         Some("grep") => grep(base, start, m, expired),
-        Some("files") => Ok(files(base, start, expired)),
+        Some("files") => files(base, start, expired),
         _ => Err(format!("지원하지 않는 code_nav op: {}", m.op_text)),
     }
 }

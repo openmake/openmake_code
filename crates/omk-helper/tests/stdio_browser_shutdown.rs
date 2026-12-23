@@ -1,4 +1,4 @@
-//! 자식이 도는 중의 종료(리뷰 r1 M-1·L-6) — 가짜 Chrome(주소 파일을 쓰지 않고 `exec sleep` — 띄우기가 끝나지 않는다)을 띄우는 중,
+//! 자식이 도는 중의 종료(리뷰 r1 M-1·L-6) — 가짜 Chrome(디버깅 파이프로 답하지 않고 `exec sleep` — 띄우기가 끝나지 않는다)을 띄우는 중,
 //! 또는 exec 자식(`exec sleep`)이 도는 중에 stdin 끝·`quit`·SIGTERM 을 넣는다. 어느 계기든 exit 0 이고, 헬퍼가 끝난 뒤 그 자식이 남지 않는다.
 //! 실제 Chrome 을 쓰지 않아 CI 에서도 돈다(`helper_chrome.rs` 의 SKIP 에 기대지 않는다).
 // 가짜 Chrome·exec 자식이 `/bin/sh` 스크립트이고 SIGTERM 을 넣는다 — Unix 만.
@@ -28,7 +28,7 @@ enum Trigger {
     Term,
 }
 
-/// 띄워지면 자기 PID 를 적고 `exec sleep` — 주소 파일을 쓰지 않으니 코어는 한도(20초)까지 기다린다.
+/// 띄워지면 자기 PID 를 적고 `exec sleep` — 파이프로 답하지 않으니 코어는 한도(20초)까지 기다린다.
 fn fake_chrome(t: &TmpDir) -> (String, String) {
     let pids = t.join("chrome-pids");
     let script = t.join("fake-chrome");
@@ -86,7 +86,7 @@ impl Drop for KillOnDrop {
 /// 종료 때 돌고 있던 자식.
 #[derive(Clone, Copy, Debug)]
 enum Work {
-    /// 띄우는 중인 브라우저(주소 파일을 쓰지 않는 가짜 Chrome)
+    /// 띄우는 중인 브라우저(파이프로 답하지 않는 가짜 Chrome)
     Launching,
     /// 실행 중인 exec 자식(확인 건너뜀 — `OMK_BRIDGE_AUTO_APPROVE=1`)
     Exec,

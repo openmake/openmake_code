@@ -10,7 +10,7 @@
 //!
 //! 보안 불변식(변경 금지): http(s)·about:blank 밖으로 이동하지 않는다 · 사이트 정책 판정을 건너뛰는 경로가 없다 ·
 //! 스크린샷은 호출부가 준 저장 함수로만, 다운로드는 그것을 시작한 탭(또는 그 탭이 연 창)의 작업이 준 저장 함수로만 쓴다(없으면 받지 않는다, 설정 실패면 실행하지 않는다) ·
-//! 업로드는 승인된 호스트·파일 목록과 같고 호출부의 파일 검사를 통과한 것만 넣는다 · 쿠키·비밀번호·프로필 파일을 돌려주지 않는다.
+//! 업로드는 승인된 호스트·파일 목록과 같고 호출부의 파일 검사를 통과한 것의 사본만 넣는다(`upload_staging.rs`) · 쿠키·비밀번호·프로필 파일을 돌려주지 않는다.
 
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -22,9 +22,9 @@ use tokio::sync::watch;
 
 use super::cdp::{CdpClient, CdpEvent, Events};
 use super::constants::{
-    BROWSER_CDP_TIMEOUT_MS, BROWSER_DIALOG_MESSAGE_MAX, BROWSER_DIALOG_RECORD_MAX,
-    BROWSER_DOWNLOAD_STAGING_SUFFIX, BROWSER_EXIT_WAIT_MS, BROWSER_MAX_TABS,
-    BROWSER_POPUP_TRACK_MAX, DEFAULT_TAB,
+    BROWSER_DIALOG_MESSAGE_MAX, BROWSER_DIALOG_RECORD_MAX, BROWSER_DOWNLOAD_STAGING_SUFFIX,
+    BROWSER_EXIT_WAIT_MS, BROWSER_MAX_TABS, BROWSER_POPUP_TRACK_MAX, BROWSER_UPLOAD_STAGING_SUFFIX,
+    DEFAULT_TAB,
 };
 use super::defs::{TabIds, download_task_of, popup_task_of};
 use super::downloads::DownloadTracker;
@@ -32,10 +32,9 @@ use super::host::{BrowserEnv, BrowserHost, ChromeHost};
 use super::js_value::str_of;
 use super::result::Obj;
 use super::scheduler::BrowserScheduler;
+use super::upload_staging::UploadStaging;
 use crate::js_text::utf16_prefix;
 
-/// 떠 있는 Chrome(주소 파일)에 붙어 볼 때의 한도 — 안 되면 새로 띄운다.
-const ATTACH_TIMEOUT_MS: u64 = 2000;
 /// 띄운 Chrome 에 `Browser.close` 를 보내고 답을 기다리는 한도(D-74).
 const BROWSER_CLOSE_REPLY_MS: u64 = 1000;
 /// 정리(`dispose`)가 진행 중인 연결 시도의 끝을 기다리는 한도 — 시도는 정리 신호로 곧 끊기므로 넉넉한 상한일 뿐이다.
@@ -96,7 +95,7 @@ fn tab_ids(s: &State) -> Vec<(String, TabIds)> {
 #[derive(Default)]
 pub(super) struct State {
     pub cdp: Option<Arc<CdpClient>>,
-    /// 이 인스턴스가 띄운 Chrome — 붙기만 했으면 없다
+    /// 이 인스턴스가 띄운 Chrome
     child: Option<Child>,
     pub tabs: Vec<(String, TabRef)>,
     /// 상한 검사를 지나 만드는 중인 탭 수 — 동시에 온 새 작업들이 같은 빈자리를 보고 상한을 넘지 않게 검사에 더한다(D-10)
@@ -121,6 +120,8 @@ pub struct LocalBrowser {
     /// 정리됨 — 세우면 진행 중인 연결 시도가 끊기고 이후 연결은 거부한다(PR-1.7 리뷰 r1 M-1)
     disposed: watch::Sender<bool>,
     pub(super) downloads: Arc<DownloadTracker>,
+    /// 업로드할 파일의 사본 — 작업의 탭이 닫히면 지운다
+    pub(super) uploads: Arc<UploadStaging>,
     me: Weak<LocalBrowser>,
 }
 
@@ -140,7 +141,7 @@ pub(super) fn task_key(task: Option<&str>) -> String {
 }
 
 impl LocalBrowser {
-    /// 프로필 디렉토리마다 하나 — 설치된 Chrome 과 루프백 TCP 로.
+    /// 프로필 디렉토리마다 하나 — 설치된 Chrome 으로.
     pub fn for_profile(profile_dir: &str, env: BrowserEnv) -> Arc<LocalBrowser> {
         LocalBrowser::for_profile_with_host(profile_dir, env, Arc::new(ChromeHost))
     }
@@ -165,6 +166,9 @@ impl LocalBrowser {
             disposed: watch::Sender::new(false),
             downloads: Arc::new(DownloadTracker::new(format!(
                 "{profile_dir}{BROWSER_DOWNLOAD_STAGING_SUFFIX}"
+            ))),
+            uploads: Arc::new(UploadStaging::new(format!(
+                "{profile_dir}{BROWSER_UPLOAD_STAGING_SUFFIX}"
             ))),
             me: me.clone(),
         });
@@ -201,8 +205,8 @@ impl LocalBrowser {
         self.scheduler.request_stop(task);
     }
 
-    /// 연결만 닫는다 — Chrome·탭·페이지는 남고, 다음 요청이 주소 파일로 다시 붙는다(헬퍼만 다시 뜬 경우와 같다).
-    /// CDP 설정(다운로드 받는 곳)은 연결에 묶여 Chrome 기본값으로 돌아간다 — 기본값도 대기 폴더인지 보는 시험이 쓴다.
+    /// 연결만 닫는다 — 파이프가 닫혀 Chrome 이 스스로 끝난다(호스트가 갑자기 죽었을 때와 같다). 다음 요청은 새로 띄운다.
+    /// 실제 Chrome 시험이 쓴다.
     pub fn close_connection(&self) {
         let cdp = self.lock().cdp.take();
         if let Some(c) = cdp {
@@ -218,21 +222,19 @@ impl LocalBrowser {
         let (tab, cdp) = {
             let mut s = self.lock();
             s.popups.retain(|(_, k)| *k != key);
-            let Some(n) = s.tabs.iter().position(|(k, _)| *k == key) else {
-                return;
-            };
-            (s.tabs.remove(n).1, s.cdp.clone())
+            let n = s.tabs.iter().position(|(k, _)| *k == key);
+            (n.map(|n| s.tabs.remove(n).1), s.cdp.clone())
         };
-        if let Some(cdp) = cdp {
+        if let (Some(tab), Some(cdp)) = (tab, cdp) {
             let target = lock_tab(&tab).target_id.clone();
             let _ = cdp
                 .send("Target.closeTarget", json!({"targetId": target}), None)
                 .await;
         }
+        self.uploads.forget(&key);
     }
 
-    /// 연결을 닫고, 이 인스턴스가 띄운 Chrome 을 끈다(로그인 정보는 프로필에 남는다). 붙기만 한 Chrome 은 그대로 둔다.
-    /// `Browser.close`(1초까지) → 종료를 5초 기다림 → 남아 있으면 SIGKILL(D-74 — 안전한 SIGTERM API 가 없다).
+    /// 연결을 닫고, 이 인스턴스가 띄운 Chrome 을 끈다(로그인 정보는 프로필에 남는다).
     /// 먼저 정리됨 표식을 세운다 — 진행 중인 연결 시도는 끊기고(띄우는 중인 자식은 그 future 와 함께 버려져 `kill_on_drop` 으로
     /// 꺼진다) 그 끝을 상한까지 기다린 뒤 상태의 자식을 끈다. 이후 이 인스턴스로 온 요청은 Chrome 을 띄우지 않는다(M-1).
     pub async fn dispose(&self) {
@@ -242,15 +244,19 @@ impl LocalBrowser {
             self.connecting.lock(),
         )
         .await;
+        self.lock().tabs.clear();
+        instances().retain(|(_, b)| !std::ptr::eq(Arc::as_ptr(b), self));
+        self.stop_chrome().await;
+        self.uploads.clear();
+    }
+
+    /// 연결을 닫고 이 인스턴스가 띄운 Chrome 을 끈다 — `Browser.close`(1초까지) → 종료를 5초 기다림 → 남아 있으면 SIGKILL(D-74 —
+    /// 안전한 SIGTERM API 가 없다).
+    async fn stop_chrome(&self) {
         let (cdp, child) = {
             let mut s = self.lock();
-            s.tabs.clear();
             (s.cdp.take(), s.child.take())
         };
-        {
-            let mut all = instances();
-            all.retain(|(_, b)| !std::ptr::eq(Arc::as_ptr(b), self));
-        }
         let Some(mut child) = child else {
             if let Some(c) = cdp {
                 c.close();
@@ -331,29 +337,19 @@ impl LocalBrowser {
         }
         // 옛 연결의 받는 중 다운로드 — 완료 이벤트가 더는 오지 않는다
         self.downloads.abandon();
-        // 이미 떠 있는 전용 프로필 Chrome 이 있으면 거기에 붙는다(헬퍼만 다시 뜬 경우).
-        let mut opened = None;
-        if let Some(url) = self.host.read_endpoint(&self.profile_dir) {
-            opened = CdpClient::connect(self.host.as_ref(), &url, ATTACH_TIMEOUT_MS)
-                .await
-                .ok();
+        // 연결만 끊기고 남은 Chrome — 같은 프로필로 둘을 띄울 수 없고, 파이프라 다시 붙을 수도 없다
+        self.stop_chrome().await;
+        self.downloads.clear();
+        self.uploads.clear();
+        // 기본 다운로드 폴더도 대기 폴더로 — 쓰지 못하면 띄우지 않는다
+        self.downloads.set_launch_defaults(&self.profile_dir)?;
+        let launched = self.host.launch(&self.profile_dir, &self.env).await?;
+        // 정리가 기다림 상한을 넘겨 먼저 끝났으면 상태에 넣지 않는다(버리면 `kill_on_drop` 이 끈다)
+        if self.is_disposed() {
+            return Err(BROWSER_DISPOSED_ERROR.to_owned());
         }
-        let (cdp, events) = match opened {
-            Some(x) => x,
-            None => {
-                // 새로 띄울 때만 비운다 — 떠 있는 Chrome 은 받는 중일 수 있다. 기본 다운로드 폴더를 쓰지 못하면 띄우지 않는다.
-                self.downloads.clear();
-                self.downloads.set_launch_defaults(&self.profile_dir)?;
-                let launched = self.host.launch(&self.profile_dir, &self.env).await?;
-                // 정리가 기다림 상한을 넘겨 먼저 끝났으면 상태에 넣지 않는다(버리면 `kill_on_drop` 이 끈다)
-                if self.is_disposed() {
-                    return Err(BROWSER_DISPOSED_ERROR.to_owned());
-                }
-                self.lock().child = launched.child;
-                CdpClient::connect(self.host.as_ref(), &launched.ws_url, BROWSER_CDP_TIMEOUT_MS)
-                    .await?
-            }
-        };
+        self.lock().child = launched.child;
+        let (cdp, events) = (launched.cdp, launched.events);
         let cdp = Arc::new(cdp);
         tokio::spawn(event_loop(self.me.clone(), Arc::downgrade(&cdp), events));
         // 새 창이 만들어질 때 연 탭을 알려면 필요하다 — 실패하면 새 창의 다운로드를 귀속하지 못해 저장하지 않을 뿐이다
@@ -406,14 +402,15 @@ impl LocalBrowser {
                     .filter(|(_, (k, _))| !self.scheduler.is_running(k))
                     .min_by_key(|(_, (_, t))| lock_tab(t).last_used)
                     .map(|(n, _)| n);
-                idle.map(|n| s.tabs.remove(n).1)
+                idle.map(|n| s.tabs.remove(n))
             };
             match oldest {
-                Some(old) => {
+                Some((old_key, old)) => {
                     let target = lock_tab(&old).target_id.clone();
                     let _ = cdp
                         .send("Target.closeTarget", json!({"targetId": target}), None)
                         .await;
+                    self.uploads.forget(&old_key);
                 }
                 None => wake.await,
             }

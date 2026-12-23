@@ -100,7 +100,7 @@ fn counts(a: &Calls, b: &Calls) -> (usize, usize) {
 #[test]
 fn idle_task_tab_download_uses_its_own_place() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let (x, y) = (Calls::default(), Calls::default());
         run(&lab, "A", fixed(&x, "x")).await;
         let rb = run_with(&lab, "B", "session-target-2", fixed(&y, "y"), || async {
@@ -119,7 +119,7 @@ fn idle_task_tab_download_uses_its_own_place() {
 #[test]
 fn nothing_running_still_uses_the_tab_task_place() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let (x, y) = (Calls::default(), Calls::default());
         run(&lab, "A", fixed(&x, "x")).await;
         run(&lab, "B", fixed(&y, "y")).await;
@@ -135,7 +135,7 @@ fn nothing_running_still_uses_the_tab_task_place() {
 #[test]
 fn popup_download_goes_to_the_opener_task() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let (x, y) = (Calls::default(), Calls::default());
         run(&lab, "A", fixed(&x, "x")).await;
         let rb = run_with(&lab, "B", "session-target-2", fixed(&y, "y"), || async {
@@ -155,7 +155,7 @@ fn popup_download_goes_to_the_opener_task() {
 #[test]
 fn task_without_place_does_not_borrow_another() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let y = Calls::default();
         run(&lab, "A", None).await;
         run_with(&lab, "B", "session-target-2", fixed(&y, "y"), || async {
@@ -177,7 +177,7 @@ fn task_without_place_does_not_borrow_another() {
 #[test]
 fn close_task_forgets_its_popups() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let (x, x2) = (Calls::default(), Calls::default());
         run(&lab, "A", fixed(&x, "x")).await;
         popup(&lab, "popup-1", "target-1");
@@ -196,7 +196,7 @@ fn close_task_forgets_its_popups() {
 #[test]
 fn popup_of_popup_goes_to_the_first_tab_task() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let (x, y) = (Calls::default(), Calls::default());
         run(&lab, "A", fixed(&x, "x")).await;
         run(&lab, "B", fixed(&y, "y")).await;
@@ -213,7 +213,7 @@ fn popup_of_popup_goes_to_the_first_tab_task() {
 #[test]
 fn popup_table_drops_the_oldest_over_the_cap() {
     paused().block_on(async {
-        let lab = Lab::new(false);
+        let lab = Lab::new();
         let x = Calls::default();
         run(&lab, "A", Some(place_fn(&x, |n, _| Ok(n.into())))).await;
         for i in 0..=BROWSER_POPUP_TRACK_MAX {

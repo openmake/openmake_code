@@ -5,9 +5,10 @@
 //! SBPL 은 last-match-wins 라 deny 뒤에 allow 를 두어야 예외가 성립하고, 줄 순서가 곧 보안이다.
 
 use crate::constants::{
-    CACHE_SUBPATHS, EXEC_CACHE_WRITE_SUBPATHS, GIT_CONFIG_READ_MAX, HOME_PRIVACY_SUBPATHS,
-    SECRET_SUBPATHS, TOOL_ANCESTOR_MAX, TOOL_ANCESTOR_READ_NAMES, TOOL_HOME_READ_SUBPATHS,
-    TOOL_READ_EXTRA_MAX, TOOL_SECRET_SUBPATHS,
+    CACHE_SUBPATHS, EXEC_CACHE_DENY_NAMES, EXEC_CACHE_DENY_SUBPATHS, EXEC_CACHE_PINNED_DIRS,
+    EXEC_CACHE_WRITE_SUBPATHS, GIT_CONFIG_READ_MAX, HOME_PRIVACY_SUBPATHS, SECRET_SUBPATHS,
+    TOOL_ANCESTOR_MAX, TOOL_ANCESTOR_READ_NAMES, TOOL_HOME_READ_SUBPATHS, TOOL_READ_EXTRA_MAX,
+    TOOL_SECRET_SUBPATHS,
 };
 use crate::git_trust::GitPaths;
 // macOS(`sandbox-exec`) 전용이라 빌드 OS 와 상관없이 POSIX 경로다.
@@ -24,6 +25,45 @@ pub fn sb_sub(base: &str, list: &[&str]) -> String {
         .map(|d| format!("(subpath {})", sbq(&node_path::join(&[base, d]))))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// SBPL 정규식에 글자 그대로 넣을 경로 — 정규식 글자를 이스케이프한다(TS `sbReEscape`).
+fn sb_re_escape(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    for c in p.chars() {
+        if r"\.*+?^${}()|[]".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// exec 프로파일의 홈 캐시 쓰기 — 데이터 자리를 열고, 바로 뒤 줄에서 그 안의 실행되는 자리와 그것을 품은 폴더 자신을 막는다(뒤 규칙이
+/// 이긴다).
+fn cache_writes(home: &str) -> [String; 2] {
+    let at = |d: &str| node_path::join(&[home, d]);
+    let pinned = EXEC_CACHE_PINNED_DIRS
+        .iter()
+        .map(|d| format!("(literal {})", sbq(&at(d))));
+    let names = EXEC_CACHE_DENY_NAMES.iter().map(|(d, re)| {
+        format!(
+            "(regex {})",
+            sbq(&format!("^{}/{re}", sb_re_escape(&at(d))))
+        )
+    });
+    let denied = pinned
+        .chain([sb_sub(home, EXEC_CACHE_DENY_SUBPATHS)])
+        .chain(names)
+        .collect::<Vec<_>>()
+        .join(" ");
+    [
+        format!(
+            "(allow file-write* {})",
+            sb_sub(home, EXEC_CACHE_WRITE_SUBPATHS)
+        ),
+        format!("(deny file-write* {denied})"),
+    ]
 }
 
 /// SBPL literal 용 정규화 — `path.join` 결과에서 끝 구분자를 뗀다(TS `literalPath`).
@@ -269,10 +309,7 @@ pub fn build_sandbox_profile_with(
     }
     lines.push(r#"(allow file-write* (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/dev"))"#.to_owned());
     if !tool {
-        lines.push(format!(
-            "(allow file-write* {})",
-            sb_sub(home, EXEC_CACHE_WRITE_SUBPATHS)
-        ));
+        lines.extend(cache_writes(home));
     }
     let privacy = sb_sub(home, HOME_PRIVACY_SUBPATHS);
     lines.push(format!("(deny file-read* {privacy})"));
