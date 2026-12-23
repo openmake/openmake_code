@@ -24,6 +24,8 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
                                     --open 은 공유된 산출물의 열람 URL 발급)
   openmake-code \"목표\" --resume    재개 가능한 최근 작업이 있으면 그것을 이어감 (없으면 새 작업)";
 
+/// 실험 명령이라 도움말(`HELP` — Node 판과 같은 글)에는 싣지 않는다.
+const AGENT_USAGE: &str = "사용법: openmake-code agent \"질문\" [--dir .] [--model <id>]";
 const SHOW_USAGE: &str = "사용법: openmake-code show <taskId> [--steps] [--diff]";
 const SHARE_USAGE: &str = "사용법: openmake-code share <taskId> [--link] [--no-steps] [--no-diff] [--no-artifacts] [--preview] [--republish] [--open] [--off] [--yes]";
 const RESUME_USAGE: &str = "사용법: openmake-code resume <taskId> [--dir .] [--yes]";
@@ -51,6 +53,12 @@ pub(crate) enum Command {
         dir: String,
         yes: bool,
     },
+    /// 이 PC 에서 도는 읽기 전용 에이전트(실험) — Node 판에는 없다.
+    Agent {
+        question: String,
+        dir: String,
+        model: Option<String>,
+    },
     Help,
     /// 필수 인자가 빠졌다 — 사용법을 stderr 로 내고 1.
     Usage(&'static str),
@@ -61,6 +69,34 @@ pub(crate) enum Command {
         yes: bool,
         resume: bool,
     },
+}
+
+/// `agent` 뒤의 인자 — `--dir`·`--model` 과 그 값을 뺀 나머지가 질문이다.
+fn parse_agent(argv: &[String]) -> Command {
+    let (mut words, mut dir, mut model) = (Vec::new(), ".".to_owned(), None);
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dir" => match it.next() {
+                Some(v) => dir.clone_from(v),
+                None => return Command::Usage(AGENT_USAGE),
+            },
+            "--model" => match it.next() {
+                Some(v) => model = Some(v.clone()),
+                None => return Command::Usage(AGENT_USAGE),
+            },
+            w => words.push(w),
+        }
+    }
+    let question = js_string::trim(&words.join(" ")).to_owned();
+    if question.is_empty() {
+        return Command::Usage(AGENT_USAGE);
+    }
+    Command::Agent {
+        question,
+        dir,
+        model,
+    }
 }
 
 pub(crate) fn parse(argv: &[String]) -> Command {
@@ -82,6 +118,7 @@ pub(crate) fn parse(argv: &[String]) -> Command {
         None | Some("" | "help" | "--help" | "-h") => Command::Help,
         Some("login") => Command::Login,
         Some("status") => Command::Status,
+        Some("agent") => parse_agent(&argv[1..]),
         Some("connect") => Command::Connect(argv[1..].to_vec()),
         Some("tasks") => Command::Tasks {
             all: has("--all"),
@@ -142,7 +179,7 @@ pub(crate) fn parse(argv: &[String]) -> Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, RESUME_USAGE, SHARE_USAGE, SHOW_USAGE, parse};
+    use super::{AGENT_USAGE, Command, RESUME_USAGE, SHARE_USAGE, SHOW_USAGE, parse};
 
     fn p(a: &[&str]) -> Command {
         parse(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
@@ -185,6 +222,28 @@ mod tests {
                 dir: "w".into(),
                 yes: true
             }
+        );
+    }
+
+    #[test]
+    fn agent_takes_a_question_a_folder_and_a_model() {
+        let want = |q: &str, dir: &str, model: Option<&str>| Command::Agent {
+            question: q.into(),
+            dir: dir.into(),
+            model: model.map(Into::into),
+        };
+        assert_eq!(p(&["agent", "가 나"]), want("가 나", ".", None));
+        assert_eq!(
+            p(&["agent", "--model", "m", "가", "--dir", "w", "나"]),
+            want("가 나", "w", Some("m"))
+        );
+        for a in [&["agent"][..], &["agent", " "], &["agent", "가", "--model"]] {
+            assert_eq!(p(a), Command::Usage(AGENT_USAGE), "{a:?}");
+        }
+        // 첫 낱말이 정확히 agent 일 때만 명령이다.
+        assert_eq!(
+            p(&["agent 고치기"]),
+            goal("agent 고치기", ".", false, false)
         );
     }
 

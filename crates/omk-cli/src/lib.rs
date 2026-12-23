@@ -1,8 +1,10 @@
 //! OpenMake Code CLI — 로컬 코딩 에이전트 클라이언트. 기준은 Node 판(openmake_llm 의 `apps/cli/src`)이고 명령·옵션·문구·종료 코드가
 //! 같다. 다르게 한 곳은 이 크레이트의 README 에 적는다.
 //!
-//! 턴은 서버(`AgentTaskService`)가 몬다. 이 실행 파일은 브리지 기기(도구 실행)와 터미널 표시만 맡는다 — 자체 에이전트 루프가 없다.
+//! 턴은 서버(`AgentTaskService`)가 몬다. 이 실행 파일은 브리지 기기(도구 실행)와 터미널 표시만 맡는다.
+//! 예외는 실험 명령 `agent` 하나다 — 루프가 이 PC 에서 돈다(`omk-agent`).
 
+mod agent;
 mod api;
 mod approval_question;
 mod args;
@@ -77,6 +79,11 @@ async fn dispatch(cmd: Command) -> Result<u8, Stop> {
         Command::Help | Command::Usage(_) => Ok(0),
         Command::Login => login::login(&ctx, &tty).await,
         Command::Status => login::status(&ctx).await,
+        Command::Agent {
+            question,
+            dir,
+            model,
+        } => agent::agent(&ctx, &question, &dir, model).await,
         Command::Connect(dirs) => run::connect(&ctx, &tty, &dirs).await,
         Command::Tasks { all, dir } => tasks::tasks(&ctx, all, &dir).await,
         Command::Show { task, steps, diff } => show::show(&ctx, &task, steps, diff).await,

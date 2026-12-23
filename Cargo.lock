@@ -2344,6 +2344,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "omk-agent"
+version = "0.8.3"
+dependencies = [
+ "omk-api",
+ "omk-bridge-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "omk-api"
 version = "0.8.3"
 dependencies = [
@@ -2461,6 +2471,7 @@ dependencies = [
  "anstyle-query",
  "crossterm_winapi",
  "futures-util",
+ "omk-agent",
  "omk-api",
  "omk-bridge-conn",
  "omk-bridge-core",
