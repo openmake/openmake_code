@@ -142,6 +142,12 @@ function launch(home, env) {
     const t = await a.eval(label, 'document.body ? document.body.innerText : ""', 1000);
     return typeof t === 'string' && t.includes(text) ? t : null;
   }, ms);
+  /** Esc 로 그 물음을 닫는다. 보인 지 0.5초가 안 된 답은 버려지므로 그 글이 사라질 때까지 누른다('' 이면 창이 없어질 때까지). */
+  a.esc = (text = '') => until(`"${text}" 닫힘`, async () => {
+    await a.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))', 1000);
+    const t = await a.eval('dialog', 'document.body ? document.body.innerText : ""', 1000);
+    return typeof t !== 'string' || !t.includes(text);
+  });
   a.click = (label, text) => a.eval(label, `(() => { const b = [...document.querySelectorAll("button")].find((b) => b.textContent === ${JSON.stringify(text)}); if (!b || b.disabled) return false; b.click(); return true; })()`);
   /** 그 창에서 명령을 직접 부른다 — 화면을 거치지 않은 부름. */
   a.invoke = async (label, command, args = {}) => {
@@ -234,7 +240,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       const text = await app.sees('dialog', 'smoke-out', FIRST_WINDOW_MS);
       assert.ok(!text.includes(RLO), '방향 바꿈 문자가 그대로 보인다');
       assert.equal(await app.eval('dialog', 'document.querySelectorAll("b, img").length'), 0, 'HTML 로 해석됐다');
-      assert.equal(await app.eval('dialog', 'document.activeElement === [...document.querySelectorAll("footer button")].at(-1)'), true, '기본은 거부');
+      assert.equal(await app.eval('dialog', 'document.activeElement.tagName'), 'BODY', '초점이 단추에 있다');
       await shot(app, 'confirm');
       assert.deepEqual(await app.invoke('dialog', 'dialog_answer', { id: 999, button: 'run' }), { ok: false });
       assert.deepEqual(await app.invoke('dialog', 'dialog_answer', { id: 1, button: 'constructor' }), { ok: false });
@@ -251,9 +257,34 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     await step('Esc 는 거부다', async () => {
       const denied = server.exec(name, { kind: 'exec', command: 'echo no' });
       await app.sees('dialog', 'echo no');
-      await app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+      await app.esc('echo no');
       assert.notEqual((await denied).exitCode, 0);
       await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
+    });
+
+    await step('새로 뜬 확인은 다른 데 치던 손이 거부하지 않는다', async () => {
+      // 그려진 그 순간에 Esc 와 거부 단추를 누른다. 러너가 멈칫해 0.5초를 넘겨 봤으면('late') 새 확인으로 다시 한다.
+      const press = [
+        '(() => { const b = [...document.querySelectorAll("footer button")].at(-1);',
+        'if (!b || !document.body.innerText.includes("echo fresh")) return false;',
+        'if (!b.disabled) return "late";',
+        'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); b.click(); return "early"; })()',
+      ].join(' ');
+      let when;
+      for (let i = 0; i < 5 && when !== 'early'; i++) {
+        let answered = false;
+        const asked = server.exec(name, { kind: 'exec', command: `echo fresh-${i}` }).then((r) => { answered = true; return r; });
+        // 화면이 읽히는 중의 물음은 답이 사라진다 — 짧게 기다려 그 순간을 놓치지 않는다.
+        when = await until('확인이 그려짐', () => app.eval('dialog', press, 100));
+        await sleep(1000);
+        assert.equal(answered, false, '사람의 답 없이 끝났다');
+        assert.equal(await app.eval('dialog', 'document.activeElement.tagName'), 'BODY', '초점이 단추에 있다');
+        const deny = await app.eval('dialog', '[...document.querySelectorAll("footer button")].at(-1).textContent');
+        assert.equal(await app.click('dialog', deny), true);
+        assert.notEqual((await asked).exitCode, 0);
+        await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
+      }
+      assert.equal(when, 'early', '거부가 처음부터 열려 있다');
     });
 
     await step('앞 확인에 답한 손이 줄에 선 다음 확인까지 거부하지 않는다', async () => {
@@ -269,7 +300,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
         await app.sees('dialog', `front-${i}`);
         let answered = false;
         const second = server.exec(name, { kind: 'exec', command: `echo queued-${i}` }).then((r) => { answered = true; return r; });
-        await sleep(500); // 둘째가 줄에 설 때까지
+        await sleep(700); // 첫째가 답을 받고 둘째가 줄에 설 때까지
         await press(`queued-${i}`);
         assert.notEqual((await first).exitCode, 0, how);
         await app.sees('dialog', `queued-${i}`);
@@ -283,7 +314,6 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     });
 
     await step('창이 닫히는 순간에 온 다음 물음도 보인다', async () => {
-      const deny = () => app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
       for (let i = 0; i < 3; i++) {
         // 거부의 답을 받는 그 자리에서 다음 일을 보낸다 — 앞 창은 아직 없어지는 중이다.
         const next = new Promise((resolve) => {
@@ -291,9 +321,9 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
         });
         server.exec(name, { kind: 'exec', command: `echo first-${i}` });
         await app.sees('dialog', `first-${i}`);
-        await deny();
+        await app.esc(`first-${i}`);
         await app.sees('dialog', `next-${i}`);
-        await deny();
+        await app.esc(`next-${i}`);
         assert.notEqual((await next).exitCode, 0);
         await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
       }
@@ -314,7 +344,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
         await until('메뉴 항목이 사라짐', () => !app.menu.includes('ClearAutoApprove'));
         const again = server.exec(name, { kind: 'exec', command: 'echo a3', taskId: task });
         await app.sees('dialog', 'echo a3');
-        await app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+        await app.esc('echo a3');
         await again;
       });
     } else {
@@ -322,7 +352,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
         const p = server.exec(name, { kind: 'exec', command: 'echo a1', taskId: 'smoke-task-000002' });
         await app.sees('dialog', 'echo a1');
         assert.equal(await app.eval('dialog', 'document.querySelectorAll("footer button").length'), 2);
-        await app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+        await app.esc('echo a1');
         await p;
       });
     }
@@ -396,7 +426,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       app.pick('CheckUpdates');
       // 앱이 말하는 판은 워크스페이스 판이다.
       await app.sees('dialog', `v${workspaceVersion()}`);
-      await app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+      await app.esc();
       const body = Buffer.from('not an installer');
       const file = WIN ? 'OpenMake-Companion-Setup-9.0.0.exe' : 'OpenMake-Code-9.0.0-arm64.dmg';
       server.download = { name: file, body };
@@ -411,7 +441,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       // macOS 는 번들이 아니라는 안내, Windows 는 받은 파일이 다르다는 안내.
       await app.sees('dialog', WIN ? 'sha256' : '');
       await until('안내 창', async () => (await app.eval('dialog', 'document.querySelectorAll("footer button").length')) === 1);
-      await app.eval('dialog', 'document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+      await app.esc();
       assert.equal(app.code, undefined);
     });
     await step('폴더를 끊으면 연결이 끝나고 목록에서 빠진다', async () => {

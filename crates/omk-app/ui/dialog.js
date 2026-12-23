@@ -1,4 +1,4 @@
-// 실행 확인·안내 — 한 번에 하나. 허용은 Rust 가 판정한다: 여기서 단추를 막는 것은 보이는 모양일 뿐이고, 이른 답·다른 번호의 답은 거기서 버린다.
+// 실행 확인·안내 — 한 번에 하나. 답은 Rust 가 판정한다: 여기서 단추를 막는 것은 보이는 모양일 뿐이고, 이른 답·다른 번호의 답은 거기서 버린다.
 let shown = null;
 let timer = 0;
 
@@ -30,15 +30,17 @@ async function draw() {
   const buttons = v.buttons.map((b) => {
     const e = el('button', b.arms ? '' : 'primary', b.label);
     e.type = 'button';
-    e.disabled = b.arms && v.armMs > 0;
+    e.disabled = v.armMs > 0;
     e.addEventListener('click', () => answer(v.id, b.id));
     return e;
   });
   $('buttons').replaceChildren(...buttons);
-  // 기본은 거부·닫기 — 엔터를 치던 손이 허용하지 않는다.
-  buttons.at(-1)?.focus();
   // 막는 시간은 Rust 가 잰다. 그보다 조금 늦게 푼다.
-  timer = setTimeout(() => { for (const b of buttons) b.disabled = false; }, v.armMs + 30);
+  timer = setTimeout(() => {
+    for (const b of buttons) b.disabled = false;
+    // 실행 확인은 어느 단추에도 초점을 두지 않는다 — 다른 데 치던 스페이스·엔터가 답이 되지 않는다(거부는 Esc). 안내의 기본은 닫기다.
+    if (!v.command) buttons.at(-1)?.focus();
+  }, v.armMs + 30);
 }
 
 document.addEventListener('keydown', (e) => {

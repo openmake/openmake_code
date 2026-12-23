@@ -1,8 +1,8 @@
 //! 앱이 띄우는 창의 차례와 답의 판정 — 셸 실행 확인, 안내, 업데이트 물음. 한 번에 하나만 보인다.
 //!
-//! 허용은 화면이 아니라 여기서 정한다. 화면이 보낸 답은 (1) 지금 보이는 그 창의 번호이고 (2) 그 창이 내놓은 단추이며 (3) 창이 보인 뒤
-//! [`ARM`] 이 지났을 때만 허용이 된다. 그 밖은 아무 일도 하지 않는다 — 창이 바뀌는 순간의 두 번째 클릭이 보지 못한 명령을 허용하지 않는다.
-//! 거부·닫기는 기다리지 않지만, 앞 창에 이어서 뜬 창이면 똑같이 기다린다 — 앞 창에 답한 손이 다음 물음까지 거부하지 않는다.
+//! 답은 화면이 아니라 여기서 정한다. 화면이 보낸 답은 (1) 지금 보이는 그 창의 번호이고 (2) 그 창이 내놓은 단추이며 (3) 창이 보인 뒤
+//! [`ARM`] 이 지났을 때만 받는다. 그 밖은 아무 일도 하지 않는다 — 앞 창에 답하던 손이나 다른 데 치던 손이 보지 못한 물음에 답하지 않는다.
+//! 거부·닫기도 같다: 거부된 명령은 사람이 보지 못한 채 끝난다.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ use crate::key;
 use crate::l10n::{Strings, Text};
 use crate::update::UpdateBlock;
 
-/// 창이 보인 뒤 허용을 받기까지. 이보다 빠른 허용은 앞 창을 누르던 손이다.
+/// 창이 보인 뒤 답을 받기까지. 이보다 빠른 답은 앞 창을 누르던 손이거나 다른 데 치던 손이다.
 pub const ARM: Duration = Duration::from_millis(500);
 /// 이보다 긴 명령은 끝까지 내려 보라고 알린다(0.7.2 가 앞부분만 보이던 길이).
 const LONG_CHARS: usize = 800;
@@ -84,8 +84,6 @@ pub enum Kind {
 struct Item {
     id: u64,
     kind: Kind,
-    /// 다른 창 뒤에 줄을 섰다 — 앞 창이 끝난 그 자리에 바로 뜬다.
-    follows: bool,
     /// 화면이 이 창을 처음 가져간 때.
     shown: Option<Instant>,
 }
@@ -157,7 +155,7 @@ pub struct View {
     /// 셸 실행 확인일 때만.
     pub command: Option<CommandView>,
     pub buttons: Vec<ButtonView>,
-    /// 허용 단추를 열기까지 남은 시간(ms).
+    /// 단추를 열기까지 남은 시간(ms).
     pub arm_ms: u64,
 }
 
@@ -178,7 +176,7 @@ pub struct CommandView {
 pub struct ButtonView {
     pub id: String,
     pub label: String,
-    /// 무엇을 하게 하는 단추 — [`ARM`] 동안 막는다.
+    /// 무엇을 하게 하는 단추 — 강조하지 않는다.
     pub arms: bool,
 }
 
@@ -194,7 +192,6 @@ impl Dialogs {
         self.queue.push_back(Item {
             id: self.seq,
             kind,
-            follows: !self.queue.is_empty(),
             shown: None,
         });
     }
@@ -268,7 +265,7 @@ impl Dialogs {
         })
     }
 
-    /// 화면의 답. 받을 수 없는 답(다른 창의 번호·내놓지 않은 단추·너무 이른 허용·이어서 뜬 창의 너무 이른 답)은 `None` 이고 창은 그대로 남는다.
+    /// 화면의 답. 받을 수 없는 답(다른 창의 번호·내놓지 않은 단추·너무 이른 답)은 `None` 이고 창은 그대로 남는다.
     pub fn answer(&mut self, id: u64, button: Button, now: Instant) -> Option<Outcome> {
         let front = self.queue.front()?;
         if front.id != id {
@@ -277,14 +274,14 @@ impl Dialogs {
         let armed = front
             .shown
             .is_some_and(|t| now.saturating_duration_since(t) >= ARM);
-        if front.follows && !armed {
+        if !armed {
             return None;
         }
         let outcome = match (&front.kind, button) {
             (Kind::Confirm(c), b) => {
                 let answer = match b {
-                    Button::Run if armed => Answer::Yes,
-                    Button::RunAll if armed && c.offers_all() => Answer::All,
+                    Button::Run => Answer::Yes,
+                    Button::RunAll if c.offers_all() => Answer::All,
                     Button::Deny | Button::Close => Answer::No,
                     _ => return None,
                 };
@@ -295,9 +292,6 @@ impl Dialogs {
                 }
             }
             (Kind::Message(m), Button::Choice(0)) if m.buttons.len() > 1 => {
-                if !armed {
-                    return None;
-                }
                 Outcome::Accepted(m.then.clone())
             }
             (Kind::Message(m), Button::Choice(n)) if n < m.buttons.len() => Outcome::Dismissed,
@@ -470,13 +464,19 @@ mod tests {
         assert_eq!(d.close_front(), None);
     }
 
+    /// 새로 뜬 창도 초점을 가져온다 — 다른 데 치던 손이 읽지 않은 물음을 거부하지 않는다.
     #[test]
-    fn denying_needs_no_wait() {
+    fn denying_waits_until_the_dialog_was_seen() {
         for b in [Button::Deny, Button::Close] {
             let mut d = Dialogs::default();
             d.push(Kind::Confirm(confirm(1, "ls", None, false)));
             let id = d.front_id().unwrap();
-            assert_eq!(d.answer(id, b, Instant::now()), yes(1, Answer::No));
+            let t = Instant::now();
+            assert_eq!(d.answer(id, b, t + ARM), None, "아직 안 보였다");
+            d.view(&ko(), t);
+            let early = t + ARM - Duration::from_millis(1);
+            assert_eq!(d.answer(id, b, early), None, "{b:?}");
+            assert_eq!(d.answer(id, b, t + ARM), yes(1, Answer::No));
         }
     }
 
@@ -539,9 +539,11 @@ mod tests {
         }
         let mut d = Dialogs::default();
         d.push(Kind::Message(Message::info(ask.title, ask.body)));
-        let id = d.front_id().unwrap();
+        let t = Instant::now();
+        let id = d.view(&ko(), t).unwrap().id;
+        assert_eq!(d.answer(id, Button::Choice(0), t), None, "너무 이르다");
         assert_eq!(
-            d.answer(id, Button::Choice(0), Instant::now()),
+            d.answer(id, Button::Choice(0), t + ARM),
             Some(Outcome::Dismissed)
         );
     }
