@@ -300,7 +300,7 @@ function spawnHelper(args, opts = {}) {
     const secretR = await execVia(dev1, { kind: 'code_nav', op: 'grep', pattern: 'harness-secret' });
     assert.deepEqual(secretR.codeNav.matches, [], 'code_nav 자격증명 미검색');
     assert.equal(secretR.codeNav.skipped, 1, 'code_nav 건너뛴 수 보고');
-    assert.ok((await execVia(dev1, { kind: 'read', path: '.env' })).content.includes('harness-secret'), '경로 지목 read 는 그대로 동작');
+    assert.equal((await execVia(dev1, { kind: 'read', path: '.env' })).ok, false, 'read 자격증명 거절');
 
     // ⑤ 다중 루트 — 두 번째 루트 연결: 파생 deviceId 상이, 루트별 스코프 격리, 개별 해제
     send({ cmd: 'connect', folder: folder2 });
