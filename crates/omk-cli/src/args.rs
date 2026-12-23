@@ -111,6 +111,10 @@ fn parse_agent(argv: &[String]) -> Command {
     if argv.first().is_some_and(|a| a == "sessions") {
         return parse_sessions(&argv[1..]);
     }
+    // 질문으로 여겨 모델에 보내지 않는다.
+    if argv.first().is_some_and(|a| a == "--help" || a == "-h") {
+        return Command::Usage(AGENT_USAGE);
+    }
     let (mut words, mut dir, mut opts) = (Vec::new(), ".".to_owned(), AgentArgs::default());
     let mut it = argv.iter();
     while let Some(a) = it.next() {
@@ -335,6 +339,8 @@ mod tests {
         }
         for a in [
             &["agent", "가", "--model"][..],
+            &["agent", "--help"],
+            &["agent", "-h"],
             &["agent", "--resume"],
             &["agent", "--resume", "--continue"],
             &["agent", "--continue", "--resume", "x"],
