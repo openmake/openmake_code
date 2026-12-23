@@ -33,6 +33,8 @@
 
 - 브라우저와 worktree 는 내지 않는다.
 - 자격증명 이름의 파일, `.openmake`, `.git`(하위 폴더의 것도)은 읽지도 바꾸지도 않는다. `exec` 는 이 규칙 밖이다 — 사용자가 명령을 보고 정한다.
+  macOS 샌드박스가 켜져 있으면 `~/.openmake` 의 `config.json`·`agent.json`·`sessions` 같은 비밀 자리(`SECRET_SUBPATHS`)는 커널이 읽기를 막는다. 샌드박스가 없는 기기(Windows·Linux,
+  `OMK_BRIDGE_SANDBOX=0`)에서는 허용한 명령이 읽을 수 있다.
 - `edit` 는 `old` 가 정확히 한 곳일 때만 바꾼다(겹치는 자리도 센다). 0곳·여러 곳이면 까닭을 모델에 돌려준다. `replace_all` 이면 모두 바꾼다.
 - UTF-8 글이 아닌 파일은 덮어쓰지도 않는다. 폴더는 지우지 않는다.
 - 묻는 동안 파일이 바뀌었으면 쓰지 않는다.

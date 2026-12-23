@@ -213,6 +213,8 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
 승인 대기를 모두 거절한다 — 셸 실행을 묻지 않게 하는 것은 `OMK_BRIDGE_AUTO_APPROVE=1` 뿐이고 `--yes` 는 서버 도구 승인만 넘긴다.
 대화는 한 번에 하나다. 입력이 끝나면(Ctrl+D) 거절한다. 질문이 뜨기 전에 터미널에 친 글은 Enter 를 치지 않은 글자까지 버린다 — 보지 못한 것을
 허용하지 않게. 여러 답을 한꺼번에 붙여 넣어도 첫 줄만 답이 된다. 표준 입력이 파이프이거나 Windows 의 mintty(Git Bash)면 버리지 않는다.
+macOS 샌드박스 안의 명령은 비밀 파일(`.ssh`·`.aws`, `~/.openmake` 의 `config.json`·`agent.json`·`sessions` 등)을 읽지 못한다. 샌드박스가 없는 기기(Windows·Linux,
+`OMK_BRIDGE_SANDBOX=0`)에서는 허용한 명령이 읽을 수 있다.
 macOS 샌드박스 안에서는 홈의 도구 캐시 데이터만 쓸 수 있다 — `~/.cargo`·`~/.gradle`·`~/.m2`·`~/.yarn` 이 아직 없으면 그 도구를 터미널에서 한 번 실행해
 두어야 한다. 캐시 안이라도 나중에 사용자가 켤 때 실행되는 자리에는 쓰지 못한다. 그래서 두 가지가 달라진다:
 
