@@ -28,6 +28,35 @@ fn first_line(s: &str) -> String {
     visible::line(&text::head16(line, ARGS_SHOWN))
 }
 
+/// 진행을 받아 보이는 쪽 — 줄 단위([`Screen`])나 전체 화면(`tui`).
+pub(crate) trait Progress: Send {
+    fn show(&mut self, e: &Event<'_>);
+    /// 줄바꿈 없이 끝난 답 뒤에 다른 글이 붙지 않게 한다.
+    fn close_line(&mut self);
+}
+
+/// 도구와 답이 아닌 진행의 문구.
+pub(crate) fn note(e: &Event<'_>) -> Option<String> {
+    Some(match e {
+        Event::Summarizing => "대화의 앞부분을 요약하는 중…".to_owned(),
+        Event::Compacted(c) => format!(
+            "컨텍스트를 줄였습니다: 약 {} → {} 토큰({})",
+            c.before,
+            c.after,
+            if c.summarized {
+                "앞부분을 요약으로 바꿈"
+            } else {
+                "오래된 도구 결과 생략"
+            }
+        ),
+        Event::NotSaved(e) => format!(
+            "\x1b[33m주의: 이 대화는 이제 저장되지 않습니다 — {}\x1b[0m",
+            visible::line(e)
+        ),
+        _ => return None,
+    })
+}
+
 /// 진행을 찍는다 — 답은 표준 출력, 나머지는 표준 오류.
 #[derive(Default)]
 pub(crate) struct Screen {
@@ -44,29 +73,9 @@ impl Screen {
         }
     }
 
-    /// 줄바꿈 없이 끝난 답 뒤에 다른 글이 붙지 않게 한다.
-    pub(crate) fn close_line(&mut self) {
-        if std::mem::take(&mut self.open_line) {
-            out::say("");
-        }
-    }
-
-    pub(crate) fn show(&mut self, e: &Event<'_>) {
-        match e {
-            Event::Text(t) => {
-                out::raw(&visible::text(t));
-                self.open_line = true;
-            }
-            Event::TurnEnd => self.close_line(),
-            // 하위 에이전트의 글은 부모가 받는다 — 진행만 들여 써서 보인다.
-            Event::Task(_, e) => self.progress(e, "    "),
-            e => self.progress(e, ""),
-        }
-    }
-
     fn progress(&self, e: &Event<'_>, indent: &str) {
         let line = match e {
-            Event::Text(_) | Event::TurnEnd | Event::Task(..) => return,
+            Event::Text(_) | Event::TurnEnd | Event::Task(..) | Event::Used(_) => return,
             // 오래 걸릴 수 있는 것만 시작을 알린다.
             Event::ToolStart(c) if self.live => {
                 if !["exec", "diagnostics", "task"].contains(&c.name.as_str()) && !is_mcp(c) {
@@ -85,23 +94,32 @@ impl Screen {
                 format!("  {}", first_line(&r.text))
             }
             Event::ToolEnd(..) => return,
-            Event::Summarizing => "대화의 앞부분을 요약하는 중…".to_owned(),
-            Event::Compacted(c) => format!(
-                "컨텍스트를 줄였습니다: 약 {} → {} 토큰({})",
-                c.before,
-                c.after,
-                if c.summarized {
-                    "앞부분을 요약으로 바꿈"
-                } else {
-                    "오래된 도구 결과 생략"
-                }
-            ),
-            Event::NotSaved(e) => format!(
-                "\x1b[33m주의: 이 대화는 이제 저장되지 않습니다 — {}\x1b[0m",
-                visible::line(e)
-            ),
+            e @ (Event::Summarizing | Event::Compacted(_) | Event::NotSaved(_)) => {
+                note(e).unwrap_or_default()
+            }
         };
         out::err(&format!("{indent}{line}"));
+    }
+}
+
+impl Progress for Screen {
+    fn close_line(&mut self) {
+        if std::mem::take(&mut self.open_line) {
+            out::say("");
+        }
+    }
+
+    fn show(&mut self, e: &Event<'_>) {
+        match e {
+            Event::Text(t) => {
+                out::raw(&visible::text(t));
+                self.open_line = true;
+            }
+            Event::TurnEnd => self.close_line(),
+            // 하위 에이전트의 글은 부모가 받는다 — 진행만 들여 써서 보인다.
+            Event::Task(_, e) => self.progress(e, "    "),
+            e => self.progress(e, ""),
+        }
     }
 }
 
@@ -111,7 +129,7 @@ fn is_mcp(c: &ToolCall) -> bool {
 }
 
 /// 도구 이름과 핵심 인자.
-fn shown_call(c: &ToolCall) -> String {
+pub(crate) fn shown_call(c: &ToolCall) -> String {
     let args = match serde_json::from_str::<Value>(&c.arguments) {
         // 무엇이 핵심인지 모르는 도구다.
         Ok(v) if v.is_object() && is_mcp(c) => c.arguments.clone(),
@@ -132,7 +150,8 @@ fn shown_call(c: &ToolCall) -> String {
     visible::line(&text::head16(all.trim_end(), ARGS_SHOWN))
 }
 
-fn tool_line(c: &ToolCall, r: &ToolResult) -> String {
+/// 끝난 도구 호출 한 줄.
+pub(crate) fn tool_line(c: &ToolCall, r: &ToolResult) -> String {
     let mark = if r.ok {
         "\x1b[32m✓\x1b[0m"
     } else {

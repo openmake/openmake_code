@@ -447,8 +447,28 @@ impl Pc {
     /// 표준 입출력이 터미널인 실행 — macOS 의 `script` 가 의사 터미널을 준다. 입력은 [`Live::enter`].
     #[cfg(target_os = "macos")]
     pub fn terminal(&self, args: &[&str]) -> Live {
+        self.terminal_in(args, "TERM", "xterm-256color")
+    }
+
+    /// 환경 변수 하나를 바꿔서.
+    #[cfg(target_os = "macos")]
+    pub fn terminal_in(&self, args: &[&str], key: &str, value: &str) -> Live {
         let mut c = Command::new("/usr/bin/script");
         c.args(["-q", "/dev/null", BIN]).args(args);
+        let mut c = self.dress(c);
+        c.env(key, value).stdin(Stdio::piped());
+        Live::spawn(c)
+    }
+
+    /// 80×24 터미널에서 — 끝난 뒤 터미널 모드가 처음과 같으면 `TTY-SAME` 을 찍는다. 실행 파일의 pid 는 홈의 `pid` 에 있다.
+    #[cfg(target_os = "macos")]
+    pub fn full_terminal(&self, args: &[&str]) -> Live {
+        const RUN: &str = r#"stty rows 24 cols 80; b=$(stty -g)
+/bin/sh -c 'echo $$ > "$HOME/pid"; exec "$0" "$@"' "$0" "$@"; c=$?
+[ "$b" = "$(stty -g)" ] && echo TTY-SAME; exit $c"#;
+        let mut c = Command::new("/usr/bin/script");
+        c.args(["-q", "/dev/null", "/bin/sh", "-c", RUN, BIN])
+            .args(args);
         let mut c = self.dress(c);
         c.stdin(Stdio::piped());
         Live::spawn(c)
@@ -460,6 +480,7 @@ impl Pc {
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("TZ", "Asia/Seoul")
+            .env("TERM", "xterm-256color")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -469,6 +490,7 @@ impl Pc {
             "OMK_BRIDGE_CHROME",
             "OMK_BRIDGE_SANDBOX",
             "OMK_INSECURE_HTTP",
+            "NO_TUI",
         ] {
             c.env_remove(k);
         }

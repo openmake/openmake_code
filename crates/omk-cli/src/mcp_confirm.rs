@@ -20,6 +20,22 @@ fn preview(all: &str) -> (String, bool) {
     (head16(&head, PREVIEW_CHARS), cut)
 }
 
+/// 묻는 글 — `shown` 은 인자 전체이거나 그 앞부분이다.
+fn described(c: &McpCall, shown: &str, subagent: Option<&str>) -> String {
+    format!(
+        "\x1b[33m⚠ {}에이전트가 MCP 도구를 부르려 합니다\x1b[0m\n  서버: {}\n  도구: {}\n  인자:\n{}",
+        from(subagent),
+        visible::line(&c.server),
+        visible::line(&c.tool),
+        visible::numbered(shown, c.arguments.split('\n').count())
+    )
+}
+
+/// 전체 화면의 확인 창에 보일 글 — 자르지 않은 전문이다.
+pub(crate) fn whole(c: &McpCall, subagent: Option<&str>) -> String {
+    described(c, &c.arguments, subagent)
+}
+
 pub(crate) async fn ask(tty: &Tty, call: &McpCall, subagent: Option<&str>) -> McpAnswer {
     ask_on(&mut tty.dialog().await, call, subagent).await
 }
@@ -30,13 +46,7 @@ async fn ask_on(term: &mut impl Terminal, c: &McpCall, subagent: Option<&str>) -
     }
     let lines = c.arguments.split('\n').count();
     let (shown, cut) = preview(&c.arguments);
-    term.say(&format!(
-        "\n\x1b[33m⚠ {}에이전트가 MCP 도구를 부르려 합니다\x1b[0m\n  서버: {}\n  도구: {}\n  인자:\n{}",
-        from(subagent),
-        visible::line(&c.server),
-        visible::line(&c.tool),
-        visible::numbered(&shown, lines)
-    ));
+    term.say(&format!("\n{}", described(c, &shown, subagent)));
     if cut {
         term.say(&format!(
             "  \x1b[33m… 전체 {lines}줄 중 앞부분만 표시 (v=전체 보기)\x1b[0m"

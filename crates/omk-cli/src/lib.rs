@@ -16,6 +16,7 @@ mod change_confirm;
 mod config;
 mod confirm;
 mod context;
+mod front;
 mod insecure_http;
 mod login;
 mod mcp_confirm;
@@ -32,6 +33,7 @@ mod show;
 mod tasks;
 mod text;
 mod tty;
+mod tui;
 
 use std::sync::Arc;
 use std::time::Duration;

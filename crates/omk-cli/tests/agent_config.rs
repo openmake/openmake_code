@@ -212,7 +212,7 @@ fn a_terminal_shows_who_asks_and_what_is_sent() {
         &pc,
         &json!({"mcp": {"servers": {"good": local(&pc, SERVER)}}}),
     );
-    let mut t = pc.terminal(&["agent", "--plan"]);
+    let mut t = pc.terminal(&["agent", "--plan", "--no-tui"]);
     t.until("계획 모드입니다");
     t.answer("계획> ", "봐");
     t.until("지금 쓸 수 없는 도구입니다");

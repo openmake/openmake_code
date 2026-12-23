@@ -37,8 +37,9 @@ exceptions = [
     # target-lexicon — uniffi_parse_rs → uniffi_bindgen(바인딩 생성기) 아래. 빌드 시점 전용, 배포물 미포함(위 cargo tree 명령 출력에 없음).
     # LLVM 예외는 Apache-2.0 의 고지 의무를 덜어 주는 추가 허락이다.
     { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
-    # foldhash — dom_query → tauri-utils(화면 파일을 실행 파일에 묻는 코드 생성) 아래. 빌드 시점 전용, 배포물 미포함
-    # (cargo tree -p omk-app -e normal,no-proc-macro 의 출력에 없음 — macOS·Windows 둘 다). Zlib 은 소스 고지만 요구하는 허용형이다.
+    # foldhash — hashbrown → ratatui-core(omk-cli 의 전체 화면) 아래. CLI 실행 파일에 링크된다. Zlib 은 소스 고지만 요구하는 허용형이고, 글은
+    # tools/licenses.mjs 가 배포물의 THIRD_PARTY_LICENSES 에 싣는다. omk-app 에서는 빌드 시점 전용이다(dom_query → tauri-utils — cargo tree
+    # -p omk-app -e normal,no-proc-macro 의 출력에 없음).
     { crate = "foldhash", allow = ["Zlib"] },
 ]
 confidence-threshold = 0.9

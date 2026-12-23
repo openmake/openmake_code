@@ -419,7 +419,7 @@ fn a_conversation_goes_on_in_a_terminal() {
     ]);
     let pc = Pc::logged_in(&url);
     std::fs::write(pc.work.join("a.txt"), "값 7\n").unwrap();
-    let mut t = pc.terminal(&["agent"]);
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
     t.answer(PROMPT, "/help");
     t.until("/compact");
     t.answer(PROMPT, "/없음");
@@ -457,7 +457,7 @@ fn a_conversation_goes_on_in_a_terminal() {
     }
 
     // 마지막 세션을 잇고 Ctrl+D 로 끝낸다.
-    let mut t = pc.terminal(&["agent", "--continue"]);
+    let mut t = pc.terminal(&["agent", "--continue", "--no-tui"]);
     t.until("이어 합니다(질문 1개)");
     t.answer(PROMPT, "이어서");
     t.until("이은 답");
@@ -487,7 +487,7 @@ fn an_interrupt_stops_only_the_turn() {
         says("끝"),
     ]);
     let pc = Pc::logged_in(&url);
-    let mut t = pc.terminal(&["agent"]);
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
     t.answer(PROMPT, "고쳐");
     t.answer("n=거부: ", "a");
     t.answer("n=거부: ", "y");
@@ -535,7 +535,7 @@ fn a_linked_sessions_folder_is_not_written() {
     let away = pc.home.join("away");
     std::fs::create_dir(&away).unwrap();
     std::os::unix::fs::symlink(&away, pc.home.join(".openmake/sessions")).unwrap();
-    let mut t = pc.terminal(&["agent"]);
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
     t.answer(PROMPT, "가");
     t.until("저장되지 않습니다 — 심볼릭 링크라");
     t.until("답");
@@ -545,4 +545,91 @@ fn a_linked_sessions_folder_is_not_written() {
     assert!(!r.out.contains("--resume"));
     assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
     server.join().unwrap();
+}
+
+/// 전체 화면을 켠다 — 터미널의 종류를 묻는 물음에 답하고 상태 줄이 보일 때까지 기다린다.
+#[cfg(target_os = "macos")]
+fn open_full(pc: &Pc, args: &[&str]) -> Live {
+    let mut t = pc.full_terminal(args);
+    t.shown("\x1b[c");
+    t.keys("\x1b[?62c");
+    t.shown("\x1b[?1049h");
+    t.shown("build");
+    t
+}
+
+/// 끝난 뒤의 터미널이 처음과 같다. 대체 화면을 나온 뒤에 찍힌 글을 돌려준다.
+#[cfg(target_os = "macos")]
+fn restored(r: &Run) -> &str {
+    let (screen, after) = r.out.rsplit_once("\x1b[?1049l").expect(&r.out);
+    assert!(screen.contains("\x1b[?2004l"), "{:?}", r.out);
+    assert!(after.contains("\x1b[?25h"), "{after:?}");
+    assert!(after.contains("TTY-SAME"), "{after:?}");
+    after
+}
+
+/// 실제 터미널의 전체 화면 — 미리 친 `y` 와 붙여 넣은 `y` 는 허용이 아니고, 끝나면 터미널이 돌아온다.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_full_screen_asks_and_gives_the_terminal_back() {
+    let (url, server) = serve(vec![
+        asks("exec", json!({"command": "touch no"})),
+        asks("exec", json!({"command": "touch yes"})),
+        says("DONE"),
+    ]);
+    let pc = Pc::logged_in(&url);
+    let mut t = open_full(&pc, &["agent"]);
+    // 질문을 보내자마자 이어서 친 글.
+    t.keys("go\ryyyy");
+    t.shown("touch no");
+    t.shown("y=");
+    t.keys("\x1b[200~y\r\x1b[201~n");
+    // 붙여넣기 바로 뒤의 n 도 버려졌다 — 다시 조용해진 뒤의 것만 답이다.
+    t.shown("y=");
+    t.keys("n");
+    t.shown("touch yes");
+    t.shown("y=");
+    t.keys("y");
+    t.shown("DONE");
+    t.keys("\x03\x03");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{:?}", r.out);
+    assert!(restored(&r).contains("--resume "), "{:?}", r.out);
+    assert!(!pc.work.join("no").exists() && pc.work.join("yes").exists());
+    server.join().unwrap();
+}
+
+/// 종료 신호로 끝나도 터미널이 돌아온다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_signal_gives_the_terminal_back() {
+    let (url, server) = serve(vec![models()]);
+    let pc = Pc::logged_in(&url);
+    let t = open_full(&pc, &["agent"]);
+    let pid = std::fs::read_to_string(pc.home.join("pid")).unwrap();
+    let ok = std::process::Command::new("/bin/kill")
+        .args(["-TERM", pid.trim()])
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let r = t.end();
+    assert_eq!(r.code, Some(143), "{:?}", r.out);
+    restored(&r);
+    server.join().unwrap();
+}
+
+/// 끄거나 그릴 수 없는 터미널이면 줄 단위다.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_full_screen_can_be_turned_off() {
+    for (key, value) in [("NO_TUI", "1"), ("TERM", "dumb")] {
+        let (url, server) = serve(vec![models()]);
+        let pc = Pc::logged_in(&url);
+        let mut t = pc.terminal_in(&["agent"], key, value);
+        t.answer(PROMPT, "/exit");
+        let r = t.end();
+        assert_eq!(r.code, Some(0));
+        assert!(!r.out.contains("\x1b[?1049h"), "{:?}", r.out);
+        server.join().unwrap();
+    }
 }

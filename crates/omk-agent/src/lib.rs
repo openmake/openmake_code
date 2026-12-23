@@ -37,5 +37,5 @@ pub use mcp::{
     McpAnswer, McpCall, McpConfirm, McpGrant, McpPolicy, McpServers, McpState, McpStatus,
 };
 pub use record::{Header, Loaded, load};
-pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run};
+pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, usage};
 pub use tools::{ToolResult, Tools};

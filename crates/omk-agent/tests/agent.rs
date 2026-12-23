@@ -235,6 +235,34 @@ fn paths_outside_the_folder_are_refused() {
     });
 }
 
+/// 사용자의 자동완성에 내는 이름 — 도구가 거절할 자리는 나오지 않는다.
+#[test]
+fn entries_hide_what_the_tools_refuse() {
+    let t = folder();
+    std::fs::write(t.0.join("w/보임.txt"), "").unwrap();
+    std::fs::create_dir_all(t.0.join("w/src/.git")).unwrap();
+    std::fs::write(t.0.join("w/src/b.rs"), "").unwrap();
+    #[cfg(unix)]
+    for (to, name) in [("밖.txt", "outside"), ("w/.env", "notes.txt")] {
+        std::os::unix::fs::symlink(t.0.join(to), t.0.join("w").join(name)).unwrap();
+    }
+    block(async {
+        let tools = tools(&t).await;
+        let names = tools.entries("").await.unwrap();
+        for n in ["보임.txt", "src/"] {
+            assert!(names.iter().any(|x| x == n), "{n}: {names:?}");
+        }
+        for n in [".env", ".git/", ".openmake/", "outside", "notes.txt"] {
+            assert!(!names.iter().any(|x| x == n), "{n}: {names:?}");
+        }
+        let names = tools.entries("src").await.unwrap();
+        assert!(names.contains(&"b.rs".to_owned()) && !names.contains(&".git/".to_owned()));
+        for bad in ["..", "/", ".git", ".openmake", "src/../..", "없음"] {
+            assert!(tools.entries(bad).await.is_err(), "{bad}");
+        }
+    });
+}
+
 #[test]
 fn credential_files_are_refused() {
     let t = folder();

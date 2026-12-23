@@ -5,7 +5,10 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
-use omk_agent::{AgentError, AgentOptions, Conversation, Event, Header, Tools, compact, load, run};
+use omk_agent::{
+    AgentError, AgentOptions, Conversation, Event, Header, Message, Tools, compact, load, run,
+    usage,
+};
 use serde_json::{Value, json};
 use support::*;
 
@@ -90,6 +93,39 @@ fn check(messages: &Value) {
         }
         i += 1;
     }
+}
+
+/// 화면에 보일 것 — 모델이 답할 때마다 쓴 컨텍스트를 알리고, 질문 앞에서 세도 같은 값이다. 원문은 순서대로 남는다.
+#[test]
+fn usage_and_history_are_told() {
+    let t = folder();
+    block(async {
+        let (url, _) = serve(vec![asks(&[call("a", "list", json!({}))]), says("끝")]).await;
+        let tools = tools(&t).await;
+        let mut talk = Conversation::default();
+        let empty = usage(&chat(&url, 1 << 20), &tools, &opts(32_000), &mut talk);
+        let (r, log) = ask(&url, &tools, 32_000, &mut talk, "질문").await;
+        assert_eq!(r.unwrap(), "끝");
+        let told: Vec<usize> = log
+            .lines()
+            .filter_map(|l| l.strip_prefix("Used(")?.strip_suffix(')')?.parse().ok())
+            .collect();
+        assert_eq!(told.len(), 2, "{log}");
+        // 둘째는 서버가 알린 크기로 배율을 고친 뒤라 첫째보다 작을 수 있다.
+        assert!(empty > 0 && empty < told[0], "{empty} {told:?}");
+        let now = usage(&chat(&url, 1 << 20), &tools, &opts(32_000), &mut talk);
+        assert_eq!(now, told[1]);
+        let kinds: Vec<&str> = talk
+            .history()
+            .map(|m| match m {
+                Message::System(_) => "system",
+                Message::User(_) => "user",
+                Message::Assistant { .. } => "assistant",
+                Message::Tool { .. } => "tool",
+            })
+            .collect();
+        assert_eq!(kinds, ["user", "assistant", "tool", "assistant"]);
+    });
 }
 
 fn read_big(id: &str) -> Reply {

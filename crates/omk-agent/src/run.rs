@@ -49,6 +49,8 @@ pub enum Event<'a> {
     Compacted(Compacted),
     /// 대화를 저장하지 못했다 — 이 뒤로는 저장하지 않는다.
     NotSaved(&'a str),
+    /// 지금까지의 대화가 쓰는 컨텍스트(토큰 어림) — 모델이 답할 때마다.
+    Used(usize),
     /// 하위 에이전트(이름)의 진행. 그 안에 다시 `Task` 는 없다.
     Task(&'a str, &'a Event<'a>),
 }
@@ -245,6 +247,23 @@ pub fn overhead(client: &ChatClient, tools: &Tools, opts: &AgentOptions) -> usiz
     tokens_of_definitions(&me.definitions()) + text_tokens(&me.system())
 }
 
+/// 다음 질문을 보내기 전의 대화가 쓰는 컨텍스트(토큰 어림) — [`Event::Used`] 와 같은 셈이다.
+pub fn usage(
+    client: &ChatClient,
+    tools: &Tools,
+    opts: &AgentOptions,
+    talk: &mut Conversation,
+) -> usize {
+    let me = Runner {
+        client,
+        tools,
+        opts,
+        sub: None,
+    };
+    talk.set_system(me.system());
+    talk.tokens(tokens_of_definitions(&me.definitions()))
+}
+
 /// 사용자가 시킨 압축 — 크기와 상관없이 한다. 줄일 것이 없으면 `None`. 도중에 버리면 요약은 적용되지 않는다.
 pub async fn compact(
     client: &ChatClient,
@@ -330,6 +349,7 @@ async fn turns(
                 tell_save_error(talk, on_event);
             }
             talk.measured(base, done.used_tokens);
+            on_event(Event::Used(talk.tokens(base)));
             return Ok(Outcome {
                 answer: done.text,
                 turns: turn,
@@ -359,6 +379,7 @@ async fn turns(
             tool_calls: done.tool_calls.iter().map(stored).collect(),
         });
         talk.measured(base, done.used_tokens);
+        on_event(Event::Used(talk.tokens(base)));
         for (i, call) in done.tool_calls.iter().enumerate() {
             on_event(Event::ToolStart(call));
             let mut same = 0;

@@ -23,11 +23,12 @@ use omk_mcp::LaunchContext;
 use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
 use crate::context::{self, Context, Stop, fail};
+use crate::front::Front;
 use crate::run::interrupted;
-use crate::screen::Screen;
+use crate::screen::{Progress, Screen};
 use crate::sessions::Store;
 use crate::tty::{self, Tty};
-use crate::{change_confirm, confirm, mcp_confirm, out, repl, text};
+use crate::{confirm, out, repl, text, tui};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -73,6 +74,8 @@ pub(crate) struct AgentArgs {
     pub(crate) context_tokens: Option<usize>,
     /// 계획 모드로 시작한다.
     pub(crate) plan: bool,
+    /// 대화형이라도 전체 화면을 쓰지 않는다.
+    pub(crate) no_tui: bool,
     pub(crate) start: Start,
 }
 
@@ -106,6 +109,8 @@ pub(crate) fn stop(e: AgentError) -> Stop {
 pub(crate) struct Desk<'a> {
     ctx: &'a Context,
     pub(crate) tty: &'a Arc<Tty>,
+    /// 허용을 묻는 자리.
+    front: Front,
     folder: String,
     pub(crate) client: ChatClient,
     pub(crate) models: Vec<Model>,
@@ -120,7 +125,8 @@ pub(crate) struct Session {
     /// 저장하지 않는 대화면 `None`.
     pub(crate) id: Option<String>,
     pub(crate) talk: Conversation,
-    pub(crate) tools: Tools,
+    /// 전체 화면은 턴이 도는 동안에도 파일 이름을 여기서 찾는다.
+    pub(crate) tools: Arc<Tools>,
     pub(crate) opts: AgentOptions,
 }
 
@@ -128,6 +134,7 @@ impl<'a> Desk<'a> {
     async fn new(
         ctx: &'a Context,
         tty: &'a Arc<Tty>,
+        front: Front,
         dir: &str,
         args: AgentArgs,
     ) -> Result<Desk<'a>, Stop> {
@@ -150,6 +157,7 @@ impl<'a> Desk<'a> {
             store: Store::new(&ctx.dir, &folder)?,
             ctx,
             tty,
+            front,
             folder,
             client,
             models,
@@ -157,6 +165,15 @@ impl<'a> Desk<'a> {
             settings,
             mcp: Arc::default(),
         })
+    }
+
+    /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
+    pub(crate) fn short_folder(&self) -> String {
+        match self.folder.strip_prefix(&self.ctx.home) {
+            Some("") => "~".to_owned(),
+            Some(rest) if rest.starts_with(std::path::is_separator) => format!("~{rest}"),
+            _ => self.folder.clone(),
+        }
     }
 
     fn context_of(&self, model: &str) -> usize {
@@ -271,7 +288,7 @@ impl<'a> Desk<'a> {
     }
 
     /// 도구 한 벌 — "모두 허용"의 상태는 여기 있어 새로 만들면 풀린다.
-    pub(crate) async fn tools(&self) -> Result<Tools, Stop> {
+    pub(crate) async fn tools(&self) -> Result<Arc<Tools>, Stop> {
         let ctx = self.ctx;
         let host = Host::new(
             ctx.home.clone(),
@@ -283,15 +300,15 @@ impl<'a> Desk<'a> {
         let asker = Asker::default();
         // 일괄 승인은 exec 샌드박스가 켜졌을 때만(코어도 같은 값으로 거른다).
         let bulk = host.sandbox_enabled.then_some("이 세션");
-        let (t, who) = (Arc::clone(self.tty), asker.clone());
+        let (t, who) = (self.front.clone(), asker.clone());
         let ask: ConfirmFn = Box::new(move |req| {
-            let (tty, who) = (Arc::clone(&t), who.subagent());
+            let (front, who) = (t.clone(), who.subagent());
             Box::pin(async move {
                 if !tty::interactive() {
                     out::err("  표준 입력이 터미널이 아니라 물을 수 없어 명령을 거절합니다.");
                     return ConfirmAnswer::No;
                 }
-                confirm::ask(&tty, req, bulk, who.as_deref()).await
+                front.exec(req, bulk, who.as_deref()).await
             })
         });
         let core = host
@@ -300,10 +317,10 @@ impl<'a> Desk<'a> {
         let changes = if self.args.auto_edit.unwrap_or(self.settings.auto_edit) {
             ChangePolicy::Allow
         } else if tty::interactive() {
-            let (tty, who) = (Arc::clone(self.tty), asker.clone());
+            let (front, who) = (self.front.clone(), asker.clone());
             ChangePolicy::Ask(Box::new(move |c| {
-                let (tty, who) = (Arc::clone(&tty), who.subagent());
-                Box::pin(async move { change_confirm::ask(&tty, c, who.as_deref()).await })
+                let (front, who) = (front.clone(), who.subagent());
+                Box::pin(async move { front.change(c, who.as_deref()).await })
             }))
         } else {
             ChangePolicy::Refuse(NOT_A_TERMINAL.to_owned())
@@ -311,20 +328,20 @@ impl<'a> Desk<'a> {
         let mcp = McpPolicy {
             allow: self.settings.mcp_allow.clone(),
             ask: if tty::interactive() {
-                let (tty, who) = (Arc::clone(self.tty), asker.clone());
+                let (front, who) = (self.front.clone(), asker.clone());
                 Ok(Box::new(move |c| {
-                    let (tty, who) = (Arc::clone(&tty), who.subagent());
-                    Box::pin(async move { mcp_confirm::ask(&tty, &c, who.as_deref()).await })
+                    let (front, who) = (front.clone(), who.subagent());
+                    Box::pin(async move { front.mcp(&c, who.as_deref()).await })
                 }))
             } else {
                 Err(NO_ONE_TO_ASK_MCP.to_owned())
             },
         };
         let fs_ms = fs_timeout_from_env(std::env::var("OMK_BRIDGE_FS_TIMEOUT_MS").ok().as_deref());
-        Ok(Tools::new(core, fs_ms, changes)
-            .await?
-            .asked_by(asker)
-            .with_mcp(Arc::clone(&self.mcp), mcp))
+        let tools = Tools::new(core, fs_ms, changes).await?;
+        Ok(Arc::new(
+            tools.asked_by(asker).with_mcp(Arc::clone(&self.mcp), mcp),
+        ))
     }
 
     /// 지침 파일을 읽어 시스템 프롬프트에 붙일 글로 만든다. 쓰지 못하는 것은 알리고 넘어간다.
@@ -418,7 +435,7 @@ impl<'a> Desk<'a> {
         &self,
         s: &mut Session,
         question: &str,
-        screen: &mut Screen,
+        screen: &mut dyn Progress,
     ) -> Result<(), Stop> {
         let done = run(
             &self.client,
@@ -453,7 +470,16 @@ pub(crate) async fn agent(
     if question.is_none() && !tty::interactive() {
         return Err(fail(AGENT_USAGE));
     }
-    let mut desk = stoppable(Desk::new(ctx, tty, dir, args)).await?;
+    // 전체 화면은 준비가 끝난 뒤에 띄운다 — 준비하다 실패한 까닭은 보통 화면에 남아야 한다. 그때까지 알린 것은 모아서 화면에도 보인다.
+    let full = (question.is_none() && !args.no_tui && tui::usable()).then(tui::channel);
+    let front = match &full {
+        Some((tx, _)) => {
+            out::keep();
+            Front::Full(tx.clone())
+        }
+        None => Front::Lines(Arc::clone(tty)),
+    };
+    let mut desk = stoppable(Desk::new(ctx, tty, front, dir, args)).await?;
     // 도중에 멈추면 띄우던 MCP 서버는 버려지며 끝난다. 한 번 묻는 꼴은 잇는 세션이 있을 때만 저장한다.
     let mut session = stoppable(desk.begin(question.is_none())).await?;
     let done = match question {
@@ -463,7 +489,10 @@ pub(crate) async fn agent(
                 .await
                 .map(|()| 0)
         }
-        None => repl::repl(&desk, session).await,
+        None => match full {
+            Some(wires) => tui::run(&desk, session, wires).await,
+            None => repl::repl(&desk, session).await,
+        },
     };
     desk.mcp.close().await;
     done

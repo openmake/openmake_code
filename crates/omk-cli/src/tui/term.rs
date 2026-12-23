@@ -1,0 +1,196 @@
+//! 터미널 모드 — 켠 것(raw 모드·대체 화면·붙여넣기 구분·키 구분)을 어떻게 끝나든 되돌린다: 정상 끝, 오류, 신호(`tui` 의 고리가 받아
+//! 끝낸다), 패닉. 되돌릴 수 없는 것은 SIGKILL 과 abort 뿐이다.
+
+use std::io::{ErrorKind, Stdout, Write, stdout};
+use std::panic::{PanicHookInfo, set_hook, take_hook};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossterm::cursor::Show;
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
+};
+use crossterm::terminal::{
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode, supports_keyboard_enhancement,
+};
+use crossterm::{execute, queue};
+use omk_bridge_host::visible;
+use ratatui_core::terminal::Terminal;
+use ratatui_crossterm::CrosstermBackend;
+use tokio::sync::mpsc;
+
+use crate::out;
+
+/// 읽는 스레드가 끝내라는 말을 확인하는 간격.
+const POLL: Duration = Duration::from_millis(100);
+
+/// 터미널 모드를 바꿔 두었다.
+static CHANGED: AtomicBool = AtomicBool::new(false);
+static KEYS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+type Hook = Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>;
+
+/// 터미널을 처음대로 — 여러 번 불러도 한 번만 한다. 하나가 실패해도 나머지를 한다.
+fn restore() {
+    if !CHANGED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let mut o = stdout();
+    if KEYS_CHANGED.swap(false, Ordering::SeqCst) {
+        let _ = queue!(o, PopKeyboardEnhancementFlags);
+    }
+    let _ = queue!(o, DisableBracketedPaste);
+    let _ = queue!(o, LeaveAlternateScreen, Show);
+    let _ = o.flush();
+    let _ = disable_raw_mode();
+}
+
+/// 전체 화면 — 버리면 터미널이 돌아온다.
+pub(crate) struct Full {
+    pub(crate) screen: Terminal<CrosstermBackend<Stdout>>,
+    before: Hook,
+    stop: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+pub(crate) type Keys = mpsc::UnboundedReceiver<(Event, Instant)>;
+
+impl Full {
+    pub(crate) fn open() -> std::io::Result<(Full, Keys)> {
+        let screen = Terminal::new(CrosstermBackend::new(stdout()))?;
+        let before: Hook = take_hook().into();
+        let ui = std::thread::current().id();
+        let old = Arc::clone(&before);
+        set_hook(Box::new(move |p| {
+            if std::thread::current().id() == ui {
+                restore();
+                out::direct();
+                old(p);
+            } else {
+                // 다른 스레드의 패닉은 화면을 끝내지 않는다 — 표준 오류에 바로 찍으면 화면이 깨진다.
+                out::err(&format!(
+                    "\x1b[31m내부 오류: {}\x1b[0m",
+                    visible::line(&p.to_string())
+                ));
+            }
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        // 여기부터는 실패해도 버려지며 되돌린다.
+        let mut full = Full {
+            screen,
+            before,
+            stop: Arc::clone(&stop),
+            reader: None,
+        };
+        CHANGED.store(true, Ordering::SeqCst);
+        enable_raw_mode()?;
+        // 읽는 스레드를 띄우기 전에 묻는다 — 답을 그 스레드가 가져가면 안 된다.
+        let keys = supports_keyboard_enhancement().unwrap_or(false);
+        // `Terminal::clear` 는 커서 자리를 터미널에 묻는다 — 답하지 않는 터미널에서는 2초를 기다리고 실패한다.
+        let clear = Clear(ClearType::All);
+        execute!(stdout(), EnterAlternateScreen, clear, EnableBracketedPaste)?;
+        if keys {
+            KEYS_CHANGED.store(true, Ordering::SeqCst);
+            let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+            execute!(stdout(), PushKeyboardEnhancementFlags(flags))?;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        full.reader = Some(std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let e = match poll(POLL) {
+                    Ok(false) => continue,
+                    Ok(true) => read(),
+                    Err(e) => Err(e),
+                };
+                let going = match e {
+                    // 읽은 때를 적는다 — 화면이 늦게 처리해도 확인 창보다 먼저 친 키를 안다.
+                    Ok(e) => tx.send((e, Instant::now())).is_ok(),
+                    Err(e) => e.kind() == ErrorKind::Interrupted,
+                };
+                // 받는 쪽이 끝났거나 터미널이 사라졌다 — 통로가 닫히면 화면도 끝난다.
+                if !going {
+                    return;
+                }
+            }
+        }));
+        Ok((full, rx))
+    }
+}
+
+impl Drop for Full {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+        restore();
+        // 패닉하는 중에는 훅을 바꿀 수 없다.
+        if !std::thread::panicking() {
+            let before = Arc::clone(&self.before);
+            set_hook(Box::new(move |p| before(p)));
+        }
+    }
+}
+
+/// 의사 터미널 안에서 이 시험 파일을 다시 띄워 본다 — 패닉은 실행 파일 밖에서 일으킬 수 없다.
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    use super::{CHANGED, Full};
+    use crate::out;
+
+    /// 아래 시험이 의사 터미널 안에서 부른다.
+    #[test]
+    #[ignore = "터미널 안에서만 돈다"]
+    fn inside_a_terminal() {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let s = Arc::clone(&seen);
+        out::divert(Box::new(move |l| s.lock().unwrap().push_str(l)));
+        let _full = Full::open().unwrap();
+        // 다른 스레드의 패닉은 화면을 끝내지 않고 화면에 실린다.
+        assert!(std::thread::spawn(|| panic!("딴\x1b[2J")).join().is_err());
+        assert!(CHANGED.load(Ordering::SeqCst));
+        let told = seen.lock().unwrap().clone();
+        assert!(
+            told.contains("내부 오류") && told.contains("딴\\x1b[2J"),
+            "{told}"
+        );
+        panic!("PANIC-HERE");
+    }
+
+    #[test]
+    fn a_panic_gives_the_terminal_back() {
+        let run = "stty rows 24 cols 80; b=$(stty -g); \"$0\" --ignored --exact --nocapture tui::term::tests::inside_a_terminal; [ \"$b\" = \"$(stty -g)\" ] && echo TTY-SAME";
+        let mut c = Command::new("/usr/bin/script")
+            .args(["-q", "/dev/null", "/bin/sh", "-c", run])
+            .arg(std::env::current_exe().unwrap())
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // 터미널의 종류를 묻는 물음에 미리 답해 둔다.
+        c.stdin.as_mut().unwrap().write_all(b"\x1b[?62c").unwrap();
+        let mut out = String::new();
+        c.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        c.wait().unwrap();
+        let (_, after) = out.split_once("\x1b[?1049h").expect(&out);
+        // 패닉 글은 대체 화면을 나온 뒤에 찍힌다 — 그래야 남는다.
+        let (_, after) = after.split_once("\x1b[?1049l").expect(&out);
+        assert!(
+            after.contains("PANIC-HERE") && after.contains("TTY-SAME"),
+            "{out:?}"
+        );
+        assert!(out.contains("\x1b[?2004l") && out.contains("\x1b[?25h"));
+    }
+}

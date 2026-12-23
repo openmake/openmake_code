@@ -91,10 +91,19 @@ fn title(c: &Change, subagent: Option<&str>) -> String {
         None => String::new(),
     };
     format!(
-        "\n\x1b[33m⚠ {}에이전트가 {what}: {}{real}",
+        "\x1b[33m⚠ {}에이전트가 {what}: {}{real}",
         from(subagent),
         visible::line(&c.path)
     )
+}
+
+/// 전체 화면의 확인 창에 보일 글 — 자르지 않은 전문이다.
+pub(crate) fn described(change: &Change, subagent: Option<&str>) -> String {
+    let rows = rows(&change.what);
+    if rows.is_empty() {
+        return title(change, subagent);
+    }
+    format!("{}\n{}", title(change, subagent), whole(&rows))
 }
 
 pub(crate) async fn ask(tty: &Tty, change: Change, subagent: Option<&str>) -> ChangeAnswer {
@@ -107,7 +116,7 @@ async fn ask_on(term: &mut impl Terminal, change: &Change, subagent: Option<&str
     }
     let rows = rows(&change.what);
     let (shown, cut) = preview(&rows);
-    term.say(&title(change, subagent));
+    term.say(&format!("\n{}", title(change, subagent)));
     if !shown.is_empty() {
         term.say(&shown);
     }

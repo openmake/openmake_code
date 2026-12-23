@@ -159,6 +159,11 @@ impl Conversation {
         })
     }
 
+    /// 줄이지 않은 원문 — 시간 순서. 세션 파일에서 잃은 자리는 건너뛴다.
+    pub fn history(&self) -> impl Iterator<Item = &Message> {
+        self.log.iter().flatten()
+    }
+
     /// 모델이 바뀌면 앞 모델의 사용량으로 어림하지 않는다.
     pub fn forget_usage(&mut self) {
         self.scale = 1.0;

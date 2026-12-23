@@ -10,12 +10,12 @@ use crate::agent::{Desk, Session, mcp_line, show_sessions, stop};
 use crate::context::Stop;
 use crate::out;
 use crate::run::{SIGINT_EXIT, Signals};
-use crate::screen::Screen;
+use crate::screen::{Progress, Screen};
 use crate::tty::Terminal;
 
 const PROMPT: &str = "\n> ";
 const PLAN_PROMPT: &str = "\n계획> ";
-const PLANNING: &str =
+pub(crate) const PLANNING: &str =
     "계획 모드입니다 — 읽기만 하고 고치거나 실행하지 않습니다. /build 로 돌아옵니다.";
 const HELP: &str = "명령:
   /help         이 도움말
@@ -29,8 +29,23 @@ const HELP: &str = "명령:
   /exit         끝낸다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
+/// 전체 화면의 자동완성에 보이는 명령과 짧은 설명 — `HELP` 와 같은 것이어야 한다(시험이 본다).
+pub(crate) const COMMANDS: [(&str, &str); 9] = [
+    ("/help", "명령 목록"),
+    ("/model", "모델 목록을 보거나 바꾼다"),
+    ("/plan", "계획 모드 — 읽기만 한다"),
+    ("/build", "계획 모드를 끝낸다"),
+    ("/mcp", "MCP 서버의 상태"),
+    ("/clear", "새 세션을 시작한다"),
+    ("/compact", "앞부분을 요약해 컨텍스트를 비운다"),
+    ("/sessions", "이 폴더에 저장된 세션"),
+    ("/exit", "끝낸다"),
+];
+pub(crate) const STOPPED: &str = "멈췄습니다 — 이어서 말하면 지금까지의 대화에 잇습니다.";
+pub(crate) const WELCOME: &str = "대화형입니다 — /help 로 명령을 봅니다. 대화는 읽은 파일 내용·명령 출력과 함께 ~/.openmake/sessions 에 저장됩니다.";
+
 #[derive(Debug, PartialEq, Eq)]
-enum Input<'a> {
+pub(crate) enum Input<'a> {
     Empty,
     Help,
     Model(Option<&'a str>),
@@ -47,7 +62,7 @@ enum Input<'a> {
 }
 
 /// `/이름` 꼴만 명령이다 — `/usr/bin 을 봐줘` 같은 경로는 질문이다.
-fn parse(line: &str) -> Input<'_> {
+pub(crate) fn parse(line: &str) -> Input<'_> {
     let line = line.trim();
     if line.is_empty() {
         return Input::Empty;
@@ -81,11 +96,11 @@ fn show_models(desk: &Desk<'_>, now: &str) {
 }
 
 /// 한 줄을 처리한다. 끝낼 것이면 `true`.
-async fn handle(
+pub(crate) async fn handle(
     desk: &Desk<'_>,
     s: &mut Session,
     line: &str,
-    screen: &mut Screen,
+    screen: &mut dyn Progress,
 ) -> Result<bool, Stop> {
     match parse(line) {
         Input::Empty => {}
@@ -144,9 +159,7 @@ async fn handle(
 pub(crate) async fn repl(desk: &Desk<'_>, mut s: Session) -> Result<u8, Stop> {
     let mut signals = Signals::new();
     let mut screen = Screen::live();
-    out::err(
-        "대화형입니다 — /help 로 명령을 봅니다. 대화는 읽은 파일 내용·명령 출력과 함께 ~/.openmake/sessions 에 저장됩니다.",
-    );
+    out::err(WELCOME);
     if s.opts.access == Access::ReadOnly {
         out::err(PLANNING);
     }
@@ -184,7 +197,7 @@ pub(crate) async fn repl(desk: &Desk<'_>, mut s: Session) -> Result<u8, Stop> {
                 if code != SIGINT_EXIT {
                     return Err(Stop::Exit(code));
                 }
-                out::err("멈췄습니다 — 이어서 말하면 지금까지의 대화에 잇습니다.");
+                out::err(STOPPED);
                 continue;
             }
         };
@@ -196,17 +209,32 @@ pub(crate) async fn repl(desk: &Desk<'_>, mut s: Session) -> Result<u8, Stop> {
             Err(Stop::Exit(_)) => {}
         }
     }
-    if let Some(id) =
-        s.id.filter(|_| s.talk.questions() > 0 && s.talk.is_saving())
+    farewell(&s);
+    Ok(0)
+}
+
+/// 저장된 대화면 잇는 방법을 알린다.
+pub(crate) fn farewell(s: &Session) {
+    if let Some(id) = &s.id
+        && s.talk.questions() > 0
+        && s.talk.is_saving()
     {
         out::err(&format!("이어 하려면: openmake-code agent --resume {id}"));
     }
-    Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Input, parse};
+    use super::{COMMANDS, HELP, Input, parse};
+
+    #[test]
+    fn completed_commands_are_the_ones_in_the_help() {
+        for (name, _) in COMMANDS {
+            assert!(HELP.contains(&format!("\n  {name} ")), "{name}");
+            assert!(!matches!(parse(name), Input::Unknown(_)), "{name}");
+        }
+        assert_eq!(HELP.matches("\n  /").count(), COMMANDS.len());
+    }
 
     #[test]
     fn slash_words_are_commands_and_paths_are_not() {

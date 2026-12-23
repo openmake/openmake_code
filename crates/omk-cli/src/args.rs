@@ -30,7 +30,7 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
                                    나갑니다. OMK_INSECURE_HTTP=1 과 같음)";
 
 /// 실험 명령이라 도움말(`HELP` — Node 판과 같은 글)에는 싣지 않는다.
-pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>]
+pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
         openmake-code agent sessions [--delete <세션 id> | --delete-all] [--dir .]
         (질문이 없으면 대화형 — 표준 입력이 터미널일 때만)";
 const SHOW_USAGE: &str = "사용법: openmake-code show <taskId> [--steps] [--diff]";
@@ -124,6 +124,7 @@ fn parse_agent(argv: &[String]) -> Command {
                 None => return Command::Usage(AGENT_USAGE),
             },
             "--plan" => opts.plan = true,
+            "--no-tui" => opts.no_tui = true,
             "--auto-edit" => opts.auto_edit = Some(true),
             "--ask-edit" => opts.auto_edit = Some(false),
             "--max-steps" => match it.next().and_then(|v| v.parse().ok()) {
@@ -316,6 +317,10 @@ mod tests {
                 "{a:?}"
             );
         }
+        assert!(matches!(
+            p(&["agent", "--no-tui"]),
+            Command::Agent { question: None, opts, .. } if opts.no_tui
+        ));
         for (a, start) in [
             (&["agent", "--continue"][..], Start::Last),
             (

@@ -284,6 +284,32 @@ impl Tools {
         Ok(ToolResult { ok: true, text })
     }
 
+    /// 폴더 하나의 이름(하위 폴더는 `/` 로 끝난다) — 모델이 아니라 사용자의 입력 자동완성에 쓴다. `list` 와 같은 길로 읽고, 도구가 거절할
+    /// 자리(자격증명·`.git`·폴더 밖을 가리키는 링크)는 뺀다. `folder` 가 비면 작업 폴더다.
+    pub async fn entries(&self, folder: &str) -> Result<Vec<String>, String> {
+        let at = folder.to_owned();
+        self.on_disk(move |root| locate(root, Some(&at).filter(|p| !p.is_empty()).map(|p| &**p)))
+            .await?;
+        let mut req = json!({"kind": LIST});
+        if !folder.is_empty() {
+            req["path"] = folder.into();
+        }
+        let names = self.send(&req).await?.entries.unwrap_or_default();
+        let at = folder.to_owned();
+        self.on_disk(move |root| {
+            let open = |n: &String| {
+                let path = if at.is_empty() {
+                    n.clone()
+                } else {
+                    format!("{at}/{n}")
+                };
+                locate(root, Some(&path)).is_ok()
+            };
+            Ok(names.into_iter().filter(open).collect())
+        })
+        .await
+    }
+
     /// 코어에 요청 하나 — 실패는 코어의 문구.
     pub(crate) async fn send(&self, req: &Value) -> Result<BridgeResult, String> {
         let r = self.core.handle_exec(&BridgeMsg::from_json(req)).await;

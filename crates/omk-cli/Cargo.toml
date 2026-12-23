@@ -23,6 +23,13 @@ omk-bridge-conn = { path = "../omk-bridge-conn" }
 omk-bridge-host = { path = "../omk-bridge-host" }
 omk-mcp = { path = "../omk-mcp" }
 serde_json = "1.0.154"
+# `agent` 대화형의 전체 화면(tui) — 칸 버퍼와 바뀐 칸만 그리기, 터미널 모드와 키 해석. 위젯은 쓰지 않아 `ratatui` 대신 그 핵심 둘만 둔다. 화면이
+# 판마다 달라질 수 있어 고정한다.
+ratatui-core = { version = "=0.1.2", default-features = false }
+ratatui-crossterm = { version = "=0.1.2", default-features = false, features = ["crossterm_0_29"] }
+crossterm = { version = "=0.29.0", default-features = false, features = ["bracketed-paste", "events", "windows"] }
+# 글자 묶음(결합 문자·이모지) 단위로 접고 지운다 — ratatui-core 가 칸을 세는 것과 같은 판이어야 폭이 맞는다.
+unicode-segmentation = "1.14.0"
 # 런타임은 연결 크레이트의 host_runtime() 하나. `signal` 은 상주 연결(connect)의 Ctrl+C 만 받는다. 로거는 달지 않는다.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time", "signal", "macros"] }
 # 작업 시각을 이 PC 의 시간대로 보인다(Node `Date` 의 현지 시각) — std 에는 시간대가 없다. rcgen(시험)으로 lock 에 이미 있는 판이다.

@@ -68,6 +68,31 @@ pub(crate) fn from(subagent: Option<&str>) -> String {
     })
 }
 
+/// 무엇을 묻는지와 어느 폴더인지 — 한 줄.
+fn head(req: &ConfirmRequest, subagent: Option<&str>) -> String {
+    format!(
+        "\x1b[33m⚠ {}{}\x1b[0m (폴더: {})",
+        from(subagent),
+        title(req.kind),
+        visible::line(&req.base)
+    )
+}
+
+/// 전체 화면의 확인 창에 보일 글 — 자르지 않은 전문이다.
+pub(crate) fn whole(req: &ConfirmRequest, subagent: Option<&str>) -> String {
+    let lines = req.command.split('\n').count();
+    format!(
+        "{}\n  {}",
+        head(req, subagent),
+        command(&req.command, lines, label(req.kind))
+    )
+}
+
+/// 일괄 승인을 내놓아도 되는가 — [`choices`] 와 같은 판정이다.
+pub(crate) fn offers_all(req: &ConfirmRequest, bulk: Option<&str>) -> bool {
+    choices(req.task_id.as_deref(), false, bulk).1
+}
+
 pub(crate) async fn ask(
     tty: &Tty,
     req: ConfirmRequest,
@@ -116,12 +141,7 @@ async fn ask_on(
     } else {
         command(&req.command, lines, label)
     };
-    term.say(&format!(
-        "\n\x1b[33m⚠ {}{}\x1b[0m (폴더: {})\n  {shown}",
-        from(subagent),
-        title(req.kind),
-        visible::line(&req.base)
-    ));
+    term.say(&format!("\n{}\n  {shown}", head(req, subagent)));
     let (line, allow_all) = choices(req.task_id.as_deref(), cut, bulk);
     loop {
         // 입력이 끝났으면 답할 사람이 없다 — 거부.
