@@ -93,6 +93,11 @@ fn handles(kind: Kind) -> bool {
     }
 }
 
+/// list·listAll 에서 뺀 항목 수 — 0 이면 싣지 않는다.
+fn skipped(n: usize) -> Option<Box<ToolOutput>> {
+    (n > 0).then(|| Box::new(ToolOutput::Skipped(n)))
+}
+
 fn unsupported(kind_text: &str) -> String {
     format!("지원하지 않는 kind: {kind_text}")
 }
@@ -275,22 +280,24 @@ impl BridgeCore {
                 Ok(ok)
             }
             Kind::List => {
-                let entries = self
+                let found = self
                     .gate
                     .run("list", move || fs_kinds::list(&base, path.as_deref()))
                     .await?;
                 Ok(BridgeResult {
-                    entries: Some(entries),
+                    entries: Some(found.entries),
+                    tool: skipped(found.skipped),
                     ..ok
                 })
             }
             Kind::ListAll => {
-                let entries = self
+                let found = self
                     .gate
                     .run("listAll", move || fs_kinds::list_all(&base))
                     .await?;
                 Ok(BridgeResult {
-                    entries: Some(entries),
+                    entries: Some(found.entries),
+                    tool: skipped(found.skipped),
                     ..ok
                 })
             }

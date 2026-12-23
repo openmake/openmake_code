@@ -365,6 +365,15 @@ pub const GIT_DIR_MISMATCH_ERROR: &str =
     "git 디렉터리가 연결할 때와 달라 worktree 연산을 거부했습니다(폴더 재연결 필요).";
 /// 파일 kind 가 git 금지 경로(git 디렉터리 자신·config·hooks, worktree 의 .git)를 쓰거나 지우려 할 때의 거절 머리.
 pub const GIT_PATH_DENIED_PREFIX: &str = "git 디렉터리 보호 경로는 쓰거나 지울 수 없습니다: ";
+/// read 가 자격증명 파일을 거절하는 문구 머리 — 모델이 읽는다(TS 와 같은 글자).
+pub const SECRET_READ_DENIED_PREFIX: &str =
+    "자격증명 파일로 보여 읽지 않습니다(내용이 필요하면 사용자에게 물어보세요): ";
+/// worktree diff 에서 자격증명 파일의 본문 자리에 넣는 줄(`worktree_diff`).
+pub const DIFF_SECRET_OMITTED_LINE: &str = "# 내용 생략 — 자격증명 파일";
+/// 자격증명 패턴(`.env.*`)에 걸리지만 값이 비어 있는 본보기 파일 — read·list·diff 는 그대로 통과시킨다(소문자로 비교). code_nav 는
+/// 서버 셸 폴백과 결과가 같아야 해서 이 예외를 쓰지 않는다(TS 같음).
+pub const SECRET_TEMPLATE_NAMES: &[&str] =
+    &[".env.example", ".env.sample", ".env.template", ".env.dist"];
 /// 감싼 자식에서 sandbox-exec 가 실행 파일을 띄우지 못했다(종료 코드 71) — 뒤에 `(<파일 이름>).` 가 붙는다, 종료 코드는 같은 126(설계 D-8).
 pub const SANDBOX_SPAWN_ERROR_PREFIX: &str =
     "샌드박스 안에서 실행 파일을 띄우지 못해 실행을 거부했습니다";

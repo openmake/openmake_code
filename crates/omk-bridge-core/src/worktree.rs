@@ -33,6 +33,7 @@ use crate::node_path;
 use crate::scope;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{NO_HOST, ToolEnv, ToolSandbox, exists, find_to_run, tool_failure};
+use crate::worktree_diff::{exclude_pathspec, omitted_sections, secret_diff_paths};
 use crate::worktree_status::{REMOVE_STATUS_ARGS, Verdict, remove_verdict};
 
 const NOT_A_REPO: &str = "git 레포가 아닙니다";
@@ -615,14 +616,23 @@ async fn diff(
     git(cx, &["add", "-A", "-N", "."], abs).await?;
     let base_sha = read_base_sha(cx, abs, &repo, gate).await?;
     let [no_ext, no_textconv, submodule] = GIT_DIFF_FIXED_ARGS;
-    let args = ["diff", no_ext, no_textconv, submodule, &base_sha];
-    let r = git(cx, &args, abs).await?;
+    let from = ["diff", no_ext, no_textconv, submodule, &base_sha];
+    // 자격증명 파일의 내용은 싣지 않는다 — 이름을 먼저 뽑아 본문에서 빼고 머리만 붙인다.
+    let names = git(cx, &[&from[..], &["--name-status", "-z"]].concat(), abs).await?;
+    let secrets = secret_diff_paths(&names.stdout);
+    let r = if names.ok {
+        let exclude = exclude_pathspec(&secrets);
+        let args = from.into_iter().chain(exclude.iter().map(String::as_str));
+        git(cx, &args.collect::<Vec<_>>(), abs).await?
+    } else {
+        names
+    };
     if !r.ok {
         let why = utf16_prefix(js_trim(&r.stderr), 200);
         return Ok(BridgeResult::failure(format!("diff 실패: {why}")));
     }
     Ok(ok_with(|o| {
-        o.stdout = Some(r.stdout);
+        o.stdout = Some(r.stdout + &omitted_sections(&secrets));
         o.branch = Some(branch);
     }))
 }

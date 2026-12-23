@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::ErrorKind;
 
+use crate::code_nav::is_read_restricted;
 use crate::constants::{FOLDERS_MAX_ENTRIES, LIST_ALL_MAX};
 use crate::git_trust::GitGuard;
 use crate::scope::safe_from;
@@ -123,27 +124,34 @@ pub fn write(
     scoped_file::write_scoped(base, path, &bytes, git, true)
 }
 
+/// 나열 결과 — 자격증명 이름은 code_nav 처럼 `entries` 에서 빼고 `skipped` 에 센다.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub entries: Vec<String>,
+    pub skipped: usize,
+}
+
 /// 폴더 항목 — 폴더는 `/` 접미사(모델이 폴더를 파일로 알고 read 하다 실패하지 않게). 폴더 심링크는 접미사가 없다.
-pub fn list(base: &str, path: Option<&str>) -> Result<Vec<String>, String> {
+pub fn list(base: &str, path: Option<&str>) -> Result<Listing, String> {
     let abs = safe_from(base, path)?;
     no_nul(&abs)?;
-    let entries = read_dir_sorted(&abs)?;
-    Ok(entries
-        .into_iter()
-        .map(|e| {
-            if e.is_dir {
-                format!("{}/", e.name)
-            } else {
-                e.name
-            }
-        })
-        .collect())
+    let mut out = Listing::default();
+    for e in read_dir_sorted(&abs)? {
+        if is_read_restricted(&e.name) {
+            out.skipped += 1;
+        } else if e.is_dir {
+            out.entries.push(format!("{}/", e.name));
+        } else {
+            out.entries.push(e.name);
+        }
+    }
+    Ok(out)
 }
 
 /// base 아래 파일 전부(base 기준 상대경로), 깊이 우선. 심링크는 나열하지 않는다.
 /// `LIST_ALL_MAX` 에서 조용히 끊긴다(잘렸다는 표시가 없다 — TS 그대로). 재귀 대신 명시적 스택을 쓴다.
-pub fn list_all(base: &str) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
+pub fn list_all(base: &str) -> Result<Listing, String> {
+    let mut out = Listing::default();
     let mut stack = vec![(base.to_owned(), read_dir_sorted(base)?.into_iter())];
     while let Some((dir, entries)) = stack.last_mut() {
         let Some(e) = entries.next() else {
@@ -153,14 +161,18 @@ pub fn list_all(base: &str) -> Result<Vec<String>, String> {
         if e.is_symlink {
             continue;
         }
+        if is_read_restricted(&e.name) {
+            out.skipped += 1;
+            continue;
+        }
         let p = node_path::join(&[dir.as_str(), &e.name]);
         if e.is_dir {
             let children = read_dir_sorted(&p)?.into_iter();
             stack.push((p, children));
         } else {
-            out.push(node_path::relative(base, &p));
+            out.entries.push(node_path::relative(base, &p));
         }
-        if out.len() >= LIST_ALL_MAX {
+        if out.entries.len() >= LIST_ALL_MAX {
             break;
         }
     }
@@ -240,12 +252,15 @@ mod tests {
         for f in ["c.txt", "B.txt", "a/z/2", "a/c/1", "a/0", "b/9"] {
             std::fs::write(format!("{}/{f}", t.0), b"").unwrap();
         }
-        assert_eq!(list(&t.0, None).unwrap(), ["B.txt", "a/", "b/", "c.txt"]);
+        assert_eq!(
+            list(&t.0, None).unwrap().entries,
+            ["B.txt", "a/", "b/", "c.txt"]
+        );
         // listAll 은 OS 구분자다 — TS `core.ts` 의 walk 가 `path.relative` 를 그대로 낸다(Windows 는 `a\0`). `/` 로 바꾸는 것은
         // folders·code_nav 뿐이다.
         let sep = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
         assert_eq!(
-            list_all(&t.0).unwrap(),
+            list_all(&t.0).unwrap().entries,
             ["B.txt", "a/0", "a/c/1", "a/z/2", "b/9", "c.txt"].map(sep)
         );
     }
@@ -265,7 +280,7 @@ mod tests {
         for i in 0..1001 {
             std::fs::write(format!("{}/f{i:04}", t2.0), b"").unwrap();
         }
-        let all = list_all(&t2.0).unwrap();
+        let all = list_all(&t2.0).unwrap().entries;
         assert_eq!(
             (all.len(), all.last().map(String::as_str)),
             (1000, Some("f0999"))

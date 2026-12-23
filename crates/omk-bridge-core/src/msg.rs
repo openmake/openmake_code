@@ -352,6 +352,9 @@ impl BridgeResult {
             Some(ToolOutput::TestRunner(t)) => {
                 o.insert("testRunner".to_owned(), Value::from(*t));
             }
+            Some(ToolOutput::Skipped(n)) => {
+                o.insert("skipped".to_owned(), Value::from(*n));
+            }
         }
         if let Some(u) = self.user_control {
             o.insert("userControl".to_owned(), Value::Bool(u));

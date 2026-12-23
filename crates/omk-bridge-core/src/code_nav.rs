@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use crate::constants::{
     CODE_NAV_EXCLUDED_DIRS, CODE_NAV_EXCLUDED_FILES, CODE_NAV_LINE_MAX_CHARS,
     CODE_NAV_MAX_FILE_BYTES, CODE_NAV_MAX_FILES, CODE_NAV_MAX_MATCHES, CODE_NAV_MAX_PER_FILE,
-    CODE_NAV_PATTERN_MAX_CHARS,
+    CODE_NAV_PATTERN_MAX_CHARS, SECRET_TEMPLATE_NAMES,
 };
 use crate::fs_kinds::read_dir_sorted;
 use crate::glob::Glob;
@@ -38,6 +38,11 @@ static SECRET_GLOBS: LazyLock<Vec<Glob>> = LazyLock::new(|| {
 /// 자격증명 파일인지 — 이름(basename)만 본다. 대소문자는 ASCII 만 무시한다(TS `new RegExp(…, 'i')` 와 같다 — 표가 ASCII 뿐이다).
 pub fn is_secret_file(name: &str) -> bool {
     SECRET_GLOBS.iter().any(|g| g.is_match_ascii_icase(name))
+}
+
+/// 내용을 서버로 보내지 않는 파일 이름인가(read·list·diff) — 자격증명 이름이되 본보기 파일은 뺀다.
+pub fn is_read_restricted(name: &str) -> bool {
+    is_secret_file(name) && !SECRET_TEMPLATE_NAMES.contains(&name.to_lowercase().as_str())
 }
 
 /// 훑기 결과 — base 기준 상대경로(UTF-16 순 정렬)·잘림·민감 정책으로 건너뛴 수.

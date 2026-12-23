@@ -16,6 +16,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 
+use crate::code_nav::is_read_restricted;
+use crate::constants::SECRET_READ_DENIED_PREFIX;
 use crate::file_id::{FileId, Seen, fstat, lstat};
 use crate::fs_kinds::{mkdir_recursive, no_nul, unlink};
 use crate::git_trust::{GitGuard, assert_git_path_allowed};
@@ -110,7 +112,8 @@ fn verify_opened(
 }
 
 /// 파일 내용(UTF-8 — 깨진 바이트는 U+FFFD, Node `readFile(p, 'utf8')` 와 같은 개수). 크기 상한은 없다(TS 와 같다).
-/// 읽기 단계의 실패 문구에는 요청 경로를 붙인다(TS `withReadPath`).
+/// 읽기 단계의 실패 문구에는 요청 경로를 붙인다(TS `withReadPath`). 자격증명 이름이면 거절한다 — 요청한 이름과 심링크를 푼 이름 둘 다
+/// 본다(폴더는 뺀다 — 종전의 폴더 읽기 실패로 끝난다).
 pub(crate) fn read_scoped(base: &str, rel: Option<&str>) -> Result<String, String> {
     read_with(base, rel, &|_| {})
 }
@@ -119,6 +122,12 @@ fn read_with(base: &str, rel: Option<&str>, hook: Hook<'_>) -> Result<String, St
     let abs = safe_from(base, rel)?;
     let real = real_in_scope(base, &abs, rel)?;
     no_nul(&real)?;
+    let secret = [&abs, &real]
+        .iter()
+        .any(|p| is_read_restricted(&basename(p)));
+    if secret && !std::fs::metadata(&real).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{SECRET_READ_DENIED_PREFIX}{}", rel_text(rel)));
+    }
     hook(Step::Open);
     let mut f = options()
         .read(true)
