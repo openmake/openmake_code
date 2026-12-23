@@ -2519,6 +2519,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "omk-mcp"
+version = "0.8.3"
+dependencies = [
+ "base64 0.23.1",
+ "close_fds",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "omk-bridge-conn",
+ "omk-bridge-core",
+ "rustix",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
