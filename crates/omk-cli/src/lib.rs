@@ -11,6 +11,7 @@ mod args;
 mod ask_human;
 mod bridge;
 mod browser_owner;
+mod change_confirm;
 mod config;
 mod confirm;
 mod context;
@@ -82,8 +83,8 @@ async fn dispatch(cmd: Command) -> Result<u8, Stop> {
         Command::Agent {
             question,
             dir,
-            model,
-        } => agent::agent(&ctx, &question, &dir, model).await,
+            opts,
+        } => agent::agent(&ctx, &tty, &question, &dir, opts).await,
         Command::Connect(dirs) => run::connect(&ctx, &tty, &dirs).await,
         Command::Tasks { all, dir } => tasks::tasks(&ctx, all, &dir).await,
         Command::Show { task, steps, diff } => show::show(&ctx, &task, steps, diff).await,

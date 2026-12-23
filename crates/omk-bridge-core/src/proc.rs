@@ -10,6 +10,7 @@
 //! Windows: 프로세스 그룹이 없다 — 같은 때(직접 자식을 아직 거두지 않았을 때) `%SystemRoot%\System32\taskkill.exe /T /F /PID`
 //! 로 자식과 그 자손 트리를 끝낸다(`unsafe`(Job Object)도 새 크레이트도 쓰지 않는다). 자식이 이미 끝나 부모를 잃은 손자는
 //! 트리에서 찾지 못한다 — Unix 의 그룹 kill 과 달리 잡히지 않는다.
+//! 기다리던 쪽이 [`run`] 을 도중에 버려도 같다 — 직접 자식을 거두기 전이면 그룹(트리)째 끝낸다.
 //! 시간 초과 때 직접 자식이 이미 끝나 있었으면 그 종료 코드를 [`ProcEnd::TimedOut`] 에 싣는다 — `execFile` 은 그것을
 //! 결과로 내고 `execFileSync` 는 실패로 던지므로, 판정(종료 코드를 무엇으로 볼지)은 부르는 자리가 한다.
 //! tokio 런타임(시간 + I/O)이 켜져 있어야 한다.
@@ -76,7 +77,7 @@ pub struct ProcOutput {
 /// 신호를 보낸 뒤 직접 자식이 끝나기를 기다리는 상한 — 끝낼 수 없는 상태(막힌 볼륨의 D 상태)여도 답은 나간다.
 const REAP_WAIT: Duration = Duration::from_secs(1);
 /// 그룹째 끝낼 때 띄우는 것 — `unsafe`(`killpg`)도 새 크레이트도 쓰지 않는다. 인자 꼴 `-KILL -- -<pgid>` 는 macOS·Linux 같다.
-#[cfg(unix)]
+#[cfg(not(windows))]
 const KILL_BIN: &str = "/bin/kill";
 const CHUNK: usize = 16 * 1024;
 
@@ -225,6 +226,8 @@ pub async fn run(spec: ProcSpec) -> ProcOutput {
             };
         }
     };
+    // `child` 뒤에 둔다 — 먼저 버려지므로 그때 직접 자식은 아직 거두지 않은 것이다.
+    let mut group = GroupOnDrop(child.id());
     // 자식이 끝날 때까지 쥔다 — 쓰지 않는다.
     let held_stdin = child.stdin.take();
     let mut out = Pipe::new(child.stdout.take());
@@ -242,6 +245,7 @@ pub async fn run(spec: ProcSpec) -> ProcOutput {
                 && let Poll::Ready(s) = wait.as_mut().poll(cx)
             {
                 status = Some(s);
+                group.0 = None;
             }
             if out.reader.is_none()
                 && err.reader.is_none()
@@ -272,11 +276,34 @@ pub async fn run(spec: ProcSpec) -> ProcOutput {
             }
         }
     };
+    group.0 = None;
     drop(held_stdin);
     ProcOutput {
         stdout: out.text(max),
         stderr: err.text(max),
         end,
+    }
+}
+
+/// 기다리던 쪽이 [`run`] 을 도중에 버렸을 때(Ctrl+C·런타임 종료) 그룹째 끝낸다 — `kill_on_drop` 은 직접 자식만 끝내 손자가 남았다.
+/// 직접 자식을 거뒀으면 `None` 으로 바꿔 둔다(거둔 pid 는 다시 쓰일 수 있다). 버리는 자리는 기다릴 수 없어 동기로 띄운다.
+struct GroupOnDrop(Option<u32>);
+
+impl Drop for GroupOnDrop {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            let mut cmd = kill_command(id);
+            let child = {
+                let _held = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(hook) = SPAWN_HOOK.get() {
+                    hook(&mut cmd);
+                }
+                cmd.spawn()
+            };
+            if let Ok(mut k) = child {
+                let _ = k.wait();
+            }
+        }
     }
 }
 
@@ -296,25 +323,17 @@ fn push_args(cmd: &mut tokio::process::Command, args: &[String], _verbatim: bool
     cmd.args(args);
 }
 
-/// 그룹 `pgid` 전체에 SIGKILL. 띄우지 못하거나 실패해도 부르는 자리의 `start_kill` 이 이어진다.
-#[cfg(unix)]
-async fn kill_group(pgid: u32) {
-    let mut cmd = tokio::process::Command::new(KILL_BIN);
-    cmd.args(["-KILL", "--", &format!("-{pgid}")])
-        .env_clear()
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Ok(mut k) = spawn(&mut cmd) {
-        let _ = tokio::time::timeout(REAP_WAIT, k.wait()).await;
-    }
+/// 그룹 `pgid` 전체에 SIGKILL 을 보내는 명령.
+#[cfg(not(windows))]
+fn kill_command(pgid: u32) -> std::process::Command {
+    let mut cmd = std::process::Command::new(KILL_BIN);
+    cmd.args(["-KILL", "--", &format!("-{pgid}")]).env_clear();
+    quiet(cmd)
 }
 
-/// 자식 `pid` 와 그 자손 트리를 강제로 끝낸다(`taskkill /T /F`). 띄우지 못하거나 실패해도 부르는 자리의 `start_kill` 이
-/// 이어진다. 환경은 `SystemRoot` 하나만 남긴다.
+/// 자식 `pid` 와 그 자손 트리를 강제로 끝내는 명령(`taskkill /T /F`). 환경은 `SystemRoot` 하나만 남긴다.
 #[cfg(windows)]
-async fn kill_group(pid: u32) {
+fn kill_command(pid: u32) -> std::process::Command {
     let root = std::env::var("SystemRoot")
         .ok()
         .filter(|s| !s.is_empty())
@@ -322,21 +341,28 @@ async fn kill_group(pid: u32) {
     let bin = std::path::Path::new(&root)
         .join("System32")
         .join("taskkill.exe");
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = std::process::Command::new(bin);
     cmd.args(["/T", "/F", "/PID", &pid.to_string()])
         .env_clear()
-        .env("SystemRoot", &root)
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
+        .env("SystemRoot", &root);
+    quiet(cmd)
+}
+
+fn quiet(mut cmd: std::process::Command) -> std::process::Command {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    cmd
+}
+
+/// 자식을 그룹(Windows 는 트리)째 끝낸다. 띄우지 못하거나 실패해도 부르는 자리의 `start_kill` 이 이어진다.
+async fn kill_group(id: u32) {
+    let mut cmd = tokio::process::Command::from(kill_command(id));
+    cmd.kill_on_drop(true);
     if let Ok(mut k) = spawn(&mut cmd) {
         let _ = tokio::time::timeout(REAP_WAIT, k.wait()).await;
     }
 }
-
-#[cfg(not(any(unix, windows)))]
-async fn kill_group(_pgid: u32) {}
 
 #[cfg(test)]
 mod tests {

@@ -1,17 +1,43 @@
 # omk-agent
 
-이 PC 에서 도는 에이전트 루프(실험, 1단계). 모델은 openmake_llm 의 OpenAI 호환 엔드포인트로 부르고, 도구는 읽기 전용 `read`·`code_nav` 둘뿐이다.
+이 PC 에서 도는 코딩 에이전트 루프(실험, 2단계). 모델은 openmake_llm 의 OpenAI 호환 엔드포인트로 부르고, 도구는 모두 `BridgeCore` 를 거친다.
 쓰는 곳은 `openmake-code agent` 하나다(`crates/omk-cli/README.md`).
 
 | 파일 | 하는 일 |
 |---|---|
 | `chat.rs`·`sse.rs` | 요청·응답 꼴, 스트리밍 조각 합치기. HTTP·키는 `omk-api` 의 `OpenAiClient` |
-| `tools.rs` | 도구 정의, 인자 거르기, 자격증명 경로 거절, `BridgeCore` 호출 |
-| `run.rs` | 루프와 상한 |
+| `spec.rs` | 도구 정의 표와 인자 검사 |
+| `paths.rs` | 폴더 스코프와 자격증명 경로 거절(받은 이름과 심링크를 푼 이름 둘 다) |
+| `change.rs`·`diff.rs` | `write`·`edit`·`delete` — 바뀔 것을 만들어 묻고, 물은 그대로일 때만 쓴다 |
+| `tools.rs` | `BridgeCore` 호출, 결과를 글로 바꾸고 자르기 |
+| `run.rs`·`prompt.md` | 루프와 상한, 시스템 프롬프트 |
 
-서버에 맞춘 점:
+## 도구
+
+| 이름 | 코어의 kind | 확인 |
+|---|---|---|
+| `read`·`list`·`code_nav`·`test_detect` | `read`·`list`·`code_nav`·`test_runner` | 없음(`test_detect` 는 코어가 정한다) |
+| `diagnostics` | `lsp_diagnostics` | 코어가 정한다 — 샌드박스가 꺼진 곳에서만 묻는다 |
+| `write`·`edit`·`delete` | `write`·`delete` | `ChangePolicy`(묻기·허용·거절) |
+| `exec` | `exec` | 코어의 3단 방어: 차단 목록 → 확인 → macOS 샌드박스 |
+
+- 브라우저와 worktree 는 내지 않는다.
+- 자격증명 이름의 파일, `.openmake`, `.git`(하위 폴더의 것도)은 읽지도 바꾸지도 않는다. `exec` 는 이 규칙 밖이다 — 사용자가 명령을 보고 정한다.
+- `edit` 는 `old` 가 정확히 한 곳일 때만 바꾼다(겹치는 자리도 센다). 0곳·여러 곳이면 까닭을 모델에 돌려준다. `replace_all` 이면 모두 바꾼다.
+- UTF-8 글이 아닌 파일은 덮어쓰지도 않는다. 폴더는 지우지 않는다.
+- 묻는 동안 파일이 바뀌었으면 쓰지 않는다.
+- 필수 인자가 없거나 JSON 이 깨진 호출, `finish_reason` 이 `length` 인 턴의 호출은 실행하지 않고 그렇게 돌려준다. 서버는 길이 상한에 잘린 인자를
+  `{}` 로 바꾸고 `finish_reason` 은 `tool_calls` 로 준다.
+
+## 루프
+
+- 결과 하나는 64KB 까지. 명령 출력은 표준 출력·오류마다 32KB 이고 가운데를 뺀다. 뺀 것은 결과에 적는다. 결과에 섞인 API 키는 가린다.
+- 한 턴의 도구 호출은 8개까지. 같은 도구를 같은 인자로 불러 잇달아 3번 실패하면 멈춘다(거절과 0 이 아닌 종료 코드도 실패다).
+- `run` 을 도중에 버리면 모델 호출은 끊기고 실행 중인 명령은 프로세스 그룹째 끝난다(`omk-bridge-core` 의 `proc::run`).
+
+## 서버에 맞춘 점
 
 - `X-OpenMake-Raw: 1` 로 부른다. 기본 모드는 서버의 시스템 프롬프트를 앞에 붙이고, 도구 결과의 `tool_call_id` 를 버리고, 마지막 메시지를
   `user` 로 바꿔 보내고, 대화를 서버 세션에 쌓는다 — 루프를 여기서 도는 것과 맞지 않는다.
 - 스트리밍의 `tool_calls` 는 `index` 없이 한 조각에 모두 온다. OpenAI 처럼 `index` 로 나눠 와도 합친다.
-- 도구 인자 정의는 `type`·`description`·`enum` 만 모델에 닿는다(중첩은 서버가 지운다).
+- 도구 인자 정의는 `type`·`description`·`enum` 만 모델에 닿는다(중첩은 서버가 지운다). 그래서 `diagnostics` 는 파일을 하나씩 받는다.

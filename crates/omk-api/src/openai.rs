@@ -81,6 +81,11 @@ impl OpenAiClient {
         ApiError::ApiFailure(self.server_error(200, body))
     }
 
+    /// 글에 든 API 키를 가린다 — 이 PC 의 명령 출력에 키가 섞여도 모델·화면으로 나가지 않게.
+    pub fn redact(&self, text: &str) -> String {
+        self.key.redact(text)
+    }
+
     fn server_error(&self, status: u16, body: &Value) -> ServerError {
         let text = |k: &str| body["error"][k].as_str().map(|s| self.key.redact(s));
         ServerError::new(status, text("code"), text("message"))

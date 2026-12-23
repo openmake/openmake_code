@@ -1,0 +1,238 @@
+//! 파일 변경(`write`·`edit`·`delete`) — 무엇이 바뀌는지 만들어 묻고, 물은 그대로일 때만 코어에 넘긴다.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::diff::{DiffLine, diff, stat};
+use crate::paths::{Spot, locate_file};
+use crate::spec::{DELETE, EDIT, text};
+use crate::tools::Tools;
+use serde_json::{Map, Value, json};
+
+/// 사용자에게 보일 변경 하나. 글은 모두 믿지 않는 입력이다 — 찍는 쪽이 보이는 꼴로 바꾼다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// 폴더 기준 경로.
+    pub path: String,
+    /// 심링크라 실제로는 다른 파일이 바뀔 때 그 경로.
+    pub real: Option<String>,
+    pub what: ChangeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// 새 파일의 내용.
+    New(String),
+    Edit(Vec<DiffLine>),
+    /// 지울 파일의 크기(bytes).
+    Delete(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeAnswer {
+    Yes,
+    /// 이 세션 동안 파일 변경 모두.
+    All,
+    No,
+}
+
+pub type ChangeConfirm =
+    Box<dyn Fn(Change) -> Pin<Box<dyn Future<Output = ChangeAnswer> + Send>> + Send + Sync>;
+
+/// 파일 변경을 어떻게 허용할지.
+pub enum ChangePolicy {
+    Ask(ChangeConfirm),
+    /// 묻지 않고 한다.
+    Allow,
+    /// 물을 수 없어 모두 거절한다 — 모델에 돌려줄 까닭.
+    Refuse(String),
+}
+
+pub(crate) struct Changes {
+    policy: ChangePolicy,
+    all: AtomicBool,
+}
+
+impl Changes {
+    pub(crate) fn new(policy: ChangePolicy) -> Changes {
+        Changes {
+            policy,
+            all: AtomicBool::new(false),
+        }
+    }
+
+    async fn approve(&self, change: Change) -> Result<(), String> {
+        let ask = match &self.policy {
+            ChangePolicy::Allow => return Ok(()),
+            ChangePolicy::Refuse(why) => return Err(why.clone()),
+            ChangePolicy::Ask(_) if self.all.load(Ordering::SeqCst) => return Ok(()),
+            ChangePolicy::Ask(ask) => ask,
+        };
+        match ask(change).await {
+            ChangeAnswer::Yes => Ok(()),
+            ChangeAnswer::All => {
+                self.all.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            ChangeAnswer::No => Err("사용자가 파일 변경을 거절했습니다".to_owned()),
+        }
+    }
+}
+
+/// `old` 가 나오는 자리의 수 — 겹치는 것도 센다("aaa" 의 "aa" 는 둘이라 어느 쪽인지 알 수 없다).
+fn places(content: &str, old: &str) -> usize {
+    let step = old.chars().next().map_or(1, char::len_utf8);
+    let (mut n, mut from) = (0, 0);
+    while let Some(i) = content[from..].find(old) {
+        n += 1;
+        from += i + step;
+    }
+    n
+}
+
+fn edited(content: &str, args: &Map<String, Value>) -> Result<String, String> {
+    let (old, new) = (text(args, "old"), text(args, "new"));
+    if old == new {
+        return Err("old 와 new 가 같습니다 — 바뀌는 것이 없습니다".to_owned());
+    }
+    let all = args.get("replace_all") == Some(&Value::Bool(true));
+    match places(content, old) {
+        0 => {
+            let crlf = if content.contains("\r\n") && !old.contains('\r') && old.contains('\n') {
+                "(이 파일의 줄바꿈은 \\r\\n 입니다) "
+            } else {
+                ""
+            };
+            Err(format!(
+                "old 를 파일에서 찾지 못했습니다 {crlf}— 파일을 다시 읽고 공백까지 똑같이 옮기세요"
+            ))
+        }
+        n if n > 1 && !all => Err(format!(
+            "old 가 {n}곳에 있습니다 — 앞뒤 줄을 더 넣어 한 곳만 맞게 하거나 replace_all 을 쓰세요"
+        )),
+        _ => Ok(content.replace(old, new)),
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let at = |i: usize| usize::from(c.get(i).copied().unwrap_or(0));
+        let n = at(0) << 16 | at(1) << 8 | at(2);
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                char::from(ABC[(n >> (18 - 6 * i)) & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+impl Tools {
+    async fn file(&self, path: &str) -> Result<Spot, String> {
+        let path = path.to_owned();
+        self.on_disk(move |root| locate_file(root, &path)).await
+    }
+
+    /// 있는 파일의 내용. 글이 아니면 거절한다 — 깨진 바이트가 바뀐 채 다시 쓰인다.
+    async fn content(&self, spot: &Spot) -> Result<Option<String>, String> {
+        if spot.len.is_none() {
+            return Ok(None);
+        }
+        let r = self
+            .send(&json!({"kind": "read", "path": spot.rel}))
+            .await?;
+        let content = r.content.unwrap_or_default();
+        if content.contains(['\u{fffd}', '\0']) {
+            return Err("UTF-8 글 파일이 아니라 고치지 않습니다".to_owned());
+        }
+        Ok(Some(content))
+    }
+
+    /// 한 일을 한 줄로 돌려준다.
+    pub(crate) async fn change(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+    ) -> Result<String, String> {
+        if let ChangePolicy::Refuse(why) = &self.changes.policy {
+            return Err(why.clone());
+        }
+        let spot = self.file(text(args, "path")).await?;
+        let missing = || format!("파일이 없습니다: {}", spot.rel);
+        let (before, after) = if name == DELETE {
+            (None, None)
+        } else {
+            let before = self.content(&spot).await?;
+            let after = match &before {
+                _ if name != EDIT => text(args, "content").to_owned(),
+                Some(content) => edited(content, args)?,
+                None => return Err(missing()),
+            };
+            (before, Some(after))
+        };
+        let (what, done) = match (&before, &after) {
+            (_, None) => {
+                let len = spot.len.ok_or_else(missing)?;
+                (ChangeKind::Delete(len), "지웠습니다".to_owned())
+            }
+            (None, Some(new)) => (
+                ChangeKind::New(new.clone()),
+                format!("새로 만들었습니다({} bytes)", new.len()),
+            ),
+            (Some(old), Some(new)) if old == new => {
+                return Ok(format!("이미 같은 내용입니다: {}", spot.rel));
+            }
+            (Some(old), Some(new)) => {
+                let lines = diff(old, new);
+                let done = format!("고쳤습니다({})", stat(&lines));
+                (ChangeKind::Edit(lines), done)
+            }
+        };
+        self.changes
+            .approve(Change {
+                path: spot.rel.clone(),
+                real: spot.real.clone(),
+                what,
+            })
+            .await?;
+        // 묻는 동안 파일이 바뀌었으면 본 것과 다른 것을 쓰게 된다.
+        let now = self.file(&spot.rel).await?;
+        if now != spot || (after.is_some() && self.content(&now).await? != before) {
+            return Err("확인하는 동안 파일이 바뀌어 그만두었습니다 — 다시 읽고 하세요".to_owned());
+        }
+        let req = match &after {
+            Some(new) => {
+                json!({"kind": "write", "path": spot.rel, "contentB64": base64(new.as_bytes())})
+            }
+            None => json!({"kind": "delete", "path": spot.rel}),
+        };
+        self.send(&req).await?;
+        Ok(format!("{done}: {}", spot.rel))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{base64, places};
+
+    #[test]
+    fn overlapping_places_are_counted() {
+        assert_eq!(places("aaa", "aa"), 2);
+        assert_eq!(places("가나가나", "가나"), 2);
+        assert_eq!(places("가", "나"), 0);
+    }
+
+    #[test]
+    fn base64_is_read_back_by_the_core() {
+        for s in ["", "a", "ab", "abc", "가나\r\n\t😀"] {
+            let back = omk_bridge_core::base64_lenient::decode(&base64(s.as_bytes()));
+            assert_eq!(back, s.as_bytes());
+        }
+        assert_eq!(base64(b"ab"), "YWI=");
+    }
+}

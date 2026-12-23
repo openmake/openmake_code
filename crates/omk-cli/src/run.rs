@@ -314,7 +314,7 @@ async fn guarded(
 
 /// 종료 신호를 기다려 셸이 보는 종료 코드(128+신호)를 돌려준다.
 #[cfg(unix)]
-async fn interrupted() -> u8 {
+pub(crate) async fn interrupted() -> u8 {
     use tokio::signal::unix::{SignalKind, signal};
     async fn on(kind: SignalKind, code: u8) -> u8 {
         match signal(kind) {
@@ -333,7 +333,7 @@ async fn interrupted() -> u8 {
 }
 
 #[cfg(windows)]
-async fn interrupted() -> u8 {
+pub(crate) async fn interrupted() -> u8 {
     match tokio::signal::ctrl_c().await {
         Ok(()) => SIGINT_EXIT,
         Err(_) => std::future::pending().await,

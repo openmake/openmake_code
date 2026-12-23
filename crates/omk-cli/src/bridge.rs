@@ -64,7 +64,7 @@ impl CliBridge {
             env_snapshot(),
         );
         // 일괄 승인은 exec 샌드박스가 켜졌을 때만 — Windows 는 매번 확인한다(코어도 같은 값으로 거른다).
-        let bulk = host.sandbox_enabled;
+        let bulk = host.sandbox_enabled.then_some("이 작업");
         let tty = Arc::clone(tty);
         let ask: ConfirmFn = Box::new(move |req| {
             let tty = Arc::clone(&tty);

@@ -144,6 +144,11 @@ impl ChatClient {
         ChatClient { http }
     }
 
+    /// 글에 든 API 키를 가린다.
+    pub(crate) fn redact(&self, text: &str) -> String {
+        self.http.redact(text)
+    }
+
     /// 쓸 수 있는 모델 — 서버가 준 순서.
     pub async fn models(&self) -> Result<Vec<Model>, ApiError> {
         let v = self.http.models().await?.json().await?;

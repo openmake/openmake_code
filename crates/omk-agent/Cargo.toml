@@ -1,6 +1,6 @@
 [package]
 name = "omk-agent"
-description = "로컬 에이전트 루프 — openmake_llm 의 OpenAI 호환 엔드포인트로 모델을 부르고 읽기 전용 도구를 이 PC 에서 돌린다(실험)"
+description = "로컬 에이전트 루프 — openmake_llm 의 OpenAI 호환 엔드포인트로 모델을 부르고 파일·셸 도구를 이 PC 에서 돌린다(실험)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

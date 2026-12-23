@@ -196,7 +196,7 @@ Node 와 다른 점·그대로 옮긴 점은 `crates/omk-helper/README.md`. 앱 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+CI=true cargo test --locked   # CI=true: 실제 Chrome 을 띄우는 시험을 건너뛴다
 cargo deny check advisories licenses   # cargo-deny 필요(CI 는 버전 고정 설치)
 ```
 

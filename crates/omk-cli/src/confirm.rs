@@ -24,18 +24,17 @@ fn command(shown: &str, lines: usize) -> String {
     )
 }
 
-/// 선택지 줄과 일괄 승인(a) 여부. a 는 작업이 있고 코어가 받을 때(`bulk` — exec 샌드박스가 켜진 macOS)만 안내한다. 받지 않는 환경
+/// 선택지 줄과 일괄 승인(a) 여부. `bulk` 는 일괄 승인이 미치는 범위의 이름(`이 작업`·`이 세션`)이고, 받지 않으면 `None` 이다. a 는 작업이 있고 코어가 받을 때(`bulk` — exec 샌드박스가 켜진 macOS)만 안내한다. 받지 않는 환경
 /// (Windows·Linux·`OMK_BRIDGE_SANDBOX=0`)에서는 매번 확인한다.
-fn choices(task: Option<&str>, cut: bool, bulk: bool) -> (String, bool) {
-    let allow_all = bulk && task.is_some_and(|t| !t.is_empty());
-    let line = if allow_all {
-        "y=실행 / a=이 작업 동안 모두 / n=거부"
-    } else {
-        "y=실행 / n=거부"
+fn choices(task: Option<&str>, cut: bool, bulk: Option<&str>) -> (String, bool) {
+    let all = bulk.filter(|_| task.is_some_and(|t| !t.is_empty()));
+    let line = match all {
+        Some(span) => format!("y=실행 / a={span} 동안 모두 / n=거부"),
+        None => "y=실행 / n=거부".to_owned(),
     };
     (
         format!("{line}{}", if cut { " / v=전체 보기" } else { "" }),
-        allow_all,
+        all.is_some(),
     )
 }
 
@@ -48,7 +47,7 @@ fn answer(ans: &str, allow_all: bool) -> ConfirmAnswer {
     }
 }
 
-pub(crate) async fn ask(tty: &Tty, req: ConfirmRequest, bulk: bool) -> ConfirmAnswer {
+pub(crate) async fn ask(tty: &Tty, req: ConfirmRequest, bulk: Option<&str>) -> ConfirmAnswer {
     if !tty::interactive() {
         return ConfirmAnswer::No;
     }
@@ -72,7 +71,11 @@ pub(crate) fn abandoned(error: &str) {
     out::say(&format!("  \x1b[33m{error}\x1b[0m"));
 }
 
-async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> ConfirmAnswer {
+async fn ask_on(
+    term: &mut impl Terminal,
+    req: &ConfirmRequest,
+    bulk: Option<&str>,
+) -> ConfirmAnswer {
     // 긴 명령은 앞부분만 보이되 잘렸음을 알리고, 전문을 본 뒤 정하게 한다 — 뒤쪽을 못 본 채 허용하지 않게.
     let len = len16(&req.command);
     let cut = len > PREVIEW_CHARS;
@@ -139,14 +142,18 @@ mod tests {
     #[test]
     fn bulk_choice_needs_a_task_and_a_sandbox() {
         assert_eq!(
-            choices(Some("t"), false, true),
+            choices(Some("t"), false, Some("이 작업")),
             ("y=실행 / a=이 작업 동안 모두 / n=거부".into(), true)
         );
-        for (task, bulk) in [(Some("t"), false), (None, true), (Some(""), true)] {
+        for (task, bulk) in [
+            (Some("t"), None),
+            (None, Some("이 작업")),
+            (Some(""), Some("이 작업")),
+        ] {
             assert_eq!(
                 choices(task, true, bulk),
                 ("y=실행 / n=거부 / v=전체 보기".into(), false),
-                "{task:?} {bulk}"
+                "{task:?} {bulk:?}"
             );
         }
     }
@@ -165,7 +172,7 @@ mod tests {
     fn long_command_is_cut_and_v_shows_it_all() {
         let long = format!("echo {}", "가".repeat(900));
         let mut t = FakeTerm::new(&["V", "Y"]);
-        let got = run(ask_on(&mut t, &req(&long, Some("t")), true));
+        let got = run(ask_on(&mut t, &req(&long, Some("t")), Some("이 작업")));
         assert!(matches!(got, ConfirmAnswer::Yes));
         assert!(
             t.said[0].contains("… 전체 905자 중 800자만 표시 (v=전체 보기)"),
@@ -198,7 +205,7 @@ mod tests {
     /// 확인 창에 찍힌 글.
     fn shown(command: &str, inputs: &[&str]) -> Vec<String> {
         let mut t = FakeTerm::new(inputs);
-        run(ask_on(&mut t, &req(command, None), true));
+        run(ask_on(&mut t, &req(command, None), Some("이 작업")));
         t.said
     }
 
@@ -245,7 +252,7 @@ mod tests {
         let mut t = FakeTerm::new(&["n"]);
         let mut r = req("rm a", None);
         r.base = "/w)\n  ls\x1b[8m".into();
-        run(ask_on(&mut t, &r, false));
+        run(ask_on(&mut t, &r, None));
         assert!(
             t.said[0].ends_with("(폴더: /w)\\n  ls\\x1b[8m)\n  rm a"),
             "{}",
@@ -256,7 +263,7 @@ mod tests {
     #[test]
     fn end_of_input_refuses() {
         let mut t = FakeTerm::new(&[]);
-        let got = run(ask_on(&mut t, &req("ls", None), true));
+        let got = run(ask_on(&mut t, &req("ls", None), Some("이 작업")));
         assert!(matches!(got, ConfirmAnswer::No));
         assert_eq!(
             t.said,

@@ -313,3 +313,32 @@ fn reaped_child_leaves_background_alone() {
         assert!(still, "{cmd}: 배경 프로세스 {pid} 가 끝났다");
     }
 }
+
+/// 기다리던 쪽이 도중에 버려도(Ctrl+C) 손자까지 끝난다. 끝난 명령이 일부러 남긴 프로세스는 그대로 둔다.
+#[test]
+fn dropping_the_run_ends_the_whole_group() {
+    let t = TmpDir::new();
+    let alive = |pid: &str| {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    for (after, stays) in [("wait", false), ("exit 0", true)] {
+        let file = t.join(&stays.to_string());
+        let s = spec(&format!("sleep 20 & echo $! > '{file}'; {after}"));
+        runtime().block_on(async {
+            let _ = tokio::time::timeout(Duration::from_millis(500), run(s)).await;
+        });
+        let pid = std::fs::read_to_string(&file).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(alive(pid.trim()), stays, "{after}");
+        if stays {
+            let _ = std::process::Command::new("/bin/kill")
+                .arg(pid.trim())
+                .status();
+        }
+    }
+}

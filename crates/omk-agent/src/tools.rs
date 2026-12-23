@@ -1,27 +1,23 @@
-//! 읽기 전용 도구 — `read`·`code_nav` 를 [`BridgeCore`] 에 넘긴다. 폴더 스코프·시간 제한은 코어의 것이다.
+//! 도구 — 모두 [`BridgeCore`] 에 넘긴다. 폴더 스코프·`.git` 보호·시간 제한·셸 실행의 3단 방어(차단·확인·샌드박스)는 코어의 것이다.
 //!
-//! 실행 호스트(`with_exec_host`)와 브라우저를 얹지 않은 코어를 쓴다 — 이름 검사가 뚫려도 셸 실행은 코어가 거절한다.
-//! 요청은 허용한 인자만 옮겨 새로 만든다. 모델이 준 JSON 을 그대로 넘기지 않는다(`kind`·`folder` 를 끼워 넣지 못하게).
+//! 요청은 허용한 인자만 옮겨 새로 만든다. 모델이 준 JSON 을 그대로 넘기지 않는다. 브라우저와 worktree 는 내지 않는다.
 
-use std::path::{Component, Path};
 use std::time::Duration;
 
-use omk_bridge_core::code_nav::is_secret_file;
-use omk_bridge_core::constants::SECRET_SUBPATHS;
-use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
+use omk_bridge_core::core::BridgeCore;
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
-use omk_bridge_core::scope::safe_from;
 use serde_json::{Map, Value, json};
 
-/// 모델에 돌려주는 결과 하나의 상한(bytes).
-const RESULT_MAX_BYTES: usize = 64 * 1024;
-/// `read` 가 여는 파일의 상한(bytes) — 코어의 read 는 크기를 보지 않고 다 읽는다.
-const READ_MAX_BYTES: u64 = 8 * 1024 * 1024;
-/// 자격증명 목록 밖에서 더 막는 폴더 — CLI 의 API 키와 git 원격의 토큰이 있다. code_nav 의 훑기도 이 둘을 뺀다.
-const PRIVATE_DIRS: [&str; 2] = [".openmake", ".git"];
+use crate::change::{ChangePolicy, Changes};
+use crate::paths::{locate, locate_file, private_root};
+use crate::spec::{
+    self, CODE_NAV, DELETE, DIAGNOSTICS, EDIT, EXEC, LIST, READ, TEST_DETECT, WRITE, text,
+};
 
-const READ: &str = "read";
-const CODE_NAV: &str = "code_nav";
+/// 모델에 돌려주는 결과 하나의 상한(bytes). 명령 출력은 표준 출력·오류가 반씩 쓴다.
+const RESULT_MAX_BYTES: usize = 64 * 1024;
+/// 코어가 일괄 승인을 묶는 작업 번호 — 이 프로세스의 세션 하나뿐이다.
+const SESSION: &str = "local-agent";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResult {
@@ -30,60 +26,22 @@ pub struct ToolResult {
     pub text: String,
 }
 
-pub struct ReadOnlyTools {
+impl ToolResult {
+    pub(crate) fn failed(text: impl Into<String>) -> ToolResult {
+        ToolResult {
+            ok: false,
+            text: text.into(),
+        }
+    }
+}
+
+pub struct Tools {
     core: BridgeCore,
     check_timeout: Duration,
+    pub(crate) changes: Changes,
 }
 
-fn private_name(name: &str) -> bool {
-    is_secret_file(name) || PRIVATE_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d))
-}
-
-/// 루트 아래 경로가 자격증명 자리를 지나는가.
-fn private_path(rel: &Path) -> bool {
-    let names: Vec<String> = rel
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    names.iter().any(|n| private_name(n))
-        || SECRET_SUBPATHS.iter().any(|s| {
-            let s: Vec<String> = s.split('/').map(str::to_ascii_lowercase).collect();
-            names.windows(s.len()).any(|w| w == s)
-        })
-}
-
-/// 코어에 넘기기 전 검사(동기) — 받은 이름과 심링크를 푼 이름을 둘 다 본다.
-fn check(root: &str, path: Option<&str>, read: bool) -> Result<(), String> {
-    const PRIVATE: &str = "자격증명이 있을 수 있는 경로라 읽지 않습니다";
-    let abs = safe_from(root, path)?;
-    let inside = |p: &Path| p.strip_prefix(root).is_ok_and(|rel| !private_path(rel));
-    if !inside(Path::new(&abs)) {
-        return Err(PRIVATE.to_owned());
-    }
-    // 없는 파일의 문구는 코어가 만든다.
-    let Ok(real) = omk_bridge_core::realpath::native(&abs) else {
-        return Ok(());
-    };
-    if !inside(Path::new(&real)) {
-        return Err(PRIVATE.to_owned());
-    }
-    if read && let Ok(m) = std::fs::metadata(&real) {
-        if !m.is_file() {
-            return Err("파일이 아닙니다 — 폴더는 code_nav 의 files 로 보세요".to_owned());
-        }
-        if m.len() > READ_MAX_BYTES {
-            return Err(format!(
-                "파일이 너무 큽니다({} bytes, 상한 {READ_MAX_BYTES}) — code_nav 의 grep 을 쓰세요",
-                m.len()
-            ));
-        }
-    }
-    Ok(())
-}
-
+/// 앞부분만 남긴다.
 fn cut(mut text: String) -> String {
     if text.len() > RESULT_MAX_BYTES {
         let total = text.len();
@@ -93,6 +51,21 @@ fn cut(mut text: String) -> String {
         ));
     }
     text
+}
+
+/// 가운데를 뺀다 — 명령 출력은 끝에 요약과 오류가 있다.
+fn cut_middle(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let head = text.floor_char_boundary(max / 2);
+    let tail = text.ceil_char_boundary(text.len() - max / 2);
+    format!(
+        "{}\n…(출력이 길어 가운데 {} bytes 를 뺌)…\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..]
+    )
 }
 
 fn nav_text(r: &CodeNavResult) -> String {
@@ -124,113 +97,175 @@ fn nav_text(r: &CodeNavResult) -> String {
     lines.join("\n")
 }
 
-fn result_of(r: BridgeResult) -> ToolResult {
-    let text = if !r.ok {
-        r.error.unwrap_or_else(|| "실패했습니다".to_owned())
-    } else if let Some(ToolOutput::CodeNav(n)) = r.tool.as_deref() {
-        nav_text(n)
-    } else {
-        r.content.unwrap_or_default()
-    };
-    ToolResult {
-        ok: r.ok,
-        text: cut(text),
+fn tool_text(t: &ToolOutput, truncated: bool) -> String {
+    match t {
+        ToolOutput::CodeNav(n) => nav_text(n),
+        ToolOutput::Diagnostics {
+            server_kind: "none",
+            ..
+        } => "진단할 도구가 없습니다 — tsconfig 와 node_modules 의 tsc 가 있는 TS·JS, 또는 .py 파일만 됩니다".to_owned(),
+        ToolOutput::Diagnostics {
+            diagnostics,
+            server_kind,
+        } => {
+            let mut lines: Vec<String> = diagnostics
+                .iter()
+                .map(|d| {
+                    let code = d.code.as_deref().map_or(String::new(), |c| format!(" {c}"));
+                    format!("{}:{}:{} {}{code}: {}", d.path, d.line, d.col, d.severity, d.message)
+                })
+                .collect();
+            if truncated {
+                lines.insert(0, "(상한에 걸려 일부만 나옴)".to_owned());
+            }
+            lines.insert(0, format!("{server_kind}: {}건", diagnostics.len()));
+            lines.join("\n")
+        }
+        ToolOutput::TestRunner("none") => "테스트 러너를 찾지 못했습니다".to_owned(),
+        ToolOutput::TestRunner(name) => format!("테스트 러너: {name}"),
     }
 }
 
-impl ReadOnlyTools {
-    /// `folder` 밖은 읽지 못한다. `fs_timeout_ms` 는 코어의 파일 처리 시간 제한이다.
-    pub fn new(folder: &str, fs_timeout_ms: u64) -> Result<ReadOnlyTools, String> {
-        let core = BridgeCore::new(BridgeCoreOptions {
-            folder: folder.to_owned(),
-            fs_timeout_ms,
-            on_task_end: None,
-        })?;
-        let private_root = Path::new(core.folder_root()).components().any(|c| {
-            PRIVATE_DIRS
-                .iter()
-                .any(|d| c.as_os_str().eq_ignore_ascii_case(d))
-        });
-        if private_root {
+/// 명령 결과 — 종료 코드가 0 이 아니면 실패다.
+fn exec_result(r: &BridgeResult) -> ToolResult {
+    let code = r.exit_code.unwrap_or(1);
+    let mut text = format!("종료 코드: {code}");
+    for (name, out) in [("stdout", &r.stdout), ("stderr", &r.stderr)] {
+        if let Some(out) = out.as_deref().filter(|o| !o.is_empty()) {
+            text.push_str(&format!(
+                "\n--- {name} ---\n{}",
+                cut_middle(out, RESULT_MAX_BYTES / 2)
+            ));
+        }
+    }
+    ToolResult {
+        ok: code == 0,
+        text,
+    }
+}
+
+impl Tools {
+    /// `core` 의 폴더 밖은 다루지 못한다. 셸 실행과 진단은 `core` 에 실행 호스트가 있어야 돈다(없으면 코어가 거절한다). `check_timeout_ms` 는
+    /// 코어에 넘기기 전 경로 검사의 시간 제한이다. 샌드박스 프로파일을 여기서 준비한다.
+    pub async fn new(
+        core: BridgeCore,
+        check_timeout_ms: u64,
+        changes: ChangePolicy,
+    ) -> Result<Tools, String> {
+        if private_root(core.folder_root()) {
             return Err("자격증명이 있을 수 있는 폴더에서는 실행하지 않습니다".to_owned());
         }
-        Ok(ReadOnlyTools {
+        core.prepare().await;
+        Ok(Tools {
             core,
-            check_timeout: Duration::from_millis(fs_timeout_ms),
+            check_timeout: Duration::from_millis(check_timeout_ms),
+            changes: Changes::new(changes),
         })
     }
 
-    /// 모델에 알리는 도구 정의. 서버가 인자마다 `type`·`description`·`enum` 만 남기므로 평평하게 적는다.
+    /// 모델에 알리는 도구 정의.
     pub fn definitions() -> Vec<Value> {
-        let tool = |name: &str, description: &str, properties: Value, required: Value| {
-            json!({"type": "function", "function": {
-                "name": name,
-                "description": description,
-                "parameters": {"type": "object", "properties": properties, "required": required},
-            }})
-        };
-        vec![
-            tool(
-                READ,
-                "Read a text file inside the working folder.",
-                json!({"path": {"type": "string", "description": "File path relative to the working folder"}}),
-                json!(["path"]),
-            ),
-            tool(
-                CODE_NAV,
-                "Search the working folder. op=grep finds lines matching a JavaScript regular expression; op=files lists files with line counts.",
-                json!({
-                    "op": {"type": "string", "enum": ["grep", "files"]},
-                    "path": {"type": "string", "description": "Folder or file to start from, relative to the working folder (default: all)"},
-                    "pattern": {"type": "string", "description": "Regular expression (grep only, required)"},
-                    "glob": {"type": "string", "description": "File name filter such as *.rs (grep only)"},
-                    "ignoreCase": {"type": "boolean", "description": "Case-insensitive match (grep only)"},
-                    "maxResults": {"type": "integer", "description": "Maximum matches (grep only)"},
-                }),
-                json!(["op"]),
-            ),
-        ]
+        spec::definitions()
     }
 
     /// 도구 호출 하나. 실패도 모델에 돌려줄 글이다.
     pub async fn call(&self, name: &str, arguments: &str) -> ToolResult {
-        match self.request(name, arguments).await {
-            Ok(m) => result_of(self.core.handle_exec(&m).await),
-            Err(text) => ToolResult {
-                ok: false,
-                text: cut(text),
-            },
+        let r = match spec::parse(name, arguments) {
+            Ok((name, args)) => self.dispatch(name, &args).await,
+            Err(e) => Err(e),
+        };
+        let r = r.unwrap_or_else(ToolResult::failed);
+        ToolResult {
+            text: cut(r.text),
+            ..r
         }
     }
 
-    async fn request(&self, name: &str, arguments: &str) -> Result<BridgeMsg, String> {
-        let allowed: &[&str] = match name {
-            READ => &["path"],
-            CODE_NAV => &["op", "path", "pattern", "glob", "ignoreCase", "maxResults"],
-            _ => return Err("쓸 수 없는 도구입니다 — read 와 code_nav 만 있습니다".to_owned()),
-        };
-        let args: Map<String, Value> = serde_json::from_str(arguments)
-            .map_err(|_| "도구 인자가 JSON 객체가 아닙니다".to_owned())?;
-        let mut req = json!({ "kind": name });
-        for k in allowed {
-            if let Some(v) = args.get(*k) {
-                req[*k] = v.clone();
+    async fn dispatch(&self, name: &str, args: &Map<String, Value>) -> Result<ToolResult, String> {
+        if [WRITE, EDIT, DELETE].contains(&name) {
+            let text = self.change(name, args).await?;
+            return Ok(ToolResult { ok: true, text });
+        }
+        let path = args.get("path").and_then(Value::as_str).map(str::to_owned);
+        let req = match name {
+            EXEC => json!({"kind": "exec", "command": text(args, "command"), "taskId": SESSION}),
+            READ | DIAGNOSTICS => {
+                let p = path.unwrap_or_default();
+                let spot = self.on_disk(move |root| locate_file(root, &p)).await?;
+                if name == READ {
+                    json!({"kind": "read", "path": spot.rel})
+                } else if spot.len.is_none() {
+                    return Err(format!("파일이 없습니다: {}", spot.rel));
+                } else {
+                    json!({"kind": "lsp_diagnostics", "paths": [spot.rel], "taskId": SESSION})
+                }
             }
+            LIST | TEST_DETECT | CODE_NAV => {
+                let mut req = args.clone();
+                self.on_disk(move |root| locate(root, path.as_deref()))
+                    .await?;
+                let kind = if name == TEST_DETECT {
+                    req.insert("taskId".to_owned(), SESSION.into());
+                    "test_runner"
+                } else {
+                    name
+                };
+                req.insert("kind".to_owned(), kind.into());
+                Value::Object(req)
+            }
+            _ => return Err("쓸 수 없는 도구입니다".to_owned()),
+        };
+        let r = self.send(&req).await?;
+        if name == EXEC {
+            return Ok(exec_result(&r));
         }
-        let m = BridgeMsg::from_json(&req);
-        if let Some(field) = m.invalid_field {
-            return Err(format!("인자 형식이 올바르지 않습니다: {field}"));
+        let text = if let Some(t) = r.tool.as_deref() {
+            tool_text(t, r.truncated == Some(true))
+        } else if let Some(entries) = &r.entries {
+            if entries.is_empty() {
+                "(빈 폴더)".to_owned()
+            } else {
+                entries.join("\n")
+            }
+        } else {
+            r.content.unwrap_or_default()
+        };
+        Ok(ToolResult { ok: true, text })
+    }
+
+    /// 코어에 요청 하나 — 실패는 코어의 문구.
+    pub(crate) async fn send(&self, req: &Value) -> Result<BridgeResult, String> {
+        let r = self.core.handle_exec(&BridgeMsg::from_json(req)).await;
+        if r.ok {
+            Ok(r)
+        } else {
+            Err(r.error.unwrap_or_else(|| "실패했습니다".to_owned()))
         }
-        if name == READ && m.path.is_none() {
-            return Err("path 가 필요합니다".to_owned());
-        }
-        let (root, path) = (self.core.folder_root().to_owned(), m.path.clone());
-        let read = name == READ;
-        let job = tokio::task::spawn_blocking(move || check(&root, path.as_deref(), read));
+    }
+
+    /// 경로 검사를 시간 제한 안에서 돌린다 — 끊긴 볼륨에서 멈추지 않게.
+    pub(crate) async fn on_disk<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let root = self.core.folder_root().to_owned();
+        let job = tokio::task::spawn_blocking(move || f(&root));
         match tokio::time::timeout(self.check_timeout, job).await {
-            Ok(Ok(r)) => r?,
-            _ => return Err("경로를 확인하지 못했습니다(시간 초과)".to_owned()),
+            Ok(Ok(r)) => r,
+            _ => Err("경로를 확인하지 못했습니다(시간 초과)".to_owned()),
         }
-        Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut_middle;
+
+    #[test]
+    fn long_output_keeps_both_ends() {
+        assert_eq!(cut_middle("짧다", 6), "짧다");
+        let s = cut_middle(&format!("처음{}끝", "가".repeat(100)), 20);
+        assert!(s.starts_with("처음") && s.ends_with("끝"), "{s}");
+        assert!(s.contains("가운데"), "{s}");
     }
 }
