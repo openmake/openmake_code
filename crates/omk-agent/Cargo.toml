@@ -11,8 +11,10 @@ publish.workspace = true
 # HTTP·TLS·API 키는 모두 omk-api 가 맡는다 — 키 글자가 이 크레이트에 들어오지 않는다.
 omk-api = { path = "../omk-api" }
 omk-bridge-core = { path = "../omk-bridge-core" }
+# 사용자 설정의 외부 도구 서버. 허용을 묻는 일은 이 크레이트가 한다.
+omk-mcp = { path = "../omk-mcp" }
 serde_json = "1.0.154"
-# 런타임은 소유하지 않는다 — 호출자 런타임에서 spawn_blocking·timeout 만 쓴다.
+# 런타임은 소유하지 않는다 — 호출자 런타임에서 태스크를 띄우고 시간을 잰다.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }
 
 [dev-dependencies]

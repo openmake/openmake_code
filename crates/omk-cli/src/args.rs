@@ -30,7 +30,7 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
                                    나갑니다. OMK_INSECURE_HTTP=1 과 같음)";
 
 /// 실험 명령이라 도움말(`HELP` — Node 판과 같은 글)에는 싣지 않는다.
-pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--auto-edit] [--max-steps <n>] [--context-tokens <n>]
+pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>]
         openmake-code agent sessions [--delete <세션 id> | --delete-all] [--dir .]
         (질문이 없으면 대화형 — 표준 입력이 터미널일 때만)";
 const SHOW_USAGE: &str = "사용법: openmake-code show <taskId> [--steps] [--diff]";
@@ -123,9 +123,11 @@ fn parse_agent(argv: &[String]) -> Command {
                 Some(v) => opts.model = Some(v.clone()),
                 None => return Command::Usage(AGENT_USAGE),
             },
-            "--auto-edit" => opts.auto_edit = true,
+            "--plan" => opts.plan = true,
+            "--auto-edit" => opts.auto_edit = Some(true),
+            "--ask-edit" => opts.auto_edit = Some(false),
             "--max-steps" => match it.next().and_then(|v| v.parse().ok()) {
-                Some(n) if n > 0 => opts.max_steps = n,
+                Some(n) if n > 0 => opts.max_steps = Some(n),
                 _ => return Command::Usage(AGENT_USAGE),
             },
             "--context-tokens" => match it.next().and_then(|v| v.parse().ok()) {
@@ -294,14 +296,15 @@ mod tests {
             want("가 나", "w", Some("m"))
         );
         assert_eq!(
-            p(&["agent", "가", "--auto-edit", "--max-steps", "3"]),
+            p(&["agent", "가", "--auto-edit", "--plan", "--max-steps", "3"]),
             Command::Agent {
                 question: Some("가".into()),
                 dir: ".".into(),
                 opts: AgentArgs {
                     model: None,
-                    auto_edit: true,
-                    max_steps: 3,
+                    plan: true,
+                    auto_edit: Some(true),
+                    max_steps: Some(3),
                     ..AgentArgs::default()
                 },
             }

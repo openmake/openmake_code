@@ -2349,6 +2349,7 @@ version = "0.8.3"
 dependencies = [
  "omk-api",
  "omk-bridge-core",
+ "omk-mcp",
  "serde_json",
  "tokio",
 ]
@@ -2476,6 +2477,7 @@ dependencies = [
  "omk-bridge-conn",
  "omk-bridge-core",
  "omk-bridge-host",
+ "omk-mcp",
  "rustix",
  "serde_json",
  "time",

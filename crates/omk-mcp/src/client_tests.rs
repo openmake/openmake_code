@@ -641,7 +641,7 @@ fn remote(url: &str) -> ServerConfig {
     McpConfig::parse(&c.to_string()).unwrap().servers()[0].clone()
 }
 
-async fn dial(url: &str, limits: Limits) -> Result<Client, McpError> {
+async fn dial(url: &str, limits: Limits) -> Result<Client, ConnectError> {
     let launch = LaunchContext::from_process(std::env::temp_dir()).unwrap();
     connect(&remote(url), &launch, limits).await
 }
@@ -766,7 +766,7 @@ fn http_refuses_redirects_and_auth_failures_without_leaking() {
         ] {
             let to = format!("Location: {target}\r\n");
             let (url, reqs) = http(move |_| reply(status, &to, "")).await;
-            let e = dial(&url, Limits::default()).await.unwrap_err();
+            let e = dial(&url, Limits::default()).await.unwrap_err().error;
             assert_eq!(e, want);
             assert!(!format!("{e} {e:?}").contains("SECRET"));
             assert_eq!(reqs.lock().unwrap().len(), 1);
@@ -1065,8 +1065,39 @@ done
                     "off" => McpError::Disabled,
                     _ => McpError::Closed,
                 };
-                assert_eq!(e, want);
+                assert_eq!(e.error, want);
+                assert_eq!(e.stderr, "");
             }
+        });
+    }
+
+    /// 뜨지 못한 서버의 표준 오류는 끝부분만, 설정의 비밀을 가려서 준다. 많이 찍어도 서버가 멈추지 않는다.
+    #[test]
+    fn a_failed_start_shows_the_redacted_end_of_stderr() {
+        run(false, async {
+            let script = "i=0; while [ $i -lt 4000 ]; do echo \"줄 $i $MY_TOKEN\" >&2; i=$((i+1)); done; echo \"끝 $MY_TOKEN\" >&2; exit 3";
+            let e = connect(
+                &local(script, json!({"MY_TOKEN": "tokensecret"})),
+                &launch(),
+                Limits::default(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e.error, McpError::Closed);
+            assert!(
+                e.stderr.ends_with("줄 3999 [REDACTED]\n끝 [REDACTED]"),
+                "{}",
+                e.stderr
+            );
+            assert!(e.stderr.len() <= 1024 && !e.stderr.contains("tokensecret"));
+
+            // 붙은 뒤에 많이 찍는 서버도 답한다.
+            let noisy = SERVER.replacen("kid=$!", "kid=$!\nhead -c 300000 /dev/zero >&2", 1);
+            let c = connect(&local(&noisy, json!({})), &launch(), Limits::default())
+                .await
+                .unwrap();
+            only_tool(&c).await;
+            c.close().await;
         });
     }
 }

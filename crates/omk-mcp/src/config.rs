@@ -30,6 +30,10 @@ const RESERVED_HEADERS: &[&str] = &[
 /// OpenMake 가 자기 것으로 쓰는 환경 변수(API 키 포함) — 자식에 넘기지 않는다.
 const RESERVED_ENV_PREFIXES: &[&str] = &["OMK_", "OPENMAKE_"];
 
+const REDACTED: &str = "[REDACTED]";
+/// 가리는 값의 최소 길이(bytes).
+const SECRET_MIN: usize = 6;
+
 /// 설정이 틀린 자리와 까닭. 값은 담지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(String);
@@ -129,6 +133,74 @@ impl ServerConfig {
     pub fn kind(&self) -> &ServerKind {
         &self.kind
     }
+
+    /// 이 서버의 설정에 적힌 비밀(환경 값·헤더 값·주소의 쿼리 값·비밀 이름의 명령 인자)을 글에서 가린다. 비밀이 아니면서 흔한 것은 가리지
+    /// 않는다 — 짧은 값([`SECRET_MIN`] 미만)과, 이름이 비밀 같지 않은 경로·낱말([`plain`]). 글자 그대로만 찾는다 — 인코딩해 찍은 값은 가리지 못한다.
+    pub fn redact(&self, text: &str) -> String {
+        let mut values = self.secrets();
+        // 긴 것부터 — 짧은 값이 긴 값의 일부면 나머지가 남는다.
+        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        values
+            .iter()
+            .fold(text.to_owned(), |t, v| t.replace(v, REDACTED))
+    }
+
+    fn secrets(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        match &self.kind {
+            ServerKind::Local(l) => {
+                let env = l.environment.iter();
+                out.extend(
+                    env.filter(|(k, v)| secret_name(k) || !plain(v))
+                        .map(|(_, v)| v.as_str()),
+                );
+                let mut named = false;
+                for a in &l.command {
+                    match a.split_once('=') {
+                        Some((k, v)) if secret_name(k) => out.push(v),
+                        _ if named => out.push(a),
+                        _ => {}
+                    }
+                    named = a.starts_with('-') && !a.contains('=') && secret_name(a);
+                }
+            }
+            ServerKind::Remote(r) => {
+                let query = r.url.query().unwrap_or("").split('&');
+                let query = query.filter_map(|p| p.split_once('='));
+                out.extend(
+                    query
+                        .filter(|(k, v)| secret_name(k) || !plain(v))
+                        .map(|(_, v)| v),
+                );
+                for (k, v) in &r.headers {
+                    let Ok(v) = v.to_str() else { continue };
+                    if !secret_name(k.as_str()) && plain(v) {
+                        continue;
+                    }
+                    out.push(v);
+                    // `Bearer <토큰>` 은 토큰만 찍히기도 한다.
+                    out.extend(v.split_once(' ').map(|(_, token)| token));
+                }
+            }
+        }
+        out.retain(|v| v.len() >= SECRET_MIN);
+        out
+    }
+}
+
+/// 경로나 낱말 하나(`/Users/…`, `C:\\…`, `production`) — 가리면 결과의 멀쩡한 글까지 망가진다.
+fn plain(v: &str) -> bool {
+    v.starts_with(['/', '~'])
+        || v.get(1..3).is_some_and(|s| s == ":\\" || s == ":/")
+        || v.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// `--api-key` 처럼 값이 비밀인 인자의 이름.
+fn secret_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["key", "token", "secret", "pass", "auth", "cred", "cookie"]
+        .iter()
+        .any(|w| name.contains(w))
 }
 
 impl LocalServer {
@@ -364,6 +436,29 @@ mod tests {
         let d = format!("{c:?}");
         assert!(d.contains("authorization") && d.contains("TOKEN"), "{d}");
         assert!(!d.contains("SECRET"), "{d}");
+    }
+
+    #[test]
+    fn configured_secrets_are_redacted() {
+        let c = one(
+            r#"{"type":"local","command":["srv","--api-key","ARGKEY1","--token=ARGKEY2","--dir","plain-dir"],
+                "environment":{"A_TOKEN":"envsecret","B":"envsecret-longer","DEBUG":"1","ROOT":"/home/work","MODE":"production"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.servers()[0].redact(
+                "ARGKEY1 ARGKEY2 plain-dir envsecret-longer envsecret 1 /home/work production"
+            ),
+            "[REDACTED] [REDACTED] plain-dir [REDACTED] [REDACTED] 1 /home/work production"
+        );
+        let c = one(
+            r#"{"type":"remote","url":"https://example.com/?k=QUERY-1&mode=fast","headers":{"Authorization":"Bearer HEADKEY","X-Mode":"production"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.servers()[0].redact("Bearer HEADKEY / HEADKEY / QUERY-1 production"),
+            "[REDACTED] / [REDACTED] / [REDACTED] production"
+        );
     }
 
     #[test]

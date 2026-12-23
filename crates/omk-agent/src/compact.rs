@@ -4,7 +4,7 @@
 use crate::chat::{ChatClient, Message};
 use crate::conversation::{Conversation, text_tokens, tokens_of};
 use crate::run::{AgentError, AgentOptions, Event, tell_save_error};
-use crate::tools::{Tools, cut_middle};
+use crate::tools::cut_middle;
 
 /// 그대로 두는 최근 모델 턴의 수.
 const KEEP_TURNS: usize = 4;
@@ -23,13 +23,6 @@ pub struct Compacted {
 /// 이만큼 차면 압축한다 — 나머지는 모델의 답이 쓴다.
 fn limit(opts: &AgentOptions) -> usize {
     opts.context_tokens / 4 * 3
-}
-
-pub(crate) fn definitions_tokens() -> usize {
-    Tools::definitions()
-        .iter()
-        .map(|d| text_tokens(&d.to_string()))
-        .sum()
 }
 
 /// 요약할 글 — 도구 호출이 든 메시지 열을 그대로 보내면 모델이 이어서 일하려 한다.
@@ -87,14 +80,16 @@ async fn summarize(
     Ok(true)
 }
 
-async fn squeeze(
+/// `asked` 가 아니면 임계를 넘었을 때만 압축한다. `base` 는 도구 정의의 토큰 수. 줄일 것이 없으면 `None`. 도중에 버리면 요약은 적용되지
+/// 않는다.
+pub(crate) async fn squeeze(
     client: &ChatClient,
     opts: &AgentOptions,
+    base: usize,
     talk: &mut Conversation,
     asked: bool,
     on_event: &mut (dyn FnMut(Event<'_>) + Send),
 ) -> Result<Option<Compacted>, AgentError> {
-    let base = definitions_tokens();
     let limit = limit(opts);
     let before = talk.tokens(base);
     if !asked && before <= limit {
@@ -123,24 +118,4 @@ async fn squeeze(
     };
     on_event(Event::Compacted(done));
     Ok(Some(done))
-}
-
-/// 임계를 넘었을 때만 압축한다.
-pub(crate) async fn fit(
-    client: &ChatClient,
-    opts: &AgentOptions,
-    talk: &mut Conversation,
-    on_event: &mut (dyn FnMut(Event<'_>) + Send),
-) -> Result<(), AgentError> {
-    squeeze(client, opts, talk, false, on_event).await.map(drop)
-}
-
-/// 사용자가 시킨 압축 — 크기와 상관없이 한다. 줄일 것이 없으면 `None`. 도중에 버리면 요약은 적용되지 않는다.
-pub async fn compact(
-    client: &ChatClient,
-    opts: &AgentOptions,
-    talk: &mut Conversation,
-    on_event: &mut (dyn FnMut(Event<'_>) + Send),
-) -> Result<Option<Compacted>, AgentError> {
-    squeeze(client, opts, talk, true, on_event).await
 }

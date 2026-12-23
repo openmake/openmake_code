@@ -167,7 +167,7 @@ impl<A> Asked<A> {
         }
     }
 
-    fn next(&self, what: String) -> Option<A> {
+    pub fn next(&self, what: String) -> Option<A> {
         self.seen.lock().unwrap().push(what);
         self.answers.lock().unwrap().pop_front()
     }
@@ -258,6 +258,7 @@ pub async fn go_with(
         max_steps,
         stream,
         context_tokens: 1 << 20,
+        ..AgentOptions::default()
     };
     let mut talk = Conversation::default();
     let mut log = String::new();

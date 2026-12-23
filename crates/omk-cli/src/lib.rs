@@ -5,6 +5,7 @@
 //! 예외는 실험 명령 `agent` 하나다 — 루프가 이 PC 에서 돈다(`omk-agent`).
 
 mod agent;
+mod agent_config;
 mod api;
 mod approval_question;
 mod args;
@@ -17,11 +18,14 @@ mod confirm;
 mod context;
 mod insecure_http;
 mod login;
+mod mcp_confirm;
 mod out;
 mod pending;
+mod private_file;
 mod register;
 mod repl;
 mod run;
+mod screen;
 mod sessions;
 mod share;
 mod show;

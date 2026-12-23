@@ -4,6 +4,8 @@
 //! 대조에 쓴다(README "Node 판과 대조").
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
+pub mod agent;
+
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};

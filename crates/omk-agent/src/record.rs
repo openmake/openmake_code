@@ -73,6 +73,13 @@ pub(crate) fn summary(before: usize, text: &str) -> String {
     json!({"type": "summary", "before": before, "text": text}).to_string()
 }
 
+/// 하위 에이전트의 기록 — `entry` 는 그 대화의 기록 한 줄(위의 꼴)이다. 부모의 대화에는 들어가지 않는다.
+pub(crate) fn task(turn: usize, call_id: &str, agent: &str, entry: &str) -> String {
+    let entry: Value = serde_json::from_str(entry).unwrap_or_default();
+    json!({"type": "task", "turn": turn, "call_id": call_id, "agent": agent, "entry": entry})
+        .to_string()
+}
+
 /// 꺼낸 필드는 지운다 — 남는 것이 모르는 필드다.
 struct Fields(Map<String, Value>);
 
@@ -170,6 +177,13 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
     let done = match kind.as_str() {
         "trim" => c.restore_trim(f.number("before")?),
         "summary" => c.restore_summary(f.number("before")?, f.text("text")?),
+        // 부모의 메시지 열에는 결과(`tool`)만 들어간다 — 꼴만 본다.
+        "task" => {
+            f.number("turn")?;
+            f.text("call_id")?;
+            f.text("agent")?;
+            f.0.remove("entry")?.is_object()
+        }
         "user" | "assistant" | "tool" => {
             let n = f.number("n")?;
             let lost = n.checked_sub(c.len()).filter(|g| *g <= GAP_MAX)?;

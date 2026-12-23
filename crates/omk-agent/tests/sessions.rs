@@ -46,6 +46,7 @@ fn opts(context_tokens: usize) -> AgentOptions {
         max_steps: 20,
         stream: false,
         context_tokens,
+        ..AgentOptions::default()
     }
 }
 
@@ -296,7 +297,7 @@ fn asked_compaction_needs_something_old() {
         for i in 0..6 {
             if i == 4 {
                 assert!(
-                    compact(&c, &o, &mut talk, &mut quiet)
+                    compact(&c, &tools, &o, &mut talk, &mut quiet)
                         .await
                         .unwrap()
                         .is_none()
@@ -309,13 +310,13 @@ fn asked_compaction_needs_something_old() {
         }
         let before = talk.messages();
         assert!(
-            compact(&c, &o, &mut talk, &mut quiet)
+            compact(&c, &tools, &o, &mut talk, &mut quiet)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert_eq!(talk.messages(), before);
-        let done = compact(&c, &o, &mut talk, &mut quiet)
+        let done = compact(&c, &tools, &o, &mut talk, &mut quiet)
             .await
             .unwrap()
             .unwrap();

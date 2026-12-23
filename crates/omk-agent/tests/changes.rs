@@ -3,7 +3,7 @@
 
 mod support;
 
-use omk_agent::{AgentError, ChangeAnswer, ChangePolicy, Tools};
+use omk_agent::{Access, AgentError, ChangeAnswer, ChangePolicy, Tools};
 #[cfg(unix)]
 use omk_bridge_core::exec::ConfirmAnswer;
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ fn edits_replace_exactly_one_place() {
     std::fs::write(t.0.join("w/crlf.txt"), "a\r\nb\r\n").unwrap();
     block(async {
         let tools = tools(&t).await;
-        let edit = async |args: Value| tools.call("edit", &args.to_string()).await;
+        let edit = async |args: Value| tools.call(Access::Full, "edit", &args.to_string()).await;
         let r = edit(json!({"path": "e.txt", "old": "없는 글", "new": "x"})).await;
         assert!(!r.ok && r.text.contains("찾지 못했습니다"), "{r:?}");
         let r = edit(json!({"path": "e.txt", "old": " 1", "new": " 2"})).await;
@@ -56,7 +56,8 @@ fn files_are_written_listed_and_deleted() {
     std::fs::write(t.0.join("w/bin"), [0xff, 0xfe, 0]).unwrap();
     block(async {
         let tools = tools(&t).await;
-        let call = async |name: &str, args: Value| tools.call(name, &args.to_string()).await;
+        let call =
+            async |name: &str, args: Value| tools.call(Access::Full, name, &args.to_string()).await;
         let r = call("write", json!({"path": "새/것.txt", "content": "가\n"})).await;
         assert_eq!(r.text, "새로 만들었습니다(4 bytes): 새/것.txt");
         assert_eq!(text(&t, "새/것.txt"), "가\n");
@@ -121,7 +122,7 @@ fn private_and_outside_paths_are_never_changed() {
                 ("edit", json!({"path": p, "old": "SECRET", "new": "BAD"})),
                 ("delete", json!({"path": p})),
             ] {
-                let r = tools.call(name, &args.to_string()).await;
+                let r = tools.call(Access::Full, name, &args.to_string()).await;
                 assert!(
                     !r.ok && (r.text.contains("자격증명") || r.text.contains("거부")),
                     "{name} {p}: {r:?}"
@@ -175,14 +176,24 @@ fn yes_is_for_one_change_and_all_is_for_the_session() {
         let tools = asked_tools(&t, &a).await;
         for (i, asked) in [1, 2, 2, 2].into_iter().enumerate() {
             let args = json!({"path": format!("{i}.txt"), "content": "x"});
-            assert!(tools.call("write", &args.to_string()).await.ok);
+            assert!(
+                tools
+                    .call(Access::Full, "write", &args.to_string())
+                    .await
+                    .ok
+            );
             assert_eq!(a.count(), asked, "{i}");
         }
-        assert!(tools.call("delete", r#"{"path":"0.txt"}"#).await.ok);
+        assert!(
+            tools
+                .call(Access::Full, "delete", r#"{"path":"0.txt"}"#)
+                .await
+                .ok
+        );
         assert_eq!(a.count(), 2);
         // 모두 허용해도 막는 자리는 그대로다.
         let args = r#"{"path":".env","content":"x"}"#;
-        assert!(!tools.call("write", args).await.ok);
+        assert!(!tools.call(Access::Full, "write", args).await.ok);
     });
 }
 
@@ -206,7 +217,7 @@ fn a_file_that_changed_while_asking_is_left_alone() {
                 Box::pin(async { ChangeAnswer::Yes })
             }));
             let tools = Tools::new(core(&t), 5000, policy).await.unwrap();
-            let r = tools.call(name, &args.to_string()).await;
+            let r = tools.call(Access::Full, name, &args.to_string()).await;
             assert!(!r.ok && r.text.contains("파일이 바뀌어"), "{name}: {r:?}");
             assert_eq!(text(&t, "a.txt"), "다른 이의 글");
             assert_eq!(text(&t, "없던 것.txt"), "다른 이의 글");
@@ -241,7 +252,7 @@ fn incomplete_calls_do_not_run() {
             ("code_nav", "{}"),
             ("code_nav", r#"{"op":"grep"}"#),
         ] {
-            let r = tools.call(name, args).await;
+            let r = tools.call(Access::Full, name, args).await;
             assert!(
                 !r.ok && r.text.contains("실행하지 않았습니다"),
                 "{name} {args}: {r:?}"
@@ -254,7 +265,7 @@ fn incomplete_calls_do_not_run() {
                 r#"{"path":"a.txt","old":"판","new":"x","replace_all":"yes"}"#,
             ),
         ] {
-            let r = tools.call(name, args).await;
+            let r = tools.call(Access::Full, name, args).await;
             assert!(!r.ok && r.text.contains("형식"), "{name} {args}: {r:?}");
         }
     });
@@ -372,17 +383,23 @@ fn diagnostics_follow_the_core() {
         let tools = Tools::new(exec_core(&t, &a), 5000, ChangePolicy::Allow)
             .await
             .unwrap();
-        let r = tools.call("diagnostics", r#"{"path":"a.ts"}"#).await;
+        let r = tools
+            .call(Access::Full, "diagnostics", r#"{"path":"a.ts"}"#)
+            .await;
         assert!(!r.ok && r.text.contains("거부"), "{r:?}");
-        let r = tools.call("diagnostics", r#"{"path":"a.ts"}"#).await;
+        let r = tools
+            .call(Access::Full, "diagnostics", r#"{"path":"a.ts"}"#)
+            .await;
         assert_eq!(
             (r.ok, r.text.as_str()),
             (true, "tsc: 1건\na.ts:1:2 error TS1: 나쁨")
         );
-        let r = tools.call("diagnostics", r#"{"path":"a.txt"}"#).await;
+        let r = tools
+            .call(Access::Full, "diagnostics", r#"{"path":"a.txt"}"#)
+            .await;
         assert!(r.ok && r.text.contains("도구가 없습니다"), "{r:?}");
         std::fs::write(t.0.join("w/package.json"), r#"{"scripts":{"test":"jest"}}"#).unwrap();
-        let r = tools.call("test_detect", "{}").await;
+        let r = tools.call(Access::Full, "test_detect", "{}").await;
         assert_eq!((r.ok, r.text.as_str()), (true, "테스트 러너: npm"));
     });
     assert_eq!(a.count(), 2);

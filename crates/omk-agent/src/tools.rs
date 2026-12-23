@@ -2,13 +2,16 @@
 //!
 //! 요청은 허용한 인자만 옮겨 새로 만든다. 모델이 준 JSON 을 그대로 넘기지 않는다. 브라우저와 worktree 는 내지 않는다.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use omk_bridge_core::core::BridgeCore;
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
 use serde_json::{Map, Value, json};
 
+use crate::agents::{Access, Asker};
 use crate::change::{ChangePolicy, Changes};
+use crate::mcp::{McpPolicy, McpServers, McpTools};
 use crate::paths::{locate, locate_file, private_root};
 use crate::read::window;
 use crate::spec::{
@@ -28,6 +31,13 @@ pub struct ToolResult {
 }
 
 impl ToolResult {
+    pub(crate) fn done(text: String) -> ToolResult {
+        ToolResult {
+            ok: true,
+            text: cut(text),
+        }
+    }
+
     pub(crate) fn failed(text: impl Into<String>) -> ToolResult {
         ToolResult {
             ok: false,
@@ -40,6 +50,8 @@ pub struct Tools {
     core: BridgeCore,
     check_timeout: Duration,
     pub(crate) changes: Changes,
+    pub(crate) asker: Asker,
+    mcp: Option<McpTools>,
 }
 
 /// 앞부분만 남긴다.
@@ -48,7 +60,7 @@ fn cut(mut text: String) -> String {
         let total = text.len();
         text.truncate(text.floor_char_boundary(RESULT_MAX_BYTES));
         text.push_str(&format!(
-            "\n…(결과가 길어 {total} bytes 중 앞부분만 보냄 — 나머지는 code_nav 의 grep 으로 찾을 것)"
+            "\n…(결과가 길어 {total} bytes 중 앞부분만 보냄 — 범위를 좁혀 다시 부를 것)"
         ));
     }
     text
@@ -166,19 +178,49 @@ impl Tools {
             core,
             check_timeout: Duration::from_millis(check_timeout_ms),
             changes: Changes::new(changes),
+            asker: Asker::default(),
+            mcp: None,
         })
     }
 
-    /// 모델에 알리는 도구 정의.
-    pub fn definitions() -> Vec<Value> {
-        spec::definitions()
+    /// 확인 창이 누가 묻는지 알 수 있게 — 확인을 만드는 쪽과 같은 것을 준다.
+    pub fn asked_by(mut self, asker: Asker) -> Tools {
+        self.asker = asker;
+        self
     }
 
-    /// 도구 호출 하나. 실패도 모델에 돌려줄 글이다.
-    pub async fn call(&self, name: &str, arguments: &str) -> ToolResult {
-        let r = match spec::parse(name, arguments) {
-            Ok((name, args)) => self.dispatch(name, &args).await,
-            Err(e) => Err(e),
+    /// 붙여 둔 MCP 서버의 도구도 낸다.
+    pub fn with_mcp(mut self, servers: Arc<McpServers>, policy: McpPolicy) -> Tools {
+        self.mcp = Some(McpTools::new(servers, policy));
+        self
+    }
+
+    /// 모델에 알리는 도구 정의(`task` 제외).
+    pub fn definitions(&self, access: Access) -> Vec<Value> {
+        let mut all = spec::definitions(access);
+        if let (Access::Full, Some(m)) = (access, &self.mcp) {
+            all.extend(m.servers.definitions());
+        }
+        all
+    }
+
+    /// MCP 설정의 비밀을 가린다.
+    pub(crate) fn hide(&self, text: String) -> String {
+        match &self.mcp {
+            Some(m) => m.servers.hide(text),
+            None => text,
+        }
+    }
+
+    /// 도구 호출 하나. 실패도 모델에 돌려줄 글이다. 범위 밖의 도구는 이름을 알고 불러도 거절한다.
+    pub async fn call(&self, access: Access, name: &str, arguments: &str) -> ToolResult {
+        let mcp = self.mcp.as_ref();
+        let r = match mcp.filter(|m| access == Access::Full && m.has(name)) {
+            Some(m) => m.call(name, arguments).await,
+            None => match spec::parse(access, name, arguments) {
+                Ok((name, args)) => self.dispatch(name, &args).await,
+                Err(e) => Err(e),
+            },
         };
         let r = r.unwrap_or_else(ToolResult::failed);
         ToolResult {

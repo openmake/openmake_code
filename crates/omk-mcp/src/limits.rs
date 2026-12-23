@@ -47,6 +47,9 @@ pub(crate) const QUALIFIED_NAME_MAX: usize = 64;
 pub(crate) const SERVER_NAME_MAX: usize = 32;
 /// 서버가 준 오류 글·판 문자열처럼 짧아야 하는 글.
 pub(crate) const SHORT_TEXT_MAX: usize = 1024;
+/// 자식의 표준 오류에서 들고 있는 끝부분과, 그중 보이는 부분(bytes). 비밀을 가린 뒤에 줄인다 — 반쪽만 남은 값은 가리지 못한다.
+pub(crate) const STDERR_KEPT: usize = 16 << 10;
+pub(crate) const STDERR_SHOWN: usize = 1024;
 
 /// 글자 경계에서 자른다. 잘랐으면 `true`.
 pub(crate) fn cut(s: &mut String, max: usize) -> bool {

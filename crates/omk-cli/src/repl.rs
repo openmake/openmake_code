@@ -3,19 +3,26 @@
 //! Ctrl+C 는 도는 턴만 멈춘다. 입력을 기다리는 중에는 두 번 잇달아 눌러야 끝난다. 입력은 확인 창과 같은 터미널 차례(`tty`)를 쓰므로, 턴이
 //! 도는 동안 친 글은 다음 질문이 되지 않는다.
 
-use omk_agent::{Event, compact};
+use omk_agent::{Access, Event, compact};
 use omk_bridge_host::visible;
 
-use crate::agent::{Desk, Screen, Session, show_sessions, stop};
+use crate::agent::{Desk, Session, mcp_line, show_sessions, stop};
 use crate::context::Stop;
 use crate::out;
 use crate::run::{SIGINT_EXIT, Signals};
+use crate::screen::Screen;
 use crate::tty::Terminal;
 
 const PROMPT: &str = "\n> ";
+const PLAN_PROMPT: &str = "\n계획> ";
+const PLANNING: &str =
+    "계획 모드입니다 — 읽기만 하고 고치거나 실행하지 않습니다. /build 로 돌아옵니다.";
 const HELP: &str = "명령:
   /help         이 도움말
   /model [id]   모델 목록을 보거나 바꾼다
+  /plan         계획 모드 — 읽기 전용 도구만 쓴다
+  /build        계획 모드를 끝낸다
+  /mcp          MCP 서버의 상태와 도구 수
   /clear        새 세션을 시작한다(\"모두 허용\"도 풀린다). 지금까지의 대화는 저장돼 있다
   /compact      대화의 앞부분을 요약해 컨텍스트를 비운다
   /sessions     이 폴더에 저장된 세션
@@ -27,6 +34,9 @@ enum Input<'a> {
     Empty,
     Help,
     Model(Option<&'a str>),
+    Plan,
+    Build,
+    Mcp,
     Clear,
     Compact,
     Sessions,
@@ -51,6 +61,9 @@ fn parse(line: &str) -> Input<'_> {
         (Some("model"), "") => Input::Model(None),
         (Some("model"), id) if !id.contains(char::is_whitespace) => Input::Model(Some(id)),
         (Some("help"), "") => Input::Help,
+        (Some("plan"), "") => Input::Plan,
+        (Some("build"), "") => Input::Build,
+        (Some("mcp"), "") => Input::Mcp,
         (Some("clear"), "") => Input::Clear,
         (Some("compact"), "") => Input::Compact,
         (Some("sessions"), "") => Input::Sessions,
@@ -84,19 +97,40 @@ async fn handle(
         )),
         Input::Model(None) => show_models(desk, &s.opts.model),
         Input::Model(Some(id)) => {
-            s.opts = desk.choose(Some(id), s.talk.questions() > 0)?;
+            desk.choose(&mut s.opts, Some(id), s.talk.questions() > 0)?;
             s.talk.forget_usage();
+        }
+        Input::Plan | Input::Build => {
+            let plan = parse(line) == Input::Plan;
+            s.opts.access = if plan { Access::ReadOnly } else { Access::Full };
+            // 도구 정의와 시스템 프롬프트가 달라졌다.
+            s.talk.forget_usage();
+            out::err(if plan {
+                PLANNING
+            } else {
+                "계획 모드를 끝냈습니다 — 고치고 실행할 수 있습니다."
+            });
+        }
+        Input::Mcp => {
+            let all = desk.mcp.status();
+            if all.is_empty() {
+                out::say("설정된 MCP 서버가 없습니다(~/.openmake/agent.json 의 mcp.servers).");
+            }
+            for m in &all {
+                out::say(&mcp_line(m));
+            }
         }
         Input::Clear => {
             // "모두 허용"은 세션의 것이다 — 도구를 새로 만들어 함께 버린다.
             let tools = desk.tools().await?;
             let (id, talk) = desk.fresh()?;
+            s.opts.instructions = desk.guide(&tools).await;
             (s.id, s.talk, s.tools) = (id, talk, tools);
             out::err("새 세션을 시작합니다.");
         }
         Input::Compact => {
             let mut show = |e: Event<'_>| screen.show(&e);
-            let done = compact(&desk.client, &s.opts, &mut s.talk, &mut show).await;
+            let done = compact(&desk.client, &s.tools, &s.opts, &mut s.talk, &mut show).await;
             if done.map_err(stop)?.is_none() {
                 out::err("줄일 것이 없습니다 — 최근 턴은 그대로 둡니다.");
             }
@@ -113,9 +147,16 @@ pub(crate) async fn repl(desk: &Desk<'_>, mut s: Session) -> Result<u8, Stop> {
     out::err(
         "대화형입니다 — /help 로 명령을 봅니다. 대화는 읽은 파일 내용·명령 출력과 함께 ~/.openmake/sessions 에 저장됩니다.",
     );
+    if s.opts.access == Access::ReadOnly {
+        out::err(PLANNING);
+    }
     let mut once = false;
     loop {
-        let typed = async { desk.tty.dialog().await.ask(PROMPT).await };
+        let prompt = match s.opts.access {
+            Access::ReadOnly => PLAN_PROMPT,
+            Access::Full => PROMPT,
+        };
+        let typed = async { desk.tty.dialog().await.ask(prompt).await };
         let line = tokio::select! {
             l = typed => l,
             code = signals.next() => {
@@ -175,6 +216,10 @@ mod tests {
             ("/model", Input::Model(None)),
             ("/model  hasa:x", Input::Model(Some("hasa:x"))),
             ("/model a b", Input::Unknown("/model a b")),
+            ("/plan", Input::Plan),
+            ("/plan 고쳐", Input::Unknown("/plan 고쳐")),
+            ("/build", Input::Build),
+            ("/mcp", Input::Mcp),
             ("/clear", Input::Clear),
             ("/compact", Input::Compact),
             ("/sessions", Input::Sessions),

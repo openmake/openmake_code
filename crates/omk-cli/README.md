@@ -58,19 +58,19 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 서버 주소가 `http://` 이고 이 PC(`localhost`·`127.0.0.1`·`[::1]`)가 아니면 로그인·조회·연결을 모두 거절한다(API key 가 그대로 드러난다). 믿을 수 있는
 망이면 명령마다 `--insecure-http` 를 붙이거나 `OMK_INSECURE_HTTP=1` 을 켠다.
 
-### 실험: `agent ["할 일"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--auto-edit] [--max-steps <n>] [--context-tokens <n>]`
+### 실험: `agent ["할 일"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>]`
 
 에이전트 루프가 서버가 아니라 이 PC 에서 돈다(`crates/omk-agent`). 서버는 모델 호출(`/api/v1/chat/completions`)만 맡고 작업 기록을 만들지 않는다.
 폴더 안의 파일을 읽고 고치고 셸 명령을 돌린다. 자격증명 이름의 파일과 `.openmake`·`.git` 은 지목해도 읽거나 고치지 않는다.
 
 - 파일 변경은 바뀔 내용을 보이고 묻는다 — `y` 이번만, `a` 이 세션 동안 파일 변경 모두, `n` 거부. 길면 앞부분만 보이고 `v` 로 전체를 본다.
-  `--auto-edit` 를 주면 묻지 않는다.
+  `--auto-edit` 를 주면 묻지 않는다. 설정으로 묻지 않게 해 두었으면 `--ask-edit` 로 다시 묻게 한다.
 - 셸 명령은 `--auto-edit` 와 상관없이 묻는다. `a`(이 세션 동안 모두)는 샌드박스가 켜진 macOS 에서만 나온다. `OMK_BRIDGE_AUTO_APPROVE=1` 은 셸 명령에만 듣는다.
-- 표준 입력이 터미널이 아니면 물을 수 없어 거절한다(위 두 설정은 그때도 듣는다). 거절은 모델에 알리고 계속한다.
+- 표준 입력이 터미널이 아니면 물을 수 없어 거절한다(위의 두 설정과 MCP 의 `allow` 는 그때도 듣는다). 거절은 모델에 알리고 계속한다.
 - `--max-steps` 는 모델을 부르는 횟수의 상한이다(기본 50). 같은 호출이 잇달아 3번 실패해도 멈춘다.
 - Ctrl+C 는 모델 호출과 실행 중인 명령(그 자식까지)을 끝내고 130 으로 끝난다.
 - `--model` 이 없으면 서버의 자체 운영 모델(`/api/v1/models` 의 `owned_by` 가 `openmake`)을 쓴다. 없으면 외부 모델을 대신 고르지 않고 오류로 끝난다.
-- 외부 provider 의 모델은 `--model` 로 지정했을 때만 쓴다. 읽은 파일 내용이 그 provider 로 나가며, 시작할 때 표준 오류로 알린다.
+- 외부 provider 의 모델은 `--model` 이나 설정으로 지정했을 때만 쓴다. 읽은 파일 내용이 그 provider 로 나가며, 시작할 때 표준 오류로 알린다.
 - 답은 표준 출력, 모델 이름과 도구 진행은 표준 오류.
 - API 키에 `chat` 스코프가 있어야 한다(서버가 모는 다른 명령은 `bridge` 스코프). 암호화 없는 원격 서버의 거절과
   `--insecure-http` 는 다른 명령과 같다.
@@ -84,7 +84,9 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 |---|---|
 | `/help` | 명령 목록 |
 | `/model [id]` | 모델 목록을 보거나 바꾼다. 외부 모델로 바꾸면 지금까지의 대화도 그 provider 로 나간다 |
-| `/clear` | 새 세션. "모두 허용"도 풀린다 |
+| `/plan`, `/build` | 계획 모드를 켜고 끈다(아래) |
+| `/mcp` | MCP 서버의 상태와 도구 수 |
+| `/clear` | 새 세션. "모두 허용"도 풀리고 지침 파일을 다시 읽는다. MCP 서버는 그대로 쓴다 |
 | `/compact` | 앞부분을 요약해 컨텍스트를 비운다 |
 | `/sessions` | 이 폴더의 세션 |
 | `/exit`, Ctrl+D | 끝낸다 |
@@ -97,7 +99,7 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 #### 세션 저장
 
 대화형의 대화는 `~/.openmake/sessions/<폴더 해시>/<세션 id>.jsonl` 에 턴마다 덧붙인다(Windows `%USERPROFILE%\.openmake\sessions`).
-**읽은 파일의 내용과 명령의 출력이 그대로 들어간다.** API 키만 `[REDACTED]` 로 가린다 — 다른 비밀은 가리지 않는다. 저절로 지워지지 않는다.
+**읽은 파일의 내용과 명령의 출력이 그대로 들어간다.** API 키와 MCP 설정의 비밀만 `[REDACTED]` 로 가린다 — 다른 비밀은 가리지 않는다. 저절로 지워지지 않는다.
 
 ```bash
 openmake-code agent --continue               # 이 폴더에서 마지막으로 쓴 세션을 잇는다. 할 일을 함께 주면 한 번만 묻는다
@@ -111,18 +113,71 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
 - 폴더는 0700, 파일은 0600 이다. 길목에 심볼릭 링크나 남의 것이 있으면 쓰지 않고 알린 뒤 저장 없이 계속한다. Windows 는 권한과 소유자를 보지 않는다.
 - 이어 한 세션은 "모두 허용"을 물려받지 않는다. 다른 폴더의 세션과 다른 창에서 쓰는 중인 세션은 열지 않는다.
 - 깨진 줄이나 모르는 내용은 건너뛰고 알린다. 더 새로운 판이 쓴 파일은 열지 않는다.
-- 모델은 저장하지 않는다. 이어 할 때도 `--model` 이 없으면 자체 운영 모델이다.
+- 하위 에이전트의 대화도 같은 파일에 별도 줄(`task`)로 남는다. 이어 할 때 모델에 보내지는 않는다.
+- 모델과 계획 모드는 저장하지 않는다. 이어 할 때도 `--model`·설정이 없으면 자체 운영 모델이다.
 
 #### 컨텍스트
 
 모델 컨텍스트의 3/4 이 차면 줄인다: 먼저 최근 네 번의 모델 호출보다 오래된 도구 결과를 짧은 표시로 바꾸고, 그래도 넘으면 앞부분을 모델에게 요약시킨다.
 세션 파일에는 원문이 남는다. 크기는 서버가 `/api/v1/models` 로 주면 그 값, 아니면 32768 이다(openmake_llm 은 아직 주지 않는다). 모델이 더 크면
-`--context-tokens` 로 알려 준다(4096 이상).
+`--context-tokens` 나 설정으로 알려 준다(4096 이상).
+
+#### 사용자 설정
+
+`~/.openmake/agent.json` — 없으면 기본값이다. 명령줄 옵션이 설정을 이긴다.
+
+```json
+{
+  "model": "모델 id",
+  "context_tokens": 131072,
+  "max_steps": 80,
+  "permissions": {
+    "file_changes": "ask",
+    "mcp": { "files": "allow", "web": { "search": "allow" } }
+  },
+  "mcp": {
+    "servers": {
+      "files": { "type": "local", "command": ["my-mcp-server", "--stdio"], "environment": { "MY_TOKEN": "…" } },
+      "web": { "type": "remote", "url": "https://mcp.example.com/", "headers": { "Authorization": "Bearer …" } }
+    }
+  },
+  "agents": {
+    "explore": { "model": "작은 모델 id" },
+    "review": { "description": "Reviews a change for bugs", "tools": "read_only", "prompt": "Be strict.", "max_steps": 20 }
+  }
+}
+```
+
+- 권한은 0600 이어야 한다(토큰이 들어간다). 심볼릭 링크와 남의 것은 거절한다. 모르는 키나 틀린 값이 있으면 어느 키인지 알리고 끝난다.
+- **작업 폴더 안의 파일은 설정이 될 수 없다.** 폴더의 `.openmake/`·`opencode.json` 은 읽지 않고, 홈을 작업 폴더로 열면 이 파일도 쓰지 않는다(알린다).
+- `permissions` 의 값은 `"ask"`(기본)와 `"allow"`(묻지 않음)다. 셸 명령을 묻지 않게 하는 설정은 없다.
+- `agents` 는 기본 종류(`explore`·`general`)를 고치거나 새 종류를 더한다. 새 종류에는 `description` 과 `tools`(`"read_only"` 또는 `"all"`)가 있어야 한다.
+  `model` 이 없으면 부모의 모델을 쓴다.
+
+#### 지침 파일
+
+`~/.openmake/AGENTS.md` 와 작업 폴더 루트의 `AGENTS.md`(없으면 `CLAUDE.md`)를 시스템 프롬프트 끝에 붙인다. 파일마다 16KiB 까지다. 받은 저장소의 글이라 신뢰하지
+않는다 — 모델에도 그렇게 알리고, 도구의 범위와 확인은 이 글과 상관없이 정해진다. 폴더 밖이나 자격증명 파일을 가리키는 링크는 읽지 않는다.
+
+#### MCP 서버
+
+- 시작할 때 함께 띄우고 끝낼 때(Ctrl+C 포함) 끝낸다. 못 뜬 서버는 까닭과 표준 오류의 끝부분을 보이고 나머지로 계속한다.
+- 도구는 `<서버>__<도구>` 로 모델에 보인다. 이름에 `.` 처럼 쓸 수 없는 글자가 있는 도구는 빼고 알린다.
+- 부를 때마다 서버·도구·보낼 인자를 보이고 묻는다 — `y` 이번만, `a` 이 세션 동안 이 도구, `n` 거부. 서버가 스스로 읽기 전용이라고 해도 묻는다.
+- **서버는 샌드박스 밖에서 사용자 권한으로 돈다.** 믿는 것만 적는다. 현재 폴더는 작업 폴더가 아니라 홈이다 — 받은 저장소의 `.npmrc` 같은 파일이 서버를 바꾸지 못하게.
+
+#### 계획 모드와 하위 에이전트
+
+- `--plan` 이나 `/plan` 이면 `read`·`list`·`code_nav` 만 쓴다. 고치기·실행·MCP·하위 에이전트는 모델에 보이지 않고, 불러도 거절한다. `/build` 로 돌아온다.
+- 모델은 `task` 도구로 하위 에이전트에게 일을 맡길 수 있다. `explore` 는 읽기만 하고, `general` 은 같은 도구를 같은 확인을 거쳐 쓴다. 확인 창에는
+  `[하위 에이전트가 요청: general]` 이 붙는다. "모두 허용"은 부모와 함께 쓴다.
+- 하위 에이전트는 새 대화로 시작해 마지막 글만 부모에게 돌려준다. 다시 맡기지는 못한다. 진행은 들여 쓴 줄로 보인다. 단계 상한은 `--max-steps` 와 따로다(`explore` 20, 나머지 30).
 
 ## 설정 파일
 
 - `~/.openmake/config.json`(Windows `%USERPROFILE%\.openmake\config.json`) — `serverUrl`·`apiKey`, 권한 0600. Node 판에서 로그인했으면 그대로 쓴다.
 - `~/.openmake/device-id` — PC id. 폴더별 기기 id 는 `<PC id>-r-<폴더 해시>` 다.
+- `~/.openmake/agent.json`·`AGENTS.md` — 로컬 에이전트의 사용자 설정과 지침(위 "사용자 설정"·"지침 파일").
 - `~/.openmake/sessions/` — 로컬 에이전트의 세션(위 "세션 저장").
 - `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
 

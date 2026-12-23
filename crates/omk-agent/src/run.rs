@@ -1,13 +1,17 @@
 //! 에이전트 루프.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 
 use omk_api::ApiError;
 use serde_json::Value;
 
+use crate::agents::{self, Access, Subagent};
 use crate::chat::{ChatClient, Message, ToolCall};
 use crate::compact::{self, Compacted};
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, text_tokens};
+use crate::spec::TASK;
 use crate::tools::{ToolResult, Tools};
 
 /// 한 턴에 실행하는 도구 호출 수 — 넘는 것은 실행하지 않고 그렇게 알린다.
@@ -16,7 +20,7 @@ const CALLS_PER_TURN_MAX: usize = 8;
 /// 같은 도구를 같은 인자로 불러 잇달아 이만큼 실패하면 멈춘다.
 const SAME_FAILURES_MAX: usize = 3;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AgentOptions {
     pub model: String,
     /// 모델을 부르는 횟수의 상한.
@@ -24,6 +28,12 @@ pub struct AgentOptions {
     pub stream: bool,
     /// 모델의 컨텍스트 크기(토큰) — 3/4 이 차면 압축한다.
     pub context_tokens: usize,
+    /// 계획 모드면 [`Access::ReadOnly`].
+    pub access: Access,
+    /// 시스템 프롬프트 끝에 붙일 글([`instructions`](crate::instructions)).
+    pub instructions: String,
+    /// `task` 로 부를 수 있는 것 — 비면 `task` 를 내지 않는다.
+    pub subagents: Vec<Subagent>,
 }
 
 /// 진행 알림 — 글은 모두 믿지 않는 입력이다.
@@ -39,6 +49,8 @@ pub enum Event<'a> {
     Compacted(Compacted),
     /// 대화를 저장하지 못했다 — 이 뒤로는 저장하지 않는다.
     NotSaved(&'a str),
+    /// 하위 에이전트(이름)의 진행. 그 안에 다시 `Task` 는 없다.
+    Task(&'a str, &'a Event<'a>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +144,126 @@ pub(crate) fn tell_save_error(
     }
 }
 
+/// 한 루프가 쓰는 것 한 벌.
+struct Runner<'a> {
+    client: &'a ChatClient,
+    tools: &'a Tools,
+    opts: &'a AgentOptions,
+    sub: Option<&'a Subagent>,
+}
+
+type Running<'a> = Pin<Box<dyn Future<Output = Result<Outcome, AgentError>> + Send + 'a>>;
+
+impl<'a> Runner<'a> {
+    fn access(&self) -> Access {
+        self.sub.map_or(self.opts.access, |s| s.access)
+    }
+
+    /// 맡길 수 있는 것 — 하위 에이전트와 계획 모드에는 없다.
+    fn subagents(&self) -> &'a [Subagent] {
+        if self.sub.is_none() && self.access() == Access::Full {
+            &self.opts.subagents
+        } else {
+            &[]
+        }
+    }
+
+    fn definitions(&self) -> Vec<Value> {
+        let mut defs = self.tools.definitions(self.access());
+        defs.extend(agents::task_definition(self.subagents()));
+        defs
+    }
+
+    /// 모델이나 세션 파일로 가는 글에서 API 키와 MCP 설정의 비밀을 가린다.
+    fn hide(&self, text: &str) -> String {
+        self.tools.hide(self.client.redact(text))
+    }
+
+    fn system(&self) -> String {
+        self.hide(&agents::system(self.opts, self.sub))
+    }
+
+    /// `task` 하나(`turn` 은 맡긴 `assistant` 의 기록 번호) — 실패도 부모에게 돌려줄 글이다. 부모의 모델 호출이 아니라서 부모를 멈추지 않는다.
+    async fn task(
+        &self,
+        talk: &Conversation,
+        turn: usize,
+        call: &ToolCall,
+        on_event: &mut (dyn FnMut(Event<'_>) + Send),
+    ) -> ToolResult {
+        let (kind, prompt) = match agents::parse_task(self.subagents(), &call.arguments) {
+            Ok(t) => t,
+            Err(e) => return ToolResult::failed(e),
+        };
+        let opts = AgentOptions {
+            model: kind.model.as_ref().unwrap_or(&self.opts.model).clone(),
+            max_steps: kind.max_steps,
+            context_tokens: kind.context_tokens.unwrap_or(self.opts.context_tokens),
+            ..self.opts.clone()
+        };
+        let child = Runner {
+            opts: &opts,
+            sub: Some(kind),
+            ..*self
+        };
+        let mut sub_talk = talk.child(turn, &call.id, &kind.name);
+        let _asking = self.tools.asker.enter(&kind.name);
+        let mut tell = |e: Event<'_>| on_event(Event::Task(&kind.name, &e));
+        let done = drive(&child, &mut sub_talk, &prompt, &mut tell).await;
+        let why = match done {
+            Ok(o) if !o.answer.trim().is_empty() => {
+                let cut = if o.cut_off {
+                    "\n(길이 상한에 걸려 여기서 잘렸습니다)"
+                } else {
+                    ""
+                };
+                return ToolResult::done(format!("{}{cut}", o.answer));
+            }
+            Ok(_) => "빈 답을 돌려주었습니다".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        let last = sub_talk
+            .last_text()
+            .map_or(String::new(), |t| format!("\n마지막으로 한 말:\n{t}"));
+        ToolResult::failed(format!("하위 에이전트가 끝내지 못했습니다: {why}{last}"))
+    }
+}
+
+/// 도구 정의의 토큰 수 어림.
+fn tokens_of_definitions(defs: &[Value]) -> usize {
+    defs.iter().map(|d| text_tokens(&d.to_string())).sum()
+}
+
+/// 대화가 비어 있어도 턴마다 보내는 것(시스템 프롬프트·지침·도구 정의)의 토큰 수 어림.
+pub fn overhead(client: &ChatClient, tools: &Tools, opts: &AgentOptions) -> usize {
+    let me = Runner {
+        client,
+        tools,
+        opts,
+        sub: None,
+    };
+    tokens_of_definitions(&me.definitions()) + text_tokens(&me.system())
+}
+
+/// 사용자가 시킨 압축 — 크기와 상관없이 한다. 줄일 것이 없으면 `None`. 도중에 버리면 요약은 적용되지 않는다.
+pub async fn compact(
+    client: &ChatClient,
+    tools: &Tools,
+    opts: &AgentOptions,
+    talk: &mut Conversation,
+    on_event: &mut (dyn FnMut(Event<'_>) + Send),
+) -> Result<Option<Compacted>, AgentError> {
+    let me = Runner {
+        client,
+        tools,
+        opts,
+        sub: None,
+    };
+    talk.set_system(me.system());
+    let base = tokens_of_definitions(&me.definitions());
+    compact::squeeze(client, opts, base, talk, true, on_event).await
+}
+
 /// 질문 하나를 끝까지 돌리며 `talk` 에 잇는다. 도중에 버리면 모델 호출은 끊기고 실행 중인 명령은 그룹째 끝난다. 그때까지의 기록은 `talk` 에
 /// 남아 다음 질문이 잇는다. API 키는 기록에 넣기 전에 가린다.
 pub async fn run(
@@ -142,13 +274,40 @@ pub async fn run(
     question: &str,
     on_event: &mut (dyn FnMut(Event<'_>) + Send),
 ) -> Result<Outcome, AgentError> {
-    let defs = Tools::definitions();
-    let base = compact::definitions_tokens();
-    talk.push(Message::User(client.redact(question)));
+    let me = Runner {
+        client,
+        tools,
+        opts,
+        sub: None,
+    };
+    drive(&me, talk, question, on_event).await
+}
+
+/// 하위 에이전트가 같은 루프를 다시 도므로 상자에 담는다.
+fn drive<'a>(
+    me: &'a Runner<'a>,
+    talk: &'a mut Conversation,
+    question: &'a str,
+    on_event: &'a mut (dyn FnMut(Event<'_>) + Send),
+) -> Running<'a> {
+    Box::pin(turns(me, talk, question, on_event))
+}
+
+async fn turns(
+    me: &Runner<'_>,
+    talk: &mut Conversation,
+    question: &str,
+    on_event: &mut (dyn FnMut(Event<'_>) + Send),
+) -> Result<Outcome, AgentError> {
+    let Runner { client, opts, .. } = *me;
+    let defs = me.definitions();
+    let base = tokens_of_definitions(&defs);
+    talk.set_system(me.system());
+    talk.push(Message::User(me.hide(question)));
     let mut failures = Failures::default();
     for turn in 1..=opts.max_steps {
         tell_save_error(talk, on_event);
-        compact::fit(client, opts, talk, on_event).await?;
+        compact::squeeze(client, opts, base, talk, false, on_event).await?;
         let mut done = client
             .complete(
                 &opts.model,
@@ -165,7 +324,7 @@ pub async fn run(
             // 빈 답은 남기지 않는다 — 빈 assistant 메시지를 받지 않는 서버가 있다.
             if !done.text.trim().is_empty() {
                 talk.push(Message::Assistant {
-                    text: client.redact(&done.text),
+                    text: me.hide(&done.text),
                     tool_calls: Vec::new(),
                 });
                 tell_save_error(talk, on_event);
@@ -187,15 +346,16 @@ pub async fn run(
             }
         }
         let cut_off = done.finish_reason.as_deref() == Some("length");
+        let asked_at = talk.len();
         let stored = |c: &ToolCall| {
             let c = sendable(c);
             ToolCall {
-                arguments: client.redact(&c.arguments),
+                arguments: me.hide(&c.arguments),
                 ..c
             }
         };
         talk.push(Message::Assistant {
-            text: client.redact(&done.text),
+            text: me.hide(&done.text),
             tool_calls: done.tool_calls.iter().map(stored).collect(),
         });
         talk.measured(base, done.used_tokens);
@@ -211,8 +371,14 @@ pub async fn run(
                     "한 번에 {CALLS_PER_TURN_MAX}개까지만 실행합니다 — 다시 요청하세요"
                 ))
             } else {
-                let mut r = tools.call(&call.name, &call.arguments).await;
-                r.text = client.redact(&r.text);
+                let mut r = if call.name == TASK && !me.subagents().is_empty() {
+                    me.task(talk, asked_at, call, on_event).await
+                } else {
+                    me.tools
+                        .call(me.access(), &call.name, &call.arguments)
+                        .await
+                };
+                r.text = me.hide(&r.text);
                 same = failures.note(call, r.ok);
                 r
             };

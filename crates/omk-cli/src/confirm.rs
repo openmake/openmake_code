@@ -61,12 +61,24 @@ fn answer(ans: &str, allow_all: bool) -> ConfirmAnswer {
     }
 }
 
-pub(crate) async fn ask(tty: &Tty, req: ConfirmRequest, bulk: Option<&str>) -> ConfirmAnswer {
+/// 제목 앞에 붙는 표시 — 로컬 에이전트가 일을 맡긴 하위 에이전트가 묻는 것일 때.
+pub(crate) fn from(subagent: Option<&str>) -> String {
+    subagent.map_or(String::new(), |n| {
+        format!("[하위 에이전트가 요청: {}] ", visible::line(n))
+    })
+}
+
+pub(crate) async fn ask(
+    tty: &Tty,
+    req: ConfirmRequest,
+    bulk: Option<&str>,
+    subagent: Option<&str>,
+) -> ConfirmAnswer {
     if !tty::interactive() {
         return ConfirmAnswer::No;
     }
     let mut dialog = tty.dialog().await;
-    let answer = ask_on(&mut dialog, &req, bulk).await;
+    let answer = ask_on(&mut dialog, &req, bulk, subagent).await;
     hold(dialog, req.settled);
     answer
 }
@@ -89,6 +101,7 @@ async fn ask_on(
     term: &mut impl Terminal,
     req: &ConfirmRequest,
     bulk: Option<&str>,
+    subagent: Option<&str>,
 ) -> ConfirmAnswer {
     // 긴 명령은 앞부분만 보이되 잘렸음을 알리고, 전문을 본 뒤 정하게 한다 — 뒤쪽을 못 본 채 허용하지 않게.
     let len = len16(&req.command);
@@ -104,7 +117,8 @@ async fn ask_on(
         command(&req.command, lines, label)
     };
     term.say(&format!(
-        "\n\x1b[33m⚠ {}\x1b[0m (폴더: {})\n  {shown}",
+        "\n\x1b[33m⚠ {}{}\x1b[0m (폴더: {})\n  {shown}",
+        from(subagent),
         title(req.kind),
         visible::line(&req.base)
     ));
@@ -192,7 +206,12 @@ mod tests {
     fn long_command_is_cut_and_v_shows_it_all() {
         let long = format!("echo {}", "가".repeat(900));
         let mut t = FakeTerm::new(&["V", "Y"]);
-        let got = run(ask_on(&mut t, &req(&long, Some("t")), Some("이 작업")));
+        let got = run(ask_on(
+            &mut t,
+            &req(&long, Some("t")),
+            Some("이 작업"),
+            None,
+        ));
         assert!(matches!(got, ConfirmAnswer::Yes));
         assert!(
             t.said[0].contains("… 전체 905자 중 800자만 표시 (v=전체 보기)"),
@@ -225,7 +244,7 @@ mod tests {
     /// 확인 창에 찍힌 글.
     fn shown(command: &str, inputs: &[&str]) -> Vec<String> {
         let mut t = FakeTerm::new(inputs);
-        run(ask_on(&mut t, &req(command, None), Some("이 작업")));
+        run(ask_on(&mut t, &req(command, None), Some("이 작업"), None));
         t.said
     }
 
@@ -272,7 +291,7 @@ mod tests {
         let mut t = FakeTerm::new(&["n"]);
         let mut r = req("rm a", None);
         r.base = "/w)\n  ls\x1b[8m".into();
-        run(ask_on(&mut t, &r, None));
+        run(ask_on(&mut t, &r, None, None));
         assert!(
             t.said[0].ends_with("(폴더: /w)\\n  ls\\x1b[8m)\n  rm a"),
             "{}",
@@ -287,7 +306,7 @@ mod tests {
             let mut t = FakeTerm::new(&["a"]);
             let mut r = req(text, None);
             r.kind = kind;
-            let got = run(ask_on(&mut t, &r, Some("이 세션")));
+            let got = run(ask_on(&mut t, &r, Some("이 세션"), None));
             assert!(matches!(got, ConfirmAnswer::No), "a 는 내놓지 않았다");
             t.said.remove(0)
         };
@@ -301,9 +320,20 @@ mod tests {
     }
 
     #[test]
+    fn a_subagent_is_named_in_the_title() {
+        let mut t = FakeTerm::new(&["n"]);
+        run(ask_on(&mut t, &req("ls", None), None, Some("general")));
+        assert!(
+            t.said[0].contains("⚠ [하위 에이전트가 요청: general] 에이전트가 셸 명령을"),
+            "{}",
+            t.said[0]
+        );
+    }
+
+    #[test]
     fn end_of_input_refuses() {
         let mut t = FakeTerm::new(&[]);
-        let got = run(ask_on(&mut t, &req("ls", None), Some("이 작업")));
+        let got = run(ask_on(&mut t, &req("ls", None), Some("이 작업"), None));
         assert!(matches!(got, ConfirmAnswer::No));
         assert_eq!(
             t.said,

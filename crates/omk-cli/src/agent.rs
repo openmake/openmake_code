@@ -9,22 +9,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use omk_agent::{
-    AgentError, AgentOptions, ChangePolicy, ChatClient, Conversation, Event, Model, ToolCall,
-    ToolResult, Tools, external_provider, find_model, run,
+    Access, AgentError, AgentOptions, Asker, ChangePolicy, ChatClient, Conversation, McpGrant,
+    McpPolicy, McpServers, McpState, McpStatus, Model, Tools, external_provider, find_model,
+    instructions, overhead, run,
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, RequestLimits};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
 use omk_bridge_host::host::{Host, env_snapshot};
 use omk_bridge_host::visible;
-use serde_json::Value;
+use omk_mcp::LaunchContext;
 
+use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
 use crate::context::{self, Context, Stop, fail};
 use crate::run::interrupted;
+use crate::screen::Screen;
 use crate::sessions::Store;
 use crate::tty::{self, Tty};
-use crate::{change_confirm, confirm, out, repl, text};
+use crate::{change_confirm, confirm, mcp_confirm, out, repl, text};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -35,16 +38,17 @@ const MAX_STEPS: usize = 50;
 const CONTEXT_DEFAULT: usize = 32_768;
 /// 시스템 프롬프트와 도구 정의만으로 2천 토큰쯤 쓴다.
 pub(crate) const CONTEXT_MIN: usize = 4096;
-const CHANGES: [&str; 3] = ["write", "edit", "delete"];
 /// 세션 목록에 보이는 첫 질문의 길이(UTF-16 단위).
 const QUESTION_SHOWN: usize = 60;
-/// 진행 줄에 보이는 도구 인자의 길이(UTF-16 단위).
-const ARGS_SHOWN: usize = 160;
 const NOT_A_TERMINAL: &str = "표준 입력이 터미널이 아니라 물을 수 없어 파일 변경을 거절했습니다(--auto-edit 를 주면 묻지 않고 고칩니다)";
+const NO_ONE_TO_ASK_MCP: &str = "표준 입력이 터미널이 아니라 물을 수 없어 MCP 도구를 거절했습니다(설정의 permissions.mcp 에서 allow 로 둔 것만 부릅니다)";
+/// `/mcp` 와 시작 알림에 보이는 서버 글의 길이(UTF-16 단위).
+const MCP_SHOWN: usize = 400;
 
 /// 어느 대화에 이을지.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) enum Start {
+    #[default]
     New,
     /// 이 폴더에서 마지막으로 쓴 세션.
     Last,
@@ -59,26 +63,17 @@ pub(crate) enum SessionsCommand {
     DeleteAll,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// 비운 것은 설정(`agent_config`), 그다음 기본값을 따른다.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct AgentArgs {
     pub(crate) model: Option<String>,
     /// 파일 변경을 묻지 않는다. 셸 실행은 그대로 묻는다.
-    pub(crate) auto_edit: bool,
-    pub(crate) max_steps: usize,
+    pub(crate) auto_edit: Option<bool>,
+    pub(crate) max_steps: Option<usize>,
     pub(crate) context_tokens: Option<usize>,
+    /// 계획 모드로 시작한다.
+    pub(crate) plan: bool,
     pub(crate) start: Start,
-}
-
-impl Default for AgentArgs {
-    fn default() -> AgentArgs {
-        AgentArgs {
-            model: None,
-            auto_edit: false,
-            max_steps: MAX_STEPS,
-            context_tokens: None,
-            start: Start::New,
-        }
-    }
 }
 
 pub(crate) fn reason(e: &ApiError) -> String {
@@ -107,68 +102,6 @@ pub(crate) fn stop(e: AgentError) -> Stop {
     })
 }
 
-/// 진행 줄에 보일 인자 — 파일 내용은 싣지 않는다(확인 창이 보인다).
-fn shown_args(c: &ToolCall) -> String {
-    let args = match serde_json::from_str::<Value>(&c.arguments) {
-        Ok(v) if v.is_object() && ["write", "edit"].contains(&c.name.as_str()) => {
-            v["path"].as_str().unwrap_or("").to_owned()
-        }
-        Err(_) if !c.arguments.is_empty() => "(깨진 인자)".to_owned(),
-        _ => c.arguments.clone(),
-    };
-    visible::line(&text::head16(&args, ARGS_SHOWN))
-}
-
-/// 결과 글의 첫 줄.
-fn first_line(s: &str) -> String {
-    let line = s.split('\n').next().unwrap_or("");
-    visible::line(&text::head16(line, ARGS_SHOWN))
-}
-
-async fn tools(
-    ctx: &Context,
-    tty: &Arc<Tty>,
-    folder: &str,
-    auto_edit: bool,
-) -> Result<Tools, Stop> {
-    let host = Host::new(
-        ctx.home.clone(),
-        &ctx.dir,
-        ctx.identity()?,
-        false,
-        env_snapshot(),
-    );
-    // 일괄 승인은 exec 샌드박스가 켜졌을 때만(코어도 같은 값으로 거른다).
-    let bulk = host.sandbox_enabled.then_some("이 세션");
-    let t = Arc::clone(tty);
-    let ask: ConfirmFn = Box::new(move |req| {
-        let tty = Arc::clone(&t);
-        Box::pin(async move {
-            if !tty::interactive() {
-                out::err("  표준 입력이 터미널이 아니라 물을 수 없어 명령을 거절합니다.");
-                return ConfirmAnswer::No;
-            }
-            confirm::ask(&tty, req, bulk).await
-        })
-    });
-    let core = host
-        .build_core(folder, ask, Box::new(|| {}), Box::new(|_, _| {}))?
-        .on_exec_abandoned(Box::new(confirm::abandoned));
-    let changes = if auto_edit {
-        ChangePolicy::Allow
-    } else if tty::interactive() {
-        let tty = Arc::clone(tty);
-        ChangePolicy::Ask(Box::new(move |c| {
-            let tty = Arc::clone(&tty);
-            Box::pin(async move { change_confirm::ask(&tty, c).await })
-        }))
-    } else {
-        ChangePolicy::Refuse(NOT_A_TERMINAL.to_owned())
-    };
-    let fs_ms = fs_timeout_from_env(std::env::var("OMK_BRIDGE_FS_TIMEOUT_MS").ok().as_deref());
-    Ok(Tools::new(core, fs_ms, changes).await?)
-}
-
 /// 에이전트를 돌리는 데 드는 것 한 벌.
 pub(crate) struct Desk<'a> {
     ctx: &'a Context,
@@ -177,6 +110,8 @@ pub(crate) struct Desk<'a> {
     pub(crate) client: ChatClient,
     pub(crate) models: Vec<Model>,
     args: AgentArgs,
+    settings: Settings,
+    pub(crate) mcp: Arc<McpServers>,
     pub(crate) store: Store,
 }
 
@@ -198,6 +133,10 @@ impl<'a> Desk<'a> {
     ) -> Result<Desk<'a>, Stop> {
         let cfg = ctx.require_config()?;
         let folder = context::realpath(&context::resolve(dir)?)?;
+        let (settings, notice) = agent_config::load(&ctx.dir, &folder)?;
+        if let Some(n) = notice {
+            out::err(&format!("주의: {n}"));
+        }
         let limits = RequestLimits {
             timeout: CALL_TIMEOUT,
             body_max_bytes: RESPONSE_MAX,
@@ -215,12 +154,25 @@ impl<'a> Desk<'a> {
             client,
             models,
             args,
+            settings,
+            mcp: Arc::default(),
         })
+    }
+
+    fn context_of(&self, model: &str) -> usize {
+        find_model(&self.models, model)
+            .and_then(|m| m.context_tokens)
+            .unwrap_or(CONTEXT_DEFAULT)
     }
 
     /// 쓸 모델을 정하고 알린다. 외부 모델은 고르지 않는다 — 파일 내용이 밖으로 나가는 것은 사용자가 id 로 정한다. `going` 은 이미 나눈
     /// 대화가 있는가다.
-    pub(crate) fn choose(&self, id: Option<&str>, going: bool) -> Result<AgentOptions, String> {
+    pub(crate) fn choose(
+        &self,
+        opts: &mut AgentOptions,
+        id: Option<&str>,
+        going: bool,
+    ) -> Result<(), String> {
         let model = match id {
             Some(id) => {
                 if let Some(p) = external_provider(&self.models, id) {
@@ -246,21 +198,156 @@ impl<'a> Desk<'a> {
                 )?,
         };
         out::err(&format!("모델: {}", visible::line(&model)));
-        let told = find_model(&self.models, &model).and_then(|m| m.context_tokens);
-        Ok(AgentOptions {
-            model,
-            max_steps: self.args.max_steps,
-            stream: true,
-            context_tokens: self.args.context_tokens.or(told).unwrap_or(CONTEXT_DEFAULT),
-        })
+        let set = self.args.context_tokens.or(self.settings.context_tokens);
+        opts.context_tokens = set.unwrap_or_else(|| self.context_of(&model));
+        opts.model = model;
+        Ok(())
     }
 
+    /// 모델 말고 나머지 — 하위 에이전트가 외부 모델을 쓰면 알린다.
+    fn options(&self) -> AgentOptions {
+        let mut subagents = self.settings.subagents.clone();
+        for a in &mut subagents {
+            let Some(model) = &a.model else { continue };
+            a.context_tokens = a.context_tokens.or(Some(self.context_of(model)));
+            if let Some(p) = external_provider(&self.models, model) {
+                out::err(&format!(
+                    "주의: 하위 에이전트 {} 은 외부 모델입니다 — 맡긴 일과 읽은 파일 내용이 {} 로 나갑니다.",
+                    a.name,
+                    visible::line(&p)
+                ));
+            }
+        }
+        AgentOptions {
+            max_steps: self
+                .args
+                .max_steps
+                .or(self.settings.max_steps)
+                .unwrap_or(MAX_STEPS),
+            stream: true,
+            access: if self.args.plan {
+                Access::ReadOnly
+            } else {
+                Access::Full
+            },
+            subagents,
+            ..AgentOptions::default()
+        }
+    }
+
+    /// 설정의 MCP 서버를 띄우고 알린다. 서버의 현재 폴더는 사용자 홈이다 — 받은 저장소에서 띄우면 그 안의 설정(`.npmrc` 등)이 서버의
+    /// 명령을 바꿀 수 있다.
+    async fn connect(&mut self) {
+        if self.settings.mcp.servers().is_empty() {
+            return;
+        }
+        out::err("MCP 서버를 띄우는 중…");
+        let launch = match LaunchContext::from_process(self.ctx.home.clone().into()) {
+            Ok(l) => l,
+            Err(e) => {
+                out::err(&format!("주의: MCP 서버를 쓰지 않습니다 — {e}"));
+                return;
+            }
+        };
+        self.mcp = Arc::new(McpServers::start(&self.settings.mcp, &launch).await);
+        for s in self.mcp.status() {
+            if s.state != McpState::Off {
+                out::err(&mcp_line(&s));
+            }
+        }
+        for (server, grant) in &self.settings.mcp_allow {
+            let McpGrant::Tools(names) = grant else {
+                continue;
+            };
+            for n in names {
+                if self.mcp.has_tool(server, n) == Some(false) {
+                    out::err(&format!(
+                        "주의: 설정의 permissions.mcp.{server} 에 있는 {} 은 그 서버에 없는 도구입니다.",
+                        visible::line(n)
+                    ));
+                }
+            }
+        }
+    }
+
+    /// 도구 한 벌 — "모두 허용"의 상태는 여기 있어 새로 만들면 풀린다.
     pub(crate) async fn tools(&self) -> Result<Tools, Stop> {
-        tools(self.ctx, self.tty, &self.folder, self.args.auto_edit).await
+        let ctx = self.ctx;
+        let host = Host::new(
+            ctx.home.clone(),
+            &ctx.dir,
+            ctx.identity()?,
+            false,
+            env_snapshot(),
+        );
+        let asker = Asker::default();
+        // 일괄 승인은 exec 샌드박스가 켜졌을 때만(코어도 같은 값으로 거른다).
+        let bulk = host.sandbox_enabled.then_some("이 세션");
+        let (t, who) = (Arc::clone(self.tty), asker.clone());
+        let ask: ConfirmFn = Box::new(move |req| {
+            let (tty, who) = (Arc::clone(&t), who.subagent());
+            Box::pin(async move {
+                if !tty::interactive() {
+                    out::err("  표준 입력이 터미널이 아니라 물을 수 없어 명령을 거절합니다.");
+                    return ConfirmAnswer::No;
+                }
+                confirm::ask(&tty, req, bulk, who.as_deref()).await
+            })
+        });
+        let core = host
+            .build_core(&self.folder, ask, Box::new(|| {}), Box::new(|_, _| {}))?
+            .on_exec_abandoned(Box::new(confirm::abandoned));
+        let changes = if self.args.auto_edit.unwrap_or(self.settings.auto_edit) {
+            ChangePolicy::Allow
+        } else if tty::interactive() {
+            let (tty, who) = (Arc::clone(self.tty), asker.clone());
+            ChangePolicy::Ask(Box::new(move |c| {
+                let (tty, who) = (Arc::clone(&tty), who.subagent());
+                Box::pin(async move { change_confirm::ask(&tty, c, who.as_deref()).await })
+            }))
+        } else {
+            ChangePolicy::Refuse(NOT_A_TERMINAL.to_owned())
+        };
+        let mcp = McpPolicy {
+            allow: self.settings.mcp_allow.clone(),
+            ask: if tty::interactive() {
+                let (tty, who) = (Arc::clone(self.tty), asker.clone());
+                Ok(Box::new(move |c| {
+                    let (tty, who) = (Arc::clone(&tty), who.subagent());
+                    Box::pin(async move { mcp_confirm::ask(&tty, &c, who.as_deref()).await })
+                }))
+            } else {
+                Err(NO_ONE_TO_ASK_MCP.to_owned())
+            },
+        };
+        let fs_ms = fs_timeout_from_env(std::env::var("OMK_BRIDGE_FS_TIMEOUT_MS").ok().as_deref());
+        Ok(Tools::new(core, fs_ms, changes)
+            .await?
+            .asked_by(asker)
+            .with_mcp(Arc::clone(&self.mcp), mcp))
+    }
+
+    /// 지침 파일을 읽어 시스템 프롬프트에 붙일 글로 만든다. 쓰지 못하는 것은 알리고 넘어간다.
+    pub(crate) async fn guide(&self, tools: &Tools) -> String {
+        let mut found = Vec::new();
+        for g in [
+            agent_config::user_guide(&self.ctx.dir, &self.folder),
+            tools.project_guide().await,
+        ] {
+            match g {
+                Ok(g) => found.extend(g),
+                Err(e) => out::err(&format!("주의: {}", visible::line(&e))),
+            }
+        }
+        if !found.is_empty() {
+            let names: Vec<&str> = found.iter().map(|g| g.name.as_str()).collect();
+            out::err(&format!("지침: {}", names.join(", ")));
+        }
+        instructions(&found)
     }
 
     /// 새로 시작하거나 저장한 것을 잇는다. `save` 는 새 대화를 저장할지다.
-    async fn begin(&self, save: bool) -> Result<Session, Stop> {
+    async fn begin(&mut self, save: bool) -> Result<Session, Stop> {
         let id = match &self.args.start {
             Start::New => None,
             Start::Id(id) => Some(id.clone()),
@@ -290,11 +377,30 @@ impl<'a> Desk<'a> {
             None if save => self.fresh()?,
             None => (None, Conversation::default()),
         };
-        let opts = self.choose(self.args.model.as_deref(), talk.questions() > 0)?;
+        let mut opts = self.options();
+        let model = self.args.model.as_deref();
+        let model = model.or(self.settings.model.as_deref());
+        self.choose(&mut opts, model, talk.questions() > 0)?;
+        if self.args.auto_edit.is_none() && self.settings.auto_edit {
+            out::err("설정에 따라 파일 변경을 묻지 않습니다(--ask-edit 를 주면 묻습니다).");
+        }
+        // 한 번 묻는 계획 모드에서는 MCP 도구를 쓸 일이 없다.
+        if save || !self.args.plan {
+            self.connect().await;
+        }
+        let tools = self.tools().await?;
+        opts.instructions = self.guide(&tools).await;
+        let fixed = overhead(&self.client, &tools, &opts);
+        if fixed > opts.context_tokens / 2 {
+            out::err(&format!(
+                "주의: 지침과 도구 정의만 약 {fixed} 토큰입니다(컨텍스트 {} 토큰) — 지침을 줄이거나 MCP 서버를 끄세요.",
+                opts.context_tokens
+            ));
+        }
         Ok(Session {
             id,
             talk,
-            tools: self.tools().await?,
+            tools,
             opts,
         })
     }
@@ -335,108 +441,6 @@ impl<'a> Desk<'a> {
     }
 }
 
-/// 진행을 찍는다 — 답은 표준 출력, 나머지는 표준 오류.
-#[derive(Default)]
-pub(crate) struct Screen {
-    open_line: bool,
-    /// 대화형 — 도구 호출마다 끝난 뒤 한 줄(성공·실패)로 보인다.
-    live: bool,
-}
-
-impl Screen {
-    pub(crate) fn live() -> Screen {
-        Screen {
-            live: true,
-            ..Screen::default()
-        }
-    }
-
-    /// 줄바꿈 없이 끝난 답 뒤에 다른 글이 붙지 않게 한다.
-    pub(crate) fn close_line(&mut self) {
-        if std::mem::take(&mut self.open_line) {
-            out::say("");
-        }
-    }
-
-    pub(crate) fn show(&mut self, e: &Event<'_>) {
-        match e {
-            Event::Text(t) => {
-                out::raw(&visible::text(t));
-                self.open_line = true;
-            }
-            Event::TurnEnd => self.close_line(),
-            Event::ToolStart(c) if self.live => {
-                // 오래 걸릴 수 있는 것만 시작을 알린다.
-                if ["exec", "diagnostics"].contains(&c.name.as_str()) {
-                    out::err(&format!("\x1b[2m· {}\x1b[0m", shown_call(c)));
-                }
-            }
-            Event::ToolEnd(c, r) if self.live => out::err(&tool_line(c, r)),
-            Event::ToolStart(c) => out::err(&format!(
-                "· {} {}",
-                visible::line(&text::head16(&c.name, ARGS_SHOWN)),
-                shown_args(c)
-            )),
-            Event::ToolEnd(c, r) => {
-                if !r.ok {
-                    out::err(&format!("  실패: {}", first_line(&r.text)));
-                } else if CHANGES.contains(&c.name.as_str()) {
-                    out::err(&format!("  {}", first_line(&r.text)));
-                }
-            }
-            Event::Summarizing => out::err("대화의 앞부분을 요약하는 중…"),
-            Event::Compacted(c) => out::err(&format!(
-                "컨텍스트를 줄였습니다: 약 {} → {} 토큰({})",
-                c.before,
-                c.after,
-                if c.summarized {
-                    "앞부분을 요약으로 바꿈"
-                } else {
-                    "오래된 도구 결과 생략"
-                }
-            )),
-            Event::NotSaved(e) => out::err(&format!(
-                "\x1b[33m주의: 이 대화는 이제 저장되지 않습니다 — {}\x1b[0m",
-                visible::line(e)
-            )),
-        }
-    }
-}
-
-/// 도구 이름과 핵심 인자.
-fn shown_call(c: &ToolCall) -> String {
-    let args = match serde_json::from_str::<Value>(&c.arguments) {
-        Ok(v) if v.is_object() => ["command", "op", "pattern", "glob", "path", "offset"]
-            .iter()
-            .filter_map(|k| match &v[*k] {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(format!("{k}={n}")),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => "(깨진 인자)".to_owned(),
-    };
-    let all = format!("{} {args}", c.name);
-    visible::line(&text::head16(all.trim_end(), ARGS_SHOWN))
-}
-
-fn tool_line(c: &ToolCall, r: &ToolResult) -> String {
-    let mark = if r.ok {
-        "\x1b[32m✓\x1b[0m"
-    } else {
-        "\x1b[31m✗\x1b[0m"
-    };
-    // 읽은 내용은 찍지 않는다. 명령은 첫 줄이 종료 코드다.
-    let told = !r.ok || c.name == "exec" || CHANGES.contains(&c.name.as_str());
-    let more = if told {
-        format!(" — {}", first_line(&r.text))
-    } else {
-        String::new()
-    };
-    format!("{mark} {}{more}", shown_call(c))
-}
-
 /// 종료 신호가 오면 하던 일을 버린다 — 모델 호출은 끊기고, 실행 중인 명령은 코어가 그룹째 끝낸다. 대화형에서는 Ctrl+C 가 도는 턴만 멈춘다
 /// (`repl`).
 pub(crate) async fn agent(
@@ -449,20 +453,60 @@ pub(crate) async fn agent(
     if question.is_none() && !tty::interactive() {
         return Err(fail(AGENT_USAGE));
     }
-    let begin = async {
-        let desk = Desk::new(ctx, tty, dir, args).await?;
-        // 한 번 묻는 꼴은 잇는 세션이 있을 때만 저장한다.
-        let session = desk.begin(question.is_none()).await?;
-        Ok::<_, Stop>((desk, session))
-    };
-    let (desk, mut session) = stoppable(begin).await?;
-    match question {
+    let mut desk = stoppable(Desk::new(ctx, tty, dir, args)).await?;
+    // 도중에 멈추면 띄우던 MCP 서버는 버려지며 끝난다. 한 번 묻는 꼴은 잇는 세션이 있을 때만 저장한다.
+    let mut session = stoppable(desk.begin(question.is_none())).await?;
+    let done = match question {
         Some(q) => {
             let mut screen = Screen::default();
-            stoppable(desk.ask(&mut session, q, &mut screen)).await?;
-            Ok(0)
+            stoppable(desk.ask(&mut session, q, &mut screen))
+                .await
+                .map(|()| 0)
         }
         None => repl::repl(&desk, session).await,
+    };
+    desk.mcp.close().await;
+    done
+}
+
+/// MCP 서버 하나의 상태 — 이름은 설정이 거른 글자뿐이고, 나머지는 서버가 준 글이다.
+pub(crate) fn mcp_line(s: &McpStatus) -> String {
+    let short = |t: &str| visible::line(&text::head16(t, MCP_SHOWN));
+    match &s.state {
+        McpState::Off => format!("MCP {}: 꺼짐(설정)", s.name),
+        McpState::Failed { why, stderr } => {
+            let mut out = format!(
+                "\x1b[33mMCP {}: 쓰지 못합니다 — {}\x1b[0m",
+                s.name,
+                short(why)
+            );
+            for l in stderr.lines() {
+                out.push_str(&format!("\n  │ {}", visible::line(l)));
+            }
+            out
+        }
+        McpState::Up {
+            tools,
+            skipped,
+            lost,
+        } => {
+            let mut out = format!("MCP {}: 도구 {tools}개", s.name);
+            if *lost {
+                out.push_str(" — 연결이 끊겼습니다(다시 시작하면 새로 띄웁니다)");
+            }
+            if !skipped.is_empty() {
+                let list: Vec<String> = skipped
+                    .iter()
+                    .map(|(n, why)| format!("{n}({why})"))
+                    .collect();
+                out.push_str(&format!(
+                    "\n  뺀 도구 {}개: {}",
+                    skipped.len(),
+                    short(&list.join(", "))
+                ));
+            }
+            out
+        }
     }
 }
 

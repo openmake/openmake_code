@@ -11,15 +11,18 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use omk_bridge_core::exec_env::build_exec_env;
 use omk_bridge_core::platform::{Platform, path_list_separator};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::task::JoinHandle;
 
 use crate::config::LocalServer;
 use crate::error::McpError;
+use crate::limits::{STDERR_KEPT, STDERR_SHOWN};
 
 const PLATFORM: Platform = if cfg!(windows) {
     Platform::Win32
@@ -87,6 +90,54 @@ fn absolute_entries(path: &str) -> String {
 /// 모르고, 끝내기가 신호로 넘어간다).
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
+/// 자식의 표준 오류를 계속 읽어 끝부분만 들고 있는다 — 읽지 않으면 파이프가 차서 서버가 멈춘다.
+pub(crate) struct StderrTail {
+    kept: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
+
+/// 자식이 끝난 뒤 남은 출력을 기다리는 상한 — 그룹을 벗어난 손자가 파이프를 쥐고 있을 수 있다.
+const STDERR_WAIT: Duration = Duration::from_millis(300);
+
+impl StderrTail {
+    fn new(mut from: impl AsyncRead + Unpin + Send + 'static) -> StderrTail {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&kept);
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf).await {
+                let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                kept.extend_from_slice(&buf[..n]);
+                let over = kept.len().saturating_sub(STDERR_KEPT);
+                kept.drain(..over);
+            }
+        });
+        StderrTail { kept, reader }
+    }
+
+    /// 자식을 끝낸 뒤 부른다. `redact` 로 가린 다음 끝부분만 남긴다.
+    pub(crate) async fn finish(mut self, redact: impl Fn(&str) -> String) -> String {
+        let _ = tokio::time::timeout(STDERR_WAIT, &mut self.reader).await;
+        let kept = std::mem::take(&mut *self.kept.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut text = String::from_utf8_lossy(&kept).into_owned();
+        if kept.len() >= STDERR_KEPT {
+            // 첫 줄은 앞이 잘렸을 수 있다 — 반쪽 비밀을 보이지 않는다.
+            text = text
+                .split_once('\n')
+                .map_or_else(String::new, |(_, rest)| rest.to_owned());
+        }
+        let text = redact(&text);
+        let text = text.trim();
+        text[text.ceil_char_boundary(text.len().saturating_sub(STDERR_SHOWN))..].to_owned()
+    }
+}
+
+impl Drop for StderrTail {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 pub(crate) struct ServerProcess {
     child: Child,
     /// 아직 거두지 않은 직접 자식의 pid = 그룹 번호.
@@ -96,7 +147,7 @@ pub(crate) struct ServerProcess {
 pub(crate) fn spawn(
     server: &LocalServer,
     ctx: &LaunchContext,
-) -> Result<(ServerProcess, ChildStdin, ChildStdout), McpError> {
+) -> Result<(ServerProcess, ChildStdin, ChildStdout, StderrTail), McpError> {
     let Some((program, args)) = server.command.split_first() else {
         return Err(McpError::Spawn(io::ErrorKind::InvalidInput));
     };
@@ -109,8 +160,8 @@ pub(crate) fn spawn(
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        // 서버의 로그 — 설정의 토큰이 찍힐 수 있어 화면에도 오류에도 내지 않는다.
-        .stderr(Stdio::null());
+        // 서버의 로그 — 토큰이 찍힐 수 있다. 붙지 못했을 때만 끝부분을 가려서 내준다([`StderrTail`]).
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = {
@@ -119,13 +170,13 @@ pub(crate) fn spawn(
         close_fds::set_fds_cloexec_threadsafe(3, &[]);
         cmd.spawn().map_err(|e| McpError::Spawn(e.kind()))?
     };
-    let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let process = ServerProcess {
         pid: child.id(),
         child,
     };
-    match (stdin, stdout) {
-        (Some(i), Some(o)) => Ok((process, i, o)),
+    match pipes {
+        (Some(i), Some(o), Some(e)) => Ok((process, i, o, StderrTail::new(e))),
         _ => Err(McpError::Spawn(io::ErrorKind::BrokenPipe)),
     }
 }

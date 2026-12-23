@@ -2,6 +2,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::agents::Access;
+
 pub(crate) const READ: &str = "read";
 pub(crate) const LIST: &str = "list";
 pub(crate) const CODE_NAV: &str = "code_nav";
@@ -11,6 +13,10 @@ pub(crate) const DELETE: &str = "delete";
 pub(crate) const EXEC: &str = "exec";
 pub(crate) const DIAGNOSTICS: &str = "diagnostics";
 pub(crate) const TEST_DETECT: &str = "test_detect";
+pub(crate) const TASK: &str = "task";
+
+/// 폴더의 글을 읽기만 하는 것 — `diagnostics`·`test_detect` 는 폴더의 도구를 띄우므로 넣지 않는다.
+const READ_ONLY: [&str; 3] = [READ, LIST, CODE_NAV];
 
 pub(crate) const OFFSET: &str = "offset";
 pub(crate) const LIMIT: &str = "limit";
@@ -33,7 +39,7 @@ enum Need {
     MayBeEmpty,
 }
 
-struct Spec {
+pub(crate) struct Spec {
     name: &'static str,
     description: &'static str,
     args: &'static [Arg],
@@ -195,50 +201,78 @@ const SPECS: &[Spec] = &[
     },
 ];
 
-pub(crate) fn definitions() -> Vec<Value> {
-    let tool = |s: &Spec| {
-        let mut properties = Map::new();
-        for a in s.args {
-            let mut p = json!({"type": a.kind, "description": a.description});
-            if a.name == "op" {
-                p["enum"] = json!(NAV_OPS);
-            }
-            properties.insert(a.name.to_owned(), p);
+/// 하위 에이전트에게 맡기는 도구 — 설명과 `agent` 의 값은 있는 종류에 맞춰 `agents` 가 채운다.
+pub(crate) const TASK_SPEC: Spec = Spec {
+    name: TASK,
+    description: "",
+    args: &[
+        arg("agent", "string", Need::Required, "Which subagent"),
+        arg(
+            "prompt",
+            "string",
+            Need::Required,
+            "The complete task: goal, relevant paths, and what to report back",
+        ),
+    ],
+};
+
+fn specs(access: Access) -> impl Iterator<Item = &'static Spec> {
+    SPECS
+        .iter()
+        .filter(move |s| access == Access::Full || READ_ONLY.contains(&s.name))
+}
+
+pub(crate) fn definition(s: &Spec) -> Value {
+    let mut properties = Map::new();
+    for a in s.args {
+        let mut p = json!({"type": a.kind, "description": a.description});
+        if a.name == "op" {
+            p["enum"] = json!(NAV_OPS);
         }
-        let required: Vec<&str> = s
-            .args
-            .iter()
-            .filter(|a| a.need != Need::Optional)
-            .map(|a| a.name)
-            .collect();
-        json!({"type": "function", "function": {
-            "name": s.name,
-            "description": s.description,
-            "parameters": {"type": "object", "properties": properties, "required": required},
-        }})
-    };
-    SPECS.iter().map(tool).collect()
+        properties.insert(a.name.to_owned(), p);
+    }
+    let required: Vec<&str> = s
+        .args
+        .iter()
+        .filter(|a| a.need != Need::Optional)
+        .map(|a| a.name)
+        .collect();
+    json!({"type": "function", "function": {
+        "name": s.name,
+        "description": s.description,
+        "parameters": {"type": "object", "properties": properties, "required": required},
+    }})
+}
+
+pub(crate) fn definitions(access: Access) -> Vec<Value> {
+    specs(access).map(definition).collect()
 }
 
 /// 잘린 호출일 수 있음을 알린다 — 서버는 길이 상한에 잘린 인자를 `{}` 로 바꾸고 `finish_reason` 은 `tool_calls` 로 준다.
-fn not_run(why: &str) -> String {
+pub(crate) fn not_run(why: &str) -> String {
     format!(
         "실행하지 않았습니다 — {why}. 인자가 길이 상한에 잘렸을 수 있습니다: 내용을 작게 나눠 다시 부르세요"
     )
 }
 
-/// 도구 이름과 인자를 검사하고, 표에 있는 인자만 남긴다(모델이 `kind`·`folder` 를 끼워 넣지 못하게). 하나라도 어긋나면 실행하지 않는다.
+/// 범위 안의 도구인지 보고 인자를 검사한다.
 pub(crate) fn parse(
+    access: Access,
     name: &str,
     arguments: &str,
 ) -> Result<(&'static str, Map<String, Value>), String> {
-    let Some(spec) = SPECS.iter().find(|s| s.name == name) else {
-        let names: Vec<&str> = SPECS.iter().map(|s| s.name).collect();
+    let Some(spec) = specs(access).find(|s| s.name == name) else {
+        let names: Vec<&str> = specs(access).map(|s| s.name).collect();
         return Err(format!(
-            "쓸 수 없는 도구입니다 — 있는 것: {}",
+            "지금 쓸 수 없는 도구입니다 — 있는 것: {}",
             names.join(", ")
         ));
     };
+    Ok((spec.name, check(spec, arguments)?))
+}
+
+/// 표에 있는 인자만 남긴다(모델이 `kind`·`folder` 를 끼워 넣지 못하게). 하나라도 어긋나면 실행하지 않는다.
+pub(crate) fn check(spec: &Spec, arguments: &str) -> Result<Map<String, Value>, String> {
     let mut given: Map<String, Value> = serde_json::from_str(arguments)
         .map_err(|_| not_run("인자가 온전한 JSON 객체가 아닙니다"))?;
     let mut args = Map::new();
@@ -266,7 +300,7 @@ pub(crate) fn parse(
             }
         }
     }
-    if name == CODE_NAV && text(&args, "op") == "grep" && text(&args, "pattern").is_empty() {
+    if spec.name == CODE_NAV && text(&args, "op") == "grep" && text(&args, "pattern").is_empty() {
         missing.push("pattern");
     }
     if !missing.is_empty() {
@@ -275,7 +309,7 @@ pub(crate) fn parse(
             missing.join(", ")
         )));
     }
-    Ok((spec.name, args))
+    Ok(args)
 }
 
 /// 글 인자 — 없으면 빈 글.

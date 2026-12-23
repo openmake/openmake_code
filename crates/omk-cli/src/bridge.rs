@@ -68,7 +68,7 @@ impl CliBridge {
         let tty = Arc::clone(tty);
         let ask: ConfirmFn = Box::new(move |req| {
             let tty = Arc::clone(&tty);
-            Box::pin(async move { confirm::ask(&tty, req, bulk).await })
+            Box::pin(async move { confirm::ask(&tty, req, bulk, None).await })
         });
         let core = host.build_core(folder, ask, Box::new(|| {}), Box::new(|_, _| {}))?;
         let core = Arc::new(core.on_exec_abandoned(Box::new(confirm::abandoned)));

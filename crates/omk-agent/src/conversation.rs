@@ -4,10 +4,11 @@
 //! 기록을 다시 읽으면 같은 메시지 열이 나온다. 도구 호출과 결과의 짝도 만들 때 맞춘다 — 도중에 멈춘 턴이나 깨진 기록에서도 짝 없는
 //! `tool` 메시지나 답 없는 호출을 보내지 않는다.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::agents::BUILD_PROMPT;
 use crate::chat::{Message, ToolCall};
 use crate::record;
-
-const SYSTEM: &str = include_str!("prompt.md");
 
 /// 줄인 도구 결과의 자리에 두는 글.
 pub(crate) const OMITTED: &str = "(결과 생략 — 필요하면 다시 읽을 것)";
@@ -30,26 +31,39 @@ pub(crate) struct Summary {
     pub(crate) text: String,
 }
 
+/// 하위 에이전트의 대화가 어디에 딸린 것인가.
+struct Parent {
+    /// 맡긴 턴의 기록 번호.
+    turn: usize,
+    call_id: String,
+    agent: String,
+}
+
 pub struct Conversation {
+    system: String,
     /// 자리 번호가 곧 기록 번호다. 세션 파일에서 잃은 자리는 `None`.
     log: Vec<Option<Message>>,
     trimmed: usize,
     summary: Option<Summary>,
     /// 서버가 준 사용량 ÷ 글자 수 어림.
     scale: f64,
-    journal: Option<Journal>,
+    /// 하위 에이전트의 대화와 나눠 갖는다 — 한쪽이 쓰다 실패하면 양쪽 다 멈춘다.
+    journal: Arc<Mutex<Option<Journal>>>,
     save_error: Option<String>,
+    parent: Option<Parent>,
 }
 
 impl Default for Conversation {
     fn default() -> Conversation {
         Conversation {
+            system: BUILD_PROMPT.to_owned(),
             log: Vec::new(),
             trimmed: 0,
             summary: None,
             scale: 1.0,
-            journal: None,
+            journal: Arc::default(),
             save_error: None,
+            parent: None,
         }
     }
 }
@@ -90,12 +104,41 @@ fn answer_open(open: &mut Vec<String>, out: &mut Vec<Message>) {
 impl Conversation {
     /// 이제부터 더하는 기록을 `journal` 로도 보낸다. 한 번 실패하면 그 뒤로는 보내지 않는다 — 반쯤 쓴 줄 뒤에 잇지 않게.
     pub fn save_to(&mut self, journal: Journal) {
-        self.journal = Some(journal);
+        *self.journal() = Some(journal);
+    }
+
+    fn journal(&self) -> std::sync::MutexGuard<'_, Option<Journal>> {
+        self.journal.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 하위 에이전트의 새 대화 — 기록은 물려받지 않고, 저장은 이 대화의 파일에 별도 종류(`task`)로 한다.
+    pub(crate) fn child(&self, turn: usize, call_id: &str, agent: &str) -> Conversation {
+        Conversation {
+            journal: Arc::clone(&self.journal),
+            parent: Some(Parent {
+                turn,
+                call_id: call_id.to_owned(),
+                agent: agent.to_owned(),
+            }),
+            ..Conversation::default()
+        }
+    }
+
+    pub(crate) fn set_system(&mut self, system: String) {
+        self.system = system;
+    }
+
+    /// 모델이 마지막으로 한 말.
+    pub(crate) fn last_text(&self) -> Option<&str> {
+        self.log.iter().rev().find_map(|m| match m {
+            Some(Message::Assistant { text, .. }) if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
     }
 
     /// 더하는 기록이 저장되고 있는가.
     pub fn is_saving(&self) -> bool {
-        self.journal.is_some()
+        self.journal().is_some()
     }
 
     /// 저장에 실패한 까닭 — 한 번만 돌려준다.
@@ -126,10 +169,17 @@ impl Conversation {
     }
 
     fn save(&mut self, line: &str) {
-        if let Some(j) = &mut self.journal
+        let wrapped = self
+            .parent
+            .as_ref()
+            .map(|p| record::task(p.turn, &p.call_id, &p.agent, line));
+        let line = wrapped.as_deref().unwrap_or(line);
+        let mut journal = self.journal();
+        if let Some(j) = &mut *journal
             && let Err(e) = j(line)
         {
-            self.journal = None;
+            *journal = None;
+            drop(journal);
             self.save_error = Some(e);
         }
     }
@@ -229,7 +279,7 @@ impl Conversation {
 
     /// 모델에 보낼 메시지 열.
     pub fn messages(&self) -> Vec<Message> {
-        let mut out = vec![Message::System(SYSTEM.to_owned())];
+        let mut out = vec![Message::System(self.system.clone())];
         out.extend(self.messages_before(self.log.len()));
         out
     }

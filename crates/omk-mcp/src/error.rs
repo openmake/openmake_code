@@ -70,3 +70,20 @@ impl fmt::Display for McpError {
 }
 
 impl std::error::Error for McpError {}
+
+/// 붙지 못한 까닭.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectError {
+    pub error: McpError,
+    /// 서버가 표준 오류에 남긴 끝부분 — 설정의 비밀은 가렸다. 신뢰하지 않는 글이고 비어 있을 수 있다. 설정에 없는 비밀은 가리지 못하므로
+    /// 사용자에게만 보이고 모델에는 주지 않는다.
+    pub stderr: String,
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ConnectError {}

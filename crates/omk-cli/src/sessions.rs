@@ -3,7 +3,7 @@
 //! 파일 내용과 명령 출력이 들어 있어 나만 읽게 둔다(폴더 0700, 파일 0600). 길목에 심볼릭 링크나 남의 것이 있으면 읽지도 쓰지도 않는다.
 //! Windows 에서는 소유자와 권한을 보지 않는다 — 사용자 폴더의 ACL 을 물려받는다.
 
-use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -12,6 +12,8 @@ use omk_agent::{Header, Journal, Loaded, load};
 use omk_bridge_conn::device_id::{root_device_id, uuid_v4};
 use omk_bridge_core::realpath;
 use time::OffsetDateTime;
+
+use crate::private_file::{self, failed, folder_ok, look};
 
 const DIR_NAME: &str = "sessions";
 const EXT: &str = "jsonl";
@@ -44,59 +46,6 @@ fn valid_id(id: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
 }
 
-fn failed(what: &str, p: &Path, e: &std::io::Error) -> String {
-    format!("{what} ({}): {e}", p.display())
-}
-
-#[cfg(unix)]
-fn mine(m: &Metadata) -> bool {
-    std::os::unix::fs::MetadataExt::uid(m) == rustix::process::getuid().as_raw()
-}
-
-#[cfg(not(unix))]
-fn mine(_: &Metadata) -> bool {
-    true
-}
-
-#[cfg(unix)]
-fn same(a: &Metadata, b: &Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
-}
-
-#[cfg(not(unix))]
-fn same(_: &Metadata, _: &Metadata) -> bool {
-    true
-}
-
-/// 내 것이고 링크가 아닌가 — 없으면 `None`.
-fn look(p: &Path) -> Result<Option<Metadata>, String> {
-    let m = match fs::symlink_metadata(p) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(failed("확인하지 못했습니다", p, &e)),
-    };
-    if m.file_type().is_symlink() {
-        return Err(format!("심볼릭 링크라 쓰지 않습니다: {}", p.display()));
-    }
-    if !mine(&m) {
-        return Err(format!(
-            "다른 사용자의 것이라 쓰지 않습니다: {}",
-            p.display()
-        ));
-    }
-    Ok(Some(m))
-}
-
-/// 폴더가 쓸 만한가 — 없으면 `false`.
-fn folder_ok(p: &Path) -> Result<bool, String> {
-    match look(p)? {
-        None => Ok(false),
-        Some(m) if m.is_dir() => Ok(true),
-        Some(_) => Err(format!("폴더가 아닙니다: {}", p.display())),
-    }
-}
-
 /// 나만 들어가는 폴더로 만든다. 이미 있으면 권한을 좁힌다.
 fn private_dir(p: &Path) -> Result<(), String> {
     if !folder_ok(p)? {
@@ -118,32 +67,26 @@ fn private_dir(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn lock(f: &File) -> Result<(), String> {
-    f.try_lock().map_err(|e| match e {
-        TryLockError::WouldBlock => "다른 창에서 쓰는 중인 세션입니다".to_owned(),
-        TryLockError::Error(e) => format!("세션 파일을 잠그지 못했습니다: {e}"),
-    })
+/// 잠근 세션 파일. 버릴 때 직접 푼다 — 닫기만 하면 그 순간 띄우던 자식이 복제한 디스크립터가 잠금을 잠깐 더 쥔다.
+struct Locked(File);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(f: File) -> Result<Locked, String> {
+    match f.try_lock() {
+        Ok(()) => Ok(Locked(f)),
+        Err(TryLockError::WouldBlock) => Err("다른 창에서 쓰는 중인 세션입니다".to_owned()),
+        Err(TryLockError::Error(e)) => Err(format!("세션 파일을 잠그지 못했습니다: {e}")),
+    }
 }
 
 /// 있는 세션 파일을 연다.
 fn open(p: &Path, append: bool) -> Result<File, String> {
-    let seen = look(p)?.ok_or(NONE_HERE)?;
-    if !seen.is_file() {
-        return Err(format!("파일이 아닙니다: {}", p.display()));
-    }
-    if seen.len() > FILE_MAX {
-        return Err(format!("세션 파일이 너무 큽니다({} bytes)", seen.len()));
-    }
-    let f = OpenOptions::new()
-        .read(true)
-        .append(append)
-        .open(p)
-        .map_err(|e| failed("세션 파일을 열지 못했습니다", p, &e))?;
-    // 보는 것과 여는 것 사이에 바뀌었으면 쓰지 않는다.
-    match f.metadata() {
-        Ok(now) if same(&now, &seen) => Ok(f),
-        _ => Err("여는 동안 세션 파일이 바뀌었습니다".to_owned()),
-    }
+    private_file::open(p, append, FILE_MAX)?.ok_or_else(|| NONE_HERE.to_owned())
 }
 
 fn read(mut f: &File) -> Result<Vec<u8>, String> {
@@ -153,8 +96,8 @@ fn read(mut f: &File) -> Result<Vec<u8>, String> {
     Ok(all)
 }
 
-fn append(f: &mut File, text: &str) -> Result<(), String> {
-    f.write_all(text.as_bytes())
+fn append(f: &mut Locked, text: &str) -> Result<(), String> {
+    f.0.write_all(text.as_bytes())
         .map_err(|e| format!("세션 파일에 쓰지 못했습니다: {e}"))
 }
 
@@ -199,7 +142,7 @@ impl Store {
         Ok(true)
     }
 
-    fn create(&self, id: &str) -> Result<File, String> {
+    fn create(&self, id: &str) -> Result<Locked, String> {
         if !folder_ok(&self.base)? {
             return Err(format!("폴더가 없습니다: {}", self.base.display()));
         }
@@ -210,10 +153,10 @@ impl Store {
         o.append(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let mut f = o
+        let f = o
             .open(&path)
             .map_err(|e| failed("세션 파일을 만들지 못했습니다", &path, &e))?;
-        lock(&f)?;
+        let mut f = lock(f)?;
         let head = Header {
             id: id.to_owned(),
             folder: self.folder.clone(),
@@ -254,12 +197,11 @@ impl Store {
             }
             .to_owned());
         }
-        let mut f = open(&path, true)?;
-        lock(&f)?;
+        let mut f = lock(open(&path, true)?)?;
         #[cfg(unix)]
-        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        f.0.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .map_err(|e| failed("권한을 바꾸지 못했습니다", &path, &e))?;
-        let bytes = read(&f)?;
+        let bytes = read(&f.0)?;
         let loaded = self.check(&bytes)?;
         // 쓰다 끊긴 마지막 줄 뒤에 붙이면 새 기록까지 깨진다.
         let mut gap = if bytes.ends_with(b"\n") { "" } else { "\n" };
@@ -327,7 +269,7 @@ impl Store {
         if look(&path).is_ok()
             && let Ok(f) = OpenOptions::new().append(true).open(&path)
         {
-            lock(&f)?;
+            drop(lock(f)?);
         }
         fs::remove_file(&path).map_err(|e| failed("지우지 못했습니다", &path, &e))
     }

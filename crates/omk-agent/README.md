@@ -1,6 +1,7 @@
 # omk-agent
 
-이 PC 에서 도는 코딩 에이전트 루프(실험, 3단계). 모델은 openmake_llm 의 OpenAI 호환 엔드포인트로 부르고, 도구는 모두 `BridgeCore` 를 거친다.
+이 PC 에서 도는 코딩 에이전트 루프(실험, 4단계). 모델은 openmake_llm 의 OpenAI 호환 엔드포인트로 부르고, 도구는 `BridgeCore` 를 거친다. 사용자가 설정한 MCP 서버의 도구만 `omk-mcp` 로
+부른다.
 쓰는 곳은 `openmake-code agent` 하나다(`crates/omk-cli/README.md`).
 
 | 파일 | 하는 일 |
@@ -12,6 +13,9 @@
 | `tools.rs` | `BridgeCore` 호출, 결과를 글로 바꾸고 자르기 |
 | `read.rs` | `read` 의 줄 범위 |
 | `run.rs`·`prompt.md` | 루프와 상한, 시스템 프롬프트 |
+| `agents.rs`·`plan.md`·`explore.md` | 도구 범위(`Access`), 하위 에이전트의 종류와 `task`, 시스템 프롬프트 고르기, 누가 묻는지(`Asker`) |
+| `mcp.rs` | MCP 서버 띄우기·상태·끝내기, 호출마다 묻기 |
+| `guide.rs` | `AGENTS.md` 읽기와 붙이기 |
 | `conversation.rs` | 대화 기록과, 거기서 만드는 메시지 열. 토큰 수 어림 |
 | `compact.rs`·`compact.md` | 컨텍스트 압축과 요약 프롬프트 |
 | `record.rs` | 세션 파일의 형식(JSONL). 파일을 여닫는 것은 `omk-cli` 의 `sessions.rs` |
@@ -24,6 +28,8 @@
 | `diagnostics` | `lsp_diagnostics` | 코어가 정한다 — 샌드박스가 꺼진 곳에서만 묻는다 |
 | `write`·`edit`·`delete` | `write`·`delete` | `ChangePolicy`(묻기·허용·거절) |
 | `exec` | `exec` | 코어의 3단 방어: 차단 목록 → 확인 → macOS 샌드박스 |
+| `<서버>__<도구>` | 없음(`omk-mcp`) | `McpPolicy` — 사용자의 설정이 `allow` 한 것 말고는 매번 |
+| `task` | 없음 | 없음 — 하위 에이전트가 쓰는 도구가 저마다 묻는다 |
 
 - 브라우저와 worktree 는 내지 않는다.
 - 자격증명 이름의 파일, `.openmake`, `.git`(하위 폴더의 것도)은 읽지도 바꾸지도 않는다. `exec` 는 이 규칙 밖이다 — 사용자가 명령을 보고 정한다.
@@ -33,6 +39,22 @@
 - `read` 는 `offset`·`limit`(줄, 1부터)과 `line_numbers` 를 받는다. 다 보내지 못하면 줄 경계에서 자르고 다음 `offset` 을 알린다.
 - 필수 인자가 없거나 JSON 이 깨진 호출, `finish_reason` 이 `length` 인 턴의 호출은 실행하지 않고 그렇게 돌려준다. 서버는 길이 상한에 잘린 인자를
   `{}` 로 바꾸고 `finish_reason` 은 `tool_calls` 로 준다.
+
+## 도구 범위와 하위 에이전트
+
+- `Access::ReadOnly`(계획 모드, `explore`)는 `read`·`list`·`code_nav` 뿐이다. 나머지는 정의에도 없고 `Tools::call` 이 이름을 보고 거절한다.
+  `diagnostics`·`test_detect` 는 읽는 것처럼 보여도 폴더의 도구를 띄우므로 뺀다.
+- `task` 는 `run` 과 같은 루프를 새 `Conversation` 으로 한 번 더 돈다. 하위 에이전트의 정의에는 `task` 가 없어 깊이는 1 이다. 실패(단계 상한, 서버 오류, 빈 답)는
+  부모를 멈추지 않고 실패한 도구 결과가 된다. 진행은 `Event::Task(이름, 이벤트)` 로 싸서 알린다.
+- 확인을 만드는 쪽은 `Asker::subagent()` 로 누가 묻는지 안다. 셸 확인은 코어가 부르므로 물음에 실을 자리가 없어 따로 둔다.
+
+## 지침과 MCP
+
+- 시스템 프롬프트는 우리 글 → 하위 에이전트의 글 → 지침 순서다. 지침이 자기 끝을 흉내 내도 그 뒤에 오는 우리 글이 없다. 하나에 16KB 까지.
+- 작업 폴더의 지침은 `read` 도구와 같은 경로 검사와 코어를 거친다. 권한과 확인은 지침을 보지 않는 코드가 정한다.
+- MCP 서버의 설명은 외부 도구라고 앞에 적어 낸다. 인자가 온전한 객체가 아니거나 스키마의 필수 인자가 없으면 묻지도 보내지도 않는다. `readOnlyHint` 는 쓰지 않는다.
+- 결과와 기록에서 API 키와 MCP 설정의 비밀을 가린다. 서버가 못 뜬 까닭의 표준 오류는 사용자에게만 보인다.
+- `McpServers` 는 대화보다 오래 산다. 다 쓰면 `close` 를 부른다. 그냥 버리면 자식을 바로 강제로 끝낸다.
 
 ## 루프
 
@@ -61,6 +83,7 @@
 | `tool` | `n`, `call_id`, `content` |
 | `trim` | `before` — `n` 이 이보다 작은 도구 결과를 줄였다 |
 | `summary` | `before`, `text` — `n` 이 이보다 작은 기록을 요약이 대신한다 |
+| `task` | `turn`(맡긴 `assistant` 의 `n`), `call_id`, `agent`, `entry` — 하위 에이전트의 기록 한 줄(위의 꼴). 이어 할 때 대화에 넣지 않는다. 이 종류를 모르는 옛 판은 건너뛰고 알린다 |
 
 `n` 은 0부터 세는 기록 번호다. 줄이 깨져도 뒤 기록의 번호와 `before` 가 어긋나지 않는다. 옛 판이 잘못 읽을 변경이면 `version` 을 올린다.
 

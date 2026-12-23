@@ -3,7 +3,7 @@
 
 mod support;
 
-use omk_agent::{AgentError, ChangePolicy, Outcome, Tools, external_provider, find_model};
+use omk_agent::{Access, AgentError, ChangePolicy, Outcome, Tools, external_provider, find_model};
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use serde_json::json;
 use support::*;
@@ -179,16 +179,18 @@ fn tools_that_were_not_offered_never_run() {
         let tools = tools(&t).await;
         for name in ["browser", "worktree", "listAll", "task_end", "READ", ""] {
             let args = json!({"command": "touch made", "path": "made", "contentB64": "eA==", "kind": name});
-            let r = tools.call(name, &args.to_string()).await;
+            let r = tools.call(Access::Full, name, &args.to_string()).await;
             assert!(!r.ok && r.text.contains("쓸 수 없는 도구"), "{name}: {r:?}");
         }
         // 실행 호스트가 없는 코어는 확인도 실행도 하지 않는다.
-        let r = tools.call("exec", r#"{"command":"touch made"}"#).await;
+        let r = tools
+            .call(Access::Full, "exec", r#"{"command":"touch made"}"#)
+            .await;
         assert!(!r.ok && r.text.contains("거부"), "{r:?}");
         // 허용한 도구의 인자로 다른 종류나 폴더를 끼워 넣지 못한다.
         let args =
             json!({"kind": "delete", "command": "touch made", "folder": "src", "path": "a.txt"});
-        let r = tools.call("read", &args.to_string()).await;
+        let r = tools.call(Access::Full, "read", &args.to_string()).await;
         assert_eq!((r.ok, r.text.as_str()), (true, "판 1.2.3\n"));
         for bad in [
             "",
@@ -198,7 +200,7 @@ fn tools_that_were_not_offered_never_run() {
             r#"{"path":1}"#,
             r#"{"path":["a.txt"]}"#,
         ] {
-            assert!(!tools.call("read", bad).await.ok, "{bad}");
+            assert!(!tools.call(Access::Full, "read", bad).await.ok, "{bad}");
         }
     });
     let w = t.0.join("w");
@@ -225,7 +227,7 @@ fn paths_outside_the_folder_are_refused() {
                     json!({"op": "grep", "pattern": "OUT", "path": p}),
                 ),
             ] {
-                let r = tools.call(name, &args.to_string()).await;
+                let r = tools.call(Access::Full, name, &args.to_string()).await;
                 assert!(!r.ok && r.text.contains("거부"), "{name} {p}: {r:?}");
                 assert!(!r.text.contains("OUTSIDE"));
             }
@@ -259,12 +261,16 @@ fn credential_files_are_refused() {
                     json!({"op": "grep", "pattern": "SECRET", "path": p}),
                 ),
             ] {
-                let r = tools.call(name, &args.to_string()).await;
+                let r = tools.call(Access::Full, name, &args.to_string()).await;
                 assert!(!r.ok && r.text.contains("자격증명"), "{name} {p}: {r:?}");
             }
         }
         let r = tools
-            .call("code_nav", r#"{"op":"grep","pattern":"SECRET"}"#)
+            .call(
+                Access::Full,
+                "code_nav",
+                r#"{"op":"grep","pattern":"SECRET"}"#,
+            )
             .await;
         assert!(r.ok && !r.text.contains("SECRETVALUE"), "{r:?}");
     });
@@ -288,11 +294,15 @@ fn results_are_cut_and_huge_files_or_folders_refused() {
         .unwrap();
     block(async {
         let tools = tools(&t).await;
-        let r = tools.call("read", r#"{"path":"long.txt"}"#).await;
+        let r = tools
+            .call(Access::Full, "read", r#"{"path":"long.txt"}"#)
+            .await;
         assert!(r.ok && r.text.len() < 66_000 && r.text.contains("300000 bytes"));
-        let r = tools.call("read", r#"{"path":"huge.bin"}"#).await;
+        let r = tools
+            .call(Access::Full, "read", r#"{"path":"huge.bin"}"#)
+            .await;
         assert!(!r.ok && r.text.contains("너무 큽니다"), "{r:?}");
-        let r = tools.call("read", r#"{"path":"src"}"#).await;
+        let r = tools.call(Access::Full, "read", r#"{"path":"src"}"#).await;
         assert!(!r.ok && r.text.contains("파일이 아닙니다"), "{r:?}");
     });
 }

@@ -21,6 +21,7 @@ omk-api = { path = "../omk-api" }
 omk-bridge-core = { path = "../omk-bridge-core" }
 omk-bridge-conn = { path = "../omk-bridge-conn" }
 omk-bridge-host = { path = "../omk-bridge-host" }
+omk-mcp = { path = "../omk-mcp" }
 serde_json = "1.0.154"
 # 런타임은 연결 크레이트의 host_runtime() 하나. `signal` 은 상주 연결(connect)의 Ctrl+C 만 받는다. 로거는 달지 않는다.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time", "signal", "macros"] }

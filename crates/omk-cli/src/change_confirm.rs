@@ -3,6 +3,7 @@
 use omk_agent::{Change, ChangeAnswer, ChangeKind, DiffLine};
 use omk_bridge_host::visible;
 
+use crate::confirm::from;
 use crate::text::{head16, len16};
 use crate::tty::{Terminal, Tty};
 
@@ -75,7 +76,7 @@ fn preview(rows: &[Row]) -> (String, bool) {
     (lines.join("\n"), cut)
 }
 
-fn title(c: &Change) -> String {
+fn title(c: &Change, subagent: Option<&str>) -> String {
     let what = match &c.what {
         ChangeKind::New(s) => format!(
             "새 파일을 만들려 합니다\x1b[0m ({}줄, {} bytes)",
@@ -90,22 +91,23 @@ fn title(c: &Change) -> String {
         None => String::new(),
     };
     format!(
-        "\n\x1b[33m⚠ 에이전트가 {what}: {}{real}",
+        "\n\x1b[33m⚠ {}에이전트가 {what}: {}{real}",
+        from(subagent),
         visible::line(&c.path)
     )
 }
 
-pub(crate) async fn ask(tty: &Tty, change: Change) -> ChangeAnswer {
-    ask_on(&mut tty.dialog().await, &change).await
+pub(crate) async fn ask(tty: &Tty, change: Change, subagent: Option<&str>) -> ChangeAnswer {
+    ask_on(&mut tty.dialog().await, &change, subagent).await
 }
 
-async fn ask_on(term: &mut impl Terminal, change: &Change) -> ChangeAnswer {
+async fn ask_on(term: &mut impl Terminal, change: &Change, subagent: Option<&str>) -> ChangeAnswer {
     if !term.interactive() {
         return ChangeAnswer::No;
     }
     let rows = rows(&change.what);
     let (shown, cut) = preview(&rows);
-    term.say(&title(change));
+    term.say(&title(change, subagent));
     if !shown.is_empty() {
         term.say(&shown);
     }
@@ -151,7 +153,7 @@ mod tests {
 
     fn asked(c: &Change, inputs: &[&str]) -> (ChangeAnswer, FakeTerm) {
         let mut t = FakeTerm::new(inputs);
-        (run(ask_on(&mut t, c)), t)
+        (run(ask_on(&mut t, c, None)), t)
     }
 
     #[test]
@@ -175,8 +177,11 @@ mod tests {
             ["\n\x1b[33m⚠ 에이전트가 파일을 지우려 합니다\x1b[0m (3 bytes): a"]
         );
         let mut t = FakeTerm::new(&["y"]);
+        run(ask_on(&mut t, &c, Some("general")));
+        assert!(t.said[0].contains("⚠ [하위 에이전트가 요청: general] 에이전트가 파일을"));
+        let mut t = FakeTerm::new(&["y"]);
         t.tty = false;
-        assert_eq!(run(ask_on(&mut t, &c)), ChangeAnswer::No);
+        assert_eq!(run(ask_on(&mut t, &c, None)), ChangeAnswer::No);
         assert!(t.asked.is_empty());
     }
 

@@ -13,10 +13,10 @@ use serde_json::{Map, Value};
 use tokio::time::timeout;
 
 use crate::config::{ServerConfig, ServerKind};
-use crate::error::McpError;
+use crate::error::{ConnectError, McpError};
 use crate::http::{HttpWire, Post};
 use crate::limits::{Limits, PAGES_MAX, TOOLS_MAX};
-use crate::process::{self, LaunchContext, ServerProcess};
+use crate::process::{self, LaunchContext, ServerProcess, StderrTail};
 use crate::protocol::{self, Era, LEGACY, MODERN, Session};
 use crate::rpc::{self, Failure, METHOD_NOT_FOUND, Outcome};
 use crate::stream::StreamWire;
@@ -37,6 +37,8 @@ pub struct Client {
     next_id: AtomicU64,
     /// 세션이 끝나 다시 여는 일은 한 번에 하나.
     reopening: tokio::sync::Mutex<()>,
+    /// 붙은 뒤에는 읽어 버리기만 한다.
+    _stderr: Option<StderrTail>,
 }
 
 impl fmt::Debug for Client {
@@ -54,21 +56,38 @@ pub async fn connect(
     server: &ServerConfig,
     launch: &LaunchContext,
     limits: Limits,
-) -> Result<Client, McpError> {
-    if !server.enabled() {
-        return Err(McpError::Disabled);
-    }
-    let wire = match server.kind() {
-        ServerKind::Local(local) => {
-            let (process, stdin, stdout) = process::spawn(local, launch)?;
-            Wire::Stream(
-                StreamWire::new(stdout, stdin, &limits),
-                Some(Box::new(process)),
-            )
-        }
-        ServerKind::Remote(remote) => Wire::Http(HttpWire::new(remote, &limits)?),
+) -> Result<Client, ConnectError> {
+    let silent = |error| ConnectError {
+        error,
+        stderr: String::new(),
     };
-    Client::open(server.name(), wire, limits).await
+    if !server.enabled() {
+        return Err(silent(McpError::Disabled));
+    }
+    let (wire, stderr) = match server.kind() {
+        ServerKind::Local(local) => {
+            let (process, stdin, stdout, stderr) = process::spawn(local, launch).map_err(silent)?;
+            let wire = StreamWire::new(stdout, stdin, &limits);
+            (Wire::Stream(wire, Some(Box::new(process))), Some(stderr))
+        }
+        ServerKind::Remote(remote) => {
+            let wire = HttpWire::new(remote, &limits).map_err(silent)?;
+            (Wire::Http(wire), None)
+        }
+    };
+    match Client::open(server.name(), wire, limits).await {
+        Ok(mut client) => {
+            client._stderr = stderr;
+            Ok(client)
+        }
+        Err(error) => Err(ConnectError {
+            error,
+            stderr: match stderr {
+                Some(s) => s.finish(|t| server.redact(t)).await,
+                None => String::new(),
+            },
+        }),
+    }
 }
 
 /// 요청 하나의 전송 쪽 정보.
@@ -90,6 +109,7 @@ impl Client {
             }),
             next_id: AtomicU64::new(1),
             reopening: tokio::sync::Mutex::new(()),
+            _stderr: None,
         };
         match timeout(limits.connect_timeout, client.negotiate()).await {
             Ok(Ok(s)) => {
