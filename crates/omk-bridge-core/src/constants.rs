@@ -288,6 +288,48 @@ pub const GIT_FIXED_ARGS: &[&str] = &[
 /// 프로토콜은 없다)도 준다. 여기서 쓰는 연산은 모두 로컬이다(TS 같음).
 pub const GIT_CHILD_ENV: &[(&str, &str)] =
     &[("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "none")];
+/// 샌드박스 없이 띄우는 git 에서 설정으로 적은 훅(`hook.<이름>.command`)을 끄는 이벤트 — `hook.<이벤트>.enabled=false` 로 이벤트째 끄면 이름을
+/// 몰라도 닫힌다(git 2.55 부터, 그 전 판은 모르는 키로 넘긴다). githooks(5) 의 이벤트 전부다(git 2.56, TS `GIT_HOOKS_OFF_ARGS`).
+pub const GIT_HOOK_EVENTS: &[&str] = &[
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+];
+/// 빈 트리의 객체 id(`rev-parse --show-object-format` 이 주는 이름별) — 속성의 출처로 줘 레포의 `.gitattributes` 를 읽지 않게 한다.
+pub const GIT_EMPTY_TREE: [(&str, &str); 2] = [
+    ("sha1", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+    (
+        "sha256",
+        "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+    ),
+];
+/// 서버가 고칠 수 있는 설정이 섞인 레포에서 필터를 끌 수 없어 git 을 띄우지 않는 문구(`git_config_guard`).
+pub const GIT_CONFIG_EXPOSED_ERROR: &str = "레포의 git 설정이 연결 폴더 안의 파일을 끌어 쓰는데 그 파일의 필터·훅을 끌 수 없어 실행하지 않았습니다";
 /// worktree diff 에 늘 붙이는 인자 — 레포 설정의 외부 diff·textconv 와, 서브모듈 안에서 그것을 다시 여는 `diff.submodule=diff` 를 끈다(TS 같음).
 pub const GIT_DIFF_FIXED_ARGS: [&str; 3] = ["--no-ext-diff", "--no-textconv", "--submodule=short"];
 /// 연결 시점 git 탐지를 감싸는 인라인 프로파일(`sandbox-exec -p`) — git 은 표준 입출력을 /dev/null 로 다시 열어 그 쓰기만 연다.

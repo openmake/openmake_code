@@ -70,6 +70,12 @@ impl ToolEnv {
         abs_path_entries(host, self.platform)
     }
 
+    /// 자식에 주는 환경 — 허용 목록만.
+    pub(crate) fn child_env(&self) -> std::collections::BTreeMap<String, String> {
+        let pairs = self.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        build_exec_env(pairs, &self.path_value(), self.platform, &[])
+    }
+
     /// 자식 하나 — 인자·cwd·환경은 TS 와 같고, 샌드박스가 켜졌으면 `sandbox-exec -p <도구 프로파일 텍스트>` 앞머리만 더한다
     /// (셸을 거치지 않는다). 프로파일이 없으면 exec 와 같은 fail-closed 문구로 거절한다 — 띄워야 할 때만 부른다.
     pub fn spec(
@@ -90,12 +96,11 @@ impl ToolEnv {
                 (SANDBOX_BIN.to_owned(), wrapped)
             }
         };
-        let pairs = self.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
         Ok(ProcSpec {
             file,
             args,
             cwd: Some(cwd.to_owned()),
-            env: build_exec_env(pairs, &self.path_value(), self.platform, &[]),
+            env: self.child_env(),
             timeout_ms,
             max_buffer: MAX_BUFFER as usize,
             stdin: Stdin::HeldOpen,
