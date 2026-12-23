@@ -3,7 +3,7 @@
 
 mod support;
 
-use omk_agent::{AgentError, ChangePolicy, Outcome, Tools};
+use omk_agent::{AgentError, ChangePolicy, Outcome, Tools, external_provider, find_model};
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use serde_json::json;
 use support::*;
@@ -368,15 +368,15 @@ fn own_models_are_told_from_external_ones() {
     let list = json!({"object": "list", "data": [
         {"id": "openrouter:a/b:free", "owned_by": "openrouter"},
         {"x": 1},
-        {"id": "own", "owned_by": "openmake"},
+        {"id": "own", "owned_by": "openmake", "context_length": 8192},
         {"id": "own:7b", "owned_by": "openmake"},
         {"id": "unknown"},
     ]});
     block(async {
-        let (url, seen) = serve((0..4).map(|_| plain("200 OK", &list)).collect()).await;
+        let (url, seen) = serve(vec![plain("200 OK", &list)]).await;
         let c = chat(&url, 1000);
-        let got = c.models().await.unwrap();
-        let got: Vec<_> = got.iter().map(|m| (m.id.as_str(), m.is_own())).collect();
+        let models = c.models().await.unwrap();
+        let got: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.is_own())).collect();
         assert_eq!(
             got,
             [
@@ -386,6 +386,8 @@ fn own_models_are_told_from_external_ones() {
                 ("unknown", false)
             ]
         );
+        let size = |id: &str| find_model(&models, id).unwrap().context_tokens;
+        assert_eq!((size("local-llm:own"), size("unknown")), (Some(8192), None));
         assert!(seen.lock().unwrap()[0].0.starts_with("get /api/v1/models "));
         for (id, want) in [
             ("own", None),
@@ -394,7 +396,7 @@ fn own_models_are_told_from_external_ones() {
             ("openrouter:a/b:free", Some("openrouter")),
             ("chatgpt:없는것", Some("chatgpt")),
         ] {
-            let got = c.external_provider(id).await.unwrap();
+            let got = external_provider(&models, id);
             assert_eq!(got.as_deref(), want, "{id}");
         }
     });

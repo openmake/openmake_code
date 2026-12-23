@@ -6,6 +6,8 @@ use omk_api::ApiError;
 use serde_json::Value;
 
 use crate::chat::{ChatClient, Message, ToolCall};
+use crate::compact::{self, Compacted};
+use crate::conversation::Conversation;
 use crate::tools::{ToolResult, Tools};
 
 /// 한 턴에 실행하는 도구 호출 수 — 넘는 것은 실행하지 않고 그렇게 알린다.
@@ -14,14 +16,14 @@ const CALLS_PER_TURN_MAX: usize = 8;
 /// 같은 도구를 같은 인자로 불러 잇달아 이만큼 실패하면 멈춘다.
 const SAME_FAILURES_MAX: usize = 3;
 
-const SYSTEM: &str = include_str!("prompt.md");
-
 #[derive(Debug, Clone)]
 pub struct AgentOptions {
     pub model: String,
     /// 모델을 부르는 횟수의 상한.
     pub max_steps: usize,
     pub stream: bool,
+    /// 모델의 컨텍스트 크기(토큰) — 3/4 이 차면 압축한다.
+    pub context_tokens: usize,
 }
 
 /// 진행 알림 — 글은 모두 믿지 않는 입력이다.
@@ -32,6 +34,11 @@ pub enum Event<'a> {
     TurnEnd,
     ToolStart(&'a ToolCall),
     ToolEnd(&'a ToolCall, &'a ToolResult),
+    /// 앞부분의 요약을 모델에게 맡겼다 — 시간이 걸린다.
+    Summarizing,
+    Compacted(Compacted),
+    /// 대화를 저장하지 못했다 — 이 뒤로는 저장하지 않는다.
+    NotSaved(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,28 +123,54 @@ impl Failures {
     }
 }
 
-/// 질문 하나를 끝까지 돌린다. 도중에 버리면 모델 호출은 끊기고 실행 중인 명령은 그룹째 끝난다.
+pub(crate) fn tell_save_error(
+    talk: &mut Conversation,
+    on_event: &mut (dyn FnMut(Event<'_>) + Send),
+) {
+    if let Some(e) = talk.take_save_error() {
+        on_event(Event::NotSaved(&e));
+    }
+}
+
+/// 질문 하나를 끝까지 돌리며 `talk` 에 잇는다. 도중에 버리면 모델 호출은 끊기고 실행 중인 명령은 그룹째 끝난다. 그때까지의 기록은 `talk` 에
+/// 남아 다음 질문이 잇는다. API 키는 기록에 넣기 전에 가린다.
 pub async fn run(
     client: &ChatClient,
     tools: &Tools,
     opts: &AgentOptions,
+    talk: &mut Conversation,
     question: &str,
     on_event: &mut (dyn FnMut(Event<'_>) + Send),
 ) -> Result<Outcome, AgentError> {
     let defs = Tools::definitions();
-    let mut messages = vec![
-        Message::System(SYSTEM.to_owned()),
-        Message::User(question.to_owned()),
-    ];
+    let base = compact::definitions_tokens();
+    talk.push(Message::User(client.redact(question)));
     let mut failures = Failures::default();
     for turn in 1..=opts.max_steps {
+        tell_save_error(talk, on_event);
+        compact::fit(client, opts, talk, on_event).await?;
         let mut done = client
-            .complete(&opts.model, &messages, &defs, opts.stream, &mut |t| {
-                on_event(Event::Text(t));
-            })
+            .complete(
+                &opts.model,
+                &talk.messages(),
+                &defs,
+                opts.stream,
+                &mut |t| {
+                    on_event(Event::Text(t));
+                },
+            )
             .await?;
         on_event(Event::TurnEnd);
         if done.tool_calls.is_empty() {
+            // 빈 답은 남기지 않는다 — 빈 assistant 메시지를 받지 않는 서버가 있다.
+            if !done.text.trim().is_empty() {
+                talk.push(Message::Assistant {
+                    text: client.redact(&done.text),
+                    tool_calls: Vec::new(),
+                });
+                tell_save_error(talk, on_event);
+            }
+            talk.measured(base, done.used_tokens);
             return Ok(Outcome {
                 answer: done.text,
                 turns: turn,
@@ -150,14 +183,22 @@ pub async fn run(
         }
         for (i, c) in done.tool_calls.iter_mut().enumerate() {
             if c.id.is_empty() {
-                c.id = format!("call_{turn}_{i}");
+                c.id = format!("call_{}_{i}", talk.len());
             }
         }
         let cut_off = done.finish_reason.as_deref() == Some("length");
-        messages.push(Message::Assistant {
-            text: done.text,
-            tool_calls: done.tool_calls.iter().map(sendable).collect(),
+        let stored = |c: &ToolCall| {
+            let c = sendable(c);
+            ToolCall {
+                arguments: client.redact(&c.arguments),
+                ..c
+            }
+        };
+        talk.push(Message::Assistant {
+            text: client.redact(&done.text),
+            tool_calls: done.tool_calls.iter().map(stored).collect(),
         });
+        talk.measured(base, done.used_tokens);
         for (i, call) in done.tool_calls.iter().enumerate() {
             on_event(Event::ToolStart(call));
             let mut same = 0;
@@ -176,7 +217,7 @@ pub async fn run(
                 r
             };
             on_event(Event::ToolEnd(call, &result));
-            messages.push(Message::Tool {
+            talk.push(Message::Tool {
                 call_id: call.id.clone(),
                 content: result.text,
             });

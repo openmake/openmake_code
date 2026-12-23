@@ -19,7 +19,9 @@ mod login;
 mod out;
 mod pending;
 mod register;
+mod repl;
 mod run;
+mod sessions;
 mod share;
 mod show;
 mod tasks;
@@ -84,7 +86,8 @@ async fn dispatch(cmd: Command) -> Result<u8, Stop> {
             question,
             dir,
             opts,
-        } => agent::agent(&ctx, &tty, &question, &dir, opts).await,
+        } => agent::agent(&ctx, &tty, question.as_deref(), &dir, opts).await,
+        Command::AgentSessions { dir, what } => agent::sessions(&ctx, &dir, &what),
         Command::Connect(dirs) => run::connect(&ctx, &tty, &dirs).await,
         Command::Tasks { all, dir } => tasks::tasks(&ctx, all, &dir).await,
         Command::Show { task, steps, diff } => show::show(&ctx, &task, steps, diff).await,

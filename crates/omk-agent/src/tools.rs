@@ -10,12 +10,13 @@ use serde_json::{Map, Value, json};
 
 use crate::change::{ChangePolicy, Changes};
 use crate::paths::{locate, locate_file, private_root};
+use crate::read::window;
 use crate::spec::{
     self, CODE_NAV, DELETE, DIAGNOSTICS, EDIT, EXEC, LIST, READ, TEST_DETECT, WRITE, text,
 };
 
 /// 모델에 돌려주는 결과 하나의 상한(bytes). 명령 출력은 표준 출력·오류가 반씩 쓴다.
-const RESULT_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const RESULT_MAX_BYTES: usize = 64 * 1024;
 /// 코어가 일괄 승인을 묶는 작업 번호 — 이 프로세스의 세션 하나뿐이다.
 const SESSION: &str = "local-agent";
 
@@ -54,7 +55,7 @@ fn cut(mut text: String) -> String {
 }
 
 /// 가운데를 뺀다 — 명령 출력은 끝에 요약과 오류가 있다.
-fn cut_middle(text: &str, max: usize) -> String {
+pub(crate) fn cut_middle(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
@@ -228,7 +229,7 @@ impl Tools {
                 entries.join("\n")
             }
         } else {
-            r.content.unwrap_or_default()
+            window(&r.content.unwrap_or_default(), args)?
         };
         Ok(ToolResult { ok: true, text })
     }

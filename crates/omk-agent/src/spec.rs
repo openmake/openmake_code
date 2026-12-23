@@ -12,6 +12,10 @@ pub(crate) const EXEC: &str = "exec";
 pub(crate) const DIAGNOSTICS: &str = "diagnostics";
 pub(crate) const TEST_DETECT: &str = "test_detect";
 
+pub(crate) const OFFSET: &str = "offset";
+pub(crate) const LIMIT: &str = "limit";
+pub(crate) const LINE_NUMBERS: &str = "line_numbers";
+
 struct Arg {
     name: &'static str,
     /// JSON 스키마의 `type`.
@@ -61,8 +65,28 @@ const NAV_OPS: [&str; 2] = ["grep", "files"];
 const SPECS: &[Spec] = &[
     Spec {
         name: READ,
-        description: "Read a text file.",
-        args: &[FILE],
+        description: "Read a text file. A long file is returned in parts: the end of the result says which offset to read next.",
+        args: &[
+            FILE,
+            arg(
+                OFFSET,
+                "integer",
+                Need::Optional,
+                "First line to return, counted from 1 (default: 1)",
+            ),
+            arg(
+                LIMIT,
+                "integer",
+                Need::Optional,
+                "Maximum number of lines to return (default: as many as fit)",
+            ),
+            arg(
+                LINE_NUMBERS,
+                "boolean",
+                Need::Optional,
+                "Put the line number and a tab before each line (default: false). They are not part of the file: leave them out of `old` in edit.",
+            ),
+        ],
     },
     Spec {
         name: LIST,

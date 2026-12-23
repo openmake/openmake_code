@@ -62,6 +62,8 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
     /// 서버가 준 `finish_reason`(`stop`·`tool_calls`·`length`).
     pub finish_reason: Option<String>,
+    /// 서버가 센 토큰 수(보낸 것 + 답) — 주지 않았으면 0.
+    pub used_tokens: u64,
 }
 
 /// 모으는 중인 턴. 도구 호출은 `index`(있으면)로, 없으면 `id` 로 같은 호출의 조각을 찾는다 — openmake_llm 은 `index` 없이 전부를
@@ -126,6 +128,8 @@ const OWN_PREFIX: &str = "local-llm";
 pub struct Model {
     pub id: String,
     pub owned_by: Option<String>,
+    /// 컨텍스트 크기(토큰) — openmake_llm 은 아직 주지 않는다. 다른 호환 서버의 이름 셋을 읽는다.
+    pub context_tokens: Option<usize>,
 }
 
 impl Model {
@@ -133,6 +137,26 @@ impl Model {
     pub fn is_own(&self) -> bool {
         self.owned_by.as_deref() == Some(OWN)
     }
+}
+
+const CONTEXT_FIELDS: [&str; 3] = ["context_length", "context_window", "max_model_len"];
+
+/// 목록에서 이 id 의 모델 — 자체 운영 모델은 fullId(`local-llm:<id>`)로도 찾는다.
+pub fn find_model<'m>(models: &'m [Model], id: &str) -> Option<&'m Model> {
+    let own = id
+        .strip_prefix(OWN_PREFIX)
+        .and_then(|r| r.strip_prefix(':'));
+    models
+        .iter()
+        .find(|m| m.id == id || (m.is_own() && Some(m.id.as_str()) == own))
+}
+
+/// 이 모델로 보낸 글이 나가는 외부 provider — 자체 운영 모델이면 `None`. 접두어(`provider:`)가 없으면 서버가 외부로 보내지 않는다.
+/// 있으면 목록으로 확인하고(자체 모델의 이름에도 콜론이 있을 수 있다), 목록에 없으면 외부로 본다.
+pub fn external_provider(models: &[Model], id: &str) -> Option<String> {
+    let (provider, _) = id.split_once(':')?;
+    let own = provider == OWN_PREFIX || find_model(models, id).is_some_and(Model::is_own);
+    (!own).then(|| provider.to_owned())
 }
 
 pub struct ChatClient {
@@ -159,26 +183,13 @@ impl ChatClient {
                 Some(Model {
                     id: m["id"].as_str()?.to_owned(),
                     owned_by: m["owned_by"].as_str().map(str::to_owned),
+                    context_tokens: CONTEXT_FIELDS
+                        .iter()
+                        .find_map(|k| m[*k].as_u64().filter(|n| *n > 0))
+                        .and_then(|n| n.try_into().ok()),
                 })
             })
             .collect())
-    }
-
-    /// 이 모델로 보낸 글이 나가는 외부 provider — 자체 운영 모델이면 `None`. 접두어(`provider:`)가 없으면 서버가 외부로 보내지 않는다.
-    /// 있으면 목록으로 확인하고(자체 모델의 이름에도 콜론이 있을 수 있다), 목록에 없으면 외부로 본다.
-    pub async fn external_provider(&self, model: &str) -> Result<Option<String>, ApiError> {
-        let Some((provider, _)) = model.split_once(':') else {
-            return Ok(None);
-        };
-        if provider == OWN_PREFIX {
-            return Ok(None);
-        }
-        let own = self
-            .models()
-            .await?
-            .iter()
-            .any(|m| m.id == model && m.is_own());
-        Ok((!own).then(|| provider.to_owned()))
     }
 
     /// 한 턴. `on_text` 는 글이 오는 대로 받는다(비스트리밍이면 한 번). `tools` 가 비면 도구 없이 부른다.
@@ -211,6 +222,7 @@ impl ChatClient {
                 on_text(text);
             }
             b.done.finish_reason = choice["finish_reason"].as_str().map(str::to_owned);
+            b.done.used_tokens = used(&v).unwrap_or(0);
             Ok(b.done)
         }
     }
@@ -236,7 +248,11 @@ impl ChatClient {
                     return finished(b);
                 }
                 let v: Value = serde_json::from_slice(&data).map_err(|_| ApiError::Decode)?;
-                let Some(choice) = self.choice(&v)? else {
+                let choice = self.choice(&v)?;
+                if let Some(n) = used(&v) {
+                    b.done.used_tokens = n;
+                }
+                let Some(choice) = choice else {
                     continue;
                 };
                 let text = b.add(&choice["delta"]);
@@ -250,6 +266,17 @@ impl ChatClient {
         }
         finished(b)
     }
+}
+
+/// `usage` 의 합계 — 없으면 `None`.
+fn used(v: &Value) -> Option<u64> {
+    let u = &v["usage"];
+    let sum = || {
+        u["prompt_tokens"]
+            .as_u64()?
+            .checked_add(u["completion_tokens"].as_u64()?)
+    };
+    u["total_tokens"].as_u64().or_else(sum)
 }
 
 /// `finish_reason` 없이 끝난 스트림은 도중에 끊긴 것이다 — 반쪽 답이나 반쪽 도구 인자를 온전한 것으로 넘기지 않는다.

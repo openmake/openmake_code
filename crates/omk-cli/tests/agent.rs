@@ -6,18 +6,23 @@ mod support;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread::JoinHandle;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use support::{KEY, Live, Pc, Run, failed};
+#[cfg(unix)]
+use support::Live;
+use support::{KEY, Pc, Run, failed};
 
-/// 정해 둔 (상태, 종류, 본문)을 차례로 주고 받은 요청 글을 돌려준다.
+/// 정해 둔 (상태, 종류, 본문)을 차례로 주고 받은 요청 글을 돌려준다. 시작할 때 묻는 모델 목록은 정해 두지 않았으면 자체 모델 `m` 하나로
+/// 답하고 세지 않는다.
 fn serve(replies: Vec<(u16, &'static str, String)>) -> (String, JoinHandle<Vec<String>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let h = std::thread::spawn(move || {
         let mut seen = Vec::new();
-        for (status, kind, body) in replies {
+        let mut replies = replies.into_iter().peekable();
+        while replies.peek().is_some() {
             let (mut s, _) = l.accept().unwrap();
             let mut buf = Vec::new();
             loop {
@@ -39,7 +44,17 @@ fn serve(replies: Vec<(u16, &'static str, String)>) -> (String, JoinHandle<Vec<S
                 }
                 assert!(n > 0, "요청이 끊겼다");
             }
-            seen.push(String::from_utf8(buf).unwrap());
+            let asked = String::from_utf8(buf).unwrap();
+            let listing = |b: &str| b.contains("\"object\":\"list\"");
+            let unlisted = replies
+                .peek()
+                .is_some_and(|(s, _, b)| *s == 200 && !listing(b));
+            let (status, kind, body) = if asked.starts_with("GET /api/v1/models ") && unlisted {
+                listed(&[("m", "openmake")])
+            } else {
+                seen.push(asked);
+                replies.next().unwrap()
+            };
             write!(
                 s,
                 "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -175,16 +190,19 @@ fn a_key_without_the_chat_scope_is_explained() {
 #[test]
 fn refusals_before_any_request() {
     assert_eq!(
-        Pc::new().run(&["agent"]),
-        failed(
-            "",
-            "사용법: openmake-code agent \"질문\" [--dir .] [--model <id>] [--auto-edit] [--max-steps <n>]\n"
-        )
-    );
-    assert_eq!(
         Pc::new().run(&["agent", "가"]),
         failed("", "먼저 `openmake-code login` 을 실행하세요.\n")
     );
+    // 터미널이 아니면 대화형으로 들어가지 않는다.
+    for args in [&["agent"][..], &["agent", "--continue"]] {
+        let r = Pc::logged_in("http://127.0.0.1:1").run(args);
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""));
+        assert!(
+            r.err.starts_with("사용법: openmake-code agent"),
+            "{}",
+            r.err
+        );
+    }
     let r = Pc::logged_in("http://example.invalid").run(&["agent", "가"]);
     assert_eq!(r.code, Some(1));
     assert!(
@@ -367,4 +385,250 @@ fn a_terminal_asks_before_changes_and_commands() {
     assert!(!seen[6].contains("KUBESECRET"));
     assert!(seen[6].contains("Operation not permitted"), "{}", seen[6]);
     assert!(!r.out.contains(KEY));
+}
+
+/// 이 PC 에 저장된 세션 파일.
+#[cfg(unix)]
+fn session_files(pc: &Pc) -> Vec<std::path::PathBuf> {
+    let dirs = std::fs::read_dir(pc.home.join(".openmake/sessions"));
+    dirs.into_iter()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|f| f.unwrap().path())
+        .collect()
+}
+
+/// 저장된 세션 하나를 만든다 — 첫 줄과 질문·답 한 쌍.
+#[cfg(unix)]
+fn store_session(pc: &Pc, id: &str) -> std::path::PathBuf {
+    let device = pc.device();
+    let hash = device.rsplit('-').next().unwrap();
+    let dir = pc.home.join(".openmake/sessions").join(hash);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = [
+        json!({"type": "session", "version": 1, "id": id, "folder": pc.work_str(), "created": "2026-12-24T01:02:03Z"}),
+        json!({"type": "user", "n": 0, "text": "앞 질문\u{1b}[2K\n둘째 줄"}),
+        json!({"type": "assistant", "n": 1, "text": "앞 답", "tool_calls": []}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let file = dir.join(format!("{id}.jsonl"));
+    std::fs::write(&file, text).unwrap();
+    file
+}
+
+#[cfg(unix)]
+const SESSION: &str = "11111111-2222-4333-8444-555555555555";
+
+#[cfg(unix)]
+#[test]
+fn sessions_are_listed_continued_and_deleted() {
+    let (url, server) = serve(vec![says("하나"), says("둘")]);
+    let pc = Pc::logged_in(&url);
+    // 한 번 묻는 꼴은 저장하지 않는다.
+    pc.run(&["agent", "가"]);
+    assert!(session_files(&pc).is_empty());
+    let r = pc.run(&["agent", "가", "--continue"]);
+    assert!(r.err.contains("이어 할 세션이 없습니다"), "{}", r.err);
+
+    let file = store_session(&pc, SESSION);
+    let r = pc.run(&["agent", "--continue", "뒤 질문"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "둘\n"), "{}", r.err);
+    let sent = server.join().unwrap().pop().unwrap();
+    assert!(sent.contains("앞 답") && sent.contains("뒤 질문"));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("뒤 질문"));
+    assert_eq!(
+        pc.run(&["agent", "sessions"]),
+        support::ok(format!(
+            "{SESSION}  12/24 10:02  2턴  앞 질문\\x1b[2K 둘째 줄\n"
+        ))
+    );
+
+    let other = pc.home.to_str().unwrap();
+    let r = pc.run(&["agent", "sessions", "--dir", other]);
+    assert_eq!(r.out, "이 폴더에 저장된 세션이 없습니다.\n");
+    assert_eq!(
+        pc.run(&["agent", "sessions", "--delete", "../x"]).code,
+        Some(1)
+    );
+    assert_eq!(
+        pc.run(&["agent", "sessions", "--delete", SESSION]).code,
+        Some(0)
+    );
+    assert!(session_files(&pc).is_empty());
+    store_session(&pc, SESSION);
+    let r = pc.run(&["agent", "sessions", "--delete-all"]);
+    assert_eq!(r.out, "이 폴더의 세션 1개를 지웠습니다.\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_of_another_folder_or_a_newer_format_is_refused() {
+    let (url, server) = serve(vec![models(), models()]);
+    let pc = Pc::logged_in(&url);
+    let file = store_session(&pc, SESSION);
+    let other = pc.home.join("b");
+    std::fs::create_dir(&other).unwrap();
+    let r = pc.run(&[
+        "agent",
+        "가",
+        "--resume",
+        SESSION,
+        "--dir",
+        other.to_str().unwrap(),
+    ]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("다른 폴더에서 시작한 세션"), "{}", r.err);
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("\"version\":1", "\"version\":9")).unwrap();
+    let r = pc.run(&["agent", "가", "--resume", SESSION]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("더 새로운 판"), "{}", r.err);
+    server.join().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+const PROMPT: &str = "> ";
+
+/// 실제 터미널에서 여러 턴 — 명령, 모델 바꾸기, 새 세션, 저장, 이어 하기.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_conversation_goes_on_in_a_terminal() {
+    let (url, server) = serve(vec![
+        listed(&[("m", "openmake"), ("hasa:x", "hasa")]),
+        asks("read", json!({"path": "a.txt"})),
+        says(&format!("첫 답 {KEY}")),
+        asks("exec", json!({"command": "touch made"})),
+        says("둘째 답"),
+        says("셋째 답"),
+        models(),
+        says("이은 답"),
+    ]);
+    let pc = Pc::logged_in(&url);
+    std::fs::write(pc.work.join("a.txt"), "값 7\n").unwrap();
+    let mut t = pc.terminal(&["agent"]);
+    t.answer(PROMPT, "/help");
+    t.until("/compact");
+    t.answer(PROMPT, "/없음");
+    t.until("모르는 명령입니다: /없음");
+    t.answer(PROMPT, "/model");
+    t.until("* m");
+    t.until("hasa:x  (외부)");
+    t.answer(PROMPT, "첫 질문");
+    t.until("✓\u{1b}[0m read a.txt");
+    t.until("첫 답");
+    t.answer(PROMPT, "/compact");
+    t.until("줄일 것이 없습니다");
+    t.answer(PROMPT, "/model hasa:x");
+    t.until("지금까지의 대화와 읽은 파일 내용이 hasa 로 나갑니다");
+    t.answer(PROMPT, "둘째 질문");
+    t.until("⚠ 에이전트가 셸 명령을 실행하려 합니다");
+    t.answer("n=거부: ", "n");
+    t.until("✗\u{1b}[0m exec touch made — 사용자가 명령 실행을 거부했습니다");
+    t.until("둘째 답");
+    t.answer(PROMPT, "/clear");
+    t.until("새 세션을 시작합니다");
+    t.answer(PROMPT, "셋째 질문");
+    t.until("셋째 답");
+    t.answer(PROMPT, "/sessions");
+    t.until("셋째 질문 (지금)");
+    t.answer(PROMPT, "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(r.out.contains("--resume "), "{}", r.out);
+    assert!(!pc.work.join("made").exists());
+    let files = session_files(&pc);
+    assert_eq!(files.len(), 2);
+    for f in &files {
+        assert!(!std::fs::read_to_string(f).unwrap().contains(KEY));
+    }
+
+    // 마지막 세션을 잇고 Ctrl+D 로 끝낸다.
+    let mut t = pc.terminal(&["agent", "--continue"]);
+    t.until("이어 합니다(질문 1개)");
+    t.answer(PROMPT, "이어서");
+    t.until("이은 답");
+    t.shown(PROMPT);
+    t.keys("\x04");
+    assert_eq!(t.end().code, Some(0));
+
+    let seen = server.join().unwrap();
+    assert!(seen[3].contains("첫 질문") && seen[3].contains("값 7"));
+    assert!(seen[3].contains("\"model\":\"hasa:x\"") && seen[1].contains("\"model\":\"m\""));
+    assert!(seen[5].contains("셋째 질문") && !seen[5].contains("첫 질문"));
+    assert!(seen[7].contains("셋째 답") && seen[7].contains("이어서"));
+}
+
+/// Ctrl+C 는 도는 명령만 끝내고, 대화는 이어진다. "모두 허용"은 `/clear` 뒤로 넘어가지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_interrupt_stops_only_the_turn() {
+    let (url, server) = serve(vec![
+        asks("write", json!({"path": "b.txt", "content": "b"})),
+        asks(
+            "exec",
+            json!({"command": "echo $$ > pid.tmp && mv pid.tmp pid; sleep 60; touch late"}),
+        ),
+        says("이어서 답"),
+        asks("write", json!({"path": "c.txt", "content": "c"})),
+        says("끝"),
+    ]);
+    let pc = Pc::logged_in(&url);
+    let mut t = pc.terminal(&["agent"]);
+    t.answer(PROMPT, "고쳐");
+    t.answer("n=거부: ", "a");
+    t.answer("n=거부: ", "y");
+    until("명령 시작", || pc.work.join("pid").exists());
+    t.keys("\x03");
+    t.until("멈췄습니다");
+    t.answer(PROMPT, "계속해");
+    t.until("이어서 답");
+    let pid = std::fs::read_to_string(pc.work.join("pid")).unwrap();
+    until("명령 종료", || {
+        !std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    });
+    t.answer(PROMPT, "/clear");
+    t.answer(PROMPT, "또 고쳐");
+    // 새 세션에서는 다시 묻는다.
+    t.answer("n=거부: ", "n");
+    t.until("끝");
+    // 한 번은 알리기만 하고, 잇달아 두 번이면 끝난다.
+    t.shown(PROMPT);
+    t.keys("\x03");
+    t.until("한 번 더 누르면");
+    t.answer(PROMPT, "/help");
+    t.shown(PROMPT);
+    t.keys("\x03");
+    t.until("한 번 더 누르면");
+    t.shown(PROMPT);
+    t.keys("\x03");
+    assert_eq!(t.end().code, Some(0));
+    assert!(pc.work.join("b.txt").exists() && !pc.work.join("c.txt").exists());
+    let seen = server.join().unwrap();
+    assert!(seen[2].contains("중단되어") && seen[2].contains("계속해"));
+}
+
+/// 저장할 수 없는 자리면 알리고 대화는 계속한다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_linked_sessions_folder_is_not_written() {
+    let (url, server) = serve(vec![says("답")]);
+    let pc = Pc::logged_in(&url);
+    let away = pc.home.join("away");
+    std::fs::create_dir(&away).unwrap();
+    std::os::unix::fs::symlink(&away, pc.home.join(".openmake/sessions")).unwrap();
+    let mut t = pc.terminal(&["agent"]);
+    t.answer(PROMPT, "가");
+    t.until("저장되지 않습니다 — 심볼릭 링크라");
+    t.until("답");
+    t.answer(PROMPT, "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0));
+    assert!(!r.out.contains("--resume"));
+    assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+    server.join().unwrap();
 }

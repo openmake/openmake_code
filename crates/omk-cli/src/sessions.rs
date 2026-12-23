@@ -1,0 +1,499 @@
+//! 로컬 에이전트의 세션 파일 — `~/.openmake/sessions/<폴더 해시>/<세션 id>.jsonl`. 형식은 `omk-agent` 의 `load`·`Header` 가 정한다.
+//!
+//! 파일 내용과 명령 출력이 들어 있어 나만 읽게 둔다(폴더 0700, 파일 0600). 길목에 심볼릭 링크나 남의 것이 있으면 읽지도 쓰지도 않는다.
+//! Windows 에서는 소유자와 권한을 보지 않는다 — 사용자 폴더의 ACL 을 물려받는다.
+
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use omk_agent::{Header, Journal, Loaded, load};
+use omk_bridge_conn::device_id::{root_device_id, uuid_v4};
+use omk_bridge_core::realpath;
+use time::OffsetDateTime;
+
+const DIR_NAME: &str = "sessions";
+const EXT: &str = "jsonl";
+/// 읽는 세션 파일의 상한(bytes).
+const FILE_MAX: u64 = 256 * 1024 * 1024;
+const NONE_HERE: &str = "이 폴더에 그런 세션이 없습니다";
+
+/// 한 작업 폴더의 세션들.
+#[derive(Clone)]
+pub(crate) struct Store {
+    /// `~/.openmake`.
+    base: PathBuf,
+    /// 심링크를 푼 작업 폴더.
+    folder: String,
+    dir: PathBuf,
+}
+
+/// 목록의 한 줄.
+pub(crate) struct Row {
+    pub(crate) id: String,
+    /// 읽지 못했으면 까닭.
+    pub(crate) loaded: Result<Loaded, String>,
+}
+
+/// 파일 이름이 될 수 있는 id 인가 — 경로를 끼워 넣지 못하게 만든 꼴(UUID)만 받는다.
+fn valid_id(id: &str) -> bool {
+    id.len() == 36
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+}
+
+fn failed(what: &str, p: &Path, e: &std::io::Error) -> String {
+    format!("{what} ({}): {e}", p.display())
+}
+
+#[cfg(unix)]
+fn mine(m: &Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::uid(m) == rustix::process::getuid().as_raw()
+}
+
+#[cfg(not(unix))]
+fn mine(_: &Metadata) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn same(a: &Metadata, b: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn same(_: &Metadata, _: &Metadata) -> bool {
+    true
+}
+
+/// 내 것이고 링크가 아닌가 — 없으면 `None`.
+fn look(p: &Path) -> Result<Option<Metadata>, String> {
+    let m = match fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed("확인하지 못했습니다", p, &e)),
+    };
+    if m.file_type().is_symlink() {
+        return Err(format!("심볼릭 링크라 쓰지 않습니다: {}", p.display()));
+    }
+    if !mine(&m) {
+        return Err(format!(
+            "다른 사용자의 것이라 쓰지 않습니다: {}",
+            p.display()
+        ));
+    }
+    Ok(Some(m))
+}
+
+/// 폴더가 쓸 만한가 — 없으면 `false`.
+fn folder_ok(p: &Path) -> Result<bool, String> {
+    match look(p)? {
+        None => Ok(false),
+        Some(m) if m.is_dir() => Ok(true),
+        Some(_) => Err(format!("폴더가 아닙니다: {}", p.display())),
+    }
+}
+
+/// 나만 들어가는 폴더로 만든다. 이미 있으면 권한을 좁힌다.
+fn private_dir(p: &Path) -> Result<(), String> {
+    if !folder_ok(p)? {
+        let mut b = fs::DirBuilder::new();
+        b.recursive(false);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        match b.create(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(failed("폴더를 만들지 못했습니다", p, &e));
+            }
+            _ => {}
+        }
+        folder_ok(p)?;
+    }
+    #[cfg(unix)]
+    fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .map_err(|e| failed("권한을 바꾸지 못했습니다", p, &e))?;
+    Ok(())
+}
+
+fn lock(f: &File) -> Result<(), String> {
+    f.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => "다른 창에서 쓰는 중인 세션입니다".to_owned(),
+        TryLockError::Error(e) => format!("세션 파일을 잠그지 못했습니다: {e}"),
+    })
+}
+
+/// 있는 세션 파일을 연다.
+fn open(p: &Path, append: bool) -> Result<File, String> {
+    let seen = look(p)?.ok_or(NONE_HERE)?;
+    if !seen.is_file() {
+        return Err(format!("파일이 아닙니다: {}", p.display()));
+    }
+    if seen.len() > FILE_MAX {
+        return Err(format!("세션 파일이 너무 큽니다({} bytes)", seen.len()));
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .append(append)
+        .open(p)
+        .map_err(|e| failed("세션 파일을 열지 못했습니다", p, &e))?;
+    // 보는 것과 여는 것 사이에 바뀌었으면 쓰지 않는다.
+    match f.metadata() {
+        Ok(now) if same(&now, &seen) => Ok(f),
+        _ => Err("여는 동안 세션 파일이 바뀌었습니다".to_owned()),
+    }
+}
+
+fn read(mut f: &File) -> Result<Vec<u8>, String> {
+    let mut all = Vec::new();
+    f.read_to_end(&mut all)
+        .map_err(|e| format!("세션 파일을 읽지 못했습니다: {e}"))?;
+    Ok(all)
+}
+
+fn append(f: &mut File, text: &str) -> Result<(), String> {
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("세션 파일에 쓰지 못했습니다: {e}"))
+}
+
+fn now() -> String {
+    let t = OffsetDateTime::now_utc();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+impl Store {
+    pub(crate) fn new(base: &Path, folder: &str) -> Result<Store, String> {
+        let folder =
+            realpath::native(folder).map_err(|_| format!("폴더가 존재하지 않습니다: {folder}"))?;
+        // 폴더 해시는 기기 id 와 같은 셈이다(sha256 앞 12자). 겹쳐도 파일 첫 줄의 폴더로 가린다.
+        let hash = root_device_id("", &folder);
+        let dir = base.join(DIR_NAME).join(hash.trim_start_matches("-r-"));
+        Ok(Store {
+            base: base.to_owned(),
+            folder,
+            dir,
+        })
+    }
+
+    fn file(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.{EXT}"))
+    }
+
+    /// 이 폴더의 세션 폴더가 있는가. 길목에 링크나 남의 것이 있으면 오류다.
+    fn exists(&self) -> Result<bool, String> {
+        for p in [&self.base, &self.base.join(DIR_NAME), &self.dir] {
+            if !folder_ok(p)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn create(&self, id: &str) -> Result<File, String> {
+        if !folder_ok(&self.base)? {
+            return Err(format!("폴더가 없습니다: {}", self.base.display()));
+        }
+        private_dir(&self.base.join(DIR_NAME))?;
+        private_dir(&self.dir)?;
+        let path = self.file(id);
+        let mut o = OpenOptions::new();
+        o.append(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o
+            .open(&path)
+            .map_err(|e| failed("세션 파일을 만들지 못했습니다", &path, &e))?;
+        lock(&f)?;
+        let head = Header {
+            id: id.to_owned(),
+            folder: self.folder.clone(),
+            created: now(),
+        };
+        append(&mut f, &format!("{}\n", head.line()))?;
+        Ok(f)
+    }
+
+    /// 새 세션 — 파일은 첫 기록 때 만든다.
+    pub(crate) fn start(&self) -> Result<(String, Journal), String> {
+        let id = uuid_v4()?;
+        let (store, name) = (self.clone(), id.clone());
+        let mut file = None;
+        let journal: Journal = Box::new(move |line| {
+            let f = match &mut file {
+                Some(f) => f,
+                None => file.insert(store.create(&name)?),
+            };
+            append(f, &format!("{line}\n"))
+        });
+        Ok((id, journal))
+    }
+
+    /// 이어 할 세션. 돌려준 `Journal` 을 쥔 동안 다른 창은 이 세션을 열지 못한다.
+    pub(crate) fn resume(&self, id: &str) -> Result<(Loaded, Journal), String> {
+        if !valid_id(id) {
+            return Err(
+                "세션 id 의 꼴이 아닙니다 — `openmake-code agent sessions` 로 보세요".to_owned(),
+            );
+        }
+        let path = self.file(id);
+        if !self.exists()? || look(&path)?.is_none() {
+            return Err(if self.elsewhere(id) {
+                "다른 폴더에서 시작한 세션입니다 — 그 폴더에서 이어 하세요(--dir)"
+            } else {
+                NONE_HERE
+            }
+            .to_owned());
+        }
+        let mut f = open(&path, true)?;
+        lock(&f)?;
+        #[cfg(unix)]
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|e| failed("권한을 바꾸지 못했습니다", &path, &e))?;
+        let bytes = read(&f)?;
+        let loaded = self.check(&bytes)?;
+        // 쓰다 끊긴 마지막 줄 뒤에 붙이면 새 기록까지 깨진다.
+        let mut gap = if bytes.ends_with(b"\n") { "" } else { "\n" };
+        let journal: Journal =
+            Box::new(move |line| append(&mut f, &format!("{}{line}\n", std::mem::take(&mut gap))));
+        Ok((loaded, journal))
+    }
+
+    fn check(&self, bytes: &[u8]) -> Result<Loaded, String> {
+        let loaded = load(bytes)?;
+        if loaded.header.folder != self.folder {
+            return Err("다른 폴더에서 시작한 세션입니다".to_owned());
+        }
+        Ok(loaded)
+    }
+
+    fn elsewhere(&self, id: &str) -> bool {
+        let dirs = fs::read_dir(self.base.join(DIR_NAME)).into_iter().flatten();
+        dirs.flatten()
+            .any(|d| d.path().join(format!("{id}.{EXT}")).is_file())
+    }
+
+    /// 최근에 쓴 것부터.
+    fn ids(&self) -> Result<Vec<String>, String> {
+        if !self.exists()? {
+            return Ok(Vec::new());
+        }
+        let list = fs::read_dir(&self.dir)
+            .map_err(|e| failed("세션 폴더를 읽지 못했습니다", &self.dir, &e))?;
+        let mut found: Vec<(SystemTime, String)> = list
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let id = name.strip_suffix(&format!(".{EXT}"))?;
+                let at = e.metadata().and_then(|m| m.modified());
+                valid_id(id).then(|| (at.unwrap_or(SystemTime::UNIX_EPOCH), id.to_owned()))
+            })
+            .collect();
+        found.sort_by(|a, b| b.cmp(a));
+        Ok(found.into_iter().map(|(_, id)| id).collect())
+    }
+
+    /// 마지막으로 쓴 세션의 id.
+    pub(crate) fn last(&self) -> Result<Option<String>, String> {
+        Ok(self.ids()?.into_iter().next())
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<Row>, String> {
+        let row = |id: String| Row {
+            loaded: open(&self.file(&id), false)
+                .and_then(|f| read(&f))
+                .and_then(|b| self.check(&b)),
+            id,
+        };
+        Ok(self.ids()?.into_iter().map(row).collect())
+    }
+
+    /// 깨진 세션도 지운다. 쓰는 중인 것은 지우지 않는다.
+    pub(crate) fn delete(&self, id: &str) -> Result<(), String> {
+        let path = self.file(id);
+        if !valid_id(id) || !self.exists()? || fs::symlink_metadata(&path).is_err() {
+            return Err(NONE_HERE.to_owned());
+        }
+        // 링크이거나 남의 것이면 열지 않고 그 이름만 지운다.
+        if look(&path).is_ok()
+            && let Ok(f) = OpenOptions::new().append(true).open(&path)
+        {
+            lock(&f)?;
+        }
+        fs::remove_file(&path).map_err(|e| failed("지우지 못했습니다", &path, &e))
+    }
+
+    /// 이 폴더의 세션을 모두 지운다 — 지운 수와, 지우지 못한 것(id, 까닭).
+    pub(crate) fn delete_all(&self) -> Result<(usize, Vec<(String, String)>), String> {
+        let (mut gone, mut kept) = (0, Vec::new());
+        for id in self.ids()? {
+            match self.delete(&id) {
+                Ok(()) => gone += 1,
+                Err(e) => kept.push((id, e)),
+            }
+        }
+        // 남은 것이 있으면 실패한다 — 그대로 둔다.
+        let _ = fs::remove_dir(&self.dir);
+        Ok((gone, kept))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::Store;
+
+    struct Tmp(PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 홈의 `.openmake` 와 작업 폴더 `a`·`b`.
+    fn tmp(tag: &str) -> Tmp {
+        let d = std::env::temp_dir().join(format!("omk-cli-sessions-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for n in [".openmake", "a", "b"] {
+            fs::create_dir_all(d.join(n)).unwrap();
+        }
+        Tmp(d)
+    }
+
+    fn store(t: &Tmp, folder: &str) -> Store {
+        Store::new(&t.0.join(".openmake"), t.0.join(folder).to_str().unwrap()).unwrap()
+    }
+
+    const USER: &str = r#"{"type":"user","n":0,"text":"질문"}"#;
+
+    fn written(s: &Store) -> String {
+        let (id, mut j) = s.start().unwrap();
+        j(USER).unwrap();
+        id
+    }
+
+    fn why<T>(r: Result<T, String>) -> String {
+        r.err().unwrap()
+    }
+
+    #[test]
+    fn a_session_is_only_for_its_folder_and_one_window() {
+        let t = tmp("folder");
+        let (a, b) = (store(&t, "a"), store(&t, "b"));
+        let (id, mut j) = a.start().unwrap();
+        // 아무것도 묻지 않은 세션은 파일을 남기지 않는다.
+        assert!(!t.0.join(".openmake/sessions").exists());
+        assert_eq!(a.last().unwrap(), None);
+        j(USER).unwrap();
+        assert_eq!(a.last().unwrap(), Some(id.clone()));
+        assert!(why(a.resume(&id)).contains("다른 창"));
+        assert!(why(a.delete(&id)).contains("다른 창"));
+        assert_eq!(a.delete_all().unwrap().0, 0);
+        drop(j);
+        assert!(why(b.resume(&id)).contains("다른 폴더"));
+        // 파일을 옮겨 놓아도 첫 줄의 폴더로 가린다.
+        fs::create_dir_all(&b.dir).unwrap();
+        fs::copy(a.file(&id), b.file(&id)).unwrap();
+        assert!(why(b.resume(&id)).contains("다른 폴더"));
+        let (loaded, _j) = a.resume(&id).unwrap();
+        assert_eq!(loaded.conversation.first_question(), Some("질문"));
+        for bad in ["", "..", "../a", "ZZ", &"/".repeat(36), &"-".repeat(36)] {
+            assert!(a.resume(bad).is_err() && a.delete(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn writing_goes_on_after_a_cut_line() {
+        let t = tmp("cut");
+        let s = store(&t, "a");
+        let id = written(&s);
+        let whole = fs::read_to_string(s.file(&id)).unwrap();
+        fs::write(s.file(&id), format!("{whole}{{\"type\":\"us")).unwrap();
+        let (loaded, mut j) = s.resume(&id).unwrap();
+        assert!(loaded.notices[0].contains("깨진 줄 1개"));
+        j(&USER.replace(":0", ":1")).unwrap();
+        j(&USER.replace(":0", ":2")).unwrap();
+        drop(j);
+        let (loaded, _j) = s.resume(&id).unwrap();
+        assert_eq!(
+            (loaded.conversation.questions(), loaded.notices.len()),
+            (3, 1)
+        );
+    }
+
+    #[test]
+    fn deleting_takes_broken_ones_too() {
+        let t = tmp("delete");
+        let s = store(&t, "a");
+        let (x, y) = (written(&s), written(&s));
+        fs::write(s.file(&y), "깨짐").unwrap();
+        assert_eq!(
+            s.list()
+                .unwrap()
+                .iter()
+                .filter(|r| r.loaded.is_err())
+                .count(),
+            1
+        );
+        s.delete(&x).unwrap();
+        assert!(s.delete(&x).is_err());
+        assert_eq!(s.delete_all().unwrap().0, 1);
+        assert!(!s.dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_are_private_and_links_are_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let t = tmp("private");
+        let s = store(&t, "a");
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let widen = |p: &std::path::Path, m| {
+            fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        };
+        let id = written(&s);
+        let sessions = t.0.join(".openmake/sessions");
+        assert_eq!(
+            (mode(&sessions), mode(&s.dir), mode(&s.file(&id))),
+            (0o700, 0o700, 0o600)
+        );
+        // 넓혀진 권한은 다시 좁힌다.
+        widen(&s.file(&id), 0o644);
+        widen(&s.dir, 0o755);
+        drop(s.resume(&id).unwrap());
+        written(&s);
+        assert_eq!((mode(&s.dir), mode(&s.file(&id))), (0o700, 0o600));
+
+        // 파일·세션 폴더·`.openmake` 가 링크인 경우.
+        let away = t.0.join("away");
+        fs::rename(s.file(&id), &away).unwrap();
+        symlink(&away, s.file(&id)).unwrap();
+        assert!(why(s.resume(&id)).contains("심볼릭 링크"));
+        s.delete(&id).unwrap();
+        assert!(away.exists(), "링크가 가리키는 파일은 지우지 않는다");
+        for dir in [s.dir.clone(), sessions, t.0.join(".openmake")] {
+            let moved = t.0.join("moved");
+            fs::rename(&dir, &moved).unwrap();
+            symlink(&moved, &dir).unwrap();
+            let before = fs::read_dir(&moved).unwrap().count();
+            let (_, mut j) = s.start().unwrap();
+            assert!(why(j(USER)).contains("심볼릭 링크"), "{}", dir.display());
+            assert!(s.list().is_err() && s.last().is_err());
+            assert_eq!(fs::read_dir(&moved).unwrap().count(), before);
+            fs::remove_file(&dir).unwrap();
+            fs::rename(&moved, &dir).unwrap();
+        }
+    }
+}

@@ -55,7 +55,7 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 
 오류는 표준 오류에 내고 1 로 끝난다. 모르는 옵션은 목표 글의 일부다.
 
-### 실험: `agent "할 일" [--dir .] [--model <id>] [--auto-edit] [--max-steps <n>]`
+### 실험: `agent ["할 일"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--auto-edit] [--max-steps <n>] [--context-tokens <n>]`
 
 에이전트 루프가 서버가 아니라 이 PC 에서 돈다(`crates/omk-agent`). 서버는 모델 호출(`/api/v1/chat/completions`)만 맡고 작업 기록을 만들지 않는다.
 폴더 안의 파일을 읽고 고치고 셸 명령을 돌린다. 자격증명 이름의 파일과 `.openmake`·`.git` 은 지목해도 읽거나 고치지 않는다.
@@ -70,12 +70,56 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 - 외부 provider 의 모델은 `--model` 로 지정했을 때만 쓴다. 읽은 파일 내용이 그 provider 로 나가며, 시작할 때 표준 오류로 알린다.
 - 답은 표준 출력, 모델 이름과 도구 진행은 표준 오류.
 - API 키에 `chat` 스코프가 있어야 한다(서버가 모는 다른 명령은 `bridge` 스코프). 평문 http 서버는 `localhost`·`127.0.0.1`·`[::1]` 만 된다.
-- 답하면 0, 그 밖(모델을 16번 불러도 끝나지 않음 포함)은 1. 바뀔 수 있는 명령이라 `help` 에는 나오지 않는다.
+- 한 번 묻는 꼴은 답하면 0, 그 밖(`--max-steps` 번 불러도 끝나지 않음 포함)은 1. 바뀔 수 있는 명령이라 `help` 에는 나오지 않는다.
+
+#### 대화형
+
+할 일을 주지 않으면 대화형이다(표준 입력이 터미널일 때만 — 아니면 사용법을 내고 1).
+
+| 입력 | 하는 일 |
+|---|---|
+| `/help` | 명령 목록 |
+| `/model [id]` | 모델 목록을 보거나 바꾼다. 외부 모델로 바꾸면 지금까지의 대화도 그 provider 로 나간다 |
+| `/clear` | 새 세션. "모두 허용"도 풀린다 |
+| `/compact` | 앞부분을 요약해 컨텍스트를 비운다 |
+| `/sessions` | 이 폴더의 세션 |
+| `/exit`, Ctrl+D | 끝낸다 |
+| Ctrl+C | 턴이 도는 중이면 그 턴만 멈춘다(실행 중인 명령은 자식까지). 입력을 기다릴 때는 잇달아 두 번이면 끝낸다 |
+
+- `/usr/bin 을 봐줘` 처럼 둘째 `/` 가 있는 첫 낱말은 명령이 아니라 질문이다.
+- 턴이 도는 동안 친 글은 버린다(확인 창과 같은 규칙). 여러 줄을 붙여 넣으면 첫 줄만 질문이 된다.
+- 끝내면 0 이다. 턴의 오류는 알리고 프롬프트로 돌아온다.
+
+#### 세션 저장
+
+대화형의 대화는 `~/.openmake/sessions/<폴더 해시>/<세션 id>.jsonl` 에 턴마다 덧붙인다(Windows `%USERPROFILE%\.openmake\sessions`).
+**읽은 파일의 내용과 명령의 출력이 그대로 들어간다.** API 키만 `[REDACTED]` 로 가린다 — 다른 비밀은 가리지 않는다. 저절로 지워지지 않는다.
+
+```bash
+openmake-code agent --continue               # 이 폴더에서 마지막으로 쓴 세션을 잇는다. 할 일을 함께 주면 한 번만 묻는다
+openmake-code agent --resume <세션 id>
+openmake-code agent sessions                 # id, 시작 시각, 턴 수, 첫 질문
+openmake-code agent sessions --delete <세션 id>
+openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 폴더의 것은 ~/.openmake/sessions 를 지운다
+```
+
+- 한 번 묻는 꼴은 `--continue`·`--resume` 을 주었을 때만 저장한다.
+- 폴더는 0700, 파일은 0600 이다. 길목에 심볼릭 링크나 남의 것이 있으면 쓰지 않고 알린 뒤 저장 없이 계속한다. Windows 는 권한과 소유자를 보지 않는다.
+- 이어 한 세션은 "모두 허용"을 물려받지 않는다. 다른 폴더의 세션과 다른 창에서 쓰는 중인 세션은 열지 않는다.
+- 깨진 줄이나 모르는 내용은 건너뛰고 알린다. 더 새로운 판이 쓴 파일은 열지 않는다.
+- 모델은 저장하지 않는다. 이어 할 때도 `--model` 이 없으면 자체 운영 모델이다.
+
+#### 컨텍스트
+
+모델 컨텍스트의 3/4 이 차면 줄인다: 먼저 최근 네 번의 모델 호출보다 오래된 도구 결과를 짧은 표시로 바꾸고, 그래도 넘으면 앞부분을 모델에게 요약시킨다.
+세션 파일에는 원문이 남는다. 크기는 서버가 `/api/v1/models` 로 주면 그 값, 아니면 32768 이다(openmake_llm 은 아직 주지 않는다). 모델이 더 크면
+`--context-tokens` 로 알려 준다(4096 이상).
 
 ## 설정 파일
 
 - `~/.openmake/config.json`(Windows `%USERPROFILE%\.openmake\config.json`) — `serverUrl`·`apiKey`, 권한 0600. Node 판에서 로그인했으면 그대로 쓴다.
 - `~/.openmake/device-id` — PC id. 폴더별 기기 id 는 `<PC id>-r-<폴더 해시>` 다.
+- `~/.openmake/sessions/` — 로컬 에이전트의 세션(위 "세션 저장").
 - `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
 
 ## 확인 창

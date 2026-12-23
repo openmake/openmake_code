@@ -4,6 +4,7 @@
 mod support;
 
 use omk_agent::{AgentError, ChangeAnswer, ChangePolicy, Tools};
+#[cfg(unix)]
 use omk_bridge_core::exec::ConfirmAnswer;
 use serde_json::{Value, json};
 use support::*;
@@ -84,6 +85,7 @@ fn files_are_written_listed_and_deleted() {
 fn private_and_outside_paths_are_never_changed() {
     let t = folder();
     let outside = t.0.join("밖.txt").to_str().unwrap().to_owned();
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut paths = vec![
         "../밖.txt",
         "../새.txt",

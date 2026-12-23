@@ -294,7 +294,7 @@ async fn follow(api: &ApiClient, tty: &Tty, id: &str) -> Result<u8, Stop> {
     }
 }
 
-const SIGINT_EXIT: u8 = 130;
+pub(crate) const SIGINT_EXIT: u8 = 130;
 
 /// 일하는 동안 종료 신호를 받는다. 어느 쪽으로 끝나든 연결·Chrome·브라우저 잠금을 정리한다. exec 자식은 자기 프로세스 그룹에서 돌아
 /// 터미널의 Ctrl+C 가 닿지 않는다 — 신호로 그냥 죽으면 자식이 남는다.
@@ -312,30 +312,63 @@ async fn guarded(
     r
 }
 
-/// 종료 신호를 기다려 셸이 보는 종료 코드(128+신호)를 돌려준다.
+/// 종료 신호 — 만든 뒤에 온 것은 기다리지 않는 동안 와도 잃지 않는다.
 #[cfg(unix)]
-pub(crate) async fn interrupted() -> u8 {
-    use tokio::signal::unix::{SignalKind, signal};
-    async fn on(kind: SignalKind, code: u8) -> u8 {
-        match signal(kind) {
-            Ok(mut s) => {
-                s.recv().await;
-                code
-            }
-            Err(_) => std::future::pending().await,
-        }
+pub(crate) struct Signals([(Option<tokio::signal::unix::Signal>, u8); 3]);
+
+#[cfg(unix)]
+impl Signals {
+    pub(crate) fn new() -> Signals {
+        use tokio::signal::unix::{SignalKind, signal};
+        let on = |kind, code| (signal(kind).ok(), code);
+        Signals([
+            on(SignalKind::interrupt(), SIGINT_EXIT),
+            on(SignalKind::terminate(), 143),
+            on(SignalKind::hangup(), 129),
+        ])
     }
-    tokio::select! {
-        c = on(SignalKind::interrupt(), SIGINT_EXIT) => c,
-        c = on(SignalKind::terminate(), 143) => c,
-        c = on(SignalKind::hangup(), 129) => c,
+
+    /// 다음 신호의 종료 코드(128+신호).
+    pub(crate) async fn next(&mut self) -> u8 {
+        async fn on((s, code): &mut (Option<tokio::signal::unix::Signal>, u8)) -> u8 {
+            match s {
+                Some(s) => {
+                    s.recv().await;
+                    *code
+                }
+                None => std::future::pending().await,
+            }
+        }
+        let [int, term, hup] = &mut self.0;
+        tokio::select! {
+            c = on(int) => c,
+            c = on(term) => c,
+            c = on(hup) => c,
+        }
     }
 }
 
 #[cfg(windows)]
-pub(crate) async fn interrupted() -> u8 {
-    match tokio::signal::ctrl_c().await {
-        Ok(()) => SIGINT_EXIT,
-        Err(_) => std::future::pending().await,
+pub(crate) struct Signals(Option<tokio::signal::windows::CtrlC>);
+
+#[cfg(windows)]
+impl Signals {
+    pub(crate) fn new() -> Signals {
+        Signals(tokio::signal::windows::ctrl_c().ok())
     }
+
+    pub(crate) async fn next(&mut self) -> u8 {
+        match &mut self.0 {
+            Some(s) => {
+                s.recv().await;
+                SIGINT_EXIT
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// 종료 신호를 기다려 셸이 보는 종료 코드(128+신호)를 돌려준다.
+pub(crate) async fn interrupted() -> u8 {
+    Signals::new().next().await
 }

@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use omk_agent::{
-    AgentError, AgentOptions, ChangeAnswer, ChangePolicy, ChatClient, Event, Outcome, Tools, run,
+    AgentError, AgentOptions, ChangeAnswer, ChangePolicy, ChatClient, Conversation, Event, Outcome,
+    Tools, run,
 };
 use omk_api::{ApiKey, OpenAiClient, RequestLimits};
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
@@ -256,10 +257,20 @@ pub async fn go_with(
         model: "m".into(),
         max_steps,
         stream,
+        context_tokens: 1 << 20,
     };
+    let mut talk = Conversation::default();
     let mut log = String::new();
     let mut note = |e: Event<'_>| log.push_str(&format!("{e:?}\n"));
-    let r = run(&chat(&url, 1 << 20), tools, &opts, "질문", &mut note).await;
+    let r = run(
+        &chat(&url, 1 << 20),
+        tools,
+        &opts,
+        &mut talk,
+        "질문",
+        &mut note,
+    )
+    .await;
     let seen = seen.lock().unwrap().clone();
     (r, log, seen)
 }
