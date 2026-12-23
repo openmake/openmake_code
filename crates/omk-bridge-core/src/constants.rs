@@ -31,7 +31,28 @@ pub fn exec_stop_notice(kind: ExecStop, timeout_ms: u64) -> String {
 
 pub const SANDBOX_BIN: &str = "/usr/bin/sandbox-exec";
 
-/// 워크스페이스 밖이지만 쓰기를 열어야 하는 툴 캐시 — 없으면 npm/pip/cargo 계열이 깨진다.
+/// exec 프로파일이 홈에서 쓰기를 여는 툴 캐시 — 없으면 npm/pip/cargo/gradle 계열이 깨진다. **데이터 자리만** 연다: 폴더째 열면 승인된 명령
+/// 하나가 `.cargo/env`(셸 rc 가 읽는다)·`.cargo/bin`·`.cargo/config.toml`·`.gradle/init.d`·`.m2/settings.xml` 을 심어 사용자가 다음에
+/// 셸·cargo·gradle 을 켤 때 샌드박스 밖에서 돌았다. gradle 은 `native`·`daemon`·`.tmp` 가 없으면 시작하지 못한다(TS 쪽 실측).
+/// 도구 프로파일은 홈 캐시를 하나도 열지 않는다(TS 같음).
+pub const EXEC_CACHE_WRITE_SUBPATHS: &[&str] = &[
+    ".npm",
+    ".cache",
+    "Library/Caches",
+    ".cargo/registry",
+    ".cargo/git",
+    ".gradle/caches",
+    ".gradle/wrapper",
+    ".gradle/native",
+    ".gradle/daemon",
+    ".gradle/.tmp",
+    ".m2/repository",
+    ".yarn",
+    ".pnpm-store",
+    "go/pkg",
+];
+/// 툴 캐시 폴더 전체 — 연결 때 이 안의 심링크는 따라가지 않는다(`link_followable`). 쓰기를 여는 목록보다 넓다: 이 폴더째 쓰기를 열던
+/// 예전 판의 자식이 심어 둔 링크도 믿지 않는다(TS 같음).
 pub const CACHE_SUBPATHS: &[&str] = &[
     ".npm",
     ".cache",
