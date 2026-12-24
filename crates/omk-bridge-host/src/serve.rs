@@ -78,6 +78,8 @@ pub struct ServeArgs {
     pub home: String,
     /// 앱 설정 "브라우저 사용 허용".
     pub browser_enabled: bool,
+    /// 사용자가 `server` 에 암호화 없이(http) 붙는 것을 허용했다.
+    pub allow_insecure_http: bool,
     /// exec·도구 자식 환경의 원본(코어가 허용 목록으로 거른다).
     pub env: Vec<(String, String)>,
 }
@@ -121,13 +123,14 @@ where
             held_lock = Some(lock);
             match DeviceIdentity::load_or_create(&support) {
                 Ok(identity) => {
-                    let host = Host::new(
+                    let mut host = Host::new(
                         args.home,
                         &support,
                         identity,
                         args.browser_enabled,
                         args.env,
                     );
+                    host.allow_insecure_http = args.allow_insecure_http;
                     {
                         let _ctx = rt.enter();
                         on_runtime(&tx);
@@ -181,6 +184,7 @@ mod tests {
             server: "http://127.0.0.1:9".into(),
             home: home.into(),
             browser_enabled: false,
+            allow_insecure_http: false,
             env: Vec::new(),
         }
     }

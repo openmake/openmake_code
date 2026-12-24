@@ -1,5 +1,6 @@
 //! 호스트 상태 코드 → 문구 키(0.7.2 `HelperManager.statusKeys` 와 같은 표). 모르는 코드는 원문을 보인다.
 
+use omk_bridge_conn::endpoints::PLAIN_REMOTE_REFUSED_ERROR;
 use omk_bridge_host::visible;
 
 use crate::key;
@@ -31,10 +32,18 @@ fn status_key(code: &str) -> Option<&'static str> {
 
 /// 상태 글. 서버가 준 글이 섞일 수 있어 숨은 글자는 보이는 꼴로 바꾼다.
 pub fn text(code: &str, arg: Option<&str>, fallback: &str) -> Text {
+    // 연결이 스스로 거절한 것이라 코드가 따로 없다 — 푸는 길(설정)을 함께 말한다.
+    if code == "auth_error" && fallback == PLAIN_REMOTE_REFUSED_ERROR {
+        return Text::key(key!("status.insecureRefused"));
+    }
     match status_key(code) {
         Some(k) => Text::with(k, visible::line(arg.unwrap_or(""))),
         None => Text::Raw(visible::line(fallback)),
     }
+}
+
+pub fn is_connected(t: &Text) -> bool {
+    matches!(t, Text::Key(k, _) if *k == key!("status.connected"))
 }
 
 /// 서버가 인증 사유로 닫았다 — 코어는 긴 간격으로만 다시 시도하므로 설정을 저장하면 바로 다시 연결한다.
@@ -57,7 +66,9 @@ pub fn app_path(exe: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_path, is_auth_closed, is_blocked, text};
+    use omk_bridge_conn::endpoints::PLAIN_REMOTE_REFUSED_ERROR;
+
+    use super::{app_path, is_auth_closed, is_blocked, is_connected, text};
     use crate::l10n::Text;
 
     #[test]
@@ -73,6 +84,21 @@ mod tests {
         assert!(is_auth_closed("account_disabled") && is_auth_closed("bridge_scope_required"));
         assert!(!is_auth_closed("device_conflict") && !is_auth_closed("auth_error"));
         assert!(is_blocked("instance_conflict") && !is_blocked("closed"));
+        assert!(is_connected(&text("connected", None, "")));
+        assert!(!is_connected(&text("reconnecting", None, "")));
+        // 원문(한국어)이 아니라 그 언어의 글로, 설정에서 풀 수 있다고 말한다.
+        assert_eq!(
+            text(
+                "auth_error",
+                Some(PLAIN_REMOTE_REFUSED_ERROR),
+                PLAIN_REMOTE_REFUSED_ERROR
+            ),
+            Text::key("status.insecureRefused")
+        );
+        assert_eq!(
+            text("auth_error", None, "키 없음"),
+            Text::Raw("키 없음".into())
+        );
     }
 
     #[test]

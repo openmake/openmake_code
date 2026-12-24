@@ -17,3 +17,11 @@
 "update.network" = "Could not connect to the server";
 "update.launch" = "Could not start the installation";
 "update.signature" = "The update signature is missing or invalid";
+"settings.insecure.risk" = "Anyone on the same network can read your API key, conversations and files, and can alter commands so that they run on this computer. Allow this only on a trusted internal network where https:// is not available.";
+"settings.insecure.allow" = "I understand the risk. Connect without encryption to this server only";
+"settings.insecure.on" = "You allowed this server to be used without encryption. Changing the address removes the permission, and you are told on every connection.";
+"menu.insecure" = "⚠️ Connection not encrypted (http)";
+"status.insecureRefused" = "Not connected: the server uses unencrypted http — check Settings";
+"notify.insecure.title" = "Connected without encryption";
+"notify.insecure.body" = "Connected to %@ over http. Your API key and files can be read on the same network. Switch to an https:// address in Settings.";
+"tasks.err.insecure" = "Not loaded: the server uses unencrypted http — check Settings";

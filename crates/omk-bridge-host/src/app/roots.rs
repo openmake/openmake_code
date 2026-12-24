@@ -172,6 +172,7 @@ impl App {
             connector,
         );
         o.host_id = Some(self.host.identity.base().to_owned());
+        o.allow_insecure_http = self.host.allow_insecure_http;
         let (emit, f, e) = (self.emit.clone(), real.clone(), Arc::clone(&ended));
         o.on_status = Some(Box::new(move |s| {
             emit.emit(Event::status_root(&f, s));

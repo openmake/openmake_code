@@ -30,6 +30,8 @@ pub enum Failure {
     Decode,
     Server(u16),
     Input,
+    /// 암호화 없이 이 PC 밖으로 가는 서버 — 키를 보내지 않으려고 묻지 않았다.
+    Insecure,
     Internal,
 }
 
@@ -60,6 +62,7 @@ impl Failure {
             Failure::Decode => Text::key(key!("tasks.err.decode")),
             Failure::Server(s) => Text::with(key!("tasks.err.server"), s.to_string()),
             Failure::Input => Text::key(key!("tasks.err.input")),
+            Failure::Insecure => Text::key(key!("tasks.err.insecure")),
             Failure::Internal => Text::key(key!("tasks.err.internal")),
         }
     }
@@ -451,6 +454,14 @@ fn isolation_text(i: &Isolation) -> Option<Text> {
 }
 
 // ── 읽기 ──
+
+/// 묻지 않고 돌려주는 거절 — 요청 헤더에 API key 가 실린다.
+pub fn refused(l: &Load) -> Loaded {
+    match l {
+        Load::List { .. } => Loaded::List(Err(Failure::Insecure)),
+        Load::Detail { .. } => Loaded::Detail(Err(Failure::Insecure)),
+    }
+}
 
 /// 요청 하나(막는 호출) — 이름이 [`WORKER_THREAD`] 로 시작하는 스레드에서 부른다.
 pub fn fetch(server: &str, key: &Secret, l: &Load) -> Loaded {

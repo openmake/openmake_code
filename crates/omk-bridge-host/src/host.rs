@@ -119,6 +119,8 @@ pub struct Host {
     auto_approve_all: bool,
     fs_timeout_ms: u64,
     tool_timeouts: ToolTimeouts,
+    /// 사용자가 이 서버에 암호화 없이(http) 붙는 것을 허용했다 — 기본은 거절([`omk_bridge_conn::connection::ConnectionOptions`]).
+    pub allow_insecure_http: bool,
     /// 켜졌을 때만 — (전용 프로필 폴더, 브라우저 환경)
     browser: Option<(String, BrowserEnv)>,
 }
@@ -164,6 +166,7 @@ impl Host {
                 code_nav_ms: ms_from_env(var("OMK_BRIDGE_CODE_NAV_TIMEOUT_MS").as_deref(), 15_000),
                 diag_ms: ms_from_env(var("OMK_BRIDGE_DIAG_TIMEOUT_MS").as_deref(), 15_000),
             },
+            allow_insecure_http: false,
             browser,
             home,
             support_dir,

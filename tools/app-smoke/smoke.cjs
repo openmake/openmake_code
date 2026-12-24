@@ -374,7 +374,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       app.pick('Settings');
       await until('설정 값', () => app.eval('settings', `document.querySelector("#server")?.value === ${JSON.stringify(server.url)}`, 1000));
       const got = await app.invoke('settings', 'settings_get');
-      assert.deepEqual(got.ok, { server: server.url, browserEnabled: false, hasKey: true });
+      assert.deepEqual(got.ok, { server: server.url, browserEnabled: false, hasKey: true, insecureAllowed: false });
       assert.ok(!(await app.eval('settings', 'document.documentElement.outerHTML')).includes(KEY));
       await shot(app, 'settings');
       for (const [label, command, args] of [
@@ -386,6 +386,22 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       ]) {
         assert.ok((await app.invoke(label, command, args)).err, `${label} 창이 ${command} 를 불렀다`);
       }
+    });
+    await step('설정 창 — 암호화 없는 원격 주소는 그 주소에만 허용한다', async () => {
+      const type = (v) => app.eval('settings', `((e) => { e.value = ${JSON.stringify(v)}; e.dispatchEvent(new Event('input')); return 1; })(document.querySelector("#server"))`);
+      const row = () => app.eval('settings', '[document.querySelector("#insecure-row").hidden, document.querySelector("#insecure").checked].join()');
+      assert.equal(await row(), 'true,false');
+      await type('http://omk.example:3010');
+      await until('허용 칸', async () => (await row()) === 'false,false');
+      const refused = await app.eval('settings', 'document.querySelector("#server-state").textContent');
+      await app.eval('settings', '(document.querySelector("#insecure").click(), 1)');
+      assert.equal(await row(), 'false,true');
+      assert.notEqual(await app.eval('settings', 'document.querySelector("#server-state").textContent'), refused);
+      await shot(app, 'settings-insecure');
+      await type('http://omk.example:3011');
+      await until('주소를 바꾸면 풀린다', async () => (await row()) === 'false,false');
+      await type(server.url);
+      await until('이 PC 는 묻지 않는다', async () => (await row()) === 'true,false');
     });
     await step('화면은 밖으로 나가지 못한다', async () => {
       for (const js of ['fetch("URL/smoke-fetch").catch(() => 0)', 'window.open("URL/smoke-open")', 'location.href = "URL/smoke-nav"']) {

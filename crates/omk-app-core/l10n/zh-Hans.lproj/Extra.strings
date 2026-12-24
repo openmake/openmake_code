@@ -5,7 +5,7 @@
 "settings.apiKey.stored" = "已保存密钥 — 仅在更换时输入";
 "settings.apiKey.clear" = "删除已保存的密钥";
 "settings.apiKey.saveFailed" = "无法保存 API key。仅在退出应用之前使用此密钥。";
-"settings.browser.help.windows" = "Windows 上暂不可用。即使开启，代理也不会使用浏览器。";
+"settings.browser.help.windows" = "Windows 上暂不可用。即使开启，智能体也不会使用浏览器。";
 "confirm.window" = "确认执行命令";
 "confirm.lines" = "多行命令 (%ld 行)";
 "confirm.long" = "这是一条很长的命令(%ld 个字符)。请滚动到末尾确认。";
@@ -17,3 +17,11 @@
 "update.network" = "无法连接到服务器";
 "update.launch" = "无法开始安装";
 "update.signature" = "更新签名缺失或无效";
+"settings.insecure.risk" = "同一网络中的任何人都能读取你的 API key、对话和文件内容，还可能篡改命令并让其在这台电脑上执行。仅在可信的内部网络且无法使用 https:// 时才允许。";
+"settings.insecure.allow" = "我了解风险，仅对此服务器使用未加密连接";
+"settings.insecure.on" = "你已允许以未加密方式连接此服务器。更改地址后许可即失效，每次连接时都会提醒。";
+"menu.insecure" = "⚠️ 未加密的连接（http）";
+"status.insecureRefused" = "服务器使用未加密的 http，因此未连接 — 请检查设置";
+"notify.insecure.title" = "已建立未加密的连接";
+"notify.insecure.body" = "已通过 http 连接到 %@。同一网络中的人可以读取 API key 和文件内容。请在设置中改用 https:// 地址。";
+"tasks.err.insecure" = "服务器使用未加密的 http，因此未读取 — 请检查设置";
