@@ -52,6 +52,8 @@ const FIXED: [&str; 9] = [
     "--dev",
     "/dev",
 ];
+/// 비우되 쓸 수 있게 두는 자리 — 원래 임시인 곳이다.
+const SCRATCH: [&str; 3] = ["/run", "/var/run", "/var/tmp"];
 /// git 디렉터리 안에서 나중에 샌드박스 밖의 git 이 읽고 실행하는 것 — macOS 의 git 금지 줄과 같다.
 const GIT_RUNS_LATER: [&str; 4] = ["hooks", "config", "config.worktree", "commondir"];
 
@@ -151,6 +153,28 @@ fn git_protect(list: &[GitPaths]) -> Vec<String> {
     out
 }
 
+/// 덮은 폴더를 읽기 전용으로 잠근다. 빈 tmpfs 는 쓸 수 있어, 거기 쓴 명령은 성공했다고 답하는데 파일은 명령이 끝날 때 사라진다 — macOS 처럼
+/// 실패해야 한다. 안에 마운트 지점을 다 만든 뒤라야 하므로 맨 끝에 붙인다. 뒤에서 그 자리를 통째로 다시 연 것은 건너뛴다.
+fn lock_hidden(args: &[String]) -> Vec<String> {
+    let mut mounts = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--tmpfs" => mounts.extend(it.next().map(|p| (p, true))),
+            "--bind" | "--ro-bind" => mounts.extend(it.nth(1).map(|p| (p, false))),
+            _ => {}
+        }
+    }
+    let locked = mounts.iter().enumerate().filter(|(i, (p, hidden))| {
+        *hidden
+            && !SCRATCH.contains(&p.as_str())
+            && !mounts[i + 1..].iter().any(|(q, _)| within(p, q))
+    });
+    locked
+        .flat_map(|(_, (p, _))| owned(&["--remount-ro", p]))
+        .collect()
+}
+
 /// 명령이 보는 `/tmp` — 연결 폴더마다 따로 두고 명령 사이에 남는다. 전용 캐시 **옆**에 둔다: 캐시 안은 자식이 바꿀 수 있어, 심링크로 바꿔 두면
 /// 다음 명령의 `/tmp` 로 비밀 폴더가 붙는다.
 fn shared_tmp(cache: &str) -> std::io::Result<String> {
@@ -195,6 +219,8 @@ pub fn bwrap_args(spec: &LinuxSandboxSpec, cwd: &str) -> std::io::Result<Vec<Str
             out.extend(hide(&s));
         }
     }
+    let locked = lock_hidden(&out);
+    out.extend(locked);
     out.extend(owned(&["--chdir", cwd, "--"]));
     Ok(out)
 }
@@ -252,7 +278,7 @@ impl Bwrap {
     }
 }
 
-// 인자 시험은 macOS 에서도 돈다. 커널 시험은 같은 인자를 쓰는 TS `linux-sandbox.test.ts` 가 bwrap 이 도는 Linux 에서 한다.
+// 인자 시험은 macOS 에서도 돈다. 커널 시험은 `tests/linux_sandbox.rs` 가 bwrap 이 도는 Linux 에서 한다.
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -356,7 +382,7 @@ mod tests {
         let l = Lab::new("own");
         let root = l.at(".openmake/online/llm");
         let args = l.args(&root, Vec::new());
-        assert!(last(&args, &l.at(".openmake")) < first(&args, &root));
+        assert!(first(&args, &l.at(".openmake")) < first(&args, &root));
         assert_eq!(mounts(&args, &root), ["--bind"]);
         // 도구는 읽기로만, 홈을 연결했으면 연결 폴더 안이라 쓰기로 되돌린다.
         let bin = l.at(".openmake/bin");
@@ -386,5 +412,33 @@ mod tests {
         let at = first(&args, &format!("{}-tmp", l.0.cache));
         assert_eq!((&args[at - 1][..], &args[at + 1][..]), ("--bind", "/tmp"));
         assert!(fs::metadata(&args[at]).unwrap().is_dir());
+    }
+
+    /// 덮은 폴더에 쓴 것이 성공했다고 답하고 사라지지 않게 잠근다. 연결 폴더로 다시 연 자리와 임시 자리는 잠그지 않는다.
+    #[test]
+    fn covered_folders_are_locked() {
+        let l = Lab::new("lock");
+        let locked = |root: &str| -> Vec<String> {
+            let args = l.args(root, Vec::new());
+            let at = args.iter().position(|a| a == "--remount-ro").unwrap();
+            // 마운트를 다 붙인 뒤에 잠근다.
+            assert!(
+                !args[at..]
+                    .iter()
+                    .any(|a| a.ends_with("bind") || a == "--tmpfs")
+            );
+            let ends = args.windows(2).filter(|w| w[0] == "--remount-ro");
+            ends.map(|w| w[1].clone()).collect()
+        };
+        let at = |list: &[&str]| -> Vec<String> { list.iter().map(|p| l.at(p)).collect() };
+        assert_eq!(
+            locked(&l.0.root),
+            at(&["Documents", ".openmake", ".ssh", ".aws"])
+        );
+        assert_eq!(
+            locked(&l.at("Documents")),
+            at(&[".openmake", ".ssh", ".aws"])
+        );
+        assert_eq!(locked(&l.0.home), at(&[".openmake", ".ssh", ".aws"]));
     }
 }

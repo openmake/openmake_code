@@ -353,18 +353,19 @@ mod tests {
             .into_owned();
         for (sub, mode) in [("a", 0o644), ("b", 0o755), ("c", 0o010)] {
             std::fs::create_dir_all(format!("{d}/{sub}")).unwrap();
-            let p = format!("{d}/{sub}/go");
+            let p = format!("{d}/{sub}/omk-go");
             std::fs::write(&p, "").unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         }
-        std::fs::create_dir_all(format!("{d}/dir/go")).unwrap();
+        std::fs::create_dir_all(format!("{d}/dir/omk-go")).unwrap();
         std::fs::create_dir_all(format!("{d}/dangling")).unwrap();
-        std::os::unix::fs::symlink(format!("{d}/nope"), format!("{d}/dangling/go")).unwrap();
-        let find = |p: &str| env(p, ToolSandbox::Off, &[]).find_on_path("go");
+        std::os::unix::fs::symlink(format!("{d}/nope"), format!("{d}/dangling/omk-go")).unwrap();
+        // 빈 PATH 는 기본 경로로 대신한다 — `go` 처럼 PC 에 있을 수 있는 이름은 쓰지 않는다.
+        let find = |p: &str| env(p, ToolSandbox::Off, &[]).find_on_path("omk-go");
         assert_eq!(find(&format!("{d}/a")), None);
-        assert_eq!(find(&format!("{d}/a:{d}/b")), Some(format!("{d}/b/go")));
-        assert_eq!(find(&format!("::{d}/c:")), Some(format!("{d}/c/go")));
-        assert_eq!(find(&format!("{d}/dir")), Some(format!("{d}/dir/go")));
+        assert_eq!(find(&format!("{d}/a:{d}/b")), Some(format!("{d}/b/omk-go")));
+        assert_eq!(find(&format!("::{d}/c:")), Some(format!("{d}/c/omk-go")));
+        assert_eq!(find(&format!("{d}/dir")), Some(format!("{d}/dir/omk-go")));
         assert_eq!(find(&format!("{d}/dangling")), None);
         assert_eq!(find(""), None);
         // 상대 항목은 보지 않는다(이 프로세스 cwd 를 그 폴더로 두지 않아도 같은 결과여야 한다).

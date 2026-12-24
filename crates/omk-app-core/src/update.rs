@@ -21,6 +21,7 @@ use crate::staging::{self, Staged};
 /// 매니페스트 응답 상한.
 const MANIFEST_MAX: u64 = 1024 * 1024;
 /// 설치 파일 상한.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const FILE_MAX: u64 = 1024 * 1024 * 1024;
 /// 블록 하나에서 보는 서명 수 — 키를 바꾸는 동안 여럿이다.
 const SIGNATURES_MAX: usize = 8;
@@ -155,6 +156,8 @@ async fn check_with(server: &str, current: &str, os: Os, keys: &[&str]) -> Resul
 
 /// 받아서 sha256 을 맞춰 본다. `root`([`staging::root`]) 아래 새로 만든 폴더 안의 파일을 돌려준다. 맞지 않으면 지운다. `keys` 가
 /// 있으면 서명이 맞을 때만 받고, 크기도 서명한 것이어야 한다. 맞춘 sha256 이 서명한 값이므로 그 뒤의 재확인은 sha256 으로 충분하다.
+/// 부르는 것은 앱이 있는 OS(macOS·Windows)뿐이다.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub(crate) async fn fetch(
     server: &str,
     b: &UpdateBlock,
@@ -181,6 +184,7 @@ pub(crate) async fn fetch(
     Err(got)
 }
 
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn is_size(path: &Path, n: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() == n)
 }

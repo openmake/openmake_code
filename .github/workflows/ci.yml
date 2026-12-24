@@ -4,6 +4,7 @@
 # 이 저장소 전체가 Rust 코어의 일이라 경로 거름 없이 돈다. workflow_dispatch 는 공용 계약 동기화(contracts-sync.yml)가 동기화 브랜치에서 부른다.
 # 코어의 검증 대상(sandbox-exec·/private/tmp realpath 등)이 macOS 고유라 macOS 러너에서 돈다. Windows 러너(rust-core-windows)는
 # 같은 코어가 Windows 에서 빌드·시험·하네스를 통과하는지 본다(fmt·사본 지킴이·deny 는 OS 와 무관해 macOS 한 곳에서만).
+# Linux 러너(rust-core-linux)는 bubblewrap 샌드박스를 실제 커널에서 본다 — 도는 PC, 배포판이 막은 PC, 없는 PC 세 가지.
 # TS 러너(conformance.test.ts)는 openmake_llm 의 CI 가 맡고, 여기서는 Rust 쪽만 본다.
 # 툴체인은 rust-toolchain.toml 로 고정한다(러너 이미지의 rustup 이 그 판을 받는다).
 # 헬퍼 하네스(tools/helper-harness/harness.cjs)는 debug omk-helper 를 여기서 돈다. 앱에 넣는 release 빌드와 Node 헬퍼는 openmake_llm 의 desktop-native.yml 이 돈다.
@@ -187,3 +188,59 @@ jobs:
           npm ci --ignore-scripts
           npx tauri build --debug --bundles nsis --ci -- --locked
           ls -l ../../target/debug/bundle/nsis
+
+  rust-core-linux:
+    name: Rust core Linux (clippy → test → bwrap sandbox)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          cargo --version
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # 아래 단계는 앞 단계가 실패해도 돈다 — 한 번의 실행으로 Linux 의 실패를 다 본다(어느 단계든 실패하면 job 은 실패다).
+      # OMK_TEST_BWRAP 은 bwrap 이 돌아야 하는지(on) 돌지 않아야 하는지(off)를 못 박는다 — 어긋나면 시험이 실패한다. 없으면 bwrap 이 돌지 않는
+      # PC 에서 가둠 시험이 건너뛰어지고 통과로 보인다.
+      # Ubuntu 는 AppArmor 로 일반 사용자의 네임스페이스를 막는다. bwrap 을 깔아도 프로파일이 없으면 돌지 않는다 — 많은 PC 가 이 상태다.
+      - name: Test (bwrap blocked by the distribution)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap apparmor-profiles
+          profile=/etc/apparmor.d/bwrap-userns-restrict
+          if [[ -e "$profile" ]]; then sudo apparmor_parser -R "$profile" || true; fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          OMK_TEST_BWRAP=off cargo test --locked -p omk-bridge-core --test linux_sandbox without_bwrap
+
+      # 막힌 것을 푸는 방법은 README 가 권하는 것과 같다 — 제한을 끄지 않고 Ubuntu 가 싣는 bwrap 프로파일을 올린다. 이 프로파일은 exec 에서 라벨을
+      # 바꿔 부모 종료 신호를 지우므로, 시간 초과 시험이 진짜 조건에서 돈다.
+      - name: Allow bwrap (AppArmor profile)
+        if: ${{ !cancelled() }}
+        run: |
+          profile=/etc/apparmor.d/bwrap-userns-restrict
+          if [[ ! -e "$profile" ]]; then sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict "$profile"; fi
+          sudo apparmor_parser -r "$profile"
+          bwrap --ro-bind / / --unshare-user /bin/true
+
+      - name: Test (conformance + unit, bwrap on)
+        if: ${{ !cancelled() }}
+        env:
+          OMK_TEST_BWRAP: "on"
+        run: cargo test --locked --no-fail-fast
+
+      - name: Test (no bwrap)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get remove -y -qq bubblewrap
+          OMK_TEST_BWRAP=off cargo test --locked -p omk-bridge-core --test linux_sandbox without_bwrap

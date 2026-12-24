@@ -176,8 +176,12 @@ pub fn host(tmp: &TmpDir, confirm: ConfirmFn, profile_dir: &str) -> ExecHost {
         confirm,
         env: runner_env(tmp),
         home: tmp.join("home"),
-        platform: Platform::Darwin,
-        // Linux 에서 손으로 돌릴 때는 꺼진다 — CI 의 Rust 검사는 macOS 뿐이다.
+        // Linux 는 bwrap 이 돌면 그것으로 가둔다(사례의 `bwrapExitCode`).
+        platform: if cfg!(target_os = "linux") {
+            Platform::Linux
+        } else {
+            Platform::Darwin
+        },
         sandbox_enabled: cfg!(target_os = "macos"),
         sandbox_profile_dir: profile_dir.to_owned(),
         auto_approve_all: false,
