@@ -12,7 +12,7 @@ use omk_api::rsi::EvidenceEvent;
 use time::{Duration, OffsetDateTime};
 
 use crate::config::{self, Config};
-use crate::private_file::{append_to, private_dir};
+use crate::private_file::{append_to, private_dir, read_text};
 use crate::sessions::{day, now};
 use crate::upload::{self, Queue, Uploader};
 use crate::{out, tty};
@@ -104,6 +104,10 @@ fn sink(dir: PathBuf, mut queue: Option<Queue>) -> EvidenceSink {
     })
 }
 
+fn upload_dir(dir: &Path, mask: &Mask, server: &str) -> PathBuf {
+    dir.join(format!("upload-{}", mask.id("server", server)))
+}
+
 /// 이 작업 폴더의 기록을 연다. `base` 는 `~/.openmake`, `server` 는 올릴 곳(올리지 않으면 `None`)이다.
 pub(crate) fn open(
     base: &Path,
@@ -116,15 +120,41 @@ pub(crate) fn open(
     let mask = Mask::new(key);
     let upload = match server {
         Some(cfg) => {
-            let at = format!("upload-{}", mask.id("server", &cfg.server_url));
+            let queue = Queue::new(upload_dir(&dir, &mask, &cfg.server_url));
             let client = cfg.client_with(upload::LIMITS)?;
-            Some(Arc::new(Uploader::new(Queue::new(dir.join(at)), client)))
+            Some(Arc::new(Uploader::new(queue, client)))
         }
         None => None,
     };
     let put = sink(dir, upload.as_ref().map(|u| u.queue.clone()));
     let evidence = Evidence::new(mask, folder, tty::interactive(), now, put);
     Ok((evidence, upload))
+}
+
+/// 이 PC 에 있는 것 — 보기만 하고 아무것도 만들지 않는다.
+#[derive(Default)]
+pub(crate) struct Kept {
+    /// 오늘 쌓은 수.
+    pub(crate) today: usize,
+    /// 이 폴더의 해시. 아직 쌓은 적이 없으면 `None`.
+    pub(crate) repo: Option<String>,
+    /// 올리기를 기다리는 수와 상태.
+    pub(crate) upload: Option<(usize, upload::State)>,
+}
+
+pub(crate) fn look(base: &Path, folder: &str, server: Option<&str>) -> Kept {
+    let dir = base.join(DIR_NAME);
+    let Ok(Some(key)) = read_text(&dir, KEY_FILE, 4096, true) else {
+        return Kept::default();
+    };
+    let mask = Mask::new(key.trim().to_owned());
+    let file = format!("{}{EXT}", &now()[..10]);
+    let today = read_text(&dir, &file, DAY_MAX, false).ok().flatten();
+    Kept {
+        today: today.map_or(0, |t| t.lines().count()),
+        repo: Some(mask.id("repo", folder)),
+        upload: server.map(|s| Queue::new(upload_dir(&dir, &mask, s)).peek()),
+    }
 }
 
 #[cfg(test)]

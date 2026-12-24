@@ -79,3 +79,57 @@ fn refusals_keep_their_status_and_nothing_is_sent_beyond_the_limit() {
         assert_eq!(m.requests().len(), 3);
     });
 }
+
+#[test]
+fn guidance_is_asked_by_revision_and_unknown_items_are_left_out() {
+    run(async {
+        let item = json!({
+            "id": "g1", "kind": "prompt", "scope": {"type": "agent", "id": "build"},
+            "text": "Run the tests.", "expires_at": "2027-01-01T00:00:00Z", "stage": "canary"
+        });
+        let mut odd = item.clone();
+        odd["kind"] = json!("grant");
+        let body = json!({"revision": "r 1", "kill_switch": false, "items": [item, odd, 3]});
+        let killed = json!({"success": true, "data": {"revision": "r2", "kill_switch": true}});
+        let m = Mock::start(vec![
+            reply(200, &body.to_string()),
+            reply(304, ""),
+            reply(200, &killed.to_string()),
+            // 묻지도 않았는데 "그대로"라고 하면 가진 것이 없다.
+            reply(304, ""),
+            reply(200, r#"{"items":[]}"#),
+            reply(404, ""),
+        ])
+        .await;
+        let c = client(&m.base);
+        let g = c.guidance("build", "a/b&c", None).await.unwrap().unwrap();
+        assert_eq!((g.revision.as_str(), g.kill_switch), ("r 1", false));
+        assert_eq!(serde_json::to_value(&g.items).unwrap(), json!([item]));
+        let q = m.last();
+        assert_eq!(
+            q.target,
+            "/api/rsi/guidance?client=omk-code&surface=code_agent&agent=build&model=a%2Fb%26c"
+        );
+        assert_eq!(
+            (q.method.as_str(), q.header("if-none-match")),
+            ("GET", None)
+        );
+        assert_eq!(q.header("x-api-key"), Some(SYNTH_KEY));
+
+        assert_eq!(c.guidance("build", "m", Some("r 1")).await.unwrap(), None);
+        assert_eq!(m.last().header("if-none-match"), Some("\"r 1\""));
+        let g = c
+            .guidance("build", "m", Some("r 1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(g.kill_switch && g.items.is_empty());
+
+        let r = c.guidance("build", "m", None).await;
+        assert_eq!(r.unwrap_err().status(), Some(304));
+        let r = c.guidance("build", "m", None).await;
+        assert!(matches!(r, Err(ApiError::Decode)));
+        let r = c.guidance("build", "m", None).await;
+        assert_eq!(r.unwrap_err().status(), Some(404));
+    });
+}

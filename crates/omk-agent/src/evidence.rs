@@ -12,7 +12,7 @@ use omk_api::rsi::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::agents::{Access, Subagent};
+use crate::agents::Subagent;
 use crate::chat::ToolCall;
 use crate::mask::Mask;
 use crate::run::{AgentError, AgentOptions, Event, Outcome};
@@ -24,6 +24,8 @@ pub type EvidenceSink = Box<dyn FnMut(&EvidenceEvent) + Send>;
 
 /// 질문 하나가 남기는 도구 실패의 수 — 넘는 것은 끝 이벤트의 합계에만 들어간다.
 const TOOL_EVENTS_MAX: usize = 32;
+/// 이벤트에 적는 지침 id 의 수 — 도는 동안 지침이 바뀌면 한 벌보다 많을 수 있다.
+const GUIDED_MAX: usize = 16;
 /// 이름을 그대로 싣는 명령 — 나머지는 `other` 다.
 const PROGRAMS: [&str; 32] = [
     "bun", "bundle", "cargo", "cat", "cmake", "deno", "docker", "dotnet", "find", "git", "go",
@@ -57,6 +59,8 @@ pub struct Asked<'a> {
     denied: usize,
     /// 도는 중인 도구.
     running: Option<String>,
+    /// 이 질문에서 넣은 서버 지침 — (마지막 revision, 모든 id).
+    guided: Option<(String, Vec<String>)>,
     ended: bool,
 }
 
@@ -88,14 +92,12 @@ fn reason(cause: Cause) -> &'static str {
     }
 }
 
-fn main_agent(access: Access) -> &'static str {
-    match access {
-        Access::Full => "build",
-        Access::ReadOnly => "plan",
-    }
-}
-
 impl Evidence {
+    /// 작업 폴더의 해시 — 이벤트의 `scope.id` 다.
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
     /// `folder` 는 심링크를 푼 작업 폴더, `now` 는 지금(ISO-8601, UTC).
     pub fn new(
         mask: Mask,
@@ -132,6 +134,7 @@ impl Evidence {
             failed: 0,
             denied: 0,
             running: None,
+            guided: None,
             ended: false,
         }
     }
@@ -153,10 +156,19 @@ impl Asked<'_> {
     pub fn see(&mut self, e: &Event<'_>) {
         match e {
             Event::TurnEnd => self.turns += 1,
+            Event::Guided(g) => {
+                let (revision, ids) = self.guided.get_or_insert_default();
+                g.revision().clone_into(revision);
+                for (id, _) in g.notes() {
+                    if ids.len() < GUIDED_MAX && !ids.iter().any(|i| i == id) {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
             Event::ToolStart(c) => self.running = Some(self.to.tool(&c.name)),
             Event::ToolEnd(c, r) => {
                 self.running = None;
-                let agent = main_agent(self.opts.access).to_owned();
+                let agent = self.opts.access.agent_id().to_owned();
                 self.tool_end(agent, &self.opts.model, c, r);
             }
             Event::Task(name, Event::ToolEnd(c, r)) => {
@@ -252,7 +264,7 @@ impl Asked<'_> {
     }
 
     fn emit_main(&mut self, signal: SignalType, outcome: SignalOutcome, d: Map<String, Value>) {
-        let agent = main_agent(self.opts.access).to_owned();
+        let agent = self.opts.access.agent_id().to_owned();
         self.emit(signal, outcome, agent, &self.opts.model, d);
     }
 
@@ -269,6 +281,10 @@ impl Asked<'_> {
         let place = [("question", self.question), ("n", self.made)];
         let place = place.map(|(k, v)| (k.to_owned(), Value::from(v)));
         detail.extend(place.clone());
+        if let Some((revision, ids)) = &self.guided {
+            let v = json!({"revision": revision, "ids": ids});
+            detail.insert("guidance".to_owned(), v);
+        }
         if serde_json::to_string(&detail).map_or(usize::MAX, |s| s.len()) > DETAIL_MAX_BYTES {
             detail = place.into_iter().collect();
         }

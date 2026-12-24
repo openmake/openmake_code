@@ -10,6 +10,7 @@ mod api;
 mod approval_question;
 mod args;
 mod ask_human;
+mod backoff;
 mod bridge;
 mod browser_owner;
 mod change_confirm;
@@ -18,6 +19,7 @@ mod confirm;
 mod context;
 mod evidence;
 mod front;
+mod guidance;
 mod insecure_http;
 mod login;
 mod mcp_confirm;
@@ -26,6 +28,7 @@ mod pending;
 mod private_file;
 mod register;
 mod repl;
+mod rsi;
 mod run;
 mod screen;
 mod sessions;
@@ -98,6 +101,7 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
             opts,
         } => agent::agent(&ctx, &tty, question.as_deref(), &dir, opts).await,
         Command::AgentSessions { dir, what } => agent::sessions(&ctx, &dir, &what),
+        Command::AgentRsi { dir } => rsi::status(&ctx, &dir),
         Command::Connect(dirs) => run::connect(&ctx, &tty, &dirs).await,
         Command::Tasks { all, dir } => tasks::tasks(&ctx, all, &dir).await,
         Command::Show { task, steps, diff } => show::show(&ctx, &task, steps, diff).await,

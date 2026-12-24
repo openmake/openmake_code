@@ -27,6 +27,7 @@ use crate::args::AGENT_USAGE;
 use crate::config::Config;
 use crate::context::{self, Context, Stop, fail};
 use crate::front::Front;
+use crate::guidance::Advisor;
 use crate::run::interrupted;
 use crate::screen::{Progress, Screen};
 use crate::sessions::Store;
@@ -126,6 +127,8 @@ pub(crate) struct Desk<'a> {
     evidence: Option<Evidence>,
     /// 증거를 올리도록 설정했을 때만.
     upload: Option<Arc<Uploader>>,
+    /// 서버의 지침을 받도록 설정했을 때만.
+    advisor: Option<Arc<Advisor>>,
 }
 
 /// 이어지는 대화 하나 — "모두 허용"은 `tools` 에 있어 세션과 함께 끝나고, 재개한 세션도 물려받지 않는다.
@@ -162,6 +165,16 @@ impl<'a> Desk<'a> {
             .map_err(|e| reason(&e))?;
         let models = client.models().await.map_err(|e| reason(&e))?;
         let (evidence, upload) = open_evidence(&ctx.dir, &folder, &settings, &cfg);
+        let advisor = match settings.rsi.inject {
+            true => {
+                out::err(
+                    "설정에 따라 서버의 지침을 받아 참고로 씁니다(도구 권한과 확인은 그대로).",
+                );
+                let repo = evidence.as_ref().map(|e| e.repo().to_owned());
+                Some(Arc::new(Advisor::new(&ctx.dir, &cfg, repo)?))
+            }
+            false => None,
+        };
         Ok(Desk {
             store: Store::new(&ctx.dir, &folder)?,
             ctx,
@@ -175,6 +188,7 @@ impl<'a> Desk<'a> {
             mcp: Arc::default(),
             evidence,
             upload,
+            advisor,
         })
     }
 
@@ -263,6 +277,7 @@ impl<'a> Desk<'a> {
                 Access::Full
             },
             subagents,
+            guidance: self.advisor.as_ref().map(|a| a.slot()).unwrap_or_default(),
             ..AgentOptions::default()
         }
     }
@@ -485,6 +500,10 @@ impl<'a> Desk<'a> {
         if let Some(u) = &self.upload {
             u.start();
         }
+        let _watch = match &self.advisor {
+            Some(a) => Some(a.ready(s.opts.access.agent_id(), &s.opts.model).await),
+            None => None,
+        };
         // 도중에 버려지면 `asked` 도 버려지며 중단으로 남는다.
         let mut asked = self.evidence.as_ref().map(|e| {
             // 저장하지 않는 대화는 이번 질문뿐이다.
@@ -528,9 +547,6 @@ fn open_evidence(
     cfg: &Config,
 ) -> (Option<Evidence>, Option<Arc<Uploader>>) {
     let rsi = settings.rsi;
-    if rsi.inject {
-        out::err("주의: 설정의 rsi.inject_guidance 는 이 판에서 아직 하는 일이 없습니다.");
-    }
     if !rsi.record {
         return (None, None);
     }

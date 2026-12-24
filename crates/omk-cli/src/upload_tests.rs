@@ -9,7 +9,8 @@ use omk_api::{ApiClient, ApiKey};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
-use super::{BATCHES_MAX, DAY, HOUR, LIMITS, MINUTE, QUEUE, QUEUE_MAX, Queue, State, Uploader};
+use super::{BATCHES_MAX, LIMITS, QUEUE, QUEUE_MAX, Queue, State, Uploader};
+use crate::backoff::{DAY, HOUR, MINUTE};
 use crate::sessions::stamp;
 
 /// 2026-01-01T00:00:00Z.
@@ -119,7 +120,7 @@ fn everything_waiting_is_sent_in_batches_and_forgotten() {
     assert!(got.iter().flatten().copied().eq(0..205));
     assert!(numbers(&q).is_empty());
     let s = State::load(&q.dir);
-    assert_eq!((s.fails, s.next_at, s.sent_at), (0, 0, Some(NOW)));
+    assert_eq!((s.wait.fails, s.wait.next_at, s.sent_at), (0, 0, Some(NOW)));
 }
 
 /// 서버가 돌려준 것마다 — 남기는가, 얼마나 물러나는가. 물러난 동안에는 보내지 않는다.
@@ -140,7 +141,7 @@ fn it_backs_off_quietly_and_longer_each_time() {
         let (url, got) = server(vec![status; 2]);
         let u = uploader(&q, &url);
         run(&u, NOW);
-        assert_eq!(State::load(&q.dir).next_at, NOW + first, "{status}");
+        assert_eq!(State::load(&q.dir).wait.next_at, NOW + first, "{status}");
         assert_eq!(numbers(&q).len(), kept, "{status}");
         run(&u, NOW + first - 1);
         assert_eq!(got.lock().unwrap().len(), 1, "{status}");
@@ -148,7 +149,7 @@ fn it_backs_off_quietly_and_longer_each_time() {
             run(&u, NOW + first);
             assert_eq!(got.lock().unwrap().len(), 2, "{status}");
             let s = State::load(&q.dir);
-            assert_eq!((s.fails, s.next_at), (2, NOW + first + 2 * first));
+            assert_eq!((s.wait.fails, s.wait.next_at), (2, NOW + first + 2 * first));
         }
     }
 }
@@ -166,14 +167,14 @@ fn offline_it_keeps_the_queue_and_waits_at_most_a_day() {
     let mut waits = Vec::new();
     for _ in 0..14 {
         run(&u, now);
-        let next = State::load(&q.dir).next_at;
+        let next = State::load(&q.dir).wait.next_at;
         waits.push(next - now);
         now = next;
     }
     assert_eq!(waits[..3], [MINUTE, 2 * MINUTE, 4 * MINUTE]);
     assert!(waits.is_sorted() && waits[13] == DAY, "{waits:?}");
     // 시계가 뒤로 가도 영영 기다리지 않는다.
-    assert!(State::load(&q.dir).due(NOW - DAY));
+    assert!(State::load(&q.dir).wait.due(NOW - DAY));
 }
 
 #[test]

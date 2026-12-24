@@ -2,6 +2,7 @@
 //!
 //! 서버의 OpenAPI 에 아직 없어 손으로 옮긴 것이다. `contracts/openapi.v1.json` 에 들어오면 거기에 맞추고 [`crate::Operation`] 으로 옮긴다.
 
+use hyper::header::{HeaderValue, IF_NONE_MATCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -14,11 +15,14 @@ use crate::http::RawResponse;
 
 /// 계약의 경로는 여기에만 적는다.
 const EVIDENCE_PATH: &str = "/api/rsi/evidence";
+const GUIDANCE_PATH: &str = "/api/rsi/guidance";
 /// 이 저장소를 가리키는 이름.
 const CLIENT: &str = "omk-code";
 
 /// 한 번에 올리는 이벤트의 상한.
 pub const BATCH_MAX: usize = 100;
+/// 이 저장소의 에이전트가 지침을 받는 자리의 이름.
+pub const SURFACE: &str = "code_agent";
 /// `detail` 하나의 상한(bytes, JSON 글).
 pub const DETAIL_MAX_BYTES: usize = 2048;
 
@@ -96,6 +100,44 @@ pub struct EvidenceReceipt {
     pub dropped: u64,
 }
 
+/// 지침의 종류 — 모르는 것은 쓰지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuidanceKind {
+    Prompt,
+    ToolGuide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// 일부 사용자에게만 먼저 주는 것.
+    Canary,
+    Active,
+}
+
+/// 서버가 승격한 지침 하나 — 글은 믿지 않는 입력이다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuidanceItem {
+    pub id: String,
+    pub kind: GuidanceKind,
+    pub scope: Scope,
+    pub text: String,
+    /// ISO-8601.
+    pub expires_at: String,
+    pub stage: Stage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guidance {
+    /// 불투명 문자열.
+    pub revision: String,
+    /// 켜졌으면 가지고 있던 지침도 모두 버린다.
+    pub kill_switch: bool,
+    /// 읽을 수 있는 것만 — 모르는 종류나 모양은 뺀다.
+    pub items: Vec<GuidanceItem>,
+}
+
 fn address(base: &Url, path: &str) -> Url {
     let mut u = base.clone();
     let path = format!("{}{path}", u.path().trim_end_matches('/'));
@@ -135,6 +177,42 @@ impl ApiClient {
         .map_err(|_| ApiError::InvalidInput("요청 본문을 만들지 못했습니다"))?;
         let url = address(self.base(), EVIDENCE_PATH);
         read(&self.send("POST", &url, Vec::new(), Some(body)).await?)
+    }
+
+    /// 이 에이전트와 모델에 줄 지침을 받는다. `known` 은 가지고 있는 `revision` — 그대로면 `None` 이다.
+    pub async fn guidance(
+        &self,
+        agent: &str,
+        model: &str,
+        known: Option<&str>,
+    ) -> Result<Option<Guidance>, ApiError> {
+        #[derive(Deserialize)]
+        struct Raw {
+            revision: String,
+            kill_switch: bool,
+            #[serde(default)]
+            items: Vec<Value>,
+        }
+        let mut url = address(self.base(), GUIDANCE_PATH);
+        url.query_pairs_mut()
+            .append_pair("client", CLIENT)
+            .append_pair("surface", SURFACE)
+            .append_pair("agent", agent)
+            .append_pair("model", model);
+        let tag = known.and_then(|r| HeaderValue::from_str(&format!("\"{r}\"")).ok());
+        let headers = tag.map(|t| (IF_NONE_MATCH, t)).into_iter().collect();
+        let raw: Raw = match self.send("GET", &url, headers, None).await {
+            Err(e) if e.status() == Some(304) && known.is_some() => return Ok(None),
+            r => read(&r?)?,
+        };
+        let items = raw.items.into_iter();
+        Ok(Some(Guidance {
+            revision: raw.revision,
+            kill_switch: raw.kill_switch,
+            items: items
+                .filter_map(|v| serde_json::from_value(v).ok())
+                .collect(),
+        }))
     }
 }
 

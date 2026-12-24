@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Map, Value};
 
+use crate::guidance::Guidance;
 use crate::run::AgentOptions;
 use crate::spec;
 
@@ -23,6 +24,16 @@ pub enum Access {
     Full,
     /// 파일을 읽고 찾는 것만 — 쓰기·실행·MCP·`task` 는 정의에도 없고, 불러도 거절한다.
     ReadOnly,
+}
+
+impl Access {
+    /// 이 범위로 도는 주 에이전트를 서버에 알릴 이름(RSI).
+    pub fn agent_id(self) -> &'static str {
+        match self {
+            Access::Full => "build",
+            Access::ReadOnly => "plan",
+        }
+    }
 }
 
 /// 하위 에이전트의 종류 하나.
@@ -105,8 +116,13 @@ impl Drop for Entered {
     }
 }
 
-/// 한 루프의 시스템 프롬프트. 지침은 맨 끝이다 — 지침 글이 자기 끝을 흉내 내도 그 뒤에 오는 우리 글이 없다.
-pub(crate) fn system(opts: &AgentOptions, sub: Option<&Subagent>) -> String {
+/// 한 루프의 시스템 프롬프트. 지침은 맨 끝이다 — 지침 글이 자기 끝을 흉내 내도 그 뒤에 오는 우리 글이 없다. 서버의 지침은 그 앞이다(한 줄에
+/// 하나라 구획을 흉내 내지 못한다).
+pub(crate) fn system(
+    opts: &AgentOptions,
+    sub: Option<&Subagent>,
+    guidance: Option<&Guidance>,
+) -> String {
     let access = sub.map_or(opts.access, |s| s.access);
     let mut text = match (sub, access) {
         (_, Access::Full) => BUILD_PROMPT,
@@ -120,6 +136,9 @@ pub(crate) fn system(opts: &AgentOptions, sub: Option<&Subagent>) -> String {
             text.push_str("\n\n");
             text.push_str(&s.prompt);
         }
+    }
+    if let Some(g) = guidance {
+        text.push_str(&g.section());
     }
     text.push_str(&opts.instructions);
     text

@@ -3,6 +3,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use omk_api::ApiError;
 use serde_json::Value;
@@ -11,6 +12,7 @@ use crate::agents::{self, Access, Subagent};
 use crate::chat::{ChatClient, Message, ToolCall};
 use crate::compact::{self, Compacted};
 use crate::conversation::{Conversation, text_tokens};
+use crate::guidance::{Guidance, GuidanceSlot};
 use crate::spec::TASK;
 use crate::tools::{Cause, ToolResult, Tools};
 
@@ -32,6 +34,8 @@ pub struct AgentOptions {
     pub access: Access,
     /// 시스템 프롬프트 끝에 붙일 글([`instructions`](crate::instructions)).
     pub instructions: String,
+    /// 서버가 준 지침 — 하위 에이전트에는 넣지 않는다.
+    pub guidance: GuidanceSlot,
     /// `task` 로 부를 수 있는 것 — 비면 `task` 를 내지 않는다.
     pub subagents: Vec<Subagent>,
 }
@@ -51,6 +55,8 @@ pub enum Event<'a> {
     NotSaved(&'a str),
     /// 지금까지의 대화가 쓰는 컨텍스트(토큰 어림) — 모델이 답할 때마다.
     Used(usize),
+    /// 이번 모델 호출부터 이 서버 지침을 넣는다 — 바뀌었을 때만. 빠진 것은 알리지 않는다.
+    Guided(&'a Guidance),
     /// 하위 에이전트(이름)의 진행. 그 안에 다시 `Task` 는 없다.
     Task(&'a str, &'a Event<'a>),
 }
@@ -181,8 +187,16 @@ impl<'a> Runner<'a> {
         self.tools.hide(self.client.redact(text))
     }
 
-    fn system(&self) -> String {
-        self.hide(&agents::system(self.opts, self.sub))
+    /// 지금 넣을 서버 지침.
+    fn guidance(&self) -> Option<Arc<Guidance>> {
+        match self.sub {
+            None => self.opts.guidance.get(),
+            Some(_) => None,
+        }
+    }
+
+    fn system(&self, guidance: Option<&Guidance>) -> String {
+        self.hide(&agents::system(self.opts, self.sub, guidance))
     }
 
     /// `task` 하나(`turn` 은 맡긴 `assistant` 의 기록 번호) — 실패도 부모에게 돌려줄 글이다. 부모의 모델 호출이 아니라서 부모를 멈추지 않는다.
@@ -247,7 +261,7 @@ pub fn overhead(client: &ChatClient, tools: &Tools, opts: &AgentOptions) -> usiz
         opts,
         sub: None,
     };
-    tokens_of_definitions(&me.definitions()) + text_tokens(&me.system())
+    tokens_of_definitions(&me.definitions()) + text_tokens(&me.system(me.guidance().as_deref()))
 }
 
 /// 다음 질문을 보내기 전의 대화가 쓰는 컨텍스트(토큰 어림) — [`Event::Used`] 와 같은 셈이다.
@@ -263,7 +277,7 @@ pub fn usage(
         opts,
         sub: None,
     };
-    talk.set_system(me.system());
+    talk.set_system(me.system(me.guidance().as_deref()));
     talk.tokens(tokens_of_definitions(&me.definitions()))
 }
 
@@ -281,7 +295,7 @@ pub async fn compact(
         opts,
         sub: None,
     };
-    talk.set_system(me.system());
+    talk.set_system(me.system(me.guidance().as_deref()));
     let base = tokens_of_definitions(&me.definitions());
     compact::squeeze(client, opts, base, talk, true, on_event).await
 }
@@ -324,10 +338,23 @@ async fn turns(
     let Runner { client, opts, .. } = *me;
     let defs = me.definitions();
     let base = tokens_of_definitions(&defs);
-    talk.set_system(me.system());
+    let mut guidance = me.guidance();
+    talk.set_system(me.system(guidance.as_deref()));
+    if let Some(g) = &guidance {
+        on_event(Event::Guided(g));
+    }
     talk.push(Message::User(me.hide(question)));
     let mut failures = Failures::default();
     for turn in 1..=opts.max_steps {
+        // 도는 동안에도 서버가 끄거나 바꿀 수 있다.
+        let now = me.guidance();
+        if now != guidance {
+            guidance = now;
+            talk.set_system(me.system(guidance.as_deref()));
+            if let Some(g) = &guidance {
+                on_event(Event::Guided(g));
+            }
+        }
         tell_save_error(talk, on_event);
         compact::squeeze(client, opts, base, talk, false, on_event).await?;
         let mut done = client

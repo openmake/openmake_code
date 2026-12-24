@@ -15,6 +15,7 @@ use omk_api::{ApiClient, ApiError, RequestLimits};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+use crate::backoff::{Backoff, DAY};
 use crate::private_file::{append_to, failed, look, private_dir, read_text, replace};
 use crate::sessions::stamp;
 
@@ -28,9 +29,6 @@ const QUEUE_MAX: u64 = 512 * 1024;
 const KEEP: i64 = 7 * DAY;
 /// 한 번에 이어서 보내는 묶음의 수.
 const BATCHES_MAX: usize = 10;
-const MINUTE: i64 = 60;
-const HOUR: i64 = 60 * MINUTE;
-const DAY: i64 = 24 * HOUR;
 /// 잠금을 기다리는 횟수와 간격. 다른 창이 대기열을 만지는 것은 몇 ms 면 끝난다. 쥔 창이 없어도 잠깐 안 잡힐 수 있다 — 이 프로그램이 명령이나 MCP
 /// 서버를 띄우는 사이(fork 와 exec 사이)에는 자식도 잠금 파일을 쥐고 있다.
 const LOCK_TRIES: u32 = 20;
@@ -94,6 +92,12 @@ impl Queue {
         })
     }
 
+    /// 기다리는 수와 올리기의 상태 — 보기만 한다.
+    pub(crate) fn peek(&self) -> (usize, State) {
+        let waiting = self.text().map_or(0, |t| t.lines().count());
+        (waiting, State::load(&self.dir))
+    }
+
     /// 앞의 한 묶음 — 줄과 이벤트. 오래된 것과 깨진 줄은 여기서 버린다.
     fn first(&self, now: i64) -> Result<Vec<(String, EvidenceEvent)>, String> {
         let oldest = OffsetDateTime::from_unix_timestamp(now - KEEP).map_err(|e| e.to_string())?;
@@ -125,54 +129,28 @@ impl Queue {
     }
 }
 
-/// 잇달아 실패한 수와 다음에 해 볼 때(초, UNIX).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct State {
-    fails: u32,
-    next_at: i64,
-    /// 마지막으로 받아들여진 때.
-    sent_at: Option<i64>,
+pub(crate) struct State {
+    pub(crate) wait: Backoff,
+    /// 마지막으로 받아들여진 때(초, UNIX).
+    pub(crate) sent_at: Option<i64>,
 }
 
 impl State {
-    /// 읽지 못하면 처음부터다.
     fn load(dir: &Path) -> State {
         let text = read_text(dir, STATE, 4096, false).ok().flatten();
         let v: Value = text
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
         State {
-            fails: v["fails"].as_u64().map_or(0, |n| n.min(99) as u32),
-            next_at: v["next_at"].as_i64().unwrap_or(0),
+            wait: Backoff::from_json(&v["wait"]),
             sent_at: v["sent_at"].as_i64(),
         }
     }
 
     fn save(self, dir: &Path) -> Result<(), String> {
-        let v = json!({"fails": self.fails, "next_at": self.next_at, "sent_at": self.sent_at});
+        let v = json!({"wait": self.wait.json(), "sent_at": self.sent_at});
         replace(dir, STATE, &v.to_string())
-    }
-
-    /// 시계가 뒤로 갔으면(하루 넘게 남았으면) 기다리지 않는다.
-    fn due(self, now: i64) -> bool {
-        now >= self.next_at || self.next_at - now > DAY
-    }
-
-    /// 물러난다 — 잠깐의 장애는 1분, 기능이 없거나 거절당한 것은 1시간부터 두 배씩, 하루까지.
-    fn back_off(self, e: &ApiError, now: i64) -> State {
-        let first = match e {
-            ApiError::Server(s) if s.status() == 501 => HOUR,
-            ApiError::Network
-            | ApiError::Timeout
-            | ApiError::Server(_)
-            | ApiError::RateLimited(_) => MINUTE,
-            _ => HOUR,
-        };
-        State {
-            fails: self.fails.saturating_add(1),
-            next_at: now + (first << self.fails.min(11)).min(DAY),
-            ..self
-        }
     }
 }
 
@@ -215,7 +193,7 @@ impl Uploader {
             tokio::time::sleep(LOCK_WAIT).await;
         }
         let mut state = State::load(dir);
-        if !state.due(now) {
+        if !state.wait.due(now) {
             return Ok(());
         }
         for _ in 0..BATCHES_MAX {
@@ -233,7 +211,10 @@ impl Uploader {
                     sent_at: Some(now),
                     ..State::default()
                 },
-                Err(e) => state.back_off(e, now),
+                Err(e) => State {
+                    wait: state.wait.after(e, now),
+                    ..state
+                },
             };
             state.save(dir)?;
             if sent.as_ref().err().is_none_or(refused) {

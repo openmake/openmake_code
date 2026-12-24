@@ -18,6 +18,7 @@ mod compact;
 mod conversation;
 mod diff;
 mod evidence;
+mod guidance;
 mod guide;
 mod mask;
 mod mcp;
@@ -36,6 +37,7 @@ pub use compact::Compacted;
 pub use conversation::{Conversation, Journal};
 pub use diff::DiffLine;
 pub use evidence::{Asked, Evidence, EvidenceSink};
+pub use guidance::{GUIDANCE_ITEM_MAX_BYTES, Guidance, GuidanceSlot};
 pub use guide::{GUIDE_MAX_BYTES, Guide, instructions};
 pub use mask::Mask;
 pub use mcp::{
