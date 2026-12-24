@@ -151,7 +151,7 @@ fn requests_beyond_the_concurrency_cap_never_start_and_other_cores_are_unaffecte
     )));
     assert_eq!(
         fifth.to_json(),
-        json!({"ok": false, "error": format!("write {TIMEOUT_TEXT}")})
+        json!({"ok": false, "error": format!("실행 폴더 확인 {TIMEOUT_TEXT}")})
     );
 
     let other = rt.block_on(core_b.handle_exec(&msg(json!({"kind": "read", "path": "hello.txt"}))));

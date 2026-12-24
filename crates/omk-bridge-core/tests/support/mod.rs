@@ -23,7 +23,13 @@ pub struct TmpDir {
 impl TmpDir {
     pub fn new() -> TmpDir {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let raw = std::env::temp_dir().join(format!("omk-conformance-{}-{n}", std::process::id()));
+        // 샌드박스 안의 자식(가짜 도구)도 쓰는 자리 — exec 프로파일은 사용자 임시 폴더(TMPDIR)를 이름 몇 개만 남기고 닫는다.
+        let base = if cfg!(target_os = "macos") {
+            "/private/tmp".into()
+        } else {
+            std::env::temp_dir()
+        };
+        let raw = base.join(format!("omk-conformance-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&raw).unwrap();
         let path = omk_bridge_core::realpath::native(&raw).unwrap();
         TmpDir { path }

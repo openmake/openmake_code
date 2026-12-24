@@ -9,7 +9,7 @@
 "confirm.window" = "명령 실행 확인";
 "confirm.lines" = "여러 줄 명령 (%ld줄)";
 "confirm.long" = "긴 명령입니다(%ld자). 끝까지 내려 확인하세요.";
-"confirm.sandboxOff.windows" = "⚠️ Windows 에서는 명령을 샌드박스로 가두지 못합니다. 이 명령은 당신 계정 권한으로 폴더 밖 파일·네트워크에 접근할 수 있습니다.";
+"confirm.sandboxOff.windows" = "⚠️ Windows 에서는 명령을 샌드박스로 가두지 못합니다. 이 명령은 당신 계정 권한 그대로 돌아 로그인 토큰·대화 기록·SSH 키를 포함한 폴더 밖 파일과 네트워크에 접근할 수 있습니다.";
 "notify.execAbandoned.body" = "만료된 요청이라 실행하지 않았습니다";
 "dialog.ok" = "확인";
 "update.none.body.windows" = "아직 Windows 앱 배포가 없거나 매니페스트가 없습니다. (현재 v%@)";

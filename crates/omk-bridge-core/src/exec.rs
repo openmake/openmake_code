@@ -4,7 +4,9 @@
 //! - 차단 목록은 확인 없이 즉시 거부한다(가드레일 — 보안 경계 아님).
 //! - 나머지는 실행 전 사용자 확인(비우회). 'all' 은 그 작업 동안만 유효하고 `task_end`·해제 때 회수한다. 서버는 켤 수 없다.
 //!   exec 샌드박스가 꺼져 있으면(`ExecHost::sandbox_enabled` 거짓) 'all' 은 이번 명령만 허용이다(`platform::bulk_approval_allowed`).
-//! - macOS 는 sandbox-exec 로 감싼다. 프로파일을 준비하지 못했으면 실행을 거부한다(fail-closed).
+//! - macOS 는 sandbox-exec 로, Linux 는 (쓸 수 있으면) bwrap 으로 감싼다. macOS 에서 프로파일을 준비하지 못했으면 실행을 거부한다
+//!   (fail-closed). 가두지 못하면 확인 창이 그렇게 알린다([`ConfirmRequest::confined`]).
+//! - 가둔 명령의 도구 캐시는 연결 폴더마다 따로다(`exec_cache`).
 //!
 //! 코어는 프로세스 환경을 읽지 않는다 — 호스트가 [`ExecHost`] 로 한 번 준다(D-33).
 
@@ -16,18 +18,23 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::oneshot;
 
-use crate::constants::{ExecStop, MAX_BUFFER, SANDBOX_BIN, exec_stop_notice};
+use crate::constants::{EXEC_CACHE_DIR_ENV, ExecStop, MAX_BUFFER, SANDBOX_BIN, exec_stop_notice};
 use crate::denylist::match_denylist;
+use crate::exec_cache;
 use crate::exec_env::build_exec_env;
-use crate::exec_path::{resolve_exec_path, unsandboxed_exec_path};
+use crate::exec_path::{env_get, resolve_exec_path, unsandboxed_exec_path};
 use crate::git_trust::{GitPaths, detect_git_top, git_config_reads, protected_git_dirs};
+#[cfg(unix)]
+use crate::linux_sandbox::{self, Bwrap, LinuxSandboxSpec};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_error;
 use crate::pending_exec::Ticket;
 use crate::platform::{Platform, bulk_approval_allowed, shell_invocation};
 use crate::proc::{self, ProcEnd, ProcSpec, Stderr, Stdin};
 use crate::request_guard::{abandoned, expired, wall_clock_ms};
-use crate::sandbox::{ReadInputs, ensure_cache_dirs, mise_env_dirs, sandbox_profiles};
+#[cfg(unix)]
+use crate::sandbox::linux_sandbox_requested;
+use crate::sandbox::{ReadInputs, mise_env_dirs, sandbox_profiles};
 use crate::sandbox_profile::ReadScope;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{ToolEnv, ToolSandbox};
@@ -58,6 +65,9 @@ pub struct ConfirmRequest {
     pub task_id: Option<String>,
     pub base: String,
     pub kind: ConfirmKind,
+    /// 허용한 것이 가두어진 채 도는가 — 거짓이면 이 사용자 권한 그대로 돌아 로그인 토큰·대화 기록·SSH 키도 읽을 수 있다. 업로드는 띄우는
+    /// 것이 없어 언제나 참이다.
+    pub confined: bool,
     /// 답을 받은 코어가 실행할지 정하면 닫힌다(값은 오지 않는다). 정하기 전에 [`ExecAbandonedFn`] 을 부르므로, 이때까지 다음 질문을 미루면
     /// 실행하지 않았다는 안내가 그 질문보다 먼저 보인다. 기다리지 않아도 된다.
     pub settled: oneshot::Receiver<()>,
@@ -114,6 +124,14 @@ const NO_COMMAND: &str = "실행할 명령이 없습니다";
 pub(crate) const FAIL_CLOSED: &str = "exec 샌드박스 프로파일을 준비하지 못해 실행을 거부했습니다(폴더 재연결 필요). 비격리 실행이 필요하면 OMK_BRIDGE_SANDBOX=0 으로 실행하세요.";
 const EXIT_REFUSED: i32 = 126;
 
+/// 이 폴더의 전용 캐시 자리 — 모으는 폴더를 만들어 푼다(샌드박스가 있는 OS 만). FS 를 보므로 관문 안에서 부른다.
+fn cache_dir(home: &str, moved: Option<&str>, root: &str) -> String {
+    #[cfg(unix)]
+    return exec_cache::locate(home, moved, root);
+    #[cfg(not(unix))]
+    exec_cache::dir(&exec_cache::base(home, moved), root)
+}
+
 /// 자물쇠가 오염돼도 안쪽 값을 그대로 쓴다 — 집합은 한 줄 연산만 하므로 깨진 상태가 남지 않는다.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -143,6 +161,20 @@ pub(crate) struct ExecState {
     /// 금지 줄·파일 kind 가드를 걸 git 디렉터리 — 믿는 git 과 연결 폴더의 `.git`(디렉터리, 또는 폴더 안을 가리키는 gitfile·
     /// 심링크의 대상)(리뷰 F2·N2).
     protect: Mutex<Vec<GitPaths>>,
+    /// 이 연결의 전용 도구 캐시 — 가두지 못하는 PC 면 없다.
+    #[cfg(unix)]
+    cache: Mutex<Option<Cache>>,
+    /// 이 PC 에서 쓸 수 있는 bwrap(Linux) — 연결할 때 안다.
+    #[cfg(unix)]
+    bwrap: Mutex<Option<Bwrap>>,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct Cache {
+    dir: String,
+    /// 이번 연결에서 오래된 것을 치웠다(또는 치우는 중이다).
+    pruned: bool,
 }
 
 impl ExecState {
@@ -156,6 +188,10 @@ impl ExecState {
             tool_scope: Mutex::new(None),
             git: Mutex::new(None),
             protect: Mutex::new(Vec::new()),
+            #[cfg(unix)]
+            cache: Mutex::new(None),
+            #[cfg(unix)]
+            bwrap: Mutex::new(None),
         }
     }
 
@@ -207,20 +243,50 @@ impl ExecState {
             git_config,
         };
         let (root, home) = (root.to_owned(), h.home.clone());
+        // 가둘 수 있는 PC 만 전용 캐시를 쓴다.
+        #[cfg(unix)]
+        let wanted = sandbox || linux_sandbox_requested(h.platform, &h.env);
+        #[cfg(not(unix))]
+        let wanted = sandbox;
+        let moved = env_get(&h.env, EXEC_CACHE_DIR_ENV).map(str::to_owned);
+        #[cfg(unix)]
+        let (at, real_home) = (root.clone(), h.home.clone());
         let build = move || {
             let protect = protected_git_dirs(git.as_ref(), &root);
-            if sandbox {
-                ensure_cache_dirs(&home);
-            }
-            let built = sandbox
-                .then(|| sandbox_profiles(&root, git.as_ref(), &protect, &home, &inputs))
-                .flatten();
-            Ok((protect, built))
+            let cache = wanted.then(|| cache_dir(&home, moved.as_deref(), &root));
+            let built = cache.as_deref().filter(|_| sandbox).and_then(|cache| {
+                sandbox_profiles(&root, git.as_ref(), &protect, &home, &inputs, cache)
+            });
+            Ok((protect, built, cache))
         };
-        let (protect, built) = gate
-            .run("샌드박스 준비", build)
-            .await
-            .unwrap_or((Vec::new(), None));
+        let (protect, built, cache) =
+            gate.run("샌드박스 준비", build)
+                .await
+                .unwrap_or((Vec::new(), None, None));
+        #[cfg(unix)]
+        {
+            let bwrap = match cache.clone().filter(|_| !sandbox) {
+                Some(cache) => {
+                    let home = crate::realpath::native(&real_home).unwrap_or(real_home);
+                    let protect = protect.clone();
+                    let root = at;
+                    linux_sandbox::find(LinuxSandboxSpec {
+                        root,
+                        protect,
+                        home,
+                        cache,
+                    })
+                    .await
+                }
+                None => None,
+            };
+            *lock(&self.cache) = cache
+                .filter(|_| sandbox || bwrap.is_some())
+                .map(|dir| Cache { dir, pruned: false });
+            *lock(&self.bwrap) = bwrap;
+        }
+        #[cfg(not(unix))]
+        let _ = cache;
         *lock(&self.protect) = protect;
         *lock(&self.profile) = built.as_ref().map(|b| b.exec.clone());
         *lock(&self.tool_profile) = built.as_ref().map(|b| b.tool.clone());
@@ -259,6 +325,83 @@ impl ExecState {
         }
     }
 
+    /// 허용한 것이 가두어진 채 도는가.
+    fn confines(&self, kind: ConfirmKind) -> bool {
+        if kind == ConfirmKind::Upload || self.host.sandbox_enabled {
+            return true;
+        }
+        #[cfg(unix)]
+        let bwrap = lock(&self.bwrap).is_some();
+        #[cfg(not(unix))]
+        let bwrap = false;
+        kind == ConfirmKind::Exec && bwrap
+    }
+
+    /// 이 PC 에서 exec 를 bwrap 으로 가두는가(Linux, 연결 뒤에 안다).
+    pub(crate) fn uses_bwrap(&self) -> bool {
+        !self.host.sandbox_enabled && self.confines(ConfirmKind::Exec)
+    }
+
+    /// 전용 캐시를 갖추고 도구를 그리로 보낼 환경변수를 낸다. 이번 연결의 첫 exec 이면 오래된 것을 뒤에서 치운다. 못 갖춰도 명령은 돈다 —
+    /// 그 캐시를 쓰는 도구만 실패한다.
+    #[cfg(unix)]
+    async fn ready_cache(&self) -> Vec<(String, String)> {
+        let Some((dir, prune)) = lock(&self.cache).as_mut().map(|c| {
+            let first = !std::mem::replace(&mut c.pruned, true);
+            (c.dir.clone(), first)
+        }) else {
+            return Vec::new();
+        };
+        let env = exec_cache::env(&dir);
+        let home = self.host.home.clone();
+        let made = {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || exec_cache::ready(&home, &dir))
+        };
+        let _ = made.await;
+        if prune {
+            let now = i64::try_from(wall_clock_ms()).unwrap_or(i64::MAX);
+            drop(tokio::task::spawn_blocking(move || {
+                exec_cache::prune(&dir, now)
+            }));
+        }
+        env
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::unused_async)]
+    async fn ready_cache(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// 띄울 파일과 인자를 이 PC 의 bwrap 으로 감싼다 — 없으면 그대로. 감쌀 것을 준비하지 못하면 실패다(가두지 않고 띄우지 않는다).
+    #[cfg(unix)]
+    fn in_bwrap(
+        &self,
+        base: &str,
+        file: String,
+        args: Vec<String>,
+    ) -> Result<(String, Vec<String>), String> {
+        let Some(b) = lock(&self.bwrap).clone() else {
+            return Ok((file, args));
+        };
+        let mut all = b
+            .args(base)
+            .map_err(|e| node_error::format(&e, "mkdir", None))?;
+        all.push(file);
+        all.extend(args);
+        Ok((b.bin, all))
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
+    fn in_bwrap(
+        &self,
+        _base: &str,
+        file: String,
+        args: Vec<String>,
+    ) -> Result<(String, Vec<String>), String> {
+        Ok((file, args))
+    }
+
     async fn confirm(
         &self,
         command: &str,
@@ -279,6 +422,7 @@ impl ExecState {
             task_id: task_id.map(str::to_owned),
             base: base.to_owned(),
             kind,
+            confined: self.confines(kind),
             settled,
         };
         let answer = match std::panic::catch_unwind(AssertUnwindSafe(|| (self.host.confirm)(req))) {
@@ -444,6 +588,8 @@ pub(crate) async fn run_exec(
         ticket,
         on_abandoned,
     };
+    // 전용 캐시는 묻기 전에 갖춘다 — 허용과 실행 사이에 기다림을 두지 않는다.
+    let cache_env = st.ready_cache().await;
     if let Some(no) = st.approve(command, ConfirmKind::Exec, &asking).await {
         return Ok(no);
     }
@@ -467,7 +613,7 @@ pub(crate) async fn run_exec(
                 .find(|(k, _)| k.eq_ignore_ascii_case("ComSpec"))
                 .map(|(_, v)| v.as_str());
             let sh = shell_invocation(command, h.platform, com_spec);
-            (sh.file, sh.args)
+            st.in_bwrap(base, sh.file, sh.args)?
         }
     };
     // Node 는 인자에 NUL 이 있으면 띄우기 전에 던진다(확인은 이미 받았다 — TS 순서 그대로). 명령은 늘 마지막 인자다.
@@ -476,11 +622,13 @@ pub(crate) async fn run_exec(
         return Err(node_error::null_bytes_arg(&arg, command));
     }
     let pairs = h.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    let mut env = build_exec_env(pairs, &path, h.platform, &[]);
+    env.extend(cache_env);
     let out = proc::run(ProcSpec {
         file,
         args,
         cwd: Some(base.to_owned()),
-        env: build_exec_env(pairs, &path, h.platform, &[]),
+        env,
         timeout_ms: h.exec_timeout_ms,
         max_buffer: MAX_BUFFER as usize,
         stdin: Stdin::HeldOpen,

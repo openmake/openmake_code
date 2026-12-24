@@ -34,6 +34,11 @@ const PLATFORM: (Platform, &str) = (Platform::Win32, "win32");
 #[cfg(not(any(target_os = "macos", windows)))]
 const PLATFORM: (Platform, &str) = (Platform::Linux, "linux");
 
+/// 이 호스트가 도는 OS.
+pub fn platform() -> Platform {
+    PLATFORM.0
+}
+
 fn var(k: &str) -> Option<String> {
     std::env::var(k).ok()
 }

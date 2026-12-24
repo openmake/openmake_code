@@ -1,15 +1,15 @@
 //! exec OS 샌드박스(macOS sandbox-exec) 프로파일 텍스트 — TS `sandbox.ts` `sandboxProfileText` 와
 //! `constants.ts` 의 `sbq`·`sbSub` 이식. 파일 쓰기·git 디렉터리 탐지는 하지 않는다.
 //!
-//! 정책: 기본 allow → 쓰기는 폴더·임시·툴 캐시로 제한, 비밀 경로는 읽기 차단.
+//! 정책: 기본 allow → 쓰기는 폴더·임시 이름·전용 캐시로 제한, 비밀 경로는 읽기 차단.
 //! SBPL 은 last-match-wins 라 deny 뒤에 allow 를 두어야 예외가 성립하고, 줄 순서가 곧 보안이다.
 
 use crate::constants::{
-    CACHE_SUBPATHS, EXEC_CACHE_DENY_NAMES, EXEC_CACHE_DENY_SUBPATHS, EXEC_CACHE_PINNED_DIRS,
-    EXEC_CACHE_WRITE_SUBPATHS, GIT_CONFIG_READ_MAX, HOME_PRIVACY_SUBPATHS, SECRET_SUBPATHS,
-    TOOL_ANCESTOR_MAX, TOOL_ANCESTOR_READ_NAMES, TOOL_HOME_READ_SUBPATHS, TOOL_READ_EXTRA_MAX,
-    TOOL_SECRET_SUBPATHS,
+    CACHE_SUBPATHS, GIT_CONFIG_READ_MAX, HOME_PRIVACY_SUBPATHS, OUTSIDE_AGENT_DENY, OWN_DIR,
+    OWN_READ_SUBPATHS, SECRET_SUBPATHS, TOOL_ANCESTOR_MAX, TOOL_ANCESTOR_READ_NAMES,
+    TOOL_HOME_READ_SUBPATHS, TOOL_READ_EXTRA_MAX, TOOL_SECRET_SUBPATHS, USER_TMP_WRITE_REGEX,
 };
+use crate::exec_cache;
 use crate::git_trust::GitPaths;
 // macOS(`sandbox-exec`) 전용이라 빌드 OS 와 상관없이 POSIX 경로다.
 use crate::node_path::posix as node_path;
@@ -27,43 +27,11 @@ pub fn sb_sub(base: &str, list: &[&str]) -> String {
         .join(" ")
 }
 
-/// SBPL 정규식에 글자 그대로 넣을 경로 — 정규식 글자를 이스케이프한다(TS `sbReEscape`).
-fn sb_re_escape(p: &str) -> String {
-    let mut out = String::with_capacity(p.len());
-    for c in p.chars() {
-        if r"\.*+?^${}()|[]".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// exec 프로파일의 홈 캐시 쓰기 — 데이터 자리를 열고, 바로 뒤 줄에서 그 안의 실행되는 자리와 그것을 품은 폴더 자신을 막는다(뒤 규칙이
-/// 이긴다).
-fn cache_writes(home: &str) -> [String; 2] {
-    let at = |d: &str| node_path::join(&[home, d]);
-    let pinned = EXEC_CACHE_PINNED_DIRS
-        .iter()
-        .map(|d| format!("(literal {})", sbq(&at(d))));
-    let names = EXEC_CACHE_DENY_NAMES.iter().map(|(d, re)| {
-        format!(
-            "(regex {})",
-            sbq(&format!("^{}/{re}", sb_re_escape(&at(d))))
-        )
-    });
-    let denied = pinned
-        .chain([sb_sub(home, EXEC_CACHE_DENY_SUBPATHS)])
-        .chain(names)
+fn subs(list: &[String]) -> String {
+    list.iter()
+        .map(|p| format!("(subpath {})", sbq(p)))
         .collect::<Vec<_>>()
-        .join(" ");
-    [
-        format!(
-            "(allow file-write* {})",
-            sb_sub(home, EXEC_CACHE_WRITE_SUBPATHS)
-        ),
-        format!("(deny file-write* {denied})"),
-    ]
+        .join(" ")
 }
 
 /// SBPL literal 용 정규화 — `path.join` 결과에서 끝 구분자를 뗀다(TS `literalPath`).
@@ -260,7 +228,40 @@ pub fn tool_read_scope(
     }
 }
 
-/// 홈 읽기 입력 없이 만든 프로파일 텍스트 — [`build_sandbox_profile_with`] 에 빈 [`ToolRead`].
+/// `~/.openmake` 의 읽기를 닫는 줄 — 여는 자리([`OWN_READ_SUBPATHS`]·`open`)를 뺀 나머지. 그 자리들까지 가는 폴더는 메타데이터만 연다
+/// (`realpath` 가 길목마다 lstat 한다). 연결 폴더 재허용 줄의 **뒤**에 두어 홈을 연결해도 닫힌 채다. 연결 폴더가 이 안이면(설치본을 연결) 앞에
+/// 두어 그 폴더는 열린다.
+fn own_read_lines(home: &str, root: &str, open: &[String]) -> [String; 2] {
+    let own = node_path::join(&[home, OWN_DIR]);
+    let mut kept: Vec<String> = OWN_READ_SUBPATHS
+        .iter()
+        .map(|d| node_path::join(&[&own, d]))
+        .collect();
+    kept.extend(open.iter().cloned());
+    let mut steps = vec![own.clone()];
+    for p in std::iter::once(root).chain(open.iter().map(String::as_str)) {
+        let mut d = node_path::dirname(p);
+        while within(&d, &own) && d != own {
+            steps.push(d.clone());
+            d = node_path::dirname(&d);
+        }
+    }
+    let steps = dedupe(steps.into_iter())
+        .iter()
+        .map(|d| format!("(literal {})", sbq(d)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    [
+        format!(
+            "(deny file-read* (require-all (subpath {}) (require-not (require-any {}))))",
+            sbq(&own),
+            subs(&kept)
+        ),
+        format!("(allow file-read-metadata {steps})"),
+    ]
+}
+
+/// 홈 읽기 입력 없이, 전용 캐시는 기본 자리로 만든 프로파일 텍스트 — [`build_sandbox_profile_with`] 에 빈 [`ToolRead`].
 /// 테스트 전용(제품은 `sandbox::sandbox_profiles` 를 거쳐 [`build_sandbox_profile_with`] 를 쓴다).
 pub fn build_sandbox_profile(
     root: &str,
@@ -269,11 +270,13 @@ pub fn build_sandbox_profile(
     home: &str,
     tool: bool,
 ) -> String {
-    build_sandbox_profile_with(root, git, protect, home, tool, &ToolRead::default())
+    let cache = exec_cache::dir(&exec_cache::base(home, None), root);
+    let read = ToolRead::default();
+    build_sandbox_profile_with(root, git, protect, home, tool, &read, &cache)
 }
 
 /// 프로파일 텍스트. `home` 은 호출 쪽이 realpath 로 넘긴다. 빈 `git_dir` 은 TS(빈 문자열은 거짓)처럼 없음으로 본다.
-/// `tool`: 확인 없이 뜨는 자식용 **도구 프로파일** — exec 프로파일에서 홈 캐시 쓰기를 뺀 줄 + 홈 읽기 허용 목록(D-15, 나머지 홈은
+/// `tool`: 확인 없이 뜨는 자식용 **도구 프로파일** — exec 프로파일에서 전용 캐시 쓰기를 뺀 줄 + 홈 읽기 허용 목록(D-15, 나머지 홈은
 /// 메타데이터만) + 자격 파일 읽기 금지(`TOOL_SECRET_SUBPATHS`, 설계 D-7) + 비밀의 메타데이터 금지(D-17) + `(deny network*)`(설계 D-1).
 /// 두 프로파일 모두 개인 폴더 내용 읽기를 막고(D-16) 연결 폴더·git 디렉터리·top 은 다시 연다(D-19). 읽기 규칙은 `file-read*`
 /// 로만, 구체 연산은 `file-read-metadata` 만 쓴다(구체 연산이 묶음 연산을 순서와 무관하게 이긴다, 설계 §2.3).
@@ -281,6 +284,10 @@ pub fn build_sandbox_profile(
 /// `protect` 는 끝 금지 줄을 걸 git 디렉터리들(하나에 한 줄) — 보통 `[git]` 이고, 믿지 않아도 연결 폴더의 `.git` 디렉터리와 폴더
 /// 안을 가리키는 gitfile·심링크의 대상은 지킨다(리뷰 F2·N2, `git_trust::protected_git_dirs`).
 /// 금지 줄은 `path.join` 정규화 결과를 쓴다(TS 와 같다).
+/// `cache`: 이 폴더의 전용 캐시(`exec_cache`) — exec 만 쓴다. 홈의 캐시에는 쓰기를 하나도 열지 않는다.
+/// `file-write-unlink` 금지: 연결 폴더·전용 캐시 **자신**의 이름을 바꾸거나 지우지 못하게 한다. 비켜 놓고 그 이름의 심링크를 두면 샌드박스
+/// 밖의 코어가 심링크 너머를 폴더로 알았다. 구체 연산이라 순서와 무관하게 묶음 허용을 이긴다 — 폴더 안의 것은 막지 않는다.
+#[allow(clippy::too_many_arguments)]
 pub fn build_sandbox_profile_with(
     root: &str,
     git: Option<&GitPaths>,
@@ -288,13 +295,19 @@ pub fn build_sandbox_profile_with(
     home: &str,
     tool: bool,
     read: &ToolRead,
+    cache: &str,
 ) -> String {
-    let mode = if tool { Mode::Tool } else { Mode::Exec };
+    let cache = [cache.to_owned()];
+    let mode = if tool {
+        Mode::Tool(&cache)
+    } else {
+        Mode::Exec(&cache)
+    };
     profile(root, git, protect, home, read, mode)
 }
 
-/// 상주 서버용 프로파일(`server_sandbox`) — exec 프로파일에서 홈 캐시와 사용자 임시 폴더의 쓰기를 빼고 `open` 의 읽기·쓰기를 연다. 자격
-/// 파일은 `open` 안이어도 읽지도 쓰지도 못한다.
+/// 상주 서버용 프로파일(`server_sandbox`) — exec 프로파일에서 전용 캐시 대신 `open` 의 읽기·쓰기를 연다. 자격 파일은 `open` 안이어도
+/// 읽지도 쓰지도 못한다.
 pub(crate) fn build_server_profile(
     root: &str,
     git: Option<&GitPaths>,
@@ -310,11 +323,11 @@ pub(crate) fn build_server_profile(
     profile(root, git, protect, home, &read, Mode::Server(open))
 }
 
+/// 값은 연결 폴더 말고 더 여는 자리 — exec·도구는 전용 캐시 하나.
 #[derive(Clone, Copy)]
 enum Mode<'a> {
-    Exec,
-    Tool,
-    /// 더 여는 자리들.
+    Exec(&'a [String]),
+    Tool(&'a [String]),
     Server(&'a [String]),
 }
 
@@ -326,13 +339,8 @@ fn profile(
     read: &ToolRead,
     mode: Mode<'_>,
 ) -> String {
-    let tool = matches!(mode, Mode::Tool);
-    let subs = |list: &[String]| -> String {
-        list.iter()
-            .map(|p| format!("(subpath {})", sbq(p)))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
+    let (Mode::Exec(open) | Mode::Tool(open) | Mode::Server(open)) = mode;
+    let tool = matches!(mode, Mode::Tool(_));
     let git = git.filter(|g| !g.git_dir.is_empty());
     let common = git.map(common_of);
     let separate = git
@@ -341,6 +349,7 @@ fn profile(
     let mut lines = vec![
         "(version 1)".to_owned(),
         "(allow default)".to_owned(),
+        OUTSIDE_AGENT_DENY.to_owned(),
         "(deny file-write*)".to_owned(),
         format!("(allow file-write* (subpath {}))", sbq(root)),
     ];
@@ -351,16 +360,18 @@ fn profile(
     if let (true, Some(c)) = (separate, common) {
         lines.push(format!("(allow file-write* (subpath {}))", sbq(c)));
     }
-    lines.push(match mode {
-        Mode::Server(open) => format!(
-            r#"(allow file-write* (subpath "/private/tmp") (subpath "/dev") {})"#,
-            subs(open)
-        ),
-        _ => r#"(allow file-write* (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/dev"))"#.to_owned(),
-    });
-    if matches!(mode, Mode::Exec) {
-        lines.extend(cache_writes(home));
+    lines.push(format!(
+        r#"(allow file-write* (subpath "/private/tmp") (subpath "/dev") (regex {}))"#,
+        sbq(USER_TMP_WRITE_REGEX)
+    ));
+    let mut pinned = format!("(literal {})", sbq(&literal_path(root)));
+    if !tool {
+        lines.push(format!("(allow file-write* {})", subs(open)));
+        for p in open {
+            pinned.push_str(&format!(" (literal {})", sbq(p)));
+        }
     }
+    lines.push(format!("(deny file-write-unlink {pinned})"));
     let privacy = sb_sub(home, HOME_PRIVACY_SUBPATHS);
     lines.push(format!("(deny file-read* {privacy})"));
     lines.push(format!("(allow file-read-metadata {privacy})"));
@@ -378,10 +389,18 @@ fn profile(
         lines.push(format!("(allow file-read* {items})"));
     }
     let mut again = reopen(root, git, home, read.top.as_deref());
-    if let Mode::Server(open) = mode {
+    if matches!(mode, Mode::Server(_)) {
         again.extend(open.iter().cloned());
     }
-    lines.push(format!("(allow file-read* {})", subs(&again)));
+    let again = format!("(allow file-read* {})", subs(&again));
+    let own = own_read_lines(home, root, open);
+    if within(root, &node_path::join(&[home, OWN_DIR])) {
+        lines.extend(own);
+        lines.push(again);
+    } else {
+        lines.push(again);
+        lines.extend(own);
+    }
     lines.push(format!(
         "(deny file-read* {})",
         sb_sub(home, SECRET_SUBPATHS)

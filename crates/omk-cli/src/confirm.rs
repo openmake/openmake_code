@@ -2,6 +2,7 @@
 //! (그때는 이 창을 부르지 않는다).
 
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmKind, ConfirmRequest};
+use omk_bridge_core::platform::Platform;
 use omk_bridge_host::visible;
 use tokio::sync::oneshot;
 
@@ -68,14 +69,38 @@ pub(crate) fn from(subagent: Option<&str>) -> String {
     })
 }
 
-/// 무엇을 묻는지와 어느 폴더인지 — 한 줄.
-fn head(req: &ConfirmRequest, subagent: Option<&str>) -> String {
+/// 이 PC 에서 허용한 것을 가두지 못할 때 제목 바로 아래에 보이는 줄. 막을 수 없는 것을 막는 것처럼 보이지 않게, 허용하면 무엇을 읽을 수 있는지
+/// 그대로 적는다. 격리를 되찾는 방법은 그것이 맞는 곳에서만 알린다.
+fn unconfined_notice(platform: Platform, opted_out: bool) -> String {
+    let how = if opted_out {
+        " OMK_BRIDGE_SANDBOX=0 을 지우면 다시 가둡니다."
+    } else if platform == Platform::Linux {
+        " bubblewrap(bwrap)이 설치돼 있고 사용자 네임스페이스가 허용된 PC 면 가둡니다(README)."
+    } else {
+        ""
+    };
     format!(
+        "  \x1b[31m격리 없이 실행됩니다\x1b[0m — 허용하면 내 권한 그대로 돌아 로그인 토큰·대화 기록·SSH 키도 읽을 수 있습니다.{how}"
+    )
+}
+
+/// 무엇을 묻는지와 어느 폴더인지 — 한 줄. 가두지 못하면 그 아래 한 줄 더.
+fn head(req: &ConfirmRequest, subagent: Option<&str>) -> String {
+    let mut out = format!(
         "\x1b[33m⚠ {}{}\x1b[0m (폴더: {})",
         from(subagent),
         title(req.kind),
         visible::line(&req.base)
-    )
+    );
+    if !req.confined {
+        let opted_out = std::env::var("OMK_BRIDGE_SANDBOX").is_ok_and(|v| v == "0");
+        out.push('\n');
+        out.push_str(&unconfined_notice(
+            omk_bridge_host::host::platform(),
+            opted_out,
+        ));
+    }
+    out
 }
 
 /// 전체 화면의 확인 창에 보일 글 — 자르지 않은 전문이다.
@@ -165,9 +190,10 @@ mod tests {
 
     use tokio::sync::oneshot;
 
-    use super::{answer, ask_on, choices, command, hold};
+    use super::{answer, ask_on, choices, command, hold, unconfined_notice, whole};
     use crate::pending::testing::{FakeTerm, run};
     use crate::tty::Tty;
+    use omk_bridge_core::platform::Platform;
 
     fn req(command: &str, task: Option<&str>) -> ConfirmRequest {
         ConfirmRequest {
@@ -175,6 +201,7 @@ mod tests {
             task_id: task.map(str::to_owned),
             base: "/w".into(),
             kind: ConfirmKind::Exec,
+            confined: true,
             settled: oneshot::channel().1,
         }
     }
@@ -348,6 +375,35 @@ mod tests {
             "{}",
             t.said[0]
         );
+    }
+
+    /// 제목 바로 아래, 명령보다 먼저 보인다.
+    #[test]
+    fn a_command_that_runs_without_a_sandbox_says_so() {
+        let mut t = FakeTerm::new(&["n"]);
+        let mut r = req("cat notes", None);
+        r.confined = false;
+        run(ask_on(&mut t, &r, None, None));
+        for said in [t.said.remove(0), format!("\n{}", whole(&r, None))] {
+            let lines: Vec<&str> = said.split('\n').collect();
+            assert!(lines[1].contains("셸 명령을 실행하려"), "{said}");
+            assert!(
+                lines[2].contains("격리 없이 실행됩니다")
+                    && lines[2].contains("로그인 토큰·대화 기록·SSH 키도 읽을 수 있습니다"),
+                "{said}"
+            );
+            assert_eq!(lines[3..], ["  cat notes"]);
+        }
+    }
+
+    #[test]
+    fn the_notice_says_how_to_get_the_sandbox_back_only_where_that_is_true() {
+        assert!(
+            unconfined_notice(Platform::Darwin, true).contains("OMK_BRIDGE_SANDBOX=0 을 지우면")
+        );
+        assert!(unconfined_notice(Platform::Linux, false).contains("bubblewrap"));
+        let windows = unconfined_notice(Platform::Win32, false);
+        assert!(!windows.contains("bubblewrap") && !windows.contains("OMK_BRIDGE_SANDBOX"));
     }
 
     #[test]

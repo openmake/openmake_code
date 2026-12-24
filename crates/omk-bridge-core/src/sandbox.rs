@@ -1,9 +1,7 @@
 //! exec 샌드박스 준비 — TS `sandbox.ts`(`buildSandboxProfile`)와 `constants.ts` `SANDBOX_ENABLED`. git 디렉터리 탐지는 `git_trust`.
 //! 프로파일 텍스트는 `sandbox_profile::build_sandbox_profile` 이 만든다(TS 와 바이트 단위로 같다).
 
-use crate::constants::{
-    EXEC_CACHE_PINNED_DIRS, LINK_HOP_MAX, PATH_PROBE_ENV_EXTRA_POSIX, TOOL_HOME_READ_SUBPATHS,
-};
+use crate::constants::{LINK_HOP_MAX, PATH_PROBE_ENV_EXTRA_POSIX, TOOL_HOME_READ_SUBPATHS};
 use crate::exec_path::env_get;
 use crate::git_trust::GitPaths;
 // macOS(`sandbox-exec`) 전용이라 빌드 OS 와 상관없이 POSIX 경로다.
@@ -17,6 +15,12 @@ use crate::sandbox_profile::{
 /// macOS 에서만, `OMK_BRIDGE_SANDBOX` 가 정확히 `"0"` 일 때만 끈다. 코어는 환경을 읽지 않는다 — 호스트가 이것으로 채운다.
 pub fn sandbox_enabled(platform: Platform, env_value: Option<&str>) -> bool {
     platform == Platform::Darwin && env_value != Some("0")
+}
+
+/// Linux 에서 bwrap 가둠을 쓰려 하는가 — 실제로 쓰는지는 연결할 때 띄워 보고 안다(`linux_sandbox`). `"0"` 으로만 끈다.
+#[cfg(unix)]
+pub(crate) fn linux_sandbox_requested(platform: Platform, env: &[(String, String)]) -> bool {
+    platform == Platform::Linux && env_get(env, "OMK_BRIDGE_SANDBOX") != Some("0")
 }
 
 /// 프로파일 파일 이름 — **더 쓰지 않는다**(프로파일은 파일 없이 `sandbox-exec -p` 로 넘긴다, 리뷰 F1). 호스트 코드가 부르고
@@ -91,19 +95,6 @@ fn real(p: &str) -> Option<String> {
     crate::realpath::native(p).ok()
 }
 
-/// 폴더 자신을 막은 캐시 폴더 가운데 아직 없는 것을 만든다(연결할 때 한 번, 샌드박스 밖) — 없으면 샌드박스 안의 첫 `npm install` 이
-/// `~/.npm` 을 만들지 못해 실패한다. 못 만들어도 연결은 계속한다(그 도구만 실패한다). 끊긴 심링크도 있는 것으로 보고 건드리지 않는다.
-/// FS 를 보므로 관문 안에서 부른다.
-pub fn ensure_cache_dirs(home: &str) {
-    for d in EXEC_CACHE_PINNED_DIRS {
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut dir = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-        let _ = dir.create(node_path::join(&[home, d])); // 이미 있거나 만들 수 없다
-    }
-}
-
 /// 심링크를 hop 단위로 푼다(설계 D-15 보완 2, 코드 검증 R2 A1-R2) — 끝 대상(심링크가 아닌 것)의 경로, 아니면 `None`.
 /// 버리는 것: 없는 경로·끊긴 링크, `dirname` 이 심링크를 거침(중간 구성 요소), 거치는 심링크 하나라도 쓸 수 있는 자리 안
 /// ([`link_followable`]), 심링크가 `LINK_HOP_MAX` 개를 넘음. 끝 대상의 자리는 가드가 본다.
@@ -173,18 +164,19 @@ fn tool_read(
     }
 }
 
-/// 연결 때 프로파일 두 개(exec·도구)와 읽기 범위 — 홈 realpath 가 실패하면 `None`(fail-closed). FS 를 보므로 관문 안에서 부른다.
+/// 연결 때 프로파일 두 개(exec·도구, `cache` 는 이 폴더의 전용 캐시)와 읽기 범위 — 홈 realpath 가 실패하면 `None`(fail-closed). FS 를 보므로 관문 안에서 부른다.
 pub fn sandbox_profiles(
     root: &str,
     git: Option<&GitPaths>,
     protect: &[GitPaths],
     home: &str,
     inputs: &ReadInputs,
+    cache: &str,
 ) -> Option<Profiles> {
     let spelled = home;
     let home = real(home)?;
     let read = tool_read(&home, spelled, root, git, inputs);
-    let text = |tool| build_sandbox_profile_with(root, git, protect, &home, tool, &read);
+    let text = |tool| build_sandbox_profile_with(root, git, protect, &home, tool, &read, cache);
     Some(Profiles {
         exec: text(false),
         tool: text(true),

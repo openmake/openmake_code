@@ -58,6 +58,15 @@ pub(crate) fn options_nonblock() -> OpenOptions {
     o
 }
 
+/// [`options`] 와 같되 폴더만 연다.
+#[cfg(unix)]
+pub(crate) fn options_dir() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    let directory = rustix::fs::OFlags::DIRECTORY.bits().cast_signed();
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, NO_LINKS | directory);
+    o
+}
+
 /// 여는 경로에 심링크가 있었다는 실패인가.
 pub(crate) fn is_link_error(e: &Error) -> bool {
     crate::node_error::code(e) == Some("ELOOP")
@@ -99,7 +108,7 @@ fn same_file(file: &File, real: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct Places {
     #[cfg(windows)]
-    held: Option<crate::held_dir::Held>,
+    held: Option<crate::held_dir::HeldDir>,
 }
 
 impl Places {
@@ -120,7 +129,7 @@ impl Places {
         let dir = crate::node_path::dirname(real);
         if self.held.as_ref().is_none_or(|h| h.path() != dir) {
             self.held = None;
-            match crate::held_dir::Held::open(&dir) {
+            match crate::held_dir::HeldDir::open(&dir) {
                 Ok(h) => self.held = Some(h),
                 Err(_) => return false,
             }

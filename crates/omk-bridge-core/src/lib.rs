@@ -10,15 +10,17 @@ pub mod constants;
 pub mod core;
 pub mod denylist;
 pub mod exec;
+pub mod exec_cache;
 pub mod exec_env;
 pub mod exec_path;
 mod file_id;
 pub mod fs_kinds;
 mod git_config_guard;
 pub mod git_trust;
-#[cfg(windows)]
 mod held_dir;
 pub mod js_text;
+#[cfg(unix)]
+pub mod linux_sandbox;
 pub mod msg;
 pub mod node_error;
 pub mod node_path;

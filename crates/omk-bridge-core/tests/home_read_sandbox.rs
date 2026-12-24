@@ -46,7 +46,15 @@ impl Work {
     fn profiles(&self, root: &str, git: Option<&GitPaths>, inputs: &ReadInputs) -> Profiles {
         std::fs::create_dir_all(root).unwrap();
         let protect: Vec<GitPaths> = git.cloned().into_iter().collect();
-        sandbox_profiles(root, git, &protect, &self.home(), inputs).unwrap()
+        sandbox_profiles(
+            root,
+            git,
+            &protect,
+            &self.home(),
+            inputs,
+            &self.join("cache"),
+        )
+        .unwrap()
     }
 }
 
@@ -327,7 +335,7 @@ fn env_locations_with_a_symlinked_home_spelling_use_the_real_home() {
         ],
         ..none()
     };
-    let p = sandbox_profiles(&root, None, &[], &spelled, &inputs).unwrap();
+    let p = sandbox_profiles(&root, None, &[], &spelled, &inputs, &w.join("cache")).unwrap();
     assert!(p.scope.allow.contains(&format!("{h}/xdg/mise")));
     assert!(!p.scope.allow.contains(&format!("{h}/work/env")));
     assert!(!cat(&p.tool, &format!("{h}/work/env/s.txt")));

@@ -215,6 +215,7 @@ fn a_reconnected_socket_does_not_bring_it_back() {
         for answer in [ConfirmAnswer::Yes, ConfirmAnswer::All] {
             let d = device(answer == ConfirmAnswer::All, 20).await;
             d.exec("r1", None);
+            d.questions(1).await; // 폴더 확인이 먼저라, 함께 보내면 묻는 차례가 바뀔 수 있다
             d.exec("r2", Some(TASK));
             d.questions(2).await;
             d.env.server.close_all(Some(1001), "restart");

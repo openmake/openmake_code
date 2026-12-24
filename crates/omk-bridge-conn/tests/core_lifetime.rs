@@ -99,7 +99,7 @@ fn reconnect_reuses_core_and_its_permits() {
         let last = server.state.read(|s| s.frames.last().cloned().unwrap());
         assert_eq!(last["reqId"], "w");
         assert_eq!(last["result"]["ok"], false);
-        assert!(last["result"]["error"].as_str().unwrap().starts_with("write 시간 초과"), "{last}");
+        assert!(last["result"]["error"].as_str().unwrap().starts_with("실행 폴더 확인 시간 초과"), "{last}");
         fifo.release();
         tokio::time::sleep(Duration::from_millis(200)).await;
         drop(conn);
@@ -143,10 +143,8 @@ fn blocking_threads_capped_and_requests_end() {
                 .expect("요청이 끝나야 한다")
                 .unwrap();
             assert!(
-                r.error
-                    .as_deref()
-                    .unwrap_or("")
-                    .starts_with("read 시간 초과"),
+                // 허가를 얻지 못한 요청은 그 앞의 폴더 확인에서 끝난다.
+                r.error.as_deref().unwrap_or("").contains(" 시간 초과 ("),
                 "{r:?}"
             );
         }

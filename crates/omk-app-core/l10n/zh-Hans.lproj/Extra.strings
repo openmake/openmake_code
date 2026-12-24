@@ -9,7 +9,7 @@
 "confirm.window" = "确认执行命令";
 "confirm.lines" = "多行命令 (%ld 行)";
 "confirm.long" = "这是一条很长的命令(%ld 个字符)。请滚动到末尾确认。";
-"confirm.sandboxOff.windows" = "⚠️ 在 Windows 上无法用沙盒限制命令。此命令可以用你的账户权限访问文件夹外的文件和网络。";
+"confirm.sandboxOff.windows" = "⚠️ 在 Windows 上无法用沙盒限制命令。此命令将以你的完整账户权限运行，可以访问网络和文件夹外的文件，包括登录令牌、对话记录和 SSH 密钥。";
 "notify.execAbandoned.body" = "请求已过期，因此未执行该命令";
 "dialog.ok" = "确定";
 "update.none.body.windows" = "尚无 Windows 应用发布，或没有清单。(当前 v%@)";

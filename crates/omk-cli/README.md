@@ -220,14 +220,21 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
 승인 대기를 모두 거절한다 — 셸 실행을 묻지 않게 하는 것은 `OMK_BRIDGE_AUTO_APPROVE=1` 뿐이고 `--yes` 는 서버 도구 승인만 넘긴다.
 대화는 한 번에 하나다. 입력이 끝나면(Ctrl+D) 거절한다. 질문이 뜨기 전에 터미널에 친 글은 Enter 를 치지 않은 글자까지 버린다 — 보지 못한 것을
 허용하지 않게. 여러 답을 한꺼번에 붙여 넣어도 첫 줄만 답이 된다. 표준 입력이 파이프이거나 Windows 의 mintty(Git Bash)면 버리지 않는다.
-macOS 샌드박스 안의 명령은 비밀 파일(`.ssh`·`.aws`, `~/.openmake` 의 `config.json`·`agent.json`·`sessions` 등)을 읽지 못한다. 샌드박스가 없는 기기(Windows·Linux,
-`OMK_BRIDGE_SANDBOX=0`)에서는 허용한 명령이 읽을 수 있다.
-macOS 샌드박스 안에서는 홈의 도구 캐시 데이터만 쓸 수 있다 — `~/.cargo`·`~/.gradle`·`~/.m2`·`~/.yarn` 이 아직 없으면 그 도구를 터미널에서 한 번 실행해
-두어야 한다. 캐시 안이라도 나중에 사용자가 켤 때 실행되는 자리에는 쓰지 못한다. 그래서 두 가지가 달라진다:
 
-- `npx <설치 안 된 패키지>` 는 `~/.npm/_npx` 에 쓰지 못해 실패한다(npm 이 "root-owned files" 라고 안내하지만 권한 문제가 아니다 — `sudo chown` 을 하지
-  않는다). `npx --cache "$TMPDIR/npx-cache" <패키지>` 로 실행하거나 프로젝트에 설치해 쓴다. 이미 설치된 패키지의 `npx` 는 그대로 된다.
-- corepack 이 처음 받는 yarn·pnpm 판은 터미널에서 한 번 실행해 두어야 한다(받아 둔 판은 그대로 된다).
+허용한 명령은 OS 샌드박스로 감싼다 — 폴더 밖 쓰기와 비밀 파일(`.ssh`·`.aws`, `~/.openmake` 의 토큰·대화 기록·설치본 `.env` 등) 읽기를 커널이 막는다. macOS 는
+`sandbox-exec`, Linux 는 bubblewrap(`bwrap`)이다.
+
+- **도구 캐시는 연결 폴더마다 따로다.** 샌드박스 안의 npm·pnpm·yarn·corepack·pip·uv·cargo·go·gradle·maven 등은 `~/.openmake/exec-cache/<폴더>` 를 쓴다. 터미널에서 쓰는
+  `~/.npm`·`~/.cargo` 같은 공용 캐시에는 쓰지 못한다(거기 심은 파일은 나중에 샌드박스 밖에서 실행된다). 그래서:
+  - 폴더마다 첫 설치는 패키지를 다시 받는다. `npx <설치 안 된 패키지>` 와 corepack 의 첫 내려받기도 그대로 된다.
+  - `npx playwright install` 처럼 정해진 공용 자리에 쓰는 명령과 `cargo install`·`npm i -g` 는 터미널에서 실행한다.
+  - 30일 쓰지 않은 폴더의 캐시는 지운다. 다른 자리에 두려면 `OMK_BRIDGE_EXEC_CACHE=<절대 경로>`.
+- **다른 앱을 거쳐 나가지 못한다.** macOS 에서 `open`(앱·주소 열기)·다른 앱에 보내는 AppleScript·`defaults write` 는 막힌다. 브라우저는 직접 연다.
+- **격리가 없는 기기** — Windows, bwrap 을 쓸 수 없는 Linux, `OMK_BRIDGE_SANDBOX=0` 에서는 허용한 명령이 사용자의 권한 그대로 돈다. 로그인 토큰·대화 기록·SSH 키도 읽을 수 있다.
+  확인 창이 제목 아래에 `격리 없이 실행됩니다` 라고 알린다. Linux 는 연결할 때 `bwrap` 을 실제로 띄워 보고 되면 쓴다. 설치했는데도 경고가 보이면 배포판이 일반
+  사용자의 네임스페이스를 막은 것이다(`sysctl kernel.apparmor_restrict_unprivileged_userns` 가 1 이면 bwrap 용 AppArmor 프로파일이 필요하다). `/tmp` 는 폴더마다 따로 보인다.
+- **남는 위험** — 샌드박스 **밖에서 이미 돌고 있는** 서버에 유닉스 소켓으로 붙을 수 있으면 그 서버를 거쳐 나갈 수 있다: macOS 에서 띄워 둔 tmux 와 docker(Linux 의 bwrap 은
+  `/run`·`/tmp` 의 소켓을 가린다). 네트워크는 막지 않는다. 홈 폴더 전체를 연결하면 공용 캐시와 셸 설정도 연결한 폴더라 쓸 수 있다.
 
 파일 올리기는 따로 묻는다 — 에이전트가 브라우저로 폴더의 파일을 웹사이트에 올리려 하면 사이트와 실제 파일 경로를 보이고 묻는다. `a` 로 준 일괄 승인은 여기에
 쓰이지 않는다.

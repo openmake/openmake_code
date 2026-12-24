@@ -5,13 +5,13 @@
 //! 폴더 항목은 이름(바이트)순이다 — Node 의 `readdir` 는 libuv `scandir` 가 strcmp 로 정렬해 돌려준다.
 
 use std::fs;
-use std::io::ErrorKind;
 
 use crate::code_nav::is_read_restricted;
 use crate::constants::{FOLDERS_MAX_ENTRIES, LIST_ALL_MAX};
 use crate::git_trust::GitGuard;
 use crate::scope::safe_from;
-use crate::{base64_lenient, node_error, node_path, scoped_file};
+use crate::scoped_file::{self, FileScope};
+use crate::{base64_lenient, node_error, node_path};
 
 /// Node 는 NUL 이 든 경로를 시스템 호출 전에 거절한다 — 호출 자리마다 같은 순서로 본다.
 pub(crate) fn no_nul(p: &str) -> Result<(), String> {
@@ -65,61 +65,22 @@ pub fn resolve_base(root: &str, folder: Option<&str>) -> Result<String, String> 
     }
 }
 
-/// 파일 내용 — [`crate::scoped_file::read_scoped`].
-pub fn read(base: &str, path: Option<&str>) -> Result<String, String> {
-    scoped_file::read_scoped(base, path)
-}
-
-/// `fsp.mkdir(dir, { recursive: true })` — Node `MKDirpAsync` 의 순서를 따른다. 문구의 경로는 **실패한 구간**이다.
-/// `mkdir` 이 ENOENT 면 부모로 올라갔다 내려온다. EACCES·EPERM·ENOTDIR·ENOSPC 는 바로 실패,
-/// 그 밖의 오류는 `stat` 해서 폴더면 통과·폴더가 아니면 EEXIST(아래 구간이 남았으면 ENOTDIR)·`stat` 실패면 그 오류다.
-pub(crate) fn mkdir_recursive(dir: &str) -> Result<(), String> {
-    let fail = |e: &std::io::Error, p: &str| node_error::format(e, "mkdir", Some(p));
-    let mut stack = vec![dir.to_owned()];
-    while let Some(next) = stack.pop() {
-        let Err(err) = fs::create_dir(&next) else {
-            continue;
-        };
-        match err.kind() {
-            ErrorKind::PermissionDenied | ErrorKind::NotADirectory | ErrorKind::StorageFull => {
-                return Err(fail(&err, &next));
-            }
-            ErrorKind::NotFound => {
-                let parent = node_path::dirname(&next);
-                if parent == next {
-                    return Err(fail(&err, &next));
-                }
-                stack.push(next);
-                stack.push(parent);
-            }
-            _ => match fs::metadata(&next) {
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => {
-                    // 글자로 적는다 — 오류 번호는 OS 마다 뜻이 다르다(Windows 의 17 은 EXDEV 다).
-                    let what = if err.kind() == ErrorKind::AlreadyExists && !stack.is_empty() {
-                        "ENOTDIR: not a directory"
-                    } else {
-                        "EEXIST: file already exists"
-                    };
-                    return Err(format!("{what}, mkdir '{next}'"));
-                }
-                Err(e) => return Err(fail(&e, &next)),
-            },
-        }
-    }
-    Ok(())
+/// 파일 내용 — [`crate::scoped_file::read_scoped`]. `root` 는 연결할 때 푼 폴더, `base` 는 그 안의 실행 폴더다.
+pub fn read(root: &str, base: &str, path: Option<&str>) -> Result<String, String> {
+    scoped_file::read_scoped(FileScope { root, base }, path)
 }
 
 /// 중간 폴더를 만들고 덮어쓴다([`crate::scoped_file::write_scoped`]). `content_b64` 가 없으면 빈 파일이다.
 /// `git`: 파일 kind 가드 — exec 프로파일과 같은 git 금지 경로 + 연결 폴더 루트 `.git` 의 이름 가드(설계 D-4, 리뷰 N1).
 pub fn write(
+    root: &str,
     base: &str,
     path: Option<&str>,
     content_b64: Option<&str>,
     git: &GitGuard,
 ) -> Result<(), String> {
     let bytes = base64_lenient::decode(content_b64.unwrap_or(""));
-    scoped_file::write_scoped(base, path, &bytes, git, true)
+    scoped_file::write_scoped(FileScope { root, base }, path, &bytes, git, true)
 }
 
 /// 나열 결과 — 자격증명 이름은 code_nav 처럼 `entries` 에서 빼고 `skipped` 에 센다.
@@ -192,8 +153,8 @@ pub(crate) fn unlink(path: &str) -> std::io::Result<()> {
 
 /// 파일·폴더(재귀) 삭제 — [`crate::scoped_file::delete_scoped`]. 없는 경로는 성공이다. 심링크는 링크만 지운다 — 밖을 가리키는 링크는
 /// 스코프 검사가 대상을 보므로 지울 수 없다(TS 그대로).
-pub fn delete(base: &str, path: Option<&str>, git: &GitGuard) -> Result<(), String> {
-    scoped_file::delete_scoped(base, path, git)
+pub fn delete(root: &str, base: &str, path: Option<&str>, git: &GitGuard) -> Result<(), String> {
+    scoped_file::delete_scoped(FileScope { root, base }, path, Some(git))
 }
 
 /// 하위 폴더 열거(폴더 선택). `path` 는 **연결 루트 기준**이고 결과도 루트 기준 상대경로다.
@@ -222,9 +183,9 @@ pub fn folders(root: &str, path: Option<&str>) -> Result<(Vec<String>, bool), St
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{folders, list, list_all};
     #[cfg(unix)]
-    use super::{mkdir_recursive, write};
+    use super::write;
+    use super::{folders, list, list_all};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -285,70 +246,41 @@ mod tests {
         );
     }
 
+    /// 상위 폴더를 만들지 못한 문구는 실패한 **구간**의 경로를 적는다 — Node 24.22.2 `fsp.mkdir(…, { recursive: true })` 실측과 같다.
     #[cfg(unix)]
-    /// 기대값은 Node 24.22.2 `fsp.mkdir(<T>/<경로>, { recursive: true })` 실측 — 실패한 **구간** 경로를 적는다.
     #[test]
-    fn mkdir_recursive_reports_failed_segment_like_node() {
+    fn write_reports_the_failed_segment_like_node() {
         let t = tmp("mkdirp");
         let ro = format!("{}/ro", t.0);
-        std::fs::create_dir_all(format!("{ro}/ex")).unwrap();
+        std::fs::create_dir(&ro).unwrap();
         std::fs::write(format!("{}/f", t.0), b"").unwrap();
-        std::fs::create_dir(format!("{}/d", t.0)).unwrap();
-        std::os::unix::fs::symlink(format!("{}/loop", t.0), format!("{}/loop", t.0)).unwrap();
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
         let long = "y".repeat(300);
-        let cases: [(String, Option<String>); 9] = [
-            (
-                "ro/a/b".into(),
-                Some("EACCES: permission denied, mkdir '<T>/ro/a'".into()),
-            ),
-            (
-                "ro/a".into(),
-                Some("EACCES: permission denied, mkdir '<T>/ro/a'".into()),
-            ),
-            ("ro/ex".into(), None),
-            (
-                "f".into(),
-                Some("EEXIST: file already exists, mkdir '<T>/f'".into()),
-            ),
-            (
-                "f/x/y".into(),
-                Some("ENOTDIR: not a directory, mkdir '<T>/f/x/y'".into()),
-            ),
-            ("d/x/y".into(), None),
-            (
-                "loop".into(),
-                Some("ELOOP: too many symbolic links encountered, mkdir '<T>/loop'".into()),
-            ),
-            (
-                "loop/x".into(),
-                Some("ELOOP: too many symbolic links encountered, mkdir '<T>/loop/x'".into()),
-            ),
-            (
-                format!("x/{long}/z"),
-                Some(format!("ENAMETOOLONG: name too long, mkdir '<T>/x/{long}'")),
-            ),
-        ];
-        let got: Vec<_> = cases
-            .iter()
-            .map(|(rel, _)| {
-                mkdir_recursive(&format!("{}/{rel}", t.0))
-                    .map_err(|e| e.replace(&t.0, "<T>"))
-                    .err()
-            })
-            .collect();
         let guard = crate::git_trust::GitGuard {
             root: t.0.clone(),
             dirs: Vec::new(),
         };
-        let ro_write =
-            write(&t.0, Some("ro/a/b/x.txt"), None, &guard).map_err(|e| e.replace(&t.0, "<T>"));
+        let try_write = |rel: &str| {
+            write(&t.0, &t.0, Some(rel), None, &guard).map_err(|e| e.replace(&t.0, "<T>"))
+        };
+        let got = [
+            "ro/a/b/x.txt",
+            "f/x.txt",
+            "f/x/y/z.txt",
+            &format!("x/{long}/z.txt"),
+        ]
+        .map(|rel| try_write(rel).unwrap_err());
+        let made = try_write("d/x/y.txt");
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let want: Vec<_> = cases.into_iter().map(|(_, w)| w).collect();
-        assert_eq!(got, want);
         assert_eq!(
-            ro_write,
-            Err("EACCES: permission denied, mkdir '<T>/ro/a'".to_owned())
+            got,
+            [
+                "EACCES: permission denied, mkdir '<T>/ro/a'".to_owned(),
+                "EEXIST: file already exists, mkdir '<T>/f'".to_owned(),
+                "ENOTDIR: not a directory, mkdir '<T>/f/x/y'".to_owned(),
+                format!("ENAMETOOLONG: name too long, mkdir '<T>/x/{long}'"),
+            ]
         );
+        assert_eq!(made, Ok(()));
     }
 }

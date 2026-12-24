@@ -21,13 +21,14 @@ use super::exec_shape::{check_after, shape_request, shape_setup, view, want_of};
 use super::{case_list, each_case, load, non_empty, platform_of, shape};
 use crate::support::{TmpDir, apply_setup, fill, runner_env, runtime};
 
-const REQ_OPTIONAL: [&str; 6] = [
+const REQ_OPTIONAL: [&str; 7] = [
     "confirm",
     "askedWith",
     "compare",
     "after",
     "divergence",
     "rustExpect",
+    "bwrapExitCode",
 ];
 
 /// `answerOrder` 는 `asked: true` 인 번호를 정확히 한 번씩 담는다 — 빠지면 그 물음은 답을 못 받아 러너가 멈춘다.
@@ -207,7 +208,10 @@ fn request(
     tmp: &TmpDir,
     ctx: &str,
 ) {
-    let (want, diverged) = want_of(r, &tmp.path, ctx);
+    let (mut want, diverged) = want_of(r, &tmp.path, ctx);
+    if let (Some(code), true) = (r.get("bwrapExitCode"), core.uses_bwrap()) {
+        want["exitCode"] = code.clone();
+    }
     script.calls.lock().unwrap().clear();
     *script.answer.lock().unwrap() = answer_of(&r["confirm"]);
     let msg = BridgeMsg::from_json(&fill(&r["msg"], &tmp.path));

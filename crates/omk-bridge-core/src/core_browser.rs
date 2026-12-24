@@ -19,7 +19,7 @@ use crate::constants::UPLOAD_FILES_CHANGED_ERROR;
 use crate::exec::{Asking, ExecAbandonedFn, ExecState};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::pending_exec::Ticket;
-use crate::scoped_file::write_scoped;
+use crate::scoped_file::{FileScope, write_scoped};
 use crate::timed_fs::FsGate;
 
 pub(super) const NO_BROWSER_ERROR: &str =
@@ -115,11 +115,17 @@ impl BridgeCore {
     /// 스크린샷 저장 — 폴더 안 심링크로 `.git/config` 를 가리켜 두면 덮어쓰므로 write 와 같은 git 가드를 지난다(리뷰 F7).
     fn save_file(&self, base: &str) -> SaveFile {
         let (gate, git, base) = (self.gate.clone(), self.git_guard(), base.to_owned());
+        let root = self.folder_root.clone();
         Arc::new(move |name: String, data: Vec<u8>| {
-            let (gate, git, base) = (gate.clone(), git.clone(), base.clone());
+            let (gate, git) = (gate.clone(), git.clone());
+            let (root, base) = (root.clone(), base.clone());
             Box::pin(async move {
                 gate.run("screenshot", move || {
-                    write_scoped(&base, Some(&name), &data, &git, false)
+                    let scope = FileScope {
+                        root: &root,
+                        base: &base,
+                    };
+                    write_scoped(scope, Some(&name), &data, &git, false)
                 })
                 .await
             })

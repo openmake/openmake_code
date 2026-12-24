@@ -14,6 +14,8 @@ pub mod downloads;
 pub mod flow;
 pub mod host;
 pub mod js_value;
+#[cfg(unix)]
+mod leftover_chrome;
 pub mod local_browser;
 mod page;
 pub mod policy_block;

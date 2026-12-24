@@ -229,7 +229,7 @@ fn delete(t: &Tmp, rel: &str) -> Result<(), String> {
         root: root.clone(),
         dirs: vec![],
     };
-    fs_kinds::delete(&root, Some(rel), &git)
+    fs_kinds::delete(&root, &root, Some(rel), &git)
 }
 
 fn is_gone(p: &str) -> bool {
