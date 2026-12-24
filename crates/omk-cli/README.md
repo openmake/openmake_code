@@ -170,7 +170,8 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
   "agents": {
     "explore": { "model": "작은 모델 id" },
     "review": { "description": "Reviews a change for bugs", "tools": "read_only", "prompt": "Be strict.", "max_steps": 20 }
-  }
+  },
+  "rsi": { "record_evidence": false }
 }
 ```
 
@@ -179,6 +180,22 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
 - `permissions` 의 값은 `"ask"`(기본)와 `"allow"`(묻지 않음)다. 셸 명령을 묻지 않게 하는 설정은 없다.
 - `agents` 는 기본 종류(`explore`·`general`)를 고치거나 새 종류를 더한다. 새 종류에는 `description` 과 `tools`(`"read_only"` 또는 `"all"`)가 있어야 한다.
   `model` 이 없으면 부모의 모델을 쓴다.
+- `rsi` 는 모두 꺼짐이 기본이다(아래 "증거 기록").
+
+#### 증거 기록
+
+서버의 자기개선(RSI)이 읽을 재료다. 설정의 `rsi` 에서 저마다 따로 켠다 — 켜지 않으면 아무것도 쓰지 않고, 보내지 않는다.
+
+| 키 | 하는 일 |
+|---|---|
+| `record_evidence` | 질문마다 끝난 상태, 도구 실패, 허용 거절, 중단을 `~/.openmake/evidence/<날짜>.jsonl` 에 한 줄씩 쌓는다 |
+| `upload_evidence` | 쌓은 것을 서버에 올린다 — **아직 하는 일이 없다**. `record_evidence` 도 켜야 한다 |
+| `inject_guidance` | 서버가 승격한 지침을 받아 쓴다 — **아직 하는 일이 없다** |
+
+- **글은 넣지 않는다.** 질문·답·코드·명령·출력·오류 글·파일 이름은 없다. 정해진 낱말(도구 이름, `git` 같은 흔한 프로그램 이름, 실패의 갈래)과 수, 종료 코드, 모델 id, 그리고
+  폴더·파일·세션·MCP 도구의 해시뿐이다. 해시의 열쇠(`evidence/key`)는 이 PC 에만 있다.
+- 하루 1MiB, 모두 8MiB, 30일까지다. 넘으면 그날은 더 쌓지 않고, 오래된 날부터 지운다. 폴더 0700, 파일 0600.
+- 쌓지 못하면 한 번 알리고 일은 그대로 한다. 모두 지우려면 `~/.openmake/evidence` 를 지운다.
 
 #### 지침 파일
 
@@ -214,6 +231,7 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
 - `~/.openmake/device-id` — PC id. 폴더별 기기 id 는 `<PC id>-r-<폴더 해시>` 다.
 - `~/.openmake/agent.json`·`AGENTS.md` — 로컬 에이전트의 사용자 설정과 지침(위 "사용자 설정"·"지침 파일").
 - `~/.openmake/sessions/` — 로컬 에이전트의 세션(위 "세션 저장").
+- `~/.openmake/evidence/` — 켰을 때만. 실행 결과의 신호(위 "증거 기록").
 - `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. Windows 에서는 켜도 브라우저를 쓰지 않는다(루트 README "로컬 브라우저"). 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
 
 ## 확인 창

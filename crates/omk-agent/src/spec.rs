@@ -216,6 +216,11 @@ pub(crate) const TASK_SPEC: Spec = Spec {
     ],
 };
 
+/// 우리가 내는 도구의 이름인가(`task` 포함).
+pub(crate) fn is_builtin(name: &str) -> bool {
+    name == TASK || SPECS.iter().any(|s| s.name == name)
+}
+
 fn specs(access: Access) -> impl Iterator<Item = &'static Spec> {
     SPECS
         .iter()

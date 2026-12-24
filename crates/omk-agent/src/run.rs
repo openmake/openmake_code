@@ -12,7 +12,7 @@ use crate::chat::{ChatClient, Message, ToolCall};
 use crate::compact::{self, Compacted};
 use crate::conversation::{Conversation, text_tokens};
 use crate::spec::TASK;
-use crate::tools::{ToolResult, Tools};
+use crate::tools::{Cause, ToolResult, Tools};
 
 /// 한 턴에 실행하는 도구 호출 수 — 넘는 것은 실행하지 않고 그렇게 알린다.
 const CALLS_PER_TURN_MAX: usize = 8;
@@ -195,7 +195,7 @@ impl<'a> Runner<'a> {
     ) -> ToolResult {
         let (kind, prompt) = match agents::parse_task(self.subagents(), &call.arguments) {
             Ok(t) => t,
-            Err(e) => return ToolResult::failed(e),
+            Err(e) => return ToolResult::failed(Cause::BadCall, e),
         };
         let opts = AgentOptions {
             model: kind.model.as_ref().unwrap_or(&self.opts.model).clone(),
@@ -227,7 +227,10 @@ impl<'a> Runner<'a> {
         let last = sub_talk
             .last_text()
             .map_or(String::new(), |t| format!("\n마지막으로 한 말:\n{t}"));
-        ToolResult::failed(format!("하위 에이전트가 끝내지 못했습니다: {why}{last}"))
+        ToolResult::failed(
+            Cause::Other,
+            format!("하위 에이전트가 끝내지 못했습니다: {why}{last}"),
+        )
     }
 }
 
@@ -385,12 +388,14 @@ async fn turns(
             let mut same = 0;
             let result = if cut_off {
                 ToolResult::failed(
+                    Cause::BadCall,
                     "실행하지 않았습니다 — 답이 길이 상한에 잘렸습니다. 인자를 작게 나눠 다시 부르세요",
                 )
             } else if i >= CALLS_PER_TURN_MAX {
-                ToolResult::failed(format!(
-                    "한 번에 {CALLS_PER_TURN_MAX}개까지만 실행합니다 — 다시 요청하세요"
-                ))
+                ToolResult::failed(
+                    Cause::BadCall,
+                    format!("한 번에 {CALLS_PER_TURN_MAX}개까지만 실행합니다 — 다시 요청하세요"),
+                )
             } else {
                 let mut r = if call.name == TASK && !me.subagents().is_empty() {
                     me.task(talk, asked_at, call, on_event).await

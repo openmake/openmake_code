@@ -16,6 +16,7 @@ mod change_confirm;
 mod config;
 mod confirm;
 mod context;
+mod evidence;
 mod front;
 mod insecure_http;
 mod login;

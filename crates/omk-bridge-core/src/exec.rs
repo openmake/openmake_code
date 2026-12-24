@@ -117,7 +117,8 @@ pub fn auto_approve_from_env(v: Option<&str>) -> bool {
     v == Some("1")
 }
 
-pub(crate) const REJECTED: &str = "사용자가 명령 실행을 거부했습니다";
+/// 확인에서 거절된 응답의 `error` — 이 글자와 같은가로 거절을 가린다.
+pub const REJECTED: &str = "사용자가 명령 실행을 거부했습니다";
 const UPLOAD_REJECTED: &str = "사용자가 파일 업로드를 거부했습니다";
 /// `command` 가 JS 거짓 값이면 차단 검사·확인 창 앞에서 이 문구로 거절한다(TS `EXEC_NO_COMMAND_ERROR` 와 같은 글자).
 const NO_COMMAND: &str = "실행할 명령이 없습니다";

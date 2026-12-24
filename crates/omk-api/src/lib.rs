@@ -17,6 +17,7 @@ mod endpoints;
 mod error;
 mod http;
 mod openai;
+pub mod rsi;
 mod secret;
 mod shares;
 mod submission;

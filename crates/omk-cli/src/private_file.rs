@@ -2,7 +2,7 @@
 //! ACL 을 물려받는다).
 
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 pub(crate) fn failed(what: &str, p: &Path, e: &std::io::Error) -> String {
@@ -56,6 +56,27 @@ pub(crate) fn folder_ok(p: &Path) -> Result<bool, String> {
         Some(m) if m.is_dir() => Ok(true),
         Some(_) => Err(format!("폴더가 아닙니다: {}", p.display())),
     }
+}
+
+/// 나만 들어가는 폴더로 만든다. 이미 있으면 권한을 좁힌다.
+pub(crate) fn private_dir(p: &Path) -> Result<(), String> {
+    if !folder_ok(p)? {
+        let mut b = fs::DirBuilder::new();
+        b.recursive(false);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        match b.create(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(failed("폴더를 만들지 못했습니다", p, &e));
+            }
+            _ => {}
+        }
+        folder_ok(p)?;
+    }
+    #[cfg(unix)]
+    fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .map_err(|e| failed("권한을 바꾸지 못했습니다", p, &e))?;
+    Ok(())
 }
 
 pub(crate) const IN_USE: &str = "다른 창에서 쓰는 중인 세션입니다";
@@ -124,6 +145,29 @@ pub(crate) fn open(p: &Path, append: bool, max: u64) -> Result<Option<File>, Str
         Ok(now) if same(&now, &seen) => Ok(Some(f)),
         _ => Err(format!("여는 동안 파일이 바뀌었습니다: {}", p.display())),
     }
+}
+
+/// 여러 창이 함께 덧붙이는 파일에 글을 한 번에 쓴다 — 없으면 나만 읽게 만들고, `max` 를 넘을 것이면 쓰지 않는다.
+pub(crate) fn append_to(p: &Path, text: &str, max: u64) -> Result<(), String> {
+    let mut o = OpenOptions::new();
+    o.append(true);
+    let len = match look(p)? {
+        Some(m) if !m.is_file() => return Err(format!("파일이 아닙니다: {}", p.display())),
+        Some(m) => m.len(),
+        None => {
+            // 그 사이 다른 창이 만들었으면 그것에 쓴다.
+            o.create(true);
+            0
+        }
+    };
+    if len + text.len() as u64 > max {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(p)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| failed("파일에 쓰지 못했습니다", p, &e))
 }
 
 /// 나만 읽고 쓰는 파일인가.

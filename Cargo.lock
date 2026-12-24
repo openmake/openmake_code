@@ -2482,6 +2482,7 @@ name = "omk-agent"
 version = "0.9.0"
 dependencies = [
  "omk-api",
+ "omk-bridge-conn",
  "omk-bridge-core",
  "omk-mcp",
  "serde_json",

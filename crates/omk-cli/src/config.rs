@@ -90,13 +90,31 @@ fn read_id(file: &Path) -> Result<Option<String>, String> {
     }
 }
 
+fn write_new(p: &Path, text: &str, private: bool) -> std::io::Result<()> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    o.open(p)?.write_all(text.as_bytes())
+}
+
 /// 다 쓴 임시 파일을 `link` 로 올린다 — 여러 프로세스가 함께 만들어도 하나만 성공하고 반쯤 쓰인 파일이 보이지 않는다.
-fn create_id(dir: &Path, file: &Path, before_link: impl FnOnce()) -> Result<(), String> {
+fn create_id(
+    dir: &Path,
+    name: &str,
+    file: &Path,
+    private: bool,
+    before_link: impl FnOnce(),
+) -> Result<(), String> {
     fs::create_dir_all(dir)
         .map_err(|e| node_error::format(&e, "mkdir", Some(&dir.to_string_lossy())))?;
     let nonce = uuid_v4()?.replace('-', "");
-    let tmp = dir.join(format!("{HOST_ID_FILE}.{}.tmp", &nonce[..16]));
-    let made = fs::write(&tmp, uuid_v4()?)
+    let tmp = dir.join(format!("{name}.{}.tmp", &nonce[..16]));
+    let made = write_new(&tmp, &uuid_v4()?, private)
         .map_err(|e| node_error::format(&e, "open", Some(&tmp.to_string_lossy())))
         .and_then(|()| {
             before_link();
@@ -116,17 +134,29 @@ fn create_id(dir: &Path, file: &Path, before_link: impl FnOnce()) -> Result<(), 
 /// `dir/device-id` 의 PC id — 없으면 한 번만 만들고, 자기가 만든 값이 아니라 **파일에 남은 값**을 돌려준다. 만들지도 읽지도 못하면
 /// 오류다 — 저장되지 않은 임시 id 로 연결하지 않는다. `before_link` 는 시험 주입용.
 pub(crate) fn ensure_host_id(dir: &Path, before_link: impl FnOnce()) -> Result<String, String> {
-    let file = dir.join(HOST_ID_FILE);
+    ensure_id(dir, HOST_ID_FILE, "기기 id", false, before_link)
+}
+
+/// `dir/name` 에 한 번만 만들어 두는 난수(UUID v4). `what` 은 오류에 적을 이름, `private` 은 나만 읽는
+/// 파일(0600)인가다.
+pub(crate) fn ensure_id(
+    dir: &Path,
+    name: &str,
+    what: &str,
+    private: bool,
+    before_link: impl FnOnce(),
+) -> Result<String, String> {
+    let file = dir.join(name);
     let fail = |cause: &str| {
         let sep = if cause.is_empty() { "" } else { ": " };
         format!(
-            "기기 id 파일을 만들지 못했습니다 ({}){sep}{cause}",
+            "{what} 파일을 만들지 못했습니다 ({}){sep}{cause}",
             file.display()
         )
     };
     let mut id = read_id(&file).map_err(|m| fail(&m))?;
     if id.is_none() {
-        create_id(dir, &file, before_link).map_err(|m| fail(&m))?;
+        create_id(dir, name, &file, private, before_link).map_err(|m| fail(&m))?;
         id = read_id(&file).map_err(|m| fail(&m))?;
     }
     for _ in 0..EMPTY_ID_RETRIES {

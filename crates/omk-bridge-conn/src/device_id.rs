@@ -12,8 +12,8 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
 use omk_bridge_core::{node_error, node_path};
-use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
+use ring::{digest, hmac};
 
 use crate::js_string;
 
@@ -22,6 +22,17 @@ pub fn root_device_id(base: &str, root: &str) -> String {
     let d = digest::digest(&digest::SHA256, root.as_bytes());
     let hex: String = d.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     format!("{base}-r-{}", &hex[..12])
+}
+
+/// 밖으로 내는 가린 이름 — HMAC-SHA256 16진 앞 16자. 경로처럼 짐작할 수 있는 값은 그냥 해시하면 사전 대입으로 풀린다: `key` 는 이 PC 밖으로 나가지
+/// 않는 난수여야 한다.
+pub fn keyed_hash(key: &str, text: &str) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes());
+    let tag = hmac::sign(&key, text.as_bytes());
+    tag.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// 앞의 `/` 들 — Node `splitRoot`(POSIX).
@@ -299,6 +310,21 @@ impl DeviceIdentity {
     /// 루트(`node_realpath_sync` 결과)의 deviceId.
     pub fn root_device_id(&self, root: &str) -> String {
         root_device_id(&self.base, root)
+    }
+}
+
+#[cfg(test)]
+mod keyed_hash_tests {
+    use super::keyed_hash;
+
+    /// RFC 4231 의 시험 2.
+    #[test]
+    fn is_the_head_of_hmac_sha256() {
+        assert_eq!(
+            keyed_hash("Jefe", "what do ya want for nothing?"),
+            "5bdcc146bf60754e"
+        );
+        assert_ne!(keyed_hash("a", "x"), keyed_hash("b", "x"));
     }
 }
 

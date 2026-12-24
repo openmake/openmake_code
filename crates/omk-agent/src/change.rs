@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::diff::{DiffLine, diff, stat};
 use crate::paths::{Spot, locate_file};
 use crate::spec::{DELETE, EDIT, text};
-use crate::tools::Tools;
+use crate::tools::{Cause, Failed, Tools};
 use serde_json::{Map, Value, json};
 
 /// 사용자에게 보일 변경 하나. 글은 모두 믿지 않는 입력이다 — 찍는 쪽이 보이는 꼴로 바꾼다.
@@ -62,10 +62,10 @@ impl Changes {
         }
     }
 
-    async fn approve(&self, change: Change) -> Result<(), String> {
+    async fn approve(&self, change: Change) -> Result<(), Failed> {
         let ask = match &self.policy {
             ChangePolicy::Allow => return Ok(()),
-            ChangePolicy::Refuse(why) => return Err(why.clone()),
+            ChangePolicy::Refuse(why) => return Err(Failed::new(Cause::Denied, why.clone())),
             ChangePolicy::Ask(_) if self.all.load(Ordering::SeqCst) => return Ok(()),
             ChangePolicy::Ask(ask) => ask,
         };
@@ -75,7 +75,10 @@ impl Changes {
                 self.all.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            ChangeAnswer::No => Err("사용자가 파일 변경을 거절했습니다".to_owned()),
+            ChangeAnswer::No => Err(Failed::new(
+                Cause::Denied,
+                "사용자가 파일 변경을 거절했습니다",
+            )),
         }
     }
 }
@@ -91,10 +94,10 @@ fn places(content: &str, old: &str) -> usize {
     n
 }
 
-fn edited(content: &str, args: &Map<String, Value>) -> Result<String, String> {
+fn edited(content: &str, args: &Map<String, Value>) -> Result<String, Failed> {
     let (old, new) = (text(args, "old"), text(args, "new"));
     if old == new {
-        return Err("old 와 new 가 같습니다 — 바뀌는 것이 없습니다".to_owned());
+        return Err("old 와 new 가 같습니다 — 바뀌는 것이 없습니다".into());
     }
     let all = args.get("replace_all") == Some(&Value::Bool(true));
     match places(content, old) {
@@ -104,13 +107,17 @@ fn edited(content: &str, args: &Map<String, Value>) -> Result<String, String> {
             } else {
                 ""
             };
-            Err(format!(
+            let text = format!(
                 "old 를 파일에서 찾지 못했습니다 {crlf}— 파일을 다시 읽고 공백까지 똑같이 옮기세요"
-            ))
+            );
+            Err(Failed::new(Cause::EditNoMatch, text))
         }
-        n if n > 1 && !all => Err(format!(
-            "old 가 {n}곳에 있습니다 — 앞뒤 줄을 더 넣어 한 곳만 맞게 하거나 replace_all 을 쓰세요"
-        )),
+        n if n > 1 && !all => {
+            let text = format!(
+                "old 가 {n}곳에 있습니다 — 앞뒤 줄을 더 넣어 한 곳만 맞게 하거나 replace_all 을 쓰세요"
+            );
+            Err(Failed::new(Cause::EditAmbiguous, text))
+        }
         _ => Ok(content.replace(old, new)),
     }
 }
@@ -158,12 +165,12 @@ impl Tools {
         &self,
         name: &str,
         args: &Map<String, Value>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Failed> {
         if let ChangePolicy::Refuse(why) = &self.changes.policy {
-            return Err(why.clone());
+            return Err(Failed::new(Cause::Denied, why.clone()));
         }
         let spot = self.file(text(args, "path")).await?;
-        let missing = || format!("파일이 없습니다: {}", spot.rel);
+        let missing = || Failed::new(Cause::NoFile, format!("파일이 없습니다: {}", spot.rel));
         let (before, after) = if name == DELETE {
             (None, None)
         } else {
@@ -203,7 +210,7 @@ impl Tools {
         // 묻는 동안 파일이 바뀌었으면 본 것과 다른 것을 쓰게 된다.
         let now = self.file(&spot.rel).await?;
         if now != spot || (after.is_some() && self.content(&now).await? != before) {
-            return Err("확인하는 동안 파일이 바뀌어 그만두었습니다 — 다시 읽고 하세요".to_owned());
+            return Err("확인하는 동안 파일이 바뀌어 그만두었습니다 — 다시 읽고 하세요".into());
         }
         let req = match &after {
             Some(new) => {

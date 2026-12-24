@@ -13,7 +13,7 @@ use omk_bridge_conn::device_id::{root_device_id, uuid_v4};
 use omk_bridge_core::realpath;
 use time::OffsetDateTime;
 
-use crate::private_file::{self, IN_USE, busy, failed, folder_ok, look, writer};
+use crate::private_file::{self, IN_USE, busy, failed, folder_ok, look, private_dir, writer};
 
 const DIR_NAME: &str = "sessions";
 const EXT: &str = "jsonl";
@@ -44,27 +44,6 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
-}
-
-/// 나만 들어가는 폴더로 만든다. 이미 있으면 권한을 좁힌다.
-fn private_dir(p: &Path) -> Result<(), String> {
-    if !folder_ok(p)? {
-        let mut b = fs::DirBuilder::new();
-        b.recursive(false);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-        match b.create(p) {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-                return Err(failed("폴더를 만들지 못했습니다", p, &e));
-            }
-            _ => {}
-        }
-        folder_ok(p)?;
-    }
-    #[cfg(unix)]
-    fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-        .map_err(|e| failed("권한을 바꾸지 못했습니다", p, &e))?;
-    Ok(())
 }
 
 /// 혼자 쓰는 세션 파일. 버릴 때 직접 푼다 — 닫기만 하면 그 순간 띄우던 자식이 복제한 디스크립터가 잠금을 잠깐 더 쥔다.
@@ -115,13 +94,17 @@ fn append(f: &mut Locked, text: &str) -> Result<(), String> {
         .map_err(|e| format!("세션 파일에 쓰지 못했습니다: {e}"))
 }
 
-fn now() -> String {
+/// `YYYY-MM-DD`.
+pub(crate) fn day(t: OffsetDateTime) -> String {
+    format!("{:04}-{:02}-{:02}", t.year(), u8::from(t.month()), t.day())
+}
+
+/// 지금(RFC 3339, UTC, 초까지).
+pub(crate) fn now() -> String {
     let t = OffsetDateTime::now_utc();
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
+        "{}T{:02}:{:02}:{:02}Z",
+        day(t),
         t.hour(),
         t.minute(),
         t.second()
