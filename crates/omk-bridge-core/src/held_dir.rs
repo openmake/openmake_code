@@ -117,11 +117,12 @@ impl Held {
     /// 붙잡은 폴더 안에 (없으면) 폴더를 만들고 그것까지 붙잡는다.
     pub(crate) fn make_child(&mut self, name: &str) -> Result<(), HeldError> {
         let p = join(&[&self.path, name]);
-        match std::fs::create_dir(&p) {
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+        if let Err(e) = std::fs::create_dir(&p) {
+            // 이미 있는 폴더는 그대로 쓴다. 파일이 있으면 만들 수 없는 자리다(링크는 아래에서 바뀐 자리로 본다).
+            let file = || std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file());
+            if e.kind() != ErrorKind::AlreadyExists || file() {
                 return Err(HeldError::Io(e, "mkdir", p));
             }
-            _ => {}
         }
         self.push(&p, true)?;
         // 방금까지 빈 폴더였다 — 그 사이 링크로 바뀌었으면 만든 것은 다른 곳에 있다.
