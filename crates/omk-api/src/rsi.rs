@@ -1,4 +1,4 @@
-//! RSI(재귀적 자기개선) 계약의 형식 — 초안 v0(2026-12-25). 증거 원장·평가·승격은 서버가 하고, 이 저장소는 신호를 내고 승격된 지침을 받는다.
+//! RSI(재귀적 자기개선) 계약의 형식 — 초안 v0.1(2026-12-25). 증거 원장·평가·승격은 서버가 하고, 이 저장소는 신호를 내고 승격된 지침을 받는다.
 //!
 //! 서버의 OpenAPI 에 아직 없어 손으로 옮긴 것이다. `contracts/openapi.v1.json` 에 들어오면 거기에 맞추고 [`crate::Operation`] 으로 옮긴다.
 
@@ -78,6 +78,9 @@ pub struct Scope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceEvent {
+    /// 만들 때 한 번 정하는 UUID — 다시 보내도 같아 서버가 겹침을 거른다. 난수를 얻지 못했으면 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// ISO-8601(UTC).
     pub ts: String,
     pub signal_type: SignalType,
@@ -179,7 +182,7 @@ impl ApiClient {
         read(&self.send("POST", &url, Vec::new(), Some(body)).await?)
     }
 
-    /// 이 에이전트와 모델에 줄 지침을 받는다. `known` 은 가지고 있는 `revision` — 그대로면 `None` 이다.
+    /// 이 에이전트와 모델에 줄 지침을 받는다. `model` 은 증거의 `model_id` 와 같은 꼴로 가린 것, `known` 은 가지고 있는 `revision` — 그대로면 `None` 이다.
     pub async fn guidance(
         &self,
         agent: &str,
@@ -226,6 +229,7 @@ mod tests {
     #[test]
     fn an_event_has_the_shape_of_the_contract() {
         let v = json!({
+            "id": "00000000-0000-4000-8000-000000000000",
             "ts": "2026-01-01T00:00:00Z", "signal_type": "approval_denied", "outcome": "denied",
             "surface": "code_agent", "scope": {"type": "task_type", "id": "x"},
             "agent_id": "build", "model_id": "m", "task_ref": "0123", "detail": {"n": 1}

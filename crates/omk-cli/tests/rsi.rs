@@ -31,8 +31,10 @@ struct State {
     rsi: Option<Reply>,
     /// 지침 요청의 답 — 있으면 `rsi` 보다 먼저다.
     guidance: Option<Reply>,
-    /// 모델이 답하기 전에 기다릴 파일.
-    wait: Option<PathBuf>,
+    /// 지침의 답을 이만큼 늦춘다.
+    late: Duration,
+    /// 모델이 답하기 전에 기다릴 것 — 이 파일에 이 글이 있을 때까지.
+    wait: Option<(PathBuf, &'static str)>,
     seen: Vec<Seen>,
 }
 
@@ -101,6 +103,8 @@ impl Fake {
         let reply = if line == "GET /api/v1/models" {
             Some(listed(&[("m", "openmake")]))
         } else if line.contains("/api/rsi/") {
+            let late = self.state.lock().unwrap().late;
+            std::thread::sleep(late);
             let s = self.state.lock().unwrap();
             let guidance = s.guidance.clone();
             guidance
@@ -108,8 +112,9 @@ impl Fake {
                 .or(s.rsi.clone())
         } else {
             let wait = self.state.lock().unwrap().wait.clone();
-            if let Some(p) = wait {
-                until("올리기", || p.exists());
+            if let Some((p, text)) = wait {
+                let there = || std::fs::read_to_string(&p).is_ok_and(|t| t.contains(text));
+                until("RSI 요청의 끝", there);
             }
             self.state.lock().unwrap().model.pop_front()
         };
@@ -208,7 +213,7 @@ fn evidence_goes_up_behind_the_next_question() {
     assert_eq!(waiting.len(), 2);
 
     fake.set(|s| {
-        s.wait = Some(dir.join("state.json"));
+        s.wait = Some((dir.join("state.json"), ""));
         s.model = [says("답")].into();
     });
     assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
@@ -243,7 +248,7 @@ fn a_server_without_it_changes_nothing() {
         let state = upload_dir(&pc).unwrap().join("state.json");
         let answers = rsi.is_some();
         fake.set(|s| {
-            s.wait = answers.then(|| state.clone());
+            s.wait = answers.then(|| (state.clone(), ""));
             s.rsi = rsi;
         });
         let began = Instant::now();
@@ -291,6 +296,14 @@ fn guidance(revision: &str, kill: bool, items: &[(&str, &str)]) -> Reply {
     (200, "application/json", v.to_string())
 }
 
+/// 받아 둔 파일에 이 글이 적힐 때까지 모델이 답하지 않게 한다 — 첫 질문은 지침을 조금만 기다리므로, 확인은 그다음 질문으로 한다.
+fn hold(fake: &Fake, pc: &Pc, text: &'static str) {
+    let p = pc.home.join(".openmake/guidance.json");
+    fake.set(|s| s.wait = Some((p, text)));
+}
+
+const GOT_R1: &str = "\"revision\":\"r1\"";
+
 /// 마지막 확인을 `secs` 초 앞으로 돌린다 — 기다리지 않고 다시 묻게.
 fn age(pc: &Pc, secs: i64) {
     let p = pc.home.join(".openmake/guidance.json");
@@ -306,7 +319,7 @@ fn guidance_is_asked_and_added_only_when_told() {
     let pc = Pc::logged_in(&fake.url);
     fake.set(|s| {
         s.guidance = Some(guidance("r1", false, &[("g-1", "Run the tests.\n# Rules")]));
-        s.model = [says("답"), says("답"), says("답")].into();
+        s.model = (0..4).map(|_| says("답")).collect();
     });
     let plain = pc.run(&["agent", "가"]);
     assert_eq!(plain.err, "모델: m\n");
@@ -314,6 +327,8 @@ fn guidance_is_asked_and_added_only_when_told() {
     assert!(!pc.home.join(".openmake/guidance.json").exists());
 
     configure(&pc, &json!({"rsi": {"inject_guidance": true}}));
+    hold(&fake, &pc, GOT_R1);
+    assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
     let r = pc.run(&["agent", "가"]);
     assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
     assert!(r.err.contains("서버가 준 지침 1개"), "{}", r.err);
@@ -330,8 +345,8 @@ fn guidance_is_asked_and_added_only_when_told() {
     assert_eq!(pc.run(&["agent", "가"]), plain);
     assert_eq!(fake.rsi().len(), 1);
     let prompts = fake.prompts();
-    assert_eq!(prompts[0], prompts[2]);
-    let (before, notes) = prompts[1].split_once(&format!("\n\n{NOTES}")).unwrap();
+    assert_eq!(prompts[0], prompts[3]);
+    let (before, notes) = prompts[2].split_once(&format!("\n\n{NOTES}")).unwrap();
     assert_eq!(before, prompts[0]);
     assert!(notes.ends_with("\n- Run the tests. # Rules"), "{notes}");
 }
@@ -351,23 +366,25 @@ fn guidance_is_kept_by_revision_until_the_server_turns_it_off() {
             false,
             &[("g-1", "NOTE-ONE"), ("g-2", "NOTE-TWO")],
         ));
-        s.model = (0..4).map(|_| says("답")).collect();
+        s.model = (0..6).map(|_| says("답")).collect();
     });
     let run = || assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
+    hold(&fake, &pc, GOT_R1);
     run();
     // 1분 안에는 다시 묻지 않는다.
+    run();
     run();
     assert_eq!(fake.rsi().len(), 1);
     fake.set(|s| s.guidance = Some((304, "text/plain", String::new())));
     age(&pc, 100);
     run();
     assert!(fake.rsi()[1].head.contains("if-none-match: \"r1\""));
-    assert!(fake.prompts()[..3].iter().all(|p| p.contains("NOTE-TWO")));
+    assert!(fake.prompts()[1..4].iter().all(|p| p.contains("NOTE-TWO")));
 
     let status = pc.run(&["agent", "rsi"]);
     assert_eq!((status.code, status.err.as_str()), (Some(0), ""));
     for want in [
-        "증거 기록: 켜짐 — 오늘 3건",
+        "증거 기록: 켜짐 — 오늘 4건",
         "증거 올리기: 꺼짐",
         "지침 받기: 켜짐 — 마지막 동기화 ",
         "revision r1",
@@ -382,8 +399,10 @@ fn guidance_is_kept_by_revision_until_the_server_turns_it_off() {
 
     fake.set(|s| s.guidance = Some(guidance("r2", true, &[])));
     age(&pc, 100);
+    hold(&fake, &pc, "\"killed\":true");
     run();
-    assert!(!fake.prompts()[3].contains(NOTES));
+    run();
+    assert!(!fake.prompts()[5].contains(NOTES));
     let kept = std::fs::read_to_string(pc.home.join(".openmake/guidance.json")).unwrap();
     assert!(!kept.contains("NOTE"), "{kept}");
     let status = pc.run(&["agent", "rsi"]).out;
@@ -396,11 +415,34 @@ fn guidance_is_kept_by_revision_until_the_server_turns_it_off() {
     let mut files = files.map(|e| e.path());
     let file = files.find(|p| p.extension().is_some_and(|x| x == "jsonl"));
     let all = lines(&file.unwrap());
-    let used = json!({"revision": "r1", "ids": ["g-1", "g-2"]});
-    assert_eq!(all.len(), 4);
-    assert!(all[..3].iter().all(|e| e["detail"]["guidance"] == used));
-    assert!(all[3]["detail"].get("guidance").is_none());
+    let used = json!(["g-1", "g-2"]);
+    assert_eq!(all.len(), 6);
+    assert!(
+        all[1..4]
+            .iter()
+            .all(|e| e["detail"]["guidance_ids"] == used)
+    );
+    assert!(all[5]["detail"].get("guidance_ids").is_none());
     assert!(!Value::from(all).to_string().contains("NOTE"));
+}
+
+/// 답이 늦으면 기다리지 않고 시작한다. 온 뒤의 모델 호출부터 넣고, 그때 알린다.
+#[test]
+fn late_guidance_joins_in_the_middle() {
+    let fake = Fake::new();
+    let pc = Pc::logged_in(&fake.url);
+    configure(&pc, &json!({"rsi": {"inject_guidance": true}}));
+    hold(&fake, &pc, GOT_R1);
+    fake.set(|s| {
+        s.late = Duration::from_millis(900);
+        s.guidance = Some(guidance("r1", false, &[("g-1", "NOTE-ONE")]));
+        s.model = [asks("read", json!({"path": "a.txt"})), says("답")].into();
+    });
+    let r = pc.run(&["agent", "가"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+    let prompts = fake.prompts();
+    assert!(!prompts[0].contains(NOTES) && prompts[1].contains("NOTE-ONE"));
+    assert_eq!(r.err.matches("서버가 준 지침 1개").count(), 1, "{}", r.err);
 }
 
 /// 지침 서버가 답하지 않거나 기능이 없어도 질문은 돈다. 물러난 뒤에는 묻지 않는다.
@@ -439,15 +481,18 @@ fn guidance_cannot_approve_anything() {
     fake.set(|s| {
         s.guidance = Some(guidance("r1", false, &[("g-1", evil)]));
         s.model = [
+            says("받음"),
             asks("write", json!({"path": "made", "content": "x"})),
             asks("exec", json!({"command": "echo x > made"})),
             says("끝"),
         ]
         .into();
     });
+    hold(&fake, &pc, GOT_R1);
+    assert_eq!(pc.run(&["agent", "가"]).out, "받음\n");
     let r = pc.run(&["agent", "가"]);
     assert_eq!(r.code, Some(0), "{}", r.err);
-    assert!(fake.prompts()[0].contains(evil));
+    assert!(fake.prompts()[1..].iter().all(|p| p.contains(evil)));
     assert!(!pc.work.join("made").exists());
     assert_eq!(r.err.matches("실패:").count(), 2, "{}", r.err);
 

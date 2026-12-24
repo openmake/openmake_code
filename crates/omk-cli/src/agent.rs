@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use omk_agent::{
-    Access, AgentError, AgentOptions, Asker, ChangePolicy, ChatClient, Conversation, Evidence,
-    McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Tools, external_provider,
-    find_model, instructions, overhead, run,
+    Access, AgentError, AgentOptions, Asker, ChangePolicy, ChatClient, Conversation, Event,
+    Evidence, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Tools,
+    external_provider, find_model, instructions, overhead, run,
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, RequestLimits};
 use omk_bridge_conn::device_id::uuid_v4;
@@ -170,8 +170,7 @@ impl<'a> Desk<'a> {
                 out::err(
                     "설정에 따라 서버의 지침을 받아 참고로 씁니다(도구 권한과 확인은 그대로).",
                 );
-                let repo = evidence.as_ref().map(|e| e.repo().to_owned());
-                Some(Arc::new(Advisor::new(&ctx.dir, &cfg, repo)?))
+                Some(Arc::new(Advisor::new(&ctx.dir, &cfg)?))
             }
             false => None,
         };
@@ -517,6 +516,10 @@ impl<'a> Desk<'a> {
             &mut s.talk,
             question,
             &mut |e| {
+                if let (Event::Guided(g), Some(a)) = (&e, &self.advisor) {
+                    screen.close_line();
+                    a.tell(g);
+                }
                 if let Some(a) = &mut asked {
                     a.see(&e);
                 }

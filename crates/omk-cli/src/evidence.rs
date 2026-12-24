@@ -68,10 +68,10 @@ impl Store {
     fn add(&mut self, e: &EvidenceEvent) -> Result<(), String> {
         let today = e.ts.get(..10).unwrap_or_default();
         if self.today != today {
-            today.clone_into(&mut self.today);
             private_dir(&self.dir)?;
             let oldest = OffsetDateTime::now_utc() - Duration::days(KEEP_DAYS);
             prune(&self.dir, &day(oldest));
+            today.clone_into(&mut self.today);
         }
         let line = serde_json::to_string(e).map_err(|e| e.to_string())?;
         append_to(
@@ -82,24 +82,28 @@ impl Store {
     }
 }
 
-/// 한 번 실패하면 알리고, 이 실행에서는 더 쓰지 않는다. `queue` 는 올릴 것을 모으는 곳이다.
-fn sink(dir: PathBuf, mut queue: Option<Queue>) -> EvidenceSink {
-    let mut store = Some(Store {
+/// 실패하면 처음 한 번만 알리고, 다음 이벤트부터 이어서 해 본다 — 읽는 쪽이 열고 있어 잠깐 막힌 것일 수 있다(Windows). `queue` 는 올릴 것을
+/// 모으는 곳이고, 적지 못한 것을 들고 있다가 다음에 적는다.
+fn sink(dir: PathBuf, queue: Option<Queue>) -> EvidenceSink {
+    let mut store = Store {
         dir,
         today: String::new(),
-    });
+    };
+    let (mut missed, mut late) = (false, false);
     Box::new(move |e| {
-        if let Some(Err(why)) = store.as_mut().map(|s| s.add(e)) {
+        if let Err(why) = store.add(e)
+            && !std::mem::replace(&mut missed, true)
+        {
             out::err(&format!(
-                "주의: 증거를 기록하지 못했습니다 — {why}. 이번 실행에서는 더 기록하지 않습니다."
+                "주의: 증거를 기록하지 못했습니다 — {why}. 다음 것부터 다시 해 봅니다(이 알림은 한 번만)."
             ));
-            store = None;
         }
-        if let Some(Err(why)) = queue.as_ref().map(|q| q.push(e)) {
+        if let Some(Err(why)) = queue.as_ref().map(|q| q.push(e))
+            && !std::mem::replace(&mut late, true)
+        {
             out::err(&format!(
-                "주의: 올릴 증거를 모으지 못했습니다 — {why}. 이번 실행에서는 더 모으지 않습니다."
+                "주의: 올릴 증거를 아직 모으지 못했습니다 — {why}. 다음에 다시 해 봅니다(이 알림은 한 번만)."
             ));
-            queue = None;
         }
     })
 }
@@ -136,13 +140,11 @@ pub(crate) fn open(
 pub(crate) struct Kept {
     /// 오늘 쌓은 수.
     pub(crate) today: usize,
-    /// 이 폴더의 해시. 아직 쌓은 적이 없으면 `None`.
-    pub(crate) repo: Option<String>,
     /// 올리기를 기다리는 수와 상태.
     pub(crate) upload: Option<(usize, upload::State)>,
 }
 
-pub(crate) fn look(base: &Path, folder: &str, server: Option<&str>) -> Kept {
+pub(crate) fn look(base: &Path, server: Option<&str>) -> Kept {
     let dir = base.join(DIR_NAME);
     let Ok(Some(key)) = read_text(&dir, KEY_FILE, 4096, true) else {
         return Kept::default();
@@ -152,7 +154,6 @@ pub(crate) fn look(base: &Path, folder: &str, server: Option<&str>) -> Kept {
     let today = read_text(&dir, &file, DAY_MAX, false).ok().flatten();
     Kept {
         today: today.map_or(0, |t| t.lines().count()),
-        repo: Some(mask.id("repo", folder)),
         upload: server.map(|s| Queue::new(upload_dir(&dir, &mask, s)).peek()),
     }
 }
@@ -185,6 +186,7 @@ mod tests {
 
     fn event(ts: &str) -> EvidenceEvent {
         EvidenceEvent {
+            id: None,
             ts: ts.into(),
             signal_type: SignalType::ToolError,
             outcome: SignalOutcome::Failure,
@@ -266,9 +268,9 @@ mod tests {
         assert_eq!(fs::metadata(dir.join(&today)).unwrap().len(), DAY_MAX);
     }
 
-    /// 쓸 수 없어도 본작업은 모른다 — 그 뒤로는 다시 해 보지도 않는다.
+    /// 쓸 수 없어도 본작업은 모른다 — 다시 쓸 수 있게 되면 그 이벤트부터 쌓인다.
     #[test]
-    fn a_failure_stops_the_record_only() {
+    fn a_failure_loses_only_what_came_then() {
         let t = tmp("fail");
         let dir = t.0.join("evidence");
         fs::write(&dir, "폴더가 아니다").unwrap();
@@ -276,6 +278,9 @@ mod tests {
         put(&event(&now()));
         fs::remove_file(&dir).unwrap();
         put(&event(&now()));
-        assert!(!dir.exists());
+        let all = days(&dir);
+        assert_eq!(all.len(), 1);
+        let text = fs::read_to_string(dir.join(&all[0].0)).unwrap();
+        assert_eq!(text.lines().count(), 1);
     }
 }

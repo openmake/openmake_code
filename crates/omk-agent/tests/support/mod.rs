@@ -1,6 +1,9 @@
 //! 시험의 공통 부분 — 가짜 서버, 작업 폴더, 확인에 답하는 쪽.
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
+#[cfg(unix)]
+pub mod mcp;
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -196,9 +199,13 @@ pub fn core(t: &Tmp) -> BridgeCore {
 
 /// 샌드박스를 끈 실행 호스트를 얹은 코어 — 확인은 `a` 가 답한다.
 pub fn exec_core(t: &Tmp, a: &Asked<ConfirmAnswer>) -> BridgeCore {
+    core(t).with_exec_host(exec_host(t, a))
+}
+
+pub fn exec_host(t: &Tmp, a: &Asked<ConfirmAnswer>) -> ExecHost {
     let a = a.clone();
     let home = t.0.to_str().unwrap().to_owned();
-    core(t).with_exec_host(ExecHost {
+    ExecHost {
         confirm: Box::new(move |req| {
             let answer = a.next(req.command).unwrap_or(ConfirmAnswer::No);
             Box::pin(async move { answer })
@@ -218,7 +225,7 @@ pub fn exec_core(t: &Tmp, a: &Asked<ConfirmAnswer>) -> BridgeCore {
         auto_approve_all: false,
         on_auto_approve_change: None,
         exec_timeout_ms: 20_000,
-    })
+    }
 }
 
 /// 파일 변경을 묻지 않는 도구(셸 실행 호스트 없음).

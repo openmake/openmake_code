@@ -4,6 +4,7 @@
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 pub(crate) fn failed(what: &str, p: &Path, e: &std::io::Error) -> String {
     format!("{what} ({}): {e}", p.display())
@@ -192,6 +193,22 @@ pub(crate) fn replace(dir: &Path, name: &str, text: &str) -> Result<(), String> 
     write_new(&tmp, text, true)
         .and_then(|()| fs::rename(&tmp, &to))
         .map_err(|e| failed("파일에 쓰지 못했습니다", &to, &e))
+}
+
+/// [`again`] 이 해 보는 횟수와 간격.
+const TRIES: u32 = 20;
+pub(crate) const PAUSE: Duration = Duration::from_millis(10);
+
+/// 잠깐 막힐 수 있는 파일 일을 될 때까지 조금 다시 해 본다 — 스레드를 붙들지 않는다. 다른 창이 만지는 중이거나 Windows 에서 읽는 쪽이 공유하지
+/// 않고 연 것은 대개 금방 풀린다.
+pub(crate) async fn again<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for _ in 1..TRIES {
+        if let Ok(v) = f() {
+            return Ok(v);
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    f()
 }
 
 /// 나만 읽고 쓰는 파일인가.

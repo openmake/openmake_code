@@ -10,11 +10,12 @@ use omk_api::ApiError;
 use omk_api::rsi::{
     DETAIL_MAX_BYTES, EvidenceEvent, Scope, ScopeType, SignalOutcome, SignalType, Surface,
 };
+use omk_bridge_conn::device_id::uuid_v4;
 use serde_json::{Map, Value, json};
 
 use crate::agents::Subagent;
 use crate::chat::ToolCall;
-use crate::mask::Mask;
+use crate::mask::{Mask, model_name};
 use crate::run::{AgentError, AgentOptions, Event, Outcome};
 use crate::spec::{self, EXEC};
 use crate::tools::{Cause, ToolResult};
@@ -59,8 +60,8 @@ pub struct Asked<'a> {
     denied: usize,
     /// 도는 중인 도구.
     running: Option<String>,
-    /// 이 질문에서 넣은 서버 지침 — (마지막 revision, 모든 id).
-    guided: Option<(String, Vec<String>)>,
+    /// 이 질문에서 넣은 서버 지침의 id.
+    guided: Vec<String>,
     ended: bool,
 }
 
@@ -93,11 +94,6 @@ fn reason(cause: Cause) -> &'static str {
 }
 
 impl Evidence {
-    /// 작업 폴더의 해시 — 이벤트의 `scope.id` 다.
-    pub fn repo(&self) -> &str {
-        &self.repo
-    }
-
     /// `folder` 는 심링크를 푼 작업 폴더, `now` 는 지금(ISO-8601, UTC).
     pub fn new(
         mask: Mask,
@@ -134,7 +130,7 @@ impl Evidence {
             failed: 0,
             denied: 0,
             running: None,
-            guided: None,
+            guided: Vec::new(),
             ended: false,
         }
     }
@@ -157,8 +153,7 @@ impl Asked<'_> {
         match e {
             Event::TurnEnd => self.turns += 1,
             Event::Guided(g) => {
-                let (revision, ids) = self.guided.get_or_insert_default();
-                g.revision().clone_into(revision);
+                let ids = &mut self.guided;
                 for (id, _) in g.notes() {
                     if ids.len() < GUIDED_MAX && !ids.iter().any(|i| i == id) {
                         ids.push(id.to_owned());
@@ -281,14 +276,14 @@ impl Asked<'_> {
         let place = [("question", self.question), ("n", self.made)];
         let place = place.map(|(k, v)| (k.to_owned(), Value::from(v)));
         detail.extend(place.clone());
-        if let Some((revision, ids)) = &self.guided {
-            let v = json!({"revision": revision, "ids": ids});
-            detail.insert("guidance".to_owned(), v);
+        if !self.guided.is_empty() {
+            detail.insert("guidance_ids".to_owned(), self.guided.clone().into());
         }
         if serde_json::to_string(&detail).map_or(usize::MAX, |s| s.len()) > DETAIL_MAX_BYTES {
             detail = place.into_iter().collect();
         }
         let event = EvidenceEvent {
+            id: uuid_v4().ok(),
             ts: (self.to.now)(),
             signal_type,
             outcome,
@@ -298,7 +293,7 @@ impl Asked<'_> {
                 id: self.to.repo.clone(),
             },
             agent_id,
-            model_id: self.to.mask.name(model),
+            model_id: model_name(model),
             task_ref: self.task_ref.clone(),
             detail,
         };

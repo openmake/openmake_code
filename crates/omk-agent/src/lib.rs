@@ -39,7 +39,7 @@ pub use diff::DiffLine;
 pub use evidence::{Asked, Evidence, EvidenceSink};
 pub use guidance::{GUIDANCE_ITEM_MAX_BYTES, Guidance, GuidanceSlot};
 pub use guide::{GUIDE_MAX_BYTES, Guide, instructions};
-pub use mask::Mask;
+pub use mask::{Mask, model_name};
 pub use mcp::{
     McpAnswer, McpCall, McpConfirm, McpGrant, McpPolicy, McpServers, McpState, McpStatus,
 };

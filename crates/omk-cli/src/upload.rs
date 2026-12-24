@@ -2,12 +2,12 @@
 //! 실패는 알리지 않는다 — 서버에 이 기능이 없는 것(404·501)도 흔한 일이라, 간격을 늘려 가며 물러난다.
 //!
 //! 자리는 서버마다 `~/.openmake/evidence/upload-<서버의 해시>/` 다 — 다른 서버로 다시 로그인해도 앞 서버로 갈 것이 섞이지 않는다. 켜기 전에
-//! 쌓은 기록은 여기 없으므로 올라가지 않는다. 보내고 지우기 전에 끝나면 같은 줄을 다시 보낸다(글자까지 같다).
+//! 쌓은 기록은 여기 없으므로 올라가지 않는다. 보내고 지우기 전에 끝나면 같은 줄을 다시 보낸다 — 서버가 이벤트의 `id` 로 거른다.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use omk_api::rsi::{BATCH_MAX, EvidenceEvent};
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use crate::backoff::{Backoff, DAY};
-use crate::private_file::{append_to, failed, look, private_dir, read_text, replace};
+use crate::private_file::{PAUSE, again, append_to, failed, look, private_dir, read_text, replace};
 use crate::sessions::stamp;
 
 const QUEUE: &str = "queue.jsonl";
@@ -29,67 +29,117 @@ const QUEUE_MAX: u64 = 512 * 1024;
 const KEEP: i64 = 7 * DAY;
 /// 한 번에 이어서 보내는 묶음의 수.
 const BATCHES_MAX: usize = 10;
-/// 잠금을 기다리는 횟수와 간격. 다른 창이 대기열을 만지는 것은 몇 ms 면 끝난다. 쥔 창이 없어도 잠깐 안 잡힐 수 있다 — 이 프로그램이 명령이나 MCP
-/// 서버를 띄우는 사이(fork 와 exec 사이)에는 자식도 잠금 파일을 쥐고 있다.
-const LOCK_TRIES: u32 = 20;
-const LOCK_WAIT: Duration = Duration::from_millis(10);
+/// 파일에 적지 못해 들고 있는 것의 상한(bytes).
+const LATE_MAX: usize = 64 * 1024;
+const BUSY: &str = "다른 창이 쓰고 있습니다";
 
 pub(crate) const LIMITS: RequestLimits = RequestLimits {
     timeout: Duration::from_secs(10),
     body_max_bytes: 64 * 1024,
 };
 
-fn lock_file(p: &Path) -> Result<File, String> {
+/// 쥔 잠금. 놓을 때 분명히 푼다 — 닫기만 하면, 명령을 띄우는 사이(fork 와 exec 사이)에 파일을 물려받은 자식이 있는 동안 풀리지 않는다.
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// 잠근다 — 남이 쥐고 있으면 `None`. 기다리지 않는다.
+fn lock(p: &Path) -> Result<Option<Lock>, String> {
     look(p)?;
     let mut o = OpenOptions::new();
-    o.create(true).append(true);
+    // Windows 는 덧붙이기로만 연 파일을 잠그지 못한다.
+    o.create(true).write(true).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(p).map_err(|e| failed("잠그지 못했습니다", p, &e))
+    let broken = |e| failed("잠그지 못했습니다", p, &e);
+    let f = o.open(p).map_err(broken)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(Lock(f))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(broken(e)),
+    }
+}
+
+/// 뒤에서부터 `max` bytes 안에 드는 온전한 줄들.
+fn newest(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let over = text.len() - max;
+    let end = text.as_bytes()[over..].iter().position(|b| *b == b'\n');
+    end.map_or("", |i| &text[over + i + 1..])
 }
 
 /// 보낼 것들. 여러 창이 함께 쓴다.
 #[derive(Clone)]
 pub(crate) struct Queue {
     dir: PathBuf,
+    /// 아직 파일에 적지 못한 줄들 — 복사한 것끼리 나눠 갖는다.
+    late: Arc<Mutex<String>>,
 }
 
 impl Queue {
     pub(crate) fn new(dir: PathBuf) -> Queue {
-        Queue { dir }
+        Queue {
+            dir,
+            late: Arc::default(),
+        }
     }
 
-    fn locked<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    fn late(&self) -> MutexGuard<'_, String> {
+        self.late.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 잠금을 잡으면 하고, 남이 쥐고 있으면 `None`. 기다리지 않는다.
+    fn once<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<Option<T>, String> {
         private_dir(&self.dir)?;
-        let lock = lock_file(&self.dir.join(QUEUE_LOCK))?;
-        for _ in 0..LOCK_TRIES {
-            if lock.try_lock().is_ok() {
-                return f();
-            }
-            std::thread::sleep(LOCK_WAIT);
+        match lock(&self.dir.join(QUEUE_LOCK))? {
+            Some(_held) => f().map(Some),
+            None => Ok(None),
         }
-        Err("다른 창이 대기열을 쥐고 있습니다".to_owned())
+    }
+
+    async fn locked<T>(&self, mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        again(|| self.once(&mut f)?.ok_or_else(|| BUSY.to_owned())).await
     }
 
     fn text(&self) -> Result<String, String> {
         Ok(read_text(&self.dir, QUEUE, QUEUE_MAX, false)?.unwrap_or_default())
     }
 
+    /// 하나 더한다. 본작업이 부르므로 기다리지 않는다 — 지금 적지 못하면 들고 있다가 다음에 함께 적는다.
     pub(crate) fn push(&self, e: &EvidenceEvent) -> Result<(), String> {
         let line = serde_json::to_string(e).map_err(|e| e.to_string())? + "\n";
-        self.locked(|| {
-            let p = self.dir.join(QUEUE);
-            let len = look(&p)?.map_or(0, |m| m.len());
-            if len + line.len() as u64 > QUEUE_MAX {
-                // 넘을 때마다 통째로 다시 쓰지 않게 조금 넉넉히 비운다.
-                let text = self.text()?;
-                let over = text.len().saturating_sub(QUEUE_MAX as usize / 4 * 3);
-                let from = text.as_bytes()[over..].iter().position(|b| *b == b'\n');
-                let from = from.map_or(text.len(), |i| over + i + 1);
-                replace(&self.dir, QUEUE, &text[from..])?;
+        {
+            let mut late = self.late();
+            late.push_str(&line);
+            if late.len() > LATE_MAX {
+                *late = newest(&late, LATE_MAX).to_owned();
             }
-            append_to(&p, &line, QUEUE_MAX)
-        })
+        }
+        self.once(|| self.settle()).map(drop)
+    }
+
+    /// 들고 있던 것을 파일에 적는다 — 잠금을 쥐고 부른다.
+    fn settle(&self) -> Result<(), String> {
+        let mut late = self.late();
+        if late.is_empty() {
+            return Ok(());
+        }
+        let p = self.dir.join(QUEUE);
+        let len = look(&p)?.map_or(0, |m| m.len());
+        if len + late.len() as u64 > QUEUE_MAX {
+            // 넘을 때마다 통째로 다시 쓰지 않게 조금 넉넉히 비운다.
+            let text = self.text()?;
+            replace(&self.dir, QUEUE, newest(&text, QUEUE_MAX as usize / 4 * 3))?;
+        }
+        append_to(&p, &late, QUEUE_MAX)?;
+        late.clear();
+        Ok(())
     }
 
     /// 기다리는 수와 올리기의 상태 — 보기만 한다.
@@ -99,10 +149,11 @@ impl Queue {
     }
 
     /// 앞의 한 묶음 — 줄과 이벤트. 오래된 것과 깨진 줄은 여기서 버린다.
-    fn first(&self, now: i64) -> Result<Vec<(String, EvidenceEvent)>, String> {
+    async fn first(&self, now: i64) -> Result<Vec<(String, EvidenceEvent)>, String> {
         let oldest = OffsetDateTime::from_unix_timestamp(now - KEEP).map_err(|e| e.to_string())?;
         let oldest = stamp(oldest);
         self.locked(|| {
+            self.settle()?;
             let text = self.text()?;
             let good: Vec<(&str, EvidenceEvent)> = text
                 .lines()
@@ -116,16 +167,37 @@ impl Queue {
             let batch = good.into_iter().take(BATCH_MAX);
             Ok(batch.map(|(l, e)| (l.to_owned(), e)).collect())
         })
+        .await
     }
 
     /// 보낸 줄을 지운다 — 그 사이 앞이 잘렸을 수 있어 자리가 아니라 글자로 찾는다.
-    fn remove(&self, sent: &HashSet<String>) -> Result<(), String> {
+    async fn remove(&self, sent: &HashSet<String>) -> Result<(), String> {
         self.locked(|| {
             let text = self.text()?;
             let left = text.lines().filter(|l| !sent.contains(*l));
             let left: String = left.flat_map(|l| [l, "\n"]).collect();
             replace(&self.dir, QUEUE, &left)
         })
+        .await
+    }
+}
+
+/// 프로그램이 끝난다 — 들고 있던 것이 있을 때만 적어 보고, 막혀 있으면 조금 기다린다.
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // 복사한 것이 남았으면 그쪽이 적는다.
+        if Arc::strong_count(&self.late) > 1 {
+            return;
+        }
+        for _ in 0..20 {
+            if self.late().is_empty() {
+                return;
+            }
+            if matches!(self.once(|| self.settle()), Ok(Some(()))) {
+                return;
+            }
+            std::thread::sleep(PAUSE);
+        }
     }
 }
 
@@ -179,25 +251,19 @@ impl Uploader {
 
     async fn round(&self, now: i64) -> Result<(), String> {
         let dir = &self.queue.dir;
-        if look(&dir.join(QUEUE))?.is_none_or(|m| m.len() == 0) {
+        let kept = look(&dir.join(QUEUE))?.map_or(0, |m| m.len());
+        if kept == 0 && self.queue.late().is_empty() {
             return Ok(());
         }
-        // 한 창만 올린다 — 잠금은 이 함수가 끝나면 풀린다.
-        let sole = lock_file(&dir.join(SEND_LOCK))?;
-        let mut tries = 0;
-        while sole.try_lock().is_err() {
-            tries += 1;
-            if tries == LOCK_TRIES {
-                return Ok(());
-            }
-            tokio::time::sleep(LOCK_WAIT).await;
-        }
+        private_dir(dir)?;
+        // 한 창만 올린다.
+        let _sole = again(|| lock(&dir.join(SEND_LOCK))?.ok_or_else(|| BUSY.to_owned())).await?;
         let mut state = State::load(dir);
         if !state.wait.due(now) {
             return Ok(());
         }
         for _ in 0..BATCHES_MAX {
-            let batch = self.queue.first(now)?;
+            let batch = self.queue.first(now).await?;
             if batch.is_empty() {
                 break;
             }
@@ -216,10 +282,12 @@ impl Uploader {
                     ..state
                 },
             };
-            state.save(dir)?;
+            // 적지 못했어도 보낸 것은 지운다 — 안 지우면 다음에 또 보낸다.
+            let kept = again(|| state.save(dir)).await;
             if sent.as_ref().err().is_none_or(refused) {
-                self.queue.remove(&lines)?;
+                self.queue.remove(&lines).await?;
             }
+            kept?;
             if sent.is_err() {
                 break;
             }

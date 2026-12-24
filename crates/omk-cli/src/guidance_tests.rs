@@ -5,7 +5,7 @@ use omk_api::rsi::{Guidance, GuidanceItem};
 use omk_api::{ApiClient, ApiError, ApiKey};
 use serde_json::{Value, json};
 
-use super::{Cache, FRESH, LIMITS, STALE};
+use super::{Advisor, Cache, FRESH, LIMITS, STALE};
 use crate::backoff::{DAY, HOUR, MINUTE};
 
 /// 2026-01-01T00:00:00Z.
@@ -54,8 +54,8 @@ fn cache(items: Vec<GuidanceItem>) -> Cache {
     c
 }
 
-fn ids(c: &Cache, repo: Option<&str>, now: i64) -> Vec<String> {
-    let g = c.chosen(repo, now);
+fn ids(c: &Cache, now: i64) -> Vec<String> {
+    let g = c.chosen(now);
     g.iter()
         .flat_map(|g| g.notes().map(|(id, _)| id.to_owned()))
         .collect()
@@ -80,7 +80,7 @@ fn refusal(status: u16) -> ApiError {
 }
 
 #[test]
-fn only_live_items_for_this_agent_model_and_folder_are_used() {
+fn only_live_items_for_this_agent_and_model_are_used() {
     let c = cache(vec![
         item("agent", BUILD, LATER),
         item("other-agent", ("agent", "plan"), LATER),
@@ -93,25 +93,23 @@ fn only_live_items_for_this_agent_model_and_folder_are_used() {
         item("now", BUILD, "2026-01-01T09:00:00+09:00"),
         item("undated", BUILD, "soon"),
     ]);
-    assert_eq!(
-        ids(&c, Some("hash"), NOW),
-        ["agent", "model", "repo", "task"]
-    );
-    assert_eq!(ids(&c, None, NOW), ["agent", "model", "task"]);
+    // 폴더는 대상으로 쓰지 않는다.
+    assert_eq!(ids(&c, NOW), ["agent", "model", "task"]);
 }
 
 #[test]
-fn items_end_at_their_time_and_when_the_server_is_not_heard() {
+fn items_end_at_their_time_and_an_hour_after_the_server_was_heard() {
+    assert_eq!(STALE, HOUR);
     let c = cache(vec![
         item("short", BUILD, "2026-01-01T00:10:00Z"),
         item("long", BUILD, LATER),
     ]);
-    assert_eq!(ids(&c, None, NOW + 599), ["short", "long"]);
-    assert_eq!(ids(&c, None, NOW + 600), ["long"]);
-    assert_eq!(ids(&c, None, NOW + STALE), ["long"]);
-    assert!(ids(&c, None, NOW + STALE + 1).is_empty());
+    assert_eq!(ids(&c, NOW + 599), ["short", "long"]);
+    assert_eq!(ids(&c, NOW + 600), ["long"]);
+    assert_eq!(ids(&c, NOW + STALE), ["long"]);
+    assert!(ids(&c, NOW + STALE + 1).is_empty());
     // 시계가 뒤로 갔으면 언제 확인했는지 모른다.
-    assert!(ids(&c, None, NOW - 1).is_empty());
+    assert!(ids(&c, NOW - 1).is_empty());
 }
 
 #[test]
@@ -143,7 +141,7 @@ fn the_kill_switch_empties_what_is_kept_on_disk_too() {
     c.save(&t.0).unwrap();
     let c = Cache::load(&t.0, "https://example.com");
     assert!(c.killed && c.items.is_empty() && c.revision.is_none());
-    assert!(c.chosen(None, NOW + 1).is_none());
+    assert!(c.chosen(NOW + 1).is_none());
     assert!(
         !std::fs::read_to_string(t.0.join(super::FILE))
             .unwrap()
@@ -156,7 +154,7 @@ fn the_kill_switch_empties_what_is_kept_on_disk_too() {
         Ok(Some(answer("r3", vec![item("c", BUILD, LATER)]))),
         NOW + 99,
     );
-    assert_eq!(ids(&c, None, NOW + 99), ["c"]);
+    assert_eq!(ids(&c, NOW + 99), ["c"]);
 }
 
 #[test]
@@ -165,21 +163,21 @@ fn it_asks_again_after_a_minute_and_backs_off_when_refused() {
     assert!(!c.due(NOW + FRESH - 1) && c.due(NOW + FRESH));
     // 그대로라는 답은 확인한 때만 새로 한다.
     c.learn(Ok(None), NOW + DAY);
-    assert_eq!(ids(&c, None, NOW + DAY + 1), ["a"]);
+    assert_eq!(ids(&c, NOW + DAY + 1), ["a"]);
 
     // 잠깐의 장애에는 가진 것을 계속 쓴다.
-    let at = NOW + DAY + HOUR;
+    let at = NOW + DAY + STALE;
     c.learn(Err(refusal(500)), at);
     assert_eq!(c.wait.next_at, at + MINUTE);
     assert!(!c.due(at + 1) && c.due(at + MINUTE));
-    assert_eq!(ids(&c, None, at), ["a"]);
+    assert_eq!(ids(&c, at), ["a"]);
     // 서버가 받지 않으면 가진 것도 버린다.
     for status in [401, 403, 404, 501] {
         let mut c = c.clone();
         c.wait = Default::default();
         c.learn(Err(refusal(status)), at);
         assert_eq!(c.wait.next_at, at + HOUR, "{status}");
-        assert!(ids(&c, None, at).is_empty() && c.revision.is_none());
+        assert!(ids(&c, at).is_empty() && c.revision.is_none());
     }
 }
 
@@ -188,5 +186,29 @@ fn a_broken_file_is_nothing() {
     let t = tmp("broken");
     std::fs::write(t.0.join(super::FILE), "{").unwrap();
     let c = Cache::load(&t.0, "https://example.com");
-    assert!(c.chosen(None, NOW).is_none() && c.due(NOW));
+    assert!(c.chosen(NOW).is_none() && c.due(NOW));
+}
+
+/// 로컬 모델의 경로는 서버에도, 받아 둔 파일에도 없다.
+#[test]
+fn a_local_model_is_only_called_local() {
+    let t = tmp("model");
+    let key = ApiKey::new("omk_test_SYNTHKEY").unwrap();
+    let a = Advisor {
+        dir: t.0.clone(),
+        client: ApiClient::new("http://127.0.0.1:9", key, LIMITS).unwrap(),
+        slot: Default::default(),
+        cache: Cache::empty("https://example.com").into(),
+        asking: Default::default(),
+        told: Default::default(),
+    };
+    a.aim("build", "/home/someone/m.gguf");
+    assert_eq!(super::held(&a.cache).model, "local");
+    a.slow(NOW);
+    let kept = std::fs::read_to_string(t.0.join(super::FILE)).unwrap();
+    assert!(!kept.contains("someone"), "{kept}");
+    // 답이 막 왔으면 물러나지 않는다.
+    super::held(&a.cache).learn(Ok(None), NOW);
+    a.slow(NOW);
+    assert_eq!(super::held(&a.cache).wait, Default::default());
 }

@@ -79,7 +79,7 @@ impl Screen {
             | Event::TurnEnd
             | Event::Task(..)
             | Event::Used(_)
-            // 무엇을 넣는지는 `guidance` 가 바뀔 때만 알린다.
+            // `guidance` 의 `tell` 이 알린다 — 질문마다 되풀이하지 않는다.
             | Event::Guided(_) => return,
             // 오래 걸릴 수 있는 것만 시작을 알린다.
             Event::ToolStart(c) if self.live => {

@@ -9,8 +9,11 @@ use omk_api::{ApiClient, ApiKey};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
-use super::{BATCHES_MAX, LIMITS, QUEUE, QUEUE_MAX, Queue, State, Uploader};
+use super::{
+    BATCHES_MAX, BUSY, LIMITS, QUEUE, QUEUE_LOCK, QUEUE_MAX, Queue, SEND_LOCK, State, Uploader,
+};
 use crate::backoff::{DAY, HOUR, MINUTE};
+use crate::private_file::PAUSE;
 use crate::sessions::stamp;
 
 /// 2026-01-01T00:00:00Z.
@@ -34,6 +37,7 @@ fn queue(tag: &str) -> (Tmp, Queue) {
 
 fn event(at: i64, n: usize) -> EvidenceEvent {
     EvidenceEvent {
+        id: Some(format!("id-{n}")),
         ts: stamp(OffsetDateTime::from_unix_timestamp(at).unwrap()),
         signal_type: SignalType::ToolError,
         outcome: SignalOutcome::Failure,
@@ -98,12 +102,25 @@ fn uploader(q: &Queue, url: &str) -> Uploader {
     Uploader::new(q.clone(), ApiClient::new(url, key, LIMITS).unwrap())
 }
 
-fn run(u: &Uploader, now: i64) {
+fn wait<T>(f: impl Future<Output = T>) -> T {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(u.round(now)).unwrap();
+    rt.block_on(f)
+}
+
+fn block<T>(f: impl Future<Output = Result<T, String>>) -> T {
+    wait(f).unwrap()
+}
+
+/// 다른 창이 쥔 잠금.
+fn lock(p: PathBuf) -> super::Lock {
+    super::lock(&p).unwrap().unwrap()
+}
+
+fn run(u: &Uploader, now: i64) {
+    block(u.round(now));
 }
 
 #[test]
@@ -203,7 +220,7 @@ fn the_queue_is_limited_by_size_and_age() {
     let file = q.dir.join(QUEUE);
     let text = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, format!("깨진 줄\n{text}")).unwrap();
-    let batch = q.first(NOW).unwrap();
+    let batch = block(q.first(NOW));
     assert_eq!(batch.len(), 1);
     assert_eq!(numbers(&q), [2]);
 }
@@ -215,13 +232,13 @@ fn only_what_was_sent_is_removed() {
     for n in 0..4 {
         q.push(&event(NOW, n)).unwrap();
     }
-    let sent = q.first(NOW).unwrap().into_iter().map(|(l, _)| l);
+    let sent = block(q.first(NOW)).into_iter().map(|(l, _)| l);
     let sent = sent.take(3).collect();
     let text = q.text().unwrap();
     let (_, rest) = text.split_once('\n').unwrap();
     std::fs::write(q.dir.join(QUEUE), rest).unwrap();
     q.push(&event(NOW, 9)).unwrap();
-    q.remove(&sent).unwrap();
+    block(q.remove(&sent));
     assert_eq!(numbers(&q), [3, 9]);
 }
 
@@ -250,17 +267,108 @@ fn only_one_window_sends_at_a_time() {
     q.push(&event(NOW, 1)).unwrap();
     let (url, got) = server(vec![202]);
     let u = uploader(&q, &url);
-    let other = super::lock_file(&q.dir.join(super::SEND_LOCK)).unwrap();
-    other.lock().unwrap();
-    run(&u, NOW);
+    let other = lock(q.dir.join(SEND_LOCK));
+    assert_eq!(wait(u.round(NOW)), Err(BUSY.to_owned()));
     assert!(got.lock().unwrap().is_empty());
     assert_eq!(numbers(&q), [1]);
 
     let release = std::thread::spawn(move || {
-        std::thread::sleep(super::LOCK_WAIT * 3);
+        std::thread::sleep(PAUSE * 3);
         drop(other);
     });
     run(&u, NOW);
     release.join().unwrap();
     assert_eq!(*got.lock().unwrap(), [[1]]);
+}
+
+/// 명령을 띄우는 사이 자식이 잠금 파일을 물려받아도, 놓은 잠금은 남지 않는다.
+#[test]
+fn a_released_lock_does_not_stay_with_a_child() {
+    let (t, _q) = queue("child");
+    let p = t.0.join("x.lock");
+    let held = lock(p.clone());
+    let child = held.0.try_clone().unwrap();
+    assert!(super::lock(&p).unwrap().is_none());
+    drop(held);
+    assert!(super::lock(&p).unwrap().is_some());
+    drop(child);
+}
+
+/// 대기열이 막혀 있어도 본작업은 기다리지 않는다. 들고 있던 것은 풀린 뒤에 차례대로 적힌다.
+#[test]
+fn a_busy_queue_is_not_waited_for_and_nothing_is_lost() {
+    let (_t, q) = queue("busy");
+    q.push(&event(NOW, 1)).unwrap();
+    let other = lock(q.dir.join(QUEUE_LOCK));
+    let began = std::time::Instant::now();
+    for n in 2..22 {
+        q.push(&event(NOW, n)).unwrap();
+    }
+    // 하나에 200ms 씩 기다렸다면 4초다.
+    assert!(began.elapsed().as_secs() < 2, "{:?}", began.elapsed());
+    assert_eq!(numbers(&q), [1]);
+    drop(other);
+    q.push(&event(NOW, 22)).unwrap();
+    assert_eq!(numbers(&q), (1..=22).collect::<Vec<_>>());
+
+    // 더 올 것이 없으면 올릴 때, 그것도 없으면 끝날 때 적는다.
+    let hold = |n: usize| {
+        let _other = lock(q.dir.join(QUEUE_LOCK));
+        q.push(&event(NOW, n)).unwrap();
+    };
+    hold(23);
+    assert_eq!(block(q.first(NOW)).len(), 23);
+    hold(24);
+    assert_eq!(numbers(&q).len(), 23);
+    let look = Queue::new(q.dir.clone());
+    drop(q);
+    assert_eq!(numbers(&look).len(), 24);
+}
+
+/// 파일을 바꾸지 못해도(Windows 에서 읽는 쪽이 열고 있을 때처럼) 모으기는 이어진다.
+#[test]
+fn a_blocked_file_is_tried_again() {
+    let (_t, q) = queue("blocked");
+    let line = serde_json::to_string(&event(NOW, 1000)).unwrap() + "\n";
+    let full = line.repeat(usize::try_from(QUEUE_MAX).unwrap() / line.len());
+    q.push(&event(NOW, 1000)).unwrap();
+    std::fs::write(q.dir.join(QUEUE), full).unwrap();
+    // 지울 수도 새로 만들 수도 없는 임시 파일.
+    let tmp = q.dir.join(format!("{QUEUE}.tmp"));
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(q.push(&event(NOW, 1)).is_err());
+    assert!(q.push(&event(NOW, 2)).is_err());
+    std::fs::remove_dir(&tmp).unwrap();
+    q.push(&event(NOW, 3)).unwrap();
+    assert!(numbers(&q).ends_with(&[1000, 1, 2, 3]));
+    assert!(q.text().unwrap().len() as u64 <= QUEUE_MAX);
+}
+
+/// 못 보낸 것은 다음에 같은 id 로 간다.
+#[test]
+fn an_event_keeps_its_id() {
+    let (_t, q) = queue("id");
+    q.push(&event(NOW, 7)).unwrap();
+    let before = q.text().unwrap();
+    assert!(before.contains("\"id\":\"id-7\""));
+    let (url, _) = server(vec![500]);
+    run(&uploader(&q, &url), NOW);
+    assert_eq!(q.text().unwrap(), before);
+}
+
+/// 읽는 쪽이 쓰기를 막고 연 동안에도 기록이 멈추지 않는다.
+#[cfg(windows)]
+#[test]
+fn a_reader_that_does_not_share_only_delays_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let (_t, q) = queue("reader");
+    q.push(&event(NOW, 1)).unwrap();
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).share_mode(FILE_SHARE_READ);
+    let reader = o.open(q.dir.join(QUEUE)).unwrap();
+    assert!(q.push(&event(NOW, 2)).is_err());
+    drop(reader);
+    q.push(&event(NOW, 3)).unwrap();
+    assert_eq!(numbers(&q), [1, 2, 3]);
 }

@@ -1,13 +1,15 @@
-//! 증거에 실을 글 가리기 — 식별자는 이 PC 의 열쇠로 해시하고, 이름은 짧게 자르되 비밀이나 경로처럼 보이면 싣지 않는다.
+//! 증거에 실을 글 가리기 — 식별자는 이 PC 의 열쇠로 해시하고, 모델 id 는 비밀이나 경로처럼 보이면 싣지 않는다.
 
 use omk_bridge_conn::device_id::keyed_hash;
 
-/// 이름 하나의 상한(bytes).
+/// 모델 id 의 상한(bytes).
 const NAME_MAX: usize = 128;
 const HIDDEN: &str = "[REDACTED]";
+/// 이 PC 의 파일인 모델 — 해시도 싣지 않는다. PC 마다 달라 서버가 쓸 곳이 없다.
+const LOCAL: &str = "local";
 /// 이만큼 이어진 영숫자에 글자와 숫자가 섞여 있으면 꼴을 모르는 열쇠로 본다.
 const RUN_MAX: usize = 32;
-/// 열쇠의 앞머리(소문자) — 서버의 가림 규칙(`utils/redact.ts`)이 아는 것과 널리 쓰는 것.
+/// 널리 쓰는 열쇠의 앞머리(소문자).
 const KEY_HEADS: [&str; 22] = [
     "omk_live_",
     "omk_test_",
@@ -60,10 +62,22 @@ fn long_run(text: &str) -> bool {
     })
 }
 
-/// 이 PC 의 경로인가 — `Qwen/Qwen3` 같은 모델 이름의 `/` 는 경로가 아니다.
+/// 이 PC 의 경로인가 — `Qwen/Qwen3` 같은 모델 이름의 `/` 는 경로가 아니다. `d:/m` 이나 `제공자:/m` 처럼 `:` 뒤에서 시작하기도 한다.
 fn local_path(text: &str) -> bool {
-    let drive = matches!(text.as_bytes(), [d, b':', b'/', ..] if d.is_ascii_alphabetic());
-    text.starts_with(['/', '~']) || text.contains('\\') || drive
+    let starts = |part: &str| part.starts_with(['/', '~', '.']);
+    !text.contains("://") && (text.contains('\\') || text.split(':').any(starts))
+}
+
+/// 서버에 알릴 모델 id — 증거와 지침 요청이 같은 것을 쓴다.
+pub fn model_name(id: &str) -> String {
+    let id: String = id.chars().filter(|c| !c.is_control()).collect();
+    if local_path(&id) {
+        LOCAL.to_owned()
+    } else if known_secret(&id) || long_run(&id) {
+        HIDDEN.to_owned()
+    } else {
+        id[..id.floor_char_boundary(NAME_MAX)].to_owned()
+    }
 }
 
 /// 가리는 법 한 벌. 열쇠를 담으므로 Debug 를 두지 않는다.
@@ -81,27 +95,14 @@ impl Mask {
     pub fn id(&self, kind: &str, value: &str) -> String {
         keyed_hash(&self.key, &format!("{kind}\0{value}"))
     }
-
-    /// 그대로 실어도 되는 이름(모델 id)만 그대로 둔다.
-    pub(crate) fn name(&self, text: &str) -> String {
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
-        if known_secret(&text) || long_run(&text) {
-            HIDDEN.to_owned()
-        } else if local_path(&text) {
-            format!("path:{}", self.id("path", &text))
-        } else {
-            text[..text.floor_char_boundary(NAME_MAX)].to_owned()
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{HIDDEN, Mask};
+    use super::{HIDDEN, LOCAL, Mask, model_name};
 
     #[test]
-    fn names_pass_and_secrets_and_paths_do_not() {
-        let m = Mask::new("k".into());
+    fn model_names_pass_and_secrets_and_paths_do_not() {
         for ok in [
             "Qwen/Qwen3-32B-Instruct",
             "hasa:big-model-2026-01-01-thinking-high",
@@ -109,7 +110,7 @@ mod tests {
             "task-12345678",
             "model@20260101",
         ] {
-            assert_eq!(m.name(ok), ok);
+            assert_eq!(model_name(ok), ok);
         }
         for bad in [
             "omk_live_SYNTHETIC",
@@ -124,14 +125,21 @@ mod tests {
             "db://u:p@localhost",
             "m-0123456789abcdef0123456789abcdef",
         ] {
-            assert_eq!(m.name(bad), HIDDEN, "{bad}");
+            assert_eq!(model_name(bad), HIDDEN, "{bad}");
         }
-        for path in ["/home/someone/m", "~/m", "C:\\Users\\someone", "d:/m"] {
-            let n = m.name(path);
-            assert!(n.starts_with("path:") && !n.contains("someone"), "{n}");
+        for path in [
+            "/home/someone/m",
+            "/home/someone/0123456789abcdef0123456789abcdef",
+            "~/m",
+            "./m",
+            "C:\\Users\\someone",
+            "d:/m",
+            "vllm:/home/someone/m",
+        ] {
+            assert_eq!(model_name(path), LOCAL, "{path}");
         }
-        assert_eq!(m.name("a\u{1b}\nb"), "ab");
-        assert!(m.name(&"가".repeat(100)).len() <= 128);
+        assert_eq!(model_name("a\u{1b}\nb"), "ab");
+        assert!(model_name(&"가".repeat(100)).len() <= 128);
     }
 
     #[test]

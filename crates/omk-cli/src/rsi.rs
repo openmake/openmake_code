@@ -42,7 +42,7 @@ pub(crate) fn status(ctx: &Context, dir: &str) -> Result<u8, Stop> {
     let on = settings.rsi;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let server = config::load(&ctx.dir).map(|c| c.server_url);
-    let kept = evidence::look(&ctx.dir, &folder, server.as_deref());
+    let kept = evidence::look(&ctx.dir, server.as_deref());
     out::say(&match on.record {
         false => "증거 기록: 꺼짐".to_owned(),
         true => format!(
@@ -68,8 +68,7 @@ pub(crate) fn status(ctx: &Context, dir: &str) -> Result<u8, Stop> {
         line.push_str(" — 서버가 지침을 껐습니다");
     }
     out::say(&line);
-    let repo = kept.repo.filter(|_| on.record);
-    let Some(chosen) = cache.chosen(repo.as_deref(), now) else {
+    let Some(chosen) = cache.chosen(now) else {
         out::say("주입 중인 지침이 없습니다.");
         return Ok(0);
     };
@@ -79,7 +78,7 @@ pub(crate) fn status(ctx: &Context, dir: &str) -> Result<u8, Stop> {
         visible::line(&cache.agent),
         visible::line(&cache.model)
     ));
-    let items = cache.usable(repo.as_deref(), now);
+    let items = cache.usable(now);
     for (id, note) in chosen.notes() {
         let until = items.iter().find(|i| i.id == id);
         out::say(&format!(

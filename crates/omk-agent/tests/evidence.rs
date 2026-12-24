@@ -59,8 +59,34 @@ fn short(e: &EvidenceEvent) -> (SignalType, SignalOutcome, &Value) {
     (e.signal_type, e.outcome, what)
 }
 
-/// 원문·경로·이름이 하나도 없다.
+/// 계약 v0.1 이 정한 `detail` 의 필드 — 서버는 다른 것을 버린다.
+const DETAIL: [&str; 16] = [
+    "question",
+    "n",
+    "tool",
+    "program",
+    "target",
+    "reason",
+    "exit_code",
+    "interactive",
+    "during",
+    "http_status",
+    "turns",
+    "tool_calls",
+    "tool_errors",
+    "denied",
+    "seconds",
+    "guidance_ids",
+];
+
+/// 원문·경로·이름이 하나도 없다. 정해진 필드뿐이고, id 는 저마다 다르다.
 fn nothing_leaks(t: &Tmp, all: &[EvidenceEvent]) {
+    for k in all.iter().flat_map(|e| e.detail.keys()) {
+        assert!(DETAIL.contains(&k.as_str()), "{k}");
+    }
+    let ids: std::collections::HashSet<_> = all.iter().map(|e| e.id.as_ref().unwrap()).collect();
+    assert_eq!(ids.len(), all.len());
+    assert!(ids.iter().all(|id| id.len() == 36));
     let text = serde_json::to_string(all).unwrap();
     let root = t.0.to_str().unwrap();
     for never in [
@@ -134,7 +160,7 @@ fn failures_and_refusals_are_told_without_any_text() {
     }
     let nth: Vec<_> = all.iter().map(|e| e.detail["n"].as_u64()).collect();
     assert_eq!(nth, (1..=7).map(Some).collect::<Vec<_>>());
-    assert!(all.iter().all(|e| e.model_id.starts_with("path:")));
+    assert!(all.iter().all(|e| e.model_id == "local"));
     nothing_leaks(&t, &all);
 }
 

@@ -2,13 +2,13 @@
 //! 프롬프트의 자리([`GuidanceSlot`])에 넣는다. 받지 못해도 알리지 않고 물러난다.
 //!
 //! 서버가 끄면(`kill_switch`) 가진 것을 버리고, 도는 중인 질문에서도 다음 모델 호출부터 뺀다. 끄라는 말을 들을 수 없는 동안을 줄이려고 질문마다
-//! 확인하고, 도는 동안에도 1분마다 확인하고, 하루 넘게 확인하지 못한 것은 쓰지 않는다.
+//! 확인하고, 도는 동안에도 1분마다 확인하고, 한 시간 넘게 확인하지 못한 것은 쓰지 않는다.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use omk_agent::{Guidance, GuidanceSlot};
+use omk_agent::{Guidance, GuidanceSlot, model_name};
 use omk_api::rsi::{self, GuidanceItem, SURFACE, ScopeType};
 use omk_api::{ApiClient, ApiError, RequestLimits};
 use serde_json::{Value, json};
@@ -16,21 +16,21 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::task::AbortHandle;
 
-use crate::backoff::{Backoff, DAY, MINUTE};
+use crate::backoff::{Backoff, HOUR, MINUTE};
 use crate::config::Config;
 use crate::out;
-use crate::private_file::{read_text, replace};
+use crate::private_file::{again, read_text, replace};
 
 const FILE: &str = "guidance.json";
 const FILE_MAX: u64 = 512 * 1024;
 /// 이 안에 확인했으면 다시 묻지 않는다(초).
 const FRESH: i64 = MINUTE;
-/// 이만큼 확인하지 못했으면 쓰지 않는다(초).
-const STALE: i64 = DAY;
+/// 이만큼 확인하지 못했으면 쓰지 않는다(초) — 서버에 닿지 않는 동안에는 끄라는 말을 들을 수 없다.
+const STALE: i64 = HOUR;
 /// 질문이 도는 동안 다시 확인하는 간격.
 const WATCH: Duration = Duration::from_secs(MINUTE as u64);
 /// 질문을 시작할 때 기다리는 상한 — 넘으면 가진 것으로 시작하고, 답이 오면 그때 바꾼다.
-const WAIT: Duration = Duration::from_secs(2);
+const WAIT: Duration = Duration::from_millis(300);
 const LIMITS: RequestLimits = RequestLimits {
     timeout: Duration::from_secs(10),
     body_max_bytes: 256 * 1024,
@@ -45,6 +45,7 @@ fn unix_now() -> i64 {
 pub(crate) struct Cache {
     server: String,
     pub(crate) agent: String,
+    /// 서버에 알린 꼴([`model_name`]).
     pub(crate) model: String,
     pub(crate) revision: Option<String>,
     items: Vec<GuidanceItem>,
@@ -133,8 +134,8 @@ impl Cache {
         self.wait = Backoff::default();
     }
 
-    /// 지금 쓸 항목 — 기한이 남았고 대상이 맞는 것. `repo` 는 증거에 적는 작업 폴더의 해시다.
-    pub(crate) fn usable(&self, repo: Option<&str>, now: i64) -> Vec<&GuidanceItem> {
+    /// 지금 쓸 항목 — 기한이 남았고 대상이 맞는 것.
+    pub(crate) fn usable(&self, now: i64) -> Vec<&GuidanceItem> {
         let known = |t| (0..=STALE).contains(&(now - t));
         if self.killed || !self.synced_at.is_some_and(known) {
             return Vec::new();
@@ -146,17 +147,17 @@ impl Cache {
         let mine = |i: &&GuidanceItem| match i.scope.kind {
             ScopeType::Agent => i.scope.id == self.agent,
             ScopeType::Model => i.scope.id == self.model,
-            ScopeType::Repo => repo == Some(i.scope.id.as_str()),
+            // 폴더의 해시는 PC 마다 달라 대상이 될 수 없다(계약 v0.1).
+            ScopeType::Repo => false,
             ScopeType::TaskType => i.scope.id == SURFACE,
         };
         self.items.iter().filter(live).filter(mine).collect()
     }
 
     /// 시스템 프롬프트에 넣을 한 벌.
-    pub(crate) fn chosen(&self, repo: Option<&str>, now: i64) -> Option<Guidance> {
-        let items = self.usable(repo, now);
-        let items = items.iter().map(|i| (i.id.as_str(), i.text.as_str()));
-        Guidance::new(self.revision.as_deref()?, items)
+    pub(crate) fn chosen(&self, now: i64) -> Option<Guidance> {
+        let items = self.usable(now);
+        Guidance::new(items.iter().map(|i| (i.id.as_str(), i.text.as_str())))
     }
 }
 
@@ -172,13 +173,12 @@ impl Drop for Watch {
 pub(crate) struct Advisor {
     dir: PathBuf,
     client: ApiClient,
-    repo: Option<String>,
     slot: GuidanceSlot,
     cache: Mutex<Cache>,
     /// 한 번에 하나만 묻는다.
     asking: tokio::sync::Mutex<()>,
     /// 마지막으로 사용자에게 알린 것.
-    told: Mutex<Option<Arc<Guidance>>>,
+    told: Mutex<Option<Guidance>>,
 }
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -186,12 +186,11 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Advisor {
-    /// `dir` 은 `~/.openmake`, `repo` 는 증거를 쌓을 때만 있다.
-    pub(crate) fn new(dir: &Path, cfg: &Config, repo: Option<String>) -> Result<Advisor, String> {
+    /// `dir` 은 `~/.openmake`.
+    pub(crate) fn new(dir: &Path, cfg: &Config) -> Result<Advisor, String> {
         Ok(Advisor {
             dir: dir.to_owned(),
             client: cfg.client_with(LIMITS)?,
-            repo,
             slot: GuidanceSlot::default(),
             cache: Mutex::new(Cache::load(dir, &cfg.server_url)),
             asking: tokio::sync::Mutex::default(),
@@ -213,7 +212,6 @@ impl Advisor {
             self.slow(unix_now());
         }
         self.apply(unix_now());
-        self.tell();
         let me = Arc::clone(self);
         let watch = tokio::spawn(async move {
             loop {
@@ -228,11 +226,12 @@ impl Advisor {
 
     /// 에이전트나 모델이 바뀌면 앞의 것은 쓰지 않는다.
     fn aim(&self, agent: &str, model: &str) {
+        let model = model_name(model);
         let mut c = held(&self.cache);
         if c.agent != agent || c.model != model {
             *c = Cache {
                 agent: agent.to_owned(),
-                model: model.to_owned(),
+                model,
                 wait: c.wait,
                 ..Cache::empty(&c.server)
             };
@@ -242,8 +241,11 @@ impl Advisor {
     /// 답이 늦다 — 먼저 물러난다고 적는다. 한 번 묻고 끝나는 프로그램은 답을 듣지 못하고 끝나, 적지 않으면 질문마다 기다린다.
     fn slow(&self, now: i64) {
         let mut c = held(&self.cache);
-        c.wait = c.wait.after(&ApiError::Timeout, now);
-        let _ = c.save(&self.dir);
+        // 막 답이 왔으면 둔다.
+        if c.due(now) {
+            c.wait = c.wait.after(&ApiError::Timeout, now);
+            let _ = c.save(&self.dir);
+        }
     }
 
     async fn sync(&self, now: i64) {
@@ -258,7 +260,7 @@ impl Advisor {
             (c.agent.clone(), c.model.clone(), c.revision.clone())
         };
         let got = self.client.guidance(&agent, &model, known.as_deref()).await;
-        {
+        let kept = {
             let mut c = held(&self.cache);
             // 묻는 동안 모델을 바꿨으면 이 답은 쓸 곳이 없다 — 끄라는 말만 듣는다.
             let killed = matches!(&got, Ok(Some(g)) if g.kill_switch);
@@ -266,28 +268,28 @@ impl Advisor {
                 return;
             }
             c.learn(got, now);
-            // 두지 못하면 다음 실행이 다시 받을 뿐이다.
-            let _ = c.save(&self.dir);
-        }
+            c.clone()
+        };
         self.apply(now);
+        // 끝내 두지 못하면 다음 실행이 다시 받을 뿐이다.
+        let _ = again(|| kept.save(&self.dir)).await;
     }
 
     fn apply(&self, now: i64) {
-        let chosen = held(&self.cache).chosen(self.repo.as_deref(), now);
+        let chosen = held(&self.cache).chosen(now);
         self.slot.set(chosen);
     }
 
-    /// 넣는 지침이 바뀌었으면 한 번 알린다.
-    fn tell(&self) {
-        let now = self.slot.get();
+    /// 이 지침을 넣는다 — 앞에 알린 것과 다를 때만 알린다. 답이 늦으면 질문이 도는 중에 들어가기도 한다.
+    pub(crate) fn tell(&self, g: &Guidance) {
         let mut told = held(&self.told);
-        if let Some(g) = now.as_ref().filter(|_| *told != now) {
+        if told.as_ref() != Some(g) {
             out::err(&format!(
                 "서버가 준 지침 {}개를 참고로 넣습니다(보기: openmake-code agent rsi).",
                 g.notes().count()
             ));
+            *told = Some(g.clone());
         }
-        *told = now;
     }
 }
 
