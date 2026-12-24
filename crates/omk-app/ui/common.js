@@ -1,6 +1,5 @@
 // 세 화면이 함께 쓰는 것 — Rust 명령 부르기, 문구, 요소 만들기. 받은 값은 언제나 글자로만 넣는다(textContent). innerHTML 을 쓰지 않는다.
 const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
 
 let table = {};
 let lang = 'ko';

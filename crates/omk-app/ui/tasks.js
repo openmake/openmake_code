@@ -103,6 +103,6 @@ document.addEventListener('keydown', (e) => {
 
 (async () => {
   await localize();
-  await listen('tasks', draw);
+  addEventListener('redraw', draw);
   await draw();
 })();

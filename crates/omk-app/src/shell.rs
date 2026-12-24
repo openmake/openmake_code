@@ -13,8 +13,7 @@ use omk_app_core::menu::Menu;
 use omk_app_core::notice::Notice;
 use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::app::App;
@@ -72,6 +71,13 @@ impl TrayShell {
         let made = b.build()?;
         made.set_focus()?;
         Ok(Some(made))
+    }
+
+    /// 창이 있으면 다시 가져가라고 알린다. Tauri 의 이벤트(`listen`)로 하지 않는다 — 그 등록의 답은 작업 스레드에서 나간다(`commands::handler`).
+    fn redraw(&self, label: &str) {
+        if let Some(w) = self.app.get_webview_window(label) {
+            report(label, w.eval("dispatchEvent(new Event('redraw'))"));
+        }
     }
 
     /// 확인 창을 없애고, 없어질 때까지 기다린다. `destroy` 는 주 스레드에 맡기기만 하므로 그 사이에 다음 물음이 오면 `open` 이 사라지는 창을
@@ -150,7 +156,7 @@ impl Shell for TrayShell {
         println!("dialog made={:?}", made.as_ref().map(Option::is_some));
         match made {
             // `on_screen` 은 화면이 다음 것을 가져갈 때까지 앞 창의 번호다 — 그 사이의 닫기는 앞 창을 닫던 손이라 버려진다.
-            Ok(None) => report("dialog", self.app.emit_to(DIALOG, "dialog", ())),
+            Ok(None) => self.redraw(DIALOG),
             Ok(Some(w)) => {
                 // 화면의 물음에는 이 스레드가 답하므로, 새 화면이 번호를 적는 것은 언제나 이 뒤다.
                 state.on_screen.store(0, Ordering::SeqCst);
@@ -207,9 +213,7 @@ impl Shell for TrayShell {
     }
 
     fn tasks_changed(&self) {
-        if self.app.get_webview_window(TASKS).is_some() {
-            report("tasks", self.app.emit_to(TASKS, "tasks", ()));
-        }
+        self.redraw(TASKS);
     }
 
     fn request_notifications(&self) {
