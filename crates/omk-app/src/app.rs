@@ -35,20 +35,15 @@ pub fn run() -> Result<(), Failure> {
     };
     let strings = Strings::new(Lang::pick(sys_locale::get_locales()));
     let app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(commands::handler(tauri::generate_handler![
             commands::strings,
-            commands::settings_get,
-            commands::settings_save,
             commands::settings_check_server,
             commands::settings_open_api_access,
-            commands::dialog_current,
-            commands::dialog_answer,
-            commands::tasks_view,
             commands::tasks_refresh,
             commands::tasks_select,
             commands::tasks_open_web,
             commands::tasks_open_settings,
-        ])
+        ]))
         .on_menu_event(tray::on_pick)
         .setup(move |app| {
             #[cfg(target_os = "macos")]

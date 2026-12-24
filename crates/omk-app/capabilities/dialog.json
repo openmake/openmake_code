@@ -6,8 +6,6 @@
   "permissions": [
     "allow-strings",
     "allow-dialog-current",
-    "allow-dialog-answer",
-    "core:event:allow-listen",
-    "core:event:allow-unlisten"
+    "allow-dialog-answer"
   ]
 }

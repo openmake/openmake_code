@@ -54,6 +54,6 @@ document.addEventListener('keydown', (e) => {
 
 (async () => {
   await localize();
-  await listen('dialog', draw);
+  addEventListener('redraw', draw);
   await draw();
 })();

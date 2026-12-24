@@ -9,8 +9,6 @@
     "allow-tasks-refresh",
     "allow-tasks-select",
     "allow-tasks-open-web",
-    "allow-tasks-open-settings",
-    "core:event:allow-listen",
-    "core:event:allow-unlisten"
+    "allow-tasks-open-settings"
   ]
 }

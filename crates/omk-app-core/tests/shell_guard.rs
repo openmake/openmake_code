@@ -19,6 +19,13 @@ fn json(p: &str) -> Value {
     serde_json::from_str(&read(p)).unwrap()
 }
 
+/// 주석을 뺀 Rust 코드.
+fn code(p: &str) -> String {
+    let text = read(p);
+    let lines = text.lines().filter(|l| !l.trim_start().starts_with("//"));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// 표가 바뀌면 PR 에서 눈에 띄게 여기 글자로 둔다.
 const OPEN: [(&str, &[&str]); 3] = [
     (
@@ -27,8 +34,6 @@ const OPEN: [(&str, &[&str]); 3] = [
             "allow-dialog-answer",
             "allow-dialog-current",
             "allow-strings",
-            "core:event:allow-listen",
-            "core:event:allow-unlisten",
         ],
     ),
     (
@@ -50,8 +55,6 @@ const OPEN: [(&str, &[&str]); 3] = [
             "allow-tasks-refresh",
             "allow-tasks-select",
             "allow-tasks-view",
-            "core:event:allow-listen",
-            "core:event:allow-unlisten",
         ],
     ),
 ];
@@ -91,15 +94,39 @@ fn every_window_opens_only_its_own_commands() {
         .map(|c| c.replace('_', "-"))
         .collect();
     assert_eq!(made, open.iter().map(|c| (*c).to_owned()).collect());
-    let handlers: BTreeSet<String> = read("crates/omk-app/src/commands.rs")
-        .split("#[tauri::command]")
-        .skip(1)
-        .map(|s| {
-            let name = s.split("fn ").nth(1).unwrap().split('(').next().unwrap();
-            name.replace('_', "-")
-        })
-        .collect();
+    let code = code("crates/omk-app/src/commands.rs");
+    let now = code.split("#[tauri::command]").skip(1).map(|s| {
+        let name = s.split("fn ").nth(1).unwrap().split('(').next();
+        name.unwrap()
+    });
+    let waiting = code.lines().filter_map(|l| {
+        let (name, to) = l.trim().strip_prefix('"')?.split_once("\" => ")?;
+        assert_eq!(to, format!("reply(invoke, {name}),"));
+        Some(name)
+    });
+    let handlers = now.chain(waiting).map(|n| n.replace('_', "-")).collect();
     assert_eq!(made, handlers);
+}
+
+/// 화면에 가는 답은 모두 주 스레드에서 나간다(까닭은 `commands::handler`). Tauri 의 async 명령과 이벤트 등록(`listen`)은 작업 스레드에서 답하므로 쓰지
+/// 않는다. 어긴 앱은 창이 닫히는 순간 아주 드물게 죽을 뿐이라 연기 시험으로는 잡히지 않는다.
+#[test]
+fn no_answer_to_a_page_leaves_from_a_worker_thread() {
+    let code = code("crates/omk-app/src/commands.rs");
+    for c in code.split("#[tauri::command").skip(1) {
+        let head = c.split("fn ").next().unwrap();
+        assert!(head.starts_with(']') && !head.contains("async"), "{head}");
+    }
+    assert!(code.contains("run_on_main_thread(move || resolver.respond("));
+    for dir in ["src", "ui"] {
+        for e in std::fs::read_dir(root().join("crates/omk-app").join(dir)).unwrap() {
+            let p = e.unwrap().path();
+            let text = std::fs::read_to_string(&p).unwrap();
+            for bad in ["respond_async", "Emitter", "__TAURI__.event", "plugin:"] {
+                assert!(!text.contains(bad), "{}: {bad}", p.display());
+            }
+        }
+    }
 }
 
 #[test]
