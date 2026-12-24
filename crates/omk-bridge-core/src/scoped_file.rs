@@ -727,5 +727,7 @@ pub(crate) mod windows_tests {
         assert_eq!(l.text("root\\old\\a.txt"), "new");
         let err = l.write("old\\a.txt\\x", &|_| {}).unwrap_err();
         assert!(err.starts_with("EEXIST: "), "{err}");
+        let err = l.write("old\\a.txt\\x\\y", &|_| {}).unwrap_err();
+        assert!(err.starts_with("ENOTDIR: "), "{err}");
     }
 }
