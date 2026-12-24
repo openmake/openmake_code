@@ -72,6 +72,255 @@
           "required": false
         }
       ]
+    },
+    {
+      "operation": "SendEvidence",
+      "method": "post",
+      "path": "/api/rsi/evidence",
+      "headers": [],
+      "request": [
+        {
+          "path": "client",
+          "required": true
+        },
+        {
+          "path": "client_version",
+          "required": true
+        },
+        {
+          "path": "events",
+          "required": true
+        },
+        {
+          "path": "events[]",
+          "required": true
+        },
+        {
+          "path": "events[].ts",
+          "required": true
+        },
+        {
+          "path": "events[].signal_type",
+          "required": true
+        },
+        {
+          "path": "events[].outcome",
+          "required": true
+        },
+        {
+          "path": "events[].surface",
+          "required": true
+        },
+        {
+          "path": "events[].scope",
+          "required": true
+        },
+        {
+          "path": "events[].scope.type",
+          "required": true
+        },
+        {
+          "path": "events[].scope.id",
+          "required": true
+        },
+        {
+          "path": "events[].model_id",
+          "required": true
+        },
+        {
+          "path": "events[].task_ref",
+          "required": true
+        },
+        {
+          "path": "events[].detail",
+          "required": true
+        },
+        {
+          "path": "events[].detail.question",
+          "required": true
+        },
+        {
+          "path": "events[].detail.n",
+          "required": true
+        },
+        {
+          "path": "events[].id",
+          "required": false
+        },
+        {
+          "path": "events[].agent_id",
+          "required": false
+        },
+        {
+          "path": "events[].detail.tool",
+          "required": false
+        },
+        {
+          "path": "events[].detail.program",
+          "required": false
+        },
+        {
+          "path": "events[].detail.target",
+          "required": false
+        },
+        {
+          "path": "events[].detail.reason",
+          "required": false
+        },
+        {
+          "path": "events[].detail.exit_code",
+          "required": false
+        },
+        {
+          "path": "events[].detail.interactive",
+          "required": false
+        },
+        {
+          "path": "events[].detail.during",
+          "required": false
+        },
+        {
+          "path": "events[].detail.http_status",
+          "required": false
+        },
+        {
+          "path": "events[].detail.turns",
+          "required": false
+        },
+        {
+          "path": "events[].detail.tool_calls",
+          "required": false
+        },
+        {
+          "path": "events[].detail.tool_errors",
+          "required": false
+        },
+        {
+          "path": "events[].detail.denied",
+          "required": false
+        },
+        {
+          "path": "events[].detail.seconds",
+          "required": false
+        },
+        {
+          "path": "events[].detail.guidance_ids",
+          "required": false
+        },
+        {
+          "path": "events[].detail.guidance_ids[]",
+          "required": false
+        }
+      ],
+      "responseStatuses": [
+        "202"
+      ],
+      "response": [
+        {
+          "path": "success",
+          "required": true
+        },
+        {
+          "path": "data",
+          "required": true
+        },
+        {
+          "path": "data.accepted",
+          "required": true
+        },
+        {
+          "path": "data.dropped",
+          "required": true
+        }
+      ]
+    },
+    {
+      "operation": "GetGuidance",
+      "method": "get",
+      "path": "/api/rsi/guidance",
+      "headers": [
+        "If-None-Match"
+      ],
+      "query": [
+        {
+          "path": "client",
+          "required": true
+        },
+        {
+          "path": "surface",
+          "required": true
+        },
+        {
+          "path": "agent",
+          "required": true
+        },
+        {
+          "path": "model",
+          "required": true
+        }
+      ],
+      "request": [],
+      "responseStatuses": [
+        "200"
+      ],
+      "response": [
+        {
+          "path": "success",
+          "required": true
+        },
+        {
+          "path": "data",
+          "required": true
+        },
+        {
+          "path": "data.revision",
+          "required": true
+        },
+        {
+          "path": "data.kill_switch",
+          "required": true
+        },
+        {
+          "path": "data.items",
+          "required": true
+        },
+        {
+          "path": "data.items[]",
+          "required": true
+        },
+        {
+          "path": "data.items[].id",
+          "required": true
+        },
+        {
+          "path": "data.items[].kind",
+          "required": true
+        },
+        {
+          "path": "data.items[].scope",
+          "required": true
+        },
+        {
+          "path": "data.items[].scope.type",
+          "required": true
+        },
+        {
+          "path": "data.items[].scope.id",
+          "required": true
+        },
+        {
+          "path": "data.items[].text",
+          "required": true
+        },
+        {
+          "path": "data.items[].expires_at",
+          "required": true
+        },
+        {
+          "path": "data.items[].stage",
+          "required": true
+        }
+      ]
     }
   ],
   "failure": {

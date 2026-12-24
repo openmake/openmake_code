@@ -28,6 +28,8 @@ Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·m
 - **상주 앱**: [crates/omk-app/README.md](crates/omk-app/README.md) — macOS·Windows 한 벌(Tauri 2). 옛 앱(openmake_llm 의 `apps/desktop-native`·`apps/desktop-windows`)과
   같은 기능·같은 저장 자리다.
 - **설치**: 앱은 서버의 다운로드 화면에서 받는다. 터미널 CLI 는 [crates/omk-cli/README.md](crates/omk-cli/README.md) "설치".
+- **자기개선(RSI)**: 터미널 CLI 의 `agent` 는 실패 신호를 서버에 올리고 서버가 만든 지침을 받을 수 있다. **기본은 모두 꺼짐이다.** 켜고 끄는 법, 서버로 가는 것과 가지 않는 것은
+  [crates/omk-cli/README.md](crates/omk-cli/README.md) "증거 기록과 서버 지침(RSI)".
 
 ## 릴리스와 게시
 

@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use crate::context::{self, Context, Stop};
 use crate::guidance::Cache;
 use crate::sessions::stamp;
-use crate::upload::State;
+use crate::upload::{Rest, State};
 use crate::{agent_config, config, evidence, out, text};
 
 /// 보일 지침 글의 길이.
@@ -22,6 +22,12 @@ fn uploads(waiting: usize, s: State, now: i64) -> String {
         "켜짐 — 대기 {waiting}건, 마지막으로 올린 때 {}",
         when(s.sent_at)
     );
+    if let (Some(_), Some((_, until))) = (s.rest(now), s.rest) {
+        line.push_str(&format!(
+            ", 서버가 받지 않아 쉬는 중(서버가 모으지 않거나 계정에서 수집을 껐습니다. {} 이후 다시 확인)",
+            when(Some(until))
+        ));
+    }
     if s.wait.fails > 0 && s.wait.next_at > now {
         line.push_str(&format!(
             ", 실패 {}번(다음 시도 {} 이후)",
@@ -43,14 +49,20 @@ pub(crate) fn status(ctx: &Context, dir: &str) -> Result<u8, Stop> {
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let server = config::load(&ctx.dir).map(|c| c.server_url);
     let kept = evidence::look(&ctx.dir, server.as_deref());
+    let (waiting, state) = kept.upload.unwrap_or_default();
+    let out_of_it = on.upload && state.rest(now) == Some(Rest::OptedOut);
     out::say(&match on.record {
         false => "증거 기록: 꺼짐".to_owned(),
         true => format!(
-            "증거 기록: 켜짐 — 오늘 {}건(~/.openmake/evidence)",
-            kept.today
+            "증거 기록: 켜짐 — 오늘 {}건(~/.openmake/evidence){}",
+            kept.today,
+            if out_of_it {
+                ", 계정에서 수집을 꺼 두어 쌓지 않는 중"
+            } else {
+                ""
+            }
         ),
     });
-    let (waiting, state) = kept.upload.unwrap_or_default();
     out::say(&match on.upload {
         false => "증거 올리기: 꺼짐".to_owned(),
         true => format!("증거 올리기: {}", uploads(waiting, state, now)),

@@ -27,6 +27,9 @@ fn exception_mut<'a>(exc: &'a mut Value, op: &str) -> &'a mut Value {
 }
 
 const CREATE: &str = "/paths/~1api~1agent-tasks/post";
+const EVENT: &str = "/paths/~1api~1rsi~1evidence/post/requestBody/content/application~1json/schema/properties/events/items";
+const RECEIPT: &str = "/paths/~1api~1rsi~1evidence/post/responses/202/content/application~1json/schema/properties/data/properties";
+const GUIDANCE: &str = "/paths/~1api~1rsi~1guidance/get";
 
 #[test]
 fn repository_contract_matches() {
@@ -184,6 +187,107 @@ fn newly_documented_exception_must_be_promoted() {
     let (mut api, fields, exc) = base();
     api["paths"]["/api/local-bridge/folders"] = json!({"get": {"responses": {}}});
     fails_with(check_all(&api, &fields, &exc), "ListFolders: 문서화됨");
+
+    let name = json!({"type": "string"});
+    for (at, key, schema) in [
+        (
+            "detail",
+            "guidance_dropped_ids",
+            json!({"type": "array", "items": name}),
+        ),
+        ("detail", "guidance_revision", name.clone()),
+    ] {
+        let (mut api, fields, exc) = base();
+        let to = format!("{EVENT}/properties/{at}/properties");
+        api.pointer_mut(&to).unwrap()[key] = schema;
+        fails_with(
+            check_all(&api, &fields, &exc),
+            &format!("{at}.{key}: 문서화됨"),
+        );
+    }
+    let (mut api, fields, exc) = base();
+    api.pointer_mut(RECEIPT).unwrap()["collecting"] = json!({"type": "boolean"});
+    fails_with(check_all(&api, &fields, &exc), "data.collecting: 문서화됨");
+}
+
+/// 보내는 값은 글자의 모양과 상한까지 본다.
+#[test]
+fn sent_values_outside_the_document_fail() {
+    let detail = format!("{EVENT}/properties/detail/properties");
+    for (at, to, needle) in [
+        (
+            format!("{EVENT}/properties/agent_id/enum"),
+            json!(["plan", null]),
+            "events[].agent_id: enum",
+        ),
+        (
+            format!("{detail}/tool/pattern"),
+            json!("^[0-9]+$"),
+            "detail.tool: 글의 모양",
+        ),
+        (
+            format!("{EVENT}/properties/model_id/maxLength"),
+            json!(2),
+            "model_id: 글의 모양",
+        ),
+        (
+            format!("{detail}/turns/minimum"),
+            json!(2),
+            "turns: 범위 밖",
+        ),
+        (
+            format!("{detail}/guidance_ids/maxItems"),
+            json!(0),
+            "guidance_ids: 배열",
+        ),
+        (
+            format!("{EVENT}/properties/ts/format"),
+            json!("uuid"),
+            "events[].ts: 글의 모양",
+        ),
+        (
+            format!("{detail}/seconds/multipleOf"),
+            json!(1),
+            "지원하지 않는 규칙",
+        ),
+        (
+            format!("{EVENT}/required"),
+            json!(["user"]),
+            "필수 user 가 없다",
+        ),
+        (
+            format!("{GUIDANCE}/parameters/3/schema/maxLength"),
+            json!(2),
+            "model: 글의 모양",
+        ),
+        (
+            format!("{GUIDANCE}/parameters/1/schema/enum"),
+            json!(["chat"]),
+            "surface: enum",
+        ),
+        (
+            format!("{GUIDANCE}/parameters/2/name"),
+            json!("agent_id"),
+            "query agent 문서 없음",
+        ),
+    ] {
+        let (mut api, fields, exc) = base();
+        let (parent, key) = at.rsplit_once('/').unwrap();
+        api.pointer_mut(parent).unwrap()[key] = to;
+        fails_with(check_all(&api, &fields, &exc), needle);
+    }
+
+    let (mut api, fields, exc) = base();
+    let props = api.pointer_mut(&detail).unwrap().as_object_mut().unwrap();
+    props.remove("program").unwrap();
+    fails_with(check_all(&api, &fields, &exc), "program: 문서에 없는 필드");
+
+    let (mut api, fields, exc) = base();
+    let params = api.pointer_mut(&format!("{GUIDANCE}/parameters")).unwrap();
+    let new =
+        json!({"name": "region", "in": "query", "required": true, "schema": {"type": "string"}});
+    params.as_array_mut().unwrap().push(new);
+    fails_with(check_all(&api, &fields, &exc), "\"region\" 를 항상 보내지");
 }
 
 #[test]

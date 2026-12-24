@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use crate::endpoints::{Operation, Prepared};
 use crate::submission::CreateSubmission;
 use crate::types::*;
-use crate::{approvals, bridge, client, shares};
+use crate::{approvals, bridge, client, rsi, shares};
 
 /// 직렬화 → 역직렬화 → 재직렬화가 같아야 한다(테스트 Serialize 의 wire 이름 = Deserialize wire 이름).
 fn rt<T: Serialize + DeserializeOwned>(v: &T) -> Value {
@@ -100,10 +100,55 @@ fn doc() -> ShareDocument {
     }
 }
 
+/// 실을 수 있는 필드를 모두 채운 것. 실제로 만드는 값은 `omk-agent` 의 시험이 같은 계약에 대 본다.
+fn evidence() -> rsi::EvidenceEvent {
+    let detail = json!({
+        "question": 1, "n": 1, "tool": "exec", "program": "cargo", "target": "0123456789abcdef",
+        "reason": "exit_code", "exit_code": -1, "interactive": true, "during": "model",
+        "http_status": 500, "turns": 1, "tool_calls": 1, "tool_errors": 1, "denied": 0,
+        "seconds": 1, "guidance_ids": ["1"], "guidance_dropped_ids": ["2"], "guidance_revision": "r",
+    });
+    rsi::EvidenceEvent {
+        id: Some(s("00000000-0000-4000-8000-000000000000")),
+        ts: s("2026-01-01T00:00:00Z"),
+        signal_type: rsi::SignalType::ToolError,
+        outcome: rsi::SignalOutcome::Failure,
+        surface: rsi::Surface::CodeAgent,
+        scope: rsi::Scope {
+            kind: rsi::ScopeType::Repo,
+            id: s("0123456789abcdef"),
+        },
+        agent_id: Some(s("build")),
+        model_id: s("local"),
+        task_ref: s("0123456789abcdef"),
+        detail: detail.as_object().cloned().unwrap_or_default(),
+    }
+}
+
 /// operation 응답의 data — 새 Operation 을 더하면 이 match 가 컴파일 오류를 낸다.
 pub(super) fn response_data(op: Operation) -> Value {
     use Operation::*;
     match op {
+        SendEvidence => rt(&rsi::EvidenceReceipt {
+            accepted: 1,
+            dropped: 1,
+            collecting: Some(true),
+        }),
+        GetGuidance => rt(&rsi::RawGuidance {
+            revision: s("r"),
+            kill_switch: false,
+            items: vec![rt(&rsi::GuidanceItem {
+                id: s("1"),
+                kind: rsi::GuidanceKind::ToolGuide,
+                scope: rsi::Scope {
+                    kind: rsi::ScopeType::Agent,
+                    id: s("build"),
+                },
+                text: s("t"),
+                expires_at: s("2026-01-01T00:00:00Z"),
+                stage: rsi::Stage::Canary,
+            })],
+        }),
         CreateTask => rt(&CreateResult {
             task: task(),
             deduplicated: true,
@@ -253,5 +298,7 @@ pub(super) fn requests(sub: &CreateSubmission) -> Vec<Prepared> {
         shares::req_unshare("t"),
         bridge::req_bridge_status(),
         bridge::req_list_folders(Some("d"), Some("p")),
+        rsi::req_send_evidence(env!("CARGO_PKG_VERSION"), &[evidence()]),
+        rsi::req_get_guidance("build", "local"),
     ]
 }

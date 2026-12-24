@@ -13,7 +13,6 @@ use omk_api::rsi::{
 use omk_bridge_conn::device_id::uuid_v4;
 use serde_json::{Map, Value, json};
 
-use crate::agents::Subagent;
 use crate::chat::ToolCall;
 use crate::mask::{Mask, model_name};
 use crate::run::{AgentError, AgentOptions, Event, Outcome};
@@ -27,6 +26,8 @@ pub type EvidenceSink = Box<dyn FnMut(&EvidenceEvent) + Send>;
 const TOOL_EVENTS_MAX: usize = 32;
 /// 이벤트에 적는 지침 id 의 수 — 도는 동안 지침이 바뀌면 한 벌보다 많을 수 있다.
 const GUIDED_MAX: usize = 16;
+/// 이벤트에 적는, 싣지 못한 지침 id 의 수.
+const DROPPED_MAX: usize = 8;
 /// 이름을 그대로 싣는 명령 — 나머지는 `other` 다.
 const PROGRAMS: [&str; 32] = [
     "bun", "bundle", "cargo", "cat", "cmake", "deno", "docker", "dotnet", "find", "git", "go",
@@ -62,7 +63,18 @@ pub struct Asked<'a> {
     running: Option<String>,
     /// 이 질문에서 넣은 서버 지침의 id.
     guided: Vec<String>,
+    /// 받았지만 상한을 넘어 넣지 못한 지침의 id.
+    dropped: Vec<String>,
+    /// 마지막으로 넣은 지침이 온 목록의 판.
+    revision: Option<String>,
     ended: bool,
+}
+
+/// 처음 보는 id 를 더한다 — `max` 개까지.
+fn note(ids: &mut Vec<String>, id: &str, max: usize) {
+    if ids.len() < max && !ids.iter().any(|i| i == id) {
+        ids.push(id.to_owned());
+    }
 }
 
 /// 명령이 부르는 프로그램 — `cd` 와 앞에 붙은 환경 변수는 건너뛴다.
@@ -131,6 +143,8 @@ impl Evidence {
             denied: 0,
             running: None,
             guided: Vec::new(),
+            dropped: Vec::new(),
+            revision: None,
             ended: false,
         }
     }
@@ -153,29 +167,25 @@ impl Asked<'_> {
         match e {
             Event::TurnEnd => self.turns += 1,
             Event::Guided(g) => {
-                let ids = &mut self.guided;
                 for (id, _) in g.notes() {
-                    if ids.len() < GUIDED_MAX && !ids.iter().any(|i| i == id) {
-                        ids.push(id.to_owned());
-                    }
+                    note(&mut self.guided, id, GUIDED_MAX);
                 }
+                for id in g.dropped() {
+                    note(&mut self.dropped, id, DROPPED_MAX);
+                }
+                self.revision = g.revision().map(str::to_owned);
             }
             Event::ToolStart(c) => self.running = Some(self.to.tool(&c.name)),
             Event::ToolEnd(c, r) => {
                 self.running = None;
-                let agent = self.opts.access.agent_id().to_owned();
-                self.tool_end(agent, &self.opts.model, c, r);
+                let agent = self.opts.access.agent_id();
+                self.tool_end(Some(agent), &self.opts.model, c, r);
             }
             Event::Task(name, Event::ToolEnd(c, r)) => {
                 let kind = self.opts.subagents.iter().find(|s| s.name == *name);
                 let model = kind.and_then(|s| s.model.as_ref());
-                let known = Subagent::defaults().iter().any(|s| s.name == *name);
-                let agent = if known {
-                    (*name).to_owned()
-                } else {
-                    format!("custom:{}", self.to.mask.id("agent", name))
-                };
-                self.tool_end(agent, model.unwrap_or(&self.opts.model), c, r);
+                // 계약의 에이전트 id 는 주 에이전트의 것뿐이다. 하위 에이전트에는 지침도 넣지 않는다.
+                self.tool_end(None, model.unwrap_or(&self.opts.model), c, r);
             }
             _ => {}
         }
@@ -218,7 +228,7 @@ impl Asked<'_> {
         d
     }
 
-    fn tool_end(&mut self, agent: String, model: &str, c: &ToolCall, r: &ToolResult) {
+    fn tool_end(&mut self, agent: Option<&str>, model: &str, c: &ToolCall, r: &ToolResult) {
         self.calls += 1;
         let Some(cause) = r.cause else { return };
         let denied = cause == Cause::Denied;
@@ -259,15 +269,15 @@ impl Asked<'_> {
     }
 
     fn emit_main(&mut self, signal: SignalType, outcome: SignalOutcome, d: Map<String, Value>) {
-        let agent = self.opts.access.agent_id().to_owned();
-        self.emit(signal, outcome, agent, &self.opts.model, d);
+        let agent = self.opts.access.agent_id();
+        self.emit(signal, outcome, Some(agent), &self.opts.model, d);
     }
 
     fn emit(
         &mut self,
         signal_type: SignalType,
         outcome: SignalOutcome,
-        agent_id: String,
+        agent_id: Option<&str>,
         model: &str,
         mut detail: Map<String, Value>,
     ) {
@@ -276,8 +286,16 @@ impl Asked<'_> {
         let place = [("question", self.question), ("n", self.made)];
         let place = place.map(|(k, v)| (k.to_owned(), Value::from(v)));
         detail.extend(place.clone());
-        if !self.guided.is_empty() {
-            detail.insert("guidance_ids".to_owned(), self.guided.clone().into());
+        for (k, ids) in [
+            ("guidance_ids", &self.guided),
+            ("guidance_dropped_ids", &self.dropped),
+        ] {
+            if !ids.is_empty() {
+                detail.insert(k.to_owned(), ids.clone().into());
+            }
+        }
+        if let Some(r) = &self.revision {
+            detail.insert("guidance_revision".to_owned(), r.clone().into());
         }
         if serde_json::to_string(&detail).map_or(usize::MAX, |s| s.len()) > DETAIL_MAX_BYTES {
             detail = place.into_iter().collect();
@@ -292,7 +310,7 @@ impl Asked<'_> {
                 kind: ScopeType::Repo,
                 id: self.to.repo.clone(),
             },
-            agent_id,
+            agent_id: agent_id.map(str::to_owned),
             model_id: model_name(model),
             task_ref: self.task_ref.clone(),
             detail,

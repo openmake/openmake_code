@@ -59,31 +59,9 @@ fn short(e: &EvidenceEvent) -> (SignalType, SignalOutcome, &Value) {
     (e.signal_type, e.outcome, what)
 }
 
-/// 계약 v0.1 이 정한 `detail` 의 필드 — 서버는 다른 것을 버린다.
-const DETAIL: [&str; 16] = [
-    "question",
-    "n",
-    "tool",
-    "program",
-    "target",
-    "reason",
-    "exit_code",
-    "interactive",
-    "during",
-    "http_status",
-    "turns",
-    "tool_calls",
-    "tool_errors",
-    "denied",
-    "seconds",
-    "guidance_ids",
-];
-
 /// 원문·경로·이름이 하나도 없다. 정해진 필드뿐이고, id 는 저마다 다르다.
 fn nothing_leaks(t: &Tmp, all: &[EvidenceEvent]) {
-    for k in all.iter().flat_map(|e| e.detail.keys()) {
-        assert!(DETAIL.contains(&k.as_str()), "{k}");
-    }
+    keeps_the_contract(all);
     let ids: std::collections::HashSet<_> = all.iter().map(|e| e.id.as_ref().unwrap()).collect();
     assert_eq!(ids.len(), all.len());
     assert!(ids.iter().all(|id| id.len() == 36));
@@ -259,7 +237,7 @@ fn a_dropped_question_was_interrupted() {
 }
 
 #[test]
-fn subagents_are_named_and_events_are_limited() {
+fn subagents_are_told_apart_and_events_are_limited() {
     let t = folder();
     let miss = |i: usize| call(&i.to_string(), "read", json!({"path": format!("없음{i}")}));
     let many = |from: usize| asks(&(from..from + 8).map(miss).collect::<Vec<_>>());
@@ -288,8 +266,9 @@ fn subagents_are_named_and_events_are_limited() {
     // 도구 실패 서른둘과 끝 하나 — 합계에는 모두 들어간다.
     assert_eq!(all.len(), 33);
     assert_eq!(all[32].detail["tool_errors"], 40);
-    assert!(all[0].agent_id.starts_with("custom:") && all[0].model_id == "other");
-    assert_eq!((&*all[8].agent_id, &*all[8].model_id), ("build", "m"));
+    let who = |i: usize| (all[i].agent_id.as_deref(), all[i].model_id.as_str());
+    assert_eq!((who(0), who(8)), ((None, "other"), (Some("build"), "m")));
+    keeps_the_contract(&all);
     for e in &all {
         assert!(serde_json::to_string(&e.detail).unwrap().len() <= DETAIL_MAX_BYTES);
     }

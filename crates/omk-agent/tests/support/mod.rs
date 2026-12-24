@@ -3,6 +3,8 @@
 
 #[cfg(unix)]
 pub mod mcp;
+#[path = "../../../omk-api/src/contract_tests/strict.rs"]
+mod strict;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -14,9 +16,11 @@ use omk_agent::{
     AgentError, AgentOptions, ChangeAnswer, ChangePolicy, ChatClient, Conversation, Event, Outcome,
     Tools, run,
 };
+use omk_api::rsi::{EvidenceEvent, ScopeType};
 use omk_api::{ApiKey, OpenAiClient, RequestLimits};
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::{ConfirmAnswer, ExecHost};
+use omk_bridge_core::js_regex;
 use omk_bridge_core::platform::Platform;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -290,4 +294,36 @@ pub fn go(
 ) -> (Result<Outcome, AgentError>, String, Vec<(String, Value)>) {
     let t = folder();
     block(async { go_with(&tools(&t).await, replies, max_steps, stream).await })
+}
+
+/// 실제로 만든 증거가 서버의 계약(`contracts/openapi.v1.json`)에 맞는가 — 값의 모양까지 본다.
+pub fn keeps_the_contract(all: &[EvidenceEvent]) {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../contracts/openapi.v1.json"
+    );
+    let api: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let event = api
+        .pointer("/paths/~1api~1rsi~1evidence/post/requestBody/content/application~1json/schema/properties/events/items")
+        .unwrap();
+    // 서버가 자기 증거에는 적지만 클라이언트 증거의 문서에는 아직 없다. 모르는 필드는 서버가 버린다.
+    let except =
+        ["guidance_dropped_ids", "guidance_revision"].map(|k| format!("events[].detail.{k}"));
+    let strict = strict::Strict {
+        api: &api,
+        matches: |pattern, text| {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            js_regex::compile(pattern, false)
+                .unwrap()
+                .test_units(&units)
+        },
+        except: &except,
+    };
+    for e in all {
+        let v = serde_json::to_value(e).unwrap();
+        strict.check(event, &v, "events[]").unwrap();
+        // 문서의 설명에만 있는 규칙 — 폴더는 해시로만 받는다.
+        assert_eq!(e.scope.kind, ScopeType::Repo);
+        assert!((strict.matches)("^[0-9a-f]{16,64}$", &e.scope.id));
+    }
 }

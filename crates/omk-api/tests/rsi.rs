@@ -1,4 +1,4 @@
-//! RSI 계약 초안 v0 — 무엇을 보내고 무엇을 받아들이는가.
+//! RSI — 무엇을 보내고 무엇을 받아들이는가. 형식은 계약 시험(`src/contract_tests`)이 문서와 대조한다.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
@@ -23,8 +23,14 @@ fn event() -> (Value, EvidenceEvent) {
 fn evidence_is_sent_as_the_contract_says() {
     run(async {
         let m = Mock::start(vec![
-            reply(202, r#"{"accepted":2,"dropped":0}"#),
-            reply(202, r#"{"success":true,"data":{"accepted":0,"dropped":1}}"#),
+            reply(
+                202,
+                r#"{"success":true,"data":{"accepted":2,"dropped":0},"meta":{}}"#,
+            ),
+            reply(
+                202,
+                r#"{"success":true,"data":{"accepted":0,"dropped":1,"collecting":false,"new":{}}}"#,
+            ),
         ])
         .await;
         let c = client(&format!("{}/base/", m.base));
@@ -34,7 +40,8 @@ fn evidence_is_sent_as_the_contract_says() {
             r.unwrap(),
             EvidenceReceipt {
                 accepted: 2,
-                dropped: 0
+                dropped: 0,
+                collecting: None
             }
         );
         let q = m.last();
@@ -47,8 +54,9 @@ fn evidence_is_sent_as_the_contract_says() {
             q.json(),
             json!({"client": "omk-code", "client_version": "1.2.3", "events": [v, v]})
         );
-        // 다른 경로처럼 싸 와도 읽는다. 꺼진 서버의 0 은 오류가 아니다.
-        assert_eq!(c.send_evidence("1", &[e]).await.unwrap().accepted, 0);
+        // 모으지 않는 서버의 0 은 오류가 아니다. 새로 생긴 필드는 있으면 읽고, 모르는 것은 지나간다.
+        let r = c.send_evidence("1", &[e]).await.unwrap();
+        assert_eq!((r.accepted, r.collecting), (0, Some(false)));
     });
 }
 
@@ -62,6 +70,8 @@ fn refusals_keep_their_status_and_nothing_is_sent_beyond_the_limit() {
                 r#"{"success":false,"error":{"code":"X","message":"y"}}"#,
             ),
             reply(202, "<html>"),
+            // 봉투 없이 온 것은 이 서버의 답이 아니다.
+            reply(202, r#"{"accepted":1,"dropped":0}"#),
         ])
         .await;
         let c = client(&m.base);
@@ -70,13 +80,15 @@ fn refusals_keep_their_status_and_nothing_is_sent_beyond_the_limit() {
             let r = c.send_evidence("1", std::slice::from_ref(&e)).await;
             assert_eq!(r.unwrap_err().status(), Some(status));
         }
-        let r = c.send_evidence("1", std::slice::from_ref(&e)).await;
-        assert!(matches!(r, Err(ApiError::Decode)));
+        for _ in 0..2 {
+            let r = c.send_evidence("1", std::slice::from_ref(&e)).await;
+            assert!(matches!(r, Err(ApiError::Decode)));
+        }
         for n in [0, BATCH_MAX + 1] {
             let r = c.send_evidence("1", &vec![e.clone(); n]).await;
             assert!(matches!(r, Err(ApiError::InvalidInput(_))));
         }
-        assert_eq!(m.requests().len(), 3);
+        assert_eq!(m.requests().len(), 4);
     });
 }
 
@@ -87,9 +99,20 @@ fn guidance_is_asked_by_revision_and_unknown_items_are_left_out() {
             "id": "g1", "kind": "prompt", "scope": {"type": "agent", "id": "build"},
             "text": "Run the tests.", "expires_at": "2027-01-01T00:00:00Z", "stage": "canary"
         });
-        let mut odd = item.clone();
-        odd["kind"] = json!("grant");
-        let body = json!({"revision": "r 1", "kill_switch": false, "items": [item, odd, 3]});
+        let with = |k: &str, v: Value| {
+            let mut i = item.clone();
+            i[k] = v;
+            i
+        };
+        // 모르는 종류와 단계(잠시 멈춘 것 등)는 쓰지 않는다. 필드가 늘어난 것은 읽는다.
+        let odd = with("kind", json!("grant"));
+        let paused = with("stage", json!("paused"));
+        let mut newer = with("priority", json!(1));
+        newer["scope"]["label"] = json!("x");
+        let data = json!({
+            "revision": "r 1", "kill_switch": false, "items": [item, odd, paused, 3, newer], "new": 1
+        });
+        let body = json!({"success": true, "data": data, "meta": {}});
         let killed = json!({"success": true, "data": {"revision": "r2", "kill_switch": true}});
         let m = Mock::start(vec![
             reply(200, &body.to_string()),
@@ -97,14 +120,14 @@ fn guidance_is_asked_by_revision_and_unknown_items_are_left_out() {
             reply(200, &killed.to_string()),
             // 묻지도 않았는데 "그대로"라고 하면 가진 것이 없다.
             reply(304, ""),
-            reply(200, r#"{"items":[]}"#),
+            reply(200, r#"{"success":true,"data":{"items":[]}}"#),
             reply(404, ""),
         ])
         .await;
         let c = client(&m.base);
         let g = c.guidance("build", "a/b&c", None).await.unwrap().unwrap();
         assert_eq!((g.revision.as_str(), g.kill_switch), ("r 1", false));
-        assert_eq!(serde_json::to_value(&g.items).unwrap(), json!([item]));
+        assert_eq!(serde_json::to_value(&g.items).unwrap(), json!([item, item]));
         let q = m.last();
         assert_eq!(
             q.target,
