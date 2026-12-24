@@ -143,6 +143,10 @@ test('키가 없으면 건너뛰되, 앱에 공개 키를 묻었으면 멈춘다
   assert.throws(() => signFiles(dir, undefined, ['ab']), /거절한다/);
   // 묻은 키와 다른 키로 서명하면 앱이 모두 거절한다.
   assert.throws(() => signFiles(dir, pem(generateKeyPairSync('ed25519').privateKey), ['ab']), /묻은 공개 키에 없다/);
+  // 지금 앱에는 공개 키가 있다 — secret 이 사라지면 릴리스가 멈춘다.
+  const r = run(['sign', dir]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /거절한다/);
   assert.ok(!fs.existsSync(none));
 });
 
@@ -162,7 +166,9 @@ test('읽을 수 없는 키는 그 글을 찍지 않고 멈춘다', (t) => {
 
 test('앱에 묻은 공개 키를 읽는다', () => {
   assert.ok(embeddedKeys().every((k) => /^[0-9a-f]{64}$/.test(k)));
-  const at = (list) => embeddedKeys(`pub const UPDATE_PUBLIC_KEYS: &[&str] = &[${list}];`);
+  // rustfmt 는 키가 하나면 = 뒤에서 줄을 바꾼다.
+  const at = (list, gap = ' ') => embeddedKeys(`pub const UPDATE_PUBLIC_KEYS: &[&str] =${gap}&[${list}];`);
+  assert.deepEqual(at('"AB"', '\n    '), ['ab']);
   assert.deepEqual(at(''), []);
   assert.deepEqual(at('\n    // 2027 "옛 키"\n    "AB",\n    "cd",\n'), ['ab', 'cd']);
   assert.throws(() => embeddedKeys('다른 글'));

@@ -179,6 +179,10 @@ pub(crate) mod tests {
     fn the_embedded_keys_are_usable() {
         let v: Value =
             serde_json::from_str(include_str!("../tests/update-signature.json")).unwrap();
+        assert!(
+            !UPDATE_PUBLIC_KEYS.is_empty(),
+            "비면 서명 확인이 조용히 꺼진다"
+        );
         for k in UPDATE_PUBLIC_KEYS {
             assert!(hex::<32>(k).is_some(), "{k}");
             assert!(!k.eq_ignore_ascii_case(v["publicKey"].as_str().unwrap()));
