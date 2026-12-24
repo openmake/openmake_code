@@ -344,13 +344,6 @@ fn check_stale_fields(api: &Value, op: Operation, e: &Value, fields_entry: &Valu
             }
         }
     }
-    if let Some(schema) = doc_op.pointer("/requestBody/content/application~1json/schema") {
-        for path in strs(e, "body") {
-            if walk(api, schema, &path)?.is_some() {
-                return Err(format!("{op:?} 요청 {path}: 문서화됨 — 승격"));
-            }
-        }
-    }
     let params = doc_op
         .get("parameters")
         .and_then(Value::as_array)

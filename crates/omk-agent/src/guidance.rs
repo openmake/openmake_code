@@ -20,9 +20,11 @@ pub struct Guidance {
     notes: Vec<(String, String)>,
     /// 상한을 넘어 싣지 못한 것의 id.
     dropped: Vec<String>,
+    /// 이 지침이 온 목록의 판.
+    revision: Option<String>,
 }
 
-/// 증거에 그대로 적을 수 있는 이름인가 — 계약의 `guidance_ids` 와 같은 꼴이다. 하나라도 다르면 서버가 id 를 모두 버린다.
+/// 증거에 그대로 적을 수 있는 이름인가(id 와 판) — 계약의 `guidance_ids` 와 같은 꼴이다. 하나라도 다르면 서버가 id 를 모두 버린다.
 fn plain_name(s: &str) -> bool {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"_.:-".contains(&b);
     !s.is_empty() && s.len() <= NAME_MAX && s.bytes().all(plain)
@@ -69,7 +71,22 @@ impl Guidance {
             total += text.len();
             notes.push((id.to_owned(), text));
         }
-        (!notes.is_empty()).then_some(Guidance { notes, dropped })
+        (!notes.is_empty()).then_some(Guidance {
+            notes,
+            dropped,
+            revision: None,
+        })
+    }
+
+    /// 서버가 준 목록의 판을 붙인다 — 증거에 적을 수 없는 꼴이면 붙이지 않는다.
+    #[must_use]
+    pub fn at_revision(mut self, revision: Option<&str>) -> Guidance {
+        self.revision = revision.filter(|r| plain_name(r)).map(str::to_owned);
+        self
+    }
+
+    pub fn revision(&self) -> Option<&str> {
+        self.revision.as_deref()
     }
 
     /// (id, 글).
@@ -152,6 +169,16 @@ mod tests {
         assert_eq!(g.dropped().collect::<Vec<_>>(), ["long"]);
         assert_eq!(Guidance::new([("long", long.as_str())]), None);
         assert_eq!(Guidance::new([("ok\n", "a")]), None);
+        // 판은 불투명한 글이라 어떤 모양으로든 온다 — 이름 같은 것만 증거로 간다.
+        for (r, kept) in [
+            ("0f3a", true),
+            ("W/\"a b\"", false),
+            ("", false),
+            (&id, false),
+        ] {
+            let g = g.clone().at_revision(Some(r));
+            assert_eq!(g.revision(), kept.then_some(r));
+        }
 
         let ids: Vec<String> = (0..20).map(|n| n.to_string()).collect();
         let count = |text: &str| {

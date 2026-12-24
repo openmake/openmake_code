@@ -157,7 +157,8 @@ impl Cache {
     /// 시스템 프롬프트에 넣을 한 벌.
     pub(crate) fn chosen(&self, now: i64) -> Option<Guidance> {
         let items = self.usable(now);
-        Guidance::new(items.iter().map(|i| (i.id.as_str(), i.text.as_str())))
+        let notes = items.iter().map(|i| (i.id.as_str(), i.text.as_str()));
+        Guidance::new(notes).map(|g| g.at_revision(self.revision.as_deref()))
     }
 }
 
@@ -282,14 +283,22 @@ impl Advisor {
 
     /// 이 지침을 넣는다 — 앞에 알린 것과 다를 때만 알린다. 답이 늦으면 질문이 도는 중에 들어가기도 한다.
     pub(crate) fn tell(&self, g: &Guidance) {
-        let mut told = held(&self.told);
-        if told.as_ref() != Some(g) {
+        if self.news(g) {
             out::err(&format!(
                 "서버가 준 지침 {}개를 참고로 넣습니다(보기: openmake-code agent rsi).",
                 g.notes().count()
             ));
+        }
+    }
+
+    /// 알린 적이 없는 것인가 — 목록의 판만 바뀐 것은 알릴 일이 아니다.
+    fn news(&self, g: &Guidance) -> bool {
+        let mut told = held(&self.told);
+        let new = !told.as_ref().is_some_and(|t| t.notes().eq(g.notes()));
+        if new {
             *told = Some(g.clone());
         }
+        new
     }
 }
 

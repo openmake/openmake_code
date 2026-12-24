@@ -105,8 +105,8 @@
 
 - 글은 싣지 않는다 — 가려도 빈칸이 든 파일 이름 같은 것이 샌다. 도구 실패는 `ToolResult::cause` 의 갈래로만 알린다. 새 실패를 만들 때 갈래가 있으면 적는다.
 - 이름은 우리가 정한 것(내장 도구, 흔한 프로그램)만 그대로 싣고, 사용자가 정한 것은 `Mask` 로 해시한다. 모델 id 는 비밀처럼 보이면 가리고, 이 PC 의 경로면 `local` 로만 싣는다(`model_name` — 지침 요청도 같은 것을 쓴다).
-- 이벤트마다 만들 때 UUID(`id`)를 정한다 — 다시 보내도 같아 서버가 겹침을 거른다. `detail` 은 계약이 정한 필드와 아래의 `guidance_dropped_ids` 뿐이고, 시험이 실제로 만든 이벤트를 `contracts/openapi.v1.json` 에 대 본다.
-- 넣은 서버 지침의 id 는 그 뒤의 이벤트마다 `detail.guidance_ids` 에 적는다. 도는 중에 바뀌면 앞의 것도 남는다. 상한을 넘어 넣지 못한 것의 id 는 `detail.guidance_dropped_ids` 에 8개까지 적는다(계약에는 아직 없다).
+- 이벤트마다 만들 때 UUID(`id`)를 정한다 — 다시 보내도 같아 서버가 겹침을 거른다. `detail` 은 계약이 정한 필드와 아래의 두 필드(`guidance_dropped_ids`, `guidance_revision`)뿐이고, 시험이 실제로 만든 이벤트를 `contracts/openapi.v1.json` 에 대 본다.
+- 넣은 서버 지침의 id 는 그 뒤의 이벤트마다 `detail.guidance_ids` 에 적는다. 도는 중에 바뀌면 앞의 것도 남는다. 상한을 넘어 넣지 못한 것의 id 는 `detail.guidance_dropped_ids` 에 8개까지, 마지막으로 넣은 지침이 온 목록의 판은 `detail.guidance_revision` 에 적는다(둘 다 계약에는 아직 없다 — 서버는 모르는 필드를 버린다).
 - 하위 에이전트의 도구 실패도 남는다. 계약의 `agent_id` 는 주 에이전트의 것(`build`·`plan`)뿐이라 비워 둔다. 도구 실패는 질문 하나에 32개까지고 나머지는 끝 이벤트의 합계에만 있다.
 
 ## 서버에 맞춘 점

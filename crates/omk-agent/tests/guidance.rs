@@ -268,7 +268,8 @@ fn it_has_its_own_section_and_subagents_do_not_get_it() {
 fn emptying_the_slot_takes_effect_in_the_middle_and_evidence_keeps_the_ids() {
     let t = folder();
     let tools = block(tools(&t));
-    let o = opts(Access::Full, guidance("g-1", "NOTE-TEXT"));
+    let at = |g: Option<Guidance>, r: &str| g.map(|g| g.at_revision(Some(r)));
+    let o = opts(Access::Full, at(guidance("g-1", "NOTE-TEXT"), "r1"));
     let kept: Arc<Mutex<Vec<EvidenceEvent>>> = Arc::default();
     let sink = Arc::clone(&kept);
     let evidence = Evidence::new(
@@ -286,7 +287,7 @@ fn emptying_the_slot_takes_effect_in_the_middle_and_evidence_keeps_the_ids() {
         if matches!(e, Event::ToolEnd(..)) {
             turns += 1;
             o.guidance.set(match turns {
-                1 => guidance("g-2", "OTHER-TEXT"),
+                1 => at(guidance("g-2", "OTHER-TEXT"), "r2"),
                 _ => None,
             });
         }
@@ -298,6 +299,12 @@ fn emptying_the_slot_takes_effect_in_the_middle_and_evidence_keeps_the_ids() {
 
     let kept = kept.lock().unwrap();
     assert_eq!(kept[0].detail["guidance_ids"], json!(["g-1"]));
+    // 판은 마지막으로 넣은 것의 것이다.
+    let revisions: Vec<_> = kept
+        .iter()
+        .map(|e| &e.detail["guidance_revision"])
+        .collect();
+    assert_eq!(revisions, ["r1", "r2", "r2"]);
     let last = kept.last().unwrap();
     assert_eq!(last.signal_type, SignalType::TurnInterrupted);
     assert_eq!(last.detail["guidance_ids"], json!(["g-1", "g-2"]));
@@ -312,7 +319,11 @@ fn emptying_the_slot_takes_effect_in_the_middle_and_evidence_keeps_the_ids() {
 fn evidence_keeps_the_ids_of_notes_that_did_not_fit() {
     let t = folder();
     let ids: Vec<String> = (0..40).map(|n| format!("{n:064}")).collect();
-    let all = Guidance::new(ids.iter().map(|i| (i.as_str(), "NOTE-TEXT")));
+    let of = |ids: &[String]| {
+        Guidance::new(ids.iter().map(|i| (i.as_str(), "NOTE-TEXT")))
+            .map(|g| g.at_revision(Some(&ids[0])))
+    };
+    let all = of(&ids);
     let o = opts(Access::Full, all);
     let kept: Arc<Mutex<Vec<EvidenceEvent>>> = Arc::default();
     let sink = Arc::clone(&kept);
@@ -325,7 +336,7 @@ fn evidence_keeps_the_ids_of_notes_that_did_not_fit() {
     );
     let mut asked = evidence.asked(&o, "s", 1);
     let miss = |id: &str| asks(&[call(id, "read", json!({"path": "없음"}))]);
-    let other = Guidance::new(ids[8..].iter().map(|i| (i.as_str(), "NOTE-TEXT")));
+    let other = of(&ids[8..]);
     ask(
         &block(tools(&t)),
         &o,
@@ -343,6 +354,7 @@ fn evidence_keeps_the_ids_of_notes_that_did_not_fit() {
     assert_eq!(kept[0].detail["guidance_dropped_ids"], json!(ids[8..16]));
     let last = kept.last().unwrap();
     assert_eq!(last.detail["guidance_ids"], json!(ids[..16]));
+    assert_eq!(last.detail["guidance_revision"], ids[8]);
     assert!(last.detail.contains_key("turns"));
     for e in kept.iter() {
         assert!(serde_json::to_string(&e.detail).unwrap().len() <= DETAIL_MAX_BYTES);

@@ -65,6 +65,8 @@ pub struct Asked<'a> {
     guided: Vec<String>,
     /// 받았지만 상한을 넘어 넣지 못한 지침의 id.
     dropped: Vec<String>,
+    /// 마지막으로 넣은 지침이 온 목록의 판.
+    revision: Option<String>,
     ended: bool,
 }
 
@@ -142,6 +144,7 @@ impl Evidence {
             running: None,
             guided: Vec::new(),
             dropped: Vec::new(),
+            revision: None,
             ended: false,
         }
     }
@@ -170,6 +173,7 @@ impl Asked<'_> {
                 for id in g.dropped() {
                     note(&mut self.dropped, id, DROPPED_MAX);
                 }
+                self.revision = g.revision().map(str::to_owned);
             }
             Event::ToolStart(c) => self.running = Some(self.to.tool(&c.name)),
             Event::ToolEnd(c, r) => {
@@ -289,6 +293,9 @@ impl Asked<'_> {
             if !ids.is_empty() {
                 detail.insert(k.to_owned(), ids.clone().into());
             }
+        }
+        if let Some(r) = &self.revision {
+            detail.insert("guidance_revision".to_owned(), r.clone().into());
         }
         if serde_json::to_string(&detail).map_or(usize::MAX, |s| s.len()) > DETAIL_MAX_BYTES {
             detail = place.into_iter().collect();

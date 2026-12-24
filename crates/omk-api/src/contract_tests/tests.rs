@@ -28,6 +28,7 @@ fn exception_mut<'a>(exc: &'a mut Value, op: &str) -> &'a mut Value {
 
 const CREATE: &str = "/paths/~1api~1agent-tasks/post";
 const EVENT: &str = "/paths/~1api~1rsi~1evidence/post/requestBody/content/application~1json/schema/properties/events/items";
+const RECEIPT: &str = "/paths/~1api~1rsi~1evidence/post/responses/202/content/application~1json/schema/properties/data/properties";
 const GUIDANCE: &str = "/paths/~1api~1rsi~1guidance/get";
 
 #[test]
@@ -187,14 +188,26 @@ fn newly_documented_exception_must_be_promoted() {
     api["paths"]["/api/local-bridge/folders"] = json!({"get": {"responses": {}}});
     fails_with(check_all(&api, &fields, &exc), "ListFolders: 문서화됨");
 
+    let name = json!({"type": "string"});
+    for (at, key, schema) in [
+        (
+            "detail",
+            "guidance_dropped_ids",
+            json!({"type": "array", "items": name}),
+        ),
+        ("detail", "guidance_revision", name.clone()),
+    ] {
+        let (mut api, fields, exc) = base();
+        let to = format!("{EVENT}/properties/{at}/properties");
+        api.pointer_mut(&to).unwrap()[key] = schema;
+        fails_with(
+            check_all(&api, &fields, &exc),
+            &format!("{at}.{key}: 문서화됨"),
+        );
+    }
     let (mut api, fields, exc) = base();
-    let detail = api.pointer_mut(&format!("{EVENT}/properties/detail/properties"));
-    let ids = json!({"type": "array", "items": {"type": "string"}});
-    detail.unwrap()["guidance_dropped_ids"] = ids;
-    fails_with(
-        check_all(&api, &fields, &exc),
-        "detail.guidance_dropped_ids: 문서화됨",
-    );
+    api.pointer_mut(RECEIPT).unwrap()["collecting"] = json!({"type": "boolean"});
+    fails_with(check_all(&api, &fields, &exc), "data.collecting: 문서화됨");
 }
 
 /// 보내는 값은 글자의 모양과 상한까지 본다.

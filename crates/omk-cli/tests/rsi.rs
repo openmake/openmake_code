@@ -3,183 +3,12 @@
 
 mod support;
 
-use std::collections::VecDeque;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use support::agent::{asks, listed, says};
+use support::agent::{asks, says};
+use support::rsi::{Fake, Reply, configure, lines, recorded, upload_dir, written};
 use support::{KEY, Pc};
-
-type Reply = (u16, &'static str, String);
-
-#[derive(Debug, Clone)]
-struct Seen {
-    /// `POST /api/rsi/evidence`.
-    line: String,
-    head: String,
-    body: Value,
-}
-
-#[derive(Default)]
-struct State {
-    model: VecDeque<Reply>,
-    /// RSI 요청의 답 — 없으면 답하지 않고 붙들고 있는다.
-    rsi: Option<Reply>,
-    /// 지침 요청의 답 — 있으면 `rsi` 보다 먼저다.
-    guidance: Option<Reply>,
-    /// 지침의 답을 이만큼 늦춘다.
-    late: Duration,
-    /// 모델이 답하기 전에 기다릴 것 — 이 파일에 이 글이 있을 때까지.
-    wait: Option<(PathBuf, &'static str)>,
-    seen: Vec<Seen>,
-}
-
-#[derive(Clone)]
-struct Fake {
-    url: String,
-    state: Arc<Mutex<State>>,
-}
-
-fn request(s: &mut TcpStream) -> Option<Seen> {
-    let mut buf = Vec::new();
-    loop {
-        let mut b = [0u8; 4096];
-        let n = s.read(&mut b).ok()?;
-        buf.extend_from_slice(&b[..n]);
-        let text = String::from_utf8_lossy(&buf);
-        if let Some((head, body)) = text.split_once("\r\n\r\n") {
-            let len = head
-                .to_lowercase()
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length: ")?.parse().ok())
-                .unwrap_or(0);
-            if body.len() >= len {
-                return Some(Seen {
-                    line: head.lines().next()?.replace(" HTTP/1.1", ""),
-                    head: head.to_lowercase(),
-                    body: serde_json::from_str(body).unwrap_or_default(),
-                });
-            }
-        }
-        if n == 0 {
-            return None;
-        }
-    }
-}
-
-fn until(what: &str, f: impl Fn() -> bool) {
-    let end = Instant::now() + Duration::from_secs(20);
-    while !f() {
-        assert!(Instant::now() < end, "시간 초과: {what}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-impl Fake {
-    fn new() -> Fake {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let fake = Fake {
-            url: format!("http://{}", l.local_addr().unwrap()),
-            state: Arc::default(),
-        };
-        let me = fake.clone();
-        std::thread::spawn(move || {
-            for s in l.incoming().flatten() {
-                let me = me.clone();
-                std::thread::spawn(move || me.answer(s));
-            }
-        });
-        fake
-    }
-
-    fn answer(&self, mut s: TcpStream) {
-        let Some(q) = request(&mut s) else { return };
-        let line = q.line.clone();
-        self.state.lock().unwrap().seen.push(q);
-        let reply = if line == "GET /api/v1/models" {
-            Some(listed(&[("m", "openmake")]))
-        } else if line.contains("/api/rsi/") {
-            let late = self.state.lock().unwrap().late;
-            std::thread::sleep(late);
-            let s = self.state.lock().unwrap();
-            let guidance = s.guidance.clone();
-            guidance
-                .filter(|_| line.contains("/guidance"))
-                .or(s.rsi.clone())
-        } else {
-            let wait = self.state.lock().unwrap().wait.clone();
-            if let Some((p, text)) = wait {
-                let there = || std::fs::read_to_string(&p).is_ok_and(|t| t.contains(text));
-                until("RSI 요청의 끝", there);
-            }
-            self.state.lock().unwrap().model.pop_front()
-        };
-        let Some((status, kind, body)) = reply else {
-            std::thread::sleep(Duration::from_secs(30));
-            return;
-        };
-        let _ = write!(
-            s,
-            "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-    }
-
-    fn set(&self, f: impl FnOnce(&mut State)) {
-        f(&mut self.state.lock().unwrap());
-    }
-
-    fn seen(&self, path: &str) -> Vec<Seen> {
-        let seen = self.state.lock().unwrap().seen.clone();
-        seen.into_iter().filter(|q| q.line.contains(path)).collect()
-    }
-
-    fn rsi(&self) -> Vec<Seen> {
-        self.seen("/api/rsi/")
-    }
-
-    /// 모델에 보낸 시스템 프롬프트들.
-    fn prompts(&self) -> Vec<String> {
-        let all = self.seen("/chat/completions").into_iter();
-        all.map(|q| {
-            q.body["messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect()
-    }
-}
-
-fn configure(pc: &Pc, v: &Value) {
-    let p = pc.home.join(".openmake/agent.json");
-    std::fs::write(&p, v.to_string()).unwrap();
-    #[cfg(unix)]
-    std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-}
-
-/// 올릴 것을 모으는 폴더 — 있으면.
-fn upload_dir(pc: &Pc) -> Option<PathBuf> {
-    let all = std::fs::read_dir(pc.home.join(".openmake/evidence")).ok()?;
-    all.flatten().map(|e| e.path()).find(|p| {
-        p.file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("upload-")
-    })
-}
-
-fn lines(p: &Path) -> Vec<Value> {
-    let text = std::fs::read_to_string(p).unwrap_or_default();
-    text.lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
-}
 
 fn accepted() -> Reply {
     took(json!({"accepted": 2, "dropped": 0}))
@@ -212,12 +41,12 @@ fn evidence_goes_up_behind_the_next_question() {
     assert!(r.err.contains("서버에 올립니다"), "{}", r.err);
     // 아직 보낼 것이 없었다.
     assert!(fake.rsi().is_empty());
-    let dir = upload_dir(&pc).unwrap();
+    let dir = upload_dir(&pc.home).unwrap();
     let waiting = lines(&dir.join("queue.jsonl"));
     assert_eq!(waiting.len(), 2);
 
     fake.set(|s| {
-        s.wait = Some((dir.join("state.json"), ""));
+        s.wait = Some(written(dir.join("state.json"), ""));
         s.model = [says("답")].into();
     });
     assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
@@ -249,10 +78,10 @@ fn a_server_without_it_changes_nothing() {
         );
         fake.set(|s| s.model = [says("하나"), says("둘"), says("셋")].into());
         let first = pc.run(&["agent", "가"]);
-        let state = upload_dir(&pc).unwrap().join("state.json");
+        let state = upload_dir(&pc.home).unwrap().join("state.json");
         let answers = rsi.is_some();
         fake.set(|s| {
-            s.wait = answers.then(|| (state.clone(), ""));
+            s.wait = answers.then(|| written(state.clone(), ""));
             s.rsi = rsi;
         });
         let began = Instant::now();
@@ -275,7 +104,7 @@ fn a_server_without_it_changes_nothing() {
 /// 서버가 모으지 않으면 한 번 보내 본 뒤로는 내보내지 않는다. 사용자가 서버에서 수집을 껐다고 알려 오면 이 PC 에도 쌓지 않는다.
 #[test]
 fn nothing_more_goes_up_when_the_server_does_not_collect() {
-    for (collecting, recorded, told, status) in [
+    for (collecting, kept, told, status) in [
         (
             None,
             3,
@@ -304,19 +133,16 @@ fn nothing_more_goes_up_when_the_server_does_not_collect() {
             s.model = (0..3).map(|_| says("답")).collect();
         });
         assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
-        let dir = upload_dir(&pc).unwrap();
+        let dir = upload_dir(&pc.home).unwrap();
         // 두 번째 질문의 모델은 그 답을 적을 때까지 기다린다.
-        fake.set(|s| s.wait = Some((dir.join("state.json"), "rest_until")));
+        fake.set(|s| s.wait = Some(written(dir.join("state.json"), "rest_until")));
         for _ in 0..2 {
             let r = pc.run(&["agent", "가"]);
             assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
         }
         assert_eq!(fake.rsi().len(), 1);
         assert!(lines(&dir.join("queue.jsonl")).is_empty());
-        let files = std::fs::read_dir(pc.home.join(".openmake/evidence")).unwrap();
-        let days = files.flatten().map(|e| e.path());
-        let days = days.filter(|p| p.extension().is_some_and(|x| x == "jsonl"));
-        assert_eq!(days.map(|p| lines(&p).len()).sum::<usize>(), recorded);
+        assert_eq!(recorded(&pc).len(), kept);
 
         fake.set(|s| s.model = [says("답")].into());
         let r = pc.run(&["agent", "가"]);
@@ -361,7 +187,7 @@ fn nothing_goes_up_unless_told() {
         assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
     }
     assert!(fake.rsi().is_empty());
-    assert!(upload_dir(&pc).is_none());
+    assert!(upload_dir(&pc.home).is_none());
 }
 
 const NOTES: &str = "# Notes from the server";
@@ -382,7 +208,7 @@ fn guidance(revision: &str, kill: bool, items: &[(&str, &str)]) -> Reply {
 /// 받아 둔 파일에 이 글이 적힐 때까지 모델이 답하지 않게 한다 — 첫 질문은 지침을 조금만 기다리므로, 확인은 그다음 질문으로 한다.
 fn hold(fake: &Fake, pc: &Pc, text: &'static str) {
     let p = pc.home.join(".openmake/guidance.json");
-    fake.set(|s| s.wait = Some((p, text)));
+    fake.set(|s| s.wait = Some(written(p, text)));
 }
 
 const GOT_R1: &str = "\"revision\":\"r1\"";
@@ -493,11 +319,7 @@ fn guidance_is_kept_by_revision_until_the_server_turns_it_off() {
     assert!(status.contains("주입 중인 지침이 없습니다"), "{status}");
 
     // 어떤 지침으로 돈 질문인지 증거에 남는다 — 글은 없다.
-    let dir = pc.home.join(".openmake/evidence");
-    let files = std::fs::read_dir(&dir).unwrap().flatten();
-    let mut files = files.map(|e| e.path());
-    let file = files.find(|p| p.extension().is_some_and(|x| x == "jsonl"));
-    let all = lines(&file.unwrap());
+    let all = recorded(&pc);
     let used = json!(["g-1", "g-2"]);
     assert_eq!(all.len(), 6);
     assert!(

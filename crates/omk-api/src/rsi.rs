@@ -18,8 +18,8 @@ const CLIENT: &str = "omk-code";
 pub const BATCH_MAX: usize = 100;
 /// 이 저장소의 에이전트가 지침을 받는 자리의 이름.
 pub const SURFACE: &str = "code_agent";
-/// `detail` 하나의 상한(bytes, JSON 글).
-pub const DETAIL_MAX_BYTES: usize = 2048;
+/// `detail` 하나의 상한(bytes, JSON 글). 서버는 여기에 보낸 쪽의 이름과 버전(가장 길 때 128)을 더해 2048 까지 두고, 넘으면 통째로 버린다.
+pub const DETAIL_MAX_BYTES: usize = 2048 - 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -213,7 +213,19 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use serde_json::{Value, json};
 
-    use super::EvidenceEvent;
+    use super::{CLIENT, DETAIL_MAX_BYTES, EvidenceEvent};
+
+    /// 서버는 `detail` 에 보낸 쪽의 이름과 버전을 더한 뒤 2048 을 넘으면 통째로 버린다.
+    #[test]
+    fn the_largest_detail_still_fits_after_the_server_adds_to_it() {
+        let empty = json!({"x": ""}).to_string().len();
+        let mut detail = json!({"x": "a".repeat(DETAIL_MAX_BYTES - empty)});
+        assert_eq!(detail.to_string().len(), DETAIL_MAX_BYTES);
+        detail["client"] = CLIENT.into();
+        // 계약이 받는 가장 긴 버전.
+        detail["client_version"] = "9".repeat(64).into();
+        assert!(detail.to_string().len() <= 2048);
+    }
 
     #[test]
     fn an_event_has_the_shape_of_the_contract() {

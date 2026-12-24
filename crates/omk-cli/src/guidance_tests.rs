@@ -190,18 +190,40 @@ fn a_broken_file_is_nothing() {
 }
 
 /// 로컬 모델의 경로는 서버에도, 받아 둔 파일에도 없다.
-#[test]
-fn a_local_model_is_only_called_local() {
-    let t = tmp("model");
+fn advisor(t: &Tmp) -> Advisor {
     let key = ApiKey::new("omk_test_SYNTHKEY").unwrap();
-    let a = Advisor {
+    Advisor {
         dir: t.0.clone(),
         client: ApiClient::new("http://127.0.0.1:9", key, LIMITS).unwrap(),
         slot: Default::default(),
         cache: Cache::empty("https://example.com").into(),
         asking: Default::default(),
         told: Default::default(),
+    }
+}
+
+/// 판은 남의 에이전트의 지침이 바뀌어도 바뀐다 — 그때마다 알리지 않는다.
+#[test]
+fn only_a_change_in_what_is_put_in_is_announced() {
+    let t = tmp("told");
+    let a = advisor(&t);
+    let at = |revision: &str, ids: &[&str]| {
+        let mut c = cache(ids.iter().map(|id| item(id, BUILD, LATER)).collect());
+        c.revision = Some(revision.into());
+        c.chosen(NOW).unwrap()
     };
+    assert!(a.news(&at("r1", &["a"])));
+    assert!(!a.news(&at("r1", &["a"])));
+    let later = at("r2", &["a"]);
+    assert_eq!(later.revision(), Some("r2"));
+    assert!(!a.news(&later));
+    assert!(a.news(&at("r2", &["a", "b"])));
+}
+
+#[test]
+fn a_local_model_is_only_called_local() {
+    let t = tmp("model");
+    let a = advisor(&t);
     a.aim("build", "/home/someone/m.gguf");
     assert_eq!(super::held(&a.cache).model, "local");
     a.slow(NOW);

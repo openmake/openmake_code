@@ -100,14 +100,13 @@ fn doc() -> ShareDocument {
     }
 }
 
-/// operation 응답의 data — 새 Operation 을 더하면 이 match 가 컴파일 오류를 낸다.
 /// 실을 수 있는 필드를 모두 채운 것. 실제로 만드는 값은 `omk-agent` 의 시험이 같은 계약에 대 본다.
 fn evidence() -> rsi::EvidenceEvent {
     let detail = json!({
         "question": 1, "n": 1, "tool": "exec", "program": "cargo", "target": "0123456789abcdef",
         "reason": "exit_code", "exit_code": -1, "interactive": true, "during": "model",
         "http_status": 500, "turns": 1, "tool_calls": 1, "tool_errors": 1, "denied": 0,
-        "seconds": 1, "guidance_ids": ["1"], "guidance_dropped_ids": ["2"],
+        "seconds": 1, "guidance_ids": ["1"], "guidance_dropped_ids": ["2"], "guidance_revision": "r",
     });
     rsi::EvidenceEvent {
         id: Some(s("00000000-0000-4000-8000-000000000000")),
@@ -126,6 +125,7 @@ fn evidence() -> rsi::EvidenceEvent {
     }
 }
 
+/// operation 응답의 data — 새 Operation 을 더하면 이 match 가 컴파일 오류를 낸다.
 pub(super) fn response_data(op: Operation) -> Value {
     use Operation::*;
     match op {

@@ -230,7 +230,10 @@ fn rsi(mut f: Fields) -> Result<Rsi, String> {
     };
     f.done()?;
     if r.upload && !r.record {
-        return Err("rsi.upload_evidence: 올리려면 record_evidence 도 켜야 합니다".to_owned());
+        return Err(
+            "rsi.upload_evidence: 올리려면 record_evidence 도 켜야 합니다(끄려면 둘 다 false)"
+                .to_owned(),
+        );
     }
     Ok(r)
 }

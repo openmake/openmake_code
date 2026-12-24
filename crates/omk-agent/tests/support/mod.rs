@@ -307,7 +307,8 @@ pub fn keeps_the_contract(all: &[EvidenceEvent]) {
         .pointer("/paths/~1api~1rsi~1evidence/post/requestBody/content/application~1json/schema/properties/events/items")
         .unwrap();
     // 서버가 자기 증거에는 적지만 클라이언트 증거의 문서에는 아직 없다. 모르는 필드는 서버가 버린다.
-    let except = ["events[].detail.guidance_dropped_ids".to_owned()];
+    let except =
+        ["guidance_dropped_ids", "guidance_revision"].map(|k| format!("events[].detail.{k}"));
     let strict = strict::Strict {
         api: &api,
         matches: |pattern, text| {
