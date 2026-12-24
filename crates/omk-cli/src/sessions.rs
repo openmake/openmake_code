@@ -99,9 +99,13 @@ pub(crate) fn day(t: OffsetDateTime) -> String {
     format!("{:04}-{:02}-{:02}", t.year(), u8::from(t.month()), t.day())
 }
 
-/// 지금(RFC 3339, UTC, 초까지).
+/// 지금([`stamp`]).
 pub(crate) fn now() -> String {
-    let t = OffsetDateTime::now_utc();
+    stamp(OffsetDateTime::now_utc())
+}
+
+/// RFC 3339, UTC, 초까지 — 글자 순서가 시간 순서다.
+pub(crate) fn stamp(t: OffsetDateTime) -> String {
     format!(
         "{}T{:02}:{:02}:{:02}Z",
         day(t),

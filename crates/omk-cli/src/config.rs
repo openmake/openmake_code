@@ -6,13 +6,14 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use omk_api::{ApiClient, ApiKey};
+use omk_api::{ApiClient, ApiKey, RequestLimits};
 use omk_bridge_conn::device_id::uuid_v4;
 use omk_bridge_conn::js_string;
 use omk_bridge_core::node_error;
 use serde_json::Value;
 
 use crate::api;
+use crate::private_file::write_new;
 
 pub(crate) const DIR_NAME: &str = ".openmake";
 const CONFIG_FILE: &str = "config.json";
@@ -29,8 +30,12 @@ pub(crate) struct Config {
 
 impl Config {
     pub(crate) fn client(&self) -> Result<ApiClient, String> {
+        self.client_with(api::limits())
+    }
+
+    pub(crate) fn client_with(&self, limits: RequestLimits) -> Result<ApiClient, String> {
         ApiKey::new(self.api_key.as_str())
-            .and_then(|k| ApiClient::new(&self.server_url, k, api::limits()))
+            .and_then(|k| ApiClient::new(&self.server_url, k, limits))
             .map_err(|e| api::reason(&e))
     }
 }
@@ -88,18 +93,6 @@ fn read_id(file: &Path) -> Result<Option<String>, String> {
             Some(&file.to_string_lossy()),
         )),
     }
-}
-
-fn write_new(p: &Path, text: &str, private: bool) -> std::io::Result<()> {
-    let mut o = fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    if private {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    o.open(p)?.write_all(text.as_bytes())
 }
 
 /// 다 쓴 임시 파일을 `link` 로 올린다 — 여러 프로세스가 함께 만들어도 하나만 성공하고 반쯤 쓰인 파일이 보이지 않는다.

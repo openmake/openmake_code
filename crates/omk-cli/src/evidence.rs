@@ -5,14 +5,17 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use omk_agent::{Evidence, EvidenceSink, Mask};
 use omk_api::rsi::EvidenceEvent;
 use time::{Duration, OffsetDateTime};
 
+use crate::config::{self, Config};
 use crate::private_file::{append_to, private_dir};
 use crate::sessions::{day, now};
-use crate::{config, out, tty};
+use crate::upload::{self, Queue, Uploader};
+use crate::{out, tty};
 
 const DIR_NAME: &str = "evidence";
 const KEY_FILE: &str = "key";
@@ -79,8 +82,8 @@ impl Store {
     }
 }
 
-/// 한 번 실패하면 알리고, 이 실행에서는 더 쓰지 않는다.
-fn sink(dir: PathBuf) -> EvidenceSink {
+/// 한 번 실패하면 알리고, 이 실행에서는 더 쓰지 않는다. `queue` 는 올릴 것을 모으는 곳이다.
+fn sink(dir: PathBuf, mut queue: Option<Queue>) -> EvidenceSink {
     let mut store = Some(Store {
         dir,
         today: String::new(),
@@ -92,22 +95,36 @@ fn sink(dir: PathBuf) -> EvidenceSink {
             ));
             store = None;
         }
+        if let Some(Err(why)) = queue.as_ref().map(|q| q.push(e)) {
+            out::err(&format!(
+                "주의: 올릴 증거를 모으지 못했습니다 — {why}. 이번 실행에서는 더 모으지 않습니다."
+            ));
+            queue = None;
+        }
     })
 }
 
-/// 이 작업 폴더의 기록을 연다. `base` 는 `~/.openmake`.
-pub(crate) fn open(base: &Path, folder: &str) -> Result<Evidence, String> {
+/// 이 작업 폴더의 기록을 연다. `base` 는 `~/.openmake`, `server` 는 올릴 곳(올리지 않으면 `None`)이다.
+pub(crate) fn open(
+    base: &Path,
+    folder: &str,
+    server: Option<&Config>,
+) -> Result<(Evidence, Option<Arc<Uploader>>), String> {
     let dir = base.join(DIR_NAME);
     private_dir(&dir)?;
     let key = config::ensure_id(&dir, KEY_FILE, "증거 열쇠", true, || {})?;
     let mask = Mask::new(key);
-    Ok(Evidence::new(
-        mask,
-        folder,
-        tty::interactive(),
-        now,
-        sink(dir),
-    ))
+    let upload = match server {
+        Some(cfg) => {
+            let at = format!("upload-{}", mask.id("server", &cfg.server_url));
+            let client = cfg.client_with(upload::LIMITS)?;
+            Some(Arc::new(Uploader::new(Queue::new(dir.join(at)), client)))
+        }
+        None => None,
+    };
+    let put = sink(dir, upload.as_ref().map(|u| u.queue.clone()));
+    let evidence = Evidence::new(mask, folder, tty::interactive(), now, put);
+    Ok((evidence, upload))
 }
 
 #[cfg(test)]
@@ -225,7 +242,7 @@ mod tests {
         let t = tmp("fail");
         let dir = t.0.join("evidence");
         fs::write(&dir, "폴더가 아니다").unwrap();
-        let mut put = sink(dir.clone());
+        let mut put = sink(dir.clone(), None);
         put(&event(&now()));
         fs::remove_file(&dir).unwrap();
         put(&event(&now()));

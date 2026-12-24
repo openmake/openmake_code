@@ -170,6 +170,30 @@ pub(crate) fn append_to(p: &Path, text: &str, max: u64) -> Result<(), String> {
         .map_err(|e| failed("파일에 쓰지 못했습니다", p, &e))
 }
 
+/// 새 파일을 만들어 쓴다. `private` 이면 나만 읽는다.
+pub(crate) fn write_new(p: &Path, text: &str, private: bool) -> std::io::Result<()> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    o.open(p)?.write_all(text.as_bytes())
+}
+
+/// 폴더 `dir` 의 파일을 통째로 바꾼다(나만 읽는다) — 반쯤 쓴 것이 보이지 않는다. 함께 바꾸는 창이 없게 부르는 쪽이 막는다.
+pub(crate) fn replace(dir: &Path, name: &str, text: &str) -> Result<(), String> {
+    let (to, tmp) = (dir.join(name), dir.join(format!("{name}.tmp")));
+    look(&to)?;
+    // 쓰다 끝난 앞 실행의 것.
+    let _ = fs::remove_file(&tmp);
+    write_new(&tmp, text, true)
+        .and_then(|()| fs::rename(&tmp, &to))
+        .map_err(|e| failed("파일에 쓰지 못했습니다", &to, &e))
+}
+
 /// 나만 읽고 쓰는 파일인가.
 #[cfg(unix)]
 fn only_mine(f: &File) -> bool {
