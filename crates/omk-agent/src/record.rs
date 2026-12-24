@@ -1,0 +1,254 @@
+//! 세션 파일의 형식(JSONL) — 첫 줄은 머리, 그다음은 기록 하나에 한 줄. 파일을 여닫는 일은 쓰는 쪽(`omk-cli`)이 한다.
+//!
+//! 읽을 때 모르는 것을 조용히 버리지 않는다: 깨진 줄·모르는 필드·모르는 종류는 건너뛰되 알리고, 이 판보다 새 형식이면 열지 않는다.
+
+use std::collections::BTreeSet;
+
+use serde_json::{Map, Value, json};
+
+use crate::chat::{Message, ToolCall};
+use crate::conversation::Conversation;
+
+/// 형식의 판 — 옛 판이 잘못 읽을 변경이면 올린다.
+const VERSION: u64 = 1;
+/// 한 번에 비울 수 있는 자리 — 깨진 번호 하나가 메모리를 다 쓰지 않게.
+const GAP_MAX: usize = 10_000;
+/// 알림에 적는 줄 번호의 수.
+const LINES_SHOWN: usize = 10;
+
+/// 세션 파일의 첫 줄.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub id: String,
+    /// 작업 폴더(심링크를 푼 절대 경로).
+    pub folder: String,
+    /// 시작 시각(RFC 3339).
+    pub created: String,
+}
+
+impl Header {
+    pub fn line(&self) -> String {
+        json!({
+            "type": "session",
+            "version": VERSION,
+            "id": self.id,
+            "folder": self.folder,
+            "created": self.created,
+        })
+        .to_string()
+    }
+}
+
+/// 읽은 세션.
+pub struct Loaded {
+    pub header: Header,
+    pub conversation: Conversation,
+    /// 사용자에게 알릴 것 — 파일에서 온 글이 섞여 있다(믿지 않는 입력).
+    pub notices: Vec<String>,
+}
+
+pub(crate) fn message(n: usize, m: &Message) -> String {
+    let v = match m {
+        // 시스템 프롬프트는 기록하지 않는다 — 언제나 이 판의 것을 쓴다.
+        Message::System(t) | Message::User(t) => json!({"type": "user", "n": n, "text": t}),
+        Message::Assistant { text, tool_calls } => {
+            let calls: Vec<Value> = tool_calls
+                .iter()
+                .map(|c| json!({"id": c.id, "name": c.name, "arguments": c.arguments}))
+                .collect();
+            json!({"type": "assistant", "n": n, "text": text, "tool_calls": calls})
+        }
+        Message::Tool { call_id, content } => {
+            json!({"type": "tool", "n": n, "call_id": call_id, "content": content})
+        }
+    };
+    v.to_string()
+}
+
+pub(crate) fn trim(before: usize) -> String {
+    json!({"type": "trim", "before": before}).to_string()
+}
+
+pub(crate) fn summary(before: usize, text: &str) -> String {
+    json!({"type": "summary", "before": before, "text": text}).to_string()
+}
+
+/// 하위 에이전트의 기록 — `entry` 는 그 대화의 기록 한 줄(위의 꼴)이다. 부모의 대화에는 들어가지 않는다.
+pub(crate) fn task(turn: usize, call_id: &str, agent: &str, entry: &str) -> String {
+    let entry: Value = serde_json::from_str(entry).unwrap_or_default();
+    json!({"type": "task", "turn": turn, "call_id": call_id, "agent": agent, "entry": entry})
+        .to_string()
+}
+
+/// 꺼낸 필드는 지운다 — 남는 것이 모르는 필드다.
+struct Fields(Map<String, Value>);
+
+impl Fields {
+    fn parse(line: &[u8]) -> Option<Fields> {
+        serde_json::from_slice(line).ok().map(Fields)
+    }
+
+    fn text(&mut self, k: &str) -> Option<String> {
+        match self.0.remove(k)? {
+            Value::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn number(&mut self, k: &str) -> Option<usize> {
+        self.0.remove(k)?.as_u64()?.try_into().ok()
+    }
+}
+
+#[derive(Default)]
+struct Notes {
+    broken: Vec<usize>,
+    fields: BTreeSet<String>,
+    kinds: BTreeSet<String>,
+    lost: usize,
+}
+
+impl Notes {
+    fn leftover(&mut self, f: Fields) {
+        self.fields.extend(f.0.into_iter().map(|(k, _)| k));
+    }
+
+    fn told(self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.broken.is_empty() {
+            let shown: Vec<String> = self
+                .broken
+                .iter()
+                .take(LINES_SHOWN)
+                .map(usize::to_string)
+                .collect();
+            let more = if self.broken.len() > LINES_SHOWN {
+                " …"
+            } else {
+                ""
+            };
+            out.push(format!(
+                "깨진 줄 {}개를 건너뛰었습니다(줄 {}{more})",
+                self.broken.len(),
+                shown.join(", ")
+            ));
+        }
+        if self.lost > 0 {
+            out.push(format!("대화 기록 {}개가 빠져 있습니다", self.lost));
+        }
+        let list = |s: BTreeSet<String>| s.into_iter().collect::<Vec<_>>().join(", ");
+        if !self.kinds.is_empty() {
+            out.push(format!(
+                "모르는 종류의 기록을 건너뛰었습니다: {}",
+                list(self.kinds)
+            ));
+        }
+        if !self.fields.is_empty() {
+            out.push(format!(
+                "모르는 필드를 쓰지 않았습니다: {}",
+                list(self.fields)
+            ));
+        }
+        out
+    }
+}
+
+fn calls(v: Value, notes: &mut Notes) -> Option<Vec<ToolCall>> {
+    let Value::Array(list) = v else { return None };
+    list.into_iter()
+        .map(|c| {
+            let Value::Object(c) = c else { return None };
+            let mut f = Fields(c);
+            let call = ToolCall {
+                id: f.text("id")?,
+                name: f.text("name")?,
+                arguments: f.text("arguments")?,
+            };
+            notes.leftover(f);
+            Some(call)
+        })
+        .collect()
+}
+
+/// 기록 한 줄. 꼴이 다르면 `None`.
+fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
+    let mut f = Fields::parse(line)?;
+    let kind = f.text("type")?;
+    let done = match kind.as_str() {
+        "trim" => c.restore_trim(f.number("before")?),
+        "summary" => c.restore_summary(f.number("before")?, f.text("text")?),
+        // 부모의 메시지 열에는 결과(`tool`)만 들어간다 — 꼴만 본다.
+        "task" => {
+            f.number("turn")?;
+            f.text("call_id")?;
+            f.text("agent")?;
+            f.0.remove("entry")?.is_object()
+        }
+        "user" | "assistant" | "tool" => {
+            let n = f.number("n")?;
+            let lost = n.checked_sub(c.len()).filter(|g| *g <= GAP_MAX)?;
+            let m = match kind.as_str() {
+                "user" => Message::User(f.text("text")?),
+                "assistant" => Message::Assistant {
+                    text: f.text("text")?,
+                    tool_calls: calls(f.0.remove("tool_calls")?, notes)?,
+                },
+                _ => Message::Tool {
+                    call_id: f.text("call_id")?,
+                    content: f.text("content")?,
+                },
+            };
+            notes.lost += lost;
+            c.restore(n, m);
+            true
+        }
+        _ => {
+            notes.kinds.insert(kind);
+            return Some(());
+        }
+    };
+    notes.leftover(f);
+    done.then_some(())
+}
+
+fn header(line: &[u8], notes: &mut Notes) -> Result<Header, String> {
+    const BAD: &str = "세션 파일의 첫 줄을 읽지 못했습니다";
+    let mut f = Fields::parse(line).ok_or(BAD)?;
+    if f.text("type").as_deref() != Some("session") {
+        return Err(BAD.to_owned());
+    }
+    match f.0.remove("version").as_ref().and_then(Value::as_u64) {
+        Some(VERSION) => {}
+        Some(v) if v > VERSION => {
+            return Err(format!(
+                "더 새로운 판이 쓴 세션입니다(형식 {v}, 이 판은 {VERSION}) — openmake-code 를 올린 뒤 여세요"
+            ));
+        }
+        _ => return Err(BAD.to_owned()),
+    }
+    let h = Header {
+        id: f.text("id").ok_or(BAD)?,
+        folder: f.text("folder").ok_or(BAD)?,
+        created: f.text("created").ok_or(BAD)?,
+    };
+    notes.leftover(f);
+    Ok(h)
+}
+
+/// 세션 파일 하나를 읽는다. 열 수 없는 것이면 까닭.
+pub fn load(bytes: &[u8]) -> Result<Loaded, String> {
+    let mut notes = Notes::default();
+    let mut lines = bytes.split(|b| *b == b'\n');
+    let header = header(lines.next().unwrap_or_default(), &mut notes)?;
+    let mut conversation = Conversation::default();
+    for (i, line) in lines.enumerate() {
+        if !line.is_empty() && apply(line, &mut conversation, &mut notes).is_none() {
+            notes.broken.push(i + 2);
+        }
+    }
+    Ok(Loaded {
+        header,
+        conversation,
+        notices: notes.told(),
+    })
+}

@@ -1,0 +1,38 @@
+[package]
+name = "omk-mcp"
+description = "MCP(Model Context Protocol) 클라이언트 — stdio·Streamable HTTP 로 외부 도구 서버의 도구를 읽고 부른다"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# 접속·TLS(OS 신뢰 저장소, ring)를 그대로 쓴다.
+omk-bridge-conn = { path = "../omk-bridge-conn" }
+# 자식 환경의 허용 목록(`exec_env`) — 목록은 저장소에 한 벌만 둔다.
+omk-bridge-core = { path = "../omk-bridge-core" }
+serde_json = "1.0.154"
+# 런타임은 소유하지 않는다 — 호출자 런타임(시간 + I/O)에서 돈다.
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "sync", "process", "io-util", "macros"] }
+# 요청 하나당 HTTP/1 연결 하나 — 풀·HTTP/2·프록시·자동 재시도 없음(omk-api 와 같은 판·기능). omk-api 의 전송은 비공개이고
+# 본문을 끝까지 모으므로 SSE 를 읽을 수 없어 같은 방식으로 따로 둔다.
+hyper = { version = "1.12.0", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+http-body-util = "0.1.5"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+url = "2.5.8"
+# `Mcp-Name`·`Mcp-Param-*` 헤더 값의 base64 표기 — hyper-util 로 이미 트리에 있는 판.
+base64 = "0.23.1"
+
+[target.'cfg(unix)'.dependencies]
+# 자식을 띄우기 직전 이 프로세스의 fd 3 이상에 FD_CLOEXEC 를 건다(omk-app-core 와 같은 판).
+close_fds = "0.3.2"
+# 거두지 않고 끝났는지 보기(waitid NOWAIT)와 그룹 신호 — 안전한 함수만 쓴다. 이미 트리에 있는 판.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["net", "test-util"] }
+
+[lints]
+workspace = true

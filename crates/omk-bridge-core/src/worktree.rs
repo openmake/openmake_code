@@ -9,6 +9,7 @@
 //! 그래도 git 은 연결 폴더 안의 파일(`.git/config`·`.gitattributes`·worktree 의 gitfile)을 설정으로 읽는다 — 폴더 안은
 //! 에이전트가 쓸 수 있어 설정을 고치면 확인 없이 코드가 돌았다(설계 2026-11-14 E1·E1c). 그래서 ① 모든 git 을 도구 프로파일
 //! 안에서 띄우고(폴더 밖 쓰기·네트워크 차단, 프로파일이 없으면 띄우지 않는다) ② `GIT_FIXED_ARGS` 로 fsmonitor·훅을 끄며
+//! (샌드박스가 꺼진 기기는 설정의 필터·훅도 — `git_config_guard`)
 //! ③ 연산 직전 git 디렉터리가 연결 때 믿기로 한 값(`git_trust`)과 같은지 대조한다(다르면 띄우지 않는다). TS `worktree.ts` 와 같다.
 //!
 //! 경로는 글자로 이어 붙인 뒤 **파일 kind 와 같은 realpath 스코프**(`scope::safe_from`)로 검사한다 — `.openmake`·`worktrees`·
@@ -19,17 +20,19 @@ use std::io::Write;
 use std::sync::LazyLock;
 
 use crate::constants::{
-    GIT_DIR_MISMATCH_ERROR, GIT_FIXED_ARGS, GITFILE_MAX_BYTES, MAX_BUFFER, TASK_ID_RE,
-    WORKTREE_BRANCH_PREFIX, WORKTREE_DIR,
+    GIT_CHILD_ENV, GIT_CONFIG_EXPOSED_ERROR, GIT_DIR_MISMATCH_ERROR, GIT_FIXED_ARGS,
+    GITFILE_MAX_BYTES, MAX_BUFFER, TASK_ID_RE, WORKTREE_BRANCH_PREFIX, WORKTREE_DIR,
 };
 use crate::exec::ExecState;
+use crate::git_config_guard::{GitArea, GitHome, config_exposed, exposed_git_args, hooks_off_args};
 use crate::git_trust::{GitPaths, read_regular_file};
 use crate::js_text::{js_trim, utf16_prefix};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_path;
 use crate::scope;
 use crate::timed_fs::FsGate;
-use crate::tool_env::{NO_HOST, ToolEnv, exists, tool_failure};
+use crate::tool_env::{NO_HOST, ToolEnv, ToolSandbox, exists, find_to_run, tool_failure};
+use crate::worktree_diff::{redact_diff, worktree_diff_args};
 use crate::worktree_status::{REMOVE_STATUS_ARGS, Verdict, remove_verdict};
 
 const NOT_A_REPO: &str = "git 레포가 아닙니다";
@@ -46,6 +49,8 @@ fn task_id_ok(t: &str) -> bool {
 struct Git {
     ok: bool,
     stdout: String,
+    /// stdout 의 바이트 그대로.
+    bytes: Vec<u8>,
     stderr: String,
 }
 
@@ -56,20 +61,144 @@ struct Ctx<'a> {
     trusted: Option<GitPaths>,
     /// 연결 폴더 realpath — 폴더 선택으로 고른 중첩 레포는 git 디렉터리가 이 안일 때만 쓴다.
     root: String,
+    gate: &'a FsGate,
 }
 
-/// git 하나 — `GIT_FIXED_ARGS` 를 붙이고 도구 프로파일로 감싼다. 프로파일이 없거나 sandbox-exec 자체가 실패하면(65·71)
+/// git 하나 — `GIT_FIXED_ARGS` 를 붙이고 도구 프로파일로 감싼다(꺼졌으면 [`git_plain`]). 프로파일이 없거나 sandbox-exec 자체가 실패하면(65·71)
 /// 거절 문구로 `Err`(65 는 fail-closed, 71 은 실행 파일 이름 — D-8, 요청이 126 으로 끝난다). 시간 제한 `exec_timeout_ms`(TS `EXEC_TIMEOUT_MS`), 출력 상한 1MiB.
 async fn git(cx: &Ctx<'_>, args: &[&str], cwd: &str) -> Result<Git, String> {
-    let mut argv: Vec<&str> = GIT_FIXED_ARGS.to_vec();
+    if cx.tool.sandbox == ToolSandbox::Off {
+        git_plain(cx, args, cwd).await
+    } else {
+        spawn_git(cx, "git", args, cwd, &[]).await
+    }
+}
+
+/// 띄우지 않은 git — 실패한 git 과 같은 모양.
+fn not_run(why: String) -> Git {
+    Git {
+        ok: false,
+        stdout: String::new(),
+        bytes: Vec::new(),
+        stderr: why,
+    }
+}
+
+/// 출력에서 끝의 줄바꿈 하나를 뺀 한 줄.
+fn one_line(out: &str) -> &str {
+    let line = out.strip_suffix('\n').unwrap_or(out);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// 샌드박스 없이 띄우는 git — 어느 연산이든 설정 훅을 이벤트째 끈다.
+struct PlainGit<'a> {
+    cx: &'a Ctx<'a>,
+    file: String,
+    hooks_off: Vec<String>,
+    cwd: &'a str,
+}
+
+impl PlainGit<'_> {
+    async fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Result<Git, String> {
+        let mut argv: Vec<&str> = self.hooks_off.iter().map(String::as_str).collect();
+        argv.extend_from_slice(args);
+        spawn_git(self.cx, &self.file, &argv, self.cwd, extra_env).await
+    }
+}
+
+/// 샌드박스 없이 git 하나 — 연결 폴더 밖의 git 을 절대경로로 띄우고, 설정이 정한 훅과 (서버가 고칠 수 있는 설정이 섞일 수 있으면) 필터를
+/// 끈다(`git_config_guard`). git 을 못 찾거나 설정을 읽지 못하거나 끌 수 없으면 띄우지 않고 실패로 돌려준다. rev-parse 는 설정의 프로그램을
+/// 실행하지 않아 훑지 않는다(TS `gitPlain`).
+async fn git_plain(cx: &Ctx<'_>, args: &[&str], cwd: &str) -> Result<Git, String> {
+    let (path, platform, root) = (cx.tool.path_value(), cx.tool.platform, cx.root.clone());
+    let find = move || find_to_run("git", &path, platform, Some(&root));
+    let Some(file) = fs_op(cx.gate, find).await? else {
+        return Ok(not_run("git 을 찾지 못했습니다".to_owned()));
+    };
+    let git = PlainGit {
+        cx,
+        file,
+        hooks_off: hooks_off_args(),
+        cwd,
+    };
+    if args.first() == Some(&"rev-parse") {
+        return git.run(args, &[]).await;
+    }
+    let list = ["config", "--includes", "--show-origin", "--list", "-z"];
+    let listed = git.run(&list, &[]).await?;
+    if !listed.ok {
+        let why = js_trim(&listed.stderr);
+        return Ok(not_run(format!(
+            "git 설정을 읽지 못해 실행하지 않았습니다: {why}"
+        )));
+    }
+    // origin 의 상대경로는 cwd 가 아니라 작업 트리 맨 위 기준이다(git 이 그리로 옮겨 간다 — 하위 폴더를 연결한 레포).
+    let top = git.run(&["rev-parse", "--show-toplevel"], &[]).await?;
+    let from = if top.ok { one_line(&top.stdout) } else { cwd }.to_owned();
+    let env = cx.tool.child_env();
+    let at = GitHome {
+        home: env.get("HOME").unwrap_or(&cx.st.host.home).clone(),
+        xdg_config: env.get("XDG_CONFIG_HOME").cloned(),
+    };
+    let area = GitArea {
+        root: cx.root.clone(),
+        git: cx.trusted.clone(),
+    };
+    let judge = move || config_exposed(&listed.bytes, &from, &at, &area);
+    if !fs_op(cx.gate, judge).await? {
+        return git.run(args, &[]).await;
+    }
+    let version = git.run(&["--version"], &[]).await?;
+    let format = git.run(&["rev-parse", "--show-object-format"], &[]).await?;
+    let Some(off) = exposed_git_args(&version.stdout, &format.stdout) else {
+        return Ok(not_run(format!(
+            "{GIT_CONFIG_EXPOSED_ERROR}(git 2.55 이상이 필요합니다)"
+        )));
+    };
+    // 속성을 비워도 이 파일은 읽는다. 여기 적힌 필터 이름의 명령을 폴더 안 설정이 바꿀 수 있으므로 필터가 있으면 실행하지 않는다.
+    let info = ["rev-parse", "--path-format=absolute", "--git-path"];
+    let info = git
+        .run(&[&info[..], &["info/attributes"]].concat(), &[])
+        .await?;
+    let safe = info.ok && {
+        let file = one_line(&info.stdout).to_owned();
+        fs_op(cx.gate, move || info_attributes_safe(&file)).await?
+    };
+    if !safe {
+        return Ok(not_run(format!(
+            "{GIT_CONFIG_EXPOSED_ERROR}(.git/info/attributes 의 filter)"
+        )));
+    }
+    let mut argv: Vec<&str> = off.iter().map(String::as_str).collect();
     argv.extend_from_slice(args);
+    git.run(&argv, &[("GIT_ATTR_NOSYSTEM", "1")]).await
+}
+
+/// `info/attributes` 가 없거나 필터를 정하지 않았는가. 읽지 못하면 아니다.
+fn info_attributes_safe(file: &str) -> bool {
+    match std::fs::read(file) {
+        Ok(b) => !b.windows(6).any(|w| w == b"filter"),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+async fn spawn_git(
+    cx: &Ctx<'_>,
+    file: &str,
+    args: &[&str],
+    cwd: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<Git, String> {
+    let argv = [GIT_FIXED_ARGS, args].concat();
+    let env = [GIT_CHILD_ENV, extra_env].concat();
     let out = cx
         .tool
-        .run("git", &argv, cwd, cx.st.host.exec_timeout_ms)
+        .run_with(file, &argv, cwd, cx.st.host.exec_timeout_ms, &env)
         .await?;
     Ok(Git {
         ok: out.end.exec_file_code() == 0,
         stdout: out.stdout,
+        bytes: out.stdout_bytes,
         stderr: out.stderr,
     })
 }
@@ -354,6 +483,7 @@ pub(crate) async fn handle(
         },
         trusted: st.git_paths(),
         root: root.to_owned(),
+        gate,
     };
     match m.op.as_deref() {
         Some("add") => add(&cx, base, &rel, &abs, branch, gate).await,
@@ -484,13 +614,13 @@ async fn diff(
     // -N: 새 파일을 '의도만' 등록해 diff 에 넣는다(스테이징·커밋은 하지 않는다). 실패는 무시한다(TS 그대로).
     git(cx, &["add", "-A", "-N", "."], abs).await?;
     let base_sha = read_base_sha(cx, abs, &repo, gate).await?;
-    let r = git(cx, &["diff", &base_sha], abs).await?;
+    let r = git(cx, &worktree_diff_args(&base_sha), abs).await?;
     if !r.ok {
         let why = utf16_prefix(js_trim(&r.stderr), 200);
         return Ok(BridgeResult::failure(format!("diff 실패: {why}")));
     }
     Ok(ok_with(|o| {
-        o.stdout = Some(r.stdout);
+        o.stdout = Some(redact_diff(&r.bytes)); // 자격증명 파일의 내용은 싣지 않는다
         o.branch = Some(branch);
     }))
 }

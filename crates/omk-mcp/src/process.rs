@@ -1,0 +1,301 @@
+//! stdio 서버의 자식 프로세스.
+//!
+//! - 명령은 [`LocalServer`](crate::LocalServer), 환경은 저장소의 허용 목록 + 설정의 `environment` 뿐이다.
+//! - fd: 띄우기 직전 이 프로세스의 fd 3 이상에 `FD_CLOEXEC` 를 건다(`omk-app-core` 의 `spawn` 과 같은 방식·같은 한계 — 표시를 건 뒤
+//!   자식이 뜨기까지의 짧은 틈에 다른 스레드가 연 fd 는 막지 못한다).
+//! - 끝내기: stdin 을 닫고 기다린다 → 남아 있으면 SIGTERM → 그룹째 SIGKILL. 직접 자식을 **거두기 전에** 그룹을 끝낸다 — 거두지 않은
+//!   동안은 그 pid(= 그룹 번호)가 다시 쓰이지 않아 남의 프로세스를 끝낼 수 없다. 스스로 끝난 서버가 남긴 손자도 이때 끝난다.
+//! - 자기 그룹을 새로 만든 손자(`setsid`)는 잡지 못한다. Windows 는 `taskkill /T` 라 부모를 잃은 손자를 잡지 못한다.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use omk_bridge_core::exec_env::build_exec_env;
+use omk_bridge_core::platform::{Platform, path_list_separator};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::task::JoinHandle;
+
+use crate::config::LocalServer;
+use crate::error::McpError;
+use crate::limits::{STDERR_KEPT, STDERR_SHOWN};
+
+const PLATFORM: Platform = if cfg!(windows) {
+    Platform::Win32
+} else if cfg!(target_os = "macos") {
+    Platform::Darwin
+} else {
+    Platform::Linux
+};
+
+/// 자식이 뜨는 자리 — 작업 폴더와 바탕 환경. 환경은 이 프로세스의 것에서 허용 목록만 고른다(다른 값을 넣을 길은 설정뿐이다).
+#[derive(Clone)]
+pub struct LaunchContext {
+    cwd: PathBuf,
+    env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for LaunchContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchContext")
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.keys())
+            .finish()
+    }
+}
+
+impl LaunchContext {
+    /// `cwd` 는 절대 경로여야 한다.
+    pub fn from_process(cwd: PathBuf) -> Result<LaunchContext, McpError> {
+        let vars = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+        LaunchContext::new(cwd, vars)
+    }
+
+    pub(crate) fn new(
+        cwd: PathBuf,
+        vars: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<LaunchContext, McpError> {
+        if !cwd.is_absolute() {
+            return Err(McpError::Spawn(io::ErrorKind::InvalidInput));
+        }
+        let vars: Vec<(String, String)> = vars.into_iter().collect();
+        let path = vars
+            .iter()
+            .find(|(k, _)| k == "PATH" || (cfg!(windows) && k.eq_ignore_ascii_case("PATH")))
+            .map(|(_, v)| absolute_entries(v))
+            .unwrap_or_default();
+        Ok(LaunchContext {
+            cwd,
+            env: build_exec_env(vars, &path, PLATFORM, &[]),
+        })
+    }
+}
+
+/// 빈 항목과 상대 경로는 작업 폴더를 뜻한다 — 거기 놓인 파일이 `npx` 행세를 하지 못하게 뺀다.
+fn absolute_entries(path: &str) -> String {
+    let sep = path_list_separator(PLATFORM);
+    path.split(sep)
+        .filter(|p| std::path::Path::new(p).is_absolute())
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+/// "파이프 만들기 → 띄우기" 를 하나씩 — macOS 에는 `pipe2` 가 없어, 동시에 띄운 다른 자식이 이 파이프를 물려받을 수 있다
+/// (`omk_bridge_core::proc` 의 `SPAWN_LOCK` 과 같은 까닭. 그 잠금은 비공개라 두 크레이트 사이는 막지 못한다 — 그때는 stdin 을 닫아도 서버가
+/// 모르고, 끝내기가 신호로 넘어간다).
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// 자식의 표준 오류를 계속 읽어 끝부분만 들고 있는다 — 읽지 않으면 파이프가 차서 서버가 멈춘다.
+pub(crate) struct StderrTail {
+    kept: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
+
+/// 자식이 끝난 뒤 남은 출력을 기다리는 상한 — 그룹을 벗어난 손자가 파이프를 쥐고 있을 수 있다.
+const STDERR_WAIT: Duration = Duration::from_millis(300);
+
+impl StderrTail {
+    fn new(mut from: impl AsyncRead + Unpin + Send + 'static) -> StderrTail {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&kept);
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf).await {
+                let mut kept = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                kept.extend_from_slice(&buf[..n]);
+                let over = kept.len().saturating_sub(STDERR_KEPT);
+                kept.drain(..over);
+            }
+        });
+        StderrTail { kept, reader }
+    }
+
+    /// 자식을 끝낸 뒤 부른다. `redact` 로 가린 다음 끝부분만 남긴다.
+    pub(crate) async fn finish(mut self, redact: impl Fn(&str) -> String) -> String {
+        let _ = tokio::time::timeout(STDERR_WAIT, &mut self.reader).await;
+        let kept = std::mem::take(&mut *self.kept.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut text = String::from_utf8_lossy(&kept).into_owned();
+        if kept.len() >= STDERR_KEPT {
+            // 첫 줄은 앞이 잘렸을 수 있다 — 반쪽 비밀을 보이지 않는다.
+            text = text
+                .split_once('\n')
+                .map_or_else(String::new, |(_, rest)| rest.to_owned());
+        }
+        let text = redact(&text);
+        let text = text.trim();
+        text[text.ceil_char_boundary(text.len().saturating_sub(STDERR_SHOWN))..].to_owned()
+    }
+}
+
+impl Drop for StderrTail {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+pub(crate) struct ServerProcess {
+    child: Child,
+    /// 아직 거두지 않은 직접 자식의 pid = 그룹 번호.
+    pid: Option<u32>,
+}
+
+pub(crate) fn spawn(
+    server: &LocalServer,
+    ctx: &LaunchContext,
+) -> Result<(ServerProcess, ChildStdin, ChildStdout, StderrTail), McpError> {
+    let Some((program, args)) = server.command.split_first() else {
+        return Err(McpError::Spawn(io::ErrorKind::InvalidInput));
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(&ctx.cwd)
+        .env_clear()
+        .envs(&ctx.env)
+        .envs(&server.environment)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // 서버의 로그 — 토큰이 찍힐 수 있다. 붙지 못했을 때만 끝부분을 가려서 내준다([`StderrTail`]).
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = {
+        let _held = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(unix)]
+        close_fds::set_fds_cloexec_threadsafe(3, &[]);
+        cmd.spawn().map_err(|e| McpError::Spawn(e.kind()))?
+    };
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let process = ServerProcess {
+        pid: child.id(),
+        child,
+    };
+    match pipes {
+        (Some(i), Some(o), Some(e)) => Ok((process, i, o, StderrTail::new(e))),
+        _ => Err(McpError::Spawn(io::ErrorKind::BrokenPipe)),
+    }
+}
+
+/// 신호를 보낸 뒤 기다리는 상한.
+const REAP_WAIT: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+impl ServerProcess {
+    /// 부르기 전에 stdin 을 닫는다.
+    pub(crate) async fn shutdown(mut self, grace: Duration) {
+        if !self.exited_within(grace).await {
+            self.signal_group(rustix::process::Signal::TERM);
+            self.exited_within(REAP_WAIT).await;
+        }
+        self.signal_group(rustix::process::Signal::KILL);
+        if tokio::time::timeout(REAP_WAIT, self.child.wait())
+            .await
+            .is_ok()
+        {
+            self.pid = None;
+        }
+    }
+
+    fn rustix_pid(&self) -> Option<rustix::process::Pid> {
+        rustix::process::Pid::from_raw(i32::try_from(self.pid?).ok()?)
+    }
+
+    /// 직접 자식이 끝났는지 **거두지 않고** 본다.
+    fn exited(&self) -> bool {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        let Some(pid) = self.rustix_pid() else {
+            return true;
+        };
+        let look = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        !matches!(
+            waitid(WaitId::Pid(pid), look),
+            Ok(None) | Err(rustix::io::Errno::INTR)
+        )
+    }
+
+    async fn exited_within(&self, limit: Duration) -> bool {
+        const POLL: Duration = Duration::from_millis(20);
+        let until = tokio::time::Instant::now() + limit;
+        while !self.exited() {
+            if tokio::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        true
+    }
+
+    fn signal_group(&self, signal: rustix::process::Signal) {
+        if let Some(pid) = self.rustix_pid() {
+            let _ = rustix::process::kill_process_group(pid, signal);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ServerProcess {
+    pub(crate) async fn shutdown(mut self, grace: Duration) {
+        if tokio::time::timeout(grace, self.child.wait()).await.is_ok() {
+            self.pid = None;
+            return;
+        }
+        self.kill_tree();
+        if tokio::time::timeout(REAP_WAIT, self.child.wait())
+            .await
+            .is_ok()
+        {
+            self.pid = None;
+        }
+    }
+
+    /// 자식 핸들을 쥐고 있는 동안 부른다 — pid 가 다시 쓰이지 않는다.
+    fn kill_tree(&self) {
+        let Some(pid) = self.pid else { return };
+        let root = std::env::var("SystemRoot")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "C:\\Windows".to_owned());
+        let bin = std::path::Path::new(&root)
+            .join("System32")
+            .join("taskkill.exe");
+        let _ = std::process::Command::new(bin)
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .env_clear()
+            .env("SystemRoot", &root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// `shutdown` 없이 버려져도 그룹째 끝낸다. 직접 자식은 이어서 `kill_on_drop` 이 끝내고 거둔다.
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        self.signal_group(rustix::process::Signal::KILL);
+        #[cfg(windows)]
+        self.kill_tree();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn path_keeps_absolute_entries_only() {
+        assert_eq!(absolute_entries(":/usr/bin:.:bin::/bin:"), "/usr/bin:/bin");
+    }
+
+    #[test]
+    fn cwd_must_be_absolute() {
+        assert!(LaunchContext::from_process(PathBuf::from("x")).is_err());
+    }
+}

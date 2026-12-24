@@ -1,5 +1,5 @@
-//! Chrome 탐지·주소 파일·기동 절차(TS `chrome.ts`, PR-1.6 D-74) — 실제 Chrome 없이. 기동은 받은 인자를 기록하고
-//! `DevToolsActivePort` 를 쓰는 가짜 실행 파일(셸 스크립트, TS `browser-chrome-launch.test.ts` 와 같은 방식)로 본다.
+//! Chrome 탐지·기동 절차(TS `chrome.ts`, PR-1.6 D-74)와 디버깅 파이프(보안 점검 F-1) — 실제 Chrome 없이. 기동은 받은 인자를 기록하고
+//! fd 3·4 로 답하는 가짜 실행 파일(셸 스크립트, TS `browser-chrome-launch.test.ts` 와 같은 방식)로 본다.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -7,10 +7,12 @@ mod support;
 
 use std::os::unix::fs::PermissionsExt;
 
+use omk_bridge_core::browser::cdp::CDP_DISCONNECTED_ERROR;
 use omk_bridge_core::browser::chrome::{
-    self, CHROME_EXITED_ERROR, CHROME_NOT_FOUND_ERROR, CHROME_PORT_TIMEOUT_ERROR,
+    self, CHROME_EXITED_ERROR, CHROME_NO_ANSWER_ERROR, CHROME_NOT_FOUND_ERROR,
 };
-use omk_bridge_core::browser::host::BrowserEnv;
+use omk_bridge_core::browser::host::{BrowserEnv, Launched};
+use serde_json::json;
 use support::TmpDir;
 
 fn env_with(chrome_override: Option<&str>) -> BrowserEnv {
@@ -27,46 +29,24 @@ fn fake_bin(tmp: &TmpDir, body: &[&str]) -> String {
     bin
 }
 
-/// 인자를 `<프로필>/args.txt` 에 적고 주소 파일을 쓴 뒤 남아 있는 가짜 Chrome.
-const WRITES_PORT: [&str; 4] = [
+const READY: &str = r#"printf '{"id":1,"result":{}}\000' >&4"#;
+
+/// 인자를 `<프로필>/args.txt` 에, 받은 첫 명령을 `first.txt` 에 적고 답한 뒤 남아 있는 가짜 Chrome. 표준 출력은 파이프가 아니다 —
+/// 거기 쓴 글이 답에 섞이면 준비되지 못한다.
+const ANSWERS: [&str; 6] = [
     r#"for a in "$@"; do case "$a" in --user-data-dir=*) d="${a#--user-data-dir=}";; esac; done"#,
     r#"printf '%s\n' "$@" > "$d/args.txt""#,
-    r#"sleep 0.3; printf '1234\n/devtools/browser/x\n' > "$d/DevToolsActivePort""#,
+    "echo noise",
+    r#"dd bs=1 count=49 <&3 2>/dev/null > "$d/first.txt""#,
+    READY,
     "exec sleep 30",
 ];
 
-#[test]
-fn endpoint_file_forms() {
-    let tmp = TmpDir::new();
-    let file = tmp.join("DevToolsActivePort");
-    assert_eq!(chrome::read_devtools_endpoint(&tmp.path), None, "없음");
-    let cases: [(&str, Option<&str>); 9] = [
-        (
-            "1234\n/devtools/browser/x",
-            Some("ws://127.0.0.1:1234/devtools/browser/x"),
-        ),
-        (
-            "1234\n/devtools/browser/x\n",
-            Some("ws://127.0.0.1:1234/devtools/browser/x"),
-        ),
-        (
-            " 1234 \r\n /devtools/browser/x \r\n",
-            Some("ws://127.0.0.1:1234/devtools/browser/x"),
-        ),
-        ("\u{feff}0080\n/p", Some("ws://127.0.0.1:0080/p")),
-        ("12a4\n/devtools/browser/x", None),
-        ("1234\ndevtools/browser/x", None),
-        ("1234", None),
-        ("", None),
-        ("\u{0661}\n/p", None),
-    ];
-    for (text, want) in cases {
-        std::fs::write(&file, text).unwrap();
-        assert_eq!(
-            chrome::read_devtools_endpoint(&tmp.path).as_deref(),
-            want,
-            "{text:?}"
-        );
+/// 실패해야 하는 기동의 문구.
+async fn launch_error(profile: &str, e: &BrowserEnv) -> String {
+    match chrome::launch_chrome(profile, e).await {
+        Ok(_) => panic!("띄워졌다"),
+        Err(e) => e,
     }
 }
 
@@ -96,28 +76,21 @@ fn win32_candidates_root_major_first_existing() {
 }
 
 #[test]
-fn launch_uses_exact_args_and_fresh_port_file() {
+fn launch_uses_exact_args_and_answers_on_the_pipe() {
     support::runtime().block_on(async {
         let tmp = TmpDir::new();
-        let bin = fake_bin(&tmp, &WRITES_PORT);
-        let profile = tmp.join("profile");
-        std::fs::create_dir_all(&profile).unwrap();
-        // 지난 실행이 남긴 주소 파일 — 지우고 띄워야 새 값만 읽는다
-        std::fs::write(
-            format!("{profile}/DevToolsActivePort"),
-            "9999\n/devtools/browser/old",
-        )
-        .unwrap();
+        let bin = fake_bin(&tmp, &ANSWERS);
+        // 빈칸·따옴표가 든 경로도 셸이 풀지 않는다
+        let profile = tmp.join(r#"a "b" $(c) d/profile"#);
         let mut e = env_with(Some(&bin));
         e.headless = true;
-        let launched = chrome::launch_chrome(&profile, &e).await.unwrap();
-        assert_eq!(launched.ws_url, "ws://127.0.0.1:1234/devtools/browser/x");
-        assert!(launched.child.is_some());
+        let Launched { cdp, child, .. } = chrome::launch_chrome(&profile, &e).await.unwrap();
+        assert!(cdp.is_open());
         let args = std::fs::read_to_string(format!("{profile}/args.txt")).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
             [
-                "--remote-debugging-port=0",
+                "--remote-debugging-pipe",
                 &format!("--user-data-dir={profile}"),
                 "--profile-directory=Default",
                 "--no-first-run",
@@ -126,6 +99,18 @@ fn launch_uses_exact_args_and_fresh_port_file() {
                 "about:blank",
             ]
         );
+        assert_eq!(
+            std::fs::read(format!("{profile}/first.txt")).unwrap(),
+            b"{\"id\":1,\"method\":\"Browser.getVersion\",\"params\":{}}\0"[..49]
+        );
+        // 띄운 자식의 pid 가 곧 Chrome 이다 — 끄면 그것이 꺼진다
+        let mut child = child.unwrap();
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "command=", "-p", &child.id().unwrap().to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&ps.stdout).trim(), "sleep 30");
+        child.kill().await.unwrap();
     });
 }
 
@@ -133,14 +118,45 @@ fn launch_uses_exact_args_and_fresh_port_file() {
 fn launch_makes_profile_dir() {
     support::runtime().block_on(async {
         let tmp = TmpDir::new();
-        let bin = fake_bin(&tmp, &WRITES_PORT);
+        let bin = fake_bin(&tmp, &ANSWERS);
         let profile = tmp.join("a/b/profile");
-        let launched = chrome::launch_chrome(&profile, &env_with(Some(&bin)))
+        chrome::launch_chrome(&profile, &env_with(Some(&bin)))
             .await
             .unwrap();
-        assert_eq!(launched.ws_url, "ws://127.0.0.1:1234/devtools/browser/x");
         let args = std::fs::read_to_string(format!("{profile}/args.txt")).unwrap();
         assert!(!args.contains("--headless"), "화면 있음이 기본");
+    });
+}
+
+/// 띄운 뒤 끝나면 기다리던 명령이 곧바로 실패하고 연결이 닫힌다.
+#[test]
+fn exit_after_ready_fails_the_waiting_command() {
+    support::runtime().block_on(async {
+        let tmp = TmpDir::new();
+        let bin = fake_bin(&tmp, &[READY, "sleep 0.3"]);
+        let l = chrome::launch_chrome(&tmp.join("profile"), &env_with(Some(&bin)))
+            .await
+            .unwrap();
+        let r = l.cdp.send("Target.getTargets", json!({}), None).await;
+        assert_eq!(r.unwrap_err(), CDP_DISCONNECTED_ERROR);
+        assert!(!l.cdp.is_open());
+    });
+}
+
+/// 호스트가 연결을 놓으면(갑자기 죽었을 때와 같다) Chrome 의 fd 3 이 끝난다 — 그 신호로 스스로 끝난다.
+#[test]
+fn dropped_connection_ends_the_command_pipe() {
+    support::runtime().block_on(async {
+        let tmp = TmpDir::new();
+        let bin = fake_bin(&tmp, &[READY, "cat <&3 >/dev/null", "exit 7"]);
+        let l = chrome::launch_chrome(&tmp.join("profile"), &env_with(Some(&bin)))
+            .await
+            .unwrap();
+        drop(l.cdp);
+        let wait = std::time::Duration::from_secs(10);
+        let mut child = l.child.unwrap();
+        let st = tokio::time::timeout(wait, child.wait()).await;
+        assert_eq!(st.expect("끝나지 않았다").unwrap().code(), Some(7));
     });
 }
 
@@ -149,9 +165,7 @@ fn launch_not_found() {
     support::runtime().block_on(async {
         let tmp = TmpDir::new();
         let e = env_with(Some(&tmp.join("none")));
-        let err = chrome::launch_chrome(&tmp.join("profile"), &e)
-            .await
-            .unwrap_err();
+        let err = launch_error(&tmp.join("profile"), &e).await;
         assert_eq!(err, CHROME_NOT_FOUND_ERROR);
     });
 }
@@ -161,14 +175,12 @@ fn launch_exits_early() {
     support::runtime().block_on(async {
         let tmp = TmpDir::new();
         let bin = fake_bin(&tmp, &["exit 3"]);
-        let err = chrome::launch_chrome(&tmp.join("profile"), &env_with(Some(&bin)))
-            .await
-            .unwrap_err();
+        let err = launch_error(&tmp.join("profile"), &env_with(Some(&bin))).await;
         assert_eq!(err, CHROME_EXITED_ERROR);
     });
 }
 
-/// 주소 파일이 끝내 안 생기면 20초(멈춘 시계) 뒤 시간 초과 문구 — 띄운 프로세스는 끈다.
+/// 끝내 답하지 않으면 20초(멈춘 시계) 뒤 시간 초과 문구 — 띄운 프로세스는 끈다.
 #[test]
 fn launch_times_out() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -180,10 +192,8 @@ fn launch_times_out() {
         let tmp = TmpDir::new();
         let bin = fake_bin(&tmp, &["exec sleep 30"]);
         let t0 = tokio::time::Instant::now();
-        let err = chrome::launch_chrome(&tmp.join("profile"), &env_with(Some(&bin)))
-            .await
-            .unwrap_err();
-        assert_eq!(err, CHROME_PORT_TIMEOUT_ERROR);
+        let err = launch_error(&tmp.join("profile"), &env_with(Some(&bin))).await;
+        assert_eq!(err, CHROME_NO_ANSWER_ERROR);
         assert!(t0.elapsed() >= std::time::Duration::from_millis(20_000));
     });
 }

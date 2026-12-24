@@ -24,9 +24,9 @@
 "settings.server" = "Server";
 "settings.save" = "Speichern";
 "settings.saved" = "Gespeichert";
-"settings.server.help" = "Geben Sie die Adresse ein, mit der Sie OpenMake im Browser öffnen (z. B. https://chat.firma.de oder http://server:3010). Leer lassen, um die Standardadresse zu verwenden.";
+"settings.server.help" = "Geben Sie die Adresse ein, mit der Sie OpenMake im Browser öffnen (z. B. https://chat.firma.de oder http://localhost:3010). Leer lassen, um die Standardadresse zu verwenden.";
 "settings.server.invalid" = "Die Serveradresse ist ungültig. Geben Sie eine Adresse ein, die mit http:// oder https:// beginnt.";
-"settings.server.insecure" = "Diese Verbindung ist nicht verschlüsselt (http). API-Key und Aufgabeninhalte werden unverschlüsselt übertragen – nur in einem vertrauenswürdigen Netzwerk wie dem Firmennetz verwenden.";
+"settings.server.insecure" = "Diese Verbindung ist nicht verschlüsselt (http). API-Key und Aufgabeninhalte wären offen lesbar, daher wird keine Verbindung hergestellt. Verwenden Sie eine https://-Adresse.";
 
 /* Connection status */
 "status.idle" = "Nicht verbunden";
@@ -57,6 +57,8 @@
 
 /* Shell command approval */
 "confirm.title" = "Der Agent möchte diesen Shell-Befehl auf Ihrem Computer ausführen";
+"confirm.titleTool" = "Der Agent möchte ein Entwicklungswerkzeug auf Ihrem Computer ausführen";
+"confirm.titleUpload" = "Der Agent möchte Dateien von diesem Computer auf eine Website hochladen";
 "confirm.folder" = "Arbeitsordner: %@";
 "confirm.sandboxOn" = "OS-Sandbox aktiv: Schreibzugriffe außerhalb des Ordners und das Lesen geheimer Dateien (.ssh/.aws usw.) werden blockiert. Andere Lesezugriffe und Netzwerkzugriff sind erlaubt.";
 "confirm.sandboxOff" = "⚠️ Sandbox aus: Dieser Befehl kann mit den Rechten Ihres Kontos auf Dateien außerhalb des Ordners und auf das Netzwerk zugreifen.";

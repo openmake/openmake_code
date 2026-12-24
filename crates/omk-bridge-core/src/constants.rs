@@ -31,7 +31,47 @@ pub fn exec_stop_notice(kind: ExecStop, timeout_ms: u64) -> String {
 
 pub const SANDBOX_BIN: &str = "/usr/bin/sandbox-exec";
 
-/// 워크스페이스 밖이지만 쓰기를 열어야 하는 툴 캐시 — 없으면 npm/pip/cargo 계열이 깨진다.
+/// exec 프로파일이 홈에서 쓰기를 여는 툴 캐시 — 없으면 npm/pip/cargo/gradle 계열이 깨진다. **데이터 자리만** 연다: 폴더째 열면 승인된 명령
+/// 하나가 `.cargo/env`(셸 rc 가 읽는다)·`.cargo/bin`·`.cargo/config.toml`·`.gradle/init.d`·`.m2/settings.xml` 을 심어 사용자가 다음에
+/// 셸·cargo·gradle 을 켤 때 샌드박스 밖에서 돌았다. gradle 은 `native`·`daemon`·`.tmp` 가 없으면 시작하지 못한다(TS 쪽 실측).
+/// 도구 프로파일은 홈 캐시를 하나도 열지 않는다(TS 같음).
+pub const EXEC_CACHE_WRITE_SUBPATHS: &[&str] = &[
+    ".npm",
+    ".cache",
+    "Library/Caches",
+    ".cargo/registry",
+    ".cargo/git",
+    ".gradle/caches",
+    ".gradle/wrapper",
+    ".gradle/native",
+    ".gradle/daemon",
+    ".gradle/.tmp",
+    ".m2/repository",
+    ".yarn/berry",
+    ".pnpm-store",
+    "go/pkg",
+];
+/// 위에서 연 캐시 폴더 안이지만 사용자가 나중에 샌드박스 밖에서 **실행하는** 자리 — exec 프로파일이 허용 줄 뒤에서 다시 막는다(보안 점검
+/// F-2). `_npx`: 같은 이름의 다음 npx 가 그대로 실행한다. `node`: corepack 이 받아 둔 yarn·pnpm. `gitstatus`: 셸 프롬프트가 켜는 실행
+/// 파일. `pre-commit`: 커밋할 때 도는 훅 환경. `.yarn` 은 여기 없다 — `bin`(PATH)·`releases`·`plugins`(홈의 `.yarnrc.yml`)가 실행되는
+/// 자리라 허용을 데이터 자리(`.yarn/berry`)로 좁혔다(TS 같음).
+pub const EXEC_CACHE_DENY_SUBPATHS: &[&str] = &[
+    ".npm/_npx",
+    ".cache/node",
+    ".cache/gitstatus",
+    ".cache/pre-commit",
+];
+/// 같은 이유로 막는 이름 규칙 — (홈 기준 폴더, 그 아래 경로의 정규식). `p10k-…`: 셸이 켜질 때 읽는 스크립트. `<앱>.ShipIt`: 앱이 갱신을
+/// 풀어 두고 설치하는 자리.
+pub const EXEC_CACHE_DENY_NAMES: &[(&str, &str)] = &[
+    (".cache", "p10k-"),
+    ("Library/Caches", r"[^/]*\.ShipIt(/|$)"),
+];
+/// 위 자리를 품은 폴더 **자신** — 이름 바꾸기·지우기를 막는다. 금지는 경로 글자 기준이라, 폴더를 통째로 비켜 놓고 안에 심어 둔 다른 폴더를
+/// 그 이름으로 넣으면 빗나갔다(실측). 만들기도 막히므로 없는 것은 연결할 때 코어가 만든다(`sandbox::ensure_cache_dirs`).
+pub const EXEC_CACHE_PINNED_DIRS: &[&str] = &[".npm", ".cache", "Library/Caches"];
+/// 툴 캐시 폴더 전체 — 연결 때 이 안의 심링크는 따라가지 않는다(`link_followable`). 쓰기를 여는 목록보다 넓다: 이 폴더째 쓰기를 열던
+/// 예전 판의 자식이 심어 둔 링크도 믿지 않는다(TS 같음).
 pub const CACHE_SUBPATHS: &[&str] = &[
     ".npm",
     ".cache",
@@ -43,7 +83,10 @@ pub const CACHE_SUBPATHS: &[&str] = &[
     ".pnpm-store",
     "go/pkg",
 ];
-/// 읽기를 막는 비밀 경로.
+/// 읽기를 막는 비밀 경로. `.openmake/…` 는 브리지(CLI)·로컬 에이전트 자신의 자격이다(API 키가 든 설정, 로그인 쿠키가 든 브라우저 프로필과
+/// 그 다운로드 대기·업로드 사본 폴더, MCP 서버 토큰·헤더가 든 `agent.json`, 대화 기록 `sessions` — 보안 점검 H-8). `.openmake` 를 폴더째
+/// 막지 않는다: 이 금지는 연결 폴더 재허용 줄보다 뒤라 이기므로, 홈을 연결하면 작업이 도는 `~/.openmake/worktrees/<taskId>`
+/// (`WORKTREE_DIR`)와 설치본(`~/.openmake/<환경>/llm`)·도구(`~/.openmake/node`)까지 못 읽게 된다(TS 같음).
 pub const SECRET_SUBPATHS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -52,6 +95,12 @@ pub const SECRET_SUBPATHS: &[&str] = &[
     ".docker",
     ".config/gcloud",
     "Library/Keychains",
+    ".openmake/config.json",
+    ".openmake/browser-profile",
+    ".openmake/browser-profile-downloads",
+    ".openmake/browser-profile-uploads",
+    ".openmake/agent.json",
+    ".openmake/sessions",
 ];
 /// 도구 프로파일에서만 더 막는 자격 파일 — 확인 없이 뜨는 자식(폴더의 tsc 등)은 이 파일이 필요 없다(설계 D-7).
 /// exec 프로파일에는 넣지 않는다 — 승인된 `npm install`·`gh` 가 쓴다. 목록이라 빠지는 이름이 생긴다(닫는 길은 허용 목록, PR-C).
@@ -266,6 +315,8 @@ pub const FS_MAX_CONCURRENT: usize = 4;
 
 // exec·worktree (PR-1.3)
 
+/// mise shim 폴더(홈 기준 기본 위치) — exec PATH 의 폴백 항목이자, 샌드박스가 꺼진 기기에서는 맨 앞 항목(`exec_path`).
+pub const MISE_SHIMS_SUBPATH: &str = ".local/share/mise/shims";
 /// 로그인 셸·mise PATH 탐지 1회 시간 제한(ms).
 pub const PATH_PROBE_TIMEOUT_MS: u64 = 5_000;
 /// 샌드박스 git 디렉터리 탐지 시간 제한(ms).
@@ -281,6 +332,55 @@ pub const GIT_FIXED_ARGS: &[&str] = &[
     "-c",
     "core.hooksPath=/dev/null",
 ];
+/// 확인 없이 띄우는 git 의 환경에 더하는 값 — 부분 클론이 없는 객체를 내려받는 길을 닫는다(그 내려받기는 레포 설정의 `remote.*.uploadpack`·
+/// `core.sshCommand` 를 실행한다). `GIT_NO_LAZY_FETCH` 는 git 2.45 부터라, 어느 판이나 읽는 `GIT_ALLOW_PROTOCOL`(허용 목록 — 'none' 이라는
+/// 프로토콜은 없다)도 준다. 여기서 쓰는 연산은 모두 로컬이다(TS 같음).
+pub const GIT_CHILD_ENV: &[(&str, &str)] =
+    &[("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "none")];
+/// 샌드박스 없이 띄우는 git 에서 설정으로 적은 훅(`hook.<이름>.command`)을 끄는 이벤트 — `hook.<이벤트>.enabled=false` 로 이벤트째 끄면 이름을
+/// 몰라도 닫힌다(git 2.55 부터, 그 전 판은 모르는 키로 넘긴다). githooks(5) 의 이벤트 전부다(git 2.56, TS `GIT_HOOKS_OFF_ARGS`).
+pub const GIT_HOOK_EVENTS: &[&str] = &[
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+];
+/// 빈 트리의 객체 id(`rev-parse --show-object-format` 이 주는 이름별) — 속성의 출처로 줘 레포의 `.gitattributes` 를 읽지 않게 한다.
+pub const GIT_EMPTY_TREE: [(&str, &str); 2] = [
+    ("sha1", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+    (
+        "sha256",
+        "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+    ),
+];
+/// 서버가 고칠 수 있는 설정이 섞인 레포에서 필터를 끌 수 없어 git 을 띄우지 않는 문구(`git_config_guard`).
+pub const GIT_CONFIG_EXPOSED_ERROR: &str = "레포의 git 설정이 연결 폴더 안의 파일을 끌어 쓰는데 그 파일의 필터·훅을 끌 수 없어 실행하지 않았습니다";
+/// worktree diff 에 늘 붙이는 인자 — 레포 설정의 외부 diff·textconv 와, 서브모듈 안에서 그것을 다시 여는 `diff.submodule=diff` 를 끈다(TS 같음).
+pub const GIT_DIFF_FIXED_ARGS: [&str; 3] = ["--no-ext-diff", "--no-textconv", "--submodule=short"];
 /// 연결 시점 git 탐지를 감싸는 인라인 프로파일(`sandbox-exec -p`) — git 은 표준 입출력을 /dev/null 로 다시 열어 그 쓰기만 연다.
 pub const GIT_PROBE_PROFILE: &str = r#"(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))(deny network*)"#;
 /// worktree 연산 직전 대조에서 git 디렉터리가 연결 때 고정한 값과 다를 때의 거절(git 을 띄우지 않는다).
@@ -288,6 +388,18 @@ pub const GIT_DIR_MISMATCH_ERROR: &str =
     "git 디렉터리가 연결할 때와 달라 worktree 연산을 거부했습니다(폴더 재연결 필요).";
 /// 파일 kind 가 git 금지 경로(git 디렉터리 자신·config·hooks, worktree 의 .git)를 쓰거나 지우려 할 때의 거절 머리.
 pub const GIT_PATH_DENIED_PREFIX: &str = "git 디렉터리 보호 경로는 쓰거나 지울 수 없습니다: ";
+/// 업로드 확인을 기다리는 사이 파일이 다른 것으로 바뀌었다(심링크 갈아 끼우기 등) — 본 것과 다른 파일은 올리지 않는다.
+pub const UPLOAD_FILES_CHANGED_ERROR: &str =
+    "확인하는 사이 파일 경로가 바뀌어 업로드하지 않았습니다";
+/// read 가 자격증명 파일을 거절하는 문구 머리 — 모델이 읽는다(TS 와 같은 글자).
+pub const SECRET_READ_DENIED_PREFIX: &str =
+    "자격증명 파일로 보여 읽지 않습니다(내용이 필요하면 사용자에게 물어보세요): ";
+/// worktree diff 에서 자격증명 파일의 본문 자리에 넣는 줄(`worktree_diff`).
+pub const DIFF_SECRET_OMITTED_LINE: &str = "# 내용 생략 — 자격증명 파일";
+/// 자격증명 패턴(`.env.*`)에 걸리지만 값이 비어 있는 본보기 파일 — read·list·diff 는 그대로 통과시킨다(소문자로 비교). code_nav 는
+/// 서버 셸 폴백과 결과가 같아야 해서 이 예외를 쓰지 않는다(TS 같음).
+pub const SECRET_TEMPLATE_NAMES: &[&str] =
+    &[".env.example", ".env.sample", ".env.template", ".env.dist"];
 /// 감싼 자식에서 sandbox-exec 가 실행 파일을 띄우지 못했다(종료 코드 71) — 뒤에 `(<파일 이름>).` 가 붙는다, 종료 코드는 같은 126(설계 D-8).
 pub const SANDBOX_SPAWN_ERROR_PREFIX: &str =
     "샌드박스 안에서 실행 파일을 띄우지 못해 실행을 거부했습니다";

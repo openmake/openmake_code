@@ -22,3 +22,4 @@ pub mod run;
 pub mod scheduler;
 pub mod site_policy;
 pub mod upload_files;
+pub mod upload_staging;

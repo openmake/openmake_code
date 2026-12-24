@@ -8,14 +8,15 @@
 use std::collections::BTreeMap;
 
 use crate::constants::{
-    FALLBACK_CHILD_PATH, PATH_PROBE_ENV_EXTRA_POSIX, PATH_PROBE_TIMEOUT_MS, SANDBOX_BIN,
+    FALLBACK_CHILD_PATH, MISE_SHIMS_SUBPATH, PATH_PROBE_ENV_EXTRA_POSIX, PATH_PROBE_TIMEOUT_MS,
+    SANDBOX_BIN,
 };
 use crate::exec_env::build_exec_env;
 use crate::js_text::js_trim;
 use crate::node_path;
 use crate::platform::Platform;
 use crate::proc::{self, ProcEnd, ProcSpec, Stderr, Stdin};
-use crate::tool_env::ToolSandbox;
+use crate::tool_env::{ToolSandbox, exists};
 
 /// `execFileSync` 의 기본 출력 상한.
 const SYNC_MAX_BUFFER: usize = 1024 * 1024;
@@ -36,7 +37,7 @@ pub fn merge_exec_path(
 ) -> String {
     // POSIX 갈래에서만 부른다(Windows 는 `resolve_exec_path` 가 먼저 돌아간다) — 빌드 OS 와 상관없이 POSIX 경로.
     let local_bin = node_path::posix::join(&[home, ".local/bin"]);
-    let shims = node_path::posix::join(&[home, ".local/share/mise/shims"]);
+    let shims = node_path::posix::join(&[home, MISE_SHIMS_SUBPATH]);
     let mut parts: Vec<&str> = Vec::new();
     if let Some(out) = login {
         parts.extend(js_trim(out).split(':'));
@@ -117,7 +118,7 @@ async fn run_ok(spec: ProcSpec) -> Option<String> {
 }
 
 /// exec PATH. `folder_root` 가 없으면 mise 는 홈에서 돈다. Windows 는 로그인 셸·mise 관행이 없어 프로세스 PATH 그대로.
-/// `sandbox`: mise 를 감쌀 도구 프로파일 — `Off` 는 감싸지 않음, `Missing`(켜졌는데 프로파일 없음)은 mise 를 건너뛴다.
+/// `sandbox`: mise 를 감쌀 도구 프로파일 — `Off` 는 감싸지 않음(코어는 쓰지 않는다 — [`unsandboxed_exec_path`]), `Missing`(켜졌는데 프로파일 없음)은 mise 를 건너뛴다.
 /// 신뢰된 경로의 mise 설정은 에이전트가 파일 쓰기로 고칠 수 있어, 그 `exec()` 가 샌드박스 밖에서 돌지 않게 한다(설계 D-6).
 pub async fn resolve_exec_path(
     env: &[(String, String)],
@@ -164,6 +165,22 @@ pub async fn resolve_exec_path(
         Some(out) => merge_exec_path(login.as_deref(), process_path, home, Some(&out)),
         None => base,
     }
+}
+
+/// 샌드박스가 꺼진 기기의 exec PATH — `mise bin-paths` 를 띄우지 않는다. 연결 폴더의 mise 설정은 `exec()` 로 명령을 돌리고, 신뢰는
+/// 내용이 아니라 **경로**에 걸려 서버가 `write` 로 고친 설정이 확인 없이 돌았다. 대신 mise shim 폴더(있으면)를 맨 앞에 둔다 — 프로젝트
+/// 판은 shim 이 뜰 때, 곧 사용자가 확인한 명령 안에서 고른다. Windows 는 [`resolve_exec_path`] 와 같다(mise 관행 없음).
+pub(crate) async fn unsandboxed_exec_path(
+    env: &[(String, String)],
+    home: &str,
+    platform: Platform,
+) -> String {
+    let base = resolve_exec_path(env, home, platform, None, &ToolSandbox::Missing).await;
+    let shims = node_path::posix::join(&[home, MISE_SHIMS_SUBPATH]);
+    if platform == Platform::Win32 || !exists(&shims) {
+        return base;
+    }
+    dedupe(std::iter::once(shims.as_str()).chain(base.split(':'))).join(":")
 }
 
 #[cfg(test)]

@@ -298,7 +298,7 @@ fn constants() {
     use omk_bridge_core::constants as c;
     let doc = load("constants");
     let values = doc["values"].as_object().unwrap();
-    let lists: [(&str, &[&str]); 8] = [
+    let lists: [(&str, &[&str]); 11] = [
         ("EXEC_ENV_ALLOWLIST_POSIX", c::EXEC_ENV_ALLOWLIST_POSIX),
         (
             "EXEC_ENV_ALLOWLIST_PREFIX_POSIX",
@@ -307,6 +307,9 @@ fn constants() {
         ("EXEC_ENV_ALLOWLIST_WIN32", c::EXEC_ENV_ALLOWLIST_WIN32),
         ("PATH_PROBE_ENV_EXTRA_POSIX", c::PATH_PROBE_ENV_EXTRA_POSIX),
         ("CACHE_SUBPATHS", c::CACHE_SUBPATHS),
+        ("EXEC_CACHE_WRITE_SUBPATHS", c::EXEC_CACHE_WRITE_SUBPATHS),
+        ("EXEC_CACHE_DENY_SUBPATHS", c::EXEC_CACHE_DENY_SUBPATHS),
+        ("EXEC_CACHE_PINNED_DIRS", c::EXEC_CACHE_PINNED_DIRS),
         ("SECRET_SUBPATHS", c::SECRET_SUBPATHS),
         ("TOOL_SECRET_SUBPATHS", c::TOOL_SECRET_SUBPATHS),
         ("BRIDGE_KINDS", c::BRIDGE_KINDS),
@@ -320,6 +323,13 @@ fn constants() {
         assert_eq!(strs(theirs, &ctx), ours, "{ctx}");
         seen.push(name);
     }
+    // (폴더, 이름 정규식) 쌍이라 위 문자열 목록에 넣지 못한다.
+    assert_eq!(
+        values["EXEC_CACHE_DENY_NAMES"],
+        serde_json::json!(c::EXEC_CACHE_DENY_NAMES),
+        "constants/EXEC_CACHE_DENY_NAMES"
+    );
+    seen.push("EXEC_CACHE_DENY_NAMES");
     assert_eq!(
         values["SANDBOX_BIN"],
         c::SANDBOX_BIN,

@@ -24,6 +24,7 @@ use crate::menu::{self, Menu, Pick};
 use crate::model::{After, Effect, Model};
 use crate::notice::{Notice, task_url};
 use crate::settings::SettingsStore;
+use crate::staging::Staged;
 use crate::tasks::{self, Load, Loaded, Tasks};
 use crate::update::{Choice, UpdateBlock};
 
@@ -87,6 +88,7 @@ pub enum Place {
 pub trait Backend: Send + Sync + 'static {
     /// 업데이트한 옛 판이 넘긴 키.
     fn handoff(&self) -> Option<Secret>;
+    /// 첫 실행 이전. 지난 업데이트가 남긴 파일도 이때 치운다.
     fn migrate(&self) -> Migration;
     fn start_host(
         &self,
@@ -98,10 +100,10 @@ pub trait Backend: Send + Sync + 'static {
     fn tasks(&self, server: &str, key: &Secret, l: &Load) -> Loaded;
     fn web_url(&self, server: &str) -> String;
     fn check_update(&self, server: &str) -> Result<Choice, Text>;
-    fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<PathBuf, Text>;
+    fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text>;
     fn place(&self) -> Place;
-    /// 바꿔 넣기를 시작한다. 성공하면 앱이 곧 끝난다.
-    fn install(&self, file: &Path, key: Option<&Secret>, s: &Strings) -> std::io::Result<()>;
+    /// 받은 파일을 다시 맞춰 보고 바꿔 넣기를 시작한다. 성공하면 앱이 곧 끝난다. 내용이 바뀌었으면 `InvalidData`.
+    fn install(&self, file: &Staged, key: Option<&Secret>, s: &Strings) -> std::io::Result<()>;
     /// 두 경로가 같은 폴더인가.
     fn same_folder(&self, a: &str, b: &str) -> bool {
         matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
@@ -234,7 +236,7 @@ enum Msg {
     Loaded(Load, Loaded),
     WebUrl(String, String, Open),
     Checked(bool, Result<Choice, Text>),
-    Fetched(Result<PathBuf, Text>),
+    Fetched(Result<Staged, Text>),
     Quit,
 }
 
@@ -358,7 +360,7 @@ struct Controller<S> {
     updating: bool,
     /// 확인한 서버 — 받기도 같은 서버에서 한다.
     update_server: String,
-    update_file: Option<PathBuf>,
+    update_file: Option<Staged>,
     done: bool,
 }
 
@@ -872,22 +874,31 @@ impl<S: Shell> Controller<S> {
             Err(e) => {
                 eprintln!("update: {}", e.kind());
                 self.model.resume(Instant::now());
-                self.update_failed(Text::key(key!("update.launch")));
+                file.discard();
+                self.update_failed(Text::key(match e.kind() {
+                    std::io::ErrorKind::InvalidData => key!("update.checksum"),
+                    _ => key!("update.launch"),
+                }));
             }
         }
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod place_tests;
+
 /// 실제 OS·서버.
 #[cfg(any(target_os = "macos", windows))]
 pub mod real {
-    use std::path::{Path, PathBuf};
+    #[cfg(target_os = "macos")]
+    use std::path::PathBuf;
 
     use super::{Backend, Link, Migration, Place};
     use crate::host::{self, Sink, StartArgs};
-    use crate::identity::Identity;
+    use crate::identity::{Identity, UPDATE_PUBLIC_KEYS};
     use crate::keys::Secret;
     use crate::l10n::{Strings, Text};
+    use crate::staging::{self, Staged};
     use crate::tasks::{self, Load, Loaded};
     use crate::update::{self, Choice, Os, UpdateBlock};
 
@@ -904,6 +915,17 @@ pub mod real {
     }
 
     impl Real {
+        /// 지원 폴더 아래로 받는다. 제품은 묻은 키([`UPDATE_PUBLIC_KEYS`])로만 부른다.
+        pub(super) fn fetch_with(
+            &self,
+            server: &str,
+            b: &UpdateBlock,
+            keys: &[&str],
+        ) -> Result<Staged, Text> {
+            let root = staging::root(&self.identity.support_dir());
+            self.update(update::fetch(server, b, &root, keys))
+        }
+
         fn update<T>(&self, f: impl Future<Output = Result<T, Text>>) -> Result<T, Text> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -936,6 +958,7 @@ pub mod real {
         fn migrate(&self) -> Migration {
             use crate::settings::Defaults;
             let support = self.identity.support_dir();
+            staging::sweep(&staging::root(&support));
             let (store, legacy_store) = (
                 crate::keys::os_store(&self.identity.service),
                 crate::keys::os_store(&self.identity.legacy_service),
@@ -965,6 +988,7 @@ pub mod real {
         /// Windows 는 옮길 것이 없다 — Electron 앱의 저장 자리(`settings.json`·`device-id`)를 그대로 읽고 쓴다.
         #[cfg(windows)]
         fn migrate(&self) -> Migration {
+            staging::sweep(&staging::root(&self.identity.support_dir()));
             Migration::Proceed {
                 trash: None,
                 key: None,
@@ -998,8 +1022,8 @@ pub mod real {
             self.update(update::check(server, &self.version, Os::HERE))
         }
 
-        fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<PathBuf, Text> {
-            self.update(update::fetch(server, b, &std::env::temp_dir()))
+        fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text> {
+            self.fetch_with(server, b, UPDATE_PUBLIC_KEYS)
         }
 
         #[cfg(target_os = "macos")]
@@ -1017,7 +1041,7 @@ pub mod real {
         }
 
         #[cfg(target_os = "macos")]
-        fn install(&self, file: &Path, key: Option<&Secret>, s: &Strings) -> std::io::Result<()> {
+        fn install(&self, file: &Staged, key: Option<&Secret>, s: &Strings) -> std::io::Result<()> {
             let app = self.bundle().ok_or(std::io::ErrorKind::NotFound)?;
             update::mac::spawn_replace(&update::mac::Replace {
                 app: &app,
@@ -1030,7 +1054,7 @@ pub mod real {
         }
 
         #[cfg(windows)]
-        fn install(&self, file: &Path, _: Option<&Secret>, _: &Strings) -> std::io::Result<()> {
+        fn install(&self, file: &Staged, _: Option<&Secret>, _: &Strings) -> std::io::Result<()> {
             update::launch_installer(file)
         }
     }

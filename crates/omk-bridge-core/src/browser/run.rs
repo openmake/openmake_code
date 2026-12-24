@@ -28,13 +28,18 @@ use super::policy_block::{
 use super::result::{Json, Obj};
 use super::scheduler::StopCheck;
 use super::site_policy::{SitePolicy, UploadApproval, check_action, host_of, parse_policy};
+use super::upload_staging::Stage;
 
 /// 스크린샷 저장 — 이름(연결 폴더 기준)·PNG 바이트. 스코프·가드 판정은 호출부 책임.
 pub type SaveFile =
     Arc<dyn Fn(String, Vec<u8>) -> BoxFut<'static, Result<(), String>> + Send + Sync>;
-/// 업로드할 파일 검사 — 액션의 `files` → 검사를 통과한 실제 경로. 걸리면 그 문구로 실패.
-pub type ResolveUploadFiles =
-    Arc<dyn Fn(Value) -> BoxFut<'static, Result<Vec<String>, String>> + Send + Sync>;
+/// 업로드할 파일 — 액션의 `files` 를 검사해 실제 경로로 풀고 **사용자에게 묻는다**(둘째 값은 지금 탭의 사이트). 걸리거나 거부하면 그
+/// 문구로 실패. 셋째 값이 만드는 전용 폴더에 사본을 떠 그 경로를 돌려준다(`upload_staging.rs` — 지우는 것은 브라우저가 한다).
+pub type ResolveUploadFiles = Arc<
+    dyn Fn(Value, Option<String>, Stage) -> BoxFut<'static, Result<Vec<String>, String>>
+        + Send
+        + Sync,
+>;
 
 /// 서버가 보내는 브라우저 요청 본문 — 모두 임의 JSON(안에서 고른다).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -84,6 +89,13 @@ pub(super) fn head(a: &Value, i: usize) -> Obj {
         r.set("type", t.clone());
     }
     r
+}
+
+/// 액션 하나가 만든 업로드 사본 폴더.
+type Staged = Arc<Mutex<Option<String>>>;
+
+fn lock_staged(s: &Staged) -> std::sync::MutexGuard<'_, Option<String>> {
+    s.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// 한 요청 동안의 실행 문맥.
@@ -141,14 +153,26 @@ impl Ctx<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(b);
     }
 
-    /// 판정을 지난 뒤에만 `actions::run_action` 에 닿는다 — 액션을 CDP 로 보내는 길은 여기 하나다.
-    async fn checked(&self, a: &Value, i: usize, step: Option<&str>) -> Result<Obj, String> {
-        if self.stopped.stopped() {
-            if self.browser.is_user_control() {
-                self.block(user_control_block(Some(a)));
-            }
-            return Err(self.stop_error().to_owned());
+    /// 중지했거나 넘겨받았으면 실패한다(넘겨받기는 표식을 남긴다).
+    fn assert_running(&self, a: &Value) -> Result<(), String> {
+        if !self.stopped.stopped() {
+            return Ok(());
         }
+        if self.browser.is_user_control() {
+            self.block(user_control_block(Some(a)));
+        }
+        Err(self.stop_error().to_owned())
+    }
+
+    /// 판정을 지난 뒤에만 `actions::run_action` 에 닿는다 — 액션을 CDP 로 보내는 길은 여기 하나다.
+    async fn checked(
+        &self,
+        a: &Value,
+        i: usize,
+        step: Option<&str>,
+        staged: &Staged,
+    ) -> Result<Obj, String> {
+        self.assert_running(a)?;
         let url = self
             .stoppable(current_url(self.cdp, &self.session()))
             .await?;
@@ -168,7 +192,7 @@ impl Ctx<'_> {
         if blank && PAGE_ACTIONS.contains(&str_of(a.get("type")).as_str()) {
             return Err(BLANK_PAGE_ERROR.to_owned());
         }
-        // 업로드 — 승인을 통과한 뒤 파일을 검사한다(폴더 밖·숨김·크기·개수). 걸리면 감사 기록용 표식을 남긴다.
+        // 업로드 — 승인을 통과한 뒤 파일을 검사하고(폴더 밖·숨김·크기·개수) 이 기기의 사용자에게 묻는다. 걸리면 감사 기록용 표식을 남긴다.
         let mut upload = Upload {
             paths: Vec::new(),
             host: host.clone(),
@@ -179,21 +203,43 @@ impl Ctx<'_> {
                 .resolve_upload_files
                 .as_ref()
                 .ok_or(UPLOAD_UNSUPPORTED_ERROR)?;
-            match resolve(a.get("files").cloned().unwrap_or(Value::Null)).await {
+            let files = a.get("files").cloned().unwrap_or(Value::Null);
+            match resolve(files, host.clone(), self.stage(staged)).await {
                 Ok(p) => upload.paths = p,
                 Err(e) => {
                     self.block(upload_rejected_block(host.as_deref()));
                     return Err(e);
                 }
             }
+            self.assert_running(a)?; // 사용자에게 묻는 동안 중지했거나 넘겨받았으면 올리지 않는다
         }
         actions::run_action(self, a, i, upload, step).await
+    }
+
+    /// 이 업로드의 사본 폴더를 만드는 함수 — 만든 폴더는 `staged` 에 적는다.
+    fn stage(&self, staged: &Staged) -> Stage {
+        let (uploads, staged) = (self.browser.uploads.clone(), staged.clone());
+        let key = task_key(self.opts.task_id.as_deref());
+        Arc::new(move || {
+            let mut dir = lock_staged(&staged);
+            if let Some(d) = &*dir {
+                return Ok(d.clone());
+            }
+            Ok(dir.insert(uploads.create(&key)?).clone())
+        })
     }
 
     /// 단순 액션 하나 — 실패도 `{i, type, ok:false, error}` 결과로. 그 액션 동안 뜬 확인창을 싣는다.
     async fn run_simple(&self, a: Value, i: usize, step: Option<String>) -> Obj {
         lock_tab(self.tab).dialogs.clear();
-        let done = self.checked(&a, i, step.as_deref()).await;
+        let staged = Staged::default();
+        let done = self.checked(&a, i, step.as_deref(), &staged).await;
+        if done.is_err()
+            && let Some(dir) = lock_staged(&staged).take()
+        {
+            let key = task_key(self.opts.task_id.as_deref());
+            self.browser.uploads.remove(&key, &dir); // 넣지 못했다
+        }
         // 대기 도중 끊겼으면 에이전트가 건 이동이 뒤늦게 페이지를 바꾸지 않게 멈춘다(답은 기다리지 않는다). 넘겨받기면 표식은 첫머리와 같다.
         if self.cut.swap(false, Ordering::SeqCst) {
             self.cdp

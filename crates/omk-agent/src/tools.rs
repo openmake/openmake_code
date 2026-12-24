@@ -1,0 +1,348 @@
+//! 도구 — 모두 [`BridgeCore`] 에 넘긴다. 폴더 스코프·`.git` 보호·시간 제한·셸 실행의 3단 방어(차단·확인·샌드박스)는 코어의 것이다.
+//!
+//! 요청은 허용한 인자만 옮겨 새로 만든다. 모델이 준 JSON 을 그대로 넘기지 않는다. 브라우저와 worktree 는 내지 않는다.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use omk_bridge_core::core::BridgeCore;
+use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
+use serde_json::{Map, Value, json};
+
+use crate::agents::{Access, Asker};
+use crate::change::{ChangePolicy, Changes};
+use crate::mcp::{McpPolicy, McpServers, McpTools};
+use crate::paths::{locate, locate_file, private_root};
+use crate::read::window;
+use crate::spec::{
+    self, CODE_NAV, DELETE, DIAGNOSTICS, EDIT, EXEC, LIST, READ, TEST_DETECT, WRITE, text,
+};
+
+/// 모델에 돌려주는 결과 하나의 상한(bytes). 명령 출력은 표준 출력·오류가 반씩 쓴다.
+pub(crate) const RESULT_MAX_BYTES: usize = 64 * 1024;
+/// 코어가 일괄 승인을 묶는 작업 번호 — 이 프로세스의 세션 하나뿐이다.
+const SESSION: &str = "local-agent";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResult {
+    pub ok: bool,
+    /// 모델에 돌려줄 글(실패면 까닭).
+    pub text: String,
+}
+
+impl ToolResult {
+    pub(crate) fn done(text: String) -> ToolResult {
+        ToolResult {
+            ok: true,
+            text: cut(text),
+        }
+    }
+
+    pub(crate) fn failed(text: impl Into<String>) -> ToolResult {
+        ToolResult {
+            ok: false,
+            text: text.into(),
+        }
+    }
+}
+
+pub struct Tools {
+    core: BridgeCore,
+    check_timeout: Duration,
+    pub(crate) changes: Changes,
+    pub(crate) asker: Asker,
+    mcp: Option<McpTools>,
+}
+
+/// 앞부분만 남긴다.
+fn cut(mut text: String) -> String {
+    if text.len() > RESULT_MAX_BYTES {
+        let total = text.len();
+        text.truncate(text.floor_char_boundary(RESULT_MAX_BYTES));
+        text.push_str(&format!(
+            "\n…(결과가 길어 {total} bytes 중 앞부분만 보냄 — 범위를 좁혀 다시 부를 것)"
+        ));
+    }
+    text
+}
+
+/// 가운데를 뺀다 — 명령 출력은 끝에 요약과 오류가 있다.
+pub(crate) fn cut_middle(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let head = text.floor_char_boundary(max / 2);
+    let tail = text.ceil_char_boundary(text.len() - max / 2);
+    format!(
+        "{}\n…(출력이 길어 가운데 {} bytes 를 뺌)…\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..]
+    )
+}
+
+fn skipped_text(n: usize) -> String {
+    format!("(자격증명 파일 {n}개 건너뜀)")
+}
+
+fn nav_text(r: &CodeNavResult) -> String {
+    let (mut lines, truncated, skipped) = match r {
+        CodeNavResult::Grep {
+            matches,
+            truncated,
+            skipped,
+        } => (matches.clone(), *truncated, *skipped),
+        CodeNavResult::Files {
+            files,
+            truncated,
+            skipped,
+        } => {
+            let lines = files.iter().map(|(p, n)| format!("{p} ({n}줄)")).collect();
+            (lines, *truncated, *skipped)
+        }
+    };
+    if lines.is_empty() {
+        lines.push("(결과 없음)".to_owned());
+    }
+    // 알림은 앞에 둔다 — 뒤에 두면 크기 상한에 잘린다.
+    if skipped > 0 {
+        lines.insert(0, skipped_text(skipped));
+    }
+    if truncated {
+        lines.insert(0, "(상한에 걸려 일부만 나옴)".to_owned());
+    }
+    lines.join("\n")
+}
+
+fn tool_text(t: &ToolOutput, truncated: bool) -> String {
+    match t {
+        ToolOutput::CodeNav(n) => nav_text(n),
+        ToolOutput::Diagnostics {
+            server_kind: "none",
+            ..
+        } => "진단할 도구가 없습니다 — tsconfig 와 node_modules 의 tsc 가 있는 TS·JS, 또는 .py 파일만 됩니다".to_owned(),
+        ToolOutput::Diagnostics {
+            diagnostics,
+            server_kind,
+        } => {
+            let mut lines: Vec<String> = diagnostics
+                .iter()
+                .map(|d| {
+                    let code = d.code.as_deref().map_or(String::new(), |c| format!(" {c}"));
+                    format!("{}:{}:{} {}{code}: {}", d.path, d.line, d.col, d.severity, d.message)
+                })
+                .collect();
+            if truncated {
+                lines.insert(0, "(상한에 걸려 일부만 나옴)".to_owned());
+            }
+            lines.insert(0, format!("{server_kind}: {}건", diagnostics.len()));
+            lines.join("\n")
+        }
+        ToolOutput::TestRunner("none") => "테스트 러너를 찾지 못했습니다".to_owned(),
+        ToolOutput::TestRunner(name) => format!("테스트 러너: {name}"),
+        ToolOutput::Skipped(n) => skipped_text(*n),
+    }
+}
+
+/// 명령 결과 — 종료 코드가 0 이 아니면 실패다.
+fn exec_result(r: &BridgeResult) -> ToolResult {
+    let code = r.exit_code.unwrap_or(1);
+    let mut text = format!("종료 코드: {code}");
+    for (name, out) in [("stdout", &r.stdout), ("stderr", &r.stderr)] {
+        if let Some(out) = out.as_deref().filter(|o| !o.is_empty()) {
+            text.push_str(&format!(
+                "\n--- {name} ---\n{}",
+                cut_middle(out, RESULT_MAX_BYTES / 2)
+            ));
+        }
+    }
+    ToolResult {
+        ok: code == 0,
+        text,
+    }
+}
+
+impl Tools {
+    /// `core` 의 폴더 밖은 다루지 못한다. 셸 실행과 진단은 `core` 에 실행 호스트가 있어야 돈다(없으면 코어가 거절한다). `check_timeout_ms` 는
+    /// 코어에 넘기기 전 경로 검사의 시간 제한이다. 샌드박스 프로파일을 여기서 준비한다.
+    pub async fn new(
+        core: BridgeCore,
+        check_timeout_ms: u64,
+        changes: ChangePolicy,
+    ) -> Result<Tools, String> {
+        if private_root(core.folder_root()) {
+            return Err("자격증명이 있을 수 있는 폴더에서는 실행하지 않습니다".to_owned());
+        }
+        core.prepare().await;
+        Ok(Tools {
+            core,
+            check_timeout: Duration::from_millis(check_timeout_ms),
+            changes: Changes::new(changes),
+            asker: Asker::default(),
+            mcp: None,
+        })
+    }
+
+    /// 확인 창이 누가 묻는지 알 수 있게 — 확인을 만드는 쪽과 같은 것을 준다.
+    pub fn asked_by(mut self, asker: Asker) -> Tools {
+        self.asker = asker;
+        self
+    }
+
+    /// 붙여 둔 MCP 서버의 도구도 낸다.
+    pub fn with_mcp(mut self, servers: Arc<McpServers>, policy: McpPolicy) -> Tools {
+        self.mcp = Some(McpTools::new(servers, policy));
+        self
+    }
+
+    /// 모델에 알리는 도구 정의(`task` 제외).
+    pub fn definitions(&self, access: Access) -> Vec<Value> {
+        let mut all = spec::definitions(access);
+        if let (Access::Full, Some(m)) = (access, &self.mcp) {
+            all.extend(m.servers.definitions());
+        }
+        all
+    }
+
+    /// MCP 설정의 비밀을 가린다.
+    pub(crate) fn hide(&self, text: String) -> String {
+        match &self.mcp {
+            Some(m) => m.servers.hide(text),
+            None => text,
+        }
+    }
+
+    /// 도구 호출 하나. 실패도 모델에 돌려줄 글이다. 범위 밖의 도구는 이름을 알고 불러도 거절한다.
+    pub async fn call(&self, access: Access, name: &str, arguments: &str) -> ToolResult {
+        let mcp = self.mcp.as_ref();
+        let r = match mcp.filter(|m| access == Access::Full && m.has(name)) {
+            Some(m) => m.call(name, arguments).await,
+            None => match spec::parse(access, name, arguments) {
+                Ok((name, args)) => self.dispatch(name, &args).await,
+                Err(e) => Err(e),
+            },
+        };
+        let r = r.unwrap_or_else(ToolResult::failed);
+        ToolResult {
+            text: cut(r.text),
+            ..r
+        }
+    }
+
+    async fn dispatch(&self, name: &str, args: &Map<String, Value>) -> Result<ToolResult, String> {
+        if [WRITE, EDIT, DELETE].contains(&name) {
+            let text = self.change(name, args).await?;
+            return Ok(ToolResult { ok: true, text });
+        }
+        let path = args.get("path").and_then(Value::as_str).map(str::to_owned);
+        let req = match name {
+            EXEC => json!({"kind": "exec", "command": text(args, "command"), "taskId": SESSION}),
+            READ | DIAGNOSTICS => {
+                let p = path.unwrap_or_default();
+                let spot = self.on_disk(move |root| locate_file(root, &p)).await?;
+                if name == READ {
+                    json!({"kind": "read", "path": spot.rel})
+                } else if spot.len.is_none() {
+                    return Err(format!("파일이 없습니다: {}", spot.rel));
+                } else {
+                    json!({"kind": "lsp_diagnostics", "paths": [spot.rel], "taskId": SESSION})
+                }
+            }
+            LIST | TEST_DETECT | CODE_NAV => {
+                let mut req = args.clone();
+                self.on_disk(move |root| locate(root, path.as_deref()))
+                    .await?;
+                let kind = if name == TEST_DETECT {
+                    req.insert("taskId".to_owned(), SESSION.into());
+                    "test_runner"
+                } else {
+                    name
+                };
+                req.insert("kind".to_owned(), kind.into());
+                Value::Object(req)
+            }
+            _ => return Err("쓸 수 없는 도구입니다".to_owned()),
+        };
+        let r = self.send(&req).await?;
+        if name == EXEC {
+            return Ok(exec_result(&r));
+        }
+        let text = if let Some(mut lines) = r.entries {
+            if let Some(ToolOutput::Skipped(n)) = r.tool.as_deref() {
+                lines.insert(0, skipped_text(*n));
+            }
+            if lines.is_empty() {
+                "(빈 폴더)".to_owned()
+            } else {
+                lines.join("\n")
+            }
+        } else if let Some(t) = r.tool.as_deref() {
+            tool_text(t, r.truncated == Some(true))
+        } else {
+            window(&r.content.unwrap_or_default(), args)?
+        };
+        Ok(ToolResult { ok: true, text })
+    }
+
+    /// 폴더 하나의 이름(하위 폴더는 `/` 로 끝난다) — 모델이 아니라 사용자의 입력 자동완성에 쓴다. `list` 와 같은 길로 읽고, 도구가 거절할
+    /// 자리(자격증명·`.git`·폴더 밖을 가리키는 링크)는 뺀다. `folder` 가 비면 작업 폴더다.
+    pub async fn entries(&self, folder: &str) -> Result<Vec<String>, String> {
+        let at = folder.to_owned();
+        self.on_disk(move |root| locate(root, Some(&at).filter(|p| !p.is_empty()).map(|p| &**p)))
+            .await?;
+        let mut req = json!({"kind": LIST});
+        if !folder.is_empty() {
+            req["path"] = folder.into();
+        }
+        let names = self.send(&req).await?.entries.unwrap_or_default();
+        let at = folder.to_owned();
+        self.on_disk(move |root| {
+            let open = |n: &String| {
+                let path = if at.is_empty() {
+                    n.clone()
+                } else {
+                    format!("{at}/{n}")
+                };
+                locate(root, Some(&path)).is_ok()
+            };
+            Ok(names.into_iter().filter(open).collect())
+        })
+        .await
+    }
+
+    /// 코어에 요청 하나 — 실패는 코어의 문구.
+    pub(crate) async fn send(&self, req: &Value) -> Result<BridgeResult, String> {
+        let r = self.core.handle_exec(&BridgeMsg::from_json(req)).await;
+        if r.ok {
+            Ok(r)
+        } else {
+            Err(r.error.unwrap_or_else(|| "실패했습니다".to_owned()))
+        }
+    }
+
+    /// 경로 검사를 시간 제한 안에서 돌린다 — 끊긴 볼륨에서 멈추지 않게.
+    pub(crate) async fn on_disk<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let root = self.core.folder_root().to_owned();
+        let job = tokio::task::spawn_blocking(move || f(&root));
+        match tokio::time::timeout(self.check_timeout, job).await {
+            Ok(Ok(r)) => r,
+            _ => Err("경로를 확인하지 못했습니다(시간 초과)".to_owned()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut_middle;
+
+    #[test]
+    fn long_output_keeps_both_ends() {
+        assert_eq!(cut_middle("짧다", 6), "짧다");
+        let s = cut_middle(&format!("처음{}끝", "가".repeat(100)), 20);
+        assert!(s.starts_with("처음") && s.ends_with("끝"), "{s}");
+        assert!(s.contains("가운데"), "{s}");
+    }
+}

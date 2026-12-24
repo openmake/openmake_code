@@ -58,7 +58,7 @@ pub struct ToolEnv {
 impl ToolEnv {
     /// 자식 PATH — exec PATH, 비어 있으면 환경의 `PATH` → `Path` → `""` 의 절대경로 항목만
     /// (TS `extraPath || absPathEntries(PATH || Path || '')`, 설계 D-14).
-    fn path_value(&self) -> String {
+    pub(crate) fn path_value(&self) -> String {
         if !self.exec_path.is_empty() {
             return self.exec_path.clone();
         }
@@ -68,6 +68,12 @@ impl ToolEnv {
             .find(|p| !p.is_empty())
             .unwrap_or("");
         abs_path_entries(host, self.platform)
+    }
+
+    /// 자식에 주는 환경 — 허용 목록만.
+    pub(crate) fn child_env(&self) -> std::collections::BTreeMap<String, String> {
+        let pairs = self.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        build_exec_env(pairs, &self.path_value(), self.platform, &[])
     }
 
     /// 자식 하나 — 인자·cwd·환경은 TS 와 같고, 샌드박스가 켜졌으면 `sandbox-exec -p <도구 프로파일 텍스트>` 앞머리만 더한다
@@ -90,12 +96,11 @@ impl ToolEnv {
                 (SANDBOX_BIN.to_owned(), wrapped)
             }
         };
-        let pairs = self.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
         Ok(ProcSpec {
             file,
             args,
             cwd: Some(cwd.to_owned()),
-            env: build_exec_env(pairs, &self.path_value(), self.platform, &[]),
+            env: self.child_env(),
             timeout_ms,
             max_buffer: MAX_BUFFER as usize,
             stdin: Stdin::HeldOpen,
@@ -123,7 +128,24 @@ impl ToolEnv {
         cwd: &str,
         timeout_ms: u64,
     ) -> Result<ProcOutput, String> {
-        let out = proc::run(self.spec(file, args, cwd, timeout_ms)?).await;
+        self.run_with(file, args, cwd, timeout_ms, &[]).await
+    }
+
+    /// [`ToolEnv::run`] + 자식 환경에 더할 값(`GIT_CHILD_ENV`).
+    pub(crate) async fn run_with(
+        &self,
+        file: &str,
+        args: &[&str],
+        cwd: &str,
+        timeout_ms: u64,
+        extra_env: &[(&str, &str)],
+    ) -> Result<ProcOutput, String> {
+        let mut spec = self.spec(file, args, cwd, timeout_ms)?;
+        let extra = extra_env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        spec.env.extend(extra);
+        let out = proc::run(spec).await;
         let wrapped = matches!(self.sandbox, ToolSandbox::Profile(_));
         let code = out.end.exec_file_code();
         if wrapped && (code == 65 || code == 71) && out.stderr.starts_with("sandbox-exec:") {
@@ -148,6 +170,41 @@ impl ToolEnv {
             .map(|d| node_path::join(&[d, bin]))
             .find(|p| executable(p))
     }
+
+    /// 도구 자식으로 띄울 실행 파일 — 샌드박스가 꺼졌으면 [`find_to_run`], 켜졌으면 [`ToolEnv::find_on_path`]. 관문 안에서 부른다.
+    pub(crate) fn find_tool(&self, bin: &str) -> Option<String> {
+        if self.sandbox == ToolSandbox::Off {
+            find_to_run(bin, &self.path_value(), self.platform, None)
+        } else {
+            self.find_on_path(bin)
+        }
+    }
+}
+
+/// PATH 에서 샌드박스 없이 띄울 실행 파일의 절대경로 — TS `findOnPath`. 폴더는 고르지 않고 Windows 는 `.exe` 를 찾는다. `not_under` 를
+/// 주면 그 폴더(realpath) 안의 것은 고르지 않는다 — 확인을 거치지 않는 git 용(npx 는 폴더의 `node_modules/.bin` 을 PATH 에 넣는다).
+/// FS 를 보므로 관문 안에서 부른다.
+pub(crate) fn find_to_run(
+    bin: &str,
+    path: &str,
+    platform: Platform,
+    not_under: Option<&str>,
+) -> Option<String> {
+    let name = if platform == Platform::Win32 {
+        format!("{bin}.exe")
+    } else {
+        bin.to_owned()
+    };
+    let under = |p: &str| not_under.is_some_and(|d| node_path::within(p, d));
+    path.split(path_list_separator(platform))
+        .filter(|d| std::path::Path::new(d).is_absolute())
+        .map(|d| node_path::join(&[d, &name]))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file())
+                && executable(p)
+                && !under(p)
+                && crate::realpath::native(p).is_ok_and(|r| !under(&r))
+        })
 }
 
 #[cfg(unix)]
@@ -313,5 +370,23 @@ mod tests {
         // 상대 항목은 보지 않는다(이 프로세스 cwd 를 그 폴더로 두지 않아도 같은 결과여야 한다).
         assert_eq!(find("b"), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Windows 는 `.exe` 를 찾고 상대 항목은 건너뛴다. `not_under` 안의 것과 폴더는 고르지 않는다(TS `findOnPath`).
+    #[test]
+    fn find_to_run_picks_files_outside_the_folder() {
+        let tmp = std::env::temp_dir().join(format!("omk-find-to-run-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("w")).unwrap();
+        std::fs::create_dir_all(tmp.join("d/git.exe")).unwrap();
+        let root = crate::realpath::native(&tmp).unwrap();
+        let at = |d: &str| crate::node_path::join(&[&root, d]);
+        let exe = crate::node_path::join(&[&at("w"), "git.exe"]);
+        std::fs::write(&exe, "").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(".;{};{}", at("d"), at("w"));
+        let find = |not_under| super::find_to_run("git", &path, Platform::Win32, not_under);
+        assert_eq!((find(None), find(Some(root.as_str()))), (Some(exe), None));
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

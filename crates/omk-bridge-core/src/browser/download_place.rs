@@ -8,11 +8,12 @@
 //! 대기 자리는 옮기기 전에 `symlink_metadata`(lstat) 한다 — 보통 파일이고 링크 수가 1 일 때만 옮긴다(심링크·폴더·하드링크면 폴더 밖
 //! 파일이 같은 inode 로 들어올 수 있다). 옮긴 뒤 대상(link)·연 핸들(복사)이 그때 본 파일(`dev`·`ino`)인지 다시 확인해 검사와 사용
 //! 사이 틈을 닫는다 — 검사한 파일이 살아 있는 동안의 바꿔 치기는 거절로 끝난다. inode 번호를 다시 쓰는 파일시스템(Linux ext4
-//! 등)에서 지우고 다시 만드는 경우는 남는 한계다. Windows 의 `dev`·`ino` 는 볼륨 일련번호·파일 인덱스다(libuv 와 같다).
+//! 등)에서 지우고 다시 만드는 경우는 남는 한계다.
 
 use std::io;
 
 use super::constants::{BROWSER_DOWNLOAD_FALLBACK_NAME, BROWSER_DOWNLOAD_NAME_TRIES};
+use crate::file_id::{FileId, Seen, fstat, lstat};
 use crate::fs_kinds::unlink;
 use crate::git_trust::{GitGuard, assert_git_path_allowed};
 use crate::node_error;
@@ -56,66 +57,13 @@ fn two_path_error(e: &io::Error, syscall: &str, from: &str, to: &str) -> String 
     format!("{} -> '{to}'", node_error::format(e, syscall, Some(from)))
 }
 
-/// 대기 자리를 lstat 에서 본 파일 — `(dev, ino)`. 옮긴 뒤 같은 파일인지 이것으로 확인한다.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct StagedId(u64, u64);
-
-/// 파일 하나를 한 번 본 것 — 종류·권한(`meta`), 정체, 링크 수.
-struct Seen {
-    meta: std::fs::Metadata,
-    id: StagedId,
-    links: u64,
-}
-
-#[cfg(unix)]
-fn seen(meta: std::fs::Metadata) -> Seen {
-    use std::os::unix::fs::MetadataExt;
-    Seen {
-        id: StagedId(meta.dev(), meta.ino()),
-        links: meta.nlink(),
-        meta,
-    }
-}
-#[cfg(unix)]
-fn lstat(path: &str) -> io::Result<Seen> {
-    std::fs::symlink_metadata(path).map(seen)
-}
-#[cfg(unix)]
-fn fstat(file: &std::fs::File) -> io::Result<Seen> {
-    file.metadata().map(seen)
-}
-
-/// Windows — 볼륨 일련번호·파일 인덱스·링크 수는 안정판 std 로 읽을 수 없어(`windows_by_handle` 불안정) `winapi-util` 로
-/// 읽는다(`GetFileInformationByHandle`). 링크를 따라가지 않고 연 핸들 하나에서 종류까지 함께 읽는다 — 경로로 두 번 보면 그 사이에
-/// 바뀔 수 있다. 여는 방식은 std 의 `symlink_metadata` 와 같다(접근 권한 0, 폴더도 연다).
-#[cfg(windows)]
-fn lstat(path: &str) -> io::Result<Seen> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let file = std::fs::OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    fstat(&file)
-}
-#[cfg(windows)]
-fn fstat(file: &std::fs::File) -> io::Result<Seen> {
-    let info = winapi_util::file::information(file)?;
-    Ok(Seen {
-        meta: file.metadata()?,
-        id: StagedId(info.volume_serial_number(), info.file_index()),
-        links: info.number_of_links(),
-    })
-}
-
-fn same_file(s: &Seen, id: StagedId) -> bool {
+fn same_file(s: &Seen, id: FileId) -> bool {
     s.meta.file_type().is_file() && s.id == id
 }
 
 /// 연 대기 파일이 검사한 파일이면 그 핸들에서 배타적으로 만든 대상으로 복사한다 — 대상이 이미 있으면 `Ok(false)`. 도중에
 /// 실패하면 만든 대상을 지운다. 모드는 원본을 따른다. 문구는 TS(`FileHandle` 의 `open`·`read`·`write`·`fchmod`)와 같다.
-fn copy_exclusive(staged: &str, dest: &str, id: StagedId) -> Result<bool, String> {
+fn copy_exclusive(staged: &str, dest: &str, id: FileId) -> Result<bool, String> {
     use std::io::{Read, Write};
     let mut from =
         std::fs::File::open(staged).map_err(|e| node_error::format(&e, "open", Some(staged)))?;
@@ -158,7 +106,7 @@ fn copy_exclusive(staged: &str, dest: &str, id: StagedId) -> Result<bool, String
 fn move_exclusive(
     staged: &str,
     dest: &str,
-    id: StagedId,
+    id: FileId,
     link: &dyn Fn(&str, &str) -> io::Result<()>,
 ) -> Result<bool, String> {
     if let Err(e) = link(staged, dest) {

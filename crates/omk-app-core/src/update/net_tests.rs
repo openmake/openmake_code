@@ -5,7 +5,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 
-use omk_app_core::update::{Choice, Os, UpdateBlock, check, fetch};
+use super::{Choice, Os, UpdateBlock, check_with, fetch};
+use crate::key;
+use crate::l10n::Text;
+use crate::signature::tests::{pair, sign};
+use crate::staging::Staged;
 
 const FILE: &str = "OpenMake-Code-9.0.0-arm64.dmg";
 /// `new app` 의 sha256.
@@ -38,6 +42,9 @@ fn reply(status: &str, body: &str) -> String {
 
 fn block(sha256: &str) -> UpdateBlock {
     UpdateBlock {
+        os: Os::Mac,
+        size: None,
+        signatures: vec![],
         version: "9.0.0".into(),
         file: FILE.into(),
         sha256: sha256.into(),
@@ -47,7 +54,6 @@ fn block(sha256: &str) -> UpdateBlock {
 fn temp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("omk-app-get-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
     d
 }
 
@@ -58,7 +64,7 @@ async fn the_manifest_is_asked_without_a_key() {
     );
     let (url, t) = serve(reply("200 OK", &body));
     assert_eq!(
-        check(&url, "0.8.0", Os::Mac).await,
+        check_with(&url, "0.8.0", Os::Mac, &[]).await,
         Ok(Choice::Update(block(SHA)))
     );
     let asked = t.join().unwrap().to_lowercase();
@@ -69,16 +75,21 @@ async fn the_manifest_is_asked_without_a_key() {
     assert!(!asked.contains("authorization") && !asked.contains("x-api-key"));
     // 배포가 없는 서버.
     let (url, _t) = serve(reply("404 Not Found", "{}"));
-    assert_eq!(check(&url, "0.8.0", Os::Mac).await, Ok(Choice::None));
+    assert_eq!(
+        check_with(&url, "0.8.0", Os::Mac, &[]).await,
+        Ok(Choice::None)
+    );
     let (url, _t) = serve(reply("500 Internal Server Error", "{}"));
-    assert!(check(&url, "0.8.0", Os::Mac).await.is_err());
+    assert!(check_with(&url, "0.8.0", Os::Mac, &[]).await.is_err());
 }
 
 #[tokio::test]
 async fn only_a_file_that_matches_is_kept() {
     let dir = temp("sha");
     let (url, t) = serve(reply("200 OK", "new app"));
-    let got = fetch(&url, &block(SHA), &dir).await.unwrap();
+    let staged = fetch(&url, &block(SHA), &dir, &[]).await.unwrap();
+    assert!(staged.verify().is_ok());
+    let got = staged.path;
     assert!(
         t.join()
             .unwrap()
@@ -92,8 +103,65 @@ async fn only_a_file_that_matches_is_kept() {
     let away = "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/x\r\ncontent-length: 0\r\n\r\n";
     for r in [reply("200 OK", "other app"), cut, away.to_owned()] {
         let (url, _t) = serve(r.clone());
-        assert!(fetch(&url, &block(SHA), &dir).await.is_err(), "{r}");
+        assert!(fetch(&url, &block(SHA), &dir, &[]).await.is_err(), "{r}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{r}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn unsigned<T>() -> Result<T, Text> {
+    Err(Text::key(key!("update.signature")))
+}
+
+#[tokio::test]
+async fn with_a_key_only_a_signed_new_version_is_offered() {
+    let ((k, public), (other, _)) = (pair(1), pair(2));
+    let mut good = block(SHA);
+    good.size = Some(7);
+    let mut wrong = good.clone();
+    sign(&mut good, &k);
+    sign(&mut wrong, &other);
+    let manifest = |b: &UpdateBlock, version: &str| {
+        let data = serde_json::json!({"data": {"macos": {
+            "version": version, "file": b.file, "sha256": b.sha256, "size": b.size, "signatures": b.signatures,
+        }}});
+        serve(reply("200 OK", &data.to_string())).0
+    };
+    let keys = [public.as_str()];
+    let ask = async |url: String, current| check_with(&url, current, Os::Mac, &keys).await;
+    let v = "9.0.0";
+    assert_eq!(
+        ask(manifest(&good, v), "0.8.0").await,
+        Ok(Choice::Update(good.clone()))
+    );
+    assert_eq!(ask(manifest(&wrong, v), "0.8.0").await, unsigned());
+    assert_eq!(ask(manifest(&block(SHA), v), "0.8.0").await, unsigned());
+    // 서명한 판의 숫자만 올려 새 판이라고 한다.
+    assert_eq!(ask(manifest(&good, "9.0.1"), v).await, unsigned());
+    // 새 판이 아니면 서명과 상관없이 그대로 최신이다.
+    assert_eq!(ask(manifest(&wrong, v), v).await, Ok(Choice::Latest));
+}
+
+#[tokio::test]
+async fn with_a_key_only_the_signed_file_is_kept() {
+    let (k, public) = pair(1);
+    let keys = [public.as_str()];
+    let dir = temp("sig");
+    // 서명이 없으면 묻지도 않는다(그 주소에는 아무것도 없다).
+    let none = fetch("http://127.0.0.1:1", &block(SHA), &dir, &keys).await;
+    assert_eq!(none, unsigned::<Staged>());
+    assert!(!dir.exists());
+    for (size, ok) in [(7, true), (6, false), (8, false)] {
+        let mut b = block(SHA);
+        b.size = Some(size);
+        sign(&mut b, &k);
+        let (url, _t) = serve(reply("200 OK", "new app"));
+        let got = fetch(&url, &b, &dir, &keys).await;
+        assert_eq!(got.is_ok(), ok, "{size}");
+        if let Ok(s) = got {
+            s.discard();
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

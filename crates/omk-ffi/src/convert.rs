@@ -33,6 +33,7 @@ pub(crate) fn event(e: Event) -> HostEvent {
             base,
             folder,
             sandbox,
+            ..
         } => HostEvent::Confirm {
             id,
             command,

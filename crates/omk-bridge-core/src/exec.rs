@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use crate::constants::{ExecStop, MAX_BUFFER, SANDBOX_BIN, exec_stop_notice};
 use crate::denylist::match_denylist;
 use crate::exec_env::build_exec_env;
-use crate::exec_path::resolve_exec_path;
+use crate::exec_path::{resolve_exec_path, unsandboxed_exec_path};
 use crate::git_trust::{GitPaths, detect_git_top, git_config_reads, protected_git_dirs};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_error;
@@ -27,10 +27,11 @@ use crate::pending_exec::Ticket;
 use crate::platform::{Platform, bulk_approval_allowed, shell_invocation};
 use crate::proc::{self, ProcEnd, ProcSpec, Stderr, Stdin};
 use crate::request_guard::{abandoned, expired, wall_clock_ms};
-use crate::sandbox::{ReadInputs, mise_env_dirs, sandbox_profiles};
+use crate::sandbox::{ReadInputs, ensure_cache_dirs, mise_env_dirs, sandbox_profiles};
 use crate::sandbox_profile::ReadScope;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{ToolEnv, ToolSandbox};
+use crate::tool_gate::{ToolCommand, confirm_text, upload_confirm_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAnswer {
@@ -39,11 +40,24 @@ pub enum ConfirmAnswer {
     No,
 }
 
+/// 확인 창이 묻는 것(제목 문구용). 명령의 글은 서버가 정할 수 있어 그것으로 구분하면 셸 명령이 업로드 안내로 보이게 꾸밀 수 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfirmKind {
+    /// 셸 명령
+    #[default]
+    Exec,
+    /// 샌드박스 없이 띄우는 개발 도구
+    Tool,
+    /// 폴더 파일을 웹사이트에 올리기 — 일괄 승인 대상이 아니라 작업 없이 묻는다.
+    Upload,
+}
+
 /// 확인 창에 보일 것 — 명령 글자 그대로, 작업, 유효 실행 폴더(어느 폴더에서 도는지 투명하게).
 pub struct ConfirmRequest {
     pub command: String,
     pub task_id: Option<String>,
     pub base: String,
+    pub kind: ConfirmKind,
     /// 답을 받은 코어가 실행할지 정하면 닫힌다(값은 오지 않는다). 정하기 전에 [`ExecAbandonedFn`] 을 부르므로, 이때까지 다음 질문을 미루면
     /// 실행하지 않았다는 안내가 그 질문보다 먼저 보인다. 기다리지 않아도 된다.
     pub settled: oneshot::Receiver<()>,
@@ -94,6 +108,7 @@ pub fn auto_approve_from_env(v: Option<&str>) -> bool {
 }
 
 pub(crate) const REJECTED: &str = "사용자가 명령 실행을 거부했습니다";
+const UPLOAD_REJECTED: &str = "사용자가 파일 업로드를 거부했습니다";
 /// `command` 가 JS 거짓 값이면 차단 검사·확인 창 앞에서 이 문구로 거절한다(TS `EXEC_NO_COMMAND_ERROR` 와 같은 글자).
 const NO_COMMAND: &str = "실행할 명령이 없습니다";
 pub(crate) const FAIL_CLOSED: &str = "exec 샌드박스 프로파일을 준비하지 못해 실행을 거부했습니다(폴더 재연결 필요). 비격리 실행이 필요하면 OMK_BRIDGE_SANDBOX=0 으로 실행하세요.";
@@ -183,7 +198,7 @@ impl ExecState {
         let sandbox = h.sandbox_enabled;
         // 도구 프로파일 홈 읽기 입력(설계 2026-11-16 D-18·D-19·§8 M2) — git 설정 탐지는 믿는 git 이 있을 때만.
         let git_config = match (&git, sandbox) {
-            (Some(_), true) => git_config_reads(root, &h.env, h.platform, sandbox, &h.home).await,
+            (Some(_), true) => git_config_reads(root, &h.env, h.platform, &h.home).await,
             _ => Vec::new(),
         };
         let inputs = ReadInputs {
@@ -194,6 +209,9 @@ impl ExecState {
         let (root, home) = (root.to_owned(), h.home.clone());
         let build = move || {
             let protect = protected_git_dirs(git.as_ref(), &root);
+            if sandbox {
+                ensure_cache_dirs(&home);
+            }
             let built = sandbox
                 .then(|| sandbox_profiles(&root, git.as_ref(), &protect, &home, &inputs))
                 .flatten();
@@ -247,6 +265,7 @@ impl ExecState {
         task_id: Option<&str>,
         base: &str,
         ticket: &Ticket,
+        kind: ConfirmKind,
     ) -> Gate {
         if self.host.auto_approve_all {
             return Gate::Unasked;
@@ -259,6 +278,7 @@ impl ExecState {
             command: command.to_owned(),
             task_id: task_id.map(str::to_owned),
             base: base.to_owned(),
+            kind,
             settled,
         };
         let answer = match std::panic::catch_unwind(AssertUnwindSafe(|| (self.host.confirm)(req))) {
@@ -309,10 +329,91 @@ impl ExecState {
             return p.clone();
         }
         let h = &self.host;
-        let sandbox = self.tool_sandbox();
-        let p = resolve_exec_path(&h.env, &h.home, h.platform, Some(root), &sandbox).await;
+        let p = match self.tool_sandbox() {
+            ToolSandbox::Off => unsandboxed_exec_path(&h.env, &h.home, h.platform).await,
+            sandbox => resolve_exec_path(&h.env, &h.home, h.platform, Some(root), &sandbox).await,
+        };
         *cache = Some(p.clone());
         p
+    }
+}
+
+/// 확인을 물을 요청 하나.
+pub(crate) struct Asking<'a> {
+    pub(crate) msg: &'a BridgeMsg,
+    pub(crate) base: &'a str,
+    pub(crate) ticket: &'a Ticket,
+    pub(crate) on_abandoned: Option<&'a ExecAbandonedFn>,
+}
+
+impl ExecState {
+    /// 띄우기 직전의 확인 — 허용이면 `None`, 아니면 서버로 돌려줄 응답.
+    async fn approve(
+        &self,
+        command: &str,
+        kind: ConfirmKind,
+        a: &Asking<'_>,
+    ) -> Option<BridgeResult> {
+        // 업로드는 언제나 따로 묻는다 — 셸 명령에 준 일괄 승인이 파일을 웹사이트에 올리는 허락은 아니다.
+        let task_id = a
+            .msg
+            .task_id
+            .as_deref()
+            .filter(|_| kind != ConfirmKind::Upload);
+        let answer = self.confirm(command, task_id, a.base, a.ticket, kind);
+        let deciding = match answer.await {
+            Gate::Refused if kind == ConfirmKind::Upload => return Some(refused(UPLOAD_REJECTED)),
+            Gate::Refused => return Some(refused(REJECTED)),
+            Gate::Unasked => None,
+            Gate::Allowed(d) => Some(d),
+        };
+        // 확인 창이 떠 있는 동안 서버가 이 요청을 포기했을 수 있다 — 취소와 도착 때의 만료 조건을 보고 같은 응답으로 거절한다. 묻지 않고
+        // 지나온 경로도 가르지 않는다. 만료만 됐으면 'all' 의 일괄 승인은 남는다: 거절하는 것은 이 명령뿐이다(TS 와 같다).
+        let gone = if a.ticket.cancelled() {
+            Some(abandoned())
+        } else {
+            expired(a.msg, wall_clock_ms())
+        };
+        if let (Some(_), Some(f), Some(error)) = (
+            &deciding,
+            a.on_abandoned,
+            gone.as_ref().and_then(|g| g.error.as_ref()),
+        ) {
+            f(error);
+        }
+        gone
+    }
+
+    /// 도구 자식의 확인 — 샌드박스가 꺼졌고 띄울 것이 있을 때만 exec 와 같은 확인을 한 번 거친다(`tool_gate`). 켜져 있으면 도구
+    /// 프로파일이 가두므로 묻지 않는다.
+    pub(crate) async fn approve_tools(
+        &self,
+        title: &str,
+        commands: &[ToolCommand],
+        a: &Asking<'_>,
+    ) -> Option<BridgeResult> {
+        if self.host.sandbox_enabled || commands.is_empty() {
+            return None;
+        }
+        self.approve(&confirm_text(title, commands), ConfirmKind::Tool, a)
+            .await
+    }
+
+    /// 파일을 웹사이트에 올리기 전의 확인 — 사이트와 실제 경로를 보인다. 허용이 아니면 그 사유. 호스트가 없는 코어는 거부로 본다.
+    pub(crate) async fn approve_upload(
+        state: Option<&ExecState>,
+        host: Option<&str>,
+        paths: &[String],
+        a: &Asking<'_>,
+    ) -> Result<(), String> {
+        let refused = match state {
+            Some(st) => {
+                let text = upload_confirm_text(host, paths);
+                st.approve(&text, ConfirmKind::Upload, a).await
+            }
+            None => Some(refused(UPLOAD_REJECTED)),
+        };
+        refused.map_or(Ok(()), |r| Err(r.error.unwrap_or_default()))
     }
 }
 
@@ -337,26 +438,15 @@ pub(crate) async fn run_exec(
     let Some(st) = state else {
         return Ok(refused(REJECTED));
     };
-    let task_id = m.task_id.as_deref();
-    let deciding = match st.confirm(command, task_id, base, ticket).await {
-        Gate::Refused => return Ok(refused(REJECTED)),
-        Gate::Unasked => None,
-        Gate::Allowed(d) => Some(d),
+    let asking = Asking {
+        msg: m,
+        base,
+        ticket,
+        on_abandoned,
     };
-    // 확인 창이 떠 있는 동안 서버가 이 요청을 포기했을 수 있다 — 취소와 도착 때의 만료 조건을 보고 같은 응답으로 거절한다. 묻지 않고
-    // 지나온 경로도 가르지 않는다. 만료만 됐으면 'all' 의 일괄 승인은 남는다: 거절하는 것은 이 명령뿐이다(TS 와 같다).
-    let gone = if ticket.cancelled() {
-        Some(abandoned())
-    } else {
-        expired(m, wall_clock_ms())
-    };
-    if let Some(gone) = gone {
-        if let (Some(_), Some(f), Some(error)) = (&deciding, on_abandoned, &gone.error) {
-            f(error);
-        }
-        return Ok(gone);
+    if let Some(no) = st.approve(command, ConfirmKind::Exec, &asking).await {
+        return Ok(no);
     }
-    drop(deciding);
     let profile = lock(&st.profile).clone();
     if st.host.sandbox_enabled && profile.is_none() {
         return Ok(refused(FAIL_CLOSED));

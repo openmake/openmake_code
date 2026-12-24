@@ -2,6 +2,7 @@
 
 use omk_bridge_conn::js_string;
 
+use crate::agent::{AgentArgs, CONTEXT_MIN, SessionsCommand, Start};
 use crate::share::ShareOptions;
 
 pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
@@ -22,8 +23,16 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
                                    (미리보기 출력 → 확인 후 게시. 기본 공개 범위는 로그인 사용자,
                                     --link 는 링크를 아는 누구나. --no-steps/--no-diff/--no-artifacts 로 범위 축소,
                                     --open 은 공유된 산출물의 열람 URL 발급)
-  openmake-code \"목표\" --resume    재개 가능한 최근 작업이 있으면 그것을 이어감 (없으면 새 작업)";
+  openmake-code \"목표\" --resume    재개 가능한 최근 작업이 있으면 그것을 이어감 (없으면 새 작업)
 
+모든 명령에 쓰는 옵션:
+  --insecure-http                  이 PC 밖의 서버에 http:// 로 연결하는 것을 허용 (기본은 거절 — API key 가 암호화 없이
+                                   나갑니다. OMK_INSECURE_HTTP=1 과 같음)";
+
+/// 실험 명령이라 도움말(`HELP` — Node 판과 같은 글)에는 싣지 않는다.
+pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
+        openmake-code agent sessions [--delete <세션 id> | --delete-all] [--dir .]
+        (질문이 없으면 대화형 — 표준 입력이 터미널일 때만)";
 const SHOW_USAGE: &str = "사용법: openmake-code show <taskId> [--steps] [--diff]";
 const SHARE_USAGE: &str = "사용법: openmake-code share <taskId> [--link] [--no-steps] [--no-diff] [--no-artifacts] [--preview] [--republish] [--open] [--off] [--yes]";
 const RESUME_USAGE: &str = "사용법: openmake-code resume <taskId> [--dir .] [--yes]";
@@ -51,6 +60,18 @@ pub(crate) enum Command {
         dir: String,
         yes: bool,
     },
+    /// 이 PC 에서 도는 에이전트(실험) — Node 판에는 없다.
+    Agent {
+        /// 없으면 대화형이다.
+        question: Option<String>,
+        dir: String,
+        opts: AgentArgs,
+    },
+    /// 이 PC 에 저장한 에이전트 세션.
+    AgentSessions {
+        dir: String,
+        what: SessionsCommand,
+    },
     Help,
     /// 필수 인자가 빠졌다 — 사용법을 stderr 로 내고 1.
     Usage(&'static str),
@@ -61,6 +82,78 @@ pub(crate) enum Command {
         yes: bool,
         resume: bool,
     },
+}
+
+/// `agent sessions` 뒤의 인자 — 모르는 낱말은 질문으로 보지 않고 사용법을 낸다.
+fn parse_sessions(argv: &[String]) -> Command {
+    let (mut dir, mut what) = (".".to_owned(), SessionsCommand::List);
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        let first = what == SessionsCommand::List;
+        match (a.as_str(), it.as_slice().first()) {
+            ("--dir", Some(v)) => {
+                dir.clone_from(v);
+                it.next();
+            }
+            ("--delete", Some(v)) if first => {
+                what = SessionsCommand::Delete(v.clone());
+                it.next();
+            }
+            ("--delete-all", _) if first => what = SessionsCommand::DeleteAll,
+            _ => return Command::Usage(AGENT_USAGE),
+        }
+    }
+    Command::AgentSessions { dir, what }
+}
+
+/// `agent` 뒤의 인자 — 아는 옵션과 그 값을 뺀 나머지가 질문이다.
+fn parse_agent(argv: &[String]) -> Command {
+    if argv.first().is_some_and(|a| a == "sessions") {
+        return parse_sessions(&argv[1..]);
+    }
+    // 질문으로 여겨 모델에 보내지 않는다.
+    if argv.first().is_some_and(|a| a == "--help" || a == "-h") {
+        return Command::Usage(AGENT_USAGE);
+    }
+    let (mut words, mut dir, mut opts) = (Vec::new(), ".".to_owned(), AgentArgs::default());
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dir" => match it.next() {
+                Some(v) => dir.clone_from(v),
+                None => return Command::Usage(AGENT_USAGE),
+            },
+            "--model" => match it.next() {
+                Some(v) => opts.model = Some(v.clone()),
+                None => return Command::Usage(AGENT_USAGE),
+            },
+            "--plan" => opts.plan = true,
+            "--no-tui" => opts.no_tui = true,
+            "--auto-edit" => opts.auto_edit = Some(true),
+            "--ask-edit" => opts.auto_edit = Some(false),
+            "--max-steps" => match it.next().and_then(|v| v.parse().ok()) {
+                Some(n) if n > 0 => opts.max_steps = Some(n),
+                _ => return Command::Usage(AGENT_USAGE),
+            },
+            "--context-tokens" => match it.next().and_then(|v| v.parse().ok()) {
+                Some(n) if n >= CONTEXT_MIN => opts.context_tokens = Some(n),
+                _ => return Command::Usage(AGENT_USAGE),
+            },
+            "--continue" if opts.start == Start::New => opts.start = Start::Last,
+            "--resume" if opts.start == Start::New => match it.next() {
+                Some(v) if !v.starts_with("--") => opts.start = Start::Id(v.clone()),
+                _ => return Command::Usage(AGENT_USAGE),
+            },
+            "--continue" | "--resume" => return Command::Usage(AGENT_USAGE),
+            w => words.push(w),
+        }
+    }
+    let question = js_string::trim(&words.join(" ")).to_owned();
+    Command::Agent {
+        question: Some(question).filter(|q| !q.is_empty()),
+        dir,
+        opts,
+    }
 }
 
 pub(crate) fn parse(argv: &[String]) -> Command {
@@ -82,6 +175,7 @@ pub(crate) fn parse(argv: &[String]) -> Command {
         None | Some("" | "help" | "--help" | "-h") => Command::Help,
         Some("login") => Command::Login,
         Some("status") => Command::Status,
+        Some("agent") => parse_agent(&argv[1..]),
         Some("connect") => Command::Connect(argv[1..].to_vec()),
         Some("tasks") => Command::Tasks {
             all: has("--all"),
@@ -142,7 +236,10 @@ pub(crate) fn parse(argv: &[String]) -> Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, RESUME_USAGE, SHARE_USAGE, SHOW_USAGE, parse};
+    use super::{
+        AGENT_USAGE, AgentArgs, Command, RESUME_USAGE, SHARE_USAGE, SHOW_USAGE, SessionsCommand,
+        Start, parse,
+    };
 
     fn p(a: &[&str]) -> Command {
         parse(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
@@ -186,6 +283,106 @@ mod tests {
                 yes: true
             }
         );
+    }
+
+    #[test]
+    fn agent_takes_a_question_and_options() {
+        let want = |q: &str, dir: &str, model: Option<&str>| Command::Agent {
+            question: Some(q.into()),
+            dir: dir.into(),
+            opts: AgentArgs {
+                model: model.map(Into::into),
+                ..AgentArgs::default()
+            },
+        };
+        assert_eq!(p(&["agent", "가 나"]), want("가 나", ".", None));
+        assert_eq!(
+            p(&["agent", "--model", "m", "가", "--dir", "w", "나"]),
+            want("가 나", "w", Some("m"))
+        );
+        assert_eq!(
+            p(&["agent", "가", "--auto-edit", "--plan", "--max-steps", "3"]),
+            Command::Agent {
+                question: Some("가".into()),
+                dir: ".".into(),
+                opts: AgentArgs {
+                    model: None,
+                    plan: true,
+                    auto_edit: Some(true),
+                    max_steps: Some(3),
+                    ..AgentArgs::default()
+                },
+            }
+        );
+        // 질문이 없으면 대화형이다.
+        for a in [&["agent"][..], &["agent", " "]] {
+            assert!(
+                matches!(p(a), Command::Agent { question: None, .. }),
+                "{a:?}"
+            );
+        }
+        assert!(matches!(
+            p(&["agent", "--no-tui"]),
+            Command::Agent { question: None, opts, .. } if opts.no_tui
+        ));
+        for (a, start) in [
+            (&["agent", "--continue"][..], Start::Last),
+            (
+                &["agent", "--resume", "x", "--context-tokens", "4096"],
+                Start::Id("x".into()),
+            ),
+        ] {
+            let Command::Agent { opts, .. } = p(a) else {
+                panic!("{a:?}");
+            };
+            assert_eq!(opts.start, start);
+        }
+        for a in [
+            &["agent", "가", "--model"][..],
+            &["agent", "--help"],
+            &["agent", "-h"],
+            &["agent", "--resume"],
+            &["agent", "--resume", "--continue"],
+            &["agent", "--continue", "--resume", "x"],
+            &["agent", "--context-tokens", "100"],
+            &["agent", "sessions", "정리해"],
+            &["agent", "sessions", "--delete"],
+            &["agent", "sessions", "--delete", "x", "--delete-all"],
+            &["agent", "가", "--max-steps"],
+            &["agent", "가", "--max-steps", "0"],
+            &["agent", "가", "--max-steps", "많이"],
+        ] {
+            assert_eq!(p(a), Command::Usage(AGENT_USAGE), "{a:?}");
+        }
+        // 첫 낱말이 정확히 agent 일 때만 명령이다.
+        assert_eq!(
+            p(&["agent 고치기"]),
+            goal("agent 고치기", ".", false, false)
+        );
+    }
+
+    #[test]
+    fn agent_sessions_is_a_command() {
+        let want = |dir: &str, what| Command::AgentSessions {
+            dir: dir.into(),
+            what,
+        };
+        assert_eq!(p(&["agent", "sessions"]), want(".", SessionsCommand::List));
+        assert_eq!(
+            p(&["agent", "sessions", "--dir", "w", "--delete", "x"]),
+            want("w", SessionsCommand::Delete("x".into()))
+        );
+        assert_eq!(
+            p(&["agent", "sessions", "--delete-all"]),
+            want(".", SessionsCommand::DeleteAll)
+        );
+        assert!(matches!(
+            p(&["agent", "sessions 정리"]),
+            Command::Agent {
+                question: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 "settings.apiKey.stored" = "已保存密钥 — 仅在更换时输入";
 "settings.apiKey.clear" = "删除已保存的密钥";
 "settings.apiKey.saveFailed" = "无法保存 API key。仅在退出应用之前使用此密钥。";
+"settings.browser.help.windows" = "Windows 上暂不可用。即使开启，代理也不会使用浏览器。";
 "confirm.window" = "确认执行命令";
 "confirm.lines" = "多行命令 (%ld 行)";
 "confirm.long" = "这是一条很长的命令(%ld 个字符)。请滚动到末尾确认。";
@@ -15,3 +16,4 @@
 "update.available.body.windows" = "现在下载并安装吗? 安装程序打开后应用会退出。";
 "update.network" = "无法连接到服务器";
 "update.launch" = "无法开始安装";
+"update.signature" = "更新签名缺失或无效";

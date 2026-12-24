@@ -39,12 +39,12 @@ fn gone(pid: u32) -> bool {
 }
 
 fn launching_lab() -> Lab {
-    let lab = Lab::new(true);
+    let lab = Lab::new();
     *lab.host.child_cmd.lock().unwrap() = Some(vec!["/bin/sleep".into(), "30".into()]);
     lab
 }
 
-/// 기동이 끝나지 않는 중(주소 파일을 기다리는 동안)에 정리 — 시도를 끊어 자식을 끄고, 그 요청은 정리됨 오류로 끝난다.
+/// 기동이 끝나지 않는 중(첫 답을 기다리는 동안)에 정리 — 시도를 끊어 자식을 끄고, 그 요청은 정리됨 오류로 끝난다.
 #[test]
 fn dispose_while_launching_kills_the_launching_child() {
     paused().block_on(async {
@@ -68,17 +68,18 @@ fn dispose_while_launching_kills_the_launching_child() {
     });
 }
 
-/// 기동은 끝났고 CDP 접속이 끝나지 않는 중 — 자식은 이미 상태에 있어 정리가 끈다(종료 5초 대기 → SIGKILL).
+/// 기동은 끝났고 첫 명령의 답이 오지 않는 중 — 자식은 이미 상태에 있어 정리가 끈다(종료 5초 대기 → SIGKILL).
 #[test]
-fn dispose_while_attaching_to_the_launched_chrome_kills_it() {
+fn dispose_while_opening_the_launched_chrome_kills_it() {
     paused().block_on(async {
         let lab = launching_lab();
-        *lab.host.hang.lock().unwrap() = true;
+        *lab.host.responder.lock().unwrap() = std::sync::Arc::new(|_| vec![]);
         let b = lab.browser.clone();
         let run = tokio::spawn(async move { b.run(&wait_spec(), &opts("A", None)).await });
-        while lab.host.connects.lock().unwrap().is_empty() {
+        while lab.host.servers.lock().unwrap().is_empty() {
             tick().await;
         }
+        lab.server().log.until("첫 명령", |s| !s.is_empty()).await;
         lab.browser.dispose().await;
         assert_eq!(error(&run.await.unwrap()), BROWSER_DISPOSED_ERROR);
         let pid = lab.host.child_pids.lock().unwrap()[0];
@@ -90,7 +91,7 @@ fn dispose_while_attaching_to_the_launched_chrome_kills_it() {
 #[test]
 fn requests_after_dispose_do_not_launch() {
     paused().block_on(async {
-        let lab = Lab::new(true);
+        let lab = Lab::new();
         lab.browser.run(&wait_spec(), &opts("A", None)).await;
         assert_eq!(lab.host.launch_count(), 1);
         lab.browser.dispose().await;

@@ -1,4 +1,4 @@
-//! 도착해서 아직 실행하지 않은 exec — 확인을 기다리는 동안 그 작업이 끝나거나(`task_end`) 연결이 끊기면 취소로 표시한다(TS `core.ts` 의
+//! 도착해서 아직 실행하지 않은, 확인을 물을 수 있는 요청(exec, 샌드박스가 꺼졌을 때의 lsp_diagnostics·test_runner) — 확인을 기다리는 동안 그 작업이 끝나거나(`task_end`) 연결이 끊기면 취소로 표시한다(TS `core.ts` 의
 //! `pendingExecs`). 표시는 요청마다 한다. 작업 번호를 기억하지 않으므로 그 뒤 같은 작업으로 온 요청은 걸리지 않는다.
 //!
 //! TS 는 한 스레드라 요청을 온 차례대로 처리한다. 여기서는 요청마다 태스크가 따로 돌아 차례가 섞일 수 있다. 그래서 등록도, `task_end` 가
@@ -27,9 +27,9 @@ impl Pending {
 }
 
 /// 도착한 요청 하나의 표 — 처리가 끝날 때까지 쥔다. 버리면 목록에서도 빠진다.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Ticket {
-    /// exec 일 때만.
+    /// 확인을 물을 수 있는 kind 일 때만.
     exec: Option<Arc<Pending>>,
     /// `task_end` 가 취소할 것 — 먼저 도착한 같은 작업의 exec.
     ends: Vec<Arc<Pending>>,
@@ -88,7 +88,10 @@ impl PendingExecs {
 
     pub(crate) fn arrive(&self, m: &BridgeMsg) -> Ticket {
         match (m.kind, &m.task_id) {
-            (Some(Kind::Exec), task_id) => {
+            (
+                Some(Kind::Exec | Kind::LspDiagnostics | Kind::TestRunner | Kind::Browser),
+                task_id,
+            ) => {
                 let p = Arc::new(Pending {
                     task_id: task_id.clone(),
                     cancelled: AtomicBool::new(false),

@@ -5,6 +5,7 @@
 "settings.apiKey.stored" = "Ein Schlüssel ist gespeichert — nur zum Ersetzen eingeben";
 "settings.apiKey.clear" = "Gespeicherten Schlüssel löschen";
 "settings.apiKey.saveFailed" = "Der API key konnte nicht gespeichert werden. Er wird nur bis zum Beenden der App verwendet.";
+"settings.browser.help.windows" = "Unter Windows noch nicht verfügbar. Auch wenn Sie dies aktivieren, verwendet der Agent keinen Browser.";
 "confirm.window" = "Befehl bestätigen";
 "confirm.lines" = "Mehrzeiliger Befehl (%ld Zeilen)";
 "confirm.long" = "Das ist ein langer Befehl (%ld Zeichen). Scrollen Sie zum Prüfen bis zum Ende.";
@@ -15,3 +16,4 @@
 "update.available.body.windows" = "Jetzt laden und installieren? Die App wird beendet, sobald das Installationsprogramm geöffnet ist.";
 "update.network" = "Keine Verbindung zum Server";
 "update.launch" = "Die Installation konnte nicht gestartet werden";
+"update.signature" = "Die Signatur des Updates fehlt oder ist ungültig";

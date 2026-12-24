@@ -7,6 +7,7 @@ use std::time::Duration;
 use omk_bridge_core::browser::constants::{BROWSER_USER_CONTROL_ERROR, STOPPED_ERROR};
 use omk_bridge_core::browser::local_browser::LocalBrowser;
 use omk_bridge_core::browser::run::BrowserRunOptions;
+use omk_bridge_core::browser::upload_staging::copy_uploads;
 use serde_json::{Value, json};
 
 use super::http::Server;
@@ -32,7 +33,7 @@ fn with_resolver(
     calls: Arc<AtomicUsize>,
 ) -> BrowserRunOptions {
     BrowserRunOptions {
-        resolve_upload_files: Some(Arc::new(move |_| {
+        resolve_upload_files: Some(Arc::new(move |_, _, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             let r = resolved.clone();
             Box::pin(async move { r })
@@ -243,6 +244,24 @@ pub async fn cases(
             "sitePolicy": all, "approvedUploads": approved(&["a.txt", "b.txt"])}), &up(two)).await;
         eq(&single["results"][0]["ok"], &json!(false), "single 거절")?;
         yes(text(&single["results"][0]["error"]).contains("여러 파일"), "문구")
+    }).await;
+
+    s.case("업로드 — 넘긴 사본은 원래 파일을 바꾼 뒤 페이지가 읽어도 확인한 내용이다(보안 점검 F-5)", async {
+        let file = format!("{out}/later.txt");
+        std::fs::write(&file, "CHECKED").unwrap();
+        let mut staged = o("t-up");
+        let real = omk_bridge_core::realpath::native(&file).unwrap();
+        staged.resolve_upload_files = Some(Arc::new(move |_, _, stage| {
+            let real = real.clone();
+            Box::pin(async move { copy_uploads(&stage()?, &[real], 1 << 20) })
+        }));
+        let r = run(b, json!({"actions": [{"type": "goto", "url": format!("{origin}/upload-later")}, {"type": "uploadFile", "selector": "#one", "files": ["later.txt"]}],
+            "sitePolicy": all, "approvedUploads": approved(&["later.txt"])}), &staged).await;
+        eq(&r["ok"], &json!(true), "ok")?;
+        std::fs::write(&file, "SWAPPED").unwrap();
+        let r = run(b, json!({"actions": [{"type": "click", "selector": "#read"}, {"type": "waitFor", "selector": "#got"}, {"type": "extractText", "selector": "#got"}],
+            "sitePolicy": all}), &o("t-up")).await;
+        eq(&r["results"][2]["text"], &json!("CHECKED"), "나중에 읽은 내용")
     }).await;
 
     s.case("업로드 — 파일 선택 칸이 아닌 요소는 거절", async {

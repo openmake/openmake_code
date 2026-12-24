@@ -1,0 +1,406 @@
+//! 파일 변경·셸 실행 도구와 그 확인, 잘린 호출, 반복 실패.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use omk_agent::{Access, AgentError, ChangeAnswer, ChangePolicy, Tools};
+#[cfg(unix)]
+use omk_bridge_core::exec::ConfirmAnswer;
+use serde_json::{Value, json};
+use support::*;
+
+fn text(t: &Tmp, p: &str) -> String {
+    std::fs::read_to_string(t.0.join("w").join(p)).unwrap()
+}
+
+async fn asked_tools(t: &Tmp, a: &Asked<ChangeAnswer>) -> Tools {
+    Tools::new(core(t), 5000, asking(a)).await.unwrap()
+}
+
+#[test]
+fn edits_replace_exactly_one_place() {
+    let t = folder();
+    std::fs::write(t.0.join("w/e.txt"), "가 1\n나 1\n다\n").unwrap();
+    std::fs::write(t.0.join("w/crlf.txt"), "a\r\nb\r\n").unwrap();
+    block(async {
+        let tools = tools(&t).await;
+        let edit = async |args: Value| tools.call(Access::Full, "edit", &args.to_string()).await;
+        let r = edit(json!({"path": "e.txt", "old": "없는 글", "new": "x"})).await;
+        assert!(!r.ok && r.text.contains("찾지 못했습니다"), "{r:?}");
+        let r = edit(json!({"path": "e.txt", "old": " 1", "new": " 2"})).await;
+        assert!(!r.ok && r.text.contains("2곳"), "{r:?}");
+        let r = edit(json!({"path": "crlf.txt", "old": "a\nb", "new": "x"})).await;
+        assert!(!r.ok && r.text.contains("\\r\\n"), "{r:?}");
+        let r = edit(json!({"path": "e.txt", "old": "다", "new": "다"})).await;
+        assert!(!r.ok, "{r:?}");
+        let r = edit(json!({"path": "없음.txt", "old": "a", "new": "b"})).await;
+        assert!(!r.ok && r.text.contains("파일이 없습니다"), "{r:?}");
+        assert_eq!(
+            text(&t, "e.txt"),
+            "가 1\n나 1\n다\n",
+            "실패는 바꾸지 않는다"
+        );
+
+        let r = edit(json!({"path": "e.txt", "old": "나 1", "new": "나 $1"})).await;
+        assert_eq!((r.ok, r.text.as_str()), (true, "고쳤습니다(+1 -1): e.txt"));
+        assert_eq!(text(&t, "e.txt"), "가 1\n나 $1\n다\n");
+        let r = edit(json!({"path": "e.txt", "old": "1", "new": "", "replace_all": true})).await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(text(&t, "e.txt"), "가 \n나 $\n다\n");
+    });
+}
+
+#[test]
+fn files_are_written_listed_and_deleted() {
+    let t = folder();
+    std::fs::write(t.0.join("w/bin"), [0xff, 0xfe, 0]).unwrap();
+    block(async {
+        let tools = tools(&t).await;
+        let call =
+            async |name: &str, args: Value| tools.call(Access::Full, name, &args.to_string()).await;
+        let r = call("write", json!({"path": "새/것.txt", "content": "가\n"})).await;
+        assert_eq!(r.text, "새로 만들었습니다(4 bytes): 새/것.txt");
+        assert_eq!(text(&t, "새/것.txt"), "가\n");
+        let r = call("write", json!({"path": "새/것.txt", "content": ""})).await;
+        assert!(r.ok && text(&t, "새/것.txt").is_empty(), "{r:?}");
+        let r = call("list", json!({"path": "새"})).await;
+        assert_eq!((r.ok, r.text.as_str()), (true, "것.txt"));
+        let all = call("list", json!({})).await.text;
+        assert!(all.contains("src/\n새/"), "{all}");
+        assert!(all.starts_with("(자격증명 파일 1개 건너뜀)\n"), "{all}");
+        // 글이 아닌 파일은 깨뜨리지 않는다. 폴더는 지우지 않는다.
+        for (name, args) in [
+            ("write", json!({"path": "bin", "content": "x"})),
+            ("edit", json!({"path": "bin", "old": "x", "new": "y"})),
+            ("write", json!({"path": "src", "content": "x"})),
+            ("delete", json!({"path": "src"})),
+            ("delete", json!({"path": "."})),
+            ("delete", json!({"path": "없음"})),
+        ] {
+            assert!(!call(name, args.clone()).await.ok, "{name} {args}");
+        }
+        assert!(call("delete", json!({"path": "새/것.txt"})).await.ok);
+        assert!(!t.0.join("w/새/것.txt").exists() && t.0.join("w/src/b.rs").exists());
+    });
+}
+
+#[test]
+fn private_and_outside_paths_are_never_changed() {
+    let t = folder();
+    let outside = t.0.join("밖.txt").to_str().unwrap().to_owned();
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut paths = vec![
+        "../밖.txt",
+        "../새.txt",
+        outside.as_str(),
+        ".env",
+        ".ENV",
+        ".env.local",
+        "src/.env",
+        "id_rsa",
+        ".openmake/config.json",
+        ".openmake/새.txt",
+        ".git/config",
+        ".git/hooks/pre-commit",
+        "src/.git/config",
+        ".aws/credentials",
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside, t.0.join("w/link")).unwrap();
+        symlink(t.0.join("w/.env"), t.0.join("w/notes.txt")).unwrap();
+        // 폴더 링크를 지나 새 파일을 만드는 길.
+        symlink(t.0.join("w/.openmake"), t.0.join("w/dir")).unwrap();
+        paths.extend(["link", "notes.txt", "dir/새.txt"]);
+    }
+    block(async {
+        let tools = tools(&t).await;
+        for p in &paths {
+            for (name, args) in [
+                ("write", json!({"path": p, "content": "BAD"})),
+                ("edit", json!({"path": p, "old": "SECRET", "new": "BAD"})),
+                ("delete", json!({"path": p})),
+            ] {
+                let r = tools.call(Access::Full, name, &args.to_string()).await;
+                assert!(
+                    !r.ok && (r.text.contains("자격증명") || r.text.contains("거부")),
+                    "{name} {p}: {r:?}"
+                );
+                assert!(!r.text.contains("SECRETVALUE") && !r.text.contains("OUTSIDE"));
+            }
+        }
+    });
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "OUTSIDE");
+    for p in [".env", ".openmake/config.json", ".git/config"] {
+        assert_eq!(text(&t, p), "SECRETVALUE", "{p}");
+    }
+    assert!(!t.0.join("w/.openmake/새.txt").exists() && !t.0.join("새.txt").exists());
+}
+
+#[test]
+fn a_refusal_goes_back_to_the_model_and_the_loop_goes_on() {
+    let t = folder();
+    let a = Asked::new([ChangeAnswer::No]);
+    let replies = vec![
+        asks(&[call(
+            "c",
+            "write",
+            json!({"path": "a.txt", "content": "새것\n"}),
+        )]),
+        says("알겠습니다"),
+    ];
+    let (r, _, seen) = block(async {
+        let tools = asked_tools(&t, &a).await;
+        go_with(&tools, replies, 5, false).await
+    });
+    assert_eq!(r.unwrap().answer, "알겠습니다");
+    assert_eq!(
+        seen[1].1["messages"][3]["content"],
+        "사용자가 파일 변경을 거절했습니다"
+    );
+    assert_eq!(text(&t, "a.txt"), "판 1.2.3\n");
+    // 무엇이 바뀌는지 보고 정한다.
+    let shown = a.seen.lock().unwrap().join("");
+    assert!(
+        shown.contains(r#"Removed("판 1.2.3")"#) && shown.contains(r#"Added("새것")"#),
+        "{shown}"
+    );
+}
+
+#[test]
+fn yes_is_for_one_change_and_all_is_for_the_session() {
+    let t = folder();
+    let a = Asked::new([ChangeAnswer::Yes, ChangeAnswer::All]);
+    block(async {
+        let tools = asked_tools(&t, &a).await;
+        for (i, asked) in [1, 2, 2, 2].into_iter().enumerate() {
+            let args = json!({"path": format!("{i}.txt"), "content": "x"});
+            assert!(
+                tools
+                    .call(Access::Full, "write", &args.to_string())
+                    .await
+                    .ok
+            );
+            assert_eq!(a.count(), asked, "{i}");
+        }
+        assert!(
+            tools
+                .call(Access::Full, "delete", r#"{"path":"0.txt"}"#)
+                .await
+                .ok
+        );
+        assert_eq!(a.count(), 2);
+        // 모두 허용해도 막는 자리는 그대로다.
+        let args = r#"{"path":".env","content":"x"}"#;
+        assert!(!tools.call(Access::Full, "write", args).await.ok);
+    });
+}
+
+/// 묻는 동안 파일이 바뀌면 본 것과 다르다 — 쓰지 않는다.
+#[test]
+fn a_file_that_changed_while_asking_is_left_alone() {
+    let t = folder();
+    let file = t.0.join("w/a.txt");
+    block(async {
+        for (name, args) in [
+            ("edit", json!({"path": "a.txt", "old": "1.2.3", "new": "2"})),
+            ("write", json!({"path": "a.txt", "content": "2"})),
+            ("delete", json!({"path": "a.txt"})),
+            ("write", json!({"path": "없던 것.txt", "content": "2"})),
+        ] {
+            std::fs::write(&file, "판 1.2.3\n").unwrap();
+            let (file, other) = (file.clone(), t.0.join("w/없던 것.txt"));
+            let policy = ChangePolicy::Ask(Box::new(move |_| {
+                std::fs::write(&file, "다른 이의 글").unwrap();
+                std::fs::write(&other, "다른 이의 글").unwrap();
+                Box::pin(async { ChangeAnswer::Yes })
+            }));
+            let tools = Tools::new(core(&t), 5000, policy).await.unwrap();
+            let r = tools.call(Access::Full, name, &args.to_string()).await;
+            assert!(!r.ok && r.text.contains("파일이 바뀌어"), "{name}: {r:?}");
+            assert_eq!(text(&t, "a.txt"), "다른 이의 글");
+            assert_eq!(text(&t, "없던 것.txt"), "다른 이의 글");
+            std::fs::remove_file(t.0.join("w/없던 것.txt")).unwrap();
+        }
+    });
+}
+
+/// 서버는 길이 상한에 잘린 인자를 `{}` 로 바꿔 준다 — 빈 파일을 쓰거나 엉뚱한 것을 지우지 않는다.
+#[test]
+fn incomplete_calls_do_not_run() {
+    let t = folder();
+    let (edits, commands) = (Asked::new([]), Asked::new([]));
+    block(async {
+        let tools = Tools::new(exec_core(&t, &commands), 5000, asking(&edits))
+            .await
+            .unwrap();
+        for (name, args) in [
+            ("write", "{}"),
+            ("write", r#"{"path":"a.txt"}"#),
+            ("write", r#"{"path":"a.txt","content":null}"#),
+            ("write", r#"{"path":"a.txt","content":"반쪽"#),
+            ("write", r#"{"path":"","content":"x"}"#),
+            ("edit", r#"{"path":"a.txt","old":"판"}"#),
+            ("edit", r#"{"path":"a.txt","old":"","new":"x"}"#),
+            ("delete", "{}"),
+            ("exec", "{}"),
+            ("exec", ""),
+            ("exec", r#"{"command":""}"#),
+            ("read", "{}"),
+            ("diagnostics", "{}"),
+            ("code_nav", "{}"),
+            ("code_nav", r#"{"op":"grep"}"#),
+        ] {
+            let r = tools.call(Access::Full, name, args).await;
+            assert!(
+                !r.ok && r.text.contains("실행하지 않았습니다"),
+                "{name} {args}: {r:?}"
+            );
+        }
+        for (name, args) in [
+            ("exec", r#"{"command":["rm","a.txt"]}"#),
+            (
+                "edit",
+                r#"{"path":"a.txt","old":"판","new":"x","replace_all":"yes"}"#,
+            ),
+        ] {
+            let r = tools.call(Access::Full, name, args).await;
+            assert!(!r.ok && r.text.contains("형식"), "{name} {args}: {r:?}");
+        }
+    });
+    assert_eq!((edits.count(), commands.count()), (0, 0), "묻지도 않는다");
+    assert_eq!(text(&t, "a.txt"), "판 1.2.3\n");
+}
+
+/// `finish_reason` 이 `length` 인 턴의 도구는 인자가 온전해 보여도 돌리지 않는다. 깨진 인자는 대화에 그대로 되돌리지 않는다.
+#[test]
+fn calls_of_a_cut_turn_do_not_run() {
+    let broken = json!({"id": "d", "type": "function",
+        "function": {"name": "write", "arguments": "{\"path\":\"made\",\"cont"}});
+    let cut = [
+        delta(
+            json!({"tool_calls": [call("c", "write", json!({"path": "made", "content": "x"})), broken]}),
+            None,
+        ),
+        delta(json!({}), Some("length")),
+    ];
+    let t = folder();
+    let (r, _, seen) = block(async {
+        let replies = vec![sse(&cut, true, 4096), says("끝")];
+        go_with(&tools(&t).await, replies, 5, true).await
+    });
+    r.unwrap();
+    let m = &seen[1].1["messages"];
+    assert!(m[3]["content"].as_str().unwrap().contains("잘렸습니다"));
+    assert_eq!(m[2]["tool_calls"][1]["function"]["arguments"], "{}");
+    assert!(!t.0.join("w/made").exists());
+}
+
+#[test]
+fn the_same_failure_three_times_in_a_row_stops() {
+    let bad = |id: &str, args: Value| call(id, "read", args);
+    let miss = || bad("a", json!({"path": "없음"}));
+    let other = || bad("b", json!({"path": "없음2"}));
+    let good = || bad("c", json!({"path": "a.txt"}));
+    let (r, _, seen) = go((0..9).map(|_| asks(&[miss()])).collect(), 9, false);
+    let e = r.unwrap_err();
+    assert!(matches!(&e, AgentError::SameFailure { tool, times: 3 } if tool == "read"));
+    assert_eq!(seen.len(), 3);
+    // 사이에 다른 호출이 끼면 잇단 것이 아니다.
+    for between in [other(), good()] {
+        let turns = [miss(), miss(), between, miss(), miss()];
+        let mut replies: Vec<_> = turns
+            .iter()
+            .map(|c| asks(std::slice::from_ref(c)))
+            .collect();
+        replies.push(says("끝"));
+        assert_eq!(go(replies, 9, false).0.unwrap().turns, 6);
+    }
+}
+
+/// 명령은 물어야 돌고, 샌드박스가 없으면 '모두' 도 한 번뿐이다. 출력에 섞인 키는 모델에 가지 않는다.
+#[cfg(unix)]
+#[test]
+fn commands_run_only_after_asking() {
+    let t = folder();
+    let a = Asked::new([ConfirmAnswer::No, ConfirmAnswer::All, ConfirmAnswer::Yes]);
+    let run = |id: &str, c: &str| asks(&[call(id, "exec", json!({"command": c}))]);
+    let print = format!("echo {KEY}; echo 오류 >&2; exit 3");
+    let replies = vec![
+        run("1", "touch no"),
+        run("2", "touch yes"),
+        run("3", &print),
+        run("4", "rm -rf /"),
+        says("끝"),
+    ];
+    let (r, log, seen) = block(async {
+        // 파일 변경을 묻지 않아도 명령은 묻는다.
+        let tools = Tools::new(exec_core(&t, &a), 5000, ChangePolicy::Allow)
+            .await
+            .unwrap();
+        go_with(&tools, replies, 9, false).await
+    });
+    r.unwrap();
+    assert_eq!(*a.seen.lock().unwrap(), ["touch no", "touch yes", &print]);
+    assert!(!t.0.join("w/no").exists() && t.0.join("w/yes").exists());
+    let m = &seen[4].1["messages"];
+    assert_eq!(m[3]["content"], "사용자가 명령 실행을 거부했습니다");
+    assert_eq!(m[5]["content"], "종료 코드: 0");
+    assert_eq!(
+        m[7]["content"],
+        "종료 코드: 3\n--- stdout ---\n[REDACTED]\n\n--- stderr ---\n오류\n"
+    );
+    assert!(m[9]["content"].as_str().unwrap().contains("차단"));
+    // 알림(화면에 찍는 쪽)의 결과에도 없다.
+    let results = log.lines().filter(|l| l.starts_with("ToolEnd"));
+    assert!(results.clone().count() == 4);
+    assert!(
+        !results
+            .map(|l| l.split("ToolResult").nth(1).unwrap())
+            .any(|l| l.contains("SYNTHKEY"))
+    );
+}
+
+/// 샌드박스가 없으면 폴더의 코드가 돌 수 있는 진단도 코어가 묻는다.
+#[cfg(unix)]
+#[test]
+fn diagnostics_follow_the_core() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = folder();
+    let bin = t.0.join("w/node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(t.0.join("w/tsconfig.json"), "{}").unwrap();
+    std::fs::write(t.0.join("w/a.ts"), "x").unwrap();
+    std::fs::write(
+        bin.join("tsc"),
+        "#!/bin/sh\necho 'a.ts(1,2): error TS1: 나쁨'\nexit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("tsc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let a = Asked::new([ConfirmAnswer::No, ConfirmAnswer::Yes]);
+    block(async {
+        let tools = Tools::new(exec_core(&t, &a), 5000, ChangePolicy::Allow)
+            .await
+            .unwrap();
+        let r = tools
+            .call(Access::Full, "diagnostics", r#"{"path":"a.ts"}"#)
+            .await;
+        assert!(!r.ok && r.text.contains("거부"), "{r:?}");
+        let r = tools
+            .call(Access::Full, "diagnostics", r#"{"path":"a.ts"}"#)
+            .await;
+        assert_eq!(
+            (r.ok, r.text.as_str()),
+            (true, "tsc: 1건\na.ts:1:2 error TS1: 나쁨")
+        );
+        let r = tools
+            .call(Access::Full, "diagnostics", r#"{"path":"a.txt"}"#)
+            .await;
+        assert!(r.ok && r.text.contains("도구가 없습니다"), "{r:?}");
+        std::fs::write(t.0.join("w/package.json"), r#"{"scripts":{"test":"jest"}}"#).unwrap();
+        let r = tools.call(Access::Full, "test_detect", "{}").await;
+        assert_eq!((r.ok, r.text.as_str()), (true, "테스트 러너: npm"));
+    });
+    assert_eq!(a.count(), 2);
+}

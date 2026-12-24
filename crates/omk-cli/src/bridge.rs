@@ -64,11 +64,11 @@ impl CliBridge {
             env_snapshot(),
         );
         // 일괄 승인은 exec 샌드박스가 켜졌을 때만 — Windows 는 매번 확인한다(코어도 같은 값으로 거른다).
-        let bulk = host.sandbox_enabled;
+        let bulk = host.sandbox_enabled.then_some("이 작업");
         let tty = Arc::clone(tty);
         let ask: ConfirmFn = Box::new(move |req| {
             let tty = Arc::clone(&tty);
-            Box::pin(async move { confirm::ask(&tty, req, bulk).await })
+            Box::pin(async move { confirm::ask(&tty, req, bulk, None).await })
         });
         let core = host.build_core(folder, ask, Box::new(|| {}), Box::new(|_, _| {}))?;
         let core = Arc::new(core.on_exec_abandoned(Box::new(confirm::abandoned)));
@@ -86,6 +86,7 @@ impl CliBridge {
             Arc::new(connector),
         );
         o.host_id = Some(host_id);
+        o.allow_insecure_http = ctx.insecure_http;
         let registration = Arc::new(Registration::default());
         let quiet = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(Notify::new());

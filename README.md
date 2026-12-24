@@ -2,7 +2,7 @@
 
 OpenMake 로컬 실행 브리지의 Rust 코어다 — 보안 코어(`omk-bridge-core`)·연결부(`omk-bridge-conn`)·호스트(`omk-bridge-host`)·
 Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·macOS 앱 UniFFI 표면(`omk-ffi`)·터미널 CLI(`omk-cli`, 실행 파일
-`openmake-code`)·상주 앱(`omk-app`, 화면 없는 부분은 `omk-app-core`)을 담은 Cargo workspace 다.
+`openmake-code`)와 그 실험 명령이 쓰는 로컬 에이전트 루프(`omk-agent`)·MCP 클라이언트(`omk-mcp`)·상주 앱(`omk-app`, 화면 없는 부분은 `omk-app-core`)을 담은 Cargo workspace 다.
 서버·웹·TS 구현(적합성 기준)은 [openmake_llm](https://github.com/openmake/openmake_llm) 에 있다.
 
 - **분리**: 2026-12 에 openmake_llm 의 `apps/openmake-code` 에서 이 저장소로 떼어 냈다. 이력은 그대로다
@@ -47,6 +47,7 @@ Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·m
 | `OpenMake-Companion-Setup-<판>.exe` | Windows 앱 설치 파일(x64). 서명 없음. 이름은 서버와 옛 앱이 받는 꼴이라 옛 이름 그대로다 |
 | `openmake-code-<판>-macos-arm64`·`openmake-code-<판>-windows-x64.exe` | 터미널 CLI |
 | `THIRD_PARTY_LICENSES-macos-arm64.txt`·`THIRD_PARTY_LICENSES-windows-x64.txt` | 그 OS 의 앱·CLI 에 링크되는 크레이트와 Rust 표준 라이브러리의 라이선스 글. 앱 안에도 `THIRD_PARTY_LICENSES.txt` 로 들어 있다 |
+| `SIGNATURES.json` | 업데이트 서명 — 서명 키를 등록한 뒤에만 있다(아래 "업데이트 서명") |
 | `SHA256SUMS`·`LICENSE`·`NOTICE`·`THIRD_PARTY_NOTICES.md` | 해시와 고지(`THIRD_PARTY_NOTICES.md` 는 MPL-2.0 크레이트의 소스 안내) |
 
 라이선스 글은 릴리스마다 `tools/licenses.mjs` 가 만든다(커밋하지 않는다). 새 의존성의 패키지에 라이선스 파일이 없으면 CI 의 `node --test tools/` 가 멈춘다 — `tools/licenses/README.md` 대로 그 글을 넣는다.
@@ -72,6 +73,35 @@ bash scripts/publish-desktop-windows.sh <받은 폴더>/OpenMake-Companion-Setup
 curl -fsS https://<서버>/api/desktop/latest
 curl -fsS https://<서버>/api/desktop/download/OpenMake-Code-X.Y.Z-arm64.dmg | shasum -a 256
 ```
+
+### 업데이트 서명
+
+**지금은 꺼져 있다.** 앱에 묻은 공개 키(`crates/omk-app-core/src/identity.rs` 의 `UPDATE_PUBLIC_KEYS`)가 비어 있는 동안 앱은 서버가 준 sha256 만 믿는다. 공개 키를 넣은 판부터는
+서명(Ed25519)이 없거나 틀린 업데이트를 받지 않는다. 서명하는 바이트의 규칙은 `crates/omk-app-core/src/signature.rs` 맨 위에 있다(판·OS·파일 이름·sha256·크기).
+
+켜는 순서 — 순서를 바꾸면 공개 키를 넣은 앱이 업데이트를 받지 못한다.
+
+1. **서버**: `/api/desktop/latest` 와 게시 스크립트(openmake_llm)가 블록의 `size`(정수)·`signatures`(16진 글의 배열)를 그대로 내주게 한다. 이 앱이 붙는 모든 서버가 대상이다.
+2. **키 발급**: 배포하는 사람이 제 PC 에서 돌린다. 저장소 밖의 파일에 개인 키를 쓰고 공개 키(16진 64자)를 찍는다.
+
+   ```bash
+   node tools/release.mjs keygen ~/omk-update-key.pem
+   gh secret set OMK_UPDATE_SIGNING_KEY -R openmake/openmake_code < ~/omk-update-key.pem
+   ```
+
+   개인 키는 오프라인에 따로 보관하고 PC 의 파일은 지운다. 잃어버리면 이미 깔린 앱에 업데이트를 보낼 수 없다(손으로 다시 깔아야 한다).
+3. **확인**: 릴리스를 시험 실행해 `release-files` 에 `SIGNATURES.json` 이 있고, 그 단계의 로그에 찍힌 공개 키가 발급한 것과 같은지 본다.
+4. **공개 키 넣기**: `UPDATE_PUBLIC_KEYS` 에 넣고 판을 올려 릴리스한다 — `&["<공개 키>"]`. 이 판이 깔린 앱부터 검증한다.
+   같은 PR 에서 `tools/app-smoke/smoke.cjs` 의 업데이트 단계도 고친다 — 서명 없는 9.0.0 을 내주므로 Windows 에서는 받기까지 가지 못하고 서명 안내가 바로 뜬다.
+
+공개 키를 넣은 뒤에는 secret 이 없거나 다른 키면 릴리스가 멈춘다. 게시할 때는 `SIGNATURES.json` 을 설치 파일과 같은 폴더에 둔다.
+
+**키 바꾸기**: 서명과 공개 키는 여러 개를 둘 수 있고 하나만 맞으면 된다.
+
+1. 새 키를 발급하고 `UPDATE_PUBLIC_KEYS` 를 `&["<옛 키>", "<새 키>"]` 로 한다. secret 은 두 PEM 을 이은 것으로 바꾼다: `cat old.pem new.pem | gh secret set OMK_UPDATE_SIGNING_KEY -R openmake/openmake_code`.
+2. 이 판이 퍼진 뒤 `UPDATE_PUBLIC_KEYS` 에서 옛 키를 뺀다. secret 의 옛 키는 옛 키만 아는 앱이 남아 있는 동안 둔다 — 빼면 그 앱은 업데이트를 받지 못한다.
+
+옛 키가 샜으면 1·2 를 한 판에 한다(`&["<새 키>"]`, 서명은 둘 다). 그 판을 받기 전의 앱은 샌 키도 믿으므로 서둘러 내보낸다.
 
 ### 되돌리기
 
@@ -101,12 +131,16 @@ cp "$DESKTOP_UPDATE_DIR/OpenMake-Companion-Setup-0.1.11.exe" /tmp/ && bash scrip
 `exec`(차단 → 사용자 확인 → macOS 샌드박스의 3단 방어·일괄 승인·exec PATH 계산·샌드박스 프로파일 파일)와 `worktree`(`add`·`diff`·`remove`),
 읽기 전용 도구 `code_nav`(grep·files)·`lsp_diagnostics`(tsc·py_compile)·`test_runner`(탐지)가 있다.
 기준은 TS 구현(openmake_llm 의 `packages/local-bridge-core`)의 현재 동작이며, 두 구현이 같은 적합성 fixture 를 통과해야 한다.
-능력 목록은 `BRIDGE_KINDS` 12종이고, 호스트가 전용 프로필 브라우저를 얹고 Chrome 이 있으면 끝에 `browser`·`browser_upload` 가 붙는다(아래 "로컬 브라우저").
+능력 목록은 `BRIDGE_KINDS` 12종이고, 호스트가 전용 프로필 브라우저를 얹고 Chrome 이 있으면(Windows 제외) 끝에 `browser`·`browser_upload` 가 붙는다(아래 "로컬 브라우저").
 브라우저(`browser::`)는 기기 쪽 판정·파일 경계(사이트 정책·제어 흐름·요청 도우미·차단 표식·업로드 파일 검사·다운로드 저장, PR-1.6a)와
 CDP·Chrome 기동·실행 조정·다운로드 추적·`LocalBrowser`·액션 14종(PR-1.6b)이다.
 `exec`·`worktree`·`lsp_diagnostics`·`test_runner` 는 호스트가 `BridgeCore::with_exec_host(ExecHost { … })` 로 확인 창·환경 사본·홈·플랫폼·샌드박스 설정을 얹어야 돈다
 (코어는 프로세스 환경을 읽지 않는다). 호스트가 없는 코어는 exec 를 "거부"(126)로, worktree·lsp_diagnostics·test_runner 를 거절로 끝낸다
-(code_nav 는 호스트 없이 돈다). 도구 자식(tsc·python3)은 exec 와 같은 샌드박스 안에서 돈다.
+(code_nav 는 호스트 없이 돈다). 도구 자식(tsc·python3)은 exec 와 같은 샌드박스 안에서 돈다. 샌드박스가 꺼진 기기(Windows, `OMK_BRIDGE_SANDBOX=0`)에서는
+가둘 것이 없으므로 띄우기 직전에 exec 와 같은 확인을 거치고(요청마다 한 번, 띄울 것이 없으면 묻지 않는다), exec PATH 를 계산할 때 연결 폴더에서 mise 를 띄우지 않는다.
+확인 없이 도는 git(연결 탐지·worktree)은 그때 연결 폴더 밖의 절대경로로 띄우고, 설정으로 적은 훅을 끈다. 레포의 git 설정이 폴더 안의 파일을 `include` 하면
+git-lfs 같은 필터와 줄 끝 변환도 끄고, 끌 수 없는 git(2.41 미만, 2.54)이면 worktree 를 만들지 않는다(`git_config_guard`).
+외부 diff·textconv·지연 내려받기는 샌드박스와 상관없이 끈다.
 읽기 전용 도구의 시간 제한은 호스트가 `with_tool_timeouts(ToolTimeouts { code_nav_ms, diag_ms })` 로 얹는다
 (`timed_fs::ms_from_env` 로 `OMK_BRIDGE_CODE_NAV_TIMEOUT_MS`·`OMK_BRIDGE_DIAG_TIMEOUT_MS` 를 채운다, 기본 15초).
 
@@ -129,24 +163,29 @@ CDP·Chrome 기동·실행 조정·다운로드 추적·`LocalBrowser`·액션 1
 ## 로컬 브라우저 (PR-1.6b)
 
 - **얹기**: `BridgeCore::with_browser_profile(프로필 폴더, BrowserEnv::from_env(lookup, platform, home))` — Chrome 을 찾았을 때만 브라우저를 쥔다
-  (TS 생성자와 같은 조건). 프로필마다 `LocalBrowser` 하나(프로세스 전역 표)라 여러 연결 폴더의 코어가 같은 브라우저를 쓴다. 코어는 환경을 읽지 않는다 —
+  (TS 생성자와 같은 조건). Windows 에서는 쥐지 않는다 — 아래 "디버깅 연결". 프로필마다 `LocalBrowser` 하나(프로세스 전역 표)라 여러 연결 폴더의 코어가 같은 브라우저를 쓴다. 코어는 환경을 읽지 않는다 —
   호스트가 `OMK_BRIDGE_CHROME`·`OMK_BRIDGE_BROWSER_HEADLESS`·`OMK_BRIDGE_BROWSER_TIMEOUT_MS`·`OMK_BRIDGE_BROWSER_EXTRACT_READY_MS`·
   `OMK_BRIDGE_BROWSER_DOWNLOAD_WAIT_MS`·`OMK_BRIDGE_UPLOAD_MAX_FILE_BYTES` 와 플랫폼·홈을 넘긴다.
 - **호스트가 잇는 것**(PR-1.7, `omk-helper`): 제어권 넘기기·돌려주기 = 모든 루트에 `set_browser_user_control(on)` + 연결의 `notify_browser_control(on)`,
   중지 = `stop_browser()`. 연결은 `bridge_ready` 마다 지금 제어권을 다시 알린다(브라우저 있는 코어만). 헬퍼는 끝날 때 루트를 모두 해제한 **뒤**
-  `BridgeCore::dispose_browser()` 를 부른다 — 인스턴스 표가 `static` 이라 프로세스 종료 때 `Drop` 이 돌지 않는다. SIGKILL·패닉으로 죽으면 Chrome 이
-  남아 다음 기동이 주소 파일로 거기에 붙는다(TS 와 같다). 정리는 먼저 "정리됨" 표식을 세운다 — 띄우는 중인 연결 시도는 끊겨(띄우던 자식은
+  `BridgeCore::dispose_browser()` 를 부른다 — 인스턴스 표가 `static` 이라 프로세스 종료 때 `Drop` 이 돌지 않는다. SIGKILL·패닉으로 죽으면
+  디버깅 파이프가 닫혀 Chrome 이 스스로 끝난다(TS 와 같다). 정리는 먼저 "정리됨" 표식을 세운다 — 띄우는 중인 연결 시도는 끊겨(띄우던 자식은
   `kill_on_drop`) 1초 상한까지 그 끝을 기다리고, 이후 그 인스턴스로 온 요청은 Chrome 을 띄우지 않고 `BROWSER_DISPOSED_ERROR` 다(TS 코어도 같다).
-- **런타임**: tokio 하나(`net` 기능 추가). CDP 는 `tokio-tungstenite` 위 최소 클라이언트(읽기·쓰기 태스크, 보내기는 소켓 쓰기를 기다리지 않는다)이고
-  `127.0.0.1` 로만 붙는다. 확인창·다운로드 이벤트는 연결마다 태스크 하나가 실행 줄기와 따로 처리한다. 공유 상태는 `std::sync::Mutex` 를 짧게만 쥔다.
-- **종료**: 띄운 Chrome 에만 `Browser.close`(1초까지) → 종료 5초 대기 → 남아 있으면 SIGKILL(workspace 가 `unsafe` 를 금지해 SIGTERM 을 보낼 안전한 API 가 없다).
-  붙기만 한 Chrome 은 끄지 않는다.
+- **디버깅 연결**: `--remote-debugging-pipe` — 이 프로세스만 쥔 파이프(Chrome 의 fd 3·4)로 NUL 로 끊은 JSON 을 주고받는다. 포트를 열지 않는다: 루프백
+  포트에는 인증이 없어, 허용한 셸 명령이 붙어 로그인 쿠키를 읽을 수 있었다(2026-12-24 보안 점검 F-1). `unsafe` 없이 fd 를 넘기려고 `/bin/sh` 가 표준
+  입출력을 3·4 로 옮긴 뒤 `exec` 로 Chrome 이 된다. Windows 에는 그런 길이 없어 포트를 여는 대신 브라우저 능력을 알리지 않는다.
+- **런타임**: tokio 하나. CDP 는 최소 클라이언트(읽기·쓰기 태스크, 보내기는 파이프 쓰기를 기다리지 않는다)다. 확인창·다운로드 이벤트는 연결마다 태스크 하나가 실행 줄기와 따로 처리한다. 공유 상태는 `std::sync::Mutex` 를 짧게만 쥔다.
+- **종료**: `Browser.close`(1초까지) → 종료 5초 대기 → 남아 있으면 SIGKILL(workspace 가 `unsafe` 를 금지해 SIGTERM 을 보낼 안전한 API 가 없다).
+  연결만 끊기고 Chrome 이 남았으면 같은 순서로 끄고 새로 띄운다.
+- **업로드 확인**: 파일 검사를 통과하면 exec 와 같은 확인 창에 사이트와 실제 경로를 보이고 묻는다(일괄 승인은 쓰지 않는다). 창의 제목은 `ConfirmRequest.kind` 로 정한다.
+  Chrome 에 넘기는 것은 확인한 파일의 사본이다(`<프로필>-uploads`, 폴더 0700·파일 0600, 12-24 F-5) — 그 작업의 탭이 닫히거나 정리·새 기동 때 지운다.
 - **저장**: 스크린샷·다운로드·업로드 파일 검사는 write 와 같은 가드(`safe_from` + `assert_git_path_allowed`)로 코어의 FS 관문 안에서 돈다 — 막힌 볼륨에서는
   `… 시간 초과` 로 끝난다(TS 는 시간 제한 없음).
 - **시험**: 가짜 CDP(멈춘 시계 + duplex) — `tests/browser_cdp.rs`·`browser_scheduler.rs`·`browser_downloads*.rs`·`browser_local.rs`·`browser_core.rs`·
-  `browser_timeouts.rs`, fixture `browser-run.json`. 실제 Chrome 은 `tests/browser_chrome.rs` — **로컬 전용**(Chrome 없음 또는 `CI=true` 면
-  `SKIP(local-browser)`), 다른 무거운 실행과 겹치지 않게
-  `cargo test -j 2 --locked -p omk-bridge-core --test browser_chrome -- --test-threads=1 --nocapture`.
+  `browser_timeouts.rs`, fixture `browser-run.json`. 실제 Chrome 은 `tests/browser_chrome.rs` — **로컬 전용, 켰을 때만**
+  (`OMK_TEST_REAL_CHROME=1` 없음·`CI=true`·Chrome 없음이면 `SKIP(local-browser)` — 새 프로필의 Chrome 은 macOS 키체인 확인 창을 띄울 수 있다),
+  다른 무거운 실행과 겹치지 않게
+  `OMK_TEST_REAL_CHROME=1 cargo test -j 2 --locked -p omk-bridge-core --test browser_chrome -- --test-threads=1 --nocapture`.
 
 ## omk-helper (PR-1.7)
 
@@ -165,7 +204,7 @@ Node 와 다른 점·그대로 옮긴 점은 `crates/omk-helper/README.md`. 앱 
   | `HOME` | 지원 폴더 `<HOME>/Library/Application Support/OpenMakeCompanion`(device-id·샌드박스·브라우저 프로필 — Node 헬퍼와 같은 자리) |
   | `OMK_COMPANION_BROWSER` | 정확히 `1` 이면 전용 프로필 브라우저(`<지원 폴더>/browser-profile`) |
   | `OMK_COMPANION_API_KEY` | **쓰지 않는다** — 있으면 stderr 한 줄 + exit 2(지울 수 없어 자식에 넘어간다. 조회 전용 실행은 보지 않는다) |
-  | `OMK_BRIDGE_SANDBOX` | `0` 이면 exec 샌드박스 끔(macOS) |
+  | `OMK_BRIDGE_SANDBOX` | `0` 이면 exec 샌드박스 끔(macOS) — `lsp_diagnostics`·`test_runner` 의 자식도 확인을 거친다 |
   | `OMK_BRIDGE_AUTO_APPROVE` | `1` 이면 확인 없이 실행(개발·테스트 훅) |
   | `OMK_BRIDGE_FS_TIMEOUT_MS`·`OMK_BRIDGE_CODE_NAV_TIMEOUT_MS`·`OMK_BRIDGE_DIAG_TIMEOUT_MS` | 시간 제한(기본 15초) |
   | `OMK_BRIDGE_CHROME`·`OMK_BRIDGE_BROWSER_*`·`OMK_BRIDGE_UPLOAD_MAX_FILE_BYTES` | 브라우저 환경(위 "로컬 브라우저") |
@@ -178,8 +217,9 @@ Node 와 다른 점·그대로 옮긴 점은 `crates/omk-helper/README.md`. 앱 
   stderr 는 고정 문구 셋뿐이다(기동 실패, 키 env 거절, 패닉 위치 — 패닉은 exit 101). `RUST_LOG=trace` 에서도 stderr 가 비어 있음을 테스트가 본다.
 - **시험**: `cargo test --locked -j 2 -p omk-helper` — 실제 프로세스·실 TCP 가짜 서버(`tests/stdio_*.rs`), ReDoS 뒤 같은 연결 유지와 RSS 800MB 감시
   (`stdio_redos.rs`), 자식이 도는 중의 종료(`stdio_browser_shutdown.rs` — 가짜 Chrome·exec 자식이라 CI 에서도 돈다), 실제 Chrome 종료 정리
-  (`helper_chrome.rs` — **로컬 전용**, `CI=true`·Chrome 없음·GUI 로그인 세션 없음이면 `SKIP(local-browser)`, `RUST_LOG=trace` 로 띄워 stderr 빈 것도 본다,
-  `-- --test-threads=1 --nocapture`). 같은 하네스를 두 헬퍼로:
+  (`helper_chrome.rs` — **로컬 전용, 켰을 때만**, `OMK_TEST_REAL_CHROME=1` 없음·`CI=true`·Chrome 없음·GUI 로그인 세션 없음이면 `SKIP(local-browser)`,
+  `RUST_LOG=trace` 로 띄워 stderr 빈 것도 본다,
+  `OMK_TEST_REAL_CHROME=1 cargo test -j 2 --locked -p omk-helper --test helper_chrome -- --test-threads=1 --nocapture`). 같은 하네스를 두 헬퍼로:
 
   ```bash
   # Node 헬퍼: openmake_llm 에서 node apps/desktop-native/helper/harness.cjs(사전: build:packages + esbuild 번들)
@@ -193,7 +233,7 @@ Node 와 다른 점·그대로 옮긴 점은 `crates/omk-helper/README.md`. 앱 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+CI=true cargo test --locked   # CI=true: 실제 Chrome 을 띄우는 시험을 건너뛴다
 cargo deny check advisories licenses   # cargo-deny 필요(CI 는 버전 고정 설치)
 ```
 
@@ -207,4 +247,4 @@ cargo deny check advisories licenses   # cargo-deny 필요(CI 는 버전 고정 
 - 브라우저: fixture `browser-*.json`(형식·넣지 않는 차이는 `BROWSER.md`), 러너 `tests/conformance_browser.rs`(TS 는 `conformance-browser.test.ts`·`conformance-browser-run.test.ts`), 공용 흐름 사례 `tests/browser_flow_cases.rs`, JS 값 변환·Rust 전용 사례 `tests/browser_js_value.rs`.
 - 시간·크기에 기대는 프로세스 동작은 `tests/exec_proc.rs`, 샌드박스가 실제로 막는 것은 `tests/exec_sandbox.rs`(macOS, 실제 `sandbox-exec`)가 본다.
 - 읽기 전용 도구: 러너 `tests/conformance/code_nav.rs`·`diagnostics.rs`·`test_runner.rs`(TS 는 `conformance-tools.test.ts`), fixture 밖은
-  `tests/tools_core.rs`, 끝나지 않는 판정의 CPU 묶기는 `tests/tools_redos.rs`(CPU 2개를 묶어 따로 둔다 — 메모리 폭주는 시험하지 않는다), 도구 자식 샌드박스는 `tests/tools_sandbox.rs`(macOS).
+  `tests/tools_core.rs`, 끝나지 않는 판정의 CPU 묶기는 `tests/tools_redos.rs`(CPU 2개를 묶어 따로 둔다 — 메모리 폭주는 시험하지 않는다), 도구 자식 샌드박스는 `tests/tools_sandbox.rs`(macOS), 샌드박스가 꺼졌을 때의 확인은 `tests/tool_confirm.rs`, 그때의 git 은 `tests/git_config_guard.rs`.

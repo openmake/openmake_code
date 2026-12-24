@@ -1,0 +1,601 @@
+//! 실험 명령 `agent` — 이 PC 에서 도는 에이전트 루프(`omk-agent`)에 일을 맡긴다. 질문을 주면 한 번, 없으면 대화형(`repl`)이다. Node 판에는
+//! 없다.
+//!
+//! 답은 표준 출력, 고른 모델과 도구 진행은 표준 오류로 낸다. 모델이 준 글은 모두 보이는 꼴(`visible`)로 찍는다. 코어는 서버에 연결할 때와
+//! 같은 값(`omk-bridge-host` 의 `Host`)으로 만들고 브라우저만 뺀다.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use omk_agent::{
+    Access, AgentError, AgentOptions, Asker, ChangePolicy, ChatClient, Conversation, McpGrant,
+    McpPolicy, McpServers, McpState, McpStatus, Model, Tools, external_provider, find_model,
+    instructions, overhead, run,
+};
+use omk_api::{ApiError, ApiKey, OpenAiClient, RequestLimits};
+use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn};
+use omk_bridge_core::timed_fs::fs_timeout_from_env;
+use omk_bridge_host::host::{Host, env_snapshot};
+use omk_bridge_host::visible;
+use omk_mcp::LaunchContext;
+
+use crate::agent_config::{self, Settings};
+use crate::args::AGENT_USAGE;
+use crate::context::{self, Context, Stop, fail};
+use crate::front::Front;
+use crate::run::interrupted;
+use crate::screen::{Progress, Screen};
+use crate::sessions::Store;
+use crate::tty::{self, Tty};
+use crate::{confirm, out, repl, text, tui};
+
+/// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
+const CALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// 모델 응답 하나의 상한(bytes) — SSE 껍데기까지 센다.
+const RESPONSE_MAX: usize = 16 * 1024 * 1024;
+const MAX_STEPS: usize = 50;
+/// 서버가 모델의 컨텍스트 크기를 주지 않을 때 — openmake_llm 의 기본값(`DEFAULT_NUM_CTX`)과 같다.
+const CONTEXT_DEFAULT: usize = 32_768;
+/// 시스템 프롬프트와 도구 정의만으로 2천 토큰쯤 쓴다.
+pub(crate) const CONTEXT_MIN: usize = 4096;
+/// 세션 목록에 보이는 첫 질문의 길이(UTF-16 단위).
+const QUESTION_SHOWN: usize = 60;
+const NOT_A_TERMINAL: &str = "표준 입력이 터미널이 아니라 물을 수 없어 파일 변경을 거절했습니다(--auto-edit 를 주면 묻지 않고 고칩니다)";
+const NO_ONE_TO_ASK_MCP: &str = "표준 입력이 터미널이 아니라 물을 수 없어 MCP 도구를 거절했습니다(설정의 permissions.mcp 에서 allow 로 둔 것만 부릅니다)";
+/// `/mcp` 와 시작 알림에 보이는 서버 글의 길이(UTF-16 단위).
+const MCP_SHOWN: usize = 400;
+
+/// 어느 대화에 이을지.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) enum Start {
+    #[default]
+    New,
+    /// 이 폴더에서 마지막으로 쓴 세션.
+    Last,
+    Id(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SessionsCommand {
+    List,
+    Delete(String),
+    /// 이 폴더의 세션 모두.
+    DeleteAll,
+}
+
+/// 비운 것은 설정(`agent_config`), 그다음 기본값을 따른다.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentArgs {
+    pub(crate) model: Option<String>,
+    /// 파일 변경을 묻지 않는다. 셸 실행은 그대로 묻는다.
+    pub(crate) auto_edit: Option<bool>,
+    pub(crate) max_steps: Option<usize>,
+    pub(crate) context_tokens: Option<usize>,
+    /// 계획 모드로 시작한다.
+    pub(crate) plan: bool,
+    /// 대화형이라도 전체 화면을 쓰지 않는다.
+    pub(crate) no_tui: bool,
+    pub(crate) start: Start,
+}
+
+pub(crate) fn reason(e: &ApiError) -> String {
+    let said = e.server().and_then(|s| s.server_message()).unwrap_or("");
+    let said = match said {
+        "" => String::new(),
+        m => format!(": {}", visible::line(m)),
+    };
+    match e {
+        // 스코프 거절은 표준 envelope(`code: FORBIDDEN`)로 온다. 외부 provider 키가 없다는 403 은 OpenAI 꼴이라 code 가 없다.
+        ApiError::Forbidden(s) if s.server_code() == Some("FORBIDDEN") => format!(
+            "이 API 키로는 모델을 부를 수 없습니다 — `agent` 에는 `chat` 스코프가 필요합니다(`bridge` 만 있는 키로는 안 됩니다). `chat` 스코프가 있는 키로 다시 로그인하세요 (HTTP 403){said}"
+        ),
+        ApiError::Authentication(_) => format!(
+            "API 키가 받아들여지지 않았습니다 — 키가 폐기됐을 수 있으니 `openmake-code login` 으로 다시 로그인하세요 (HTTP 401){said}"
+        ),
+        _ => format!("{e}{said}"),
+    }
+}
+
+pub(crate) fn stop(e: AgentError) -> Stop {
+    Stop::Error(match e {
+        AgentError::Api(e) => reason(&e),
+        e @ AgentError::StepLimit(_) => format!("{e} — 더 돌리려면 --max-steps 를 늘리세요"),
+        e @ AgentError::SameFailure { .. } => visible::line(&e.to_string()),
+    })
+}
+
+/// 에이전트를 돌리는 데 드는 것 한 벌.
+pub(crate) struct Desk<'a> {
+    ctx: &'a Context,
+    pub(crate) tty: &'a Arc<Tty>,
+    /// 허용을 묻는 자리.
+    front: Front,
+    folder: String,
+    pub(crate) client: ChatClient,
+    pub(crate) models: Vec<Model>,
+    args: AgentArgs,
+    settings: Settings,
+    pub(crate) mcp: Arc<McpServers>,
+    pub(crate) store: Store,
+}
+
+/// 이어지는 대화 하나 — "모두 허용"은 `tools` 에 있어 세션과 함께 끝나고, 재개한 세션도 물려받지 않는다.
+pub(crate) struct Session {
+    /// 저장하지 않는 대화면 `None`.
+    pub(crate) id: Option<String>,
+    pub(crate) talk: Conversation,
+    /// 전체 화면은 턴이 도는 동안에도 파일 이름을 여기서 찾는다.
+    pub(crate) tools: Arc<Tools>,
+    pub(crate) opts: AgentOptions,
+}
+
+impl<'a> Desk<'a> {
+    async fn new(
+        ctx: &'a Context,
+        tty: &'a Arc<Tty>,
+        front: Front,
+        dir: &str,
+        args: AgentArgs,
+    ) -> Result<Desk<'a>, Stop> {
+        let cfg = ctx.require_config()?;
+        let folder = context::realpath(&context::resolve(dir)?)?;
+        let (settings, notice) = agent_config::load(&ctx.dir, &folder)?;
+        if let Some(n) = notice {
+            out::err(&format!("주의: {n}"));
+        }
+        let limits = RequestLimits {
+            timeout: CALL_TIMEOUT,
+            body_max_bytes: RESPONSE_MAX,
+        };
+        let client = ApiKey::new(cfg.api_key)
+            .and_then(|k| OpenAiClient::new(&cfg.server_url, k, limits, ctx.insecure_http))
+            .map(ChatClient::new)
+            .map_err(|e| reason(&e))?;
+        let models = client.models().await.map_err(|e| reason(&e))?;
+        Ok(Desk {
+            store: Store::new(&ctx.dir, &folder)?,
+            ctx,
+            tty,
+            front,
+            folder,
+            client,
+            models,
+            args,
+            settings,
+            mcp: Arc::default(),
+        })
+    }
+
+    /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
+    pub(crate) fn short_folder(&self) -> String {
+        match self.folder.strip_prefix(&self.ctx.home) {
+            Some("") => "~".to_owned(),
+            Some(rest) if rest.starts_with(std::path::is_separator) => format!("~{rest}"),
+            _ => self.folder.clone(),
+        }
+    }
+
+    fn context_of(&self, model: &str) -> usize {
+        find_model(&self.models, model)
+            .and_then(|m| m.context_tokens)
+            .unwrap_or(CONTEXT_DEFAULT)
+    }
+
+    /// 쓸 모델을 정하고 알린다. 외부 모델은 고르지 않는다 — 파일 내용이 밖으로 나가는 것은 사용자가 id 로 정한다. `going` 은 이미 나눈
+    /// 대화가 있는가다.
+    pub(crate) fn choose(
+        &self,
+        opts: &mut AgentOptions,
+        id: Option<&str>,
+        going: bool,
+    ) -> Result<(), String> {
+        let model = match id {
+            Some(id) => {
+                if let Some(p) = external_provider(&self.models, id) {
+                    out::err(&format!(
+                        "주의: 외부 모델입니다 — {}읽은 파일 내용이 {} 로 나갑니다.",
+                        if going {
+                            "지금까지의 대화와 "
+                        } else {
+                            ""
+                        },
+                        visible::line(&p)
+                    ));
+                }
+                id.to_owned()
+            }
+            None => self
+                .models
+                .iter()
+                .find(|m| m.is_own())
+                .map(|m| m.id.clone())
+                .ok_or(
+                    "서버에 자체 운영 모델이 없습니다 — 외부 모델을 쓰려면 --model 로 지정하세요",
+                )?,
+        };
+        out::err(&format!("모델: {}", visible::line(&model)));
+        let set = self.args.context_tokens.or(self.settings.context_tokens);
+        opts.context_tokens = set.unwrap_or_else(|| self.context_of(&model));
+        opts.model = model;
+        Ok(())
+    }
+
+    /// 모델 말고 나머지 — 하위 에이전트가 외부 모델을 쓰면 알린다.
+    fn options(&self) -> AgentOptions {
+        let mut subagents = self.settings.subagents.clone();
+        for a in &mut subagents {
+            let Some(model) = &a.model else { continue };
+            a.context_tokens = a.context_tokens.or(Some(self.context_of(model)));
+            if let Some(p) = external_provider(&self.models, model) {
+                out::err(&format!(
+                    "주의: 하위 에이전트 {} 은 외부 모델입니다 — 맡긴 일과 읽은 파일 내용이 {} 로 나갑니다.",
+                    a.name,
+                    visible::line(&p)
+                ));
+            }
+        }
+        AgentOptions {
+            max_steps: self
+                .args
+                .max_steps
+                .or(self.settings.max_steps)
+                .unwrap_or(MAX_STEPS),
+            stream: true,
+            access: if self.args.plan {
+                Access::ReadOnly
+            } else {
+                Access::Full
+            },
+            subagents,
+            ..AgentOptions::default()
+        }
+    }
+
+    /// 설정의 MCP 서버를 띄우고 알린다. 서버의 현재 폴더는 사용자 홈이다 — 받은 저장소에서 띄우면 그 안의 설정(`.npmrc` 등)이 서버의
+    /// 명령을 바꿀 수 있다.
+    async fn connect(&mut self) {
+        if self.settings.mcp.servers().is_empty() {
+            return;
+        }
+        out::err("MCP 서버를 띄우는 중…");
+        let launch = match LaunchContext::from_process(self.ctx.home.clone().into()) {
+            Ok(l) => l,
+            Err(e) => {
+                out::err(&format!("주의: MCP 서버를 쓰지 않습니다 — {e}"));
+                return;
+            }
+        };
+        self.mcp = Arc::new(McpServers::start(&self.settings.mcp, &launch).await);
+        for s in self.mcp.status() {
+            if s.state != McpState::Off {
+                out::err(&mcp_line(&s));
+            }
+        }
+        for (server, grant) in &self.settings.mcp_allow {
+            let McpGrant::Tools(names) = grant else {
+                continue;
+            };
+            for n in names {
+                if self.mcp.has_tool(server, n) == Some(false) {
+                    out::err(&format!(
+                        "주의: 설정의 permissions.mcp.{server} 에 있는 {} 은 그 서버에 없는 도구입니다.",
+                        visible::line(n)
+                    ));
+                }
+            }
+        }
+    }
+
+    /// 도구 한 벌 — "모두 허용"의 상태는 여기 있어 새로 만들면 풀린다.
+    pub(crate) async fn tools(&self) -> Result<Arc<Tools>, Stop> {
+        let ctx = self.ctx;
+        let host = Host::new(
+            ctx.home.clone(),
+            &ctx.dir,
+            ctx.identity()?,
+            false,
+            env_snapshot(),
+        );
+        let asker = Asker::default();
+        // 일괄 승인은 exec 샌드박스가 켜졌을 때만(코어도 같은 값으로 거른다).
+        let bulk = host.sandbox_enabled.then_some("이 세션");
+        let (t, who) = (self.front.clone(), asker.clone());
+        let ask: ConfirmFn = Box::new(move |req| {
+            let (front, who) = (t.clone(), who.subagent());
+            Box::pin(async move {
+                if !tty::interactive() {
+                    out::err("  표준 입력이 터미널이 아니라 물을 수 없어 명령을 거절합니다.");
+                    return ConfirmAnswer::No;
+                }
+                front.exec(req, bulk, who.as_deref()).await
+            })
+        });
+        let core = host
+            .build_core(&self.folder, ask, Box::new(|| {}), Box::new(|_, _| {}))?
+            .on_exec_abandoned(Box::new(confirm::abandoned));
+        let changes = if self.args.auto_edit.unwrap_or(self.settings.auto_edit) {
+            ChangePolicy::Allow
+        } else if tty::interactive() {
+            let (front, who) = (self.front.clone(), asker.clone());
+            ChangePolicy::Ask(Box::new(move |c| {
+                let (front, who) = (front.clone(), who.subagent());
+                Box::pin(async move { front.change(c, who.as_deref()).await })
+            }))
+        } else {
+            ChangePolicy::Refuse(NOT_A_TERMINAL.to_owned())
+        };
+        let mcp = McpPolicy {
+            allow: self.settings.mcp_allow.clone(),
+            ask: if tty::interactive() {
+                let (front, who) = (self.front.clone(), asker.clone());
+                Ok(Box::new(move |c| {
+                    let (front, who) = (front.clone(), who.subagent());
+                    Box::pin(async move { front.mcp(&c, who.as_deref()).await })
+                }))
+            } else {
+                Err(NO_ONE_TO_ASK_MCP.to_owned())
+            },
+        };
+        let fs_ms = fs_timeout_from_env(std::env::var("OMK_BRIDGE_FS_TIMEOUT_MS").ok().as_deref());
+        let tools = Tools::new(core, fs_ms, changes).await?;
+        Ok(Arc::new(
+            tools.asked_by(asker).with_mcp(Arc::clone(&self.mcp), mcp),
+        ))
+    }
+
+    /// 지침 파일을 읽어 시스템 프롬프트에 붙일 글로 만든다. 쓰지 못하는 것은 알리고 넘어간다.
+    pub(crate) async fn guide(&self, tools: &Tools) -> String {
+        let mut found = Vec::new();
+        for g in [
+            agent_config::user_guide(&self.ctx.dir, &self.folder),
+            tools.project_guide().await,
+        ] {
+            match g {
+                Ok(g) => found.extend(g),
+                Err(e) => out::err(&format!("주의: {}", visible::line(&e))),
+            }
+        }
+        if !found.is_empty() {
+            let names: Vec<&str> = found.iter().map(|g| g.name.as_str()).collect();
+            out::err(&format!("지침: {}", names.join(", ")));
+        }
+        instructions(&found)
+    }
+
+    /// 새로 시작하거나 저장한 것을 잇는다. `save` 는 새 대화를 저장할지다.
+    async fn begin(&mut self, save: bool) -> Result<Session, Stop> {
+        let id = match &self.args.start {
+            Start::New => None,
+            Start::Id(id) => Some(id.clone()),
+            Start::Last => Some(
+                self.store
+                    .last()?
+                    .ok_or_else(|| "이 폴더에 이어 할 세션이 없습니다".to_owned())?,
+            ),
+        };
+        let (id, talk) = match id {
+            Some(id) => {
+                let (loaded, journal) = self
+                    .store
+                    .resume(&id)
+                    .map_err(|e| format!("세션 {} 을 열지 못했습니다: {e}", visible::line(&id)))?;
+                for n in &loaded.notices {
+                    out::err(&format!("주의: 세션 파일 — {}", visible::line(n)));
+                }
+                let mut talk = loaded.conversation;
+                talk.save_to(journal);
+                out::err(&format!(
+                    "세션 {id} 을 이어 합니다(질문 {}개).",
+                    talk.questions()
+                ));
+                (Some(id), talk)
+            }
+            None if save => self.fresh()?,
+            None => (None, Conversation::default()),
+        };
+        let mut opts = self.options();
+        let model = self.args.model.as_deref();
+        let model = model.or(self.settings.model.as_deref());
+        self.choose(&mut opts, model, talk.questions() > 0)?;
+        if self.args.auto_edit.is_none() && self.settings.auto_edit {
+            out::err("설정에 따라 파일 변경을 묻지 않습니다(--ask-edit 를 주면 묻습니다).");
+        }
+        // 한 번 묻는 계획 모드에서는 MCP 도구를 쓸 일이 없다.
+        if save || !self.args.plan {
+            self.connect().await;
+        }
+        let tools = self.tools().await?;
+        opts.instructions = self.guide(&tools).await;
+        let fixed = overhead(&self.client, &tools, &opts);
+        if fixed > opts.context_tokens / 2 {
+            out::err(&format!(
+                "주의: 지침과 도구 정의만 약 {fixed} 토큰입니다(컨텍스트 {} 토큰) — 지침을 줄이거나 MCP 서버를 끄세요.",
+                opts.context_tokens
+            ));
+        }
+        Ok(Session {
+            id,
+            talk,
+            tools,
+            opts,
+        })
+    }
+
+    /// 저장하는 빈 대화.
+    pub(crate) fn fresh(&self) -> Result<(Option<String>, Conversation), String> {
+        let (id, journal) = self.store.start()?;
+        let mut talk = Conversation::default();
+        talk.save_to(journal);
+        Ok((Some(id), talk))
+    }
+
+    /// 질문 하나 — 알릴 것은 `screen` 이 찍는다.
+    pub(crate) async fn ask(
+        &self,
+        s: &mut Session,
+        question: &str,
+        screen: &mut dyn Progress,
+    ) -> Result<(), Stop> {
+        let done = run(
+            &self.client,
+            &s.tools,
+            &s.opts,
+            &mut s.talk,
+            question,
+            &mut |e| screen.show(&e),
+        )
+        .await;
+        screen.close_line();
+        let done = done.map_err(stop)?;
+        if done.cut_off {
+            out::err("모델의 길이 상한에 걸려 답이 잘렸습니다.");
+        }
+        if done.answer.trim().is_empty() {
+            return Err("모델이 빈 답을 돌려주었습니다".to_owned().into());
+        }
+        Ok(())
+    }
+}
+
+/// 종료 신호가 오면 하던 일을 버린다 — 모델 호출은 끊기고, 실행 중인 명령은 코어가 그룹째 끝낸다. 대화형에서는 Ctrl+C 가 도는 턴만 멈춘다
+/// (`repl`).
+pub(crate) async fn agent(
+    ctx: &Context,
+    tty: &Arc<Tty>,
+    question: Option<&str>,
+    dir: &str,
+    args: AgentArgs,
+) -> Result<u8, Stop> {
+    if question.is_none() && !tty::interactive() {
+        return Err(fail(AGENT_USAGE));
+    }
+    // 전체 화면은 준비가 끝난 뒤에 띄운다 — 준비하다 실패한 까닭은 보통 화면에 남아야 한다. 그때까지 알린 것은 모아서 화면에도 보인다.
+    let full = (question.is_none() && !args.no_tui && tui::usable()).then(tui::channel);
+    let front = match &full {
+        Some((tx, _)) => {
+            out::keep();
+            Front::Full(tx.clone())
+        }
+        None => Front::Lines(Arc::clone(tty)),
+    };
+    let mut desk = stoppable(Desk::new(ctx, tty, front, dir, args)).await?;
+    // 도중에 멈추면 띄우던 MCP 서버는 버려지며 끝난다. 한 번 묻는 꼴은 잇는 세션이 있을 때만 저장한다.
+    let mut session = stoppable(desk.begin(question.is_none())).await?;
+    let done = match question {
+        Some(q) => {
+            let mut screen = Screen::default();
+            stoppable(desk.ask(&mut session, q, &mut screen))
+                .await
+                .map(|()| 0)
+        }
+        None => match full {
+            Some(wires) => tui::run(&desk, session, wires).await,
+            None => repl::repl(&desk, session).await,
+        },
+    };
+    desk.mcp.close().await;
+    done
+}
+
+/// MCP 서버 하나의 상태 — 이름은 설정이 거른 글자뿐이고, 나머지는 서버가 준 글이다.
+pub(crate) fn mcp_line(s: &McpStatus) -> String {
+    let short = |t: &str| visible::line(&text::head16(t, MCP_SHOWN));
+    match &s.state {
+        McpState::Off => format!("MCP {}: 꺼짐(설정)", s.name),
+        McpState::Failed { why, stderr } => {
+            let mut out = format!(
+                "\x1b[33mMCP {}: 쓰지 못합니다 — {}\x1b[0m",
+                s.name,
+                short(why)
+            );
+            for l in stderr.lines() {
+                out.push_str(&format!("\n  │ {}", visible::line(l)));
+            }
+            out
+        }
+        McpState::Up {
+            tools,
+            skipped,
+            lost,
+        } => {
+            let mut out = format!("MCP {}: 도구 {tools}개", s.name);
+            if *lost {
+                out.push_str(" — 연결이 끊겼습니다(다시 시작하면 새로 띄웁니다)");
+            }
+            if !skipped.is_empty() {
+                let list: Vec<String> = skipped
+                    .iter()
+                    .map(|(n, why)| format!("{n}({why})"))
+                    .collect();
+                out.push_str(&format!(
+                    "\n  뺀 도구 {}개: {}",
+                    skipped.len(),
+                    short(&list.join(", "))
+                ));
+            }
+            out
+        }
+    }
+}
+
+async fn stoppable<T>(work: impl Future<Output = Result<T, Stop>>) -> Result<T, Stop> {
+    tokio::select! {
+        r = work => r,
+        code = interrupted() => {
+            // 묻던 줄이나 찍던 글 뒤에 셸의 줄이 붙지 않게.
+            out::err("");
+            Err(Stop::Exit(code))
+        }
+    }
+}
+
+/// 이 폴더의 세션 목록을 찍는다. `now` 는 지금 세션이다.
+pub(crate) fn show_sessions(store: &Store, now: Option<&str>) -> Result<(), String> {
+    let rows = store.list()?;
+    if rows.is_empty() {
+        out::say("이 폴더에 저장된 세션이 없습니다.");
+    }
+    for r in rows {
+        let mark = if now == Some(r.id.as_str()) {
+            " (지금)"
+        } else {
+            ""
+        };
+        out::say(&match &r.loaded {
+            Ok(l) => format!(
+                "{}  {}  {}턴  {}{mark}",
+                r.id,
+                text::when(Some(&l.header.created)),
+                l.conversation.questions(),
+                visible::line(&text::head16(
+                    &text::one_line(l.conversation.first_question().unwrap_or("")),
+                    QUESTION_SHOWN
+                )),
+            ),
+            Err(e) => format!("{}  읽지 못함: {}{mark}", r.id, visible::line(e)),
+        });
+    }
+    Ok(())
+}
+
+/// `agent sessions` — 로그인하지 않아도 된다.
+pub(crate) fn sessions(ctx: &Context, dir: &str, what: &SessionsCommand) -> Result<u8, Stop> {
+    let store = Store::new(&ctx.dir, &context::resolve(dir)?)?;
+    match what {
+        SessionsCommand::List => show_sessions(&store, None)?,
+        SessionsCommand::Delete(id) => {
+            store.delete(id)?;
+            out::say("지웠습니다.");
+        }
+        SessionsCommand::DeleteAll => {
+            let (gone, kept) = store.delete_all()?;
+            out::say(&format!("이 폴더의 세션 {gone}개를 지웠습니다."));
+            for (id, why) in &kept {
+                out::err(&format!("지우지 못함: {id} — {}", visible::line(why)));
+            }
+            return Ok(u8::from(!kept.is_empty()));
+        }
+    }
+    Ok(0)
+}

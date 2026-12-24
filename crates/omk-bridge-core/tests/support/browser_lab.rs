@@ -130,32 +130,23 @@ pub fn env() -> BrowserEnv {
 }
 
 impl Lab {
-    /// `launching` 이면 떠 있는 Chrome 이 없다(첫 요청이 띄운다).
-    pub fn new(launching: bool) -> Lab {
-        Lab::with_navigate(launching, json!({"loaderId": "l1"}))
+    pub fn new() -> Lab {
+        Lab::with_navigate(json!({"loaderId": "l1"}))
     }
 
-    pub fn with_navigate(launching: bool, navigate: Value) -> Lab {
-        Lab::with_responder(launching, |g, f| {
-            lab_replies(navigate, g.clone(), f.clone())
-        })
+    pub fn with_navigate(navigate: Value) -> Lab {
+        Lab::with_responder(|g, f| lab_replies(navigate, g.clone(), f.clone()))
     }
 
     /// 대본을 바꿔 끼운다 — `make(문, 거절 목록)`.
     pub fn with_responder(
-        launching: bool,
         make: impl FnOnce(&Arc<Gates>, &Arc<Mutex<Vec<String>>>) -> Responder,
     ) -> Lab {
         let tmp = TmpDir::new();
         let profile = tmp.join("profile");
         let staging = format!("{profile}-downloads");
         let (gates, fail) = (Arc::new(Gates::default()), Arc::new(Mutex::new(Vec::new())));
-        let r = make(&gates, &fail);
-        let host = if launching {
-            FakeHost::launching(r)
-        } else {
-            FakeHost::attached(r)
-        };
+        let host = FakeHost::new(make(&gates, &fail));
         let browser = LocalBrowser::for_profile_with_host(&profile, env(), host.clone());
         Lab {
             tmp,
@@ -169,13 +160,9 @@ impl Lab {
     }
 
     /// 같은 프로필로 새 인스턴스(앞 인스턴스는 `dispose` 뒤).
-    pub fn reopen(&mut self, launching: bool) {
-        self.host = make_host(
-            launching,
-            &json!({"loaderId": "l1"}),
-            &self.gates,
-            &self.fail,
-        );
+    pub fn reopen(&mut self) {
+        let navigate = json!({"loaderId": "l1"});
+        self.host = FakeHost::new(lab_replies(navigate, self.gates.clone(), self.fail.clone()));
         self.browser = LocalBrowser::for_profile_with_host(&self.profile, env(), self.host.clone());
     }
 
@@ -196,20 +183,6 @@ impl Lab {
     pub fn stage(&self, guid: &str) {
         std::fs::create_dir_all(&self.staging).unwrap();
         std::fs::write(format!("{}/{guid}", self.staging), "data").unwrap();
-    }
-}
-
-fn make_host(
-    launching: bool,
-    navigate: &Value,
-    gates: &Arc<Gates>,
-    fail: &Arc<Mutex<Vec<String>>>,
-) -> Arc<FakeHost> {
-    let r = lab_replies(navigate.clone(), gates.clone(), fail.clone());
-    if launching {
-        FakeHost::launching(r)
-    } else {
-        FakeHost::attached(r)
     }
 }
 
@@ -260,7 +233,7 @@ pub async fn tick() {
 
 /// 접근성 트리 요청(`snapshot`)의 답을 붙드는 실험대 — 끊지 않는 명령이라 붙든 동안의 중지는 "액션 사이 중지"가 된다.
 pub fn holding_ax_tree() -> Lab {
-    Lab::with_responder(false, |g, f| {
+    Lab::with_responder(|g, f| {
         let inner = lab_replies(json!({"loaderId": "l1"}), g.clone(), f.clone());
         Arc::new(move |s: &Sent| {
             if s.method == "Accessibility.getFullAXTree" {

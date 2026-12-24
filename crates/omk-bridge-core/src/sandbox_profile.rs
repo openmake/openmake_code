@@ -5,8 +5,10 @@
 //! SBPL 은 last-match-wins 라 deny 뒤에 allow 를 두어야 예외가 성립하고, 줄 순서가 곧 보안이다.
 
 use crate::constants::{
-    CACHE_SUBPATHS, GIT_CONFIG_READ_MAX, HOME_PRIVACY_SUBPATHS, SECRET_SUBPATHS, TOOL_ANCESTOR_MAX,
-    TOOL_ANCESTOR_READ_NAMES, TOOL_HOME_READ_SUBPATHS, TOOL_READ_EXTRA_MAX, TOOL_SECRET_SUBPATHS,
+    CACHE_SUBPATHS, EXEC_CACHE_DENY_NAMES, EXEC_CACHE_DENY_SUBPATHS, EXEC_CACHE_PINNED_DIRS,
+    EXEC_CACHE_WRITE_SUBPATHS, GIT_CONFIG_READ_MAX, HOME_PRIVACY_SUBPATHS, SECRET_SUBPATHS,
+    TOOL_ANCESTOR_MAX, TOOL_ANCESTOR_READ_NAMES, TOOL_HOME_READ_SUBPATHS, TOOL_READ_EXTRA_MAX,
+    TOOL_SECRET_SUBPATHS,
 };
 use crate::git_trust::GitPaths;
 // macOS(`sandbox-exec`) 전용이라 빌드 OS 와 상관없이 POSIX 경로다.
@@ -23,6 +25,45 @@ pub fn sb_sub(base: &str, list: &[&str]) -> String {
         .map(|d| format!("(subpath {})", sbq(&node_path::join(&[base, d]))))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// SBPL 정규식에 글자 그대로 넣을 경로 — 정규식 글자를 이스케이프한다(TS `sbReEscape`).
+fn sb_re_escape(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    for c in p.chars() {
+        if r"\.*+?^${}()|[]".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// exec 프로파일의 홈 캐시 쓰기 — 데이터 자리를 열고, 바로 뒤 줄에서 그 안의 실행되는 자리와 그것을 품은 폴더 자신을 막는다(뒤 규칙이
+/// 이긴다).
+fn cache_writes(home: &str) -> [String; 2] {
+    let at = |d: &str| node_path::join(&[home, d]);
+    let pinned = EXEC_CACHE_PINNED_DIRS
+        .iter()
+        .map(|d| format!("(literal {})", sbq(&at(d))));
+    let names = EXEC_CACHE_DENY_NAMES.iter().map(|(d, re)| {
+        format!(
+            "(regex {})",
+            sbq(&format!("^{}/{re}", sb_re_escape(&at(d))))
+        )
+    });
+    let denied = pinned
+        .chain([sb_sub(home, EXEC_CACHE_DENY_SUBPATHS)])
+        .chain(names)
+        .collect::<Vec<_>>()
+        .join(" ");
+    [
+        format!(
+            "(allow file-write* {})",
+            sb_sub(home, EXEC_CACHE_WRITE_SUBPATHS)
+        ),
+        format!("(deny file-write* {denied})"),
+    ]
 }
 
 /// SBPL literal 용 정규화 — `path.join` 결과에서 끝 구분자를 뗀다(TS `literalPath`).
@@ -232,7 +273,7 @@ pub fn build_sandbox_profile(
 }
 
 /// 프로파일 텍스트. `home` 은 호출 쪽이 realpath 로 넘긴다. 빈 `git_dir` 은 TS(빈 문자열은 거짓)처럼 없음으로 본다.
-/// `tool`: 확인 없이 뜨는 자식용 **도구 프로파일** — exec 프로파일의 모든 줄 + 홈 읽기 허용 목록(D-15, 나머지 홈은
+/// `tool`: 확인 없이 뜨는 자식용 **도구 프로파일** — exec 프로파일에서 홈 캐시 쓰기를 뺀 줄 + 홈 읽기 허용 목록(D-15, 나머지 홈은
 /// 메타데이터만) + 자격 파일 읽기 금지(`TOOL_SECRET_SUBPATHS`, 설계 D-7) + 비밀의 메타데이터 금지(D-17) + `(deny network*)`(설계 D-1).
 /// 두 프로파일 모두 개인 폴더 내용 읽기를 막고(D-16) 연결 폴더·git 디렉터리·top 은 다시 연다(D-19). 읽기 규칙은 `file-read*`
 /// 로만, 구체 연산은 `file-read-metadata` 만 쓴다(구체 연산이 묶음 연산을 순서와 무관하게 이긴다, 설계 §2.3).
@@ -267,10 +308,9 @@ pub fn build_sandbox_profile_with(
         lines.push(format!("(allow file-write* (subpath {}))", sbq(c)));
     }
     lines.push(r#"(allow file-write* (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/dev"))"#.to_owned());
-    lines.push(format!(
-        "(allow file-write* {})",
-        sb_sub(home, CACHE_SUBPATHS)
-    ));
+    if !tool {
+        lines.extend(cache_writes(home));
+    }
     let privacy = sb_sub(home, HOME_PRIVACY_SUBPATHS);
     lines.push(format!("(deny file-read* {privacy})"));
     lines.push(format!("(allow file-read-metadata {privacy})"));

@@ -1,0 +1,288 @@
+//! chat completions 요청·응답 — 스트리밍과 비스트리밍을 같은 [`Completion`] 으로 모은다.
+
+use omk_api::{ApiError, OpenAiClient, OpenAiResponse};
+use serde_json::{Value, json};
+
+use crate::sse::Events;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// 모델이 준 JSON 글 — 해석하지 않은 원문이다.
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    System(String),
+    User(String),
+    Assistant {
+        text: String,
+        tool_calls: Vec<ToolCall>,
+    },
+    Tool {
+        call_id: String,
+        content: String,
+    },
+}
+
+impl Message {
+    fn to_json(&self) -> Value {
+        match self {
+            Message::System(t) => json!({"role": "system", "content": t}),
+            Message::User(t) => json!({"role": "user", "content": t}),
+            Message::Assistant { text, tool_calls } => {
+                let mut m = json!({"role": "assistant", "content": text});
+                if !tool_calls.is_empty() {
+                    m["tool_calls"] = tool_calls
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "id": c.id,
+                                "type": "function",
+                                "function": {"name": c.name, "arguments": c.arguments},
+                            })
+                        })
+                        .collect();
+                }
+                m
+            }
+            Message::Tool { call_id, content } => {
+                json!({"role": "tool", "tool_call_id": call_id, "content": content})
+            }
+        }
+    }
+}
+
+/// 모델의 한 턴.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Completion {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    /// 서버가 준 `finish_reason`(`stop`·`tool_calls`·`length`).
+    pub finish_reason: Option<String>,
+    /// 서버가 센 토큰 수(보낸 것 + 답) — 주지 않았으면 0.
+    pub used_tokens: u64,
+}
+
+/// 모으는 중인 턴. 도구 호출은 `index`(있으면)로, 없으면 `id` 로 같은 호출의 조각을 찾는다 — openmake_llm 은 `index` 없이 전부를
+/// 한 조각에 싣는다.
+#[derive(Default)]
+struct Building {
+    done: Completion,
+    indexes: Vec<Option<u64>>,
+}
+
+impl Building {
+    /// `delta`(스트리밍) 또는 `message`(비스트리밍)를 더한다. 새 글을 돌려준다.
+    fn add<'v>(&mut self, part: &'v Value) -> &'v str {
+        for call in part["tool_calls"].as_array().into_iter().flatten() {
+            self.add_call(call);
+        }
+        let text = part["content"].as_str().unwrap_or("");
+        self.done.text.push_str(text);
+        text
+    }
+
+    fn add_call(&mut self, call: &Value) {
+        let calls = &mut self.done.tool_calls;
+        let index = call["index"].as_u64();
+        let id = call["id"].as_str().unwrap_or("");
+        let at = if index.is_some() {
+            self.indexes.iter().position(|i| *i == index)
+        } else if id.is_empty() {
+            calls.len().checked_sub(1)
+        } else {
+            calls.iter().position(|c| c.id == id)
+        };
+        let at = at.unwrap_or_else(|| {
+            self.indexes.push(index);
+            calls.push(ToolCall {
+                id: String::new(),
+                name: String::new(),
+                arguments: String::new(),
+            });
+            calls.len() - 1
+        });
+        let slot = &mut calls[at];
+        if slot.id.is_empty() {
+            slot.id.push_str(id);
+        }
+        let f = &call["function"];
+        if slot.name.is_empty() {
+            slot.name.push_str(f["name"].as_str().unwrap_or(""));
+        }
+        slot.arguments
+            .push_str(f["arguments"].as_str().unwrap_or(""));
+    }
+}
+
+/// 서버가 자체 운영 모델에 적는 `owned_by`. 외부 provider 의 모델에는 provider id(`openrouter` 등)가 온다.
+const OWN: &str = "openmake";
+/// 자체 운영 모델을 가리키는 fullId 접두어 — 서버 `openai-compat.routes.ts` 의 해석과 같다.
+const OWN_PREFIX: &str = "local-llm";
+
+/// 모델 목록의 항목 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    pub id: String,
+    pub owned_by: Option<String>,
+    /// 컨텍스트 크기(토큰) — openmake_llm 은 아직 주지 않는다. 다른 호환 서버의 이름 셋을 읽는다.
+    pub context_tokens: Option<usize>,
+}
+
+impl Model {
+    /// 자체 운영 모델인가 — 값이 없거나 모르는 값이면 아니다.
+    pub fn is_own(&self) -> bool {
+        self.owned_by.as_deref() == Some(OWN)
+    }
+}
+
+const CONTEXT_FIELDS: [&str; 3] = ["context_length", "context_window", "max_model_len"];
+
+/// 목록에서 이 id 의 모델 — 자체 운영 모델은 fullId(`local-llm:<id>`)로도 찾는다.
+pub fn find_model<'m>(models: &'m [Model], id: &str) -> Option<&'m Model> {
+    let own = id
+        .strip_prefix(OWN_PREFIX)
+        .and_then(|r| r.strip_prefix(':'));
+    models
+        .iter()
+        .find(|m| m.id == id || (m.is_own() && Some(m.id.as_str()) == own))
+}
+
+/// 이 모델로 보낸 글이 나가는 외부 provider — 자체 운영 모델이면 `None`. 접두어(`provider:`)가 없으면 서버가 외부로 보내지 않는다.
+/// 있으면 목록으로 확인하고(자체 모델의 이름에도 콜론이 있을 수 있다), 목록에 없으면 외부로 본다.
+pub fn external_provider(models: &[Model], id: &str) -> Option<String> {
+    let (provider, _) = id.split_once(':')?;
+    let own = provider == OWN_PREFIX || find_model(models, id).is_some_and(Model::is_own);
+    (!own).then(|| provider.to_owned())
+}
+
+pub struct ChatClient {
+    http: OpenAiClient,
+}
+
+impl ChatClient {
+    pub fn new(http: OpenAiClient) -> ChatClient {
+        ChatClient { http }
+    }
+
+    /// 글에 든 API 키를 가린다.
+    pub(crate) fn redact(&self, text: &str) -> String {
+        self.http.redact(text)
+    }
+
+    /// 쓸 수 있는 모델 — 서버가 준 순서.
+    pub async fn models(&self) -> Result<Vec<Model>, ApiError> {
+        let v = self.http.models().await?.json().await?;
+        let list = v["data"].as_array().ok_or(ApiError::Decode)?;
+        Ok(list
+            .iter()
+            .filter_map(|m| {
+                Some(Model {
+                    id: m["id"].as_str()?.to_owned(),
+                    owned_by: m["owned_by"].as_str().map(str::to_owned),
+                    context_tokens: CONTEXT_FIELDS
+                        .iter()
+                        .find_map(|k| m[*k].as_u64().filter(|n| *n > 0))
+                        .and_then(|n| n.try_into().ok()),
+                })
+            })
+            .collect())
+    }
+
+    /// 한 턴. `on_text` 는 글이 오는 대로 받는다(비스트리밍이면 한 번). `tools` 가 비면 도구 없이 부른다.
+    pub async fn complete(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[Value],
+        stream: bool,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<Completion, ApiError> {
+        let messages: Vec<Value> = messages.iter().map(Message::to_json).collect();
+        let mut body = json!({"model": model, "messages": messages, "stream": stream});
+        if !tools.is_empty() {
+            body["tools"] = tools.into();
+            body["tool_choice"] = "auto".into();
+        }
+        let res = self.http.chat_completions(&body).await?;
+        if res.is_event_stream() {
+            self.read_stream(res, on_text).await
+        } else {
+            let v = res.json().await?;
+            let mut b = Building::default();
+            let choice = self.choice(&v)?.ok_or(ApiError::Decode)?;
+            if !choice["message"].is_object() {
+                return Err(ApiError::Decode);
+            }
+            let text = b.add(&choice["message"]);
+            if !text.is_empty() {
+                on_text(text);
+            }
+            b.done.finish_reason = choice["finish_reason"].as_str().map(str::to_owned);
+            b.done.used_tokens = used(&v).unwrap_or(0);
+            Ok(b.done)
+        }
+    }
+
+    /// `error` 가 있으면 오류, 선택지가 없으면(사용량만 실은 조각) `None`.
+    fn choice<'v>(&self, v: &'v Value) -> Result<Option<&'v Value>, ApiError> {
+        if v.get("error").is_some_and(|e| !e.is_null()) {
+            return Err(self.http.failure(v));
+        }
+        Ok(v["choices"].get(0))
+    }
+
+    async fn read_stream(
+        &self,
+        mut res: OpenAiResponse,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<Completion, ApiError> {
+        let mut events = Events::default();
+        let mut b = Building::default();
+        while let Some(chunk) = res.chunk().await? {
+            for data in events.push(&chunk) {
+                if data == b"[DONE]" {
+                    return finished(b);
+                }
+                let v: Value = serde_json::from_slice(&data).map_err(|_| ApiError::Decode)?;
+                let choice = self.choice(&v)?;
+                if let Some(n) = used(&v) {
+                    b.done.used_tokens = n;
+                }
+                let Some(choice) = choice else {
+                    continue;
+                };
+                let text = b.add(&choice["delta"]);
+                if !text.is_empty() {
+                    on_text(text);
+                }
+                if let Some(f) = choice["finish_reason"].as_str() {
+                    b.done.finish_reason = Some(f.to_owned());
+                }
+            }
+        }
+        finished(b)
+    }
+}
+
+/// `usage` 의 합계 — 없으면 `None`.
+fn used(v: &Value) -> Option<u64> {
+    let u = &v["usage"];
+    let sum = || {
+        u["prompt_tokens"]
+            .as_u64()?
+            .checked_add(u["completion_tokens"].as_u64()?)
+    };
+    u["total_tokens"].as_u64().or_else(sum)
+}
+
+/// `finish_reason` 없이 끝난 스트림은 도중에 끊긴 것이다 — 반쪽 답이나 반쪽 도구 인자를 온전한 것으로 넘기지 않는다.
+fn finished(b: Building) -> Result<Completion, ApiError> {
+    if b.done.finish_reason.is_none() {
+        return Err(ApiError::Network);
+    }
+    Ok(b.done)
+}

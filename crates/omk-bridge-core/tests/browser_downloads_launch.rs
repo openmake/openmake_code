@@ -64,7 +64,7 @@ async fn run_a(lab: &Lab) -> omk_bridge_core::browser::result::Obj {
 #[test]
 fn missing_prefs_new_file_before_launch() {
     paused().block_on(async {
-        let lab = Lab::new(true);
+        let lab = Lab::new();
         let seen = record_at_launch(&lab);
         run_a(&lab).await;
         let seen = seen.lock().unwrap().clone();
@@ -79,7 +79,7 @@ fn missing_prefs_new_file_before_launch() {
 #[test]
 fn existing_prefs_merged_two_keys_only() {
     paused().block_on(async {
-        let lab = Lab::new(true);
+        let lab = Lab::new();
         write_prefs(
             &lab,
             &json!({"profile": {"name": "p"}, "download": {"default_directory": "/elsewhere", "prompt_for_download": true, "directory_upgrade": true}}).to_string(),
@@ -97,7 +97,7 @@ fn existing_prefs_merged_two_keys_only() {
 fn broken_or_non_object_prefs_become_two_keys() {
     for text in [r#"{"download": [broken"#, "[1,2]", "null"] {
         paused().block_on(async {
-            let lab = Lab::new(true);
+            let lab = Lab::new();
             write_prefs(&lab, text);
             run_a(&lab).await;
             assert_eq!(prefs(&lab), two_keys(&lab), "{text}");
@@ -109,7 +109,7 @@ fn broken_or_non_object_prefs_become_two_keys() {
 #[test]
 fn replaced_by_rename_without_leftovers() {
     paused().block_on(async {
-        let lab = Lab::new(true);
+        let lab = Lab::new();
         write_prefs(&lab, &json!({"profile": {"name": "p"}}).to_string());
         let before = std::fs::metadata(prefs_path(&lab)).unwrap().ino();
         run_a(&lab).await;
@@ -125,7 +125,7 @@ fn replaced_by_rename_without_leftovers() {
 #[test]
 fn prefs_stay_0600() {
     paused().block_on(async {
-        let mut lab = Lab::new(true);
+        let mut lab = Lab::new();
         write_prefs(&lab, &json!({"profile": {"name": "p"}}).to_string());
         std::fs::set_permissions(prefs_path(&lab), std::fs::Permissions::from_mode(0o600)).unwrap();
         run_a(&lab).await;
@@ -139,7 +139,7 @@ fn prefs_stay_0600() {
         assert_eq!(mode(&lab), 0o600);
         lab.browser.dispose().await;
         std::fs::remove_file(prefs_path(&lab)).unwrap();
-        lab.reopen(true);
+        lab.reopen();
         run_a(&lab).await;
         assert_eq!(mode(&lab), 0o600);
         lab.browser.dispose().await;
@@ -151,7 +151,7 @@ fn prefs_stay_0600() {
 fn other_read_failures_do_not_launch() {
     for case in ["EISDIR", "EACCES"] {
         paused().block_on(async {
-            let lab = Lab::new(true);
+            let lab = Lab::new();
             if case == "EISDIR" {
                 std::fs::create_dir_all(format!("{}/keep", prefs_path(&lab))).unwrap();
             } else {
@@ -187,7 +187,7 @@ fn other_read_failures_do_not_launch() {
 #[test]
 fn unwritable_prefs_do_not_launch() {
     paused().block_on(async {
-        let lab = Lab::new(true);
+        let lab = Lab::new();
         std::fs::create_dir_all(&lab.profile).unwrap();
         std::fs::write(format!("{}/Default", lab.profile), "not a dir").unwrap();
         let r = run_a(&lab).await;
@@ -206,22 +206,12 @@ fn unwritable_prefs_do_not_launch() {
     });
 }
 
-#[test]
-fn attaching_does_not_write_prefs() {
-    paused().block_on(async {
-        let lab = Lab::new(false);
-        run_a(&lab).await;
-        assert!(!std::path::Path::new(&prefs_path(&lab)).exists());
-        lab.browser.dispose().await;
-    });
-}
-
 /// 설정이 거절되면 오류로 끝내고 액션을 하나도 실행하지 않는다 — 저장 함수도 그대로(그 뒤의 다운로드는 앞 함수로).
 #[test]
 fn rejected_configure_runs_nothing_and_keeps_place() {
     for (behavior, with_place) in [("allowAndName", true), ("deny", false)] {
         paused().block_on(async {
-            let lab = Lab::new(false);
+            let lab = Lab::new();
             let (first, second) = (Calls::default(), Calls::default());
             lab.browser
                 .run(

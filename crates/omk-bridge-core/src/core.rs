@@ -20,7 +20,7 @@ use crate::constants::{
     WORKTREE_KEEP_IGNORED_CAPABILITY, code_nav_budget_ms,
 };
 use crate::diagnostics;
-use crate::exec::{self, ExecAbandonedFn, ExecHost, ExecState};
+use crate::exec::{self, Asking, ExecAbandonedFn, ExecHost, ExecState};
 use crate::fs_kinds;
 use crate::git_trust::GitGuard;
 use crate::msg::{BridgeMsg, BridgeResult, Kind, ToolOutput};
@@ -30,6 +30,7 @@ use crate::scope::safe_from;
 use crate::test_runner;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{NO_HOST, tool_failure};
+use crate::tool_gate::{DIAG_CONFIRM_TITLE, TEST_RUNNER_CONFIRM_TITLE};
 use crate::worktree;
 
 #[path = "core_browser.rs"]
@@ -66,9 +67,9 @@ pub struct BridgeCore {
     gate_ms: u64,
     timeouts: ToolTimeouts,
     on_task_end: Option<TaskEndHook>,
-    exec: Option<ExecState>,
+    exec: Option<Arc<ExecState>>,
     pending: PendingExecs,
-    on_exec_abandoned: Option<ExecAbandonedFn>,
+    on_exec_abandoned: Option<Arc<ExecAbandonedFn>>,
     /// 전용 프로필 브라우저 — 프로필이 없거나 Chrome 이 없으면 없다
     browser: Option<Arc<LocalBrowser>>,
 }
@@ -90,6 +91,11 @@ fn handles(kind: Kind) -> bool {
         | Kind::TestRunner => true,
         Kind::Browser => false,
     }
+}
+
+/// list·listAll 에서 뺀 항목 수 — 0 이면 싣지 않는다.
+fn skipped(n: usize) -> Option<Box<ToolOutput>> {
+    (n > 0).then(|| Box::new(ToolOutput::Skipped(n)))
 }
 
 fn unsupported(kind_text: &str) -> String {
@@ -121,13 +127,13 @@ impl BridgeCore {
     /// exec·worktree 를 처리하는 호스트를 얹는다(D-33·D-37). 없으면 exec 는 거부, worktree 는 거절한다.
     /// `BridgeCoreOptions` 는 그대로 두고 얹는다 — 병행 PR 의 구조체 리터럴이 어느 쪽이 먼저 머지돼도 컴파일된다(§10-3).
     pub fn with_exec_host(mut self, host: ExecHost) -> BridgeCore {
-        self.exec = Some(ExecState::new(host));
+        self.exec = Some(Arc::new(ExecState::new(host)));
         self
     }
 
     /// 허용한 명령이 만료·취소로 실행되지 않았을 때의 알림을 얹는다. 없으면 알리지 않는다.
     pub fn on_exec_abandoned(mut self, f: ExecAbandonedFn) -> BridgeCore {
-        self.on_exec_abandoned = Some(f);
+        self.on_exec_abandoned = Some(Arc::new(f));
         self
     }
 
@@ -152,7 +158,7 @@ impl BridgeCore {
         }
     }
 
-    /// 아직 실행하지 않은 exec 를 모두 취소한다 — 연결이 끊기면 서버는 이 기기의 요청을 모두 포기한다(연결부가 부른다). 떠 있는 확인 창은
+    /// 확인을 기다리는 요청(exec·샌드박스 없는 도구·업로드)을 모두 취소한다 — 연결이 끊기면 서버는 이 기기의 요청을 모두 포기한다(연결부가 부른다). 떠 있는 확인 창은
     /// 닫지 않는다. 나중에 허용해도 실행하지 않는다. 일괄 승인도 회수하는 쪽은 이것을 **먼저** 부른다.
     pub fn cancel_pending_execs(&self) {
         self.pending.cancel_all();
@@ -160,7 +166,7 @@ impl BridgeCore {
 
     /// 일괄 승인 중인 작업 수 — 호스트 UI 표시용.
     pub fn auto_approved_count(&self) -> usize {
-        self.exec.as_ref().map_or(0, ExecState::count)
+        self.exec.as_deref().map_or(0, ExecState::count)
     }
 
     /// 파일 kind 가드 — 연결 폴더 루트의 `.git` 은 호스트가 없어도·준비 전에도·없어도 이름으로 지킨다(리뷰 N1). 지킬 git
@@ -170,7 +176,7 @@ impl BridgeCore {
             root: self.folder_root.clone(),
             dirs: self
                 .exec
-                .as_ref()
+                .as_deref()
                 .map(ExecState::protect_paths)
                 .unwrap_or_default(),
         }
@@ -179,7 +185,7 @@ impl BridgeCore {
     /// 연결 때 만든 exec 프로파일 텍스트 — 샌드박스 꺼짐·준비 전·만들지 못함이면 `None`. 프로파일은 파일로 쓰지 않으므로
     /// (리뷰 F1) 호스트·테스트가 준비 여부와 경계를 이것으로 본다.
     pub fn sandbox_profile(&self) -> Option<String> {
-        self.exec.as_ref().and_then(ExecState::exec_profile)
+        self.exec.as_deref().and_then(ExecState::exec_profile)
     }
 
     pub fn folder_root(&self) -> &str {
@@ -218,6 +224,15 @@ impl BridgeCore {
         self.dispatch(m, ticket)
             .await
             .unwrap_or_else(BridgeResult::failure)
+    }
+
+    fn asking<'a>(&'a self, msg: &'a BridgeMsg, base: &'a str, ticket: &'a Ticket) -> Asking<'a> {
+        Asking {
+            msg,
+            base,
+            ticket,
+            on_abandoned: self.on_exec_abandoned.as_deref(),
+        }
     }
 
     async fn dispatch(&self, m: &BridgeMsg, ticket: &Ticket) -> Result<BridgeResult, String> {
@@ -265,22 +280,24 @@ impl BridgeCore {
                 Ok(ok)
             }
             Kind::List => {
-                let entries = self
+                let found = self
                     .gate
                     .run("list", move || fs_kinds::list(&base, path.as_deref()))
                     .await?;
                 Ok(BridgeResult {
-                    entries: Some(entries),
+                    entries: Some(found.entries),
+                    tool: skipped(found.skipped),
                     ..ok
                 })
             }
             Kind::ListAll => {
-                let entries = self
+                let found = self
                     .gate
                     .run("listAll", move || fs_kinds::list_all(&base))
                     .await?;
                 Ok(BridgeResult {
-                    entries: Some(entries),
+                    entries: Some(found.entries),
+                    tool: skipped(found.skipped),
                     ..ok
                 })
             }
@@ -320,12 +337,12 @@ impl BridgeCore {
                 Ok(ok)
             }
             Kind::Exec => {
-                let (st, root) = (self.exec.as_ref(), &self.folder_root);
-                let on_abandoned = self.on_exec_abandoned.as_ref();
+                let (st, root) = (self.exec.as_deref(), &self.folder_root);
+                let on_abandoned = self.on_exec_abandoned.as_deref();
                 exec::run_exec(st, root, &base, m, ticket, on_abandoned).await
             }
             Kind::Worktree => {
-                let st = self.exec.as_ref();
+                let st = self.exec.as_deref();
                 Ok(worktree::handle(st, &self.folder_root, &base, m, &self.gate).await)
             }
             Kind::CodeNav => {
@@ -348,7 +365,7 @@ impl BridgeCore {
             }
             Kind::LspDiagnostics => {
                 // 자식에 줄 환경 사본이 없는 코어는 거절한다(worktree 와 같은 이유). 폴더 확인 뒤, 스코프 확인 앞.
-                let Some(st) = self.exec.as_ref() else {
+                let Some(st) = self.exec.as_deref() else {
                     return Err(NO_HOST.to_owned());
                 };
                 let (b, rels) = (base.clone(), m.paths.clone());
@@ -363,8 +380,17 @@ impl BridgeCore {
                 let tool = st.tool_env(&self.folder_root).await;
                 let ms = self.timeouts.diag_ms;
                 let reach = st.tool_reach();
+                let jobs = match diagnostics::jobs(&base, &abs, &tool, &self.gate).await {
+                    Ok(j) => j,
+                    Err(e) => return Ok(tool_failure(e)),
+                };
+                let asking = self.asking(m, &base, ticket);
+                let title = DIAG_CONFIRM_TITLE;
+                if let Some(no) = st.approve_tools(title, &jobs.commands(), &asking).await {
+                    return Ok(no);
+                }
                 let collected =
-                    diagnostics::collect_with(&base, &abs, &tool, ms, &self.gate, reach.as_ref());
+                    diagnostics::run_jobs(&base, &jobs, &tool, ms, &self.gate, reach.as_ref());
                 let r = match collected.await {
                     Ok(r) => r,
                     Err(e) => return Ok(tool_failure(e)),
@@ -379,7 +405,7 @@ impl BridgeCore {
                 })
             }
             Kind::TestRunner => {
-                let Some(st) = self.exec.as_ref() else {
+                let Some(st) = self.exec.as_deref() else {
                     return Err(NO_HOST.to_owned());
                 };
                 let b = base.clone();
@@ -389,7 +415,16 @@ impl BridgeCore {
                     .await?;
                 // npm 으로 끝날 탐지에서도 exec PATH 를 먼저 계산한다(TS 그대로 — 첫 요청이면 로그인 셸이 돈다).
                 let tool = st.tool_env(&self.folder_root).await;
-                let found = match test_runner::detect(&dir, &tool, &self.gate).await {
+                let probe = match test_runner::probe(&dir, &tool, &self.gate).await {
+                    Ok(p) => p,
+                    Err(e) => return Ok(tool_failure(e)),
+                };
+                let asking = self.asking(m, &base, ticket);
+                let (title, python) = (TEST_RUNNER_CONFIRM_TITLE, probe.python.as_slice());
+                if let Some(no) = st.approve_tools(title, python, &asking).await {
+                    return Ok(no);
+                }
+                let found = match test_runner::finish(&dir, &probe, &tool, &self.gate).await {
                     Ok(f) => f,
                     Err(e) => return Ok(tool_failure(e)),
                 };
@@ -398,7 +433,7 @@ impl BridgeCore {
                     ..ok
                 })
             }
-            Kind::Browser => self.handle_browser(m, base).await,
+            Kind::Browser => self.handle_browser(m, base, ticket).await,
         }
     }
 }

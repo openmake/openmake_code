@@ -244,6 +244,8 @@ fn control_frames(e: &Env) -> Vec<Value> {
 }
 
 /// 브라우저 있는 코어 — 연결(ready)마다 지금 제어권을 한 번 알린다. 재연결해도 다시 한 번.
+/// Windows 는 Chrome 에 파이프를 넘길 길이 없어 브라우저를 쥐지 않는다 — 아래 시험이 그쪽을 본다.
+#[cfg(unix)]
 #[test]
 fn browser_core_reports_control_after_each_ready() {
     run(async {
@@ -280,11 +282,11 @@ fn browser_core_reports_control_after_each_ready() {
     });
 }
 
-/// Chrome 이 없는 코어는 능력 목록에 browser 가 없고 제어권을 알리지 않는다.
+/// Chrome 이 없는 코어(Windows 는 있어도)는 능력 목록에 browser 가 없고 제어권을 알리지 않는다.
 #[test]
 fn browserless_core_does_not_report_control() {
     run(async {
-        let e = env_with_browser(false);
+        let e = env_with_browser(cfg!(windows));
         assert!(!e.core.capabilities().contains(&"browser"));
         let mut o = options(&e);
         let rec = record_into(&mut o);

@@ -4,6 +4,7 @@
 //! (tsconfig 마다 1회), Python 은 `python3 -I -m py_compile <파일>`(파일마다 1회). 도구가 없으면 실행하지 않는다.
 //! 실행 파일·인자는 코어가 고정 조립한다(서버 문자열은 명령줄에 들어가지 않는다). 자식은 exec 와 같은 샌드박스·환경
 //! 허용 목록 안에서 돈다(`tool_env`, D-65 — TS 는 밖에서 돈다). 파일 확인은 관문 안, 자식 실행은 관문 밖이다(D-64).
+//! 샌드박스가 꺼진 기기에서는 코어가 띄울 자식을 모두 정한 뒤([`jobs`]) 사용자 확인을 거쳐 띄운다([`run_jobs`], `tool_gate`).
 
 use std::sync::LazyLock;
 
@@ -20,6 +21,7 @@ use crate::proc::ProcEnd;
 use crate::sandbox_profile::{ReadScope, reachable};
 use crate::timed_fs::FsGate;
 use crate::tool_env::{ToolEnv, exists};
+use crate::tool_gate::ToolCommand;
 
 const LABEL: &str = "lsp_diagnostics";
 const TS_EXT: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
@@ -212,12 +214,12 @@ fn cap(all: Vec<Diagnostic>) -> (Vec<Diagnostic>, bool) {
 /// 거절(`ToolEnv::run`).
 async fn run_tool(
     tool: &ToolEnv,
-    file: &str,
-    args: &[&str],
+    c: &ToolCommand,
     cwd: &str,
     ms: u64,
 ) -> Result<(String, bool), String> {
-    let out = tool.run(file, args, cwd, ms).await?;
+    let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
+    let out = tool.run(&c.file, &args, cwd, ms).await?;
     let ok = matches!(out.end, ProcEnd::Exited(0));
     Ok((format!("{}\n{}", out.stdout, out.stderr), ok))
 }
@@ -272,7 +274,7 @@ fn unreachable_link(tsc: &str, scope: &ReadScope) -> bool {
 
 /// 지정한 파일들(스코프 확인을 마친 절대경로)의 진단. 실행할 도구가 없으면 빈 결과 + `serverKind: "none"`.
 /// 프로파일이 없는데(fail-closed) 자식을 띄워야 하면 그 요청을 거절한다.
-/// 테스트 전용(제품은 [`collect_with`] 를 쓴다).
+/// 테스트 전용 — 확인을 거치지 않는다(제품은 [`jobs`] → 확인 → [`run_jobs`]).
 pub async fn collect(
     base: &str,
     abs_paths: &[String],
@@ -294,13 +296,79 @@ pub async fn collect_with(
     gate: &FsGate,
     reach: Option<&ReadScope>,
 ) -> Result<Collected, String> {
+    let jobs = jobs(base, abs_paths, tool, gate).await?;
+    run_jobs(base, &jobs, tool, timeout_ms, gate, reach).await
+}
+
+/// 띄울 자식 전부 — 확인 창에 보인 것과 띄우는 것이 같도록 먼저 정한다.
+#[derive(Debug)]
+pub(crate) struct Jobs {
+    /// (tsconfig 폴더 = cwd, tsc).
+    tsc: Vec<(String, ToolCommand)>,
+    /// (.py 파일, python3) — python3 가 PATH 에 없으면 띄우지 않고 "검사 못 함"이다.
+    py: Vec<(String, Option<ToolCommand>)>,
+}
+
+impl Jobs {
+    pub(crate) fn commands(&self) -> Vec<ToolCommand> {
+        let tsc = self.tsc.iter().map(|(_, c)| c);
+        let py = self.py.iter().filter_map(|(_, c)| c.as_ref());
+        tsc.chain(py).cloned().collect()
+    }
+}
+
+/// 진단이 띄울 자식을 정한다 — 아무것도 띄우지 않는다. 프로파일이 없는데(fail-closed) python3 를 띄워야 하면 거절한다.
+pub(crate) async fn jobs(
+    base: &str,
+    abs_paths: &[String],
+    tool: &ToolEnv,
+    gate: &FsGate,
+) -> Result<Jobs, String> {
     let (b, paths) = (base.to_owned(), abs_paths.to_vec());
     let plan = gate.run(LABEL, move || Ok(plan(&b, &paths))).await?;
+    let tsc = plan
+        .projects
+        .iter()
+        .map(|(cfg, tsc)| {
+            let args = ["--noEmit", "--pretty", "false", "-p", cfg.as_str()];
+            (node_path::dirname(cfg), ToolCommand::new(tsc, &args))
+        })
+        .collect();
+    let mut python = None;
+    if !plan.py.is_empty() {
+        tool.ensure_profile()?;
+        // python3 는 감싸기 전에 PATH 에서 직접 찾는다 — 없으면 띄우지 않는다(sandbox-exec 의 실패 문구가 해석에 섞이지 않게).
+        let finder = tool.clone();
+        python = gate
+            .run(LABEL, move || Ok(finder.find_tool("python3")))
+            .await?;
+    }
+    let py = plan
+        .py
+        .into_iter()
+        .map(|f| {
+            let args = ["-I", "-m", "py_compile", f.as_str()];
+            let c = python.as_deref().map(|p| ToolCommand::new(p, &args));
+            (f, c)
+        })
+        .collect();
+    Ok(Jobs { tsc, py })
+}
+
+/// [`jobs`] 가 정한 자식을 그대로 띄워 진단을 모은다. 샌드박스가 꺼졌으면 부르는 쪽이 먼저 확인을 받는다.
+pub(crate) async fn run_jobs(
+    base: &str,
+    jobs: &Jobs,
+    tool: &ToolEnv,
+    timeout_ms: u64,
+    gate: &FsGate,
+    reach: Option<&ReadScope>,
+) -> Result<Collected, String> {
     let mut all = Vec::new();
     let mut tsc_ran = 0usize;
-    for (cfg, tsc) in &plan.projects {
+    for (cwd, tsc) in &jobs.tsc {
         if let Some(scope) = reach {
-            let (t, s) = (tsc.clone(), scope.clone());
+            let (t, s) = (tsc.file.clone(), scope.clone());
             if gate
                 .run(LABEL, move || Ok(unreachable_link(&t, &s)))
                 .await?
@@ -308,38 +376,25 @@ pub async fn collect_with(
                 continue;
             }
         }
-        let cwd = node_path::dirname(cfg);
-        let args = ["--noEmit", "--pretty", "false", "-p", cfg.as_str()];
-        let (out, _) = run_tool(tool, tsc, &args, &cwd, timeout_ms).await?;
+        let (out, _) = run_tool(tool, tsc, cwd, timeout_ms).await?;
         if reach.is_some() && out.contains(TSC_CONFIG_UNREADABLE) {
             continue;
         }
-        all.extend(parse_tsc(&out, base, &cwd));
+        all.extend(parse_tsc(&out, base, cwd));
         tsc_ran += 1;
     }
     let mut py_checked = 0usize;
-    if !plan.py.is_empty() {
-        tool.ensure_profile()?;
-        // python3 는 감싸기 전에 PATH 에서 직접 찾는다 — 없으면 띄우지 않는다(sandbox-exec 의 실패 문구가 해석에 섞이지 않게).
-        let finder = tool.clone();
-        let python = gate
-            .run(LABEL, move || Ok(finder.find_on_path("python3")))
-            .await?;
-        for f in &plan.py {
-            let (out, ok) = match &python {
-                Some(py) => {
-                    let args = ["-I", "-m", "py_compile", f.as_str()];
-                    run_tool(tool, py, &args, base, timeout_ms).await?
-                }
-                None => ("\n".to_owned(), false),
-            };
-            if py_unchecked(&out, ok) {
-                continue;
-            }
-            py_checked += 1;
-            if out.contains("Error") || out.contains("error") {
-                all.extend(parse_py_compile(&out, base, f));
-            }
+    for (f, python) in &jobs.py {
+        let (out, ok) = match python {
+            Some(py) => run_tool(tool, py, base, timeout_ms).await?,
+            None => ("\n".to_owned(), false),
+        };
+        if py_unchecked(&out, ok) {
+            continue;
+        }
+        py_checked += 1;
+        if out.contains("Error") || out.contains("error") {
+            all.extend(parse_py_compile(&out, base, f));
         }
     }
     let (diagnostics, truncated) = cap(all);

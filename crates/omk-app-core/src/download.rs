@@ -2,7 +2,7 @@
 //! 인증 헤더를 싣지 않고(공개 라우트) 리디렉션을 따르지 않는다 — 서버 응답이 다른 호스트의 파일을 받게 하지 못한다.
 
 use std::future::Future;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -108,11 +108,11 @@ pub async fn to_memory(url: &str, max: u64) -> Result<Vec<u8>, Error> {
 
 /// 새 파일로 받고 sha256(소문자 16진)을 돌려준다. 이미 있는 자리에는 쓰지 않는다. 실패하면 쓰던 파일을 지운다.
 pub async fn to_file(url: &str, path: &Path, max: u64) -> Result<String, Error> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|_| Error::File)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts.open(path).map_err(|_| Error::File)?;
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let got = fetch(url, max, |d| {
         hash.update(d);
@@ -125,10 +125,25 @@ pub async fn to_file(url: &str, path: &Path, max: u64) -> Result<String, Error> 
         let _ = std::fs::remove_file(path);
         return Err(e);
     }
-    Ok(hash
-        .finish()
+    Ok(hex(hash))
+}
+
+/// 파일의 sha256(소문자 16진).
+pub fn sha256(file: &mut std::fs::File) -> std::io::Result<String> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(hex(hash)),
+            n => hash.update(&buf[..n]),
+        }
+    }
+}
+
+fn hex(hash: ring::digest::Context) -> String {
+    hash.finish()
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
-        .collect())
+        .collect()
 }

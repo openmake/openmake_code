@@ -1,7 +1,7 @@
-//! 셸 실행 확인 창(코어의 비우회 관문) — 터미널이 아니면 거부한다. 자동 승인은 `OMK_BRIDGE_AUTO_APPROVE=1` 뿐이고 그 판정은 코어가 한다
+//! 실행 확인 창(코어의 비우회 관문 — 셸 명령, 샌드박스 없이 띄우는 개발 도구, 웹사이트에 파일 올리기) — 터미널이 아니면 거부한다. 자동 승인은 `OMK_BRIDGE_AUTO_APPROVE=1` 뿐이고 그 판정은 코어가 한다
 //! (그때는 이 창을 부르지 않는다).
 
-use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
+use omk_bridge_core::exec::{ConfirmAnswer, ConfirmKind, ConfirmRequest};
 use omk_bridge_host::visible;
 use tokio::sync::oneshot;
 
@@ -12,30 +12,43 @@ use crate::tty::{self, Dialog, Terminal, Tty};
 /// 먼저 보이는 명령 글자 수 — 넘으면 전체 보기(v)를 안내한다.
 const PREVIEW_CHARS: usize = 800;
 
-/// 셸 명령. 한 줄이면 그대로, 여러 줄이면 줄 수를 알리고 줄마다 번호를 붙인다 — 앞줄이 화면 밖으로 밀려도 마지막 줄의 번호로 안다.
+/// 확인 창 제목 — 코어가 알려 주는 종류로만 정한다(본문은 서버가 정할 수 있는 글이다).
+fn title(kind: ConfirmKind) -> &'static str {
+    match kind {
+        ConfirmKind::Exec => "에이전트가 셸 명령을 실행하려 합니다",
+        ConfirmKind::Tool => "에이전트가 개발 도구를 실행하려 합니다",
+        ConfirmKind::Upload => "에이전트가 이 PC 의 파일을 웹사이트에 올리려 합니다",
+    }
+}
+
+/// 여러 줄일 때 줄 수 앞에 붙는 이름.
+fn label(kind: ConfirmKind) -> &'static str {
+    match kind {
+        ConfirmKind::Exec => "여러 줄 명령",
+        ConfirmKind::Tool | ConfirmKind::Upload => "내용",
+    }
+}
+
+/// 묻는 글. 한 줄이면 그대로, 여러 줄이면 줄 수를 알리고 줄마다 번호를 붙인다 — 앞줄이 화면 밖으로 밀려도 마지막 줄의 번호로 안다.
 /// `lines` 는 명령 전체의 줄 수다(`shown` 은 앞부분만일 수 있다).
-fn command(shown: &str, lines: usize) -> String {
+fn command(shown: &str, lines: usize, label: &str) -> String {
     if lines <= 1 {
         return visible::line(shown);
     }
-    format!(
-        "여러 줄 명령 ({lines}줄):\n{}",
-        visible::numbered(shown, lines)
-    )
+    format!("{label} ({lines}줄):\n{}", visible::numbered(shown, lines))
 }
 
-/// 선택지 줄과 일괄 승인(a) 여부. a 는 작업이 있고 코어가 받을 때(`bulk` — exec 샌드박스가 켜진 macOS)만 안내한다. 받지 않는 환경
+/// 선택지 줄과 일괄 승인(a) 여부. `bulk` 는 일괄 승인이 미치는 범위의 이름(`이 작업`·`이 세션`)이고, 받지 않으면 `None` 이다. a 는 작업이 있고 코어가 받을 때(`bulk` — exec 샌드박스가 켜진 macOS)만 안내한다. 받지 않는 환경
 /// (Windows·Linux·`OMK_BRIDGE_SANDBOX=0`)에서는 매번 확인한다.
-fn choices(task: Option<&str>, cut: bool, bulk: bool) -> (String, bool) {
-    let allow_all = bulk && task.is_some_and(|t| !t.is_empty());
-    let line = if allow_all {
-        "y=실행 / a=이 작업 동안 모두 / n=거부"
-    } else {
-        "y=실행 / n=거부"
+fn choices(task: Option<&str>, cut: bool, bulk: Option<&str>) -> (String, bool) {
+    let all = bulk.filter(|_| task.is_some_and(|t| !t.is_empty()));
+    let line = match all {
+        Some(span) => format!("y=실행 / a={span} 동안 모두 / n=거부"),
+        None => "y=실행 / n=거부".to_owned(),
     };
     (
         format!("{line}{}", if cut { " / v=전체 보기" } else { "" }),
-        allow_all,
+        all.is_some(),
     )
 }
 
@@ -48,12 +61,49 @@ fn answer(ans: &str, allow_all: bool) -> ConfirmAnswer {
     }
 }
 
-pub(crate) async fn ask(tty: &Tty, req: ConfirmRequest, bulk: bool) -> ConfirmAnswer {
+/// 제목 앞에 붙는 표시 — 로컬 에이전트가 일을 맡긴 하위 에이전트가 묻는 것일 때.
+pub(crate) fn from(subagent: Option<&str>) -> String {
+    subagent.map_or(String::new(), |n| {
+        format!("[하위 에이전트가 요청: {}] ", visible::line(n))
+    })
+}
+
+/// 무엇을 묻는지와 어느 폴더인지 — 한 줄.
+fn head(req: &ConfirmRequest, subagent: Option<&str>) -> String {
+    format!(
+        "\x1b[33m⚠ {}{}\x1b[0m (폴더: {})",
+        from(subagent),
+        title(req.kind),
+        visible::line(&req.base)
+    )
+}
+
+/// 전체 화면의 확인 창에 보일 글 — 자르지 않은 전문이다.
+pub(crate) fn whole(req: &ConfirmRequest, subagent: Option<&str>) -> String {
+    let lines = req.command.split('\n').count();
+    format!(
+        "{}\n  {}",
+        head(req, subagent),
+        command(&req.command, lines, label(req.kind))
+    )
+}
+
+/// 일괄 승인을 내놓아도 되는가 — [`choices`] 와 같은 판정이다.
+pub(crate) fn offers_all(req: &ConfirmRequest, bulk: Option<&str>) -> bool {
+    choices(req.task_id.as_deref(), false, bulk).1
+}
+
+pub(crate) async fn ask(
+    tty: &Tty,
+    req: ConfirmRequest,
+    bulk: Option<&str>,
+    subagent: Option<&str>,
+) -> ConfirmAnswer {
     if !tty::interactive() {
         return ConfirmAnswer::No;
     }
     let mut dialog = tty.dialog().await;
-    let answer = ask_on(&mut dialog, &req, bulk).await;
+    let answer = ask_on(&mut dialog, &req, bulk, subagent).await;
     hold(dialog, req.settled);
     answer
 }
@@ -72,23 +122,26 @@ pub(crate) fn abandoned(error: &str) {
     out::say(&format!("  \x1b[33m{error}\x1b[0m"));
 }
 
-async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> ConfirmAnswer {
+async fn ask_on(
+    term: &mut impl Terminal,
+    req: &ConfirmRequest,
+    bulk: Option<&str>,
+    subagent: Option<&str>,
+) -> ConfirmAnswer {
     // 긴 명령은 앞부분만 보이되 잘렸음을 알리고, 전문을 본 뒤 정하게 한다 — 뒤쪽을 못 본 채 허용하지 않게.
     let len = len16(&req.command);
     let cut = len > PREVIEW_CHARS;
     let lines = req.command.split('\n').count();
+    let label = label(req.kind);
     let shown = if cut {
         format!(
             "{}\n  \x1b[33m… 전체 {len}자 중 {PREVIEW_CHARS}자만 표시 (v=전체 보기)\x1b[0m",
-            command(&head16(&req.command, PREVIEW_CHARS), lines)
+            command(&head16(&req.command, PREVIEW_CHARS), lines, label)
         )
     } else {
-        command(&req.command, lines)
+        command(&req.command, lines, label)
     };
-    term.say(&format!(
-        "\n\x1b[33m⚠ 에이전트가 셸 명령을 실행하려 합니다\x1b[0m (폴더: {})\n  {shown}",
-        visible::line(&req.base)
-    ));
+    term.say(&format!("\n{}\n  {shown}", head(req, subagent)));
     let (line, allow_all) = choices(req.task_id.as_deref(), cut, bulk);
     loop {
         // 입력이 끝났으면 답할 사람이 없다 — 거부.
@@ -97,7 +150,7 @@ async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> C
         };
         let a = a.to_lowercase();
         if a == "v" && cut {
-            term.say(&format!("\n{}\n", command(&req.command, lines)));
+            term.say(&format!("\n{}\n", command(&req.command, lines, label)));
             continue;
         }
         return answer(&a, allow_all);
@@ -106,7 +159,7 @@ async fn ask_on(term: &mut impl Terminal, req: &ConfirmRequest, bulk: bool) -> C
 
 #[cfg(test)]
 mod tests {
-    use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
+    use omk_bridge_core::exec::{ConfirmAnswer, ConfirmKind, ConfirmRequest};
 
     use std::time::Duration;
 
@@ -121,32 +174,40 @@ mod tests {
             command: command.into(),
             task_id: task.map(str::to_owned),
             base: "/w".into(),
+            kind: ConfirmKind::Exec,
             settled: oneshot::channel().1,
         }
     }
 
     #[test]
     fn a_command_of_several_lines_says_how_many() {
-        assert_eq!(command("ls -la\t", 1), "ls -la\\t");
+        assert_eq!(command("ls -la\t", 1, "여러 줄 명령"), "ls -la\\t");
         assert_eq!(
-            command("rm a\n\nls", 3),
+            command("rm a\n\nls", 3, "여러 줄 명령"),
             "여러 줄 명령 (3줄):\n  1 │ rm a\n  2 │ \n  3 │ ls"
         );
         // 앞부분만 보일 때도 줄 수는 전체다.
-        assert_eq!(command("a", 12), "여러 줄 명령 (12줄):\n   1 │ a");
+        assert_eq!(
+            command("a", 12, "여러 줄 명령"),
+            "여러 줄 명령 (12줄):\n   1 │ a"
+        );
     }
 
     #[test]
     fn bulk_choice_needs_a_task_and_a_sandbox() {
         assert_eq!(
-            choices(Some("t"), false, true),
+            choices(Some("t"), false, Some("이 작업")),
             ("y=실행 / a=이 작업 동안 모두 / n=거부".into(), true)
         );
-        for (task, bulk) in [(Some("t"), false), (None, true), (Some(""), true)] {
+        for (task, bulk) in [
+            (Some("t"), None),
+            (None, Some("이 작업")),
+            (Some(""), Some("이 작업")),
+        ] {
             assert_eq!(
                 choices(task, true, bulk),
                 ("y=실행 / n=거부 / v=전체 보기".into(), false),
-                "{task:?} {bulk}"
+                "{task:?} {bulk:?}"
             );
         }
     }
@@ -165,7 +226,12 @@ mod tests {
     fn long_command_is_cut_and_v_shows_it_all() {
         let long = format!("echo {}", "가".repeat(900));
         let mut t = FakeTerm::new(&["V", "Y"]);
-        let got = run(ask_on(&mut t, &req(&long, Some("t")), true));
+        let got = run(ask_on(
+            &mut t,
+            &req(&long, Some("t")),
+            Some("이 작업"),
+            None,
+        ));
         assert!(matches!(got, ConfirmAnswer::Yes));
         assert!(
             t.said[0].contains("… 전체 905자 중 800자만 표시 (v=전체 보기)"),
@@ -198,7 +264,7 @@ mod tests {
     /// 확인 창에 찍힌 글.
     fn shown(command: &str, inputs: &[&str]) -> Vec<String> {
         let mut t = FakeTerm::new(inputs);
-        run(ask_on(&mut t, &req(command, None), true));
+        run(ask_on(&mut t, &req(command, None), Some("이 작업"), None));
         t.said
     }
 
@@ -245,9 +311,40 @@ mod tests {
         let mut t = FakeTerm::new(&["n"]);
         let mut r = req("rm a", None);
         r.base = "/w)\n  ls\x1b[8m".into();
-        run(ask_on(&mut t, &r, false));
+        run(ask_on(&mut t, &r, None, None));
         assert!(
             t.said[0].ends_with("(폴더: /w)\\n  ls\\x1b[8m)\n  rm a"),
+            "{}",
+            t.said[0]
+        );
+    }
+
+    /// 제목은 코어가 준 종류를 따르고, 서버가 정할 수 있는 글은 따르지 않는다.
+    #[test]
+    fn title_follows_the_kind_not_the_text() {
+        let show = |text: &str, kind: ConfirmKind| {
+            let mut t = FakeTerm::new(&["a"]);
+            let mut r = req(text, None);
+            r.kind = kind;
+            let got = run(ask_on(&mut t, &r, Some("이 세션"), None));
+            assert!(matches!(got, ConfirmAnswer::No), "a 는 내놓지 않았다");
+            t.said.remove(0)
+        };
+        let upload = "# 이 파일을 웹사이트에 올립니다 — a.example.com\n/w/a.txt";
+        assert!(show(upload, ConfirmKind::Exec).contains("에이전트가 셸 명령을 실행하려 합니다"));
+        assert!(show("x", ConfirmKind::Tool).contains("에이전트가 개발 도구를 실행하려 합니다"));
+        assert_eq!(
+            show(upload, ConfirmKind::Upload),
+            "\n\x1b[33m⚠ 에이전트가 이 PC 의 파일을 웹사이트에 올리려 합니다\x1b[0m (폴더: /w)\n  내용 (2줄):\n  1 │ # 이 파일을 웹사이트에 올립니다 — a.example.com\n  2 │ /w/a.txt"
+        );
+    }
+
+    #[test]
+    fn a_subagent_is_named_in_the_title() {
+        let mut t = FakeTerm::new(&["n"]);
+        run(ask_on(&mut t, &req("ls", None), None, Some("general")));
+        assert!(
+            t.said[0].contains("⚠ [하위 에이전트가 요청: general] 에이전트가 셸 명령을"),
             "{}",
             t.said[0]
         );
@@ -256,7 +353,7 @@ mod tests {
     #[test]
     fn end_of_input_refuses() {
         let mut t = FakeTerm::new(&[]);
-        let got = run(ask_on(&mut t, &req("ls", None), true));
+        let got = run(ask_on(&mut t, &req("ls", None), Some("이 작업"), None));
         assert!(matches!(got, ConfirmAnswer::No));
         assert_eq!(
             t.said,

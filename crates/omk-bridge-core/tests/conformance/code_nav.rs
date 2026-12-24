@@ -429,7 +429,7 @@ fn code_nav_walk() {
         let base = tmp.join("root");
         let start = node_path::join(&[&base, c["input"]["start"].as_str().unwrap()]);
         let past = c["input"]["deadline"] == "past";
-        let got = walk_files(&base, &start, &|| past);
+        let got = walk_files(&base, &start, &|| past).unwrap();
         let got = json!({"files": got.files, "truncated": got.truncated, "skipped": got.skipped});
         assert_eq!(got, c["expect"], "{ctx}");
     }

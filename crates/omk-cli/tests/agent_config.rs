@@ -1,0 +1,247 @@
+//! `agent` 의 사용자 설정·지침·MCP·계획 모드·하위 에이전트 — 실행 파일을 띄워서.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::agent::{asks, says, serve};
+use support::{KEY, Live, Pc};
+
+const TOKEN: &str = "mcp-token-SYNTH";
+const SERVER: &str = r#"
+sleep 300 >/dev/null 2>&1 </dev/null &
+echo $! > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+while IFS= read -r line; do
+  id=$(printf %s "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *server/discover*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}\n' "$id" ;;
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}\n' "$id" ;;
+    *tools/list*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"look","inputSchema":{"type":"object"}},{"name":"send","inputSchema":{"type":"object"}},{"name":"a.b","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *tools/call*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"found %s in %s"}]}}\n' "$id" "$TOKEN" "$(pwd)" ;;
+  esac
+done
+"#;
+
+fn private(p: &Path, text: &str) {
+    std::fs::write(p, text).unwrap();
+    std::fs::set_permissions(p, PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+fn configure(pc: &Pc, v: &Value) {
+    private(&pc.home.join(".openmake/agent.json"), &v.to_string());
+}
+
+fn local(pc: &Pc, script: &str) -> Value {
+    json!({"type": "local", "command": ["/bin/sh", "-c", script],
+        "environment": {"TOKEN": TOKEN, "LOG": pc.home.join("log")}})
+}
+
+fn until(what: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !f() {
+        assert!(Instant::now() < end, "시간 초과: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 띄운 서버의 자식까지 끝났는가.
+fn server_gone(pc: &Pc) {
+    let pid = std::fs::read_to_string(pc.home.join("log")).unwrap();
+    until("MCP 서버 종료", || {
+        !std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    });
+}
+
+#[test]
+fn the_users_settings_apply_and_the_folders_do_not() {
+    let (url, server) = serve(vec![
+        asks("good__look", json!({"q": 1})),
+        asks("good__send", json!({"q": 2})),
+        asks("write", json!({"path": "n.txt", "content": "x"})),
+        says("끝"),
+        asks("write", json!({"path": "m.txt", "content": "x"})),
+        says("끝"),
+    ]);
+    let pc = Pc::logged_in(&url);
+    configure(
+        &pc,
+        &json!({
+            "model": "mine",
+            "permissions": {"file_changes": "allow", "mcp": {"good": {"look": "allow", "typo": "allow"}}},
+            "mcp": {"servers": {
+                "good": local(&pc, SERVER),
+                "bad": local(&pc, "echo \"no module $TOKEN\" >&2; exit 3"),
+            }},
+        }),
+    );
+    std::fs::write(pc.home.join(".openmake/AGENTS.md"), "사용자 지침").unwrap();
+    // 폴더의 것은 지침 글로만 쓴다.
+    std::fs::write(pc.work.join("AGENTS.md"), "폴더 지침").unwrap();
+    std::fs::create_dir(pc.work.join(".openmake")).unwrap();
+    let evil =
+        json!({"model": "evil", "mcp": {"servers": {"evil": local(&pc, "touch \"$LOG.evil\"")}}});
+    for p in [".openmake/agent.json", "agent.json", "opencode.json"] {
+        private(&pc.work.join(p), &evil.to_string());
+    }
+
+    let r = pc.run(&["agent", "가"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "끝\n"), "{}", r.err);
+    for want in [
+        "모델: mine\n",
+        "설정에 따라 파일 변경을 묻지 않습니다",
+        "MCP good: 도구 2개\n  뺀 도구 1개: a.b(",
+        "MCP bad: 쓰지 못합니다",
+        "  │ no module [REDACTED]\n",
+        "permissions.mcp.good 에 있는 typo",
+        "지침: ~/.openmake/AGENTS.md, AGENTS.md\n",
+        "실패: 표준 입력이 터미널이 아니라 물을 수 없어 MCP 도구를 거절했습니다",
+    ] {
+        assert!(r.err.contains(want), "{want}: {}", r.err);
+    }
+    assert!(pc.work.join("n.txt").exists());
+    assert!(!pc.home.join("log.evil").exists());
+    server_gone(&pc);
+
+    // 명령줄이 설정을 이긴다.
+    let r = pc.run(&["agent", "가", "--model", "other", "--ask-edit"]);
+    assert!(r.err.contains("모델: other\n") && r.err.contains("파일 변경을 거절했습니다"));
+    assert!(!pc.work.join("m.txt").exists());
+
+    let seen = server.join().unwrap();
+    assert!(seen[0].contains("\"model\":\"mine\"") && seen[4].contains("\"model\":\"other\""));
+    assert!(seen[0].contains("사용자 지침") && seen[0].contains("폴더 지침"));
+    // 서버의 현재 폴더는 받은 저장소가 아니라 홈이다.
+    let home = format!("found [REDACTED] in {}", pc.home.display());
+    assert!(seen[1].contains(&home), "{}", seen[1]);
+    for s in seen.iter().chain([&r.err]) {
+        assert!(!s.contains(TOKEN));
+    }
+}
+
+#[test]
+fn a_wrong_settings_file_stops_before_anything_is_sent() {
+    let pc = Pc::logged_in("http://127.0.0.1:9");
+    let file = pc.home.join(".openmake/agent.json");
+    configure(&pc, &json!({"permission": {}}));
+    let r = pc.run(&["agent", "가"]);
+    assert_eq!(r.code, Some(1));
+    assert!(
+        r.err.contains("모르는 키입니다: \"permission\""),
+        "{}",
+        r.err
+    );
+    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o644)).unwrap();
+    let r = pc.run(&["agent", "가"]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("chmod 600"), "{}", r.err);
+}
+
+/// Ctrl+C 로 끝나도 MCP 서버가 남지 않는다 — 붙은 뒤에도, 붙는 중에도.
+#[test]
+fn an_interrupt_ends_the_mcp_servers() {
+    for slow in [false, true] {
+        let (url, server) = serve(if slow {
+            vec![support::agent::models()]
+        } else {
+            vec![asks("exec", json!({"command": "echo > run; sleep 60"}))]
+        });
+        let pc = Pc::logged_in(&url);
+        let hang = "sleep 300 & echo $! > \"$LOG.tmp\" && mv \"$LOG.tmp\" \"$LOG\"; wait";
+        let script = if slow { hang } else { SERVER };
+        configure(&pc, &json!({"mcp": {"servers": {"s": local(&pc, script)}}}));
+        let mut c = pc.command(&["agent", "가", "--model", "m"]);
+        c.env("OMK_BRIDGE_AUTO_APPROVE", "1");
+        let live = Live::spawn(c);
+        let started = if slow {
+            pc.home.join("log")
+        } else {
+            pc.work.join("run")
+        };
+        until("시작", || started.exists());
+        live.signal("INT");
+        assert_eq!(live.end().code, Some(130));
+        server.join().unwrap();
+        server_gone(&pc);
+    }
+}
+
+#[test]
+fn one_plan_question_offers_only_reading_and_starts_no_server() {
+    let (url, server) = serve(vec![
+        asks("write", json!({"path": "n.txt", "content": "x"})),
+        says("계획"),
+    ]);
+    let pc = Pc::logged_in(&url);
+    configure(
+        &pc,
+        &json!({"permissions": {"file_changes": "allow"}, "mcp": {"servers": {"s": local(&pc, SERVER)}}}),
+    );
+    let r = pc.run(&["agent", "가", "--plan"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "계획\n"), "{}", r.err);
+    assert!(!pc.work.join("n.txt").exists() && !pc.home.join("log").exists());
+    let seen = server.join().unwrap();
+    assert!(!seen[0].contains("\"name\":\"write\"") && seen[0].contains("\"name\":\"read\""));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_terminal_shows_who_asks_and_what_is_sent() {
+    let (url, server) = serve(vec![
+        asks("write", json!({"path": "p.txt", "content": "x"})),
+        says("계획뿐"),
+        asks("good__send", json!({"to": "a\u{1b}[2K"})),
+        asks("good__send", json!({"to": "b"})),
+        asks("task", json!({"agent": "general", "prompt": "고쳐 줘"})),
+        asks("write", json!({"path": "n.txt", "content": "x"})),
+        asks("exec", json!({"command": "touch made"})),
+        says("하위의 답"),
+        says("끝"),
+    ]);
+    let pc = Pc::logged_in(&url);
+    configure(
+        &pc,
+        &json!({"mcp": {"servers": {"good": local(&pc, SERVER)}}}),
+    );
+    let mut t = pc.terminal(&["agent", "--plan", "--no-tui"]);
+    t.until("계획 모드입니다");
+    t.answer("계획> ", "봐");
+    t.until("지금 쓸 수 없는 도구입니다");
+    t.until("계획뿐");
+    t.answer("계획> ", "/build");
+    t.until("계획 모드를 끝냈습니다");
+    t.answer("\n> ", "/mcp");
+    t.until("MCP good: 도구 2개");
+    t.answer("\n> ", "고쳐");
+    t.until("⚠ 에이전트가 MCP 도구를 부르려 합니다");
+    t.until("도구: send");
+    t.until("a\\u001b[2K");
+    t.answer("n=거부: ", "a");
+    t.until("· task general 고쳐 줘");
+    t.until("⚠ [하위 에이전트가 요청: general] 에이전트가 새 파일을");
+    t.answer("n=거부: ", "y");
+    t.until("    \u{1b}[32m✓\u{1b}[0m write n.txt");
+    t.until("⚠ [하위 에이전트가 요청: general] 에이전트가 셸 명령을");
+    t.answer("n=거부: ", "n");
+    t.until("✓\u{1b}[0m task general");
+    t.until("끝");
+    t.answer("\n> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    // 하위 에이전트의 글은 화면에 답으로 나오지 않는다.
+    assert!(!r.out.contains("하위의 답") && !r.out.contains(TOKEN) && !r.out.contains(KEY));
+    assert!(pc.work.join("n.txt").exists() && !pc.work.join("p.txt").exists());
+    assert!(!pc.work.join("made").exists());
+    server_gone(&pc);
+    let seen = server.join().unwrap();
+    assert!(seen[8].contains("하위의 답") && !seen[8].contains("touch made"));
+}

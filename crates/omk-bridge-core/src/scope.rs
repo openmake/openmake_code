@@ -9,7 +9,7 @@ use crate::node_error;
 use crate::node_path::{dirname, resolve, within};
 
 /// 거부 문구에 넣는 `rel` 표기 — TS 의 `${rel}` 이라 없으면 `undefined` 다.
-fn rel_text(rel: Option<&str>) -> &str {
+pub(crate) fn rel_text(rel: Option<&str>) -> &str {
     rel.unwrap_or("undefined")
 }
 
@@ -22,7 +22,7 @@ pub fn lexical_resolve(base: &str, rel: Option<&str>) -> Result<String, String> 
     Ok(abs)
 }
 
-fn realpath(p: &str) -> Result<String, String> {
+pub(crate) fn realpath(p: &str) -> Result<String, String> {
     match crate::realpath::native(p) {
         // UTF-8 이 아닌 이름은 APFS 에서 생기지 않는다.
         Ok(real) => Ok(real),

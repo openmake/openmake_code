@@ -192,14 +192,15 @@ impl App {
         self.confirm_seq += 1;
         let id = self.confirm_seq;
         self.confirms.insert(id, reply);
-        self.emit.emit(Event::confirm(
+        let ask = Event::confirm(
             id,
             &req.command,
             req.task_id.as_deref(),
             &req.base,
             folder,
             self.host.sandbox_enabled,
-        ));
+        );
+        self.emit.emit(ask.asking(req.kind));
     }
 
     /// 낸 시점의 모든 루트 합(D-96·D-106-7).
