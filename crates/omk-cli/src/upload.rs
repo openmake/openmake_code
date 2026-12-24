@@ -31,7 +31,8 @@ const BATCHES_MAX: usize = 10;
 const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
-/// 다른 창이 대기열을 만지는 동안 기다리는 횟수와 간격 — 한 번에 몇 ms 면 끝난다.
+/// 잠금을 기다리는 횟수와 간격. 다른 창이 대기열을 만지는 것은 몇 ms 면 끝난다. 쥔 창이 없어도 잠깐 안 잡힐 수 있다 — 이 프로그램이 명령이나 MCP
+/// 서버를 띄우는 사이(fork 와 exec 사이)에는 자식도 잠금 파일을 쥐고 있다.
 const LOCK_TRIES: u32 = 20;
 const LOCK_WAIT: Duration = Duration::from_millis(10);
 
@@ -205,8 +206,13 @@ impl Uploader {
         }
         // 한 창만 올린다 — 잠금은 이 함수가 끝나면 풀린다.
         let sole = lock_file(&dir.join(SEND_LOCK))?;
-        if sole.try_lock().is_err() {
-            return Ok(());
+        let mut tries = 0;
+        while sole.try_lock().is_err() {
+            tries += 1;
+            if tries == LOCK_TRIES {
+                return Ok(());
+            }
+            tokio::time::sleep(LOCK_WAIT).await;
         }
         let mut state = State::load(dir);
         if !state.due(now) {

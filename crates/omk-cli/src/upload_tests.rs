@@ -171,7 +171,7 @@ fn offline_it_keeps_the_queue_and_waits_at_most_a_day() {
         now = next;
     }
     assert_eq!(waits[..3], [MINUTE, 2 * MINUTE, 4 * MINUTE]);
-    assert!(waits.is_sorted() && waits[13] == DAY);
+    assert!(waits.is_sorted() && waits[13] == DAY, "{waits:?}");
     // 시계가 뒤로 가도 영영 기다리지 않는다.
     assert!(State::load(&q.dir).due(NOW - DAY));
 }
@@ -240,4 +240,26 @@ fn an_empty_queue_leaves_nothing_behind_and_a_round_is_limited() {
     run(&uploader(&q, &url), NOW);
     assert_eq!(got.lock().unwrap().len(), BATCHES_MAX);
     assert_eq!(numbers(&q).len(), 1);
+}
+
+/// 다른 창이 올리는 중이면 이번에는 넘긴다. 잠깐 쥐었다 놓은 것이면 기다렸다 올린다.
+#[test]
+fn only_one_window_sends_at_a_time() {
+    let (_t, q) = queue("sole");
+    q.push(&event(NOW, 1)).unwrap();
+    let (url, got) = server(vec![202]);
+    let u = uploader(&q, &url);
+    let other = super::lock_file(&q.dir.join(super::SEND_LOCK)).unwrap();
+    other.lock().unwrap();
+    run(&u, NOW);
+    assert!(got.lock().unwrap().is_empty());
+    assert_eq!(numbers(&q), [1]);
+
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(super::LOCK_WAIT * 3);
+        drop(other);
+    });
+    run(&u, NOW);
+    release.join().unwrap();
+    assert_eq!(*got.lock().unwrap(), [[1]]);
 }
