@@ -5,7 +5,7 @@
 //! 둘 다 지나간다(2026-12-24 실측 — 300만 번에 66번 폴더 밖 내용이 나왔다). 그래서 한 번의 커널 호출로 정해지는 것을 쓴다:
 //!  - macOS: `O_NOFOLLOW_ANY` — 경로 어디에든 심링크가 있으면 커널이 열지 않는다.
 //!  - Linux: `/proc/self/fd/<n>` — 연 파일이 실제로 있는 자리. 연 뒤 `is_opened_at` 으로 견준다.
-//!  - Windows: 둘 다 없어 경로로 다시 확인한다 — 위의 틈이 남는다.
+//!  - Windows: 둘 다 없다. 폴더를 붙잡아 더 바뀌지 않게 한 뒤(`held_dir`) 그 자리의 파일이 연 파일인지 본다.
 
 use std::fs::{File, OpenOptions};
 use std::io::Error;
@@ -74,9 +74,85 @@ pub(crate) fn is_opened_at(file: &File, real: &str) -> bool {
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
         .is_ok_and(|p| p.as_os_str() == real)
 }
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+#[cfg(windows)]
 pub(crate) fn is_opened_at(file: &File, real: &str) -> bool {
+    Places::default().is_opened_at(file, real)
+}
+#[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
+pub(crate) fn is_opened_at(file: &File, real: &str) -> bool {
+    crate::scope::realpath(real).is_ok_and(|again| again == real) && same_file(file, real)
+}
+
+/// `real` 자리의 것(링크면 링크 자체)이 연 파일인가.
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn same_file(file: &File, real: &str) -> bool {
     use crate::file_id::{fstat, lstat};
-    crate::scope::realpath(real).is_ok_and(|again| again == real)
-        && matches!((lstat(real), fstat(file)), (Ok(now), Ok(opened)) if now.id == opened.id)
+    matches!((lstat(real), fstat(file)), (Ok(now), Ok(opened)) if now.id == opened.id)
+}
+
+/// [`is_opened_at`] 을 여러 파일에 — Windows 는 같은 폴더의 파일이 이어지는 동안 붙잡은 폴더를 다시 쓴다.
+#[derive(Default)]
+pub(crate) struct Places {
+    #[cfg(windows)]
+    held: Option<crate::held_dir::Held>,
+}
+
+impl Places {
+    #[cfg(not(windows))]
+    #[allow(clippy::unused_self)]
+    pub(crate) fn is_opened_at(&mut self, file: &File, real: &str) -> bool {
+        is_opened_at(file, real)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_opened_at(&mut self, file: &File, real: &str) -> bool {
+        self.check(file, real, &|| {})
+    }
+
+    /// `hook` 은 붙잡은 뒤 견주기 직전 — 시험이 바꿔치기를 끼운다.
+    #[cfg(windows)]
+    fn check(&mut self, file: &File, real: &str, hook: &dyn Fn()) -> bool {
+        let dir = crate::node_path::dirname(real);
+        if self.held.as_ref().is_none_or(|h| h.path() != dir) {
+            self.held = None;
+            match crate::held_dir::Held::open(&dir) {
+                Ok(h) => self.held = Some(h),
+                Err(_) => return false,
+            }
+        }
+        hook();
+        same_file(file, real)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::Places;
+    use crate::scoped_file::windows_tests::Lab;
+
+    /// 폴더 밖 파일을 연 뒤 폴더가 제자리로 돌아왔다가, 확인하는 사이 다시 바뀌어도 알아낸다.
+    #[test]
+    fn an_outside_file_is_found_even_if_the_folder_flips_while_it_is_checked() {
+        let l = Lab::new();
+        let real = l.at("root\\sub\\a.txt");
+        l.swap_dir();
+        let outside = std::fs::File::open(&real).unwrap();
+        l.restore_dir();
+        assert!(!Places::default().check(&outside, &real, &|| l.swap_dir()));
+        // 막혀서 바뀌지 않았으므로 제 파일은 제자리의 것이다.
+        let inside = std::fs::File::open(&real).unwrap();
+        let mut places = Places::default();
+        assert!(places.check(&inside, &real, &|| l.swap_dir()));
+        assert!(places.check(&inside, &real, &|| {}));
+        assert!(!places.check(&outside, &real, &|| {}));
+        drop((places, inside));
+        l.swap_dir();
+        assert!(!Places::default().is_opened_at(&outside, &real));
+    }
 }

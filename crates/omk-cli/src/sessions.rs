@@ -3,7 +3,7 @@
 //! 파일 내용과 명령 출력이 들어 있어 나만 읽게 둔다(폴더 0700, 파일 0600). 길목에 심볼릭 링크나 남의 것이 있으면 읽지도 쓰지도 않는다.
 //! Windows 에서는 소유자와 권한을 보지 않는다 — 사용자 폴더의 ACL 을 물려받는다.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -13,7 +13,7 @@ use omk_bridge_conn::device_id::{root_device_id, uuid_v4};
 use omk_bridge_core::realpath;
 use time::OffsetDateTime;
 
-use crate::private_file::{self, failed, folder_ok, look};
+use crate::private_file::{self, IN_USE, busy, failed, folder_ok, look, writer};
 
 const DIR_NAME: &str = "sessions";
 const EXT: &str = "jsonl";
@@ -67,7 +67,7 @@ fn private_dir(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 잠근 세션 파일. 버릴 때 직접 푼다 — 닫기만 하면 그 순간 띄우던 자식이 복제한 디스크립터가 잠금을 잠깐 더 쥔다.
+/// 혼자 쓰는 세션 파일. 버릴 때 직접 푼다 — 닫기만 하면 그 순간 띄우던 자식이 복제한 디스크립터가 잠금을 잠깐 더 쥔다.
 struct Locked(File);
 
 impl Drop for Locked {
@@ -77,9 +77,10 @@ impl Drop for Locked {
 }
 
 fn lock(f: File) -> Result<Locked, String> {
+    use std::fs::TryLockError;
     match f.try_lock() {
         Ok(()) => Ok(Locked(f)),
-        Err(TryLockError::WouldBlock) => Err("다른 창에서 쓰는 중인 세션입니다".to_owned()),
+        Err(TryLockError::WouldBlock) => Err(IN_USE.to_owned()),
         Err(TryLockError::Error(e)) => Err(format!("세션 파일을 잠그지 못했습니다: {e}")),
     }
 }
@@ -91,8 +92,13 @@ fn open(p: &Path, append: bool) -> Result<File, String> {
 
 fn read(mut f: &File) -> Result<Vec<u8>, String> {
     let mut all = Vec::new();
-    f.read_to_end(&mut all)
-        .map_err(|e| format!("세션 파일을 읽지 못했습니다: {e}"))?;
+    f.read_to_end(&mut all).map_err(|e| {
+        if busy(&e) {
+            IN_USE.to_owned()
+        } else {
+            format!("세션 파일을 읽지 못했습니다: {e}")
+        }
+    })?;
     Ok(all)
 }
 
@@ -149,9 +155,8 @@ impl Store {
         private_dir(&self.base.join(DIR_NAME))?;
         private_dir(&self.dir)?;
         let path = self.file(id);
-        let mut o = OpenOptions::new();
-        // 읽기도 연다 — Windows 는 덧붙이기 권한만 있는 핸들을 잠그지 못한다(Access is denied).
-        o.read(true).append(true).create_new(true);
+        let mut o = writer();
+        o.create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let f = o
@@ -267,12 +272,20 @@ impl Store {
             return Err(NONE_HERE.to_owned());
         }
         // 링크이거나 남의 것이면 열지 않고 그 이름만 지운다.
-        if look(&path).is_ok()
-            && let Ok(f) = OpenOptions::new().read(true).append(true).open(&path)
-        {
-            drop(lock(f)?);
+        if look(&path).is_ok() {
+            match writer().open(&path) {
+                Ok(f) => drop(lock(f)?),
+                Err(e) if busy(&e) => return Err(IN_USE.to_owned()),
+                Err(_) => {}
+            }
         }
-        fs::remove_file(&path).map_err(|e| failed("지우지 못했습니다", &path, &e))
+        fs::remove_file(&path).map_err(|e| {
+            if busy(&e) {
+                IN_USE.to_owned()
+            } else {
+                failed("지우지 못했습니다", &path, &e)
+            }
+        })
     }
 
     /// 이 폴더의 세션을 모두 지운다 — 지운 수와, 지우지 못한 것(id, 까닭).
@@ -355,6 +368,53 @@ mod tests {
         for bad in ["", "..", "../a", "ZZ", &"/".repeat(36), &"-".repeat(36)] {
             assert!(a.resume(bad).is_err() && a.delete(bad).is_err(), "{bad}");
         }
+    }
+
+    /// 쓰는 중인 세션(이 창의 것도)은 목록에 내용이 보인다. Windows 의 파일 잠금은 남의 읽기까지 막아 "읽지 못함"이었다.
+    #[test]
+    fn a_session_in_use_is_listed_with_its_question() {
+        let t = tmp("in-use");
+        let s = store(&t, "a");
+        let (id, mut j) = s.start().unwrap();
+        j(USER).unwrap();
+        let question = |s: &Store| {
+            let rows = s.list().unwrap();
+            assert_eq!(rows.len(), 1);
+            let l = rows.into_iter().next().unwrap().loaded.unwrap();
+            l.conversation.first_question().map(str::to_owned)
+        };
+        assert_eq!(question(&s).as_deref(), Some("질문"));
+        drop(j);
+        let (_, mut j) = s.resume(&id).unwrap();
+        j(&USER.replace(":0", ":1")).unwrap();
+        assert_eq!(question(&s).as_deref(), Some("질문"));
+        assert!(why(s.resume(&id)).contains("다른 창"));
+        // 읽는 쪽이 있어도 이어 쓴다.
+        let _reading = fs::File::open(s.file(&id)).unwrap();
+        j(&USER.replace(":0", ":2")).unwrap();
+        drop(j);
+        assert!(s.resume(&id).is_ok());
+    }
+
+    /// v0.9.0 은 파일을 잠근다 — 읽을 수는 없지만 까닭을 말하고, 지우거나 이어 하지 않는다.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_locked_by_the_previous_version_says_it_is_in_use() {
+        let t = tmp("locked");
+        let s = store(&t, "a");
+        let id = written(&s);
+        let old = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(s.file(&id))
+            .unwrap();
+        old.lock().unwrap();
+        let rows = s.list().unwrap();
+        assert!(why(rows.into_iter().next().unwrap().loaded).contains("다른 창"));
+        assert!(why(s.resume(&id)).contains("다른 창"));
+        assert!(why(s.delete(&id)).contains("다른 창"));
+        drop(old);
+        assert!(s.resume(&id).is_ok());
     }
 
     #[test]

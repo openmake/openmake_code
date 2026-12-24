@@ -58,6 +58,40 @@ pub(crate) fn folder_ok(p: &Path) -> Result<bool, String> {
     }
 }
 
+pub(crate) const IN_USE: &str = "다른 창에서 쓰는 중인 세션입니다";
+
+/// 덧붙이려고 여는 방식.
+///
+/// Windows 는 쥔 동안 남이 읽기만 하게 연다 — 거기서 파일 잠금(`File::lock`)은 강제라 남의 읽기까지 막고, 그러면 쓰는 중인 세션이
+/// 목록에서 "읽지 못함"이 된다. 둘째로 쓰려는 쪽은 여는 데서 막힌다([`busy`]).
+pub(crate) fn writer() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    // 읽기도 연다 — 이어 할 때 같은 핸들로 읽는다.
+    o.read(true).append(true);
+    #[cfg(windows)]
+    {
+        const FILE_SHARE_READ: u32 = 7;
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, FILE_SHARE_READ);
+    }
+    o
+}
+
+/// 다른 창이 쥐고 있어 난 오류인가. 잠금 위반(33)은 파일을 잠그는 v0.9.0 이 쥔 것이다.
+#[cfg(windows)]
+pub(crate) fn busy(e: &std::io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    matches!(
+        e.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
+}
+
+#[cfg(not(windows))]
+pub(crate) fn busy(_: &std::io::Error) -> bool {
+    false
+}
+
 /// 있는 파일을 연다 — 없으면 `None`.
 pub(crate) fn open(p: &Path, append: bool, max: u64) -> Result<Option<File>, String> {
     let Some(seen) = look(p)? else {
@@ -73,11 +107,18 @@ pub(crate) fn open(p: &Path, append: bool, max: u64) -> Result<Option<File>, Str
             p.display()
         ));
     }
-    let f = OpenOptions::new()
-        .read(true)
-        .append(append)
-        .open(p)
-        .map_err(|e| failed("파일을 열지 못했습니다", p, &e))?;
+    let opened = if append {
+        writer().open(p)
+    } else {
+        File::open(p)
+    };
+    let f = opened.map_err(|e| {
+        if append && busy(&e) {
+            IN_USE.to_owned()
+        } else {
+            failed("파일을 열지 못했습니다", p, &e)
+        }
+    })?;
     // 보는 것과 여는 것 사이에 바뀌었으면 쓰지 않는다.
     match f.metadata() {
         Ok(now) if same(&now, &seen) => Ok(Some(f)),

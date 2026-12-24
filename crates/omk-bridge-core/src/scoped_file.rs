@@ -5,9 +5,12 @@
 //!  - 스코프 안으로 푼 **실경로**를 심링크를 따라가지 않게 연다(`open_real`).
 //!  - 연 파일이 그 실경로의 파일이고, 경로를 다시 풀어 스코프 안에서 찾은 파일과 같을 때만 내용을 돌려주거나 자르고 쓴다.
 //!
-//! 남는 틈 — TS(Node)와 같이 `openat` 을 쓰지 않아(std 에 없다) 중간 폴더를 핸들로 붙잡지 못한다:
-//!  - 읽기: macOS·Linux 는 없다(폴더 밖 파일이 열려도 검증에서 떨어지고 내용은 나가지 않는다). Windows 는 `open_real` 머리말.
-//!  - 쓰기: 기존 파일은 검증 전에 건드리지 않는다. 새 파일은 여는 순간 만들어지므로 macOS 밖에서는 중간 폴더가 바뀌면 폴더 밖에
+//! Windows 는 만들고 지우는 동안 그 자리까지의 폴더를 모두 붙잡는다(`held_dir` — 남는 틈도 거기). 지우는 폴더의 안쪽은 std 의
+//! `remove_dir_all` 이 연 폴더 기준으로 지우고 링크를 따라가지 않는다.
+//!
+//! 남는 틈 — macOS·Linux 는 중간 폴더를 붙잡지 않는다:
+//!  - 읽기: 없다(폴더 밖 파일이 열려도 검증에서 떨어지고 내용은 나가지 않는다).
+//!  - 쓰기: 기존 파일은 검증 전에 건드리지 않는다. 새 파일은 여는 순간 만들어지므로 Linux 에서는 중간 폴더가 바뀌면 폴더 밖에
 //!    **빈 파일**이 생길 수 있다(바로 지운다). 상위 폴더 만들기도 폴더 밖에 빈 폴더를 만들 수 있다.
 //!  - 지우기: 폴더는 재확인과 지우기 사이에 상위 폴더가 바뀌면 다른 폴더가 지워질 수 있다.
 //!
@@ -29,6 +32,8 @@ use crate::scope::{realpath, rel_text, safe_from};
 /// 시험이 바꿔치기를 끼우는 자리 — 제품은 아무 일도 하지 않는다.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
+    /// 없는 상위 폴더를 만들기 직전(Windows 는 하나마다)
+    Mkdir,
     /// 있는 파일을 열기 직전
     Open,
     /// 새 파일을 만들기 직전
@@ -39,6 +44,8 @@ enum Step {
     Resolved,
     /// 지울 대상을 본 뒤, 다시 확인하기 직전
     Found,
+    /// 확인을 모두 마치고 지우기 직전
+    Checked,
 }
 type Hook<'a> = &'a dyn Fn(Step);
 
@@ -56,6 +63,67 @@ fn open_error(e: &std::io::Error, p: &str, rel: Option<&str>) -> String {
     } else {
         node_error::format(e, "open", Some(p))
     }
+}
+
+/// 쥔 동안 그 폴더와 그 위가 바뀌지 않는다. Windows 밖은 붙잡지 않는다(머리말).
+struct Hold {
+    #[cfg(windows)]
+    _held: Option<crate::held_dir::Held>,
+}
+
+#[cfg(not(windows))]
+fn hold(_dir: &str, _rel: Option<&str>) -> Result<Hold, String> {
+    Ok(Hold {})
+}
+
+#[cfg(windows)]
+fn hold(dir: &str, rel: Option<&str>) -> Result<Hold, String> {
+    // 없거나 폴더가 아니면 붙잡을 것이 없다 — 여는 쪽이 그 까닭을 말한다.
+    let held = if std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+        Some(crate::held_dir::Held::open(dir).map_err(|e| held_error(e, rel))?)
+    } else {
+        None
+    };
+    Ok(Hold { _held: held })
+}
+
+#[cfg(windows)]
+fn held_error(e: crate::held_dir::HeldError, rel: Option<&str>) -> String {
+    use crate::held_dir::HeldError;
+    match e {
+        HeldError::Changed => changed(rel),
+        HeldError::Io(e, syscall, p) => node_error::format(&e, syscall, Some(&p)),
+    }
+}
+
+/// 폴더 `dir` 를 (없는 상위까지) 만든다.
+#[cfg(not(windows))]
+fn make_dirs(_: &str, dir: &str, _: Option<&str>, hook: Hook<'_>) -> Result<Hold, String> {
+    hook(Step::Mkdir);
+    mkdir_recursive(dir)?;
+    Ok(Hold {})
+}
+
+/// 폴더 `dir` 를 (없는 상위까지) 만든다 — 있는 폴더를 붙잡고 하나씩 만들며 내려간다. 만든 것은 돌려준 값을 쥔 동안 바뀌지 않는다.
+#[cfg(windows)]
+fn make_dirs(base: &str, dir: &str, rel: Option<&str>, hook: Hook<'_>) -> Result<Hold, String> {
+    let (mut have, mut missing) = (dir.to_owned(), Vec::new());
+    while std::fs::symlink_metadata(&have).is_err() && dirname(&have) != have {
+        missing.push(basename(&have));
+        have = dirname(&have);
+    }
+    if missing.is_empty() || !std::fs::metadata(&have).is_ok_and(|m| m.is_dir()) {
+        // 이미 있거나, 만들 수 없다(그 자리가 파일) — 종전 문구를 낸다.
+        mkdir_recursive(dir)?;
+        return Ok(Hold { _held: None });
+    }
+    let have = real_in_scope(base, &have, rel)?;
+    let mut held = crate::held_dir::Held::open(&have).map_err(|e| held_error(e, rel))?;
+    for name in missing.iter().rev() {
+        hook(Step::Mkdir);
+        held.make_child(name).map_err(|e| held_error(e, rel))?;
+    }
+    Ok(Hold { _held: Some(held) })
 }
 
 /// 스코프 안으로 푼 실경로 — 있는 것은 realpath, 없는 것은 부모의 realpath + 이름(부모도 없으면 `abs` 그대로 — 여는 쪽이 `ENOENT` 를 낸다).
@@ -163,16 +231,19 @@ fn write_with(
 ) -> Result<(), String> {
     let abs = safe_from(base, rel)?;
     assert_git_path_allowed(git, &abs, rel, false)?;
-    if mkdir {
+    let _made = if mkdir {
         let dir = dirname(&abs);
         no_nul(&dir)?;
-        mkdir_recursive(&dir)?;
-    }
+        Some(make_dirs(base, &dir, rel, hook)?)
+    } else {
+        None
+    };
     let real = real_in_scope(base, &abs, rel)?;
     if real != abs {
         assert_git_path_allowed(git, &real, rel, false)?;
     }
     no_nul(&real)?;
+    let _dir = hold(&dirname(&real), rel)?;
     let (mut f, created) = open_for_write(&real, rel, hook)?;
     hook(Step::Opened);
     let opened = match verify_opened(&f, base, &abs, &real, rel, hook) {
@@ -232,10 +303,12 @@ fn delete_with(
     if target != abs {
         assert_git_path_allowed(git, &target, rel, true)?;
     }
+    let _dir = hold(&dirname(&target), rel)?;
+    if meta.is_dir() && real_in_scope(base, &target, rel)? != target {
+        return Err(changed(rel));
+    }
+    hook(Step::Checked);
     let (removed, syscall) = if meta.is_dir() {
-        if real_in_scope(base, &target, rel)? != target {
-            return Err(changed(rel));
-        }
         (std::fs::remove_dir_all(&target), "rmdir")
     } else {
         (unlink(&target), "unlink")
@@ -488,5 +561,171 @@ mod tests {
         l.delete("none/x", NONE).unwrap();
         l.delete("sub", NONE).unwrap();
         assert!(fs::symlink_metadata(l.at("root/sub")).is_err());
+    }
+}
+
+/// 바꿔치기는 junction 으로 한다 — 권한이 필요 없다. 붙잡은 뒤의 바꿔치기는 실패하므로 결과(폴더 밖이 그대로인가)로 본다.
+#[cfg(all(test, windows))]
+pub(crate) mod windows_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{Step, delete_with, read_with, write_with};
+    use crate::git_trust::GitGuard;
+    use std::cell::Cell;
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// `root`(연결 폴더)와 `out`(폴더 밖) — 둘 다 `sub\a.txt` 가 있다.
+    pub(crate) struct Lab {
+        dir: String,
+        pub(crate) root: String,
+        git: GitGuard,
+        /// 바꿔치기가 된 적이 있다.
+        swapped: Cell<bool>,
+    }
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+    impl Lab {
+        pub(crate) fn new() -> Lab {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let raw = std::env::temp_dir().join(format!("omk-held-{}-{n}", std::process::id()));
+            for (d, text) in [("root", "inside"), ("out", "OUTSIDE")] {
+                fs::create_dir_all(raw.join(d).join("sub")).unwrap();
+                fs::write(raw.join(d).join("sub\\a.txt"), text).unwrap();
+            }
+            let dir = crate::realpath::native(raw).unwrap();
+            let root = format!("{dir}\\root");
+            let git = GitGuard {
+                root: root.clone(),
+                dirs: Vec::new(),
+            };
+            Lab {
+                dir,
+                root,
+                git,
+                swapped: Cell::new(false),
+            }
+        }
+        pub(crate) fn at(&self, rel: &str) -> String {
+            format!("{}\\{rel}", self.dir)
+        }
+        fn text(&self, rel: &str) -> String {
+            fs::read_to_string(self.at(rel)).unwrap()
+        }
+        fn count(&self, rel: &str) -> usize {
+            fs::read_dir(self.at(rel)).unwrap().count()
+        }
+        /// 중간 폴더를 폴더 밖을 가리키는 junction 으로. 폴더가 붙잡혀 있으면 아무 일도 없다.
+        pub(crate) fn swap_dir(&self) {
+            if fs::rename(self.at("root\\sub"), self.at("root\\old")).is_err() {
+                return;
+            }
+            let made = std::process::Command::new("cmd.exe")
+                .raw_arg(format!(
+                    "/d /c mklink /J \"{}\" \"{}\"",
+                    self.at("root\\sub"),
+                    self.at("out\\sub")
+                ))
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+            self.swapped.set(true);
+        }
+        pub(crate) fn restore_dir(&self) {
+            fs::remove_dir(self.at("root\\sub")).unwrap();
+            fs::rename(self.at("root\\old"), self.at("root\\sub")).unwrap();
+        }
+        fn write(&self, rel: &str, hook: &dyn Fn(Step)) -> Result<(), String> {
+            write_with(&self.root, Some(rel), b"new", &self.git, true, hook)
+        }
+        fn delete(&self, rel: &str, hook: &dyn Fn(Step)) -> Result<(), String> {
+            delete_with(&self.root, Some(rel), &self.git, hook)
+        }
+    }
+
+    fn at(step: Step, f: impl Fn()) -> impl Fn(Step) {
+        move |s| {
+            if s == step {
+                f();
+            }
+        }
+    }
+
+    #[test]
+    fn folders_are_not_made_outside() {
+        let l = Lab::new();
+        let got = l.write("sub\\n\\e\\w.txt", &at(Step::Mkdir, || l.swap_dir()));
+        assert_eq!(l.count("out\\sub"), 1, "폴더 밖에 폴더가 생겼다: {got:?}");
+        assert_eq!((got, l.swapped.get()), (Ok(()), false));
+        assert_eq!(l.text("root\\sub\\n\\e\\w.txt"), "new");
+    }
+
+    #[test]
+    fn a_new_file_is_not_made_outside() {
+        let l = Lab::new();
+        let got = l.write("sub\\w.txt", &at(Step::Create, || l.swap_dir()));
+        assert_eq!((got, l.swapped.get()), (Ok(()), false));
+        assert_eq!(l.text("root\\sub\\w.txt"), "new");
+        assert_eq!(l.count("out\\sub"), 1);
+    }
+
+    #[test]
+    fn an_outside_folder_is_not_deleted() {
+        let l = Lab::new();
+        for d in ["root", "out"] {
+            fs::create_dir(l.at(&format!("{d}\\sub\\d"))).unwrap();
+            fs::write(l.at(&format!("{d}\\sub\\d\\keep")), "k").unwrap();
+        }
+        let got = l.delete("sub\\d", &at(Step::Checked, || l.swap_dir()));
+        assert!(
+            fs::exists(l.at("out\\sub\\d\\keep")).unwrap(),
+            "폴더 밖을 지웠다"
+        );
+        assert_eq!((got, l.swapped.get()), (Ok(()), false));
+        assert!(!fs::exists(l.at("root\\sub\\d")).unwrap());
+        let got = l.delete("sub\\a.txt", &at(Step::Checked, || l.swap_dir()));
+        assert_eq!((got, l.count("out\\sub")), (Ok(()), 2));
+    }
+
+    /// 붙잡기 전에 바뀐 것은 거절한다.
+    #[test]
+    fn a_folder_swapped_before_it_is_held_is_refused() {
+        for step in [Step::Open, Step::Found] {
+            let l = Lab::new();
+            let swap = at(step, || l.swap_dir());
+            let got = if step == Step::Open {
+                read_with(&l.root, Some("sub\\a.txt"), &swap).map(|_| ())
+            } else {
+                l.delete("sub\\a.txt", &swap)
+            };
+            assert!(got.is_err() && l.swapped.get(), "{got:?}");
+            assert_eq!(l.text("out\\sub\\a.txt"), "OUTSIDE");
+        }
+    }
+
+    /// 읽기 전용 파일(git 의 객체)과 링크가 든 폴더도 지운다. 링크 너머는 그대로다.
+    #[test]
+    fn unswapped_paths_work_as_before() {
+        let l = Lab::new();
+        l.write("n\\e\\w.txt", &|_| {}).unwrap();
+        let file = l.at("root\\n\\e\\w.txt");
+        let mut p = fs::metadata(&file).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&file, p).unwrap();
+        l.swap_dir();
+        fs::rename(l.at("root\\sub"), l.at("root\\n\\link")).unwrap();
+        l.delete("n", &|_| {}).unwrap();
+        assert!(!fs::exists(l.at("root\\n")).unwrap());
+        assert_eq!(l.text("out\\sub\\a.txt"), "OUTSIDE");
+        l.delete("none\\x", &|_| {}).unwrap();
+        l.write("old\\a.txt", &|_| {}).unwrap();
+        assert_eq!(l.text("root\\old\\a.txt"), "new");
+        let err = l.write("old\\a.txt\\x", &|_| {}).unwrap_err();
+        assert!(err.starts_with("EEXIST: "), "{err}");
     }
 }
