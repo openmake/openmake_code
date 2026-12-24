@@ -232,7 +232,9 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
 - **다른 앱을 거쳐 나가지 못한다.** macOS 에서 `open`(앱·주소 열기)·다른 앱에 보내는 AppleScript·`defaults write` 는 막힌다. 브라우저는 직접 연다.
 - **격리가 없는 기기** — Windows, bwrap 을 쓸 수 없는 Linux, `OMK_BRIDGE_SANDBOX=0` 에서는 허용한 명령이 사용자의 권한 그대로 돈다. 로그인 토큰·대화 기록·SSH 키도 읽을 수 있다.
   확인 창이 제목 아래에 `격리 없이 실행됩니다` 라고 알린다. Linux 는 연결할 때 `bwrap` 을 실제로 띄워 보고 되면 쓴다. 설치했는데도 경고가 보이면 배포판이 일반
-  사용자의 네임스페이스를 막은 것이다(`sysctl kernel.apparmor_restrict_unprivileged_userns` 가 1 이면 bwrap 용 AppArmor 프로파일이 필요하다). `/tmp` 는 폴더마다 따로 보인다.
+  사용자의 네임스페이스를 막은 것이다(`sysctl kernel.apparmor_restrict_unprivileged_userns` 가 1 이면 bwrap 용 AppArmor 프로파일이 필요하다). Ubuntu 24.04 는
+  `sudo apt install bubblewrap apparmor-profiles` 뒤에 `sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/` 와
+  `sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict` 를 한 번 한다. `/tmp` 는 폴더마다 따로 보인다.
 - **남는 위험** — 샌드박스 **밖에서 이미 돌고 있는** 서버에 유닉스 소켓으로 붙을 수 있으면 그 서버를 거쳐 나갈 수 있다: macOS 에서 띄워 둔 tmux 와 docker(Linux 의 bwrap 은
   `/run`·`/tmp` 의 소켓을 가린다). 네트워크는 막지 않는다. 홈 폴더 전체를 연결하면 공용 캐시와 셸 설정도 연결한 폴더라 쓸 수 있다.
 

@@ -238,7 +238,10 @@ CI=true cargo test --locked   # CI=true: 실제 Chrome 을 띄우는 시험을 �
 cargo deny check advisories licenses   # cargo-deny 필요(CI 는 버전 고정 설치)
 ```
 
-툴체인은 `rust-toolchain.toml` 로 고정한다. CI 는 `.github/workflows/ci.yml`(macOS) 이다.
+툴체인은 `rust-toolchain.toml` 로 고정한다. CI 는 `.github/workflows/ci.yml`(macOS·Windows·Linux) 이다.
+
+Linux 의 bubblewrap 가둠은 `crates/omk-bridge-core/tests/linux_sandbox.rs` 가 실제 커널에서 본다. bwrap 이 돌지 않는 PC 에서는 `SKIP(bwrap)` 을 찍고
+지나가므로, 꼭 돌아야 하는 곳에서는 `OMK_TEST_BWRAP=on` 을 준다(돌지 않으면 실패). `off` 는 반대로 bwrap 없는 PC 의 동작을 본다.
 
 ## 적합성 fixture
 

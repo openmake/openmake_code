@@ -9,19 +9,25 @@ mod support;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
-use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
-use omk_bridge_core::exec::{ConfirmAnswer, ExecHost};
 use omk_bridge_core::exec_path::resolve_exec_path;
-use omk_bridge_core::msg::BridgeMsg;
 use omk_bridge_core::platform::Platform;
-use omk_bridge_core::sandbox::sandbox_profile;
 use omk_bridge_core::tool_env::ToolSandbox;
-use serde_json::json;
-use support::{TmpDir, runtime};
+use support::runtime;
+// 도구 프로파일(`sandbox-exec`)을 실제로 거치는 시험들의 것.
+#[cfg(target_os = "macos")]
+use {
+    omk_bridge_core::constants::EXEC_TIMEOUT_MS,
+    omk_bridge_core::core::{BridgeCore, BridgeCoreOptions},
+    omk_bridge_core::exec::{ConfirmAnswer, ExecHost},
+    omk_bridge_core::msg::BridgeMsg,
+    omk_bridge_core::sandbox::sandbox_profile,
+    serde_json::json,
+    support::TmpDir,
+};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(target_os = "macos")]
 fn tmp() -> TmpDir {
     let t = TmpDir::new();
     for d in ["home", "zdot", "root"] {
@@ -113,6 +119,7 @@ impl Work {
         std::fs::metadata(p).is_ok()
     }
 
+    #[cfg(target_os = "macos")]
     fn tool_profile(&self) -> ToolSandbox {
         let p = sandbox_profile(&self.join("root"), None, &[], &self.join("home"), true);
         ToolSandbox::Profile(p.unwrap())

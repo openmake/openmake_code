@@ -362,7 +362,11 @@ fn a_running_command_does_not_hold_the_next_question() {
     let done = AtomicUsize::new(0);
     let (got, before_done) = runtime().block_on(async {
         let run = async {
-            let m = exec(Some(TASK));
+            let mut m = exec(Some(TASK));
+            // 1ms 마다 보는 아래 눈이 놓치지 않을 만큼은 돈다 — Linux 에서는 `echo` 하나가 1ms 안에 끝난다.
+            if cfg!(unix) {
+                m.command = Some("sleep 0.3; echo x> ran.txt".to_owned());
+            }
             let got = f.ask(&m, ConfirmAnswer::Yes, async |_| {}).await;
             done.store(1, Ordering::SeqCst);
             got

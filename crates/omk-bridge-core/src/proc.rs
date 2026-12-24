@@ -6,7 +6,7 @@
 //! 프로세스 그룹(unix): 자식은 자기 그룹의 우두머리로 뜬다(`process_group(0)`, 그룹 번호 = 자식 pid). 코어가 끊을 때
 //! 직접 자식을 아직 거두지 않았으면(`child.id()` 가 `Some`) 그 그룹 전체에 `/bin/kill` 로 SIGKILL 을 보낸다 — 손자도
 //! 끝난다. 이미 거뒀으면(명령이 끝났고 뒤에 일부러 남긴 프로세스만 있다) 아무것도 끝내지 않는다(거둔 pid 는 다시 쓰일
-//! 수 있다). TS 는 직접 자식만 끝낸다(설계 2026-11-15 D-2).
+//! 수 있다). TS 는 직접 자식만 끝낸다(설계 2026-11-15 D-2). Linux 의 bwrap 안은 다른 그룹이라 그 그룹도 함께 끝낸다([`inside_bwrap`]).
 //! Windows: 프로세스 그룹이 없다 — 같은 때(직접 자식을 아직 거두지 않았을 때) `%SystemRoot%\System32\taskkill.exe /T /F /PID`
 //! 로 자식과 그 자손 트리를 끝낸다(`unsafe`(Job Object)도 새 크레이트도 쓰지 않는다). 자식이 이미 끝나 부모를 잃은 손자는
 //! 트리에서 찾지 못한다 — Unix 의 그룹 kill 과 달리 잡히지 않는다.
@@ -332,8 +332,28 @@ fn push_args(cmd: &mut tokio::process::Command, args: &[String], _verbatim: bool
 #[cfg(not(windows))]
 fn kill_command(pgid: u32) -> std::process::Command {
     let mut cmd = std::process::Command::new(KILL_BIN);
-    cmd.args(["-KILL", "--", &format!("-{pgid}")]).env_clear();
+    cmd.args(["-KILL", "--", &format!("-{pgid}")])
+        .args(inside_bwrap(pgid).iter().map(|g| format!("-{g}")))
+        .env_clear();
     quiet(cmd)
+}
+
+/// `pid` 가 bwrap 이면 안에서 도는 그룹 — `--new-session` 이 안의 셸을 새 세션·새 그룹으로 옮겨 바깥 그룹의 신호가 닿지 않는다. bwrap 만 끝내면
+/// 셸은 따라 끝나지만 셸이 띄운 것(`npm test` 의 node)은 계속 돈다. 그 그룹 번호는 bwrap 의 자식 pid 다(pid 네임스페이스를 나누지 않는다).
+#[cfg(target_os = "linux")]
+fn inside_bwrap(pid: u32) -> Vec<u32> {
+    let read = |f: String| std::fs::read_to_string(f).unwrap_or_default();
+    if read(format!("/proc/{pid}/comm")).trim_end() != "bwrap" {
+        return Vec::new();
+    }
+    read(format!("/proc/{pid}/task/{pid}/children"))
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+#[cfg(not(any(target_os = "linux", windows)))]
+fn inside_bwrap(_: u32) -> Vec<u32> {
+    Vec::new()
 }
 
 /// 자식 `pid` 와 그 자손 트리를 강제로 끝내는 명령(`taskkill /T /F`). 환경은 `SystemRoot` 하나만 남긴다.
