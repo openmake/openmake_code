@@ -1071,8 +1071,9 @@ done
         });
     }
 
-    /// 가둔 서버가 실제로 무엇을 쓰고 읽는지(`sandbox-exec`).
-    #[cfg(target_os = "macos")]
+    /// 가둔 서버가 실제로 무엇을 쓰고 읽는지(macOS `sandbox-exec`, Linux bwrap). bwrap 이 돌지 않는 PC 에서는 `SKIP(bwrap)` 을 찍고 지나간다 —
+    /// `OMK_TEST_BWRAP=on` 이면 실패한다.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     mod isolated {
         use super::*;
         use crate::process::Isolation;
@@ -1088,8 +1089,17 @@ done
         }
         impl Lab {
             fn new(name: &str) -> Lab {
-                let raw =
-                    std::env::temp_dir().join(format!("omk-mcp-sb-{name}-{}", std::process::id()));
+                // Linux 의 샌드박스는 `/tmp` 를 통째로 가린다 — 거기 두면 무엇이 막았는지 알 수 없다.
+                let base = if cfg!(target_os = "linux") {
+                    std::env::current_exe()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .to_owned()
+                } else {
+                    std::env::temp_dir()
+                };
+                let raw = base.join(format!("omk-mcp-sb-{name}-{}", std::process::id()));
                 for d in [
                     "work/.git/hooks",
                     "home/.openmake",
@@ -1115,18 +1125,29 @@ done
             fn at(&self, rel: &str) -> String {
                 format!("{}/{rel}", self.0)
             }
-            async fn launch(&self) -> LaunchContext {
+            async fn launch(&self) -> Option<LaunchContext> {
+                let platform = if cfg!(target_os = "linux") {
+                    Platform::Linux
+                } else {
+                    Platform::Darwin
+                };
                 let sandbox = ServerSandbox::detect(
                     &self.at("work"),
                     &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
-                    Platform::Darwin,
+                    platform,
                     &self.at("home"),
                     &self.at("home/.openmake"),
                     10_000,
                 )
                 .await
                 .unwrap();
-                launch().with_isolation(Isolation::On(sandbox))
+                let Some(sandbox) = sandbox else {
+                    let must = std::env::var("OMK_TEST_BWRAP").is_ok_and(|v| v == "on");
+                    assert!(cfg!(target_os = "linux") && !must, "가두지 못한다");
+                    println!("SKIP(bwrap): 이 PC 에서 bwrap 이 돌지 않는다");
+                    return None;
+                };
+                Some(launch().with_isolation(Isolation::On(sandbox)))
             }
             /// 부르면 `$WRITE` 의 폴더마다 파일을 만들어 보고 `$READ` 의 파일을 읽어 본다.
             fn server(&self, more: Value) -> ServerConfig {
@@ -1170,7 +1191,9 @@ for p in $READ; do if cat "$p" >/dev/null 2>&1; then echo "r $p"; fi; done"#;
         fn a_server_writes_and_reads_only_where_it_may() {
             run(false, async {
                 let l = Lab::new("reach");
-                let launch = l.launch().await;
+                let Some(launch) = l.launch().await else {
+                    return;
+                };
                 let s = l.server(json!({}));
                 assert_eq!(launch.isolates(&s), Some(true));
                 let dir = l.at("home/.openmake/mcp/sh");
@@ -1234,7 +1257,9 @@ for p in $READ; do if cat "$p" >/dev/null 2>&1; then echo "r $p"; fi; done"#;
                     None
                 );
 
-                let on = l.launch().await;
+                let Some(on) = l.launch().await else {
+                    return;
+                };
                 let s = l.server(json!({"allow_paths": [l.at("none")]}));
                 assert!(
                     matches!(fail(&on, &s).await, Some(McpError::Sandbox(w)) if w.contains("없습니다"))
@@ -1244,6 +1269,46 @@ for p in $READ; do if cat "$p" >/dev/null 2>&1; then echo "r $p"; fi; done"#;
                     fail(&on, &s).await,
                     Some(McpError::Spawn(std::io::ErrorKind::NotFound))
                 );
+            });
+        }
+
+        /// 인자가 정확히 `arg` 인 프로세스가 있는가 — 서버 안의 pid 는 네임스페이스 안의 번호라 밖에서 쓸 수 없다.
+        #[cfg(target_os = "linux")]
+        fn running(arg: &str) -> bool {
+            let all = fs::read_dir("/proc").unwrap().flatten();
+            let mut lines = all.filter_map(|d| fs::read(d.path().join("cmdline")).ok());
+            lines.any(|l| l.split(|b| *b == 0).any(|a| a == arg.as_bytes()))
+        }
+
+        /// 서버가 띄운 것은 자기 세션을 새로 만든 것까지 bwrap 과 함께 끝난다 — 닫을 때도, 닫지 못하고 버릴 때(bwrap 에 SIGKILL)도.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn everything_inside_ends_with_the_server() {
+            run(false, async {
+                let l = Lab::new("ends");
+                let Some(launch) = l.launch().await else {
+                    return;
+                };
+                for close in [true, false] {
+                    let mark = format!("301.{}{}", std::process::id(), u8::from(close));
+                    let script =
+                        format!("setsid sleep {mark} >/dev/null 2>&1 </dev/null &\n{SERVER}");
+                    let s = l.server(json!({"command": ["sh", "-c", script]}));
+                    let c = connect(&s, &launch, Limits::default()).await.unwrap();
+                    only_tool(&c).await;
+                    assert!(running(&mark));
+                    if close {
+                        c.close().await;
+                    } else {
+                        drop(c);
+                    }
+                    let mut left = 150;
+                    while running(&mark) && left > 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        left -= 1;
+                    }
+                    assert!(!running(&mark), "close={close}");
+                }
             });
         }
     }

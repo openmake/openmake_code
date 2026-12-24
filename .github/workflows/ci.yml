@@ -244,3 +244,5 @@ jobs:
         run: |
           sudo apt-get remove -y -qq bubblewrap
           OMK_TEST_BWRAP=off cargo test --locked -p omk-bridge-core --test linux_sandbox without_bwrap
+          # MCP 서버도 가두지 않고 띄우며 상태 줄에 `격리 없음` 이라고 알린다.
+          OMK_TEST_BWRAP=off cargo test --locked -p omk-cli --test agent_config the_users_settings_apply

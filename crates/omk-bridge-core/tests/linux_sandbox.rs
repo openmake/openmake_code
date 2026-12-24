@@ -22,6 +22,7 @@ use omk_bridge_core::git_trust::GitPaths;
 use omk_bridge_core::linux_sandbox::{self, LinuxSandboxSpec};
 use omk_bridge_core::msg::BridgeMsg;
 use omk_bridge_core::platform::Platform;
+use omk_bridge_core::server_sandbox::ServerSandbox;
 use serde_json::{Value, json};
 use support::runtime;
 
@@ -154,7 +155,9 @@ impl Bridge {
 
 /// 이 PC 에서 bwrap 이 도는가 — `OMK_TEST_BWRAP` 과 어긋나면 실패한다.
 fn works(b: &Bridge) -> bool {
-    let works = b.core.uses_bwrap();
+    as_pinned(b.core.uses_bwrap())
+}
+fn as_pinned(works: bool) -> bool {
     match std::env::var("OMK_TEST_BWRAP").as_deref() {
         Ok("on") => assert!(works, "OMK_TEST_BWRAP=on 인데 bwrap 으로 가두지 못한다"),
         Ok("off") => assert!(!works, "OMK_TEST_BWRAP=off 인데 bwrap 으로 가둔다"),
@@ -459,4 +462,30 @@ fn without_bwrap_the_command_runs_and_the_question_says_so() {
         (&json!(0), &json!("ran\nbody"))
     );
     assert_eq!(*b.asked.lock().unwrap(), [false]);
+}
+
+/// 서버들의 폴더(`~/.openmake/mcp`)는 가둘 때만 쓴다 — bwrap 이 돌지 않는 PC 에서 그것을 못 만든다고 MCP 서버를 거절하면 안 된다. bwrap 이 돌면
+/// 가두지 않은 채 띄우지 않고 거절한다.
+#[test]
+fn without_bwrap_a_folder_that_cannot_be_made_does_not_stop_the_servers() {
+    let home = Home::new();
+    let detect = || {
+        runtime().block_on(ServerSandbox::detect(
+            &home.root(),
+            &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            Platform::Linux,
+            &home.0,
+            &home.at(".openmake"),
+            15_000,
+        ))
+    };
+    let works = as_pinned(detect().unwrap().is_some());
+    let servers = home.at(".openmake/mcp");
+    let _ = std::fs::remove_dir(&servers);
+    std::os::unix::fs::symlink(home.root(), &servers).unwrap();
+    match detect() {
+        Ok(None) => assert!(!works, "bwrap 이 도는데 가두지 않고 띄운다"),
+        Err(e) => assert!(works && e.contains("링크"), "{e}"),
+        Ok(Some(_)) => panic!("링크를 전용 폴더로 받았다"),
+    }
 }

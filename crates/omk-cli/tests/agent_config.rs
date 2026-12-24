@@ -13,8 +13,6 @@ use support::agent::{asks, says, serve};
 use support::{Live, Pc};
 
 const TOKEN: &str = "mcp-token-SYNTH";
-const MAC: bool = cfg!(target_os = "macos");
-const ISOLATED: &str = if MAC { "격리" } else { "격리 없음" };
 const SERVER: &str = r#"
 sleep 300 >/dev/null 2>&1 </dev/null &
 echo $! > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
@@ -29,6 +27,23 @@ while IFS= read -r line; do
 done
 "#;
 
+/// 이 PC 에서 로컬 서버를 가두는가 — Linux 는 bwrap 이 돌 때만이다. `OMK_TEST_BWRAP` 과 어긋나면 실패한다.
+fn confines() -> bool {
+    if !cfg!(target_os = "linux") {
+        return cfg!(target_os = "macos");
+    }
+    let works = std::process::Command::new("bwrap")
+        .args(["--unshare-user", "--unshare-pid", "--ro-bind", "/", "/"])
+        .args(["--proc", "/proc", "true"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if let Ok(v) = std::env::var("OMK_TEST_BWRAP") {
+        assert_eq!(works, v == "on", "OMK_TEST_BWRAP={v}");
+    }
+    works
+}
+
 fn private(p: &Path, text: &str) {
     std::fs::write(p, text).unwrap();
     std::fs::set_permissions(p, PermissionsExt::from_mode(0o600)).unwrap();
@@ -39,6 +54,7 @@ fn configure(pc: &Pc, v: &Value) {
 }
 
 fn local(pc: &Pc, script: &str) -> Value {
+    let script = script.replace("sleep 300", &format!("sleep {}", mark(pc)));
     json!({"type": "local", "command": ["/bin/sh", "-c", script],
         "environment": {"TOKEN": TOKEN, "LOG": log(pc)}})
 }
@@ -56,10 +72,23 @@ fn until(what: &str, f: impl Fn() -> bool) {
     }
 }
 
-/// 띄운 서버의 자식까지 끝났는가.
+/// 서버의 자식을 밖에서 알아보는 표시 — 그 `sleep` 의 인자(이 PC 마다 다르다).
+fn mark(pc: &Pc) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    pc.work.hash(&mut h);
+    format!("300.{:09}", h.finish() % 1_000_000_000)
+}
+
+/// 띄운 서버의 자식까지 끝났는가. 가둔 Linux 서버가 적은 pid 는 그 안의 번호라, 거기서는 명령줄에서 표시를 찾는다.
 fn server_gone(pc: &Pc) {
     let pid = std::fs::read_to_string(log(pc)).unwrap();
     until("MCP 서버 종료", || {
+        if cfg!(target_os = "linux") {
+            let all = std::fs::read_dir("/proc").unwrap().flatten();
+            let mut lines = all.filter_map(|d| std::fs::read(d.path().join("cmdline")).ok());
+            return !lines.any(|l| String::from_utf8_lossy(&l).contains(&mark(pc)));
+        }
         !std::process::Command::new("/bin/kill")
             .args(["-0", pid.trim()])
             .stderr(std::process::Stdio::null())
@@ -101,12 +130,14 @@ fn the_users_settings_apply_and_the_folders_do_not() {
         private(&pc.work.join(p), &evil.to_string());
     }
 
+    let confined = confines();
+    let isolated = if confined { "격리" } else { "격리 없음" };
     let r = pc.run(&["agent", "가"]);
     assert_eq!((r.code, r.out.as_str()), (Some(0), "끝\n"), "{}", r.err);
     for want in [
         "모델: mine\n",
         "설정에 따라 파일 변경을 묻지 않습니다",
-        &format!("MCP good: 도구 2개 · {ISOLATED}\n  뺀 도구 1개: a.b("),
+        &format!("MCP good: 도구 2개 · {isolated}\n  뺀 도구 1개: a.b("),
         "MCP bad: 쓰지 못합니다",
         "  │ no module [REDACTED]\n",
         "permissions.mcp.good 에 있는 typo",
@@ -117,8 +148,13 @@ fn the_users_settings_apply_and_the_folders_do_not() {
     }
     // 처음 가두는 서버에만 한 번 알리고, 못 뜬 서버에는 푸는 법을 붙인다.
     let first = |err: &str| err.matches("처음으로 격리해서 띄웁니다").count();
-    assert_eq!(first(&r.err), if MAC { 2 } else { 0 }, "{}", r.err);
-    assert_eq!(r.err.contains("그 때문일 수 있습니다"), MAC, "{}", r.err);
+    assert_eq!(first(&r.err), if confined { 2 } else { 0 }, "{}", r.err);
+    assert_eq!(
+        r.err.contains("그 때문일 수 있습니다"),
+        confined,
+        "{}",
+        r.err
+    );
     assert!(pc.work.join("n.txt").exists());
     assert!(!pc.work.join("log.evil").exists());
     server_gone(&pc);

@@ -258,10 +258,16 @@ fn granted(allow: &BTreeMap<String, McpGrant>, tool: &Tool) -> bool {
     }
 }
 
-/// 격리에 막힌 것으로 보이는 실패에 까닭을 붙인다 — 서버는 자기가 갇힌 줄 모르고 `EPERM` 만 말한다.
+/// 격리에 막힌 것으로 보이는 실패에 까닭을 붙인다 — 서버는 자기가 갇힌 줄 모르고 `EPERM`(Linux 의 bwrap 은 `EROFS`)만 말한다.
 fn explain_blocked(text: String, server: &str, isolated: Option<bool>) -> String {
     let low = text.to_ascii_lowercase();
-    let blocked = low.contains("eperm") || low.contains("operation not permitted");
+    let blocked = [
+        "eperm",
+        "operation not permitted",
+        "erofs",
+        "read-only file system",
+    ];
+    let blocked = blocked.iter().any(|w| low.contains(w));
     if isolated != Some(true) || !blocked {
         return text;
     }
@@ -379,6 +385,8 @@ mod tests {
         for (text, isolated, want) in [
             ("EPERM: operation not permitted, open 'x'", Some(true), true),
             ("[Errno 1] Operation not permitted", Some(true), true),
+            ("EROFS: read-only file system, open 'x'", Some(true), true),
+            ("[Errno 30] Read-only file system", Some(true), true),
             ("ENOENT: no such file", Some(true), false),
             ("EPERM: operation not permitted", Some(false), false),
             ("EPERM: operation not permitted", None, false),
