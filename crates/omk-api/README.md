@@ -19,6 +19,10 @@ macOS 제품 범위의 내부 크레이트이며 portable SDK 가 아니다(omk-
 
 나머지 관리·파일·취소·steer·fork 기능은 넣지 않는다. 공유는 preview → 사람 확인 → publish 순서를 소비자가 지킨다.
 
+`rsi` 모듈은 RSI 계약의 **초안 v0.1** 형식이다. 서버의 OpenAPI 에 아직 없어 손으로 옮겼고 계약 대조를 받지 않는다 — `contracts/openapi.v1.json` 에 들어오면 거기에 맞춘다.
+`ApiClient::send_evidence`(POST `/api/rsi/evidence`)는 100개까지 한 번 보내고 다시 보내지 않는다. 물러나는 간격은 소비자(`omk-cli` 의 `backoff.rs`)가 정한다.
+`ApiClient::guidance`(GET `/api/rsi/guidance`)는 가진 `revision` 을 `If-None-Match` 로 보내고, 304 면 `None` 이다. 모르는 종류의 항목은 뺀다.
+
 ## 비동기 소비
 
 - `ApiClient::new(server_url, ApiKey, RequestLimits)` — 런타임을 소유하지 않는다. 호출자의 Tokio 런타임에서 await 한다

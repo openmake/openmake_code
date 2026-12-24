@@ -9,7 +9,7 @@ use url::Url;
 use crate::decode::decode;
 use crate::endpoints::{Operation, Prepared, build_url, parse_base};
 use crate::error::ApiError;
-use crate::http::{Outgoing, RequestLimits, Transport};
+use crate::http::{Outgoing, RawResponse, RequestLimits, Transport};
 use crate::secret::ApiKey;
 use crate::submission::CreateSubmission;
 use crate::types::{
@@ -44,10 +44,7 @@ impl ApiClient {
 
     pub(crate) async fn call<T: DeserializeOwned>(&self, p: Prepared) -> Result<T, ApiError> {
         let url = build_url(&self.base, &p)?;
-        let mut headers = vec![(
-            HeaderName::from_static(API_KEY_HEADER),
-            self.key.header_value(),
-        )];
+        let mut headers = Vec::new();
         if let Some(k) = &p.idempotency_key {
             let v = HeaderValue::from_str(k)
                 .map_err(|_| ApiError::InvalidInput("제출 키가 올바르지 않습니다"))?;
@@ -60,16 +57,35 @@ impl ApiClient {
             ),
             None => None,
         };
-        let res = self
-            .transport
+        decode(
+            &self
+                .send(p.op.method().as_str(), &url, headers, json_body)
+                .await?,
+        )
+    }
+
+    pub(crate) fn base(&self) -> &Url {
+        &self.base
+    }
+
+    /// 키를 붙여 보낸다.
+    pub(crate) async fn send(
+        &self,
+        method: &'static str,
+        url: &Url,
+        mut headers: Vec<(HeaderName, HeaderValue)>,
+        json_body: Option<Vec<u8>>,
+    ) -> Result<RawResponse, ApiError> {
+        let key = HeaderName::from_static(API_KEY_HEADER);
+        headers.insert(0, (key, self.key.header_value()));
+        self.transport
             .send(Outgoing {
-                method: p.op.method().as_str(),
-                url: &url,
+                method,
+                url,
                 headers,
                 json_body,
             })
-            .await?;
-        decode(&res)
+            .await
     }
 
     /// 작업 생성 — 실행하지 않는다(execute 는 소비자가 deduplicated·status 를 보고 부른다).

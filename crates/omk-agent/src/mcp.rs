@@ -14,7 +14,7 @@ use omk_mcp::{Client, LaunchContext, Limits, McpConfig, McpError, ServerConfig, 
 use serde_json::{Map, Value, json};
 
 use crate::spec::not_run;
-use crate::tools::ToolResult;
+use crate::tools::{Cause, Failed, ToolResult};
 
 /// 사용자에게 보일 호출 하나. 글은 모두 믿지 않는 입력이다.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,13 +317,14 @@ impl McpTools {
         self.always.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn approve(&self, tool: &Tool, args: &Map<String, Value>) -> Result<(), String> {
+    async fn approve(&self, tool: &Tool, args: &Map<String, Value>) -> Result<(), Failed> {
         if granted(&self.policy.allow, tool) || self.always().contains(tool.qualified_name()) {
             return Ok(());
         }
-        let ask = self.policy.ask.as_ref().map_err(Clone::clone)?;
+        let denied = |why: &str| Failed::new(Cause::Denied, why);
+        let ask = self.policy.ask.as_ref().map_err(|why| denied(why))?;
         let arguments =
-            serde_json::to_string_pretty(args).map_err(|_| "인자를 보일 수 없습니다".to_owned())?;
+            serde_json::to_string_pretty(args).map_err(|_| "인자를 보일 수 없습니다")?;
         let call = McpCall {
             server: tool.server().to_owned(),
             tool: tool.name().to_owned(),
@@ -336,18 +337,18 @@ impl McpTools {
                 self.always().insert(tool.qualified_name().to_owned());
                 Ok(())
             }
-            McpAnswer::No => Err("사용자가 이 MCP 도구 호출을 거절했습니다".to_owned()),
+            McpAnswer::No => Err(denied("사용자가 이 MCP 도구 호출을 거절했습니다")),
         }
     }
 
     /// `name` 은 [`McpTools::has`] 가 참인 것.
-    pub(crate) async fn call(&self, name: &str, given: &str) -> Result<ToolResult, String> {
+    pub(crate) async fn call(&self, name: &str, given: &str) -> Result<ToolResult, Failed> {
         let (up, tool) = self
             .servers
             .tools()
             .find(|(_, t)| t.qualified_name() == name)
             .ok_or("쓸 수 없는 도구입니다")?;
-        let args = arguments(tool, given)?;
+        let args = arguments(tool, given).map_err(|e| Failed::new(Cause::BadCall, e))?;
         self.approve(tool, &args).await?;
         let client = up
             .client
@@ -364,9 +365,16 @@ impl McpTools {
             let isolated = self.servers.isolated(tool.server());
             explain_blocked(text, tool.server(), isolated)
         };
-        let r = done.map_err(|e| explain(e.to_string()))?;
+        let r = done.map_err(|e| {
+            let cause = match e {
+                McpError::Timeout => Cause::TimedOut,
+                _ => Cause::Other,
+            };
+            Failed::new(cause, explain(e.to_string()))
+        })?;
         Ok(ToolResult {
             ok: !r.is_error,
+            cause: r.is_error.then_some(Cause::Other),
             text: match r.text {
                 t if t.is_empty() => "(빈 결과)".to_owned(),
                 t if r.is_error => explain(t),

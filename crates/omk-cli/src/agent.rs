@@ -5,15 +5,17 @@
 //! 같은 값(`omk-bridge-host` 의 `Host`)으로 만들고 브라우저만 뺀다.
 
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use omk_agent::{
-    Access, AgentError, AgentOptions, Asker, ChangePolicy, ChatClient, Conversation, McpGrant,
-    McpPolicy, McpServers, McpState, McpStatus, Model, Tools, external_provider, find_model,
-    instructions, overhead, run,
+    Access, AgentError, AgentOptions, Asker, ChangePolicy, ChatClient, Conversation, Event,
+    Evidence, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Tools,
+    external_provider, find_model, instructions, overhead, run,
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, RequestLimits};
+use omk_bridge_conn::device_id::uuid_v4;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
 use omk_bridge_host::host::{Host, env_snapshot};
@@ -22,13 +24,16 @@ use omk_mcp::{Isolation, LaunchContext, ServerKind};
 
 use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
+use crate::config::Config;
 use crate::context::{self, Context, Stop, fail};
 use crate::front::Front;
+use crate::guidance::Advisor;
 use crate::run::interrupted;
 use crate::screen::{Progress, Screen};
 use crate::sessions::Store;
 use crate::tty::{self, Tty};
-use crate::{confirm, out, repl, text, tui};
+use crate::upload::Uploader;
+use crate::{confirm, evidence, out, repl, text, tui};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -118,6 +123,12 @@ pub(crate) struct Desk<'a> {
     settings: Settings,
     pub(crate) mcp: Arc<McpServers>,
     pub(crate) store: Store,
+    /// 설정이 켰을 때만.
+    evidence: Option<Evidence>,
+    /// 증거를 올리도록 설정했을 때만.
+    upload: Option<Arc<Uploader>>,
+    /// 서버의 지침을 받도록 설정했을 때만.
+    advisor: Option<Arc<Advisor>>,
 }
 
 /// 이어지는 대화 하나 — "모두 허용"은 `tools` 에 있어 세션과 함께 끝나고, 재개한 세션도 물려받지 않는다.
@@ -148,11 +159,21 @@ impl<'a> Desk<'a> {
             timeout: CALL_TIMEOUT,
             body_max_bytes: RESPONSE_MAX,
         };
-        let client = ApiKey::new(cfg.api_key)
+        let client = ApiKey::new(cfg.api_key.as_str())
             .and_then(|k| OpenAiClient::new(&cfg.server_url, k, limits, ctx.insecure_http))
             .map(ChatClient::new)
             .map_err(|e| reason(&e))?;
         let models = client.models().await.map_err(|e| reason(&e))?;
+        let (evidence, upload) = open_evidence(&ctx.dir, &folder, &settings, &cfg);
+        let advisor = match settings.rsi.inject {
+            true => {
+                out::err(
+                    "설정에 따라 서버의 지침을 받아 참고로 씁니다(도구 권한과 확인은 그대로).",
+                );
+                Some(Arc::new(Advisor::new(&ctx.dir, &cfg)?))
+            }
+            false => None,
+        };
         Ok(Desk {
             store: Store::new(&ctx.dir, &folder)?,
             ctx,
@@ -164,6 +185,9 @@ impl<'a> Desk<'a> {
             args,
             settings,
             mcp: Arc::default(),
+            evidence,
+            upload,
+            advisor,
         })
     }
 
@@ -252,6 +276,7 @@ impl<'a> Desk<'a> {
                 Access::Full
             },
             subagents,
+            guidance: self.advisor.as_ref().map(|a| a.slot()).unwrap_or_default(),
             ..AgentOptions::default()
         }
     }
@@ -471,15 +496,40 @@ impl<'a> Desk<'a> {
         question: &str,
         screen: &mut dyn Progress,
     ) -> Result<(), Stop> {
+        if let Some(u) = &self.upload {
+            u.start();
+        }
+        let _watch = match &self.advisor {
+            Some(a) => Some(a.ready(s.opts.access.agent_id(), &s.opts.model).await),
+            None => None,
+        };
+        // 도중에 버려지면 `asked` 도 버려지며 중단으로 남는다.
+        let mut asked = self.evidence.as_ref().map(|e| {
+            // 저장하지 않는 대화는 이번 질문뿐이다.
+            let id = s.id.clone().or_else(|| uuid_v4().ok()).unwrap_or_default();
+            e.asked(&s.opts, &id, s.talk.questions() + 1)
+        });
         let done = run(
             &self.client,
             &s.tools,
             &s.opts,
             &mut s.talk,
             question,
-            &mut |e| screen.show(&e),
+            &mut |e| {
+                if let (Event::Guided(g), Some(a)) = (&e, &self.advisor) {
+                    screen.close_line();
+                    a.tell(g);
+                }
+                if let Some(a) = &mut asked {
+                    a.see(&e);
+                }
+                screen.show(&e);
+            },
         )
         .await;
+        if let Some(a) = asked {
+            a.end(&done);
+        }
         screen.close_line();
         let done = done.map_err(stop)?;
         if done.cut_off {
@@ -489,6 +539,36 @@ impl<'a> Desk<'a> {
             return Err("모델이 빈 답을 돌려주었습니다".to_owned().into());
         }
         Ok(())
+    }
+}
+
+/// 증거 기록을 연다 — 열지 못해도 알리고 계속한다.
+fn open_evidence(
+    base: &Path,
+    folder: &str,
+    settings: &Settings,
+    cfg: &Config,
+) -> (Option<Evidence>, Option<Arc<Uploader>>) {
+    let rsi = settings.rsi;
+    if !rsi.record {
+        return (None, None);
+    }
+    match evidence::open(base, folder, rsi.upload.then_some(cfg)) {
+        Ok((e, upload)) => {
+            let also = if rsi.upload {
+                "하고 서버에 올립니다"
+            } else {
+                "합니다"
+            };
+            out::err(&format!(
+                "설정에 따라 실행 결과의 증거를 ~/.openmake/evidence 에 기록{also}(글과 경로는 넣지 않음)."
+            ));
+            (Some(e), upload)
+        }
+        Err(e) => {
+            out::err(&format!("주의: 증거를 기록하지 않습니다 — {e}"));
+            (None, None)
+        }
     }
 }
 

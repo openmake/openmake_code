@@ -75,7 +75,12 @@ impl Screen {
 
     fn progress(&self, e: &Event<'_>, indent: &str) {
         let line = match e {
-            Event::Text(_) | Event::TurnEnd | Event::Task(..) | Event::Used(_) => return,
+            Event::Text(_)
+            | Event::TurnEnd
+            | Event::Task(..)
+            | Event::Used(_)
+            // `guidance` 의 `tell` 이 알린다 — 질문마다 되풀이하지 않는다.
+            | Event::Guided(_) => return,
             // 오래 걸릴 수 있는 것만 시작을 알린다.
             Event::ToolStart(c) if self.live => {
                 if !["exec", "diagnostics", "task"].contains(&c.name.as_str()) && !is_mcp(c) {

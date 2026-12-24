@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 # HTTP·TLS·API 키는 모두 omk-api 가 맡는다 — 키 글자가 이 크레이트에 들어오지 않는다.
 omk-api = { path = "../omk-api" }
+# 증거에 싣는 식별자의 해시(HMAC) — omk-api 아래에 이미 있다.
+omk-bridge-conn = { path = "../omk-bridge-conn" }
 omk-bridge-core = { path = "../omk-bridge-core" }
 # 사용자 설정의 외부 도구 서버. 허용을 묻는 일은 이 크레이트가 한다.
 omk-mcp = { path = "../omk-mcp" }

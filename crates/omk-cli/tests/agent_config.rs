@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::agent::{asks, says, serve};
-use support::{Live, Pc};
+use support::{KEY, Live, Pc};
 
 const TOKEN: &str = "mcp-token-SYNTH";
 const SERVER: &str = r#"
@@ -290,4 +290,167 @@ fn a_terminal_shows_who_asks_and_what_is_sent() {
     server_gone(&pc);
     let seen = server.join().unwrap();
     assert!(seen[8].contains("하위의 답") && !seen[8].contains("touch made"));
+}
+
+/// 이 PC 에 쌓인 증거 — 줄마다 하나.
+fn evidence(pc: &Pc) -> Vec<Value> {
+    let dir = pc.home.join(".openmake/evidence");
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        .map(|f| f.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .flat_map(|p| {
+            let text = std::fs::read_to_string(p).unwrap();
+            text.lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect::<Vec<Value>>()
+        })
+        .collect()
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut all: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    all.sort();
+    all
+}
+
+/// 기본값과 "꺼짐"은 같고, 이 PC 에 아무것도 새로 쓰지 않는다. 요청도 모델에 보내는 것뿐이다(가짜 서버는 정한 만큼만 답한다).
+#[test]
+fn no_evidence_is_kept_unless_told() {
+    let turn = || {
+        [
+            asks("read", json!({"path": "a.txt"})),
+            asks("exec", json!({"command": "true"})),
+            says("끝"),
+        ]
+    };
+    let off = json!({"rsi": {"record_evidence": false, "upload_evidence": false, "inject_guidance": false}});
+    let mut seen = Vec::new();
+    for settings in [None, Some(json!({"rsi": {}})), Some(off)] {
+        let (url, server) = serve(turn().into());
+        let pc = Pc::logged_in(&url);
+        std::fs::write(pc.work.join("a.txt"), "값 7").unwrap();
+        if let Some(v) = &settings {
+            configure(&pc, v);
+        }
+        let r = pc.run(&["agent", "질문"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        assert!(
+            !r.err.contains("증거") && !r.err.contains("rsi"),
+            "{}",
+            r.err
+        );
+        let kept = names(&pc.home.join(".openmake"));
+        assert!(!kept.iter().any(|n| n == "evidence"), "{kept:?}");
+        let bodies: Vec<String> = server
+            .join()
+            .unwrap()
+            .iter()
+            .map(|q| q.split_once("\r\n\r\n").unwrap().1.to_owned())
+            .collect();
+        seen.push((r, bodies));
+    }
+    for later in &seen[1..] {
+        assert_eq!(later, &seen[0]);
+    }
+}
+
+#[test]
+fn evidence_is_kept_without_any_text_when_told() {
+    let (url, server) = serve(vec![
+        asks("read", json!({"path": "SECRET-FILE.rs"})),
+        asks("exec", json!({"command": "git push SECRET-REMOTE"})),
+        says("SECRET-ANSWER"),
+        says("SECRET-ANSWER"),
+    ]);
+    let pc = Pc::logged_in(&url);
+    configure(&pc, &json!({"rsi": {"record_evidence": true}}));
+    let r = pc.run(&["agent", "SECRET-QUESTION"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(r.err.contains("~/.openmake/evidence"), "{}", r.err);
+    assert_eq!(pc.run(&["agent", "SECRET-QUESTION"]).code, Some(0));
+    server.join().unwrap();
+
+    let all = evidence(&pc);
+    let short: Vec<_> = all
+        .iter()
+        .map(|e| {
+            (
+                e["signal_type"].as_str().unwrap(),
+                e["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        short,
+        [
+            ("tool_error", "failure"),
+            ("approval_denied", "denied"),
+            ("task_outcome", "success"),
+            ("task_outcome", "success"),
+        ]
+    );
+    // 물을 수 없어 거절한 것은 사람의 뜻이 아니다.
+    assert_eq!(all[1]["detail"]["interactive"], false);
+    assert!(all.iter().all(|e| e["scope"] == all[0]["scope"]));
+    assert_eq!(all[0]["task_ref"], all[2]["task_ref"]);
+    assert_ne!(all[2]["task_ref"], all[3]["task_ref"]);
+
+    let dir = pc.home.join(".openmake/evidence");
+    let key = std::fs::read_to_string(dir.join("key")).unwrap();
+    let text = serde_json::to_string(&all).unwrap();
+    for never in [
+        "SECRET",
+        KEY,
+        &key,
+        "작업 폴더",
+        &pc.work_str(),
+        pc.home.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(never), "{never}: {text}");
+    }
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    for f in names(&dir) {
+        let mode = dir.join(&f).metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{f}");
+    }
+}
+
+/// Ctrl+C 로 끝나는 프로세스도 중단을 남긴다.
+#[test]
+fn an_interrupt_is_kept_as_evidence() {
+    let command = "touch started; sleep 60";
+    let (url, server) = serve(vec![asks("exec", json!({"command": command}))]);
+    let pc = Pc::logged_in(&url);
+    configure(&pc, &json!({"rsi": {"record_evidence": true}}));
+    let mut c = pc.command(&["agent", "가"]);
+    c.env("OMK_BRIDGE_AUTO_APPROVE", "1");
+    let live = Live::spawn(c);
+    until("명령 시작", || pc.work.join("started").exists());
+    live.signal("INT");
+    assert_eq!(live.end().code, Some(130));
+    server.join().unwrap();
+    let all = evidence(&pc);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0]["signal_type"], "turn_interrupted");
+    assert_eq!(all[0]["detail"]["during"], "exec");
+}
+
+/// 쌓을 수 없는 자리면 알리고 일은 그대로 한다.
+#[test]
+fn a_linked_evidence_folder_is_not_written() {
+    let (url, server) = serve(vec![says("답")]);
+    let pc = Pc::logged_in(&url);
+    configure(&pc, &json!({"rsi": {"record_evidence": true}}));
+    let away = pc.home.join("away");
+    std::fs::create_dir(&away).unwrap();
+    std::os::unix::fs::symlink(&away, pc.home.join(".openmake/evidence")).unwrap();
+    let r = pc.run(&["agent", "가"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+    assert!(r.err.contains("증거를 기록하지 않습니다"), "{}", r.err);
+    assert!(names(&away).is_empty());
+    server.join().unwrap();
 }
