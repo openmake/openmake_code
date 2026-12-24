@@ -10,6 +10,7 @@ use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions, TaskEndHook, ToolTime
 use omk_bridge_core::exec::{ConfirmFn, ExecHost, auto_approve_from_env};
 use omk_bridge_core::platform::Platform;
 use omk_bridge_core::sandbox::sandbox_enabled;
+use omk_bridge_core::server_sandbox::ServerSandbox;
 use omk_bridge_core::timed_fs::{fs_timeout_from_env, ms_from_env};
 
 /// 키를 환경으로 받던 개발용 폴백의 이름 — 옮기지 않는다. 있으면 기동하지 않는다(D-95).
@@ -168,6 +169,24 @@ impl Host {
             support_dir,
             identity,
         }
+    }
+
+    /// 이 폴더에서 일하는 상주 서버(MCP)를 가둘 샌드박스 — exec 샌드박스가 없는 OS 이거나 껐으면 `None`. `folder` 는 realpath 여야 한다.
+    pub async fn server_sandbox(&self, folder: &str) -> Result<Option<ServerSandbox>, String> {
+        if !self.sandbox_enabled {
+            return Ok(None);
+        }
+        let (home, base) = (&self.home, &self.support_dir);
+        ServerSandbox::detect(
+            folder,
+            &self.env,
+            self.platform,
+            home,
+            base,
+            self.fs_timeout_ms,
+        )
+        .await
+        .map(Some)
     }
 
     /// 루트 하나의 코어 — exec 호스트·도구 시간 제한·(켜졌으면) 브라우저를 얹는다. 실패는 코어의 realpath 오류 문구.

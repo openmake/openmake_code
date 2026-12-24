@@ -32,6 +32,7 @@ pub mod sandbox;
 pub mod sandbox_profile;
 pub mod scope;
 mod scoped_file;
+pub mod server_sandbox;
 pub mod timed_fs;
 pub mod worktree;
 mod worktree_diff;

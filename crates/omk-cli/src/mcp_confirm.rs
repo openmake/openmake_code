@@ -22,8 +22,13 @@ fn preview(all: &str) -> (String, bool) {
 
 /// 묻는 글 — `shown` 은 인자 전체이거나 그 앞부분이다.
 fn described(c: &McpCall, shown: &str, subagent: Option<&str>) -> String {
+    let free = if c.isolated == Some(false) {
+        " (격리 없음 — 이 PC 에서 사용자와 같은 권한으로 돕니다)"
+    } else {
+        ""
+    };
     format!(
-        "\x1b[33m⚠ {}에이전트가 MCP 도구를 부르려 합니다\x1b[0m\n  서버: {}\n  도구: {}\n  인자:\n{}",
+        "\x1b[33m⚠ {}에이전트가 MCP 도구를 부르려 합니다\x1b[0m\n  서버: {}{free}\n  도구: {}\n  인자:\n{}",
         from(subagent),
         visible::line(&c.server),
         visible::line(&c.tool),
@@ -83,6 +88,7 @@ mod tests {
             server: "files".into(),
             tool: "rm".into(),
             arguments: arguments.into(),
+            isolated: Some(true),
         }
     }
 
@@ -112,6 +118,14 @@ mod tests {
         let mut t = FakeTerm::new(&[]);
         assert_eq!(run(ask_on(&mut t, &call("{}"), None)), McpAnswer::No);
         assert!(!t.said[0].contains("하위"));
+        // 가두지 않은 서버는 그렇다고 알린다.
+        let free = McpCall {
+            isolated: Some(false),
+            ..call("{}")
+        };
+        let mut t = FakeTerm::new(&["y"]);
+        assert_eq!(run(ask_on(&mut t, &free, None)), McpAnswer::Yes);
+        assert!(t.said[0].contains("서버: files (격리 없음"), "{:?}", t.said);
         let mut t = FakeTerm::new(&["y"]);
         t.tty = false;
         assert_eq!(run(ask_on(&mut t, &call("{}"), None)), McpAnswer::No);

@@ -98,7 +98,7 @@ pub struct ReadScope {
     pub literals: Vec<String>,
 }
 
-fn within(p: &str, dir: &str) -> bool {
+pub(crate) fn within(p: &str, dir: &str) -> bool {
     let (p, dir) = (literal_path(p), literal_path(dir));
     p == dir || dir == "/" || p.strip_prefix(&dir).is_some_and(|r| r.starts_with('/'))
 }
@@ -289,6 +289,50 @@ pub fn build_sandbox_profile_with(
     tool: bool,
     read: &ToolRead,
 ) -> String {
+    let mode = if tool { Mode::Tool } else { Mode::Exec };
+    profile(root, git, protect, home, read, mode)
+}
+
+/// 상주 서버용 프로파일(`server_sandbox`) — exec 프로파일에서 홈 캐시와 사용자 임시 폴더의 쓰기를 빼고 `open` 의 읽기·쓰기를 연다. 자격
+/// 파일은 `open` 안이어도 읽지도 쓰지도 못한다.
+pub(crate) fn build_server_profile(
+    root: &str,
+    git: Option<&GitPaths>,
+    protect: &[GitPaths],
+    home: &str,
+    top: Option<&str>,
+    open: &[String],
+) -> String {
+    let read = ToolRead {
+        top: top.map(str::to_owned),
+        ..ToolRead::default()
+    };
+    profile(root, git, protect, home, &read, Mode::Server(open))
+}
+
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Exec,
+    Tool,
+    /// 더 여는 자리들.
+    Server(&'a [String]),
+}
+
+fn profile(
+    root: &str,
+    git: Option<&GitPaths>,
+    protect: &[GitPaths],
+    home: &str,
+    read: &ToolRead,
+    mode: Mode<'_>,
+) -> String {
+    let tool = matches!(mode, Mode::Tool);
+    let subs = |list: &[String]| -> String {
+        list.iter()
+            .map(|p| format!("(subpath {})", sbq(p)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let git = git.filter(|g| !g.git_dir.is_empty());
     let common = git.map(common_of);
     let separate = git
@@ -307,19 +351,19 @@ pub fn build_sandbox_profile_with(
     if let (true, Some(c)) = (separate, common) {
         lines.push(format!("(allow file-write* (subpath {}))", sbq(c)));
     }
-    lines.push(r#"(allow file-write* (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/dev"))"#.to_owned());
-    if !tool {
+    lines.push(match mode {
+        Mode::Server(open) => format!(
+            r#"(allow file-write* (subpath "/private/tmp") (subpath "/dev") {})"#,
+            subs(open)
+        ),
+        _ => r#"(allow file-write* (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/dev"))"#.to_owned(),
+    });
+    if matches!(mode, Mode::Exec) {
         lines.extend(cache_writes(home));
     }
     let privacy = sb_sub(home, HOME_PRIVACY_SUBPATHS);
     lines.push(format!("(deny file-read* {privacy})"));
     lines.push(format!("(allow file-read-metadata {privacy})"));
-    let subs = |list: &[String]| -> String {
-        list.iter()
-            .map(|p| format!("(subpath {})", sbq(p)))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
     if tool {
         let (allow, lits) = tool_allow(root, home, read);
         let mut items = subs(&allow);
@@ -333,14 +377,21 @@ pub fn build_sandbox_profile_with(
         ));
         lines.push(format!("(allow file-read* {items})"));
     }
-    lines.push(format!(
-        "(allow file-read* {})",
-        subs(&reopen(root, git, home, read.top.as_deref()))
-    ));
+    let mut again = reopen(root, git, home, read.top.as_deref());
+    if let Mode::Server(open) = mode {
+        again.extend(open.iter().cloned());
+    }
+    lines.push(format!("(allow file-read* {})", subs(&again)));
     lines.push(format!(
         "(deny file-read* {})",
         sb_sub(home, SECRET_SUBPATHS)
     ));
+    if matches!(mode, Mode::Server(_)) {
+        lines.push(format!(
+            "(deny file-write* {})",
+            sb_sub(home, SECRET_SUBPATHS)
+        ));
+    }
     if tool {
         let tool_secret = sb_sub(home, TOOL_SECRET_SUBPATHS);
         lines.push(format!("(deny file-read* {tool_secret})"));

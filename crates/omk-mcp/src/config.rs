@@ -76,6 +76,10 @@ pub enum ServerKind {
 pub struct LocalServer {
     pub(crate) command: Vec<String>,
     pub(crate) environment: BTreeMap<String, String>,
+    /// 가둘 수 있으면 가둔다 — 설정이 `"sandbox": false` 로 푼다.
+    pub(crate) sandbox: bool,
+    /// 가둔 채로 더 여는 자리(읽기·쓰기). 절대 경로다.
+    pub(crate) allow_paths: Vec<String>,
 }
 
 /// 붙을 주소와 헤더. 헤더 값은 다시 꺼낼 수 없다.
@@ -224,6 +228,8 @@ impl fmt::Debug for LocalServer {
             .field("program", &self.command.first())
             .field("args", &self.command.len().saturating_sub(1))
             .field("environment", &self.environment.keys())
+            .field("sandbox", &self.sandbox)
+            .field("allow_paths", &self.allow_paths)
             .finish()
     }
 }
@@ -342,10 +348,33 @@ fn local(at: &str, m: &mut Map<String, Value>) -> Result<LocalServer, ConfigErro
         }
         environment.insert(k, v);
     }
+    let sandbox = match m.remove("sandbox") {
+        None => true,
+        Some(Value::Bool(b)) => b,
+        Some(_) => return err(at, "sandbox 는 true·false 여야 합니다"),
+    };
     Ok(LocalServer {
         command,
         environment,
+        sandbox,
+        allow_paths: allow_paths(at, m)?,
     })
+}
+
+fn allow_paths(at: &str, m: &mut Map<String, Value>) -> Result<Vec<String>, ConfigError> {
+    const SHAPE: &str = "allow_paths 는 절대 경로의 배열이어야 합니다(~ 는 풀지 않습니다)";
+    let items = match m.remove("allow_paths") {
+        None => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return err(at, SHAPE),
+    };
+    items
+        .into_iter()
+        .map(|i| match i {
+            Value::String(s) if Path::new(&s).is_absolute() && !s.contains('\0') => Ok(s),
+            _ => err(at, SHAPE),
+        })
+        .collect()
 }
 
 pub(crate) fn is_loopback(url: &Url) -> bool {
@@ -436,6 +465,34 @@ mod tests {
         let d = format!("{c:?}");
         assert!(d.contains("authorization") && d.contains("TOKEN"), "{d}");
         assert!(!d.contains("SECRET"), "{d}");
+    }
+
+    #[test]
+    fn a_local_server_is_confined_unless_it_says_otherwise() {
+        let of = |more: &str| -> Result<LocalServer, ConfigError> {
+            let c = one(&format!(r#"{{"type":"local","command":["x"]{more}}}"#))?;
+            let ServerKind::Local(l) = c.servers()[0].kind().clone() else {
+                panic!("local")
+            };
+            Ok(l)
+        };
+        let l = of("").unwrap();
+        assert!(l.sandbox && l.allow_paths.is_empty());
+        assert!(!of(r#","sandbox":false"#).unwrap().sandbox);
+        let abs = if cfg!(windows) { "C:/a" } else { "/a" };
+        let l = of(&format!(r#","allow_paths":["{abs}"]"#)).unwrap();
+        assert_eq!(l.allow_paths, [abs]);
+        for bad in [
+            r#","sandbox":"no""#,
+            r#","allow_paths":"/a""#,
+            r#","allow_paths":["a"]"#,
+            r#","allow_paths":["~/a"]"#,
+            r#","allow_paths":[1]"#,
+        ] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
+        let remote = r#"{"type":"remote","url":"https://example.com/","sandbox":false}"#;
+        assert!(one(remote).is_err());
     }
 
     #[test]
