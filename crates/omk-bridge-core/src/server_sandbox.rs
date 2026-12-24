@@ -1,7 +1,6 @@
 //! 사용자가 설정한 상주 프로그램(로컬 에이전트의 MCP 서버)을 가두는 샌드박스(macOS) — 규칙은 exec 프로파일과 같고 두 가지가 다르다.
 //!
-//! - 홈의 공용 캐시(`~/.npm` 등)와 사용자 임시 폴더에는 쓰지 못한다 — 사용자의 다음 실행이 샌드박스 밖에서 그것을 읽는다. 대신 서버마다 전용
-//!   폴더(`~/.openmake/mcp/<이름>`)를 주고 환경변수로 캐시·임시 폴더를 그리로 보낸다.
+//! - 연결 폴더의 전용 캐시 대신 서버마다 전용 폴더(`~/.openmake/mcp/<이름>`)를 준다. 갖추는 것과 환경변수는 전용 캐시와 같다(`exec_cache`).
 //! - 설정의 `allow_paths` 를 읽기·쓰기로 더 연다. 자격 파일은 그래도 막는다.
 //!
 //! 전용 폴더와 `allow_paths` 는 푼 경로가 적힌 글자와 같을 때만 연다. 프로파일은 실제 경로로 판정하므로, 갇힌 서버가 그 자리를 다른 곳을
@@ -20,26 +19,8 @@ use crate::timed_fs::FsGate;
 
 /// 전용 폴더들을 두는 자리(`~/.openmake` 아래).
 const DATA_DIR: &str = "mcp";
-const TMP: &str = "tmp";
-/// 받아 둔 패키지·컴파일 결과·임시 파일의 자리 — (환경변수, 전용 폴더 안의 이름). 여기 없는 도구는 홈 캐시에 쓰지 못해 실패할 수 있다(열리지
-/// 않는다).
-const ENV: &[(&str, &str)] = &[
-    // 끝의 `/` 는 macOS 의 TMPDIR 관행이다.
-    ("TMPDIR", "tmp/"),
-    ("XDG_CACHE_HOME", "xdg"),
-    ("npm_config_cache", "npm"),
-    ("COREPACK_HOME", "corepack"),
-    ("PNPM_HOME", "pnpm"),
-    ("YARN_GLOBAL_FOLDER", "yarn"),
-    ("BUN_INSTALL_CACHE_DIR", "bun"),
-    ("DENO_DIR", "deno"),
-    ("PIP_CACHE_DIR", "pip"),
-    ("PIPX_HOME", "pipx"),
-    ("UV_CACHE_DIR", "uv"),
-    ("UV_TOOL_DIR", "uv-tools"),
-    ("GOCACHE", "go-build"),
-    ("GOMODCACHE", "go-mod"),
-];
+/// 도구 캐시 말고 실행 파일까지 두는 자리 — exec 는 사용자가 깔아 둔 것을 쓰지만, 서버는 스스로 받은 것을 돌린다. (환경변수, 전용 폴더 안의 이름).
+const TOOL_DIRS: [(&str, &str); 2] = [("PIPX_HOME", "pipx"), ("UV_TOOL_DIR", "uv-tools")];
 
 /// 연결 폴더 하나에서 서버들을 가두는 데 쓰는 값.
 #[derive(Debug, Clone)]
@@ -168,7 +149,8 @@ impl ServerSandbox {
         let data = self.data_dir(server);
         make_dir(&node_path::dirname(&data))?;
         make_dir(&data)?;
-        make_dir(&node_path::join(&[&data, TMP]))?;
+        #[cfg(unix)]
+        crate::exec_cache::ready(&self.home, &data)?;
         let mut open = vec![data.clone()];
         for p in allow_paths {
             open.push(self.check_allowed(p)?);
@@ -183,9 +165,9 @@ impl ServerSandbox {
         );
         Ok(Confined {
             wrapper: [SANDBOX_BIN.to_owned(), "-p".to_owned(), profile],
-            env: ENV
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), format!("{data}/{v}")))
+            env: crate::exec_cache::env(&data)
+                .into_iter()
+                .chain(TOOL_DIRS.map(|(k, v)| (k.to_owned(), format!("{data}/{v}"))))
                 .collect(),
         })
     }

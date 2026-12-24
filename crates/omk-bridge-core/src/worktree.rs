@@ -30,6 +30,7 @@ use crate::js_text::{js_trim, utf16_prefix};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_path;
 use crate::scope;
+use crate::scoped_file::{FileScope, delete_scoped, mkdir_scoped};
 use crate::timed_fs::FsGate;
 use crate::tool_env::{NO_HOST, ToolEnv, ToolSandbox, exists, find_to_run, tool_failure};
 use crate::worktree_diff::{redact_diff, worktree_diff_args};
@@ -511,10 +512,16 @@ async fn cleanup_failed_add(
     git(cx, &["worktree", "remove", "--force", abs], base).await?;
     let left = abs.to_owned();
     if fs_op(gate, move || exists(&left)).await? && check_scope(base, rel, gate).await.is_ok() {
-        let left = abs.to_owned();
-        fs_op(gate, move || std::fs::remove_dir_all(left))
-            .await?
-            .ok();
+        let (root, base, rel) = (cx.root.clone(), base.to_owned(), rel.to_owned());
+        fs_op(gate, move || {
+            let scope = FileScope {
+                root: &root,
+                base: &base,
+            };
+            delete_scoped(scope, Some(&rel), None)
+        })
+        .await?
+        .ok();
     }
     if !had_branch {
         git(cx, &["branch", "-D", branch], base).await?;
@@ -554,10 +561,14 @@ async fn add(
     };
     // untracked 하위 폴더는 체크아웃에 없다 — exec cwd 가 없어 실패하지 않게 빈 폴더로 보장한다(실패는 exec 가 드러낸다).
     // worktree 안은 에이전트가 쓸 수 있다 — 하위 경로가 폴더 밖 심링크면 만들지 않는다(스코프 거부도 exec 가 드러낸다).
-    let sub_rel = (!sub.is_empty()).then(|| (base.to_owned(), work_rel.clone()));
+    let sub_rel = (!sub.is_empty()).then(|| (cx.root.clone(), base.to_owned(), work_rel.clone()));
     let ensure_sub = move || {
-        if let Some(p) = sub_rel.and_then(|(b, r)| scope::safe_from(&b, Some(&r)).ok()) {
-            let _ = std::fs::create_dir_all(p);
+        if let Some((root, base, rel)) = sub_rel {
+            let scope = FileScope {
+                root: &root,
+                base: &base,
+            };
+            let _ = mkdir_scoped(scope, &rel);
         }
     };
     let common = found.common_dir.clone();

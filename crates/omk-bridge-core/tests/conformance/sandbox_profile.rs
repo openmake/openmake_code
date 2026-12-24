@@ -8,6 +8,8 @@ use super::{each_case, load};
 
 /// `{{HOME}}` 자리에 넣는 임의 홈 — 실제 홈에 의존하지 않는다(입력 글자에도 같은 값을 넣는다).
 const FAKE_HOME: &str = "/synthetic/fakehome";
+/// `{{CACHE}}` — 이 연결 폴더의 전용 캐시 자리(키 계산은 exec-cache 스위트가 본다).
+const FAKE_CACHE: &str = "/synthetic/fakecache";
 
 fn home(s: &str) -> String {
     s.replace("{{HOME}}", FAKE_HOME)
@@ -46,11 +48,10 @@ fn sandbox_profile() {
             extra: list(&i["extra"]),
             literals: list(&i["literals"]),
         };
-        let got = build_sandbox_profile_with(&root, git.as_ref(), &protect, FAKE_HOME, tool, &read);
-        let want = e["profile"]
-            .as_str()
-            .unwrap()
-            .replace("{{HOME}}", FAKE_HOME);
+        let git = git.as_ref();
+        let got =
+            build_sandbox_profile_with(&root, git, &protect, FAKE_HOME, tool, &read, FAKE_CACHE);
+        let want = home(e["profile"].as_str().unwrap()).replace("{{CACHE}}", FAKE_CACHE);
         assert_eq!(got, want, "{ctx}");
     });
 }

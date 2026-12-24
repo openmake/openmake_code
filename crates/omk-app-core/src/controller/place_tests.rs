@@ -53,9 +53,17 @@ fn serve() -> String {
 /// 승인된 명령과 같은 프로파일 아래에서 파일을 바꿔 본다 — 덮어쓰기, 새 파일로 갈기, 하드링크.
 fn attack(home: &Path, work: &Path, file: &Path) {
     let s = |p: &Path| p.to_str().unwrap().to_owned();
-    let profile = sandbox_profiles(&s(work), None, &[], &s(home), &ReadInputs::default())
-        .unwrap()
-        .exec;
+    let cache = s(&home.join("cache"));
+    let profile = sandbox_profiles(
+        &s(work),
+        None,
+        &[],
+        &s(home),
+        &ReadInputs::default(),
+        &cache,
+    )
+    .unwrap()
+    .exec;
     let script = r#"echo ran > "$2/ran"
 echo evil > "$1"; echo evil > "$1.n" && mv -f "$1.n" "$1"; ln "$1" "$2/link"; true"#;
     let out = Command::new("/usr/bin/sandbox-exec")
@@ -95,8 +103,8 @@ fn a_command_cannot_swap_the_downloaded_update() {
     assert_eq!(std::fs::read_to_string(&got.path).unwrap(), "new app");
     assert!(got.verify().is_ok());
 
-    // 대조 — 전에 받던 임시 폴더라면 바뀐다. 그래도 설치 직전의 확인이 거절한다.
-    let old = Tmp::new(&std::env::temp_dir(), "old");
+    // 대조 — 명령이 쓰는 임시 폴더라면 바뀐다. 그래도 설치 직전의 확인이 거절한다.
+    let old = Tmp::new(Path::new("/private/tmp"), "old");
     let path = fresh(&root(&old.0)).unwrap().join("a.dmg");
     std::fs::write(&path, "new app").unwrap();
     let sha256 = SHA.to_owned();

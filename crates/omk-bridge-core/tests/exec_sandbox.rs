@@ -318,16 +318,25 @@ fn two_cores_each_write_only_their_own_folder() {
 
 /// 7. 홈의 툴 캐시는 쓸 수 있고, 그 밖의 홈은 쓸 수 없다.
 #[test]
-fn home_cache_writable_documents_not() {
+fn own_cache_writable_home_not() {
     for sandbox in [true, false] {
         let w = Work::new();
         let a = w.mkdir("A");
         w.mkdir("home/Documents");
         let (c, _p) = prepared(&w, &a, sandbox);
-        let r = exec(&c, r#"mkdir -p "$HOME/.npm" && echo x > "$HOME/.npm/x""#);
+        // 도구가 캐시로 쓰는 자리 — 가두면 이 폴더의 전용 캐시, 아니면 종전처럼 사용자의 것.
+        let script = r#"d="${npm_config_cache:-$HOME/.npm}" && mkdir -p "$d" && echo x > "$d/x" && echo "$d""#;
+        let r = exec(&c, script);
         assert!(ran_ok(&r), "sandbox={sandbox} cache: {r}");
-        let r = exec(&c, r#"echo x > "$HOME/Documents/x""#);
-        assert_eq!(ran_ok(&r), !sandbox, "sandbox={sandbox} documents: {r}");
+        let own = r["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("/.openmake/exec-cache/");
+        assert_eq!(own, sandbox, "{r}");
+        for p in ["Documents/x", ".npm-x"] {
+            let r = exec(&c, &format!(r#"echo x > "$HOME/{p}""#));
+            assert_eq!(ran_ok(&r), !sandbox, "sandbox={sandbox} {p}: {r}");
+        }
     }
 }
 

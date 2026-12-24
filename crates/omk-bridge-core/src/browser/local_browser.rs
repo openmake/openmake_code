@@ -341,6 +341,9 @@ impl LocalBrowser {
         self.stop_chrome().await;
         self.downloads.clear();
         self.uploads.clear();
+        // 예전 판이 남긴 Chrome — 끝나며 설정을 다시 쓰므로 아래보다 먼저
+        #[cfg(unix)]
+        super::leftover_chrome::end(&self.profile_dir).await;
         // 기본 다운로드 폴더도 대기 폴더로 — 쓰지 못하면 띄우지 않는다
         self.downloads.set_launch_defaults(&self.profile_dir)?;
         let launched = self.host.launch(&self.profile_dir, &self.env).await?;

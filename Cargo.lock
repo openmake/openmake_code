@@ -2580,6 +2580,8 @@ version = "0.9.0"
 dependencies = [
  "futures-util",
  "regress",
+ "ring",
+ "rustix",
  "serde_json",
  "tokio",
  "url",

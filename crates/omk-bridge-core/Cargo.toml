@@ -19,7 +19,13 @@ url = "2.5.8"
 # 파일 kind 의 시간 제한 + exec·git·탐지 자식 프로세스(설계 D-12·D-30), 브라우저 CDP 파이프(보안 점검 F-1).
 # macros·fs·signal 은 넣지 않는다.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "sync", "process", "io-util"] }
+# 전용 캐시의 폴더 이름(sha256) — 연결 크레이트의 TLS 때문에 이미 트리에 있는 판이다.
+ring = "0.17.14"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+# 연 폴더 기준의 만들기·지우기(`openat`·`unlinkat` — std 에 없다), 예전 판이 남긴 Chrome 끝내기, 호스트 이름. 다른 크레이트가 쓰는 판이다.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "system"] }
 
 [target.'cfg(windows)'.dependencies]
 # 다운로드 저장의 하드링크·바꿔 치기 검사 — 링크 수·볼륨 일련번호·파일 인덱스(안정판 std 는 읽지 못한다). tauri 아래(walkdir)로

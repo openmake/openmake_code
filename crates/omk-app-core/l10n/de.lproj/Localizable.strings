@@ -61,7 +61,7 @@
 "confirm.titleUpload" = "Der Agent möchte Dateien von diesem Computer auf eine Website hochladen";
 "confirm.folder" = "Arbeitsordner: %@";
 "confirm.sandboxOn" = "OS-Sandbox aktiv: Schreibzugriffe außerhalb des Ordners und das Lesen geheimer Dateien (.ssh/.aws usw.) werden blockiert. Andere Lesezugriffe und Netzwerkzugriff sind erlaubt.";
-"confirm.sandboxOff" = "⚠️ Sandbox aus: Dieser Befehl kann mit den Rechten Ihres Kontos auf Dateien außerhalb des Ordners und auf das Netzwerk zugreifen.";
+"confirm.sandboxOff" = "⚠️ Sandbox aus: Dieser Befehl läuft mit allen Rechten Ihres Kontos und kann auf das Netzwerk und auf Dateien außerhalb des Ordners zugreifen, auch auf Anmeldetoken, Gesprächsverläufe und SSH-Schlüssel.";
 "confirm.allHint" = "Mit „Alle für diese Aufgabe ausführen“ entfallen diese Abfragen bis zum Ende dieser Aufgabe (andere Aufgaben sind nicht betroffen).";
 "confirm.run" = "Ausführen";
 "confirm.runAll" = "Alle für diese Aufgabe ausführen";

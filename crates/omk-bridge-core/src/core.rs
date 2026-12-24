@@ -27,6 +27,7 @@ use crate::msg::{BridgeMsg, BridgeResult, Kind, ToolOutput};
 use crate::node_error;
 use crate::pending_exec::{PendingExecs, Ticket};
 use crate::scope::safe_from;
+use crate::scoped_file::assert_not_moved;
 use crate::test_runner;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{NO_HOST, tool_failure};
@@ -188,6 +189,11 @@ impl BridgeCore {
         self.exec.as_deref().and_then(ExecState::exec_profile)
     }
 
+    /// 이 PC 에서 exec 를 bubblewrap 으로 가두는가(Linux, 연결 뒤에 안다).
+    pub fn uses_bwrap(&self) -> bool {
+        self.exec.as_deref().is_some_and(ExecState::uses_bwrap)
+    }
+
     pub fn folder_root(&self) -> &str {
         &self.folder_root
     }
@@ -241,28 +247,34 @@ impl BridgeCore {
         if let Some(field) = m.invalid_field {
             return Err(format!("요청 필드 형식이 올바르지 않습니다: {field}"));
         }
-        // folder 가 없으면 TS 는 FS 를 건드리지 않고 루트를 쓴다 — 관문(허가)도 거치지 않는다.
-        let base = match m.folder.clone() {
-            None => self.folder_root.clone(),
-            Some(folder) => {
-                let root = self.folder_root.clone();
-                self.gate
-                    .run("실행 폴더 확인", move || {
-                        fs_kinds::resolve_base(&root, Some(&folder))
-                    })
-                    .await?
-            }
+        // 연결 폴더 자신이 심링크로 바뀌었으면 어느 kind 도 처리하지 않는다. task_end 는 폴더를 쓰지 않는다 — 일괄 승인 회수가 막히지
+        // 않게 지나간다.
+        let ends = m.kind == Some(Kind::TaskEnd);
+        let base = if ends && m.folder.is_none() {
+            self.folder_root.clone()
+        } else {
+            let (root, folder) = (self.folder_root.clone(), m.folder.clone());
+            self.gate
+                .run("실행 폴더 확인", move || {
+                    if !ends {
+                        assert_not_moved(&root)?;
+                    }
+                    fs_kinds::resolve_base(&root, folder.as_deref())
+                })
+                .await?
         };
         let Some(kind) = m.kind else {
             return Err(unsupported(&m.kind_text));
         };
-        let path = m.path.clone();
+        let (path, root) = (m.path.clone(), self.folder_root.clone());
         let ok = BridgeResult::success();
         match kind {
             Kind::Read => {
                 let content = self
                     .gate
-                    .run("read", move || fs_kinds::read(&base, path.as_deref()))
+                    .run("read", move || {
+                        fs_kinds::read(&root, &base, path.as_deref())
+                    })
                     .await?;
                 Ok(BridgeResult {
                     content: Some(content),
@@ -274,7 +286,7 @@ impl BridgeCore {
                 let git = self.git_guard();
                 self.gate
                     .run("write", move || {
-                        fs_kinds::write(&base, path.as_deref(), b64.as_deref(), &git)
+                        fs_kinds::write(&root, &base, path.as_deref(), b64.as_deref(), &git)
                     })
                     .await?;
                 Ok(ok)
@@ -305,14 +317,13 @@ impl BridgeCore {
                 let git = self.git_guard();
                 self.gate
                     .run("delete", move || {
-                        fs_kinds::delete(&base, path.as_deref(), &git)
+                        fs_kinds::delete(&root, &base, path.as_deref(), &git)
                     })
                     .await?;
                 Ok(ok)
             }
             Kind::Folders => {
                 // folder 는 위에서 검증만 하고, 열거는 연결 루트 기준이다(TS 그대로).
-                let root = self.folder_root.clone();
                 let (entries, truncated) = self
                     .gate
                     .run("folders", move || fs_kinds::folders(&root, path.as_deref()))

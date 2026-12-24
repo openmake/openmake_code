@@ -5,6 +5,8 @@
 mod code_nav;
 #[path = "conformance/diagnostics.rs"]
 mod diagnostics;
+#[path = "conformance/exec_cache.rs"]
+mod exec_cache;
 #[path = "conformance/exec_gate.rs"]
 mod exec_gate;
 #[path = "conformance/exec_path.rs"]
@@ -37,11 +39,12 @@ use omk_bridge_core::platform::Platform;
 use serde_json::Value;
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts/conformance");
-const KNOWN_SUITES: [&str; 16] = [
+const KNOWN_SUITES: [&str; 17] = [
     "code-nav",
     "constants",
     "denylist",
     "diagnostics-parse",
+    "exec-cache",
     "exec-env",
     "exec-gate",
     "exec-path",
@@ -298,7 +301,7 @@ fn constants() {
     use omk_bridge_core::constants as c;
     let doc = load("constants");
     let values = doc["values"].as_object().unwrap();
-    let lists: [(&str, &[&str]); 11] = [
+    let lists: [(&str, &[&str]); 9] = [
         ("EXEC_ENV_ALLOWLIST_POSIX", c::EXEC_ENV_ALLOWLIST_POSIX),
         (
             "EXEC_ENV_ALLOWLIST_PREFIX_POSIX",
@@ -307,9 +310,7 @@ fn constants() {
         ("EXEC_ENV_ALLOWLIST_WIN32", c::EXEC_ENV_ALLOWLIST_WIN32),
         ("PATH_PROBE_ENV_EXTRA_POSIX", c::PATH_PROBE_ENV_EXTRA_POSIX),
         ("CACHE_SUBPATHS", c::CACHE_SUBPATHS),
-        ("EXEC_CACHE_WRITE_SUBPATHS", c::EXEC_CACHE_WRITE_SUBPATHS),
-        ("EXEC_CACHE_DENY_SUBPATHS", c::EXEC_CACHE_DENY_SUBPATHS),
-        ("EXEC_CACHE_PINNED_DIRS", c::EXEC_CACHE_PINNED_DIRS),
+        ("OWN_READ_SUBPATHS", c::OWN_READ_SUBPATHS),
         ("SECRET_SUBPATHS", c::SECRET_SUBPATHS),
         ("TOOL_SECRET_SUBPATHS", c::TOOL_SECRET_SUBPATHS),
         ("BRIDGE_KINDS", c::BRIDGE_KINDS),
@@ -323,13 +324,30 @@ fn constants() {
         assert_eq!(strs(theirs, &ctx), ours, "{ctx}");
         seen.push(name);
     }
-    // (폴더, 이름 정규식) 쌍이라 위 문자열 목록에 넣지 못한다.
-    assert_eq!(
-        values["EXEC_CACHE_DENY_NAMES"],
-        serde_json::json!(c::EXEC_CACHE_DENY_NAMES),
-        "constants/EXEC_CACHE_DENY_NAMES"
-    );
-    seen.push("EXEC_CACHE_DENY_NAMES");
+    // 전용 캐시·연 폴더(2026-12-24) — 목록이 아니거나 짝이라 위에 넣지 못한다.
+    let env: serde_json::Map<String, Value> = c::EXEC_CACHE_ENV
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), Value::from(*v)))
+        .collect();
+    let others = [
+        ("EXEC_CACHE_SUBPATH", Value::from(c::EXEC_CACHE_SUBPATH)),
+        ("EXEC_CACHE_KEY_LENGTH", c::EXEC_CACHE_KEY_LENGTH.into()),
+        ("EXEC_CACHE_DIR_ENV", c::EXEC_CACHE_DIR_ENV.into()),
+        ("EXEC_CACHE_TMP", c::EXEC_CACHE_TMP.into()),
+        ("EXEC_CACHE_ENV", env.into()),
+        ("EXEC_CACHE_LINKS", serde_json::json!(c::EXEC_CACHE_LINKS)),
+        ("EXEC_CACHE_KEEP_MS", c::EXEC_CACHE_KEEP_MS.into()),
+        ("EXEC_TMP_KEEP_MS", c::EXEC_TMP_KEEP_MS.into()),
+        ("USER_TMP_WRITE_REGEX", c::USER_TMP_WRITE_REGEX.into()),
+        ("HELD_DEPTH_MAX", c::HELD_DEPTH_MAX.into()),
+        ("FOLDER_MOVED_ERROR", c::FOLDER_MOVED_ERROR.into()),
+        ("OUTSIDE_AGENT_DENY", c::OUTSIDE_AGENT_DENY.into()),
+        ("OWN_DIR", c::OWN_DIR.into()),
+    ];
+    for (name, ours) in others {
+        assert_eq!(values[name], ours, "constants/{name}");
+        seen.push(name);
+    }
     assert_eq!(
         values["SANDBOX_BIN"],
         c::SANDBOX_BIN,
