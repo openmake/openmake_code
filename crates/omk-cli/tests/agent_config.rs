@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::agent::{asks, says, serve};
-use support::{KEY, Live, Pc};
+use support::{Live, Pc};
 
 const TOKEN: &str = "mcp-token-SYNTH";
 const MAC: bool = cfg!(target_os = "macos");
@@ -246,7 +246,9 @@ fn a_terminal_shows_who_asks_and_what_is_sent() {
     let r = t.end();
     assert_eq!(r.code, Some(0), "{}", r.out);
     // 하위 에이전트의 글은 화면에 답으로 나오지 않는다.
-    assert!(!r.out.contains("하위의 답") && !r.out.contains(TOKEN) && !r.out.contains(KEY));
+    assert!(
+        !r.out.contains("하위의 답") && !r.out.contains(TOKEN) && !r.out.contains(support::KEY)
+    );
     assert!(pc.work.join("n.txt").exists() && !pc.work.join("p.txt").exists());
     assert!(!pc.work.join("made").exists());
     server_gone(&pc);

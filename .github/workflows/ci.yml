@@ -209,10 +209,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      # 아래 단계는 앞 단계가 실패해도 돈다 — 한 번의 실행으로 Linux 의 실패를 다 본다(어느 단계든 실패하면 job 은 실패다).
       # OMK_TEST_BWRAP 은 bwrap 이 돌아야 하는지(on) 돌지 않아야 하는지(off)를 못 박는다 — 어긋나면 시험이 실패한다. 없으면 bwrap 이 돌지 않는
       # PC 에서 가둠 시험이 건너뛰어지고 통과로 보인다.
       # Ubuntu 는 AppArmor 로 일반 사용자의 네임스페이스를 막는다. bwrap 을 깔아도 프로파일이 없으면 돌지 않는다 — 많은 PC 가 이 상태다.
       - name: Test (bwrap blocked by the distribution)
+        if: ${{ !cancelled() }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends bubblewrap apparmor-profiles
@@ -224,6 +226,7 @@ jobs:
       # 막힌 것을 푸는 방법은 README 가 권하는 것과 같다 — 제한을 끄지 않고 Ubuntu 가 싣는 bwrap 프로파일을 올린다. 이 프로파일은 exec 에서 라벨을
       # 바꿔 부모 종료 신호를 지우므로, 시간 초과 시험이 진짜 조건에서 돈다.
       - name: Allow bwrap (AppArmor profile)
+        if: ${{ !cancelled() }}
         run: |
           profile=/etc/apparmor.d/bwrap-userns-restrict
           if [[ ! -e "$profile" ]]; then sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict "$profile"; fi
@@ -231,6 +234,7 @@ jobs:
           bwrap --ro-bind / / --unshare-user /bin/true
 
       - name: Test (conformance + unit, bwrap on)
+        if: ${{ !cancelled() }}
         env:
           OMK_TEST_BWRAP: "on"
         run: cargo test --locked --no-fail-fast
