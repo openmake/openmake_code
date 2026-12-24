@@ -201,6 +201,7 @@ where
                         server: config.server,
                         home,
                         browser_enabled: config.browser_enabled,
+                        allow_insecure_http: false,
                         env: env_snapshot(),
                     },
                     emit,

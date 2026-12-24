@@ -23,7 +23,7 @@ use crate::js_text::{js_trim, utf16_cmp, utf16_prefix};
 use crate::msg::{BridgeMsg, CodeNavResult};
 use crate::node_error;
 use crate::node_path;
-use crate::open_real::{is_opened_at, options_nonblock};
+use crate::open_real::{Places, options_nonblock};
 use crate::realpath::native;
 
 /// 판정이 역추적 스택 상한을 넘었을 때의 요청 오류(TS 는 같은 자리의 스택 초과를 같은 문구로 답한다 — fixture `grep-regex-too-deep`).
@@ -159,7 +159,7 @@ enum Body {
 }
 
 /// 훑은 파일의 내용을 한 번 열어 읽는다 — 크기 확인과 읽기를 같은 핸들로 한다.
-fn read_walked(base: &str, start: &str, start_real: &str, rel: &str) -> Body {
+fn read_walked(places: &mut Places, base: &str, start: &str, start_real: &str, rel: &str) -> Body {
     let asked = node_path::join(&[base, rel]);
     let real = node_path::join(&[start_real, &node_path::relative_slash(start, &asked)]);
     let mut f = match options_nonblock().read(true).open(&real) {
@@ -170,7 +170,7 @@ fn read_walked(base: &str, start: &str, start_real: &str, rel: &str) -> Body {
     let Ok(md) = f.metadata() else {
         return Body::Gone;
     };
-    if !md.is_file() || !is_opened_at(&f, &real) {
+    if !md.is_file() || !places.is_opened_at(&f, &real) {
         return Body::Gone;
     }
     let mut buf = Vec::new();
@@ -203,6 +203,7 @@ fn grep(
     let mut matches: Vec<String> = Vec::new();
     let mut truncated = walked.truncated;
     let mut units: Vec<u16> = Vec::new();
+    let mut places = Places::default();
     for rel in &walked.files {
         if matches.len() >= cap || expired() {
             truncated = true;
@@ -218,7 +219,7 @@ fn grep(
                 continue;
             }
         }
-        let Body::Text(text) = read_walked(base, start, &start_real, rel) else {
+        let Body::Text(text) = read_walked(&mut places, base, start, &start_real, rel) else {
             continue;
         };
         let mut per_file = 0;
@@ -267,12 +268,13 @@ fn files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<CodeNavR
     let (walked, start_real) = walk(base, start, expired)?;
     let mut out = Vec::new();
     let mut truncated = walked.truncated;
+    let mut places = Places::default();
     for rel in walked.files {
         if expired() {
             truncated = true;
             break;
         }
-        let lines = match read_walked(base, start, &start_real, &rel) {
+        let lines = match read_walked(&mut places, base, start, &start_real, &rel) {
             Body::Gone => continue,
             Body::Text(t) if !t.is_empty() => {
                 t.split('\n').count() - usize::from(t.ends_with('\n'))

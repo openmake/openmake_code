@@ -18,7 +18,7 @@ use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
 use omk_bridge_host::host::{Host, env_snapshot};
 use omk_bridge_host::visible;
-use omk_mcp::LaunchContext;
+use omk_mcp::{Isolation, LaunchContext, ServerKind};
 
 use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
@@ -169,10 +169,14 @@ impl<'a> Desk<'a> {
 
     /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
     pub(crate) fn short_folder(&self) -> String {
-        match self.folder.strip_prefix(&self.ctx.home) {
+        self.short(&self.folder)
+    }
+
+    fn short(&self, path: &str) -> String {
+        match path.strip_prefix(&self.ctx.home) {
             Some("") => "~".to_owned(),
             Some(rest) if rest.starts_with(std::path::is_separator) => format!("~{rest}"),
-            _ => self.folder.clone(),
+            _ => path.to_owned(),
         }
     }
 
@@ -260,12 +264,17 @@ impl<'a> Desk<'a> {
         }
         out::err("MCP 서버를 띄우는 중…");
         let launch = match LaunchContext::from_process(self.ctx.home.clone().into()) {
-            Ok(l) => l,
+            Ok(l) => l.with_isolation(self.isolation().await),
             Err(e) => {
                 out::err(&format!("주의: MCP 서버를 쓰지 않습니다 — {e}"));
                 return;
             }
         };
+        for s in self.settings.mcp.servers().iter().filter(|s| s.enabled()) {
+            if let Some(dir) = launch.new_data_dir(s) {
+                out::err(&first_isolated(s.name(), &self.short(&dir)));
+            }
+        }
         self.mcp = Arc::new(McpServers::start(&self.settings.mcp, &launch).await);
         for s in self.mcp.status() {
             if s.state != McpState::Off {
@@ -287,16 +296,41 @@ impl<'a> Desk<'a> {
         }
     }
 
-    /// 도구 한 벌 — "모두 허용"의 상태는 여기 있어 새로 만들면 풀린다.
-    pub(crate) async fn tools(&self) -> Result<Arc<Tools>, Stop> {
+    /// MCP 서버를 가둘 방법 — 띄울 로컬 서버가 있을 때만 알아본다.
+    async fn isolation(&self) -> Isolation {
+        let servers = self.settings.mcp.servers().iter();
+        if !servers
+            .filter(|s| s.enabled())
+            .any(|s| matches!(s.kind(), ServerKind::Local(_)))
+        {
+            return Isolation::Off;
+        }
+        let sandbox = match self.host() {
+            Ok(h) => h.server_sandbox(&self.folder).await,
+            Err(e) => Err(e),
+        };
+        match sandbox {
+            Ok(Some(s)) => Isolation::On(s),
+            Ok(None) => Isolation::Off,
+            Err(e) => Isolation::Broken(e),
+        }
+    }
+
+    fn host(&self) -> Result<Host, String> {
         let ctx = self.ctx;
-        let host = Host::new(
+        let id = ctx.identity()?;
+        Ok(Host::new(
             ctx.home.clone(),
             &ctx.dir,
-            ctx.identity()?,
+            id,
             false,
             env_snapshot(),
-        );
+        ))
+    }
+
+    /// 도구 한 벌 — "모두 허용"의 상태는 여기 있어 새로 만들면 풀린다.
+    pub(crate) async fn tools(&self) -> Result<Arc<Tools>, Stop> {
+        let host = self.host()?;
         let asker = Asker::default();
         // 일괄 승인은 exec 샌드박스가 켜졌을 때만(코어도 같은 값으로 거른다).
         let bulk = host.sandbox_enabled.then_some("이 세션");
@@ -498,6 +532,20 @@ pub(crate) async fn agent(
     done
 }
 
+/// 처음 가두는 서버에 한 번 — 종전에는 가두지 않았으므로 무엇이 달라지는지와 푸는 법을 알린다.
+fn first_isolated(name: &str, dir: &str) -> String {
+    format!(
+        "MCP {name}: 처음으로 격리해서 띄웁니다 — 작업 폴더와 {dir} 에만 쓰고, 문서·데스크톱·사진 같은 개인 폴더와 자격 파일은 읽지 못합니다. 패키지는 한 번 다시 받고, 서버가 홈의 다른 곳에 두던 자료는 이어지지 않습니다.\n  {}",
+        how_to_open(name)
+    )
+}
+
+fn how_to_open(name: &str) -> String {
+    format!(
+        "더 열려면 ~/.openmake/agent.json 의 mcp.servers.{name} 에 \"allow_paths\": [\"/절대/경로\"] 를, 격리를 풀려면 \"sandbox\": false 를 적습니다."
+    )
+}
+
 /// MCP 서버 하나의 상태 — 이름은 설정이 거른 글자뿐이고, 나머지는 서버가 준 글이다.
 pub(crate) fn mcp_line(s: &McpStatus) -> String {
     let short = |t: &str| visible::line(&text::head16(t, MCP_SHOWN));
@@ -512,6 +560,12 @@ pub(crate) fn mcp_line(s: &McpStatus) -> String {
             for l in stderr.lines() {
                 out.push_str(&format!("\n  │ {}", visible::line(l)));
             }
+            if s.isolated == Some(true) {
+                out.push_str(&format!(
+                    "\n  격리해서 띄웠습니다 — 그 때문일 수 있습니다. {}",
+                    how_to_open(&s.name)
+                ));
+            }
             out
         }
         McpState::Up {
@@ -519,7 +573,12 @@ pub(crate) fn mcp_line(s: &McpStatus) -> String {
             skipped,
             lost,
         } => {
-            let mut out = format!("MCP {}: 도구 {tools}개", s.name);
+            let isolated = match s.isolated {
+                Some(true) => " · 격리",
+                Some(false) => " · 격리 없음",
+                None => "",
+            };
+            let mut out = format!("MCP {}: 도구 {tools}개{isolated}", s.name);
             if *lost {
                 out.push_str(" — 연결이 끊겼습니다(다시 시작하면 새로 띄웁니다)");
             }

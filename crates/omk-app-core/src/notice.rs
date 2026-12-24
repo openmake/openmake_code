@@ -43,6 +43,17 @@ pub fn exec_abandoned() -> Notice {
     }
 }
 
+/// 사용자가 허용한 서버에 암호화 없이 붙었다 — 붙을 때마다 다시 말한다.
+pub fn insecure(server: &str) -> Notice {
+    Notice {
+        id: "insecure-http".to_owned(),
+        title: Text::key(key!("notify.insecure.title")),
+        body: Text::with(key!("notify.insecure.body"), visible::line(server)),
+        sound: false,
+        task_id: None,
+    }
+}
+
 /// `question` 은 서버가 실은 질문 종류, `excerpt` 는 질문의 앞부분. 질문 정보를 싣지 않는 옛 서버의 `ask_human` 도 질문으로 본다.
 pub fn approval(
     task_id: &str,

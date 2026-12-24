@@ -23,6 +23,8 @@ pub struct McpCall {
     pub tool: String,
     /// 줄을 나눠 적은 JSON — 서버에 보낼 인자 전부다.
     pub arguments: String,
+    /// 서버가 샌드박스 안에서 도는가. 원격 서버면 `None`.
+    pub isolated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub struct McpPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpStatus {
     pub name: String,
+    /// 샌드박스 안에서 띄우는가. 원격 서버면 `None`.
+    pub isolated: Option<bool>,
     pub state: McpState,
 }
 
@@ -93,6 +97,7 @@ enum State {
 
 struct Server {
     config: ServerConfig,
+    isolated: Option<bool>,
     state: State,
 }
 
@@ -154,6 +159,7 @@ impl McpServers {
     pub async fn start(config: &McpConfig, launch: &LaunchContext) -> McpServers {
         let one = async |c: &ServerConfig| Server {
             config: c.clone(),
+            isolated: launch.isolates(c),
             state: open(c, launch).await,
         };
         McpServers(together(config.servers().iter().map(one)).await)
@@ -174,6 +180,7 @@ impl McpServers {
         };
         let row = |s: &Server| McpStatus {
             name: s.config.name().to_owned(),
+            isolated: s.isolated,
             state: state(&s.state),
         };
         self.0.iter().map(row).collect()
@@ -205,6 +212,13 @@ impl McpServers {
     /// 모든 서버의 설정에 적힌 비밀을 가린다 — 셸 명령이 설정 파일을 읽어도 모델로 나가지 않게.
     pub(crate) fn hide(&self, text: String) -> String {
         self.0.iter().fold(text, |t, s| s.config.redact(&t))
+    }
+
+    fn isolated(&self, server: &str) -> Option<bool> {
+        self.0
+            .iter()
+            .find(|s| s.config.name() == server)
+            .and_then(|s| s.isolated)
     }
 
     fn tools(&self) -> impl Iterator<Item = (&Up, &Tool)> {
@@ -242,6 +256,18 @@ fn granted(allow: &BTreeMap<String, McpGrant>, tool: &Tool) -> bool {
         Some(McpGrant::Tools(names)) => names.contains(tool.name()),
         None => false,
     }
+}
+
+/// 격리에 막힌 것으로 보이는 실패에 까닭을 붙인다 — 서버는 자기가 갇힌 줄 모르고 `EPERM` 만 말한다.
+fn explain_blocked(text: String, server: &str, isolated: Option<bool>) -> String {
+    let low = text.to_ascii_lowercase();
+    let blocked = low.contains("eperm") || low.contains("operation not permitted");
+    if isolated != Some(true) || !blocked {
+        return text;
+    }
+    format!(
+        "{text}\n[OpenMake] 이 MCP 서버는 격리되어 돕니다 — 작업 폴더와 서버 전용 폴더 밖이라 막혔을 수 있습니다. 사용자가 설정의 mcp.servers.{server}.allow_paths 에 그 폴더의 절대 경로를 더하고 다시 시작하면 열립니다."
+    )
 }
 
 /// 인자가 온전한 객체이고 스키마가 꼭 있어야 한다는 것이 다 있는가 — 서버는 길이 상한에 잘린 인자를 `{}` 로 바꾼다.
@@ -296,6 +322,7 @@ impl McpTools {
             server: tool.server().to_owned(),
             tool: tool.name().to_owned(),
             arguments,
+            isolated: self.servers.isolated(tool.server()),
         };
         match ask(call).await {
             McpAnswer::Yes => Ok(()),
@@ -327,14 +354,42 @@ impl McpTools {
             matches!(done, Err(McpError::Closed | McpError::Network)),
             Ordering::SeqCst,
         );
-        let r = done.map_err(|e| e.to_string())?;
+        let explain = |text| {
+            let isolated = self.servers.isolated(tool.server());
+            explain_blocked(text, tool.server(), isolated)
+        };
+        let r = done.map_err(|e| explain(e.to_string()))?;
         Ok(ToolResult {
             ok: !r.is_error,
-            text: if r.text.is_empty() {
-                "(빈 결과)".to_owned()
-            } else {
-                r.text
+            text: match r.text {
+                t if t.is_empty() => "(빈 결과)".to_owned(),
+                t if r.is_error => explain(t),
+                t => t,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explain_blocked;
+
+    #[test]
+    fn only_what_the_sandbox_may_have_blocked_is_explained() {
+        for (text, isolated, want) in [
+            ("EPERM: operation not permitted, open 'x'", Some(true), true),
+            ("[Errno 1] Operation not permitted", Some(true), true),
+            ("ENOENT: no such file", Some(true), false),
+            ("EPERM: operation not permitted", Some(false), false),
+            ("EPERM: operation not permitted", None, false),
+        ] {
+            let out = explain_blocked(text.to_owned(), "files", isolated);
+            assert!(out.starts_with(text));
+            assert_eq!(
+                out.contains("mcp.servers.files.allow_paths"),
+                want,
+                "{text}"
+            );
+        }
     }
 }

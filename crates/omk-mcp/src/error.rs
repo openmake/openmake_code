@@ -10,6 +10,8 @@ pub enum McpError {
     Disabled,
     /// 자식을 띄우지 못했다.
     Spawn(io::ErrorKind),
+    /// 가두지 못해 띄우지 않았다. 까닭에는 설정의 `allow_paths` 가 들어갈 수 있다.
+    Sandbox(String),
     /// 접속·TLS·HTTP 연결 실패.
     Network,
     Timeout,
@@ -40,6 +42,9 @@ impl fmt::Display for McpError {
         match self {
             McpError::Disabled => f.write_str("설정에서 꺼 둔 MCP 서버입니다"),
             McpError::Spawn(k) => write!(f, "MCP 서버를 실행하지 못했습니다: {k}"),
+            McpError::Sandbox(why) => {
+                write!(f, "MCP 서버를 격리하지 못해 띄우지 않았습니다: {why}")
+            }
             McpError::Network => f.write_str("MCP 서버에 연결하지 못했습니다"),
             McpError::Timeout => f.write_str("MCP 서버가 시간 안에 답하지 않았습니다"),
             McpError::Closed => f.write_str("MCP 서버가 연결을 닫았습니다"),

@@ -1,6 +1,7 @@
 //! stdio 서버의 자식 프로세스.
 //!
 //! - 명령은 [`LocalServer`](crate::LocalServer), 환경은 저장소의 허용 목록 + 설정의 `environment` 뿐이다.
+//! - 가둘 수 있으면([`Isolation::On`]) `sandbox-exec` 로 감싼다. 설정이 푼 서버만 그냥 띄우고, 가두지 못하면 띄우지 않는다.
 //! - fd: 띄우기 직전 이 프로세스의 fd 3 이상에 `FD_CLOEXEC` 를 건다(`omk-app-core` 의 `spawn` 과 같은 방식·같은 한계 — 표시를 건 뒤
 //!   자식이 뜨기까지의 짧은 틈에 다른 스레드가 연 fd 는 막지 못한다).
 //! - 끝내기: stdin 을 닫고 기다린다 → 남아 있으면 SIGTERM → 그룹째 SIGKILL. 직접 자식을 **거두기 전에** 그룹을 끝낸다 — 거두지 않은
@@ -9,18 +10,19 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use omk_bridge_core::exec_env::build_exec_env;
 use omk_bridge_core::platform::{Platform, path_list_separator};
+use omk_bridge_core::server_sandbox::ServerSandbox;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
-use crate::config::LocalServer;
+use crate::config::{LocalServer, ServerConfig, ServerKind};
 use crate::error::McpError;
 use crate::limits::{STDERR_KEPT, STDERR_SHOWN};
 
@@ -32,11 +34,23 @@ const PLATFORM: Platform = if cfg!(windows) {
     Platform::Linux
 };
 
+/// 로컬 서버를 가두는 방법.
+#[derive(Debug, Clone, Default)]
+pub enum Isolation {
+    /// 가둘 수단이 없는 OS 이거나 사용자가 샌드박스를 껐다.
+    #[default]
+    Off,
+    On(ServerSandbox),
+    /// 준비하지 못한 까닭 — 격리를 푼 서버만 뜬다.
+    Broken(String),
+}
+
 /// 자식이 뜨는 자리 — 작업 폴더와 바탕 환경. 환경은 이 프로세스의 것에서 허용 목록만 고른다(다른 값을 넣을 길은 설정뿐이다).
 #[derive(Clone)]
 pub struct LaunchContext {
     cwd: PathBuf,
     env: BTreeMap<String, String>,
+    isolation: Isolation,
 }
 
 impl std::fmt::Debug for LaunchContext {
@@ -72,8 +86,56 @@ impl LaunchContext {
         Ok(LaunchContext {
             cwd,
             env: build_exec_env(vars, &path, PLATFORM, &[]),
+            isolation: Isolation::Off,
         })
     }
+
+    /// 가두는 방법을 정한다. 정하지 않으면 가두지 않는다.
+    #[must_use]
+    pub fn with_isolation(mut self, isolation: Isolation) -> LaunchContext {
+        self.isolation = isolation;
+        self
+    }
+
+    /// 이 서버를 가둬서 띄우는가. 원격 서버면 `None`.
+    pub fn isolates(&self, server: &ServerConfig) -> Option<bool> {
+        match server.kind() {
+            ServerKind::Local(l) => Some(l.sandbox && !matches!(self.isolation, Isolation::Off)),
+            ServerKind::Remote(_) => None,
+        }
+    }
+
+    /// 가둬서 띄울 서버의 전용 폴더가 아직 없으면 그 자리 — 처음 가두는 서버임을 알리는 데 쓴다.
+    pub fn new_data_dir(&self, server: &ServerConfig) -> Option<String> {
+        match (&self.isolation, server.kind()) {
+            (Isolation::On(s), ServerKind::Local(l)) if l.sandbox => {
+                Some(s.data_dir(server.name())).filter(|d| !Path::new(d).exists())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `sandbox-exec` 는 없는 실행 파일을 자기 종료 코드로만 알린다 — 미리 찾아 까닭을 바로 말한다. PATH 의 상대 경로는 보지 않는다.
+fn find_program(program: &str, path: Option<&String>) -> Option<PathBuf> {
+    let runs = |p: &Path| {
+        let Ok(m) = p.metadata() else { return false };
+        #[cfg(unix)]
+        let marked = std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+        #[cfg(not(unix))]
+        let marked = true;
+        m.is_file() && marked
+    };
+    let program = Path::new(program);
+    if program.is_absolute() {
+        return runs(program).then(|| program.to_owned());
+    }
+    path?
+        .split(path_list_separator(PLATFORM))
+        .map(Path::new)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(program))
+        .find(|p| runs(p))
 }
 
 /// 빈 항목과 상대 경로는 작업 폴더를 뜻한다 — 거기 놓인 파일이 `npx` 행세를 하지 못하게 뺀다.
@@ -145,18 +207,38 @@ pub(crate) struct ServerProcess {
 }
 
 pub(crate) fn spawn(
+    name: &str,
     server: &LocalServer,
     ctx: &LaunchContext,
 ) -> Result<(ServerProcess, ChildStdin, ChildStdout, StderrTail), McpError> {
     let Some((program, args)) = server.command.split_first() else {
         return Err(McpError::Spawn(io::ErrorKind::InvalidInput));
     };
-    let mut cmd = Command::new(program);
+    let mut env = ctx.env.clone();
+    let mut cmd = match &ctx.isolation {
+        Isolation::On(sandbox) if server.sandbox => {
+            let confined = sandbox
+                .confine(name, &server.allow_paths)
+                .map_err(McpError::Sandbox)?;
+            env.extend(confined.env);
+            env.extend(server.environment.clone());
+            let program = find_program(program, env.get("PATH"))
+                .ok_or(McpError::Spawn(io::ErrorKind::NotFound))?;
+            let [bin, wrapper @ ..] = &confined.wrapper;
+            let mut cmd = Command::new(bin);
+            cmd.args(wrapper).arg(program);
+            cmd
+        }
+        Isolation::Broken(why) if server.sandbox => return Err(McpError::Sandbox(why.clone())),
+        _ => {
+            env.extend(server.environment.clone());
+            Command::new(program)
+        }
+    };
     cmd.args(args)
         .current_dir(&ctx.cwd)
         .env_clear()
-        .envs(&ctx.env)
-        .envs(&server.environment)
+        .envs(&env)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

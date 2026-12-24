@@ -13,6 +13,8 @@ use support::agent::{asks, says, serve};
 use support::{KEY, Live, Pc};
 
 const TOKEN: &str = "mcp-token-SYNTH";
+const MAC: bool = cfg!(target_os = "macos");
+const ISOLATED: &str = if MAC { "격리" } else { "격리 없음" };
 const SERVER: &str = r#"
 sleep 300 >/dev/null 2>&1 </dev/null &
 echo $! > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
@@ -38,7 +40,12 @@ fn configure(pc: &Pc, v: &Value) {
 
 fn local(pc: &Pc, script: &str) -> Value {
     json!({"type": "local", "command": ["/bin/sh", "-c", script],
-        "environment": {"TOKEN": TOKEN, "LOG": pc.home.join("log")}})
+        "environment": {"TOKEN": TOKEN, "LOG": log(pc)}})
+}
+
+/// 가둔 서버도 쓸 수 있는 자리다.
+fn log(pc: &Pc) -> std::path::PathBuf {
+    pc.work.join("log")
 }
 
 fn until(what: &str, f: impl Fn() -> bool) {
@@ -51,7 +58,7 @@ fn until(what: &str, f: impl Fn() -> bool) {
 
 /// 띄운 서버의 자식까지 끝났는가.
 fn server_gone(pc: &Pc) {
-    let pid = std::fs::read_to_string(pc.home.join("log")).unwrap();
+    let pid = std::fs::read_to_string(log(pc)).unwrap();
     until("MCP 서버 종료", || {
         !std::process::Command::new("/bin/kill")
             .args(["-0", pid.trim()])
@@ -99,7 +106,7 @@ fn the_users_settings_apply_and_the_folders_do_not() {
     for want in [
         "모델: mine\n",
         "설정에 따라 파일 변경을 묻지 않습니다",
-        "MCP good: 도구 2개\n  뺀 도구 1개: a.b(",
+        &format!("MCP good: 도구 2개 · {ISOLATED}\n  뺀 도구 1개: a.b("),
         "MCP bad: 쓰지 못합니다",
         "  │ no module [REDACTED]\n",
         "permissions.mcp.good 에 있는 typo",
@@ -108,12 +115,17 @@ fn the_users_settings_apply_and_the_folders_do_not() {
     ] {
         assert!(r.err.contains(want), "{want}: {}", r.err);
     }
+    // 처음 가두는 서버에만 한 번 알리고, 못 뜬 서버에는 푸는 법을 붙인다.
+    let first = |err: &str| err.matches("처음으로 격리해서 띄웁니다").count();
+    assert_eq!(first(&r.err), if MAC { 2 } else { 0 }, "{}", r.err);
+    assert_eq!(r.err.contains("그 때문일 수 있습니다"), MAC, "{}", r.err);
     assert!(pc.work.join("n.txt").exists());
-    assert!(!pc.home.join("log.evil").exists());
+    assert!(!pc.work.join("log.evil").exists());
     server_gone(&pc);
 
     // 명령줄이 설정을 이긴다.
     let r = pc.run(&["agent", "가", "--model", "other", "--ask-edit"]);
+    assert_eq!(first(&r.err), 0);
     assert!(r.err.contains("모델: other\n") && r.err.contains("파일 변경을 거절했습니다"));
     assert!(!pc.work.join("m.txt").exists());
 
@@ -162,11 +174,7 @@ fn an_interrupt_ends_the_mcp_servers() {
         let mut c = pc.command(&["agent", "가", "--model", "m"]);
         c.env("OMK_BRIDGE_AUTO_APPROVE", "1");
         let live = Live::spawn(c);
-        let started = if slow {
-            pc.home.join("log")
-        } else {
-            pc.work.join("run")
-        };
+        let started = if slow { log(&pc) } else { pc.work.join("run") };
         until("시작", || started.exists());
         live.signal("INT");
         assert_eq!(live.end().code, Some(130));
@@ -188,7 +196,7 @@ fn one_plan_question_offers_only_reading_and_starts_no_server() {
     );
     let r = pc.run(&["agent", "가", "--plan"]);
     assert_eq!((r.code, r.out.as_str()), (Some(0), "계획\n"), "{}", r.err);
-    assert!(!pc.work.join("n.txt").exists() && !pc.home.join("log").exists());
+    assert!(!pc.work.join("n.txt").exists() && !log(&pc).exists());
     let seen = server.join().unwrap();
     assert!(!seen[0].contains("\"name\":\"write\"") && seen[0].contains("\"name\":\"read\""));
 }
@@ -220,7 +228,7 @@ fn a_terminal_shows_who_asks_and_what_is_sent() {
     t.answer("계획> ", "/build");
     t.until("계획 모드를 끝냈습니다");
     t.answer("\n> ", "/mcp");
-    t.until("MCP good: 도구 2개");
+    t.until("MCP good: 도구 2개 · 격리");
     t.answer("\n> ", "고쳐");
     t.until("⚠ 에이전트가 MCP 도구를 부르려 합니다");
     t.until("도구: send");

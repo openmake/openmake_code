@@ -17,3 +17,11 @@
 "update.network" = "サーバーに接続できませんでした";
 "update.launch" = "インストールを開始できませんでした";
 "update.signature" = "アップデートの署名がないか、正しくありません";
+"settings.insecure.risk" = "同じネットワークの誰でも API キー・会話・ファイルの内容を読み取れ、コマンドを書き換えてこのコンピューターで実行させることもできます。信頼できる社内ネットワークで https:// を使えない場合にだけ許可してください。";
+"settings.insecure.allow" = "危険を理解したうえで、このサーバーにだけ暗号化なしで接続する";
+"settings.insecure.on" = "暗号化なしの接続を許可したサーバーです。アドレスを変えると許可は取り消され、接続するたびに通知します。";
+"menu.insecure" = "⚠️ 暗号化されていない接続（http）";
+"status.insecureRefused" = "暗号化されていない http サーバーのため接続しませんでした — 設定を確認してください";
+"notify.insecure.title" = "暗号化なしで接続しました";
+"notify.insecure.body" = "%@ に http で接続しました。同じネットワークから API キーとファイルの内容を読み取れます。設定で https:// のアドレスに変えてください。";
+"tasks.err.insecure" = "暗号化されていない http サーバーのため読み込みませんでした — 設定を確認してください";

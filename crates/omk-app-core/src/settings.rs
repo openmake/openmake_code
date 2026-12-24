@@ -14,6 +14,8 @@ pub struct Settings {
     pub server: String,
     pub folders: Vec<String>,
     pub browser_enabled: bool,
+    /// 암호화 없이(http) 붙어도 된다고 사용자가 허용한 서버 주소 — 비면 없다. 지금 주소와 같을 때만 듣는다.
+    pub insecure_server: String,
 }
 
 pub trait SettingsStore: Send {
@@ -21,7 +23,12 @@ pub trait SettingsStore: Send {
     fn save_server(&mut self, server: &str);
     fn save_folders(&mut self, folders: &[String]);
     fn save_browser(&mut self, enabled: bool);
+    /// 빈 글이면 허용을 거둔다.
+    fn save_insecure_server(&mut self, server: &str);
 }
+
+/// 허용한 http 서버의 자리 — 옛 앱은 모르는 칸이라 무시한다.
+const INSECURE_SERVER: &str = "insecureHttpServer";
 
 /// Electron 앱의 `settings.json`. 모르는 칸은 그대로 둔다.
 pub struct JsonSettings {
@@ -78,6 +85,11 @@ impl SettingsStore for JsonSettings {
                 })
                 .unwrap_or_default(),
             browser_enabled: raw.get("browserEnabled") == Some(&Value::Bool(true)),
+            insecure_server: raw
+                .get(INSECURE_SERVER)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
         }
     }
 
@@ -92,6 +104,10 @@ impl SettingsStore for JsonSettings {
     fn save_browser(&mut self, enabled: bool) {
         self.patch("browserEnabled", json!(enabled));
     }
+
+    fn save_insecure_server(&mut self, server: &str) {
+        self.patch(INSECURE_SERVER, json!(server));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -103,7 +119,7 @@ mod mac {
 
     use plist::{Dictionary, Value};
 
-    use super::{Settings, SettingsStore};
+    use super::{INSECURE_SERVER, Settings, SettingsStore};
 
     const DEFAULTS: &str = "/usr/bin/defaults";
     /// 0.7.2 이전 설정의 "로컬" 선택지가 가리키던 주소.
@@ -199,6 +215,7 @@ mod mac {
             browser_enabled: d.get("browserEnabled").is_some_and(|v| {
                 v.as_boolean() == Some(true) || v.as_signed_integer().is_some_and(|n| n != 0)
             }),
+            insecure_server: string(d, INSECURE_SERVER).unwrap_or("").to_owned(),
         }
     }
 
@@ -220,6 +237,10 @@ mod mac {
 
         fn save_browser(&mut self, enabled: bool) {
             self.write("browserEnabled", &Value::Boolean(enabled));
+        }
+
+        fn save_insecure_server(&mut self, server: &str) {
+            self.write(INSECURE_SERVER, &Value::String(server.to_owned()));
         }
     }
 }
@@ -271,6 +292,9 @@ pub mod testing {
         fn save_browser(&mut self, enabled: bool) {
             self.edit(|s| s.browser_enabled = enabled);
         }
+        fn save_insecure_server(&mut self, server: &str) {
+            self.edit(|s| s.insecure_server = server.to_owned());
+        }
     }
 }
 
@@ -303,14 +327,17 @@ mod tests {
                 server: "https://omk.example".into(),
                 folders: vec!["C:\\작업".into()],
                 browser_enabled: true,
+                insecure_server: String::new(),
             }
         );
         s.save_folders(&["D:\\b".into()]);
         s.save_browser(false);
+        s.save_insecure_server("http://omk.example");
+        assert_eq!(s.load().insecure_server, "http://omk.example");
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(
             raw,
-            serde_json::json!({"server": "https://omk.example/", "browserEnabled": false, "folders": ["D:\\b"], "later": 1})
+            serde_json::json!({"server": "https://omk.example/", "browserEnabled": false, "folders": ["D:\\b"], "later": 1, "insecureHttpServer": "http://omk.example"})
         );
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -345,12 +372,14 @@ mod tests {
                 server: "http://localhost:52416".into(),
                 folders: vec!["/one".into()],
                 browser_enabled: false,
+                insecure_server: String::new(),
             }
         );
         let folders = vec!["/tmp/a (b), \"c\"".to_owned(), "/tmp/한글 -폴더".to_owned()];
         d.save_folders(&folders);
         d.save_server("https://omk.example");
         d.save_browser(true);
+        d.save_insecure_server("http://omk.example");
         let raw = d.export();
         assert_eq!(raw.get("browserEnabled"), Some(&Value::Boolean(true)));
         assert!(!raw.contains_key("lastFolder") && !raw.contains_key("backend"));
@@ -360,10 +389,13 @@ mod tests {
                 server: "https://omk.example".into(),
                 folders,
                 browser_enabled: true,
+                insecure_server: "http://omk.example".into(),
             }
         );
         d.save_folders(&[]);
+        d.save_insecure_server("");
         assert_eq!(d.load().folders, Vec::<String>::new());
+        assert_eq!(d.load().insecure_server, "");
         d.delete_domain();
         if let Some(h) = std::env::home_dir() {
             let _ = std::fs::remove_file(h.join(format!("Library/Preferences/{domain}.plist")));

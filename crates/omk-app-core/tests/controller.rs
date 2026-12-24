@@ -151,6 +151,7 @@ impl Backend for FakeOs {
         &self,
         server: String,
         browser: bool,
+        insecure: bool,
         key: &Secret,
         sink: Sink,
     ) -> std::io::Result<Box<dyn Link>> {
@@ -160,6 +161,9 @@ impl Backend for FakeOs {
         w.sinks.insert(g, sink);
         w.log
             .push(format!("start{g} {server} {browser} {}", key.expose()));
+        if insecure {
+            w.log.push(format!("start{g} insecure"));
+        }
         Ok(Box::new(FakeLink(g, self.0.clone())))
     }
     fn tasks(&self, server: &str, _: &Secret, l: &Load) -> Loaded {
@@ -222,7 +226,7 @@ impl App {
         let settings = MemorySettings::default();
         {
             let mut s = settings.0.lock().unwrap();
-            s.server = "http://a:1".into();
+            s.server = "https://a:1".into();
             s.folders = folders.iter().map(|f| (*f).to_owned()).collect();
         }
         let setup = Setup {
@@ -261,6 +265,19 @@ impl App {
             key: key.into(),
             clear_key,
             browser_enabled: false,
+            allow_insecure: false,
+        };
+        self.rt.block_on(self.handle.save(f)).unwrap()
+    }
+
+    /// `server` 만 바꾸고 http 허용을 함께 정한다.
+    fn save_insecure(&self, server: &str) -> Saved {
+        let f = SettingsForm {
+            server: server.into(),
+            key: String::new(),
+            clear_key: false,
+            browser_enabled: false,
+            allow_insecure: true,
         };
         self.rt.block_on(self.handle.save(f)).unwrap()
     }
@@ -303,7 +320,7 @@ fn a_launch_takes_the_key_moves_the_settings_connects_and_then_asks() {
     let order = [
         "handoff",
         "migrate",
-        &format!("start1 http://a:1 false {KEY}"),
+        &format!("start1 https://a:1 false {KEY}"),
         "host1 Connect(\"/w\")",
         "notifications",
         "dialog true",
@@ -319,7 +336,7 @@ fn a_launch_takes_the_key_moves_the_settings_connects_and_then_asks() {
     assert_eq!(a.store.lock().reads, 0);
     a.press(Button::Choice(0));
     a.fake.wait("trash /A/old.app");
-    a.fake.wait("check http://a:1");
+    a.fake.wait("check https://a:1");
 }
 
 #[test]
@@ -329,7 +346,7 @@ fn a_blocked_migration_only_says_so_and_checks_for_updates() {
     });
     a.handle.launch();
     assert_eq!(a.title(), "옛 앱 OpenMake Companion 이 끝나지 않았습니다");
-    a.fake.wait("check http://a:1");
+    a.fake.wait("check https://a:1");
     let log = a.fake.all();
     assert!(
         !log.iter()
@@ -362,7 +379,7 @@ fn a_development_key_and_folder_are_used_but_not_saved() {
     let a = App::hooked(&["/w"], Some(KEY), hooks, |_| {});
     a.handle.launch();
     a.fake.wait("host1 Connect(\"/dev-folder\")");
-    assert!(a.fake.at("start1 http://a:1 false dev").is_some());
+    assert!(a.fake.at("start1 https://a:1 false dev").is_some());
     assert!(a.fake.at("host1 Connect(\"/w\")").is_none());
     assert_eq!(a.store.value().as_deref(), Some(KEY));
 }
@@ -425,12 +442,12 @@ fn saving_settings_restarts_the_host_and_never_shows_the_key() {
     assert_eq!(a.save("ftp://x", "new", false), Saved::InvalidServer);
     assert_eq!(a.store.value().as_deref(), Some(KEY));
     // 바뀐 것이 없으면 다시 띄우지 않는다.
-    let same = a.save(" http://a:1/ ", " ", false);
+    let same = a.save(" https://a:1/ ", " ", false);
     let shown = serde_json::to_value(&same).unwrap();
     assert_eq!(
         shown,
         serde_json::json!({"result": "saved", "keyStored": true,
-            "view": {"server": "http://a:1", "browserEnabled": false, "hasKey": true}})
+            "view": {"server": "https://a:1", "browserEnabled": false, "hasKey": true, "insecureAllowed": false}})
     );
     assert!(a.fake.at("host1 Quit").is_none());
     a.save("https://b.example/path", " omk_live_new ", false);
@@ -455,6 +472,60 @@ fn saving_settings_restarts_the_host_and_never_shows_the_key() {
     assert_eq!(a.fake.lock().hosts, 3);
 }
 
+/// 평문 원격 주소는 기본이 거절이다 — 키가 실린 요청(작업 창 포함)을 보내지 않는다. 허용은 그 주소에만 듣는다.
+#[test]
+fn plain_http_needs_a_permission_for_that_server() {
+    let a = App::up();
+    let http = "http://omk.example:3010";
+    let list = "load http://omk.example:3010";
+    let loads = |a: &App| a.fake.all().iter().filter(|l| l.starts_with(list)).count();
+    a.handle.tasks_visible(true);
+    a.fake.wait("load https://a:1 List { session: 1 }");
+    a.save(http, "", false);
+    a.fake.wait(&format!("start2 {http} false {KEY}"));
+    assert!(a.fake.at("start2 insecure").is_none());
+    let v = a.rt.block_on(a.handle.tasks()).unwrap();
+    let said = serde_json::to_string(&v).unwrap();
+    assert!(said.contains("암호화되지 않은 http 서버라"), "{said}");
+    assert_eq!(
+        (loads(&a), a.settings.get().insecure_server.as_str()),
+        (0, "")
+    );
+
+    let Saved::Saved { view, .. } = a.save_insecure(http) else {
+        panic!("저장 안 됨");
+    };
+    assert!(view.insecure_allowed);
+    a.fake.wait("start3 insecure");
+    a.fake.wait(&format!("{list} List {{ session: 3 }}"));
+    assert_eq!(a.settings.get().insecure_server, http);
+
+    // 다른 주소로 바꾸면 허용이 풀린다. 암호화된 주소는 켜 두어도 저장하지 않는다.
+    a.save("http://other.example", "", false);
+    a.fake
+        .wait(&format!("start4 http://other.example false {KEY}"));
+    assert!(a.fake.at("start4 insecure").is_none());
+    a.save_insecure("https://a:1");
+    a.fake.wait(&format!("start5 https://a:1 false {KEY}"));
+    assert!(a.fake.at("start5 insecure").is_none());
+    assert_eq!(a.settings.get().insecure_server, "");
+}
+
+/// 저장된 허용은 다시 켜도 듣는다.
+#[test]
+fn a_saved_permission_is_used_at_launch() {
+    let a = App::new(&["/w"], Some(KEY), |_| {});
+    {
+        let mut s = a.settings.0.lock().unwrap();
+        s.server = "http://omk.example".into();
+        s.insecure_server = "http://omk.example".into();
+    }
+    a.handle.launch();
+    a.fake.wait("start1 insecure");
+    let v = a.rt.block_on(a.handle.settings()).unwrap();
+    assert!(v.insecure_allowed);
+}
+
 #[test]
 fn an_address_is_judged_while_it_is_typed() {
     for (typed, want) in [
@@ -473,9 +544,9 @@ fn an_address_is_judged_while_it_is_typed() {
 fn links_open_only_web_addresses() {
     let a = App::up();
     a.handle.pick(Pick::Web);
-    a.fake.wait("open http://a:1/web");
+    a.fake.wait("open https://a:1/web");
     a.handle.notice_clicked(Some("t 1".into()));
-    a.fake.wait("open http://a:1/web/agent-tasks?task=t+1");
+    a.fake.wait("open https://a:1/web/agent-tasks?task=t+1");
     // 아직 저장하지 않은 주소의 키 발급 페이지.
     a.handle.open_api_access("http://c:3".into());
     a.fake.wait("open http://c:3/web/api-access");
@@ -494,7 +565,7 @@ fn an_update_stops_the_hosts_before_it_replaces_the_app() {
     a.press(Button::Choice(0));
     a.fake.wait("exit");
     let order = [
-        "fetch http://a:1 OpenMake-Code-0.9.0.dmg".to_owned(),
+        "fetch https://a:1 OpenMake-Code-0.9.0.dmg".to_owned(),
         "host1 Quit".to_owned(),
         format!("install /nowhere/u/x.dmg {KEY}"),
         "exit".to_owned(),
@@ -567,7 +638,7 @@ fn notices_and_the_task_window_follow_the_events() {
         .emit(1, HostMsg::Event(Event::task_end(Some("t9"), "/w", false)));
     a.fake.wait("unnotify approval-t9");
     a.handle.tasks_visible(true);
-    a.fake.wait("load http://a:1 List { session: 1 }");
+    a.fake.wait("load https://a:1 List { session: 1 }");
     let v = a.rt.block_on(a.handle.tasks()).unwrap();
     assert!(v.selected.is_none());
     let before = a.fake.all().len();

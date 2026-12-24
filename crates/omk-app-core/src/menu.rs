@@ -54,6 +54,8 @@ pub struct State<'a> {
     pub auto_approve: usize,
     pub browser_enabled: bool,
     pub user_control: bool,
+    /// 사용자가 허용한 서버라 암호화 없이 붙는다.
+    pub insecure: bool,
 }
 
 /// 메뉴에 보이는 폴더 이름 — 마지막 구간. 전체 경로는 하위 메뉴에만 있다.
@@ -85,6 +87,9 @@ pub fn build(m: &State<'_>, s: &Strings) -> Menu {
         ));
         let title = s.text(&Text::with(key!("menu.folder"), folder_name(f)));
         items.push(Item::Submenu(title, sub));
+    }
+    if m.insecure {
+        items.push(Item::Label(s.get(key!("menu.insecure")).to_owned()));
     }
     if m.blocked {
         items.push(button(key!("menu.retry"), Pick::Retry));
@@ -148,6 +153,7 @@ mod tests {
             auto_approve: 0,
             browser_enabled: true,
             user_control: false,
+            insecure: false,
         }
     }
 
@@ -215,6 +221,16 @@ mod tests {
         assert_eq!(sub.len(), 4);
         assert_eq!(sub[0], Item::Label("/w/a".into()));
         assert!(matches!(&sub[3], Item::Button(_, Pick::Disconnect(f)) if f == "/w/a"));
+    }
+
+    #[test]
+    fn plain_http_is_said_while_it_is_in_use() {
+        let st = Text::key("status.idle");
+        let mut s = state(&st);
+        s.insecure = true;
+        let m = build(&s, &Strings::new(Lang::Ko));
+        assert_eq!(labels(&m)[1], "⚠️ 암호화되지 않은 연결(http)");
+        assert!(matches!(m.items[1], Item::Label(_)));
     }
 
     #[test]

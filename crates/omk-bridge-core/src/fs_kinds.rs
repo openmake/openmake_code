@@ -14,9 +14,6 @@ use crate::scope::safe_from;
 use crate::{base64_lenient, node_error, node_path, scoped_file};
 
 /// Node 는 NUL 이 든 경로를 시스템 호출 전에 거절한다 — 호출 자리마다 같은 순서로 본다.
-const EEXIST: i32 = 17;
-const ENOTDIR: i32 = 20;
-
 pub(crate) fn no_nul(p: &str) -> Result<(), String> {
     if p.contains('\0') {
         return Err(node_error::null_bytes(p));
@@ -98,12 +95,13 @@ pub(crate) fn mkdir_recursive(dir: &str) -> Result<(), String> {
             _ => match fs::metadata(&next) {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => {
-                    let code = if err.kind() == ErrorKind::AlreadyExists && !stack.is_empty() {
-                        std::io::Error::from_raw_os_error(ENOTDIR)
+                    // 글자로 적는다 — 오류 번호는 OS 마다 뜻이 다르다(Windows 의 17 은 EXDEV 다).
+                    let what = if err.kind() == ErrorKind::AlreadyExists && !stack.is_empty() {
+                        "ENOTDIR: not a directory"
                     } else {
-                        std::io::Error::from_raw_os_error(EEXIST)
+                        "EEXIST: file already exists"
                     };
-                    return Err(fail(&code, &next));
+                    return Err(format!("{what}, mkdir '{next}'"));
                 }
                 Err(e) => return Err(fail(&e, &next)),
             },
