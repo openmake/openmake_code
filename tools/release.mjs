@@ -5,7 +5,7 @@
  *   node tools/release.mjs collect <폴더>       이 OS 에서 만든 묶음과 CLI, 라이선스 글(tools/licenses.mjs)을 릴리스 이름으로 모은다.
  *   node tools/release.mjs check <실행 파일>…   배포해도 되는 실행 파일인지 본다.
  *   node tools/release.mjs sums <폴더>          두 OS 의 파일이 다 있는지 보고 고지와 SHA256SUMS 를 더한다.
- *   node tools/release.mjs sign <폴더>          OMK_UPDATE_SIGNING_KEY 의 개인 키로 OS 별 파일에 서명해 SIGNATURES.json 을 더한다. 키가 없으면 건너뛴다.
+ *   node tools/release.mjs sign <폴더>          OMK_UPDATE_SIGNING_KEY 의 개인 키로 OS 별 파일에 서명해 SIGNATURES.json 을 더한다. 키가 없으면 건너뛰되, 앱에 공개 키가 있으면 멈춘다.
  *   node tools/release.mjs keygen <파일>        서명 키를 새로 만들어 개인 키를 파일에 쓰고 공개 키를 찍는다. 배포하는 사람이 제 PC 에서 돌린다.
  *
  * 앱 두 파일의 이름은 서버(openmake_llm `apps/api/src/config/desktop-update.ts`)와 옛 앱·새 앱의 업데이터가 받는 꼴이다. 바꾸지 않는다.
@@ -98,7 +98,7 @@ export function updateMessage({ version: v, os, file, sha256: hash, size }) {
 
 /** 앱에 묻은 공개 키(crates/omk-app-core/src/identity.rs). */
 export function embeddedKeys(source = read('crates/omk-app-core/src/identity.rs')) {
-  const list = /^pub const UPDATE_PUBLIC_KEYS: &\[&str\] = &\[([^\]]*)\];/m.exec(source)?.[1];
+  const list = /^pub const UPDATE_PUBLIC_KEYS: &\[&str\] =\s+&\[([^\]]*)\];/m.exec(source)?.[1];
   if (list === undefined) throw new Error('identity.rs 에서 UPDATE_PUBLIC_KEYS 를 찾을 수 없다');
   return [...list.replace(/\/\/.*/g, '').matchAll(/"([^"]*)"/g)].map(([, k]) => k.toLowerCase());
 }

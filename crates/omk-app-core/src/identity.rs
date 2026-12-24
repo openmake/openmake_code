@@ -18,7 +18,8 @@ pub const DEFAULT_SERVER: &str = "http://localhost:52416";
 
 /// 업데이트 서명을 보는 공개 키(Ed25519, 16진 64자). 비어 있으면 서명을 요구하지 않고, 하나라도 있으면 그중 하나로 서명한 업데이트만 받는다.
 /// 키를 바꾸는 동안에는 옛 키와 새 키를 함께 둔다. 넣고 바꾸는 절차는 루트 README "업데이트 서명". `tools/release.mjs` 도 이 줄을 읽는다.
-pub const UPDATE_PUBLIC_KEYS: &[&str] = &[];
+pub const UPDATE_PUBLIC_KEYS: &[&str] =
+    &["d71ceb497d2c9d3d47647056ac0c73b8fb6a13879e30be6a32e71319cc4eca95"];
 
 /// 실기 확인·연기 시험용 격리 — 이 환경 변수가 있는 폴더를 가리키면 그 폴더를 홈으로 삼고(지원 폴더·잠금·deviceId) 설정 도메인과 보관함
 /// 항목에 꼬리표를 붙인다. 깔려 있는 앱의 설정·키를 읽지도 쓰지도 않는다.

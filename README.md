@@ -47,7 +47,7 @@ Companion 헬퍼 실행 파일(`omk-helper`)·REST 클라이언트(`omk-api`)·m
 | `OpenMake-Companion-Setup-<판>.exe` | Windows 앱 설치 파일(x64). 서명 없음. 이름은 서버와 옛 앱이 받는 꼴이라 옛 이름 그대로다 |
 | `openmake-code-<판>-macos-arm64`·`openmake-code-<판>-windows-x64.exe` | 터미널 CLI |
 | `THIRD_PARTY_LICENSES-macos-arm64.txt`·`THIRD_PARTY_LICENSES-windows-x64.txt` | 그 OS 의 앱·CLI 에 링크되는 크레이트와 Rust 표준 라이브러리의 라이선스 글. 앱 안에도 `THIRD_PARTY_LICENSES.txt` 로 들어 있다 |
-| `SIGNATURES.json` | 업데이트 서명 — 서명 키를 등록한 뒤에만 있다(아래 "업데이트 서명") |
+| `SIGNATURES.json` | 업데이트 서명 — v0.9.0 까지는 없다(아래 "업데이트 서명") |
 | `SHA256SUMS`·`LICENSE`·`NOTICE`·`THIRD_PARTY_NOTICES.md` | 해시와 고지(`THIRD_PARTY_NOTICES.md` 는 MPL-2.0 크레이트의 소스 안내) |
 
 라이선스 글은 릴리스마다 `tools/licenses.mjs` 가 만든다(커밋하지 않는다). 새 의존성의 패키지에 라이선스 파일이 없으면 CI 의 `node --test tools/` 가 멈춘다 — `tools/licenses/README.md` 대로 그 글을 넣는다.
@@ -58,7 +58,7 @@ staging 에서 두 OS 의 업데이트를 확인한 뒤 운영에 같은 파일�
 `latest.json` 의 제 블록(`macos`·`windows`)만 바꾼다. API 를 다시 띄울 필요는 없다.
 
 ```bash
-# 1) 받아서 맞춰 본다
+# 1) 받아서 맞춰 본다. SIGNATURES.json 은 설치 파일과 같은 폴더에 둔다 — 게시 스크립트가 옆에서 찾는다
 mkdir omk-release && cd omk-release
 gh release download vX.Y.Z -R openmake/openmake_code
 shasum -a 256 -c SHA256SUMS
@@ -69,32 +69,31 @@ cp "$DESKTOP_UPDATE_DIR/latest.json" "$DESKTOP_UPDATE_DIR/latest.json.before-X.Y
 bash scripts/publish-desktop.sh         <받은 폴더>/OpenMake-Code-X.Y.Z-arm64.dmg
 bash scripts/publish-desktop-windows.sh <받은 폴더>/OpenMake-Companion-Setup-X.Y.Z.exe
 
-# 3) 서버가 내주는 것을 본다 — macos·windows 블록의 version·sha256 이 SHA256SUMS 와 같아야 한다
+# 3) 서버가 내주는 것을 본다 — macos·windows 블록의 version·sha256 이 SHA256SUMS 와 같고 size·signatures 가 있어야 한다
 curl -fsS https://<서버>/api/desktop/latest
 curl -fsS https://<서버>/api/desktop/download/OpenMake-Code-X.Y.Z-arm64.dmg | shasum -a 256
 ```
 
 ### 업데이트 서명
 
-**지금은 꺼져 있다.** 앱에 묻은 공개 키(`crates/omk-app-core/src/identity.rs` 의 `UPDATE_PUBLIC_KEYS`)가 비어 있는 동안 앱은 서버가 준 sha256 만 믿는다. 공개 키를 넣은 판부터는
-서명(Ed25519)이 없거나 틀린 업데이트를 받지 않는다. 서명하는 바이트의 규칙은 `crates/omk-app-core/src/signature.rs` 맨 위에 있다(판·OS·파일 이름·sha256·크기).
+앱에 묻은 공개 키(`crates/omk-app-core/src/identity.rs` 의 `UPDATE_PUBLIC_KEYS`)로 업데이트의 Ed25519 서명을 본다. 서명이 없거나 틀리면 권하지도 받지도 않는다.
+서명하는 바이트의 규칙은 `crates/omk-app-core/src/signature.rs` 맨 위에 있다(판·OS·파일 이름·sha256·크기).
 
-켜는 순서 — 순서를 바꾸면 공개 키를 넣은 앱이 업데이트를 받지 못한다.
+- **v0.9.0 까지의 앱**은 공개 키가 없어 서명을 보지 않는다. 다음 판도 전처럼 받고, 그 판부터 서명을 본다.
+- **서명**은 `release.yml` 이 secret `OMK_UPDATE_SIGNING_KEY`(개인 키, PKCS#8 PEM)로 만들어 `SIGNATURES.json` 에 싣는다. secret 이 없거나 공개 키의 짝이 아니면 릴리스가 멈춘다.
+- **서버**는 openmake_llm v1.204.0 이상이어야 한다. 그보다 옛 서버는 `size`·`signatures` 를 내주지 않아, 거기에 붙은 앱은 업데이트만 받지 못한다(다른 기능은 그대로다).
+- **게시할 때** `SIGNATURES.json` 이 옆에 없으면 게시 스크립트는 "서명 없음" 을 알리고 그대로 게시한다. 그러면 서명을 보는 앱은 그 업데이트를 받지 않는다.
+- **개인 키**는 secret 말고도 배포하는 사람이 따로 보관한다(secret 은 다시 읽을 수 없다). 잃어버리면 이미 깔린 앱에 업데이트를 보낼 수 없다 — 손으로 다시 깔아야 한다.
+- 포크해서 따로 배포하면 제 키를 발급해 `UPDATE_PUBLIC_KEYS` 를 바꾼다.
 
-1. **서버**: `/api/desktop/latest` 와 게시 스크립트(openmake_llm)가 블록의 `size`(정수)·`signatures`(16진 글의 배열)를 그대로 내주게 한다. 이 앱이 붙는 모든 서버가 대상이다.
-2. **키 발급**: 배포하는 사람이 제 PC 에서 돌린다. 저장소 밖의 파일에 개인 키를 쓰고 공개 키(16진 64자)를 찍는다.
+키 발급은 배포하는 사람이 제 PC 에서 한다. 저장소 밖의 파일에 개인 키를 쓰고 공개 키(16진 64자)를 찍는다. 따로 보관한 뒤 그 파일은 지운다.
 
-   ```bash
-   node tools/release.mjs keygen ~/omk-update-key.pem
-   gh secret set OMK_UPDATE_SIGNING_KEY -R openmake/openmake_code < ~/omk-update-key.pem
-   ```
+```bash
+node tools/release.mjs keygen ~/omk-update-key.pem
+gh secret set OMK_UPDATE_SIGNING_KEY -R openmake/openmake_code < ~/omk-update-key.pem
+```
 
-   개인 키는 오프라인에 따로 보관하고 PC 의 파일은 지운다. 잃어버리면 이미 깔린 앱에 업데이트를 보낼 수 없다(손으로 다시 깔아야 한다).
-3. **확인**: 릴리스를 시험 실행해 `release-files` 에 `SIGNATURES.json` 이 있고, 그 단계의 로그에 찍힌 공개 키가 발급한 것과 같은지 본다.
-4. **공개 키 넣기**: `UPDATE_PUBLIC_KEYS` 에 넣고 판을 올려 릴리스한다 — `&["<공개 키>"]`. 이 판이 깔린 앱부터 검증한다.
-   같은 PR 에서 `tools/app-smoke/smoke.cjs` 의 업데이트 단계도 고친다 — 서명 없는 9.0.0 을 내주므로 Windows 에서는 받기까지 가지 못하고 서명 안내가 바로 뜬다.
-
-공개 키를 넣은 뒤에는 secret 이 없거나 다른 키면 릴리스가 멈춘다. 게시할 때는 `SIGNATURES.json` 을 설치 파일과 같은 폴더에 둔다.
+secret 을 넣거나 바꾼 뒤에는 릴리스를 시험 실행해 `release-files` 에 `SIGNATURES.json` 이 있고, 그 단계의 로그에 찍힌 공개 키가 발급한 것과 같은지 본다.
 
 **키 바꾸기**: 서명과 공개 키는 여러 개를 둘 수 있고 하나만 맞으면 된다.
 
@@ -106,7 +105,7 @@ curl -fsS https://<서버>/api/desktop/download/OpenMake-Code-X.Y.Z-arm64.dmg | 
 ### 되돌리기
 
 `latest.json` 의 그 블록을 이전 판으로 되돌린다. 이전 파일은 게시 폴더에 남아 있으므로, 밖으로 복사해 게시 스크립트를 한 번 더 돌리면 그 블록만 바뀐다
-(게시 폴더 안의 파일을 바로 넘기면 자기 자신에 복사하려다 멈춘다).
+(게시 폴더 안의 파일을 바로 넘기면 자기 자신에 복사하려다 멈춘다). v0.9.0 다음 판부터는 그 릴리스의 `SIGNATURES.json` 도 함께 옆에 둔다 — 아래처럼 파일만 복사하면 서명 없이 게시된다.
 
 ```bash
 cp "$DESKTOP_UPDATE_DIR/OpenMake-Code-0.7.2-arm64.dmg" /tmp/ && bash scripts/publish-desktop.sh /tmp/OpenMake-Code-0.7.2-arm64.dmg
