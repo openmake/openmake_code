@@ -70,12 +70,20 @@ fn private_dir(p: &Path) -> Result<(), String> {
 /// 혼자 쓰는 세션 파일. 버릴 때 직접 푼다 — 닫기만 하면 그 순간 띄우던 자식이 복제한 디스크립터가 잠금을 잠깐 더 쥔다.
 struct Locked(File);
 
+#[cfg(not(windows))]
 impl Drop for Locked {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
 }
 
+/// Windows 는 여는 방식([`writer`])이 이미 혼자 쓰게 한다.
+#[cfg(windows)]
+fn lock(f: File) -> Result<Locked, String> {
+    Ok(Locked(f))
+}
+
+#[cfg(not(windows))]
 fn lock(f: File) -> Result<Locked, String> {
     use std::fs::TryLockError;
     match f.try_lock() {

@@ -40,7 +40,7 @@ fn open_dir(p: &str) -> Result<File, Error> {
     let open = |access| {
         OpenOptions::new()
             .access_mode(access)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | 0x4)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(p)
     };

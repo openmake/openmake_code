@@ -70,7 +70,7 @@ pub(crate) fn writer() -> OpenOptions {
     o.read(true).append(true);
     #[cfg(windows)]
     {
-        const FILE_SHARE_READ: u32 = 7;
+        const FILE_SHARE_READ: u32 = 1;
         std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, FILE_SHARE_READ);
     }
     o
