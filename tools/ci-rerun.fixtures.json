@@ -1,0 +1,106 @@
+{
+  "unacquiredPush": {
+    "run": {"id": 51582289473, "run_number": 95, "run_attempt": 1, "event": "push", "status": "completed", "conclusion": "failure", "workflow_id": 463020979, "head_branch": "main", "head_sha": "de767b08c6e41692c96bcb965d775eaf6b9f909e", "repository": {"full_name": "openmake/openmake_code"}, "head_repository": {"full_name": "openmake/openmake_code"}},
+    "jobs": { "total_count": 3, "jobs": [
+      {"id": 159427066679, "name": "Rust core (fmt → clippy → test → helper harness → deny)", "status": "completed", "conclusion": "cancelled", "runner_id": 0, "steps": []},
+      {"id": 159427067082, "name": "Rust core Linux (clippy → test → bwrap sandbox)", "status": "completed", "conclusion": "success", "runner_id": 1000024579, "steps": [{"name": "Set up job", "conclusion": "success"}]},
+      {"id": 159427067147, "name": "Rust core Windows (clippy → test → helper harness)", "status": "completed", "conclusion": "success", "runner_id": 1000024580, "steps": [{"name": "Set up job", "conclusion": "success"}]}
+    ] },
+    "annotations": {
+      "159427066679": [{"annotation_level": "failure", "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}, {"annotation_level": "notice", "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}]
+    }
+  },
+  "unacquiredPr": {
+    "run": {"id": 51567652657, "run_number": 90, "run_attempt": 1, "event": "pull_request", "status": "completed", "conclusion": "failure", "workflow_id": 463020979, "head_branch": "feat/linux-mcp-sandbox-1224", "head_sha": "bb9577301b1c4e6beba153e561a69a86dba206f2", "repository": {"full_name": "openmake/openmake_code"}, "head_repository": {"full_name": "openmake/openmake_code"}},
+    "jobs": { "total_count": 3, "jobs": [
+      {"id": 159378213847, "name": "Rust core Linux (clippy → test → bwrap sandbox)", "status": "completed", "conclusion": "success", "runner_id": 1000024475, "steps": [{"name": "Set up job", "conclusion": "success"}]},
+      {"id": 159378214262, "name": "Rust core (fmt → clippy → test → helper harness → deny)", "status": "completed", "conclusion": "cancelled", "runner_id": 0, "steps": []},
+      {"id": 159378214395, "name": "Rust core Windows (clippy → test → helper harness)", "status": "completed", "conclusion": "success", "runner_id": 1000024477, "steps": [{"name": "Set up job", "conclusion": "success"}]}
+    ] },
+    "annotations": {
+      "159378214262": [{"annotation_level": "failure", "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}, {"annotation_level": "notice", "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}]
+    }
+  },
+  "unacquiredSecond": {
+    "run": {"id": 51559408224, "run_number": 87, "run_attempt": 2, "event": "pull_request", "status": "completed", "conclusion": "failure", "workflow_id": 463020979, "head_branch": "ci/linux-sandbox-1224", "head_sha": "72ac39a86f2f35151d33f78b2c7c4c7729c5e881", "repository": {"full_name": "openmake/openmake_code"}, "head_repository": {"full_name": "openmake/openmake_code"}},
+    "jobs": { "total_count": 3, "jobs": [
+      {"id": 159363195643, "name": "Rust core (fmt → clippy → test → helper harness → deny)", "status": "completed", "conclusion": "cancelled", "runner_id": 0, "steps": []},
+      {"id": 159363197929, "name": "Rust core Linux (clippy → test → bwrap sandbox)", "status": "completed", "conclusion": "success", "runner_id": 1000024379, "steps": [{"name": "Set up job", "conclusion": "success"}]},
+      {"id": 159363199484, "name": "Rust core Windows (clippy → test → helper harness)", "status": "completed", "conclusion": "success", "runner_id": 1000024378, "steps": [{"name": "Set up job", "conclusion": "success"}]}
+    ] },
+    "annotations": {
+      "159363195643": [{"annotation_level": "failure", "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}, {"annotation_level": "notice", "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}]
+    }
+  },
+  "unacquiredThird": {
+    "run": {"id": 51458348564, "run_number": 69, "run_attempt": 3, "event": "pull_request", "status": "completed", "conclusion": "failure", "workflow_id": 463020979, "head_branch": "contracts-sync/66a5d319fc56", "head_sha": "018fe591897384c849a7775747c9092f8561f086", "repository": {"full_name": "openmake/openmake_code"}, "head_repository": {"full_name": "openmake/openmake_code"}},
+    "jobs": { "total_count": 2, "jobs": [
+      {"id": 159037275323, "name": "Rust core (fmt → clippy → test → helper harness → deny)", "status": "completed", "conclusion": "cancelled", "runner_id": 0, "steps": []},
+      {"id": 159037278414, "name": "Rust core Windows (clippy → test → helper harness)", "status": "completed", "conclusion": "success", "runner_id": 1000023614, "steps": [{"name": "Set up job", "conclusion": "success"}]}
+    ] },
+    "annotations": {
+      "159037275323": [{"annotation_level": "failure", "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}, {"annotation_level": "notice", "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}]
+    }
+  },
+  "replaced": {
+    "run": {"id": 51557620105, "run_number": 85, "run_attempt": 1, "event": "pull_request", "status": "completed", "conclusion": "cancelled", "workflow_id": 463020979, "head_branch": "ci/linux-sandbox-1224", "head_sha": "795f5bd690f509ceb824d401cc341a910ed84070", "repository": {"full_name": "openmake/openmake_code"}, "head_repository": {"full_name": "openmake/openmake_code"}},
+    "jobs": { "total_count": 3, "jobs": [
+      {"id": 159344656002, "name": "Rust core (fmt → clippy → test → helper harness → deny)", "status": "completed", "conclusion": "cancelled", "runner_id": 0, "steps": []},
+      {"id": 159344656367, "name": "Rust core Windows (clippy → test → helper harness)", "status": "completed", "conclusion": "cancelled", "runner_id": 1000024355, "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Test (conformance + unit)", "conclusion": "cancelled"}]},
+      {"id": 159344656372, "name": "Rust core Linux (clippy → test → bwrap sandbox)", "status": "completed", "conclusion": "failure", "runner_id": 1000024356, "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Clippy", "conclusion": "failure"}]}
+    ] },
+    "annotations": {
+      "159344656002": [{"annotation_level": "failure", "message": "Canceling since a higher priority waiting request for ci-refs/pull/21/merge exists"}, {"annotation_level": "notice", "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}],
+      "159344656367": [{"annotation_level": "failure", "message": "Canceling since a higher priority waiting request for ci-refs/pull/21/merge exists"}, {"annotation_level": "failure", "message": "The operation was canceled."}],
+      "159344656372": [{"annotation_level": "failure", "message": "Process completed with exit code 101."}]
+    }
+  },
+  "replacedSlow": {
+    "run": {"id": 51478234490, "run_number": 72, "run_attempt": 1, "event": "pull_request", "status": "completed", "conclusion": "cancelled", "workflow_id": 463020979, "head_branch": "fix/known-gaps-rust-1224", "head_sha": "e1385ee016d5093c7c7c120cca29a43f179e38e9", "repository": {"full_name": "openmake/openmake_code"}, "head_repository": {"full_name": "openmake/openmake_code"}},
+    "jobs": { "total_count": 2, "jobs": [
+      {"id": 159084151703, "name": "Rust core Windows (clippy → test → helper harness)", "status": "completed", "conclusion": "failure", "runner_id": 1000023902, "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Test (conformance + unit)", "conclusion": "failure"}]},
+      {"id": 159084152301, "name": "Rust core (fmt → clippy → test → helper harness → deny)", "status": "completed", "conclusion": "cancelled", "runner_id": 0, "steps": []}
+    ] },
+    "annotations": {
+      "159084151703": [{"annotation_level": "failure", "message": "Process completed with exit code 101."}],
+      "159084152301": [{"annotation_level": "failure", "message": "Canceling since a higher priority waiting request for ci-refs/pull/17/merge exists"}, {"annotation_level": "notice", "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}]
+    }
+  },
+  "manualCancel": {
+    "run": {"id": 51480207460, "run_number": 73, "run_attempt": 1, "event": "workflow_dispatch", "status": "completed", "conclusion": "cancelled", "workflow_id": 463020979, "head_branch": "contracts-sync/c34ee6fa1f25", "head_sha": "95975ac63d8a46bcf0d490399595670f65b59b18", "repository": {"full_name": "openmake/openmake_code"}, "head_repository": {"full_name": "openmake/openmake_code"}},
+    "jobs": { "total_count": 2, "jobs": [
+      {"id": 159090663522, "name": "Rust core (fmt → clippy → test → helper harness → deny)", "status": "completed", "conclusion": "cancelled", "runner_id": 0, "steps": []},
+      {"id": 159090663814, "name": "Rust core Windows (clippy → test → helper harness)", "status": "completed", "conclusion": "cancelled", "runner_id": 1000023943, "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Test (conformance + unit)", "conclusion": "cancelled"}]}
+    ] },
+    "annotations": {
+      "159090663522": [{"annotation_level": "failure", "message": "The run was canceled by @someone."}],
+      "159090663814": [{"annotation_level": "failure", "message": "The run was canceled by @someone."}, {"annotation_level": "failure", "message": "The operation was canceled."}]
+    }
+  },
+  "stepFailureMac": {
+    "run": {"id": 51565690374, "run_number": 88, "run_attempt": 1, "event": "pull_request", "status": "completed", "conclusion": "failure", "workflow_id": 463020979, "head_branch": "ci/linux-sandbox-1224", "head_sha": "90c541759d91724f4ed83c9a89515ac5148e404b", "repository": {"full_name": "openmake/openmake_code"}, "head_repository": {"full_name": "openmake/openmake_code"}},
+    "jobs": { "total_count": 3, "jobs": [
+      {"id": 159371639522, "name": "Rust core (fmt → clippy → test → helper harness → deny)", "status": "completed", "conclusion": "failure", "runner_id": 1000024465, "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "App smoke (omk-app)", "conclusion": "failure"}]},
+      {"id": 159371640008, "name": "Rust core Linux (clippy → test → bwrap sandbox)", "status": "completed", "conclusion": "success", "runner_id": 1000024446, "steps": [{"name": "Set up job", "conclusion": "success"}]},
+      {"id": 159371640312, "name": "Rust core Windows (clippy → test → helper harness)", "status": "completed", "conclusion": "success", "runner_id": 1000024447, "steps": [{"name": "Set up job", "conclusion": "success"}]}
+    ] },
+    "annotations": {
+      "159371639522": [{"annotation_level": "failure", "message": "Process completed with exit code 1."}, {"annotation_level": "notice", "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}]
+    }
+  },
+  "stepFailureWindows": {
+    "run": {"id": 51480856607, "run_number": 75, "run_attempt": 1, "event": "pull_request", "status": "completed", "conclusion": "failure", "workflow_id": 463020979, "head_branch": "fix/known-gaps-rust-1224", "head_sha": "bb54adb33f32a9acde0f881b2a16efeaa86aec9a", "repository": {"full_name": "openmake/openmake_code"}, "head_repository": {"full_name": "openmake/openmake_code"}},
+    "jobs": { "total_count": 2, "jobs": [
+      {"id": 159092797374, "name": "Rust core Windows (clippy → test → helper harness)", "status": "completed", "conclusion": "failure", "runner_id": 1000023944, "steps": [{"name": "Set up job", "conclusion": "success"}, {"name": "Test (conformance + unit)", "conclusion": "failure"}]},
+      {"id": 159092797766, "name": "Rust core (fmt → clippy → test → helper harness → deny)", "status": "completed", "conclusion": "success", "runner_id": 1000023947, "steps": [{"name": "Set up job", "conclusion": "success"}]}
+    ] },
+    "annotations": {
+      "159092797374": [{"annotation_level": "failure", "message": "Process completed with exit code 101."}]
+    }
+  },
+  "noJobs": {
+    "run": {"id": 51482659542, "run_number": 77, "run_attempt": 1, "event": "pull_request", "status": "completed", "conclusion": "failure", "workflow_id": 463020979, "head_branch": "contracts-sync/2609397d85c7", "head_sha": "60af317ece8d41574205cc1ddadaed7d5ce44f9a", "repository": {"full_name": "openmake/openmake_code"}, "head_repository": {"full_name": "openmake/openmake_code"}},
+    "jobs": { "total_count": 0, "jobs": [] },
+    "annotations": {}
+  }
+}
