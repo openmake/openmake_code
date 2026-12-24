@@ -369,6 +369,30 @@ impl Signals {
 }
 
 /// 종료 신호를 기다려 셸이 보는 종료 코드(128+신호)를 돌려준다.
-pub(crate) async fn interrupted() -> u8 {
-    Signals::new().next().await
+///
+/// 받을 준비는 기다릴 때가 아니라 부르는 순간에 한다 — `select!` 는 아무 가지나 먼저 시작하므로, 기다릴 때 하면 일이 먼저 나간 사이에 온
+/// 신호가 정리 없이 이 프로세스를 죽인다.
+pub(crate) fn interrupted() -> impl Future<Output = u8> {
+    let mut signals = Signals::new();
+    async move { signals.next().await }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::process::Command;
+    use std::time::Duration;
+
+    use super::{SIGINT_EXIT, interrupted};
+
+    /// 틀리면 이 시험 프로세스가 SIGINT 로 죽는다.
+    #[tokio::test]
+    async fn a_signal_before_the_first_wait_is_not_lost() {
+        let wait = interrupted();
+        let me = std::process::id().to_string();
+        let sent = Command::new("/bin/kill").args(["-INT", &me]).status();
+        assert!(sent.unwrap().success());
+        let code = tokio::time::timeout(Duration::from_secs(20), wait).await;
+        assert_eq!(code.unwrap(), SIGINT_EXIT);
+    }
 }
