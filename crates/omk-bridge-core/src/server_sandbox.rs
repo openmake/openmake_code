@@ -128,12 +128,23 @@ impl ServerSandbox {
     }
 
     /// bwrap 을 실제로 한 번 띄워 본다 — 서버마다 쓰는 인자 그대로, 전용 폴더 자리에는 그 위 폴더를 둔다.
+    ///
+    /// 그 폴더를 못 만들어도 띄워 본다: 가둘 때만 쓰는 폴더라, bwrap 이 돌지 않는 PC 에서는 없어도 된다(`None`). 돌면 가두지 않은 채 띄우지 않고
+    /// 못 만든 까닭으로 거절한다. 이때 전용 폴더 자리에는 어차피 붙이는 연결 폴더를 둔다 — 도는 bwrap 을 돌지 않는다고 볼 까닭이 늘지 않는다.
     #[cfg(unix)]
     async fn with_bwrap(mut self) -> Result<Option<ServerSandbox>, String> {
         let servers = node_path::join(&[&self.base, DATA_DIR]);
-        make_dir(&servers)?;
-        self.bwrap = linux_sandbox::find_for_servers(&self.linux_spec(servers)).await;
-        Ok(self.bwrap.is_some().then_some(self))
+        let made = make_dir(&servers);
+        let data = if made.is_ok() {
+            servers
+        } else {
+            self.root.clone()
+        };
+        self.bwrap = linux_sandbox::find_for_servers(&self.linux_spec(data)).await;
+        if self.bwrap.is_none() {
+            return Ok(None);
+        }
+        made.map(|()| Some(self))
     }
 
     #[cfg(unix)]
