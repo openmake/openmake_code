@@ -128,7 +128,7 @@ cp "$DESKTOP_UPDATE_DIR/OpenMake-Companion-Setup-0.1.11.exe" /tmp/ && bash scrip
 
 로컬 브리지 코어를 Rust 로 옮기는 Cargo workspace 다. 지금 `omk-bridge-core` 에는 판정 순수 함수(차단 목록·exec 환경·플랫폼 분기·샌드박스 프로파일 텍스트·상수)와
 파일 kind 처리(경로 스코프·`read` `write` `list` `listAll` `delete` `folders`·`task_end`·시간 제한·요청 만료/중복 판정),
-`exec`(차단 → 사용자 확인 → macOS 샌드박스의 3단 방어·일괄 승인·exec PATH 계산·샌드박스 프로파일 파일)와 `worktree`(`add`·`diff`·`remove`),
+`exec`(차단 → 사용자 확인 → OS 샌드박스의 3단 방어·일괄 승인·exec PATH 계산. macOS 는 `sandbox-exec`, Linux 는 `bwrap` 이 돌 때만)와 `worktree`(`add`·`diff`·`remove`),
 읽기 전용 도구 `code_nav`(grep·files)·`lsp_diagnostics`(tsc·py_compile)·`test_runner`(탐지)가 있다.
 기준은 TS 구현(openmake_llm 의 `packages/local-bridge-core`)의 현재 동작이며, 두 구현이 같은 적합성 fixture 를 통과해야 한다.
 능력 목록은 `BRIDGE_KINDS` 12종이고, 호스트가 전용 프로필 브라우저를 얹고 Chrome 이 있으면(Windows 제외) 끝에 `browser`·`browser_upload` 가 붙는다(아래 "로컬 브라우저").
@@ -136,7 +136,8 @@ cp "$DESKTOP_UPDATE_DIR/OpenMake-Companion-Setup-0.1.11.exe" /tmp/ && bash scrip
 CDP·Chrome 기동·실행 조정·다운로드 추적·`LocalBrowser`·액션 14종(PR-1.6b)이다.
 `exec`·`worktree`·`lsp_diagnostics`·`test_runner` 는 호스트가 `BridgeCore::with_exec_host(ExecHost { … })` 로 확인 창·환경 사본·홈·플랫폼·샌드박스 설정을 얹어야 돈다
 (코어는 프로세스 환경을 읽지 않는다). 호스트가 없는 코어는 exec 를 "거부"(126)로, worktree·lsp_diagnostics·test_runner 를 거절로 끝낸다
-(code_nav 는 호스트 없이 돈다). 도구 자식(tsc·python3)은 exec 와 같은 샌드박스 안에서 돈다. 샌드박스가 꺼진 기기(Windows, `OMK_BRIDGE_SANDBOX=0`)에서는
+(code_nav 는 호스트 없이 돈다). 가둔 exec 는 연결 폴더마다의 전용 캐시(`~/.openmake/exec-cache/<키>`, `exec_cache`)를 쓰고 사용자의 공용 캐시에는 쓰지 못한다.
+가두지 못하면 확인 창에 그렇게 알린다(`ConfirmRequest::confined`). 파일 kind 는 폴더를 연 채로 그 폴더 기준으로 만들고 지운다(`held_dir`). 도구 자식(tsc·python3)은 exec 와 같은 샌드박스 안에서 돈다. 샌드박스가 꺼진 기기(Windows, `OMK_BRIDGE_SANDBOX=0`)에서는
 가둘 것이 없으므로 띄우기 직전에 exec 와 같은 확인을 거치고(요청마다 한 번, 띄울 것이 없으면 묻지 않는다), exec PATH 를 계산할 때 연결 폴더에서 mise 를 띄우지 않는다.
 확인 없이 도는 git(연결 탐지·worktree)은 그때 연결 폴더 밖의 절대경로로 띄우고, 설정으로 적은 훅을 끈다. 레포의 git 설정이 폴더 안의 파일을 `include` 하면
 git-lfs 같은 필터와 줄 끝 변환도 끄고, 끌 수 없는 git(2.41 미만, 2.54)이면 worktree 를 만들지 않는다(`git_config_guard`).
@@ -205,6 +206,7 @@ Node 와 다른 점·그대로 옮긴 점은 `crates/omk-helper/README.md`. 앱 
   | `OMK_COMPANION_BROWSER` | 정확히 `1` 이면 전용 프로필 브라우저(`<지원 폴더>/browser-profile`) |
   | `OMK_COMPANION_API_KEY` | **쓰지 않는다** — 있으면 stderr 한 줄 + exit 2(지울 수 없어 자식에 넘어간다. 조회 전용 실행은 보지 않는다) |
   | `OMK_BRIDGE_SANDBOX` | `0` 이면 exec 샌드박스 끔(macOS) — `lsp_diagnostics`·`test_runner` 의 자식도 확인을 거친다 |
+  | `OMK_BRIDGE_EXEC_CACHE` | exec 의 전용 캐시를 모으는 폴더(절대 경로, 기본 `~/.openmake/exec-cache`) |
   | `OMK_BRIDGE_AUTO_APPROVE` | `1` 이면 확인 없이 실행(개발·테스트 훅) |
   | `OMK_BRIDGE_FS_TIMEOUT_MS`·`OMK_BRIDGE_CODE_NAV_TIMEOUT_MS`·`OMK_BRIDGE_DIAG_TIMEOUT_MS` | 시간 제한(기본 15초) |
   | `OMK_BRIDGE_CHROME`·`OMK_BRIDGE_BROWSER_*`·`OMK_BRIDGE_UPLOAD_MAX_FILE_BYTES` | 브라우저 환경(위 "로컬 브라우저") |

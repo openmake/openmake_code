@@ -27,14 +27,14 @@
 | `read`·`list`·`code_nav`·`test_detect` | `read`·`list`·`code_nav`·`test_runner` | 없음(`test_detect` 는 코어가 정한다) |
 | `diagnostics` | `lsp_diagnostics` | 코어가 정한다 — 샌드박스가 꺼진 곳에서만 묻는다 |
 | `write`·`edit`·`delete` | `write`·`delete` | `ChangePolicy`(묻기·허용·거절) |
-| `exec` | `exec` | 코어의 3단 방어: 차단 목록 → 확인 → macOS 샌드박스 |
+| `exec` | `exec` | 코어의 3단 방어: 차단 목록 → 확인 → OS 샌드박스(macOS `sandbox-exec`, Linux `bwrap`) |
 | `<서버>__<도구>` | 없음(`omk-mcp`) | `McpPolicy` — 사용자의 설정이 `allow` 한 것 말고는 매번 |
 | `task` | 없음 | 없음 — 하위 에이전트가 쓰는 도구가 저마다 묻는다 |
 
 - 브라우저와 worktree 는 내지 않는다.
 - 자격증명 이름의 파일, `.openmake`, `.git`(하위 폴더의 것도)은 읽지도 바꾸지도 않는다. `exec` 는 이 규칙 밖이다 — 사용자가 명령을 보고 정한다.
-  macOS 샌드박스가 켜져 있으면 `~/.openmake` 의 `config.json`·`agent.json`·`sessions` 같은 비밀 자리(`SECRET_SUBPATHS`)는 커널이 읽기를 막는다. 샌드박스가 없는 기기(Windows·Linux,
-  `OMK_BRIDGE_SANDBOX=0`)에서는 허용한 명령이 읽을 수 있다.
+  샌드박스가 켜져 있으면 비밀 자리(`SECRET_SUBPATHS`)와 `~/.openmake`(도구와 worktree 말고 전부)는 커널이 읽기를 막는다. 샌드박스가 없는 기기(Windows, `bwrap` 을 쓸 수 없는 Linux,
+  `OMK_BRIDGE_SANDBOX=0`)에서는 허용한 명령이 읽을 수 있고, 확인 창이 `격리 없이 실행됩니다` 라고 알린다.
 - `edit` 는 `old` 가 정확히 한 곳일 때만 바꾼다(겹치는 자리도 센다). 0곳·여러 곳이면 까닭을 모델에 돌려준다. `replace_all` 이면 모두 바꾼다.
 - UTF-8 글이 아닌 파일은 덮어쓰지도 않는다. 폴더는 지우지 않는다.
 - 묻는 동안 파일이 바뀌었으면 쓰지 않는다.
