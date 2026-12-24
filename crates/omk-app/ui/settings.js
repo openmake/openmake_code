@@ -3,11 +3,16 @@ const key = $('key');
 const server = $('server');
 const clear = $('clear');
 const browser = $('browser');
+const insecure = $('insecure');
 let checking = 0;
+/** 암호화 없는 연결을 허용한 주소 — 글자가 하나라도 바뀌면 다시 허용해야 한다. */
+let agreed = '';
 
 function show(v) {
   server.value = v.server;
   browser.checked = v.browserEnabled;
+  insecure.checked = v.insecureAllowed;
+  agreed = v.server;
   $('stored').hidden = !v.hasKey;
   $('clear-row').hidden = !v.hasKey;
   clear.checked = false;
@@ -19,12 +24,16 @@ function serverState(state) {
   const p = $('server-state');
   p.hidden = state === 'ok';
   p.className = state === 'invalid' ? 'bad' : 'warn';
-  p.textContent = p.hidden ? '' : t(state === 'invalid' ? 'settings.server.invalid' : 'settings.server.insecure');
+  $('insecure-row').hidden = state !== 'insecure';
+  if (p.hidden) p.textContent = '';
+  else if (state === 'invalid') p.textContent = t('settings.server.invalid');
+  else p.textContent = t(insecure.checked ? 'settings.insecure.on' : 'settings.server.insecure');
 }
 
 /** 입력 중에는 평문 연결만 알린다 — 덜 쓴 주소를 틀렸다고 하지 않는다. */
 async function typed() {
   const n = ++checking;
+  if (server.value !== agreed) insecure.checked = false;
   const state = await invoke('settings_check_server', { typed: server.value });
   if (n === checking) serverState(state === 'invalid' ? 'ok' : state);
 }
@@ -41,7 +50,13 @@ async function save(e) {
   e.preventDefault();
   checking++;
   const r = await invoke('settings_save', {
-    form: { server: server.value, key: key.value, clearKey: clear.checked, browserEnabled: browser.checked },
+    form: {
+      server: server.value,
+      key: key.value,
+      clearKey: clear.checked,
+      browserEnabled: browser.checked,
+      allowInsecure: insecure.checked,
+    },
   });
   if (r.result === 'invalidServer') {
     serverState('invalid');
@@ -59,6 +74,10 @@ clear.addEventListener('change', () => {
   if (clear.checked) key.value = '';
 });
 server.addEventListener('input', typed);
+insecure.addEventListener('change', () => {
+  agreed = server.value;
+  serverState('insecure');
+});
 $('api-access').addEventListener('click', () => invoke('settings_open_api_access', { typed: server.value }));
 $('form').addEventListener('submit', save);
 

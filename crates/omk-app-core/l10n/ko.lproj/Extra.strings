@@ -17,3 +17,11 @@
 "update.network" = "서버에 연결하지 못했습니다";
 "update.launch" = "설치를 시작하지 못했습니다";
 "update.signature" = "업데이트 서명이 없거나 올바르지 않습니다";
+"settings.insecure.risk" = "같은 네트워크의 누구나 API key·대화·파일 내용을 읽을 수 있고, 명령을 바꿔 보내 이 컴퓨터에서 실행하게 할 수도 있습니다. 믿을 수 있는 사내망이고 https:// 를 쓸 수 없을 때만 허용하세요.";
+"settings.insecure.allow" = "위험을 알고 이 서버에만 암호화 없이 연결합니다";
+"settings.insecure.on" = "암호화 없이 연결하도록 허용한 서버입니다. 주소를 바꾸면 허용이 풀리고, 연결할 때마다 알립니다.";
+"menu.insecure" = "⚠️ 암호화되지 않은 연결(http)";
+"status.insecureRefused" = "암호화되지 않은 http 서버라 연결하지 않았습니다 — 설정에서 확인하세요";
+"notify.insecure.title" = "암호화 없이 연결했습니다";
+"notify.insecure.body" = "%@ 에 http 로 연결했습니다. 같은 네트워크에서 API key 와 파일 내용을 읽을 수 있습니다. 설정에서 https:// 주소로 바꾸세요.";
+"tasks.err.insecure" = "암호화되지 않은 http 서버라 읽지 않았습니다 — 설정에서 확인하세요";

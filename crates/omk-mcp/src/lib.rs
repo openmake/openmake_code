@@ -25,5 +25,5 @@ pub use client::{Client, connect};
 pub use config::{ConfigError, LocalServer, McpConfig, RemoteServer, ServerConfig, ServerKind};
 pub use error::{ConnectError, McpError};
 pub use limits::Limits;
-pub use process::LaunchContext;
+pub use process::{Isolation, LaunchContext};
 pub use tool::{CallResult, RejectedTool, Tool, ToolList, UntrustedAnnotations};

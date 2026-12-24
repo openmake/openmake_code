@@ -35,6 +35,7 @@ pub struct StartArgs {
     pub server: String,
     pub home: String,
     pub browser_enabled: bool,
+    pub allow_insecure_http: bool,
 }
 
 /// 받는 쪽 — 막지 않아야 한다(호스트의 스레드에서 불린다).
@@ -128,6 +129,7 @@ fn start_with(
         server: args.server,
         home: args.home,
         browser_enabled: args.browser_enabled,
+        allow_insecure_http: args.allow_insecure_http,
         env: env_snapshot(),
     };
     live(|v| {
@@ -198,6 +200,7 @@ mod tests {
             server: "http://127.0.0.1:9".into(),
             home: home.to_str().unwrap().into(),
             browser_enabled: false,
+            allow_insecure_http: false,
         }
     }
 

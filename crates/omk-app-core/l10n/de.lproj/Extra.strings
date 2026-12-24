@@ -17,3 +17,11 @@
 "update.network" = "Keine Verbindung zum Server";
 "update.launch" = "Die Installation konnte nicht gestartet werden";
 "update.signature" = "Die Signatur des Updates fehlt oder ist ungültig";
+"settings.insecure.risk" = "Jeder im selben Netzwerk kann Ihren API-Key, Unterhaltungen und Dateiinhalte lesen und Befehle so verändern, dass sie auf diesem Computer ausgeführt werden. Erlauben Sie dies nur in einem vertrauenswürdigen internen Netzwerk ohne https://.";
+"settings.insecure.allow" = "Ich kenne das Risiko. Nur mit diesem Server unverschlüsselt verbinden";
+"settings.insecure.on" = "Sie haben die unverschlüsselte Verbindung zu diesem Server erlaubt. Wenn Sie die Adresse ändern, erlischt die Erlaubnis; bei jeder Verbindung erscheint ein Hinweis.";
+"menu.insecure" = "⚠️ Verbindung nicht verschlüsselt (http)";
+"status.insecureRefused" = "Nicht verbunden: Der Server nutzt unverschlüsseltes http – bitte Einstellungen prüfen";
+"notify.insecure.title" = "Unverschlüsselt verbunden";
+"notify.insecure.body" = "Verbindung zu %@ über http hergestellt. API-Key und Dateien sind im selben Netzwerk lesbar. Stellen Sie in den Einstellungen auf eine https://-Adresse um.";
+"tasks.err.insecure" = "Nicht geladen: Der Server nutzt unverschlüsseltes http – bitte Einstellungen prüfen";

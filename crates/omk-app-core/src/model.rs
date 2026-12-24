@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use omk_bridge_conn::endpoints::{is_plain_remote_http, normalize_server_address};
 use omk_bridge_host::command::Command;
 use omk_bridge_host::event::Event;
 
@@ -37,6 +38,7 @@ pub enum Effect {
         generation: u64,
         server: String,
         browser_enabled: bool,
+        allow_insecure_http: bool,
     },
     Send(u64, Command),
     SaveFolders(Vec<String>),
@@ -54,6 +56,17 @@ pub enum Effect {
     Stopped(After),
 }
 
+/// 지금 서버로 가는 길의 암호화.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    /// 암호화됐거나 이 PC 안이다.
+    Safe,
+    /// 암호화 없이 이 PC 밖으로 간다 — 키를 보내지 않는다.
+    Refused,
+    /// 위와 같지만 사용자가 이 서버를 허용했다.
+    Allowed,
+}
+
 struct Restart {
     retiring: BTreeSet<u64>,
     deadline: Instant,
@@ -61,6 +74,7 @@ struct Restart {
 
 pub struct Model {
     server: String,
+    insecure_server: String,
     folders: Vec<String>,
     pub browser_enabled: bool,
     pub has_key: bool,
@@ -91,6 +105,7 @@ impl Model {
     pub fn new(s: Settings, has_key: bool) -> Model {
         Model {
             server: s.server,
+            insecure_server: s.insecure_server,
             folders: s.folders,
             browser_enabled: s.browser_enabled,
             has_key,
@@ -118,6 +133,7 @@ impl Model {
     /// 첫 실행 이전 뒤 다시 읽은 설정.
     pub fn load(&mut self, s: Settings, has_key: bool) {
         self.server = s.server;
+        self.insecure_server = s.insecure_server;
         self.folders = s.folders;
         self.browser_enabled = s.browser_enabled;
         self.has_key = has_key;
@@ -149,6 +165,19 @@ impl Model {
         }
     }
 
+    pub fn wire(&self) -> Wire {
+        let server = self.server();
+        if !is_plain_remote_http(server) {
+            Wire::Safe
+        } else if normalize_server_address(server)
+            == normalize_server_address(&self.insecure_server)
+        {
+            Wire::Allowed
+        } else {
+            Wire::Refused
+        }
+    }
+
     /// 브라우저로 여는 주소 — 호스트가 알려 주기 전에는 `None`.
     pub fn known_web_url(&self) -> Option<&str> {
         self.web_url.as_deref()
@@ -170,6 +199,7 @@ impl Model {
             auto_approve: self.auto_approve,
             browser_enabled: self.browser_enabled,
             user_control: self.user_control,
+            insecure: self.wire() == Wire::Allowed,
         }
     }
 
@@ -295,6 +325,7 @@ impl Model {
             generation,
             server: self.server().to_owned(),
             browser_enabled: self.browser_enabled,
+            allow_insecure_http: self.wire() == Wire::Allowed,
         });
         Some(generation)
     }
@@ -418,19 +449,23 @@ impl Model {
 
     // ── 설정 ──
 
-    /// 설정 저장 — 주소·키·브라우저 가운데 바뀐 것이 있으면 한 번 다시 띄운다. 인증 사유로 닫혀 긴 간격으로만 재시도 중이면 바뀐 것이
-    /// 없어도 다시 띄운다(관리자가 키를 되살린 뒤 바로 붙게). 작업 창을 다시 읽어야 하면(주소·키가 바뀜) 참.
+    /// 설정 저장 — 주소·키·브라우저·http 허용 가운데 바뀐 것이 있으면 한 번 다시 띄운다. 인증 사유로 닫혀 긴 간격으로만 재시도 중이면 바뀐 것이
+    /// 없어도 다시 띄운다(관리자가 키를 되살린 뒤 바로 붙게). 작업 창을 다시 읽어야 하면(주소·키·http 허용이 바뀜) 참.
+    /// `allow_insecure` 는 이 `server` 에만 듣는다 — 주소를 바꾸면 다시 허용해야 한다.
     pub fn apply_settings(
         &mut self,
         server: &str,
         key_changed: bool,
         browser_enabled: bool,
+        allow_insecure: bool,
         now: Instant,
     ) -> bool {
         let server_changed = server != self.server();
         let browser_changed = browser_enabled != self.browser_enabled;
-        let session = server_changed || key_changed;
+        let wire = self.wire();
         self.server = server.to_owned();
+        self.insecure_server = if allow_insecure { server } else { "" }.to_owned();
+        let session = server_changed || key_changed || wire != self.wire();
         self.browser_enabled = browser_enabled;
         if server_changed {
             self.web_url = None;
@@ -611,6 +646,15 @@ impl Model {
         let shown = status::text(code, arg.as_deref(), text);
         match folder {
             Some(f) => {
+                // 연결할 때마다 한 번 — 여러 폴더가 함께 붙으면 첫 폴더만 알린다.
+                let others = self
+                    .root_status
+                    .iter()
+                    .any(|(k, t)| *k != f && status::is_connected(t));
+                if code == "connected" && self.wire() == Wire::Allowed && !others {
+                    let n = notice::insecure(self.server());
+                    self.push(Effect::Notify(n));
+                }
                 if status::is_auth_closed(code) {
                     self.auth_closed.insert(f.clone());
                 } else {
@@ -638,7 +682,7 @@ mod tests {
     use omk_bridge_host::command::Command;
     use omk_bridge_host::event::Event;
 
-    use super::{After, Effect, Model, STOP_LIMIT};
+    use super::{After, Effect, Model, STOP_LIMIT, Wire};
     use crate::dialog::{ARM, Button, Message};
     use crate::l10n::{Lang, Strings, Text};
     use crate::settings::Settings;
@@ -648,6 +692,7 @@ mod tests {
             server: "http://a:1".into(),
             folders: folders.iter().map(|f| (*f).to_owned()).collect(),
             browser_enabled: false,
+            insecure_server: String::new(),
         };
         Model::new(s, true)
     }
@@ -679,6 +724,15 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn status(folder: &str, code: &str) -> Event {
+        Event::Status {
+            folder: Some(folder.into()),
+            text: String::new(),
+            code: code.into(),
+            arg: None,
+        }
     }
 
     fn ask(m: &mut Model, g: u64, id: u64, folder: &str) {
@@ -723,7 +777,7 @@ mod tests {
     fn a_restart_waits_for_the_old_host() {
         let mut m = up(&["/a"]);
         let t = Instant::now();
-        assert!(m.apply_settings("http://b:2", false, false, t));
+        assert!(m.apply_settings("http://b:2", false, false, false, t));
         let e = m.take_effects();
         assert_eq!(sent(&e, 1), [&Command::Quit]);
         assert!(started(&e).is_empty());
@@ -736,16 +790,63 @@ mod tests {
         assert!(e.contains(&Effect::StartHost {
             generation: 2,
             server: "http://b:2".into(),
-            browser_enabled: false
+            browser_enabled: false,
+            allow_insecure_http: false,
         }));
         assert_eq!(sent(&e, 2), [&Command::Connect("/a".into())]);
+    }
+
+    /// 허용은 그 주소에만 듣고, 붙을 때마다 한 번 알린다.
+    #[test]
+    fn plain_http_is_allowed_for_one_server_and_said_on_every_connection() {
+        let mut m = up(&["/a", "/b"]);
+        let t = Instant::now();
+        assert_eq!(m.wire(), Wire::Refused);
+        assert!(!m.menu_state().insecure);
+        assert!(m.apply_settings("http://a:1", false, false, true, t));
+        assert_eq!(sent(&m.take_effects(), 1), [&Command::Quit]);
+        m.host_exited(1, t);
+        let allowed = |e: &[Effect]| {
+            e.iter().find_map(|e| match e {
+                Effect::StartHost {
+                    allow_insecure_http,
+                    ..
+                } => Some(*allow_insecure_http),
+                _ => None,
+            })
+        };
+        assert_eq!(allowed(&m.take_effects()), Some(true));
+        assert!(m.menu_state().insecure);
+        let said = |m: &mut Model, f: &str, code: &str| {
+            m.event(2, status(f, code));
+            let e = m.take_effects();
+            e.iter()
+                .filter(|e| matches!(e, Effect::Notify(n) if n.id == "insecure-http"))
+                .count()
+        };
+        assert_eq!(said(&mut m, "/a", "connecting"), 0);
+        assert_eq!(said(&mut m, "/a", "connected"), 1);
+        assert_eq!(said(&mut m, "/b", "connected"), 0, "함께 붙은 폴더");
+        assert_eq!(said(&mut m, "/a", "reconnecting"), 0);
+        assert_eq!(said(&mut m, "/b", "reconnecting"), 0);
+        assert_eq!(said(&mut m, "/b", "connected"), 1, "다시 붙었다");
+        // 바뀐 것이 없으면 다시 띄우지 않는다.
+        assert!(!m.apply_settings("http://a:1", false, false, true, t));
+        assert_eq!(sent(&m.take_effects(), 2), [] as [&Command; 0]);
+        // 다른 주소의 허용은 따라오지 않는다.
+        assert!(m.apply_settings("http://b:2", false, false, false, t));
+        assert_eq!(m.wire(), Wire::Refused);
+        m.host_exited(2, t);
+        assert_eq!(allowed(&m.take_effects()), Some(false));
+        m.apply_settings("https://a:1", false, false, true, t);
+        assert_eq!(m.wire(), Wire::Safe);
     }
 
     #[test]
     fn a_restart_does_not_wait_forever() {
         let mut m = up(&["/a"]);
         let t = Instant::now();
-        m.apply_settings("http://a:1", true, false, t);
+        m.apply_settings("http://a:1", true, false, false, t);
         m.take_effects();
         assert_eq!(m.deadline(), Some(t + STOP_LIMIT));
         m.tick(t + STOP_LIMIT - Duration::from_millis(1));
@@ -763,10 +864,10 @@ mod tests {
     fn settings_restart_once_and_only_when_needed() {
         let mut m = up(&["/a"]);
         let t = Instant::now();
-        assert!(!m.apply_settings("http://a:1", false, false, t));
+        assert!(!m.apply_settings("http://a:1", false, false, false, t));
         assert_eq!(m.take_effects(), [Effect::Menu]);
         // 주소·키·브라우저를 한꺼번에 바꿔도 한 번만 끈다.
-        assert!(m.apply_settings("http://b:2", true, true, t));
+        assert!(m.apply_settings("http://b:2", true, true, false, t));
         assert_eq!(sent(&m.take_effects(), 1), [&Command::Quit]);
         // 인증 사유로 닫혔으면 바뀐 것이 없어도 다시 띄운다.
         let mut m = up(&["/a"]);
@@ -780,7 +881,7 @@ mod tests {
             },
         );
         m.take_effects();
-        assert!(!m.apply_settings("http://a:1", false, false, t));
+        assert!(!m.apply_settings("http://a:1", false, false, false, t));
         assert_eq!(sent(&m.take_effects(), 1), [&Command::Quit]);
     }
 
@@ -788,7 +889,7 @@ mod tests {
     fn quitting_waits_for_every_host_and_starts_none() {
         let mut m = up(&["/a"]);
         let t = Instant::now();
-        m.apply_settings("http://b:2", false, false, t);
+        m.apply_settings("http://b:2", false, false, false, t);
         ask(&mut m, 1, 1, "/a");
         m.stop_all(After::Quit, t);
         m.take_effects();
@@ -889,7 +990,7 @@ mod tests {
         );
         // 다시 띄운 뒤에는 옛 호스트의 창이 남지 않는다 — 새 호스트의 같은 번호를 허용하지 않는다.
         ask(&mut m, 1, 6, "/a");
-        m.apply_settings("http://b:2", false, false, t);
+        m.apply_settings("http://b:2", false, false, false, t);
         assert!(m.dialogs().is_empty());
         assert!(!m.answer(id + 1, Button::Run, t + ARM * 2));
     }
@@ -966,7 +1067,7 @@ mod tests {
         assert_eq!(m.known_web_url(), None);
         m.set_web_url("http://a:1", "http://a:2");
         assert_eq!(m.known_web_url(), Some("http://a:2"));
-        m.apply_settings("http://b:2", false, false, Instant::now());
+        m.apply_settings("http://b:2", false, false, false, Instant::now());
         assert_eq!(m.known_web_url(), None);
         assert_eq!(
             Model::new(Settings::default(), true).server(),

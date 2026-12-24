@@ -121,6 +121,7 @@ pub fn run(argv: &[String]) -> i32 {
             server: args.server,
             home,
             browser_enabled: host::browser_from_env(),
+            allow_insecure_http: false,
             env: host::env_snapshot(),
         },
         emit,

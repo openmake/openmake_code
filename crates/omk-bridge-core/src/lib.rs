@@ -16,6 +16,8 @@ mod file_id;
 pub mod fs_kinds;
 mod git_config_guard;
 pub mod git_trust;
+#[cfg(windows)]
+mod held_dir;
 pub mod js_text;
 pub mod msg;
 pub mod node_error;
@@ -30,6 +32,7 @@ pub mod sandbox;
 pub mod sandbox_profile;
 pub mod scope;
 mod scoped_file;
+pub mod server_sandbox;
 pub mod timed_fs;
 pub mod worktree;
 mod worktree_diff;

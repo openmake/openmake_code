@@ -5,7 +5,8 @@
 
 ```rust,ignore
 let config = McpConfig::parse(&사용자_설정_파일_내용)?;
-let launch = LaunchContext::from_process(작업_폴더)?;          // 절대 경로
+let launch = LaunchContext::from_process(작업_폴더)?          // 절대 경로
+    .with_isolation(Isolation::On(샌드박스));                   // 정하지 않으면 가두지 않는다
 for server in config.servers().iter().filter(|s| s.enabled()) {
     let client = connect(server, &launch, Limits::default()).await?;
     let list = client.list_tools().await?;                      // list.tools, list.rejected(뺀 도구와 까닭)
@@ -30,6 +31,7 @@ for server in config.servers().iter().filter(|s| s.enabled()) {
 - 서버 이름: 영문·숫자로 시작하는 `[A-Za-z0-9_-]` 32자 이하, `__` 와 끝의 `_` 는 안 된다.
 - `command` 의 실행 파일: 이름만(PATH 에서 찾는다) 또는 절대 경로. Windows 의 `npx` 는 `npx.cmd` 로 적는다.
 - `environment` 에 `OMK_`·`OPENMAKE_` 로 시작하는 이름은 쓸 수 없다. `{env:…}` 같은 치환은 하지 않는다.
+- `sandbox`(로컬만, 기본 `true`): `false` 면 이 서버를 가두지 않는다. `allow_paths`(로컬만): 가둔 채로 읽기·쓰기를 더 여는 절대 경로의 배열(`~` 는 풀지 않는다).
 - `headers` 로 `Host`·`Content-*`·`Accept`·`Mcp-*` 처럼 전송이 정하는 헤더는 바꿀 수 없다.
 
 ## 프로토콜 판
@@ -54,7 +56,12 @@ for server in config.servers().iter().filter(|s| s.enabled()) {
 - **명령·주소는 설정에서만 온다.** `ServerConfig` 는 `McpConfig::parse` 만 만들고 필드는 비공개다. `parse` 에는 사용자의 설정 파일 내용만 넘긴다. 모델이 정하는 것은 도구의 인자뿐이다.
 - **자식 환경**은 저장소의 허용 목록(`omk_bridge_core::exec_env`)과 설정의 `environment` 뿐이다. PATH 의 빈 항목·상대 경로는 뺀다(작업 폴더의 파일이 `npx` 행세를 하지 못하게).
   이 프로세스가 연 fd 는 넘기지 않는다(표시를 건 뒤 자식이 뜨기까지의 짧은 틈에 다른 스레드가 연 fd 는 막지 못한다 — `omk-app-core` 와 같은 한계).
-  서버는 **샌드박스 안에서 돌지 않는다** — 사용자가 고른 프로그램이 사용자 권한으로 돈다.
+- **가둠(macOS)**: `Isolation::On` 이면 로컬 서버를 `sandbox-exec` 로 감싼다(`omk_bridge_core::server_sandbox` — 규칙은 exec 샌드박스와 같다). 쓰기는 작업 폴더·`/tmp`·서버 전용
+  폴더(`~/.openmake/mcp/<이름>`)·`allow_paths` 만, 개인 폴더와 자격 파일은 읽지 못한다. 네트워크는 막지 않는다. 홈의 공용 캐시(`~/.npm` 등)는 사용자의 다음 실행이 읽으므로 열지 않고,
+  캐시·임시 폴더를 환경변수로 전용 폴더에 보낸다. 가두지 못하면 띄우지 않는다(`McpError::Sandbox`). `"sandbox": false` 인 서버와 Windows·Linux 는 가두지 않는다 — `LaunchContext::isolates` 로 알 수 있다.
+  2026-12-24 실측(macOS): `npx`·`uvx`·`bunx` 로 띄운 공식 서버(everything·filesystem·memory·time·fetch)는 그대로 돈다. 깨지는 것 — `allow_paths` 에 없는 폴더(`EPERM`), 스스로 샌드박스를 거는 프로그램
+  (`sandbox_apply: Operation not permitted` — Chrome 을 띄우는 서버 등), `~/.docker` 를 읽는 `docker run`.
+  남는 위험: 허용한 자리의 것은 서버가 마음대로 바꾼다. 홈의 나머지는 읽을 수 있고 네트워크로 보낼 수 있다. 컨테이너 데몬처럼 밖에서 도는 프로그램에 시키는 일은 막지 못한다.
 - **끝내기**: stdin 을 닫고 기다린다 → SIGTERM → 그룹째 SIGKILL. 그냥 버려도 그룹째 끝낸다. `setsid` 로 그룹을 벗어난 손자와, Windows 에서 부모를 잃은 손자는 잡지 못한다.
 - **HTTP**: https 만(평문은 `localhost`·`127.0.0.1`·`::1`), 인증서는 OS 가 판단한다. 리디렉션은 따르지 않는다. 헤더 값·환경 값·주소의 경로와 쿼리는 Debug 와 오류에 나오지 않는다.
 - **stderr**: 읽어서 버린다. 서버가 못 떴을 때만 끝 1KiB 를 `ConnectError::stderr` 로 준다 — 설정의 비밀(환경 값·헤더 값·주소의 쿼리 값·`--token` 같은 이름의 인자)은 가린다. 6바이트 미만과, 이름이 비밀 같지 않은 경로·낱말은 가리지 않는다.

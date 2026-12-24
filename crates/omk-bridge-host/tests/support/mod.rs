@@ -93,6 +93,7 @@ impl Running {
             server: server.to_owned(),
             home: home.to_owned(),
             browser_enabled: false,
+            allow_insecure_http: false,
             env: env_snapshot(),
         };
         let t = tx.clone();

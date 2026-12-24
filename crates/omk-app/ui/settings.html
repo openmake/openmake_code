@@ -22,6 +22,10 @@
       <input id="server" type="text" spellcheck="false" autocapitalize="off" autocorrect="off" aria-describedby="server-state">
       <p class="note" data-t="settings.server.help"></p>
       <p id="server-state" role="status" hidden></p>
+      <div id="insecure-row" hidden>
+        <p id="insecure-risk" class="note" data-t="settings.insecure.risk"></p>
+        <label><input id="insecure" type="checkbox" aria-describedby="insecure-risk"> <span data-t="settings.insecure.allow"></span></label>
+      </div>
     </fieldset>
     <fieldset>
       <legend data-t="settings.browser"></legend>

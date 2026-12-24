@@ -21,7 +21,7 @@ use crate::key;
 use crate::keys::{KeyCache, Secret};
 use crate::l10n::{Strings, Text};
 use crate::menu::{self, Menu, Pick};
-use crate::model::{After, Effect, Model};
+use crate::model::{After, Effect, Model, Wire};
 use crate::notice::{Notice, task_url};
 use crate::settings::SettingsStore;
 use crate::staging::Staged;
@@ -94,6 +94,7 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         server: String,
         browser_enabled: bool,
+        allow_insecure_http: bool,
         key: &Secret,
         sink: Sink,
     ) -> std::io::Result<Box<dyn Link>>;
@@ -152,6 +153,8 @@ pub struct SettingsView {
     pub server: String,
     pub browser_enabled: bool,
     pub has_key: bool,
+    /// `server` 에 암호화 없이 붙는 것을 허용했다.
+    pub insecure_allowed: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -163,6 +166,8 @@ pub struct SettingsForm {
     /// 저장된 키를 지운다(`key` 가 비어 있을 때).
     pub clear_key: bool,
     pub browser_enabled: bool,
+    /// `server` 가 암호화 없는 원격 주소여도 붙는다 — 이 주소에만 듣는다.
+    pub allow_insecure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -518,7 +523,8 @@ impl<S: Shell> Controller<S> {
                 generation,
                 server,
                 browser_enabled,
-            } => self.start_host(generation, server, browser_enabled),
+                allow_insecure_http,
+            } => self.start_host(generation, server, browser_enabled, allow_insecure_http),
             Effect::Send(g, c) => {
                 if let Some(h) = self.hosts.get(&g) {
                     h.send(c);
@@ -627,7 +633,7 @@ impl<S: Shell> Controller<S> {
         }
     }
 
-    fn start_host(&mut self, generation: u64, server: String, browser_enabled: bool) {
+    fn start_host(&mut self, generation: u64, server: String, browser: bool, insecure: bool) {
         let Some(key) = self.keys.load() else {
             self.model.host_failed(generation, "API key");
             return;
@@ -636,7 +642,10 @@ impl<S: Shell> Controller<S> {
         let sink: Sink = Box::new(move |m| {
             let _ = tx.send(Msg::Host(generation, m));
         });
-        match self.backend.start_host(server, browser_enabled, &key, sink) {
+        match self
+            .backend
+            .start_host(server, browser, insecure, &key, sink)
+        {
             Ok(h) => {
                 self.hosts.insert(generation, h);
             }
@@ -711,6 +720,7 @@ impl<S: Shell> Controller<S> {
             server: self.model.server().to_owned(),
             browser_enabled: self.model.browser_enabled,
             has_key: self.model.has_key,
+            insecure_allowed: self.model.wire() == Wire::Allowed,
         }
     }
 
@@ -731,9 +741,12 @@ impl<S: Shell> Controller<S> {
         }
         self.settings.save_server(&server);
         self.settings.save_browser(f.browser_enabled);
+        let insecure = f.allow_insecure && is_plain_remote_http(&server);
+        self.settings
+            .save_insecure_server(if insecure { &server } else { "" });
         if self
             .model
-            .apply_settings(&server, key_changed, f.browser_enabled, now)
+            .apply_settings(&server, key_changed, f.browser_enabled, insecure, now)
         {
             let l = self.tasks.session_changed(self.model.has_key);
             self.load(l);
@@ -748,6 +761,13 @@ impl<S: Shell> Controller<S> {
     // ── 작업 창 ──
 
     fn load(&mut self, loads: Vec<Load>) {
+        // 브리지와 같은 규칙이다 — 허용하지 않은 평문 주소로는 키가 실린 요청을 보내지 않는다.
+        if self.model.wire() == Wire::Refused {
+            for l in loads {
+                self.loaded(&l, tasks::refused(&l));
+            }
+            return;
+        }
         for l in loads {
             if let Some(e) = self.loading.iter_mut().find(|e| e.0 == l) {
                 e.1 = true;
@@ -999,6 +1019,7 @@ pub mod real {
             &self,
             server: String,
             browser_enabled: bool,
+            allow_insecure_http: bool,
             key: &Secret,
             sink: Sink,
         ) -> std::io::Result<Box<dyn Link>> {
@@ -1006,6 +1027,7 @@ pub mod real {
                 server,
                 home: self.identity.home.clone(),
                 browser_enabled,
+                allow_insecure_http,
             };
             Ok(Box::new(host::start(args, key, sink)?))
         }

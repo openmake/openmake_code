@@ -57,7 +57,7 @@
 
 /* 셸 명령 실행 승인 */
 "confirm.title" = "에이전트가 이 셸 명령을 당신의 컴퓨터에서 실행하려고 합니다";
-"confirm.titleTool" = "에이전트가 개발 도구를 당신의 컴퓨터에서 실행하려고 합니다";
+"confirm.titleTool" = "에이전트가 개발 도구를 이 컴퓨터에서 실행하려고 합니다";
 "confirm.titleUpload" = "에이전트가 이 컴퓨터의 파일을 웹사이트에 올리려고 합니다";
 "confirm.folder" = "실행 폴더: %@";
 "confirm.sandboxOn" = "OS 샌드박스 적용: 폴더 밖 쓰기와 비밀 파일(.ssh/.aws 등) 읽기는 차단됩니다. 그 외 읽기·네트워크는 허용됩니다.";

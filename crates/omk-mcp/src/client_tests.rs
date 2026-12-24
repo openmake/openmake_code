@@ -1071,6 +1071,183 @@ done
         });
     }
 
+    /// 가둔 서버가 실제로 무엇을 쓰고 읽는지(`sandbox-exec`).
+    #[cfg(target_os = "macos")]
+    mod isolated {
+        use super::*;
+        use crate::process::Isolation;
+        use omk_bridge_core::platform::Platform;
+        use omk_bridge_core::server_sandbox::ServerSandbox;
+        use std::fs;
+
+        struct Lab(String);
+        impl Drop for Lab {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        impl Lab {
+            fn new(name: &str) -> Lab {
+                let raw =
+                    std::env::temp_dir().join(format!("omk-mcp-sb-{name}-{}", std::process::id()));
+                for d in [
+                    "work/.git/hooks",
+                    "home/.openmake",
+                    "home/.npm",
+                    "home/Documents/open",
+                    "home/.ssh",
+                ] {
+                    fs::create_dir_all(raw.join(d)).unwrap();
+                }
+                for f in [
+                    "work/f",
+                    "home/f",
+                    "home/Documents/f",
+                    "home/Documents/open/f",
+                    "home/.ssh/f",
+                    "home/.openmake/agent.json",
+                ] {
+                    fs::write(raw.join(f), "x").unwrap();
+                }
+                fs::write(raw.join("work/.git/HEAD"), "ref: refs/heads/main").unwrap();
+                Lab(fs::canonicalize(raw).unwrap().to_str().unwrap().to_owned())
+            }
+            fn at(&self, rel: &str) -> String {
+                format!("{}/{rel}", self.0)
+            }
+            async fn launch(&self) -> LaunchContext {
+                let sandbox = ServerSandbox::detect(
+                    &self.at("work"),
+                    &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+                    Platform::Darwin,
+                    &self.at("home"),
+                    &self.at("home/.openmake"),
+                    10_000,
+                )
+                .await
+                .unwrap();
+                launch().with_isolation(Isolation::On(sandbox))
+            }
+            /// 부르면 `$WRITE` 의 폴더마다 파일을 만들어 보고 `$READ` 의 파일을 읽어 본다.
+            fn server(&self, more: Value) -> ServerConfig {
+                const TRY: &str = r#"for p in $WRITE; do if { echo x > "$p/made"; } 2>/dev/null; then echo "w $p"; fi; done
+for p in $READ; do if cat "$p" >/dev/null 2>&1; then echo "r $p"; fi; done"#;
+                let all = |list: &[&str]| {
+                    let v: Vec<String> = list.iter().map(|p| self.at(p)).collect();
+                    v.join(" ")
+                };
+                let mut v = json!({"type": "local",
+                "command": ["sh", "-c", SERVER.replacen("(env;", &format!("({TRY}\nenv;"), 1)],
+                "environment": {
+                    "WRITE": all(&["work", "work/.git/hooks", "home", "home/.npm", "home/.openmake",
+                        "home/.openmake/mcp/sh", "home/Documents", "home/Documents/open", "home/.ssh"]),
+                    "READ": all(&["work/f", "home/f", "home/Documents/f", "home/Documents/open/f",
+                        "home/.ssh/f", "home/.openmake/agent.json"]),
+                }});
+                v.as_object_mut()
+                    .unwrap()
+                    .extend(more.as_object().unwrap().clone());
+                let c = json!({"mcp": {"servers": {"sh": v}}});
+                McpConfig::parse(&c.to_string()).unwrap().servers()[0].clone()
+            }
+            /// 된 것들(`w <폴더>`·`r <파일>`)과 환경.
+            async fn reached(
+                &self,
+                launch: &LaunchContext,
+                s: &ServerConfig,
+            ) -> (Vec<String>, Vec<String>) {
+                let c = connect(s, launch, Limits::default()).await.unwrap();
+                let f = facts(&c).await;
+                c.close().await;
+                let done = |f: &String| f.starts_with("w /") || f.starts_with("r /");
+                let (done, rest): (Vec<_>, Vec<_>) = f.into_iter().partition(done);
+                let short = |f: String| f.replacen(&format!("{}/", self.0), "", 1);
+                (done.into_iter().map(short).collect(), rest)
+            }
+        }
+
+        #[test]
+        fn a_server_writes_and_reads_only_where_it_may() {
+            run(false, async {
+                let l = Lab::new("reach");
+                let launch = l.launch().await;
+                let s = l.server(json!({}));
+                assert_eq!(launch.isolates(&s), Some(true));
+                let dir = l.at("home/.openmake/mcp/sh");
+                assert_eq!(launch.new_data_dir(&s), Some(dir.clone()));
+                let (done, env) = l.reached(&launch, &s).await;
+                assert_eq!(
+                    done,
+                    ["w work", "w home/.openmake/mcp/sh", "r work/f", "r home/f"]
+                );
+                assert!(
+                    env.contains(&format!("npm_config_cache={dir}/npm")),
+                    "{env:?}"
+                );
+                assert_eq!(launch.new_data_dir(&s), None);
+
+                // 연 폴더만 더 열리고, 자격 파일은 적어도 열리지 않는다.
+                let s = l.server(
+                    json!({"allow_paths": [l.at("home/Documents/open"), l.at("home/.ssh")]}),
+                );
+                let (done, _) = l.reached(&launch, &s).await;
+                assert_eq!(
+                    done,
+                    [
+                        "w work",
+                        "w home/.openmake/mcp/sh",
+                        "w home/Documents/open",
+                        "r work/f",
+                        "r home/f",
+                        "r home/Documents/open/f"
+                    ]
+                );
+
+                // 푼 서버는 그대로 돈다 — 캐시도 옮기지 않는다.
+                let s = l.server(json!({"sandbox": false}));
+                assert_eq!(
+                    (launch.isolates(&s), launch.new_data_dir(&s)),
+                    (Some(false), None)
+                );
+                let (done, env) = l.reached(&launch, &s).await;
+                assert_eq!(done.len(), 15, "{done:?}");
+                assert!(!env.iter().any(|e| e.starts_with("npm_config_cache=")));
+            });
+        }
+
+        #[test]
+        fn a_server_that_cannot_be_isolated_is_not_started() {
+            run(false, async {
+                let l = Lab::new("broken");
+                let fail = async |launch: &LaunchContext, s: &ServerConfig| {
+                    let r = connect(s, launch, Limits::default()).await;
+                    r.err().map(|e| e.error)
+                };
+                let broken = launch().with_isolation(Isolation::Broken("까닭".to_owned()));
+                let s = l.server(json!({}));
+                assert_eq!(
+                    fail(&broken, &s).await,
+                    Some(McpError::Sandbox("까닭".to_owned()))
+                );
+                assert_eq!(
+                    fail(&broken, &l.server(json!({"sandbox": false}))).await,
+                    None
+                );
+
+                let on = l.launch().await;
+                let s = l.server(json!({"allow_paths": [l.at("none")]}));
+                assert!(
+                    matches!(fail(&on, &s).await, Some(McpError::Sandbox(w)) if w.contains("없습니다"))
+                );
+                let s = l.server(json!({"command": ["omk-no-such-program"]}));
+                assert_eq!(
+                    fail(&on, &s).await,
+                    Some(McpError::Spawn(std::io::ErrorKind::NotFound))
+                );
+            });
+        }
+    }
+
     /// 뜨지 못한 서버의 표준 오류는 끝부분만, 설정의 비밀을 가려서 준다. 많이 찍어도 서버가 멈추지 않는다.
     #[test]
     fn a_failed_start_shows_the_redacted_end_of_stderr() {
