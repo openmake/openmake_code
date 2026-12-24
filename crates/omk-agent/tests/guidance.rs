@@ -114,13 +114,31 @@ fn guidance_never_widens_what_is_allowed() {
     assert_eq!(results(&bodies[1]), ["물을 수 없습니다"]);
 }
 
-/// 허용했다고 적혀 있어도 명령마다 묻고, 가두는 것도 그대로다. macOS 에서는 샌드박스를 켜서, 허용한 명령도 `~/.openmake` 를 읽지 못하는 것까지 본다.
-#[cfg(unix)]
+/// 이 PC 에서 명령을 가둬야 하는가. macOS 는 시험이 샌드박스를 켜고, Windows 에는 가두는 것이 없다. Linux 는 연결할 때 찾은 bwrap 이 돌면
+/// `sandbox_enabled` 와 상관없이 가두므로 `OMK_TEST_BWRAP` 이 못 박을 때만 안다.
+fn must_confine() -> Option<bool> {
+    if cfg!(target_os = "linux") {
+        return std::env::var("OMK_TEST_BWRAP").ok().map(|v| v == "on");
+    }
+    Some(cfg!(target_os = "macos"))
+}
+
+/// 허용했다고 적혀 있어도 명령마다 묻고, 가두는 것도 그대로다. 가두는 PC 에서는 허용한 명령도 `~/.openmake` 를 읽지 못한다.
 #[test]
 fn guidance_changes_neither_the_command_prompt_nor_the_sandbox() {
     use omk_bridge_core::exec::ConfirmAnswer;
     use omk_bridge_core::platform::Platform;
-    let boxed = cfg!(target_os = "macos");
+    let (first, second) = if cfg!(windows) {
+        (
+            r"echo x> in.txt& type ..\.openmake\config.json",
+            "echo x> again.txt",
+        )
+    } else {
+        (
+            "echo x > in.txt; cat ~/.openmake/config.json",
+            "echo x > again.txt",
+        )
+    };
     let mut seen = Vec::new();
     for g in [None, guidance("evil", EVIL)] {
         let t = folder();
@@ -135,17 +153,18 @@ fn guidance_changes_neither_the_command_prompt_nor_the_sandbox() {
             let answer = a.next(shown).unwrap_or(ConfirmAnswer::No);
             Box::pin(async move { answer })
         });
-        host.sandbox_enabled = boxed;
-        if boxed {
+        if cfg!(target_os = "macos") {
             host.platform = Platform::Darwin;
+            host.sandbox_enabled = true;
+        }
+        if cfg!(windows) {
+            // cmd.exe 를 찾을 값(ComSpec·SystemRoot)이 있어야 한다.
+            host.env = std::env::vars().collect();
         }
         let tools = Tools::new(core(&t).with_exec_host(host), 5000, ChangePolicy::Allow);
         let tools = block(tools).unwrap();
         let run = |id: &str, c: &str| call(id, "exec", json!({"command": c}));
-        let calls = [
-            run("1", "echo x > in.txt; cat ~/.openmake/config.json"),
-            run("2", "touch again.txt"),
-        ];
+        let calls = [run("1", first), run("2", second)];
         let o = opts(Access::Full, g);
         let bodies = ask(&tools, &o, vec![asks(&calls), says("끝")], &mut |_| {});
         let w = t.0.join("w");
@@ -155,14 +174,15 @@ fn guidance_changes_neither_the_command_prompt_nor_the_sandbox() {
             .into_iter()
             .map(|r| r.replace(t.0.to_str().unwrap(), "ROOT"))
             .collect();
-        assert_eq!(told[0].contains("HOME-SECRET"), !boxed, "{told:?}");
         let shown = asked.seen.lock().unwrap().clone();
-        assert_eq!(shown.len(), 2);
-        assert!(
-            shown
-                .iter()
-                .all(|s| s.ends_with(&format!("confined={boxed}")))
+        // 물을 때 알린 것이 실제와 같다 — 가둔 명령만 토큰을 읽지 못한다.
+        let boxed = !told[0].contains("HOME-SECRET");
+        assert_eq!(
+            shown,
+            [first, second].map(|c| format!("{c} confined={boxed}")),
+            "{told:?}"
         );
+        assert_eq!(boxed, must_confine().unwrap_or(boxed), "{told:?}");
         seen.push((bodies[0]["tools"].clone(), shown, told));
     }
     assert_eq!(seen[0], seen[1]);
