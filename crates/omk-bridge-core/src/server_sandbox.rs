@@ -38,6 +38,7 @@ pub struct ServerSandbox {
     /// `~/.openmake`.
     base: String,
     /// Linux 에서 이 PC 에서 도는 bwrap — 없으면 macOS 의 `sandbox-exec` 다.
+    #[cfg(unix)]
     bwrap: Option<String>,
 }
 
@@ -114,6 +115,7 @@ impl ServerSandbox {
                 home: real(&home)?,
                 base: real(&base)?,
                 root,
+                #[cfg(unix)]
                 bwrap: None,
             })
         };
@@ -267,6 +269,7 @@ mod tests {
                 top: None,
                 home: self.at("home"),
                 base: self.at("home/.openmake"),
+                #[cfg(unix)]
                 bwrap: None,
             }
         }
