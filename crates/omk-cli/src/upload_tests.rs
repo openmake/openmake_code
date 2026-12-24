@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::{
-    BATCHES_MAX, BUSY, LIMITS, QUEUE, QUEUE_LOCK, QUEUE_MAX, Queue, SEND_LOCK, State, Uploader,
+    BATCHES_MAX, BUSY, LIMITS, QUEUE, QUEUE_LOCK, QUEUE_MAX, Queue, Rest, SEND_LOCK, State,
+    Uploader,
 };
 use crate::backoff::{DAY, HOUR, MINUTE};
 use crate::private_file::PAUSE;
@@ -46,7 +47,7 @@ fn event(at: i64, n: usize) -> EvidenceEvent {
             kind: ScopeType::Repo,
             id: "r".into(),
         },
-        agent_id: "build".into(),
+        agent_id: Some("build".into()),
         model_id: "m".into(),
         task_ref: "t".into(),
         detail: [("n".to_owned(), Value::from(n))].into_iter().collect(),
@@ -63,12 +64,17 @@ fn numbers(q: &Queue) -> Vec<u64> {
 
 /// 정한 상태로 차례로 답하고, 받은 본문의 이벤트 번호를 모은다.
 fn server(statuses: Vec<u16>) -> (String, Arc<Mutex<Vec<Vec<u64>>>>) {
+    let taken = |s| (s, json!({"accepted": 1, "dropped": 0}));
+    answering(statuses.into_iter().map(taken).collect())
+}
+
+fn answering(replies: Vec<(u16, Value)>) -> (String, Arc<Mutex<Vec<Vec<u64>>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let got: Arc<Mutex<Vec<Vec<u64>>>> = Arc::default();
     let seen = Arc::clone(&got);
     std::thread::spawn(move || {
-        for status in statuses {
+        for (status, data) in replies {
             let (mut s, _) = l.accept().unwrap();
             let mut buf = Vec::new();
             let body: Value = loop {
@@ -85,7 +91,7 @@ fn server(statuses: Vec<u16>) -> (String, Arc<Mutex<Vec<Vec<u64>>>>) {
             let events = body["events"].as_array().unwrap().iter();
             let numbers = events.map(|e| e["detail"]["n"].as_u64().unwrap()).collect();
             seen.lock().unwrap().push(numbers);
-            let body = json!({"accepted": 1}).to_string();
+            let body = json!({"success": true, "data": data}).to_string();
             write!(
                 s,
                 "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -169,6 +175,64 @@ fn it_backs_off_quietly_and_longer_each_time() {
             assert_eq!((s.wait.fails, s.wait.next_at), (2, NOW + first + 2 * first));
         }
     }
+}
+
+/// 서버가 모으지 않으면 모아 둔 것을 버리고 하루 동안 더 내보내지 않는다. 다른 창도 다음 질문에서 안다. 하루 뒤에는 다시 해 본다.
+#[test]
+fn a_server_that_takes_nothing_is_left_alone_for_a_day() {
+    let none = json!({"accepted": 0, "dropped": 150});
+    for (reply, why) in [
+        (none.clone(), Rest::Refused),
+        (
+            json!({"accepted": 0, "dropped": 1, "collecting": true}),
+            Rest::Refused,
+        ),
+        (
+            json!({"accepted": 0, "dropped": 1, "collecting": false}),
+            Rest::OptedOut,
+        ),
+    ] {
+        let (_t, q) = queue("rest");
+        let other = Queue::new(q.dir.clone());
+        for n in 0..150 {
+            q.push(&event(NOW, n)).unwrap();
+        }
+        let some = json!({"accepted": 1, "dropped": 0});
+        let (url, got) = answering(vec![(202, reply), (202, some)]);
+        let (u, theirs) = (uploader(&q, &url), uploader(&other, &url));
+        run(&u, NOW);
+        assert_eq!(got.lock().unwrap().len(), 1);
+        assert_eq!(q.rest(), Some(why));
+        // 받아들여진 적은 없다.
+        assert_eq!(State::load(&q.dir).sent_at, None);
+
+        other.push(&event(NOW, 200)).unwrap();
+        run(&theirs, NOW + DAY - 1);
+        assert_eq!(other.rest(), Some(why));
+        for w in [&q, &other] {
+            w.push(&event(NOW, 201)).unwrap();
+        }
+        // 버리기 전에 이미 없다 — 쉬는 동안에는 모으지 않는다.
+        assert!(numbers(&q).is_empty());
+        run(&u, NOW + DAY - 1);
+        assert!(numbers(&q).is_empty());
+        assert_eq!(got.lock().unwrap().len(), 1);
+
+        // 쉬는 것이 끝난 질문부터 다시 모아, 그다음 질문에서 보낸다.
+        run(&u, NOW + DAY);
+        assert_eq!(q.rest(), None);
+        q.push(&event(NOW + DAY, 7)).unwrap();
+        run(&u, NOW + DAY + 1);
+        assert_eq!(got.lock().unwrap()[1], [7]);
+        let s = State::load(&q.dir);
+        assert_eq!((s.sent_at, s.rest), (Some(NOW + DAY + 1), None));
+    }
+    // 시계가 뒤로 가도 영영 쉬지 않는다.
+    let s = State {
+        rest: Some((Rest::Refused, NOW + DAY)),
+        ..State::default()
+    };
+    assert_eq!((s.rest(NOW), s.rest(NOW - 1)), (Some(Rest::Refused), None));
 }
 
 #[test]

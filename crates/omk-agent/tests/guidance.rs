@@ -9,7 +9,7 @@ use omk_agent::{
     Access, AgentOptions, ChangeAnswer, ChangePolicy, Conversation, Event, Evidence, Guidance,
     GuidanceSlot, Mask, Subagent, Tools, run,
 };
-use omk_api::rsi::{EvidenceEvent, SignalType};
+use omk_api::rsi::{DETAIL_MAX_BYTES, EvidenceEvent, SignalType};
 use serde_json::{Value, json};
 use support::*;
 
@@ -301,6 +301,51 @@ fn emptying_the_slot_takes_effect_in_the_middle_and_evidence_keeps_the_ids() {
     let last = kept.last().unwrap();
     assert_eq!(last.signal_type, SignalType::TurnInterrupted);
     assert_eq!(last.detail["guidance_ids"], json!(["g-1", "g-2"]));
+    assert!(!last.detail.contains_key("guidance_dropped_ids"));
+    keeps_the_contract(&kept);
     // 지침의 글은 증거에 없다.
     assert!(!serde_json::to_string(&*kept).unwrap().contains("TEXT"));
+}
+
+/// 상한을 넘어 싣지 못한 지침도 증거에 남는다. id 가 길고 많아도 `detail` 은 상한 안이고 다른 필드를 밀어내지 않는다.
+#[test]
+fn evidence_keeps_the_ids_of_notes_that_did_not_fit() {
+    let t = folder();
+    let ids: Vec<String> = (0..40).map(|n| format!("{n:064}")).collect();
+    let all = Guidance::new(ids.iter().map(|i| (i.as_str(), "NOTE-TEXT")));
+    let o = opts(Access::Full, all);
+    let kept: Arc<Mutex<Vec<EvidenceEvent>>> = Arc::default();
+    let sink = Arc::clone(&kept);
+    let evidence = Evidence::new(
+        Mask::new("k".into()),
+        "/w",
+        true,
+        || "2026-01-01T00:00:00Z".to_owned(),
+        Box::new(move |e| sink.lock().unwrap().push(e.clone())),
+    );
+    let mut asked = evidence.asked(&o, "s", 1);
+    let miss = |id: &str| asks(&[call(id, "read", json!({"path": "없음"}))]);
+    let other = Guidance::new(ids[8..].iter().map(|i| (i.as_str(), "NOTE-TEXT")));
+    ask(
+        &block(tools(&t)),
+        &o,
+        vec![miss("1"), miss("2"), says("끝")],
+        &mut |e| {
+            asked.see(e);
+            if matches!(e, Event::ToolEnd(..)) {
+                o.guidance.set(other.clone());
+            }
+        },
+    );
+    drop(asked);
+    let kept = kept.lock().unwrap();
+    assert_eq!(kept[0].detail["guidance_ids"], json!(ids[..8]));
+    assert_eq!(kept[0].detail["guidance_dropped_ids"], json!(ids[8..16]));
+    let last = kept.last().unwrap();
+    assert_eq!(last.detail["guidance_ids"], json!(ids[..16]));
+    assert!(last.detail.contains_key("turns"));
+    for e in kept.iter() {
+        assert!(serde_json::to_string(&e.detail).unwrap().len() <= DETAIL_MAX_BYTES);
+    }
+    keeps_the_contract(&kept);
 }

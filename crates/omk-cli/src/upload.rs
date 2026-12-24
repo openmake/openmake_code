@@ -3,6 +3,8 @@
 //!
 //! 자리는 서버마다 `~/.openmake/evidence/upload-<서버의 해시>/` 다 — 다른 서버로 다시 로그인해도 앞 서버로 갈 것이 섞이지 않는다. 켜기 전에
 //! 쌓은 기록은 여기 없으므로 올라가지 않는다. 보내고 지우기 전에 끝나면 같은 줄을 다시 보낸다 — 서버가 이벤트의 `id` 로 거른다.
+//!
+//! 서버가 신호를 모으지 않으면(기능이 꺼졌거나 사용자가 수집을 껐다) 모아 둔 것을 버리고 하루 쉰다([`Rest`]). 받지 않을 것을 계속 내보내지 않는다.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -10,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use omk_api::rsi::{BATCH_MAX, EvidenceEvent};
+use omk_api::rsi::{BATCH_MAX, EvidenceEvent, EvidenceReceipt};
 use omk_api::{ApiClient, ApiError, RequestLimits};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -27,6 +29,8 @@ const STATE: &str = "state.json";
 const QUEUE_MAX: u64 = 512 * 1024;
 /// 이보다 오래된 것은 올리지 않고 버린다(초).
 const KEEP: i64 = 7 * DAY;
+/// 서버가 하나도 받지 않은 뒤로 쉬는 시간(초).
+const REST: i64 = DAY;
 /// 한 번에 이어서 보내는 묶음의 수.
 const BATCHES_MAX: usize = 10;
 /// 파일에 적지 못해 들고 있는 것의 상한(bytes).
@@ -74,20 +78,50 @@ fn newest(text: &str, max: usize) -> &str {
     end.map_or("", |i| &text[over + i + 1..])
 }
 
+/// 서버가 신호를 모으지 않는다 — [`REST`] 동안 모으지도 보내지도 않는다. 지나면 다시 모으고, 그 묶음의 답으로 다시 정한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rest {
+    /// 하나도 받지 않았다. 서버가 기능을 껐는지 사용자가 수집을 껐는지는 답으로 가릴 수 없다.
+    Refused,
+    /// 사용자가 서버에서 수집을 껐다 — 이 PC 에도 쌓지 않는다.
+    OptedOut,
+}
+
+impl Rest {
+    fn told(r: &EvidenceReceipt) -> Option<Rest> {
+        if r.collecting == Some(false) {
+            return Some(Rest::OptedOut);
+        }
+        (r.accepted == 0).then_some(Rest::Refused)
+    }
+}
+
 /// 보낼 것들. 여러 창이 함께 쓴다.
 #[derive(Clone)]
 pub(crate) struct Queue {
     dir: PathBuf,
     /// 아직 파일에 적지 못한 줄들 — 복사한 것끼리 나눠 갖는다.
     late: Arc<Mutex<String>>,
+    /// 지금 쉬는가 — 복사한 것끼리 나눠 갖는다.
+    rest: Arc<Mutex<Option<Rest>>>,
 }
 
 impl Queue {
     pub(crate) fn new(dir: PathBuf) -> Queue {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         Queue {
+            rest: Arc::new(Mutex::new(State::load(&dir).rest(now))),
             dir,
             late: Arc::default(),
         }
+    }
+
+    pub(crate) fn rest(&self) -> Option<Rest> {
+        *self.rest.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_rest(&self, r: Option<Rest>) {
+        *self.rest.lock().unwrap_or_else(PoisonError::into_inner) = r;
     }
 
     fn late(&self) -> MutexGuard<'_, String> {
@@ -111,8 +145,11 @@ impl Queue {
         Ok(read_text(&self.dir, QUEUE, QUEUE_MAX, false)?.unwrap_or_default())
     }
 
-    /// 하나 더한다. 본작업이 부르므로 기다리지 않는다 — 지금 적지 못하면 들고 있다가 다음에 함께 적는다.
+    /// 하나 더한다 — 쉬는 동안에는 버린다. 본작업이 부르므로 기다리지 않는다: 지금 적지 못하면 들고 있다가 다음에 함께 적는다.
     pub(crate) fn push(&self, e: &EvidenceEvent) -> Result<(), String> {
+        if self.rest().is_some() {
+            return Ok(());
+        }
         let line = serde_json::to_string(e).map_err(|e| e.to_string())? + "\n";
         {
             let mut late = self.late();
@@ -170,6 +207,15 @@ impl Queue {
         .await
     }
 
+    /// 모두 버린다.
+    async fn clear(&self) -> Result<(), String> {
+        self.locked(|| {
+            self.late().clear();
+            replace(&self.dir, QUEUE, "")
+        })
+        .await
+    }
+
     /// 보낸 줄을 지운다 — 그 사이 앞이 잘렸을 수 있어 자리가 아니라 글자로 찾는다.
     async fn remove(&self, sent: &HashSet<String>) -> Result<(), String> {
         self.locked(|| {
@@ -206,6 +252,8 @@ pub(crate) struct State {
     pub(crate) wait: Backoff,
     /// 마지막으로 받아들여진 때(초, UNIX).
     pub(crate) sent_at: Option<i64>,
+    /// 쉬는 까닭과 끝나는 때(초, UNIX).
+    pub(crate) rest: Option<(Rest, i64)>,
 }
 
 impl State {
@@ -214,15 +262,49 @@ impl State {
         let v: Value = text
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
+        let why = match v["opted_out"].as_bool() {
+            Some(true) => Rest::OptedOut,
+            _ => Rest::Refused,
+        };
         State {
             wait: Backoff::from_json(&v["wait"]),
             sent_at: v["sent_at"].as_i64(),
+            rest: v["rest_until"].as_i64().map(|until| (why, until)),
         }
     }
 
     fn save(self, dir: &Path) -> Result<(), String> {
-        let v = json!({"wait": self.wait.json(), "sent_at": self.sent_at});
+        let mut v = json!({"wait": self.wait.json(), "sent_at": self.sent_at});
+        if let Some((why, until)) = self.rest {
+            v["rest_until"] = until.into();
+            v["opted_out"] = (why == Rest::OptedOut).into();
+        }
         replace(dir, STATE, &v.to_string())
+    }
+
+    /// 지금 쉬는가 — 시계가 뒤로 가도 [`REST`] 보다 오래 쉬지 않는다.
+    pub(crate) fn rest(&self, now: i64) -> Option<Rest> {
+        let (why, until) = self.rest?;
+        (1..=REST).contains(&(until - now)).then_some(why)
+    }
+
+    /// 보낸 답을 반영한다.
+    fn after(self, sent: &Result<EvidenceReceipt, ApiError>, now: i64) -> State {
+        match sent {
+            Ok(r) => State {
+                wait: Backoff::default(),
+                sent_at: if r.accepted > 0 {
+                    Some(now)
+                } else {
+                    self.sent_at
+                },
+                rest: Rest::told(r).map(|why| (why, now + REST)),
+            },
+            Err(e) => State {
+                wait: self.wait.after(e, now),
+                ..self
+            },
+        }
     }
 }
 
@@ -251,6 +333,8 @@ impl Uploader {
 
     async fn round(&self, now: i64) -> Result<(), String> {
         let dir = &self.queue.dir;
+        // 다른 창이 들은 것도 여기서 안다.
+        self.queue.set_rest(State::load(dir).rest(now));
         let kept = look(&dir.join(QUEUE))?.map_or(0, |m| m.len());
         if kept == 0 && self.queue.late().is_empty() {
             return Ok(());
@@ -259,6 +343,10 @@ impl Uploader {
         // 한 창만 올린다.
         let _sole = again(|| lock(&dir.join(SEND_LOCK))?.ok_or_else(|| BUSY.to_owned())).await?;
         let mut state = State::load(dir);
+        self.queue.set_rest(state.rest(now));
+        if state.rest(now).is_some() {
+            return self.queue.clear().await;
+        }
         if !state.wait.due(now) {
             return Ok(());
         }
@@ -272,23 +360,17 @@ impl Uploader {
                 .client
                 .send_evidence(env!("CARGO_PKG_VERSION"), &events)
                 .await;
-            state = match &sent {
-                Ok(_) => State {
-                    sent_at: Some(now),
-                    ..State::default()
-                },
-                Err(e) => State {
-                    wait: state.wait.after(e, now),
-                    ..state
-                },
-            };
+            state = state.after(&sent, now);
+            self.queue.set_rest(state.rest(now));
             // 적지 못했어도 보낸 것은 지운다 — 안 지우면 다음에 또 보낸다.
             let kept = again(|| state.save(dir)).await;
-            if sent.as_ref().err().is_none_or(refused) {
+            if state.rest(now).is_some() {
+                self.queue.clear().await?;
+            } else if sent.as_ref().err().is_none_or(refused) {
                 self.queue.remove(&lines).await?;
             }
             kept?;
-            if sent.is_err() {
+            if sent.is_err() || state.rest(now).is_some() {
                 break;
             }
         }

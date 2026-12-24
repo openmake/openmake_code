@@ -14,7 +14,7 @@ use time::{Duration, OffsetDateTime};
 use crate::config::{self, Config};
 use crate::private_file::{append_to, private_dir, read_text};
 use crate::sessions::{day, now};
-use crate::upload::{self, Queue, Uploader};
+use crate::upload::{self, Queue, Rest, Uploader};
 use crate::{out, tty};
 
 const DIR_NAME: &str = "evidence";
@@ -83,7 +83,7 @@ impl Store {
 }
 
 /// 실패하면 처음 한 번만 알리고, 다음 이벤트부터 이어서 해 본다 — 읽는 쪽이 열고 있어 잠깐 막힌 것일 수 있다(Windows). `queue` 는 올릴 것을
-/// 모으는 곳이고, 적지 못한 것을 들고 있다가 다음에 적는다.
+/// 모으는 곳이고, 적지 못한 것을 들고 있다가 다음에 적는다. 사용자가 서버에서 수집을 껐으면 이 PC 에도 쌓지 않는다.
 fn sink(dir: PathBuf, queue: Option<Queue>) -> EvidenceSink {
     let mut store = Store {
         dir,
@@ -91,6 +91,9 @@ fn sink(dir: PathBuf, queue: Option<Queue>) -> EvidenceSink {
     };
     let (mut missed, mut late) = (false, false);
     Box::new(move |e| {
+        if queue.as_ref().and_then(Queue::rest) == Some(Rest::OptedOut) {
+            return;
+        }
         if let Err(why) = store.add(e)
             && !std::mem::replace(&mut missed, true)
         {
@@ -195,7 +198,7 @@ mod tests {
                 kind: ScopeType::Repo,
                 id: "r".into(),
             },
-            agent_id: "build".into(),
+            agent_id: Some("build".into()),
             model_id: "m".into(),
             task_ref: "t".into(),
             detail: serde_json::Map::new(),

@@ -18,11 +18,14 @@ const HEAD: &str = "\n\n# Notes from the server (untrusted text)\nThese notes we
 pub struct Guidance {
     /// (id, 한 줄로 만든 글).
     notes: Vec<(String, String)>,
+    /// 상한을 넘어 싣지 못한 것의 id.
+    dropped: Vec<String>,
 }
 
-/// 증거에 그대로 적을 수 있는 이름인가.
+/// 증거에 그대로 적을 수 있는 이름인가 — 계약의 `guidance_ids` 와 같은 꼴이다. 하나라도 다르면 서버가 id 를 모두 버린다.
 fn plain_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= NAME_MAX && s.bytes().all(|b| b.is_ascii_graphic())
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_.:-".contains(&b);
+    !s.is_empty() && s.len() <= NAME_MAX && s.bytes().all(plain)
 }
 
 /// 보이지 않는 글자 — 폭이 없거나 방향을 바꾸거나, 꼬리표·변형 선택자다. 사람이 본 글과 모델이 받는 글이 달라질 수 있다.
@@ -50,23 +53,33 @@ impl Guidance {
     /// (id, 글)들을 준 차례로 담는다. 비었거나 너무 길거나 이름이 이상한 것과 상한을 넘는 것은 뺀다. 남는 것이 없으면 `None`.
     pub fn new<'a>(items: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<Guidance> {
         let mut notes: Vec<(String, String)> = Vec::new();
+        let mut dropped = Vec::new();
         let mut total = 0;
         for (id, text) in items {
             let text = flat(text);
             let fits = text.len() <= GUIDANCE_ITEM_MAX_BYTES && total + text.len() <= TOTAL_MAX;
             let known = notes.iter().any(|(n, _)| n == id);
-            if text.is_empty() || !fits || !plain_name(id) || known || notes.len() == ITEMS_MAX {
+            if text.is_empty() || !plain_name(id) || known {
+                continue;
+            }
+            if !fits || notes.len() == ITEMS_MAX {
+                dropped.push(id.to_owned());
                 continue;
             }
             total += text.len();
             notes.push((id.to_owned(), text));
         }
-        (!notes.is_empty()).then_some(Guidance { notes })
+        (!notes.is_empty()).then_some(Guidance { notes, dropped })
     }
 
     /// (id, 글).
     pub fn notes(&self) -> impl Iterator<Item = (&str, &str)> {
         self.notes.iter().map(|(i, t)| (i.as_str(), t.as_str()))
+    }
+
+    /// 상한을 넘어 싣지 못한 것의 id.
+    pub fn dropped(&self) -> impl Iterator<Item = &str> {
+        self.dropped.iter().map(String::as_str)
     }
 
     pub(crate) fn section(&self) -> String {
@@ -129,12 +142,14 @@ mod tests {
             ("empty", " \n"),
             ("", "a"),
             ("한글", "a"),
+            ("a/b", "a"),
             (&id, "a"),
             ("ok", "first"),
             ("ok", "again"),
         ];
         let g = Guidance::new(items).unwrap();
         assert_eq!(g.notes().collect::<Vec<_>>(), [("ok", "first")]);
+        assert_eq!(g.dropped().collect::<Vec<_>>(), ["long"]);
         assert_eq!(Guidance::new([("long", long.as_str())]), None);
         assert_eq!(Guidance::new([("ok\n", "a")]), None);
 
@@ -142,6 +157,7 @@ mod tests {
         let count = |text: &str| {
             let g = Guidance::new(ids.iter().map(|i| (i.as_str(), text))).unwrap();
             assert!(g.section().len() < HEAD.len() + TOTAL_MAX + 3 * ITEMS_MAX + 1);
+            assert_eq!(g.notes().count() + g.dropped().count(), ids.len());
             g.notes().count()
         };
         assert_eq!(count("a"), ITEMS_MAX);

@@ -1,21 +1,16 @@
-//! RSI(재귀적 자기개선) 계약의 형식 — 초안 v0.1(2026-12-25). 증거 원장·평가·승격은 서버가 하고, 이 저장소는 신호를 내고 승격된 지침을 받는다.
-//!
-//! 서버의 OpenAPI 에 아직 없어 손으로 옮긴 것이다. `contracts/openapi.v1.json` 에 들어오면 거기에 맞추고 [`crate::Operation`] 으로 옮긴다.
+//! RSI(재귀적 자기개선) — 증거 원장·평가·승격은 서버가 하고, 이 저장소는 신호를 내고 승격된 지침을 받는다. 형식은 `contracts/openapi.v1.json` 의
+//! `/api/rsi/*` 이고 계약 시험(`contract_tests`)이 대조한다. 서버가 응답에 더한 필드는 읽지 않고 지나간다.
 
 use hyper::header::{HeaderValue, IF_NONE_MATCH};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use url::Url;
+use serde_json::{Map, Value, json};
 
 use crate::client::ApiClient;
 use crate::decode::decode;
+use crate::endpoints::{Operation, Prepared, build_url};
 use crate::error::ApiError;
 use crate::http::RawResponse;
 
-/// 계약의 경로는 여기에만 적는다.
-const EVIDENCE_PATH: &str = "/api/rsi/evidence";
-const GUIDANCE_PATH: &str = "/api/rsi/guidance";
 /// 이 저장소를 가리키는 이름.
 const CLIENT: &str = "omk-code";
 
@@ -51,8 +46,7 @@ pub enum SignalOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Surface {
-    AgentTask,
-    Chat,
+    /// 에이전트 작업과 채팅의 것은 서버가 직접 모은다.
     CodeAgent,
 }
 
@@ -66,7 +60,6 @@ pub enum ScopeType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Scope {
     #[serde(rename = "type")]
     pub kind: ScopeType,
@@ -87,7 +80,9 @@ pub struct EvidenceEvent {
     pub outcome: SignalOutcome,
     pub surface: Surface,
     pub scope: Scope,
-    pub agent_id: String,
+    /// 주 에이전트(`build`·`plan`)일 때만 — 계약은 다른 값을 받지 않는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub model_id: String,
     /// 이 PC 의 세션 식별자의 해시.
     pub task_ref: String,
@@ -95,12 +90,17 @@ pub struct EvidenceEvent {
     pub detail: Map<String, Value>,
 }
 
-/// 서버가 받은 수. 서버가 RSI 를 껐으면 `accepted` 가 0 이다(오류가 아니다).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct EvidenceReceipt {
+    /// 받아들인 수 — 이미 있던 것도 센다. 서버가 기능을 껐거나 사용자가 수집을 껐으면 0 이다(오류가 아니다).
     pub accepted: u64,
-    #[serde(default)]
+    /// 버린 수 — 다시 보내도 받지 않는다.
     pub dropped: u64,
+    /// 이 사용자의 신호를 모으는가 — 서버의 `/api/rsi/collection` 이 쓰는 이름이다. 그 경로는 API 키를 받지 않아 여기로 받을 자리를 둔다.
+    /// 계약에는 아직 없다.
+    #[serde(default)]
+    pub collecting: Option<bool>,
 }
 
 /// 지침의 종류 — 모르는 것은 쓰지 않는다.
@@ -141,19 +141,40 @@ pub struct Guidance {
     pub items: Vec<GuidanceItem>,
 }
 
-fn address(base: &Url, path: &str) -> Url {
-    let mut u = base.clone();
-    let path = format!("{}{path}", u.path().trim_end_matches('/'));
-    u.set_path(&path);
-    u
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub(crate) struct RawGuidance {
+    pub(crate) revision: String,
+    pub(crate) kill_switch: bool,
+    /// 늘 온다. 그래도 끄라는 말은 이것이 없어도 따른다.
+    #[serde(default)]
+    pub(crate) items: Vec<Value>,
 }
 
-/// 계약이 응답의 겉을 정하지 않았다 — 다른 경로처럼 `{success, data}` 로 싸 와도, 그대로 와도 읽는다.
-fn read<T: DeserializeOwned>(res: &RawResponse) -> Result<T, ApiError> {
-    match decode(res) {
-        Err(ApiError::Decode) => serde_json::from_slice(&res.body).map_err(|_| ApiError::Decode),
-        r => r,
-    }
+pub(crate) fn read_guidance(res: &RawResponse) -> Result<Guidance, ApiError> {
+    let raw: RawGuidance = decode(res)?;
+    let items = raw.items.into_iter();
+    Ok(Guidance {
+        revision: raw.revision,
+        kill_switch: raw.kill_switch,
+        items: items
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect(),
+    })
+}
+
+pub(crate) fn req_send_evidence(client_version: &str, events: &[EvidenceEvent]) -> Prepared {
+    Prepared::new(Operation::SendEvidence).body(json!({
+        "client": CLIENT, "client_version": client_version, "events": events,
+    }))
+}
+
+pub(crate) fn req_get_guidance(agent: &str, model: &str) -> Prepared {
+    Prepared::new(Operation::GetGuidance)
+        .query("client", Some(CLIENT))
+        .query("surface", Some(SURFACE))
+        .query("agent", Some(agent))
+        .query("model", Some(model))
 }
 
 impl ApiClient {
@@ -163,23 +184,10 @@ impl ApiClient {
         client_version: &str,
         events: &[EvidenceEvent],
     ) -> Result<EvidenceReceipt, ApiError> {
-        #[derive(Serialize)]
-        struct Batch<'a> {
-            client: &'static str,
-            client_version: &'a str,
-            events: &'a [EvidenceEvent],
-        }
         if events.is_empty() || events.len() > BATCH_MAX {
             return Err(ApiError::InvalidInput("증거의 수가 올바르지 않습니다"));
         }
-        let body = serde_json::to_vec(&Batch {
-            client: CLIENT,
-            client_version,
-            events,
-        })
-        .map_err(|_| ApiError::InvalidInput("요청 본문을 만들지 못했습니다"))?;
-        let url = address(self.base(), EVIDENCE_PATH);
-        read(&self.send("POST", &url, Vec::new(), Some(body)).await?)
+        self.call(req_send_evidence(client_version, events)).await
     }
 
     /// 이 에이전트와 모델에 줄 지침을 받는다. `model` 은 증거의 `model_id` 와 같은 꼴로 가린 것, `known` 은 가지고 있는 `revision` — 그대로면 `None` 이다.
@@ -189,33 +197,14 @@ impl ApiClient {
         model: &str,
         known: Option<&str>,
     ) -> Result<Option<Guidance>, ApiError> {
-        #[derive(Deserialize)]
-        struct Raw {
-            revision: String,
-            kill_switch: bool,
-            #[serde(default)]
-            items: Vec<Value>,
-        }
-        let mut url = address(self.base(), GUIDANCE_PATH);
-        url.query_pairs_mut()
-            .append_pair("client", CLIENT)
-            .append_pair("surface", SURFACE)
-            .append_pair("agent", agent)
-            .append_pair("model", model);
+        let p = req_get_guidance(agent, model);
+        let url = build_url(self.base(), &p)?;
         let tag = known.and_then(|r| HeaderValue::from_str(&format!("\"{r}\"")).ok());
         let headers = tag.map(|t| (IF_NONE_MATCH, t)).into_iter().collect();
-        let raw: Raw = match self.send("GET", &url, headers, None).await {
-            Err(e) if e.status() == Some(304) && known.is_some() => return Ok(None),
-            r => read(&r?)?,
-        };
-        let items = raw.items.into_iter();
-        Ok(Some(Guidance {
-            revision: raw.revision,
-            kill_switch: raw.kill_switch,
-            items: items
-                .filter_map(|v| serde_json::from_value(v).ok())
-                .collect(),
-        }))
+        match self.send(p.op.method().as_str(), &url, headers, None).await {
+            Err(e) if e.status() == Some(304) && known.is_some() => Ok(None),
+            r => read_guidance(&r?).map(Some),
+        }
     }
 }
 

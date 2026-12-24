@@ -32,7 +32,7 @@ use crate::run::interrupted;
 use crate::screen::{Progress, Screen};
 use crate::sessions::Store;
 use crate::tty::{self, Tty};
-use crate::upload::Uploader;
+use crate::upload::{Rest, Uploader};
 use crate::{confirm, evidence, out, repl, text, tui};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
@@ -555,14 +555,19 @@ fn open_evidence(
     }
     match evidence::open(base, folder, rsi.upload.then_some(cfg)) {
         Ok((e, upload)) => {
-            let also = if rsi.upload {
-                "하고 서버에 올립니다"
-            } else {
-                "합니다"
-            };
-            out::err(&format!(
-                "설정에 따라 실행 결과의 증거를 ~/.openmake/evidence 에 기록{also}(글과 경로는 넣지 않음)."
-            ));
+            let what = "설정에 따라 실행 결과의 증거를 ~/.openmake/evidence 에 기록";
+            let how = "(글과 경로는 넣지 않음).";
+            out::err(&match upload.as_ref().map(|u| u.queue.rest()) {
+                None => format!("{what}합니다{how}"),
+                Some(None) => format!("{what}하고 서버에 올립니다{how}"),
+                Some(Some(Rest::Refused)) => {
+                    format!("{what}합니다{how} 서버가 받지 않아 올리기는 멈춰 두었습니다.")
+                }
+                Some(Some(Rest::OptedOut)) => {
+                    "서버 계정에서 신호 수집을 꺼 두어, 증거를 기록하지도 올리지도 않습니다."
+                        .to_owned()
+                }
+            });
             (Some(e), upload)
         }
         Err(e) => {

@@ -147,7 +147,7 @@ impl Cache {
         let mine = |i: &&GuidanceItem| match i.scope.kind {
             ScopeType::Agent => i.scope.id == self.agent,
             ScopeType::Model => i.scope.id == self.model,
-            // 폴더의 해시는 PC 마다 달라 대상이 될 수 없다(계약 v0.1).
+            // 폴더의 해시는 PC 마다 달라 대상이 될 수 없다. 계약의 대상에도 없다.
             ScopeType::Repo => false,
             ScopeType::TaskType => i.scope.id == SURFACE,
         };

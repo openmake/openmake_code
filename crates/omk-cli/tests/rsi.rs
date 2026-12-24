@@ -182,7 +182,11 @@ fn lines(p: &Path) -> Vec<Value> {
 }
 
 fn accepted() -> Reply {
-    let v = json!({"accepted": 2, "dropped": 0});
+    took(json!({"accepted": 2, "dropped": 0}))
+}
+
+fn took(data: Value) -> Reply {
+    let v = json!({"success": true, "data": data, "meta": {}});
     (202, "application/json", v.to_string())
 }
 
@@ -268,6 +272,84 @@ fn a_server_without_it_changes_nothing() {
     }
 }
 
+/// 서버가 모으지 않으면 한 번 보내 본 뒤로는 내보내지 않는다. 사용자가 서버에서 수집을 껐다고 알려 오면 이 PC 에도 쌓지 않는다.
+#[test]
+fn nothing_more_goes_up_when_the_server_does_not_collect() {
+    for (collecting, recorded, told, status) in [
+        (
+            None,
+            3,
+            "올리기는 멈춰 두었습니다",
+            "서버가 받지 않아 쉬는 중",
+        ),
+        (
+            Some(false),
+            1,
+            "기록하지도 올리지도 않습니다",
+            "쌓지 않는 중",
+        ),
+    ] {
+        let fake = Fake::new();
+        let pc = Pc::logged_in(&fake.url);
+        configure(
+            &pc,
+            &json!({"rsi": {"record_evidence": true, "upload_evidence": true}}),
+        );
+        let mut data = json!({"accepted": 0, "dropped": 1});
+        if let Some(c) = collecting {
+            data["collecting"] = c.into();
+        }
+        fake.set(|s| {
+            s.rsi = Some(took(data));
+            s.model = (0..3).map(|_| says("답")).collect();
+        });
+        assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
+        let dir = upload_dir(&pc).unwrap();
+        // 두 번째 질문의 모델은 그 답을 적을 때까지 기다린다.
+        fake.set(|s| s.wait = Some((dir.join("state.json"), "rest_until")));
+        for _ in 0..2 {
+            let r = pc.run(&["agent", "가"]);
+            assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+        }
+        assert_eq!(fake.rsi().len(), 1);
+        assert!(lines(&dir.join("queue.jsonl")).is_empty());
+        let files = std::fs::read_dir(pc.home.join(".openmake/evidence")).unwrap();
+        let days = files.flatten().map(|e| e.path());
+        let days = days.filter(|p| p.extension().is_some_and(|x| x == "jsonl"));
+        assert_eq!(days.map(|p| lines(&p).len()).sum::<usize>(), recorded);
+
+        fake.set(|s| s.model = [says("답")].into());
+        let r = pc.run(&["agent", "가"]);
+        assert!(r.err.contains(told), "{}", r.err);
+        let r = pc.run(&["agent", "rsi"]);
+        assert!(r.out.contains(status), "{}", r.out);
+    }
+}
+
+/// 서버가 이 키를 받지 않으면(401) 조용히 지나간다 — 답도 프롬프트도 그대로다.
+#[test]
+fn a_refused_key_is_passed_over_quietly() {
+    let fake = Fake::new();
+    let pc = Pc::logged_in(&fake.url);
+    let on = json!({"record_evidence": true, "upload_evidence": true, "inject_guidance": true});
+    configure(&pc, &json!({"rsi": on}));
+    let body = json!({"success": false, "error": {"code": "UNAUTHORIZED", "message": "x"}});
+    fake.set(|s| {
+        s.rsi = Some((401, "application/json", body.to_string()));
+        s.model = (0..3).map(|_| says("답")).collect();
+    });
+    for _ in 0..3 {
+        let r = pc.run(&["agent", "가"]);
+        assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+        assert!(
+            !r.err.contains("주의") && !r.err.contains("401"),
+            "{}",
+            r.err
+        );
+    }
+    assert!(fake.prompts().iter().all(|p| !p.contains(NOTES)));
+}
+
 /// 기록만 켜면 모으지도 보내지도 않는다.
 #[test]
 fn nothing_goes_up_unless_told() {
@@ -292,7 +374,8 @@ fn guidance(revision: &str, kill: bool, items: &[(&str, &str)]) -> Reply {
                 "text": text, "expires_at": "2999-01-01T00:00:00Z", "stage": "active"})
         })
         .collect();
-    let v = json!({"revision": revision, "kill_switch": kill, "items": items});
+    let data = json!({"revision": revision, "kill_switch": kill, "items": items});
+    let v = json!({"success": true, "data": data, "meta": {}});
     (200, "application/json", v.to_string())
 }
 

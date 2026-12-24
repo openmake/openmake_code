@@ -1,0 +1,23 @@
+{
+  "_comment": "RSI 계약에 아직 없는 필드의 정확한 예외. 서버가 문서에 넣으면 테스트가 실패해 대조 대상으로 승격한다.",
+  "exceptions": [
+    {
+      "operation": "SendEvidence",
+      "kind": "fields",
+      "reason": "서버는 자기가 모으는 증거에 상한을 넘어 싣지 못한 지침의 id 를 적는다. 클라이언트 증거의 문서에는 아직 없고, 서버는 모르는 필드를 버린다. 응답의 collecting 은 사용자가 수집을 껐는지 — 지금은 accepted 0 으로만 답해 서버가 꺼진 것과 가릴 수 없다. 없어도 읽는다.",
+      "source": "서버의 증거 필드 guidance_dropped_ids 와 GET /api/rsi/collection 의 collecting 이름을 따른다(API 키로는 그 경로를 읽을 수 없다)",
+      "consumerPR": [
+        "#25"
+      ],
+      "followup": "U-10",
+      "query": [],
+      "body": [
+        "events[].detail.guidance_dropped_ids",
+        "events[].detail.guidance_dropped_ids[]"
+      ],
+      "response": [
+        "data.collecting"
+      ]
+    }
+  ]
+}
