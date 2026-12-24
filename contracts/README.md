@@ -20,7 +20,8 @@
 2. **매일 동기화** — 매일 06:17 KST 에 `.github/workflows/contracts-sync.yml` 이 `tools/contracts-sync.mjs` 로 원본 `main` 을 당겨 온다.
    바뀐 것이 없으면 아무것도 하지 않는다.
 3. **동기화 PR** — 바뀌었으면 `contracts-sync/<원본 SHA 12자>` 브랜치에 커밋하고 PR 을 연다.
-   이 PR 은 `GITHUB_TOKEN` 으로 열려 `pull_request` CI 가 돌지 않으므로, 워크플로가 `ci.yml` 을 그 브랜치에서 `workflow_dispatch` 로 돌린다(검사가 PR 에 붙는다).
+   이 PR 은 `GITHUB_TOKEN` 으로 열려 `pull_request` CI 가 사람의 승인을 기다리므로, 워크플로가 `ci.yml` 을 그 브랜치에서 `workflow_dispatch` 로 돌린다.
+   그 실행의 검사는 PR 의 검사로 세지 않아, `ci.yml` 의 마지막 job 이 결과를 같은 이름의 커밋 상태로 PR 에 붙인다. 승인은 하지 않아도 된다.
    열려 있던 이전 동기화 PR 은 닫는다 — 동기화 커밋 밖의 커밋(사람이 올린 Rust 수정 등)이 있는 PR 은 닫지 않고 새 PR 번호를 글로 남긴다.
 4. **CI 통과면 병합** — 사람이 PR 을 보고 병합한다(자동 병합 없음).
 5. **CI 실패면 이 저장소에서 Rust 를 고쳐 같은 PR(같은 브랜치)에 올린다.** 사본을 원본과 다르게 고쳐 통과시키지 않는다.
