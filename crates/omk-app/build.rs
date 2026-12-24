@@ -17,6 +17,11 @@ const COMMANDS: &[&str] = &[
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 앱은 macOS·Windows 뿐이다. 다른 OS 에서는 tauri 의존성이 없어 `tauri_build` 가 멈춘다 — 빈 실행 파일로 둔다(`main.rs`).
+    let os = std::env::var("CARGO_CFG_TARGET_OS")?;
+    if !matches!(os.as_str(), "macos" | "windows") {
+        return Ok(());
+    }
     let manifest = tauri_build::AppManifest::new().commands(COMMANDS);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))?;
     Ok(())
