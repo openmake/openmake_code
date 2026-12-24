@@ -1,12 +1,13 @@
 //! stdio 서버의 자식 프로세스.
 //!
 //! - 명령은 [`LocalServer`](crate::LocalServer), 환경은 저장소의 허용 목록 + 설정의 `environment` 뿐이다.
-//! - 가둘 수 있으면([`Isolation::On`]) `sandbox-exec` 로 감싼다. 설정이 푼 서버만 그냥 띄우고, 가두지 못하면 띄우지 않는다.
+//! - 가둘 수 있으면([`Isolation::On`]) `sandbox-exec`(Linux 는 bwrap)로 감싼다. 설정이 푼 서버만 그냥 띄우고, 가두지 못하면 띄우지 않는다.
 //! - fd: 띄우기 직전 이 프로세스의 fd 3 이상에 `FD_CLOEXEC` 를 건다(`omk-app-core` 의 `spawn` 과 같은 방식·같은 한계 — 표시를 건 뒤
 //!   자식이 뜨기까지의 짧은 틈에 다른 스레드가 연 fd 는 막지 못한다).
 //! - 끝내기: stdin 을 닫고 기다린다 → 남아 있으면 SIGTERM → 그룹째 SIGKILL. 직접 자식을 **거두기 전에** 그룹을 끝낸다 — 거두지 않은
 //!   동안은 그 pid(= 그룹 번호)가 다시 쓰이지 않아 남의 프로세스를 끝낼 수 없다. 스스로 끝난 서버가 남긴 손자도 이때 끝난다.
-//! - 자기 그룹을 새로 만든 손자(`setsid`)는 잡지 못한다. Windows 는 `taskkill /T` 라 부모를 잃은 손자를 잡지 못한다.
+//! - 자기 그룹을 새로 만든 손자(`setsid`)는 잡지 못한다. bwrap 으로 가둔 서버는 예외다 — bwrap 이 끝나면 커널이 안의 것을 모두 끝낸다. 대신
+//!   SIGTERM 도 bwrap 만 받으므로 안의 서버는 stdin 이 닫힌 뒤의 기다림 안에 스스로 정리해야 한다. Windows 는 `taskkill /T` 라 부모를 잃은 손자를 잡지 못한다.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -116,7 +117,7 @@ impl LaunchContext {
     }
 }
 
-/// `sandbox-exec` 는 없는 실행 파일을 자기 종료 코드로만 알린다 — 미리 찾아 까닭을 바로 말한다. PATH 의 상대 경로는 보지 않는다.
+/// `sandbox-exec`·bwrap 은 없는 실행 파일을 자기 종료 코드로만 알린다 — 미리 찾아 까닭을 바로 말한다. PATH 의 상대 경로는 보지 않는다.
 fn find_program(program: &str, path: Option<&String>) -> Option<PathBuf> {
     let runs = |p: &Path| {
         let Ok(m) = p.metadata() else { return false };
@@ -217,16 +218,19 @@ pub(crate) fn spawn(
     let mut env = ctx.env.clone();
     let mut cmd = match &ctx.isolation {
         Isolation::On(sandbox) if server.sandbox => {
+            let cwd = ctx
+                .cwd
+                .to_str()
+                .ok_or(McpError::Spawn(io::ErrorKind::InvalidInput))?;
             let confined = sandbox
-                .confine(name, &server.allow_paths)
+                .confine(name, &server.allow_paths, cwd)
                 .map_err(McpError::Sandbox)?;
             env.extend(confined.env);
             env.extend(server.environment.clone());
             let program = find_program(program, env.get("PATH"))
                 .ok_or(McpError::Spawn(io::ErrorKind::NotFound))?;
-            let [bin, wrapper @ ..] = &confined.wrapper;
-            let mut cmd = Command::new(bin);
-            cmd.args(wrapper).arg(program);
+            let mut cmd = Command::new(confined.bin);
+            cmd.args(confined.args).arg(program);
             cmd
         }
         Isolation::Broken(why) if server.sandbox => return Err(McpError::Sandbox(why.clone())),

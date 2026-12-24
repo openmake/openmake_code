@@ -53,7 +53,7 @@ const FIXED: [&str; 9] = [
     "/dev",
 ];
 /// 비우되 쓸 수 있게 두는 자리 — 원래 임시인 곳이다.
-const SCRATCH: [&str; 3] = ["/run", "/var/run", "/var/tmp"];
+const SCRATCH: [&str; 4] = ["/run", "/var/run", "/tmp", "/var/tmp"];
 /// git 디렉터리 안에서 나중에 샌드박스 밖의 git 이 읽고 실행하는 것 — macOS 의 git 금지 줄과 같다.
 const GIT_RUNS_LATER: [&str; 4] = ["hooks", "config", "config.worktree", "commondir"];
 
@@ -191,18 +191,43 @@ fn make_private(p: &str) -> std::io::Result<()> {
 
 /// 띄울 파일 앞에 붙이는 bwrap 인자(`--` 까지) — 뒤에 붙인 마운트가 앞의 것을 덮는다.
 pub fn bwrap_args(spec: &LinuxSandboxSpec, cwd: &str) -> std::io::Result<Vec<String>> {
+    let tmp = owned(&["--bind", &shared_tmp(&spec.cache)?, "/tmp"]);
+    Ok(all_args(&[], spec, &tmp, &[], cwd))
+}
+
+/// 상주 서버(MCP)를 띄울 때의 인자 — 정책은 exec 와 같고 세 가지가 다르다. `spec.cache` 는 그 서버의 전용 폴더다.
+///
+/// - `open` 을 읽기·쓰기로 더 연다(자격 파일은 그 안이어도 덮는다).
+/// - pid 네임스페이스를 나눈다. 서버는 여러 프로세스로 돌고(`npx` 아래의 node) 끝낼 때 모두 끝나야 하는데, 안쪽은 다른 세션이라 그룹 신호가 닿지
+///   않는다. 나누면 bwrap 이 끝날 때 커널이 안의 것을 모두 끝낸다 — 부모 종료 신호를 다시 거는 앞말([`die_with_bwrap`])도 필요 없다: 그 신호를
+///   받는 것은 exec 를 거치지 않는 bwrap 자신(안의 1번)이라 지워지지 않는다.
+/// - `/tmp` 는 서버마다 빈 것이고 서버가 끝나면 사라진다. 도구들의 임시 폴더(`TMPDIR`)는 전용 폴더 안이라 남는다.
+pub(crate) fn server_args(spec: &LinuxSandboxSpec, open: &[String], cwd: &str) -> Vec<String> {
+    let own_pids = owned(&["--unshare-pid", "--proc", "/proc"]);
+    all_args(&own_pids, spec, &owned(&["--tmpfs", "/tmp"]), open, cwd)
+}
+
+fn all_args(
+    more: &[String],
+    spec: &LinuxSandboxSpec,
+    tmp: &[String],
+    open: &[String],
+    cwd: &str,
+) -> Vec<String> {
     let (root, home) = (spec.root.as_str(), spec.home.as_str());
     let own = join(&[home, OWN_DIR]);
     // 설치본을 연결했다 — 그 폴더는 열려야 하니 `.openmake` 를 먼저 덮는다.
     let in_own = within(root, &own);
     let closed = own_dir(home, root);
     let mut out = owned(&FIXED);
+    out.extend_from_slice(more);
     out.extend(run_dirs());
-    out.extend(owned(&["--bind", &shared_tmp(&spec.cache)?, "/tmp"]));
+    out.extend_from_slice(tmp);
     out.extend(owned(&["--tmpfs", "/var/tmp"]));
     for d in HOME_PRIVACY_SUBPATHS {
         out.extend(hide(&join(&[home, d])));
     }
+    out.extend(open.iter().flat_map(|p| bind(p)));
     if in_own {
         out.extend(closed);
         out.extend(bind(root));
@@ -222,7 +247,7 @@ pub fn bwrap_args(spec: &LinuxSandboxSpec, cwd: &str) -> std::io::Result<Vec<Str
     let locked = lock_hidden(&out);
     out.extend(locked);
     out.extend(owned(&["--chdir", cwd, "--"]));
-    Ok(out)
+    out
 }
 
 /// 시험 삼아 한 번 띄운다 — 0 으로 끝났는가.
@@ -255,9 +280,24 @@ async fn die_with_bwrap() -> Vec<String> {
     Vec::new()
 }
 
+fn installed() -> Option<String> {
+    BWRAP_PATHS
+        .iter()
+        .find(|p| exists(p))
+        .map(|p| (*p).to_owned())
+}
+
+/// 이 PC 에서 상주 서버를 가둘 수 있는 bwrap — [`server_args`] 로 한 번 띄워 본다. `spec.cache` 는 있는 폴더여야 한다. 못 쓰면 `None`.
+pub(crate) async fn find_for_servers(spec: &LinuxSandboxSpec) -> Option<String> {
+    let bin = installed()?;
+    let mut args = server_args(spec, &[], "/");
+    args.extend(owned(&["/bin/sh", "-c", ":"]));
+    runs(&bin, args).await.then_some(bin)
+}
+
 /// 이 PC 에서 쓸 수 있는 bwrap — 연결할 때 같은 인자로 한 번 띄워 본다(사용자 네임스페이스를 막은 배포판이 있다). 못 쓰면 `None`.
 pub async fn find(spec: LinuxSandboxSpec) -> Option<Bwrap> {
-    let bin = (*BWRAP_PATHS.iter().find(|p| exists(p))?).to_owned();
+    let bin = installed()?;
     make_private(&spec.cache).ok()?;
     let found = Bwrap {
         bin,
@@ -440,5 +480,22 @@ mod tests {
             at(&[".openmake", ".ssh", ".aws"])
         );
         assert_eq!(locked(&l.0.home), at(&[".openmake", ".ssh", ".aws"]));
+    }
+
+    /// 상주 서버 — 더 연 폴더는 개인 폴더를 덮은 뒤에 열리고, 그 안의 자격 자리는 그래도 덮인다. 안의 것은 bwrap 과 함께 끝난다.
+    #[test]
+    fn a_server_opens_what_it_was_given() {
+        let l = Lab::new("server");
+        let open = [l.at("Documents"), l.0.home.clone()];
+        let args = super::server_args(&l.0, &open, "/");
+        let docs = l.at("Documents");
+        assert_eq!(mounts(&args, &docs), ["tmpfs", "--bind"]);
+        assert_eq!(mounts(&args, &l.at(".ssh")), ["tmpfs"]);
+        assert!(first(&args, &l.0.home) < first(&args, &l.at(".ssh")));
+        assert_eq!(mounts(&args, "/tmp"), ["tmpfs"]);
+        assert!(args.contains(&"--unshare-pid".to_owned()));
+        // 다시 연 폴더는 잠그지 않는다.
+        let locked = |p: &str| args.windows(2).any(|w| w[0] == "--remount-ro" && w[1] == p);
+        assert_eq!((locked(&docs), locked(&l.at(".ssh"))), (false, true));
     }
 }
