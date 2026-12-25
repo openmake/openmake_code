@@ -90,7 +90,8 @@ impl ApiClient {
             .await
     }
 
-    /// 서버의 시각 — 응답의 `Date` 머리말 그대로(RFC 9110, 초까지). 어떤 상태로 답했는지는 가리지 않는다.
+    /// 서버의 시각 — 응답의 `Date` 머리말 그대로(RFC 9110, 초까지). 2xx 가 아닌 답은 서버가 아니라 그 앞의 것(프록시, 로그인 화면)이 했을 수 있어 받지
+    /// 않는다.
     pub async fn server_date(&self) -> Result<String, ApiError> {
         let mut url = self.base.clone();
         url.set_path(&format!(
@@ -105,6 +106,9 @@ impl ApiClient {
         });
         let answer = tokio::time::timeout(self.transport.limits().timeout, ask).await;
         let (res, _driver) = answer.map_err(|_| ApiError::Timeout)??;
+        if !res.status().is_success() {
+            return Err(ApiError::Decode);
+        }
         let date = res.headers().get(DATE).and_then(|v| v.to_str().ok());
         date.map(str::to_owned).ok_or(ApiError::Decode)
     }

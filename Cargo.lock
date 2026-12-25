@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "omk-agent"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "omk-api",
  "omk-bridge-conn",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "omk-api"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -2509,7 +2509,7 @@ dependencies = [
 
 [[package]]
 name = "omk-app"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "mac-usernotifications",
  "objc2",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "omk-app-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "close_fds",
  "futures-util",
@@ -2556,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "omk-bridge-conn"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "futures-util",
  "http-body-util",
@@ -2577,7 +2577,7 @@ dependencies = [
 
 [[package]]
 name = "omk-bridge-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "futures-util",
  "regress",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "omk-bridge-host"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "futures-util",
  "omk-bridge-conn",
@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "omk-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anstyle-query",
  "crossterm",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "omk-ffi"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "libc",
  "omk-api",
@@ -2641,14 +2641,14 @@ dependencies = [
 
 [[package]]
 name = "omk-ffi-bindgen"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "omk-helper"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "futures-util",
  "log",
@@ -2662,7 +2662,7 @@ dependencies = [
 
 [[package]]
 name = "omk-mcp"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "close_fds",

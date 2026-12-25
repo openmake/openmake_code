@@ -92,7 +92,38 @@ fn refusals_keep_their_status_and_nothing_is_sent_beyond_the_limit() {
     });
 }
 
-/// 서버의 시각은 상태를 가리지 않고 머리말에서 읽는다. 로그인할 일이 아니라 키를 보내지 않는다.
+/// 지금 모으는지는 이벤트 없이 묻는다. 키를 받지 않는 옛 서버에는 빈 항목 하나만 보낸다.
+#[test]
+fn it_asks_whether_signals_are_collected_without_sending_any() {
+    run(async {
+        let new = r#"{"success":true,"data":{"collecting":false,"active":true,"notice_due":true}}"#;
+        let old = r#"{"success":true,"data":{"accepted":0,"dropped":1,"collecting":true}}"#;
+        let m = Mock::start(vec![reply(200, new), reply(401, "{}"), reply(202, old)]).await;
+        let c = client(&m.base);
+        let r = c.collection().await.unwrap();
+        assert_eq!((r.collecting, r.active), (false, true));
+        assert_eq!(c.collection().await.unwrap_err().status(), Some(401));
+        let q = m.last();
+        assert_eq!(
+            (q.method.as_str(), q.target.as_str(), q.body.len()),
+            ("GET", "/api/rsi/collection", 0)
+        );
+        assert_eq!(q.header("x-api-key"), Some(SYNTH_KEY));
+        let r = c.ask_collecting("1.2.3").await.unwrap();
+        assert_eq!((r.accepted, r.collecting), (0, Some(true)));
+        let q = m.last();
+        assert_eq!(
+            (q.method.as_str(), q.target.as_str()),
+            ("POST", "/api/rsi/evidence")
+        );
+        assert_eq!(
+            q.json(),
+            json!({"client": "omk-code", "client_version": "1.2.3", "events": [{}]})
+        );
+    });
+}
+
+/// 서버의 시각은 머리말에서 읽는다. 로그인할 일이 아니라 키를 보내지 않는다.
 #[test]
 fn the_clock_of_the_server_is_read_without_the_key() {
     run(async {
@@ -101,19 +132,20 @@ fn the_clock_of_the_server_is_read_without_the_key() {
             let head = vec![("Date".to_owned(), date.to_owned())];
             Behavior::Reply(status, b"x".to_vec(), head)
         };
-        let m = Mock::start(vec![at(200), at(503), reply(200, "{}")]).await;
+        let m = Mock::start(vec![at(200), reply(200, "{}"), at(302), at(503)]).await;
         let c = client(&format!("{}/base/", m.base));
-        for _ in 0..2 {
-            assert_eq!(c.server_date().await.unwrap(), date);
-        }
+        assert_eq!(c.server_date().await.unwrap(), date);
         let q = m.last();
         assert_eq!(
             (q.method.as_str(), q.target.as_str()),
             ("GET", "/base/api/health")
         );
         assert_eq!((q.header("x-api-key"), q.body.len()), (None, 0));
-        // 시각을 알리지 않는 답이다.
-        assert!(matches!(c.server_date().await, Err(ApiError::Decode)));
+        // 시각을 알리지 않는 답과, 서버가 아니라 그 앞의 것이 했을 수 있는 답이다.
+        for _ in 0..3 {
+            assert!(c.server_date().await.is_err());
+        }
+        assert_eq!(m.requests().len(), 4);
     });
 }
 

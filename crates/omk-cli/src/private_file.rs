@@ -4,6 +4,7 @@
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 pub(crate) fn failed(what: &str, p: &Path, e: &std::io::Error) -> String {
@@ -184,15 +185,35 @@ pub(crate) fn write_new(p: &Path, text: &str, private: bool) -> std::io::Result<
     o.open(p)?.write_all(text.as_bytes())
 }
 
-/// 폴더 `dir` 의 파일을 통째로 바꾼다(나만 읽는다) — 반쯤 쓴 것이 보이지 않는다. 함께 바꾸는 창이 없게 부르는 쪽이 막는다.
+/// 임시 파일이 이보다 오래 남아 있으면 쓰다 끝난 실행의 것이다.
+const TMP_KEEP: Duration = Duration::from_secs(60 * 60);
+
+/// 쓰다 끝난 실행이 남긴 `name` 의 임시 파일을 지운다.
+fn sweep_tmp(dir: &Path, name: &str) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        let tmp = file.strip_prefix(name).is_some_and(|r| r.ends_with(".tmp"));
+        let age = e.metadata().and_then(|m| m.modified()).ok();
+        let age = age.and_then(|t| t.elapsed().ok());
+        if tmp && age.is_some_and(|a| a > TMP_KEEP) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// 폴더 `dir` 의 파일을 통째로 바꾼다(나만 읽는다) — 반쯤 쓴 것이 보이지 않는다. 여러 창이 함께 바꾸면 하나가 남는다.
 pub(crate) fn replace(dir: &Path, name: &str, text: &str) -> Result<(), String> {
-    let (to, tmp) = (dir.join(name), dir.join(format!("{name}.tmp")));
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let nth = MADE.fetch_add(1, Ordering::Relaxed);
+    let to = dir.join(name);
+    let tmp = dir.join(format!("{name}.{}-{nth}.tmp", std::process::id()));
     look(&to)?;
-    // 쓰다 끝난 앞 실행의 것.
-    let _ = fs::remove_file(&tmp);
-    write_new(&tmp, text, true)
-        .and_then(|()| fs::rename(&tmp, &to))
-        .map_err(|e| failed("파일에 쓰지 못했습니다", &to, &e))
+    sweep_tmp(dir, name);
+    let done = write_new(&tmp, text, true).and_then(|()| fs::rename(&tmp, &to));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done.map_err(|e| failed("파일에 쓰지 못했습니다", &to, &e))
 }
 
 /// [`again`] 이 해 보는 횟수와 간격.
@@ -248,4 +269,50 @@ pub(crate) fn read_text(
     f.read_to_string(&mut text)
         .map_err(|e| failed("파일을 읽지 못했습니다", &path, &e))?;
     Ok(Some(text))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::fs;
+    use std::time::SystemTime;
+
+    use super::{TMP_KEEP, replace};
+
+    /// 여러 창이 잠금 없이 함께 바꿔도 하나의 온전한 글이 남는다. 쓰다 끝난 실행의 임시 파일은 치우고, 지금 쓰는 것은 두며, 이름이 다른 것은 보지
+    /// 않는다.
+    #[test]
+    fn writers_at_once_leave_one_whole_text() {
+        let dir = std::env::temp_dir().join(format!("omk-cli-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (name, old) in [
+            ("a.json.1-0.tmp", true),
+            ("a.json.2-0.tmp", false),
+            ("b.json.1-0.tmp", true),
+        ] {
+            let f = fs::File::create(dir.join(name)).unwrap();
+            if old {
+                f.set_modified(SystemTime::now() - TMP_KEEP * 2).unwrap();
+            }
+        }
+        let texts: Vec<String> = (0..8).map(|n| n.to_string().repeat(100_000)).collect();
+        let done: usize = std::thread::scope(|s| {
+            let write = |t: &String| replace(&dir, "a.json", t).is_ok();
+            let all: Vec<_> = texts.iter().map(|t| s.spawn(move || write(t))).collect();
+            all.into_iter()
+                .map(|h| usize::from(h.join().unwrap()))
+                .sum()
+        });
+        // Windows 는 함께 바꾸는 순간 막히기도 한다.
+        assert!(if cfg!(windows) { done > 0 } else { done == 8 });
+        assert!(texts.contains(&fs::read_to_string(dir.join("a.json")).unwrap()));
+        let mut left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["a.json", "a.json.2-0.tmp", "b.json.1-0.tmp"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

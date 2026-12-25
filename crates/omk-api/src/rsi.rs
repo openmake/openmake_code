@@ -105,6 +105,16 @@ pub struct EvidenceReceipt {
     pub collecting: Option<bool>,
 }
 
+/// 이 키의 사용자에게서 신호를 모으는가.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct Collection {
+    /// 지금 모으는가 — 서버가 기능을 켰고, 사용자가 고지를 확인했고, 수집을 끄지 않았다.
+    pub collecting: bool,
+    /// 서버가 기능을 켰는가.
+    pub active: bool,
+}
+
 /// 지침의 종류 — 모르는 것은 쓰지 않는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +181,17 @@ pub(crate) fn req_send_evidence(client_version: &str, events: &[EvidenceEvent]) 
     }))
 }
 
+pub(crate) fn req_get_collection() -> Prepared {
+    Prepared::new(Operation::GetCollection)
+}
+
+/// 빈 항목 하나 — 서버는 항목을 하나씩 검사해 모양이 틀린 것을 버린다.
+pub(crate) fn req_ask_collecting(client_version: &str) -> Prepared {
+    Prepared::new(Operation::SendEvidence).body(json!({
+        "client": CLIENT, "client_version": client_version, "events": [{}],
+    }))
+}
+
 pub(crate) fn req_get_guidance(agent: &str, model: &str) -> Prepared {
     Prepared::new(Operation::GetGuidance)
         .query("client", Some(CLIENT))
@@ -190,6 +211,16 @@ impl ApiClient {
             return Err(ApiError::InvalidInput("증거의 수가 올바르지 않습니다"));
         }
         self.call(req_send_evidence(client_version, events)).await
+    }
+
+    /// 이 사용자의 신호를 지금 모으는지 묻는다. API 키를 받지 않는 옛 서버는 401 이다 — [`ApiClient::ask_collecting`] 으로 묻는다.
+    pub async fn collection(&self) -> Result<Collection, ApiError> {
+        self.call(req_get_collection()).await
+    }
+
+    /// 증거를 보내는 길로, 이벤트는 싣지 않고 묻는다. 답의 `collecting` 만 본다. 빈 묶음은 400 이라, 서버가 버릴 빈 항목 하나를 보낸다.
+    pub async fn ask_collecting(&self, client_version: &str) -> Result<EvidenceReceipt, ApiError> {
+        self.call(req_ask_collecting(client_version)).await
     }
 
     /// 이 에이전트와 모델에 줄 지침을 받는다. `model` 은 증거의 `model_id` 와 같은 꼴로 가린 것, `known` 은 가지고 있는 `revision` — 그대로면 `None` 이다.

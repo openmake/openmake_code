@@ -52,8 +52,8 @@ pub(crate) fn status(ctx: &Context, dir: &str) -> Result<u8, Stop> {
     }
     let on = settings.rsi;
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    let server = config::load(&ctx.dir).map(|c| c.server_url);
-    let kept = evidence::look(&ctx.dir, server.as_deref());
+    let server = config::load(&ctx.dir);
+    let kept = evidence::look(&ctx.dir, server.as_ref());
     let (waiting, state) = kept.upload.unwrap_or_default();
     let out_of_it = on.upload && state.rest(now) == Some(Rest::NotCollecting);
     out::say(&match on.record {
@@ -76,7 +76,7 @@ pub(crate) fn status(ctx: &Context, dir: &str) -> Result<u8, Stop> {
         out::say("지침 받기: 꺼짐");
         return Ok(0);
     }
-    let cache = Cache::load(&ctx.dir, server.as_deref().unwrap_or_default());
+    let cache = Cache::load(&ctx.dir, &server.map(|c| c.account()).unwrap_or_default());
     let mut line = format!("지침 받기: 켜짐 — 마지막 동기화 {}", when(cache.synced_at));
     if let Some(r) = &cache.revision {
         line.push_str(&format!(", revision {}", visible::line(r)));

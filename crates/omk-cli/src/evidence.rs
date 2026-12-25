@@ -12,9 +12,9 @@ use omk_api::rsi::EvidenceEvent;
 use time::{Duration, OffsetDateTime};
 
 use crate::config::{self, Config};
-use crate::private_file::{append_to, private_dir, read_text};
+use crate::private_file::{append_to, folder_ok, private_dir, read_text};
 use crate::sessions::{day, now, stamp};
-use crate::upload::{self, Queue, Rest, Uploader};
+use crate::upload::{self, Queue, Rest, Uploader, outdated};
 use crate::{out, tty};
 
 const DIR_NAME: &str = "evidence";
@@ -111,8 +111,40 @@ fn sink(dir: PathBuf, queue: Option<Queue>) -> EvidenceSink {
     })
 }
 
-fn upload_dir(dir: &Path, mask: &Mask, server: &str) -> PathBuf {
-    dir.join(format!("upload-{}", mask.id("server", server)))
+/// 올릴 것을 모으는 폴더의 앞머리와, 계정을 가리지 않던 앞 판의 것.
+const SEND_DIR: &str = "send-";
+const OLD_SEND_DIR: &str = "upload-";
+
+fn send_dir(dir: &Path, mask: &Mask, cfg: &Config) -> PathBuf {
+    dir.join(format!("{SEND_DIR}{}", mask.id("account", &cfg.account())))
+}
+
+/// 쓰지 않는 대기열을 버린다. 앞 판의 것은 누구의 것인지 알 수 없고, `keep` 이 아닌 것은 오래 그대로면 올릴 것이 남아 있지 않다. `off` 면
+/// (사용자가 올리기를 껐다) 오래되지 않은 것도다 — 다시 켰을 때 끄기 전의 것이 올라가지 않는다.
+fn drop_queues(dir: &Path, keep: Option<&Path>, off: bool) {
+    if !folder_ok(dir).unwrap_or(false) {
+        return;
+    }
+    // 안의 파일이 모두 오래됐다.
+    let idle = |p: &Path| {
+        let mut files = fs::read_dir(p).into_iter().flatten().flatten();
+        files.all(|f| f.metadata().is_ok_and(|m| outdated(&m)))
+    };
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (p, name) = (e.path(), e.file_name());
+        let name = name.to_string_lossy();
+        let other = name.starts_with(SEND_DIR) && keep != Some(&p);
+        if name.starts_with(OLD_SEND_DIR) || other && (off || idle(&p)) {
+            // 지우지 못한 것은 다음에 다시 본다.
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// 올리지 않는다 — 사용자가 껐으면(`off`) 모아 둔 것을 버린다. 설정을 읽지 않아 꺼진 것이면 사용자의 뜻을 모르므로 오래된 것만 버린다. 아무것도
+/// 만들지 않는다.
+pub(crate) fn forget_queues(base: &Path, off: bool) {
+    drop_queues(&base.join(DIR_NAME), None, off);
 }
 
 /// 이 작업 폴더의 기록을 연다. `base` 는 `~/.openmake`, `server` 는 올릴 곳(올리지 않으면 `None`)이다.
@@ -127,7 +159,9 @@ pub(crate) fn open(
     let mask = Mask::new(key);
     let upload = match server {
         Some(cfg) => {
-            let queue = Queue::new(upload_dir(&dir, &mask, &cfg.server_url));
+            let queue = send_dir(&dir, &mask, cfg);
+            drop_queues(&dir, Some(&queue), false);
+            let queue = Queue::new(queue);
             let client = cfg.client_with(upload::LIMITS)?;
             Some(Arc::new(Uploader::new(queue, client)))
         }
@@ -151,7 +185,7 @@ pub(crate) struct Kept {
     pub(crate) upload: Option<(usize, upload::State)>,
 }
 
-pub(crate) fn look(base: &Path, server: Option<&str>) -> Kept {
+pub(crate) fn look(base: &Path, server: Option<&Config>) -> Kept {
     let dir = base.join(DIR_NAME);
     let Ok(Some(key)) = read_text(&dir, KEY_FILE, 4096, true) else {
         return Kept::default();
@@ -161,7 +195,7 @@ pub(crate) fn look(base: &Path, server: Option<&str>) -> Kept {
     let today = read_text(&dir, &file, DAY_MAX, false).ok().flatten();
     Kept {
         today: today.map_or(0, |t| t.lines().count()),
-        upload: server.map(|s| Queue::new(upload_dir(&dir, &mask, s)).peek()),
+        upload: server.map(|c| Queue::new(send_dir(&dir, &mask, c)).peek()),
     }
 }
 
@@ -173,7 +207,10 @@ mod tests {
 
     use omk_api::rsi::{EvidenceEvent, Scope, ScopeType, SignalOutcome, SignalType, Surface};
 
-    use super::{DAY_MAX, Store, TOTAL_MAX, days, sink};
+    use omk_agent::Mask;
+
+    use super::{DAY_MAX, Store, TOTAL_MAX, days, drop_queues, forget_queues, send_dir, sink};
+    use crate::config::Config;
     use crate::sessions::now;
 
     struct Tmp(PathBuf);
@@ -273,6 +310,62 @@ mod tests {
         fs::write(dir.join(&today), &full).unwrap();
         s.add(&e).unwrap();
         assert_eq!(fs::metadata(dir.join(&today)).unwrap().len(), DAY_MAX);
+    }
+
+    #[test]
+    fn each_account_has_its_own_queue() {
+        let at = |url: &str, key: &str| {
+            let cfg = Config {
+                server_url: url.into(),
+                api_key: key.into(),
+            };
+            send_dir("e".as_ref(), &Mask::new("k".into()), &cfg)
+        };
+        let mine = at("https://example.com", "omk_live_A");
+        assert_eq!(mine, at("https://example.com", "omk_live_A"));
+        assert_ne!(mine, at("https://example.com", "omk_live_B"));
+        assert_ne!(mine, at("https://example.org", "omk_live_A"));
+    }
+
+    /// 다른 계정의 것은 올릴 것이 남아 있을 동안만 둔다. 설정을 읽지 않아 꺼진 동안에도 그렇다. 계정을 가리지 않던 앞 판의 것과, 사용자가 올리기를 끈
+    /// 뒤의 것은 바로 버린다.
+    #[test]
+    fn queues_nobody_will_send_are_dropped() {
+        let t = tmp("queues");
+        let dir = t.0.join("evidence");
+        let week = std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        for (name, old) in [
+            ("send-mine", true),
+            ("send-other", false),
+            ("send-left", true),
+            ("upload-older", false),
+        ] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            let f = fs::File::create(dir.join(name).join("queue.jsonl")).unwrap();
+            if old {
+                f.set_modified(std::time::SystemTime::now() - week).unwrap();
+            }
+        }
+        fs::write(dir.join("key"), "k").unwrap();
+        fs::write(dir.join("2026-01-01.jsonl"), "x").unwrap();
+        let names = || {
+            let mut all: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            all.sort();
+            all
+        };
+        drop_queues(&dir, Some(&dir.join("send-mine")), false);
+        let kept = ["2026-01-01.jsonl", "key"];
+        assert_eq!(names(), [&kept[..], &["send-mine", "send-other"]].concat());
+        forget_queues(&t.0, false);
+        assert_eq!(names(), [&kept[..], &["send-other"]].concat());
+        forget_queues(&t.0, true);
+        assert_eq!(names(), kept);
+        // 없으면 만들지 않는다.
+        forget_queues(&t.0.join("none"), true);
+        assert!(!t.0.join("none").exists());
     }
 
     /// 쓸 수 없어도 본작업은 모른다 — 다시 쓸 수 있게 되면 그 이벤트부터 쌓인다.

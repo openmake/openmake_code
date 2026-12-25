@@ -178,7 +178,7 @@ pub fn web_url(server: &str) -> String {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+    use std::sync::mpsc;
     use std::time::Duration;
 
     use omk_bridge_host::event::Event;
@@ -187,11 +187,21 @@ mod tests {
     use super::{HostMsg, StartArgs, start, start_with};
     use crate::keys::Secret;
 
-    /// 패닉은 도는 호스트를 모두 내린다 — 나란히 도는 시험의 호스트까지 내리지 않게 하나씩 돈다.
-    static ONE: Mutex<()> = Mutex::new(());
-
-    fn one() -> MutexGuard<'static, ()> {
-        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    /// 시험 하나를 자기 프로세스에서 혼자 돌린다 — 그 프로세스 안이면 참이다. 패닉 훅은 프로세스에 하나라, 나란히 도는 다른 시험이 실패(패닉)해도
+    /// 여기서 도는 호스트가 101 로 내려간다.
+    fn alone(test: &str) -> bool {
+        const CHILD: &str = "OMK_APP_HOST_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("host::tests::{test}")])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        false
     }
 
     fn args(home: &std::path::Path) -> StartArgs {
@@ -224,7 +234,9 @@ mod tests {
 
     #[test]
     fn a_dropped_host_ends_with_one_exited() {
-        let _one = one();
+        if !alone("a_dropped_host_ends_with_one_exited") {
+            return;
+        }
         let h = home("drop");
         let (tx, rx) = mpsc::channel();
         let host = start(
@@ -243,7 +255,9 @@ mod tests {
     /// 허용한 명령을 실행하지 않았다는 알림도 같은 길로 오고, 끝난 뒤에는 오지 않는다.
     #[test]
     fn an_abandoned_command_reaches_the_app() {
-        let _one = one();
+        if !alone("an_abandoned_command_reaches_the_app") {
+            return;
+        }
         let h = home("abandoned");
         let (tx, rx) = mpsc::channel();
         let _host = start_with(
@@ -272,7 +286,9 @@ mod tests {
     /// 호스트 런타임의 태스크 패닉은 앱을 끝내지 않고 그 호스트를 101 로 내린다. 끝난 뒤의 이벤트는 버린다.
     #[test]
     fn a_panic_in_the_host_is_an_exit() {
-        let _one = one();
+        if !alone("a_panic_in_the_host_is_an_exit") {
+            return;
+        }
         let h = home("panic");
         let (tx, rx) = mpsc::channel();
         let _host = start_with(
