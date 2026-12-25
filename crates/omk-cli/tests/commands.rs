@@ -68,12 +68,26 @@ fn a_mistyped_option_never_reaches_the_server() {
         // 글에 붙이면 지금 폴더에서 돈다.
         (&["가", "--dir=w"], "--dir=w", "help"),
         (&["agent", "가", "--pla"], "--pla", "agent --help"),
+        // 한글 자판으로 친 `-y`·`-h`.
+        (&["-ㅛ", "가"], "-ㅛ", "help"),
+        (&["agent", "-ㅗ"], "-ㅗ", "agent --help"),
+        (&["-5"], "-5", "help"),
+        (&["-"], "-", "help"),
     ] {
         let want = format!(
-            "\x1b[31m오류: 모르는 옵션입니다: {word}. `openmake-code {see}` 참고.\x1b[0m\n"
+            "\x1b[31m오류: 모르는 옵션입니다: {word}. `openmake-code {see}` 참고.\n쓸 수 있는 옵션: --"
         );
-        assert_eq!(pc.run(args), failed("", want), "{args:?}");
+        let r = pc.run(args);
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{args:?}");
+        assert!(r.err.starts_with(&want), "{args:?}: {}", r.err);
     }
+    let r = pc.run(&["--versoin"]);
+    let want = "쓸 수 있는 옵션: --dir --yes --resume --version --insecure-http --help\n\
+                옵션이 아니라 할 일의 글이면 `--` 뒤에 적으세요.\x1b[0m\n";
+    assert!(r.err.ends_with(want), "{}", r.err);
+    let r = pc.run(&["login", "--url"]);
+    let want = "쓸 수 있는 옵션: --insecure-http --help\x1b[0m\n";
+    assert!(r.err.ends_with(want), "{}", r.err);
     let r = pc.run(&["share", "t1", "no-diff", "--yes"]);
     let want = "\x1b[31m오류: 받지 않는 인자입니다: \"no-diff\". `openmake-code share --help` 참고.\x1b[0m\n";
     assert_eq!(r, failed("", want));
