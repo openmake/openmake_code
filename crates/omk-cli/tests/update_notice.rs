@@ -90,7 +90,7 @@ mod terminal {
     fn nothing_is_said_when_off_or_not_newer() {
         let s = server(json!({"macos": {"version": "999.0.0"}}));
         let pc = Pc::logged_in(&s.url());
-        assert!(!status(&pc, "1").contains(NOTICE));
+        assert!(!status(&pc, "true").contains(NOTICE));
         assert_eq!(asked(&s), 0);
 
         // 같은 판, 읽을 수 없는 판, 게시한 것이 없는 서버(404).

@@ -13,7 +13,7 @@ use crate::config;
 use crate::context::Context;
 use crate::{insecure_http, out, private_file};
 
-/// `1` 이면 묻지도 알리지도 않는다.
+/// 켜면 묻지도 알리지도 않는다 — `1`·`true` 처럼 비거나 `0`·`false`·`no`·`off` 가 아닌 값.
 const OFF: &str = "OMK_NO_UPDATE_NOTICE";
 /// 마지막으로 물은 때(유닉스 초) — `~/.openmake` 안.
 const FILE: &str = "update-notice";
@@ -28,8 +28,10 @@ const GUIDE: &str = "https://github.com/openmake/openmake_code#readme";
 
 /// 물을 때가 되었으면 묻고, 새 판이 있으면 알린다. 무엇이 잘못되어도 명령을 막지 않는다.
 pub(crate) async fn tell(ctx: &Context) {
-    let off = std::env::var(OFF).is_ok_and(|v| v == "1");
-    if off || !std::io::stdout().is_terminal() || !std::io::stderr().is_terminal() {
+    if std::env::var(OFF).is_ok_and(|v| on(&v))
+        || !std::io::stdout().is_terminal()
+        || !std::io::stderr().is_terminal()
+    {
         return;
     }
     let Some(cfg) = config::load(&ctx.dir) else {
@@ -47,6 +49,11 @@ pub(crate) async fn tell(ctx: &Context) {
             "\x1b[33m새 판이 나왔습니다: {v} (지금 {current}).\x1b[0m 설치 명령을 다시 돌리면 바뀝니다 — {GUIDE}"
         ));
     }
+}
+
+fn on(v: &str) -> bool {
+    let v = v.trim().to_ascii_lowercase();
+    !["", "0", "false", "no", "off"].contains(&v.as_str())
 }
 
 /// 하루가 지났는가. 묻기 전에 적는다 — 답하지 않는 서버를 명령마다 기다리지 않는다. 적지 못하면 묻지 않는다.
@@ -99,6 +106,12 @@ mod tests {
         ] {
             assert_eq!(parse(v), None, "{v}");
         }
+    }
+
+    #[test]
+    fn any_word_for_yes_turns_it_off() {
+        assert!(["1", "true", "YES", " on "].into_iter().all(on));
+        assert!(!["", " ", "0", "False", "no", "off"].into_iter().any(on));
     }
 
     #[test]
