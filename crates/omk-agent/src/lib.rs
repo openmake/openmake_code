@@ -36,7 +36,7 @@ pub use chat::{ChatClient, Completion, Message, Model, ToolCall, external_provid
 pub use compact::Compacted;
 pub use conversation::{Conversation, Journal};
 pub use diff::DiffLine;
-pub use evidence::{Asked, Clock, Evidence, EvidenceSink};
+pub use evidence::{Asked, Began, Clock, Evidence, EvidenceSink};
 pub use guidance::{GUIDANCE_ITEM_MAX_BYTES, Guidance, GuidanceSlot};
 pub use guide::{GUIDE_MAX_BYTES, Guide, instructions};
 pub use mask::{Mask, model_name};

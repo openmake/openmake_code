@@ -43,6 +43,8 @@ pub struct State {
     pub contract: Option<Contract>,
     /// 지침의 답을 이만큼 늦춘다.
     pub late: Duration,
+    /// 모델 목록의 답을 이만큼 늦춘다 — 질문을 돌리기 전의 준비가 길어진다.
+    pub slow_start: Duration,
     pub wait: Option<Wait>,
     seen: Vec<Seen>,
 }
@@ -116,7 +118,14 @@ impl Fake {
         self.state.lock().unwrap().seen.push(q.clone());
         let mut tag = String::new();
         let reply = if line == "GET /api/v1/models" {
+            let slow = self.state.lock().unwrap().slow_start;
+            std::thread::sleep(slow);
             Some(listed(&[("m", "openmake")]))
+        } else if line == "GET /api/health" {
+            let s = self.state.lock().unwrap();
+            let now = s.contract.as_ref().map_or_else(unix_now, Contract::now);
+            tag = format!("date: {}\r\n", http_date(now));
+            Some((200, "application/json", "{}".to_owned()))
         } else if line.contains("/api/rsi/") {
             let late = self.state.lock().unwrap().late;
             std::thread::sleep(late);
@@ -180,6 +189,41 @@ impl Fake {
     }
 }
 
+pub fn unix_now() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// 이벤트의 때(초, UNIX).
+fn at(e: &Value) -> i64 {
+    let ts = OffsetDateTime::parse(e["ts"].as_str().unwrap(), &Rfc3339);
+    ts.unwrap().unix_timestamp()
+}
+
+/// `Date` 머리말의 꼴(RFC 9110).
+fn http_date(at: i64) -> String {
+    let t = OffsetDateTime::from_unix_timestamp(at).unwrap();
+    let (day, month) = (t.weekday().to_string(), t.month().to_string());
+    let (h, m, s) = t.to_hms();
+    let (day, month) = (&day[..3], &month[..3]);
+    format!(
+        "{day}, {:02} {month} {} {h:02}:{m:02}:{s:02} GMT",
+        t.day(),
+        t.year()
+    )
+}
+
+/// 서버가 받은 것은 이 PC 의 기록 그대로다 — 때만 이르다. 두 시계가 같아도 1초부터이고, 느린 기계에서는 답을 기다린 만큼 더하다.
+#[track_caller]
+pub fn arrived(stored: &[Value], recorded: &[Value]) {
+    let mut stored = stored.to_vec();
+    assert_eq!(stored.len(), recorded.len());
+    for (s, r) in stored.iter_mut().zip(recorded) {
+        assert!((1..60).contains(&(at(r) - at(s))), "{s} {r}");
+        s["ts"] = r["ts"].clone();
+    }
+    assert_eq!(stored, recorded);
+}
+
 /// 서버가 하는 대로 답하는 RSI — 요청과 답을 모두 `contracts/openapi.v1.json` 에 대 보고, 어긋난 것을 `wrong` 에 남긴다. 저장하고
 /// 거르는 규칙은 서버의 코드를 따른다.
 pub struct Contract {
@@ -197,6 +241,8 @@ pub struct Contract {
     pub collecting: bool,
     /// 고지를 본 때(초, UNIX) — 그 전에 시작한 일은 버린다.
     pub noticed_at: i64,
+    /// 이 PC 의 시계가 서버보다 앞선 초.
+    pub pc_ahead: i64,
     /// 다음 묶음의 앞에서 이만큼을 틀렸다고 버린다.
     pub drops: usize,
     /// 다음 묶음은 저장하고 답 없이 끊는다.
@@ -211,13 +257,17 @@ pub struct Contract {
 const JSON: &str = "application~1json/schema";
 const WEEK: u64 = 7 * 24 * 60 * 60;
 
-/// 서버가 보는, 그 일을 시작한 때(초, UNIX).
-fn began_at(e: &Value) -> i64 {
-    let ts = OffsetDateTime::parse(e["ts"].as_str().unwrap(), &Rfc3339).unwrap();
-    ts.unix_timestamp() - e["detail"]["seconds"].as_i64().unwrap_or(0)
-}
-
 impl Contract {
+    /// 서버의 시계.
+    fn now(&self) -> i64 {
+        unix_now() - self.pc_ahead
+    }
+
+    /// 서버가 보는, 그 일을 시작한 때(초, UNIX) — 앞선 때는 지금으로 자른다.
+    fn began_at(&self, e: &Value) -> i64 {
+        at(e).min(self.now()) - e["detail"]["seconds"].as_i64().unwrap_or(0)
+    }
+
     pub fn new() -> Contract {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -232,6 +282,7 @@ impl Contract {
             surface: true,
             collecting: true,
             noticed_at: 0,
+            pc_ahead: 0,
             drops: 0,
             hangs_up: false,
             guided: Vec::new(),
@@ -353,7 +404,7 @@ impl Contract {
                     .push(format!("seconds 가 없거나 범위 밖이다: {e}"));
             }
         }
-        events.retain(|e| began_at(e) >= self.noticed_at);
+        events.retain(|e| self.began_at(e) >= self.noticed_at);
         let accepted = events.len();
         for e in events {
             // 응답을 못 받은 클라이언트는 같은 것을 다시 보낸다.

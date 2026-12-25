@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use super::{FIELDS, OPENAPI, check_all, load, load_exceptions};
+use crate::client::HEALTH;
 
 fn base() -> (Value, Value, Value) {
     (load(OPENAPI), load(FIELDS), load_exceptions())
@@ -34,6 +35,8 @@ const GUIDANCE: &str = "/paths/~1api~1rsi~1guidance/get";
 fn repository_contract_matches() {
     let (api, fields, exc) = base();
     check_all(&api, &fields, &exc).unwrap();
+    // 답의 머리말만 읽으므로 본문은 대조하지 않는다. 있는 경로인지만 본다.
+    assert!(api["paths"][HEALTH]["get"].is_object());
 }
 
 #[test]

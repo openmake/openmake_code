@@ -3,11 +3,12 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::agent::{asks, says};
-use support::rsi::{Fake, Reply, configure, lines, recorded, upload_dir, written};
+use support::rsi::{Fake, Reply, arrived, configure, lines, recorded, upload_dir, written};
 use support::{KEY, Pc};
 
 fn accepted() -> Reply {
@@ -19,7 +20,7 @@ fn took(data: Value) -> Reply {
     (202, "application/json", v.to_string())
 }
 
-/// 앞 실행에서 모은 것이 다음 실행의 뒤에서 한 묶음으로 올라간다.
+/// 앞 실행에서 모은 것이 다음 실행의 뒤에서 올라간다 — 서버의 시각을 묻고, 하나로 답을 보고, 나머지를 보낸다.
 #[test]
 fn evidence_goes_up_behind_the_next_question() {
     let fake = Fake::new();
@@ -40,30 +41,51 @@ fn evidence_goes_up_behind_the_next_question() {
     assert_eq!((r.code, r.out.as_str()), (Some(0), "SECRET-ANSWER\n"));
     assert!(r.err.contains("서버에 올립니다"), "{}", r.err);
     // 아직 보낼 것이 없었다.
-    assert!(fake.rsi().is_empty());
+    assert!(fake.rsi().is_empty() && fake.seen("/api/health").is_empty());
     let dir = upload_dir(&pc.home).unwrap();
     let waiting = lines(&dir.join("queue.jsonl"));
     assert_eq!(waiting.len(), 2);
 
     fake.set(|s| {
-        s.wait = Some(written(dir.join("state.json"), ""));
+        s.wait = Some(Arc::new(move || lines(&dir.join("queue.jsonl")).is_empty()));
         s.model = [says("답")].into();
     });
     assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
+    let clock = fake.seen("/api/health");
+    assert_eq!((clock.len(), &clock[0].body), (1, &Value::Null));
+    let key = format!("x-api-key: {}", KEY.to_lowercase());
+    assert!(!clock[0].head.contains(&key));
     let sent = fake.rsi();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].line, "POST /api/rsi/evidence");
-    assert!(
-        sent[0]
-            .head
-            .contains(&format!("x-api-key: {}", KEY.to_lowercase()))
-    );
-    assert_eq!(sent[0].body["client"], "omk-code");
-    assert_eq!(sent[0].body["events"], Value::from(waiting));
-    let text = sent[0].body.to_string();
-    for never in ["SECRET", KEY, pc.home.to_str().unwrap()] {
-        assert!(!text.contains(never), "{never}: {text}");
+    assert_eq!(sent.len(), 2);
+    for (q, event) in sent.iter().zip(&waiting) {
+        assert_eq!(q.line, "POST /api/rsi/evidence");
+        assert!(q.head.contains(&key));
+        assert_eq!(q.body["client"], "omk-code");
+        arrived(
+            q.body["events"].as_array().unwrap(),
+            std::slice::from_ref(event),
+        );
+        let text = q.body.to_string();
+        for never in ["SECRET", KEY, pc.home.to_str().unwrap()] {
+            assert!(!text.contains(never), "{never}: {text}");
+        }
     }
+}
+
+/// 한 번 묻는 꼴의 질문은 프로그램에 들어온 때 시작한다 — 연결하고 도구를 준비하는 동안 사용자가 고지를 보았어도 그 전에 시작한 것이다.
+#[test]
+fn a_question_begins_before_the_preparation() {
+    let fake = Fake::new();
+    let pc = Pc::logged_in(&fake.url);
+    configure(&pc, &json!({"rsi": {"record_evidence": true}}));
+    fake.set(|s| {
+        s.slow_start = Duration::from_secs(3);
+        s.model = [says("답")].into();
+    });
+    assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
+    let all = recorded(&pc);
+    let took = all[0]["detail"]["seconds"].as_u64();
+    assert!(took >= Some(3), "{all:?}");
 }
 
 /// 서버에 기능이 없거나 답이 없어도 본작업은 그대로고, 물러난 뒤에는 다시 묻지 않는다.
@@ -187,7 +209,7 @@ fn nothing_goes_up_unless_told() {
     for _ in 0..2 {
         assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
     }
-    assert!(fake.rsi().is_empty());
+    assert!(fake.rsi().is_empty() && fake.seen("/api/health").is_empty());
     assert!(upload_dir(&pc.home).is_none());
 }
 

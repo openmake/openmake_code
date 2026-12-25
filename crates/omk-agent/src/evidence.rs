@@ -26,6 +26,33 @@ pub type EvidenceSink = Box<dyn FnMut(&EvidenceEvent) + Send>;
 /// 지금 — 초(UNIX)와 그것을 적은 글(ISO-8601, UTC).
 pub type Clock = fn() -> (i64, String);
 
+/// 질문을 시작한 때 — 시각과 흐르는 시계를 함께 잡는다. 시각은 도는 사이에 바뀔 수 있고, 흐르는 시계는 PC 가 잠들면 멈출 수 있다.
+#[derive(Debug, Clone, Copy)]
+pub struct Began {
+    at: i64,
+    since: Instant,
+}
+
+impl Began {
+    /// 지금 시작한다 — `at` 은 지금의 시각(초, UNIX).
+    pub fn at(at: i64) -> Began {
+        Began {
+            at,
+            since: Instant::now(),
+        }
+    }
+
+    /// `now` 까지의 초. 서버는 사용자가 고지를 보기 전에 시작한 일을 버리려고 이것을 읽는다. 그래서 시작이 실제보다 늦어 보이게 적지 않는다: 두
+    /// 시계 중 긴 쪽을 쓰고, 상한을 넘으면 줄이지 않고 `None` 이다.
+    fn seconds(self, now: i64) -> Option<u64> {
+        let clock = u64::try_from(now - self.at).unwrap_or(0);
+        let ran = self.since.elapsed().as_secs();
+        // 시각끼리 빼면 시작한 초의 처음이 나온다. 흐른 시간은 내림이라 1초까지 모자란다.
+        let s = if ran > clock { ran + 1 } else { clock };
+        (s <= SECONDS_MAX).then_some(s)
+    }
+}
+
 /// 질문 하나가 남기는 도구 실패의 수 — 넘는 것은 끝 이벤트의 합계에만 들어간다.
 const TOOL_EVENTS_MAX: usize = 32;
 /// 이벤트에 적는 지침 id 의 수 — 도는 동안 지침이 바뀌면 한 벌보다 많을 수 있다.
@@ -56,9 +83,7 @@ pub struct Asked<'a> {
     opts: &'a AgentOptions,
     task_ref: String,
     question: usize,
-    /// 시작한 때(초, UNIX).
-    began_at: i64,
-    began: Instant,
+    began: Began,
     /// 이 질문에서 만든 이벤트의 수.
     made: usize,
     turns: usize,
@@ -135,14 +160,14 @@ impl Evidence {
         opts: &'a AgentOptions,
         session: &str,
         question: usize,
+        began: Began,
     ) -> Asked<'a> {
         Asked {
             to: self,
             opts,
             task_ref: self.mask.id("session", session),
             question,
-            began_at: (self.now)().0,
-            began: Instant::now(),
+            began,
             made: 0,
             turns: 0,
             calls: 0,
@@ -274,14 +299,6 @@ impl Asked<'_> {
         self.emit(signal, outcome, agent, model, d);
     }
 
-    /// 질문을 시작한 때부터 `now` 까지. 서버는 사용자가 고지를 보기 전에 시작한 일을 버리려고 이것을 읽는다. 그래서 시작이 실제보다 늦어 보이게
-    /// 적지 않는다: PC 가 잠들면 흐른 시간이 멈추고 시계는 뒤로 갈 수 있어 둘 중 긴 쪽을 쓰고, 상한을 넘으면 줄이지 않고 `None` 이다.
-    fn seconds(&self, now: i64) -> Option<u64> {
-        let clock = u64::try_from(now - self.began_at).unwrap_or(0);
-        let s = clock.max(self.began.elapsed().as_secs());
-        (s <= SECONDS_MAX).then_some(s)
-    }
-
     fn emit_main(&mut self, signal: SignalType, outcome: SignalOutcome, d: Map<String, Value>) {
         let agent = self.opts.access.agent_id();
         self.emit(signal, outcome, Some(agent), &self.opts.model, d);
@@ -296,7 +313,7 @@ impl Asked<'_> {
         mut detail: Map<String, Value>,
     ) {
         let (now, ts) = (self.to.now)();
-        let Some(seconds) = self.seconds(now) else {
+        let Some(seconds) = self.began.seconds(now) else {
             return;
         };
         self.made += 1;
@@ -354,7 +371,48 @@ impl Drop for Asked<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::program;
+    #![allow(clippy::unwrap_used)]
+    use std::sync::{Arc, Mutex};
+
+    use omk_api::rsi::{DETAIL_MAX_BYTES, SignalOutcome, SignalType};
+    use serde_json::{Map, Value};
+
+    use super::{Began, Evidence, program};
+    use crate::mask::Mask;
+    use crate::run::AgentOptions;
+
+    /// 상세가 상한을 넘어 줄여도, 서버가 그 일을 시작한 때를 셈할 것은 남는다.
+    #[test]
+    fn a_shrunken_detail_still_tells_when_it_began() {
+        let kept: Arc<Mutex<Vec<Map<String, Value>>>> = Arc::default();
+        let sink = Arc::clone(&kept);
+        let evidence = Evidence::new(
+            Mask::new("k".into()),
+            "/w",
+            true,
+            || (70, "2026-01-01T00:01:10Z".to_owned()),
+            Box::new(move |e| sink.lock().unwrap().push(e.detail.clone())),
+        );
+        let opts = AgentOptions::default();
+        let mut asked = evidence.asked(&opts, "s", 3, Began::at(0));
+        for len in [10, DETAIL_MAX_BYTES] {
+            let long = Map::from_iter([("tool".to_owned(), "a".repeat(len).into())]);
+            asked.emit(
+                SignalType::ToolError,
+                SignalOutcome::Failure,
+                None,
+                "m",
+                long,
+            );
+        }
+        asked.ended = true;
+        let kept = kept.lock().unwrap();
+        let has_tool: Vec<bool> = kept.iter().map(|d| d.contains_key("tool")).collect();
+        assert_eq!(has_tool, [true, false]);
+        for d in kept.iter() {
+            assert_eq!((&d["seconds"], &d["question"]), (&70.into(), &3.into()));
+        }
+    }
 
     #[test]
     fn only_listed_programs_are_named() {

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use omk_agent::{
-    Access, AgentError, AgentOptions, Asker, ChangePolicy, ChatClient, Conversation, Event,
+    Access, AgentError, AgentOptions, Asker, Began, ChangePolicy, ChatClient, Conversation, Event,
     Evidence, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Tools,
     external_provider, find_model, instructions, overhead, run,
 };
@@ -30,7 +30,7 @@ use crate::front::Front;
 use crate::guidance::Advisor;
 use crate::run::interrupted;
 use crate::screen::{Progress, Screen};
-use crate::sessions::Store;
+use crate::sessions::{Store, unix_now};
 use crate::tty::{self, Tty};
 use crate::upload::{Rest, Uploader};
 use crate::{confirm, evidence, out, repl, text, tui};
@@ -489,18 +489,19 @@ impl<'a> Desk<'a> {
         Ok((Some(id), talk))
     }
 
-    /// 질문 하나 — 알릴 것은 `screen` 이 찍는다.
+    /// 질문 하나 — 알릴 것은 `screen` 이 찍는다. `began` 은 사용자가 이 질문을 시작한 때다.
     pub(crate) async fn ask(
         &self,
         s: &mut Session,
         question: &str,
+        began: Began,
         screen: &mut dyn Progress,
     ) -> Result<(), Stop> {
         // 도중에 버려지면 `asked` 도 버려지며 중단으로 남는다. 지침을 기다리는 동안도 이 질문이 도는 시간이다.
         let mut asked = self.evidence.as_ref().map(|e| {
             // 저장하지 않는 대화는 이번 질문뿐이다.
             let id = s.id.clone().or_else(|| uuid_v4().ok()).unwrap_or_default();
-            e.asked(&s.opts, &id, s.talk.questions() + 1)
+            e.asked(&s.opts, &id, s.talk.questions() + 1, began)
         });
         if let Some(u) = &self.upload {
             u.start();
@@ -586,6 +587,8 @@ pub(crate) async fn agent(
     dir: &str,
     args: AgentArgs,
 ) -> Result<u8, Stop> {
+    // 한 번 묻는 꼴은 여기서 시작한다 — 연결하고 MCP 서버를 띄우는 동안도 이 질문이 도는 시간이다.
+    let began = Began::at(unix_now());
     if question.is_none() && !tty::interactive() {
         return Err(fail(AGENT_USAGE));
     }
@@ -604,7 +607,7 @@ pub(crate) async fn agent(
     let done = match question {
         Some(q) => {
             let mut screen = Screen::default();
-            stoppable(desk.ask(&mut session, q, &mut screen))
+            stoppable(desk.ask(&mut session, q, began, &mut screen))
                 .await
                 .map(|()| 0)
         }

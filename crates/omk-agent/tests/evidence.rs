@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use omk_agent::{
-    AgentOptions, ChangeAnswer, ChangePolicy, Clock, Conversation, Event, Evidence, Mask, Subagent,
-    Tools, run,
+    AgentOptions, Began, ChangeAnswer, ChangePolicy, Clock, Conversation, Event, Evidence, Mask,
+    Subagent, Tools, run,
 };
 use omk_api::rsi::{DETAIL_MAX_BYTES, EvidenceEvent, SECONDS_MAX, SignalOutcome, SignalType};
 use serde_json::{Value, json};
@@ -50,7 +50,7 @@ fn events(t: &Tmp, tools: Tools, opts: &AgentOptions, replies: Vec<Reply>) -> Ve
     block(async {
         let (url, _) = serve(replies).await;
         let mut talk = Conversation::default();
-        let mut asked = evidence.asked(opts, "SESSION-ID", 1);
+        let mut asked = evidence.asked(opts, "SESSION-ID", 1, Began::at(0));
         let client = chat(&url, 1 << 20);
         let q = "SECRET-QUESTION";
         let done = run(&client, &tools, opts, &mut talk, q, &mut |e| asked.see(&e)).await;
@@ -220,7 +220,7 @@ fn a_dropped_question_was_interrupted() {
         let (url, _) = serve(vec![asks(&[call("1", "write", write)])]).await;
         let (client, mut talk) = (chat(&url, 1 << 20), Conversation::default());
         let work = async {
-            let mut asked = evidence.asked(&opts, "s", 2);
+            let mut asked = evidence.asked(&opts, "s", 2, Began::at(0));
             let mut see = |e: Event<'_>| asked.see(&e);
             let done = run(&client, &tools, &opts, &mut talk, "질문", &mut see).await;
             asked.end(&done);
@@ -250,6 +250,7 @@ fn every_event_tells_when_the_question_began() {
         let ts = "2026-01-01T00:00:00Z".to_owned();
         (NOW.load(Ordering::SeqCst), ts)
     });
+    let began = || Began::at(NOW.load(Ordering::SeqCst));
     let opts = options("m");
     let deny = Asked::new([ChangeAnswer::No]);
     let tools = block(Tools::new(core(&t), 5000, asking(&deny))).unwrap();
@@ -267,7 +268,7 @@ fn every_event_tells_when_the_question_began() {
         ])
         .await;
         let (client, mut talk) = (chat(&url, 1 << 20), Conversation::default());
-        let mut asked = evidence.asked(&opts, "s", 1);
+        let mut asked = evidence.asked(&opts, "s", 1, began());
         // 이벤트가 나는 알림마다 10초가 흐른다.
         let mut see = |e: Event<'_>| {
             if matches!(e, Event::ToolEnd(..) | Event::Task(_, Event::ToolEnd(..))) {
@@ -297,21 +298,21 @@ fn every_event_tells_when_the_question_began() {
 
     // 중단도 같다. 상한까지는 그대로 적는다.
     let max = i64::try_from(SECONDS_MAX).unwrap();
-    let asked = evidence.asked(&opts, "s", 1);
+    let asked = evidence.asked(&opts, "s", 1, began());
     NOW.fetch_add(max, Ordering::SeqCst);
     drop(asked);
     assert_eq!(took(&kept), [(TurnInterrupted, SECONDS_MAX)]);
     // 넘으면 남기지 않는다 — 줄여 적으면 시작이 실제보다 늦어 보인다.
-    let asked = evidence.asked(&opts, "s", 1);
+    let asked = evidence.asked(&opts, "s", 1, began());
     NOW.fetch_add(max + 1, Ordering::SeqCst);
     drop(asked);
     assert_eq!(took(&kept), []);
-    // 도는 중에 시계가 뒤로 가면 흐른 시간으로 잰다.
-    let asked = evidence.asked(&opts, "s", 1);
+    // 도는 중에 시계가 뒤로 가면 흐른 시간으로 잰다. 내림한 만큼 늦어 보이지 않게 1초를 더한다.
+    let asked = evidence.asked(&opts, "s", 1, began());
     NOW.fetch_sub(3600, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(1100));
     drop(asked);
-    let [(TurnInterrupted, 1..60)] = took(&kept)[..] else {
+    let [(TurnInterrupted, 2..60)] = took(&kept)[..] else {
         panic!("흐른 시간이 아니다");
     };
 }
