@@ -1040,6 +1040,29 @@ fn notices_and_the_task_window_follow_the_events() {
     }
 }
 
+/// 기다리는 쪽이 사라진 확인은 창을 거두고 다음 것을 보인다. 답은 보내지 않는다.
+#[test]
+fn a_question_nobody_waits_for_leaves_the_screen() {
+    let a = App::up();
+    for (id, command) in [(1, "ls"), (2, "pwd")] {
+        let e = Event::confirm(id, command, Some("t"), "/w", "/w", true);
+        a.fake.emit(1, HostMsg::Event(e));
+    }
+    let shown = || {
+        let v = a.rt.block_on(a.handle.dialog());
+        v.and_then(|v| v.command).map(|c| c.text)
+    };
+    a.until("첫 확인", |_| shown().as_deref() == Some("ls"));
+    a.fake.emit(1, HostMsg::ConfirmWithdrawn(3));
+    assert_eq!(shown().as_deref(), Some("ls"));
+    a.fake.emit(1, HostMsg::ConfirmWithdrawn(1));
+    a.until("다음 확인", |_| shown().as_deref() == Some("pwd"));
+    a.fake.emit(1, HostMsg::ConfirmWithdrawn(2));
+    a.until("창 없음", |_| shown().is_none());
+    let sent = a.fake.all().iter().any(|l| l.contains("Confirm"));
+    assert!(!sent, "{:?}", a.fake.all());
+}
+
 /// 허용한 명령이 만료·취소로 실행되지 않으면 CLI 와 같은 글로 알린다. 다음 확인 창은 그대로다.
 #[test]
 fn an_abandoned_command_is_told_in_the_same_words() {

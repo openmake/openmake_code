@@ -193,6 +193,7 @@ mod tests {
     use super::{answer, ask_on, choices, command, hold, unconfined_notice, whole};
     use crate::pending::testing::{FakeTerm, run};
     use crate::tty::Tty;
+    use omk_bridge_core::pending_exec::Gone;
     use omk_bridge_core::platform::Platform;
 
     fn req(command: &str, task: Option<&str>) -> ConfirmRequest {
@@ -203,6 +204,7 @@ mod tests {
             kind: ConfirmKind::Exec,
             confined: true,
             settled: oneshot::channel().1,
+            gone: Gone::never(),
         }
     }
 

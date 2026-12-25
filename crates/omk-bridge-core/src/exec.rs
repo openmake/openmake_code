@@ -28,7 +28,7 @@ use crate::git_trust::{GitPaths, detect_git_top, git_config_reads, protected_git
 use crate::linux_sandbox::{self, Bwrap, LinuxSandboxSpec};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_error;
-use crate::pending_exec::Ticket;
+use crate::pending_exec::{Gone, Ticket};
 use crate::platform::{Platform, bulk_approval_allowed, shell_invocation};
 use crate::proc::{self, ProcEnd, ProcSpec, Stderr, Stdin};
 use crate::request_guard::{abandoned, expired, wall_clock_ms};
@@ -45,6 +45,8 @@ pub enum ConfirmAnswer {
     Yes,
     All,
     No,
+    /// 답이 아니다 — 묻던 요청이 사라져([`ConfirmRequest::gone`]) 묻는 쪽이 물음을 거뒀다. 실행하지 않고 만료와 같은 값으로 답한다.
+    Withdrawn,
 }
 
 /// 확인 창이 묻는 것(제목 문구용). 명령의 글은 서버가 정할 수 있어 그것으로 구분하면 셸 명령이 업로드 안내로 보이게 꾸밀 수 있다.
@@ -71,6 +73,8 @@ pub struct ConfirmRequest {
     /// 답을 받은 코어가 실행할지 정하면 닫힌다(값은 오지 않는다). 정하기 전에 [`ExecAbandonedFn`] 을 부르므로, 이때까지 다음 질문을 미루면
     /// 실행하지 않았다는 안내가 그 질문보다 먼저 보인다. 기다리지 않아도 된다.
     pub settled: oneshot::Receiver<()>,
+    /// 묻는 동안 작업이 끝나거나 연결이 끊기는지. 그 뒤에는 허용해도 실행하지 않는다.
+    pub gone: Gone,
 }
 
 /// 사용자 확인(비우회 관문)의 호스트 구현. 시간 제한이 없다(사용자가 답할 때까지 기다린다 — TS 와 같다). 그동안 만료되거나
@@ -87,6 +91,7 @@ pub type ExecAbandonedFn = Box<dyn Fn(&str) + Send + Sync>;
 /// 확인 관문을 지난 결과.
 enum Gate {
     Refused,
+    Withdrawn,
     /// 묻지 않고 지나갔다(일괄 승인·자동 승인).
     Unasked,
     /// 사용자가 허용했다 — 이 값을 버리면 [`ConfirmRequest::settled`] 가 닫힌다.
@@ -425,6 +430,7 @@ impl ExecState {
             kind,
             confined: self.confines(kind),
             settled,
+            gone: ticket.gone(),
         };
         let answer = match std::panic::catch_unwind(AssertUnwindSafe(|| (self.host.confirm)(req))) {
             // 따로 돌려 panic·취소를 거부로 바꾼다.
@@ -452,6 +458,7 @@ impl ExecState {
             }
             // 'all' 인데 작업이 없으면 TS 는 거부로 끝난다(`ans === 'yes'` 만 남는다) — 그대로 옮긴다.
             (ConfirmAnswer::All, None) | (ConfirmAnswer::No, _) => Gate::Refused,
+            (ConfirmAnswer::Withdrawn, _) => Gate::Withdrawn,
             (ConfirmAnswer::Yes, _) => Gate::Allowed(deciding),
         }
     }
@@ -509,6 +516,7 @@ impl ExecState {
         let deciding = match answer.await {
             Gate::Refused if kind == ConfirmKind::Upload => return Some(refused(UPLOAD_REJECTED)),
             Gate::Refused => return Some(refused(REJECTED)),
+            Gate::Withdrawn => return Some(abandoned()),
             Gate::Unasked => None,
             Gate::Allowed(d) => Some(d),
         };

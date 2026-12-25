@@ -193,6 +193,7 @@ impl Event {
 type EmitFn = Arc<dyn Fn(Event) + Send + Sync>;
 type FlushFn = Arc<dyn Fn(Duration) + Send + Sync>;
 type AbandonedFn = Arc<dyn Fn() + Send + Sync>;
+type WithdrawnFn = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// 이벤트를 내보내는 복제 가능 핸들 — 어느 스레드·콜백에서든 부른다(받는 쪽이 넣기만 하고 기다리지 않아야 한다).
 #[derive(Clone)]
@@ -200,6 +201,7 @@ pub struct Emit {
     f: EmitFn,
     flush: FlushFn,
     exec_abandoned: AbandonedFn,
+    confirm_withdrawn: Option<WithdrawnFn>,
 }
 
 impl Emit {
@@ -209,6 +211,7 @@ impl Emit {
             f: Arc::new(f),
             flush: Arc::new(|_| {}),
             exec_abandoned: Arc::new(|| {}),
+            confirm_withdrawn: None,
         }
     }
 
@@ -226,6 +229,25 @@ impl Emit {
         Emit {
             exec_abandoned: Arc::new(f),
             ..self
+        }
+    }
+
+    /// 묻던 요청이 사라져(작업이 끝났거나 연결이 끊겼다) 물음을 거둘 때 그 번호로 부를 것. 줄 계약의 이벤트가 아니라서 따로 받는다 —
+    /// 달지 않으면 호스트는 거두지 않고 답을 기다린다(늦게 허용해도 실행하지 않는다).
+    pub fn with_confirm_withdrawn(self, f: impl Fn(u64) + Send + Sync + 'static) -> Emit {
+        Emit {
+            confirm_withdrawn: Some(Arc::new(f)),
+            ..self
+        }
+    }
+
+    pub(crate) fn withdraws(&self) -> bool {
+        self.confirm_withdrawn.is_some()
+    }
+
+    pub(crate) fn confirm_withdrawn(&self, id: u64) {
+        if let Some(f) = &self.confirm_withdrawn {
+            f(id);
         }
     }
 
