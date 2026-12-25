@@ -275,7 +275,8 @@ jobs:
       - name: Test (no bwrap)
         if: ${{ !cancelled() }}
         run: |
-          sudo apt-get remove -y -qq bubblewrap
+          # apt 로 지우면 이것에 기대는 패키지들을 치우고 Firefox snap 을 새로 깐다 — snap 저장소가 느리면 여기서 실패한다. 이것 하나만 뺀다.
+          sudo dpkg --remove --force-depends bubblewrap
           OMK_TEST_BWRAP=off cargo test --locked -p omk-bridge-core --test linux_sandbox without_bwrap
           # MCP 서버도 가두지 않고 띄우며 상태 줄에 `격리 없음` 이라고 알린다.
           OMK_TEST_BWRAP=off cargo test --locked -p omk-cli --test agent_config the_users_settings_apply
