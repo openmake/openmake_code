@@ -5,6 +5,8 @@
  *   node tools/app-smoke/smoke.cjs <omk-app 실행 파일> [--shots <폴더>]
  *
  * 임시 홈(OMK_COMPANION_ISOLATED_HOME)으로 격리한다 — 깔려 있는 앱의 지원 폴더·설정·보관함을 읽지도 쓰지도 않는다.
+ * macOS 에서는 HOME 도 옮긴다: 격리 실행의 키체인 항목(`….isolated`)도 자리는 로그인 키체인이라, 손으로 한 시험이 남긴 항목이 있으면
+ * 새로 빌드한 앱(서명이 처음 보는 것)이 그것을 읽을 때 macOS 가 사람에게 허락을 묻고, 답할 때까지 앱이 멈춘다.
  * ws 는 helper-harness 의 것을 쓴다(npm ci 는 거기서 한 번).
  */
 'use strict';
@@ -103,10 +105,13 @@ async function until(what, f, ms = LIMIT_MS) {
   }
 }
 
+/** 로그인 키체인이 보이지 않게 하는 환경(macOS). */
+const ownHome = (home) => (WIN ? {} : { HOME: home, CFFIXED_USER_HOME: home });
+
 /** 앱 하나 — 표준 입력으로 메뉴를 고르고 화면을 읽는다. */
 function launch(home, env) {
   const child = spawn(EXE, [], {
-    env: { ...process.env, OMK_COMPANION_ISOLATED_HOME: home, ...env },
+    env: { ...process.env, ...ownHome(home), OMK_COMPANION_ISOLATED_HOME: home, ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   // blind: 창을 읽지 못한 까닭별 횟수 — none 창 없음, failed 물음을 못 보냄, silent 창은 있는데 제때 답이 없음.
