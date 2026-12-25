@@ -31,6 +31,8 @@ pub(crate) enum Msg {
         folder: String,
         reply: oneshot::Sender<ConfirmAnswer>,
     },
+    /// 묻던 요청을 기다리던 쪽이 사라졌다.
+    ConfirmGone(u64),
     AutoApproveChanged,
 }
 
@@ -145,6 +147,13 @@ impl App {
                 }
             }
             Msg::Confirm { req, folder, reply } => self.confirm_request(req, &folder, reply),
+            // 그 사이 답했으면 표에 없다 — 이미 거둔 창이다.
+            Msg::ConfirmGone(id) => {
+                if let Some(reply) = self.confirms.remove(&id) {
+                    let _ = reply.send(ConfirmAnswer::Withdrawn);
+                    self.emit.confirm_withdrawn(id);
+                }
+            }
             Msg::AutoApproveChanged => self.emit_auto_approve(),
         }
     }
@@ -201,6 +210,14 @@ impl App {
             self.host.sandbox_enabled,
         );
         self.emit.emit(ask.asking(req.kind));
+        if self.emit.withdraws() {
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                if req.gone.cancelled().await {
+                    let _ = tx.send(Msg::ConfirmGone(id));
+                }
+            });
+        }
     }
 
     /// 낸 시점의 모든 루트 합(D-96·D-106-7).

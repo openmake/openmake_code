@@ -651,6 +651,16 @@ impl Model {
         }
     }
 
+    /// 묻던 명령을 기다리는 쪽이 없다 — 창을 거둔다. 호스트가 이미 답을 정했으므로 보낼 것이 없다. 작업이 끝났다는 알림은 따로 간다.
+    pub fn confirm_withdrawn(&mut self, generation: u64, id: u64) {
+        let before = self.dialogs.front_id();
+        self.dialogs
+            .withdraw(|c| c.generation == generation && c.id == id);
+        if self.dialogs.front_id() != before {
+            self.push(Effect::Dialog);
+        }
+    }
+
     /// 새로 뜬 확인 창 앞에 안내 창을 끼우지 않는다 — 다음 명령을 보던 사람이 엉뚱한 창을 누르게 된다.
     pub fn exec_abandoned(&mut self) {
         self.push(Effect::Notify(notice::exec_abandoned()));
@@ -1039,6 +1049,32 @@ mod tests {
         m.apply_settings("http://b:2", false, false, false, t);
         assert!(m.dialogs().is_empty());
         assert!(!m.answer(id + 1, Button::Run, t + ARM * 2));
+    }
+
+    /// 확인의 번호는 호스트마다 새로 센다 — 앞 호스트의 늦은 말이 새 호스트의 물음을 거두지 않는다.
+    #[test]
+    fn only_the_host_that_asked_withdraws_its_question() {
+        let mut m = up(&["/a"]);
+        let t = Instant::now();
+        m.apply_settings("http://b:2", false, false, false, t);
+        m.host_exited(1, t);
+        ask(&mut m, 2, 1, "/a");
+        ask(&mut m, 2, 2, "/a");
+        m.take_effects();
+        let front = m.dialogs.front_id();
+        assert!(front.is_some());
+
+        m.confirm_withdrawn(1, 1);
+        assert_eq!(m.dialogs.front_id(), front);
+        // 뒤에 선 것을 거둘 때는 화면을 건드리지 않는다.
+        m.confirm_withdrawn(2, 2);
+        assert_eq!(m.dialogs.front_id(), front);
+        assert!(m.take_effects().is_empty());
+
+        m.confirm_withdrawn(2, 1);
+        assert_eq!(m.dialogs.front_id(), None);
+        let e = m.take_effects();
+        assert!(matches!(e[..], [Effect::Dialog]), "{e:?}");
     }
 
     #[test]

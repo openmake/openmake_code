@@ -5,9 +5,10 @@
 //! 끝낼 요청을 고르는 일도 도착한 때([`PendingExecs::arrive`]) 한다.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use crate::msg::{BridgeMsg, Kind};
 
@@ -17,12 +18,28 @@ const REPEAT_WITHIN: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 struct Pending {
     task_id: Option<String>,
-    cancelled: AtomicBool,
+    cancelled: watch::Sender<bool>,
 }
 
 impl Pending {
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancelled.send_replace(true);
+    }
+}
+
+/// 묻는 동안 그 요청을 기다리던 쪽이 사라지는지 보는 끈 — 묻는 쪽이 뜻이 없어진 물음을 거두는 데 쓴다. 쓰지 않아도 된다.
+#[derive(Debug)]
+pub struct Gone(watch::Receiver<bool>);
+
+impl Gone {
+    /// 취소되면 참, 취소되지 않고 처리가 끝나면 거짓.
+    pub async fn cancelled(mut self) -> bool {
+        self.0.wait_for(|c| *c).await.is_ok()
+    }
+
+    /// 취소될 일이 없는 요청.
+    pub fn never() -> Gone {
+        Gone(watch::channel(false).1)
     }
 }
 
@@ -40,9 +57,12 @@ pub struct Ticket {
 impl Ticket {
     /// 이 exec 를 기다리던 쪽이 사라졌는가.
     pub(crate) fn cancelled(&self) -> bool {
-        self.exec
-            .as_ref()
-            .is_some_and(|p| p.cancelled.load(Ordering::SeqCst))
+        self.exec.as_ref().is_some_and(|p| *p.cancelled.borrow())
+    }
+
+    pub(crate) fn gone(&self) -> Gone {
+        let p = self.exec.as_ref();
+        p.map_or_else(Gone::never, |p| Gone(p.cancelled.subscribe()))
     }
 
     /// `task_end` 를 처리했다.
@@ -94,7 +114,7 @@ impl PendingExecs {
             ) => {
                 let p = Arc::new(Pending {
                     task_id: task_id.clone(),
-                    cancelled: AtomicBool::new(false),
+                    cancelled: watch::Sender::new(false),
                 });
                 // 같은 번호로 다시 일한다 — 다음 종료는 새 종료다.
                 if let Some(t) = task_id {

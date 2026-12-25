@@ -272,6 +272,19 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
     });
 
+    await step('작업이 끝나면 그 작업의 확인만 스스로 닫히고, 서버는 답을 바로 받는다', async () => {
+      const gone = server.exec(name, { kind: 'exec', command: 'echo gone', taskId: 'smoke-task-gone' });
+      await app.sees('dialog', 'echo gone');
+      const stays = server.exec(name, { kind: 'exec', command: 'echo stays', taskId: 'smoke-task-stays' });
+      await server.exec(name, { kind: 'task_end', taskId: 'smoke-task-gone' });
+      const text = await app.sees('dialog', 'echo stays');
+      assert.ok(!text.includes('echo gone'), text);
+      assert.equal((await gone).rejected, 'expired');
+      await app.esc('echo stays');
+      assert.notEqual((await stays).exitCode, 0);
+      await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
+    });
+
     await step('새로 뜬 확인은 다른 데 치던 손이 거부하지 않는다', async () => {
       // 그려진 그 순간에 Esc 와 거부 단추를 누른다. 러너가 멈칫해 0.5초를 넘겨 봤으면('late') 새 확인으로 다시 한다.
       const press = [

@@ -26,6 +26,8 @@ pub enum HostMsg {
     Event(Event),
     /// 사용자가 허용한 명령이 만료·취소로 실행되지 않았다.
     ExecAbandoned,
+    /// 묻던 요청이 사라졌다(작업이 끝났거나 연결이 끊겼다) — 이 번호의 확인을 거둔다.
+    ConfirmWithdrawn(u64),
     /// 정리·잠금 해제까지 끝났다. 언제나 마지막이다.
     Exited(i32),
 }
@@ -122,9 +124,10 @@ fn start_with(
             s(m);
         }
     });
-    let told = Arc::clone(&send);
+    let (told, withdrawn) = (Arc::clone(&send), Arc::clone(&send));
     let emit = Emit::new(move |e| send(HostMsg::Event(e)))
-        .with_exec_abandoned(move || told(HostMsg::ExecAbandoned));
+        .with_exec_abandoned(move || told(HostMsg::ExecAbandoned))
+        .with_confirm_withdrawn(move |id| withdrawn(HostMsg::ConfirmWithdrawn(id)));
     let serve_args = ServeArgs {
         server: args.server,
         home: args.home,

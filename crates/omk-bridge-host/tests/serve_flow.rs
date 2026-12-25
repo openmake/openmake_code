@@ -275,6 +275,75 @@ fn a_command_allowed_too_late_does_not_run_and_is_told() {
     assert_eq!(h.join(), 0);
 }
 
+/// 앱은 기다리는 쪽이 사라진 물음을 거둔다 — 끝난 작업의 것만, 연결이 끊기면 남은 것 모두. 서버는 사람의 답을 기다리지 않고 바로 응답을 받는다.
+#[test]
+fn a_question_nobody_waits_for_is_withdrawn() {
+    let server = Server::start();
+    let home = TmpDir::new();
+    let root = home.dir("gone-root");
+    let h = Running::start_withdrawing(&server.url(), &home.home());
+    h.send(Command::Auth(KEY.into()));
+    h.send(Command::Connect(root.clone()));
+    let on_root = |e: &Event, want: &str| matches!(e, Event::Status { folder: Some(f), code, .. } if *f == root && code == want);
+    h.wait("connected", |e| on_root(e, "connected"));
+    let dev = server.hellos()[0].frame["deviceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ask = |id: u64, task: &str| {
+        let run = server.exec_start(
+            &dev,
+            json!({"kind": "exec", "command": format!("echo x> gone{id}.txt"), "taskId": task}),
+        );
+        h.wait(
+            "confirm",
+            |e| matches!(e, Event::Confirm { id: i, .. } if *i == id),
+        );
+        run
+    };
+    let allow = |id: u64| {
+        h.send(Command::Confirm {
+            id,
+            answer: ConfirmAnswer::Yes,
+        });
+    };
+    let withdrawn = |want: &[u64]| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while h.withdrawn.lock().unwrap().len() < want.len() {
+            assert!(Instant::now() < end, "{want:?} 을 거두지 않았다");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*h.withdrawn.lock().unwrap(), want);
+    };
+    let ran = |id: u64| {
+        std::path::Path::new(&root)
+            .join(format!("gone{id}.txt"))
+            .exists()
+    };
+
+    let (ended, other) = (ask(1, "task-gone"), ask(2, "task-stays"));
+    server.exec(&dev, json!({"kind": "task_end", "taskId": "task-gone"}));
+    withdrawn(&[1]);
+    let r = server.result(&ended);
+    assert_eq!(
+        (&r["ok"], &r["rejected"]),
+        (&json!(false), &json!("expired"))
+    );
+    // 거둔 뒤에 온 답은 쓰이지 않고, 허용한 것이 아니라서 알리지도 않는다. 다른 작업의 물음은 그대로다.
+    allow(1);
+    allow(2);
+    assert_eq!(server.result(&other)["ok"], true);
+    // 같은 번호로 다시 시작한 작업은 새로 묻는다.
+    ask(3, "task-gone");
+    withdrawn(&[1]);
+    server.close(&dev, 1001, "restart");
+    withdrawn(&[1, 3]);
+    assert_eq!((ran(1), ran(2), ran(3)), (false, true, false));
+    assert_eq!(h.abandoned.load(Ordering::SeqCst), 0);
+    assert!(h.tx.send(Input::End));
+    assert_eq!(h.join(), 0);
+}
+
 /// 서버는 실행 중인 작업을 취소하면 `task_end` 를 바로 한 번, 정리가 끝난 뒤 또 한 번 보낸다. 확인 창이 떠 있어도 둘 다 바로 처리하고,
 /// 둘째는 되풀이로 표시한다. 같은 작업을 다시 시작해 끝내면 새 종료다.
 #[test]

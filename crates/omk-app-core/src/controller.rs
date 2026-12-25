@@ -515,6 +515,7 @@ impl<S: Shell> Controller<S> {
             Msg::NoticeClicked(id) => self.open_web(Open::Task(id)),
             Msg::Host(g, HostMsg::Event(e)) => self.model.event(g, e),
             Msg::Host(_, HostMsg::ExecAbandoned) => self.model.exec_abandoned(),
+            Msg::Host(g, HostMsg::ConfirmWithdrawn(id)) => self.model.confirm_withdrawn(g, id),
             Msg::Host(g, HostMsg::Exited(_)) => {
                 self.hosts.remove(&g);
                 self.model.host_exited(g, now);

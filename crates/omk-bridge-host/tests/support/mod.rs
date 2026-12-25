@@ -71,11 +71,22 @@ pub struct Running {
     events: Events,
     /// 허용한 명령을 실행하지 않았다는 알림 수.
     pub abandoned: Arc<AtomicUsize>,
+    /// 거둔 물음의 번호 — [`Running::start_withdrawing`] 으로 띄웠을 때만.
+    pub withdrawn: Arc<Mutex<Vec<u64>>>,
     join: Option<JoinHandle<i32>>,
 }
 
 impl Running {
     pub fn start(server: &str, home: &str) -> Running {
+        Running::launch(server, home, false)
+    }
+
+    /// 앱처럼 — 뜻이 없어진 물음을 거두는 쪽.
+    pub fn start_withdrawing(server: &str, home: &str) -> Running {
+        Running::launch(server, home, true)
+    }
+
+    fn launch(server: &str, home: &str, withdraws: bool) -> Running {
         let events: Events = Arc::default();
         let ev = Arc::clone(&events);
         let emit = Emit::new(move |e| {
@@ -88,6 +99,13 @@ impl Running {
         let emit = emit.with_exec_abandoned(move || {
             n.fetch_add(1, Ordering::SeqCst);
         });
+        let withdrawn: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let ids = Arc::clone(&withdrawn);
+        let emit = if withdraws {
+            emit.with_confirm_withdrawn(move |id| ids.lock().unwrap().push(id))
+        } else {
+            emit
+        };
         let (tx, rx) = channel();
         let args = ServeArgs {
             server: server.to_owned(),
@@ -102,6 +120,7 @@ impl Running {
             tx,
             events,
             abandoned,
+            withdrawn,
             join: Some(join),
         }
     }
