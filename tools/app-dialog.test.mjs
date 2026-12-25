@@ -7,23 +7,28 @@ import vm from 'node:vm';
 const read = (f) => fs.readFileSync(new URL(`../crates/omk-app/ui/${f}`, import.meta.url), 'utf8');
 
 class Element {
-  constructor(tag) { Object.assign(this, { tag, children: [], disabled: false }); }
+  constructor(tag) { Object.assign(this, { tag, children: [], disabled: false, on: {} }); }
   append(...c) { this.children.push(...c); }
   replaceChildren(...c) { this.children = c; }
-  addEventListener() {}
+  addEventListener(type, f) { this.on[type] = f; }
   focus() { this.focused = true; }
 }
 
-/** 창이 `view` 를 받아 단추를 연 뒤의 단추들. */
-async function buttons(view) {
+/** 창이 `view` 를 받아 단추를 연 뒤의 단추들, 키를 누르는 함수, Rust 로 보낸 답들. */
+async function dialog(view) {
   const byId = { content: new Element('main'), buttons: new Element('footer') };
-  const invoke = async (c) => ({ strings: { table: {}, lang: 'ko' }, dialog_current: view })[c];
+  const said = [];
+  const invoke = async (c, args) => {
+    if (c === 'dialog_answer') said.push([args.id, args.button]);
+    return { strings: { table: {}, lang: 'ko' }, dialog_current: view }[c];
+  };
   const timers = [];
+  const keys = [];
   vm.runInNewContext(`${read('common.js')}\n${read('dialog.js')}`, {
     window: { __TAURI__: { core: { invoke }, event: { listen: async () => {} } } },
     document: {
       documentElement: {}, querySelectorAll: () => [], getElementById: (id) => byId[id],
-      createElement: (tag) => new Element(tag), addEventListener() {},
+      createElement: (tag) => new Element(tag), addEventListener: (type, f) => { if (type === 'keydown') keys.push(f); },
     },
     setTimeout: (f) => timers.push(f), clearTimeout() {}, addEventListener() {},
   });
@@ -32,8 +37,11 @@ async function buttons(view) {
   assert.ok(byId.buttons.children.every((b) => b.disabled && !b.focused), '여는 시간 전에는 누를 수 없다');
   timers[0]();
   assert.ok(byId.buttons.children.every((b) => !b.disabled));
-  return byId.buttons.children;
+  const key = (name, repeat = false) => keys.forEach((f) => f({ key: name, repeat, preventDefault() {} }));
+  return { buttons: byId.buttons.children, key, said };
 }
+
+const buttons = async (view) => (await dialog(view)).buttons;
 
 const view = (labels, command = null) => ({
   id: 1, title: 't', body: 'b', command, armMs: 500, buttons: labels.map((label, i) => ({ id: String(i), label, arms: i === 0 && labels.length > 1 })),
@@ -48,4 +56,15 @@ test('고를 것이 있는 창은 어느 단추에도 초점을 두지 않는다
 
 test('단추가 하나인 안내는 그 단추에 초점을 둔다', async () => {
   assert.deepEqual((await buttons(view(['확인']))).map((b) => Boolean(b.focused)), [true]);
+});
+
+test('설정으로 이끄는 안내는 Esc 로 닫고 단추는 제 번호로 답한다', async () => {
+  const d = await dialog(view(['설정…', '확인']));
+  d.key('Escape', true); // 누른 채 있는 키는 답이 아니다
+  d.key('Enter');
+  assert.deepEqual(d.said, []);
+  d.key('Escape');
+  d.buttons[1].on.click();
+  d.buttons[0].on.click();
+  assert.deepEqual(d.said, [[1, 'close'], [1, '1'], [1, '0']]);
 });

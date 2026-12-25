@@ -506,9 +506,11 @@ impl Model {
         }
     }
 
-    /// 업데이트 받기가 끝났다 — 받는 중이라는 안내를 거둔다.
-    pub fn end_fetching(&mut self) {
-        if self.dialogs.end_fetching() {
+    /// 뜻이 없어진 안내·물음을 거둔다.
+    pub fn drop_messages(&mut self, gone: impl Fn(&Then) -> bool) {
+        let before = self.dialogs.front_id();
+        self.dialogs.drop_messages(gone);
+        if self.dialogs.front_id() != before {
             self.push(Effect::Dialog);
         }
     }
@@ -592,7 +594,7 @@ impl Model {
                 sandbox,
                 kind,
             } => {
-                let first = self.dialogs.is_empty();
+                let before = self.dialogs.front_id();
                 self.dialogs.push(Kind::Confirm(Confirm {
                     generation,
                     id,
@@ -603,7 +605,7 @@ impl Model {
                     sandbox,
                     kind,
                 }));
-                if first {
+                if self.dialogs.front_id() != before {
                     self.push(Effect::Dialog);
                 }
             }

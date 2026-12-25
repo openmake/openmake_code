@@ -40,6 +40,8 @@ struct World {
     check_wait: Option<std::sync::mpsc::Receiver<()>>,
     fetch_wait: Option<std::sync::mpsc::Receiver<()>>,
     fetch_fails: Option<Text>,
+    /// 확인·받기 일꾼이 도중에 죽는다.
+    update_panics: bool,
     /// 마지막으로 그린 메뉴.
     menu: Option<Menu>,
     place: Option<Place>,
@@ -192,6 +194,8 @@ impl Backend for FakeOs {
         if let Some(w) = wait {
             let _ = w.recv();
         }
+        let panics = self.0.lock().update_panics;
+        assert!(!panics, "시험 — 일꾼이 죽는다");
         let w = self.0.lock();
         match &w.check_fails {
             Some(t) => Err(t.clone()),
@@ -204,6 +208,8 @@ impl Backend for FakeOs {
         if let Some(w) = wait {
             let _ = w.recv();
         }
+        let panics = self.0.lock().update_panics;
+        assert!(!panics, "시험 — 일꾼이 죽는다");
         if let Some(t) = &self.0.lock().fetch_fails {
             return Err(t.clone());
         }
@@ -667,7 +673,7 @@ fn a_replacement_that_does_not_start_keeps_the_app() {
         a.fake.wait("host2 Connect(\"/w\")");
         assert!(a.fake.at("exit").is_none());
         let v = a.rt.block_on(a.handle.dialog()).unwrap();
-        assert_eq!(v.body, why);
+        assert_eq!((v.title.as_str(), v.body.as_str()), ("업데이트 실패", why));
     }
 }
 
@@ -684,6 +690,8 @@ fn a_place_that_cannot_be_replaced_is_told_without_a_download() {
     let v = a.rt.block_on(a.handle.dialog()).unwrap();
     assert_eq!(v.buttons.len(), 1);
     assert!(v.body.starts_with("이 위치에서는 앱을 교체할 수 없습니다"));
+    // 메뉴는 할 수 없는 설치를 약속하지 않는다.
+    assert_eq!(a.update_item(), "업데이트 확인…");
     assert!(!a.fake.all().iter().any(|l| l.starts_with("fetch")));
 }
 
@@ -809,6 +817,15 @@ fn no_answer_at_the_default_address_leads_to_the_settings() {
         );
         a.press(Button::Choice(0));
         a.fake.wait("settings");
+        // 둘째 단추와 Esc 는 닫기만 한다.
+        for close in [Button::Choice(1), Button::Close] {
+            a.handle.pick(Pick::CheckUpdates);
+            a.until("다시 실패", |a| a.front().is_some());
+            a.press(close);
+            assert_eq!(a.front(), None);
+        }
+        let opened = a.fake.all().iter().filter(|l| *l == "settings").count();
+        assert_eq!(opened, 1);
     }
     // 다른 까닭이거나 다른 서버면 까닭을 그대로 알린다.
     for (server, why) in [
@@ -834,17 +851,156 @@ fn a_new_server_is_asked_soon_and_the_old_answer_is_dropped() {
     a.fake.lock().check_wait = Some(wait);
     a.handle.pick(Pick::CheckUpdates);
     a.until("두 번째 확인", |a| a.checks("https://a:1") == 2);
-    a.save("https://b:2", "", false);
-    a.until("메뉴", |a| a.update_item() == "업데이트 확인…");
     a.fake.lock().update = Some(Choice::Latest);
-    go.send(()).unwrap();
-    // 사용자의 물음에는 새 서버의 답을 알린다.
+    a.save("https://b:2", "", false);
+    // 사용자의 물음에는 옛 서버를 기다리지 않고 새 서버의 답을 알린다.
     a.until("새 서버의 답", |a| a.front().is_some());
     assert_eq!(a.title(), "최신 버전");
-    assert!(a.checks("https://b:2") >= 1);
+    assert_eq!(a.checks("https://b:2"), 1);
+    a.press(Button::Close);
+    // 늦게 온 옛 서버의 새 판은 묻지도 메뉴에 남기지도 않는다.
+    a.fake.lock().update = Some(newer("0.9.0"));
+    go.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(a.front(), None);
+    assert_eq!(a.update_item(), "업데이트 확인…");
     // 묻는 중이 아니어도 바꾸면 곧 묻는다.
     a.save("https://c:3", "", false);
     a.fake.wait("check https://c:3");
+}
+
+#[test]
+fn a_new_server_takes_back_the_offer_and_the_download_of_the_old_one() {
+    // 묻는 창.
+    let a = App::up();
+    a.fake.lock().update = Some(newer("0.9.0"));
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("물음", |a| a.front().is_some());
+    a.save("https://b:2", "", false);
+    assert_eq!(a.front(), None);
+    a.until("메뉴", |a| a.update_item() == "업데이트 확인…");
+
+    // 받는 중. 다 받아도 설치하지 않고, 새 서버의 판은 다시 물어 받을 수 있다.
+    let (go, wait) = std::sync::mpsc::channel();
+    let a = App::up();
+    {
+        let mut w = a.fake.lock();
+        w.update = Some(newer("0.9.0"));
+        w.fetch_wait = Some(wait);
+    }
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("물음", |a| a.front().is_some());
+    a.press(Button::Choice(0));
+    a.until("받는 중", |a| a.update_item().ends_with("받는 중…"));
+    a.save("https://b:2", "", false);
+    assert_eq!(a.front(), None);
+    a.until("메뉴", |a| a.update_item() == "업데이트 확인…");
+    go.send(()).unwrap();
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("새 서버의 물음", |a| a.front().is_some());
+    assert_eq!(a.checks("https://b:2"), 1);
+    assert!(!a.fake.all().iter().any(|l| l.starts_with("install")));
+    a.press(Button::Choice(0));
+    a.fake.wait("fetch https://b:2 OpenMake-Code-0.9.0.dmg");
+    a.fake.wait("exit");
+}
+
+#[test]
+fn a_new_server_while_the_hosts_stop_keeps_the_app_running() {
+    let a = App::up();
+    {
+        let mut w = a.fake.lock();
+        w.update = Some(newer("0.9.0"));
+        w.stubborn = true;
+    }
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("물음", |a| a.front().is_some());
+    a.press(Button::Choice(0));
+    // 다 받아 호스트를 끄는 중이다.
+    a.fake.wait("host1 Quit");
+    a.save("https://b:2", "", false);
+    a.fake.lock().stubborn = false;
+    a.fake.emit(1, HostMsg::Exited(0));
+    a.until("새 호스트", |a| {
+        a.fake.all().iter().any(|l| l.contains(" https://b:2 "))
+    });
+    let log = a.fake.all();
+    assert!(!log.iter().any(|l| l.starts_with("install") || l == "exit"));
+}
+
+#[test]
+fn a_press_is_not_lost_to_a_check_that_is_due() {
+    // 때가 된 자동 확인이 바퀴마다 있다.
+    let a = App::with(&[], Some(KEY), Hooks::default(), Duration::ZERO, |w| {
+        w.update = Some(newer("0.9.0"));
+    });
+    a.handle.launch();
+    a.title();
+    a.press(Button::Choice(0));
+    a.fake.wait("fetch https://a:1 OpenMake-Code-0.9.0.dmg");
+}
+
+#[test]
+fn a_confirm_does_not_wait_behind_the_download_notice() {
+    let (go, wait) = std::sync::mpsc::channel();
+    let a = App::up();
+    {
+        let mut w = a.fake.lock();
+        w.update = Some(newer("0.9.0"));
+        w.fetch_wait = Some(wait);
+        w.fetch_fails = Some(Text::key("update.network"));
+    }
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("물음", |a| a.front().is_some());
+    a.press(Button::Choice(0));
+    let told = Some("새 버전 v0.9.0 을 받고 있습니다".to_owned());
+    a.until("받는 중", |a| a.front() == told);
+    // 안내를 눌러 닫지 않아도 확인이 바로 앞에 서고, 온 차례대로 묻는다.
+    let drawn = |a: &App| a.fake.all().iter().filter(|l| *l == "dialog true").count();
+    let before = drawn(&a);
+    for (id, cmd) in [(7, "one"), (8, "two")] {
+        let e = Event::confirm(id, cmd, Some("t"), "/w", "/w", true);
+        a.fake.emit(1, HostMsg::Event(e));
+    }
+    let command = |a: &App| {
+        let v = a.rt.block_on(a.handle.dialog());
+        v.and_then(|v| v.command).map(|c| c.text)
+    };
+    a.until("첫 확인", |a| command(a).as_deref() == Some("one"));
+    assert_eq!(drawn(&a), before + 1, "화면이 다시 그린다");
+    a.press(Button::Run);
+    a.fake.wait("host1 Confirm(7, Yes)");
+    assert_eq!(command(&a).as_deref(), Some("two"));
+    a.press(Button::Deny);
+    a.fake.wait("host1 Confirm(8, No)");
+    // 답하고 나면 안내가 다시 보이고, 다시 보인 때부터 0.5초는 누를 수 없다.
+    let v = a.rt.block_on(a.handle.dialog()).unwrap();
+    assert_eq!(Some(v.title), told);
+    assert!(!a.rt.block_on(a.handle.answer(v.id, Button::Choice(0))));
+    go.send(()).unwrap();
+    a.until("실패", |a| a.front() != told);
+}
+
+#[test]
+fn a_worker_that_dies_does_not_leave_the_update_busy() {
+    let a = App::up();
+    {
+        let mut w = a.fake.lock();
+        w.update = Some(newer("0.9.0"));
+        w.update_panics = true;
+    }
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("확인 실패", |a| a.front().is_some());
+    assert_eq!(a.title(), "업데이트 확인 실패");
+    a.press(Button::Close);
+    a.fake.lock().update_panics = false;
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("물음", |a| a.front().is_some());
+    a.fake.lock().update_panics = true;
+    a.press(Button::Choice(0));
+    let failed = Some("업데이트를 받지 못했습니다".to_owned());
+    a.until("받기 실패", |a| a.front() == failed);
+    assert_eq!(a.update_item(), "새 버전 v0.9.0 설치…");
 }
 
 #[test]
