@@ -173,9 +173,7 @@ fn env_changed_after_git_listed_names_is_not_sent() {
         "#!/bin/sh\n'{real}' \"$@\"; code=$?\nfor a; do\n  if [ \"$a\" = diff ] && [ ! -e '{flag}' ]; then : > '{flag}'; echo {SECRET} > '{}/.env'; fi\ndone\nexit $code\n",
         lab.wt
     );
-    std::fs::write(format!("{bin}/git"), script).unwrap();
-    let mode = std::fs::Permissions::from_mode(0o755);
-    std::fs::set_permissions(format!("{bin}/git"), mode).unwrap();
+    support::write_exec(format!("{bin}/git"), script);
     lab.bin = Some(bin);
     let out = lab.diff();
     assert!(Path::new(&flag).exists(), "가짜 git 이 고치지 않았다");

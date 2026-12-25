@@ -6,7 +6,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use omk_bridge_core::exec_path::resolve_exec_path;
@@ -95,8 +94,7 @@ impl Work {
     /// 가짜 mise — 표식을 만들고(실패해도 계속) 경로 한 줄을 낸다. 로그인 셸은 없는 파일로 둬 PATH 앞의 가짜만 찾게 한다.
     fn fake_mise_env(&self, mark: &str) -> Vec<(String, String)> {
         let p = self.join("fakebin/mise");
-        std::fs::write(&p, format!("#!/bin/sh\ntouch '{mark}'\necho /m/fake\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_exec(&p, format!("#!/bin/sh\ntouch '{mark}'\necho /m/fake\n"));
         let path = format!("{}:/usr/bin:/bin", self.join("fakebin"));
         env(&[
             ("HOME", &self.join("home")),
@@ -142,8 +140,7 @@ fn login_shell_gets_absolute_path_entries_only() {
     let w = Work::new();
     let (sh, mark) = (w.join("fakebin/login-sh"), w.join("login.path"));
     let script = format!("#!/bin/sh\nprintf %s \"$PATH\" > '{mark}'\nprintf %s \"$PATH\"\n");
-    std::fs::write(&sh, script).unwrap();
-    std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&sh, script);
     let env = env(&[
         ("HOME", &w.join("home")),
         ("PATH", ".:bin:/usr/bin:/bin"),
@@ -159,8 +156,7 @@ fn login_shell_gets_fallback_when_no_absolute_entry() {
     let w = Work::new();
     let (sh, mark) = (w.join("fakebin/login-sh"), w.join("login.path"));
     let script = format!("#!/bin/sh\nprintf %s \"$PATH\" > '{mark}'\nprintf %s \"$PATH\"\n");
-    std::fs::write(&sh, script).unwrap();
-    std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&sh, script);
     let env = env(&[("HOME", &w.join("home")), ("PATH", "."), ("SHELL", &sh)]);
     w.resolve(&env, &ToolSandbox::Missing);
     assert_eq!(std::fs::read_to_string(&mark).unwrap(), "/usr/bin:/bin");

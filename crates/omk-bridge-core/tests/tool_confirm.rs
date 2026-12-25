@@ -9,7 +9,6 @@
 mod support;
 
 use std::collections::VecDeque;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,8 +25,7 @@ type Log = Arc<Mutex<Vec<String>>>;
 
 fn script(path: &str, body: &str) {
     std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(path, format!("#!/bin/sh\n{body}\n"));
 }
 
 /// `write` 의 `contentB64`.

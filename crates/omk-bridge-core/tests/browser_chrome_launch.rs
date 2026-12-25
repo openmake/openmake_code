@@ -5,8 +5,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
-
 use omk_bridge_core::browser::cdp::CDP_DISCONNECTED_ERROR;
 use omk_bridge_core::browser::chrome::{
     self, CHROME_EXITED_ERROR, CHROME_NO_ANSWER_ERROR, CHROME_NOT_FOUND_ERROR,
@@ -24,8 +22,7 @@ fn env_with(chrome_override: Option<&str>) -> BrowserEnv {
 /// 실행 파일 — 본문 줄들을 `#!/bin/sh` 뒤에 둔다.
 fn fake_bin(tmp: &TmpDir, body: &[&str]) -> String {
     let bin = tmp.join("fake-chrome");
-    std::fs::write(&bin, format!("#!/bin/sh\n{}\n", body.join("\n"))).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&bin, format!("#!/bin/sh\n{}\n", body.join("\n")));
     bin
 }
 

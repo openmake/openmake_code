@@ -7,7 +7,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
@@ -62,8 +61,7 @@ fn status_failure_keeps_worktree() {
         tmp.join("status.calls"),
         real_git()
     );
-    std::fs::write(&fake, script).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&fake, script);
     let fakebin = tmp.join("fakebin");
     let env: Vec<(String, String)> = runner_env(&tmp)
         .into_iter()
