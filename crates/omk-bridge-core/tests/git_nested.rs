@@ -6,7 +6,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
@@ -209,8 +208,7 @@ fn nested_repo_planted_config_does_not_escape() {
     text.push_str(&cfg);
     std::fs::write(format!("{repo}/.git/config"), text).unwrap();
     let hook = format!("{repo}/.git/hooks/post-checkout");
-    std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", m("hook"))).unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&hook, format!("#!/bin/sh\ntouch {}\n", m("hook")));
     lifecycle(&core(&w, &w.join("ws")), "proj", &repo);
     w.outside_is_empty();
 }

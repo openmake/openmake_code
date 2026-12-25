@@ -7,7 +7,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
@@ -39,8 +38,7 @@ fn setup_with(tmp: &TmpDir, path: impl Fn(&str) -> Option<String>) -> BridgeCore
         tmp.join("out/fake.ran")
     );
     for f in ["root/git", "root/bin/git"] {
-        std::fs::write(tmp.join(f), &script).unwrap();
-        std::fs::set_permissions(tmp.join(f), std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_exec(tmp.join(f), &script);
     }
     let env: Vec<(String, String)> = runner_env(tmp)
         .into_iter()

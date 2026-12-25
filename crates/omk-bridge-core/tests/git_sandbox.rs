@@ -246,8 +246,7 @@ fn planted_fsmonitor_filters_hook_do_not_escape() {
         ),
     );
     let hook = format!("{repo}/.git/hooks/post-checkout");
-    std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", m("hook"))).unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&hook, format!("#!/bin/sh\ntouch {}\n", m("hook")));
     let c = core(&w, &repo);
     assert_eq!(wt(&c, "add")["ok"], true);
     std::fs::write(format!("{repo}/{WT}/a.txt"), "changed\n").unwrap();
@@ -480,8 +479,7 @@ fn unspawnable_git_is_refused_with_its_name() {
         .unwrap();
     let real = String::from_utf8(real.stdout).unwrap();
     let shim = format!("{bin}/git");
-    std::fs::write(&shim, format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.trim())).unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&shim, format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.trim()));
     let home = w.join("home");
     let host = ExecHost {
         confirm: Box::new(|_| Box::pin(async { ConfirmAnswer::No })),

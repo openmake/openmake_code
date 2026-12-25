@@ -256,16 +256,13 @@ fn confirm_panic_is_refusal() {
 /// PATH 캐시 — 동시에 온 exec 2개에 로그인 셸 탐지는 1번, prepare 뒤에는 다시 계산.
 #[test]
 fn path_cache_probes_once_and_resets_on_prepare() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = TmpDir::new();
     let shell = tmp.join("loginshell");
     let count = tmp.join("probes");
-    std::fs::write(
+    support::write_exec(
         &shell,
         format!("#!/bin/sh\necho x >> '{count}'\nsleep 0.2\nprintf /usr/bin:/bin\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut h = host(&tmp, answer(ConfirmAnswer::Yes));
     h.env.retain(|(k, _)| k != "SHELL");
     h.env.push(("SHELL".to_owned(), shell));
@@ -366,16 +363,13 @@ const SECRETS: [(&str, &str); 3] = [
 
 /// 자기 환경을 `<tmp>/<name>.env` 에 남기고 stdout 을 찍은 뒤 code 로 끝나는 가짜 실행 파일.
 fn fake(tmp: &TmpDir, name: &str, stdout: &str, code: i32) {
-    use std::os::unix::fs::PermissionsExt;
     let p = tmp.join(&format!("bin/{name}"));
     std::fs::create_dir_all(tmp.join("bin")).unwrap();
     let env_file = tmp.join(&format!("{name}.env"));
-    std::fs::write(
+    support::write_exec(
         &p,
         format!("#!/bin/sh\n/usr/bin/env > '{env_file}'\nprintf '%s' '{stdout}'\nexit {code}\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 }
 
 fn env_of(path: &str) -> Vec<(String, String)> {
@@ -433,7 +427,6 @@ fn init_repo(repo: &str) {
 
 /// 실제 git 앞에 끼우는 가짜 git — `body` 를 먼저 돌리고 실제 git 으로 넘어간다.
 fn wrap_git(tmp: &TmpDir, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let real = std::process::Command::new("sh")
         .args(["-c", "command -v git"])
         .output()
@@ -441,8 +434,7 @@ fn wrap_git(tmp: &TmpDir, body: &str) {
     let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
     std::fs::create_dir_all(tmp.join("bin")).unwrap();
     let p = tmp.join("bin/git");
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\nexec '{real}' \"$@\"\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&p, format!("#!/bin/sh\n{body}\nexec '{real}' \"$@\"\n"));
 }
 
 /// worktree 의 git 자식 — 허용 목록 환경만(fixed-command-env.test.ts "worktree git").
@@ -488,17 +480,14 @@ fn sandbox_git_probe_child_gets_no_secrets() {
 /// worktree add 는 사용자 레포의 post-checkout 훅을 돌리지 않는다(core.hooksPath=/dev/null — 설계 2026-11-14 D-2).
 #[test]
 fn post_checkout_hook_does_not_run() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = TmpDir::new();
     let repo = tmp.join("repo");
     init_repo(&repo);
     let hook = format!("{repo}/.git/hooks/post-checkout");
-    std::fs::write(
+    support::write_exec(
         &hook,
         format!("#!/bin/sh\n/usr/bin/env > '{}'\n", tmp.join("hook.env")),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut h = secret_host(&tmp, answer(ConfirmAnswer::No));
     h.env.retain(|(k, _)| k != "PATH");
     h.env
@@ -649,12 +638,10 @@ fn worktree_git_timeout_after_exit_zero_is_success() {
 /// ['-c','sleep 3 >&1 & echo fg'],{timeout:400})` 는 `ETIMEDOUT` 을 던진다). git 탐지 시간 제한 5초를 그대로 기다린다.
 #[test]
 fn git_probe_timeout_after_exit_zero_is_failure() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = TmpDir::new();
     std::fs::create_dir_all(tmp.join("bin")).unwrap();
     let p = tmp.join("bin/git");
-    std::fs::write(&p, "#!/bin/sh\nsleep 8 &\necho /some/repo/.git\n").unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&p, "#!/bin/sh\nsleep 8 &\necho /some/repo/.git\n");
     let h = secret_host(&tmp, answer(ConfirmAnswer::No));
     let got = runtime().block_on(omk_bridge_core::git_trust::detect_git(
         &tmp.path,

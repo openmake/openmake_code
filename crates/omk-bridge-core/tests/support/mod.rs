@@ -61,6 +61,19 @@ pub fn fill_tmp(v: &Value, tmp: &str) -> Value {
     }
 }
 
+/// 곧 띄울 실행 파일을 쓴다(0755). 딴 프로세스에게 쓰게 한다 — 이 프로세스가 쓰기용으로 열면, 그 순간 옆 시험이 띄운 자식이 exec 할 때까지
+/// 그 fd 를 쥐고 있어 다 쓴 뒤에도 Linux 가 실행을 거절한다(ETXTBSY). 글은 인자로 넘긴다 — 파이프도 옆의 자식이 물려받을 수 있다.
+#[cfg(unix)]
+pub fn write_exec(path: impl AsRef<Path>, text: impl AsRef<str>) {
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path.as_ref())
+        .arg(text.as_ref())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{}: {status}", path.as_ref().display());
+}
+
 fn mkparent(p: &str) {
     if let Some(parent) = Path::new(p).parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -138,7 +151,6 @@ fn fake_tool(_tmp: &TmpDir, s: &Value) {
 
 #[cfg(unix)]
 fn fake_tool(tmp: &TmpDir, s: &Value) {
-    use std::os::unix::fs::PermissionsExt;
     let t = &tmp.path;
     let record = s["record"].as_str().unwrap();
     std::fs::create_dir_all(tmp.join("tools")).unwrap();
@@ -162,8 +174,7 @@ fn fake_tool(tmp: &TmpDir, s: &Value) {
     .join("\n");
     let p = tmp.join(s["fakeTool"].as_str().unwrap());
     mkparent(&p);
-    std::fs::write(&p, script).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec(&p, script);
 }
 
 /// 가짜 도구가 남긴 기록 하나.
@@ -381,7 +392,6 @@ pub fn fake_bin(_tmp: &TmpDir, dir: &str, name: &str, _stdout: &str, _code: i64)
 
 #[cfg(unix)]
 pub fn fake_bin(tmp: &TmpDir, dir: &str, name: &str, stdout: &str, code: i64) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let p = tmp.join(&format!("{dir}/{name}"));
     mkparent(&p);
     std::fs::write(tmp.join(&format!("{name}.out")), stdout).unwrap();
@@ -389,8 +399,7 @@ pub fn fake_bin(tmp: &TmpDir, dir: &str, name: &str, stdout: &str, code: i64) ->
     let script = format!(
         "#!/bin/sh\n/usr/bin/env > \"{t}/{name}.env\"\npwd -P > \"{t}/{name}.cwd\"\n/bin/cat \"{t}/{name}.out\"\nexit {code}\n"
     );
-    std::fs::write(&p, script).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec(&p, script);
     p
 }
 
