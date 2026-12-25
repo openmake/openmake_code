@@ -1,5 +1,6 @@
-//! 인자 해석 — Node 판 `main()` 의 갈래를 옮긴다. 다른 것은 하나다: 목표의 첫 낱말이 옵션처럼 생겼으면 작업을 만들지 않고 오류로 끝낸다. 잘못 친
-//! 옵션 하나가 서버의 작업이 되어 돌지 않게 한다. 그 뒤의 모르는 옵션은 Node 판처럼 목표 글의 일부다.
+//! 인자 해석 — Node 판 `main()` 의 갈래를 옮긴다. 다른 것은 모르는 옵션이다: 목표의 첫 낱말이 옵션처럼 생겼거나 명령 뒤에 모르는 옵션이 있으면
+//! 오류로 끝내고 서버에 닿지 않는다. 잘못 친 옵션이 작업이 되어 돌거나(`--versoin`), 말없이 무시되어 빼려던 것이 공개되지(`share t --no-dif`)
+//! 않게 한다. 목표 글 뒤의 모르는 옵션은 Node 판처럼 목표 글의 일부다.
 
 use omk_bridge_conn::js_string;
 
@@ -40,6 +41,19 @@ pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"
 const SHOW_USAGE: &str = "사용법: openmake-code show <taskId> [--steps] [--diff]";
 const SHARE_USAGE: &str = "사용법: openmake-code share <taskId> [--link] [--no-steps] [--no-diff] [--no-artifacts] [--preview] [--republish] [--open] [--off] [--yes]";
 const RESUME_USAGE: &str = "사용법: openmake-code resume <taskId> [--dir .] [--yes]";
+
+const SHARE_OPTIONS: &[&str] = &[
+    "--link",
+    "--no-steps",
+    "--no-diff",
+    "--no-artifacts",
+    "--preview",
+    "--republish",
+    "--open",
+    "--off",
+    "--yes",
+    "-y",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -83,8 +97,12 @@ pub(crate) enum Command {
     /// 도움말 글을 stdout 으로 내고 0. 서버도 설정도 보지 않는다.
     Help(&'static str),
     Version,
-    /// 옵션처럼 생긴 모르는 첫 낱말 — stderr 로 내고 1. 서버에 닿지 않는다.
-    Unknown(String),
+    /// 모르는 옵션 — stderr 로 내고 1. 서버에 닿지 않는다.
+    Unknown {
+        word: String,
+        /// 옵션 목록을 내는 명령(`openmake-code` 뒤의 글).
+        help: &'static str,
+    },
     /// 필수 인자가 빠졌다 — 사용법을 stderr 로 내고 1.
     Usage(&'static str),
     /// 나머지는 모두 목표 실행이다.
@@ -104,6 +122,47 @@ fn asks_help(a: &str) -> bool {
 fn like_option(a: &str) -> bool {
     let short = |r: &str| r.starts_with(|c: char| c == '-' || c.is_ascii_alphabetic());
     a.strip_prefix('-').is_some_and(short) && !a.contains(char::is_whitespace)
+}
+
+/// 글을 받지 않는 명령 뒤의 모르는 옵션. 여기서 `-` 로 시작하는 낱말은 모두 잘못 친 것이다 — 한 낱말로 묶여 온 옵션 여럿(zsh 의 `$OPTS`)도,
+/// 문서에서 옮기다 `--` 가 `—` 로 바뀐 것도. `--dir` 의 값은 보지 않는다.
+fn stray<'a>(rest: &'a [String], known: &[&str]) -> Option<&'a str> {
+    let mut it = rest.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        if !known.contains(&a) {
+            if a.starts_with(['-', '–', '—', '―', '−']) {
+                return Some(a);
+            }
+        } else if a == "--dir" {
+            it.next();
+        }
+    }
+    None
+}
+
+/// `agent rsi` 뒤의 인자.
+fn parse_rsi(argv: &[String]) -> Command {
+    let mut dir = ".".to_owned();
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match (a.as_str(), it.as_slice().first()) {
+            ("--dir", Some(v)) => {
+                dir.clone_from(v);
+                it.next();
+            }
+            (a, _) if asks_help(a) => return Command::Help(AGENT_USAGE),
+            (a, _) if a != "--dir" && like_option(a) => return unknown(a, "agent --help"),
+            _ => return Command::Usage(AGENT_USAGE),
+        }
+    }
+    Command::AgentRsi { dir }
+}
+
+fn unknown(word: &str, help: &'static str) -> Command {
+    Command::Unknown {
+        word: word.to_owned(),
+        help,
+    }
 }
 
 /// `agent sessions` 뒤의 인자 — 모르는 낱말은 질문으로 보지 않고 사용법을 낸다.
@@ -134,14 +193,9 @@ fn parse_agent(argv: &[String]) -> Command {
     if argv.first().is_some_and(|a| a == "sessions") {
         return parse_sessions(&argv[1..]);
     }
-    // 뒤에 다른 말이 붙으면 질문이다.
-    match argv {
-        [a] if a == "rsi" => return Command::AgentRsi { dir: ".".into() },
-        [a, d, dir] if a == "rsi" && d == "--dir" => {
-            return Command::AgentRsi { dir: dir.clone() };
-        }
-        [a, h] if a == "rsi" && asks_help(h) => return Command::Help(AGENT_USAGE),
-        _ => {}
+    // 뒤에 다른 말이 붙으면 질문이다. 옵션이 붙으면 명령이다 — 잘못 친 옵션을 모델에 보내지 않는다.
+    if argv.first().is_some_and(|a| a == "rsi") && argv.get(1).is_none_or(|a| like_option(a)) {
+        return parse_rsi(&argv[1..]);
     }
     let (mut words, mut dir, mut opts) = (Vec::new(), ".".to_owned(), AgentArgs::default());
     let mut it = argv.iter();
@@ -175,7 +229,7 @@ fn parse_agent(argv: &[String]) -> Command {
             "--continue" | "--resume" => return Command::Usage(AGENT_USAGE),
             // 질문으로 여겨 모델에 보내지 않는다.
             w if words.is_empty() && asks_help(w) => return Command::Help(AGENT_USAGE),
-            w if words.is_empty() && like_option(w) => return Command::Unknown(w.to_owned()),
+            w if words.is_empty() && like_option(w) => return unknown(w, "agent --help"),
             w => words.push(w),
         }
     }
@@ -212,6 +266,23 @@ pub(crate) fn parse(argv: &[String]) -> Command {
     };
     if let Some(text) = help.filter(|_| argv.iter().any(|a| asks_help(a))) {
         return Command::Help(text);
+    }
+    let rest = argv.get(1..).unwrap_or_default();
+    let (word, see) = match argv.first().map(String::as_str) {
+        Some("login" | "status") => (stray(rest, &[]), "help"),
+        Some("tasks") => (stray(rest, &["--all", "--dir"]), "help"),
+        Some("show") => (stray(rest, &["--steps", "--diff"]), "show --help"),
+        Some("share") => (stray(rest, SHARE_OPTIONS), "share --help"),
+        Some("resume") => (stray(rest, &["--dir", "--yes", "-y"]), "resume --help"),
+        // 폴더 이름이 오는 자리다 — 옵션으로 볼 수밖에 없는 것만 거절한다. 그런 이름의 폴더는 `./--이름` 으로 준다.
+        Some("connect") => (
+            rest.iter().map(String::as_str).find(|a| like_option(a)),
+            "help",
+        ),
+        _ => (None, "help"),
+    };
+    if let Some(word) = word {
+        return unknown(word, see);
     }
     match argv.first().map(String::as_str) {
         None | Some("" | "help") => Command::Help(HELP),
@@ -269,7 +340,7 @@ pub(crate) fn parse(argv: &[String]) -> Command {
             match words.first() {
                 Some(w) if asks_help(w) => return Command::Help(HELP),
                 Some(&("--version" | "-V")) => return Command::Version,
-                Some(w) if like_option(w) => return Command::Unknown((*w).to_owned()),
+                Some(w) if like_option(w) => return unknown(w, "help"),
                 _ => {}
             }
             Command::Goal {
@@ -286,7 +357,7 @@ pub(crate) fn parse(argv: &[String]) -> Command {
 mod tests {
     use super::{
         AGENT_USAGE, AgentArgs, Command, HELP, RESUME_USAGE, SHARE_USAGE, SHOW_USAGE,
-        SessionsCommand, Start, parse,
+        SessionsCommand, Start, parse, unknown,
     };
 
     fn p(a: &[&str]) -> Command {
@@ -495,7 +566,12 @@ mod tests {
             (&["agent", "--version"], "--version"),
             (&["agent", "--plan", "-x", "가"], "-x"),
         ] {
-            assert_eq!(p(a), Command::Unknown(word.into()), "{a:?}");
+            let see = if a[0] == "agent" {
+                "agent --help"
+            } else {
+                "help"
+            };
+            assert_eq!(p(a), unknown(word, see), "{a:?}");
         }
         // 할 일로 볼 수 있는 글은 그대로 할 일이다.
         for text in [
@@ -512,11 +588,106 @@ mod tests {
         }
     }
 
+    /// 말없이 무시하면 빼려던 것이 공개되고(`share --no-dif`) 다른 폴더를 본다(`tasks --dir=w`).
+    #[test]
+    fn an_unknown_option_after_a_command_is_refused() {
+        for (a, word, see) in [
+            (&["share", "t", "--no-dif"][..], "--no-dif", "share --help"),
+            (&["share", "t", "--yes", "-x"], "-x", "share --help"),
+            // 옵션 자리의 모르는 것이 작업 id 가 없다는 말보다 먼저다.
+            (&["share", "--no-dif", "t"], "--no-dif", "share --help"),
+            (&["share", "-x"], "-x", "share --help"),
+            (
+                &["share", "t", "--no-diff --no-steps"],
+                "--no-diff --no-steps",
+                "share --help",
+            ),
+            (&["share", "t", "—no-diff"], "—no-diff", "share --help"),
+            (&["show", "t", "--step"], "--step", "show --help"),
+            (&["show", "t", "--dir", "w"], "--dir", "show --help"),
+            (&["resume", "t", "--ye"], "--ye", "resume --help"),
+            (
+                &["resume", "t", "--dir", "w", "--link"],
+                "--link",
+                "resume --help",
+            ),
+            (&["tasks", "--dir=w"], "--dir=w", "help"),
+            (&["tasks", "--dir", "w", "--al"], "--al", "help"),
+            (&["login", "--url"], "--url", "help"),
+            (&["status", "--all"], "--all", "help"),
+            (&["connect", "a", "--dir"], "--dir", "help"),
+            (&["connect", "-y"], "-y", "help"),
+            (&["agent", "rsi", "--versoin"], "--versoin", "agent --help"),
+            (
+                &["agent", "rsi", "--dir", "w", "--plan"],
+                "--plan",
+                "agent --help",
+            ),
+        ] {
+            assert_eq!(p(a), unknown(word, see), "{a:?}");
+        }
+        for a in [
+            &["agent", "rsi", "--dir"][..],
+            &["agent", "rsi", "--dir", "w", "가"],
+        ] {
+            assert_eq!(p(a), Command::Usage(AGENT_USAGE), "{a:?}");
+        }
+        // 도움말을 찾으면 도움말이다.
+        assert_eq!(
+            p(&["share", "t", "--no-dif", "-h"]),
+            Command::Help(SHARE_USAGE)
+        );
+    }
+
+    /// 사용법에 적은 옵션은 모두 받는다 — 목록 한쪽만 고치면 여기서 안다.
+    #[test]
+    fn every_documented_option_is_known() {
+        let mut seen = 0;
+        for line in HELP.lines().chain([SHOW_USAGE, SHARE_USAGE, RESUME_USAGE]) {
+            let Some((_, rest)) = line.split_once("openmake-code ") else {
+                continue;
+            };
+            let cmd = rest.split(' ').next().unwrap_or_default();
+            if !["show", "share", "resume", "tasks"].contains(&cmd) {
+                continue;
+            }
+            for opt in rest.split('[').skip(1).filter_map(|o| o.split(']').next()) {
+                let mut argv = vec![cmd, "t"];
+                argv.extend(opt.split(' '));
+                let got = p(&argv);
+                assert!(!matches!(got, Command::Unknown { .. }), "{argv:?}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 12, "{seen}");
+        for cmd in ["share", "resume"] {
+            assert!(!matches!(p(&[cmd, "t", "-y"]), Command::Unknown { .. }));
+        }
+    }
+
     #[test]
     fn connect_takes_every_word_as_a_folder() {
+        for dirs in [&["a", "b"][..], &["- 폴더"], &["./--이름"], &["—"]] {
+            let want = dirs.iter().map(|d| (*d).to_owned()).collect();
+            assert_eq!(p(&[&["connect"], dirs].concat()), Command::Connect(want));
+        }
+    }
+
+    /// `--dir` 의 값은 옵션처럼 생겨도 폴더다(Node 판과 같다).
+    #[test]
+    fn the_value_of_dir_is_not_an_option() {
         assert_eq!(
-            p(&["connect", "a", "--dir"]),
-            Command::Connect(vec!["a".into(), "--dir".into()])
+            p(&["resume", "t", "--dir", "-w"]),
+            Command::Resume {
+                task: "t".into(),
+                dir: "-w".into(),
+                yes: false
+            }
+        );
+        let dir = "—w".to_owned();
+        assert_eq!(
+            p(&["tasks", "--dir", "—w", "--all"]),
+            Command::Tasks { all: true, dir }
         );
     }
 }
