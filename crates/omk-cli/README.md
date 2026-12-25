@@ -31,8 +31,11 @@ npm rm -g @openmake/cli      # npm link 로 깐 경우. alias 로 쓰고 있었�
 | `help`·`--help`·`-h`·인자 없음 | 도움말. 명령 뒤의 `--help` 도 실행하지 않고 도움말을 낸다 | 0 |
 | `--version`·`-V` | 버전 | 0 |
 
-오류는 표준 오류에 내고 1 로 끝난다. 목표의 첫 낱말이 `--무엇`·`-v` 처럼 옵션으로 보이면 작업을 만들지 않고 오류로 끝난다(`agent` 도 같다). 그런 글로 시작하는 목표는 통째로 따옴표에
-넣는다. 목표 뒤에 붙은 모르는 옵션은 목표 글의 일부다.
+오류는 표준 오류에 내고 1 로 끝난다.
+
+**모르는 옵션은 오류다.** 명령 뒤에 그 명령이 받지 않는 옵션이나 낱말이 있으면 아무것도 하지 않고 끝난다 — `share <taskId> --no-dif` 나 `share <taskId> no-diff` 가 diff 까지
+공개하지 않는다. 값이 없는 `--dir` 도 오류다. `connect` 에 `--이름` 꼴의 폴더를 줄 때는 `./--이름` 이나 `-- --이름` 으로 적는다. 목표의 첫 낱말이 `--무엇`·`-v` 처럼 옵션으로 보여도 작업을 만들지 않고 오류로 끝난다(`agent` 도 같다). 그런 글로 시작하는 목표는 통째로 따옴표에
+넣거나 `--` 뒤에 적는다. 목표 뒤에서는 아는 옵션을 잘못 친 것(`--dir=w`, `--ye`)만 오류이고 그 밖의 모르는 옵션은 목표 글의 일부다. `--` 뒤는 모두 글이다.
 
 서버 주소가 `http://` 이고 이 PC(`localhost`·`127.0.0.1`·`[::1]`)가 아니면 로그인·조회·연결을 모두 거절한다(API key 가 그대로 드러난다). 믿을 수 있는
 망이면 명령마다 `--insecure-http` 를 붙이거나 `OMK_INSECURE_HTTP=1` 을 켠다.
@@ -328,13 +331,15 @@ openmake-code agent rsi [--dir .]            # 무엇이 켜졌는지, 쌓은 �
 | 요청 시간 상한 | 300초(undici) | 60초 | |
 | `mcp_elicit` 항목 순서 | 서버가 준 순서 | 이름순 | `omk-api` 의 인자 표가 이름순이다 |
 | 첫 낱말이 `agent` | 목표 글의 일부 | 실험 명령 | 그런 목표는 따옴표로 묶는다(`"agent 고치기"`) |
+| 모르는 옵션·남는 낱말 | 목표의 첫 낱말이면 작업을 만들고, 명령 뒤에서는 무시한다 | 오류 1, 서버에 닿지 않는다 | 잘못 친 옵션으로 작업이 돌거나 빼려던 것이 공개되지 않게 |
 | 끝낼 때 남은 Chrome | 잠금을 그 pid 에 넘긴다 | Chrome 이 끝난 뒤 잠금을 놓는다 | 코어가 끝을 기다린다 |
 
 ## Node 판과 대조
 
-Node 판의 빌드 결과를 주면 같은 시험을 Node 판에 돌린다. 기대값은 여섯만 빼고 같다 — 재전송 시험
-(`creation_is_resent_with_the_same_key`)과 제어 문자 시험 셋(`terminal_*` 둘, `share_preview_cannot_hide_what_is_published`)은 Node 판에
-없는 동작이라 건너뛰고, Ctrl+C 시험 둘은 끝나는 방식이 판마다 다르다.
+Node 판의 빌드 결과를 주면 같은 시험을 Node 판에 돌린다. 기대값은 여덟만 빼고 같다 — 재전송 시험
+(`creation_is_resent_with_the_same_key`), 모르는 옵션 시험(`a_mistyped_option_never_reaches_the_server`), 제어 문자 시험
+셋(`terminal_*` 둘, `share_preview_cannot_hide_what_is_published`), 버려진 명령을 알리는 시험
+(`an_allowed_command_that_is_abandoned_says_so_before_the_next_question`)은 Node 판에 없는 동작이라 건너뛰고, Ctrl+C 시험 둘은 끝나는 방식이 판마다 다르다.
 
 ```bash
 cargo test --locked -p omk-cli

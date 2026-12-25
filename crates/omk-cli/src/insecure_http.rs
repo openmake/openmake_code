@@ -5,14 +5,22 @@
 
 use omk_bridge_conn::endpoints::{PLAIN_REMOTE_REFUSED_ERROR, is_plain_remote_bridge};
 
+use crate::args::split_end;
+
 const FLAG: &str = "--insecure-http";
 const ENV: &str = "OMK_INSECURE_HTTP";
 
 /// 옵션을 떼고 (나머지 인자, 허용하는가)를 돌려준다 — 명령마다 자리가 다른 인자(목표 글·폴더)에 섞이지 않게 맨 앞에서 뗀다.
-pub(crate) fn take_flag(args: Vec<String>) -> (Vec<String>, bool) {
-    let given = args.iter().any(|a| a == FLAG);
-    let allowed = given || std::env::var(ENV).is_ok_and(|v| v == "1");
-    (args.into_iter().filter(|a| a != FLAG).collect(), allowed)
+/// `--` 뒤의 것은 글이라 허용이 아니다.
+pub(crate) fn take_flag(mut args: Vec<String>) -> (Vec<String>, bool) {
+    let end = split_end(&args).0.len();
+    let given = args[..end].iter().any(|a| a == FLAG);
+    let mut at = 0;
+    args.retain(|a| {
+        at += 1;
+        at > end || a != FLAG
+    });
+    (args, given || std::env::var(ENV).is_ok_and(|v| v == "1"))
 }
 
 /// 이 주소로 API key 를 보내면 안 되는 이유 — 보내도 되면 `None`.

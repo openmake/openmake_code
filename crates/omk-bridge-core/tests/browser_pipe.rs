@@ -8,8 +8,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
-
 use omk_bridge_core::browser::host::BrowserEnv;
 use omk_bridge_core::browser::local_browser::LocalBrowser;
 use support::TmpDir;
@@ -27,8 +25,7 @@ for a in "$@"; do case "$a" in --user-data-dir=*) d="${a#--user-data-dir=}";; es
 printf '%s\n' "$@" > "$d/args.txt"
 printf '{"id":1,"result":{}}\000' >&4
 "#;
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_exec(&bin, script);
         let mut env = BrowserEnv::from_env(&|_| None, "darwin", "/work/home");
         env.chrome_override = Some(bin);
         let browser = LocalBrowser::for_profile(&profile, env);

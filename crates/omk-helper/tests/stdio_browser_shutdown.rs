@@ -7,7 +7,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -32,12 +31,14 @@ enum Trigger {
 fn fake_chrome(t: &TmpDir) -> (String, String) {
     let pids = t.join("chrome-pids");
     let script = t.join("fake-chrome");
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\necho $$ >> '{pids}'\nexec sleep 60\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // 딴 프로세스에게 쓰게 한다 — 이 프로세스가 열면 옆 시험이 띄운 자식이 그 fd 를 쥐어 Linux 가 실행을 거절할 수 있다(ETXTBSY).
+    let wrote = Command::new("/bin/sh")
+        .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(&script)
+        .arg(format!("#!/bin/sh\necho $$ >> '{pids}'\nexec sleep 60\n"))
+        .status()
+        .unwrap();
+    assert!(wrote.success());
     (script, pids)
 }
 

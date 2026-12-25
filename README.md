@@ -34,8 +34,11 @@ open "OpenMake-Code-$V-arm64.dmg"
 
 열린 창에서 `OpenMake Code` 를 응용 프로그램 폴더로 옮기고 실행한다. 창은 뜨지 않고 메뉴바에 아이콘이 생긴다.
 
-앱은 ad-hoc 서명이고 공증이 없다. 브라우저로 받으면 macOS 가 실행을 막으므로 위처럼 `curl` 로 받거나, 옮긴 뒤 한 번 돌린다:
-`xattr -dr com.apple.quarantine "/Applications/OpenMake Code.app"`.
+앱은 ad-hoc 서명이고 공증이 없다. 위처럼 `curl` 로 받으면 그냥 열리지만, 브라우저로 받으면 처음 열 때 macOS 가 "'OpenMake Code'을(를) 열지 않음" 이라며 막는다.
+기본 단추인 **휴지통으로 이동**을 누르면 앱이 지워진다 — **완료**를 누르고, 시스템 설정 → 개인정보 보호 및 보안에서 **그래도 열기**를 누른다.
+터미널에서 풀려면 옮긴 뒤 한 번 돌린다: `xattr -dr com.apple.quarantine "/Applications/OpenMake Code.app"`.
+
+쓰던 앱 위에 dmg 로 덮어 깔면 macOS 가 키체인 접근을 물을 수 있다 — 저장해 둔 API key 를 새 판이 읽으려는 것이다. 메뉴의 **업데이트 확인…** 으로 올리면 옛 판이 키를 넘겨준다.
 
 ### 앱 — Windows
 
