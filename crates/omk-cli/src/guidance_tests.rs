@@ -129,6 +129,19 @@ fn the_kill_switch_empties_what_is_kept_on_disk_too() {
     }
     // 다른 서버의 것은 쓰지 않는다.
     assert_eq!(Cache::load(&t.0, "another"), Cache::empty("another"));
+    // 같은 계정이라도 파일마다 다른 이름표를 적는다 — 어느 PC 에서나 같은 것은 남지 않는다.
+    let label = || {
+        let text = std::fs::read_to_string(t.0.join(super::FILE)).unwrap();
+        assert!(!text.contains("an-account"), "{text}");
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["account"].clone()
+    };
+    let first = label();
+    c.save(&t.0).unwrap();
+    assert_ne!(first, label());
+    // 이름표를 그대로 적던 앞 판의 것은 새로 받는다.
+    let old = serde_json::json!({"account": "an-account", "revision": "r", "synced_at": NOW});
+    std::fs::write(t.0.join(super::FILE), old.to_string()).unwrap();
+    assert_eq!(Cache::load(&t.0, "an-account"), Cache::empty("an-account"));
 
     let kill = Guidance {
         kill_switch: true,

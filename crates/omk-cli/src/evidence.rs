@@ -14,7 +14,7 @@ use time::{Duration, OffsetDateTime};
 use crate::config::{self, Config};
 use crate::private_file::{append_to, folder_ok, private_dir, read_text};
 use crate::sessions::{day, now, stamp};
-use crate::upload::{self, KEEP, Queue, Rest, Uploader};
+use crate::upload::{self, Queue, Rest, Uploader, outdated};
 use crate::{out, tty};
 
 const DIR_NAME: &str = "evidence";
@@ -119,32 +119,32 @@ fn send_dir(dir: &Path, mask: &Mask, cfg: &Config) -> PathBuf {
     dir.join(format!("{SEND_DIR}{}", mask.id("account", &cfg.account())))
 }
 
-/// 쓰지 않는 대기열을 버린다. `keep` 이 없으면(올리기를 껐다) 모두다 — 다시 켰을 때 끄기 전의 것이 올라가지 않는다. 앞 판의 것은 누구의 것인지
-/// 알 수 없고, 다른 계정의 것은 오래 그대로면 올릴 것이 남아 있지 않다.
-fn drop_queues(dir: &Path, keep: Option<&Path>) {
+/// 쓰지 않는 대기열을 버린다. 앞 판의 것은 누구의 것인지 알 수 없고, `keep` 이 아닌 것은 오래 그대로면 올릴 것이 남아 있지 않다. `off` 면
+/// (사용자가 올리기를 껐다) 오래되지 않은 것도다 — 다시 켰을 때 끄기 전의 것이 올라가지 않는다.
+fn drop_queues(dir: &Path, keep: Option<&Path>, off: bool) {
     if !folder_ok(dir).unwrap_or(false) {
         return;
     }
     // 안의 파일이 모두 오래됐다.
     let idle = |p: &Path| {
-        let files = fs::read_dir(p).into_iter().flatten().flatten();
-        let mut ages = files.map(|f| f.metadata().ok()?.modified().ok()?.elapsed().ok());
-        ages.all(|a| a.is_some_and(|a| a.as_secs() > KEEP.unsigned_abs()))
+        let mut files = fs::read_dir(p).into_iter().flatten().flatten();
+        files.all(|f| f.metadata().is_ok_and(|m| outdated(&m)))
     };
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let (p, name) = (e.path(), e.file_name());
         let name = name.to_string_lossy();
         let other = name.starts_with(SEND_DIR) && keep != Some(&p);
-        if name.starts_with(OLD_SEND_DIR) || other && (keep.is_none() || idle(&p)) {
+        if name.starts_with(OLD_SEND_DIR) || other && (off || idle(&p)) {
             // 지우지 못한 것은 다음에 다시 본다.
             let _ = fs::remove_dir_all(&p);
         }
     }
 }
 
-/// 올리지 않는다 — 모아 둔 것이 있으면 버린다. 아무것도 만들지 않는다.
-pub(crate) fn forget_queues(base: &Path) {
-    drop_queues(&base.join(DIR_NAME), None);
+/// 올리지 않는다 — 사용자가 껐으면(`off`) 모아 둔 것을 버린다. 설정을 읽지 않아 꺼진 것이면 사용자의 뜻을 모르므로 오래된 것만 버린다. 아무것도
+/// 만들지 않는다.
+pub(crate) fn forget_queues(base: &Path, off: bool) {
+    drop_queues(&base.join(DIR_NAME), None, off);
 }
 
 /// 이 작업 폴더의 기록을 연다. `base` 는 `~/.openmake`, `server` 는 올릴 곳(올리지 않으면 `None`)이다.
@@ -160,7 +160,7 @@ pub(crate) fn open(
     let upload = match server {
         Some(cfg) => {
             let queue = send_dir(&dir, &mask, cfg);
-            drop_queues(&dir, Some(&queue));
+            drop_queues(&dir, Some(&queue), false);
             let queue = Queue::new(queue);
             let client = cfg.client_with(upload::LIMITS)?;
             Some(Arc::new(Uploader::new(queue, client)))
@@ -209,7 +209,7 @@ mod tests {
 
     use omk_agent::Mask;
 
-    use super::{DAY_MAX, Store, TOTAL_MAX, days, drop_queues, send_dir, sink};
+    use super::{DAY_MAX, Store, TOTAL_MAX, days, drop_queues, forget_queues, send_dir, sink};
     use crate::config::Config;
     use crate::sessions::now;
 
@@ -327,7 +327,8 @@ mod tests {
         assert_ne!(mine, at("https://example.org", "omk_live_A"));
     }
 
-    /// 다른 계정의 것은 올릴 것이 남아 있을 동안만 둔다. 계정을 가리지 않던 앞 판의 것과, 올리기를 끈 뒤의 것은 바로 버린다.
+    /// 다른 계정의 것은 올릴 것이 남아 있을 동안만 둔다. 설정을 읽지 않아 꺼진 동안에도 그렇다. 계정을 가리지 않던 앞 판의 것과, 사용자가 올리기를 끈
+    /// 뒤의 것은 바로 버린다.
     #[test]
     fn queues_nobody_will_send_are_dropped() {
         let t = tmp("queues");
@@ -355,13 +356,15 @@ mod tests {
             all.sort();
             all
         };
-        drop_queues(&dir, Some(&dir.join("send-mine")));
+        drop_queues(&dir, Some(&dir.join("send-mine")), false);
         let kept = ["2026-01-01.jsonl", "key"];
         assert_eq!(names(), [&kept[..], &["send-mine", "send-other"]].concat());
-        drop_queues(&dir, None);
+        forget_queues(&t.0, false);
+        assert_eq!(names(), [&kept[..], &["send-other"]].concat());
+        forget_queues(&t.0, true);
         assert_eq!(names(), kept);
         // 없으면 만들지 않는다.
-        drop_queues(&t.0.join("none"), None);
+        forget_queues(&t.0.join("none"), true);
         assert!(!t.0.join("none").exists());
     }
 

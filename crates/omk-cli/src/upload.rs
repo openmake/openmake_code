@@ -7,12 +7,12 @@
 //! 서버는 이벤트를 시작한 때가 사용자가 고지를 본 때보다 앞이면 버린다. 그때를 이 PC 의 시계로 적으므로, 질문을 시작할 때마다 서버의 시각을 묻고 이
 //! PC 의 시계가 앞선 만큼 당겨서 모은다([`Ahead`]). 재지 못한 질문의 것은 모으지 않는다.
 //!
-//! 질문마다, 이벤트를 보내기 전에 지금 모으는지부터 묻는다. 서버가 모으지 않으면(기능이 꺼졌거나, 사용자가 수집을 껐거나 고지를 확인하지 않았다) 모아 둔 것을
-//! 버리고 하루 쉰다([`Rest`]). 받지 않을 것은 내보내지 않는다.
+//! 질문마다 지금 모으는지부터 묻고, 모은다고 답한 질문의 것만 파일에 적는다 — 답을 듣기 전에는 메모리에만 둔다. 그래야 수집을 꺼 둔 동안의 것이 다시
+//! 켠 뒤에 나가지 않는다. 서버가 모으지 않으면(기능이 꺼졌거나, 사용자가 수집을 껐거나 고지를 확인하지 않았다) 모아 둔 것을 버리고 하루 쉰다([`Rest`]).
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::Read;
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -31,7 +31,7 @@ use crate::private_file::{
 use crate::sessions::{stamp, unix_now};
 
 const QUEUE: &str = "queue.jsonl";
-/// 읽을 수 없게 된 대기열을 옮겨 두는 이름 — 하나만 남긴다.
+/// 읽을 수 없게 된 대기열을 옮겨 두는 이름 — 하나만, [`KEEP`] 까지 남긴다.
 const QUEUE_BAD: &str = "queue.jsonl.bad";
 const QUEUE_LOCK: &str = "queue.lock";
 const SEND_LOCK: &str = "send.lock";
@@ -39,7 +39,7 @@ const STATE: &str = "state.json";
 /// 대기열의 상한(bytes) — 넘으면 오래된 것부터 버린다.
 const QUEUE_MAX: u64 = 512 * 1024;
 /// 이보다 오래된 것은 올리지 않고 버린다(초).
-pub(crate) const KEEP: i64 = 7 * DAY;
+const KEEP: i64 = 7 * DAY;
 /// 서버가 하나도 받지 않은 뒤로 쉬는 시간(초).
 const REST: i64 = DAY;
 /// 한 번에 이어서 보내는 묶음의 수.
@@ -48,7 +48,7 @@ const BATCHES_MAX: usize = 10;
 const LATE_MAX: usize = 64 * 1024;
 const BUSY: &str = "다른 창이 쓰고 있습니다";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// 끝날 때 시계의 답을 기다리는 횟수([`PAUSE`] 마다).
+/// 끝날 때 서버의 답을 기다리는 횟수([`PAUSE`] 마다).
 const FINISH_TRIES: u32 = 100;
 
 pub(crate) const LIMITS: RequestLimits = RequestLimits {
@@ -86,6 +86,12 @@ fn lock(p: &Path) -> Result<Option<Lock>, String> {
     }
 }
 
+/// 마지막으로 쓴 지 [`KEEP`] 이 지났는가.
+pub(crate) fn outdated(m: &Metadata) -> bool {
+    let age = m.modified().ok().and_then(|t| t.elapsed().ok());
+    age.is_some_and(|a| a.as_secs() > KEEP.unsigned_abs())
+}
+
 /// 뒤에서부터 `max` bytes 안에 드는 온전한 줄들.
 fn newest(text: &str, max: usize) -> &str {
     if text.len() <= max {
@@ -119,10 +125,11 @@ impl Rest {
 /// 질문 하나를 시작할 때 이 PC 의 시계가 서버보다 앞섰던 초 — 그 질문의 것은 이만큼 당긴다. 나중에 잰 값은 쓸 수 없다: 그 사이 시계를 고쳤을 수
 /// 있다.
 enum Ahead {
-    /// 재는 중 — 그동안 난 것.
+    /// 재고 묻는 중 — 그동안 난 것.
     Asking(Vec<EvidenceEvent>),
+    /// 쟀고, 서버가 지금 모은다고 답했다.
     Known(i64),
-    /// 재지 못했다 — 고지를 보기 전에 시작한 일인지 서버가 가릴 수 없으므로 올리지 않는다.
+    /// 재지 못했거나 모은다는 답을 듣지 못했다 — 고지를 보기 전이나 수집을 꺼 둔 동안에 시작한 일일 수 있으므로 올리지 않는다.
     Unknown,
 }
 
@@ -200,6 +207,14 @@ impl Queue {
         Ok(String::new())
     }
 
+    /// 옮겨 둔 것이 오래됐으면 지운다. 지우지 못한 것은 다음에 다시 본다.
+    fn tidy(&self) {
+        let bad = self.dir.join(QUEUE_BAD);
+        if bad.symlink_metadata().is_ok_and(|m| outdated(&m)) {
+            let _ = fs::remove_file(&bad);
+        }
+    }
+
     /// 새 질문을 시작한다 — 앞 질문에서 난 것은 앞 질문의 시계로 간다.
     fn begin(&self) -> Question {
         let new = Arc::new(Mutex::new(Ahead::Asking(Vec::new())));
@@ -207,15 +222,22 @@ impl Queue {
         new
     }
 
-    /// 이 질문의 시계를 쟀다(못 쟀으면 `None`) — 들고 있던 것을 모은다.
-    fn clocked(&self, q: &Question, ahead: Option<i64>) {
+    /// 이 질문의 시계를 쟀고 서버가 지금 모은다고 답했다 — 들고 있던 것을 모은다.
+    fn admit(&self, q: &Question, ahead: i64) {
         let mut q = held(q);
-        let now = ahead.map_or(Ahead::Unknown, Ahead::Known);
-        if let (Ahead::Asking(waiting), Some(n)) = (std::mem::replace(&mut *q, now), ahead) {
+        if let Ahead::Asking(waiting) = std::mem::replace(&mut *q, Ahead::Known(ahead)) {
             for e in &waiting {
                 // 적지 못한 것은 들고 있다가 다음에 적는다.
-                let _ = self.add(e, n);
+                let _ = self.add(e, ahead);
             }
+        }
+    }
+
+    /// 이 질문의 답을 더 기다리지 않는다 — 모은다는 답이 없었으면 들고 있던 것을 버린다.
+    fn close(&self, q: &Question) {
+        let mut q = held(q);
+        if matches!(*q, Ahead::Asking(_)) {
+            *q = Ahead::Unknown;
         }
     }
 
@@ -255,10 +277,17 @@ impl Queue {
         self.once(|| self.settle()).map(drop)
     }
 
-    /// 들고 있던 것을 파일에 적는다 — 잠금을 쥐고 부른다.
+    /// 들고 있던 것을 파일에 적는다 — 잠금을 쥐고 부른다. 그 사이 쉬기로 했으면(다른 창이 들었으면 상태 파일에 있다) 버린다: 쉬기 시작할 때 비운
+    /// 대기열에 뒤늦게 적으면 쉰 뒤에 올라간다.
     fn settle(&self) -> Result<(), String> {
         let mut late = self.late();
         if late.is_empty() {
+            return Ok(());
+        }
+        let theirs = || State::load(&self.dir).rest(unix_now());
+        if let Some(why) = self.rest().or_else(theirs) {
+            self.set_rest(Some(why));
+            late.clear();
             return Ok(());
         }
         let p = self.dir.join(QUEUE);
@@ -303,11 +332,18 @@ impl Queue {
         .await
     }
 
-    /// 모두 버린다.
+    /// 모두 버린다 — 읽을 수 없어 옮겨 둔 것도.
     async fn clear(&self) -> Result<(), String> {
         self.locked(|| {
             self.late().clear();
-            replace(&self.dir, QUEUE, "")
+            replace(&self.dir, QUEUE, "")?;
+            let bad = self.dir.join(QUEUE_BAD);
+            match fs::remove_file(&bad) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    Err(failed("지우지 못했습니다", &bad, &e))
+                }
+                _ => Ok(()),
+            }
         })
         .await
     }
@@ -421,7 +457,7 @@ impl Uploader {
         Uploader { queue, client }
     }
 
-    /// 질문을 시작한다 — 뒤에서 시계를 재고, 앞에서 모은 것을 올린다. 올리는 도중에 프로그램이 끝나면 다음에 다시 보낸다.
+    /// 질문을 시작한다 — 뒤에서 시계를 재고 모으는지 묻고, 앞에서 모은 것을 올린다. 올리는 도중에 프로그램이 끝나면 다음에 다시 보낸다.
     pub(crate) fn start(self: &Arc<Uploader>, began: Began) {
         let question = self.queue.begin();
         let me = Arc::clone(self);
@@ -429,7 +465,7 @@ impl Uploader {
         tokio::spawn(async move { me.round(&question, began, unix_now).await.ok() });
     }
 
-    /// 프로그램이 끝난다 — 이번 질문의 것이 시계의 답을 기다리고 있으면 조금 기다린다. 답 없이 끝나면 버려진다.
+    /// 프로그램이 끝난다 — 이번 질문의 것이 서버의 답을 기다리고 있으면 조금 기다린다. 답 없이 끝나면 버려진다.
     pub(crate) async fn finish(&self) {
         for _ in 0..FINISH_TRIES {
             let question = Arc::clone(&held(&self.queue.question));
@@ -481,38 +517,43 @@ impl Uploader {
         began: Began,
         clock: impl Fn() -> i64,
     ) -> Result<(), String> {
+        let done = self.ask_and_send(question, began, clock).await;
+        self.queue.close(question);
+        done
+    }
+
+    async fn ask_and_send(
+        &self,
+        question: &Question,
+        began: Began,
+        clock: impl Fn() -> i64,
+    ) -> Result<(), String> {
         let now = clock();
         let dir = &self.queue.dir;
+        self.queue.tidy();
         // 다른 창이 들은 것도 여기서 안다.
-        let rest = State::load(dir).rest(now);
-        self.queue.set_rest(rest);
-        let measured = match rest {
-            None => self.measure(began, clock).await,
-            Some(_) => None,
-        };
-        self.queue
-            .clocked(question, measured.map(|(ahead, _)| ahead));
-        if rest.is_some() {
-            return self.queue.clear().await;
-        }
-        // 서버에 닿지 않는다.
-        let Some((_, there)) = measured else {
-            return Ok(());
-        };
-        private_dir(dir)?;
-        // 한 창만 올린다.
-        let _sole = again(|| lock(&dir.join(SEND_LOCK))?.ok_or_else(|| BUSY.to_owned())).await?;
-        let mut state = State::load(dir);
+        let state = State::load(dir);
+        self.queue.set_rest(state.rest(now));
         if state.rest(now).is_some() {
-            self.queue.set_rest(state.rest(now));
             return self.queue.clear().await;
         }
+        // 물러난 동안에는 묻지 않는다.
         if !state.wait.due(now) {
             return Ok(());
         }
+        // 서버에 닿지 않는다.
+        let Some((ahead, there)) = self.measure(began, clock).await else {
+            return Ok(());
+        };
+        private_dir(dir)?;
+        // 한 창만 올린다. 남이 올리는 중이면 기다리기 전에 묻는다 — 끝날 때는 답을 조금만 기다린다.
+        let sole = || lock(&dir.join(SEND_LOCK))?.ok_or_else(|| BUSY.to_owned());
+        let first = sole();
         // 모아 둔 것이 없어도 묻는다 — 모으지 않으면 이 질문의 것부터 쌓지 않는다.
-        match self.ask().await {
-            Ok(None) => {}
+        let told = self.ask().await;
+        let mut state = State::load(dir);
+        match told {
+            Ok(None) => self.queue.admit(question, ahead),
             Ok(Some(why)) => {
                 state.rest = Some((why, now + REST));
                 return self.heard(state, now).await.map(drop);
@@ -521,6 +562,19 @@ impl Uploader {
                 state.wait = state.wait.after(&e, now);
                 return self.heard(state, now).await.map(drop);
             }
+        }
+        let _sole = match first {
+            Ok(l) => l,
+            Err(_) => again(sole).await?,
+        };
+        // 그 사이 다른 창이 들었을 수 있다.
+        state = State::load(dir);
+        if state.rest(now).is_some() {
+            self.queue.set_rest(state.rest(now));
+            return self.queue.clear().await;
+        }
+        if !state.wait.due(now) {
+            return Ok(());
         }
         for _ in 0..BATCHES_MAX {
             let batch = self.queue.first(there, BATCH_MAX).await?;

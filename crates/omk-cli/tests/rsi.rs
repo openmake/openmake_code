@@ -77,19 +77,25 @@ fn evidence_goes_up_behind_the_next_question() {
     }
 }
 
-/// 시계의 답보다 모델의 답이 먼저 와도 그 질문의 것을 잃지 않는다.
+/// 시계의 답보다 모델의 답이 먼저 와도 그 질문의 것을 잃지 않는다 — 끝내기 전에 1초까지 기다린다.
 #[test]
 fn a_quick_answer_does_not_lose_its_evidence() {
     let fake = Fake::new();
     let pc = Pc::logged_in(&fake.url);
     configure(&pc, &on());
     fake.set(|s| {
-        s.late_clock = Duration::from_millis(400);
+        s.clock_last = true;
+        s.rsi = Some(accepted());
         s.model = [says("답")].into();
     });
     assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
-    let dir = upload_dir(&pc.home).unwrap();
-    assert_eq!(lines(&dir.join("queue.jsonl")).len(), 1);
+    // 답을 듣자마자 올리기도 한다 — 올렸거나 다음에 올릴 것으로 남아 있다.
+    let mut kept = lines(&upload_dir(&pc.home).unwrap().join("queue.jsonl"));
+    for q in fake.evidence().iter().filter(|q| !blank(q)) {
+        kept.extend(q.body["events"].as_array().unwrap().clone());
+    }
+    let mine = &recorded(&pc)[0]["id"];
+    assert!(kept.iter().any(|e| e["id"] == *mine), "{kept:?}");
 }
 
 /// 같은 서버에 다른 키로 다시 로그인하면 앞 계정에서 모은 것도, 받아 둔 지침도 쓰지 않는다. 앞 계정으로 돌아오면 앞의 것을 그 키로 보낸다.
@@ -153,6 +159,9 @@ fn turning_it_off_forgets_what_was_waiting() {
         let mut ids = Vec::new();
         for set in [&on(), &off, &on()] {
             configure(&pc, set);
+            // 그 질문의 것이 바로 올라가지 않게, 올리는 쪽이 할 일을 마친 뒤에 답한다.
+            let done = settled(&pc, &fake);
+            fake.set(|s| s.wait = (set == &on()).then_some(done));
             assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
             let waiting = upload_dir(&pc.home).map(|d| lines(&d.join("queue.jsonl")));
             assert_eq!(waiting.is_some(), set == &on());
@@ -162,6 +171,29 @@ fn turning_it_off_forgets_what_was_waiting() {
         assert_ne!(ids[0], ids[2]);
         assert!(fake.evidence().iter().all(blank));
     }
+}
+
+/// 홈 폴더에서 돌리면 설정을 읽지 않는다 — 꺼진 것으로 돌지만 사용자가 끈 것은 아니므로 모아 둔 것을 지우지 않는다.
+#[test]
+fn a_run_that_cannot_use_the_settings_keeps_what_is_waiting() {
+    let fake = Fake::new();
+    let pc = Pc::logged_in(&fake.url);
+    configure(&pc, &on());
+    let done = settled(&pc, &fake);
+    fake.set(|s| {
+        s.rsi = Some(accepted());
+        s.wait = Some(done);
+        s.model = (0..2).map(|_| says("답")).collect();
+    });
+    assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
+    fake.set(|s| s.wait = None);
+    let queue = upload_dir(&pc.home).unwrap().join("queue.jsonl");
+    let waiting = lines(&queue);
+    assert_eq!(waiting.len(), 1);
+    let r = pc.run(&["agent", "가", "--dir", pc.home.to_str().unwrap()]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(r.err.contains("설정이 될 수 없어"), "{}", r.err);
+    assert_eq!((lines(&queue), recorded(&pc).len()), (waiting, 1));
 }
 
 /// 한 번 묻는 꼴의 질문은 프로그램에 들어온 때 시작한다 — 연결하고 도구를 준비하는 동안 사용자가 고지를 보았어도 그 전에 시작한 것이다.
@@ -205,9 +237,10 @@ fn a_server_without_it_changes_nothing() {
         if answers {
             assert_eq!((fake.asked(), fake.evidence().len()), (1, 1));
         }
-        // 못 보낸 것은 남아 있다.
-        let dir = upload_dir(&pc.home).unwrap();
-        assert_eq!(lines(&dir.join("queue.jsonl")).len(), 3);
+        // 모은다는 답을 듣지 못했으므로 올릴 것으로 적지 않는다. 이 PC 의 기록은 그대로다.
+        let waiting = upload_dir(&pc.home).map(|d| lines(&d.join("queue.jsonl")));
+        assert!(waiting.unwrap_or_default().is_empty());
+        assert_eq!(recorded(&pc).len(), 3);
     }
 }
 

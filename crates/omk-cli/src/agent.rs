@@ -552,7 +552,7 @@ fn open_evidence(
 ) -> (Option<Evidence>, Option<Arc<Uploader>>) {
     let rsi = settings.rsi;
     if !rsi.upload {
-        evidence::forget_queues(base);
+        evidence::forget_queues(base, settings.told);
     }
     if !rsi.record {
         return (None, None);

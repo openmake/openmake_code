@@ -43,8 +43,8 @@ pub struct State {
     pub contract: Option<Contract>,
     /// 지침의 답을 이만큼 늦춘다.
     pub late: Duration,
-    /// 시각을 묻는 것의 답을 이만큼 늦춘다.
-    pub late_clock: Duration,
+    /// 시각을 묻는 것에는 모델이 다 답한 조금 뒤에 답한다.
+    pub clock_last: bool,
     /// 모델 목록의 답을 이만큼 늦춘다 — 질문을 돌리기 전의 준비가 길어진다.
     pub slow_start: Duration,
     pub wait: Option<Wait>,
@@ -124,8 +124,12 @@ impl Fake {
             std::thread::sleep(slow);
             Some(listed(&[("m", "openmake")]))
         } else if line == "GET /api/health" {
-            let late = self.state.lock().unwrap().late_clock;
-            std::thread::sleep(late);
+            if self.state.lock().unwrap().clock_last {
+                until("모델의 답", || {
+                    self.state.lock().unwrap().model.is_empty()
+                });
+                std::thread::sleep(Duration::from_millis(100));
+            }
             let s = self.state.lock().unwrap();
             let now = s.contract.as_ref().map_or_else(unix_now, Contract::now);
             tag = format!("date: {}\r\n", http_date(now));
@@ -479,7 +483,7 @@ pub fn upload_dir(home: &Path) -> Option<PathBuf> {
     upload_dirs(home).into_iter().next()
 }
 
-/// 올리는 창이 없다 — 올리는 쪽은 묻기부터 끝까지 이 잠금을 쥔다.
+/// 올리는 창이 없다 — 올리는 쪽은 묻기부터 끝까지 이 잠금을 쥔다(남이 쥐고 있지 않으면).
 pub fn idle(home: &Path) -> bool {
     let free = |d: &PathBuf| {
         let f = std::fs::File::open(d.join("send.lock"));

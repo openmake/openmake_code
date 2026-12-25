@@ -397,9 +397,14 @@ fn a_server_that_is_off_or_old_is_passed_over_quietly() {
 #[test]
 fn windows_running_at_once_lose_and_repeat_nothing() {
     let w = World::new();
-    for _ in 0..2 {
-        w.fake
-            .set(|s| s.model = (0..4).map(|_| says("답")).collect());
+    for round in 1..=2 {
+        // 네 창이 모두 물은 뒤에 답한다 — 끝날 때 그 답을 기다리는 것은 1초까지다.
+        let fake = w.fake.clone();
+        let asked: Wait = Arc::new(move || fake.asked() >= 4 * round);
+        w.fake.set(|s| {
+            s.wait = Some(asked);
+            s.model = (0..4).map(|_| says("답")).collect();
+        });
         let start = |_| w.pc.command(&["agent", "가"]).spawn().unwrap();
         let running: Vec<_> = (0..4).map(start).collect();
         for child in running {

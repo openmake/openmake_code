@@ -39,7 +39,8 @@ impl Config {
             .map_err(|e| api::reason(&e))
     }
 
-    /// 어느 서버의 어느 키인가 — 이 PC 의 파일이 다른 계정의 것과 섞이지 않게 적어 두는 이름표다. 키 자체는 알아낼 수 없다(키가 긴 난수다).
+    /// 어느 서버의 어느 키인가 — 이 PC 의 파일이 다른 계정의 것과 섞이지 않게 하는 이름표다. 키 자체는 알아낼 수 없지만(키가 긴 난수다) 어느 PC
+    /// 에서나 같으므로, 파일에는 이 PC 의 난수로 한 번 더 해시해 적는다.
     pub(crate) fn account(&self) -> String {
         keyed_hash(&self.api_key, &format!("account\0{}", self.server_url))
     }

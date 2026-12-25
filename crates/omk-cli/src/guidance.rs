@@ -11,6 +11,7 @@ use std::time::Duration;
 use omk_agent::{Guidance, GuidanceSlot, model_name};
 use omk_api::rsi::{self, GuidanceItem, SURFACE, ScopeType};
 use omk_api::{ApiClient, ApiError, RequestLimits};
+use omk_bridge_conn::device_id::{keyed_hash, uuid_v4};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -73,10 +74,10 @@ impl Cache {
         let v: Value = text
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        if v["account"].as_str() != Some(account) {
+        let word = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+        if word("account") != keyed_hash(&word("salt"), account) {
             return Cache::empty(account);
         }
-        let word = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
         Cache {
             account: account.to_owned(),
             agent: word("agent"),
@@ -90,8 +91,11 @@ impl Cache {
     }
 
     fn save(&self, dir: &Path) -> Result<(), String> {
+        // 같은 계정의 파일이라도 PC 마다 다르게 보인다.
+        let salt = uuid_v4()?;
         let v = json!({
-            "account": self.account, "agent": self.agent, "model": self.model,
+            "account": keyed_hash(&salt, &self.account), "salt": salt,
+            "agent": self.agent, "model": self.model,
             "revision": self.revision, "items": self.items, "killed": self.killed,
             "synced_at": self.synced_at, "wait": self.wait.json(),
         });
