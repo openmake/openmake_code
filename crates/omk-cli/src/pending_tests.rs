@@ -68,9 +68,15 @@ fn tool_approval_is_yes_or_no() {
     for no in ["", "n", "네", "yy"] {
         assert_eq!(go("write_file", json!({}), &[no]).0, Reply::Reject, "{no}");
     }
-    // 인자의 질문 글이 있으면 도구 이름 대신 그것을, 제어 문자는 보이는 꼴로 찍는다.
-    let (_, asked, _) = go("x", json!({"question": " \u{1b}[2J지울까요? "}), &["yes"]);
-    assert!(asked[0].contains(": \\x1b[2J지울까요?\n"), "{}", asked[0]);
+    // 인자에 질문 글이 있어도 도구 이름을 먼저 보인다. 제어 문자는 보이는 꼴이고, 글의 둘째 줄은 우리 줄과 구별된다.
+    let text = " \u{1b}[2J지울까요?\n승인 필요: read_file ";
+    let (_, asked, _) = go("rm\n", json!({"question": text}), &["yes"]);
+    assert_eq!(
+        asked,
+        [
+            "\n\x1b[33m승인 필요\x1b[0m: rm\\n — \\x1b[2J지울까요?\n  │ 승인 필요: read_file\n  y=승인 / n=거부: "
+        ]
+    );
 }
 
 #[test]

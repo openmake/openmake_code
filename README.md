@@ -110,7 +110,7 @@ openmake-code "테스트가 깨지는 원인을 찾아 고쳐줘" --dir ~/work/m
 openmake-code help
 ```
 
-`--version` 은 없다. 명령이 아닌 첫 인자는 "목표"가 되어 **작업을 만든다** — 도움말은 `help` 로 본다.
+판은 `openmake-code --version` 으로 본다(0.10.0 부터). **0.9.0 까지는 `--version` 같은 모르는 첫 인자도 "목표"가 되어 작업을 만든다** — 도움말은 `help` 로 본다.
 모든 명령과 옵션, 실험 기능인 로컬 에이전트(`openmake-code agent`)는 [crates/omk-cli/README.md](crates/omk-cli/README.md).
 
 ### 알아 둘 것

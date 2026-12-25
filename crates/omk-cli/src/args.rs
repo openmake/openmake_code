@@ -1,4 +1,5 @@
-//! 인자 해석 — Node 판 `main()` 의 갈래를 그대로 옮긴다. 모르는 옵션은 오류가 아니라 목표 글의 일부다(Node 판과 같다).
+//! 인자 해석 — Node 판 `main()` 의 갈래를 옮긴다. 다른 것은 하나다: 목표의 첫 낱말이 옵션처럼 생겼으면 작업을 만들지 않고 오류로 끝낸다. 잘못 친
+//! 옵션 하나가 서버의 작업이 되어 돌지 않게 한다. 그 뒤의 모르는 옵션은 Node 판처럼 목표 글의 일부다.
 
 use omk_bridge_conn::js_string;
 
@@ -24,12 +25,14 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
                                     --link 는 링크를 아는 누구나. --no-steps/--no-diff/--no-artifacts 로 범위 축소,
                                     --open 은 공유된 산출물의 열람 URL 발급)
   openmake-code \"목표\" --resume    재개 가능한 최근 작업이 있으면 그것을 이어감 (없으면 새 작업)
+  openmake-code agent [\"할 일\"]    (실험) 서버에 작업을 만들지 않고 이 PC 에서 도는 에이전트 (옵션은 agent --help)
+  openmake-code --version          버전 표시
 
 모든 명령에 쓰는 옵션:
   --insecure-http                  이 PC 밖의 서버에 http:// 로 연결하는 것을 허용 (기본은 거절 — API key 가 암호화 없이
                                    나갑니다. OMK_INSECURE_HTTP=1 과 같음)";
 
-/// 실험 명령이라 도움말(`HELP` — Node 판과 같은 글)에는 싣지 않는다.
+/// 실험 명령이라 도움말(`HELP`)에는 한 줄만 싣는다.
 pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
         openmake-code agent sessions [--delete <세션 id> | --delete-all] [--dir .]
         openmake-code agent rsi [--dir .]
@@ -77,7 +80,11 @@ pub(crate) enum Command {
     AgentRsi {
         dir: String,
     },
-    Help,
+    /// 도움말 글을 stdout 으로 내고 0. 서버도 설정도 보지 않는다.
+    Help(&'static str),
+    Version,
+    /// 옵션처럼 생긴 모르는 첫 낱말 — stderr 로 내고 1. 서버에 닿지 않는다.
+    Unknown(String),
     /// 필수 인자가 빠졌다 — 사용법을 stderr 로 내고 1.
     Usage(&'static str),
     /// 나머지는 모두 목표 실행이다.
@@ -87,6 +94,16 @@ pub(crate) enum Command {
         yes: bool,
         resume: bool,
     },
+}
+
+fn asks_help(a: &str) -> bool {
+    matches!(a, "--help" | "-h")
+}
+
+/// 할 일이 아니라 잘못 친 옵션으로 보이는 낱말 — `--무엇`, `-v`. 빈칸이 든 글(`"- 오타 고치기"`)과 `-5` 는 할 일이다.
+fn like_option(a: &str) -> bool {
+    let short = |r: &str| r.starts_with(|c: char| c == '-' || c.is_ascii_alphabetic());
+    a.strip_prefix('-').is_some_and(short) && !a.contains(char::is_whitespace)
 }
 
 /// `agent sessions` 뒤의 인자 — 모르는 낱말은 질문으로 보지 않고 사용법을 낸다.
@@ -105,6 +122,7 @@ fn parse_sessions(argv: &[String]) -> Command {
                 it.next();
             }
             ("--delete-all", _) if first => what = SessionsCommand::DeleteAll,
+            (a, _) if asks_help(a) => return Command::Help(AGENT_USAGE),
             _ => return Command::Usage(AGENT_USAGE),
         }
     }
@@ -122,11 +140,8 @@ fn parse_agent(argv: &[String]) -> Command {
         [a, d, dir] if a == "rsi" && d == "--dir" => {
             return Command::AgentRsi { dir: dir.clone() };
         }
+        [a, h] if a == "rsi" && asks_help(h) => return Command::Help(AGENT_USAGE),
         _ => {}
-    }
-    // 질문으로 여겨 모델에 보내지 않는다.
-    if argv.first().is_some_and(|a| a == "--help" || a == "-h") {
-        return Command::Usage(AGENT_USAGE);
     }
     let (mut words, mut dir, mut opts) = (Vec::new(), ".".to_owned(), AgentArgs::default());
     let mut it = argv.iter();
@@ -158,6 +173,9 @@ fn parse_agent(argv: &[String]) -> Command {
                 _ => return Command::Usage(AGENT_USAGE),
             },
             "--continue" | "--resume" => return Command::Usage(AGENT_USAGE),
+            // 질문으로 여겨 모델에 보내지 않는다.
+            w if words.is_empty() && asks_help(w) => return Command::Help(AGENT_USAGE),
+            w if words.is_empty() && like_option(w) => return Command::Unknown(w.to_owned()),
             w => words.push(w),
         }
     }
@@ -184,8 +202,19 @@ pub(crate) fn parse(argv: &[String]) -> Command {
             .filter(|t| !t.is_empty() && !t.starts_with("--"))
             .cloned()
     };
+    // 폴더나 작업 id 로 여겨 실행하지 않는다. `agent` 뒤에는 할 일의 글이 올 수 있어 따로 본다.
+    let help = match argv.first().map(String::as_str) {
+        Some("login" | "status" | "connect" | "tasks") => Some(HELP),
+        Some("show") => Some(SHOW_USAGE),
+        Some("share") => Some(SHARE_USAGE),
+        Some("resume") => Some(RESUME_USAGE),
+        _ => None,
+    };
+    if let Some(text) = help.filter(|_| argv.iter().any(|a| asks_help(a))) {
+        return Command::Help(text);
+    }
     match argv.first().map(String::as_str) {
-        None | Some("" | "help" | "--help" | "-h") => Command::Help,
+        None | Some("" | "help") => Command::Help(HELP),
         Some("login") => Command::Login,
         Some("status") => Command::Status,
         Some("agent") => parse_agent(&argv[1..]),
@@ -237,6 +266,12 @@ pub(crate) fn parse(argv: &[String]) -> Command {
                 })
                 .map(|(_, a)| a.as_str())
                 .collect();
+            match words.first() {
+                Some(w) if asks_help(w) => return Command::Help(HELP),
+                Some(&("--version" | "-V")) => return Command::Version,
+                Some(w) if like_option(w) => return Command::Unknown((*w).to_owned()),
+                _ => {}
+            }
             Command::Goal {
                 goal: js_string::trim(&words.join(" ")).to_owned(),
                 dir: dir(),
@@ -250,8 +285,8 @@ pub(crate) fn parse(argv: &[String]) -> Command {
 #[cfg(test)]
 mod tests {
     use super::{
-        AGENT_USAGE, AgentArgs, Command, RESUME_USAGE, SHARE_USAGE, SHOW_USAGE, SessionsCommand,
-        Start, parse,
+        AGENT_USAGE, AgentArgs, Command, HELP, RESUME_USAGE, SHARE_USAGE, SHOW_USAGE,
+        SessionsCommand, Start, parse,
     };
 
     fn p(a: &[&str]) -> Command {
@@ -274,7 +309,7 @@ mod tests {
             p(&["--dir", "w", "가", "나", "-y"]),
             goal("가 나", "w", true, false)
         );
-        // 값 없는 --dir 는 현재 폴더, 모르는 옵션은 목표 글이다.
+        // 값 없는 --dir 는 현재 폴더, 할 일 뒤의 모르는 옵션은 목표 글이다.
         assert_eq!(p(&["가", "--dir"]), goal("가", ".", false, false));
         assert_eq!(p(&["가", "--모름"]), goal("가 --모름", ".", false, false));
         assert_eq!(p(&["--resume"]), goal("", ".", false, true));
@@ -352,8 +387,6 @@ mod tests {
         }
         for a in [
             &["agent", "가", "--model"][..],
-            &["agent", "--help"],
-            &["agent", "-h"],
             &["agent", "--resume"],
             &["agent", "--resume", "--continue"],
             &["agent", "--continue", "--resume", "x"],
@@ -405,8 +438,77 @@ mod tests {
 
     #[test]
     fn help_forms() {
-        for a in [&[][..], &[""], &["help"], &["--help"], &["-h"]] {
-            assert_eq!(p(a), Command::Help, "{a:?}");
+        for (text, all) in [
+            (
+                HELP,
+                &[
+                    &[][..],
+                    &[""],
+                    &["help"],
+                    &["--help"],
+                    &["-h"],
+                    &["--yes", "--help"],
+                    &["--dir", "w", "-h", "가"],
+                    &["login", "--help"],
+                    &["status", "-h"],
+                    &["connect", "a", "--help"],
+                    &["tasks", "--all", "--help"],
+                ][..],
+            ),
+            (SHOW_USAGE, &[&["show", "--help"], &["show", "t", "-h"]]),
+            (SHARE_USAGE, &[&["share", "t", "--yes", "--help"]]),
+            (RESUME_USAGE, &[&["resume", "t", "--help"]]),
+            (
+                AGENT_USAGE,
+                &[
+                    &["agent", "--help"],
+                    &["agent", "--plan", "-h"],
+                    &["agent", "sessions", "--help"],
+                    &["agent", "rsi", "--help"],
+                ],
+            ),
+        ] {
+            for a in all {
+                assert_eq!(p(a), Command::Help(text), "{a:?}");
+            }
+        }
+        // 할 일의 글에 든 것은 도움말을 찾는 것이 아니다.
+        assert_eq!(p(&["가", "--help"]), goal("가 --help", ".", false, false));
+        let q = p(&["agent", "가", "--help"]);
+        assert!(matches!(q, Command::Agent { question: Some(q), .. } if q == "가 --help"));
+    }
+
+    /// 잘못 친 옵션 하나로 작업이 돌거나 모델에 가지 않는다.
+    #[test]
+    fn a_word_that_looks_like_an_option_is_not_a_goal() {
+        for a in [&["--version"][..], &["-V"], &["--dir", "w", "--version"]] {
+            assert_eq!(p(a), Command::Version, "{a:?}");
+        }
+        for (a, word) in [
+            (&["--versoin"][..], "--versoin"),
+            (&["-v"], "-v"),
+            (&["--"], "--"),
+            (&["--모름", "가"], "--모름"),
+            (&["--dir=w", "가"], "--dir=w"),
+            (&["--yes", "--dir", "w", "--모름"], "--모름"),
+            (&["agent", "--versoin"], "--versoin"),
+            (&["agent", "--version"], "--version"),
+            (&["agent", "--plan", "-x", "가"], "-x"),
+        ] {
+            assert_eq!(p(a), Command::Unknown(word.into()), "{a:?}");
+        }
+        // 할 일로 볼 수 있는 글은 그대로 할 일이다.
+        for text in [
+            "- 오타 고치기",
+            "-5 를 0 으로",
+            "-5",
+            "-",
+            "—",
+            "--모름 옵션 더하기",
+        ] {
+            assert_eq!(p(&[text]), goal(text, ".", false, false));
+            let q = p(&["agent", text]);
+            assert!(matches!(q, Command::Agent { question: Some(q), .. } if q == text));
         }
     }
 
