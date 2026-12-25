@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use omk_api::ApiError;
 use omk_api::rsi::{
-    DETAIL_MAX_BYTES, EvidenceEvent, Scope, ScopeType, SignalOutcome, SignalType, Surface,
+    DETAIL_MAX_BYTES, EvidenceEvent, SECONDS_MAX, Scope, ScopeType, SignalOutcome, SignalType,
+    Surface,
 };
 use omk_bridge_conn::device_id::uuid_v4;
 use serde_json::{Map, Value, json};
@@ -21,6 +22,9 @@ use crate::tools::{Cause, ToolResult};
 
 /// 이벤트 하나를 받는 곳. 실패는 받는 쪽이 처리한다 — 본작업은 증거 때문에 멈추지 않는다.
 pub type EvidenceSink = Box<dyn FnMut(&EvidenceEvent) + Send>;
+
+/// 지금 — 초(UNIX)와 그것을 적은 글(ISO-8601, UTC).
+pub type Clock = fn() -> (i64, String);
 
 /// 질문 하나가 남기는 도구 실패의 수 — 넘는 것은 끝 이벤트의 합계에만 들어간다.
 const TOOL_EVENTS_MAX: usize = 32;
@@ -42,7 +46,7 @@ pub struct Evidence {
     repo: String,
     /// 허용을 물을 수 있었는가 — 거절이 사람의 뜻인지 가린다.
     interactive: bool,
-    now: fn() -> String,
+    now: Clock,
     sink: Mutex<EvidenceSink>,
 }
 
@@ -52,6 +56,8 @@ pub struct Asked<'a> {
     opts: &'a AgentOptions,
     task_ref: String,
     question: usize,
+    /// 시작한 때(초, UNIX).
+    began_at: i64,
     began: Instant,
     /// 이 질문에서 만든 이벤트의 수.
     made: usize,
@@ -106,12 +112,12 @@ fn reason(cause: Cause) -> &'static str {
 }
 
 impl Evidence {
-    /// `folder` 는 심링크를 푼 작업 폴더, `now` 는 지금(ISO-8601, UTC).
+    /// `folder` 는 심링크를 푼 작업 폴더다.
     pub fn new(
         mask: Mask,
         folder: &str,
         interactive: bool,
-        now: fn() -> String,
+        now: Clock,
         sink: EvidenceSink,
     ) -> Evidence {
         Evidence {
@@ -135,6 +141,7 @@ impl Evidence {
             opts,
             task_ref: self.mask.id("session", session),
             question,
+            began_at: (self.now)().0,
             began: Instant::now(),
             made: 0,
             turns: 0,
@@ -221,7 +228,6 @@ impl Asked<'_> {
             "tool_calls": self.calls,
             "tool_errors": self.failed,
             "denied": self.denied,
-            "seconds": self.began.elapsed().as_secs(),
         }) else {
             return Map::new();
         };
@@ -268,6 +274,14 @@ impl Asked<'_> {
         self.emit(signal, outcome, agent, model, d);
     }
 
+    /// 질문을 시작한 때부터 `now` 까지. 서버는 사용자가 고지를 보기 전에 시작한 일을 버리려고 이것을 읽는다. 그래서 시작이 실제보다 늦어 보이게
+    /// 적지 않는다: PC 가 잠들면 흐른 시간이 멈추고 시계는 뒤로 갈 수 있어 둘 중 긴 쪽을 쓰고, 상한을 넘으면 줄이지 않고 `None` 이다.
+    fn seconds(&self, now: i64) -> Option<u64> {
+        let clock = u64::try_from(now - self.began_at).unwrap_or(0);
+        let s = clock.max(self.began.elapsed().as_secs());
+        (s <= SECONDS_MAX).then_some(s)
+    }
+
     fn emit_main(&mut self, signal: SignalType, outcome: SignalOutcome, d: Map<String, Value>) {
         let agent = self.opts.access.agent_id();
         self.emit(signal, outcome, Some(agent), &self.opts.model, d);
@@ -281,28 +295,34 @@ impl Asked<'_> {
         model: &str,
         mut detail: Map<String, Value>,
     ) {
+        let (now, ts) = (self.to.now)();
+        let Some(seconds) = self.seconds(now) else {
+            return;
+        };
         self.made += 1;
+        let mut always = Map::new();
+        always.insert("question".to_owned(), self.question.into());
         // 같은 초에 같은 일이 두 번 있어도 서로 다른 이벤트다.
-        let place = [("question", self.question), ("n", self.made)];
-        let place = place.map(|(k, v)| (k.to_owned(), Value::from(v)));
-        detail.extend(place.clone());
+        always.insert("n".to_owned(), self.made.into());
+        always.insert("seconds".to_owned(), seconds.into());
         for (k, ids) in [
             ("guidance_ids", &self.guided),
             ("guidance_dropped_ids", &self.dropped),
         ] {
             if !ids.is_empty() {
-                detail.insert(k.to_owned(), ids.clone().into());
+                always.insert(k.to_owned(), ids.clone().into());
             }
         }
         if let Some(r) = &self.revision {
-            detail.insert("guidance_revision".to_owned(), r.clone().into());
+            always.insert("guidance_revision".to_owned(), r.clone().into());
         }
+        detail.extend(always.clone());
         if serde_json::to_string(&detail).map_or(usize::MAX, |s| s.len()) > DETAIL_MAX_BYTES {
-            detail = place.into_iter().collect();
+            detail = always;
         }
         let event = EvidenceEvent {
             id: uuid_v4().ok(),
-            ts: (self.to.now)(),
+            ts,
             signal_type,
             outcome,
             surface: Surface::CodeAgent,

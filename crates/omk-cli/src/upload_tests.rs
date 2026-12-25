@@ -184,12 +184,8 @@ fn a_server_that_takes_nothing_is_left_alone_for_a_day() {
     for (reply, why) in [
         (none.clone(), Rest::Refused),
         (
-            json!({"accepted": 0, "dropped": 1, "collecting": true}),
-            Rest::Refused,
-        ),
-        (
             json!({"accepted": 0, "dropped": 1, "collecting": false}),
-            Rest::OptedOut,
+            Rest::NotCollecting,
         ),
     ] {
         let (_t, q) = queue("rest");
@@ -233,6 +229,24 @@ fn a_server_that_takes_nothing_is_left_alone_for_a_day() {
         ..State::default()
     };
     assert_eq!((s.rest(NOW), s.rest(NOW - 1)), (Some(Rest::Refused), None));
+}
+
+/// 모으는 서버도 묶음을 통째로 버릴 수 있다(고지를 보기 전에 시작한 일). 그것으로 쉬지 않는다 — 다음 묶음은 받는다.
+#[test]
+fn a_batch_a_collecting_server_threw_away_stops_nothing() {
+    let (_t, q) = queue("thrown");
+    let thrown = json!({"accepted": 0, "dropped": 1, "collecting": true});
+    let taken = json!({"accepted": 1, "dropped": 0, "collecting": true});
+    let (url, got) = answering(vec![(202, thrown), (202, taken)]);
+    let u = uploader(&q, &url);
+    for (n, sent_at) in [(1, None), (2, Some(NOW))] {
+        q.push(&event(NOW, n)).unwrap();
+        run(&u, NOW);
+        assert_eq!((q.rest(), State::load(&q.dir).sent_at), (None, sent_at));
+        // 버린 것은 다시 보내지 않는다.
+        assert!(numbers(&q).is_empty());
+    }
+    assert_eq!(*got.lock().unwrap(), [[1], [2]]);
 }
 
 #[test]

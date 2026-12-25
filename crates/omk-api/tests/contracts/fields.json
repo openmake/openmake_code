@@ -210,6 +210,18 @@
         {
           "path": "events[].detail.guidance_ids[]",
           "required": false
+        },
+        {
+          "path": "events[].detail.guidance_dropped_ids",
+          "required": false
+        },
+        {
+          "path": "events[].detail.guidance_dropped_ids[]",
+          "required": false
+        },
+        {
+          "path": "events[].detail.guidance_revision",
+          "required": false
         }
       ],
       "responseStatuses": [
@@ -231,6 +243,10 @@
         {
           "path": "data.dropped",
           "required": true
+        },
+        {
+          "path": "data.collecting",
+          "required": false
         }
       ]
     },

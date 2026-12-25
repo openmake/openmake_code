@@ -19,8 +19,7 @@ macOS 제품 범위의 내부 크레이트이며 portable SDK 가 아니다(omk-
 
 나머지 관리·파일·취소·steer·fork 기능은 넣지 않는다. 공유는 preview → 사람 확인 → publish 순서를 소비자가 지킨다.
 
-`rsi` 모듈은 RSI 의 두 경로다. 형식은 다른 경로처럼 `contracts/openapi.v1.json` 과 대조한다 — 보내는 값은 글자 모양과 상한까지 본다. 문서에 아직 없는 세 필드(`guidance_dropped_ids`, `guidance_revision`, 응답의 `collecting`)는
-`tests/contracts/exceptions-rsi.json` 에 적었다. 서버가 주지 않아도 동작한다.
+`rsi` 모듈은 RSI 의 두 경로다. 형식은 다른 경로처럼 `contracts/openapi.v1.json` 과 대조한다 — 보내는 값은 글자 모양과 상한까지 본다. 응답의 `collecting` 은 서버가 주지 않아도 동작한다.
 `ApiClient::send_evidence`(POST `/api/rsi/evidence`)는 100개까지 한 번 보내고 다시 보내지 않는다. 물러나는 간격은 소비자(`omk-cli` 의 `backoff.rs`)가 정한다.
 `ApiClient::guidance`(GET `/api/rsi/guidance`)는 가진 `revision` 을 `If-None-Match` 로 보내고, 304 면 `None` 이다. 모르는 종류나 단계의 항목은 빼고, 모르는 필드는 지나간다.
 

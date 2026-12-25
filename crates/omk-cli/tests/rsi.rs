@@ -101,7 +101,8 @@ fn a_server_without_it_changes_nothing() {
     }
 }
 
-/// 서버가 모으지 않으면 한 번 보내 본 뒤로는 내보내지 않는다. 사용자가 서버에서 수집을 껐다고 알려 오면 이 PC 에도 쌓지 않는다.
+/// 서버가 모으지 않으면 한 번 보내 본 뒤로는 내보내지 않는다. 이 사용자의 신호를 모으지 않는다고 알려 오면 이 PC 에도 쌓지 않는다. 사용자가 껐는지
+/// 고지를 아직 확인하지 않았는지는 알 수 없어, 껐다고 단정하지 않는다.
 #[test]
 fn nothing_more_goes_up_when_the_server_does_not_collect() {
     for (collecting, kept, told, status) in [
@@ -114,8 +115,8 @@ fn nothing_more_goes_up_when_the_server_does_not_collect() {
         (
             Some(false),
             1,
-            "기록하지도 올리지도 않습니다",
-            "쌓지 않는 중",
+            "웹에서 고지를 확인하지 않았거나 수집을 껐습니다. 증거를 기록하지도 올리지도 않으며",
+            "쉬는 중(웹에서 고지를 확인하지 않았거나 수집을 껐습니다. ",
         ),
     ] {
         let fake = Fake::new();

@@ -22,9 +22,14 @@ fn uploads(waiting: usize, s: State, now: i64) -> String {
         "켜짐 — 대기 {waiting}건, 마지막으로 올린 때 {}",
         when(s.sent_at)
     );
-    if let (Some(_), Some((_, until))) = (s.rest(now), s.rest) {
+    if let (Some(why), Some((_, until))) = (s.rest(now), s.rest) {
         line.push_str(&format!(
-            ", 서버가 받지 않아 쉬는 중(서버가 모으지 않거나 계정에서 수집을 껐습니다. {} 이후 다시 확인)",
+            ", {}. {} 이후 다시 확인)",
+            match why {
+                Rest::Refused =>
+                    "서버가 받지 않아 쉬는 중(서버가 모으지 않거나 계정에서 수집을 껐습니다",
+                Rest::NotCollecting => "쉬는 중(웹에서 고지를 확인하지 않았거나 수집을 껐습니다",
+            },
             when(Some(until))
         ));
     }
@@ -50,14 +55,14 @@ pub(crate) fn status(ctx: &Context, dir: &str) -> Result<u8, Stop> {
     let server = config::load(&ctx.dir).map(|c| c.server_url);
     let kept = evidence::look(&ctx.dir, server.as_deref());
     let (waiting, state) = kept.upload.unwrap_or_default();
-    let out_of_it = on.upload && state.rest(now) == Some(Rest::OptedOut);
+    let out_of_it = on.upload && state.rest(now) == Some(Rest::NotCollecting);
     out::say(&match on.record {
         false => "증거 기록: 꺼짐".to_owned(),
         true => format!(
             "증거 기록: 켜짐 — 오늘 {}건(~/.openmake/evidence){}",
             kept.today,
             if out_of_it {
-                ", 계정에서 수집을 꺼 두어 쌓지 않는 중"
+                ", 서버가 모으지 않아 쌓지 않는 중"
             } else {
                 ""
             }

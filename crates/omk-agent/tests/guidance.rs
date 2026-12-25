@@ -276,7 +276,7 @@ fn emptying_the_slot_takes_effect_in_the_middle_and_evidence_keeps_the_ids() {
         Mask::new("k".into()),
         "/w",
         true,
-        || "2026-01-01T00:00:00Z".to_owned(),
+        || (0, "2026-01-01T00:00:00Z".to_owned()),
         Box::new(move |e| sink.lock().unwrap().push(e.clone())),
     );
     let mut asked = evidence.asked(&o, "s", 1);
@@ -331,7 +331,7 @@ fn evidence_keeps_the_ids_of_notes_that_did_not_fit() {
         Mask::new("k".into()),
         "/w",
         true,
-        || "2026-01-01T00:00:00Z".to_owned(),
+        || (0, "2026-01-01T00:00:00Z".to_owned()),
         Box::new(move |e| sink.lock().unwrap().push(e.clone())),
     );
     let mut asked = evidence.asked(&o, "s", 1);

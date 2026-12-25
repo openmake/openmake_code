@@ -4,7 +4,7 @@
 //! 자리는 서버마다 `~/.openmake/evidence/upload-<서버의 해시>/` 다 — 다른 서버로 다시 로그인해도 앞 서버로 갈 것이 섞이지 않는다. 켜기 전에
 //! 쌓은 기록은 여기 없으므로 올라가지 않는다. 보내고 지우기 전에 끝나면 같은 줄을 다시 보낸다 — 서버가 이벤트의 `id` 로 거른다.
 //!
-//! 서버가 신호를 모으지 않으면(기능이 꺼졌거나 사용자가 수집을 껐다) 모아 둔 것을 버리고 하루 쉰다([`Rest`]). 받지 않을 것을 계속 내보내지 않는다.
+//! 서버가 신호를 모으지 않으면(기능이 꺼졌거나, 사용자가 수집을 껐거나 고지를 확인하지 않았다) 모아 둔 것을 버리고 하루 쉰다([`Rest`]). 받지 않을 것을 계속 내보내지 않는다.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -81,18 +81,20 @@ fn newest(text: &str, max: usize) -> &str {
 /// 서버가 신호를 모으지 않는다 — [`REST`] 동안 모으지도 보내지도 않는다. 지나면 다시 모으고, 그 묶음의 답으로 다시 정한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rest {
-    /// 하나도 받지 않았다. 서버가 기능을 껐는지 사용자가 수집을 껐는지는 답으로 가릴 수 없다.
+    /// 하나도 받지 않았고 까닭을 알려 주지 않았다 — 서버가 기능을 껐거나, 까닭을 적지 않는 옛 서버다.
     Refused,
-    /// 사용자가 서버에서 수집을 껐다 — 이 PC 에도 쌓지 않는다.
-    OptedOut,
+    /// 이 사용자의 신호를 모으지 않는다 — 웹에서 고지를 확인하지 않았거나 수집을 껐다. 이 PC 에도 쌓지 않는다.
+    NotCollecting,
 }
 
 impl Rest {
     fn told(r: &EvidenceReceipt) -> Option<Rest> {
-        if r.collecting == Some(false) {
-            return Some(Rest::OptedOut);
+        match r.collecting {
+            Some(false) => Some(Rest::NotCollecting),
+            // 모으지만 이 묶음은 버렸다 — 고지를 보기 전에 시작한 일이면 그렇다. 다음 것은 받는다.
+            Some(true) => None,
+            None => (r.accepted == 0).then_some(Rest::Refused),
         }
-        (r.accepted == 0).then_some(Rest::Refused)
     }
 }
 
@@ -262,8 +264,8 @@ impl State {
         let v: Value = text
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        let why = match v["opted_out"].as_bool() {
-            Some(true) => Rest::OptedOut,
+        let why = match v["collecting"].as_bool() {
+            Some(false) => Rest::NotCollecting,
             _ => Rest::Refused,
         };
         State {
@@ -277,7 +279,9 @@ impl State {
         let mut v = json!({"wait": self.wait.json(), "sent_at": self.sent_at});
         if let Some((why, until)) = self.rest {
             v["rest_until"] = until.into();
-            v["opted_out"] = (why == Rest::OptedOut).into();
+            if why == Rest::NotCollecting {
+                v["collecting"] = false.into();
+            }
         }
         replace(dir, STATE, &v.to_string())
     }

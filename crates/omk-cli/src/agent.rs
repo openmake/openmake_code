@@ -496,6 +496,12 @@ impl<'a> Desk<'a> {
         question: &str,
         screen: &mut dyn Progress,
     ) -> Result<(), Stop> {
+        // 도중에 버려지면 `asked` 도 버려지며 중단으로 남는다. 지침을 기다리는 동안도 이 질문이 도는 시간이다.
+        let mut asked = self.evidence.as_ref().map(|e| {
+            // 저장하지 않는 대화는 이번 질문뿐이다.
+            let id = s.id.clone().or_else(|| uuid_v4().ok()).unwrap_or_default();
+            e.asked(&s.opts, &id, s.talk.questions() + 1)
+        });
         if let Some(u) = &self.upload {
             u.start();
         }
@@ -503,12 +509,6 @@ impl<'a> Desk<'a> {
             Some(a) => Some(a.ready(s.opts.access.agent_id(), &s.opts.model).await),
             None => None,
         };
-        // 도중에 버려지면 `asked` 도 버려지며 중단으로 남는다.
-        let mut asked = self.evidence.as_ref().map(|e| {
-            // 저장하지 않는 대화는 이번 질문뿐이다.
-            let id = s.id.clone().or_else(|| uuid_v4().ok()).unwrap_or_default();
-            e.asked(&s.opts, &id, s.talk.questions() + 1)
-        });
         let done = run(
             &self.client,
             &s.tools,
@@ -563,8 +563,8 @@ fn open_evidence(
                 Some(Some(Rest::Refused)) => {
                     format!("{what}합니다{how} 서버가 받지 않아 올리기는 멈춰 두었습니다.")
                 }
-                Some(Some(Rest::OptedOut)) => {
-                    "서버 계정에서 신호 수집을 꺼 두어, 증거를 기록하지도 올리지도 않습니다."
+                Some(Some(Rest::NotCollecting)) => {
+                    "웹에서 고지를 확인하지 않았거나 수집을 껐습니다. 증거를 기록하지도 올리지도 않으며, 하루 안에 다시 확인합니다."
                         .to_owned()
                 }
             });

@@ -3,27 +3,32 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use omk_agent::{
-    AgentOptions, ChangeAnswer, ChangePolicy, Conversation, Event, Evidence, Mask, Subagent, Tools,
-    run,
+    AgentOptions, ChangeAnswer, ChangePolicy, Clock, Conversation, Event, Evidence, Mask, Subagent,
+    Tools, run,
 };
-use omk_api::rsi::{DETAIL_MAX_BYTES, EvidenceEvent, SignalOutcome, SignalType};
+use omk_api::rsi::{DETAIL_MAX_BYTES, EvidenceEvent, SECONDS_MAX, SignalOutcome, SignalType};
 use serde_json::{Value, json};
 use support::*;
 
 type Kept = Arc<Mutex<Vec<EvidenceEvent>>>;
 
 fn evidence(t: &Tmp) -> (Evidence, Kept) {
+    evidence_at(t, || (0, "2026-01-01T00:00:00Z".to_owned()))
+}
+
+fn evidence_at(t: &Tmp, clock: Clock) -> (Evidence, Kept) {
     let kept = Kept::default();
     let sink = Arc::clone(&kept);
     let e = Evidence::new(
         Mask::new("SYNTH-MASK-KEY".into()),
         t.0.join("w").to_str().unwrap(),
         true,
-        || "2026-01-01T00:00:00Z".to_owned(),
+        clock,
         Box::new(move |e| sink.lock().unwrap().push(e.clone())),
     );
     (e, kept)
@@ -234,6 +239,81 @@ fn a_dropped_question_was_interrupted() {
     );
     assert_eq!(all[0].detail["during"], "write");
     assert_eq!(all[0].detail["question"], 2);
+}
+
+/// 서버는 `ts` 에서 `seconds` 를 뺀 때를 시작한 때로 보고, 고지를 보기 전에 시작한 일을 버린다 — 종류를 가리지 않고 모든 이벤트에 있어야 한다.
+#[test]
+fn every_event_tells_when_the_question_began() {
+    static NOW: AtomicI64 = AtomicI64::new(1000);
+    let t = folder();
+    let (evidence, kept) = evidence_at(&t, || {
+        let ts = "2026-01-01T00:00:00Z".to_owned();
+        (NOW.load(Ordering::SeqCst), ts)
+    });
+    let opts = options("m");
+    let deny = Asked::new([ChangeAnswer::No]);
+    let tools = block(Tools::new(core(&t), 5000, asking(&deny))).unwrap();
+    let miss = |id| call(id, "read", json!({"path": "없음"}));
+    let write = json!({"path": "n.txt", "content": "x"});
+    let task = json!({"agent": opts.subagents[0].name, "prompt": "가"});
+    block(async {
+        let (url, _) = serve(vec![
+            asks(&[miss("1")]),
+            asks(&[call("2", "write", write)]),
+            asks(&[call("3", "task", task)]),
+            asks(&[miss("4")]),
+            says("끝"),
+            says("끝"),
+        ])
+        .await;
+        let (client, mut talk) = (chat(&url, 1 << 20), Conversation::default());
+        let mut asked = evidence.asked(&opts, "s", 1);
+        // 이벤트가 나는 알림마다 10초가 흐른다.
+        let mut see = |e: Event<'_>| {
+            if matches!(e, Event::ToolEnd(..) | Event::Task(_, Event::ToolEnd(..))) {
+                NOW.fetch_add(10, Ordering::SeqCst);
+            }
+            asked.see(&e);
+        };
+        let done = run(&client, &tools, &opts, &mut talk, "질문", &mut see).await;
+        asked.end(&done);
+    });
+    let took = |kept: &Kept| -> Vec<_> {
+        let all = std::mem::take(&mut *kept.lock().unwrap());
+        keeps_the_contract(&all);
+        let of = |e: &EvidenceEvent| (e.signal_type, e.detail["seconds"].as_u64().unwrap());
+        all.iter().map(of).collect()
+    };
+    use SignalType::{ApprovalDenied, TaskOutcome, ToolError, TurnInterrupted};
+    assert_eq!(
+        took(&kept),
+        [
+            (ToolError, 10),
+            (ApprovalDenied, 20),
+            (ToolError, 30),
+            (TaskOutcome, 40)
+        ]
+    );
+
+    // 중단도 같다. 상한까지는 그대로 적는다.
+    let max = i64::try_from(SECONDS_MAX).unwrap();
+    let asked = evidence.asked(&opts, "s", 1);
+    NOW.fetch_add(max, Ordering::SeqCst);
+    drop(asked);
+    assert_eq!(took(&kept), [(TurnInterrupted, SECONDS_MAX)]);
+    // 넘으면 남기지 않는다 — 줄여 적으면 시작이 실제보다 늦어 보인다.
+    let asked = evidence.asked(&opts, "s", 1);
+    NOW.fetch_add(max + 1, Ordering::SeqCst);
+    drop(asked);
+    assert_eq!(took(&kept), []);
+    // 도는 중에 시계가 뒤로 가면 흐른 시간으로 잰다.
+    let asked = evidence.asked(&opts, "s", 1);
+    NOW.fetch_sub(3600, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1100));
+    drop(asked);
+    let [(TurnInterrupted, 1..60)] = took(&kept)[..] else {
+        panic!("흐른 시간이 아니다");
+    };
 }
 
 #[test]

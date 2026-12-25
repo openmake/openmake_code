@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 use support::agent::{asks, says};
-use support::rsi::{Contract, Fake, Reply, Wait, configure, lines, recorded, upload_dir};
+use support::rsi::{Contract, Fake, Reply, Wait, configure, lines, recorded, upload_dir, written};
 use support::{Pc, Run};
 
 const NOTES: &str = "# Notes from the server";
@@ -232,7 +232,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     assert!(w.prompt().contains("NOTE-12."));
     w.server(|c| assert_eq!(c.guided, [200, 304, 304, 200, 200, 200]));
 
-    // ── 사용자가 서버에서 수집을 껐다 — 그 답을 들은 때부터 보내지도 쌓지도 않는다. 지침은 따로다.
+    // ── 서버가 이 사용자의 신호를 모으지 않는다(수집을 껐거나 고지를 확인하지 않았다) — 그 답을 들은 때부터 보내지도 쌓지도 않는다. 지침은 따로다.
     let before = recorded(&w.pc).len();
     let stored = w.server(|c| {
         c.collecting = false;
@@ -241,13 +241,18 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     w.ask(failure(), emptied);
     w.pass(LATER);
     let r = w.ask(failure(), any);
-    assert!(r.err.contains("기록하지도 올리지도 않습니다"), "{}", r.err);
+    assert!(
+        r.err
+            .contains("웹에서 고지를 확인하지 않았거나 수집을 껐습니다"),
+        "{}",
+        r.err
+    );
     assert!(w.prompt().contains("NOTE-12."));
     assert_eq!((recorded(&w.pc).len(), w.waiting().len()), (before, 0));
     w.server(|c| assert_eq!((&c.took[5..], c.ledger.len()), (&[(0, 1)][..], stored)));
     assert!(w.status().contains("쌓지 않는 중"));
 
-    // ── 하루가 지나면 다시 해 본다. 그 사이 사용자가 다시 켰으면 이어진다.
+    // ── 하루가 지나면 다시 해 본다. 그 사이 사용자가 켰거나 고지를 확인했으면 이어진다.
     w.server(|c| c.collecting = true);
     w.pass(DAY);
     w.ask(answer(), any);
@@ -262,6 +267,77 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
         let stored = Value::from(c.ledger.clone()).to_string();
         assert!(!stored.contains("SECRET") && !stored.contains("NOTE"));
     });
+}
+
+/// 고지를 보기 전에 시작한 질문의 것은 서버가 버린다. 그것으로 쉬지 않고, 본 뒤에 시작한 질문부터 모인다.
+#[test]
+fn only_questions_begun_after_the_notice_are_kept() {
+    let w = World::new();
+    w.ask(failure(), any);
+    w.server(|c| c.noticed_at = unix_now() + 1);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    w.ask(failure(), emptied);
+    w.ask(answer(), emptied);
+    let all = recorded(&w.pc);
+    assert_eq!(all.len(), 5);
+    w.server(|c| {
+        assert_eq!(c.took, [(0, 2), (2, 0)]);
+        assert_eq!(c.ledger, all[2..4]);
+        assert_eq!(c.wrong, Vec::<String>::new());
+    });
+}
+
+/// 서버가 RSI 를 껐거나, 코딩 클라이언트에는 아직 지침을 주지 않거나, 이 경로를 모르는 옛 서버다. 답은 그대로고, 알리는 것은 받지 않는 서버에
+/// 올리기를 멈췄다는 것뿐이다.
+#[test]
+fn a_server_that_is_off_or_old_is_passed_over_quietly() {
+    for server in ["off", "no surface", "404", "501"] {
+        let w = World::new();
+        w.server(|c| {
+            c.items = vec![note(1, "NOTE-1.")];
+            c.on = server != "off";
+            c.surface = server != "no surface";
+        });
+        if let Ok(status) = server.parse() {
+            w.fake.set(|s| {
+                s.contract = None;
+                s.rsi = Some((status, "text/html", "없음".to_owned()));
+            });
+        }
+        let run = |wait| {
+            w.fake.set(|s| {
+                s.model = failure().into();
+                s.wait = wait;
+            });
+            let r = w.pc.run(&["agent", "가"]);
+            assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{server}");
+            assert!(!r.err.contains("주의"), "{server}: {}", r.err);
+            r.err
+        };
+        let first = run(None);
+        let state = upload_dir(&w.pc.home).unwrap().join("state.json");
+        assert_eq!(run(Some(written(state, ""))), first, "{server}");
+        let third = run(None);
+        if server == "off" {
+            assert!(third.contains("올리기는 멈춰 두었습니다"), "{third}");
+        } else {
+            assert_eq!(third, first, "{server}");
+        }
+        // 받지 않는 곳에는 한 번 보내 본 뒤로 보내지 않는다.
+        if server != "no surface" {
+            assert_eq!(w.fake.seen("/api/rsi/evidence").len(), 1, "{server}");
+        }
+        // 올리는 곳이 어떻든 이 PC 의 기록은 이어진다.
+        assert_eq!(recorded(&w.pc).len(), 6, "{server}");
+        assert!(!w.fake.prompts().iter().any(|p| p.contains(NOTES)));
+        match server {
+            "off" => {
+                w.server(|c| assert_eq!((&c.took[..], &c.wrong[..]), (&[(0, 2)][..], &[][..])))
+            }
+            "no surface" => w.server(|c| assert_eq!((c.took[0], &c.wrong[..]), ((2, 0), &[][..]))),
+            _ => {}
+        }
+    }
 }
 
 /// 여러 창이 한 대기열과 한 지침 파일을 함께 쓴다 — 잃는 이벤트도, 서버에 두 번 남는 이벤트도 없다. 파일 잠금은 OS 마다 다르다.

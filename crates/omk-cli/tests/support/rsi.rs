@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use omk_bridge_core::js_regex;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use super::Pc;
 use super::agent::listed;
@@ -187,8 +189,14 @@ pub struct Contract {
     /// 지금 주는 지침.
     pub items: Vec<Value>,
     pub kill_switch: bool,
-    /// 사용자가 수집을 켰는가 — 답에 `collecting` 으로 적는다(계약에는 아직 없다).
+    /// 서버가 RSI 를 켰는가 — 껐으면 아무것도 저장하지 않고, 수집 설정도 답에 적지 않는다.
+    pub on: bool,
+    /// 코딩 클라이언트에 지침을 주는가 — 껐어도 증거는 받는다.
+    pub surface: bool,
+    /// 이 사용자의 신호를 모으는가(수집을 켰고 고지를 보았다).
     pub collecting: bool,
+    /// 고지를 본 때(초, UNIX) — 그 전에 시작한 일은 버린다.
+    pub noticed_at: i64,
     /// 다음 묶음의 앞에서 이만큼을 틀렸다고 버린다.
     pub drops: usize,
     /// 다음 묶음은 저장하고 답 없이 끊는다.
@@ -201,6 +209,13 @@ pub struct Contract {
 }
 
 const JSON: &str = "application~1json/schema";
+const WEEK: u64 = 7 * 24 * 60 * 60;
+
+/// 서버가 보는, 그 일을 시작한 때(초, UNIX).
+fn began_at(e: &Value) -> i64 {
+    let ts = OffsetDateTime::parse(e["ts"].as_str().unwrap(), &Rfc3339).unwrap();
+    ts.unix_timestamp() - e["detail"]["seconds"].as_i64().unwrap_or(0)
+}
 
 impl Contract {
     pub fn new() -> Contract {
@@ -213,7 +228,10 @@ impl Contract {
             ledger: Vec::new(),
             items: Vec::new(),
             kill_switch: false,
+            on: true,
+            surface: true,
             collecting: true,
+            noticed_at: 0,
             drops: 0,
             hangs_up: false,
             guided: Vec::new(),
@@ -231,7 +249,7 @@ impl Contract {
     }
 
     fn guidance(&self) -> Value {
-        let items = match self.kill_switch {
+        let items = match self.kill_switch || !self.on || !self.surface {
             true => &[][..],
             false => &self.items,
         };
@@ -239,12 +257,6 @@ impl Contract {
     }
 
     fn check(&mut self, schema: &str, v: &Value, what: &str) {
-        let except = [
-            "events[].detail.guidance_dropped_ids",
-            "events[].detail.guidance_revision",
-            "data.collecting",
-        ]
-        .map(str::to_owned);
         let strict = strict::Strict {
             api: &self.api,
             matches: |pattern, text| {
@@ -252,7 +264,7 @@ impl Contract {
                 let re = js_regex::compile(pattern, false);
                 re.unwrap().test_units(&units)
             },
-            except: &except,
+            except: &[],
         };
         let found = self.api.pointer(schema);
         let done = found.ok_or("계약에 없다".to_owned());
@@ -320,12 +332,12 @@ impl Contract {
             &q.body,
             "증거 묶음",
         );
-        let events = q.body["events"].as_array().cloned().unwrap_or_default();
+        let mut events = q.body["events"].as_array().cloned().unwrap_or_default();
         let sent = events.len();
-        let drops = match self.collecting {
-            true => std::mem::take(&mut self.drops),
-            false => sent,
-        };
+        if !self.on || !self.collecting {
+            events.clear();
+        }
+        events.drain(..std::mem::take(&mut self.drops).min(events.len()));
         for e in &events {
             // 서버는 보낸 쪽의 이름과 버전을 더해 재고, 넘으면 내용을 통째로 버린다.
             let mut kept = e["detail"].clone();
@@ -335,8 +347,15 @@ impl Contract {
             if kept.to_string().len() > 2048 {
                 self.wrong.push(format!("detail 이 너무 크다: {e}"));
             }
+            // 서버는 틀린 것을 조용히 버린다. 없어도 받지만, 그러면 고지 전에 시작한 일을 가리지 못한다.
+            if !e["detail"]["seconds"].as_u64().is_some_and(|s| s <= WEEK) {
+                self.wrong
+                    .push(format!("seconds 가 없거나 범위 밖이다: {e}"));
+            }
         }
-        for e in events.into_iter().skip(drops) {
+        events.retain(|e| began_at(e) >= self.noticed_at);
+        let accepted = events.len();
+        for e in events {
             // 응답을 못 받은 클라이언트는 같은 것을 다시 보낸다.
             if !self.ledger.iter().any(|kept| kept["id"] == e["id"]) {
                 self.ledger.push(e);
@@ -345,10 +364,12 @@ impl Contract {
         if std::mem::take(&mut self.hangs_up) {
             return None;
         }
-        let dropped = drops.min(sent);
-        self.took.push((sent - dropped, dropped));
-        let data =
-            json!({"accepted": sent - dropped, "dropped": dropped, "collecting": self.collecting});
+        let dropped = sent - accepted;
+        self.took.push((accepted, dropped));
+        let mut data = json!({"accepted": accepted, "dropped": dropped});
+        if self.on {
+            data["collecting"] = self.collecting.into();
+        }
         Some(self.replied(AT, 202, data))
     }
 }
