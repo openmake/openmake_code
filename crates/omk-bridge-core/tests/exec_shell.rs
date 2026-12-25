@@ -61,11 +61,13 @@ fn core(tmp: &TmpDir, exec_timeout_ms: u64) -> BridgeCore {
     BridgeCore::new(options).unwrap().with_exec_host(host)
 }
 
+/// 런타임을 그냥 버리지 않는다 — Windows 의 tokio 는 자식의 출력을 블로킹 스레드로 읽어, 버리면 뒤에 띄운 것이 출력을 놓을 때까지 기다린다.
 fn exec(c: &BridgeCore, command: &str) -> Value {
     let m = json!({"kind": "exec", "command": command});
-    runtime()
-        .block_on(c.handle_exec(&BridgeMsg::from_json(&m)))
-        .to_json()
+    let rt = runtime();
+    let r = rt.block_on(c.handle_exec(&BridgeMsg::from_json(&m)));
+    rt.shutdown_background();
+    r.to_json()
 }
 
 fn done(stdout: &str, stderr: &str, code: i32) -> Value {
