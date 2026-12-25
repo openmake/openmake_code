@@ -115,6 +115,8 @@ pub(crate) enum Command {
     },
     /// 필수 인자가 빠졌다 — 사용법을 stderr 로 내고 1.
     Usage(&'static str),
+    /// `--dir` 뒤에 폴더가 없다 — 그렇다고 말하고 사용법을 낸다. 1.
+    NoDir(&'static str),
     /// 나머지는 모두 목표 실행이다.
     Goal {
         goal: String,
@@ -160,6 +162,19 @@ fn mistyped(a: &str, known: &[&str]) -> bool {
     let long = a.starts_with("--") || !a.starts_with('-');
     let close = |k: &str| long && (k.starts_with(name) || near(name, k));
     like_option(a) && name.len() > 1 && known.iter().any(|k| name == *k || close(k))
+}
+
+/// `--dir=w` 처럼 값을 `=` 로 붙인 낱말이면 그 옵션과 값의 자리. `options` 는 그 자리에서 쓸 수 있는 옵션이다([`Command::Unknown`]).
+pub(crate) fn joined(word: &str, options: &str) -> Option<(&'static str, &'static str)> {
+    const VALUED: [(&str, &str); 4] = [
+        ("--dir", "<폴더>"),
+        ("--model", "<id>"),
+        ("--max-steps", "<수>"),
+        ("--context-tokens", "<수>"),
+    ];
+    let (name, _) = word.split_once('=')?;
+    let usable = |o: &str| options.split(' ').any(|k| k == o);
+    VALUED.into_iter().find(|(o, _)| *o == name && usable(o))
 }
 
 /// 한 글자를 더하거나 빼거나 바꾸거나, 이웃한 두 글자를 바꾸면 같은가.
@@ -242,7 +257,10 @@ fn parse_plain(cmd: &str, rest: &[String], literal: &[String]) -> Option<Command
     } else {
         Some("")
     };
-    let (Some(task), Some(dir)) = (task, dir) else {
+    let Some(dir) = dir else {
+        return Some(Command::NoDir(usage));
+    };
+    let Some(task) = task else {
         return Some(Command::Usage(usage));
     };
     if let Some(word) = words.next() {
@@ -295,7 +313,8 @@ fn parse_rsi(argv: &[String]) -> Command {
                 it.next();
             }
             (a, _) if asks_help(a) => return Command::Help(AGENT_USAGE),
-            (a, _) if a != "--dir" && like_option(a) => {
+            ("--dir", None) => return Command::NoDir(AGENT_USAGE),
+            (a, _) if like_option(a) => {
                 return unknown(a, "agent --help", &["dir"], false);
             }
             _ => return Command::Usage(AGENT_USAGE),
@@ -338,7 +357,8 @@ fn parse_sessions(argv: &[String]) -> Command {
                 it.next();
             }
             ("--delete-all", _) if first => what = SessionsCommand::DeleteAll,
-            ("--dir" | "--delete" | "--delete-all", _) => return Command::Usage(AGENT_USAGE),
+            ("--dir", None) => return Command::NoDir(AGENT_USAGE),
+            ("--delete" | "--delete-all", _) => return Command::Usage(AGENT_USAGE),
             (a, _) if asks_help(a) => return Command::Help(AGENT_USAGE),
             (a, _) if like_option(a) => {
                 let known = ["dir", "delete", "delete-all"];
@@ -374,7 +394,7 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
         match a.as_str() {
             "--dir" => match it.next() {
                 Some(v) => dir.clone_from(v),
-                None => return Command::Usage(AGENT_USAGE),
+                None => return Command::NoDir(AGENT_USAGE),
             },
             "--model" => match it.next() {
                 Some(v) => opts.model = Some(v.clone()),
@@ -423,7 +443,7 @@ fn parse_goal(argv: &[String], literal: &[String]) -> Command {
         match a {
             "--dir" => match it.next() {
                 Some(v) => dir = v,
-                None => return Command::Usage(HELP),
+                None => return Command::NoDir(HELP),
             },
             "--yes" | "-y" => yes = true,
             "--resume" => resume = true,
@@ -811,8 +831,7 @@ mod tests {
             assert_eq!(refused(a), (word.to_owned(), see), "{a:?}");
         }
         for a in [
-            &["agent", "rsi", "--dir"][..],
-            &["agent", "rsi", "--dir", "w", "가"],
+            &["agent", "rsi", "--dir", "w", "가"][..],
             &["agent", "sessions", "가"],
             &["agent", "sessions", "--delete"],
             &["agent", "sessions", "--", "가"],
@@ -820,9 +839,17 @@ mod tests {
             assert_eq!(p(a), Command::Usage(AGENT_USAGE), "{a:?}");
         }
         // 값이 없는 --dir 로 엉뚱한 폴더를 보지 않는다.
-        assert_eq!(p(&["tasks", "--dir"]), Command::Usage(HELP));
-        assert_eq!(p(&["resume", "t", "--dir"]), Command::Usage(RESUME_USAGE));
-        assert_eq!(p(&["가", "--dir"]), Command::Usage(HELP));
+        for (a, usage) in [
+            (&["tasks", "--dir"][..], HELP),
+            (&["resume", "t", "--dir"], RESUME_USAGE),
+            (&["resume", "--dir"], RESUME_USAGE),
+            (&["가", "--dir"], HELP),
+            (&["agent", "가", "--dir"], AGENT_USAGE),
+            (&["agent", "rsi", "--dir"], AGENT_USAGE),
+            (&["agent", "sessions", "--dir"], AGENT_USAGE),
+        ] {
+            assert_eq!(p(a), Command::NoDir(usage), "{a:?}");
+        }
         // 도움말을 찾으면 도움말이다.
         assert_eq!(
             p(&["share", "t", "--no-dif", "-h"]),
@@ -987,7 +1014,7 @@ mod tests {
             );
         }
         // `--dir` 의 값도 아니다.
-        assert_eq!(p(&["가", "--dir", "--", "w"]), Command::Usage(HELP));
+        assert_eq!(p(&["가", "--dir", "--", "w"]), Command::NoDir(HELP));
     }
 
     #[test]

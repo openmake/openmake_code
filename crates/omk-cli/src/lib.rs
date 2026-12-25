@@ -96,6 +96,9 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
             options,
             text,
         } => {
+            let apart = args::joined(&word, &options)
+                .map(|(o, v)| format!("\n값은 `=` 없이 띄어 적으세요: {o} {v}"))
+                .unwrap_or_default();
             let word = visible::line(&word);
             let or = if text {
                 "\n옵션이 아니라 할 일의 글이면 `--` 뒤에 적으세요."
@@ -103,7 +106,7 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
                 ""
             };
             return Err(Stop::Error(format!(
-                "모르는 옵션입니다: {word}. `openmake-code {help}` 참고.\n쓸 수 있는 옵션: {options}{or}"
+                "모르는 옵션입니다: {word}. `openmake-code {help}` 참고.\n쓸 수 있는 옵션: {options}{apart}{or}"
             )));
         }
         Command::Extra { word, help } => {
@@ -116,6 +119,11 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
             out::err(text);
             return Ok(1);
         }
+        Command::NoDir(text) => {
+            out::err("`--dir` 뒤에 폴더를 적으세요. 예: --dir ./내-프로젝트\n");
+            out::err(text);
+            return Ok(1);
+        }
         _ => Context::new(insecure_http)?,
     };
     match cmd {
@@ -123,7 +131,8 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
         | Command::Version
         | Command::Unknown { .. }
         | Command::Extra { .. }
-        | Command::Usage(_) => Ok(0),
+        | Command::Usage(_)
+        | Command::NoDir(_) => Ok(0),
         Command::Login => login::login(&ctx, &tty).await,
         Command::Status => login::status(&ctx).await,
         Command::Agent {
