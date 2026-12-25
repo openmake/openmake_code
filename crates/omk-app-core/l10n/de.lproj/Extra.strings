@@ -25,6 +25,8 @@
 "notify.insecure.title" = "Unverschlüsselt verbunden";
 "notify.insecure.body" = "Verbindung zu %@ über http hergestellt. API-Key und Dateien sind im selben Netzwerk lesbar. Stellen Sie in den Einstellungen auf eine https://-Adresse um.";
 "tasks.err.insecure" = "Nicht geladen: Der Server nutzt unverschlüsseltes http – bitte Einstellungen prüfen";
+"tasks.step.deliverFirst" = "Zuerst Ergebnisdateien";
+"tasks.step.finalTurn" = "Abschluss";
 "menu.installUpdate" = "Version v%@ installieren …";
 "menu.fetchingUpdate" = "Version v%@ wird geladen …";
 "update.fetching.title" = "Version v%@ wird geladen";

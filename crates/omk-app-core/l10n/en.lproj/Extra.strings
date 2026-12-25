@@ -25,6 +25,8 @@
 "notify.insecure.title" = "Connected without encryption";
 "notify.insecure.body" = "Connected to %@ over http. Your API key and files can be read on the same network. Switch to an https:// address in Settings.";
 "tasks.err.insecure" = "Not loaded: the server uses unencrypted http — check Settings";
+"tasks.step.deliverFirst" = "Output files first";
+"tasks.step.finalTurn" = "Wrapping up";
 "menu.installUpdate" = "Install Version v%@…";
 "menu.fetchingUpdate" = "Downloading Version v%@…";
 "update.fetching.title" = "Downloading version v%@";

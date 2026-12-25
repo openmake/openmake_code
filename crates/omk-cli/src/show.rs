@@ -105,7 +105,7 @@ fn summary(task: &Task, log: &[TaskStep], diffs: usize) {
     }
 }
 
-/// 스텝 요약 한 줄 — 도구 호출·계획·diff 는 따로 세거나 낸다(`None`).
+/// 스텝 요약 한 줄 — 도구 호출·계획·diff 는 따로 세거나 낸다(`None`). 모르는 종류도 넘긴다.
 fn step_line(s: &TaskStep) -> Option<String> {
     let c = one_line(s.content.as_deref().unwrap_or(""));
     let c = js_string::trim(&c);
@@ -119,6 +119,10 @@ fn step_line(s: &TaskStep) -> Option<String> {
         "judge" => format!("  \x1b[35m판정\x1b[0m: {}", head16(c, 140)),
         "retry" => format!("  \x1b[33m재시도\x1b[0m: {}", head16(c, 100)),
         "hitl_degrade" => "  \x1b[33m승인 무응답 강등\x1b[0m".to_owned(),
+        "deliver_first" => {
+            format!("  \x1b[33m산출물부터 만들기\x1b[0m: {}", head16(c, 140))
+        }
+        "final_turn" => format!("  \x1b[33m마무리\x1b[0m: {}", head16(c, 140)),
         "steering" => format!("  \x1b[36m지시 추가\x1b[0m: {}", head16(c, 100)),
         "artifact" => format!("  \x1b[32m아티팩트\x1b[0m: {}", head16(c, 100)),
         _ => return None,

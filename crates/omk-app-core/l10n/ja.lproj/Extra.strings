@@ -25,6 +25,8 @@
 "notify.insecure.title" = "暗号化なしで接続しました";
 "notify.insecure.body" = "%@ に http で接続しました。同じネットワークから API キーとファイルの内容を読み取れます。設定で https:// のアドレスに変えてください。";
 "tasks.err.insecure" = "暗号化されていない http サーバーのため読み込みませんでした — 設定を確認してください";
+"tasks.step.deliverFirst" = "成果物を先に作成";
+"tasks.step.finalTurn" = "仕上げ";
 "menu.installUpdate" = "新しいバージョン v%@ をインストール…";
 "menu.fetchingUpdate" = "新しいバージョン v%@ をダウンロード中…";
 "update.fetching.title" = "新しいバージョン v%@ をダウンロードしています";

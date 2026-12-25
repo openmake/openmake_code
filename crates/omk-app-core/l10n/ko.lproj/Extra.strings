@@ -25,6 +25,8 @@
 "notify.insecure.title" = "암호화 없이 연결했습니다";
 "notify.insecure.body" = "%@ 에 http 로 연결했습니다. 같은 네트워크에서 API key 와 파일 내용을 읽을 수 있습니다. 설정에서 https:// 주소로 바꾸세요.";
 "tasks.err.insecure" = "암호화되지 않은 http 서버라 읽지 않았습니다 — 설정에서 확인하세요";
+"tasks.step.deliverFirst" = "산출물부터 만들기";
+"tasks.step.finalTurn" = "마무리";
 "menu.installUpdate" = "새 버전 v%@ 설치…";
 "menu.fetchingUpdate" = "새 버전 v%@ 받는 중…";
 "update.fetching.title" = "새 버전 v%@ 을 받고 있습니다";
