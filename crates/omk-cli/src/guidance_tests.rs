@@ -48,7 +48,7 @@ fn cache(items: Vec<GuidanceItem>) -> Cache {
     let mut c = Cache {
         agent: "build".into(),
         model: "m".into(),
-        ..Cache::empty("https://example.com")
+        ..Cache::empty("an-account")
     };
     c.learn(Ok(Some(answer("r1", items))), NOW);
     c
@@ -117,7 +117,7 @@ fn the_kill_switch_empties_what_is_kept_on_disk_too() {
     let t = tmp("kill");
     let mut c = cache(vec![item("a", BUILD, LATER)]);
     c.save(&t.0).unwrap();
-    assert_eq!(Cache::load(&t.0, "https://example.com"), c);
+    assert_eq!(Cache::load(&t.0, "an-account"), c);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -128,10 +128,7 @@ fn the_kill_switch_empties_what_is_kept_on_disk_too() {
         assert_eq!(mode & 0o777, 0o600);
     }
     // 다른 서버의 것은 쓰지 않는다.
-    assert_eq!(
-        Cache::load(&t.0, "https://example.org"),
-        Cache::empty("https://example.org")
-    );
+    assert_eq!(Cache::load(&t.0, "another"), Cache::empty("another"));
 
     let kill = Guidance {
         kill_switch: true,
@@ -139,7 +136,7 @@ fn the_kill_switch_empties_what_is_kept_on_disk_too() {
     };
     c.learn(Ok(Some(kill)), NOW + 1);
     c.save(&t.0).unwrap();
-    let c = Cache::load(&t.0, "https://example.com");
+    let c = Cache::load(&t.0, "an-account");
     assert!(c.killed && c.items.is_empty() && c.revision.is_none());
     assert!(c.chosen(NOW + 1).is_none());
     assert!(
@@ -185,7 +182,7 @@ fn it_asks_again_after_a_minute_and_backs_off_when_refused() {
 fn a_broken_file_is_nothing() {
     let t = tmp("broken");
     std::fs::write(t.0.join(super::FILE), "{").unwrap();
-    let c = Cache::load(&t.0, "https://example.com");
+    let c = Cache::load(&t.0, "an-account");
     assert!(c.chosen(NOW).is_none() && c.due(NOW));
 }
 
@@ -196,7 +193,7 @@ fn advisor(t: &Tmp) -> Advisor {
         dir: t.0.clone(),
         client: ApiClient::new("http://127.0.0.1:9", key, LIMITS).unwrap(),
         slot: Default::default(),
-        cache: Cache::empty("https://example.com").into(),
+        cache: Cache::empty("an-account").into(),
         asking: Default::default(),
         told: Default::default(),
     }

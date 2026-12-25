@@ -37,10 +37,11 @@ const LIMITS: RequestLimits = RequestLimits {
     body_max_bytes: 256 * 1024,
 };
 
-/// 받아 둔 것 — 한 서버의 한 에이전트·모델 것 하나만 둔다.
+/// 받아 둔 것 — 한 계정의 한 에이전트·모델 것 하나만 둔다.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Cache {
-    server: String,
+    /// [`Config::account`].
+    account: String,
     pub(crate) agent: String,
     /// 서버에 알린 꼴([`model_name`]).
     pub(crate) model: String,
@@ -59,25 +60,25 @@ fn gone(e: &ApiError) -> bool {
 }
 
 impl Cache {
-    fn empty(server: &str) -> Cache {
+    fn empty(account: &str) -> Cache {
         Cache {
-            server: server.to_owned(),
+            account: account.to_owned(),
             ..Cache::default()
         }
     }
 
-    /// 다른 서버의 것이거나 읽지 못하면 빈 것이다.
-    pub(crate) fn load(dir: &Path, server: &str) -> Cache {
+    /// 다른 계정의 것이거나 읽지 못하면 빈 것이다.
+    pub(crate) fn load(dir: &Path, account: &str) -> Cache {
         let text = read_text(dir, FILE, FILE_MAX, true).ok().flatten();
         let v: Value = text
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        if v["server"].as_str() != Some(server) {
-            return Cache::empty(server);
+        if v["account"].as_str() != Some(account) {
+            return Cache::empty(account);
         }
         let word = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
         Cache {
-            server: server.to_owned(),
+            account: account.to_owned(),
             agent: word("agent"),
             model: word("model"),
             revision: v["revision"].as_str().map(str::to_owned),
@@ -90,7 +91,7 @@ impl Cache {
 
     fn save(&self, dir: &Path) -> Result<(), String> {
         let v = json!({
-            "server": self.server, "agent": self.agent, "model": self.model,
+            "account": self.account, "agent": self.agent, "model": self.model,
             "revision": self.revision, "items": self.items, "killed": self.killed,
             "synced_at": self.synced_at, "wait": self.wait.json(),
         });
@@ -103,7 +104,7 @@ impl Cache {
     }
 
     fn due(&self, now: i64) -> bool {
-        let fresh = |t| (0..FRESH).contains(&(now - t));
+        let fresh = |t| (0..FRESH).contains(&now.saturating_sub(t));
         self.wait.due(now) && !self.synced_at.is_some_and(fresh)
     }
 
@@ -133,7 +134,7 @@ impl Cache {
 
     /// 지금 쓸 항목 — 기한이 남았고 대상이 맞는 것.
     pub(crate) fn usable(&self, now: i64) -> Vec<&GuidanceItem> {
-        let known = |t| (0..=STALE).contains(&(now - t));
+        let known = |t| (0..=STALE).contains(&now.saturating_sub(t));
         if self.killed || !self.synced_at.is_some_and(known) {
             return Vec::new();
         }
@@ -190,7 +191,7 @@ impl Advisor {
             dir: dir.to_owned(),
             client: cfg.client_with(LIMITS)?,
             slot: GuidanceSlot::default(),
-            cache: Mutex::new(Cache::load(dir, &cfg.server_url)),
+            cache: Mutex::new(Cache::load(dir, &cfg.account())),
             asking: tokio::sync::Mutex::default(),
             told: Mutex::default(),
         })
@@ -231,7 +232,7 @@ impl Advisor {
                 agent: agent.to_owned(),
                 model,
                 wait: c.wait,
-                ..Cache::empty(&c.server)
+                ..Cache::empty(&c.account)
             };
         }
     }

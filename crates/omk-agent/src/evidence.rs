@@ -42,15 +42,24 @@ impl Began {
         }
     }
 
+    /// 시작한 뒤로 시계를 고치지 않았다면 지금일 시각(초, UNIX).
+    pub fn now(self) -> i64 {
+        let ran = i64::try_from(self.since.elapsed().as_secs()).unwrap_or(i64::MAX);
+        self.at.saturating_add(ran)
+    }
+
     /// `now` 까지의 초. 서버는 사용자가 고지를 보기 전에 시작한 일을 버리려고 이것을 읽는다. 그래서 시작이 실제보다 늦어 보이게 적지 않는다: 두
     /// 시계 중 긴 쪽을 쓰고, 상한을 넘으면 줄이지 않고 `None` 이다.
     fn seconds(self, now: i64) -> Option<u64> {
-        let clock = u64::try_from(now - self.at).unwrap_or(0);
-        let ran = self.since.elapsed().as_secs();
-        // 시각끼리 빼면 시작한 초의 처음이 나온다. 흐른 시간은 내림이라 1초까지 모자란다.
-        let s = if ran > clock { ran + 1 } else { clock };
-        (s <= SECONDS_MAX).then_some(s)
+        longer(now - self.at, self.since.elapsed().as_secs())
     }
+}
+
+/// 시각끼리 뺀 것과 흐른 시간 중 긴 쪽(초). 시각끼리 빼면 시작한 초의 처음이 나온다. 흐른 시간은 내림이라 1초까지 모자란다.
+fn longer(clock: i64, ran: u64) -> Option<u64> {
+    let clock = u64::try_from(clock).unwrap_or(0);
+    let s = if ran > clock { ran + 1 } else { clock };
+    (s <= SECONDS_MAX).then_some(s)
 }
 
 /// 질문 하나가 남기는 도구 실패의 수 — 넘는 것은 끝 이벤트의 합계에만 들어간다.
@@ -373,13 +382,38 @@ impl Drop for Asked<'_> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    use omk_api::rsi::{DETAIL_MAX_BYTES, SignalOutcome, SignalType};
+    use omk_api::rsi::{DETAIL_MAX_BYTES, SECONDS_MAX, SignalOutcome, SignalType};
     use serde_json::{Map, Value};
 
-    use super::{Began, Evidence, program};
+    use super::{Began, Evidence, longer, program};
     use crate::mask::Mask;
     use crate::run::AgentOptions;
+
+    /// 도는 중에 시계가 뒤로 가면 흐른 시간으로 잰다 — 내림한 만큼 늦어 보이지 않게 1초를 더한다. PC 가 잠들어 흐르는 시계가 멈췄으면 시각으로 잰다.
+    #[test]
+    fn the_longer_of_the_two_clocks_counts() {
+        for (clock, ran, want) in [
+            (0, 0, Some(0)),
+            (5, 5, Some(5)),
+            (4, 5, Some(6)),
+            (-3600, 1, Some(2)),
+            (3600, 1, Some(3600)),
+            (0, SECONDS_MAX - 1, Some(SECONDS_MAX)),
+            (0, SECONDS_MAX, None),
+        ] {
+            assert_eq!(longer(clock, ran), want, "{clock} {ran}");
+        }
+        let began = Began {
+            at: 1000,
+            since: Instant::now().checked_sub(Duration::from_secs(5)).unwrap(),
+        };
+        // 시험이 잠깐 멈췄다 이어져도 된다.
+        assert!((1005..1065).contains(&began.now()));
+        assert!((6..66).contains(&began.seconds(1000 - 3600).unwrap()));
+        assert_eq!(began.seconds(2000), Some(1000));
+    }
 
     /// 상세가 상한을 넘어 줄여도, 서버가 그 일을 시작한 때를 셈할 것은 남는다.
     #[test]

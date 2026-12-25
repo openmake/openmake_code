@@ -35,7 +35,7 @@ pub struct Seen {
 #[derive(Default)]
 pub struct State {
     pub model: VecDeque<Reply>,
-    /// RSI 요청의 답 — 없으면 답하지 않고 붙들고 있는다.
+    /// RSI 요청의 답 — 없으면 답하지 않고 붙들고 있는다. 2xx 면 옛 서버다: 모으는지를 API 키로는 답하지 않는다(401).
     pub rsi: Option<Reply>,
     /// 지침 요청의 답 — 있으면 `rsi` 보다 먼저다.
     pub guidance: Option<Reply>,
@@ -43,6 +43,8 @@ pub struct State {
     pub contract: Option<Contract>,
     /// 지침의 답을 이만큼 늦춘다.
     pub late: Duration,
+    /// 시각을 묻는 것의 답을 이만큼 늦춘다.
+    pub late_clock: Duration,
     /// 모델 목록의 답을 이만큼 늦춘다 — 질문을 돌리기 전의 준비가 길어진다.
     pub slow_start: Duration,
     pub wait: Option<Wait>,
@@ -122,6 +124,8 @@ impl Fake {
             std::thread::sleep(slow);
             Some(listed(&[("m", "openmake")]))
         } else if line == "GET /api/health" {
+            let late = self.state.lock().unwrap().late_clock;
+            std::thread::sleep(late);
             let s = self.state.lock().unwrap();
             let now = s.contract.as_ref().map_or_else(unix_now, Contract::now);
             tag = format!("date: {}\r\n", http_date(now));
@@ -136,9 +140,13 @@ impl Fake {
                 Some(reply)
             } else {
                 let guidance = s.guidance.clone();
+                let old = |r: Reply| match line == COLLECTION && r.0 < 300 {
+                    true => (401, "application/json", "{}".to_owned()),
+                    false => r,
+                };
                 guidance
                     .filter(|_| line.contains("/guidance"))
-                    .or(s.rsi.clone())
+                    .or(s.rsi.clone().map(old))
             }
         } else {
             let wait = self.state.lock().unwrap().wait.clone();
@@ -174,6 +182,16 @@ impl Fake {
 
     pub fn rsi(&self) -> Vec<Seen> {
         self.seen("/api/rsi/")
+    }
+
+    /// 증거를 보내는 길로 온 것 — 옛 서버에 모으는지 묻는 것([`blank`])도 이 길이다.
+    pub fn evidence(&self) -> Vec<Seen> {
+        self.seen("POST /api/rsi/evidence")
+    }
+
+    /// 모으는지 물은 수.
+    pub fn asked(&self) -> usize {
+        self.seen(COLLECTION).len()
     }
 
     /// 모델에 보낸 시스템 프롬프트들.
@@ -254,8 +272,14 @@ pub struct Contract {
     pub wrong: Vec<String>,
 }
 
+const COLLECTION: &str = "GET /api/rsi/collection";
 const JSON: &str = "application~1json/schema";
 const WEEK: u64 = 7 * 24 * 60 * 60;
+
+/// 옛 서버에 이벤트 없이 지금 모으는지 묻는 것인가.
+pub fn blank(q: &Seen) -> bool {
+    q.body["events"] == json!([{}])
+}
 
 impl Contract {
     /// 서버의 시계.
@@ -337,6 +361,13 @@ impl Contract {
         let (path, query) = q.line.split_once('?').unwrap_or((&q.line, ""));
         match path {
             "GET /api/rsi/guidance" => Some(self.guide(q, query)),
+            COLLECTION => {
+                const AT: &str = "/paths/~1api~1rsi~1collection/get";
+                let collecting = self.on && self.collecting;
+                let data =
+                    json!({"collecting": collecting, "active": self.on, "retention_days": 90});
+                Some(self.replied(AT, 200, data))
+            }
             "POST /api/rsi/evidence" => self.take(q),
             _ => {
                 self.wrong.push(format!("모르는 요청: {}", q.line));
@@ -432,15 +463,43 @@ pub fn configure(pc: &Pc, v: &Value) {
     std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
 }
 
+/// 올릴 것을 모으는 폴더들 — 계정마다 하나다.
+fn upload_dirs(home: &Path) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(home.join(".openmake/evidence"));
+    let all = all.into_iter().flatten().flatten().map(|e| e.path());
+    all.filter(|p| {
+        let name = p.file_name().unwrap().to_str().unwrap();
+        name.starts_with("send-")
+    })
+    .collect()
+}
+
 /// 올릴 것을 모으는 폴더 — 있으면.
 pub fn upload_dir(home: &Path) -> Option<PathBuf> {
-    let all = std::fs::read_dir(home.join(".openmake/evidence")).ok()?;
-    all.flatten().map(|e| e.path()).find(|p| {
-        p.file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("upload-")
+    upload_dirs(home).into_iter().next()
+}
+
+/// 올리는 창이 없다 — 올리는 쪽은 묻기부터 끝까지 이 잠금을 쥔다.
+pub fn idle(home: &Path) -> bool {
+    let free = |d: &PathBuf| {
+        let f = std::fs::File::open(d.join("send.lock"));
+        f.is_ok_and(|f| f.try_lock().is_ok())
+    };
+    upload_dirs(home).iter().all(free)
+}
+
+/// 올리는 쪽이 이 뒤의 질문에서 모으는지 묻고 할 일을 마쳤다. [`Fake::set`] 의 밖에서 만든다.
+pub fn settled(pc: &Pc, fake: &Fake) -> Wait {
+    let (home, fake, before) = (pc.home.clone(), fake.clone(), fake.asked());
+    Arc::new(move || fake.asked() > before && idle(&home))
+}
+
+/// 올리는 쪽이 서버의 답을 적었다 — 파일에 이 글이 있다.
+pub fn heard(pc: &Pc, text: &'static str) -> Wait {
+    let home = pc.home.clone();
+    Arc::new(move || {
+        let state = upload_dir(&home).map(|d| d.join("state.json"));
+        state.is_some_and(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains(text)))
     })
 }
 

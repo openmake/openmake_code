@@ -3,12 +3,13 @@
 
 mod support;
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::agent::{asks, says};
-use support::rsi::{Fake, Reply, arrived, configure, lines, recorded, upload_dir, written};
+use support::rsi::{
+    Fake, Reply, arrived, blank, configure, heard, lines, recorded, settled, upload_dir, written,
+};
 use support::{KEY, Pc};
 
 fn accepted() -> Reply {
@@ -20,17 +21,20 @@ fn took(data: Value) -> Reply {
     (202, "application/json", v.to_string())
 }
 
-/// 앞 실행에서 모은 것이 다음 실행의 뒤에서 올라간다 — 서버의 시각을 묻고, 하나로 답을 보고, 나머지를 보낸다.
+fn on() -> Value {
+    json!({"rsi": {"record_evidence": true, "upload_evidence": true}})
+}
+
+/// 앞 실행에서 모은 것이 다음 실행의 뒤에서 올라간다 — 질문마다 서버의 시각을 묻고, 모으는지부터 묻는다.
 #[test]
 fn evidence_goes_up_behind_the_next_question() {
     let fake = Fake::new();
     let pc = Pc::logged_in(&fake.url);
-    configure(
-        &pc,
-        &json!({"rsi": {"record_evidence": true, "upload_evidence": true}}),
-    );
+    configure(&pc, &on());
+    let done = settled(&pc, &fake);
     fake.set(|s| {
         s.rsi = Some(accepted());
+        s.wait = Some(done);
         s.model = [
             asks("read", json!({"path": "SECRET-FILE.rs"})),
             says("SECRET-ANSWER"),
@@ -40,35 +44,123 @@ fn evidence_goes_up_behind_the_next_question() {
     let r = pc.run(&["agent", "SECRET-QUESTION"]);
     assert_eq!((r.code, r.out.as_str()), (Some(0), "SECRET-ANSWER\n"));
     assert!(r.err.contains("서버에 올립니다"), "{}", r.err);
-    // 아직 보낼 것이 없었다.
-    assert!(fake.rsi().is_empty() && fake.seen("/api/health").is_empty());
+    // 아직 보낼 것이 없었다 — 묻기만 했다.
+    let asked = fake.evidence();
+    assert!(asked.len() == 1 && blank(&asked[0]), "{asked:?}");
     let dir = upload_dir(&pc.home).unwrap();
     let waiting = lines(&dir.join("queue.jsonl"));
+    arrived(&waiting, &recorded(&pc));
     assert_eq!(waiting.len(), 2);
 
+    let done = settled(&pc, &fake);
     fake.set(|s| {
-        s.wait = Some(Arc::new(move || lines(&dir.join("queue.jsonl")).is_empty()));
+        s.wait = Some(done);
         s.model = [says("답")].into();
     });
     assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
     let clock = fake.seen("/api/health");
-    assert_eq!((clock.len(), &clock[0].body), (1, &Value::Null));
+    assert_eq!((clock.len(), &clock[1].body), (2, &Value::Null));
     let key = format!("x-api-key: {}", KEY.to_lowercase());
-    assert!(!clock[0].head.contains(&key));
-    let sent = fake.rsi();
-    assert_eq!(sent.len(), 2);
-    for (q, event) in sent.iter().zip(&waiting) {
-        assert_eq!(q.line, "POST /api/rsi/evidence");
-        assert!(q.head.contains(&key));
+    assert!(!clock[1].head.contains(&key));
+    // 질문마다 다시 묻는다.
+    let all = fake.evidence();
+    assert!(all.len() == 3 && blank(&all[1]), "{all:?}");
+    assert_eq!(all[2].body["events"], Value::from(waiting));
+    assert_eq!((fake.asked(), fake.rsi().len()), (2, 5));
+    assert!(fake.rsi().iter().all(|q| q.head.contains(&key)));
+    for q in all {
         assert_eq!(q.body["client"], "omk-code");
-        arrived(
-            q.body["events"].as_array().unwrap(),
-            std::slice::from_ref(event),
-        );
         let text = q.body.to_string();
         for never in ["SECRET", KEY, pc.home.to_str().unwrap()] {
             assert!(!text.contains(never), "{never}: {text}");
         }
+    }
+}
+
+/// 시계의 답보다 모델의 답이 먼저 와도 그 질문의 것을 잃지 않는다.
+#[test]
+fn a_quick_answer_does_not_lose_its_evidence() {
+    let fake = Fake::new();
+    let pc = Pc::logged_in(&fake.url);
+    configure(&pc, &on());
+    fake.set(|s| {
+        s.late_clock = Duration::from_millis(400);
+        s.model = [says("답")].into();
+    });
+    assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
+    let dir = upload_dir(&pc.home).unwrap();
+    assert_eq!(lines(&dir.join("queue.jsonl")).len(), 1);
+}
+
+/// 같은 서버에 다른 키로 다시 로그인하면 앞 계정에서 모은 것도, 받아 둔 지침도 쓰지 않는다. 앞 계정으로 돌아오면 앞의 것을 그 키로 보낸다.
+#[test]
+fn another_account_starts_from_nothing() {
+    let fake = Fake::new();
+    let pc = Pc::logged_in(&fake.url);
+    let mut set = on();
+    set["rsi"]["inject_guidance"] = true.into();
+    configure(&pc, &set);
+    fake.set(|s| {
+        s.rsi = Some(accepted());
+        s.guidance = Some(guidance("r1", false, &[("g-1", "NOTE-A")]));
+    });
+    let config = pc.home.join(".openmake/config.json");
+    let mine = std::fs::read_to_string(&config).unwrap();
+    let theirs = mine.replace(KEY, "omk_live_ANOTHER_SYNTHETIC");
+    // 계정마다 올리는 쪽이 할 일을 마칠 때까지 기다린다.
+    let ask = |who: &str| {
+        std::fs::write(&config, who).unwrap();
+        let done = settled(&pc, &fake);
+        fake.set(|s| {
+            s.wait = Some(done);
+            s.model = [says("답")].into();
+        });
+        assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
+    };
+    let events = |key: &str| {
+        let of = |q: &support::rsi::Seen| q.head.contains(&key.to_lowercase());
+        let sent = fake.evidence().into_iter();
+        let real = sent.filter(|q| of(q) && !blank(q));
+        real.flat_map(|q| q.body["events"].as_array().unwrap().clone())
+            .collect::<Vec<_>>()
+    };
+    ask(&mine);
+    let first = recorded(&pc)[0]["id"].clone();
+    let kept = std::fs::read_to_string(pc.home.join(".openmake/guidance.json")).unwrap();
+    assert!(!kept.contains(KEY), "{kept}");
+    ask(&theirs);
+    assert_eq!(events("omk_live_ANOTHER_SYNTHETIC"), [] as [Value; 0]);
+    assert_eq!(events(KEY), [] as [Value; 0]);
+    // 지침도 새로 묻는다 — 1분 안이지만 다른 계정이다.
+    assert_eq!(fake.seen("/api/rsi/guidance").len(), 2);
+    fake.set(|s| s.guidance = None);
+    ask(&mine);
+    let sent = events(KEY);
+    assert_eq!((sent.len(), &sent[0]["id"]), (1, &first));
+    assert_eq!(events("omk_live_ANOTHER_SYNTHETIC"), [] as [Value; 0]);
+}
+
+/// 올리기를 끄면 모아 둔 것을 버린다 — 다시 켜도 끄기 전의 것은 올라가지 않는다.
+#[test]
+fn turning_it_off_forgets_what_was_waiting() {
+    for off in [json!({"rsi": {"record_evidence": true}}), json!({})] {
+        let fake = Fake::new();
+        let pc = Pc::logged_in(&fake.url);
+        fake.set(|s| {
+            s.rsi = Some(accepted());
+            s.model = (0..3).map(|_| says("답")).collect();
+        });
+        let mut ids = Vec::new();
+        for set in [&on(), &off, &on()] {
+            configure(&pc, set);
+            assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
+            let waiting = upload_dir(&pc.home).map(|d| lines(&d.join("queue.jsonl")));
+            assert_eq!(waiting.is_some(), set == &on());
+            ids.push(waiting.unwrap_or_default());
+        }
+        assert_eq!((ids[0].len(), ids[2].len()), (1, 1));
+        assert_ne!(ids[0], ids[2]);
+        assert!(fake.evidence().iter().all(blank));
     }
 }
 
@@ -94,39 +186,35 @@ fn a_server_without_it_changes_nothing() {
     for rsi in [None, Some((404, "text/html", "없음".to_owned()))] {
         let fake = Fake::new();
         let pc = Pc::logged_in(&fake.url);
-        configure(
-            &pc,
-            &json!({"rsi": {"record_evidence": true, "upload_evidence": true}}),
-        );
-        fake.set(|s| s.model = [says("하나"), says("둘"), says("셋")].into());
-        let first = pc.run(&["agent", "가"]);
-        let state = upload_dir(&pc.home).unwrap().join("state.json");
+        configure(&pc, &on());
         let answers = rsi.is_some();
         fake.set(|s| {
-            s.wait = answers.then(|| written(state.clone(), ""));
+            s.model = [says("하나"), says("둘"), says("셋")].into();
+            s.wait = answers.then(|| heard(&pc, "fails"));
             s.rsi = rsi;
         });
         let began = Instant::now();
-        let second = pc.run(&["agent", "가"]);
-        // 답 없는 올리기를 기다렸다면 10초가 넘는다.
-        assert!(began.elapsed() < Duration::from_secs(8));
-        assert_eq!((second.code, second.out.as_str()), (Some(0), "둘\n"));
-        assert_eq!(second.err, first.err);
+        let runs: Vec<_> = (0..3).map(|_| pc.run(&["agent", "가"])).collect();
+        // 답 없는 올리기를 기다렸다면 30초가 넘는다.
+        assert!(began.elapsed() < Duration::from_secs(20));
+        for (r, out) in runs.iter().zip(["하나\n", "둘\n", "셋\n"]) {
+            assert_eq!((r.code, r.out.as_str()), (Some(0), out));
+            assert_eq!(r.err, runs[0].err);
+        }
+        assert!(fake.evidence().iter().all(blank));
         if answers {
-            assert_eq!(fake.rsi().len(), 1);
-            assert_eq!(pc.run(&["agent", "가"]).err, first.err);
-            assert_eq!(fake.rsi().len(), 1);
+            assert_eq!((fake.asked(), fake.evidence().len()), (1, 1));
         }
         // 못 보낸 것은 남아 있다.
-        let left = lines(&state.with_file_name("queue.jsonl"));
-        assert_eq!(left.len(), if answers { 3 } else { 2 });
+        let dir = upload_dir(&pc.home).unwrap();
+        assert_eq!(lines(&dir.join("queue.jsonl")).len(), 3);
     }
 }
 
-/// 서버가 모으지 않으면 한 번 보내 본 뒤로는 내보내지 않는다. 이 사용자의 신호를 모으지 않는다고 알려 오면 이 PC 에도 쌓지 않는다. 사용자가 껐는지
-/// 고지를 아직 확인하지 않았는지는 알 수 없어, 껐다고 단정하지 않는다.
+/// 서버가 모으지 않으면 한 번 물은 뒤로는 묻지도 않는다. 이벤트는 처음부터 하나도 나가지 않는다. 이 사용자의 신호를 모으지 않는다고 알려 오면 이 PC
+/// 에도 쌓지 않는다. 사용자가 껐는지 고지를 아직 확인하지 않았는지는 알 수 없어, 껐다고 단정하지 않는다.
 #[test]
-fn nothing_more_goes_up_when_the_server_does_not_collect() {
+fn nothing_goes_up_when_the_server_does_not_collect() {
     for (collecting, kept, told, status) in [
         (
             None,
@@ -136,17 +224,14 @@ fn nothing_more_goes_up_when_the_server_does_not_collect() {
         ),
         (
             Some(false),
-            1,
+            0,
             "웹에서 고지를 확인하지 않았거나 수집을 껐습니다. 증거를 기록하지도 올리지도 않으며",
             "쉬는 중(웹에서 고지를 확인하지 않았거나 수집을 껐습니다. ",
         ),
     ] {
         let fake = Fake::new();
         let pc = Pc::logged_in(&fake.url);
-        configure(
-            &pc,
-            &json!({"rsi": {"record_evidence": true, "upload_evidence": true}}),
-        );
+        configure(&pc, &on());
         let mut data = json!({"accepted": 0, "dropped": 1});
         if let Some(c) = collecting {
             data["collecting"] = c.into();
@@ -155,15 +240,16 @@ fn nothing_more_goes_up_when_the_server_does_not_collect() {
             s.rsi = Some(took(data));
             s.model = (0..3).map(|_| says("답")).collect();
         });
-        assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
-        let dir = upload_dir(&pc.home).unwrap();
-        // 두 번째 질문의 모델은 그 답을 적을 때까지 기다린다.
-        fake.set(|s| s.wait = Some(written(dir.join("state.json"), "rest_until")));
-        for _ in 0..2 {
+        // 모델은 그 답을 적을 때까지 기다린다.
+        fake.set(|s| s.wait = Some(heard(&pc, "rest_until")));
+        for _ in 0..3 {
             let r = pc.run(&["agent", "가"]);
             assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
         }
-        assert_eq!(fake.rsi().len(), 1);
+        let sent = fake.evidence();
+        assert!(sent.len() == 1 && blank(&sent[0]), "{sent:?}");
+        assert_eq!(fake.asked(), 1);
+        let dir = upload_dir(&pc.home).unwrap();
         assert!(lines(&dir.join("queue.jsonl")).is_empty());
         assert_eq!(recorded(&pc).len(), kept);
 

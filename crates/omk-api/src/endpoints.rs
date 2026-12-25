@@ -45,12 +45,13 @@ pub enum Operation {
     Unshare,
     BridgeStatus,
     ListFolders,
+    GetCollection,
     SendEvidence,
     GetGuidance,
 }
 
 impl Operation {
-    pub const ALL: [Operation; 21] = [
+    pub const ALL: [Operation; 22] = [
         Operation::CreateTask,
         Operation::GetTask,
         Operation::ExecuteTask,
@@ -70,6 +71,7 @@ impl Operation {
         Operation::Unshare,
         Operation::BridgeStatus,
         Operation::ListFolders,
+        Operation::GetCollection,
         Operation::SendEvidence,
         Operation::GetGuidance,
     ];
@@ -78,9 +80,8 @@ impl Operation {
         use Operation::*;
         match self {
             GetTask | ListTasks | ListSteps | ListSubagents | ListPending | GetShare
-            | GetSharedTask | OpenSharedArtifact | BridgeStatus | ListFolders | GetGuidance => {
-                Method::Get
-            }
+            | GetSharedTask | OpenSharedArtifact | BridgeStatus | ListFolders | GetCollection
+            | GetGuidance => Method::Get,
             CreateTask | ExecuteTask | ResumeTask | SetAutoApprove | AnswerApproval
             | AnswerQuestion | PreviewShare | PublishShare | SendEvidence => Method::Post,
             Unshare => Method::Delete,
@@ -107,6 +108,7 @@ impl Operation {
             OpenSharedArtifact => "/api/shared-tasks/{shareId}/artifacts/{index}/open",
             BridgeStatus => "/api/local-bridge/status",
             ListFolders => "/api/local-bridge/folders",
+            GetCollection => "/api/rsi/collection",
             SendEvidence => "/api/rsi/evidence",
             GetGuidance => "/api/rsi/guidance",
         }

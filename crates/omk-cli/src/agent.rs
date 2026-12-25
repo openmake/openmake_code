@@ -504,7 +504,7 @@ impl<'a> Desk<'a> {
             e.asked(&s.opts, &id, s.talk.questions() + 1, began)
         });
         if let Some(u) = &self.upload {
-            u.start();
+            u.start(began);
         }
         let _watch = match &self.advisor {
             Some(a) => Some(a.ready(s.opts.access.agent_id(), &s.opts.model).await),
@@ -551,6 +551,9 @@ fn open_evidence(
     cfg: &Config,
 ) -> (Option<Evidence>, Option<Arc<Uploader>>) {
     let rsi = settings.rsi;
+    if !rsi.upload {
+        evidence::forget_queues(base);
+    }
     if !rsi.record {
         return (None, None);
     }
@@ -616,7 +619,12 @@ pub(crate) async fn agent(
             None => repl::repl(&desk, session).await,
         },
     };
-    desk.mcp.close().await;
+    let sent = async {
+        if let Some(u) = &desk.upload {
+            u.finish().await;
+        }
+    };
+    tokio::join!(desk.mcp.close(), sent);
     done
 }
 

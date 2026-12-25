@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 use support::agent::{asks, says};
 use support::rsi::{
-    Contract, Fake, Reply, Wait, arrived, configure, lines, recorded, unix_now, upload_dir, written,
+    Contract, Fake, Reply, Wait, arrived, blank, configure, heard, idle, lines, recorded, settled,
+    unix_now, upload_dir,
 };
 use support::{Pc, Run};
 
@@ -81,17 +82,27 @@ impl World {
         std::fs::write(queue, text).unwrap();
     }
 
+    /// 모으는지 묻기만 하고 보낼 것은 없는 질문.
+    fn ask_first(&self, model: Vec<Reply>) -> Run {
+        self.ask_when(model, settled(&self.pc, &self.fake))
+    }
+
     /// 질문 하나를 돌린다. 모델은 지침을 확인하고 올리기가 `sent` 까지 간 뒤에 답한다 — 이 PC 가 답을 다 적은 뒤라 차례가 늘 같다. 올리는
     /// 폴더는 첫 이벤트가 날 때 생긴다.
     fn ask(&self, model: Vec<Reply>, sent: fn(&Path) -> bool) -> Run {
-        let (home, guidance) = (self.pc.home.clone(), self.guidance_file());
+        let home = self.pc.home.clone();
+        let sent = move || sent(&upload_dir(&home).unwrap_or_default()) && idle(&home);
+        self.ask_when(model, Arc::new(sent))
+    }
+
+    fn ask_when(&self, model: Vec<Reply>, sent: Wait) -> Run {
+        let guidance = self.guidance_file();
         // 한 번 참이면 끝까지 참이다 — 그 뒤에 난 이벤트가 대기열을 다시 채운다.
         let passed = AtomicBool::new(false);
         let done: Wait = Arc::new(move || {
             let synced = read(&guidance)["synced_at"].as_i64();
             let now = passed.load(Ordering::SeqCst)
-                || synced.is_some_and(|t| unix_now() - t < 60)
-                    && sent(&upload_dir(&home).unwrap_or_default());
+                || synced.is_some_and(|t| unix_now() - t < 60) && sent();
             passed.store(now, Ordering::SeqCst);
             now
         });
@@ -160,7 +171,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     let fits: Vec<String> = (2..=9).map(|n: u32| n.to_string()).collect();
 
     // ── 지침을 받아 싣고, 실패를 그 지침과 함께 적는다. 아직 보낼 것은 없다.
-    let r = w.ask(failure(), any);
+    let r = w.ask_first(failure());
     assert!(r.err.contains("서버가 준 지침 8개"), "{}", r.err);
     let prompt = w.prompt();
     let (_, notes) = prompt.split_once(NOTES).unwrap();
@@ -176,7 +187,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
         assert_eq!(d["guidance_dropped_ids"], json!(["1", "10", "11"]));
         assert_eq!(d["guidance_revision"], r1);
     }
-    assert_eq!(w.waiting(), first);
+    arrived(&w.waiting(), &first);
     assert!(w.server(|c| c.took.is_empty()));
 
     // ── 다음 실행이 그것을 올린다. 지침은 그대로라 304 이고, 계속 실린다.
@@ -185,8 +196,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     w.server(|c| {
         assert_eq!(
             (&c.guided[..], &c.took[..]),
-            // 받는 서버인지 모르는 처음에는 하나로 먼저 묻는다.
-            (&[200, 304][..], &[(1, 0), (1, 0)][..])
+            (&[200, 304][..], &[(2, 0)][..])
         );
         arrived(&c.ledger, &first);
     });
@@ -202,7 +212,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     let all = recorded(&w.pc);
     assert_eq!(all.len(), 7);
     w.server(|c| {
-        assert_eq!(c.took[2..], [(3, 0)]);
+        assert_eq!(c.took[1..], [(3, 0)]);
         arrived(&c.ledger, &all[..5]);
     });
 
@@ -216,7 +226,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     assert!(r.err.contains("서버가 준 지침 2개"), "{}", r.err);
     let notes = w.prompt();
     assert!(notes.ends_with("\n- NOTE-3.\n- NOTE-12."), "{notes}");
-    w.server(|c| assert_eq!(c.took[3..], [(1, 1)]));
+    w.server(|c| assert_eq!(c.took[2..], [(1, 1)]));
     let last = recorded(&w.pc).pop().unwrap();
     assert_eq!(last["detail"]["guidance_ids"], json!(["3", "12"]));
     assert!(last["detail"].get("guidance_dropped_ids").is_none());
@@ -224,7 +234,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
         last["detail"]["guidance_revision"],
         w.server(|c| c.revision())
     );
-    assert_eq!(w.waiting(), [last]);
+    arrived(&w.waiting(), &[last]);
 
     // ── 서버가 지침을 끄면 프롬프트와 이 PC 에서 사라진다. 증거는 지침 없이 계속 간다.
     w.server(|c| c.kill_switch = true);
@@ -234,7 +244,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     let kept = std::fs::read_to_string(w.guidance_file()).unwrap();
     assert!(!kept.contains("NOTE"), "{kept}");
     assert!(w.status().contains("서버가 지침을 껐습니다"));
-    w.server(|c| assert_eq!(c.took[4..], [(1, 0)]));
+    w.server(|c| assert_eq!(c.took[3..], [(1, 0)]));
     let last = recorded(&w.pc).pop().unwrap();
     let detail = last["detail"].as_object().unwrap();
     assert!(!detail.keys().any(|k| k.starts_with("guidance")), "{last}");
@@ -251,6 +261,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
         c.collecting = false;
         c.ledger.len()
     });
+    w.pass(LATER);
     w.ask(failure(), emptied);
     w.pass(LATER);
     let r = w.ask(failure(), any);
@@ -262,18 +273,19 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     );
     assert!(w.prompt().contains("NOTE-12."));
     assert_eq!((recorded(&w.pc).len(), w.waiting().len()), (before, 0));
-    w.server(|c| assert_eq!((&c.took[6..], c.ledger.len()), (&[(0, 1)][..], stored)));
+    // 이벤트는 하나도 나가지 않았다.
+    w.server(|c| assert_eq!((c.took.len(), c.ledger.len()), (5, stored)));
     assert!(w.status().contains("쌓지 않는 중"));
 
     // ── 하루가 지나면 다시 해 본다. 그 사이 사용자가 켰거나 고지를 확인했으면 이어진다.
     w.server(|c| c.collecting = true);
     w.pass(DAY);
-    w.ask(answer(), any);
+    w.ask_first(answer());
     w.ask(answer(), emptied);
     let all = recorded(&w.pc);
     assert_eq!(all.len(), before + 2);
     w.server(|c| {
-        assert_eq!(c.took[7..], [(1, 0)]);
+        assert_eq!(c.took[5..], [(1, 0)]);
         arrived(&c.ledger[stored..], &all[before..=before]);
         // 주고받은 것이 모두 계약에 맞았고, 글은 한 번도 나가지 않았다.
         assert_eq!(c.wrong, Vec::<String>::new());
@@ -286,7 +298,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
 #[test]
 fn only_questions_begun_after_the_notice_are_kept() {
     let w = World::new();
-    w.ask(failure(), any);
+    w.ask_first(failure());
     w.age(&[600, 600]);
     w.server(|c| c.noticed_at = unix_now() - 300);
     w.ask(failure(), emptied);
@@ -294,26 +306,28 @@ fn only_questions_begun_after_the_notice_are_kept() {
     let all = recorded(&w.pc);
     assert_eq!(all.len(), 5);
     w.server(|c| {
-        assert_eq!(c.took, [(0, 1), (0, 1), (1, 0), (1, 0)]);
+        assert_eq!(c.took, [(0, 2), (2, 0)]);
         arrived(&c.ledger, &all[2..4]);
         assert_eq!(c.wrong, Vec::<String>::new());
     });
 }
 
-/// 이 PC 의 시계가 2분 앞섰다. 고지 1분 전에 시작한 것은 이 PC 의 시계로는 1분 뒤로 보이지만 서버에 남지 않고, 1분 뒤에 시작한 것은 남는다.
+/// 이 PC 의 시계가 2분 앞선 채 첫 질문을 했고(모아 둔 것이 없었다) 그 1분 뒤에 고지를 보았다. 다음 질문 전에 시계를 고쳤어도, 고지 전에 시작한 것은
+/// 서버에 남지 않는다. 뒤에 시작한 것은 남는다.
 #[test]
 fn a_fast_clock_does_not_carry_old_questions_past_the_notice() {
     let w = World::new();
     w.server(|c| c.pc_ahead = 120);
-    w.ask(failure(), any);
-    // 이 PC 의 시계로 고지는 10분 전이다.
-    w.server(|c| c.noticed_at = unix_now() - 120 - 600);
-    w.age(&[600 + 60, 600 - 60]);
-    let second = w.waiting()[1]["id"].clone();
+    w.ask_first(failure());
+    w.server(|c| {
+        c.noticed_at = unix_now() - 60;
+        c.pc_ahead = 0;
+    });
+    w.ask(failure(), emptied);
     w.ask(answer(), emptied);
     w.server(|c| {
-        assert_eq!(c.took, [(0, 1), (1, 0)]);
-        assert_eq!(c.ledger[0]["id"], second);
+        assert_eq!(c.took, [(0, 2), (2, 0)]);
+        arrived(&c.ledger, &recorded(&w.pc)[2..4]);
         assert_eq!(c.wrong, Vec::<String>::new());
     });
 }
@@ -345,27 +359,35 @@ fn a_server_that_is_off_or_old_is_passed_over_quietly() {
             assert!(!r.err.contains("주의"), "{server}: {}", r.err);
             r.err
         };
-        let first = run(None);
-        let state = upload_dir(&w.pc.home).unwrap().join("state.json");
-        assert_eq!(run(Some(written(state, ""))), first, "{server}");
-        let third = run(None);
-        if server == "off" {
-            assert!(third.contains("올리기는 멈춰 두었습니다"), "{third}");
-        } else {
-            assert_eq!(third, first, "{server}");
+        // 서버의 답을 적은 뒤에 모델이 답한다 — 받는 서버면 할 일을 마친 뒤다.
+        let runs = [0; 3].map(|_| {
+            run(Some(match server {
+                "no surface" => settled(&w.pc, &w.fake),
+                _ => heard(&w.pc, "wait"),
+            }))
+        });
+        assert!(runs[0].contains("서버에 올립니다"), "{}", runs[0]);
+        for later in &runs[1..] {
+            if server == "off" {
+                assert!(later.contains("올리기는 멈춰 두었습니다"), "{later}");
+            } else {
+                assert_eq!(later, &runs[0], "{server}");
+            }
         }
-        // 받지 않는 곳에는 한 번 보내 본 뒤로 보내지 않는다.
+        // 받지 않는 곳에는 한 번 물은 뒤로 묻지 않는다. 이벤트는 나가지 않았다.
         if server != "no surface" {
-            assert_eq!(w.fake.seen("/api/rsi/evidence").len(), 1, "{server}");
+            let sent = w.fake.evidence();
+            assert!(sent.iter().all(blank), "{server}: {sent:?}");
+            // 이 길이 없는 서버에만 증거를 보내는 길로 다시 묻는다.
+            let again = usize::from(server == "404");
+            assert_eq!((w.fake.asked(), sent.len()), (1, again), "{server}");
         }
         // 올리는 곳이 어떻든 이 PC 의 기록은 이어진다.
         assert_eq!(recorded(&w.pc).len(), 6, "{server}");
         assert!(!w.fake.prompts().iter().any(|p| p.contains(NOTES)));
         match server {
-            "off" => {
-                w.server(|c| assert_eq!((&c.took[..], &c.wrong[..]), (&[(0, 1)][..], &[][..])))
-            }
-            "no surface" => w.server(|c| assert_eq!((c.took[0], &c.wrong[..]), ((1, 0), &[][..]))),
+            "off" => w.server(|c| assert_eq!((c.took.len(), &c.wrong[..]), (0, &[][..]))),
+            "no surface" => w.server(|c| assert_eq!((c.took[0], &c.wrong[..]), ((2, 0), &[][..]))),
             _ => {}
         }
     }

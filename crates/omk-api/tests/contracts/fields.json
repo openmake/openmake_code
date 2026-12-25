@@ -74,6 +74,33 @@
       ]
     },
     {
+      "operation": "GetCollection",
+      "method": "get",
+      "path": "/api/rsi/collection",
+      "headers": [],
+      "responseStatuses": [
+        "200"
+      ],
+      "response": [
+        {
+          "path": "success",
+          "required": true
+        },
+        {
+          "path": "data",
+          "required": true
+        },
+        {
+          "path": "data.collecting",
+          "required": true
+        },
+        {
+          "path": "data.active",
+          "required": true
+        }
+      ]
+    },
+    {
       "operation": "SendEvidence",
       "method": "post",
       "path": "/api/rsi/evidence",
