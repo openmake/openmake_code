@@ -35,7 +35,7 @@ dmg 를 만들 때 Tauri 는 Finder 로 창을 꾸민다. 자동화 권한이 �
 
 macOS 알림은 `.app` 묶음에서만 뜬다. 서명은 ad-hoc 이다. 판은 루트 `Cargo.toml` 에서 온다.
 
-배포 파일은 `release.yml` 이 만든다 — 루트 README "릴리스와 게시". Windows 설치 프로그램은 옛 Electron 앱을 끝내고 지운다(`windows/installer.nsh`). 설정과 기기 id 가 있는
+배포 파일은 `release.yml` 이 만든다 — [docs/releasing.md](../../docs/releasing.md). Windows 설치 프로그램은 옛 Electron 앱을 끝내고 지운다(`windows/installer.nsh`). 설정과 기기 id 가 있는
 `%APPDATA%\openmake-companion-desktop` 은 새 앱이 이어 쓰므로 남긴다.
 
 ## 시험

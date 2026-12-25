@@ -1,7 +1,7 @@
 # omk-helper
 
 OpenMake Companion 헬퍼 실행 파일 — Node 헬퍼(openmake_llm 의 `apps/desktop-native/helper/src/helper.mjs`)와 같은 stdio JSON-lines 계약. 띄우는 법·환경 변수·종료 순서·
-시험은 저장소 루트 `README.md` 의 "omk-helper" 절. 같은 하네스(`tools/helper-harness/harness.cjs` — openmake_llm 의 `apps/desktop-native/helper/harness.cjs` 에서 옮김)를 두 헬퍼가 같은 단언으로 통과한다.
+시험은 아래 "띄우기·환경 변수·종료·시험". 같은 하네스(`tools/helper-harness/harness.cjs` — openmake_llm 의 `apps/desktop-native/helper/harness.cjs` 에서 옮김)를 두 헬퍼가 같은 단언으로 통과한다.
 
 | 파일 | 내용 |
 |---|---|
@@ -52,3 +52,44 @@ OpenMake Companion 헬퍼 실행 파일 — Node 헬퍼(openmake_llm 의 `apps/d
     `status instance_conflict`(`arg` = 주인의 실행 경로), 지원 폴더를 만들지 못하거나 잠금 파일을 열지 못하거나 잠금이 안 되면 곧바로 `status instance_lock_failed` 를 내고
     exit 3 — 어느 쪽도 `idle`·`endpoints`·연결·`device-id`·브라우저 프로필에 닿지 않는다. `--resolve` 는 잠금과 무관하다. Node 헬퍼에는 잠금이 없다
     (`stdio_instance_lock`).
+
+## 띄우기·환경 변수·종료·시험
+
+계약의 원본은 `helper.mjs` 머리 주석(이벤트 10종·명령 8종)이고, 이벤트 줄은 `JSON.stringify` 의 키 순서까지 같다. 판정 로직은 없다 — 코어·연결을 호스트 값으로 잇는다.
+앱 0.4.0 부터 이 실행 파일을 쓴다(openmake_llm 의 `apps/desktop-native/build.sh`).
+
+- **띄우기**: `omk-helper --server <주소>`(없으면 `http://localhost:52416`) — 첫 줄 `status idle`, 주소 찾기 뒤 `endpoints` 한 번. 키는 stdin 의
+  `{"cmd":"auth","apiKey":…}` 로만 받는다. `omk-helper --server <주소> --resolve` 는 `{"bridgeUrl","webUrl","discovered"}` 한 줄만 내고 끝낸다(stdin 을 읽지 않는다).
+- **런타임**: `runtime::host_runtime()` 하나. 주 actor 하나가 루트 표·확인 대기·종료 표식을 혼자 쥐고(자물쇠 없음), stdin 읽기·stdout 쓰기는 OS 스레드 하나씩이다
+  (stdout 에 쓰는 곳은 그 스레드뿐). 끝낼 때 `shutdown_background()`.
+- **환경 변수**(기동 때 한 번 읽는다 — 이름·기본값은 TS 와 같다):
+
+  | 변수 | 뜻 |
+  |---|---|
+  | `HOME` | 지원 폴더 `<HOME>/Library/Application Support/OpenMakeCompanion`(device-id·샌드박스·브라우저 프로필 — Node 헬퍼와 같은 자리) |
+  | `OMK_COMPANION_BROWSER` | 정확히 `1` 이면 전용 프로필 브라우저(`<지원 폴더>/browser-profile`) |
+  | `OMK_COMPANION_API_KEY` | **쓰지 않는다** — 있으면 stderr 한 줄 + exit 2(지울 수 없어 자식에 넘어간다. 조회 전용 실행은 보지 않는다) |
+  | `OMK_BRIDGE_SANDBOX` | `0` 이면 exec 샌드박스 끔(macOS) — `lsp_diagnostics`·`test_runner` 의 자식도 확인을 거친다 |
+  | `OMK_BRIDGE_EXEC_CACHE` | exec 의 전용 캐시를 모으는 폴더(절대 경로, 기본 `~/.openmake/exec-cache`) |
+  | `OMK_BRIDGE_AUTO_APPROVE` | `1` 이면 확인 없이 실행(개발·테스트 훅) |
+  | `OMK_BRIDGE_FS_TIMEOUT_MS`·`OMK_BRIDGE_CODE_NAV_TIMEOUT_MS`·`OMK_BRIDGE_DIAG_TIMEOUT_MS` | 시간 제한(기본 15초) |
+  | `OMK_BRIDGE_CHROME`·`OMK_BRIDGE_BROWSER_*`·`OMK_BRIDGE_UPLOAD_MAX_FILE_BYTES` | 브라우저 환경([omk-bridge-core](../omk-bridge-core/README.md) "로컬 브라우저") |
+
+- **종료**: stdin 끝(부모가 죽었다)·`quit`·SIGTERM·SIGINT 가 같은 길 — ① 확인 대기 전부 거부 ② 100ms(거부 결과가 서버로 나갈 시간) ③ 전체 해제
+  (`disconnected`·`autoApprove`·마지막 `status idle`) ④ 띄운 Chrome 정리(`dispose_browser` — 띄우는 중이면 그 시도를 끊는다) ⑤ stdout 비우기(500ms 까지)
+  ⑥ 런타임 정리(`shutdown_timeout` 1초 — 남은 태스크를 버려 실행 중인 exec 자식·띄우는 중인 Chrome 이 `kill_on_drop` 으로 꺼진다, 블록된 FS 호출은
+  상한에서 포기) → exit 0. 최악 약 8.6초. 두 번째 계기는 무시한다(앱은 `quit` 1초 뒤 SIGTERM 을 보낸다).
+- **로그를 달지 않는다**: 로거를 설치하지 않아 `tungstenite`·`rustls` 의 `log` 기록(핸드셰이크의 Authorization, CDP 프레임의 입력값)이 찍힐 길이 없다.
+  stderr 는 고정 문구 셋뿐이다(기동 실패, 키 env 거절, 패닉 위치 — 패닉은 exit 101). `RUST_LOG=trace` 에서도 stderr 가 비어 있음을 테스트가 본다.
+- **시험**: `cargo test --locked -j 2 -p omk-helper` — 실제 프로세스·실 TCP 가짜 서버(`tests/stdio_*.rs`), ReDoS 뒤 같은 연결 유지와 RSS 800MB 감시
+  (`stdio_redos.rs`), 자식이 도는 중의 종료(`stdio_browser_shutdown.rs` — 가짜 Chrome·exec 자식이라 CI 에서도 돈다), 실제 Chrome 종료 정리
+  (`helper_chrome.rs` — **로컬 전용, 켰을 때만**, `OMK_TEST_REAL_CHROME=1` 없음·`CI=true`·Chrome 없음·GUI 로그인 세션 없음이면 `SKIP(local-browser)`,
+  `RUST_LOG=trace` 로 띄워 stderr 빈 것도 본다,
+  `OMK_TEST_REAL_CHROME=1 cargo test -j 2 --locked -p omk-helper --test helper_chrome -- --test-threads=1 --nocapture`). 같은 하네스를 두 헬퍼로:
+
+  ```bash
+  # Node 헬퍼: openmake_llm 에서 node apps/desktop-native/helper/harness.cjs(사전: build:packages + esbuild 번들)
+  (cd tools/helper-harness && npm ci --ignore-scripts)
+  cargo build -j 2 --locked -p omk-helper
+  node tools/helper-harness/harness.cjs --helper target/debug/omk-helper   # omk-helper
+  ```

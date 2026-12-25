@@ -5,37 +5,14 @@
 
 ## 설치
 
-[릴리스](https://github.com/openmake/openmake_code/releases)의 실행 파일 하나다. 내려받아 PATH 에 둔다. 설정(`~/.openmake`)은 Node 판과 같은 것을 쓰므로 다시 로그인하지 않는다.
+[릴리스](https://github.com/openmake/openmake_code/releases)의 실행 파일 하나다. 내려받아 PATH 에 둔다 — 명령은 [루트 README "터미널 CLI"](../../README.md#터미널-cli).
+설정(`~/.openmake`)은 Node 판과 같은 것을 쓰므로 다시 로그인하지 않는다. 판을 올릴 때는 같은 자리에 덮어쓴다.
 
 **Node 판을 먼저 지운다.** 명령 이름이 같아 둘 다 있으면 PATH 에서 앞선 쪽이 돈다.
 
 ```bash
 npm rm -g @openmake/cli      # npm link 로 깐 경우. alias 로 쓰고 있었으면 셸 설정에서 그 줄을 지운다
 ```
-
-macOS(Apple Silicon):
-
-```bash
-V=0.8.3
-curl -fLO "https://github.com/openmake/openmake_code/releases/download/v$V/openmake-code-$V-macos-arm64"
-curl -fsSL "https://github.com/openmake/openmake_code/releases/download/v$V/SHA256SUMS" | grep "openmake-code-$V-macos-arm64" | shasum -a 256 -c
-mkdir -p ~/.local/bin && install -m 755 "openmake-code-$V-macos-arm64" ~/.local/bin/openmake-code
-hash -r; which -a openmake-code      # ~/.local/bin/openmake-code 하나만 나와야 한다
-```
-
-서명·공증이 없어 브라우저로 받으면 macOS 가 막는다. 위처럼 `curl` 로 받거나 `xattr -d com.apple.quarantine <파일>` 을 한 번 돌린다.
-
-Windows(x64, PowerShell):
-
-```powershell
-$V = '0.8.3'; $url = "https://github.com/openmake/openmake_code/releases/download/v$V"
-$dir = "$env:LOCALAPPDATA\Programs\openmake-code"; New-Item -ItemType Directory -Force $dir | Out-Null
-curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
-(Get-FileHash "$dir\openmake-code.exe").Hash; curl.exe -fsSL "$url/SHA256SUMS" | Select-String "openmake-code-$V-windows-x64"   # 두 값이 같아야 한다
-[Environment]::SetEnvironmentVariable('Path', "$dir;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
-```
-
-새 터미널에서 `where.exe openmake-code` 로 하나만 나오는지 본다. 판을 올릴 때는 같은 자리에 덮어쓴다.
 
 실행 파일에 든 외부 소프트웨어의 라이선스 글은 같은 릴리스의 `THIRD_PARTY_LICENSES-macos-arm64.txt`·`THIRD_PARTY_LICENSES-windows-x64.txt` 에 있다.
 
@@ -212,7 +189,7 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
 - `~/.openmake/device-id` — PC id. 폴더별 기기 id 는 `<PC id>-r-<폴더 해시>` 다.
 - `~/.openmake/agent.json`·`AGENTS.md` — 로컬 에이전트의 사용자 설정과 지침(위 "사용자 설정"·"지침 파일").
 - `~/.openmake/sessions/` — 로컬 에이전트의 세션(위 "세션 저장").
-- `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. Windows 에서는 켜도 브라우저를 쓰지 않는다(루트 README "로컬 브라우저"). 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
+- `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. Windows 에서는 켜도 브라우저를 쓰지 않는다([omk-bridge-core](../omk-bridge-core/README.md) "로컬 브라우저"). 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
 
 ## 확인 창
 
