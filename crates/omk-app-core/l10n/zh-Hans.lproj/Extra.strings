@@ -25,6 +25,8 @@
 "notify.insecure.title" = "已建立未加密的连接";
 "notify.insecure.body" = "已通过 http 连接到 %@。同一网络中的人可以读取 API key 和文件内容。请在设置中改用 https:// 地址。";
 "tasks.err.insecure" = "服务器使用未加密的 http，因此未读取 — 请检查设置";
+"tasks.step.deliverFirst" = "先生成成果文件";
+"tasks.step.finalTurn" = "收尾";
 "menu.installUpdate" = "安装新版本 v%@…";
 "menu.fetchingUpdate" = "正在下载新版本 v%@…";
 "update.fetching.title" = "正在下载新版本 v%@";

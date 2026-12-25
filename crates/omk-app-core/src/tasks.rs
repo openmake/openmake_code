@@ -321,7 +321,7 @@ pub struct DetailView {
 #[serde(rename_all = "camelCase")]
 pub struct StepView {
     pub number: i64,
-    /// 서버의 종류 글 그대로(웹도 번역하지 않는다).
+    /// 이름을 붙인 것이 아니면 서버의 종류 글 그대로(웹도 번역하지 않는다).
     pub kind: String,
     pub tool: Option<String>,
     pub content: Option<String>,
@@ -362,11 +362,20 @@ fn detail(t: &Task, steps: &[TaskStep], s: &Strings) -> DetailView {
         created: t.created_at.clone(),
         error: non_empty(t.error.as_deref()).map(|e| clip(e, CONTENT_MAX).0.to_owned()),
         steps_title: s.text(&Text::with(key!("tasks.steps.title"), count)),
-        steps: steps.iter().map(step).collect(),
+        steps: steps.iter().map(|st| step(st, s)).collect(),
     }
 }
 
-fn step(st: &TaskStep) -> StepView {
+/// 한도에 가까워져 일의 방향이 바뀐 단계의 이름 — 종류 글만으로는 왜 갑자기 끝내는지 알 수 없다.
+fn step_name(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "deliver_first" => key!("tasks.step.deliverFirst"),
+        "final_turn" => key!("tasks.step.finalTurn"),
+        _ => return None,
+    })
+}
+
+fn step(st: &TaskStep, s: &Strings) -> StepView {
     let max = if st.step_type == "diff" {
         DIFF_MAX
     } else {
@@ -375,7 +384,8 @@ fn step(st: &TaskStep) -> StepView {
     let content = non_empty(st.content.as_deref()).map(|c| clip(c, max));
     StepView {
         number: st.step_number,
-        kind: st.step_type.clone(),
+        kind: step_name(&st.step_type)
+            .map_or_else(|| st.step_type.clone(), |k| s.text(&Text::key(k))),
         tool: st.tool_name.clone(),
         clipped: content.is_some_and(|c| c.1),
         content: content.map(|c| c.0.to_owned()),
@@ -615,6 +625,37 @@ mod tests {
         assert_eq!(
             d.steps.iter().map(|s| s.clipped).collect::<Vec<_>>(),
             [true, false, true]
+        );
+    }
+
+    /// 한도에 가까워져 바뀐 단계는 화면 언어의 이름으로, 모르는 단계는 서버의 글 그대로.
+    #[test]
+    fn the_steps_near_the_limit_have_names() {
+        let kinds = [
+            "deliver_first",
+            "final_turn",
+            "brand_new_step",
+            "tool_result",
+        ];
+        let shown = |lang: Lang| -> Vec<String> {
+            let step = |k: &&str| {
+                let st = serde_json::from_value(json!({"step_number": 1, "step_type": k}));
+                super::step(&st.unwrap(), &Strings::new(lang)).kind
+            };
+            kinds.iter().map(step).collect()
+        };
+        assert_eq!(
+            shown(Lang::Ko),
+            [
+                "산출물부터 만들기",
+                "마무리",
+                "brand_new_step",
+                "tool_result"
+            ]
+        );
+        assert_eq!(
+            shown(Lang::En)[..3],
+            ["Output files first", "Wrapping up", "brand_new_step"]
         );
     }
 

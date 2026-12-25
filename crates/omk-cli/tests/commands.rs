@@ -521,6 +521,35 @@ fn show_summary_steps_and_diff() {
     );
 }
 
+/// 한도에 가까워져 바뀐 단계는 이름과 까닭을 보이고, 모르는 단계는 넘긴다.
+#[test]
+fn show_names_the_steps_near_the_limit() {
+    let (s, pc) = pc();
+    let t = json!({"goal": "", "executor": "server"});
+    s.on(
+        "GET /api/agent-tasks/t1",
+        200,
+        detail(task("t1", "running", t)),
+    );
+    let bare = json!({"step_number": 5, "step_type": "deliver_first"});
+    s.on(
+        "GET /api/agent-tasks/t1/steps",
+        200,
+        json!({"total": 5, "steps": [
+            step("deliver_first", None, "실행 한도의 70%를 넘김(토큰)"),
+            step("brand_new_step", None, "모르는 단계"),
+            step("", None, ""),
+            step("final_turn", None, "자원 상한 임박(남은 턴)\n— 최종 정리로 전환"),
+            bare
+        ]}),
+    );
+    let r = pc.run(&["show", "t1", "--steps"]);
+    assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
+    let want = "\n\x1b[1m진행 기록\x1b[0m\n  \x1b[33m산출물부터 만들기\x1b[0m: 실행 한도의 70%를 넘김(토큰)\n  \x1b[33m마무리\x1b[0m: 자원 상한 임박(남은 턴) — 최종 정리로 전환\n  \x1b[33m산출물부터 만들기\x1b[0m: \n";
+    assert!(r.out.ends_with(want), "{}", r.out);
+    assert!(r.out.contains("스텝 5개"), "{}", r.out);
+}
+
 #[test]
 fn show_without_records() {
     let (s, pc) = pc();
