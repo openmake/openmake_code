@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions, ToolTimeouts};
-use omk_bridge_core::js_regex;
 use omk_bridge_core::msg::BridgeMsg;
 use serde_json::{Value, json};
 use support::TmpDir;
@@ -84,12 +83,12 @@ fn deep_nesting_is_a_request_error() {
     assert_eq!(send(&rt, &c, &grep("world")), world());
 }
 
-/// ③ 관문 500ms·설정 예산 2000ms: 실제 예산은 관문의 4/5(400ms)로 묶인다(설계 2026-11-15 D-3) — 끝나지 않는 판정 둘은
+/// ③ 관문 3초·설정 예산 12초: 실제 예산은 관문의 4/5(2.4초)로 묶인다(설계 2026-11-15 D-3) — 끝나지 않는 판정 둘은
 /// 관문 오류가 아니라 잘림(`truncated`)으로 관문보다 먼저 답하고, 두 칸이 풀려 뒤이은 동시 두 요청이 정상이다.
 /// (옛 성질 "관문이 먼저 답해도 스레드는 예산에 풀린다"는 예산 > 관문을 공개 API 로 만들 수 없어 닿지 않게 됐다.)
 fn budget_answers_before_gate_and_frees_both_permits() {
     let tmp = TmpDir::new();
-    let c = Arc::new(core(&evil_folder(&tmp), 500, 2_000));
+    let c = Arc::new(core(&evil_folder(&tmp), 3_000, 12_000));
     let rt = support::runtime();
     let cut = json!({"ok": true, "codeNav": {"matches": [], "truncated": true}});
     // 같은 요청 둘을 동시에 보내고 두 답을 받는다.
@@ -103,64 +102,39 @@ fn budget_answers_before_gate_and_frees_both_permits() {
             (a.await.unwrap(), b.await.unwrap())
         })
     };
-    // 두 칸을 모두 끝나지 않는 판정으로 — 예산(400ms)에 잘려 답한다(관문 500ms 가 먼저였다면 시간 초과 오류다).
+    // 두 칸을 모두 끝나지 않는 판정으로 — 예산에 잘려 답한다(관문이 먼저였다면 시간 초과 오류다). 둘의 사이가 0.6초라 바쁜 기계에서도
+    // 차례가 바뀌지 않는다.
     assert_eq!(pair("(a+)+$"), (cut.clone(), cut));
     // 묶인 스레드가 남았다면 두 요청 모두 관문 시간 초과다.
     assert_eq!(pair("world"), (world(), world()));
 }
 
-/// ④ 관문 자리를 기다린 시간도 예산에 든다(D-63). 두 칸을 끝나지 않는 판정으로 예산(1초)까지 묶어 두고 50ms 뒤에 보낸
-/// 요청은 칸을 얻을 때 예산이 약 50ms 남는다 — 혼자서는 예산 안에 끝나는 느린 판정(150ms 이상)이 그 남은 시간에 잘린다.
-/// (판정이 예산에 멈추므로 막는 쪽은 예산 시각에 칸을 돌려준다 — 기다린 요청이 받은 남은 시간보다 오래 걸리는 일을 줘서 본다.)
+/// ④ 관문 자리를 기다린 시간도 예산에 든다(D-63). 두 칸을 끝나지 않는 판정으로 예산(1.5초)까지 묶어 두고 200ms 뒤에 같은 요청을 하나 더 보낸다.
+/// 기다린 시간을 세면 보낸 때부터 1.5초쯤에, 세지 않으면 칸을 얻은 때부터 다시 세어 2.8초쯤에 잘린다.
 fn waiting_for_a_permit_counts_toward_the_budget() {
-    // 이 빌드에서 150ms 이상 걸리는 지수 판정 크기를 잰다(디버그·부하에 따라 다르다). 한 글자마다 약 두 배.
-    let re = js_regex::compile("(a+)+$", false).unwrap();
-    let mut n = 12;
-    loop {
-        let line: Vec<u16> = format!("{}!", "a".repeat(n)).encode_utf16().collect();
-        let t = Instant::now();
-        assert!(!re.test_units(&line));
-        if t.elapsed() >= Duration::from_millis(150) {
-            break;
-        }
-        n += 1;
-        assert!(n < 40, "판정이 끝내 빨라 크기를 정하지 못함");
-    }
     let tmp = TmpDir::new();
-    std::fs::create_dir_all(tmp.join("slow")).unwrap();
-    std::fs::write(tmp.join("slow/s.txt"), format!("{}!\n", "a".repeat(40))).unwrap();
-    std::fs::create_dir_all(tmp.join("fast")).unwrap();
-    std::fs::write(tmp.join("fast/f.txt"), format!("{}!\naaa\n", "a".repeat(n))).unwrap();
-    let c = Arc::new(core(&tmp.path, 15_000, 1_000));
-    let at = |path: &str| {
-        BridgeMsg::from_json(
-            &json!({"kind": "code_nav", "op": "grep", "pattern": "(a+)+$", "path": path}),
-        )
-    };
+    let c = Arc::new(core(&evil_folder(&tmp), 15_000, 1_500));
     let rt = support::runtime();
-    // 혼자서는 예산 안에 끝나 둘째 줄이 맞는다.
-    let alone = send(&rt, &c, &at("fast"));
-    assert_eq!(
-        alone,
-        json!({"ok": true, "codeNav": {"matches": ["fast/f.txt:2:aaa"], "truncated": false}})
-    );
-    let got = rt.block_on(async {
-        let slow = |c: Arc<BridgeCore>| {
-            let m = at("slow");
-            tokio::spawn(async move { c.handle_exec(&m).await })
+    let (got, took) = rt.block_on(async {
+        let endless = |c: Arc<BridgeCore>| {
+            tokio::spawn(async move { c.handle_exec(&grep("(a+)+$")).await.to_json() })
         };
-        let blockers = [slow(Arc::clone(&c)), slow(Arc::clone(&c))];
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let got = c.handle_exec(&at("fast")).await.to_json();
+        let blockers = [endless(Arc::clone(&c)), endless(Arc::clone(&c))];
+        // 막는 둘이 폴더를 확인하고 칸을 잡을 시간.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let t = Instant::now();
+        let got = endless(c).await.unwrap();
+        let took = t.elapsed();
         for b in blockers {
             b.await.unwrap();
         }
-        got
+        (got, took)
     });
     assert_eq!(
         got,
         json!({"ok": true, "codeNav": {"matches": [], "truncated": true}})
     );
+    assert!(took < Duration::from_millis(2_300), "{took:?}");
 }
 
 #[test]
