@@ -1,5 +1,5 @@
 //! 실행 순서(PR-3.2 D-223) — 런타임 → 지원 폴더 → 잠금 → id → 호스트 → actor → 비우기 → 런타임 정리 → 잠금 해제.
-//! 헬퍼(`omk-helper`)와 FFI(`omk-ffi`)가 이 함수 하나를 부른다.
+//! 헬퍼(`omk-helper`)와 상주 앱(`omk-app-core`)이 이 함수 하나를 부른다(터미널 CLI 는 자기 순서로 돈다).
 
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};

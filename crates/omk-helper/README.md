@@ -1,7 +1,7 @@
 # omk-helper
 
-OpenMake Companion 헬퍼 실행 파일 — Node 헬퍼(openmake_llm 의 `apps/desktop-native/helper/src/helper.mjs`)와 같은 stdio JSON-lines 계약. 띄우는 법·환경 변수·종료 순서·
-시험은 아래 "띄우기·환경 변수·종료·시험". 같은 하네스(`tools/helper-harness/harness.cjs` — openmake_llm 의 `apps/desktop-native/helper/harness.cjs` 에서 옮김)를 두 헬퍼가 같은 단언으로 통과한다.
+브리지 호스트를 stdio JSON-lines 로 부리는 실행 파일. **시험용이며 배포하지 않는다** — 옛 macOS 앱(0.4.0~0.5.x)이 쓰던 것이고, 계약은 그때의 Node 헬퍼(`helper.mjs`, 지금은 없다)를 옮긴 것이다. 띄우는 법·환경 변수·종료 순서·
+시험은 아래 "띄우기·환경 변수·종료·시험". 하네스(`tools/helper-harness/harness.cjs`)는 Node 헬퍼를 보던 단언 그대로다.
 
 | 파일 | 내용 |
 |---|---|
@@ -10,8 +10,8 @@ OpenMake Companion 헬퍼 실행 파일 — Node 헬퍼(openmake_llm 의 `apps/d
 | `src/args.rs` · `src/commands.rs` · `src/events.rs` | 인자·명령 줄 해석(→ `Command`)·이벤트(`Event`) → JSON 줄(순수 함수) |
 | `src/stdio.rs` | stdin 읽기 스레드·stdout 쓰기 스레드 |
 
-호스트 로직(지원 폴더 잠금·호스트 값·주 actor·종료 순서)은 PR-3.2 에서 `crates/omk-bridge-host` 로 옮겼다 — 이 헬퍼와 앱 안 호스트(`crates/omk-ffi`)가
-같은 코드를 쓴다. 이 크레이트는 stdio JSON-lines 어댑터다(하네스·Windows 사이드카용, 0.6.0 macOS 앱 번들에는 없다).
+호스트 로직(지원 폴더 잠금·호스트 값·주 actor·종료 순서)은 PR-3.2 에서 `crates/omk-bridge-host` 로 옮겼다 — 이 헬퍼와 상주 앱(`crates/omk-app-core`)이
+같은 코드를 쓴다. 이 크레이트는 stdio JSON-lines 어댑터다.
 
 ## 그대로 옮긴 Node 동작 (이상해 보여도 바꾸지 않았다)
 
@@ -55,8 +55,7 @@ OpenMake Companion 헬퍼 실행 파일 — Node 헬퍼(openmake_llm 의 `apps/d
 
 ## 띄우기·환경 변수·종료·시험
 
-계약의 원본은 `helper.mjs` 머리 주석(이벤트 10종·명령 8종)이고, 이벤트 줄은 `JSON.stringify` 의 키 순서까지 같다. 판정 로직은 없다 — 코어·연결을 호스트 값으로 잇는다.
-앱 0.4.0 부터 이 실행 파일을 쓴다(openmake_llm 의 `apps/desktop-native/build.sh`).
+계약은 이벤트 10종·명령 8종이고, 이벤트 줄은 `JSON.stringify` 의 키 순서까지 같다. 판정 로직은 없다 — 코어·연결을 호스트 값으로 잇는다.
 
 - **띄우기**: `omk-helper --server <주소>`(없으면 `http://localhost:52416`) — 첫 줄 `status idle`, 주소 찾기 뒤 `endpoints` 한 번. 키는 stdin 의
   `{"cmd":"auth","apiKey":…}` 로만 받는다. `omk-helper --server <주소> --resolve` 는 `{"bridgeUrl","webUrl","discovered"}` 한 줄만 내고 끝낸다(stdin 을 읽지 않는다).
@@ -85,11 +84,10 @@ OpenMake Companion 헬퍼 실행 파일 — Node 헬퍼(openmake_llm 의 `apps/d
   (`stdio_redos.rs`), 자식이 도는 중의 종료(`stdio_browser_shutdown.rs` — 가짜 Chrome·exec 자식이라 CI 에서도 돈다), 실제 Chrome 종료 정리
   (`helper_chrome.rs` — **로컬 전용, 켰을 때만**, `OMK_TEST_REAL_CHROME=1` 없음·`CI=true`·Chrome 없음·GUI 로그인 세션 없음이면 `SKIP(local-browser)`,
   `RUST_LOG=trace` 로 띄워 stderr 빈 것도 본다,
-  `OMK_TEST_REAL_CHROME=1 cargo test -j 2 --locked -p omk-helper --test helper_chrome -- --test-threads=1 --nocapture`). 같은 하네스를 두 헬퍼로:
+  `OMK_TEST_REAL_CHROME=1 cargo test -j 2 --locked -p omk-helper --test helper_chrome -- --test-threads=1 --nocapture`). 하네스:
 
   ```bash
-  # Node 헬퍼: openmake_llm 에서 node apps/desktop-native/helper/harness.cjs(사전: build:packages + esbuild 번들)
   (cd tools/helper-harness && npm ci --ignore-scripts)
   cargo build -j 2 --locked -p omk-helper
-  node tools/helper-harness/harness.cjs --helper target/debug/omk-helper   # omk-helper
+  node tools/helper-harness/harness.cjs --helper target/debug/omk-helper
   ```

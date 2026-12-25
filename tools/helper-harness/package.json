@@ -2,7 +2,7 @@
     "name": "omk-helper-harness",
     "version": "0.0.0",
     "private": true,
-    "description": "omk-helper stdio 하네스(harness.cjs) — openmake_llm 의 apps/desktop-native/helper/harness.cjs 에서 옮김",
+    "description": "omk-helper stdio 하네스(harness.cjs)",
     "license": "Apache-2.0",
     "dependencies": {
         "ws": "8.23.4"

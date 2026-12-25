@@ -1,5 +1,5 @@
 //! `serve` 를 같은 프로세스 안에서 — 이벤트 순서(T-H2), 잠금(T-H3), 확인 왕복(T-H4), 패닉 알림(T-H5), 신호 처리기 없음(T-H7).
-//! PR-3.2 §4. FFI(`omk-ffi`)가 이 경로를 그대로 탄다 — 하네스는 헬퍼(stdio)로 같은 actor 를 본다.
+//! PR-3.2 §4. 상주 앱(`omk-app-core`)이 이 경로를 그대로 탄다 — 하네스는 헬퍼(stdio)로 같은 actor 를 본다.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;

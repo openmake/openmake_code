@@ -8,7 +8,7 @@
 # Linux 러너(rust-core-linux)는 bubblewrap 샌드박스를 실제 커널에서 본다 — 도는 PC, 배포판이 막은 PC, 없는 PC 세 가지.
 # TS 러너(conformance.test.ts)는 openmake_llm 의 CI 가 맡고, 여기서는 Rust 쪽만 본다.
 # 툴체인은 rust-toolchain.toml 로 고정한다(러너 이미지의 rustup 이 그 판을 받는다).
-# 헬퍼 하네스(tools/helper-harness/harness.cjs)는 debug omk-helper 를 여기서 돈다. 앱에 넣는 release 빌드와 Node 헬퍼는 openmake_llm 의 desktop-native.yml 이 돈다.
+# 헬퍼 하네스(tools/helper-harness/harness.cjs)는 debug omk-helper 를 여기서 돈다. omk-helper 는 시험용이라 배포하지 않는다.
 # ==============================================================
 
 name: ci

@@ -13,7 +13,7 @@ use omk_bridge_core::timed_fs::ms_from_env;
 
 pub const LOCK_FILE: &str = "instance.lock";
 /// 다른 헬퍼가 쥐고 있을 때 다시 시도하는 한도 — 앱이 헬퍼를 다시 띄우거나 업데이트로 앱이 바뀔 때 이전 헬퍼가 Chrome 을
-/// 정리하느라 최악 9초쯤 남는다(`HelperManager.swift`).
+/// 정리하느라 최악 9초쯤 남는다.
 pub const HELPER_LOCK_WAIT_MS: u64 = 15_000;
 /// 테스트가 대기 한도를 줄이는 환경 변수.
 pub const LOCK_WAIT_ENV: &str = "OMK_HELPER_LOCK_WAIT_MS";

@@ -1,4 +1,4 @@
-//! OpenMake Companion 헬퍼 — Node 헬퍼(openmake_llm 의 `apps/desktop-native/helper/src/helper.mjs`)와 같은 stdio JSON-lines 계약(PR-1.7).
+//! OpenMake Companion 헬퍼(시험용, 배포하지 않는다) — 옛 Node 헬퍼(`helper.mjs`, 지금은 없다)와 같은 stdio JSON-lines 계약(PR-1.7).
 //! 판정 로직은 없다 — 코어(`omk-bridge-core`)·연결(`omk-bridge-conn`)을 호스트 값으로 잇기만 한다. 계약 대조표는
 //! `.superpowers/sdd/2026-11-15-openmake-code-pr1-7/plan-pr1.7.md` §4, Node 와 다른 점은 같은 문서 D-106.
 //!
