@@ -8,8 +8,8 @@ use crate::approval_question::{
     self as q, APPROVAL_CHOICES, HANDOFF_CHOICES, HANDOFF_LEFT, HANDOFF_NOTICE, Kind, REJECT_HINT,
     TEXT_HINT, TOOL_CHOICES, TextAnswer,
 };
-use crate::ask_human;
 use crate::tty::{Terminal, Tty};
+use crate::{approval_args, approval_redact, ask_human};
 
 /// 사람이 정한 것.
 #[derive(Debug, PartialEq, Eq)]
@@ -89,13 +89,35 @@ async fn ask(p: &PendingApproval, term: &mut impl Terminal) -> Option<Reply> {
     match q::kind(tool, args) {
         Kind::Tool => {
             // 글은 도구에 준 인자다 — 무엇을 승인하는지는 늘 도구 이름이 먼저 말한다.
-            let name = visible::line(tool);
-            let what = match text.is_empty() {
-                true => name,
-                false => format!("{name} — {body}"),
+            let mut head = format!(
+                "\n\x1b[33m승인 필요\x1b[0m: {}{}",
+                visible::line(tool),
+                approval_args::risk(p)
+            );
+            if !text.is_empty() {
+                let text = approval_redact::text(&text, &mut 0);
+                head.push_str(&format!(" — {}", visible::question(&text)));
+            }
+            let d = approval_args::details(p, (!text.is_empty()).then_some("question"));
+            for line in &d.brief {
+                head.push('\n');
+                head.push_str(line);
+            }
+            term.say(&head);
+            let more = if d.full.is_some() {
+                " / v=전체 보기"
+            } else {
+                ""
             };
-            let line = format!("\n\x1b[33m승인 필요\x1b[0m: {what}\n  {TOOL_CHOICES}: ");
-            Some(yes_no(&term.ask(&line).await?))
+            loop {
+                let input = term.ask(&format!("  {TOOL_CHOICES}{more}: ")).await?;
+                match &d.full {
+                    Some(full) if input.trim().eq_ignore_ascii_case("v") => {
+                        term.say(&format!("\n{full}\n"));
+                    }
+                    _ => return Some(yes_no(&input)),
+                }
+            }
         }
         // 선택지가 곧 답이다 — 웹 카드처럼 거절은 없다(중단도 선택지 하나다).
         Kind::Choices => {
