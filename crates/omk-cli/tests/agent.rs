@@ -188,6 +188,53 @@ fn steps_and_repeated_failures_are_limited() {
     assert!(r.err.contains("--max-steps"), "{}", r.err);
 }
 
+/// `/api/v1` 의 한도 오류는 OpenAI 꼴이고, 기다릴 시간은 머리말에만 있다.
+#[test]
+fn a_spent_quota_says_when_it_opens_again() {
+    let said = "API quota exceeded (hourly): 1000/1000 tokens used";
+    let quota =
+        json!({"error": {"message": said, "type": "tokens", "code": "rate_limit_exceeded"}});
+    let often = json!({"success": false, "error": {"code": "RATE_LIMITED", "message": "Rate limit exceeded.",
+        "details": {"reason": "TOO_MANY_REQUESTS", "retryAfter": 60}}});
+    let old = json!({"success": false, "error": {"code": "RATE_LIMITED", "message": "Rate limit exceeded."}});
+    let with_wait = "application/json\r\nretry-after: 1500";
+    // 답 도중에 온 것 — 상태는 이미 200 이고 머리말도 지나갔다.
+    let late = format!("data: {quota}\n\n");
+    for (status, body, kind, want) in [
+        (
+            200,
+            late,
+            "text/event-stream",
+            format!("사용 한도를 다 썼습니다: {said}"),
+        ),
+        (
+            429,
+            quota.to_string(),
+            with_wait,
+            format!("사용 한도를 다 썼습니다 — 약 25분 뒤에 풀립니다: {said}"),
+        ),
+        (
+            429,
+            often.to_string(),
+            "application/json",
+            "요청이 너무 잦습니다 — 약 1분 뒤에 다시 하세요".to_owned(),
+        ),
+        (
+            429,
+            old.to_string(),
+            with_wait,
+            "요청 한도를 넘었습니다 (HTTP 429): Rate limit exceeded.".to_owned(),
+        ),
+    ] {
+        let (url, server) = serve(vec![(status, kind, body)]);
+        let r = Pc::logged_in(&url).run(&["agent", "가", "--model", "m"]);
+        server.join().unwrap();
+        assert_eq!(r.code, Some(1));
+        assert!(r.err.contains(&want), "{want}\n{}", r.err);
+        assert_eq!(r.err.contains("Rate limit"), want.contains("Rate limit"));
+    }
+}
+
 #[test]
 fn a_revoked_key_is_explained() {
     let body = json!({"success": false, "error": {"code": "UNAUTHORIZED", "message": "안 됨"}});

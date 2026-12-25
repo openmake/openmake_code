@@ -29,7 +29,7 @@ mod contract_tests;
 pub use approvals::ApprovalDecision;
 pub use client::ApiClient;
 pub use endpoints::Operation;
-pub use error::{ApiError, SERVER_MESSAGE_MAX_BYTES, ServerError};
+pub use error::{ApiError, Reason, SERVER_MESSAGE_MAX_BYTES, ServerError};
 pub use http::RequestLimits;
 pub use openai::{OpenAiClient, OpenAiResponse};
 pub use secret::ApiKey;

@@ -1,18 +1,56 @@
 //! 오류 — 범주와 HTTP status 를 보존하고, 서버 문구는 명시 접근자로만 꺼낸다(D-205).
 //!
 //! Display/Debug 에는 범주·status·고정 문구만 나온다. 서버 `code` 도 출력하지 않는다(미지 문자열을 허용하므로
-//! 로그 안전성을 그 내용에 맡기지 않는다). 서버 raw body·error.details·URL·헤더·serde/transport 원문은 버린다.
+//! 로그 안전성을 그 내용에 맡기지 않는다). 서버 raw body·URL·헤더·serde/transport 원문은 버린다. `error.details` 에서는 아는 까닭 코드와
+//! 기다릴 초만 꺼낸다 — 서버의 글은 담지 않는다.
 
 use std::fmt;
+
+use serde_json::Value;
 
 /// 서버 message 보존 상한(bytes) — 전송 body 상한과 별개다.
 pub const SERVER_MESSAGE_MAX_BYTES: usize = 4096;
 
-/// 서버가 돌려준 실패 — status 와 표준 실패 envelope 의 문자열 code/message.
+/// 기다릴 시간의 상한(초) — 가장 긴 한도가 달마다 풀린다. 넘는 값은 믿지 않는다.
+const RETRY_AFTER_MAX: u64 = 31 * 24 * 60 * 60;
+
+/// 서버가 코드로 말한 까닭(openmake_llm 의 `ApiErrorReason`). 화면이 제 글로 적을 것만 담는다 — 모르는 코드는 까닭이 없는 것과 같다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// 로그인하지 않았다.
+    AuthRequired,
+    /// 짧은 동안 너무 자주 불렀다.
+    TooManyRequests,
+    /// 토큰이나 비용의 한도를 다 썼다.
+    QuotaExceeded,
+}
+
+impl Reason {
+    /// `error` 의 까닭 — `details.reason` 이 있으면 그것만 본다. `/api/v1` 의 한도 오류는 OpenAI 꼴이라 `type`·`code` 로 온다.
+    fn of(error: &Value) -> Option<Reason> {
+        match error["details"]["reason"].as_str() {
+            Some("AUTH_REQUIRED") => Some(Reason::AuthRequired),
+            Some("TOO_MANY_REQUESTS") => Some(Reason::TooManyRequests),
+            Some("QUOTA_EXCEEDED") => Some(Reason::QuotaExceeded),
+            Some(_) => None,
+            None => match (error["type"].as_str(), error["code"].as_str()) {
+                (Some("tokens"), Some("rate_limit_exceeded"))
+                | (Some("insufficient_quota"), Some("insufficient_quota")) => {
+                    Some(Reason::QuotaExceeded)
+                }
+                _ => None,
+            },
+        }
+    }
+}
+
+/// 서버가 돌려준 실패 — status 와 실패 envelope 의 문자열 code/message, 아는 까닭과 기다릴 시간.
 pub struct ServerError {
     status: u16,
     code: Option<String>,
     message: Option<String>,
+    reason: Option<Reason>,
+    retry_after: Option<u64>,
 }
 
 impl ServerError {
@@ -21,7 +59,19 @@ impl ServerError {
             status,
             code,
             message: message.map(|m| sanitize_message(&m)),
+            reason: None,
+            retry_after: None,
         }
+    }
+
+    /// 본문의 `error` 에서 까닭과 기다릴 시간을 읽는다 — 시간은 `details.retryAfter` 가 먼저고, 없으면 `Retry-After` 머리말의 초다.
+    pub(crate) fn because(mut self, error: &Value, header: Option<u64>) -> ServerError {
+        self.reason = Reason::of(error);
+        self.retry_after = error["details"]["retryAfter"]
+            .as_u64()
+            .or(header)
+            .filter(|s| (1..=RETRY_AFTER_MAX).contains(s));
+        self
     }
 
     pub fn status(&self) -> u16 {
@@ -37,6 +87,16 @@ impl ServerError {
     /// 비밀값이 없다는 보장은 없으므로 화면 표시에만 쓰고 자동 로깅하지 않는다.
     pub fn server_message(&self) -> Option<&str> {
         self.message.as_deref()
+    }
+
+    /// 서버가 코드로 말한 까닭. 옛 서버이거나 모르는 코드면 `None` 이다 — 그때는 [`Self::server_message`] 를 보인다.
+    pub fn reason(&self) -> Option<Reason> {
+        self.reason
+    }
+
+    /// 다시 해 볼 수 있을 때까지 남은 초.
+    pub fn retry_after(&self) -> Option<u64> {
+        self.retry_after
     }
 }
 

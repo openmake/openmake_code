@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use hyper::header::{CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use hyper_util::rt::TokioIo;
 use omk_bridge_conn::transport::{open_stream, tls_config};
 use tokio::task::AbortHandle;
@@ -29,7 +29,14 @@ pub struct RequestLimits {
 
 pub(crate) struct RawResponse {
     pub(crate) status: u16,
+    /// `Retry-After` 머리말의 초.
+    pub(crate) retry_after: Option<u64>,
     pub(crate) body: Bytes,
+}
+
+/// `Retry-After` 의 초 — 날짜로 온 것은 읽지 않는다.
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {
+    headers.get(RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()
 }
 
 pub(crate) struct Transport {
@@ -77,8 +84,13 @@ impl Transport {
     async fn send_inner(&self, req: Outgoing<'_>) -> Result<RawResponse, ApiError> {
         let (res, _driver) = self.open(req).await?;
         let status = res.status().as_u16();
+        let retry_after = retry_after(res.headers());
         let body = collect(res.into_body(), status, self.limits.body_max_bytes).await?;
-        Ok(RawResponse { status, body })
+        Ok(RawResponse {
+            status,
+            retry_after,
+            body,
+        })
     }
 
     /// 요청을 보내고 응답 헤더까지 받는다 — 3xx 는 오류다. 시간 제한은 부르는 쪽이 건다. 돌려준 driver 를 놓으면 연결이 끊긴다.

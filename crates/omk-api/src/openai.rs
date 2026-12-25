@@ -16,7 +16,7 @@ use url::{Host, Url};
 use crate::client::API_KEY_HEADER;
 use crate::endpoints::parse_base;
 use crate::error::{ApiError, ServerError};
-use crate::http::{AbortOnDrop, Outgoing, RequestLimits, Transport, collect};
+use crate::http::{AbortOnDrop, Outgoing, RequestLimits, Transport, collect, retry_after};
 use crate::secret::ApiKey;
 
 /// 원본 호출 모드 — 서버의 채팅 파이프라인(페르소나·내장 도구·세션 저장)을 건너뛰고 messages·tools 를 그대로 모델에 준다.
@@ -80,7 +80,7 @@ impl OpenAiClient {
 
     /// 200 을 받은 뒤 본문으로 온 실패(`{error:{…}}`)를 오류로 바꾼다.
     pub fn failure(&self, body: &Value) -> ApiError {
-        ApiError::ApiFailure(self.server_error(200, body))
+        ApiError::ApiFailure(self.server_error(200, None, body))
     }
 
     /// 글에 든 API 키를 가린다 — 이 PC 의 명령 출력에 키가 섞여도 모델·화면으로 나가지 않게.
@@ -88,9 +88,9 @@ impl OpenAiClient {
         self.key.redact(text)
     }
 
-    fn server_error(&self, status: u16, body: &Value) -> ServerError {
+    fn server_error(&self, status: u16, retry_after: Option<u64>, body: &Value) -> ServerError {
         let text = |k: &str| body["error"][k].as_str().map(|s| self.key.redact(s));
-        ServerError::new(status, text("code"), text("message"))
+        ServerError::new(status, text("code"), text("message")).because(&body["error"], retry_after)
     }
 
     async fn send(
@@ -131,13 +131,16 @@ impl OpenAiClient {
             .map_err(|_| ApiError::Timeout)??;
         let status = res.status().as_u16();
         if !(200..300).contains(&status) {
+            let wait = retry_after(res.headers());
             let read = collect(res.into_body(), status, limits.body_max_bytes);
             // 상태는 이미 안다 — 본문을 다 못 받아도 상태로 알린다.
             let body = match tokio::time::timeout_at(deadline, read).await {
                 Ok(Ok(b)) => serde_json::from_slice(&b).unwrap_or(Value::Null),
                 _ => Value::Null,
             };
-            return Err(ApiError::from_status(self.server_error(status, &body)));
+            return Err(ApiError::from_status(
+                self.server_error(status, wait, &body),
+            ));
         }
         let event_stream = res
             .headers()
