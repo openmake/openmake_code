@@ -97,6 +97,7 @@ pub struct Model {
     /// 종료가 시작됐다 — 되돌리지 않는다.
     quit: bool,
     dialogs: Dialogs,
+    update: menu::Update,
     notices: u64,
     effects: Vec<Effect>,
 }
@@ -125,6 +126,7 @@ impl Model {
             closed: false,
             quit: false,
             dialogs: Dialogs::default(),
+            update: menu::Update::default(),
             notices: 0,
             effects: Vec::new(),
         }
@@ -200,6 +202,14 @@ impl Model {
             browser_enabled: self.browser_enabled,
             user_control: self.user_control,
             insecure: self.wire() == Wire::Allowed,
+            update: &self.update,
+        }
+    }
+
+    pub fn set_update(&mut self, u: menu::Update) {
+        if self.update != u {
+            self.update = u;
+            self.redraw();
         }
     }
 
@@ -496,6 +506,15 @@ impl Model {
         }
     }
 
+    /// 뜻이 없어진 안내·물음을 거둔다.
+    pub fn drop_messages(&mut self, gone: impl Fn(&Then) -> bool) {
+        let before = self.dialogs.front_id();
+        self.dialogs.drop_messages(gone);
+        if self.dialogs.front_id() != before {
+            self.push(Effect::Dialog);
+        }
+    }
+
     /// 화면의 답. 받아들였으면 참.
     pub fn answer(&mut self, id: u64, button: Button, now: Instant) -> bool {
         let o = self.dialogs.answer(id, button, now);
@@ -575,7 +594,7 @@ impl Model {
                 sandbox,
                 kind,
             } => {
-                let first = self.dialogs.is_empty();
+                let before = self.dialogs.front_id();
                 self.dialogs.push(Kind::Confirm(Confirm {
                     generation,
                     id,
@@ -586,7 +605,7 @@ impl Model {
                     sandbox,
                     kind,
                 }));
-                if first {
+                if self.dialogs.front_id() != before {
                     self.push(Effect::Dialog);
                 }
             }

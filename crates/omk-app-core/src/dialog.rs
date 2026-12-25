@@ -53,6 +53,10 @@ pub enum Then {
     Update(UpdateBlock),
     /// 첫 단추면 옛 앱을 휴지통으로 옮긴다.
     Trash(PathBuf),
+    /// 첫 단추면 설정 창을 연다.
+    Settings,
+    /// 업데이트를 받는 중이라는 안내 — 받기가 실패하면 [`Dialogs::drop_messages`] 로 거둔다.
+    Fetching,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +92,12 @@ struct Item {
     kind: Kind,
     /// 화면이 이 창을 처음 가져간 때.
     shown: Option<Instant>,
+}
+
+impl Item {
+    fn is_fetching(&self) -> bool {
+        matches!(&self.kind, Kind::Message(m) if m.then == Then::Fetching)
+    }
 }
 
 /// 화면이 누를 수 있는 것.
@@ -189,13 +199,25 @@ pub struct Dialogs {
 }
 
 impl Dialogs {
+    /// 줄 끝에 세운다. 확인은 받는 중이라는 안내보다 앞에 선다 — 닫을 때까지 떠 있는 안내가 답을 기다리는 확인을 막지 않는다.
     pub fn push(&mut self, kind: Kind) {
         self.seq += 1;
-        self.queue.push_back(Item {
+        let at = match kind {
+            Kind::Confirm(_) => self.queue.iter().position(Item::is_fetching),
+            Kind::Message(_) => None,
+        };
+        let item = Item {
             id: self.seq,
             kind,
             shown: None,
-        });
+        };
+        if let Some(i) = at {
+            // 물러난 안내는 다시 보일 때부터 [`ARM`] 을 센다.
+            self.queue[i].shown = None;
+            self.queue.insert(i, item);
+        } else {
+            self.queue.push_back(item);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -212,6 +234,17 @@ impl Dialogs {
         self.queue
             .iter()
             .any(|i| matches!(&i.kind, Kind::Message(m) if matches!(m.then, Then::Update(_))))
+    }
+
+    /// 받는 중이라는 안내가 줄에 있는가.
+    pub fn tells_fetching(&self) -> bool {
+        self.queue.iter().any(Item::is_fetching)
+    }
+
+    /// 뜻이 없어진 안내·물음을 거둔다.
+    pub fn drop_messages(&mut self, gone: impl Fn(&Then) -> bool) {
+        self.queue
+            .retain(|i| !matches!(&i.kind, Kind::Message(m) if gone(&m.then)));
     }
 
     /// 화면이 지금 창을 가져간다 — 이때부터 [`ARM`] 을 센다.

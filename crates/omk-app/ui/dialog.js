@@ -38,8 +38,8 @@ async function draw() {
   // 막는 시간은 Rust 가 잰다. 그보다 조금 늦게 푼다.
   timer = setTimeout(() => {
     for (const b of buttons) b.disabled = false;
-    // 실행 확인은 어느 단추에도 초점을 두지 않는다 — 다른 데 치던 스페이스·엔터가 답이 되지 않는다(거부는 Esc). 안내의 기본은 닫기다.
-    if (!v.command) buttons.at(-1)?.focus();
+    // 고를 것이 있는 창은 어느 단추에도 초점을 두지 않는다 — 다른 데 치던 스페이스·엔터가 답이 되지 않는다(닫기는 Esc). 단추가 하나면 닫기다.
+    if (buttons.length === 1) buttons[0].focus();
   }, v.armMs + 30);
 }
 
