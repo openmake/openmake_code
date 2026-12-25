@@ -85,6 +85,22 @@ fn a_mistyped_option_never_reaches_the_server() {
     let want = "쓸 수 있는 옵션: --dir --yes --resume --version --insecure-http --help\n\
                 옵션이 아니라 할 일의 글이면 `--` 뒤에 적으세요.\x1b[0m\n";
     assert!(r.err.ends_with(want), "{}", r.err);
+    // `=` 로 붙인 값은 어떻게 적는지까지 알린다. 그 명령이 받지 않는 옵션이면 권하지 않는다.
+    for (args, hint) in [
+        (&["가", "--dir=w"][..], Some("--dir <폴더>")),
+        (&["tasks", "--dir=w"], Some("--dir <폴더>")),
+        (&["agent", "--model=m"], Some("--model <id>")),
+        (&["connect", "--dir=w"], None),
+        (&["가", "--yes=1"], None),
+    ] {
+        let r = pc.run(args);
+        let got = r
+            .err
+            .lines()
+            .find_map(|l| l.strip_prefix("값은 `=` 없이 띄어 적으세요: "));
+        let got = got.map(|g| g.trim_end_matches("\x1b[0m"));
+        assert_eq!((r.code, got), (Some(1), hint), "{args:?}: {}", r.err);
+    }
     let r = pc.run(&["login", "--url"]);
     let want = "쓸 수 있는 옵션: --insecure-http --help\x1b[0m\n";
     assert!(r.err.ends_with(want), "{}", r.err);
@@ -153,6 +169,23 @@ fn missing_arguments_print_usage() {
         ),
     ] {
         assert_eq!(pc.run(args), failed("", want), "{args:?}");
+    }
+    // 사용법만 내면 무엇이 틀렸는지 알 수 없다.
+    for (args, usage) in [
+        (&["가", "--dir"][..], "OpenMake Code"),
+        (&["resume", "t", "--dir"], "사용법: openmake-code resume "),
+        (&["agent", "--dir"], "사용법: openmake-code agent "),
+    ] {
+        let r = pc.run(args);
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{args:?}");
+        let rest = r
+            .err
+            .strip_prefix("`--dir` 뒤에 폴더를 적으세요. 예: --dir ./내-프로젝트\n\n");
+        assert!(
+            rest.is_some_and(|u| u.starts_with(usage)),
+            "{args:?}: {}",
+            r.err
+        );
     }
 }
 
