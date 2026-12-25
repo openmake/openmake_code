@@ -5,37 +5,14 @@
 
 ## 설치
 
-[릴리스](https://github.com/openmake/openmake_code/releases)의 실행 파일 하나다. 내려받아 PATH 에 둔다. 설정(`~/.openmake`)은 Node 판과 같은 것을 쓰므로 다시 로그인하지 않는다.
+[릴리스](https://github.com/openmake/openmake_code/releases)의 실행 파일 하나다. 내려받아 PATH 에 둔다 — 명령은 [루트 README "터미널 CLI"](../../README.md#터미널-cli).
+설정(`~/.openmake`)은 Node 판과 같은 것을 쓰므로 다시 로그인하지 않는다. 판을 올릴 때는 같은 자리에 덮어쓴다.
 
 **Node 판을 먼저 지운다.** 명령 이름이 같아 둘 다 있으면 PATH 에서 앞선 쪽이 돈다.
 
 ```bash
 npm rm -g @openmake/cli      # npm link 로 깐 경우. alias 로 쓰고 있었으면 셸 설정에서 그 줄을 지운다
 ```
-
-macOS(Apple Silicon):
-
-```bash
-V=0.8.3
-curl -fLO "https://github.com/openmake/openmake_code/releases/download/v$V/openmake-code-$V-macos-arm64"
-curl -fsSL "https://github.com/openmake/openmake_code/releases/download/v$V/SHA256SUMS" | grep "openmake-code-$V-macos-arm64" | shasum -a 256 -c
-mkdir -p ~/.local/bin && install -m 755 "openmake-code-$V-macos-arm64" ~/.local/bin/openmake-code
-hash -r; which -a openmake-code      # ~/.local/bin/openmake-code 하나만 나와야 한다
-```
-
-서명·공증이 없어 브라우저로 받으면 macOS 가 막는다. 위처럼 `curl` 로 받거나 `xattr -d com.apple.quarantine <파일>` 을 한 번 돌린다.
-
-Windows(x64, PowerShell):
-
-```powershell
-$V = '0.8.3'; $url = "https://github.com/openmake/openmake_code/releases/download/v$V"
-$dir = "$env:LOCALAPPDATA\Programs\openmake-code"; New-Item -ItemType Directory -Force $dir | Out-Null
-curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
-(Get-FileHash "$dir\openmake-code.exe").Hash; curl.exe -fsSL "$url/SHA256SUMS" | Select-String "openmake-code-$V-windows-x64"   # 두 값이 같아야 한다
-[Environment]::SetEnvironmentVariable('Path', "$dir;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
-```
-
-새 터미널에서 `where.exe openmake-code` 로 하나만 나오는지 본다. 판을 올릴 때는 같은 자리에 덮어쓴다.
 
 실행 파일에 든 외부 소프트웨어의 라이선스 글은 같은 릴리스의 `THIRD_PARTY_LICENSES-macos-arm64.txt`·`THIRD_PARTY_LICENSES-windows-x64.txt` 에 있다.
 
@@ -51,9 +28,11 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 | `show <taskId> [--steps] [--diff]` | 작업 기록을 다시 본다 | 0 |
 | `resume <taskId> [--dir .] [--yes]` | 이어하기(진행 중이면 따라가기) | 완료 0, 그 밖 1 |
 | `share <taskId> [--link] [--preview] [--off] [--open] [--republish] [--no-steps] [--no-diff] [--no-artifacts] [--yes]` | 읽기 전용 링크 | 0, 비대화형에서 `--yes` 없으면 1 |
-| `help`·`--help`·`-h`·인자 없음 | 도움말 | 0 |
+| `help`·`--help`·`-h`·인자 없음 | 도움말. 명령 뒤의 `--help` 도 실행하지 않고 도움말을 낸다 | 0 |
+| `--version`·`-V` | 버전 | 0 |
 
-오류는 표준 오류에 내고 1 로 끝난다. 모르는 옵션은 목표 글의 일부다.
+오류는 표준 오류에 내고 1 로 끝난다. 목표의 첫 낱말이 `--무엇`·`-v` 처럼 옵션으로 보이면 작업을 만들지 않고 오류로 끝난다(`agent` 도 같다). 그런 글로 시작하는 목표는 통째로 따옴표에
+넣는다. 목표 뒤에 붙은 모르는 옵션은 목표 글의 일부다.
 
 서버 주소가 `http://` 이고 이 PC(`localhost`·`127.0.0.1`·`[::1]`)가 아니면 로그인·조회·연결을 모두 거절한다(API key 가 그대로 드러난다). 믿을 수 있는
 망이면 명령마다 `--insecure-http` 를 붙이거나 `OMK_INSECURE_HTTP=1` 을 켠다.
@@ -74,7 +53,7 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 - 답은 표준 출력, 모델 이름과 도구 진행은 표준 오류.
 - API 키에 `chat` 스코프가 있어야 한다(서버가 모는 다른 명령은 `bridge` 스코프). 암호화 없는 원격 서버의 거절과
   `--insecure-http` 는 다른 명령과 같다.
-- 한 번 묻는 꼴은 답하면 0, 그 밖(`--max-steps` 번 불러도 끝나지 않음 포함)은 1. 바뀔 수 있는 명령이라 `help` 에는 나오지 않는다.
+- 한 번 묻는 꼴은 답하면 0, 그 밖(`--max-steps` 번 불러도 끝나지 않음 포함)은 1. 바뀔 수 있는 명령이라 `help` 에는 "실험"으로 한 줄만 나온다.
 
 #### 대화형
 
@@ -215,7 +194,7 @@ openmake-code agent rsi [--dir .]            # 무엇이 켜졌는지, 쌓은 �
 | 언제, 몇째인가 | 시각(UTC, 초까지), 그 질문을 시작한 때(`agent "질문"` 이면 프로그램을 띄운 때)부터 걸린 초, 세션 안의 몇째 질문이고 그 안의 몇째 이벤트인가 |
 | 도구와 명령 | 내장 도구의 이름. 명령은 `git`·`cargo` 같은 흔한 프로그램이면 그 이름만, 아니면 `other`. 종료 코드 |
 | 폴더·파일·세션·MCP 도구 | 해시뿐이다. 해시의 열쇠(`evidence/key`)는 이 PC 에만 있다 |
-| 모델과 에이전트 | 모델 id(이 PC 의 경로면 `local`, 비밀처럼 보이면 가린다), `build`·`plan`, 모델 API 의 오류 상태 코드 |
+| 모델과 에이전트 | 모델 id(이 PC 의 전체 경로나 `file://` 면 `local`, `models/x.gguf` 같은 상대 경로나 `http://…/m` 같은 주소면 마지막 조각만, 비밀처럼 보이거나 호스트뿐이면 가린다), `build`·`plan`, 모델 API 의 오류 상태 코드 |
 | 수 | 모델 호출·도구 호출·실패·거절의 수 |
 | 넣은 지침 | `inject_guidance` 도 켰으면 그 질문에 넣은 지침의 id 와 판, 상한을 넘어 넣지 못한 것의 id |
 | 보낸 프로그램 | `omk-code` 와 버전, `code_agent`, 이벤트마다 만든 난수 `id` |
@@ -230,15 +209,20 @@ openmake-code agent rsi [--dir .]            # 무엇이 켜졌는지, 쌓은 �
 - 하루 1MiB, 모두 8MiB, 30일까지다. 넘으면 그날은 더 쌓지 않고, 오래된 날부터 지운다. 폴더 0700, 파일 0600. Windows 는 권한을 따로 좁히지 않고
   사용자 폴더(`%USERPROFILE%`)의 접근 권한을 물려받는다 — 보통 본인과 관리자만 읽는다. 해시의 열쇠와 `guidance.json` 도 그렇다. 그 폴더를 남과 나눠 쓰면 켜지 않는다.
 - 올리기는 다음 질문을 시작할 때 뒤에서 한다 — 100개씩, 한 번에 10묶음까지. 답을 기다리게 하지 않고, 실패해도 알리지 않는다. 서버가 잠깐 안 되면 1분, 기능이 없거나(404·501)
-  거절하면 1시간부터 두 배씩, 하루까지 물러난다. 못 올린 것은 `evidence/upload-<서버 해시>/` 에 512KiB, 7일까지 두고 오래된 것부터 버린다. 프로그램이 올리는 도중에 끝나면 같은 것을
-  다시 보낼 수 있다 — 이벤트의 `id` 로 서버가 거른다.
-- 올리기 직전에 서버의 시각을 묻는다(`GET /api/health` — 키도 증거도 싣지 않는다). 서버는 질문을 시작한 때를 자기 시계로 견주므로, 이 PC 의 시계가 앞섰으면 그만큼 시각을 당겨 보낸다. 서버의 시각이
-  초까지라 맞는 시계여도 1~2초 이르게 적힌다. 이 PC 의 기록은 고치지 않는다. 시각을 알 수 없으면 보내지 않고 물러난다.
-- 서버가 지금 모으는지 모르면 — 받아들인 적이 없거나 하루 쉰 뒤면 — 이벤트 하나만 보내 답을 보고, 모은다고 할 때 나머지를 보낸다.
+  거절하면 1시간부터 두 배씩, 하루까지 물러난다. 아직 올리지 않은 것은 `evidence/send-<계정 해시>/` 에 512KiB, 7일까지 두고 오래된 것부터 버린다. 프로그램이 올리는 도중에 끝나면
+  같은 것을 다시 보낼 수 있다 — 이벤트의 `id` 로 서버가 거른다.
+- 그 폴더는 서버와 API 키마다 따로다. 다른 키로 다시 로그인하면 앞 계정에서 모은 것은 보내지 않고, 앞 계정으로 돌아오면 그때 이어서 보낸다. 받아 둔 지침도 다른 계정이면 쓰지 않는다.
+- `upload_evidence` 를 끄고 에이전트를 한 번 돌리면 올리려고 모아 둔 것을 버린다. 다시 켜도 끄기 전의 것은 올라가지 않는다. 설정을 읽지 않는 실행(홈 폴더에서 돌리거나 `agent.json` 이 없다)은
+  끈 것으로 보지 않아, 7일이 지난 것만 버린다.
+- 질문을 시작할 때마다 서버의 시각을 묻는다(`GET /api/health` — 키도 증거도 싣지 않는다). 서버는 질문을 시작한 때를 자기 시계로 견주므로, 그때 이 PC 의 시계가 앞섰으면 그 질문의 것은 그만큼 시각을
+  당겨 보낸다. 서버의 시각이 초까지라 맞는 시계여도 1~2초 이르게 적힌다. 이 PC 의 기록은 고치지 않는다. 시각을 알지 못한 질문의 것은 올리지 않는다 — 뒤에 알아도 그때의 시계는 알 수 없다.
+- 질문마다 지금 모으는지부터 묻는다(`GET /api/rsi/collection`). 모은다고 한 질문의 것만 올릴 것으로 적고, 모은다고 할 때만 보낸다. 묻지 못한 질문(서버에 닿지 않거나 물러나 있는 동안)의 것은
+  올리지 않는다 — 수집을 꺼 둔 동안의 것인지 알 수 없다. API 키로는 답하지 않는 옛 서버에는 증거를 보내는 길로 빈 항목 하나를 보내 답만 본다. 그 답에 `collecting` 이 없는 더 옛 서버에는
+  아무것도 올리지 않는다.
 - **서버의 웹에서 수집 고지를 확인해야 모인다**(고지를 두는 서버). 확인하지 않았거나 웹에서 수집을 껐으면 서버가 답에 그렇게 적고(`collecting: false` — 둘 중 무엇인지는 적지 않는다), 모아 둔 것을
   버리고 하루 동안 이 PC 에도 쌓지 않는다. 웹에서 확인하거나 켠 뒤에도 그 하루가 지나야 다시 모은다. 고지를 보기 전에 시작한 질문의 것은 서버가 버린다 — 그래서 걸린 초를 함께 보낸다.
-- 그런 말 없이 하나도 받지 않으면(기능을 끈 서버, 까닭을 적지 않는 옛 서버) 모아 둔 것을 버리고 하루 동안 올릴 것을 모으지도 보내지도 않는다. 이 PC 의 기록은 이어지므로, 원하지 않으면 위의
-  "끄기"대로 끈다. 어느 쪽이든 하루 뒤에 이벤트 하나로 다시 해 본다.
+- 그런 말 없이 받지 않으면(기능을 끈 서버, 까닭을 적지 않는 옛 서버) 모아 둔 것을 버리고 하루 동안 올릴 것을 모으지도 묻지도 않는다. 이 PC 의 기록은 이어지므로, 원하지 않으면 위의
+  "끄기"대로 끈다. 어느 쪽이든 하루 뒤에 다시 묻는다. 그때도 이벤트는 보내지 않는다.
 - 쌓지 못하면 한 번 알리고 일은 그대로 하며, 다음 이벤트부터 다시 해 본다.
 
 서버 지침:
@@ -287,7 +271,7 @@ openmake-code agent rsi [--dir .]            # 무엇이 켜졌는지, 쌓은 �
 - `~/.openmake/sessions/` — 로컬 에이전트의 세션(위 "세션 저장").
 - `~/.openmake/evidence/` — 켰을 때만. 실행 결과의 신호(위 "증거 기록과 서버 지침(RSI)").
 - `~/.openmake/guidance.json` — 켰을 때만. 받아 둔 서버 지침(위와 같다). 권한 0600.
-- `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. Windows 에서는 켜도 브라우저를 쓰지 않는다(루트 README "로컬 브라우저"). 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
+- `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. Windows 에서는 켜도 브라우저를 쓰지 않는다([omk-bridge-core](../omk-bridge-core/README.md) "로컬 브라우저"). 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
 
 ## 확인 창
 

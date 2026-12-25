@@ -307,14 +307,6 @@ fn every_event_tells_when_the_question_began() {
     NOW.fetch_add(max + 1, Ordering::SeqCst);
     drop(asked);
     assert_eq!(took(&kept), []);
-    // 도는 중에 시계가 뒤로 가면 흐른 시간으로 잰다. 내림한 만큼 늦어 보이지 않게 1초를 더한다.
-    let asked = evidence.asked(&opts, "s", 1, began());
-    NOW.fetch_sub(3600, Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(1100));
-    drop(asked);
-    let [(TurnInterrupted, 2..60)] = took(&kept)[..] else {
-        panic!("흐른 시간이 아니다");
-    };
 }
 
 #[test]

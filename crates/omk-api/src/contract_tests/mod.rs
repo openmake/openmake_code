@@ -91,6 +91,7 @@ fn decodes(op: Operation, body: &Value) -> bool {
         Unshare => decode::<Unshared>(&res).is_ok(),
         BridgeStatus => decode::<crate::types::BridgeStatus>(&res).is_ok(),
         ListFolders => decode::<FolderList>(&res).is_ok(),
+        GetCollection => decode::<rsi::Collection>(&res).is_ok(),
         SendEvidence => decode::<rsi::EvidenceReceipt>(&res).is_ok(),
         // 읽지 못한 항목은 오류 없이 빠진다.
         GetGuidance => rsi::read_guidance(&res).is_ok_and(|g| g.items.len() == 1),

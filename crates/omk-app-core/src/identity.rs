@@ -17,7 +17,7 @@ pub const LEGACY_APP_NAME: &str = "OpenMake Companion";
 pub const DEFAULT_SERVER: &str = "http://localhost:52416";
 
 /// 업데이트 서명을 보는 공개 키(Ed25519, 16진 64자). 비어 있으면 서명을 요구하지 않고, 하나라도 있으면 그중 하나로 서명한 업데이트만 받는다.
-/// 키를 바꾸는 동안에는 옛 키와 새 키를 함께 둔다. 넣고 바꾸는 절차는 루트 README "업데이트 서명". `tools/release.mjs` 도 이 줄을 읽는다.
+/// 키를 바꾸는 동안에는 옛 키와 새 키를 함께 둔다. 넣고 바꾸는 절차는 `docs/releasing.md` "업데이트 서명". `tools/release.mjs` 도 이 줄을 읽는다.
 pub const UPDATE_PUBLIC_KEYS: &[&str] =
     &["d71ceb497d2c9d3d47647056ac0c73b8fb6a13879e30be6a32e71319cc4eca95"];
 

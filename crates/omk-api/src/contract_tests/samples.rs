@@ -129,6 +129,10 @@ fn evidence() -> rsi::EvidenceEvent {
 pub(super) fn response_data(op: Operation) -> Value {
     use Operation::*;
     match op {
+        GetCollection => rt(&rsi::Collection {
+            collecting: true,
+            active: true,
+        }),
         SendEvidence => rt(&rsi::EvidenceReceipt {
             accepted: 1,
             dropped: 1,
@@ -298,6 +302,7 @@ pub(super) fn requests(sub: &CreateSubmission) -> Vec<Prepared> {
         shares::req_unshare("t"),
         bridge::req_bridge_status(),
         bridge::req_list_folders(Some("d"), Some("p")),
+        rsi::req_get_collection(),
         rsi::req_send_evidence(env!("CARGO_PKG_VERSION"), &[evidence()]),
         rsi::req_get_guidance("build", "local"),
     ]

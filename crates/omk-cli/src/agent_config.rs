@@ -31,6 +31,8 @@ pub(crate) struct Settings {
     pub(crate) mcp_allow: BTreeMap<String, McpGrant>,
     pub(crate) subagents: Vec<Subagent>,
     pub(crate) rsi: Rsi,
+    /// 설정 파일에서 읽었다 — 아니면 모두 기본값이고, 꺼져 있는 것도 사용자가 끈 것이 아니다.
+    pub(crate) told: bool,
 }
 
 /// 자기개선(RSI)에 참여하는 정도 — 저마다 따로 켜고, 기본은 모두 꺼짐이다.
@@ -55,6 +57,7 @@ impl Default for Settings {
             mcp_allow: BTreeMap::new(),
             subagents: Subagent::defaults(),
             rsi: Rsi::default(),
+            told: false,
         }
     }
 }
@@ -255,6 +258,7 @@ fn parse(text: &str) -> Result<Settings, String> {
         mcp_allow: grants(permissions.inner("mcp")?, &mcp)?,
         subagents: subagents(f.inner("agents")?)?,
         rsi: rsi(f.inner("rsi")?)?,
+        told: true,
         mcp,
     };
     permissions.done()?;
