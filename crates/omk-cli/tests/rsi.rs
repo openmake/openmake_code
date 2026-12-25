@@ -441,6 +441,19 @@ fn guidance_is_added_only_where_its_scope_says() {
         ("agent", "Build"),
         ("agent", "code_agent"),
     ];
+    // 제공자를 붙여 띄우면 그 이름으로 알리고, 서버는 id 로 정한 것도 붙여 정한 것도 준다.
+    let named = [
+        ("model", OWN),
+        ("model", "QWEN3.6-35B"),
+        ("model", "qwen3"),
+        ("model", "local-llm:qwen3.6-35b"),
+        ("model", "local-llm"),
+    ];
+    let not_named = [
+        ("model", "local-llm:qwen3.6-3"),
+        ("model", "openrouter:qwen3.6-35b"),
+        ("model", "35b"),
+    ];
     let theirs = [
         ("model", THEIRS),
         ("model", OWN),
@@ -470,6 +483,14 @@ fn guidance_is_added_only_where_its_scope_says() {
             build,
             &own,
             &not_own,
+        ),
+        (
+            &["--model", "local-llm:qwen3.6-35b"],
+            "agent=build&model=local-llm%3Aqwen3.6-35b",
+            build,
+            plan,
+            &named,
+            &not_named,
         ),
         (
             &["--model", THEIRS],
