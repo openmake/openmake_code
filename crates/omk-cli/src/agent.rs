@@ -14,7 +14,7 @@ use omk_agent::{
     Evidence, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Tools,
     external_provider, find_model, instructions, overhead, run,
 };
-use omk_api::{ApiError, ApiKey, OpenAiClient, RequestLimits};
+use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
 use omk_bridge_conn::device_id::uuid_v4;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
@@ -33,7 +33,7 @@ use crate::screen::{Progress, Screen};
 use crate::sessions::{Store, unix_now};
 use crate::tty::{self, Tty};
 use crate::upload::{Rest, Uploader};
-use crate::{confirm, evidence, out, repl, text, tui};
+use crate::{api, confirm, evidence, out, repl, text, tui};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -91,14 +91,19 @@ pub(crate) fn reason(e: &ApiError) -> String {
         m => format!(": {}", visible::line(m)),
     };
     match e {
-        // 스코프 거절은 표준 envelope(`code: FORBIDDEN`)로 온다. 외부 provider 키가 없다는 403 은 OpenAI 꼴이라 code 가 없다.
-        ApiError::Forbidden(s) if s.server_code() == Some("FORBIDDEN") => format!(
+        // 스코프 거절은 까닭 코드 없이 표준 envelope(`code: FORBIDDEN`)로 온다. 외부 provider 키가 없다는 403 은 OpenAI 꼴이라 code 가 없다.
+        ApiError::Forbidden(s) if s.server_code() == Some("FORBIDDEN") && !s.is_coded() => format!(
             "이 API 키로는 모델을 부를 수 없습니다 — `agent` 에는 `chat` 스코프가 필요합니다(`bridge` 만 있는 키로는 안 됩니다). `chat` 스코프가 있는 키로 다시 로그인하세요 (HTTP 403){said}"
         ),
         ApiError::Authentication(_) => format!(
             "API 키가 받아들여지지 않았습니다 — 키가 폐기됐을 수 있으니 `openmake-code login` 으로 다시 로그인하세요 (HTTP 401){said}"
         ),
-        _ => format!("{e}{said}"),
+        _ => match e.server().and_then(|s| Some((s.reason()?, api::known(s)?))) {
+            // 어느 한도를 얼마나 썼는지는 서버의 글에만 있다.
+            Some((Reason::QuotaExceeded, own)) => format!("{own}{said}"),
+            Some((_, own)) => own,
+            None => format!("{e}{said}"),
+        },
     }
 }
 

@@ -22,6 +22,8 @@
 "settings.insecure.on" = "你已允许以未加密方式连接此服务器。更改地址后许可即失效，每次连接时都会提醒。";
 "menu.insecure" = "⚠️ 未加密的连接（http）";
 "status.insecureRefused" = "服务器使用未加密的 http，因此未连接 — 请检查设置";
+"status.localExecutorOff" = "服务器已关闭本地执行功能 — 请联系管理员";
+"status.deviceLimit" = "已超过可连接的设备数量 — 请断开其他设备的连接";
 "notify.insecure.title" = "已建立未加密的连接";
 "notify.insecure.body" = "已通过 http 连接到 %@。同一网络中的人可以读取 API key 和文件内容。请在设置中改用 https:// 地址。";
 "tasks.err.insecure" = "服务器使用未加密的 http，因此未读取 — 请检查设置";

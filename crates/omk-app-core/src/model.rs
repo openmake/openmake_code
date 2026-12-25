@@ -679,7 +679,11 @@ impl Model {
                 } else {
                     self.auth_closed.remove(&f);
                 }
-                self.root_status.insert(f, shown);
+                let again = matches!(code, "reconnecting" | "connecting");
+                let told = self.root_status.get(&f);
+                if !(again && told.is_some_and(status::outlives_reconnecting)) {
+                    self.root_status.insert(f, shown);
+                }
             }
             None => {
                 self.status = shown;
@@ -756,6 +760,29 @@ mod tests {
 
     fn ask(m: &mut Model, g: u64, id: u64, folder: &str) {
         m.event(g, Event::confirm(id, "ls", Some("t"), folder, folder, true));
+    }
+
+    /// 서버가 까닭을 말하고 바로 닫는다 — 다시 연결하는 동안에도 까닭을 보인다.
+    #[test]
+    fn the_device_limit_stays_until_something_else_happens() {
+        let mut m = model(&["/a"]);
+        let mut shown = |code: &str, arg: Option<&str>| {
+            m.on_status(Some("/a".into()), "", code, arg.map(str::to_owned));
+            m.root_status["/a"].clone()
+        };
+        let limit = "브리지 디바이스 상한(5대)을 초과했습니다 — …";
+        let told = Text::key("status.deviceLimit");
+        assert_eq!(shown("server_error", Some(limit)), told);
+        assert_eq!(shown("reconnecting", None), told);
+        assert_eq!(shown("connecting", None), told);
+        assert_eq!(shown("server_error", Some(limit)), told);
+        assert_ne!(shown("connected", None), told);
+        // 다른 오류는 지금처럼 덮는다.
+        shown("server_error", Some("새 오류"));
+        assert_eq!(
+            shown("reconnecting", None),
+            Text::with("status.reconnecting", "")
+        );
     }
 
     #[test]

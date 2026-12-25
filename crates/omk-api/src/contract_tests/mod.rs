@@ -70,6 +70,7 @@ fn decodes(op: Operation, body: &Value) -> bool {
     use Operation::*;
     let res = RawResponse {
         status: 200,
+        retry_after: None,
         body: body.to_string().into(),
     };
     match op {

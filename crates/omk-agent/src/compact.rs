@@ -1,6 +1,7 @@
 //! 컨텍스트 압축 — 1차로 오래된 도구 결과를 줄이고, 그래도 넘으면 2차로 앞부분을 모델의 요약 하나로 바꾼다. 원문은 [`Conversation`] 과 세션
 //! 파일에 남는다.
 
+use crate::again;
 use crate::chat::{ChatClient, Message};
 use crate::conversation::{Conversation, text_tokens, tokens_of};
 use crate::run::{AgentError, AgentOptions, Event, tell_save_error};
@@ -69,9 +70,7 @@ async fn summarize(
         Message::System(PROMPT.to_owned()),
         Message::User(transcript(&old, max_bytes)),
     ];
-    let done = client
-        .complete(&opts.model, &ask, &[], opts.stream, &mut |_| {})
-        .await?;
+    let done = again::call(client, opts, &ask, &[], false, on_event).await?;
     let text = client.redact(done.text.trim());
     if text.is_empty() || text_tokens(&text) >= tokens_of(&old) {
         return Ok(false);

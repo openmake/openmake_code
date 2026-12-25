@@ -38,6 +38,9 @@ pub(crate) trait Progress: Send {
 /// 도구와 답이 아닌 진행의 문구.
 pub(crate) fn note(e: &Event<'_>) -> Option<String> {
     Some(match e {
+        Event::Waiting(secs) => {
+            format!("요청이 너무 잦아 {secs}초 기다렸다가 다시 부릅니다…")
+        }
         Event::Summarizing => "대화의 앞부분을 요약하는 중…".to_owned(),
         Event::Compacted(c) => format!(
             "컨텍스트를 줄였습니다: 약 {} → {} 토큰({})",
@@ -99,9 +102,10 @@ impl Screen {
                 format!("  {}", first_line(&r.text))
             }
             Event::ToolEnd(..) => return,
-            e @ (Event::Summarizing | Event::Compacted(_) | Event::NotSaved(_)) => {
-                note(e).unwrap_or_default()
-            }
+            e @ (Event::Waiting(_)
+            | Event::Summarizing
+            | Event::Compacted(_)
+            | Event::NotSaved(_)) => note(e).unwrap_or_default(),
         };
         out::err(&format!("{indent}{line}"));
     }

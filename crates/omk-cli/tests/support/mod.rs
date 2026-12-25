@@ -270,7 +270,12 @@ async fn rest(mut tcp: TcpStream, st: Shared) {
     let body = if status < 300 {
         json!({"success": true, "data": data, "meta": meta})
     } else {
-        json!({"success": false, "error": {"code": "TEST", "message": data}, "meta": meta})
+        // 객체를 주면 그것이 `error` 다(까닭 코드가 든 것).
+        let error = match data {
+            Value::Object(_) => data,
+            said => json!({"code": "TEST", "message": said}),
+        };
+        json!({"success": false, "error": error, "meta": meta})
     }
     .to_string();
     let head = format!(

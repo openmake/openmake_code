@@ -338,6 +338,66 @@ fn status_failures() {
     }
 }
 
+/// 까닭 코드로 온 것은 이 터미널의 글로, 모르는 코드와 옛 서버의 것은 서버의 글로 보인다.
+#[test]
+fn a_known_reason_is_told_in_our_own_words() {
+    let (s, pc) = pc();
+    let error = |details: Value| json!({"code": "X", "message": "서버의 글", "details": details});
+    for (code, details, want) in [
+        (
+            401,
+            json!({"reason": "AUTH_REQUIRED"}),
+            "로그인이 필요합니다 — `openmake-code login` 으로 다시 로그인하세요",
+        ),
+        (
+            429,
+            json!({"reason": "TOO_MANY_REQUESTS", "retryAfter": 700}),
+            "요청이 너무 잦습니다 — 약 12분 뒤에 다시 하세요",
+        ),
+        (
+            429,
+            json!({"reason": "TOO_MANY_REQUESTS"}),
+            "요청이 너무 잦습니다 — 잠시 뒤에 다시 하세요",
+        ),
+        (
+            429,
+            json!({"reason": "QUOTA_EXCEEDED", "quotaType": "weekly", "retryAfter": 200_000}),
+            "사용 한도를 다 썼습니다 — 약 3일 뒤에 풀립니다",
+        ),
+        (
+            429,
+            json!({"reason": "BRAND_NEW", "retryAfter": 5}),
+            "서버의 글",
+        ),
+        // 코드와 상태가 어긋나면 코드를 믿는다.
+        (
+            401,
+            json!({"reason": "TOO_MANY_REQUESTS", "retryAfter": 5}),
+            "요청이 너무 잦습니다 — 5초 뒤에 다시 하세요",
+        ),
+        // 목표의 길이가 아닌 값이 틀렸으면 서버의 글에 까닭이 있다.
+        (
+            400,
+            json!({"reason": "INVALID_FIELDS", "fields": [{"field": "goal", "issue": "custom"}]}),
+            "서버의 글",
+        ),
+        (
+            400,
+            json!({"reason": "INVALID_FIELDS", "fields": [
+                {"field": "goal", "issue": "too_big", "maximum": 9}, {"field": "deviceId", "issue": "too_big", "maximum": 64}]}),
+            "서버의 글",
+        ),
+        (429, json!(null), "서버의 글"),
+    ] {
+        s.reset("GET /api/local-bridge/status");
+        s.on("GET /api/local-bridge/status", code, error(details));
+        assert_eq!(
+            pc.run(&["status"]),
+            failed("", format!("상태 조회 실패: {want}\n"))
+        );
+    }
+}
+
 // ── tasks ──────────────────────────────────────────────────────
 
 fn list_line(pc: &Pc) -> String {

@@ -11,6 +11,7 @@
 //! - `task` 로 맡긴 일은 새 대화에서 돈다([`Subagent`]). 하위 에이전트는 다시 맡기지 못한다.
 //! - 런타임을 소유하지 않는다. 도구는 시간·I/O 가 켜진 tokio 런타임을 요구한다(`BridgeCore`).
 
+mod again;
 mod agents;
 mod change;
 mod chat;

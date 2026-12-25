@@ -22,6 +22,8 @@
 "settings.insecure.on" = "You allowed this server to be used without encryption. Changing the address removes the permission, and you are told on every connection.";
 "menu.insecure" = "⚠️ Connection not encrypted (http)";
 "status.insecureRefused" = "Not connected: the server uses unencrypted http — check Settings";
+"status.localExecutorOff" = "Local execution is turned off on the server — contact your administrator";
+"status.deviceLimit" = "Too many devices are connected — disconnect another device";
 "notify.insecure.title" = "Connected without encryption";
 "notify.insecure.body" = "Connected to %@ over http. Your API key and files can be read on the same network. Switch to an https:// address in Settings.";
 "tasks.err.insecure" = "Not loaded: the server uses unencrypted http — check Settings";

@@ -5,7 +5,7 @@ mod support;
 
 use omk_agent::{Access, AgentError, ChangePolicy, Outcome, Tools, external_provider, find_model};
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 
 #[test]
@@ -373,6 +373,78 @@ fn the_key_never_shows_and_both_error_shapes_are_read() {
         let said = e.server().unwrap().server_message().unwrap();
         assert_eq!(said, "나쁜 키 [REDACTED]");
         assert!(!format!("{e} {e:?} {log}").contains("SYNTHKEY"));
+    }
+}
+
+fn refused(error: &Value, wait: Option<u64>) -> Reply {
+    let body = json!({"success": false, "error": error});
+    let mut r = plain("429 Too Many Requests", &body);
+    if let Some(s) = wait {
+        r.head = r
+            .head
+            .replacen("\r\n", &format!("\r\nRetry-After: {s}\r\n"), 1);
+    }
+    r
+}
+
+/// 너무 잦다는 거절은 서버가 말한 만큼 기다렸다가 다시 부른다. 까닭을 주지 않는 옛 서버는 머리말로 안다.
+#[test]
+fn a_brief_refusal_is_waited_out() {
+    let often = json!({"details": {"reason": "TOO_MANY_REQUESTS", "retryAfter": 1}});
+    let old = json!({"code": "RATE_LIMITED", "message": "Rate limit exceeded."});
+    for stream in [true, false] {
+        let began = std::time::Instant::now();
+        let replies = vec![
+            refused(&often, None),
+            refused(&old, Some(1)),
+            says("다 했다"),
+        ];
+        let (r, log, seen) = go(replies, 5, stream);
+        assert_eq!(r.unwrap().answer, "다 했다");
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0], seen[2], "같은 것을 다시 묻는다");
+        assert_eq!(log.matches("Waiting(1)").count(), 2, "{log}");
+        assert!(began.elapsed().as_secs() >= 2);
+    }
+    // 두 번까지다.
+    let (r, _, seen) = go(
+        vec![
+            refused(&often, None),
+            refused(&often, None),
+            refused(&often, None),
+        ],
+        5,
+        true,
+    );
+    assert_eq!(seen.len(), 3);
+    assert!(matches!(r, Err(AgentError::Api(e)) if e.status() == Some(429)));
+}
+
+/// 곧 풀리지 않는 것은 기다리지 않고 바로 알린다 — 다 쓴 한도, 모르는 까닭, 오래 걸리는 것, 시간을 모르는 것.
+#[test]
+fn a_refusal_that_does_not_pass_soon_is_told_at_once() {
+    let because = |reason: &str| json!({"details": {"reason": reason, "retryAfter": 1}});
+    let mut cases: Vec<Reply> = [
+        "API_KEY_LIMIT",
+        "LIVE_VIEW_LIMIT",
+        "TASK_INSTRUCTIONS_FULL",
+        "DAILY_CHAT_LIMIT",
+        "QUOTA_EXCEEDED",
+        "BRAND_NEW",
+    ]
+    .iter()
+    .map(|r| refused(&because(r), Some(1)))
+    .collect();
+    let openai = json!({"type": "insufficient_quota", "code": "insufficient_quota"});
+    cases.push(refused(&openai, Some(1)));
+    let long = json!({"details": {"reason": "TOO_MANY_REQUESTS", "retryAfter": 91}});
+    cases.push(refused(&long, None));
+    cases.push(refused(&json!({"code": "RATE_LIMITED"}), None));
+    for r in cases {
+        let what = String::from_utf8_lossy(&r.parts.concat()).into_owned();
+        let (r, log, seen) = go(vec![r], 5, true);
+        assert!(matches!(r, Err(AgentError::Api(e)) if e.status() == Some(429)));
+        assert_eq!((seen.len(), log.contains("Waiting")), (1, false), "{what}");
     }
 }
 
