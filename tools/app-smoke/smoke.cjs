@@ -7,6 +7,9 @@
  * 임시 홈(OMK_COMPANION_ISOLATED_HOME)으로 격리한다 — 깔려 있는 앱의 지원 폴더·설정·보관함을 읽지도 쓰지도 않는다.
  * macOS 에서는 HOME 도 옮긴다: 격리 실행의 키체인 항목(`….isolated`)도 자리는 로그인 키체인이라, 손으로 한 시험이 남긴 항목이 있으면
  * 새로 빌드한 앱(서명이 처음 보는 것)이 그것을 읽을 때 macOS 가 사람에게 허락을 묻고, 답할 때까지 앱이 멈춘다.
+ * 그래서 macOS 에서 이 시험은 진짜 키 저장소를 건드리지 않고, 그 읽기·쓰기를 확인하지도 않는다(그것은 omk-app-core 의 시험이 본다).
+ * 설정만은 사용자의 자리에 있다: `defaults` 는 HOME 을 따르지 않아 `cc.openmake.code.isolated` 도메인을 쓰고 끝에 지운다. 깔린 앱의
+ * 도메인(`cc.openmake.code`)은 아니다. 앱은 XDG_*·TMPDIR 을 읽지 않아 옮길 것이 없다.
  * ws 는 helper-harness 의 것을 쓴다(npm ci 는 거기서 한 번).
  */
 'use strict';
@@ -497,7 +500,12 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       try { execFileSync('/usr/bin/defaults', ['delete', 'cc.openmake.code.isolated'], { stdio: 'ignore' }); } catch { /* 없으면 그만 */ }
     }
     await until('앱이 사라짐', () => !alive(app.child.pid), 5000).catch(() => {});
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    // 웹뷰 도우미는 앱보다 늦게 끝나며 임시 홈에 더 쓸 수 있다. 치우지 못한 것이 시험의 결과를 바꾸지는 않는다.
+    try {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (e) {
+      console.log(`임시 홈을 치우지 못했다(시험의 결과와 무관) — ${root}: ${e.code ?? e}`);
+    }
   }
   console.log(`통과 ${passed.length} · 실패 ${failed.length}`);
   process.exit(ok ? 0 : 1);
