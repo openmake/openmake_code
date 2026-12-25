@@ -103,6 +103,10 @@ pub(crate) enum Command {
         word: String,
         /// 옵션 목록을 내는 명령(`openmake-code` 뒤의 글).
         help: &'static str,
+        /// 그 자리에서 쓸 수 있는 옵션.
+        options: String,
+        /// 글을 받는 명령이다 — `--` 뒤에 적으면 글로 받는다.
+        text: bool,
     },
     /// 이 명령이 받지 않는 낱말 — stderr 로 내고 1. 서버에 닿지 않는다.
     Extra {
@@ -135,10 +139,16 @@ pub(crate) fn split_end(argv: &[String]) -> (&[String], &[String]) {
     }
 }
 
-/// 할 일이 아니라 잘못 친 옵션으로 보이는 낱말 — `--무엇`, `-v`, `—yes`. 빈칸이 든 글(`"- 오타 고치기"`)과 `-5` 는 할 일이다.
+/// 할 일이 아니라 잘못 친 옵션으로 보이는 낱말 — 줄표로 시작하면 모두다. 한글 자판으로 친 `-ㅛ`(`-y`)도 있다. 빈칸이 든 글
+/// (`"- 오타 고치기"`)은 할 일이다.
 fn like_option(a: &str) -> bool {
+    a.starts_with(DASHES) && !a.contains(char::is_whitespace)
+}
+
+/// 폴더 이름일 수 없는 옵션 — `--무엇`, `-v`, `—yes`. `—` 나 `-5` 라는 폴더는 있을 수 있다.
+fn surely_option(a: &str) -> bool {
     let short = |r: &str| r.starts_with(|c: char| c == '-' || c.is_ascii_alphabetic());
-    a.strip_prefix(DASHES).is_some_and(short) && !a.contains(char::is_whitespace)
+    like_option(a) && a.strip_prefix(DASHES).is_some_and(short)
 }
 
 /// 글 뒤에 붙은 낱말이 아는 옵션을 잘못 친 것인가 — `--dir=w`, `--ye`, `-yes`, `—yes`, `--reusme`. 말없이 글에 붙이면 다른 폴더에서
@@ -219,7 +229,9 @@ fn parse_plain(cmd: &str, rest: &[String], literal: &[String]) -> Option<Command
         }
     }
     if let Some(word) = stray {
-        return Some(unknown(word, see));
+        let dir = takes_dir.then_some("--dir");
+        let known: Vec<&str> = dir.into_iter().chain(known.iter().copied()).collect();
+        return Some(unknown(word, see, &known, false));
     }
     // 작업 id 는 Node 판처럼 옵션보다 앞이다.
     let late = !words.is_empty() && rest.first().is_some_and(|a| a.starts_with('-'));
@@ -283,17 +295,30 @@ fn parse_rsi(argv: &[String]) -> Command {
                 it.next();
             }
             (a, _) if asks_help(a) => return Command::Help(AGENT_USAGE),
-            (a, _) if a != "--dir" && like_option(a) => return unknown(a, "agent --help"),
+            (a, _) if a != "--dir" && like_option(a) => {
+                return unknown(a, "agent --help", &["dir"], false);
+            }
             _ => return Command::Usage(AGENT_USAGE),
         }
     }
     Command::AgentRsi { dir }
 }
 
-fn unknown(word: &str, help: &'static str) -> Command {
+/// `known` 은 줄표가 있어도 없어도 된다. 모든 명령이 받는 옵션은 뒤에 붙인다.
+fn unknown(word: &str, help: &'static str, known: &[&str], text: bool) -> Command {
+    let common = ["insecure-http", "help"];
+    let names = known.iter().map(|k| k.trim_start_matches('-'));
+    let options: Vec<String> = names
+        // 한 글자는 긴 이름의 줄임이다.
+        .filter(|n| n.len() > 1 && !common.contains(n))
+        .chain(common)
+        .map(|n| format!("--{n}"))
+        .collect();
     Command::Unknown {
         word: word.to_owned(),
         help,
+        options: options.join(" "),
+        text,
     }
 }
 
@@ -315,7 +340,10 @@ fn parse_sessions(argv: &[String]) -> Command {
             ("--delete-all", _) if first => what = SessionsCommand::DeleteAll,
             ("--dir" | "--delete" | "--delete-all", _) => return Command::Usage(AGENT_USAGE),
             (a, _) if asks_help(a) => return Command::Help(AGENT_USAGE),
-            (a, _) if like_option(a) => return unknown(a, "agent --help"),
+            (a, _) if like_option(a) => {
+                let known = ["dir", "delete", "delete-all"];
+                return unknown(a, "agent --help", &known, false);
+            }
             _ => return Command::Usage(AGENT_USAGE),
         }
     }
@@ -373,7 +401,7 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
             // 질문으로 여겨 모델에 보내지 않는다.
             w if words.is_empty() && asks_help(w) => return Command::Help(AGENT_USAGE),
             w if (words.is_empty() && like_option(w)) || mistyped(w, AGENT_OPTIONS) => {
-                return unknown(w, "agent --help");
+                return unknown(w, "agent --help", AGENT_OPTIONS, true);
             }
             w => words.push(w),
         }
@@ -402,7 +430,7 @@ fn parse_goal(argv: &[String], literal: &[String]) -> Command {
             w if words.is_empty() && asks_help(w) => return Command::Help(HELP),
             "--version" | "-V" if words.is_empty() => return Command::Version,
             w if (words.is_empty() && like_option(w)) || mistyped(w, GOAL_OPTIONS) => {
-                return unknown(w, "help");
+                return unknown(w, "help", &[GOAL_OPTIONS, &["version"]].concat(), true);
             }
             w => words.push(w),
         }
@@ -430,8 +458,8 @@ pub(crate) fn parse(argv: &[String]) -> Command {
         "agent" => parse_agent(rest, literal),
         "connect" if rest.iter().any(|a| asks_help(a)) => Command::Help(HELP),
         // 폴더 이름이 오는 자리다 — 옵션으로 볼 수밖에 없는 것만 거절한다. 그런 이름의 폴더는 `./--이름` 이나 `-- --이름` 으로 준다.
-        "connect" => match rest.iter().find(|a| like_option(a)) {
-            Some(word) => unknown(word, "help"),
+        "connect" => match rest.iter().find(|a| surely_option(a)) {
+            Some(word) => unknown(word, "help", &[], false),
             None => Command::Connect([rest, literal].concat()),
         },
         cmd => parse_plain(cmd, rest, literal).unwrap_or_else(|| parse_goal(argv, literal)),
@@ -442,11 +470,19 @@ pub(crate) fn parse(argv: &[String]) -> Command {
 mod tests {
     use super::{
         AGENT_USAGE, AgentArgs, Command, HELP, RESUME_USAGE, SHARE_USAGE, SHOW_USAGE,
-        SessionsCommand, Start, parse, unknown,
+        SessionsCommand, Start, parse,
     };
 
     fn p(a: &[&str]) -> Command {
         parse(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    }
+
+    /// 거절한 낱말과 도움말을 내는 명령.
+    fn refused(a: &[&str]) -> (String, &'static str) {
+        match p(a) {
+            Command::Unknown { word, help, .. } => (word, help),
+            c => panic!("{a:?} 를 받았다: {c:?}"),
+        }
     }
 
     fn goal(goal: &str, dir: &str, yes: bool, resume: bool) -> Command {
@@ -648,26 +684,88 @@ mod tests {
             (&["agent", "--versoin"], "--versoin"),
             (&["agent", "--version"], "--version"),
             (&["agent", "--plan", "-x", "가"], "-x"),
+            // 한글 자판으로 친 `-y`·`-h`.
+            (&["-ㅛ", "가"], "-ㅛ"),
+            (&["-ㅗ"], "-ㅗ"),
+            (&["agent", "-ㅗ"], "-ㅗ"),
+            (&["-5"], "-5"),
+            (&["agent", "-5", "가"], "-5"),
+            (&["-", "가"], "-"),
+            (&["—"], "—"),
         ] {
             let see = if a[0] == "agent" {
                 "agent --help"
             } else {
                 "help"
             };
-            assert_eq!(p(a), unknown(word, see), "{a:?}");
+            assert_eq!(refused(a), (word.to_owned(), see), "{a:?}");
         }
         // 할 일로 볼 수 있는 글은 그대로 할 일이다.
-        for text in [
-            "- 오타 고치기",
-            "-5 를 0 으로",
-            "-5",
-            "-",
-            "—",
-            "--모름 옵션 더하기",
-        ] {
-            assert_eq!(p(&[text]), goal(text, ".", false, false));
-            let q = p(&["agent", text]);
+        let texts = ["- 오타 고치기", "-5 를 0 으로", "--모름 옵션 더하기"];
+        let same = |a: &[&str], text: &str| {
+            assert_eq!(p(a), goal(text, ".", false, false));
+            let q = p(&[&["agent"], a].concat());
             assert!(matches!(q, Command::Agent { question: Some(q), .. } if q == text));
+        };
+        for text in texts {
+            same(&[text], text);
+        }
+        // 옵션처럼 보이는 할 일을 보낼 길.
+        for text in ["--version", "-ㅛ", "-5", "-"] {
+            same(&["--", text], text);
+        }
+    }
+
+    /// 거절할 때 알려 주는 옵션은 그 자리에서 정말 받는 것이다.
+    #[test]
+    fn a_refusal_names_the_options_that_work_there() {
+        for (at, want, says_text) in [
+            (
+                &[][..],
+                "--dir --yes --resume --version --insecure-http --help",
+                true,
+            ),
+            (&["tasks"], "--dir --all --insecure-http --help", false),
+            (
+                &["show", "t"],
+                "--steps --diff --insecure-http --help",
+                false,
+            ),
+            (
+                &["resume", "t"],
+                "--dir --yes --insecure-http --help",
+                false,
+            ),
+            (&["login"], "--insecure-http --help", false),
+            (&["connect"], "--insecure-http --help", false),
+            (&["agent", "rsi"], "--dir --insecure-http --help", false),
+            (
+                &["agent", "sessions"],
+                "--dir --delete --delete-all --insecure-http --help",
+                false,
+            ),
+        ] {
+            let Command::Unknown { options, text, .. } = p(&[at, &["--모름"]].concat()) else {
+                panic!("{at:?}");
+            };
+            assert_eq!((options.as_str(), text), (want, says_text), "{at:?}");
+        }
+        for at in [
+            &[][..],
+            &["tasks"],
+            &["show", "t"],
+            &["share", "t"],
+            &["resume", "t"],
+            &["agent"],
+        ] {
+            let Command::Unknown { options, .. } = p(&[at, &["--모름"]].concat()) else {
+                panic!("{at:?}");
+            };
+            // `--insecure-http` 는 여기 오기 전에 뺀다.
+            for o in options.split(' ').filter(|o| *o != "--insecure-http") {
+                let got = p(&[at, &[o, "9999999"]].concat());
+                assert!(!matches!(got, Command::Unknown { .. }), "{at:?} {o}");
+            }
         }
     }
 
@@ -710,7 +808,7 @@ mod tests {
                 "agent --help",
             ),
         ] {
-            assert_eq!(p(a), unknown(word, see), "{a:?}");
+            assert_eq!(refused(a), (word.to_owned(), see), "{a:?}");
         }
         for a in [
             &["agent", "rsi", "--dir"][..],
@@ -807,8 +905,11 @@ mod tests {
             "--insecure",
             "--insecure-htp",
         ] {
-            assert_eq!(p(&["가", word]), unknown(word, "help"));
-            assert_eq!(p(&["--yes", "가", "나", word]), unknown(word, "help"));
+            assert_eq!(refused(&["가", word]), (word.to_owned(), "help"));
+            assert_eq!(
+                refused(&["--yes", "가", "나", word]),
+                (word.to_owned(), "help")
+            );
         }
         for word in [
             "--dir=w",
@@ -822,7 +923,10 @@ mod tests {
             "--contineu",
             "–plan",
         ] {
-            assert_eq!(p(&["agent", "가", word]), unknown(word, "agent --help"));
+            assert_eq!(
+                refused(&["agent", "가", word]),
+                (word.to_owned(), "agent --help")
+            );
         }
         // 닮지 않은 것, 한 글자 옵션, 빈칸이 든 글은 할 일의 일부다.
         for word in [

@@ -90,10 +90,20 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
             out::say(&format!("openmake-code {}", env!("CARGO_PKG_VERSION")));
             return Ok(0);
         }
-        Command::Unknown { word, help } => {
+        Command::Unknown {
+            word,
+            help,
+            options,
+            text,
+        } => {
             let word = visible::line(&word);
+            let or = if text {
+                "\n옵션이 아니라 할 일의 글이면 `--` 뒤에 적으세요."
+            } else {
+                ""
+            };
             return Err(Stop::Error(format!(
-                "모르는 옵션입니다: {word}. `openmake-code {help}` 참고."
+                "모르는 옵션입니다: {word}. `openmake-code {help}` 참고.\n쓸 수 있는 옵션: {options}{or}"
             )));
         }
         Command::Extra { word, help } => {
