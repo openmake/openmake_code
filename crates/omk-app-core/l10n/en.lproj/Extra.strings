@@ -25,3 +25,9 @@
 "notify.insecure.title" = "Connected without encryption";
 "notify.insecure.body" = "Connected to %@ over http. Your API key and files can be read on the same network. Switch to an https:// address in Settings.";
 "tasks.err.insecure" = "Not loaded: the server uses unencrypted http — check Settings";
+"menu.installUpdate" = "Install Version %@…";
+"menu.fetchingUpdate" = "Downloading Version %@…";
+"update.fetching.title" = "Downloading version %@";
+"update.fetching.body" = "The app will quit and reopen when the download finishes. You can close this window.";
+"update.download.title" = "Could not download the update";
+"update.noServer.body" = "The server address is still the default (%@), so the app asked this computer and could not connect. Enter your server address in Settings.";

@@ -28,8 +28,13 @@ use crate::staging::Staged;
 use crate::tasks::{self, Load, Loaded, Tasks};
 use crate::update::{Choice, UpdateBlock};
 
-/// 기동 뒤 업데이트를 물어보기까지.
+/// 기동 뒤(또는 서버를 바꾼 뒤) 업데이트를 물어보기까지.
 pub const UPDATE_DELAY: Duration = Duration::from_secs(5);
+/// 켜 둔 앱이 다시 물어보기까지.
+pub const UPDATE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// 다시 물을 때가 됐는지 보는 간격. [`Instant`] 는 PC 가 자는 동안 멈추므로 하루를 한 번에 기다리지 않고 벽시계로 잰다. 확인이 실패했으면
+/// 이만큼 뒤에 다시 묻는다.
+const UPDATE_LOOK: Duration = Duration::from_secs(60 * 60);
 
 /// 화면 쪽. 부르는 스레드를 막지 않아야 한다.
 pub trait Shell: Send + 'static {
@@ -142,6 +147,8 @@ pub struct Setup {
     pub hooks: Hooks,
     /// 보통 [`UPDATE_DELAY`].
     pub update_delay: Duration,
+    /// 보통 [`UPDATE_EVERY`].
+    pub update_every: Duration,
 }
 
 // ── 화면이 주고받는 값 ──
@@ -240,7 +247,7 @@ enum Msg {
     TasksOpenWeb,
     Loaded(Load, Loaded),
     WebUrl(String, String, Open),
-    Checked(bool, Result<Choice, Text>),
+    Checked(Result<Choice, Text>),
     Fetched(Result<Staged, Text>),
     Quit,
 }
@@ -343,6 +350,23 @@ pub fn start(
     Ok((handle, t))
 }
 
+/// 다시 확인할 때인가 — 확인에 성공한 적이 없거나, 그 뒤로 `every` 가 지났거나, 시계가 뒤로 갔다.
+fn due(checked: Option<SystemTime>, now: SystemTime, every: Duration) -> bool {
+    checked.is_none_or(|t| now.duration_since(t).map_or(true, |d| d >= every))
+}
+
+/// 업데이트가 지금 하는 일.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Busy {
+    Idle,
+    /// `asked` — 사용자가 물었다. 그때만 새 판이 없거나 확인하지 못한 것을 알린다.
+    Checking {
+        asked: bool,
+    },
+    /// 이 판을 받거나 바꿔 넣는 중.
+    Fetching(String),
+}
+
 struct Controller<S> {
     shell: S,
     backend: Arc<dyn Backend>,
@@ -353,6 +377,7 @@ struct Controller<S> {
     version: String,
     hooks: Hooks,
     update_delay: Duration,
+    update_every: Duration,
     model: Model,
     tasks: Tasks,
     hosts: BTreeMap<u64, Box<dyn Link>>,
@@ -361,8 +386,13 @@ struct Controller<S> {
     /// 도는 읽기와, 그 사이 다시 물었는지 — 같은 것을 겹쳐 보내면 늦게 온 옛 답이 새 답을 덮는다.
     loading: Vec<(Load, bool)>,
     update_at: Option<Instant>,
-    /// 확인·받기가 도는 중.
-    updating: bool,
+    /// 마지막으로 확인에 성공한 때.
+    checked_at: Option<SystemTime>,
+    busy: Busy,
+    /// 확인해 둔 새 판 — 메뉴에 남긴다.
+    available: Option<String>,
+    /// 이번 실행에서 이미 물은 판. 자동 확인은 같은 판을 다시 묻지 않는다(메뉴에 있다).
+    offered: Option<String>,
     /// 확인한 서버 — 받기도 같은 서버에서 한다.
     update_server: String,
     update_file: Option<Staged>,
@@ -384,13 +414,17 @@ impl<S: Shell> Controller<S> {
             version: setup.version,
             hooks: setup.hooks,
             update_delay: setup.update_delay,
+            update_every: setup.update_every,
             model,
             tasks: Tasks::new(false),
             hosts: BTreeMap::new(),
             early: Some(Vec::new()),
             loading: Vec::new(),
             update_at: None,
-            updating: false,
+            checked_at: None,
+            busy: Busy::Idle,
+            available: None,
+            offered: None,
             update_server: String::new(),
             update_file: None,
             done: false,
@@ -415,8 +449,10 @@ impl<S: Shell> Controller<S> {
             }
             let now = Instant::now();
             if self.update_at.is_some_and(|t| now >= t) {
-                self.update_at = None;
-                self.check_update(false);
+                self.update_at = Some(now + self.update_every.min(UPDATE_LOOK));
+                if due(self.checked_at, SystemTime::now(), self.update_every) {
+                    self.check_update(false);
+                }
             }
             if self.model.deadline().is_some_and(|t| now >= t) {
                 self.model.tick(now);
@@ -428,6 +464,11 @@ impl<S: Shell> Controller<S> {
     /// 쌓인 할 일을 모두 실행한다.
     fn settle(&mut self) {
         loop {
+            self.model.set_update(match (&self.busy, &self.available) {
+                (Busy::Fetching(v), _) => menu::Update::Fetching(v.clone()),
+                (_, Some(v)) => menu::Update::Available(v.clone()),
+                _ => menu::Update::Check,
+            });
             let effects = self.model.take_effects();
             if effects.is_empty() {
                 return;
@@ -504,14 +545,14 @@ impl<S: Shell> Controller<S> {
                 self.model.set_web_url(&server, &url);
                 self.open_at(&url, &what);
             }
-            Msg::Checked(interactive, r) => self.checked(interactive, r),
+            Msg::Checked(r) => self.checked(r),
             Msg::Fetched(r) => match r {
                 Ok(file) => {
                     self.update_file = Some(file);
                     // 바꿔 넣기 전에 호스트를 끈다 — 교체 스크립트가 도는 앱의 번들을 바꾸지 않고, Chrome·자식이 남지 않는다.
                     self.model.stop_all(After::Update, now);
                 }
-                Err(t) => self.update_failed(t),
+                Err(t) => self.update_failed(key!("update.download.title"), t),
             },
             Msg::Quit => self.model.stop_all(After::Quit, now),
         }
@@ -547,7 +588,8 @@ impl<S: Shell> Controller<S> {
             }
             Effect::Accepted(Then::Update(b)) => self.fetch_update(b),
             Effect::Accepted(Then::Trash(p)) => self.shell.trash(&p),
-            Effect::Accepted(Then::Nothing) => {}
+            Effect::Accepted(Then::Settings) => self.shell.show_settings(),
+            Effect::Accepted(Then::Nothing | Then::Fetching) => {}
             Effect::Stopped(After::Quit) => self.exit(),
             Effect::Stopped(After::Update) => self.install(),
         }
@@ -742,6 +784,7 @@ impl<S: Shell> Controller<S> {
         self.settings.save_server(&server);
         self.settings.save_browser(f.browser_enabled);
         let insecure = f.allow_insecure && is_plain_remote_http(&server);
+        let moved = server != self.model.server();
         self.settings
             .save_insecure_server(if insecure { &server } else { "" });
         if self
@@ -751,6 +794,13 @@ impl<S: Shell> Controller<S> {
             let l = self.tasks.session_changed(self.model.has_key);
             self.load(l);
             self.shell.tasks_changed();
+        }
+        if moved {
+            // 확인해 둔 것은 옛 서버의 것이다. 새 서버에는 기동 때처럼 곧 묻는다.
+            (self.checked_at, self.available, self.offered) = (None, None, None);
+            if self.update_at.is_some() {
+                self.update_at = Some(now + self.update_delay);
+            }
         }
         Saved::Saved {
             view: self.settings_view(),
@@ -803,21 +853,65 @@ impl<S: Shell> Controller<S> {
 
     // ── 업데이트 ──
 
-    fn check_update(&mut self, interactive: bool) {
-        if self.updating || self.model.dialogs().offers_update() {
+    /// 업데이트를 확인한다. 사용자가 물은 것(`asked`)은 이미 도는 일이 있어도 말없이 버리지 않는다.
+    fn check_update(&mut self, asked: bool) {
+        match &mut self.busy {
+            Busy::Idle => {}
+            Busy::Checking { asked: a } => {
+                *a |= asked;
+                return;
+            }
+            Busy::Fetching(v) => {
+                if asked && !self.model.dialogs().tells_fetching() {
+                    let v = v.clone();
+                    self.tell_fetching(v);
+                }
+                return;
+            }
+        }
+        if self.model.dialogs().offers_update() {
             return;
         }
-        self.updating = true;
+        self.busy = Busy::Checking { asked };
         self.update_server = self.model.server().to_owned();
         let server = self.update_server.clone();
-        self.work(move |b| Msg::Checked(interactive, b.check_update(&server)));
+        self.work(move |b| Msg::Checked(b.check_update(&server)));
     }
 
     /// 새 판이 없거나 확인하지 못한 것은 사용자가 물었을 때만 알린다.
-    fn checked(&mut self, interactive: bool, r: Result<Choice, Text>) {
-        self.updating = false;
+    fn checked(&mut self, r: Result<Choice, Text>) {
+        let asked = self.busy == Busy::Checking { asked: true };
+        self.busy = Busy::Idle;
+        if self.update_server != self.model.server() {
+            // 묻는 사이에 서버를 바꿨다 — 옛 서버의 답이다.
+            self.check_update(asked);
+            return;
+        }
+        if r.is_ok() {
+            self.checked_at = Some(SystemTime::now());
+        }
+        if matches!(r, Ok(Choice::None | Choice::Latest)) {
+            self.available = None;
+        }
         let v = || Text::Raw(self.version.clone());
         let (title, body) = match r {
+            // 기본 주소(이 PC)에 답하는 서버가 없다 — 대개 서버 주소를 넣지 않은 것이라 설정으로 이끈다.
+            Err(t)
+                if asked
+                    && self.update_server == DEFAULT_SERVER
+                    && t == Text::key(key!("update.network")) =>
+            {
+                self.model.show(Message {
+                    title: Text::key(key!("update.failed.title")),
+                    body: Text::with(key!("update.noServer.body"), DEFAULT_SERVER.to_owned()),
+                    buttons: vec![
+                        Text::key(key!("menu.settings")),
+                        Text::key(key!("dialog.ok")),
+                    ],
+                    then: Then::Settings,
+                });
+                return;
+            }
             Err(t) => (Text::key(key!("update.failed.title")), t),
             Ok(Choice::None) => (
                 Text::key(key!("update.none.title")),
@@ -828,59 +922,81 @@ impl<S: Shell> Controller<S> {
                 Text::Key(key!("update.latest.body"), vec![v()]),
             ),
             Ok(Choice::Update(b)) => {
-                self.offer(interactive, b);
+                self.offer(asked, b);
                 return;
             }
         };
-        if interactive {
+        if asked {
             self.model.show(Message::info(title, body));
         }
     }
 
-    fn offer(&mut self, interactive: bool, b: UpdateBlock) {
+    fn offer(&mut self, asked: bool, b: UpdateBlock) {
+        let place = self.backend.place();
+        if place == Place::NoBundle {
+            if asked {
+                let why = Text::key(key!("update.noBundle"));
+                self.update_failed(key!("update.failed.title"), why);
+            }
+            return;
+        }
+        self.available = Some(b.version.clone());
+        if place == Place::Ready && self.hooks.auto_update {
+            self.fetch_update(b);
+            return;
+        }
+        let seen = self.offered.replace(b.version.clone());
+        if !asked && seen.as_ref() == Some(&b.version) {
+            return;
+        }
         let versions = vec![
             Text::Raw(b.version.clone()),
             Text::Raw(self.version.clone()),
         ];
-        match self.backend.place() {
-            Place::Ready if self.hooks.auto_update => self.fetch_update(b),
-            Place::Ready => {
-                self.model.show(Message {
-                    title: Text::Key(key!("update.available.title"), versions),
-                    body: Text::key(key!("update.available.body")),
-                    buttons: vec![
-                        Text::key(key!("update.install")),
-                        Text::key(key!("update.later")),
-                    ],
-                    then: Then::Update(b),
-                });
+        self.model.show(if place == Place::Ready {
+            Message {
+                title: Text::Key(key!("update.available.title"), versions),
+                body: Text::key(key!("update.available.body")),
+                buttons: vec![
+                    Text::key(key!("update.install")),
+                    Text::key(key!("update.later")),
+                ],
+                then: Then::Update(b),
             }
+        } else {
             // 받아도 바꿔 넣을 수 없으면 받지 않고 알린다.
-            Place::ReadOnly => self.model.show(Message::info(
+            Message::info(
                 Text::Key(key!("update.readOnly.title"), versions),
                 Text::key(key!("update.readOnly.body")),
-            )),
-            Place::NoBundle if interactive => {
-                self.update_failed(Text::key(key!("update.noBundle")));
-            }
-            Place::NoBundle => {}
-        }
+            )
+        });
     }
 
     fn fetch_update(&mut self, b: UpdateBlock) {
-        if self.updating {
+        if self.busy != Busy::Idle {
             return;
         }
-        self.updating = true;
+        self.busy = Busy::Fetching(b.version.clone());
+        self.tell_fetching(b.version.clone());
         let server = self.update_server.clone();
         self.work(move |be| Msg::Fetched(be.fetch_update(&server, &b)));
     }
 
+    fn tell_fetching(&mut self, version: String) {
+        self.model.show(Message {
+            then: Then::Fetching,
+            ..Message::info(
+                Text::with(key!("update.fetching.title"), version),
+                Text::key(key!("update.fetching.body")),
+            )
+        });
+    }
+
     /// 받기·시작의 실패는 언제나 알린다 — 사용자가 누른 일이다.
-    fn update_failed(&mut self, why: Text) {
-        self.updating = false;
-        self.model
-            .show(Message::info(Text::key(key!("update.failed.title")), why));
+    fn update_failed(&mut self, title: &'static str, why: Text) {
+        self.busy = Busy::Idle;
+        self.model.end_fetching();
+        self.model.show(Message::info(Text::key(title), why));
     }
 
     /// 호스트가 모두 끝난 뒤.
@@ -895,10 +1011,11 @@ impl<S: Shell> Controller<S> {
                 eprintln!("update: {}", e.kind());
                 self.model.resume(Instant::now());
                 file.discard();
-                self.update_failed(Text::key(match e.kind() {
+                let why = Text::key(match e.kind() {
                     std::io::ErrorKind::InvalidData => key!("update.checksum"),
                     _ => key!("update.launch"),
-                }));
+                });
+                self.update_failed(key!("update.script.failTitle"), why);
             }
         }
     }
@@ -906,6 +1023,24 @@ impl<S: Shell> Controller<S> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod place_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::{UPDATE_EVERY, UPDATE_LOOK, due};
+    use std::time::SystemTime;
+
+    #[test]
+    fn a_check_is_due_a_day_after_the_last_success() {
+        let t = SystemTime::now();
+        // 성공한 적이 없으면(실패만 했으면) 볼 때마다 — 한 시간마다 — 묻는다.
+        assert!(due(None, t, UPDATE_EVERY));
+        assert!(!due(Some(t), t + UPDATE_LOOK, UPDATE_EVERY));
+        assert!(!due(Some(t), t + UPDATE_LOOK * 23, UPDATE_EVERY));
+        assert!(due(Some(t), t + UPDATE_LOOK * 24, UPDATE_EVERY));
+        // 시계를 뒤로 돌렸으면 언제 확인했는지 모른다.
+        assert!(due(Some(t), t - UPDATE_LOOK, UPDATE_EVERY));
+    }
+}
 
 /// 실제 OS·서버.
 #[cfg(any(target_os = "macos", windows))]

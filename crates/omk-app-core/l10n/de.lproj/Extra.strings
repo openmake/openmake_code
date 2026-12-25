@@ -25,3 +25,9 @@
 "notify.insecure.title" = "Unverschlüsselt verbunden";
 "notify.insecure.body" = "Verbindung zu %@ über http hergestellt. API-Key und Dateien sind im selben Netzwerk lesbar. Stellen Sie in den Einstellungen auf eine https://-Adresse um.";
 "tasks.err.insecure" = "Nicht geladen: Der Server nutzt unverschlüsseltes http – bitte Einstellungen prüfen";
+"menu.installUpdate" = "Version %@ installieren …";
+"menu.fetchingUpdate" = "Version %@ wird geladen …";
+"update.fetching.title" = "Version %@ wird geladen";
+"update.fetching.body" = "Nach dem Download wird die App kurz beendet und wieder geöffnet. Sie können dieses Fenster schließen.";
+"update.download.title" = "Das Update konnte nicht geladen werden";
+"update.noServer.body" = "Als Serveradresse ist noch der Standardwert (%@) eingestellt. Die App hat daher diesen Computer gefragt und keine Verbindung bekommen. Geben Sie Ihre Serveradresse in den Einstellungen ein.";

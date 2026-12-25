@@ -15,7 +15,7 @@ use omk_app_core::host::{HostMsg, Sink};
 use omk_app_core::keys::testing::MemoryStore;
 use omk_app_core::keys::{KeyCache, Secret};
 use omk_app_core::l10n::{Lang, Strings, Text};
-use omk_app_core::menu::{Menu, Pick};
+use omk_app_core::menu::{Item, Menu, Pick};
 use omk_app_core::notice::Notice;
 use omk_app_core::settings::testing::MemorySettings;
 use omk_app_core::staging::Staged;
@@ -35,6 +35,13 @@ struct World {
     migration: Option<Migration>,
     migrate_wait: Option<std::sync::mpsc::Receiver<()>>,
     update: Option<Choice>,
+    check_fails: Option<Text>,
+    /// 있으면 확인·받기가 이 신호를 기다린다.
+    check_wait: Option<std::sync::mpsc::Receiver<()>>,
+    fetch_wait: Option<std::sync::mpsc::Receiver<()>>,
+    fetch_fails: Option<Text>,
+    /// 마지막으로 그린 메뉴.
+    menu: Option<Menu>,
     place: Option<Place>,
     install_fails: Option<std::io::ErrorKind>,
     /// 끄라는 말에 바로 끝나지 않는 호스트.
@@ -88,7 +95,9 @@ impl Link for FakeLink {
 }
 
 impl Shell for Fake {
-    fn menu(&self, _: Menu) {}
+    fn menu(&self, m: Menu) {
+        self.lock().menu = Some(m);
+    }
     fn dialog(&self, open: bool) {
         self.log(format!("dialog {open}"));
     }
@@ -179,10 +188,25 @@ impl Backend for FakeOs {
     }
     fn check_update(&self, server: &str) -> Result<Choice, Text> {
         self.0.log(format!("check {server}"));
-        Ok(self.0.lock().update.clone().unwrap_or(Choice::None))
+        let wait = self.0.lock().check_wait.take();
+        if let Some(w) = wait {
+            let _ = w.recv();
+        }
+        let w = self.0.lock();
+        match &w.check_fails {
+            Some(t) => Err(t.clone()),
+            None => Ok(w.update.clone().unwrap_or(Choice::None)),
+        }
     }
     fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text> {
         self.0.log(format!("fetch {server} {}", b.file));
+        let wait = self.0.lock().fetch_wait.take();
+        if let Some(w) = wait {
+            let _ = w.recv();
+        }
+        if let Some(t) = &self.0.lock().fetch_fails {
+            return Err(t.clone());
+        }
         Ok(Staged {
             path: "/nowhere/u/x.dmg".into(),
             sha256: b.sha256.clone(),
@@ -220,6 +244,16 @@ impl App {
         hooks: Hooks,
         edit: impl FnOnce(&mut World),
     ) -> App {
+        App::with(folders, key, hooks, Duration::from_secs(3600), edit)
+    }
+
+    fn with(
+        folders: &[&str],
+        key: Option<&str>,
+        hooks: Hooks,
+        update_every: Duration,
+        edit: impl FnOnce(&mut World),
+    ) -> App {
         let fake = Fake::default();
         edit(&mut fake.lock());
         let store = key.map_or_else(MemoryStore::default, MemoryStore::with);
@@ -236,6 +270,7 @@ impl App {
             version: "0.8.0".into(),
             hooks,
             update_delay: Duration::from_millis(300),
+            update_every,
         };
         let (handle, _) = controller::start(setup, fake.clone(), FakeOs(fake.clone())).unwrap();
         App {
@@ -285,6 +320,41 @@ impl App {
     fn title(&self) -> String {
         self.fake.wait("dialog true");
         self.rt.block_on(self.handle.dialog()).unwrap().title
+    }
+
+    /// 보이는 창의 제목. 창이 없으면 `None`.
+    fn front(&self) -> Option<String> {
+        self.rt.block_on(self.handle.dialog()).map(|v| v.title)
+    }
+
+    fn until(&self, what: &str, f: impl Fn(&App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !f(self) {
+            assert!(
+                Instant::now() < end,
+                "{what}: 창 {:?}, 메뉴 {:?}, {:#?}",
+                self.front(),
+                self.update_item(),
+                self.fake.all()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 메뉴의 업데이트 항목.
+    fn update_item(&self) -> String {
+        let w = self.fake.lock();
+        let items = w.menu.iter().flat_map(|m| &m.items);
+        let mut of_update = items.filter_map(|i| match i {
+            Item::Button(t, Pick::CheckUpdates) => Some(t.clone()),
+            _ => None,
+        });
+        of_update.next().unwrap_or_default()
+    }
+
+    fn checks(&self, server: &str) -> usize {
+        let line = format!("check {server}");
+        self.fake.all().iter().filter(|l| **l == line).count()
     }
 
     fn press(&self, b: Button) {
@@ -615,6 +685,166 @@ fn a_place_that_cannot_be_replaced_is_told_without_a_download() {
     assert_eq!(v.buttons.len(), 1);
     assert!(v.body.starts_with("이 위치에서는 앱을 교체할 수 없습니다"));
     assert!(!a.fake.all().iter().any(|l| l.starts_with("fetch")));
+}
+
+fn newer(version: &str) -> Choice {
+    Choice::Update(UpdateBlock {
+        version: version.into(),
+        ..block()
+    })
+}
+
+#[test]
+fn an_open_app_asks_again_but_only_once_for_a_version() {
+    let every = Duration::from_millis(100);
+    let a = App::with(&[], Some(KEY), Hooks::default(), every, |w| {
+        w.update = Some(newer("0.9.0"));
+    });
+    a.handle.launch();
+    assert_eq!(a.title(), "새 버전 v0.9.0 이 있습니다 (현재 v0.8.0)");
+    a.press(Button::Choice(1));
+    // 다시 확인하지만 "나중에" 라고 답한 판을 또 묻지 않는다. 메뉴에는 남는다.
+    let n = a.checks("https://a:1");
+    a.until("거듭 확인", |a| a.checks("https://a:1") >= n + 3);
+    assert_eq!(a.front(), None);
+    assert_eq!(a.update_item(), "새 버전 v0.9.0 설치…");
+    // 더 새 판은 묻는다.
+    a.fake.lock().update = Some(newer("0.9.1"));
+    a.until("새 판", |a| a.front().is_some());
+    assert_eq!(a.title(), "새 버전 v0.9.1 이 있습니다 (현재 v0.8.0)");
+    a.press(Button::Close);
+    // 메뉴로 물으면 같은 판이어도 묻는다.
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("메뉴로 물음", |a| a.front().is_some());
+    a.press(Button::Close);
+    // 게시를 거두면 메뉴에서도 사라진다.
+    a.fake.lock().update = Some(Choice::Latest);
+    a.until("메뉴", |a| a.update_item() == "업데이트 확인…");
+}
+
+#[test]
+fn a_question_during_the_automatic_check_is_answered() {
+    let (go, wait) = std::sync::mpsc::channel();
+    let a = App::new(&[], Some(KEY), |w| {
+        w.update = Some(Choice::Latest);
+        w.check_wait = Some(wait);
+    });
+    a.handle.launch();
+    a.fake.wait("check https://a:1");
+    a.handle.pick(Pick::CheckUpdates);
+    assert_eq!(a.front(), None);
+    go.send(()).unwrap();
+    a.until("답", |a| a.front().is_some());
+    assert_eq!(a.title(), "최신 버전");
+    assert_eq!(a.checks("https://a:1"), 1);
+}
+
+#[test]
+fn a_download_is_told_until_it_ends() {
+    let (go, wait) = std::sync::mpsc::channel();
+    let a = App::up();
+    {
+        let mut w = a.fake.lock();
+        w.update = Some(Choice::Update(block()));
+        w.fetch_wait = Some(wait);
+        w.fetch_fails = Some(Text::key("update.network"));
+    }
+    a.handle.pick(Pick::CheckUpdates);
+    a.fake.wait("dialog true");
+    a.press(Button::Choice(0));
+    a.fake.wait("fetch https://a:1 OpenMake-Code-0.9.0.dmg");
+    let told = Some("새 버전 v0.9.0 을 받고 있습니다".to_owned());
+    assert_eq!(a.front(), told);
+    assert_eq!(a.update_item(), "새 버전 v0.9.0 받는 중…");
+    // 닫은 뒤 메뉴로 물으면 다시 알린다. 두 번 물어도 창은 하나다.
+    a.press(Button::Choice(0));
+    assert_eq!(a.front(), None);
+    a.handle.pick(Pick::CheckUpdates);
+    a.handle.pick(Pick::CheckUpdates);
+    assert_eq!(a.front(), told);
+    a.press(Button::Close);
+    assert_eq!(a.front(), None);
+    a.handle.pick(Pick::CheckUpdates);
+    assert_eq!(a.front(), told);
+    // 실패하면 그 안내를 거두고 받기의 실패로 알린다. 앱은 그대로 돌고 메뉴에서 다시 할 수 있다.
+    go.send(()).unwrap();
+    a.until("실패", |a| a.front() != told);
+    let v = a.rt.block_on(a.handle.dialog()).unwrap();
+    assert_eq!(v.title, "업데이트를 받지 못했습니다");
+    assert_eq!(v.body, "서버에 연결하지 못했습니다");
+    a.press(Button::Close);
+    assert_eq!(a.front(), None);
+    assert_eq!(a.update_item(), "새 버전 v0.9.0 설치…");
+    let log = a.fake.all();
+    assert!(a.fake.at("exit").is_none() && a.fake.at("host1 Quit").is_none());
+    assert_eq!(log.iter().filter(|l| l.starts_with("fetch")).count(), 1);
+}
+
+#[test]
+fn no_answer_at_the_default_address_leads_to_the_settings() {
+    let network = Text::key("update.network");
+    let ask = |server: &str, why: &Text| {
+        let a = App::new(&[], Some(KEY), |w| w.check_fails = Some(why.clone()));
+        a.settings.0.lock().unwrap().server = server.into();
+        a.handle.launch();
+        a.until("자동 확인", |a| {
+            a.fake.all().iter().any(|l| l.starts_with("check"))
+        });
+        // 자동 확인의 실패는 조용하다.
+        assert_eq!(a.front(), None);
+        a.handle.pick(Pick::CheckUpdates);
+        a.until("실패", |a| a.front().is_some());
+        a
+    };
+    // 비워 둔 것도, 빈 칸으로 저장해 기본 주소가 적힌 것도 같다.
+    for server in ["", "http://localhost:52416"] {
+        let a = ask(server, &network);
+        let v = a.rt.block_on(a.handle.dialog()).unwrap();
+        assert_eq!(v.title, "업데이트 확인 실패");
+        assert!(
+            v.body
+                .starts_with("서버 주소가 기본값(http://localhost:52416)이라"),
+            "{}",
+            v.body
+        );
+        a.press(Button::Choice(0));
+        a.fake.wait("settings");
+    }
+    // 다른 까닭이거나 다른 서버면 까닭을 그대로 알린다.
+    for (server, why) in [
+        ("", Text::key("tasks.err.decode")),
+        ("https://a:1", network.clone()),
+    ] {
+        let a = ask(server, &why);
+        let v = a.rt.block_on(a.handle.dialog()).unwrap();
+        assert_eq!(v.body, Strings::new(Lang::Ko).text(&why));
+        assert_eq!(v.buttons.len(), 1);
+    }
+}
+
+#[test]
+fn a_new_server_is_asked_soon_and_the_old_answer_is_dropped() {
+    let a = App::new(&[], Some(KEY), |w| w.update = Some(newer("0.9.0")));
+    a.handle.launch();
+    a.title();
+    a.press(Button::Choice(1));
+    assert_eq!(a.update_item(), "새 버전 v0.9.0 설치…");
+    // 옛 서버에 묻는 사이에 서버를 바꾼다.
+    let (go, wait) = std::sync::mpsc::channel();
+    a.fake.lock().check_wait = Some(wait);
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("두 번째 확인", |a| a.checks("https://a:1") == 2);
+    a.save("https://b:2", "", false);
+    a.until("메뉴", |a| a.update_item() == "업데이트 확인…");
+    a.fake.lock().update = Some(Choice::Latest);
+    go.send(()).unwrap();
+    // 사용자의 물음에는 새 서버의 답을 알린다.
+    a.until("새 서버의 답", |a| a.front().is_some());
+    assert_eq!(a.title(), "최신 버전");
+    assert!(a.checks("https://b:2") >= 1);
+    // 묻는 중이 아니어도 바꾸면 곧 묻는다.
+    a.save("https://c:3", "", false);
+    a.fake.wait("check https://c:3");
 }
 
 #[test]

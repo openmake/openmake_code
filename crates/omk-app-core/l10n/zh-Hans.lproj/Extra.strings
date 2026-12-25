@@ -25,3 +25,9 @@
 "notify.insecure.title" = "已建立未加密的连接";
 "notify.insecure.body" = "已通过 http 连接到 %@。同一网络中的人可以读取 API key 和文件内容。请在设置中改用 https:// 地址。";
 "tasks.err.insecure" = "服务器使用未加密的 http，因此未读取 — 请检查设置";
+"menu.installUpdate" = "安装新版本 v%@…";
+"menu.fetchingUpdate" = "正在下载新版本 v%@…";
+"update.fetching.title" = "正在下载新版本 v%@";
+"update.fetching.body" = "下载完成后，应用会短暂退出并重新打开。可以关闭此窗口。";
+"update.download.title" = "无法下载更新";
+"update.noServer.body" = "服务器地址仍是默认值（%@），因此应用询问了这台电脑，但无法连接。请在设置中输入服务器地址。";

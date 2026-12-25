@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use omk_app_core::controller::real::Real;
-use omk_app_core::controller::{self, Handle, Hooks, Setup, UPDATE_DELAY};
+use omk_app_core::controller::{self, Handle, Hooks, Setup, UPDATE_DELAY, UPDATE_EVERY};
 use omk_app_core::identity::Identity;
 use omk_app_core::keys::{KeyCache, os_store};
 use omk_app_core::l10n::{Lang, Strings};
@@ -71,6 +71,7 @@ fn start(app: &AppHandle, identity: Identity, strings: Strings) -> Result<(), Fa
         version: version.clone(),
         hooks: Hooks::from_env(),
         update_delay: UPDATE_DELAY,
+        update_every: UPDATE_EVERY,
     };
     let backend = Real {
         legacy: os::legacy_app(&identity),

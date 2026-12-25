@@ -53,6 +53,10 @@ pub enum Then {
     Update(UpdateBlock),
     /// 첫 단추면 옛 앱을 휴지통으로 옮긴다.
     Trash(PathBuf),
+    /// 첫 단추면 설정 창을 연다.
+    Settings,
+    /// 업데이트를 받는 중이라는 안내 — 받기가 실패하면 [`Dialogs::end_fetching`] 이 거둔다.
+    Fetching,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +92,12 @@ struct Item {
     kind: Kind,
     /// 화면이 이 창을 처음 가져간 때.
     shown: Option<Instant>,
+}
+
+impl Item {
+    fn is_fetching(&self) -> bool {
+        matches!(&self.kind, Kind::Message(m) if m.then == Then::Fetching)
+    }
 }
 
 /// 화면이 누를 수 있는 것.
@@ -212,6 +222,18 @@ impl Dialogs {
         self.queue
             .iter()
             .any(|i| matches!(&i.kind, Kind::Message(m) if matches!(m.then, Then::Update(_))))
+    }
+
+    /// 받는 중이라는 안내가 줄에 있는가.
+    pub fn tells_fetching(&self) -> bool {
+        self.queue.iter().any(Item::is_fetching)
+    }
+
+    /// 받기가 끝났다 — 받는 중이라는 안내를 거둔다. 거둔 것이 있으면 참.
+    pub fn end_fetching(&mut self) -> bool {
+        let before = self.queue.len();
+        self.queue.retain(|i| !i.is_fetching());
+        self.queue.len() != before
     }
 
     /// 화면이 지금 창을 가져간다 — 이때부터 [`ARM`] 을 센다.

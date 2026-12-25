@@ -44,6 +44,16 @@ pub struct Menu {
     pub connected: bool,
 }
 
+/// 업데이트 항목이 말하는 것. 항목은 언제나 하나이고 누르면 언제나 [`Pick::CheckUpdates`] 다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Update {
+    #[default]
+    Check,
+    /// 확인해 둔 새 판 — 물음에 "나중에" 라고 답한 뒤에도 남는다.
+    Available(String),
+    Fetching(String),
+}
+
 /// 메뉴를 정하는 상태.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State<'a> {
@@ -56,6 +66,7 @@ pub struct State<'a> {
     pub user_control: bool,
     /// 사용자가 허용한 서버라 암호화 없이 붙는다.
     pub insecure: bool,
+    pub update: &'a Update,
 }
 
 /// 메뉴에 보이는 폴더 이름 — 마지막 구간. 전체 경로는 하위 메뉴에만 있다.
@@ -121,7 +132,12 @@ pub fn build(m: &State<'_>, s: &Strings) -> Menu {
     items.push(Item::Separator);
     items.push(button(key!("menu.openTasks"), Pick::Tasks));
     items.push(button(key!("menu.openWeb"), Pick::Web));
-    items.push(button(key!("menu.checkUpdates"), Pick::CheckUpdates));
+    let update = match m.update {
+        Update::Check => Text::key(key!("menu.checkUpdates")),
+        Update::Available(v) => Text::with(key!("menu.installUpdate"), v.clone()),
+        Update::Fetching(v) => Text::with(key!("menu.fetchingUpdate"), v.clone()),
+    };
+    items.push(Item::Button(s.text(&update), Pick::CheckUpdates));
     items.push(button(key!("menu.settings"), Pick::Settings));
     items.push(Item::Separator);
     items.push(button(key!("menu.quit"), Pick::Quit));
@@ -142,7 +158,7 @@ pub fn build(m: &State<'_>, s: &Strings) -> Menu {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, Menu, Pick, State, build};
+    use super::{Item, Menu, Pick, State, Update, build};
     use crate::l10n::{Lang, Strings, Text};
 
     fn state(status: &Text) -> State<'_> {
@@ -154,6 +170,7 @@ mod tests {
             browser_enabled: true,
             user_control: false,
             insecure: false,
+            update: &Update::Check,
         }
     }
 
@@ -188,6 +205,29 @@ mod tests {
         );
         assert!(!m.connected);
         assert_eq!(m.tooltip, "OpenMake Code — 미연결");
+    }
+
+    #[test]
+    fn the_update_item_says_what_it_will_do() {
+        let st = Text::key("status.idle");
+        for (u, label) in [
+            (Update::Check, "업데이트 확인…"),
+            (Update::Available("1.2.3".into()), "새 버전 v1.2.3 설치…"),
+            (Update::Fetching("1.2.3".into()), "새 버전 v1.2.3 받는 중…"),
+        ] {
+            let mut s = state(&st);
+            s.update = &u;
+            let m = build(&s, &Strings::new(Lang::Ko));
+            let of_update: Vec<_> = m
+                .items
+                .iter()
+                .filter(|i| matches!(i, Item::Button(_, Pick::CheckUpdates)))
+                .collect();
+            assert_eq!(
+                of_update,
+                [&Item::Button(label.to_owned(), Pick::CheckUpdates)]
+            );
+        }
     }
 
     #[test]
