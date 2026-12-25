@@ -191,14 +191,14 @@ jobs:
           ls -l ../../target/debug/bundle/nsis
 
       # 깔린 앱이 스스로 바뀌고 다시 켜지는 길을 진짜 설치 프로그램으로 돈다(tools/app-smoke/update.cjs). 새 판은 바로 위에서 묶은 것이고,
-      # 옛 판은 판을 0.0.1 로 낮추고 임시 공개 키를 넣어 하나 더 묶는다. 릴리스 키도 비밀값도 쓰지 않는다.
+      # 옛 판은 판을 0.0.1 로 낮추고 임시 공개 키를 넣어 하나 더 묶는다(소스는 묶기에 실패해도 되돌린다). 릴리스 키도 비밀값도 쓰지 않는다.
       - name: App update (NSIS, 0.0.1 → this version)
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: |
+          trap 'git checkout -- crates/omk-app-core/src/identity.rs' EXIT
           node tools/app-smoke/update.cjs key "$RUNNER_TEMP/update"
           (cd crates/omk-app && npx tauri build --debug --bundles nsis --ci --features smoke --config "$RUNNER_TEMP/update/old.json" -- --locked)
-          git checkout -- crates/omk-app-core/src/identity.rs
           out=target/debug/bundle/nsis
           node tools/app-smoke/update.cjs run "$out/OpenMake Code_0.0.1_x64-setup.exe" "$out/OpenMake Code_$(node tools/release.mjs version)_x64-setup.exe" "$RUNNER_TEMP/update"
 

@@ -1,7 +1,8 @@
 /**
  * 업데이트 연기 시험 — 깔린 옛 판이 서버의 새 판을 받아 스스로 바뀌고 다시 켜지는 데까지 진짜 설치 파일로 본다. Windows CI 가 돌린다.
  *
- *   node tools/app-smoke/update.cjs key <폴더>       임시 서명 키와 옛 판의 설정(old.json)을 만들고, 앱 소스의 공개 키를 그 키로 바꾼다
+ *   node tools/app-smoke/update.cjs key <폴더>       임시 서명 키와 옛 판의 설정(old.json)을 만들고, 앱 소스의 공개 키를 그 키로 바꾼다.
+ *                                                    소스를 고치므로 러너 밖에서는 끝에 --patch-source 를 붙여야 한다
  *   (옛 판을 묶는다 — tauri build --debug --features smoke --config <폴더>/old.json — 그리고 git checkout 으로 소스를 되돌린다)
  *   node tools/app-smoke/update.cjs run <옛 판> <새 판> <폴더>
  *
@@ -20,9 +21,13 @@ const os = require('node:os');
 const path = require('node:path');
 const { embeddedKeys, publicHex, updateMessage, workspaceVersion } = require('../release.mjs');
 
-const IDENTITY = path.resolve(__dirname, '../../crates/omk-app-core/src/identity.rs');
+const SOURCE = 'crates/omk-app-core/src/identity.rs';
+const IDENTITY = path.resolve(__dirname, '../..', SOURCE);
+const RESTORE = `git checkout -- ${SOURCE}`;
 
-function key(dir) {
+function key(dir, agreed) {
+  // 되돌리는 것을 잊으면 임시 키가 든 소스가 커밋될 수 있다 — 그 키로 묶은 앱은 진짜 업데이트를 받지 못한다.
+  assert(agreed || process.env.GITHUB_ACTIONS === 'true', `이 작업 트리의 ${SOURCE} 를 고친다. 끝에 --patch-source 를 붙이고, 묶은 뒤 되돌린다: ${RESTORE}`);
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
   const [source, hex] = [fs.readFileSync(IDENTITY, 'utf8'), publicHex(publicKey)];
   const patched = embeddedKeys(source).reduce((s, k) => s.replace(`"${k}"`, `"${hex}"`), source);
@@ -31,7 +36,7 @@ function key(dir) {
   fs.writeFileSync(path.join(dir, 'key.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
   fs.writeFileSync(path.join(dir, 'old.json'), JSON.stringify({ version: '0.0.1' }));
   fs.writeFileSync(IDENTITY, patched);
-  console.log(`임시 공개 키 ${hex.slice(0, 16)}… 를 넣었다`);
+  console.log(`임시 공개 키 ${hex.slice(0, 16)}… 를 넣었다. 묶은 뒤 되돌린다: ${RESTORE}`);
 }
 
 const powershell = (script) => execFileSync('powershell', ['-NoProfile', '-Command', script], { encoding: 'utf8', timeout: 60000 }).trim();
@@ -165,7 +170,7 @@ async function run(old, next, dir) {
 
 const [what, ...args] = process.argv.slice(2);
 (async () => {
-  if (what === 'key' && args.length === 1) key(args[0]);
+  if (what === 'key' && (args.length === 1 || (args.length === 2 && args[1] === '--patch-source'))) key(args[0], args.length === 2);
   else if (what === 'run' && args.length === 3) await run(...args);
-  else throw new Error('key <폴더> | run <옛 판> <새 판> <폴더>');
+  else throw new Error('key <폴더> [--patch-source] | run <옛 판> <새 판> <폴더>');
 })().catch((e) => { console.error(e.stack ?? e); process.exitCode = 1; });
