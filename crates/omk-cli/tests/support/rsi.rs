@@ -376,8 +376,13 @@ impl Contract {
             COLLECTION => {
                 const AT: &str = "/paths/~1api~1rsi~1collection/get";
                 let collecting = self.on && self.collecting;
-                let data =
-                    json!({"collecting": collecting, "active": self.on, "retention_days": 90});
+                // 이 사용자는 고지를 보았다 — 모으지 않으면 수집을 끈 것이다.
+                let seen = OffsetDateTime::from_unix_timestamp(self.noticed_at).unwrap();
+                let (h, m, s) = seen.to_hms();
+                let seen = format!("{}T{h:02}:{m:02}:{s:02}Z", seen.date());
+                let data = json!({"collecting": collecting, "active": self.on, "retention_days": 90,
+                    "notice": {"version": 1, "seen_at": seen},
+                    "notice_enabled": true, "current_notice_version": 1, "notice_due": false});
                 Some(self.replied(AT, 200, data))
             }
             "POST /api/rsi/evidence" => self.take(q),

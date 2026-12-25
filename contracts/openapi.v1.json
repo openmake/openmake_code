@@ -736,6 +736,11 @@
                             "items": {
                               "type": "string"
                             }
+                          },
+                          "context_length": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "모델이 한 번에 받는 토큰 수. 서버가 모르면 싣지 않는다"
                           }
                         }
                       }
@@ -3353,7 +3358,7 @@
             }
           },
           "400": {
-            "description": "검증 실패(슬롯·모델·키)",
+            "description": "검증 실패 — error.code: MODEL_KIND_MISMATCH(서버 모델의 갈래가 자리와 다름), UNKNOWN_SLOT, SLOT_NOT_ASSIGNABLE, ASSIGNMENT_INVALID(그 밖: 모델·키)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3583,7 +3588,7 @@
             }
           },
           "400": {
-            "description": "검증 실패(슬롯·모델·키)",
+            "description": "검증 실패 — error.code: MODEL_KIND_MISMATCH(서버 모델의 갈래가 자리와 다름), UNKNOWN_SLOT, SLOT_NOT_ASSIGNABLE, ASSIGNMENT_INVALID(그 밖: 모델·키)",
             "content": {
               "application/json": {
                 "schema": {
@@ -5020,9 +5025,10 @@
                           "enum": [
                             "not_open",
                             "collection_off",
+                            "notice_unseen",
                             null
                           ],
-                          "description": "참여할 수 없는 까닭 — `not_open` 은 주입이 꺼져 있거나 참여자 단계가 없는 것, `collection_off` 는 본인이 신호 수집을 끈 것"
+                          "description": "참여할 수 없는 까닭 — `not_open` 은 주입이 꺼져 있거나 참여자 단계가 없는 것, `collection_off` 는 본인이 신호 수집을 끈 것, `notice_unseen` 은 지금 판의 고지를 보지 않은 것"
                         }
                       }
                     },
@@ -5051,7 +5057,7 @@
           "RSI"
         ],
         "summary": "카나리 참여 바꾸기",
-        "description": "본인의 참여만 바꾼다. API 키로는 바꿀 수 없다. 지금 참여를 받지 않거나 신호 수집을 껐으면 켤 수 없고, 끄기는 언제나 된다.",
+        "description": "본인의 참여만 바꾼다. API 키로는 바꿀 수 없다. 지금 참여를 받지 않거나, 신호 수집을 껐거나 고지를 보지 않았으면 켤 수 없고, 끄기는 언제나 된다.",
         "security": [
           {
             "bearerAuth": []
@@ -5116,9 +5122,10 @@
                           "enum": [
                             "not_open",
                             "collection_off",
+                            "notice_unseen",
                             null
                           ],
-                          "description": "참여할 수 없는 까닭 — `not_open` 은 주입이 꺼져 있거나 참여자 단계가 없는 것, `collection_off` 는 본인이 신호 수집을 끈 것"
+                          "description": "참여할 수 없는 까닭 — `not_open` 은 주입이 꺼져 있거나 참여자 단계가 없는 것, `collection_off` 는 본인이 신호 수집을 끈 것, `notice_unseen` 은 지금 판의 고지를 보지 않은 것"
                         }
                       }
                     },
@@ -5151,7 +5158,7 @@
             }
           },
           "409": {
-            "description": "RSI_CANARY_NOT_OPEN(지금은 참여를 받지 않음) · RSI_CANARY_COLLECTION_OFF(신호 수집을 꺼 둠) — 켤 때만",
+            "description": "RSI_CANARY_NOT_OPEN(지금은 참여를 받지 않음) · RSI_CANARY_COLLECTION_OFF(신호 수집을 꺼 둠) · RSI_CANARY_NOTICE_UNSEEN(고지를 보지 않음) — 켤 때만",
             "content": {
               "application/json": {
                 "schema": {
@@ -5169,9 +5176,13 @@
           "RSI"
         ],
         "summary": "개선용 신호 수집 보기",
+        "description": "클라이언트는 이벤트를 보내기 전에 이것으로 지금 모으는지 묻는다. API 키는 `bridge` 스코프가 필요하고, 바꾸기는 받지 않는다.",
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "apiKeyAuth": []
           }
         ],
         "responses": {
@@ -5198,12 +5209,16 @@
                       "required": [
                         "collecting",
                         "active",
-                        "retention_days"
+                        "retention_days",
+                        "notice",
+                        "notice_enabled",
+                        "current_notice_version",
+                        "notice_due"
                       ],
                       "properties": {
                         "collecting": {
                           "type": "boolean",
-                          "description": "이 사용자의 개선용 신호를 모으는가 — 바꾼 적이 없으면 true"
+                          "description": "로그인 토큰으로 부르면 이 사용자가 수집을 끄지 않았는가 — 바꾼 적이 없으면 true 이고, true 라도 지금 판의 고지를 보기 전에는 모으지 않는다. API 키로 부르면 이 사용자의 신호를 지금 모으는가 — 수집을 껐거나, 지금 판의 고지를 보지 않았거나, 서버가 기능을 껐으면 false 다"
                         },
                         "active": {
                           "type": "boolean",
@@ -5213,6 +5228,38 @@
                           "type": "integer",
                           "minimum": 1,
                           "description": "모은 신호를 며칠 보관하는가 — 지침이나 그 초안의 근거로 쓰인 신호는 그것이 끝날 때까지 더 남는다. 수집을 끄거나 계정을 지우면 그것도 바로 지운다"
+                        },
+                        "notice": {
+                          "type": "object",
+                          "required": [
+                            "version",
+                            "seen_at"
+                          ],
+                          "description": "마지막으로 본 고지 — 본 적이 없으면 둘 다 null",
+                          "properties": {
+                            "version": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "seen_at": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            }
+                          }
+                        },
+                        "notice_enabled": {
+                          "type": "boolean",
+                          "description": "관리자가 고지를 켰는가(RSI_NOTICE_ENABLED) — false 면 보았다고 적을 수 없다. 화면은 고지를 읽기만 하게 연다"
+                        },
+                        "current_notice_version": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "지금 고지의 판 — 이 판을 본 사용자의 신호만, 본 뒤에 난 것부터 모은다"
+                        },
+                        "notice_due": {
+                          "type": "boolean",
+                          "description": "지금 고지를 띄워야 하는가 — 관리자가 고지를 켰고(RSI_NOTICE_ENABLED) 이 사용자가 지금 판을 보지 않았다"
                         }
                       }
                     },
@@ -5226,6 +5273,16 @@
           },
           "401": {
             "description": "인증 필요",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "API 키 스코프 부족",
             "content": {
               "application/json": {
                 "schema": {
@@ -5290,12 +5347,16 @@
                         "collecting",
                         "active",
                         "retention_days",
+                        "notice",
+                        "notice_enabled",
+                        "current_notice_version",
+                        "notice_due",
                         "deleted"
                       ],
                       "properties": {
                         "collecting": {
                           "type": "boolean",
-                          "description": "이 사용자의 개선용 신호를 모으는가 — 바꾼 적이 없으면 true"
+                          "description": "로그인 토큰으로 부르면 이 사용자가 수집을 끄지 않았는가 — 바꾼 적이 없으면 true 이고, true 라도 지금 판의 고지를 보기 전에는 모으지 않는다. API 키로 부르면 이 사용자의 신호를 지금 모으는가 — 수집을 껐거나, 지금 판의 고지를 보지 않았거나, 서버가 기능을 껐으면 false 다"
                         },
                         "active": {
                           "type": "boolean",
@@ -5305,6 +5366,38 @@
                           "type": "integer",
                           "minimum": 1,
                           "description": "모은 신호를 며칠 보관하는가 — 지침이나 그 초안의 근거로 쓰인 신호는 그것이 끝날 때까지 더 남는다. 수집을 끄거나 계정을 지우면 그것도 바로 지운다"
+                        },
+                        "notice": {
+                          "type": "object",
+                          "required": [
+                            "version",
+                            "seen_at"
+                          ],
+                          "description": "마지막으로 본 고지 — 본 적이 없으면 둘 다 null",
+                          "properties": {
+                            "version": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "seen_at": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            }
+                          }
+                        },
+                        "notice_enabled": {
+                          "type": "boolean",
+                          "description": "관리자가 고지를 켰는가(RSI_NOTICE_ENABLED) — false 면 보았다고 적을 수 없다. 화면은 고지를 읽기만 하게 연다"
+                        },
+                        "current_notice_version": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "지금 고지의 판 — 이 판을 본 사용자의 신호만, 본 뒤에 난 것부터 모은다"
+                        },
+                        "notice_due": {
+                          "type": "boolean",
+                          "description": "지금 고지를 띄워야 하는가 — 관리자가 고지를 켰고(RSI_NOTICE_ENABLED) 이 사용자가 지금 판을 보지 않았다"
                         },
                         "deleted": {
                           "type": "integer",
@@ -5344,13 +5437,164 @@
         }
       }
     },
+    "/api/rsi/collection/notice-seen": {
+      "post": {
+        "tags": [
+          "RSI"
+        ],
+        "summary": "신호 수집의 고지를 보았다고 적기",
+        "description": "본인의 것만 적는다. API 키로는 적을 수 없다. 이 뒤에 시작한 일의 신호부터 모은다. 고지를 띄우고 있지 않으면(`RSI_NOTICE_ENABLED`) 적지 않는다. 같은 판을 또 적어도 처음 본 때가 그대로고, 꺼 둔 수집을 켜지 않는다.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "version"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "사용자가 본 글의 판"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "수집 상태",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "success",
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "collecting",
+                        "active",
+                        "retention_days",
+                        "notice",
+                        "notice_enabled",
+                        "current_notice_version",
+                        "notice_due"
+                      ],
+                      "properties": {
+                        "collecting": {
+                          "type": "boolean",
+                          "description": "로그인 토큰으로 부르면 이 사용자가 수집을 끄지 않았는가 — 바꾼 적이 없으면 true 이고, true 라도 지금 판의 고지를 보기 전에는 모으지 않는다. API 키로 부르면 이 사용자의 신호를 지금 모으는가 — 수집을 껐거나, 지금 판의 고지를 보지 않았거나, 서버가 기능을 껐으면 false 다"
+                        },
+                        "active": {
+                          "type": "boolean",
+                          "description": "서버가 지금 신호를 모으고 있는가 — false 면 아무에게서도 모으지 않는다. 그래도 선택은 바꿀 수 있다"
+                        },
+                        "retention_days": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "모은 신호를 며칠 보관하는가 — 지침이나 그 초안의 근거로 쓰인 신호는 그것이 끝날 때까지 더 남는다. 수집을 끄거나 계정을 지우면 그것도 바로 지운다"
+                        },
+                        "notice": {
+                          "type": "object",
+                          "required": [
+                            "version",
+                            "seen_at"
+                          ],
+                          "description": "마지막으로 본 고지 — 본 적이 없으면 둘 다 null",
+                          "properties": {
+                            "version": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "seen_at": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            }
+                          }
+                        },
+                        "notice_enabled": {
+                          "type": "boolean",
+                          "description": "관리자가 고지를 켰는가(RSI_NOTICE_ENABLED) — false 면 보았다고 적을 수 없다. 화면은 고지를 읽기만 하게 연다"
+                        },
+                        "current_notice_version": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "지금 고지의 판 — 이 판을 본 사용자의 신호만, 본 뒤에 난 것부터 모은다"
+                        },
+                        "notice_due": {
+                          "type": "boolean",
+                          "description": "지금 고지를 띄워야 하는가 — 관리자가 고지를 켰고(RSI_NOTICE_ENABLED) 이 사용자가 지금 판을 보지 않았다"
+                        }
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/ApiMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "형식이 틀림",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "인증 필요",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "RSI_NOTICE_OUTDATED — 지금 판이 아니다. 화면을 새로 고쳐 다시 읽는다. RSI_NOTICE_OFF — 고지를 띄우고 있지 않다",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/rsi/evidence": {
       "post": {
         "tags": [
           "RSI"
         ],
         "summary": "증거 올리기",
-        "description": "클라이언트가 난 실패·거절·중단 신호를 묶어 올린다. 이벤트는 하나씩 검사해 모양이 틀린 것만 버린다. 같은 이벤트를 다시 보내도 한 번만 저장한다. 서버가 기능을 껐거나 사용자가 수집을 껐으면(`/api/rsi/collection`) 저장하지 않고 `accepted: 0` 으로 답한다(오류가 아니다). API 키는 `bridge` 스코프가 필요하다.",
+        "description": "클라이언트가 난 실패·거절·중단 신호를 묶어 올린다. 이벤트는 하나씩 검사해 모양이 틀린 것만 버린다. 같은 이벤트를 다시 보내도 한 번만 저장한다. 서버가 기능을 껐거나, 사용자가 수집을 껐거나 고지를 보지 않았으면(`/api/rsi/collection`) 저장하지 않고 `accepted: 0` 으로 답한다(오류가 아니다). API 키는 `bridge` 스코프가 필요하다.",
         "security": [
           {
             "bearerAuth": []
@@ -5379,6 +5623,12 @@
                   "client_version": {
                     "type": "string",
                     "pattern": "^[\\w.+-]{1,64}$"
+                  },
+                  "sent_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "nullable": true,
+                    "description": "묶음을 보낸 때 — 이벤트의 `ts` 와 같은 시계로 적는다. 서버의 지금보다 앞서면 그 차이만큼 모든 이벤트의 `ts` 를 당긴다. 늦으면 그대로 둔다. 없으면 당기지 않는다. 형식이 틀리면 묶음을 거절한다(400)"
                   },
                   "events": {
                     "type": "array",
@@ -5565,9 +5815,11 @@
                               "description": "거절된 도구 호출 수"
                             },
                             "seconds": {
-                              "type": "number",
+                              "type": "integer",
                               "minimum": 0,
-                              "description": "걸린 시간(초)"
+                              "maximum": 604800,
+                              "nullable": true,
+                              "description": "그 일을 시작한 때부터 `ts` 까지의 시간(초). 서버는 `ts` 에서 이만큼 뺀 때를 시작한 때로 보고, 사용자가 고지를 본 뒤에 시작한 것만 모은다. 없으면 `ts` 가 시작한 때다. 값이 틀리면 이벤트를 버린다"
                             },
                             "guidance_ids": {
                               "type": "array",
@@ -5640,7 +5892,7 @@
                         },
                         "collecting": {
                           "type": "boolean",
-                          "description": "이 사용자의 수집 설정(`/api/rsi/collection`). false 면 클라이언트도 쌓지 않는다. 서버가 기능을 껐으면 싣지 않는다"
+                          "description": "이 사용자의 신호를 지금 모으는가 — 수집을 껐거나 지금 판의 고지를 보지 않았으면 false 다(`/api/rsi/collection`). false 면 클라이언트도 쌓지 않는다. 서버가 기능을 껐으면 싣지 않는다"
                         }
                       }
                     },
@@ -5950,6 +6202,7 @@
                     "data": {
                       "type": "object",
                       "required": [
+                        "notice_enabled",
                         "enabled",
                         "cycle_enabled",
                         "injection_enabled",
@@ -5966,9 +6219,19 @@
                         "canary_limits",
                         "proposal_limits",
                         "allows_single_org_evidence",
-                        "code_agent_surface"
+                        "code_agent_surface",
+                        "same_model_critic",
+                        "proposer_model",
+                        "critic_model",
+                        "manual_candidate",
+                        "manual_second_approver",
+                        "manual_critique_daily_tokens"
                       ],
                       "properties": {
+                        "notice_enabled": {
+                          "type": "boolean",
+                          "description": "로그인한 사용자에게 신호 수집의 고지를 띄우는가(RSI_NOTICE_ENABLED) — 고지를 본 사용자의 신호만 모은다"
+                        },
                         "enabled": {
                           "type": "boolean",
                           "description": "신호를 모으는가(RSI_ENABLED)"
@@ -6001,7 +6264,8 @@
                           "type": "object",
                           "required": [
                             "agent_task",
-                            "chat"
+                            "chat",
+                            "code_agent"
                           ],
                           "properties": {
                             "agent_task": {
@@ -6009,6 +6273,10 @@
                               "minimum": 0
                             },
                             "chat": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "code_agent": {
                               "type": "integer",
                               "minimum": 0
                             }
@@ -6094,6 +6362,129 @@
                         "code_agent_surface": {
                           "type": "boolean",
                           "description": "코드 에이전트의 지침을 만들고 내려 주는가(RSI_CODE_AGENT_SURFACE_ENABLED) — false 면 그 표면은 증거만 모은다"
+                        },
+                        "same_model_critic": {
+                          "type": "boolean",
+                          "description": "제안('agent')과 비평('judge')이 같은 모델로 풀려, 사이클을 켜도 돌지 않는 배정인가 — 꺼져 있어도 답한다"
+                        },
+                        "proposer_model": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "제안·합치기에 쓰는 모델 — 'agent' 역할의 서버 전체 배정(관리자 화면 → 환경변수). 로컬 모델은 태그, 외부 모델은 `제공자:모델`, 없으면 null"
+                        },
+                        "critic_model": {
+                          "type": "string",
+                          "nullable": true,
+                          "description": "루브릭·비평·검토에 쓰는 모델 — 'judge' 역할의 서버 전체 배정. 적는 법은 proposer_model 과 같다"
+                        },
+                        "manual_candidate": {
+                          "type": "object",
+                          "required": [
+                            "surfaces",
+                            "min_chars",
+                            "rationale_max_chars",
+                            "critic_assigned"
+                          ],
+                          "properties": {
+                            "surfaces": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "surface",
+                                  "scope_types",
+                                  "task_types",
+                                  "max_bytes",
+                                  "kinds"
+                                ],
+                                "properties": {
+                                  "surface": {
+                                    "type": "string",
+                                    "enum": [
+                                      "agent_task",
+                                      "chat",
+                                      "code_agent"
+                                    ]
+                                  },
+                                  "scope_types": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string",
+                                      "enum": [
+                                        "task_type",
+                                        "agent",
+                                        "model"
+                                      ]
+                                    }
+                                  },
+                                  "task_types": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string"
+                                    },
+                                    "description": "작업 유형으로 쓸 수 있는 이름"
+                                  },
+                                  "max_bytes": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "nullable": true,
+                                    "description": "경계 문장까지 더한 글의 UTF-8 바이트 상한 — 없으면 null"
+                                  },
+                                  "kinds": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "required": [
+                                        "kind",
+                                        "max_chars",
+                                        "max_lines"
+                                      ],
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "enum": [
+                                            "prompt",
+                                            "tool_guide",
+                                            "procedural"
+                                          ]
+                                        },
+                                        "max_chars": {
+                                          "type": "integer",
+                                          "minimum": 0
+                                        },
+                                        "max_lines": {
+                                          "type": "integer",
+                                          "minimum": 0
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "min_chars": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "rationale_max_chars": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "critic_assigned": {
+                              "type": "boolean",
+                              "description": "비평할 모델('judge')이 배정돼 있는가 — 아니면 올릴 수는 있지만 비평을 돌리기 전에는 승인할 수 없다"
+                            }
+                          },
+                          "description": "후보를 직접 쓸 때 고를 수 있는 것 — 글자와 줄의 상한은 경계 문장까지 더해 센다"
+                        },
+                        "manual_second_approver": {
+                          "type": "boolean",
+                          "description": "직접 쓴 지침을 쓴 관리자가 아닌 다른 관리자가 승인해야 하는가 — 재시작해야 바뀐다"
+                        },
+                        "manual_critique_daily_tokens": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "직접 쓴 후보의 비평에 24시간 동안 쓸 토큰"
                         }
                       }
                     },
@@ -6101,6 +6492,199 @@
                       "$ref": "#/components/schemas/ApiMeta"
                     }
                   }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "인증 필요",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "관리자만",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/rsi/events": {
+      "get": {
+        "tags": [
+          "RSI"
+        ],
+        "summary": "확인하지 않은 일",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "사람이 하지 않은 일 — 자동 강등·멈춤·만료일을 미룸·근거를 잃어 내려감 — 과 만료가 가까운 지침. 감사 기록에서 읽는다.",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "앞선 응답의 `seen_through`. 없으면 최근 30일"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "성공",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "success",
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "events",
+                        "expiring",
+                        "unread",
+                        "seen_through"
+                      ],
+                      "properties": {
+                        "events": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "candidate_id",
+                              "kind",
+                              "at",
+                              "step",
+                              "reasons"
+                            ],
+                            "properties": {
+                              "candidate_id": {
+                                "type": "string"
+                              },
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "demoted",
+                                  "paused",
+                                  "held",
+                                  "expired",
+                                  "evidence_lost"
+                                ],
+                                "description": "demoted 는 카나리 감시가, expired 는 만료 정리가, evidence_lost 는 근거가 모두 지워져 내린 것. held 는 만료일을 한 번 미룬 것"
+                              },
+                              "at": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "step": {
+                                "type": "string",
+                                "enum": [
+                                  "approved",
+                                  "canary:admin",
+                                  "canary:opt_in",
+                                  "canary:all",
+                                  "active",
+                                  "demoted",
+                                  null
+                                ],
+                                "nullable": true,
+                                "description": "그 일이 있기 직전의 단계"
+                              },
+                              "reasons": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                },
+                                "description": "까닭의 코드 — 사람이 적은 사유와 달리 화면이 제 말로 옮길 수 있다"
+                              }
+                            }
+                          },
+                          "description": "새것부터. 최대 20건"
+                        },
+                        "expiring": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "candidate_id",
+                              "step",
+                              "expires_at"
+                            ],
+                            "properties": {
+                              "candidate_id": {
+                                "type": "string"
+                              },
+                              "step": {
+                                "type": "string",
+                                "enum": [
+                                  "approved",
+                                  "canary:admin",
+                                  "canary:opt_in",
+                                  "canary:all",
+                                  "active",
+                                  "demoted"
+                                ]
+                              },
+                              "expires_at": {
+                                "type": "string",
+                                "format": "date-time"
+                              }
+                            }
+                          },
+                          "description": "다시 재지 않으면 만료일에 내려갈 지침 — `since` 뒤에 가까워진 것만"
+                        },
+                        "unread": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "확인하지 않은 수 — 목록이 잘려도 모두 센 것이다"
+                        },
+                        "seen_through": {
+                          "type": "string",
+                          "format": "date-time",
+                          "nullable": true,
+                          "description": "실은 것 가운데 가장 나중의 때. 확인했으면 이것을 다음 `since` 로 보낸다"
+                        }
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/ApiMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "질의가 틀림",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
                 }
               }
             }
@@ -6276,6 +6860,7 @@
                             "required": [
                               "id",
                               "rubric_id",
+                              "origin",
                               "kind",
                               "surface",
                               "scope",
@@ -6298,6 +6883,15 @@
                               },
                               "rubric_id": {
                                 "type": "string"
+                              },
+                              "origin": {
+                                "type": "string",
+                                "enum": [
+                                  "evidence",
+                                  "manual",
+                                  "merged_manual"
+                                ],
+                                "description": "evidence 는 쌓인 실패 신호에서 사이클이 낸 것, manual 은 관리자가 직접 쓴 것, merged_manual 은 직접 쓴 것끼리 모델이 합친 것 — 뒤의 둘에는 근거가 되는 신호가 없다"
                               },
                               "kind": {
                                 "type": "string",
@@ -6462,6 +7056,215 @@
             }
           }
         }
+      },
+      "post": {
+        "tags": [
+          "RSI"
+        ],
+        "summary": "후보 직접 쓰기",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "관리자가 쓴 글을 초안 후보로 올린다. 사이클이 낸 후보와 같은 검사(길이·금지 내용·겹침·거부 원장·비평)를 지나고, 평가와 승인을 처음부터 거친다. 프롬프트에 바로 실리지 않는다. RSI_ENABLED 가 꺼져 있어도 된다. 비평 모델은 답하는 데 1분까지 걸린다. 비평할 모델이 배정돼 있지 않으면 비평 없이 올라가고(`critique` 가 null), 나중에 비평을 돌리기 전에는 승인할 수 없다. 물린 글은 거부 원장에 남지 않는다.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "surface",
+                  "kind",
+                  "scope",
+                  "text",
+                  "boundary",
+                  "rationale"
+                ],
+                "properties": {
+                  "surface": {
+                    "type": "string",
+                    "enum": [
+                      "agent_task",
+                      "chat",
+                      "code_agent"
+                    ]
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "prompt",
+                      "tool_guide",
+                      "procedural"
+                    ]
+                  },
+                  "scope": {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "id"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "enum": [
+                          "task_type",
+                          "agent",
+                          "model"
+                        ]
+                      },
+                      "id": {
+                        "type": "string"
+                      }
+                    },
+                    "description": "전역은 없다"
+                  },
+                  "target": {
+                    "type": "string",
+                    "description": "도구 이름 — tool_guide 일 때만, 꼭 보낸다. 글의 맨 앞에 붙고 글자 수에 든다"
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 2000,
+                    "description": "지침의 글. 상한은 종류와 표면마다 더 작다(설정의 `manual_candidate`)"
+                  },
+                  "boundary": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 2000,
+                    "description": "적용하지 않는 경우 — 한 줄. 글의 마지막 줄에 붙는다"
+                  },
+                  "rationale": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 300,
+                    "description": "어떤 상황에서 왜 필요한가 — 후보의 가설이 되고 감사 기록에 남는다"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "성공",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "success",
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "status",
+                        "critique"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "draft"
+                          ]
+                        },
+                        "critique": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "rejected",
+                            null
+                          ],
+                          "nullable": true,
+                          "description": "다른 역할의 모델이 비평한 결과 — 아직 하지 않았으면 null 이고, passed 가 아니면 승인할 수 없다"
+                        }
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/ApiMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "빠진 항목이 있거나 형식이 틀림",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "인증 필요",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "관리자만",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "저장하지 않음 — `error.code` 는 `RSI_` 에 첫 까닭을 대문자로 붙인 것이다(`RSI_DUPLICATE`, `RSI_EDIT_BUDGET`). 까닭이 여럿이면 `error.details.reasons` 에, 겹치거나 부딪히는 지침은 `error.details.matched` 에 있다. 비평 모델이 물린 글은 24시간 동안 다시 받지 않는다(`RSI_REFUSED_RECENTLY`). 같은 글을 다른 요청이 비평하고 있으면 `RSI_CRITIQUE_RUNNING`. kill-switch 때문이면 `RSI_KILL_SWITCH_ENGAGED`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "RSI_CRITIQUE_BUDGET — 비평에 쓸 하루 예산이나 관리자 한 명의 몫(그 절반)이 남지 않음. 짧은 동안 너무 자주 불러도 429 다",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "저장하지 않음 — RSI_CRITIC_UNAVAILABLE(비평 모델이 답하지 못함) · RSI_AUDIT_UNAVAILABLE(감사 기록을 남기지 못함). 다시 올리면 된다",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/admin/rsi/candidates/{id}": {
@@ -6510,6 +7313,7 @@
                       "type": "object",
                       "required": [
                         "candidate",
+                        "manual",
                         "rubric",
                         "evidence",
                         "diff",
@@ -6527,6 +7331,7 @@
                           "required": [
                             "id",
                             "rubric_id",
+                            "origin",
                             "kind",
                             "surface",
                             "scope",
@@ -6557,6 +7362,15 @@
                             },
                             "rubric_id": {
                               "type": "string"
+                            },
+                            "origin": {
+                              "type": "string",
+                              "enum": [
+                                "evidence",
+                                "manual",
+                                "merged_manual"
+                              ],
+                              "description": "evidence 는 쌓인 실패 신호에서 사이클이 낸 것, manual 은 관리자가 직접 쓴 것, merged_manual 은 직접 쓴 것끼리 모델이 합친 것 — 뒤의 둘에는 근거가 되는 신호가 없다"
                             },
                             "kind": {
                               "type": "string",
@@ -6708,6 +7522,56 @@
                               "description": "지금 보고 있는 글·범위·마지막 판정의 지문 — 승인할 때 그대로 보낸다"
                             }
                           }
+                        },
+                        "manual": {
+                          "type": "object",
+                          "required": [
+                            "by",
+                            "at",
+                            "merged",
+                            "critique",
+                            "critique_reasons",
+                            "critiqued_at"
+                          ],
+                          "properties": {
+                            "by": {
+                              "type": "string",
+                              "nullable": true,
+                              "description": "올린 관리자의 계정 id. 계정이 지워졌거나 직접 쓴 것끼리 합친 글이면 null"
+                            },
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "merged": {
+                              "type": "boolean",
+                              "description": "직접 쓴 것끼리 모델이 합친 글인가"
+                            },
+                            "critique": {
+                              "type": "string",
+                              "enum": [
+                                "passed",
+                                "rejected",
+                                null
+                              ],
+                              "nullable": true,
+                              "description": "다른 역할의 모델이 비평한 결과 — 아직 하지 않았으면 null 이고, passed 가 아니면 승인할 수 없다"
+                            },
+                            "critique_reasons": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              },
+                              "description": "비평에서 물린 까닭의 코드 — 물리지 않았으면 비어 있다"
+                            },
+                            "critiqued_at": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            }
+                          },
+                          "nullable": true,
+                          "description": "관리자가 직접 쓴 것일 때만 있다"
                         },
                         "rubric": {
                           "type": "object",
@@ -7236,6 +8100,7 @@
                             "approved_at",
                             "step_changed_at",
                             "paused_at",
+                            "self_approved",
                             "injection_off",
                             "history",
                             "observed"
@@ -7272,6 +8137,10 @@
                               "format": "date-time",
                               "nullable": true,
                               "description": "주입을 멈춘 때 — 멈추지 않았으면 null. 단계는 그대로다"
+                            },
+                            "self_approved": {
+                              "type": "boolean",
+                              "description": "이 글을 만든 관리자가 스스로 승인했는가 — 설정이 두 번째 승인자를 요구하지 않을 때만 있을 수 있다"
                             },
                             "injection_off": {
                               "type": "boolean",
@@ -7765,6 +8634,7 @@
                         "actions": {
                           "type": "object",
                           "required": [
+                            "critique",
                             "judge",
                             "approve",
                             "reject",
@@ -7775,6 +8645,46 @@
                             "demote"
                           ],
                           "properties": {
+                            "critique": {
+                              "type": "object",
+                              "required": [
+                                "allowed",
+                                "blocked_by"
+                              ],
+                              "properties": {
+                                "allowed": {
+                                  "type": "boolean"
+                                },
+                                "blocked_by": {
+                                  "type": "string",
+                                  "enum": [
+                                    "not_judged",
+                                    "gate_not_passed",
+                                    "judgment_outdated",
+                                    "judgment_current",
+                                    "not_critiqued",
+                                    "critique_rejected",
+                                    "already_critiqued",
+                                    "no_critic_model",
+                                    "own_candidate",
+                                    "writer_deleted",
+                                    "kind_not_supported",
+                                    "scope_not_supported",
+                                    "expired",
+                                    "already_decided",
+                                    "not_approved",
+                                    "widest",
+                                    "narrowest",
+                                    "paused",
+                                    "not_paused",
+                                    "kill_switch",
+                                    "injection_off",
+                                    null
+                                  ],
+                                  "nullable": true
+                                }
+                              }
+                            },
                             "judge": {
                               "type": "object",
                               "required": [
@@ -7792,6 +8702,12 @@
                                     "gate_not_passed",
                                     "judgment_outdated",
                                     "judgment_current",
+                                    "not_critiqued",
+                                    "critique_rejected",
+                                    "already_critiqued",
+                                    "no_critic_model",
+                                    "own_candidate",
+                                    "writer_deleted",
                                     "kind_not_supported",
                                     "scope_not_supported",
                                     "expired",
@@ -7826,6 +8742,12 @@
                                     "gate_not_passed",
                                     "judgment_outdated",
                                     "judgment_current",
+                                    "not_critiqued",
+                                    "critique_rejected",
+                                    "already_critiqued",
+                                    "no_critic_model",
+                                    "own_candidate",
+                                    "writer_deleted",
                                     "kind_not_supported",
                                     "scope_not_supported",
                                     "expired",
@@ -7860,6 +8782,12 @@
                                     "gate_not_passed",
                                     "judgment_outdated",
                                     "judgment_current",
+                                    "not_critiqued",
+                                    "critique_rejected",
+                                    "already_critiqued",
+                                    "no_critic_model",
+                                    "own_candidate",
+                                    "writer_deleted",
                                     "kind_not_supported",
                                     "scope_not_supported",
                                     "expired",
@@ -7894,6 +8822,12 @@
                                     "gate_not_passed",
                                     "judgment_outdated",
                                     "judgment_current",
+                                    "not_critiqued",
+                                    "critique_rejected",
+                                    "already_critiqued",
+                                    "no_critic_model",
+                                    "own_candidate",
+                                    "writer_deleted",
                                     "kind_not_supported",
                                     "scope_not_supported",
                                     "expired",
@@ -7929,6 +8863,12 @@
                                     "gate_not_passed",
                                     "judgment_outdated",
                                     "judgment_current",
+                                    "not_critiqued",
+                                    "critique_rejected",
+                                    "already_critiqued",
+                                    "no_critic_model",
+                                    "own_candidate",
+                                    "writer_deleted",
                                     "kind_not_supported",
                                     "scope_not_supported",
                                     "expired",
@@ -7978,6 +8918,12 @@
                                     "gate_not_passed",
                                     "judgment_outdated",
                                     "judgment_current",
+                                    "not_critiqued",
+                                    "critique_rejected",
+                                    "already_critiqued",
+                                    "no_critic_model",
+                                    "own_candidate",
+                                    "writer_deleted",
                                     "kind_not_supported",
                                     "scope_not_supported",
                                     "expired",
@@ -8026,6 +8972,12 @@
                                     "gate_not_passed",
                                     "judgment_outdated",
                                     "judgment_current",
+                                    "not_critiqued",
+                                    "critique_rejected",
+                                    "already_critiqued",
+                                    "no_critic_model",
+                                    "own_candidate",
+                                    "writer_deleted",
                                     "kind_not_supported",
                                     "scope_not_supported",
                                     "expired",
@@ -8060,6 +9012,12 @@
                                     "gate_not_passed",
                                     "judgment_outdated",
                                     "judgment_current",
+                                    "not_critiqued",
+                                    "critique_rejected",
+                                    "already_critiqued",
+                                    "no_critic_model",
+                                    "own_candidate",
+                                    "writer_deleted",
                                     "kind_not_supported",
                                     "scope_not_supported",
                                     "expired",
@@ -8123,6 +9081,210 @@
         }
       }
     },
+    "/api/admin/rsi/candidates/{id}/critique": {
+      "post": {
+        "tags": [
+          "RSI"
+        ],
+        "summary": "비평 돌리기",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "description": "직접 쓴 후보를 'judge' 역할의 모델로 비평한다. 아직 비평하지 않은 것에만 한 번 한다(`actions.critique`). 다른 요청이 비평하고 있으면 409(`RSI_CRITIQUE_RUNNING`) 다. 물려도 후보를 닫지는 않고, 판정하면 게이트가 물린다.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,17}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500,
+                    "description": "사유 — 감사 기록에 남는다"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "성공",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "success",
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "status",
+                        "step",
+                        "critique",
+                        "critique_reasons"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "draft",
+                            "pilot",
+                            "sealed",
+                            "gated",
+                            "approved",
+                            "canary",
+                            "active",
+                            "demoted",
+                            "rejected",
+                            "expired"
+                          ]
+                        },
+                        "step": {
+                          "type": "string",
+                          "enum": [
+                            "approved",
+                            "canary:admin",
+                            "canary:opt_in",
+                            "canary:all",
+                            "active",
+                            "demoted",
+                            null
+                          ],
+                          "nullable": true
+                        },
+                        "critique": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "rejected",
+                            null
+                          ],
+                          "nullable": true,
+                          "description": "다른 역할의 모델이 비평한 결과 — 아직 하지 않았으면 null 이고, passed 가 아니면 승인할 수 없다"
+                        },
+                        "critique_reasons": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "비평에서 물린 까닭의 코드 — 물리지 않았으면 비어 있다"
+                        }
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/ApiMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "사유가 없거나 형식이 틀림",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "인증 필요",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "관리자만",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "후보 없음",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "지금 할 수 없음 — `error.code` 는 `RSI_` 에 `blocked_by` 의 값을 대문자로 붙인 것이다(`RSI_JUDGMENT_OUTDATED`). 화면을 연 뒤에 바뀌었으면 `RSI_CHANGED`, kill-switch 때문이면 `RSI_KILL_SWITCH_ENGAGED`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "RSI_CRITIQUE_BUDGET — 비평에 쓸 하루 예산이나 관리자 한 명의 몫(그 절반)이 남지 않음. 짧은 동안 너무 자주 불러도 429 다",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "RSI_CRITIC_UNAVAILABLE — 비평 모델이 답하지 못함. 아무것도 바뀌지 않는다",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/rsi/candidates/{id}/judge": {
       "post": {
         "tags": [
@@ -8134,7 +9296,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "쌓인 평가 기록으로 게이트를 돌린다. 평가를 돌리지는 않는다.",
+        "description": "쌓인 평가 기록으로 게이트를 돌린다. 평가를 돌리지는 않는다. 직접 쓴 후보를 아직 비평하지 않았으면 먼저 비평하고, 비평할 수 없으면 보류한다. 다른 요청이 비평하고 있으면 409(`RSI_CRITIQUE_RUNNING`) 다.",
         "parameters": [
           {
             "name": "id",
@@ -8294,6 +9456,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "아직 비평하지 않은 직접 쓴 후보를 짧은 동안 너무 자주 판정함",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiFailure"
+                }
+              }
+            }
           }
         }
       }
@@ -8309,7 +9481,7 @@
             "bearerAuth": []
           }
         ],
-        "description": "게이트를 통과한 후보를 승인한다. 아직 아무에게도 적용되지 않는다. `review_hash` 가 지금 후보와 다르면 409 다 — 화면을 연 뒤 글이나 판정이 바뀐 것이다. 판정한 뒤에 게이트 규칙이나 Ring 0 이 바뀌었거나 kill-switch 가 켜져 있어도 409 다.",
+        "description": "게이트를 통과한 후보를 승인한다. 아직 아무에게도 적용되지 않는다. `review_hash` 가 지금 후보와 다르면 409 다 — 화면을 연 뒤 글이나 판정이 바뀐 것이다. 판정한 뒤에 게이트 규칙이나 Ring 0 이 바뀌었거나 kill-switch 가 켜져 있어도 409 다. 직접 쓴 후보는 그 글을 만든 관리자(쓴 이, 합친 글이면 받아들인 이와 원본을 쓴 이)가 아닌 다른 관리자가 승인한다(`RSI_OWN_CANDIDATE`). 올린 관리자의 계정이 지워졌으면 아무도 승인할 수 없다(`RSI_WRITER_DELETED`) — 물리고 글을 고쳐 새로 올린다.",
         "parameters": [
           {
             "name": "id",
@@ -8372,6 +9544,7 @@
                         "id",
                         "status",
                         "step",
+                        "self_approved",
                         "injection_off"
                       ],
                       "properties": {
@@ -8405,6 +9578,10 @@
                             null
                           ],
                           "nullable": true
+                        },
+                        "self_approved": {
+                          "type": "boolean",
+                          "description": "이 글을 만든 관리자가 스스로 승인했다"
                         },
                         "injection_off": {
                           "type": "boolean",
@@ -9687,6 +10864,7 @@
                               "evidence",
                               "users",
                               "has_candidate",
+                              "origin",
                               "evidence_summary"
                             ],
                             "properties": {
@@ -9745,6 +10923,15 @@
                               },
                               "has_candidate": {
                                 "type": "boolean"
+                              },
+                              "origin": {
+                                "type": "string",
+                                "enum": [
+                                  "evidence",
+                                  "manual",
+                                  "merged_manual"
+                                ],
+                                "description": "evidence 는 쌓인 실패 신호에서 사이클이 낸 것, manual 은 관리자가 직접 쓴 것, merged_manual 은 직접 쓴 것끼리 모델이 합친 것 — 뒤의 둘에는 근거가 되는 신호가 없다"
                               },
                               "evidence_summary": {
                                 "type": "object",
@@ -10907,6 +12094,7 @@
                         "load",
                         "last_cycle",
                         "cycle_blocked",
+                        "notice",
                         "canary",
                         "expiry"
                       ],
@@ -10919,14 +12107,21 @@
                           "type": "object",
                           "required": [
                             "proposed",
+                            "manual",
                             "judged",
                             "approved",
+                            "self_approved",
                             "promotion_rate"
                           ],
                           "properties": {
                             "proposed": {
                               "type": "integer",
                               "minimum": 0
+                            },
+                            "manual": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "proposed 가운데 관리자가 직접 쓴 것"
                             },
                             "judged": {
                               "type": "integer",
@@ -10935,6 +12130,11 @@
                             "approved": {
                               "type": "integer",
                               "minimum": 0
+                            },
+                            "self_approved": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "이 기간에 직접 쓴 관리자가 스스로 승인한 것"
                             },
                             "promotion_rate": {
                               "type": "number",
@@ -11163,6 +12363,29 @@
                           ],
                           "nullable": true,
                           "description": "지금 사이클을 돌릴 수 없는 까닭 — disabled 는 RSI_ENABLED, switched_off 는 RSI_CYCLE_ENABLED 가 꺼진 것이다"
+                        },
+                        "notice": {
+                          "type": "object",
+                          "required": [
+                            "seen",
+                            "collecting",
+                            "total_active"
+                          ],
+                          "properties": {
+                            "seen": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "collecting": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "total_active": {
+                              "type": "integer",
+                              "minimum": 0
+                            }
+                          },
+                          "description": "지금 판의 고지를 본 사용자 수, 그 가운데 수집을 끄지 않은 수, 켜져 있는 계정의 수(서버 내부 계정 제외). 기간과 상관없이 지금의 수다"
                         },
                         "canary": {
                           "type": "object",
@@ -12244,6 +13467,15 @@
           "provider": {
             "type": "string"
           },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "chat",
+              "embedding",
+              "capability"
+            ],
+            "description": "서버 모델(local-llm)의 갈래 — 대화·임베딩·기능 전용(음악·이미지 등). 외부 모델과 옛 서버에는 없다"
+          },
           "capabilities": {
             "$ref": "#/components/schemas/ModelCapabilities"
           },
@@ -12420,6 +13652,88 @@
           }
         }
       },
+      "EmbedModelStatus": {
+        "type": "object",
+        "description": "임베딩 모델(text.embed)의 최근 상태 — 답한 서버 프로세스의 메모리 값이라 재시작하면 unknown 부터다",
+        "required": [
+          "state",
+          "reason",
+          "since",
+          "until",
+          "fill",
+          "budget"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "ok",
+              "blocked",
+              "resting",
+              "filling",
+              "budget_exhausted",
+              "too_large"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "key_rejected",
+              "forbidden",
+              "not_found",
+              "rate_limited",
+              "timeout",
+              "upstream_error",
+              null
+            ]
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "늘 앞으로 올 시각 — blocked·resting 에서 null 이면 다음에 쓸 때 다시 부른다"
+          },
+          "fill": {
+            "type": "object",
+            "nullable": true,
+            "required": [
+              "done",
+              "total"
+            ],
+            "properties": {
+              "done": {
+                "type": "integer"
+              },
+              "total": {
+                "type": "integer"
+              }
+            }
+          },
+          "budget": {
+            "type": "object",
+            "nullable": true,
+            "required": [
+              "used",
+              "limit"
+            ],
+            "properties": {
+              "used": {
+                "type": "integer"
+              },
+              "limit": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      },
       "ModelSlotEffective": {
         "type": "object",
         "required": [
@@ -12457,6 +13771,9 @@
               "actor-byok"
             ],
             "description": "외부 모델을 실행하는 사용자 본인의 키로 돌린다(관리자 전역 화면 표시용)"
+          },
+          "status": {
+            "$ref": "#/components/schemas/EmbedModelStatus"
           }
         }
       },

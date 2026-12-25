@@ -128,7 +128,7 @@ const OWN_PREFIX: &str = "local-llm";
 pub struct Model {
     pub id: String,
     pub owned_by: Option<String>,
-    /// 컨텍스트 크기(토큰) — openmake_llm 은 아직 주지 않는다. 다른 호환 서버의 이름 셋을 읽는다.
+    /// 컨텍스트 크기(토큰) — openmake_llm 은 아는 모델에만 준다(`context_length`). 다른 호환 서버의 이름까지 셋을 읽는다.
     pub context_tokens: Option<usize>,
 }
 
