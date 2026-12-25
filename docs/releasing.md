@@ -7,8 +7,9 @@
 ## 릴리스 만들기
 
 1. 판을 올리는 PR 을 병합한다(`Cargo.toml` 을 고치고 `cargo update --workspace --offline` 로 `Cargo.lock` 을 맞춘다).
-2. 필요하면 시험 실행: `gh workflow run release.yml -R openmake/openmake_code --ref main` — 같은 파일을 만들어 실행 결과 `release-files` 로만 남긴다.
+2. 시험 실행: `gh workflow run release.yml -R openmake/openmake_code --ref main` — 같은 파일을 만들어 실행 결과 `release-files` 로만 남긴다. 이것으로 [업데이트가 되는지 먼저 본다](#태그-전에-업데이트를-먼저-본다).
 3. 병합 커밋에 태그를 단다: `git tag vX.Y.Z <커밋> && git push origin vX.Y.Z`. `release.yml` 이 파일을 만들고 GitHub 릴리스에 올린다.
+4. 릴리스의 글은 PR 제목 목록으로 채워진다. 사용자가 읽을 글로 바꾼다: `gh release edit vX.Y.Z -R openmake/openmake_code --notes-file <파일>`.
 
 | 파일 | 무엇 |
 |---|---|
@@ -20,6 +21,34 @@
 | `SHA256SUMS`·`LICENSE`·`NOTICE`·`THIRD_PARTY_NOTICES.md` | 해시와 고지(`THIRD_PARTY_NOTICES.md` 는 MPL-2.0 크레이트의 소스 안내) |
 
 라이선스 글은 릴리스마다 `tools/licenses.mjs` 가 만든다(커밋하지 않는다). 새 의존성의 패키지에 라이선스 파일이 없으면 CI 의 `node --test tools/` 가 멈춘다 — `tools/licenses/README.md` 대로 그 글을 넣는다.
+
+### 태그 전에 업데이트를 먼저 본다
+
+앱은 높은 판으로만 올라가고, 업데이트가 안 되는 판이 나가면 그 사람들은 손으로 다시 깔아야 한다. 그래서 태그를 달기 전에 시험 실행의 `release-files` 로 본다.
+사용자의 서버가 아닌 곳(staging, 또는 제 PC 에 띄운 서버)에 아래 "서버에 게시하기" 대로 게시하고, 앱의 사본을 격리해서 띄운다(`OMK_COMPANION_ISOLATED_HOME`, [omk-app-core](../crates/omk-app-core/README.md)).
+
+1. **지금 나가 있는 판 → 새 판**: 권하고, 받아서 바꾸고, 새 판으로 다시 열린다. 다시 열린 앱은 같은 것을 또 권하지 않는다.
+2. **새 판 → 그다음 판**: 새 판이 다음 업데이트를 받을 수 있는지는 이때만 미리 볼 수 있다. 판만 하나 올린 브랜치(`trial/…`, 병합하지 않는다)를 시험 실행해 서명된 파일을 만든다.
+   서명이 맞으면 받고, `latest.json` 의 `signatures` 를 지우거나 한 글자를 바꾸면 권하지 않아야 한다.
+3. 끝나면 2 의 실행과 브랜치를 지운다. 그 파일은 **진짜 키로 서명한 다음 판**이라 앱이 받아들이고, 공개 저장소의 실행 결과는 남이 내려받을 수 있다:
+   `gh run delete <실행> -R openmake/openmake_code && git push origin --delete trial/…`
+
+태그의 실행은 파일을 새로 만든다. 같은 커밋이어도 dmg 와 Windows 파일의 해시가 시험 실행 때와 다르니, 게시할 때는 릴리스의 `SHA256SUMS` 를 본다.
+
+### macOS 장비를 받지 못했을 때
+
+GitHub 이 `macos-latest` 를 오래 배정하지 못하면 그 job 을 취소하고 실행은 실패로 끝난다(20~40분 기다린 끝에 취소된 적도, 한 시간을 기다려 배정된 적도 있다). 릴리스는 만들어지지 않는다. 코드의 문제가 아닌지는 job 의 주석으로 가린다.
+
+```bash
+R=openmake/openmake_code; RUN=<실행>
+JOB=$(gh run view $RUN -R $R --json jobs --jq '.jobs[] | select(.name == "macOS arm64") | .databaseId')
+gh api repos/$R/check-runs/$JOB/annotations --jq '.[].message'   # "The job was not acquired by Runner of type hosted even after multiple attempts"
+gh run rerun $RUN -R $R --failed
+```
+
+- `--failed` 는 실패한 job 과 그 뒤의 것만 다시 돌린다. 끝난 Windows 의 파일은 그대로 쓴다(7일 동안 남는다). **태그를 지우거나 다시 달지 않는다.**
+- `ci-rerun` 은 `ci` 만 다시 건다. 릴리스는 사람이 건다.
+- 급하면 PR 의 `ci` 를 취소해 자리를 내줄 수 있다. 사람이 취소한 실행은 `ci-rerun` 이 다시 걸지 않으므로, 릴리스가 끝나면 손으로 다시 건다.
 
 ## 서버에 게시하기
 
@@ -38,10 +67,18 @@ cp "$DESKTOP_UPDATE_DIR/latest.json" "$DESKTOP_UPDATE_DIR/latest.json.before-X.Y
 bash scripts/publish-desktop.sh         <받은 폴더>/OpenMake-Code-X.Y.Z-arm64.dmg
 bash scripts/publish-desktop-windows.sh <받은 폴더>/OpenMake-Companion-Setup-X.Y.Z.exe
 
-# 3) 서버가 내주는 것을 본다 — macos·windows 블록의 version·sha256 이 SHA256SUMS 와 같고 size·signatures 가 있어야 한다
-curl -fsS https://<서버>/api/desktop/latest
-curl -fsS https://<서버>/api/desktop/download/OpenMake-Code-X.Y.Z-arm64.dmg | shasum -a 256
+# 3) 받은 폴더(omk-release)에서, 사용자가 쓰는 공개 주소로 본다. 두 OS 모두 true 이고 두 파일 모두 OK 여야 한다
+S=https://<서버>
+curl -fsS "$S/api/desktop/latest" | jq -r --slurpfile sig SIGNATURES.json '
+  .data.macos, .data.windows | . as $b | $sig[0][$b.file] as $x
+  | "\([$b.version, $b.sha256, $b.size, $b.signatures] == [$x.version, $x.sha256, $x.size, $x.signatures])  \($b.file)"'
+for f in OpenMake-Code-X.Y.Z-arm64.dmg OpenMake-Companion-Setup-X.Y.Z.exe; do
+  echo "$(curl -fsS "$S/api/desktop/download/$f" | shasum -a 256 | cut -d' ' -f1)  $f"
+done > served.txt && shasum -a 256 -c served.txt
 ```
+
+3 은 서버 안이 아니라 밖에서 본다 — 앞단의 캐시나 프록시까지 지난 것이 사용자가 받는 것이다. `SIGNATURES.json` 은 릴리스가 앱에 묻은 공개 키와 맞춰 만든 것이라, 피드가 그것과 같으면 앱이 받는다.
+웹의 데스크톱 앱 화면이 새 판을 보이는지도 본다.
 
 ## 업데이트 서명
 
@@ -51,7 +88,8 @@ curl -fsS https://<서버>/api/desktop/download/OpenMake-Code-X.Y.Z-arm64.dmg | 
 - **v0.9.0 까지의 앱**은 공개 키가 없어 서명을 보지 않는다. 다음 판도 전처럼 받고, 그 판부터 서명을 본다.
 - **서명**은 `release.yml` 이 secret `OMK_UPDATE_SIGNING_KEY`(개인 키, PKCS#8 PEM)로 만들어 `SIGNATURES.json` 에 싣는다. secret 이 없거나 공개 키의 짝이 아니면 릴리스가 멈춘다.
 - **서버**는 openmake_llm v1.204.0 이상이어야 한다. 그보다 옛 서버는 `size`·`signatures` 를 내주지 않아, 거기에 붙은 앱은 업데이트만 받지 못한다(다른 기능은 그대로다).
-- **게시할 때** `SIGNATURES.json` 이 옆에 없으면 게시 스크립트는 "서명 없음" 을 알리고 그대로 게시한다. 그러면 서명을 보는 앱은 그 업데이트를 받지 않는다.
+- **게시할 때** v0.9.0 보다 높은 판은 `SIGNATURES.json` 이 옆에 없거나 파일과 맞지 않으면 게시 스크립트가 멈춘다(openmake_llm v1.207.1 부터. 그 전의 것은 "서명 없음" 을 알리고 게시한다).
+  `--allow-unsigned` 로 넘기지 않는다 — 서명을 보는 앱은 그 업데이트를 받지 않는다.
 - **개인 키**는 secret 말고도 배포하는 사람이 따로 보관한다(secret 은 다시 읽을 수 없다). 잃어버리면 이미 깔린 앱에 업데이트를 보낼 수 없다 — 손으로 다시 깔아야 한다.
 - 포크해서 따로 배포하면 제 키를 발급해 `UPDATE_PUBLIC_KEYS` 를 바꾼다.
 
@@ -73,8 +111,17 @@ secret 을 넣거나 바꾼 뒤에는 릴리스를 시험 실행해 `release-fil
 
 ## 되돌리기
 
-`latest.json` 의 그 블록을 이전 판으로 되돌린다. 이전 파일은 게시 폴더에 남아 있으므로, 밖으로 복사해 게시 스크립트를 한 번 더 돌리면 그 블록만 바뀐다
-(게시 폴더 안의 파일을 바로 넘기면 자기 자신에 복사하려다 멈춘다). v0.9.0 다음 판부터는 그 릴리스의 `SIGNATURES.json` 도 함께 옆에 둔다 — 아래처럼 파일만 복사하면 서명 없이 게시된다.
+게시하기 전에 남긴 `latest.json.before-X.Y.Z` 를 제자리에 되돌린다. 이전 설치 파일은 게시 폴더에 그대로 있고 API 를 다시 띄울 필요는 없다.
+
+```bash
+S=https://<서버>
+cp "$DESKTOP_UPDATE_DIR/latest.json" "$DESKTOP_UPDATE_DIR/latest.json.rolled-back-X.Y.Z"
+cp "$DESKTOP_UPDATE_DIR/latest.json.before-X.Y.Z" "$DESKTOP_UPDATE_DIR/latest.json"
+curl -fsS "$S/api/desktop/latest" | jq -r '.data.macos, .data.windows | "\(.version)  \(.file)"'   # 이전 판
+```
+
+한 OS 만 되돌리거나 백업이 없으면, 이전 파일을 밖으로 복사해 게시 스크립트를 한 번 더 돌린다. 그 블록만 바뀐다(게시 폴더 안의 파일을 바로 넘기면 자기 자신에 복사하려다 멈춘다).
+v0.9.0 보다 높은 판은 그 릴리스의 `SIGNATURES.json` 도 함께 옆에 둔다.
 
 ```bash
 cp "$DESKTOP_UPDATE_DIR/OpenMake-Code-0.7.2-arm64.dmg" /tmp/ && bash scripts/publish-desktop.sh /tmp/OpenMake-Code-0.7.2-arm64.dmg

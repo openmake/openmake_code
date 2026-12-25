@@ -90,10 +90,16 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
             out::say(&format!("openmake-code {}", env!("CARGO_PKG_VERSION")));
             return Ok(0);
         }
-        Command::Unknown(word) => {
+        Command::Unknown { word, help } => {
             let word = visible::line(&word);
             return Err(Stop::Error(format!(
-                "모르는 옵션입니다: {word}. `openmake-code help` 참고."
+                "모르는 옵션입니다: {word}. `openmake-code {help}` 참고."
+            )));
+        }
+        Command::Extra { word, help } => {
+            let word = visible::line(&word);
+            return Err(Stop::Error(format!(
+                "받지 않는 인자입니다: \"{word}\". `openmake-code {help}` 참고."
             )));
         }
         Command::Usage(text) => {
@@ -103,7 +109,11 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
         _ => Context::new(insecure_http)?,
     };
     match cmd {
-        Command::Help(_) | Command::Version | Command::Unknown(_) | Command::Usage(_) => Ok(0),
+        Command::Help(_)
+        | Command::Version
+        | Command::Unknown { .. }
+        | Command::Extra { .. }
+        | Command::Usage(_) => Ok(0),
         Command::Login => login::login(&ctx, &tty).await,
         Command::Status => login::status(&ctx).await,
         Command::Agent {

@@ -8,7 +8,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
@@ -45,8 +44,7 @@ fn setup(tmp: &TmpDir) -> BridgeCore {
         "#!/bin/sh\ncase \" $* \" in *' rev-parse --absolute-git-dir '*) if [ -e '{swap}' ]; then sh '{swap}'; rm -f '{swap}'; fi;; esac\nexec '{real}' \"$@\"\n"
     );
     let git = tmp.join("bin/git");
-    std::fs::write(&git, script).unwrap();
-    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&git, script);
     let mut env = runner_env(tmp);
     for (k, v) in &mut env {
         if k == "PATH" {

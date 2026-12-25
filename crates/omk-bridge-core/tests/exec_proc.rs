@@ -217,9 +217,7 @@ fn env_is_replaced_and_path_lookup_uses_it() {
 
     let tmp = TmpDir::new();
     let probe = tmp.join("omkprobe");
-    std::fs::write(&probe, "#!/bin/sh\necho found\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&probe, "#!/bin/sh\necho found\n");
     let mut s = spec("");
     s.file = "omkprobe".to_owned();
     s.args = Vec::new();
