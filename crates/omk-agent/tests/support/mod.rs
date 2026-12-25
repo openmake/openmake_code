@@ -1,6 +1,11 @@
 //! 시험의 공통 부분 — 가짜 서버, 작업 폴더, 확인에 답하는 쪽.
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
+#[cfg(unix)]
+pub mod mcp;
+#[path = "../../../omk-api/src/contract_tests/strict.rs"]
+mod strict;
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,9 +16,11 @@ use omk_agent::{
     AgentError, AgentOptions, ChangeAnswer, ChangePolicy, ChatClient, Conversation, Event, Outcome,
     Tools, run,
 };
+use omk_api::rsi::{EvidenceEvent, ScopeType};
 use omk_api::{ApiKey, OpenAiClient, RequestLimits};
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::{ConfirmAnswer, ExecHost};
+use omk_bridge_core::js_regex;
 use omk_bridge_core::platform::Platform;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -196,9 +203,13 @@ pub fn core(t: &Tmp) -> BridgeCore {
 
 /// 샌드박스를 끈 실행 호스트를 얹은 코어 — 확인은 `a` 가 답한다.
 pub fn exec_core(t: &Tmp, a: &Asked<ConfirmAnswer>) -> BridgeCore {
+    core(t).with_exec_host(exec_host(t, a))
+}
+
+pub fn exec_host(t: &Tmp, a: &Asked<ConfirmAnswer>) -> ExecHost {
     let a = a.clone();
     let home = t.0.to_str().unwrap().to_owned();
-    core(t).with_exec_host(ExecHost {
+    ExecHost {
         confirm: Box::new(move |req| {
             let answer = a.next(req.command).unwrap_or(ConfirmAnswer::No);
             Box::pin(async move { answer })
@@ -218,7 +229,7 @@ pub fn exec_core(t: &Tmp, a: &Asked<ConfirmAnswer>) -> BridgeCore {
         auto_approve_all: false,
         on_auto_approve_change: None,
         exec_timeout_ms: 20_000,
-    })
+    }
 }
 
 /// 파일 변경을 묻지 않는 도구(셸 실행 호스트 없음).
@@ -283,4 +294,33 @@ pub fn go(
 ) -> (Result<Outcome, AgentError>, String, Vec<(String, Value)>) {
     let t = folder();
     block(async { go_with(&tools(&t).await, replies, max_steps, stream).await })
+}
+
+/// 실제로 만든 증거가 서버의 계약(`contracts/openapi.v1.json`)에 맞는가 — 값의 모양까지 본다.
+pub fn keeps_the_contract(all: &[EvidenceEvent]) {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../contracts/openapi.v1.json"
+    );
+    let api: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let event = api
+        .pointer("/paths/~1api~1rsi~1evidence/post/requestBody/content/application~1json/schema/properties/events/items")
+        .unwrap();
+    let strict = strict::Strict {
+        api: &api,
+        matches: |pattern, text| {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            js_regex::compile(pattern, false)
+                .unwrap()
+                .test_units(&units)
+        },
+        except: &[],
+    };
+    for e in all {
+        let v = serde_json::to_value(e).unwrap();
+        strict.check(event, &v, "events[]").unwrap();
+        // 문서의 설명에만 있는 규칙 — 폴더는 해시로만 받는다.
+        assert_eq!(e.scope.kind, ScopeType::Repo);
+        assert!((strict.matches)("^[0-9a-f]{16,64}$", &e.scope.id));
+    }
 }

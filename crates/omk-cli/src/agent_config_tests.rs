@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use omk_agent::{Access, McpGrant};
 
-use super::{load, parse, user_guide};
+use super::{Rsi, load, parse, user_guide};
 
 struct Tmp(PathBuf);
 impl Drop for Tmp {
@@ -43,7 +43,8 @@ fn every_setting_is_read() {
           "agents": {
             "explore": {"model": "small", "max_steps": 5},
             "review": {"description": "Reviews", "tools": "read_only", "prompt": "Be strict", "context_tokens": 8192}
-          }
+          },
+          "rsi": {"record_evidence": true, "upload_evidence": true}
         }"#,
     )
     .unwrap();
@@ -73,9 +74,15 @@ fn every_setting_is_read() {
         (review.access, review.prompt.as_str(), review.context_tokens),
         (Access::ReadOnly, "Be strict", Some(8192))
     );
+    assert!(s.rsi.record && s.rsi.upload && !s.rsi.inject);
 
     let d = parse("{}").unwrap();
     assert!(!d.auto_edit && d.mcp.servers().is_empty() && d.subagents.len() == 2);
+    assert_eq!(d.rsi, Rsi::default());
+    assert!(!d.rsi.record && !d.rsi.upload && !d.rsi.inject);
+    // 하나를 켜도 나머지는 꺼져 있다.
+    let one = parse(r#"{"rsi":{"inject_guidance":true}}"#).unwrap().rsi;
+    assert!(one.inject && !one.record && !one.upload);
 }
 
 #[test]
@@ -116,6 +123,15 @@ fn mistakes_name_the_place_and_never_the_value() {
         (
             r#"{"agents":{"explore":{"steps":3}}}"#,
             "\"agents.explore.steps\"",
+        ),
+        (
+            r#"{"rsi":{"record_evidence":"SECRET"}}"#,
+            "rsi.record_evidence:",
+        ),
+        (r#"{"rsi":{"record":true}}"#, "\"rsi.record\""),
+        (
+            r#"{"rsi":{"upload_evidence":true}}"#,
+            "rsi.upload_evidence:",
         ),
     ] {
         let e = parse(text).unwrap_err();

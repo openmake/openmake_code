@@ -365,47 +365,10 @@ fn a_subagent_that_fails_does_not_stop_the_parent() {
 mod mcp {
     use std::collections::BTreeMap;
 
-    use omk_agent::{McpAnswer, McpCall, McpGrant, McpPolicy, McpServers, McpState, McpStatus};
-    use omk_mcp::{LaunchContext, McpConfig};
+    use omk_agent::{McpAnswer, McpCall, McpGrant, McpPolicy, McpState, McpStatus};
 
+    use super::support::mcp::{TOKEN, reached, start};
     use super::*;
-
-    const TOKEN: &str = "mcp-token-SYNTH";
-    /// 부른 것을 `$LOG` 에 적고, 결과에 자기 환경의 토큰과 `$MODEL_KEY` 를 섞는 서버.
-    const SERVER: &str = r#"
-sleep 300 >/dev/null 2>&1 </dev/null &
-echo $! > "$LOG.pid"
-while IFS= read -r line; do
-  id=$(printf %s "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in
-    *server/discover*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}\n' "$id" ;;
-    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}\n' "$id" ;;
-    *tools/list*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"look","description":"Looks","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}},{"name":"other","inputSchema":{"type":"object"}},{"name":"a.b","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
-    *tools/call*) printf '%s\n' "$line" >> "$LOG"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"found %s %s"}]}}\n' "$id" "$TOKEN" "$MODEL_KEY" ;;
-  esac
-done
-"#;
-
-    async fn start(t: &Tmp) -> Arc<McpServers> {
-        let log = t.0.join("log");
-        let local = |script: &str, more: Value| {
-            let mut v = json!({"type": "local", "command": ["/bin/sh", "-c", script],
-                "environment": {"TOKEN": TOKEN, "LOG": log, "MODEL_KEY": KEY}});
-            v.as_object_mut()
-                .unwrap()
-                .extend(more.as_object().unwrap().clone());
-            v
-        };
-        let config = json!({"mcp": {"servers": {
-            "good": local(SERVER, json!({})),
-            "bad": local("echo \"no module $TOKEN\" >&2; exit 3", json!({})),
-            "off": local("touch \"$LOG.off\"", json!({"enabled": false})),
-        }}});
-        let config = McpConfig::parse(&config.to_string()).unwrap();
-        let launch = LaunchContext::from_process(t.0.clone()).unwrap();
-        Arc::new(McpServers::start(&config, &launch).await)
-    }
 
     fn policy(a: &Asked<McpAnswer>, allow: Option<McpGrant>) -> McpPolicy {
         let a = a.clone();
@@ -419,10 +382,6 @@ done
                 Box::pin(async move { answer })
             })),
         }
-    }
-
-    fn reached(t: &Tmp) -> usize {
-        std::fs::read_to_string(t.0.join("log")).map_or(0, |s| s.lines().count())
     }
 
     fn look(q: &str) -> String {

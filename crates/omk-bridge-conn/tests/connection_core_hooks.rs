@@ -165,7 +165,9 @@ fn slow_prepare_does_not_hold_disconnect_or_channel_close() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (e, _) = env_with_host_path(true, &changes, "{TMP}/bin:/usr/bin:/bin");
+        // `sandbox-exec` 가 없는 Linux 에서 켜면 git 을 띄우지 못해 바로 끝난다 — 끄고 같은 git 을 돌린다.
+        let sandbox = cfg!(target_os = "macos");
+        let (e, _) = env_with_host_path(sandbox, &changes, "{TMP}/bin:/usr/bin:/bin");
         std::fs::create_dir_all(e.tmp.join("bin")).unwrap();
         let git = e.tmp.join("bin/git");
         std::fs::write(&git, "#!/bin/sh\nexec sleep 3\n").unwrap();

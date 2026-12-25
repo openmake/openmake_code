@@ -1,15 +1,15 @@
 //! 클라이언트 — 공통 요청 경로와 작업 생성·조회·실행·재개.
 //!
-//! 모든 요청에 `X-API-Key`, body 가 있을 때만 JSON Content-Type. GET·DELETE·승인 결정에는 body 를 붙이지 않는다.
+//! 시각을 묻는 것([`ApiClient::server_date`])만 빼고 모든 요청에 `X-API-Key`, body 가 있을 때만 JSON Content-Type. GET·DELETE·승인 결정에는 body 를 붙이지 않는다.
 
-use hyper::header::{HeaderName, HeaderValue};
+use hyper::header::{DATE, HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::decode::decode;
 use crate::endpoints::{Operation, Prepared, build_url, parse_base};
 use crate::error::ApiError;
-use crate::http::{Outgoing, RequestLimits, Transport};
+use crate::http::{Outgoing, RawResponse, RequestLimits, Transport};
 use crate::secret::ApiKey;
 use crate::submission::CreateSubmission;
 use crate::types::{
@@ -17,6 +17,8 @@ use crate::types::{
 };
 
 pub(crate) const API_KEY_HEADER: &str = "x-api-key";
+/// 서버의 시각을 묻는 곳 — 로그인하지 않아도 답한다.
+pub(crate) const HEALTH: &str = "/api/health";
 pub(crate) const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 
 /// `Send + Sync` — 3.2 가 `Arc<ApiClient>` 로 공유한다. TLS 설정은 생성 때 한 번 만든다.
@@ -44,10 +46,7 @@ impl ApiClient {
 
     pub(crate) async fn call<T: DeserializeOwned>(&self, p: Prepared) -> Result<T, ApiError> {
         let url = build_url(&self.base, &p)?;
-        let mut headers = vec![(
-            HeaderName::from_static(API_KEY_HEADER),
-            self.key.header_value(),
-        )];
+        let mut headers = Vec::new();
         if let Some(k) = &p.idempotency_key {
             let v = HeaderValue::from_str(k)
                 .map_err(|_| ApiError::InvalidInput("제출 키가 올바르지 않습니다"))?;
@@ -60,16 +59,54 @@ impl ApiClient {
             ),
             None => None,
         };
-        let res = self
-            .transport
+        decode(
+            &self
+                .send(p.op.method().as_str(), &url, headers, json_body)
+                .await?,
+        )
+    }
+
+    pub(crate) fn base(&self) -> &Url {
+        &self.base
+    }
+
+    /// 키를 붙여 보낸다.
+    pub(crate) async fn send(
+        &self,
+        method: &'static str,
+        url: &Url,
+        mut headers: Vec<(HeaderName, HeaderValue)>,
+        json_body: Option<Vec<u8>>,
+    ) -> Result<RawResponse, ApiError> {
+        let key = HeaderName::from_static(API_KEY_HEADER);
+        headers.insert(0, (key, self.key.header_value()));
+        self.transport
             .send(Outgoing {
-                method: p.op.method().as_str(),
-                url: &url,
+                method,
+                url,
                 headers,
                 json_body,
             })
-            .await?;
-        decode(&res)
+            .await
+    }
+
+    /// 서버의 시각 — 응답의 `Date` 머리말 그대로(RFC 9110, 초까지). 어떤 상태로 답했는지는 가리지 않는다.
+    pub async fn server_date(&self) -> Result<String, ApiError> {
+        let mut url = self.base.clone();
+        url.set_path(&format!(
+            "{}{HEALTH}",
+            self.base.path().trim_end_matches('/')
+        ));
+        let ask = self.transport.open(Outgoing {
+            method: "GET",
+            url: &url,
+            headers: Vec::new(),
+            json_body: None,
+        });
+        let answer = tokio::time::timeout(self.transport.limits().timeout, ask).await;
+        let (res, _driver) = answer.map_err(|_| ApiError::Timeout)??;
+        let date = res.headers().get(DATE).and_then(|v| v.to_str().ok());
+        date.map(str::to_owned).ok_or(ApiError::Decode)
     }
 
     /// 작업 생성 — 실행하지 않는다(execute 는 소비자가 deduplicated·status 를 보고 부른다).

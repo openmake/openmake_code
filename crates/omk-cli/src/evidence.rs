@@ -1,0 +1,293 @@
+//! 증거의 로컬 기록 — `~/.openmake/evidence/<날짜>.jsonl`, 한 줄에 이벤트 하나. 무엇을 싣는지는 `omk-agent` 의 `Evidence` 가 정한다.
+//!
+//! 설정(`rsi.record_evidence`)이 켜졌을 때만 만든다 — 꺼져 있으면 폴더도 생기지 않는다. 폴더 0700, 파일 0600. 여러 창이 같은 날짜 파일에 한
+//! 줄씩 덧붙인다. 식별자를 해시하는 열쇠(`key`)도 여기 있고 밖으로 나가지 않는다.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use omk_agent::{Evidence, EvidenceSink, Mask};
+use omk_api::rsi::EvidenceEvent;
+use time::{Duration, OffsetDateTime};
+
+use crate::config::{self, Config};
+use crate::private_file::{append_to, private_dir, read_text};
+use crate::sessions::{day, now, stamp};
+use crate::upload::{self, Queue, Rest, Uploader};
+use crate::{out, tty};
+
+const DIR_NAME: &str = "evidence";
+const KEY_FILE: &str = "key";
+const EXT: &str = ".jsonl";
+/// 이보다 오래된 날짜 파일은 지운다.
+const KEEP_DAYS: i64 = 30;
+/// 하루의 상한(bytes) — 넘으면 그날은 더 쌓지 않는다.
+const DAY_MAX: u64 = 1 << 20;
+/// 날짜 파일을 모두 더한 상한(bytes) — 넘으면 오래된 날부터 지운다.
+const TOTAL_MAX: u64 = 8 << 20;
+
+/// 날짜 파일들 — (이름, 크기), 오래된 것부터.
+fn days(dir: &Path) -> Vec<(String, u64)> {
+    let mut all: Vec<(String, u64)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let date = name.strip_suffix(EXT)?;
+            let dated = date.len() == 10 && date.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+            dated.then(|| (name, e.metadata().map_or(0, |m| m.len())))
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// 오래된 날과, 합이 상한을 넘게 하는 날을 지운다. 지우지 못한 것은 다음에 다시 본다.
+fn prune(dir: &Path, oldest: &str) {
+    let all = days(dir);
+    let mut total: u64 = all.iter().map(|(_, len)| len).sum();
+    for (name, len) in all {
+        if name.as_str() >= oldest && total <= TOTAL_MAX {
+            break;
+        }
+        if fs::remove_file(dir.join(&name)).is_ok() {
+            total -= len;
+        }
+    }
+}
+
+struct Store {
+    dir: PathBuf,
+    /// 마지막으로 쓴 날 — 바뀌면 오래된 것을 치운다.
+    today: String,
+}
+
+impl Store {
+    fn add(&mut self, e: &EvidenceEvent) -> Result<(), String> {
+        let today = e.ts.get(..10).unwrap_or_default();
+        if self.today != today {
+            private_dir(&self.dir)?;
+            let oldest = OffsetDateTime::now_utc() - Duration::days(KEEP_DAYS);
+            prune(&self.dir, &day(oldest));
+            today.clone_into(&mut self.today);
+        }
+        let line = serde_json::to_string(e).map_err(|e| e.to_string())?;
+        append_to(
+            &self.dir.join(format!("{today}{EXT}")),
+            &format!("{line}\n"),
+            DAY_MAX,
+        )
+    }
+}
+
+/// 실패하면 처음 한 번만 알리고, 다음 이벤트부터 이어서 해 본다 — 읽는 쪽이 열고 있어 잠깐 막힌 것일 수 있다(Windows). `queue` 는 올릴 것을
+/// 모으는 곳이고, 적지 못한 것을 들고 있다가 다음에 적는다. 서버가 이 사용자의 신호를 모으지 않으면 이 PC 에도 쌓지 않는다.
+fn sink(dir: PathBuf, queue: Option<Queue>) -> EvidenceSink {
+    let mut store = Store {
+        dir,
+        today: String::new(),
+    };
+    let (mut missed, mut late) = (false, false);
+    Box::new(move |e| {
+        if queue.as_ref().and_then(Queue::rest) == Some(Rest::NotCollecting) {
+            return;
+        }
+        if let Err(why) = store.add(e)
+            && !std::mem::replace(&mut missed, true)
+        {
+            out::err(&format!(
+                "주의: 증거를 기록하지 못했습니다 — {why}. 다음 것부터 다시 해 봅니다(이 알림은 한 번만)."
+            ));
+        }
+        if let Some(Err(why)) = queue.as_ref().map(|q| q.push(e))
+            && !std::mem::replace(&mut late, true)
+        {
+            out::err(&format!(
+                "주의: 올릴 증거를 아직 모으지 못했습니다 — {why}. 다음에 다시 해 봅니다(이 알림은 한 번만)."
+            ));
+        }
+    })
+}
+
+fn upload_dir(dir: &Path, mask: &Mask, server: &str) -> PathBuf {
+    dir.join(format!("upload-{}", mask.id("server", server)))
+}
+
+/// 이 작업 폴더의 기록을 연다. `base` 는 `~/.openmake`, `server` 는 올릴 곳(올리지 않으면 `None`)이다.
+pub(crate) fn open(
+    base: &Path,
+    folder: &str,
+    server: Option<&Config>,
+) -> Result<(Evidence, Option<Arc<Uploader>>), String> {
+    let dir = base.join(DIR_NAME);
+    private_dir(&dir)?;
+    let key = config::ensure_id(&dir, KEY_FILE, "증거 열쇠", true, || {})?;
+    let mask = Mask::new(key);
+    let upload = match server {
+        Some(cfg) => {
+            let queue = Queue::new(upload_dir(&dir, &mask, &cfg.server_url));
+            let client = cfg.client_with(upload::LIMITS)?;
+            Some(Arc::new(Uploader::new(queue, client)))
+        }
+        None => None,
+    };
+    let put = sink(dir, upload.as_ref().map(|u| u.queue.clone()));
+    let clock = || {
+        let t = OffsetDateTime::now_utc();
+        (t.unix_timestamp(), stamp(t))
+    };
+    let evidence = Evidence::new(mask, folder, tty::interactive(), clock, put);
+    Ok((evidence, upload))
+}
+
+/// 이 PC 에 있는 것 — 보기만 하고 아무것도 만들지 않는다.
+#[derive(Default)]
+pub(crate) struct Kept {
+    /// 오늘 쌓은 수.
+    pub(crate) today: usize,
+    /// 올리기를 기다리는 수와 상태.
+    pub(crate) upload: Option<(usize, upload::State)>,
+}
+
+pub(crate) fn look(base: &Path, server: Option<&str>) -> Kept {
+    let dir = base.join(DIR_NAME);
+    let Ok(Some(key)) = read_text(&dir, KEY_FILE, 4096, true) else {
+        return Kept::default();
+    };
+    let mask = Mask::new(key.trim().to_owned());
+    let file = format!("{}{EXT}", &now()[..10]);
+    let today = read_text(&dir, &file, DAY_MAX, false).ok().flatten();
+    Kept {
+        today: today.map_or(0, |t| t.lines().count()),
+        upload: server.map(|s| Queue::new(upload_dir(&dir, &mask, s)).peek()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::fs;
+    use std::path::PathBuf;
+
+    use omk_api::rsi::{EvidenceEvent, Scope, ScopeType, SignalOutcome, SignalType, Surface};
+
+    use super::{DAY_MAX, Store, TOTAL_MAX, days, sink};
+    use crate::sessions::now;
+
+    struct Tmp(PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 아직 없는 `evidence` 폴더의 자리.
+    fn tmp(tag: &str) -> Tmp {
+        let d = std::env::temp_dir().join(format!("omk-cli-evidence-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        Tmp(d)
+    }
+
+    fn event(ts: &str) -> EvidenceEvent {
+        EvidenceEvent {
+            id: None,
+            ts: ts.into(),
+            signal_type: SignalType::ToolError,
+            outcome: SignalOutcome::Failure,
+            surface: Surface::CodeAgent,
+            scope: Scope {
+                kind: ScopeType::Repo,
+                id: "r".into(),
+            },
+            agent_id: Some("build".into()),
+            model_id: "m".into(),
+            task_ref: "t".into(),
+            detail: serde_json::Map::new(),
+        }
+    }
+
+    fn store(t: &Tmp) -> Store {
+        Store {
+            dir: t.0.join("evidence"),
+            today: String::new(),
+        }
+    }
+
+    #[test]
+    fn lines_can_be_read_back_and_only_by_me() {
+        let t = tmp("lines");
+        let (mut a, mut b) = (store(&t), store(&t));
+        let e = event(&now());
+        a.add(&e).unwrap();
+        b.add(&e).unwrap();
+        a.add(&e).unwrap();
+        let file = a.dir.join(format!("{}.jsonl", &e.ts[..10]));
+        let text = fs::read_to_string(&file).unwrap();
+        let read = text.lines().map(serde_json::from_str::<EvidenceEvent>);
+        assert_eq!(read.map(Result::unwrap).collect::<Vec<_>>(), vec![e; 3]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&a.dir), mode(&file)), (0o700, 0o600));
+        }
+    }
+
+    #[test]
+    fn old_days_and_too_much_are_removed_and_a_day_is_limited() {
+        let t = tmp("limits");
+        let dir = t.0.join("evidence");
+        fs::create_dir(&dir).unwrap();
+        let e = event(&now());
+        let year = &e.ts[..4];
+        let big = vec![b'\n'; usize::try_from(TOTAL_MAX / 2).unwrap()];
+        for (name, bytes) in [
+            ("2001-01-01.jsonl", &b"x"[..]),
+            // 내일 이후의 날짜 — 오래되지 않았지만 합이 넘는다.
+            (&format!("{year}-12-32.jsonl"), &big),
+            (&format!("{year}-12-33.jsonl"), &big),
+            (&format!("{year}-12-34.jsonl"), b"x"),
+            ("key", b"k"),
+            ("notes.jsonl", b"x"),
+        ] {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let mut s = store(&t);
+        s.add(&e).unwrap();
+        let left: Vec<String> = days(&dir).into_iter().map(|(n, _)| n).collect();
+        let today = format!("{}.jsonl", &e.ts[..10]);
+        assert_eq!(
+            left,
+            [
+                today.clone(),
+                format!("{year}-12-33.jsonl"),
+                format!("{year}-12-34.jsonl")
+            ]
+        );
+        assert!(dir.join("key").exists() && dir.join("notes.jsonl").exists());
+
+        let full = vec![b'\n'; usize::try_from(DAY_MAX).unwrap()];
+        fs::write(dir.join(&today), &full).unwrap();
+        s.add(&e).unwrap();
+        assert_eq!(fs::metadata(dir.join(&today)).unwrap().len(), DAY_MAX);
+    }
+
+    /// 쓸 수 없어도 본작업은 모른다 — 다시 쓸 수 있게 되면 그 이벤트부터 쌓인다.
+    #[test]
+    fn a_failure_loses_only_what_came_then() {
+        let t = tmp("fail");
+        let dir = t.0.join("evidence");
+        fs::write(&dir, "폴더가 아니다").unwrap();
+        let mut put = sink(dir.clone(), None);
+        put(&event(&now()));
+        fs::remove_file(&dir).unwrap();
+        put(&event(&now()));
+        let all = days(&dir);
+        assert_eq!(all.len(), 1);
+        let text = fs::read_to_string(dir.join(&all[0].0)).unwrap();
+        assert_eq!(text.lines().count(), 1);
+    }
+}

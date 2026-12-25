@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use omk_bridge_core::core::BridgeCore;
+use omk_bridge_core::exec::REJECTED;
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
 use serde_json::{Map, Value, json};
 
@@ -23,11 +24,71 @@ pub(crate) const RESULT_MAX_BYTES: usize = 64 * 1024;
 /// 코어가 일괄 승인을 묶는 작업 번호 — 이 프로세스의 세션 하나뿐이다.
 const SESSION: &str = "local-agent";
 
+/// 실패의 갈래 — 글에는 경로와 명령 출력이 섞이므로, 글을 실을 수 없는 곳(증거)은 이것만 본다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// 허용받지 못했다. 물을 수 없어 거절한 것도 같다.
+    Denied,
+    TimedOut,
+    /// 없는 도구, 틀린 인자, 잘린 호출 — 실행하지 않았다.
+    BadCall,
+    /// 명령이 0 이 아닌 코드로 끝났다.
+    Exit(i32),
+    NoFile,
+    /// `edit` 의 `old` 가 파일에 없다.
+    EditNoMatch,
+    /// `edit` 의 `old` 가 여러 곳에 있다.
+    EditAmbiguous,
+    Other,
+}
+
+/// 도구 안에서 오가는 실패 — 갈래를 적지 않은 글은 [`Cause::Other`] 다.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    pub(crate) cause: Cause,
+    pub(crate) text: String,
+}
+
+impl Failed {
+    pub(crate) fn new(cause: Cause, text: impl Into<String>) -> Failed {
+        Failed {
+            cause,
+            text: text.into(),
+        }
+    }
+
+    /// 코어가 돌려준 실패 — 갈래는 코어의 문구로만 알 수 있다.
+    fn from_core(text: String) -> Failed {
+        let cause = if text == REJECTED {
+            Cause::Denied
+        } else if text.starts_with("ENOENT") {
+            Cause::NoFile
+        } else {
+            Cause::Other
+        };
+        Failed { cause, text }
+    }
+}
+
+impl From<String> for Failed {
+    fn from(text: String) -> Failed {
+        Failed::new(Cause::Other, text)
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(text: &str) -> Failed {
+        Failed::new(Cause::Other, text)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResult {
     pub ok: bool,
     /// 모델에 돌려줄 글(실패면 까닭).
     pub text: String,
+    /// 실패의 갈래 — 성공이면 `None`.
+    pub cause: Option<Cause>,
 }
 
 impl ToolResult {
@@ -35,13 +96,15 @@ impl ToolResult {
         ToolResult {
             ok: true,
             text: cut(text),
+            cause: None,
         }
     }
 
-    pub(crate) fn failed(text: impl Into<String>) -> ToolResult {
+    pub(crate) fn failed(cause: Cause, text: impl Into<String>) -> ToolResult {
         ToolResult {
             ok: false,
             text: text.into(),
+            cause: Some(cause),
         }
     }
 }
@@ -156,9 +219,15 @@ fn exec_result(r: &BridgeResult) -> ToolResult {
             ));
         }
     }
+    let cause = if r.timed_out == Some(true) {
+        Cause::TimedOut
+    } else {
+        Cause::Exit(code)
+    };
     ToolResult {
         ok: code == 0,
         text,
+        cause: (code != 0).then_some(cause),
     }
 }
 
@@ -219,20 +288,24 @@ impl Tools {
             Some(m) => m.call(name, arguments).await,
             None => match spec::parse(access, name, arguments) {
                 Ok((name, args)) => self.dispatch(name, &args).await,
-                Err(e) => Err(e),
+                Err(e) => Err(Failed::new(Cause::BadCall, e)),
             },
         };
-        let r = r.unwrap_or_else(ToolResult::failed);
+        let r = r.unwrap_or_else(|e| ToolResult::failed(e.cause, e.text));
         ToolResult {
             text: cut(r.text),
             ..r
         }
     }
 
-    async fn dispatch(&self, name: &str, args: &Map<String, Value>) -> Result<ToolResult, String> {
+    async fn dispatch(&self, name: &str, args: &Map<String, Value>) -> Result<ToolResult, Failed> {
+        let done = |text| ToolResult {
+            ok: true,
+            text,
+            cause: None,
+        };
         if [WRITE, EDIT, DELETE].contains(&name) {
-            let text = self.change(name, args).await?;
-            return Ok(ToolResult { ok: true, text });
+            return self.change(name, args).await.map(done);
         }
         let path = args.get("path").and_then(Value::as_str).map(str::to_owned);
         let req = match name {
@@ -243,7 +316,8 @@ impl Tools {
                 if name == READ {
                     json!({"kind": "read", "path": spot.rel})
                 } else if spot.len.is_none() {
-                    return Err(format!("파일이 없습니다: {}", spot.rel));
+                    let text = format!("파일이 없습니다: {}", spot.rel);
+                    return Err(Failed::new(Cause::NoFile, text));
                 } else {
                     json!({"kind": "lsp_diagnostics", "paths": [spot.rel], "taskId": SESSION})
                 }
@@ -261,9 +335,9 @@ impl Tools {
                 req.insert("kind".to_owned(), kind.into());
                 Value::Object(req)
             }
-            _ => return Err("쓸 수 없는 도구입니다".to_owned()),
+            _ => return Err("쓸 수 없는 도구입니다".into()),
         };
-        let r = self.send(&req).await?;
+        let r = self.send(&req).await.map_err(Failed::from_core)?;
         if name == EXEC {
             return Ok(exec_result(&r));
         }
@@ -281,7 +355,7 @@ impl Tools {
         } else {
             window(&r.content.unwrap_or_default(), args)?
         };
-        Ok(ToolResult { ok: true, text })
+        Ok(done(text))
     }
 
     /// 폴더 하나의 이름(하위 폴더는 `/` 로 끝난다) — 모델이 아니라 사용자의 입력 자동완성에 쓴다. `list` 와 같은 길로 읽고, 도구가 거절할

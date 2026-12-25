@@ -12,7 +12,7 @@ use tokio::time::advance;
 use support::fake::{ConnectMode, ServerOpts, record_into};
 use support::scenario::{HELLO, env, options, run, settle};
 #[cfg(unix)]
-use support::scenario::{feed_fifo, mkfifo};
+use support::scenario::{hold_fifo, mkfifo};
 
 // ── Rust 추가 시나리오
 
@@ -100,7 +100,7 @@ fn result_goes_to_current_socket_after_reconnect() {
             json!({"type": "bridge_exec", "kind": "read", "path": "slow", "reqId": "r-slow"})
                 .to_string(),
         );
-        settle().await;
+        let held = hold_fifo(fifo).await;
         e.server.drop_all();
         // 막힌 읽기가 도는 동안 tokio 는 시간을 저절로 밀지 않는다 — 재연결 대기·hello 지연을 직접 민다.
         rec.until("끊김", |r| r.has_code("reconnecting")).await;
@@ -114,7 +114,7 @@ fn result_goes_to_current_socket_after_reconnect() {
             .state
             .until("2번째 hello", |s| s.hellos_on(1) == 1)
             .await;
-        feed_fifo(fifo).join().unwrap();
+        held.feed();
         e.server
             .state
             .until("결과", |s| s.count("bridge_result") == 1)
@@ -151,10 +151,10 @@ fn result_dropped_when_no_open_socket() {
             json!({"type": "bridge_exec", "kind": "read", "path": "slow", "reqId": "r-slow"})
                 .to_string(),
         );
-        settle().await;
+        let held = hold_fifo(fifo).await;
         e.server.drop_all();
         rec.until("미연결", |r| r.has_code("idle")).await;
-        feed_fifo(fifo).join().unwrap();
+        held.feed();
         for _ in 0..20 {
             settle().await;
             tokio::time::sleep(Duration::from_millis(1)).await;

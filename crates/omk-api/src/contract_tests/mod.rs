@@ -1,7 +1,7 @@
 //! OpenAPI 계약 대조(D-208) — 네트워크·SDK 생성 없이 저장소의 `contracts/openapi.v1.json`(openmake_llm 사본) 을 읽는다.
 //!
-//! - 문서화된 operation(현재 작업 생성 POST 하나)은 사용하는 요청·응답 필드의 type/enum/required/pattern 을 대조하고,
-//!   실제 Idempotency-Key 를 schema pattern(regress)으로 검사한다.
+//! - 문서화된 operation(작업 생성, RSI 의 둘)은 사용하는 요청·응답 필드의 type/enum/required 를 대조한다. 보내는 query·body 의 값은 pattern 과
+//!   상한까지 본다(`strict`). 실제 Idempotency-Key 도 schema pattern(regress)으로 검사한다.
 //! - 미문서 operation·필드는 `tests/contracts/exceptions-*.json` 의 정확한 예외(사유·서버 근거·소비 PR·U-10)로만 통과한다.
 //!   문서가 새로 생긴 예외는 실패시켜 대조 대상으로 승격한다.
 //! - DTO 직렬화 키 집합 = 문서 대조 ∪ 예외(교집합 없음), 실제 요청 query/body 키 = manifest.
@@ -14,10 +14,12 @@ use crate::client::{API_KEY_HEADER, IDEMPOTENCY_HEADER};
 use crate::decode::decode;
 use crate::endpoints::{Operation, Prepared};
 use crate::http::RawResponse;
+use crate::rsi;
 use crate::types::*;
 
 mod samples;
 mod schema;
+mod strict;
 
 use schema::{
     field_list, find_op, key_paths, method_name, norm, remove_at, resolve, strs, type_ok, value_at,
@@ -89,6 +91,9 @@ fn decodes(op: Operation, body: &Value) -> bool {
         Unshare => decode::<Unshared>(&res).is_ok(),
         BridgeStatus => decode::<crate::types::BridgeStatus>(&res).is_ok(),
         ListFolders => decode::<FolderList>(&res).is_ok(),
+        SendEvidence => decode::<rsi::EvidenceReceipt>(&res).is_ok(),
+        // 읽지 못한 항목은 오류 없이 빠진다.
+        GetGuidance => rsi::read_guidance(&res).is_ok_and(|g| g.items.len() == 1),
     }
 }
 
@@ -123,12 +128,34 @@ fn check_op_identity(op: Operation, e: &Value) -> R<()> {
     Ok(())
 }
 
-/// 문서화된 operation 하나를 대조한다.
+/// 문서의 parameter 하나 — header 이름은 대소문자를 가리지 않는다.
+fn find_param<'a>(
+    api: &'a Value,
+    params: &'a [Value],
+    at: &str,
+    name: &str,
+) -> R<Option<&'a Value>> {
+    for p in params {
+        let p = resolve(api, p)?;
+        let named = |n: &str| n == name || (at == "header" && n.eq_ignore_ascii_case(name));
+        if p.get("in") == Some(&json!(at)) && p["name"].as_str().is_some_and(named) {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+fn matches(pattern: &str, text: &str) -> bool {
+    regress::Regex::new(pattern).is_ok_and(|re| re.find(text).is_some())
+}
+
+/// 문서화된 operation 하나를 대조한다. `except` 는 문서에 없어도 되는 요청 body 의 필드.
 fn check_documented(
     api: &Value,
     op: Operation,
     e: &Value,
     reqs: &[&Prepared],
+    except: &[String],
     exp: &mut Expected,
 ) -> R<()> {
     check_op_identity(op, e)?;
@@ -142,19 +169,8 @@ fn check_documented(
         .cloned()
         .unwrap_or_default();
     for name in strs(e, "headers") {
-        let mut found = None;
-        for prm in &params {
-            let prm = resolve(api, prm)?;
-            if prm.get("in") == Some(&json!("header"))
-                && prm
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&name))
-            {
-                found = Some(prm);
-            }
-        }
-        let prm = found.ok_or(format!("{op:?}: header {name} 문서 없음"))?;
+        let prm = find_param(api, &params, "header", &name)?
+            .ok_or(format!("{op:?}: header {name} 문서 없음"))?;
         if name.eq_ignore_ascii_case(IDEMPOTENCY_HEADER) {
             let pat = prm
                 .pointer("/schema/pattern")
@@ -183,6 +199,39 @@ fn check_documented(
             "{op:?}: 보내는 Idempotency-Key 가 manifest 에 없다"
         ));
     }
+    let strict = strict::Strict {
+        api,
+        matches,
+        except,
+    };
+    // query.
+    let query = field_list(e, "query")?;
+    for (name, req) in &query {
+        let prm = find_param(api, &params, "query", name)?
+            .ok_or(format!("{op:?}: query {name} 문서 없음"))?;
+        for r in reqs {
+            match r.query.iter().find(|(k, _)| k == name) {
+                Some((_, v)) => strict.check(&prm["schema"], &json!(v), name)?,
+                None if *req => return Err(format!("{op:?} query {name}: 필수인데 보내지 않는다")),
+                None => {}
+            }
+        }
+    }
+    for p in &params {
+        let p = resolve(api, p)?;
+        let sent = |(n, r): &(String, bool)| *r && p["name"] == json!(n);
+        if p["in"] == json!("query") && p["required"] == json!(true) && !query.iter().any(sent) {
+            return Err(format!(
+                "{op:?}: 문서 필수 query {} 를 항상 보내지 않는다",
+                p["name"]
+            ));
+        }
+    }
+    insert_disjoint(
+        &mut exp.query,
+        query.into_iter().map(|f| f.0).collect(),
+        "query",
+    )?;
     // 요청 body.
     let req_fields = field_list(e, "request")?;
     if !req_fields.is_empty() {
@@ -190,6 +239,11 @@ fn check_documented(
             .pointer("/requestBody/content/application~1json/schema")
             .ok_or(format!("{op:?}: requestBody schema 없음"))?;
         let schema = resolve(api, schema)?;
+        for body in reqs.iter().filter_map(|r| r.body.as_ref()) {
+            strict
+                .check(schema, body, "")
+                .map_err(|w| format!("{op:?} 요청 {w}"))?;
+        }
         for (path, req) in &req_fields {
             let (s, _) =
                 walk(api, schema, path)?.ok_or(format!("{op:?} 요청 {path}: 문서 없음"))?;
@@ -377,20 +431,24 @@ pub(crate) fn check_all(api: &Value, fields: &Value, exc: &Value) -> R<()> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut documented_entry: BTreeMap<String, Value> = BTreeMap::new();
-    for e in &documented {
-        let op = op_by_name(e.get("operation").and_then(Value::as_str).unwrap_or(""))?;
-        let reqs: Vec<&Prepared> = all_reqs.iter().filter(|r| r.op == op).collect();
-        let exp = by_op.entry(format!("{op:?}")).or_default();
-        check_documented(api, op, e, &reqs, exp)?;
-        *membership.entry(format!("{op:?}")).or_default() += 1;
-        documented_entry.insert(format!("{op:?}"), e.clone());
-    }
     let exceptions = exc
         .get("exceptions")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut documented_entry: BTreeMap<String, Value> = BTreeMap::new();
+    for e in &documented {
+        let op = op_by_name(e.get("operation").and_then(Value::as_str).unwrap_or(""))?;
+        let reqs: Vec<&Prepared> = all_reqs.iter().filter(|r| r.op == op).collect();
+        let exp = by_op.entry(format!("{op:?}")).or_default();
+        let of_op = exceptions
+            .iter()
+            .filter(|x| x["operation"] == e["operation"]);
+        let except: Vec<String> = of_op.flat_map(|x| strs(x, "body")).collect();
+        check_documented(api, op, e, &reqs, &except, exp)?;
+        *membership.entry(format!("{op:?}")).or_default() += 1;
+        documented_entry.insert(format!("{op:?}"), e.clone());
+    }
     for e in &exceptions {
         check_exception_meta(e)?;
         let op = op_by_name(e.get("operation").and_then(Value::as_str).unwrap_or(""))?;

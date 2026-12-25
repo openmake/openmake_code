@@ -1,7 +1,10 @@
-//! 사용자가 설정한 상주 프로그램(로컬 에이전트의 MCP 서버)을 가두는 샌드박스(macOS) — 규칙은 exec 프로파일과 같고 두 가지가 다르다.
+//! 사용자가 설정한 상주 프로그램(로컬 에이전트의 MCP 서버)을 가두는 샌드박스 — macOS 는 `sandbox-exec`, Linux 는 bwrap 이 돌 때만. 규칙은 exec 와
+//! 같고 두 가지가 다르다.
 //!
 //! - 연결 폴더의 전용 캐시 대신 서버마다 전용 폴더(`~/.openmake/mcp/<이름>`)를 준다. 갖추는 것과 환경변수는 전용 캐시와 같다(`exec_cache`).
 //! - 설정의 `allow_paths` 를 읽기·쓰기로 더 연다. 자격 파일은 그래도 막는다.
+//!
+//! Linux 에서 더 다른 것은 `linux_sandbox::server_args` 에 적었다.
 //!
 //! 전용 폴더와 `allow_paths` 는 푼 경로가 적힌 글자와 같을 때만 연다. 프로파일은 실제 경로로 판정하므로, 갇힌 서버가 그 자리를 다른 곳을
 //! 가리키는 링크로 바꿔도 링크 너머는 열리지 않는다 — 다음에 띄울 때도 링크를 풀어 열지 않고 거절한다.
@@ -10,7 +13,9 @@ use std::fs::DirBuilder;
 
 use crate::constants::SANDBOX_BIN;
 use crate::git_trust::{GitPaths, detect_git_top, protected_git_dirs};
-// macOS(`sandbox-exec`) 전용이라 빌드 OS 와 상관없이 POSIX 경로다.
+#[cfg(unix)]
+use crate::linux_sandbox::{self, LinuxSandboxSpec};
+// 샌드박스가 있는 OS(macOS·Linux)에서만 쓰므로 빌드 OS 와 상관없이 POSIX 경로다.
 use crate::node_path::posix as node_path;
 use crate::platform::Platform;
 use crate::realpath;
@@ -32,12 +37,16 @@ pub struct ServerSandbox {
     home: String,
     /// `~/.openmake`.
     base: String,
+    /// Linux 에서 이 PC 에서 도는 bwrap — 없으면 macOS 의 `sandbox-exec` 다.
+    #[cfg(unix)]
+    bwrap: Option<String>,
 }
 
-/// 서버 하나를 띄우는 방법 — `wrapper` 뒤에 실행 파일의 절대 경로와 인자를 붙이고, `env` 를 바탕 환경에 더한다.
+/// 서버 하나를 띄우는 방법 — `bin` 에 `args`, 서버 실행 파일의 절대 경로와 그 인자를 차례로 주고, `env` 를 바탕 환경에 더한다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confined {
-    pub wrapper: [String; 3],
+    pub bin: String,
+    pub args: Vec<String>,
     pub env: Vec<(String, String)>,
 }
 
@@ -74,7 +83,8 @@ fn make_dir(p: &str) -> Result<(), String> {
 }
 
 impl ServerSandbox {
-    /// `base` 는 `~/.openmake`(전용 폴더를 둘 자리, 이미 있어야 한다).
+    /// `base` 는 `~/.openmake`(전용 폴더를 둘 자리, 이미 있어야 한다). Linux 에서 bwrap 이 없거나 돌지 않거나 사용자가 껐으면 `None` —
+    /// 가둘 수단이 없는 PC 다. 다른 OS 는 부르는 쪽이 먼저 가른다.
     pub async fn detect(
         root: &str,
         env: &[(String, String)],
@@ -82,13 +92,19 @@ impl ServerSandbox {
         home: &str,
         base: &str,
         fs_timeout_ms: u64,
-    ) -> Result<ServerSandbox, String> {
+    ) -> Result<Option<ServerSandbox>, String> {
+        let linux = platform == Platform::Linux;
+        #[cfg(unix)]
+        if linux && !crate::sandbox::linux_sandbox_requested(platform, env) {
+            return Ok(None);
+        }
         let gate = FsGate::new(fs_timeout_ms);
-        let (git, top) = detect_git_top(root, env, platform, true, &gate)
+        // 탐지 git 을 `sandbox-exec` 로 감싸는 것은 macOS 뿐이다.
+        let (git, top) = detect_git_top(root, env, platform, !linux, &gate)
             .await
             .map_or((None, None), |(g, t)| (Some(g), t));
         let (root, home, base) = (root.to_owned(), home.to_owned(), base.to_owned());
-        gate.run("샌드박스 준비", move || {
+        let build = move || {
             let real = |p: &str| {
                 realpath::native(p).map_err(|e| format!("{p} 를 풀지 못했습니다({})", e.kind()))
             };
@@ -99,9 +115,46 @@ impl ServerSandbox {
                 home: real(&home)?,
                 base: real(&base)?,
                 root,
+                #[cfg(unix)]
+                bwrap: None,
             })
-        })
-        .await
+        };
+        let found = gate.run("샌드박스 준비", build).await?;
+        #[cfg(unix)]
+        if linux {
+            return found.with_bwrap().await;
+        }
+        Ok(Some(found))
+    }
+
+    /// bwrap 을 실제로 한 번 띄워 본다 — 서버마다 쓰는 인자 그대로, 전용 폴더 자리에는 그 위 폴더를 둔다.
+    ///
+    /// 그 폴더를 못 만들어도 띄워 본다: 가둘 때만 쓰는 폴더라, bwrap 이 돌지 않는 PC 에서는 없어도 된다(`None`). 돌면 가두지 않은 채 띄우지 않고
+    /// 못 만든 까닭으로 거절한다. 이때 전용 폴더 자리에는 어차피 붙이는 연결 폴더를 둔다 — 도는 bwrap 을 돌지 않는다고 볼 까닭이 늘지 않는다.
+    #[cfg(unix)]
+    async fn with_bwrap(mut self) -> Result<Option<ServerSandbox>, String> {
+        let servers = node_path::join(&[&self.base, DATA_DIR]);
+        let made = make_dir(&servers);
+        let data = if made.is_ok() {
+            servers
+        } else {
+            self.root.clone()
+        };
+        self.bwrap = linux_sandbox::find_for_servers(&self.linux_spec(data)).await;
+        if self.bwrap.is_none() {
+            return Ok(None);
+        }
+        made.map(|()| Some(self))
+    }
+
+    #[cfg(unix)]
+    fn linux_spec(&self, data: String) -> LinuxSandboxSpec {
+        LinuxSandboxSpec {
+            root: self.root.clone(),
+            protect: self.protect.clone(),
+            home: self.home.clone(),
+            cache: data,
+        }
     }
 
     /// 서버의 전용 폴더.
@@ -144,17 +197,45 @@ impl ServerSandbox {
         Ok(p.to_owned())
     }
 
-    /// 전용 폴더를 만들고 프로파일을 짠다. 오류에는 `allow_paths` 의 경로가 들어간다.
-    pub fn confine(&self, server: &str, allow_paths: &[String]) -> Result<Confined, String> {
+    /// 전용 폴더를 만들고 감쌀 것을 짠다. `cwd` 는 서버의 현재 폴더(절대 경로). 오류에는 `allow_paths` 의 경로가 들어간다.
+    pub fn confine(
+        &self,
+        server: &str,
+        allow_paths: &[String],
+        cwd: &str,
+    ) -> Result<Confined, String> {
         let data = self.data_dir(server);
         make_dir(&node_path::dirname(&data))?;
         make_dir(&data)?;
         #[cfg(unix)]
         crate::exec_cache::ready(&self.home, &data)?;
-        let mut open = vec![data.clone()];
-        for p in allow_paths {
-            open.push(self.check_allowed(p)?);
+        let allowed = allow_paths
+            .iter()
+            .map(|p| self.check_allowed(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (bin, args) = self.wrapper(&data, allowed, cwd);
+        Ok(Confined {
+            bin,
+            args,
+            env: crate::exec_cache::env(&data)
+                .into_iter()
+                .chain(TOOL_DIRS.map(|(k, v)| (k.to_owned(), format!("{data}/{v}"))))
+                .collect(),
+        })
+    }
+
+    fn wrapper(&self, data: &str, allowed: Vec<String>, cwd: &str) -> (String, Vec<String>) {
+        #[cfg(unix)]
+        if let Some(bwrap) = &self.bwrap {
+            let spec = self.linux_spec(data.to_owned());
+            return (
+                bwrap.clone(),
+                linux_sandbox::server_args(&spec, &allowed, cwd),
+            );
         }
+        let _ = cwd;
+        let mut open = vec![data.to_owned()];
+        open.extend(allowed);
         let profile = build_server_profile(
             &self.root,
             self.git.as_ref(),
@@ -163,13 +244,7 @@ impl ServerSandbox {
             self.top.as_deref(),
             &open,
         );
-        Ok(Confined {
-            wrapper: [SANDBOX_BIN.to_owned(), "-p".to_owned(), profile],
-            env: crate::exec_cache::env(&data)
-                .into_iter()
-                .chain(TOOL_DIRS.map(|(k, v)| (k.to_owned(), format!("{data}/{v}"))))
-                .collect(),
-        })
+        (SANDBOX_BIN.to_owned(), vec!["-p".to_owned(), profile])
     }
 }
 
@@ -205,6 +280,8 @@ mod tests {
                 top: None,
                 home: self.at("home"),
                 base: self.at("home/.openmake"),
+                #[cfg(unix)]
+                bwrap: None,
             }
         }
     }
@@ -219,7 +296,7 @@ mod tests {
     fn allowed_paths_are_real_folders_short_of_home() {
         let l = Lab::new("allow");
         let s = l.sandbox();
-        let one = |p: &str| s.confine("a", &[p.to_owned()]).map(|_| ());
+        let one = |p: &str| s.confine("a", &[p.to_owned()], "/").map(|_| ());
         assert_eq!(one(&l.at("home/Documents/")), Ok(()));
         std::os::unix::fs::symlink(l.at("home"), l.at("home/Documents/link")).unwrap();
         for (p, why) in [
@@ -240,12 +317,12 @@ mod tests {
     fn a_data_folder_that_became_a_link_is_refused() {
         let l = Lab::new("data");
         let s = l.sandbox();
-        let c = s.confine("a", &[]).unwrap();
+        let c = s.confine("a", &[], "/").unwrap();
         let data = s.data_dir("a");
         assert!(c.env.contains(&("TMPDIR".into(), format!("{data}/tmp/"))));
         assert!(fs::metadata(format!("{data}/tmp")).unwrap().is_dir());
         fs::rename(&data, l.at("work/moved")).unwrap();
         std::os::unix::fs::symlink(l.at("home"), &data).unwrap();
-        assert!(s.confine("a", &[]).unwrap_err().contains("링크"));
+        assert!(s.confine("a", &[], "/").unwrap_err().contains("링크"));
     }
 }

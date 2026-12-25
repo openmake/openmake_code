@@ -32,6 +32,7 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
 /// 실험 명령이라 도움말(`HELP` — Node 판과 같은 글)에는 싣지 않는다.
 pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
         openmake-code agent sessions [--delete <세션 id> | --delete-all] [--dir .]
+        openmake-code agent rsi [--dir .]
         (질문이 없으면 대화형 — 표준 입력이 터미널일 때만)";
 const SHOW_USAGE: &str = "사용법: openmake-code show <taskId> [--steps] [--diff]";
 const SHARE_USAGE: &str = "사용법: openmake-code share <taskId> [--link] [--no-steps] [--no-diff] [--no-artifacts] [--preview] [--republish] [--open] [--off] [--yes]";
@@ -72,6 +73,10 @@ pub(crate) enum Command {
         dir: String,
         what: SessionsCommand,
     },
+    /// 자기개선(RSI)의 상태.
+    AgentRsi {
+        dir: String,
+    },
     Help,
     /// 필수 인자가 빠졌다 — 사용법을 stderr 로 내고 1.
     Usage(&'static str),
@@ -110,6 +115,14 @@ fn parse_sessions(argv: &[String]) -> Command {
 fn parse_agent(argv: &[String]) -> Command {
     if argv.first().is_some_and(|a| a == "sessions") {
         return parse_sessions(&argv[1..]);
+    }
+    // 뒤에 다른 말이 붙으면 질문이다.
+    match argv {
+        [a] if a == "rsi" => return Command::AgentRsi { dir: ".".into() },
+        [a, d, dir] if a == "rsi" && d == "--dir" => {
+            return Command::AgentRsi { dir: dir.clone() };
+        }
+        _ => {}
     }
     // 질문으로 여겨 모델에 보내지 않는다.
     if argv.first().is_some_and(|a| a == "--help" || a == "-h") {
@@ -363,6 +376,11 @@ mod tests {
 
     #[test]
     fn agent_sessions_is_a_command() {
+        let rsi = |dir: &str| Command::AgentRsi { dir: dir.into() };
+        assert_eq!(p(&["agent", "rsi"]), rsi("."));
+        assert_eq!(p(&["agent", "rsi", "--dir", "a"]), rsi("a"));
+        let q = p(&["agent", "rsi", "가", "뭐야"]);
+        assert!(matches!(q, Command::Agent { question: Some(q), .. } if q == "rsi 가 뭐야"));
         let want = |dir: &str, what| Command::AgentSessions {
             dir: dir.into(),
             what,

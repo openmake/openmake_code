@@ -3,8 +3,8 @@
 # ==============================================================
 # 손 실행(workflow_dispatch)은 같은 파일을 만들어 실행 결과(release-files)로만 남긴다 — 릴리스를 만들지 않는다.
 # PR·브랜치 push 에서는 돌지 않는다. 사용자에게 가는 업데이트는 여기서 나가지 않는다 — 서버 게시는 README "릴리스와 게시".
-# 서명: macOS 는 ad-hoc, Windows 는 없음. 무결성은 sha256 으로 본다. secret OMK_UPDATE_SIGNING_KEY 가 있으면 업데이트 서명
-# (SIGNATURES.json)을 더한다 — README "업데이트 서명".
+# 서명: macOS 는 ad-hoc, Windows 는 없음. 무결성은 sha256 으로 본다. 업데이트 서명(SIGNATURES.json)은 secret
+# OMK_UPDATE_SIGNING_KEY 로 만든다 — README "업데이트 서명".
 # 파일 이름·검사는 tools/release.mjs 가 정한다(시험은 tools/release.test.mjs).
 # ==============================================================
 
@@ -219,7 +219,7 @@ jobs:
         run: |
           node tools/release.mjs sums out
           (cd out && sha256sum --check SHA256SUMS && ls -l)
-      # 개인 키는 이 단계의 환경에만 준다. secret 이 없으면 건너뛰고 그 사실을 남긴다.
+      # 개인 키는 이 단계의 환경에만 준다. secret 이 없거나 앱에 묻은 공개 키의 짝이 아니면 멈춘다 — 그대로 나가면 앱이 거절한다.
       - name: SIGNATURES.json
         env:
           OMK_UPDATE_SIGNING_KEY: ${{ secrets.OMK_UPDATE_SIGNING_KEY }}

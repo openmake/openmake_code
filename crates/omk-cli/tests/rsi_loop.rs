@@ -1,0 +1,405 @@
+//! RSI 의 줄기 전체를 한 PC 와 한 서버로 잇는다 — 지침을 받아 싣고, 실패를 기록하고, 다음 실행에서 올리고, 서버의 답마다 다르게 군다. 서버는
+//! 계약대로 답하고 요청을 계약에 대 본다. 조각마다의 시험은 `rsi.rs` 와 `src/*_tests.rs` 에 있다. 여기서는 끊긴 곳을 찾는다.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::{Value, json};
+use support::agent::{asks, says};
+use support::rsi::{
+    Contract, Fake, Reply, Wait, arrived, configure, lines, recorded, unix_now, upload_dir, written,
+};
+use support::{Pc, Run};
+
+const NOTES: &str = "# Notes from the server";
+/// 한 시간을 넘긴다 — 가진 지침은 서버에 다시 확인해야 쓴다. 서버가 느려도 옛 지침이 섞이지 않아 차례가 같다.
+const LATER: i64 = 4000;
+const DAY: i64 = 24 * 60 * 60;
+
+fn note(id: u32, text: &str) -> Value {
+    json!({"id": id.to_string(), "kind": "prompt", "scope": {"type": "agent", "id": "build"},
+        "text": text, "expires_at": "2999-01-01T00:00:00.000Z", "stage": "active"})
+}
+
+fn read(p: &Path) -> Value {
+    let text = std::fs::read_to_string(p).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+struct World {
+    fake: Fake,
+    pc: Pc,
+}
+
+impl World {
+    fn new() -> World {
+        let fake = Fake::new();
+        let pc = Pc::logged_in(&fake.url);
+        let on = json!({"record_evidence": true, "upload_evidence": true, "inject_guidance": true});
+        configure(&pc, &json!({"rsi": on}));
+        std::fs::write(pc.work.join("a.txt"), "글").unwrap();
+        fake.set(|s| s.contract = Some(Contract::new()));
+        World { fake, pc }
+    }
+
+    fn guidance_file(&self) -> std::path::PathBuf {
+        self.pc.home.join(".openmake/guidance.json")
+    }
+
+    /// 기다리지 않고 시간을 보낸다 — 적어 둔 때를 모두 `secs` 초 앞으로 옮긴다.
+    fn pass(&self, secs: i64) {
+        let state = upload_dir(&self.pc.home).map(|d| d.join("state.json"));
+        for p in [Some(self.guidance_file()), state].into_iter().flatten() {
+            let mut v = read(&p);
+            for at in ["/synced_at", "/sent_at", "/rest_until", "/wait/next_at"] {
+                if let Some(t) = v.pointer_mut(at).filter(|t| t.as_i64() > Some(0)) {
+                    *t = (t.as_i64().unwrap() - secs).into();
+                }
+            }
+            if !v.is_null() {
+                std::fs::write(&p, v.to_string()).unwrap();
+            }
+        }
+    }
+
+    /// 기다리는 이벤트들이 난 때를 차례로 `secs` 초 전으로 옮긴다.
+    fn age(&self, secs: &[i64]) {
+        let all = self.waiting();
+        assert_eq!(all.len(), secs.len());
+        let mut text = String::new();
+        for (mut e, back) in all.into_iter().zip(secs) {
+            let at = time::OffsetDateTime::from_unix_timestamp(unix_now() - back).unwrap();
+            let (date, (h, m, s)) = (at.date(), at.to_hms());
+            e["ts"] = format!("{date}T{h:02}:{m:02}:{s:02}Z").into();
+            text += &format!("{e}\n");
+        }
+        let queue = upload_dir(&self.pc.home).unwrap().join("queue.jsonl");
+        std::fs::write(queue, text).unwrap();
+    }
+
+    /// 질문 하나를 돌린다. 모델은 지침을 확인하고 올리기가 `sent` 까지 간 뒤에 답한다 — 이 PC 가 답을 다 적은 뒤라 차례가 늘 같다. 올리는
+    /// 폴더는 첫 이벤트가 날 때 생긴다.
+    fn ask(&self, model: Vec<Reply>, sent: fn(&Path) -> bool) -> Run {
+        let (home, guidance) = (self.pc.home.clone(), self.guidance_file());
+        // 한 번 참이면 끝까지 참이다 — 그 뒤에 난 이벤트가 대기열을 다시 채운다.
+        let passed = AtomicBool::new(false);
+        let done: Wait = Arc::new(move || {
+            let synced = read(&guidance)["synced_at"].as_i64();
+            let now = passed.load(Ordering::SeqCst)
+                || synced.is_some_and(|t| unix_now() - t < 60)
+                    && sent(&upload_dir(&home).unwrap_or_default());
+            passed.store(now, Ordering::SeqCst);
+            now
+        });
+        self.fake.set(|s| {
+            s.model = model.into();
+            s.wait = Some(done);
+        });
+        let r = self.pc.run(&["agent", "SECRET-QUESTION"]);
+        assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+        r
+    }
+
+    /// 마지막 모델 호출의 시스템 프롬프트.
+    fn prompt(&self) -> String {
+        self.fake.prompts().pop().unwrap()
+    }
+
+    fn waiting(&self) -> Vec<Value> {
+        lines(&upload_dir(&self.pc.home).unwrap().join("queue.jsonl"))
+    }
+
+    fn server<T>(&self, f: impl FnOnce(&mut Contract) -> T) -> T {
+        self.fake.contract(f)
+    }
+
+    fn status(&self) -> String {
+        self.pc.run(&["agent", "rsi"]).out
+    }
+}
+
+/// 보낼 것이 없거나 다 보냈다.
+fn emptied(d: &Path) -> bool {
+    std::fs::read_to_string(d.join("queue.jsonl")).is_ok_and(|t| t.is_empty())
+}
+
+fn failed_once(d: &Path) -> bool {
+    read(&d.join("state.json"))["wait"]["fails"] == 1
+}
+
+fn any(_: &Path) -> bool {
+    true
+}
+
+/// 첫 호출은 지침보다 먼저 나갔을 수 있어 두 번 부르게 한다 — 볼 것은 마지막 호출이다.
+fn answer() -> Vec<Reply> {
+    vec![asks("read", json!({"path": "a.txt"})), says("답")]
+}
+
+/// 지침이 들어간 뒤에 실패한다.
+fn failure() -> Vec<Reply> {
+    vec![
+        asks("read", json!({"path": "a.txt"})),
+        asks("read", json!({"path": "SECRET-FILE.rs"})),
+        says("답"),
+    ]
+}
+
+#[test]
+fn from_the_notes_to_a_failure_and_back_to_the_server() {
+    let w = World::new();
+    // 하나는 너무 길고, 여덟을 넘는 둘은 자리가 없다.
+    w.server(|c| {
+        c.items = (1..=11).map(|n| note(n, &format!("NOTE-{n}."))).collect();
+        c.items[0]["text"] = "NOTE-LONG ".repeat(200).into();
+    });
+    let fits: Vec<String> = (2..=9).map(|n: u32| n.to_string()).collect();
+
+    // ── 지침을 받아 싣고, 실패를 그 지침과 함께 적는다. 아직 보낼 것은 없다.
+    let r = w.ask(failure(), any);
+    assert!(r.err.contains("서버가 준 지침 8개"), "{}", r.err);
+    let prompt = w.prompt();
+    let (_, notes) = prompt.split_once(NOTES).unwrap();
+    let shown = |n: u32| notes.contains(&format!("\n- NOTE-{n}."));
+    assert!((2..=9).all(shown) && !shown(10) && !shown(11) && !notes.contains("NOTE-LONG"));
+    let first = recorded(&w.pc);
+    let what: Vec<_> = first.iter().map(|e| &e["signal_type"]).collect();
+    assert_eq!(what, ["tool_error", "task_outcome"]);
+    let r1 = w.server(|c| c.revision());
+    for e in &first {
+        let d = &e["detail"];
+        assert_eq!(d["guidance_ids"], json!(fits));
+        assert_eq!(d["guidance_dropped_ids"], json!(["1", "10", "11"]));
+        assert_eq!(d["guidance_revision"], r1);
+    }
+    assert_eq!(w.waiting(), first);
+    assert!(w.server(|c| c.took.is_empty()));
+
+    // ── 다음 실행이 그것을 올린다. 지침은 그대로라 304 이고, 계속 실린다.
+    w.pass(LATER);
+    w.ask(answer(), emptied);
+    w.server(|c| {
+        assert_eq!(
+            (&c.guided[..], &c.took[..]),
+            // 받는 서버인지 모르는 처음에는 하나로 먼저 묻는다.
+            (&[200, 304][..], &[(1, 0), (1, 0)][..])
+        );
+        arrived(&c.ledger, &first);
+    });
+    assert_eq!(w.prompt(), prompt);
+    let second = recorded(&w.pc).split_off(2);
+    assert_eq!(second[0]["detail"]["guidance_revision"], r1);
+
+    // ── 서버가 저장한 뒤 답이 오지 않으면 같은 것을 다시 보낸다 — 서버에는 한 번만 남는다.
+    w.server(|c| c.hangs_up = true);
+    w.ask(failure(), failed_once);
+    w.pass(LATER);
+    w.ask(failure(), emptied);
+    let all = recorded(&w.pc);
+    assert_eq!(all.len(), 7);
+    w.server(|c| {
+        assert_eq!(c.took[2..], [(3, 0)]);
+        arrived(&c.ledger, &all[..5]);
+    });
+
+    // ── 버렸다는 것도 끝난 것이다 — 다시 보내지 않는다. 그 사이 지침이 바뀌었다: 하나는 멈춰 목록에서 빠졌고 하나는 새것이다.
+    w.server(|c| {
+        c.drops = 1;
+        c.items = vec![note(3, "NOTE-3."), note(12, "NOTE-12.")];
+    });
+    w.pass(LATER);
+    let r = w.ask(answer(), emptied);
+    assert!(r.err.contains("서버가 준 지침 2개"), "{}", r.err);
+    let notes = w.prompt();
+    assert!(notes.ends_with("\n- NOTE-3.\n- NOTE-12."), "{notes}");
+    w.server(|c| assert_eq!(c.took[3..], [(1, 1)]));
+    let last = recorded(&w.pc).pop().unwrap();
+    assert_eq!(last["detail"]["guidance_ids"], json!(["3", "12"]));
+    assert!(last["detail"].get("guidance_dropped_ids").is_none());
+    assert_eq!(
+        last["detail"]["guidance_revision"],
+        w.server(|c| c.revision())
+    );
+    assert_eq!(w.waiting(), [last]);
+
+    // ── 서버가 지침을 끄면 프롬프트와 이 PC 에서 사라진다. 증거는 지침 없이 계속 간다.
+    w.server(|c| c.kill_switch = true);
+    w.pass(LATER);
+    w.ask(answer(), emptied);
+    assert!(!w.prompt().contains(NOTES));
+    let kept = std::fs::read_to_string(w.guidance_file()).unwrap();
+    assert!(!kept.contains("NOTE"), "{kept}");
+    assert!(w.status().contains("서버가 지침을 껐습니다"));
+    w.server(|c| assert_eq!(c.took[4..], [(1, 0)]));
+    let last = recorded(&w.pc).pop().unwrap();
+    let detail = last["detail"].as_object().unwrap();
+    assert!(!detail.keys().any(|k| k.starts_with("guidance")), "{last}");
+    // 다시 켜면 돌아온다.
+    w.server(|c| c.kill_switch = false);
+    w.pass(LATER);
+    w.ask(answer(), emptied);
+    assert!(w.prompt().contains("NOTE-12."));
+    w.server(|c| assert_eq!(c.guided, [200, 304, 304, 200, 200, 200]));
+
+    // ── 서버가 이 사용자의 신호를 모으지 않는다(수집을 껐거나 고지를 확인하지 않았다) — 그 답을 들은 때부터 보내지도 쌓지도 않는다. 지침은 따로다.
+    let before = recorded(&w.pc).len();
+    let stored = w.server(|c| {
+        c.collecting = false;
+        c.ledger.len()
+    });
+    w.ask(failure(), emptied);
+    w.pass(LATER);
+    let r = w.ask(failure(), any);
+    assert!(
+        r.err
+            .contains("웹에서 고지를 확인하지 않았거나 수집을 껐습니다"),
+        "{}",
+        r.err
+    );
+    assert!(w.prompt().contains("NOTE-12."));
+    assert_eq!((recorded(&w.pc).len(), w.waiting().len()), (before, 0));
+    w.server(|c| assert_eq!((&c.took[6..], c.ledger.len()), (&[(0, 1)][..], stored)));
+    assert!(w.status().contains("쌓지 않는 중"));
+
+    // ── 하루가 지나면 다시 해 본다. 그 사이 사용자가 켰거나 고지를 확인했으면 이어진다.
+    w.server(|c| c.collecting = true);
+    w.pass(DAY);
+    w.ask(answer(), any);
+    w.ask(answer(), emptied);
+    let all = recorded(&w.pc);
+    assert_eq!(all.len(), before + 2);
+    w.server(|c| {
+        assert_eq!(c.took[7..], [(1, 0)]);
+        arrived(&c.ledger[stored..], &all[before..=before]);
+        // 주고받은 것이 모두 계약에 맞았고, 글은 한 번도 나가지 않았다.
+        assert_eq!(c.wrong, Vec::<String>::new());
+        let stored = Value::from(c.ledger.clone()).to_string();
+        assert!(!stored.contains("SECRET") && !stored.contains("NOTE"));
+    });
+}
+
+/// 고지를 보기 전에 시작한 질문의 것은 서버가 버린다. 그것으로 쉬지 않고, 본 뒤에 시작한 질문부터 모인다.
+#[test]
+fn only_questions_begun_after_the_notice_are_kept() {
+    let w = World::new();
+    w.ask(failure(), any);
+    w.age(&[600, 600]);
+    w.server(|c| c.noticed_at = unix_now() - 300);
+    w.ask(failure(), emptied);
+    w.ask(answer(), emptied);
+    let all = recorded(&w.pc);
+    assert_eq!(all.len(), 5);
+    w.server(|c| {
+        assert_eq!(c.took, [(0, 1), (0, 1), (1, 0), (1, 0)]);
+        arrived(&c.ledger, &all[2..4]);
+        assert_eq!(c.wrong, Vec::<String>::new());
+    });
+}
+
+/// 이 PC 의 시계가 2분 앞섰다. 고지 1분 전에 시작한 것은 이 PC 의 시계로는 1분 뒤로 보이지만 서버에 남지 않고, 1분 뒤에 시작한 것은 남는다.
+#[test]
+fn a_fast_clock_does_not_carry_old_questions_past_the_notice() {
+    let w = World::new();
+    w.server(|c| c.pc_ahead = 120);
+    w.ask(failure(), any);
+    // 이 PC 의 시계로 고지는 10분 전이다.
+    w.server(|c| c.noticed_at = unix_now() - 120 - 600);
+    w.age(&[600 + 60, 600 - 60]);
+    let second = w.waiting()[1]["id"].clone();
+    w.ask(answer(), emptied);
+    w.server(|c| {
+        assert_eq!(c.took, [(0, 1), (1, 0)]);
+        assert_eq!(c.ledger[0]["id"], second);
+        assert_eq!(c.wrong, Vec::<String>::new());
+    });
+}
+
+/// 서버가 RSI 를 껐거나, 코딩 클라이언트에는 아직 지침을 주지 않거나, 이 경로를 모르는 옛 서버다. 답은 그대로고, 알리는 것은 받지 않는 서버에
+/// 올리기를 멈췄다는 것뿐이다.
+#[test]
+fn a_server_that_is_off_or_old_is_passed_over_quietly() {
+    for server in ["off", "no surface", "404", "501"] {
+        let w = World::new();
+        w.server(|c| {
+            c.items = vec![note(1, "NOTE-1.")];
+            c.on = server != "off";
+            c.surface = server != "no surface";
+        });
+        if let Ok(status) = server.parse() {
+            w.fake.set(|s| {
+                s.contract = None;
+                s.rsi = Some((status, "text/html", "없음".to_owned()));
+            });
+        }
+        let run = |wait| {
+            w.fake.set(|s| {
+                s.model = failure().into();
+                s.wait = wait;
+            });
+            let r = w.pc.run(&["agent", "가"]);
+            assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{server}");
+            assert!(!r.err.contains("주의"), "{server}: {}", r.err);
+            r.err
+        };
+        let first = run(None);
+        let state = upload_dir(&w.pc.home).unwrap().join("state.json");
+        assert_eq!(run(Some(written(state, ""))), first, "{server}");
+        let third = run(None);
+        if server == "off" {
+            assert!(third.contains("올리기는 멈춰 두었습니다"), "{third}");
+        } else {
+            assert_eq!(third, first, "{server}");
+        }
+        // 받지 않는 곳에는 한 번 보내 본 뒤로 보내지 않는다.
+        if server != "no surface" {
+            assert_eq!(w.fake.seen("/api/rsi/evidence").len(), 1, "{server}");
+        }
+        // 올리는 곳이 어떻든 이 PC 의 기록은 이어진다.
+        assert_eq!(recorded(&w.pc).len(), 6, "{server}");
+        assert!(!w.fake.prompts().iter().any(|p| p.contains(NOTES)));
+        match server {
+            "off" => {
+                w.server(|c| assert_eq!((&c.took[..], &c.wrong[..]), (&[(0, 1)][..], &[][..])))
+            }
+            "no surface" => w.server(|c| assert_eq!((c.took[0], &c.wrong[..]), ((1, 0), &[][..]))),
+            _ => {}
+        }
+    }
+}
+
+/// 여러 창이 한 대기열과 한 지침 파일을 함께 쓴다 — 잃는 이벤트도, 서버에 두 번 남는 이벤트도 없다. 파일 잠금은 OS 마다 다르다.
+#[test]
+fn windows_running_at_once_lose_and_repeat_nothing() {
+    let w = World::new();
+    for _ in 0..2 {
+        w.fake
+            .set(|s| s.model = (0..4).map(|_| says("답")).collect());
+        let start = |_| w.pc.command(&["agent", "가"]).spawn().unwrap();
+        let running: Vec<_> = (0..4).map(start).collect();
+        for child in running {
+            let o = child.wait_with_output().unwrap();
+            let err = String::from_utf8(o.stderr).unwrap();
+            assert_eq!(o.status.code(), Some(0), "{err}");
+            assert!(!err.contains("주의"), "{err}");
+        }
+    }
+    w.pass(LATER);
+    w.ask(answer(), emptied);
+    let ids = |all: &[Value]| {
+        let mut ids: Vec<String> = all.iter().map(|e| e["id"].to_string()).collect();
+        ids.sort();
+        ids
+    };
+    // 마지막 질문의 것은 아직 이 PC 에만 있다.
+    let kept = recorded(&w.pc);
+    let (_, sent) = kept.split_last().unwrap();
+    assert_eq!(sent.len(), 8);
+    w.server(|c| {
+        assert_eq!(ids(&c.ledger), ids(sent));
+        assert_eq!(c.wrong, Vec::<String>::new());
+    });
+}

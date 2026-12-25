@@ -29,7 +29,11 @@ fn raw_line(h: &Helper, id: u64) -> String {
         .to_owned()
 }
 
-// Unix 전용 — `echo -n` 과 exec 샌드박스(confirm.sandbox = true)를 전제한다. Windows 의 확인 흐름은 하네스 ③-B·H6 가 본다.
+/// 확인 이벤트의 `sandbox` — macOS 만 참이다. Linux 는 bwrap 으로 가두어도 일괄 승인을 주지 않는다(`bulk_approval_allowed`).
+#[cfg(unix)]
+const SANDBOX: bool = cfg!(target_os = "macos");
+
+// Unix 전용 — `echo -n` 을 전제한다. Windows 의 확인 흐름은 하네스 ③-B·H6 가 본다.
 #[cfg(unix)]
 /// ③·H12 — 차단 목록은 확인 없이 126, yes → 실행, no → 126. 확인 이벤트의 꼴(키 순서·taskId null·sandbox·루트 표기).
 #[test]
@@ -47,11 +51,11 @@ fn confirm_yes_no_and_denylist() {
     let c1 = h.wait_ev("confirm 1", confirm_for("from-helper"));
     assert_eq!(
         c1,
-        json!({"ev": "confirm", "id": 1, "command": "echo -n from-helper", "taskId": "task-yes-0000001", "base": root, "folder": root, "sandbox": true})
+        json!({"ev": "confirm", "id": 1, "command": "echo -n from-helper", "taskId": "task-yes-0000001", "base": root, "folder": root, "sandbox": SANDBOX})
     );
     let line = raw_line(&h, 1);
     let want = format!(
-        "{{\"ev\":\"confirm\",\"id\":1,\"command\":\"echo -n from-helper\",\"taskId\":\"task-yes-0000001\",\"base\":{0},\"folder\":{0},\"sandbox\":true}}",
+        "{{\"ev\":\"confirm\",\"id\":1,\"command\":\"echo -n from-helper\",\"taskId\":\"task-yes-0000001\",\"base\":{0},\"folder\":{0},\"sandbox\":{SANDBOX}}}",
         Value::from(root.as_str())
     );
     assert_eq!(line, want);
@@ -97,7 +101,8 @@ fn confirm_answers_follow_js_rules() {
     assert_eq!(server.result(&b)["exitCode"], 126, "result 없음은 거부");
 }
 
-#[cfg(unix)]
+// 일괄 승인은 macOS 만 준다.
+#[cfg(target_os = "macos")]
 /// ③-B·H6 — `all`: autoApprove 1, 같은 작업은 다시 묻지 않음. `clearAutoApprove` → 0, 다시 묻는다. `task_end` → taskEnd·0.
 #[test]
 fn bulk_approval_clear_and_task_end() {

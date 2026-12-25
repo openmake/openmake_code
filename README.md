@@ -88,7 +88,7 @@ git clone https://github.com/openmake/openmake_code.git && cd openmake_code
 cargo build --release --locked -p omk-cli      # → target/release/openmake-code
 ```
 
-CI 가 보는 것은 macOS 와 Windows 뿐이다. 앱 묶음(.dmg·설치 파일)은 [crates/omk-app/README.md](crates/omk-app/README.md) "빌드".
+CI 는 macOS·Windows·Linux 에서 시험하지만 릴리스 파일은 macOS·Windows 것만 나온다. 앱 묶음(.dmg·설치 파일)은 [crates/omk-app/README.md](crates/omk-app/README.md) "빌드".
 
 ## 처음 쓰기
 
@@ -118,10 +118,13 @@ openmake-code help
 - **`http://` 서버**: 이 컴퓨터(`localhost`·`127.0.0.1`·`[::1]`)가 아닌 `http://` 주소에는 연결하지 않는다 — API key 와 파일 내용이 암호화 없이 나간다.
   믿을 수 있는 망이면 CLI 는 `--insecure-http`(또는 `OMK_INSECURE_HTTP=1`)로 허용한다. 앱은 0.9.0 까지 허용할 길이 없고, 그다음 판부터 설정 창에서 그 주소에만 허용한다.
 - **브라우저 기능**: 에이전트가 전용 프로필의 Chrome 을 조작하는 기능은 macOS 에서만 되고 Chrome 이 깔려 있어야 한다. 앱은 설정의 "에이전트의 브라우저 사용 허용", CLI 는 `OMK_BRIDGE_BROWSER=1` 로 켠다. Windows 에서는 켜도 쓰지 않는다.
+- **자기개선(RSI)**: CLI 의 `agent` 는 실패 신호를 서버에 올리고 서버가 만든 지침을 받을 수 있다. **기본은 모두 꺼짐이다.** 켜고 끄는 법, 서버로 가는 것과 가지 않는 것은
+  [crates/omk-cli/README.md](crates/omk-cli/README.md) "증거 기록과 서버 지침(RSI)".
 
 ## 업데이트와 제거
 
 - **앱**: 메뉴의 **업데이트 확인…**. 앱은 접속한 서버에 게시된 판을 받는다 — GitHub 릴리스가 새로 나와도 서버에 게시되기 전에는 나오지 않는다.
+  v0.9.0 다음 판부터 앱은 서명이 맞는 업데이트만 받는다 — 서버가 openmake_llm v1.204.0 보다 옛것이면 업데이트만 받지 못한다([docs/releasing.md](docs/releasing.md) "업데이트 서명").
 - **CLI**: 설치 명령을 다시 돌려 같은 자리에 덮어쓴다.
 - **제거**: macOS 는 응용 프로그램 폴더의 `OpenMake Code` 를 지운다. Windows 는 설정의 설치된 앱에서 `OpenMake Code` 를 제거한다. CLI 는 실행 파일을 지운다.
 
@@ -161,11 +164,11 @@ Cargo workspace 다. 서버·웹·TS 구현(적합성 기준)은 [openmake_llm](
 | [`omk-helper`](crates/omk-helper/README.md) | stdio JSON-lines 헬퍼 실행 파일 |
 | [`omk-ffi`](crates/omk-ffi/README.md) · `omk-ffi-bindgen` | macOS 앱용 UniFFI 표면 |
 
-그 밖: `contracts/`(공용 계약 사본 — 여기서 고치지 않고 매일 동기화 PR 로 받는다), `vendor/regress`(패치한 정규식 엔진), `tools/`(릴리스·라이선스·계약 동기화 스크립트와 연기 시험).
+그 밖: `contracts/`(공용 계약 사본 — 여기서 고치지 않고 매일 동기화 PR 로 받는다), `vendor/regress`(패치한 정규식 엔진), `tools/`(릴리스·라이선스·계약 동기화·CI 재실행 스크립트와 연기 시험).
 
 ### 검사
 
-CI(`.github/workflows/ci.yml`, macOS·Windows)와 같은 순서다. 툴체인은 `rust-toolchain.toml` 로 고정한다.
+CI(`.github/workflows/ci.yml`, macOS·Windows·Linux)와 같은 순서다. 툴체인은 `rust-toolchain.toml` 로 고정한다.
 
 ```bash
 cargo fmt --check
@@ -180,6 +183,12 @@ cargo build --locked -p omk-app --features smoke
 node tools/app-smoke/smoke.cjs target/debug/omk-app
 cargo deny check advisories licenses   # cargo-deny 필요(CI 는 버전 고정 설치)
 ```
+
+macOS 러너를 배정받지 못해 취소된 실행은 `.github/workflows/ci-rerun.yml` 이 3차 시도까지 자동으로 다시 건다(조건은 `tools/ci-rerun.mjs` 머리말).
+그 밖의 실패·취소는 다시 걸지 않는다.
+
+Linux 의 bubblewrap 가둠은 `crates/omk-bridge-core/tests/linux_sandbox.rs` 가 실제 커널에서 본다. bwrap 이 돌지 않는 PC 에서는 `SKIP(bwrap)` 을 찍고
+지나가므로, 꼭 돌아야 하는 곳에서는 `OMK_TEST_BWRAP=on` 을 준다(돌지 않으면 실패). `off` 는 반대로 bwrap 없는 PC 의 동작을 본다.
 
 ## 라이선스
 

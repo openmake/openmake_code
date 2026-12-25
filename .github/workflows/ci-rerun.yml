@@ -1,0 +1,62 @@
+# ==============================================================
+# 러너를 배정받지 못해 취소된 ci 실행을 자동으로 다시 건다 — macos-latest 가 15분 안에 안 잡히면 GitHub 이 job 을 취소한다.
+# ==============================================================
+# 무엇을 다시 거는지는 tools/ci-rerun.mjs 가 정한다(조건은 그 파일 머리말). 진짜 실패·새 push 로 교체된 취소·사람이 누른 취소는 걸지 않는다.
+# 다시 건 실행이 끝나면 이 워크플로가 또 깨어난다 — 스크립트의 시도 상한(3차까지)이 되풀이를 끊고, 상한에 닿으면 경고로 남긴다.
+#
+# workflow_run 은 PR 이 깨워도 main 의 이 파일이 쓰기 토큰으로 돈다. 그래서
+#   - PR 의 코드를 받거나 돌리지 않는다. 체크아웃은 main 뿐이다.
+#   - 이벤트에서 쓰는 값은 실행 번호와 시도 번호뿐이고, 환경 변수로 넘겨 스크립트가 숫자인지 본다(브랜치 이름·제목은 쓰지 않는다).
+#   - 포크 PR 의 실행은 다시 걸지 않는다.
+# GITHUB_TOKEN 이 부른 실행이 끝날 때는 깨어나지 않는다 — 계약 동기화 PR 의 CI 가 러너를 배정받지 못하면 사람이 다시 건다.
+# 이 파일은 main 에 있어야 깨어난다 — PR 에서는 스크립트 시험(tools/ci-rerun.test.mjs)만 돈다.
+
+name: ci-rerun
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions:
+  actions: write   # 실패한 job 다시 걸기(실행·job 목록 읽기 포함)
+  checks: read     # job 의 주석 읽기 — 취소된 까닭이 여기에만 있다
+  contents: read   # main 체크아웃, 브랜치 머리 읽기
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rerun:
+    name: Rerun ci when no runner was acquired
+    # 러너 미배정이면 실행의 결론은 failure 다. 성공·취소로 끝난 실행에는 러너를 쓰지 않는다.
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+
+    steps:
+      - name: Checkout (main)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: tools
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+
+      - name: Decide
+        id: decide
+        run: node tools/ci-rerun.mjs --run "$RUN_ID" --attempt "$RUN_ATTEMPT"
+
+      - name: Rerun failed jobs
+        if: steps.decide.outputs.rerun == 'true'
+        run: gh run rerun "$RUN_ID" --failed

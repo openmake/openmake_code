@@ -17,7 +17,7 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { WebSocketServer } = require('../helper-harness/node_modules/ws');
-const { SMOKE_MARK, workspaceVersion } = require('../release.mjs');
+const { SMOKE_MARK, updateMessage, workspaceVersion } = require('../release.mjs');
 
 const WIN = process.platform === 'win32';
 const EXE = process.argv[2];
@@ -37,6 +37,9 @@ const TASKS = [
     isolation: { state: 'worktree', branch: 'omk/x' } },
   { id: 'smoke-task-2', status: 'completed', goal: '둘째', created_at: '2026-12-21T01:00:00.000Z', updated_at: '2026-12-21T01:02:03.000Z' },
 ];
+/** 서명이 없거나 틀리다는 안내 — 앱은 이 PC 의 언어로 말한다. */
+const L10N = path.resolve(__dirname, '../../crates/omk-app-core/l10n');
+const UNSIGNED = fs.readdirSync(L10N).map((l) => /^"update\.signature" = "(.+)";$/m.exec(fs.readFileSync(path.join(L10N, l, 'Extra.strings'), 'utf8'))[1]);
 const STEPS = [{ step_number: 1, step_type: 'tool_result', tool_name: 'exec', content: '<b>출력</b>', created_at: '2026-12-22T01:01:00.000Z' }];
 
 /** 가짜 서버 — 주소 안내·작업 목록·상세·업데이트 안내와 브리지 소켓. */
@@ -438,7 +441,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
         assert.equal(fds(r.stdout), fds(plain));
       }
     });
-    await step('업데이트 — 새 판을 묻고, 개발 실행은 바꿔 넣지 않는다', async () => {
+    await step('업데이트 — 서명이 없거나 다른 키로 서명한 새 판은 권하지도 받지도 않는다', async () => {
       app.pick('CheckUpdates');
       // 앱이 말하는 판은 워크스페이스 판이다.
       await app.sees('dialog', `v${workspaceVersion()}`);
@@ -446,18 +449,22 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       const body = Buffer.from('not an installer');
       const file = WIN ? 'OpenMake-Companion-Setup-9.0.0.exe' : 'OpenMake-Code-9.0.0-arm64.dmg';
       server.download = { name: file, body };
-      server.latest = { [WIN ? 'windows' : 'macos']: { version: '9.0.0', file, sha256: crypto.createHash('sha256').update('다른 파일').digest('hex') } };
-      await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
-      app.pick('CheckUpdates');
-      if (WIN) {
-        await app.sees('dialog', 'v9.0.0');
-        const label = await app.eval('dialog', 'document.querySelector("footer button").textContent');
-        await until('받기 단추', () => app.click('dialog', label));
+      const osName = WIN ? 'windows' : 'macos';
+      const block = { version: '9.0.0', file, sha256: crypto.createHash('sha256').update(body).digest('hex'), size: body.length };
+      const { privateKey } = crypto.generateKeyPairSync('ed25519');
+      const signatures = [crypto.sign(null, Buffer.from(updateMessage({ ...block, os: osName })), privateKey).toString('hex')];
+      for (const b of [block, { ...block, signatures }]) {
+        server.latest = { [osName]: b };
+        await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
+        app.pick('CheckUpdates');
+        await until('서명 안내', async () => {
+          const t = await app.eval('dialog', 'document.body ? document.body.innerText : ""', 1000);
+          return typeof t === 'string' && UNSIGNED.some((u) => t.includes(u));
+        });
+        assert.equal(await app.eval('dialog', 'document.querySelectorAll("footer button").length'), 1);
+        await app.esc();
       }
-      // macOS 는 번들이 아니라는 안내, Windows 는 받은 파일이 다르다는 안내.
-      await app.sees('dialog', WIN ? 'sha256' : '');
-      await until('안내 창', async () => (await app.eval('dialog', 'document.querySelectorAll("footer button").length')) === 1);
-      await app.esc();
+      assert.ok(!server.calls.some((c) => c.path.startsWith('/api/desktop/download/')), '서명을 보기 전에 받았다');
       assert.equal(app.code, undefined);
     });
     await step('폴더를 끊으면 연결이 끝나고 목록에서 빠진다', async () => {

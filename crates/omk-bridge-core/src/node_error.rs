@@ -41,7 +41,7 @@ const COMMON: [(i32, &str, &str); 30] = [
     (34, "ERANGE", "result too large"),
 ];
 
-/// 플랫폼마다 번호가 다른 errno(macOS 35 이상) — Linux·Windows 표는 Windows 이전(PR-5.1)에서 더한다.
+/// 플랫폼마다 번호가 다른 errno(macOS 35 이상). Windows 는 아래 [`WIN32`].
 #[cfg(target_os = "macos")]
 const PLATFORM: [(i32, &str, &str); 35] = [
     (35, "EAGAIN", "resource temporarily unavailable"),
@@ -84,7 +84,52 @@ const PLATFORM: [(i32, &str, &str); 35] = [
     (96, "ENODATA", "no data available"),
     (100, "EPROTO", "protocol error"),
 ];
-#[cfg(not(any(target_os = "macos", windows)))]
+/// Linux — 11 과 35 이상(Node 18.19 의 `util.getSystemErrorMap` 을 Linux 에서 돌려 얻음, x86_64·aarch64 공통 번호).
+#[cfg(target_os = "linux")]
+const PLATFORM: [(i32, &str, &str); 37] = [
+    (11, "EAGAIN", "resource temporarily unavailable"),
+    (36, "ENAMETOOLONG", "name too long"),
+    (38, "ENOSYS", "function not implemented"),
+    (39, "ENOTEMPTY", "directory not empty"),
+    (40, "ELOOP", "too many symbolic links encountered"),
+    (49, "EUNATCH", "protocol driver not attached"),
+    (61, "ENODATA", "no data available"),
+    (64, "ENONET", "machine is not on the network"),
+    (71, "EPROTO", "protocol error"),
+    (75, "EOVERFLOW", "value too large for defined data type"),
+    (84, "EILSEQ", "illegal byte sequence"),
+    (88, "ENOTSOCK", "socket operation on non-socket"),
+    (89, "EDESTADDRREQ", "destination address required"),
+    (90, "EMSGSIZE", "message too long"),
+    (91, "EPROTOTYPE", "protocol wrong type for socket"),
+    (92, "ENOPROTOOPT", "protocol not available"),
+    (93, "EPROTONOSUPPORT", "protocol not supported"),
+    (94, "ESOCKTNOSUPPORT", "socket type not supported"),
+    (95, "ENOTSUP", "operation not supported on socket"),
+    (97, "EAFNOSUPPORT", "address family not supported"),
+    (98, "EADDRINUSE", "address already in use"),
+    (99, "EADDRNOTAVAIL", "address not available"),
+    (100, "ENETDOWN", "network is down"),
+    (101, "ENETUNREACH", "network is unreachable"),
+    (103, "ECONNABORTED", "software caused connection abort"),
+    (104, "ECONNRESET", "connection reset by peer"),
+    (105, "ENOBUFS", "no buffer space available"),
+    (106, "EISCONN", "socket is already connected"),
+    (107, "ENOTCONN", "socket is not connected"),
+    (
+        108,
+        "ESHUTDOWN",
+        "cannot send after transport endpoint shutdown",
+    ),
+    (110, "ETIMEDOUT", "connection timed out"),
+    (111, "ECONNREFUSED", "connection refused"),
+    (112, "EHOSTDOWN", "host is down"),
+    (113, "EHOSTUNREACH", "host is unreachable"),
+    (114, "EALREADY", "connection already in progress"),
+    (121, "EREMOTEIO", "remote I/O error"),
+    (125, "ECANCELED", "operation canceled"),
+];
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 const PLATFORM: [(i32, &str, &str); 0] = [];
 
 /// Windows — `raw_os_error()` 는 Win32 오류 번호다. libuv `uv_translate_sys_error`(src/win/error.c)가 errno 이름으로 바꾸고
@@ -474,6 +519,23 @@ mod tests {
                 102,
                 "Unknown system error -102: Unknown system error -102, x",
             ),
+        ] {
+            assert_eq!(format(&Error::from_raw_os_error(n), "x", None), want);
+        }
+    }
+    /// macOS 의 번호를 그대로 쓰던 자리 — 심링크 고리(40)를 몰라 "확인하는 사이 바뀌었다"는 거절이 원시 오류로 나갔다.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn table_uses_linux_numbers_on_linux() {
+        for (n, want) in [
+            (11, "EAGAIN: resource temporarily unavailable, x"),
+            (36, "ENAMETOOLONG: name too long, x"),
+            (39, "ENOTEMPTY: directory not empty, x"),
+            (40, "ELOOP: too many symbolic links encountered, x"),
+            (95, "ENOTSUP: operation not supported on socket, x"),
+            (110, "ETIMEDOUT: connection timed out, x"),
+            (35, "Unknown system error -35: Unknown system error -35, x"),
+            (62, "Unknown system error -62: Unknown system error -62, x"),
         ] {
             assert_eq!(format(&Error::from_raw_os_error(n), "x", None), want);
         }

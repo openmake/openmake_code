@@ -1,9 +1,11 @@
 # ==============================================================
 # openmake_code Rust 코어 CI — openmake_llm 의 .github/workflows/openmake-code.yml 에서 옮겼다(2026-12 저장소 분리).
 # ==============================================================
-# 이 저장소 전체가 Rust 코어의 일이라 경로 거름 없이 돈다. workflow_dispatch 는 공용 계약 동기화(contracts-sync.yml)가 동기화 브랜치에서 부른다.
+# 이 저장소 전체가 Rust 코어의 일이라 경로 거름 없이 돈다. workflow_dispatch 는 공용 계약 동기화(contracts-sync.yml)가 동기화 브랜치에서 부르고,
+# 그 결과는 맨 아래 report-to-sync-pr 가 PR 에 붙인다.
 # 코어의 검증 대상(sandbox-exec·/private/tmp realpath 등)이 macOS 고유라 macOS 러너에서 돈다. Windows 러너(rust-core-windows)는
 # 같은 코어가 Windows 에서 빌드·시험·하네스를 통과하는지 본다(fmt·사본 지킴이·deny 는 OS 와 무관해 macOS 한 곳에서만).
+# Linux 러너(rust-core-linux)는 bubblewrap 샌드박스를 실제 커널에서 본다 — 도는 PC, 배포판이 막은 PC, 없는 PC 세 가지.
 # TS 러너(conformance.test.ts)는 openmake_llm 의 CI 가 맡고, 여기서는 Rust 쪽만 본다.
 # 툴체인은 rust-toolchain.toml 로 고정한다(러너 이미지의 rustup 이 그 판을 받는다).
 # 헬퍼 하네스(tools/helper-harness/harness.cjs)는 debug omk-helper 를 여기서 돈다. 앱에 넣는 release 빌드와 Node 헬퍼는 openmake_llm 의 desktop-native.yml 이 돈다.
@@ -187,3 +189,95 @@ jobs:
           npm ci --ignore-scripts
           npx tauri build --debug --bundles nsis --ci -- --locked
           ls -l ../../target/debug/bundle/nsis
+
+  rust-core-linux:
+    name: Rust core Linux (clippy → test → bwrap sandbox)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          cargo --version
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # 아래 단계는 앞 단계가 실패해도 돈다 — 한 번의 실행으로 Linux 의 실패를 다 본다(어느 단계든 실패하면 job 은 실패다).
+      # OMK_TEST_BWRAP 은 bwrap 이 돌아야 하는지(on) 돌지 않아야 하는지(off)를 못 박는다 — 어긋나면 시험이 실패한다. 없으면 bwrap 이 돌지 않는
+      # PC 에서 가둠 시험이 건너뛰어지고 통과로 보인다.
+      # Ubuntu 는 AppArmor 로 일반 사용자의 네임스페이스를 막는다. bwrap 을 깔아도 프로파일이 없으면 돌지 않는다 — 많은 PC 가 이 상태다.
+      - name: Test (bwrap blocked by the distribution)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap apparmor-profiles
+          profile=/etc/apparmor.d/bwrap-userns-restrict
+          if [[ -e "$profile" ]]; then sudo apparmor_parser -R "$profile" || true; fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          OMK_TEST_BWRAP=off cargo test --locked -p omk-bridge-core --test linux_sandbox without_bwrap
+
+      # 막힌 것을 푸는 방법은 README 가 권하는 것과 같다 — 제한을 끄지 않고 Ubuntu 가 싣는 bwrap 프로파일을 올린다. 이 프로파일은 exec 에서 라벨을
+      # 바꿔 부모 종료 신호를 지우므로, 시간 초과 시험이 진짜 조건에서 돈다.
+      - name: Allow bwrap (AppArmor profile)
+        if: ${{ !cancelled() }}
+        run: |
+          profile=/etc/apparmor.d/bwrap-userns-restrict
+          if [[ ! -e "$profile" ]]; then sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict "$profile"; fi
+          sudo apparmor_parser -r "$profile"
+          bwrap --ro-bind / / --unshare-user /bin/true
+
+      - name: Test (conformance + unit, bwrap on)
+        if: ${{ !cancelled() }}
+        env:
+          OMK_TEST_BWRAP: "on"
+        run: cargo test --locked --no-fail-fast
+
+      - name: Test (no bwrap)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get remove -y -qq bubblewrap
+          OMK_TEST_BWRAP=off cargo test --locked -p omk-bridge-core --test linux_sandbox without_bwrap
+          # MCP 서버도 가두지 않고 띄우며 상태 줄에 `격리 없음` 이라고 알린다.
+          OMK_TEST_BWRAP=off cargo test --locked -p omk-cli --test agent_config the_users_settings_apply
+
+  # 계약 동기화 PR(contracts-sync.yml)은 GITHUB_TOKEN 으로 열려 pull_request 실행이 사람의 승인을 기다린다. 대신 부른 workflow_dispatch 실행의 검사는
+  # GitHub 이 PR 의 검사로 세지 않으므로, 결과를 같은 이름의 커밋 상태로 그 커밋에 붙인다. 같은 이름의 check run 을 API 로 만들지는 않는다 —
+  # 다른 check suite 에 붙어 필수 검사로 세지 않을 수 있다(GitHub 문서 "Troubleshooting required status checks").
+  # 봇이 부른 실행만 옮긴다. 사람이 dispatch 한 실행은 Contracts copy guard 를 거치지 않아 필수 검사를 대신하면 안 된다.
+  # 다시 돌리면(Re-run failed jobs) 이 job 도 다시 돌아 상태를 고친다. 브랜치의 코드는 받지 않는다 — 쓰기 권한은 이 job 에만 있다.
+  report-to-sync-pr:
+    name: Report to the contracts sync PR
+    needs: [rust-core, rust-core-windows, rust-core-linux]
+    if: always() && github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]' && startsWith(github.ref, 'refs/heads/contracts-sync/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Post commit statuses
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MACOS: ${{ needs.rust-core.result }}
+          WINDOWS: ${{ needs.rust-core-windows.result }}
+          LINUX: ${{ needs.rust-core-linux.result }}
+        run: |
+          # 통과만 success 다 — 취소(러너를 배정받지 못한 것 포함)·건너뜀·모르는 값은 error 로 막는다.
+          post() {
+            case "$2" in success | failure) state="$2" ;; *) state=error ;; esac
+            gh api --silent -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+              -f context="$1" -f state="$state" -f description="workflow_dispatch: $2" -f target_url="$RUN_URL"
+          }
+          post 'Rust core (fmt → clippy → test → helper harness → deny)' "$MACOS"
+          post 'Rust core Windows (clippy → test → helper harness)' "$WINDOWS"
+          post 'Rust core Linux (clippy → test → bwrap sandbox)' "$LINUX"

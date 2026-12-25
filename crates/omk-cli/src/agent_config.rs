@@ -30,6 +30,18 @@ pub(crate) struct Settings {
     pub(crate) mcp: McpConfig,
     pub(crate) mcp_allow: BTreeMap<String, McpGrant>,
     pub(crate) subagents: Vec<Subagent>,
+    pub(crate) rsi: Rsi,
+}
+
+/// 자기개선(RSI)에 참여하는 정도 — 저마다 따로 켜고, 기본은 모두 꺼짐이다.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rsi {
+    /// 실행 결과의 신호를 이 PC 에 쌓는다(`evidence`).
+    pub(crate) record: bool,
+    /// 쌓은 신호를 서버에 올린다.
+    pub(crate) upload: bool,
+    /// 서버가 승격한 지침을 받아 시스템 프롬프트에 넣는다.
+    pub(crate) inject: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +54,7 @@ impl Default for Settings {
             mcp: McpConfig::default(),
             mcp_allow: BTreeMap::new(),
             subagents: Subagent::defaults(),
+            rsi: Rsi::default(),
         }
     }
 }
@@ -94,6 +107,15 @@ impl Fields {
             .filter(|n| *n >= min)
             .map(Some)
             .ok_or_else(|| format!("{}: {min} 이상의 정수여야 합니다", self.name(k)))
+    }
+
+    /// 켜고 끄는 값 — 없으면 꺼짐.
+    fn switch(&mut self, k: &str) -> Result<bool, String> {
+        match self.left.remove(k) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(b),
+            Some(_) => Err(format!("{}: true 또는 false 여야 합니다", self.name(k))),
+        }
     }
 
     /// 정해진 낱말 중 하나.
@@ -200,6 +222,22 @@ fn subagents(f: Fields) -> Result<Vec<Subagent>, String> {
     Ok(all)
 }
 
+fn rsi(mut f: Fields) -> Result<Rsi, String> {
+    let r = Rsi {
+        record: f.switch("record_evidence")?,
+        upload: f.switch("upload_evidence")?,
+        inject: f.switch("inject_guidance")?,
+    };
+    f.done()?;
+    if r.upload && !r.record {
+        return Err(
+            "rsi.upload_evidence: 올리려면 record_evidence 도 켜야 합니다(끄려면 둘 다 false)"
+                .to_owned(),
+        );
+    }
+    Ok(r)
+}
+
 fn parse(text: &str) -> Result<Settings, String> {
     let v: Value = serde_json::from_str(text)
         .map_err(|e| format!("JSON 이 아닙니다({}행 {}열)", e.line(), e.column()))?;
@@ -216,6 +254,7 @@ fn parse(text: &str) -> Result<Settings, String> {
         auto_edit: permissions.word("file_changes", ASK)?.unwrap_or(false),
         mcp_allow: grants(permissions.inner("mcp")?, &mcp)?,
         subagents: subagents(f.inner("agents")?)?,
+        rsi: rsi(f.inner("rsi")?)?,
         mcp,
     };
     permissions.done()?;

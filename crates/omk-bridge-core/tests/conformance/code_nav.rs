@@ -313,14 +313,22 @@ fn view(got: &Value, compare: Option<&str>, want: &Value, ctx: &str) -> Value {
     Value::Object(o)
 }
 
-/// 도구 kind 는 묻지 않는다 — 확인 창이 불렸는지 남긴다.
+/// 도구 kind 는 Linux 말고는 묻지 않는다 — 확인 창이 불렸는지 남긴다. 가두지 않은 Linux 는 코드를 돌릴 자식 앞에서 묻는다: 허용으로 답하고 결과는
+/// 같아야 한다(conformance README — TS 러너와 같다).
 fn no_confirm(asked: &Arc<AtomicBool>) -> ConfirmFn {
     let asked = Arc::clone(asked);
     Box::new(move |_req: ConfirmRequest| {
         asked.store(true, Ordering::SeqCst);
-        Box::pin(async { ConfirmAnswer::No })
+        Box::pin(async {
+            if ASKS {
+                ConfirmAnswer::Yes
+            } else {
+                ConfirmAnswer::No
+            }
+        })
     })
 }
+const ASKS: bool = cfg!(target_os = "linux");
 
 /// 코어를 거치는 사례(`cases`) — 사례마다 코어 하나(호스트 = 러너 환경, macOS 는 샌드박스 켬)에 요청을 차례로 보낸다.
 pub fn run_core_cases(suite: &str, kind: &str) {
@@ -361,7 +369,10 @@ pub fn run_core_cases(suite: &str, kind: &str) {
                 );
             }
         }
-        assert!(!asked.load(Ordering::SeqCst), "{ctx}: 확인 창을 물었다");
+        assert!(
+            ASKS || !asked.load(Ordering::SeqCst),
+            "{ctx}: 확인 창을 물었다"
+        );
     }
     rt.shutdown_timeout(Duration::from_secs(5));
 }

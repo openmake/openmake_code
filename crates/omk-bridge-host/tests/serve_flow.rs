@@ -163,7 +163,8 @@ fn confirm_round_trip_and_reject_on_end() {
     h.wait("status connected", |e| {
         matches!(e, Event::Status { folder: Some(f), code, .. } if *f == root && code == "connected")
     });
-    // Windows: 셸은 cmd.exe(echo 에 -n 이 없어 CRLF 가 붙는다), exec 샌드박스가 없다(confirm.sandbox = false).
+    // Windows: 셸은 cmd.exe(echo 에 -n 이 없어 CRLF 가 붙는다), exec 샌드박스가 없다(confirm.sandbox = false). Linux 도 거짓이다 —
+    // bwrap 으로 가두어도 일괄 승인은 주지 않는다(`bulk_approval_allowed`).
     let (cmd, want) = if cfg!(windows) {
         ("echo from-host", "from-host\r\n")
     } else {
@@ -182,7 +183,7 @@ fn confirm_round_trip_and_reject_on_end() {
             Some("task-host-000001"),
             &root,
             &root,
-            !cfg!(windows)
+            cfg!(target_os = "macos")
         )
     );
     h.send(Command::Confirm {

@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 
-use super::{Choice, Os, UpdateBlock, check_with, fetch};
+use super::{Choice, Os, UpdateBlock, check, check_with, fetch};
 use crate::key;
 use crate::l10n::Text;
 use crate::signature::tests::{pair, sign};
@@ -113,6 +113,26 @@ fn unsigned<T>() -> Result<T, Text> {
     Err(Text::key(key!("update.signature")))
 }
 
+/// 그 블록을 `version` 판이라고 내주는 서버.
+fn manifest(b: &UpdateBlock, version: &str) -> String {
+    let data = serde_json::json!({"data": {"macos": {
+        "version": version, "file": b.file, "sha256": b.sha256, "size": b.size, "signatures": b.signatures,
+    }}});
+    serve(reply("200 OK", &data.to_string())).0
+}
+
+/// 제품이 부르는 길은 묻은 공개 키로 본다.
+#[tokio::test]
+async fn the_product_refuses_an_update_without_our_signature() {
+    let mut other = block(SHA);
+    other.size = Some(7);
+    sign(&mut other, &pair(1).0);
+    for b in [block(SHA), other] {
+        let url = manifest(&b, "9.0.0");
+        assert_eq!(check(&url, "0.9.0", Os::Mac).await, unsigned());
+    }
+}
+
 #[tokio::test]
 async fn with_a_key_only_a_signed_new_version_is_offered() {
     let ((k, public), (other, _)) = (pair(1), pair(2));
@@ -121,12 +141,6 @@ async fn with_a_key_only_a_signed_new_version_is_offered() {
     let mut wrong = good.clone();
     sign(&mut good, &k);
     sign(&mut wrong, &other);
-    let manifest = |b: &UpdateBlock, version: &str| {
-        let data = serde_json::json!({"data": {"macos": {
-            "version": version, "file": b.file, "sha256": b.sha256, "size": b.size, "signatures": b.signatures,
-        }}});
-        serve(reply("200 OK", &data.to_string())).0
-    };
     let keys = [public.as_str()];
     let ask = async |url: String, current| check_with(&url, current, Os::Mac, &keys).await;
     let v = "9.0.0";

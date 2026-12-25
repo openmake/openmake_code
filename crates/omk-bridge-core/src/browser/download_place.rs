@@ -214,14 +214,14 @@ mod tests {
     fn errno(n: i32) -> io::Error {
         io::Error::from_raw_os_error(n)
     }
-    /// 오류 코드의 이 OS 원시 번호. Unix 쪽은 macOS errno 다(ENOTSUP 45). Windows 는 Win32 번호이고 libuv 가 그 이름으로
+    /// 오류 코드의 이 OS 원시 번호. ENOTSUP 은 Unix 끼리도 다르다. Windows 는 Win32 번호이고 libuv 가 그 이름으로
     /// 옮긴다(`node_error` 의 `WIN32` 표) — ERROR_NOT_SAME_DEVICE·ERROR_ACCESS_DENIED·ERROR_NOT_SUPPORTED·ERROR_NOACCESS.
     #[cfg(not(windows))]
     const EXDEV: i32 = 18;
     #[cfg(not(windows))]
     const EPERM: i32 = 1;
     #[cfg(not(windows))]
-    const ENOTSUP: i32 = 45;
+    const ENOTSUP: i32 = if cfg!(target_os = "macos") { 45 } else { 95 };
     #[cfg(not(windows))]
     const EACCES: i32 = 13;
     #[cfg(windows)]

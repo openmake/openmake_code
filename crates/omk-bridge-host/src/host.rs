@@ -179,9 +179,10 @@ impl Host {
         }
     }
 
-    /// 이 폴더에서 일하는 상주 서버(MCP)를 가둘 샌드박스 — exec 샌드박스가 없는 OS 이거나 껐으면 `None`. `folder` 는 realpath 여야 한다.
+    /// 이 폴더에서 일하는 상주 서버(MCP)를 가둘 샌드박스 — 샌드박스가 없는 OS 이거나 껐거나 Linux 에서 bwrap 이 돌지 않으면 `None`.
+    /// `folder` 는 realpath 여야 한다.
     pub async fn server_sandbox(&self, folder: &str) -> Result<Option<ServerSandbox>, String> {
-        if !self.sandbox_enabled {
+        if !self.sandbox_enabled && self.platform != Platform::Linux {
             return Ok(None);
         }
         let (home, base) = (&self.home, &self.support_dir);
@@ -194,7 +195,6 @@ impl Host {
             self.fs_timeout_ms,
         )
         .await
-        .map(Some)
     }
 
     /// 루트 하나의 코어 — exec 호스트·도구 시간 제한·(켜졌으면) 브라우저를 얹는다. 실패는 코어의 realpath 오류 문구.
