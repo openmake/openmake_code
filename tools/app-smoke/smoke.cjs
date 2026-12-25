@@ -4,12 +4,10 @@
  *   cargo build -p omk-app --features smoke
  *   node tools/app-smoke/smoke.cjs <omk-app 실행 파일> [--shots <폴더>]
  *
- * 임시 홈(OMK_COMPANION_ISOLATED_HOME)으로 격리한다 — 깔려 있는 앱의 지원 폴더·설정·보관함을 읽지도 쓰지도 않는다.
- * macOS 에서는 HOME 도 옮긴다: 격리 실행의 키체인 항목(`….isolated`)도 자리는 로그인 키체인이라, 손으로 한 시험이 남긴 항목이 있으면
- * 새로 빌드한 앱(서명이 처음 보는 것)이 그것을 읽을 때 macOS 가 사람에게 허락을 묻고, 답할 때까지 앱이 멈춘다.
- * 그래서 macOS 에서 이 시험은 진짜 키 저장소를 건드리지 않고, 그 읽기·쓰기를 확인하지도 않는다(그것은 omk-app-core 의 시험이 본다).
- * 설정만은 사용자의 자리에 있다: `defaults` 는 HOME 을 따르지 않아 `cc.openmake.code.isolated` 도메인을 쓰고 끝에 지운다. 깔린 앱의
- * 도메인(`cc.openmake.code`)은 아니다. 앱은 XDG_*·TMPDIR 을 읽지 않아 옮길 것이 없다.
+ * 임시 홈(OMK_COMPANION_ISOLATED_HOME)으로 격리한다 — 깔려 있는 앱의 지원 폴더·설정·보관함을 읽지도 쓰지도 않는다. 설정과 키는 앱이 임시 홈
+ * 안의 파일에 둔다. 앱은 XDG_*·TMPDIR 을 읽지 않아 옮길 것이 없다.
+ * macOS 에서는 HOME 도 옮긴다 — 앱의 격리가 깨져도 로그인 키체인이 보이지 않게 하는 덧문이다. 그래서 이 시험은 그 격리가 깨진 것을
+ * 알아채지 못한다(omk-app-core 의 login_keychain_tests 가 본다).
  * ws 는 helper-harness 의 것을 쓴다(npm ci 는 거기서 한 번).
  */
 'use strict';

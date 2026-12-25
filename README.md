@@ -18,7 +18,7 @@
 
 - 접속할 OpenMake 서버의 주소 — 브라우저에서 OpenMake 를 여는 주소 그대로다(예: `https://chat.회사.co.kr`).
 - 그 서버의 웹 "API 액세스" 페이지에서 발급한 **bridge 스코프 API key**(`omk_live_…`).
-- 지원 환경: **macOS 14 이상(Apple Silicon)**, **Windows x64**, **Linux x64**(터미널 CLI 만 — 0.10.0 다음 판부터). 그 밖은 릴리스 파일이 없다 — [소스에서 빌드](#소스에서-빌드).
+- 지원 환경: **macOS 14 이상(Apple Silicon)**, **Windows x64**, **Linux x64**(터미널 CLI 만). 그 밖은 릴리스 파일이 없다 — [소스에서 빌드](#소스에서-빌드).
 
 파일은 모두 [릴리스](https://github.com/openmake/openmake_code/releases/latest)에 있다. 앱은 서버의 다운로드 화면에서도 같은 파일을 받는다.
 
@@ -82,7 +82,7 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 
 새 터미널에서 `where.exe openmake-code` 로 하나만 나오는지 본다.
 
-Linux(x64 — 0.10.0 다음 판부터):
+Linux(x64):
 
 ```bash
 V=$(curl -fsS -o /dev/null -w '%{redirect_url}' https://github.com/openmake/openmake_code/releases/latest | sed 's|.*/v||')   # 최신 판 번호
@@ -142,7 +142,7 @@ openmake-code help
 
 - **앱**: 메뉴의 **업데이트 확인…**. 앱은 접속한 서버에 게시된 판을 받는다 — GitHub 릴리스가 새로 나와도 서버에 게시되기 전에는 나오지 않는다.
   켤 때와 그 뒤 하루에 한 번 스스로도 확인한다. 새 판이 있으면 그 메뉴가 **새 버전 v… 설치…** 로 바뀌고, "나중에" 라고 답한 뒤에도 남는다.
-  v0.9.0 다음 판부터 앱은 서명이 맞는 업데이트만 받는다 — 서버가 openmake_llm v1.204.0 보다 옛것이면 업데이트만 받지 못한다([docs/releasing.md](docs/releasing.md) "업데이트 서명").
+  v0.10.0 부터 앱은 서명이 맞는 업데이트만 받는다 — 서버가 openmake_llm v1.204.0 보다 옛것이면 업데이트만 받지 못한다([docs/releasing.md](docs/releasing.md) "업데이트 서명").
 - **CLI**: 설치 명령을 다시 돌려 같은 자리에 덮어쓴다.
 - **제거**: macOS 는 응용 프로그램 폴더의 `OpenMake Code` 를 지운다. Windows 는 설정의 설치된 앱에서 `OpenMake Code` 를 제거한다. CLI 는 실행 파일을 지운다.
 
