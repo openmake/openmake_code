@@ -35,8 +35,9 @@
 | 설정 | UserDefaults `cc.openmake.code` | 같은 폴더의 `settings.json` |
 | API 키 | 키체인 | 자격 증명 관리자 |
 
-형식은 옛 앱과 같다 — 되돌려 깔아도 읽힌다. `OMK_COMPANION_ISOLATED_HOME=<폴더>` 를 주면 지원 폴더가 그 아래로, 설정 도메인과 보관함 항목이
-`….isolated` 로 바뀐다(시험·손 확인용).
+형식은 옛 앱과 같다 — 되돌려 깔아도 읽힌다. `OMK_COMPANION_ISOLATED_HOME=<폴더>` 를 주면 지원 폴더가 그 아래로, macOS 의 설정이
+`<폴더>/Library/Preferences/cc.openmake.code.isolated.plist` 로 바뀐다(시험·손 확인용 — `defaults` 에 `.plist` 를 뺀 그 경로를 준다). API 키는 OS 보관함 대신 그 지원 폴더의 `isolated-keys/` 에 **암호화하지 않고** 둔다 — 사용자의 로그인 키체인·자격
+증명 관리자를 읽지도 쓰지도 않는다. 시험용 키만 넣는다.
 
 ## 암호화되지 않은 서버(http)
 

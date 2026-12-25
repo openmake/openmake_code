@@ -980,13 +980,13 @@ pub mod real {
             let support = self.identity.support_dir();
             staging::sweep(&staging::root(&support));
             let (store, legacy_store) = (
-                crate::keys::os_store(&self.identity.service),
-                crate::keys::os_store(&self.identity.legacy_service),
+                crate::keys::store(&self.identity),
+                crate::keys::legacy_store(&self.identity),
             );
             crate::migrate::run(&crate::migrate::Deps {
                 support: &support,
-                defaults: &Defaults::new(&self.identity.service),
-                legacy_defaults: &Defaults::new(&self.identity.legacy_service),
+                defaults: &Defaults::new(&self.identity.settings_domain()),
+                legacy_defaults: &Defaults::new(&self.identity.legacy_settings_domain()),
                 store: store.as_ref(),
                 legacy_store: legacy_store.as_ref(),
                 // 격리 실행은 깔려 있는 옛 앱을 건드리지 않는다.

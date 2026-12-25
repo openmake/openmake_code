@@ -248,7 +248,7 @@ mod mac {
 /// 이 OS 의 설정 자리.
 #[cfg(target_os = "macos")]
 pub fn os_settings(id: &crate::identity::Identity) -> Box<dyn SettingsStore> {
-    Box::new(Defaults::new(&id.service))
+    Box::new(Defaults::new(&id.settings_domain()))
 }
 
 #[cfg(not(target_os = "macos"))]
