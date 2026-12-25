@@ -2,8 +2,10 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use omk_agent::Began;
 use omk_api::rsi::{
     BATCH_MAX, EvidenceEvent, SECONDS_MAX, Scope, ScopeType, SignalOutcome, SignalType, Surface,
 };
@@ -12,12 +14,12 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::{
-    BATCHES_MAX, BUSY, LIMITS, QUEUE, QUEUE_LOCK, QUEUE_MAX, Queue, Rest, SEND_LOCK, STATE, State,
-    Uploader,
+    Ahead, BATCHES_MAX, BUSY, LIMITS, QUEUE, QUEUE_BAD, QUEUE_LOCK, QUEUE_MAX, Queue, Rest,
+    SEND_LOCK, STATE, State, Uploader, held,
 };
 use crate::backoff::{DAY, HOUR, MINUTE};
 use crate::private_file::PAUSE;
-use crate::sessions::stamp;
+use crate::sessions::{stamp, unix_now};
 
 /// 2026-01-01T00:00:00Z.
 const NOW: i64 = 1_767_225_600;
@@ -38,7 +40,7 @@ fn queue(tag: &str) -> (Tmp, Queue) {
     let d = std::env::temp_dir().join(format!("omk-cli-upload-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    let q = Queue::new(d.join("upload-x"));
+    let q = Queue::new(d.join("send-x"));
     (Tmp(d), q)
 }
 
@@ -63,6 +65,11 @@ fn event(at: i64, n: usize) -> EvidenceEvent {
     }
 }
 
+/// 시계를 맞춰 둔 이벤트를 대기열에 바로 넣는다.
+fn put(q: &Queue, e: &EvidenceEvent) {
+    q.add(e, 0).unwrap();
+}
+
 fn numbers(q: &Queue) -> Vec<u64> {
     let text = q.text().unwrap();
     text.lines()
@@ -74,38 +81,87 @@ fn numbers(q: &Queue) -> Vec<u64> {
 /// 받은 것 — 묶음마다의 이벤트.
 type Got<T> = Arc<Mutex<Vec<Vec<T>>>>;
 
-/// 정한 상태로 차례로 답하고, 받은 본문의 이벤트 번호를 모은다.
-fn server(statuses: Vec<u16>) -> (String, Got<u64>) {
-    let taken = |s| (s, json!({"accepted": 1, "dropped": 0}));
-    answering(statuses.into_iter().map(taken).collect())
-}
-
-fn answering(replies: Vec<(u16, Value)>) -> (String, Got<u64>) {
-    let (url, _, got) = clocked(vec![], replies);
-    (url, got)
-}
-
-/// 시각을 물으면 `dates` 를 차례로 알리고, 다 쓰면 [`SAME`] 이다. 빈 글이면 알리지 않는다. (보낸 때, 번호)를 모은다.
-fn clocked(
+/// 가짜 서버가 차례로 하는 답.
+#[derive(Default)]
+struct Answers {
+    /// 시각을 물으면 — 다 쓰면 [`SAME`] 이다. 빈 글이면 알리지 않는다.
     dates: Vec<&'static str>,
+    /// 모으는지 물으면 — 다 쓰면 모은다.
+    asks: Vec<(u16, Value)>,
+    /// 옛 서버에 빈 항목으로 물으면. 다 쓴 뒤에 오면 실패다.
+    blanks: Vec<(u16, Value)>,
+    /// 증거를 보내면. 다 쓴 뒤에 오면 실패다.
     replies: Vec<(u16, Value)>,
-) -> (String, Got<String>, Got<u64>) {
+}
+
+/// 가짜 서버가 받은 것.
+#[derive(Default, Clone)]
+struct Seen {
+    url: String,
+    /// 모으는지 물은 수.
+    asked: Arc<AtomicUsize>,
+    /// 보낸 이벤트의 때와 번호.
+    times: Got<String>,
+    got: Got<u64>,
+}
+
+impl Seen {
+    fn at(self, url: &str) -> Seen {
+        let url = url.to_owned();
+        Seen { url, ..self }
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    fn got(&self) -> Vec<Vec<u64>> {
+        self.got.lock().unwrap().clone()
+    }
+}
+
+fn taken() -> (u16, Value) {
+    (202, json!({"accepted": 1, "dropped": 0}))
+}
+
+/// 모으는지 묻는 것의 답.
+fn told(collecting: bool, active: bool) -> (u16, Value) {
+    let v = json!({"collecting": collecting, "active": active, "retention_days": 1});
+    (200, v)
+}
+
+/// 모으는 서버 — 증거에는 정한 상태로 차례로 답한다.
+fn server(statuses: Vec<u16>) -> Seen {
+    let replies = statuses.into_iter().map(|s| (s, taken().1)).collect();
+    answering(Answers {
+        replies,
+        ..Answers::default()
+    })
+}
+
+fn answering(a: Answers) -> Seen {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    let (times, got) = (Got::<String>::default(), Got::<u64>::default());
-    let (at, seen) = (Arc::clone(&times), Arc::clone(&got));
-    let (mut dates, mut replies) = (dates.into_iter(), replies.into_iter());
+    let mine = Seen {
+        url: format!("http://{}", l.local_addr().unwrap()),
+        ..Seen::default()
+    };
+    let seen = mine.clone();
+    let (mut dates, mut asks) = (a.dates.into_iter(), a.asks.into_iter());
+    let (mut blanks, mut replies) = (a.blanks.into_iter(), a.replies.into_iter());
     std::thread::spawn(move || {
         loop {
             let (mut s, _) = l.accept().unwrap();
             let mut buf = Vec::new();
+            let mut ask = false;
             let body: Value = loop {
                 let mut b = [0; 4096];
                 let n = s.read(&mut b).unwrap();
                 buf.extend_from_slice(&b[..n]);
                 let text = String::from_utf8_lossy(&buf);
                 let body = text.split_once("\r\n\r\n").map(|(_, b)| b);
-                if body.is_some() && text.starts_with("GET /api/health ") {
+                if body.is_some() && text.starts_with("GET ") {
+                    ask = text.starts_with("GET /api/rsi/collection ");
+                    assert!(ask || text.starts_with("GET /api/health "), "{text}");
                     break Value::Null;
                 }
                 match body.and_then(|b| serde_json::from_str(b).ok()) {
@@ -113,7 +169,7 @@ fn clocked(
                     None => assert!(n > 0),
                 }
             };
-            if body.is_null() {
+            if body.is_null() && !ask {
                 let date = match dates.next().unwrap_or(SAME) {
                     "" => String::new(),
                     d => format!("date: {d}\r\n"),
@@ -122,16 +178,24 @@ fn clocked(
                 write!(s, "HTTP/1.1 200 X\r\n{date}{end}").unwrap();
                 continue;
             }
-            let Some((status, data)) = replies.next() else {
-                panic!("더 보내지 않아야 한다: {body}");
+            let (status, data) = if ask {
+                seen.asked.fetch_add(1, Ordering::SeqCst);
+                asks.next().unwrap_or_else(|| told(true, true))
+            } else if body["events"] == json!([{}]) {
+                blanks.next().unwrap()
+            } else {
+                let Some(reply) = replies.next() else {
+                    panic!("더 보내지 않아야 한다: {body}");
+                };
+                let events = body["events"].as_array().unwrap();
+                let time = |e: &Value| e["ts"].as_str().unwrap().to_owned();
+                let number = |e: &Value| e["detail"]["n"].as_u64().unwrap();
+                let times = events.iter().map(time).collect();
+                seen.times.lock().unwrap().push(times);
+                let numbers = events.iter().map(number).collect();
+                seen.got.lock().unwrap().push(numbers);
+                reply
             };
-            let events = body["events"].as_array().unwrap();
-            let time = |e: &Value| e["ts"].as_str().unwrap().to_owned();
-            at.lock().unwrap().push(events.iter().map(time).collect());
-            let number = |e: &Value| e["detail"]["n"].as_u64().unwrap();
-            seen.lock()
-                .unwrap()
-                .push(events.iter().map(number).collect());
             let body = json!({"success": true, "data": data}).to_string();
             write!(
                 s,
@@ -141,12 +205,12 @@ fn clocked(
             .unwrap();
         }
     });
-    (url, times, got)
+    mine
 }
 
-fn uploader(q: &Queue, url: &str) -> Uploader {
+fn uploader(q: &Queue, s: &Seen) -> Uploader {
     let key = ApiKey::new("omk_test_SYNTHKEY").unwrap();
-    Uploader::new(q.clone(), ApiClient::new(url, key, LIMITS).unwrap())
+    Uploader::new(q.clone(), ApiClient::new(&s.url, key, LIMITS).unwrap())
 }
 
 fn wait<T>(f: impl Future<Output = T>) -> T {
@@ -166,107 +230,115 @@ fn lock(p: PathBuf) -> super::Lock {
     super::lock(&p).unwrap().unwrap()
 }
 
+/// 질문 하나를 시작한다 — 시계를 재고, 앞에서 모은 것을 올린다.
+fn round(u: &Uploader, now: i64) -> Result<(), String> {
+    wait(u.round(&u.queue.begin(), Began::at(now), || now))
+}
+
 fn run(u: &Uploader, now: i64) {
-    block(u.round(|| now));
+    round(u, now).unwrap();
 }
 
 #[test]
 fn everything_waiting_is_sent_in_batches_and_forgotten() {
     let (_t, q) = queue("batches");
     for n in 0..205 {
-        q.push(&event(NOW, n)).unwrap();
+        put(&q, &event(NOW, n));
     }
-    let (url, got) = server(vec![202; 4]);
-    let u = uploader(&q, &url);
-    run(&u, NOW);
-    let got = got.lock().unwrap();
-    // 받는 서버인지 아직 모른다 — 하나만 보내 답을 보고 나머지를 보낸다.
+    let s = server(vec![202; 3]);
+    run(&uploader(&q, &s), NOW);
+    let got = s.got();
     let sizes: Vec<_> = got.iter().map(Vec::len).collect();
-    assert_eq!(sizes, [1, 100, 100, 4]);
+    assert_eq!((s.asked(), sizes), (1, vec![100, 100, 5]));
     assert!(got.iter().flatten().copied().eq(0..205));
     assert!(numbers(&q).is_empty());
     let s = State::load(&q.dir);
     assert_eq!((s.wait.fails, s.wait.next_at, s.sent_at), (0, 0, Some(NOW)));
 }
 
-/// 서버가 돌려준 것마다 — 남기는가, 얼마나 물러나는가. 물러난 동안에는 보내지 않는다.
+/// 서버가 돌려준 것마다 — 남기는가, 얼마나 물러나는가. 물러난 동안에는 묻지도 보내지도 않는다. 받지 않을 것은 지우고 이어서 보낸다.
 #[test]
 fn it_backs_off_quietly_and_longer_each_time() {
-    for (status, first, kept) in [
-        (404, HOUR, 1),
-        (501, HOUR, 1),
-        (401, HOUR, 1),
-        (302, HOUR, 1),
-        (500, MINUTE, 1),
-        (429, MINUTE, 1),
-        (400, HOUR, 0),
-        (413, HOUR, 0),
+    for (status, first) in [
+        (404, HOUR),
+        (501, HOUR),
+        (401, HOUR),
+        (302, HOUR),
+        (500, MINUTE),
+        (429, MINUTE),
     ] {
         let (_t, q) = queue(&format!("status-{status}"));
-        q.push(&event(NOW, 7)).unwrap();
-        let (url, got) = server(vec![status; 2]);
-        let u = uploader(&q, &url);
+        put(&q, &event(NOW, 7));
+        let s = server(vec![status; 2]);
+        let u = uploader(&q, &s);
         run(&u, NOW);
         assert_eq!(State::load(&q.dir).wait.next_at, NOW + first, "{status}");
-        assert_eq!(numbers(&q).len(), kept, "{status}");
+        assert_eq!(numbers(&q), [7], "{status}");
         run(&u, NOW + first - 1);
-        assert_eq!(got.lock().unwrap().len(), 1, "{status}");
-        if kept == 1 {
-            run(&u, NOW + first);
-            assert_eq!(got.lock().unwrap().len(), 2, "{status}");
-            let s = State::load(&q.dir);
-            assert_eq!((s.wait.fails, s.wait.next_at), (2, NOW + first + 2 * first));
+        assert_eq!((s.asked(), s.got().len()), (1, 1), "{status}");
+        run(&u, NOW + first);
+        assert_eq!(s.got().len(), 2, "{status}");
+        let s = State::load(&q.dir);
+        assert_eq!((s.wait.fails, s.wait.next_at), (2, NOW + first + 2 * first));
+    }
+    for replies in [[400, 202], [413, 202], [202, 422]] {
+        let (_t, q) = queue("refused");
+        for n in 0..150 {
+            put(&q, &event(NOW, n));
         }
+        let s = server(replies.to_vec());
+        run(&uploader(&q, &s), NOW);
+        let sizes: Vec<_> = s.got().iter().map(Vec::len).collect();
+        assert_eq!(sizes, [100, 50], "{replies:?}");
+        assert_eq!(State::load(&q.dir).wait.next_at, 0, "{replies:?}");
+        assert!(numbers(&q).is_empty(), "{replies:?}");
     }
 }
 
-/// 서버가 모으지 않으면 모아 둔 것을 버리고 하루 동안 더 내보내지 않는다. 다른 창도 다음 질문에서 안다. 하루 뒤에는 다시 해 본다.
+/// 서버가 모으지 않으면 이벤트를 하나도 내보내지 않고 모아 둔 것을 버린다. 하루 동안 묻지도 않는다 — 다른 창도 다음 질문에서 안다. 하루 뒤에는
+/// 다시 묻는다. 그때도 이벤트는 보내지 않는다.
 #[test]
-fn a_server_that_takes_nothing_is_left_alone_for_a_day() {
-    let none = json!({"accepted": 0, "dropped": 150});
-    for (reply, why) in [
-        (none.clone(), Rest::Refused),
-        (
-            json!({"accepted": 0, "dropped": 1, "collecting": false}),
-            Rest::NotCollecting,
-        ),
-    ] {
+fn a_server_that_takes_nothing_is_sent_nothing_and_left_alone_for_a_day() {
+    for (active, why) in [(false, Rest::Refused), (true, Rest::NotCollecting)] {
+        let reply = told(false, active);
         let (_t, q) = queue("rest");
         let other = Queue::new(q.dir.clone());
         for n in 0..150 {
-            q.push(&event(NOW, n)).unwrap();
+            put(&q, &event(NOW, n));
         }
-        let some = json!({"accepted": 1, "dropped": 0});
-        let (url, got) = answering(vec![(202, reply), (202, some.clone()), (202, some)]);
-        let (u, theirs) = (uploader(&q, &url), uploader(&other, &url));
+        let s = answering(Answers {
+            asks: vec![reply.clone(), reply],
+            replies: vec![taken()],
+            ..Answers::default()
+        });
+        let (u, theirs) = (uploader(&q, &s), uploader(&other, &s));
         run(&u, NOW);
-        assert_eq!(*got.lock().unwrap(), [[0]]);
-        assert_eq!(q.rest(), Some(why));
-        // 받아들여진 적은 없다.
-        assert_eq!(State::load(&q.dir).sent_at, None);
+        assert_eq!((q.rest(), numbers(&q).len()), (Some(why), 0));
 
-        other.push(&event(NOW, 200)).unwrap();
+        put(&other, &event(NOW, 200));
         run(&theirs, NOW + DAY - 1);
         assert_eq!(other.rest(), Some(why));
         for w in [&q, &other] {
-            w.push(&event(NOW, 201)).unwrap();
+            put(w, &event(NOW, 201));
         }
         // 버리기 전에 이미 없다 — 쉬는 동안에는 모으지 않는다.
         assert!(numbers(&q).is_empty());
         run(&u, NOW + DAY - 1);
-        assert!(numbers(&q).is_empty());
-        assert_eq!(got.lock().unwrap().len(), 1);
+        assert_eq!((numbers(&q).len(), s.asked()), (0, 1));
 
-        // 쉬는 것이 끝난 질문부터 다시 모아, 그다음 질문에서 보낸다. 지금은 모으는지 하나로 먼저 묻는다.
+        // 하루가 지났다. 모아 둔 것이 없어도 묻는다 — 그래야 이 질문의 것부터 쌓지 않는다.
         run(&u, NOW + DAY);
-        assert_eq!(q.rest(), None);
+        assert_eq!((q.rest(), s.asked()), (Some(why), 2));
+        run(&u, NOW + 2 * DAY);
+        assert_eq!((q.rest(), s.asked()), (None, 3));
+        assert!(s.got().is_empty());
         for n in 7..10 {
-            q.push(&event(NOW + DAY, n)).unwrap();
+            q.push(&event(NOW, n)).unwrap();
         }
-        run(&u, NOW + DAY + 1);
-        assert_eq!(got.lock().unwrap()[1..], [vec![7], vec![8, 9]]);
+        run(&u, NOW + 2 * DAY + 1);
+        assert_eq!((s.asked(), s.got()), (4, vec![vec![7, 8, 9]]));
         let s = State::load(&q.dir);
-        assert_eq!((s.sent_at, s.rest), (Some(NOW + DAY + 1), None));
+        assert_eq!((s.sent_at, s.rest), (Some(NOW + 2 * DAY + 1), None));
     }
     // 시계가 뒤로 가도 영영 쉬지 않는다.
     let s = State {
@@ -276,33 +348,114 @@ fn a_server_that_takes_nothing_is_left_alone_for_a_day() {
     assert_eq!((s.rest(NOW), s.rest(NOW - 1)), (Some(Rest::Refused), None));
 }
 
+/// 묻는 것은 질문마다다 — 방금 올렸어도 그 사이 사용자가 수집을 껐으면 하나도 나가지 않는다.
+#[test]
+fn it_asks_before_every_upload() {
+    let (_t, q) = queue("again");
+    let s = answering(Answers {
+        asks: vec![told(true, true), told(false, true)],
+        replies: vec![taken()],
+        ..Answers::default()
+    });
+    let u = uploader(&q, &s);
+    for n in 1..=2 {
+        put(&q, &event(NOW, n));
+        run(&u, NOW);
+    }
+    assert_eq!((s.asked(), s.got()), (2, vec![vec![1]]));
+    assert_eq!(
+        (q.rest(), numbers(&q).len()),
+        (Some(Rest::NotCollecting), 0)
+    );
+}
+
+/// 키로 묻지 못하는 옛 서버에는 빈 항목 하나로 묻는다 — 거기서도 이벤트는 답을 들은 뒤에만 나간다.
+#[test]
+fn an_old_server_is_asked_without_an_event() {
+    let dropped = |more: Value| {
+        let mut v = json!({"accepted": 0, "dropped": 1});
+        v.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        (202, v)
+    };
+    for (status, blank, rest, sent) in [
+        (401, dropped(json!({"collecting": true})), None, 1),
+        (404, dropped(json!({"collecting": true})), None, 1),
+        (
+            401,
+            dropped(json!({"collecting": false})),
+            Some(Rest::NotCollecting),
+            0,
+        ),
+        (401, dropped(json!({})), Some(Rest::Refused), 0),
+        (401, (401, json!({})), None, 0),
+    ] {
+        let (_t, q) = queue("old");
+        put(&q, &event(NOW, 1));
+        let s = answering(Answers {
+            asks: vec![(status, json!({}))],
+            blanks: vec![blank.clone()],
+            replies: vec![taken()],
+            ..Answers::default()
+        });
+        run(&uploader(&q, &s), NOW);
+        assert_eq!((q.rest(), s.got().len()), (rest, sent), "{blank:?}");
+        let refused = blank.0 == 401;
+        assert_eq!(numbers(&q).len(), usize::from(refused), "{blank:?}");
+        assert_eq!(State::load(&q.dir).wait.fails, u32::from(refused));
+    }
+}
+
+/// 묻지 못했으면 보내지 않고 남겨 둔다.
+#[test]
+fn nothing_is_sent_when_it_cannot_ask() {
+    for (status, first) in [(403, HOUR), (400, HOUR), (500, MINUTE)] {
+        let (_t, q) = queue("ask");
+        put(&q, &event(NOW, 1));
+        let s = answering(Answers {
+            asks: vec![(status, json!({}))],
+            replies: vec![taken()],
+            ..Answers::default()
+        });
+        let u = uploader(&q, &s);
+        run(&u, NOW);
+        assert_eq!((s.got().len(), numbers(&q)), (0, vec![1]), "{status}");
+        assert_eq!(State::load(&q.dir).wait.next_at, NOW + first, "{status}");
+        run(&u, NOW + first);
+        assert_eq!(s.got(), [[1]], "{status}");
+    }
+}
+
 /// 모으는 서버도 묶음을 통째로 버릴 수 있다(고지를 보기 전에 시작한 일). 그것으로 쉬지 않는다 — 다음 묶음은 받는다.
 #[test]
 fn a_batch_a_collecting_server_threw_away_stops_nothing() {
     let (_t, q) = queue("thrown");
     let thrown = json!({"accepted": 0, "dropped": 1, "collecting": true});
-    let taken = json!({"accepted": 1, "dropped": 0, "collecting": true});
-    let (url, got) = answering(vec![(202, thrown), (202, taken)]);
-    let u = uploader(&q, &url);
+    let s = answering(Answers {
+        replies: vec![(202, thrown), taken()],
+        ..Answers::default()
+    });
+    let u = uploader(&q, &s);
     for (n, sent_at) in [(1, None), (2, Some(NOW))] {
-        q.push(&event(NOW, n)).unwrap();
+        put(&q, &event(NOW, n));
         run(&u, NOW);
         assert_eq!((q.rest(), State::load(&q.dir).sent_at), (None, sent_at));
         // 버린 것은 다시 보내지 않는다.
         assert!(numbers(&q).is_empty());
     }
-    assert_eq!(*got.lock().unwrap(), [[1], [2]]);
+    assert_eq!(s.got(), [[1], [2]]);
 }
 
 #[test]
-fn offline_it_keeps_the_queue_and_waits_at_most_a_day() {
-    let (_t, q) = queue("offline");
-    q.push(&event(NOW, 1)).unwrap();
-    // 닿자마자 끊는다 — 포트를 놓아 버리면 옆 시험의 서버가 그 포트를 받을 수 있다.
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    std::thread::spawn(move || l.incoming().for_each(drop));
-    let u = uploader(&q, &url);
+fn it_waits_longer_each_time_but_at_most_a_day() {
+    let (_t, q) = queue("longer");
+    put(&q, &event(NOW, 1));
+    let s = answering(Answers {
+        asks: vec![(500, json!({})); 14],
+        ..Answers::default()
+    });
+    let u = uploader(&q, &s);
     let mut now = NOW;
     let mut waits = Vec::new();
     for _ in 0..14 {
@@ -323,13 +476,13 @@ fn the_queue_is_limited_by_size_and_age() {
     let line = serde_json::to_string(&event(NOW, 1000)).unwrap().len() as u64 + 1;
     let many = usize::try_from(QUEUE_MAX / line).unwrap() + 50;
     // 하나씩 넣으면 느리다 — 거의 찬 파일에서 시작한다.
-    q.push(&event(NOW, 1000)).unwrap();
+    put(&q, &event(NOW, 1000));
     let full: String = (1000..1000 + many - 60)
         .map(|n| serde_json::to_string(&event(NOW, n)).unwrap() + "\n")
         .collect();
     std::fs::write(q.dir.join(QUEUE), full).unwrap();
     for n in 1000 + many - 60..1000 + many {
-        q.push(&event(NOW, n)).unwrap();
+        put(&q, &event(NOW, n));
     }
     let left = numbers(&q);
     assert!(q.text().unwrap().len() as u64 <= QUEUE_MAX);
@@ -338,18 +491,17 @@ fn the_queue_is_limited_by_size_and_age() {
     assert!(left[0] > 1000 && left.windows(2).all(|w| w[0] + 1 == w[1]));
 
     let (_t, q) = queue("age");
-    q.push(&event(NOW - 8 * DAY, 1)).unwrap();
-    q.push(&event(NOW - 6 * DAY, 2)).unwrap();
+    put(&q, &event(NOW - 8 * DAY, 1));
+    put(&q, &event(NOW - 6 * DAY, 2));
     let file = q.dir.join(QUEUE);
     let text = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, format!("깨진 줄\n{text}")).unwrap();
-    let batch = block(q.first(NOW, 0, BATCH_MAX));
+    let batch = block(q.first(NOW, BATCH_MAX));
     assert_eq!(batch.len(), 1);
     assert_eq!(numbers(&q), [2]);
 }
 
 /// 시작한 때를 알 수 없는 것은 보내지 않는다 — 서버는 `seconds` 가 없으면 이벤트가 난 때를 시작한 때로 보아, 고지 전에 시작한 일을 가리지 못한다.
-/// 앞 판이 쌓아 둔 줄이 그렇다.
 #[test]
 fn lines_that_do_not_tell_when_they_began_are_thrown_away() {
     let (_t, q) = queue("began");
@@ -358,6 +510,7 @@ fn lines_that_do_not_tell_when_they_began_are_thrown_away() {
         (2, Some(json!("9"))),
         (3, Some(json!(SECONDS_MAX + 1))),
         (4, Some(json!(-1))),
+        (8, Some(json!(1.5))),
         (5, Some(json!(SECONDS_MAX))),
         (6, None),
         (7, Some(json!(0))),
@@ -365,75 +518,248 @@ fn lines_that_do_not_tell_when_they_began_are_thrown_away() {
         let mut e = event(NOW, n);
         e.detail.remove("seconds");
         e.detail.extend(seconds.map(|s| ("seconds".to_owned(), s)));
-        q.push(&e).unwrap();
+        put(&q, &e);
     }
-    let (url, got) = server(vec![202; 2]);
-    run(&uploader(&q, &url), NOW);
-    assert_eq!(*got.lock().unwrap(), [[5], [7]]);
+    let s = server(vec![202]);
+    run(&uploader(&q, &s), NOW);
+    assert_eq!(s.got(), [[5, 7]]);
     assert!(numbers(&q).is_empty());
 }
 
-/// 서버는 이벤트의 때를 자기 시계와 견준다. 이 PC 의 시계가 앞섰으면 그만큼 당기고(잴 수 없는 1초까지), 늦으면 그대로 둔다.
+fn ts(back: i64) -> String {
+    stamp(OffsetDateTime::from_unix_timestamp(NOW - back).unwrap())
+}
+
+/// 서버는 이벤트의 때를 자기 시계와 견준다. 질문을 시작할 때 이 PC 의 시계가 앞섰으면 그만큼 당기고(잴 수 없는 1초까지), 늦으면 그대로 둔다. 다음
+/// 질문 전에 시계를 고쳤어도 앞 질문의 것은 앞 질문에서 잰 만큼 당긴다 — 모아 둔 것이 없던 첫 질문도 그렇다.
 #[test]
 fn a_clock_that_runs_ahead_is_taken_back_out() {
-    let ts = |back: i64| stamp(OffsetDateTime::from_unix_timestamp(NOW - back).unwrap());
-    let taken = || (202, json!({"accepted": 1, "dropped": 0}));
-    for (date, back) in [(SAME, 1), (BEHIND, 121), (AHEAD, 0)] {
+    let far = "Wed, 24 Dec 2025 00:00:00 GMT";
+    for (date, back) in [(SAME, 1), (BEHIND, 121), (AHEAD, 0), (far, 8 * DAY + 1)] {
         let (_t, q) = queue("clock");
-        q.push(&event(NOW, 1)).unwrap();
-        let (url, times, _) = clocked(vec![date], vec![taken()]);
-        run(&uploader(&q, &url), NOW);
-        assert_eq!(*times.lock().unwrap(), [[ts(back)]], "{date}");
-        assert!(numbers(&q).is_empty());
-    }
-
-    // 이벤트가 난 뒤에 시계가 고쳐졌다 — 앞에서 잰 만큼 당긴다. 다 보낸 뒤의 것은 새로 잰 값으로 당긴다.
-    let (_t, q) = queue("fixed");
-    q.push(&event(NOW, 1)).unwrap();
-    let replies = vec![(500, json!({})), taken(), taken()];
-    let minute_later = "Thu, 01 Jan 2026 00:01:00 GMT";
-    let (url, times, _) = clocked(vec![BEHIND, minute_later, SAME], replies);
-    let u = uploader(&q, &url);
-    run(&u, NOW);
-    run(&u, NOW + MINUTE);
-    q.push(&event(NOW, 2)).unwrap();
-    run(&u, NOW);
-    let at = |back| vec![ts(back)];
-    assert_eq!(*times.lock().unwrap(), [at(121), at(121), at(1)]);
-}
-
-/// 시계를 재지 못했으면 보내지 않고 두었다가, 잰 뒤에 보낸다.
-#[test]
-fn nothing_is_sent_until_the_clock_is_known() {
-    for (date, wait) in [("", HOUR), ("어제", HOUR)] {
-        let (_t, q) = queue("unknown");
-        q.push(&event(NOW, 1)).unwrap();
-        let taken = (202, json!({"accepted": 1, "dropped": 0}));
-        let (url, _, got) = clocked(vec![date], vec![taken]);
-        let u = uploader(&q, &url);
+        let s = answering(Answers {
+            dates: vec![date; 2],
+            replies: vec![taken()],
+            ..Answers::default()
+        });
+        let u = uploader(&q, &s);
         run(&u, NOW);
-        assert!(got.lock().unwrap().is_empty());
-        assert_eq!(State::load(&q.dir).wait.next_at, NOW + wait);
-        assert_eq!(numbers(&q), [1]);
-        run(&u, NOW + wait);
-        assert_eq!(*got.lock().unwrap(), [[1]]);
+        q.push(&event(NOW, 1)).unwrap();
+        // 시계를 서버와 같게 고쳤다.
+        run(&u, NOW + 1 - back);
+        assert_eq!(*s.times.lock().unwrap(), [[ts(back)]], "{date}");
+    }
+    // 묻는 사이에 고쳤어도 시작할 때의 것을 잰다.
+    let (_t, q) = queue("meanwhile");
+    let u = uploader(&q, &server(vec![]));
+    block(u.round(&q.begin(), Began::at(NOW + 3600), || NOW));
+    q.push(&event(NOW, 1)).unwrap();
+    assert!(q.text().unwrap().contains(&ts(3601)));
+}
+
+/// 시작할 때 시계를 재지 못한 질문의 것은 올리지 않는다 — 뒤에 재도 그때의 시계는 알 수 없다. 다음 질문부터는 올린다.
+#[test]
+fn a_question_whose_clock_is_unknown_is_not_sent() {
+    for date in ["", "어제"] {
+        let (_t, q) = queue("unknown");
+        let s = answering(Answers {
+            dates: vec![date],
+            replies: vec![taken()],
+            ..Answers::default()
+        });
+        let u = uploader(&q, &s);
+        for n in [1, 2] {
+            run(&u, NOW);
+            q.push(&event(NOW, n)).unwrap();
+        }
+        run(&u, NOW);
+        assert_eq!(s.got(), [[2]], "{date}");
     }
 }
 
-/// 앞 판은 모으지 않는다는 답을 다른 이름으로 적었다 — 그 하루도 쌓지 않는다.
+/// 답을 기다리는 동안 난 것은 들고 있다가 그 질문의 값으로 당긴다. 앞 질문의 답이 다음 질문을 시작한 뒤에 와도 섞이지 않는다.
 #[test]
-fn a_rest_written_by_an_older_version_is_kept() {
-    let (_t, q) = queue("older");
-    std::fs::create_dir_all(&q.dir).unwrap();
-    for (old, why) in [
-        (json!({"opted_out": true}), Rest::NotCollecting),
-        (json!({"opted_out": false}), Rest::Refused),
-        (json!({}), Rest::Refused),
+fn events_wait_for_the_clock_of_their_own_question() {
+    let (_t, q) = queue("own");
+    let mut asking = Vec::new();
+    for n in 1..=3 {
+        asking.push(q.begin());
+        q.push(&event(NOW, n)).unwrap();
+    }
+    assert!(!q.dir.exists());
+    for (question, ahead) in asking.iter().zip([Some(5), None, Some(7)]) {
+        if let Some(n) = ahead {
+            q.admit(question, n);
+        }
+        q.close(question);
+    }
+    q.push(&event(NOW, 4)).unwrap();
+    let text = q.text().unwrap();
+    let times: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["ts"].clone())
+        .collect();
+    assert_eq!(numbers(&q), [1, 3, 4]);
+    assert_eq!(times, [ts(5), ts(7), ts(7)]);
+}
+
+/// 모은다고 답한 질문의 것만 파일에 적는다. 묻지 못했거나, 물러나 있어 묻지 않았거나, 모으지 않는다고 한 동안의 것은 다시 모으게 된 뒤에도 나가지
+/// 않는다.
+#[test]
+fn only_what_the_server_agreed_to_take_is_written() {
+    for (reply, later) in [
+        ((500, json!({})), MINUTE),
+        (told(false, true), DAY),
+        (told(false, false), DAY),
     ] {
-        let mut v = old;
-        v["rest_until"] = (NOW + DAY).into();
-        std::fs::write(q.dir.join(STATE), v.to_string()).unwrap();
-        assert_eq!(State::load(&q.dir).rest(NOW), Some(why), "{v}");
+        let (_t, q) = queue("agreed");
+        let s = answering(Answers {
+            asks: vec![reply.clone()],
+            replies: vec![taken(); 2],
+            ..Answers::default()
+        });
+        let u = uploader(&q, &s);
+        // 답을 듣기 전에 하나, 들은 뒤에 하나.
+        let ask = |now: i64, n: usize| {
+            let question = q.begin();
+            q.push(&event(NOW, n)).unwrap();
+            block(u.round(&question, Began::at(now), || now));
+            q.push(&event(NOW, n + 1)).unwrap();
+            // 더 기다릴 답이 없다 — 끝낼 때 기다리지 않는다.
+            assert!(!matches!(*held(&question), Ahead::Asking(_)));
+        };
+        ask(NOW, 1);
+        ask(NOW + later - 1, 3);
+        assert_eq!((s.asked(), numbers(&q).len()), (1, 0), "{reply:?}");
+        ask(NOW + later, 5);
+        assert_eq!((s.got(), numbers(&q)), (vec![vec![5]], vec![6]));
+        run(&u, NOW + later);
+        assert_eq!(s.got(), [[5], [6]], "{reply:?}");
+    }
+}
+
+/// 대기열이 막혀 들고 있던 것은, 그 사이 쉬기로 했으면 적지 않는다 — 적으면 쉰 뒤에 올라간다. 다른 창이 들은 것도 적기 전에 안다.
+#[test]
+fn what_was_held_back_is_dropped_once_the_rest_begins() {
+    let (_t, q) = queue("held");
+    put(&q, &event(NOW, 1));
+    let busy = lock(q.dir.join(QUEUE_LOCK));
+    put(&q, &event(NOW, 2));
+    q.set_rest(Some(Rest::Refused));
+    drop(busy);
+    q.once(|| q.settle()).unwrap().unwrap();
+    q.set_rest(None);
+    q.once(|| q.settle()).unwrap().unwrap();
+    assert_eq!(numbers(&q), [1]);
+
+    let theirs = State {
+        rest: Some((Rest::NotCollecting, unix_now() + HOUR)),
+        ..State::default()
+    };
+    theirs.save(&q.dir).unwrap();
+    put(&q, &event(NOW, 3));
+    assert_eq!(
+        (q.rest(), numbers(&q)),
+        (Some(Rest::NotCollecting), vec![1])
+    );
+}
+
+/// 끝날 때 서버의 답이 오는 중이면 조금 기다리고, 오지 않으면 그냥 끝낸다. 들고 있는 것이 없으면 기다리지 않는다. 기다릴 일만 남으면 저절로 가는
+/// 가짜 시계로 잰다 — 느린 기계에서도 같다.
+#[test]
+fn the_end_waits_a_little_for_the_answer() {
+    let (_t, q) = queue("finish");
+    let u = uploader(&q, &Seen::default().at("http://127.0.0.1:9"));
+    let took = |held: bool, answers: bool| {
+        let question = q.begin();
+        if held {
+            q.push(&event(NOW, 1)).unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let began = tokio::time::Instant::now();
+            let answer = async {
+                tokio::time::sleep(PAUSE * 5).await;
+                if answers {
+                    q.admit(&question, 0);
+                }
+            };
+            let end = async {
+                u.finish().await;
+                began.elapsed()
+            };
+            tokio::join!(end, answer).0
+        })
+    };
+    let close = |took: std::time::Duration, pauses: u32| {
+        assert!(
+            (PAUSE * pauses..PAUSE * (pauses + 3)).contains(&took),
+            "{took:?}"
+        );
+    };
+    close(took(true, true), 5);
+    assert_eq!(numbers(&q), [1]);
+    close(took(true, false), 100);
+    assert_eq!(numbers(&q), [1]);
+    close(took(false, false), 0);
+}
+
+/// 망가진 상태 파일은 없는 것과 같다.
+#[test]
+fn a_broken_state_stops_nothing() {
+    for bad in [
+        json!({"rest_until": i64::MIN, "wait": {"next_at": i64::MAX}}),
+        json!({"rest_until": i64::MAX, "wait": {"next_at": i64::MIN}}),
+        json!({"rest_until": "x", "wait": [], "sent_at": {}}),
+        json!([1]),
+    ] {
+        let (_t, q) = queue("state");
+        put(&q, &event(NOW, 1));
+        std::fs::write(q.dir.join(STATE), bad.to_string()).unwrap();
+        let s = server(vec![202]);
+        run(&uploader(&q, &s), NOW);
+        assert_eq!((s.asked(), s.got()), (1, vec![vec![1]]), "{bad}");
+    }
+}
+
+/// 읽을 수 없게 망가진 대기열은 옆으로 옮기고 새로 시작한다. 보기만 하는 쪽은 건드리지 않는다.
+#[test]
+fn a_queue_that_cannot_be_read_is_set_aside() {
+    let huge = vec![b'x'; usize::try_from(QUEUE_MAX).unwrap() + 1];
+    for bad in [b"\xff\xfe\n".to_vec(), huge] {
+        let (_t, q) = queue("bad");
+        put(&q, &event(NOW, 1));
+        std::fs::write(q.dir.join(QUEUE), &bad).unwrap();
+        assert_eq!(q.peek().0, 0);
+        assert!(!q.dir.join(QUEUE_BAD).exists());
+        assert!(block(q.first(NOW, BATCH_MAX)).is_empty());
+        assert_eq!(std::fs::read(q.dir.join(QUEUE_BAD)).unwrap(), bad);
+        put(&q, &event(NOW, 2));
+        assert_eq!(numbers(&q), [2]);
+    }
+}
+
+/// 옮겨 둔 것도 버릴 때 함께 버리고, 그대로 두면 7일 뒤에 지운다.
+#[test]
+fn what_was_set_aside_does_not_stay() {
+    let (_t, q) = queue("aside");
+    put(&q, &event(NOW, 1));
+    let bad = q.dir.join(QUEUE_BAD);
+    std::fs::write(&bad, "x").unwrap();
+    block(q.clear());
+    assert!(!bad.exists() && numbers(&q).is_empty());
+
+    let u = uploader(&q, &server(vec![]));
+    for (days, kept) in [(6, true), (8, false)] {
+        let f = std::fs::File::create(&bad).unwrap();
+        let age = std::time::Duration::from_secs(days * DAY.unsigned_abs());
+        f.set_modified(std::time::SystemTime::now() - age).unwrap();
+        run(&u, NOW);
+        assert_eq!(bad.exists(), kept, "{days}");
     }
 }
 
@@ -442,50 +768,58 @@ fn a_rest_written_by_an_older_version_is_kept() {
 fn only_what_was_sent_is_removed() {
     let (_t, q) = queue("remove");
     for n in 0..4 {
-        q.push(&event(NOW, n)).unwrap();
+        put(&q, &event(NOW, n));
     }
-    let sent = block(q.first(NOW, 0, BATCH_MAX))
-        .into_iter()
-        .map(|(l, _)| l);
+    let sent = block(q.first(NOW, BATCH_MAX)).into_iter().map(|(l, _)| l);
     let sent = sent.take(3).collect();
     let text = q.text().unwrap();
     let (_, rest) = text.split_once('\n').unwrap();
     std::fs::write(q.dir.join(QUEUE), rest).unwrap();
-    q.push(&event(NOW, 9)).unwrap();
+    put(&q, &event(NOW, 9));
     block(q.remove(&sent));
     assert_eq!(numbers(&q), [3, 9]);
 }
 
 #[test]
-fn an_empty_queue_leaves_nothing_behind_and_a_round_is_limited() {
+fn an_unreachable_server_leaves_nothing_behind_and_a_round_is_limited() {
     let (_t, q) = queue("empty");
-    run(&uploader(&q, "http://127.0.0.1:9"), NOW);
+    // 닿자마자 끊는다 — 포트를 놓아 버리면 옆 시험의 서버가 그 포트를 받을 수 있다.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let away = Seen::default().at(&format!("http://{}", l.local_addr().unwrap()));
+    std::thread::spawn(move || l.incoming().for_each(drop));
+    run(&uploader(&q, &away), NOW);
+    q.push(&event(NOW, 1)).unwrap();
     assert!(!q.dir.exists());
+    // 앞에서 모은 것은 남는다. 물러나지도 않는다 — 시계는 질문마다 잰다.
+    put(&q, &event(NOW, 2));
+    run(&uploader(&q, &away), NOW);
+    assert_eq!(
+        (numbers(&q), State::load(&q.dir)),
+        (vec![2], State::default())
+    );
 
     let all = BATCHES_MAX * 100 + 1;
-    q.push(&event(NOW, 0)).unwrap();
     let text: String = (0..all)
         .map(|n| serde_json::to_string(&event(NOW, n)).unwrap() + "\n")
         .collect();
     std::fs::write(q.dir.join(QUEUE), text).unwrap();
-    let (url, got) = server(vec![202; BATCHES_MAX + 1]);
-    run(&uploader(&q, &url), NOW);
-    assert_eq!(got.lock().unwrap().len(), BATCHES_MAX);
-    // 첫 묶음은 하나뿐이다.
-    assert_eq!(numbers(&q).len(), 100);
+    let s = server(vec![202; BATCHES_MAX + 1]);
+    run(&uploader(&q, &s), NOW);
+    assert_eq!((s.got().len(), numbers(&q).len()), (BATCHES_MAX, 1));
 }
 
-/// 다른 창이 올리는 중이면 이번에는 넘긴다. 잠깐 쥐었다 놓은 것이면 기다렸다 올린다.
+/// 다른 창이 올리는 중이면 이번에는 넘긴다 — 그래도 물어서, 이 질문의 것은 모은다. 잠깐 쥐었다 놓은 것이면 기다렸다 올린다.
 #[test]
 fn only_one_window_sends_at_a_time() {
     let (_t, q) = queue("sole");
-    q.push(&event(NOW, 1)).unwrap();
-    let (url, got) = server(vec![202]);
-    let u = uploader(&q, &url);
+    put(&q, &event(NOW, 1));
+    let s = server(vec![202]);
+    let u = uploader(&q, &s);
     let other = lock(q.dir.join(SEND_LOCK));
-    assert_eq!(wait(u.round(|| NOW)), Err(BUSY.to_owned()));
-    assert!(got.lock().unwrap().is_empty());
-    assert_eq!(numbers(&q), [1]);
+    assert_eq!(round(&u, NOW), Err(BUSY.to_owned()));
+    assert_eq!((s.asked(), numbers(&q)), (1, vec![1]));
+    q.push(&event(NOW, 2)).unwrap();
+    assert_eq!(numbers(&q), [1, 2]);
 
     let release = std::thread::spawn(move || {
         std::thread::sleep(PAUSE * 3);
@@ -493,7 +827,7 @@ fn only_one_window_sends_at_a_time() {
     });
     run(&u, NOW);
     release.join().unwrap();
-    assert_eq!(*got.lock().unwrap(), [[1]]);
+    assert_eq!(s.got(), [[1, 2]]);
 }
 
 /// 명령을 띄우는 사이 자식이 잠금 파일을 물려받아도, 놓은 잠금은 남지 않는다.
@@ -513,26 +847,26 @@ fn a_released_lock_does_not_stay_with_a_child() {
 #[test]
 fn a_busy_queue_is_not_waited_for_and_nothing_is_lost() {
     let (_t, q) = queue("busy");
-    q.push(&event(NOW, 1)).unwrap();
+    put(&q, &event(NOW, 1));
     let other = lock(q.dir.join(QUEUE_LOCK));
     let began = std::time::Instant::now();
     for n in 2..22 {
-        q.push(&event(NOW, n)).unwrap();
+        put(&q, &event(NOW, n));
     }
     // 하나에 200ms 씩 기다렸다면 4초다.
     assert!(began.elapsed().as_secs() < 2, "{:?}", began.elapsed());
     assert_eq!(numbers(&q), [1]);
     drop(other);
-    q.push(&event(NOW, 22)).unwrap();
+    put(&q, &event(NOW, 22));
     assert_eq!(numbers(&q), (1..=22).collect::<Vec<_>>());
 
     // 더 올 것이 없으면 올릴 때, 그것도 없으면 끝날 때 적는다.
     let hold = |n: usize| {
         let _other = lock(q.dir.join(QUEUE_LOCK));
-        q.push(&event(NOW, n)).unwrap();
+        put(&q, &event(NOW, n));
     };
     hold(23);
-    assert_eq!(block(q.first(NOW, 0, BATCH_MAX)).len(), 23);
+    assert_eq!(block(q.first(NOW, BATCH_MAX)).len(), 23);
     hold(24);
     assert_eq!(numbers(&q).len(), 23);
     let look = Queue::new(q.dir.clone());
@@ -546,15 +880,17 @@ fn a_blocked_file_is_tried_again() {
     let (_t, q) = queue("blocked");
     let line = serde_json::to_string(&event(NOW, 1000)).unwrap() + "\n";
     let full = line.repeat(usize::try_from(QUEUE_MAX).unwrap() / line.len());
-    q.push(&event(NOW, 1000)).unwrap();
+    put(&q, &event(NOW, 1000));
     std::fs::write(q.dir.join(QUEUE), full).unwrap();
-    // 지울 수도 새로 만들 수도 없는 임시 파일.
-    let tmp = q.dir.join(format!("{QUEUE}.tmp"));
-    std::fs::create_dir(&tmp).unwrap();
-    assert!(q.push(&event(NOW, 1)).is_err());
-    assert!(q.push(&event(NOW, 2)).is_err());
-    std::fs::remove_dir(&tmp).unwrap();
-    q.push(&event(NOW, 3)).unwrap();
+    // 읽을 수도 바꿀 수도 없는 것이 그 자리에 있다.
+    let (file, aside) = (q.dir.join(QUEUE), q.dir.join("aside"));
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(q.add(&event(NOW, 1), 0).is_err());
+    assert!(q.add(&event(NOW, 2), 0).is_err());
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    put(&q, &event(NOW, 3));
     assert!(numbers(&q).ends_with(&[1000, 1, 2, 3]));
     assert!(q.text().unwrap().len() as u64 <= QUEUE_MAX);
 }
@@ -563,11 +899,10 @@ fn a_blocked_file_is_tried_again() {
 #[test]
 fn an_event_keeps_its_id() {
     let (_t, q) = queue("id");
-    q.push(&event(NOW, 7)).unwrap();
+    put(&q, &event(NOW, 7));
     let before = q.text().unwrap();
     assert!(before.contains("\"id\":\"id-7\""));
-    let (url, _) = server(vec![500]);
-    run(&uploader(&q, &url), NOW);
+    run(&uploader(&q, &server(vec![500])), NOW);
     assert_eq!(q.text().unwrap(), before);
 }
 
@@ -578,12 +913,12 @@ fn a_reader_that_does_not_share_only_delays_it() {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ: u32 = 1;
     let (_t, q) = queue("reader");
-    q.push(&event(NOW, 1)).unwrap();
+    put(&q, &event(NOW, 1));
     let mut o = std::fs::OpenOptions::new();
     o.read(true).share_mode(FILE_SHARE_READ);
     let reader = o.open(q.dir.join(QUEUE)).unwrap();
-    assert!(q.push(&event(NOW, 2)).is_err());
+    assert!(q.add(&event(NOW, 2), 0).is_err());
     drop(reader);
-    q.push(&event(NOW, 3)).unwrap();
+    put(&q, &event(NOW, 3));
     assert_eq!(numbers(&q), [1, 2, 3]);
 }

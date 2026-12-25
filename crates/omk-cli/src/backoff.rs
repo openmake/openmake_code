@@ -29,7 +29,7 @@ impl Backoff {
 
     /// 시계가 뒤로 갔으면(하루 넘게 남았으면) 기다리지 않는다.
     pub(crate) fn due(self, now: i64) -> bool {
-        now >= self.next_at || self.next_at - now > DAY
+        now >= self.next_at || self.next_at.saturating_sub(now) > DAY
     }
 
     /// 물러난다 — 잠깐의 장애는 1분, 기능이 없거나 거절당한 것은 1시간부터 두 배씩, 하루까지.

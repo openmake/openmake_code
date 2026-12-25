@@ -47,7 +47,7 @@ crossterm_winapi = "0.9.1"
 
 [dev-dependencies]
 # 가짜 서버(tests/support — REST 와 브리지 소켓을 한 포트에서) — 호스트 크레이트의 시험과 같은 버전·기능.
-tokio = { version = "1.54.1", default-features = false, features = ["net", "io-util"] }
+tokio = { version = "1.54.1", default-features = false, features = ["net", "io-util", "test-util"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 
