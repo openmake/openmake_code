@@ -74,7 +74,12 @@ pub(crate) fn details(p: &PendingApproval, asked: Option<&str>) -> Details {
     let mut hidden = 0;
     let shown_args = p.args.iter();
     let shown_args: Map<_, _> = shown_args
-        .map(|(k, v)| (k.clone(), approval_redact::entry(k, v, &mut hidden)))
+        .map(|(k, v)| {
+            (
+                approval_redact::own(k),
+                approval_redact::entry(k, v, &mut hidden),
+            )
+        })
         .collect();
     let mut args: Vec<_> = shown_args.iter().collect();
     args.retain(|(k, v)| Some(k.as_str()) != asked && !sites(k, v));
@@ -121,7 +126,7 @@ pub(crate) fn details(p: &PendingApproval, asked: Option<&str>) -> Details {
     if let Some(t) = &preview {
         brief.push(format!("  {}: {}줄", ours(name), t.lines().count()));
     }
-    // 가린 자리의 표식은 에이전트도 적을 수 있다 — 정말 가렸는지는 색이 있는 이 줄이 말한다.
+    // 서버가 가린 자리(`[REDACTED]`)는 세지 않는다 — 에이전트도 적을 수 있는 글이다.
     let note =
         (hidden > 0).then(|| format!("  {}", ours(&format!("비밀 값 {hidden}개를 가렸습니다"))));
     brief.extend(note.clone());
