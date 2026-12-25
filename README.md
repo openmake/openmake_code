@@ -116,7 +116,7 @@ openmake-code help
 ### 알아 둘 것
 
 - **`http://` 서버**: 이 컴퓨터(`localhost`·`127.0.0.1`·`[::1]`)가 아닌 `http://` 주소에는 연결하지 않는다 — API key 와 파일 내용이 암호화 없이 나간다.
-  믿을 수 있는 망이면 CLI 는 `--insecure-http`(또는 `OMK_INSECURE_HTTP=1`)로 허용한다. 앱은 0.9.0 까지 허용할 길이 없고, 그다음 판부터 설정 창에서 그 주소에만 허용한다.
+  믿을 수 있는 망이면 CLI 는 `--insecure-http`(또는 `OMK_INSECURE_HTTP=1`)로 허용한다. 앱은 0.9.0 까지 허용할 길이 없고, 0.10.0 부터 설정 창에서 그 주소에만 허용한다.
 - **브라우저 기능**: 에이전트가 전용 프로필의 Chrome 을 조작하는 기능은 macOS 에서만 되고 Chrome 이 깔려 있어야 한다. 앱은 설정의 "에이전트의 브라우저 사용 허용", CLI 는 `OMK_BRIDGE_BROWSER=1` 로 켠다. Windows 에서는 켜도 쓰지 않는다.
 - **자기개선(RSI)**: CLI 의 `agent` 는 실패 신호를 서버에 올리고 서버가 만든 지침을 받을 수 있다. **기본은 모두 꺼짐이다.** 켜고 끄는 법, 서버로 가는 것과 가지 않는 것은
   [crates/omk-cli/README.md](crates/omk-cli/README.md) "증거 기록과 서버 지침(RSI)".
