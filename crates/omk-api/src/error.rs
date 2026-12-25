@@ -50,6 +50,8 @@ pub struct ServerError {
     code: Option<String>,
     message: Option<String>,
     reason: Option<Reason>,
+    /// 까닭 코드가 왔다 — 모르는 코드여도 참이다.
+    coded: bool,
     retry_after: Option<u64>,
 }
 
@@ -60,6 +62,7 @@ impl ServerError {
             code,
             message: message.map(|m| sanitize_message(&m)),
             reason: None,
+            coded: false,
             retry_after: None,
         }
     }
@@ -67,6 +70,7 @@ impl ServerError {
     /// 본문의 `error` 에서 까닭과 기다릴 시간을 읽는다 — 시간은 `details.retryAfter` 가 먼저고, 없으면 `Retry-After` 머리말의 초다.
     pub(crate) fn because(mut self, error: &Value, header: Option<u64>) -> ServerError {
         self.reason = Reason::of(error);
+        self.coded = error["details"]["reason"].is_string();
         self.retry_after = error["details"]["retryAfter"]
             .as_u64()
             .or(header)
@@ -97,6 +101,16 @@ impl ServerError {
     /// 다시 해 볼 수 있을 때까지 남은 초.
     pub fn retry_after(&self) -> Option<u64> {
         self.retry_after
+    }
+
+    /// 한도나 자리를 다 써서 거절했다 — 잠깐 기다려도 풀리지 않는다. 너무 잦다는 것 말고는 모르는 코드도 여기로 본다. 까닭을 주지 않는 옛
+    /// 서버의 429 는 아니다.
+    pub fn is_spent(&self) -> bool {
+        self.status == 429
+            && match self.reason {
+                Some(r) => r != Reason::TooManyRequests,
+                None => self.coded,
+            }
     }
 }
 
@@ -163,6 +177,14 @@ impl ApiError {
     /// 서버 응답 오류의 HTTP status.
     pub fn status(&self) -> Option<u16> {
         self.server().map(ServerError::status)
+    }
+
+    /// 너무 잦다는 거절이 풀릴 때까지 남은 초. 기다려도 풀리지 않는 것과 시간을 주지 않은 것은 `None` 이다.
+    pub fn retry_in(&self) -> Option<u64> {
+        match self {
+            ApiError::RateLimited(s) if !s.is_spent() => s.retry_after(),
+            _ => None,
+        }
     }
 
     /// HTTP status 로 범주를 정한다(2xx 는 호출하지 않는다).

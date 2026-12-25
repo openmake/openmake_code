@@ -22,6 +22,8 @@
 "settings.insecure.on" = "Sie haben die unverschlüsselte Verbindung zu diesem Server erlaubt. Wenn Sie die Adresse ändern, erlischt die Erlaubnis; bei jeder Verbindung erscheint ein Hinweis.";
 "menu.insecure" = "⚠️ Verbindung nicht verschlüsselt (http)";
 "status.insecureRefused" = "Nicht verbunden: Der Server nutzt unverschlüsseltes http – bitte Einstellungen prüfen";
+"status.localExecutorOff" = "Die lokale Ausführung ist auf dem Server deaktiviert – wenden Sie sich an Ihren Administrator";
+"status.deviceLimit" = "Zu viele Geräte sind verbunden – trennen Sie ein anderes Gerät";
 "notify.insecure.title" = "Unverschlüsselt verbunden";
 "notify.insecure.body" = "Verbindung zu %@ über http hergestellt. API-Key und Dateien sind im selben Netzwerk lesbar. Stellen Sie in den Einstellungen auf eine https://-Adresse um.";
 "tasks.err.insecure" = "Nicht geladen: Der Server nutzt unverschlüsseltes http – bitte Einstellungen prüfen";

@@ -196,7 +196,12 @@ fn answering(a: Answers) -> Seen {
                 seen.got.lock().unwrap().push(numbers);
                 reply
             };
-            let body = json!({"success": true, "data": data}).to_string();
+            // 까닭을 준 것은 오류다.
+            let body = match data.get("reason") {
+                Some(_) => json!({"success": false, "error": {"details": data}}),
+                None => json!({"success": true, "data": data}),
+            }
+            .to_string();
             write!(
                 s,
                 "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -292,6 +297,29 @@ fn it_backs_off_quietly_and_longer_each_time() {
         assert_eq!(sizes, [100, 50], "{replies:?}");
         assert_eq!(State::load(&q.dir).wait.next_at, 0, "{replies:?}");
         assert!(numbers(&q).is_empty(), "{replies:?}");
+    }
+}
+
+/// 서버가 말한 시간보다 일찍 하지 않되 하루를 넘기지 않는다. 다 쓴 한도는 잠깐의 장애가 아니다.
+#[test]
+fn it_waits_at_least_as_long_as_the_server_says() {
+    for (reason, secs, want) in [
+        ("TOO_MANY_REQUESTS", 900, 900),
+        ("TOO_MANY_REQUESTS", 5, MINUTE),
+        ("TOO_MANY_REQUESTS", 20 * DAY, DAY),
+        ("QUOTA_EXCEEDED", 5, HOUR),
+        ("BRAND_NEW_LIMIT", 5, HOUR),
+        ("DAILY_CHAT_LIMIT", 5 * HOUR, 5 * HOUR),
+    ] {
+        let (_t, q) = queue(&format!("told-{reason}-{secs}"));
+        put(&q, &event(NOW, 7));
+        let s = answering(Answers {
+            replies: vec![(429, json!({"reason": reason, "retryAfter": secs}))],
+            ..Answers::default()
+        });
+        run(&uploader(&q, &s), NOW);
+        let next = State::load(&q.dir).wait.next_at;
+        assert_eq!(next, NOW + want, "{reason} {secs}");
     }
 }
 

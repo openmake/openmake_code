@@ -8,6 +8,7 @@ use std::sync::Arc;
 use omk_api::ApiError;
 use serde_json::Value;
 
+use crate::again;
 use crate::agents::{self, Access, Subagent};
 use crate::chat::{ChatClient, Message, ToolCall};
 use crate::compact::{self, Compacted};
@@ -48,6 +49,8 @@ pub enum Event<'a> {
     TurnEnd,
     ToolStart(&'a ToolCall),
     ToolEnd(&'a ToolCall, &'a ToolResult),
+    /// 서버가 너무 잦다고 해 이만큼(초) 기다렸다가 다시 부른다.
+    Waiting(u64),
     /// 앞부분의 요약을 모델에게 맡겼다 — 시간이 걸린다.
     Summarizing,
     Compacted(Compacted),
@@ -357,17 +360,7 @@ async fn turns(
         }
         tell_save_error(talk, on_event);
         compact::squeeze(client, opts, base, talk, false, on_event).await?;
-        let mut done = client
-            .complete(
-                &opts.model,
-                &talk.messages(),
-                &defs,
-                opts.stream,
-                &mut |t| {
-                    on_event(Event::Text(t));
-                },
-            )
-            .await?;
+        let mut done = again::call(client, opts, &talk.messages(), &defs, true, on_event).await?;
         on_event(Event::TurnEnd);
         if done.tool_calls.is_empty() {
             // 빈 답은 남기지 않는다 — 빈 assistant 메시지를 받지 않는 서버가 있다.

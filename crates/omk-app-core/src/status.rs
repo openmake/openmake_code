@@ -36,10 +36,31 @@ pub fn text(code: &str, arg: Option<&str>, fallback: &str) -> Text {
     if code == "auth_error" && fallback == PLAIN_REMOTE_REFUSED_ERROR {
         return Text::key(key!("status.insecureRefused"));
     }
+    if code == "server_error"
+        && let Some(k) = arg.and_then(server_error_key)
+    {
+        return Text::key(k);
+    }
     match status_key(code) {
         Some(k) => Text::with(k, visible::line(arg.unwrap_or(""))),
         None => Text::Raw(visible::line(fallback)),
     }
+}
+
+/// 연결을 받아 주지 않는 까닭 — 서버가 코드 없이 한국어 글로만 말해 글의 바뀌지 않을 부분으로 알아본다. 글이 바뀌면 서버의 글이 보인다.
+fn server_error_key(said: &str) -> Option<&'static str> {
+    if said.contains("(LOCAL_EXECUTOR_ENABLED)") {
+        Some(key!("status.localExecutorOff"))
+    } else if said.starts_with("브리지 디바이스 상한(") {
+        Some(key!("status.deviceLimit"))
+    } else {
+        None
+    }
+}
+
+/// 다시 연결하는 동안에도 남길 글인가 — 서버가 까닭을 말하고 바로 닫아, 덮으면 왜 붙지 않는지 볼 수 없다.
+pub fn outlives_reconnecting(t: &Text) -> bool {
+    matches!(t, Text::Key(k, _) if *k == key!("status.deviceLimit"))
 }
 
 pub fn is_connected(t: &Text) -> bool {
@@ -86,6 +107,20 @@ mod tests {
         assert!(is_blocked("instance_conflict") && !is_blocked("closed"));
         assert!(is_connected(&text("connected", None, "")));
         assert!(!is_connected(&text("reconnecting", None, "")));
+        // 서버가 코드 없이 한국어 글로만 말한 것 — 아는 글은 그 언어의 글로, 모르는 글은 그대로.
+        for (said, want) in [
+            (
+                "로컬 실행 기능이 비활성화되어 있습니다 (LOCAL_EXECUTOR_ENABLED)",
+                Text::key("status.localExecutorOff"),
+            ),
+            (
+                "브리지 디바이스 상한(5대)을 초과했습니다 — 다른 디바이스 연결을 해제하세요",
+                Text::key("status.deviceLimit"),
+            ),
+            ("새 오류", Text::with("status.serverError", "새 오류")),
+        ] {
+            assert_eq!(text("server_error", Some(said), ""), want);
+        }
         // 원문(한국어)이 아니라 그 언어의 글로, 설정에서 풀 수 있다고 말한다.
         assert_eq!(
             text(

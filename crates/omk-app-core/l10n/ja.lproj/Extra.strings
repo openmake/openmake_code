@@ -22,6 +22,8 @@
 "settings.insecure.on" = "暗号化なしの接続を許可したサーバーです。アドレスを変えると許可は取り消され、接続するたびに通知します。";
 "menu.insecure" = "⚠️ 暗号化されていない接続（http）";
 "status.insecureRefused" = "暗号化されていない http サーバーのため接続しませんでした — 設定を確認してください";
+"status.localExecutorOff" = "サーバーでローカル実行が無効になっています — 管理者にお問い合わせください";
+"status.deviceLimit" = "接続できるデバイス数を超えました — 他のデバイスの接続を解除してください";
 "notify.insecure.title" = "暗号化なしで接続しました";
 "notify.insecure.body" = "%@ に http で接続しました。同じネットワークから API キーとファイルの内容を読み取れます。設定で https:// のアドレスに変えてください。";
 "tasks.err.insecure" = "暗号化されていない http サーバーのため読み込みませんでした — 設定を確認してください";
