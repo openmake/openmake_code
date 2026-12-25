@@ -221,8 +221,9 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ server: server.url, folders: [folder], keep: 1 }));
   } else {
-    execFileSync('/usr/bin/defaults', ['write', 'cc.openmake.code.isolated', 'server', '-string', server.url]);
-    execFileSync('/usr/bin/defaults', ['write', 'cc.openmake.code.isolated', 'lastFolders', '-array', '-string', folder]);
+    const domain = path.join(home, 'Library', 'Preferences', 'cc.openmake.code.isolated');
+    execFileSync('/usr/bin/defaults', ['write', domain, 'server', '-string', server.url]);
+    execFileSync('/usr/bin/defaults', ['write', domain, 'lastFolders', '-array', '-string', folder]);
   }
   const app = launch(home, { OMK_COMPANION_API_KEY: KEY });
   onFirstFail = () => diagnose(app, server);
@@ -488,9 +489,6 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     if (!ok) console.log(`--- 앱 출력 끝부분\n${app.log.slice(-40).join('\n')}`);
     if (app.code === undefined) app.child.kill('SIGKILL');
     server.close();
-    if (!WIN) {
-      try { execFileSync('/usr/bin/defaults', ['delete', 'cc.openmake.code.isolated'], { stdio: 'ignore' }); } catch { /* 없으면 그만 */ }
-    }
     await until('앱이 사라짐', () => !alive(app.child.pid), 5000).catch(() => {});
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use omk_app_core::controller::real::Real;
 use omk_app_core::controller::{self, Handle, Hooks, Setup, UPDATE_DELAY, UPDATE_EVERY};
 use omk_app_core::identity::Identity;
-use omk_app_core::keys::{KeyCache, os_store};
+use omk_app_core::keys::{self, KeyCache};
 use omk_app_core::l10n::{Lang, Strings};
 use omk_app_core::model::STOP_LIMIT;
 use omk_app_core::settings::os_settings;
@@ -66,7 +66,7 @@ fn start(app: &AppHandle, identity: Identity, strings: Strings) -> Result<(), Fa
     let version = app.package_info().version.to_string();
     let setup = Setup {
         settings: os_settings(&identity),
-        keys: KeyCache::new(os_store(&identity.service)),
+        keys: KeyCache::new(keys::store(&identity)),
         strings: strings.clone(),
         version: version.clone(),
         hooks: Hooks::from_env(),

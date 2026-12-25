@@ -26,6 +26,42 @@ fn code(p: &str) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+/// OS 보관함을 여는 코드는 `keys.rs` 에만 있다 — 거기서 격리 실행을 가른다(`keys::store`). 다른 곳에서 열면 격리 시험이 사용자의
+/// 보관함을 건드린다.
+#[test]
+fn only_keys_rs_opens_the_os_key_store() {
+    fn walk(dir: &Path, found: &mut BTreeSet<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, found);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let p = p.strip_prefix(root()).unwrap();
+                let p = p.to_str().unwrap().replace('\\', "/");
+                let text = code(&p);
+                if ["security_framework", "keyring", "bin/security"]
+                    .iter()
+                    .any(|w| text.contains(w))
+                {
+                    found.insert(p);
+                }
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    for c in std::fs::read_dir(root().join("crates")).unwrap() {
+        walk(&c.unwrap().path().join("src"), &mut found);
+    }
+    let keys = "crates/omk-app-core/src/keys";
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            format!("{keys}.rs"),
+            format!("{keys}/login_keychain_tests.rs")
+        ])
+    );
+}
+
 /// 표가 바뀌면 PR 에서 눈에 띄게 여기 글자로 둔다.
 const OPEN: [(&str, &[&str]); 3] = [
     (

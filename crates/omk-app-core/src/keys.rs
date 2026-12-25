@@ -1,9 +1,13 @@
-//! API key 보관 — OS 보관함(macOS 키체인·Windows 자격 증명 관리자)에만 둔다. 파일·환경·로그에 쓰지 않는다.
+//! API key 보관 — OS 보관함(macOS 키체인·Windows 자격 증명 관리자)에만 둔다. 파일·환경·로그에 쓰지 않는다. 격리 실행(시험)만 다르다:
+//! OS 보관함을 보지 않고 격리 홈 안의 파일을 쓴다([`store`]).
 //!
 //! macOS 는 0.7.2 와 같은 일반 암호 항목(서비스 `cc.openmake.code`, 계정 `api-key`)이다. ad-hoc 서명은 빌드마다 신원이 달라 옛 항목을
 //! 읽을 때마다 키체인 창이 뜰 수 있어, 읽은 값은 실행 동안 기억한다([`KeyCache`]).
 
 use std::fmt;
+
+#[cfg(any(target_os = "macos", windows))]
+use crate::identity::Identity;
 
 /// 키 값 — Debug 에 찍히지 않는다.
 #[derive(Clone, PartialEq, Eq)]
@@ -88,10 +92,81 @@ impl KeyCache {
     }
 }
 
-/// 이 OS 의 보관함.
+/// 이 실행의 보관함.
 #[cfg(any(target_os = "macos", windows))]
-pub fn os_store(service: &str) -> Box<dyn KeyStore> {
-    Box::new(os::Store::new(service))
+pub fn store(id: &Identity) -> Box<dyn KeyStore> {
+    open(id, &id.service)
+}
+
+/// 옛 앱(0.4.x)이 쓰던 항목.
+#[cfg(any(target_os = "macos", windows))]
+pub fn legacy_store(id: &Identity) -> Box<dyn KeyStore> {
+    open(id, &id.legacy_service)
+}
+
+/// OS 보관함을 여는 곳은 여기뿐이다. 격리 실행은 이름을 바꿔도 자리가 사용자의 로그인 키체인이라, 시험이 거기에 항목을 남기고 다음 빌드(ad-hoc
+/// 서명이라 신원이 다르다)가 그것을 읽을 때 허락 창이 뜬다 — 그래서 파일로 돌린다.
+#[cfg(any(target_os = "macos", windows))]
+fn open(id: &Identity, service: &str) -> Box<dyn KeyStore> {
+    if id.isolated {
+        Box::new(isolated::Store::new(&id.support_dir(), service))
+    } else {
+        Box::new(os::Store::new(service))
+    }
+}
+
+/// 격리 실행의 보관함 — 지원 폴더 안의 파일(주인만 읽는다). 암호화하지 않는다: 시험용 키만 넣는 자리다.
+#[cfg(any(target_os = "macos", windows))]
+mod isolated {
+    use std::fs::{self, OpenOptions};
+    use std::io::{ErrorKind, Write};
+    use std::path::{Path, PathBuf};
+
+    use super::{KeyStore, ReadResult, Secret};
+
+    pub(super) struct Store {
+        file: PathBuf,
+    }
+
+    impl Store {
+        pub(super) fn new(support: &Path, service: &str) -> Store {
+            Store {
+                file: support.join("isolated-keys").join(service),
+            }
+        }
+
+        fn write(&self, key: &Secret) -> std::io::Result<()> {
+            if let Some(dir) = self.file.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            let mut o = OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            o.open(&self.file)?.write_all(key.expose().as_bytes())
+        }
+    }
+
+    impl KeyStore for Store {
+        fn read(&self) -> ReadResult {
+            match fs::read_to_string(&self.file) {
+                Ok(s) => Secret::new(&s).map_or(ReadResult::NotFound, ReadResult::Value),
+                Err(e) if e.kind() == ErrorKind::NotFound => ReadResult::NotFound,
+                Err(_) => ReadResult::Failed,
+            }
+        }
+
+        fn save(&self, key: &Secret) -> bool {
+            self.delete() && self.write(key).is_ok()
+        }
+
+        fn delete(&self) -> bool {
+            match fs::remove_file(&self.file) {
+                Ok(()) => true,
+                Err(e) => e.kind() == ErrorKind::NotFound,
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -201,6 +276,9 @@ mod os {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod login_keychain_tests;
+
 /// 시험용 보관함 — 여러 곳에서 같은 항목을 본다.
 #[doc(hidden)]
 pub mod testing {
@@ -290,12 +368,43 @@ mod tests {
         assert_eq!(c.load(), None);
     }
 
-    /// 실제 보관함 — 이 시험만의 항목을 만들고 지운다.
-    #[cfg(any(target_os = "macos", windows))]
+    /// 실제 보관함 — 이 시험만의 항목을 만들고 지운다. macOS 는 `login_keychain_tests` 가 임시 홈의 키체인에서 한다.
+    #[cfg(windows)]
     #[test]
     fn os_store_round_trip() {
+        let name = format!("cc.openmake.code.test.{}", std::process::id());
+        round_trip(&super::os::Store::new(&name));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn an_isolated_run_keeps_its_keys_in_its_own_home() {
+        use crate::identity::Identity;
+        let home = std::env::temp_dir().join(format!("omk-app-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let id = Identity::new(home.to_str(), None).unwrap();
+        let (store, legacy) = (super::store(&id), super::legacy_store(&id));
+        round_trip(store.as_ref());
+        // 다시 켜도 남고, 옛 앱의 항목과 섞이지 않는다.
+        let k = Secret::new("omk_live_test").unwrap();
+        assert!(store.save(&k));
+        assert_eq!(super::store(&id).read(), super::ReadResult::Value(k));
+        assert_eq!(legacy.read(), super::ReadResult::NotFound);
+        let file = id.support_dir().join("isolated-keys").join(&id.service);
+        assert!(file.starts_with(&home) && file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// 없음 → 저장 → 덮어쓰기 → 지움.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn round_trip(s: &dyn super::KeyStore) {
         use super::ReadResult;
-        let s = super::os_store(&format!("cc.openmake.code.test.{}", std::process::id()));
         assert_eq!(s.read(), ReadResult::NotFound);
         assert!(s.delete());
         for v in ["omk_live_test_1", "omk_live_test_2"] {

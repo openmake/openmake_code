@@ -30,7 +30,7 @@ const ISOLATED_SUFFIX: &str = ".isolated";
 pub struct Identity {
     /// 지원 폴더를 만드는 홈.
     pub home: String,
-    /// 설정 도메인(macOS)이자 보관함 서비스.
+    /// 보관함 서비스이자 설정 도메인의 이름([`Identity::settings_domain`]).
     pub service: String,
     pub legacy_service: String,
     pub isolated: bool,
@@ -65,6 +65,24 @@ impl Identity {
     pub fn support_dir(&self) -> PathBuf {
         support_dir(&self.home)
     }
+
+    /// macOS 의 설정 도메인(`defaults` 의 첫 인자).
+    pub fn settings_domain(&self) -> String {
+        self.domain(&self.service)
+    }
+
+    pub fn legacy_settings_domain(&self) -> String {
+        self.domain(&self.legacy_service)
+    }
+
+    /// 격리 실행은 이름 대신 격리 홈 안의 파일을 준다 — `defaults` 는 HOME 을 옮겨도 이름만 받으면 사용자의 설정에 쓴다.
+    fn domain(&self, service: &str) -> String {
+        if self.isolated {
+            format!("{}/Library/Preferences/{service}", self.home)
+        } else {
+            service.to_owned()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -79,8 +97,13 @@ mod tests {
         let iso = Identity::new(Some(abs), Some("/Users/x".into())).unwrap();
         assert_eq!(real.service, "cc.openmake.code");
         assert_eq!(real.legacy_service, "cc.openmake.companion");
+        assert_eq!(real.settings_domain(), "cc.openmake.code");
+        assert_eq!(real.legacy_settings_domain(), "cc.openmake.companion");
         assert_ne!(iso.service, real.service);
         assert_ne!(iso.legacy_service, real.legacy_service);
+        for d in [iso.settings_domain(), iso.legacy_settings_domain()] {
+            assert!(d.starts_with(abs) && d.ends_with(".isolated"), "{d}");
+        }
         assert_ne!(iso.support_dir(), real.support_dir());
         assert!(iso.support_dir().starts_with(abs));
         // 상대 경로는 받지 않는다(작업 폴더에 따라 자리가 바뀐다).
