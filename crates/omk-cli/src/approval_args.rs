@@ -10,12 +10,38 @@ use crate::approval_redact;
 use crate::confirm::{self, PREVIEW_CHARS};
 use crate::text::{head16, len16};
 
-/// 먼저 보이는 값의 글자 수. 명령은 기기의 확인 창과 같이 [`PREVIEW_CHARS`] 까지 보인다.
+/// 먼저 보이는 값의 글자 수. 명령은 기기의 확인 창과 같이, 저장할 기억은 읽고 정하는 것이 그 문장이라 [`PREVIEW_CHARS`] 까지 보인다.
 const VALUE_CHARS: usize = 160;
 /// 먼저 보이는 인자의 수.
 const MAX_ARGS: usize = 8;
 
 const COMMAND: &str = "command";
+const CONTENT: &str = "content";
+/// 먼저 보이는 인자의 차례 — 무엇에 하는지를 말하는 이름이 앞선다. 모델이 쓸모없는 인자를 여럿 넣어도 이것들은 `외 N개` 뒤로 밀리지 않게,
+/// [`MAX_ARGS`] 를 넘지 않는다.
+const LEAD: [&str; MAX_ARGS] = [
+    COMMAND,
+    "path",
+    "url",
+    "file",
+    "target",
+    "file_path",
+    "server",
+    "tool",
+];
+/// 그다음 차례 — 이름에 이 낱말이 든 것(`filePath`·`target_url`).
+const LEAD_WORDS: [&str; 10] = [
+    "path",
+    "paths",
+    "url",
+    "urls",
+    "uri",
+    "file",
+    "files",
+    "target",
+    "host",
+    "destination",
+];
 const BROWSER: &str = "browser";
 const MEMORY_SAVE: &str = "memory_save";
 const SKILL_RUN: &str = "skill_run";
@@ -64,6 +90,19 @@ pub(crate) fn risk(p: &PendingApproval) -> String {
     format!(" ({})", parts.join(" · "))
 }
 
+/// 작을수록 먼저 보인다.
+fn rank(tool: &str, key: &str) -> usize {
+    if tool == MEMORY_SAVE && key == CONTENT {
+        return 0;
+    }
+    let words = || approval_redact::words(key);
+    match LEAD.iter().position(|l| *l == key) {
+        Some(i) => 1 + i,
+        None if words().iter().any(|w| LEAD_WORDS.contains(&w.as_str())) => 1 + MAX_ARGS,
+        None => 2 + MAX_ARGS,
+    }
+}
+
 /// `asked` 는 이미 제목에 보인 인자(`question`) — 되풀이하지 않는다.
 pub(crate) fn details(p: &PendingApproval, asked: Option<&str>) -> Details {
     // 목록이 아니면 사이트 줄로 보일 수 없다 — 숨기지 않고 보통 인자로 보인다.
@@ -82,16 +121,17 @@ pub(crate) fn details(p: &PendingApproval, asked: Option<&str>) -> Details {
         })
         .collect();
     let mut args: Vec<_> = shown_args.iter().collect();
-    args.retain(|(k, v)| Some(k.as_str()) != asked && !sites(k, v));
-    args.sort_by_key(|(k, _)| *k != COMMAND);
+    args.retain(|(k, _)| Some(k.as_str()) != asked);
+    args.sort_by_key(|(k, _)| rank(&p.tool_name, k));
+    // 사이트 줄은 호스트와 하는 일만 말한다 — 온 그대로는 전체 보기에 남긴다.
+    let every = args.clone();
+    args.retain(|(k, v)| !sites(k, v));
 
     let mut brief = site_lines(&p.tool_name, &shown_args);
-    let mut cut = args.len() > MAX_ARGS;
+    let mut cut = args.len() > MAX_ARGS || args.len() < every.len();
     for (k, v) in args.iter().take(MAX_ARGS) {
         let max = match (p.tool_name.as_str(), k.as_str()) {
-            // 저장할 문장은 자르지 않는다 — 읽고 정하는 것이 그 문장이다.
-            (MEMORY_SAVE, "content") => usize::MAX,
-            (_, COMMAND) => PREVIEW_CHARS,
+            (MEMORY_SAVE, CONTENT) | (_, COMMAND) => PREVIEW_CHARS,
             _ => VALUE_CHARS,
         };
         let text = plain(v);
@@ -132,7 +172,7 @@ pub(crate) fn details(p: &PendingApproval, asked: Option<&str>) -> Details {
     brief.extend(note.clone());
     let full = (cut || preview.is_some()).then(|| {
         let mut out = site_lines(&p.tool_name, &shown_args);
-        out.extend(args.iter().map(|(k, v)| whole(&visible::line(k), v)));
+        out.extend(every.iter().map(|(k, v)| whole(&visible::line(k), v)));
         out.extend(preview.map(|t| block(&ours(name), &t)));
         out.extend(note);
         out.join("\n")

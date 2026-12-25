@@ -133,7 +133,7 @@ fn keyboard(v: &Value) -> bool {
 }
 
 /// 키 이름의 낱말(소문자) — `client_secret`·`x-api-key`·`APIKey`·`authToken` 을 나눈다.
-fn words(key: &str) -> Vec<String> {
+pub(crate) fn words(key: &str) -> Vec<String> {
     let b = key.as_bytes();
     let mut out: Vec<String> = Vec::new();
     let mut prev = 0;

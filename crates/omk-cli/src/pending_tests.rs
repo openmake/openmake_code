@@ -175,7 +175,43 @@ fn many_arguments_are_counted_not_hidden() {
     }
 }
 
-/// 파일을 바꾸는 도구의 차이와 절차 도구의 본문 — 서버가 `preview` 로 준다. 저장할 기억은 자르지 않는다.
+/// 무엇에 하는지를 말하는 인자는 쓸모없는 인자를 아무리 넣어도 먼저 보인다.
+#[test]
+fn junk_arguments_cannot_push_the_target_away() {
+    let mut args: serde_json::Map<_, _> =
+        (0..20).map(|i| (format!("a{i}_path"), json!(i))).collect();
+    for k in [
+        "zFilePath",
+        "note",
+        "path",
+        "url",
+        "file",
+        "target",
+        "command",
+    ] {
+        args.insert(k.into(), json!("x"));
+    }
+    let keys = |tool_name: &str, args: &serde_json::Map<String, Value>| -> Vec<String> {
+        let (_, _, said) = shown(&tool(tool_name, json!({"args": args})), &["n"]);
+        let lines = said[0].lines().skip(2).filter_map(|l| l.split_once(':'));
+        lines.map(|(k, _)| k.trim().to_owned()).collect()
+    };
+    assert_eq!(
+        keys("t", &args),
+        [
+            "command", "path", "url", "file", "target", "a0_path", "a10_path", "a11_path"
+        ]
+    );
+    args.insert("content".into(), json!("기억"));
+    assert_eq!(keys("memory_save", &args)[..2], ["content", "command"]);
+    let few = json!({"alpha": 1, "beta": 2, "targetUrl": 3});
+    assert_eq!(
+        keys("t", few.as_object().unwrap()),
+        ["targetUrl", "alpha", "beta"]
+    );
+}
+
+/// 파일을 바꾸는 도구의 차이와 절차 도구의 본문 — 서버가 `preview` 로 준다. 저장할 기억은 명령만큼 보인다.
 #[test]
 fn what_will_change_can_be_read_first() {
     let diff = "@@ -1 +1 @@\n-old\n+new\u{202e}";
@@ -191,15 +227,19 @@ fn what_will_change_can_be_read_first() {
     }
     let p = tool(
         "memory_save",
-        json!({"args": {"content": "가".repeat(900)}}),
+        json!({"args": {"content": "가".repeat(800)}}),
     );
     let (_, asked, said) = shown(&p, &["n"]);
     assert_eq!(asked, ["  y=승인 / n=거부: "]);
     let content = format!(
         "\n승인 필요: memory_save (메모리에 저장)\n  content: {}",
-        "가".repeat(900)
+        "가".repeat(800)
     );
-    assert_eq!(said, [content]);
+    assert_eq!(said, [content.as_str()]);
+    let long = json!({"args": {"content": "가".repeat(9000)}});
+    let (_, _, said) = shown(&tool("memory_save", long), &["v", "n"]);
+    assert_eq!(said[0], format!("{content}… 전체 9000자"));
+    assert_eq!(said[1].matches('가').count(), 9000);
 }
 
 /// 사이트 줄은 서버가 채우는 브라우저 도구에서만 우리 말로 보인다 — 다른 도구의 같은 이름은 모델의 글이다.
@@ -222,6 +262,12 @@ fn sites_come_first_and_only_from_the_browser_tool() {
             "  actions: []",
         ]
     );
+    // 전체 보기에는 온 그대로도 있다 — 사이트 줄에 없는 것까지.
+    let more = json!({"siteUploads": [{"host": "a.example", "files": ["a"], "why": "그냥"}]});
+    let (_, asked, said) = shown(&tool("browser", json!({"args": more})), &["v", "n"]);
+    assert!(asked[0].contains("v=전체 보기") && !said[0].contains("그냥"));
+    assert!(said[1].starts_with("\n  내 PC 파일을 이 사이트에 올립니다\n    a.example: a\n"));
+    assert!(said[1].contains("  siteUploads:\n") && said[1].contains("\"why\": \"그냥\""));
     let odd = json!({"args": {"offListWrites": "a.example"}});
     let said = shown(&tool("browser", odd), &["n"]).2;
     assert!(said[0].ends_with("\n  offListWrites: a.example"));
