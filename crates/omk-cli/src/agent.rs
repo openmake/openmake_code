@@ -33,7 +33,7 @@ use crate::screen::{Progress, Screen};
 use crate::sessions::{Store, unix_now};
 use crate::tty::{self, Tty};
 use crate::upload::{Rest, Uploader};
-use crate::{api, confirm, evidence, out, repl, text, tui};
+use crate::{api, confirm, evidence, out, repl, text, tui, update_notice};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -609,6 +609,7 @@ pub(crate) async fn agent(
         }
         None => Front::Lines(Arc::clone(tty)),
     };
+    update_notice::tell(ctx).await;
     let mut desk = stoppable(Desk::new(ctx, tty, front, dir, args)).await?;
     // 도중에 멈추면 띄우던 MCP 서버는 버려지며 끝난다. 한 번 묻는 꼴은 잇는 세션이 있을 때만 저장한다.
     let mut session = stoppable(desk.begin(question.is_none())).await?;

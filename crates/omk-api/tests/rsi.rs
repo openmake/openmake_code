@@ -149,6 +149,32 @@ fn the_clock_of_the_server_is_read_without_the_key() {
     });
 }
 
+/// 게시된 판도 키 없이 묻는다. 옛 앱의 블록과 판이 없는 블록은 빼고, 온 글은 그대로 준다.
+#[test]
+fn published_versions_are_read_without_the_key() {
+    run(async {
+        let data = json!({"native": {"version": "9.9.9"}, "macos": {"version": "1.2.3"}, "windows": {"version": 4}});
+        let ok = json!({"success": true, "data": data}).to_string();
+        let m = Mock::start(vec![
+            reply(200, &ok),
+            reply(404, "{}"),
+            reply(200, "<html>"),
+        ])
+        .await;
+        let c = client(&format!("{}/base/", m.base));
+        assert_eq!(c.published_versions().await.unwrap(), ["1.2.3"]);
+        let q = m.last();
+        assert_eq!(
+            (q.method.as_str(), q.target.as_str()),
+            ("GET", "/base/api/desktop/latest")
+        );
+        assert_eq!((q.header("x-api-key"), q.body.len()), (None, 0));
+        for _ in 0..2 {
+            assert!(c.published_versions().await.is_err());
+        }
+    });
+}
+
 #[test]
 fn guidance_is_asked_by_revision_and_unknown_items_are_left_out() {
     run(async {

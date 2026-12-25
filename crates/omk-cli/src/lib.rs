@@ -38,6 +38,7 @@ mod tasks;
 mod text;
 mod tty;
 mod tui;
+mod update_notice;
 mod upload;
 
 use std::sync::Arc;
@@ -134,7 +135,10 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
         | Command::Usage(_)
         | Command::NoDir(_) => Ok(0),
         Command::Login => login::login(&ctx, &tty).await,
-        Command::Status => login::status(&ctx).await,
+        Command::Status => {
+            update_notice::tell(&ctx).await;
+            login::status(&ctx).await
+        }
         Command::Agent {
             question,
             dir,
@@ -142,7 +146,10 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
         } => agent::agent(&ctx, &tty, question.as_deref(), &dir, opts).await,
         Command::AgentSessions { dir, what } => agent::sessions(&ctx, &dir, &what),
         Command::AgentRsi { dir } => rsi::status(&ctx, &dir),
-        Command::Connect(dirs) => run::connect(&ctx, &tty, &dirs).await,
+        Command::Connect(dirs) => {
+            update_notice::tell(&ctx).await;
+            run::connect(&ctx, &tty, &dirs).await
+        }
         Command::Tasks { all, dir } => tasks::tasks(&ctx, all, &dir).await,
         Command::Show { task, steps, diff } => show::show(&ctx, &task, steps, diff).await,
         Command::Share { task, opts } => share::share(&ctx, &tty, &task, &opts).await,
