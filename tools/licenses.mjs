@@ -86,7 +86,11 @@ const IN_TREE = new Set(['alloc', 'compiler_builtins', 'core', 'panic_abort', 'p
 export function standardLibrary(target) {
   const pinned = /^channel = "([^"]+)"/m.exec(fs.readFileSync(path.join(ROOT, 'rust-toolchain.toml'), 'utf8'))?.[1];
   const version = run('rustc', ['--version']).split(' ')[1];
-  if (version !== pinned) throw new Error(`PATH 의 rustc 가 ${version} 이다 — 배포물을 만드는 ${pinned}(rust-toolchain.toml)으로 돌린다`);
+  if (version !== pinned) {
+    // `rustup run` 은 그 아래의 프로그램이 부르는 rustc 를 바꾸지 못한다 — PATH 앞에 둔다.
+    throw new Error(`PATH 의 rustc 가 ${version} 이다 — 배포물을 만드는 ${pinned}(rust-toolchain.toml)으로 돌린다.\n`
+      + 'rustup 이 있으면 이 저장소에서 다음을 친 뒤 같은 셸에서 묶는 데까지 한다: export PATH="$(dirname "$(rustup which rustc)"):$PATH"');
+  }
   const sysroot = run('rustc', ['--print', 'sysroot']).trim();
   const doc = path.join(sysroot, 'share/doc/rust');
   const html = fs.readFileSync(path.join(doc, 'COPYRIGHT-library.html'), 'utf8');

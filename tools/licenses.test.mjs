@@ -51,6 +51,15 @@ for (const [os, target] of Object.entries(TARGETS)) {
   });
 }
 
+test('판이 다른 rustc 가 PATH 앞에 있으면 멈추고, 바로잡는 명령을 알린다', { skip: process.platform === 'win32' }, (t) => {
+  const dir = temp(t);
+  const before = process.env.PATH;
+  t.after(() => { process.env.PATH = before; });
+  fs.writeFileSync(path.join(dir, 'rustc'), '#!/bin/sh\necho "rustc 1.0.0 (0000000 2015-05-15)"\n', { mode: 0o755 });
+  process.env.PATH = `${dir}:${before}`;
+  assert.throws(() => standardLibrary(TARGETS[process.platform]), /^Error: PATH 의 rustc 가 1\.0\.0 이다[^]*export PATH="\$\(dirname "\$\(rustup which rustc\)"\):\$PATH"$/);
+});
+
 test('표준 라이브러리와 그 외부 크레이트의 글이 있다', () => {
   const target = TARGETS[process.platform];
   const std = standardLibrary(target);

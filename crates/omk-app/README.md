@@ -30,7 +30,8 @@ cd crates/omk-app && npm ci && npx tauri build          # 묶음(.app·.dmg / NS
 ```
 
 배포용 묶음은 외부 크레이트의 라이선스 글도 담는다: 루트에서 `node tools/licenses.mjs make` 를 돌린 뒤 `npx tauri build --config tauri.release.conf.json`. 평소의 빌드가
-그 파일을 찾지 않도록 설정을 따로 두었다.
+그 파일을 찾지 않도록 설정을 따로 두었다. 둘 다 `rust-toolchain.toml` 의 Rust 로 돌려야 한다. Homebrew 의 Rust 는 그 파일을 보지 않는다 — PATH 앞에 있으면
+`export PATH="$(dirname "$(rustup which rustc)"):$PATH"` 를 먼저 친다.
 
 dmg 를 만들 때 Tauri 는 Finder 로 창을 꾸민다. 자동화 권한이 없으면 거기서 멈추므로 `CI=true` 를 주어 건너뛴다(릴리스도 그렇게 만든다).
 
