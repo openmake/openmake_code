@@ -31,6 +31,7 @@
 "tasks.step.finalTurn" = "Wrapping up";
 "menu.installUpdate" = "Install Version v%@…";
 "menu.fetchingUpdate" = "Downloading Version v%@…";
+"menu.refusedUpdate" = "Version v%@: Signature Not Verified…";
 "update.fetching.title" = "Downloading version v%@";
 "update.fetching.body" = "The app will quit and reopen when the download finishes. You can close this window.";
 "update.download.title" = "Could not download the update";

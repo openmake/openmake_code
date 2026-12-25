@@ -31,6 +31,7 @@
 "tasks.step.finalTurn" = "Abschluss";
 "menu.installUpdate" = "Version v%@ installieren …";
 "menu.fetchingUpdate" = "Version v%@ wird geladen …";
+"menu.refusedUpdate" = "Version v%@: Signatur nicht bestätigt …";
 "update.fetching.title" = "Version v%@ wird geladen";
 "update.fetching.body" = "Nach dem Download wird die App kurz beendet und wieder geöffnet. Sie können dieses Fenster schließen.";
 "update.download.title" = "Das Update konnte nicht geladen werden";
