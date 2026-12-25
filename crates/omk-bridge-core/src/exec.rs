@@ -29,7 +29,7 @@ use crate::linux_sandbox::{self, Bwrap, LinuxSandboxSpec};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_error;
 use crate::pending_exec::{Gone, Ticket};
-use crate::platform::{Platform, bulk_approval_allowed, shell_invocation};
+use crate::platform::{Platform, bulk_approval_allowed, quoted_for_cmd, shell_invocation};
 use crate::proc::{self, ProcEnd, ProcSpec, Stderr, Stdin};
 use crate::request_guard::{abandoned, expired, wall_clock_ms};
 #[cfg(unix)]
@@ -608,7 +608,7 @@ pub(crate) async fn run_exec(
     }
     let path = st.exec_path(root).await;
     let h = &st.host;
-    let (file, args) = match profile.filter(|_| h.sandbox_enabled) {
+    let (file, mut args) = match profile.filter(|_| h.sandbox_enabled) {
         Some(p) => {
             let args = ["-p", &p, "/bin/bash", "-c", command]
                 .map(str::to_owned)
@@ -630,6 +630,10 @@ pub(crate) async fn run_exec(
         let arg = format!("args[{}]", args.len() - 1);
         return Err(node_error::null_bytes_arg(&arg, command));
     }
+    let verbatim = cfg!(windows);
+    if verbatim && let Some(last) = args.last_mut() {
+        *last = quoted_for_cmd(last);
+    }
     let pairs = h.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     let mut env = build_exec_env(pairs, &path, h.platform, &[]);
     env.extend(cache_env);
@@ -642,7 +646,7 @@ pub(crate) async fn run_exec(
         max_buffer: MAX_BUFFER as usize,
         stdin: Stdin::HeldOpen,
         stderr: Stderr::Capture,
-        verbatim: cfg!(windows),
+        verbatim,
     })
     .await;
     let exit_code = out.end.exec_file_code();

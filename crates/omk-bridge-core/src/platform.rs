@@ -35,6 +35,12 @@ pub fn shell_invocation(
     }
 }
 
+/// cmd 에 글자 그대로 넘길 명령 — 바깥에 따옴표를 두른다(Node 의 `exec` 와 같은 꼴). `/s` 는 첫 글자가 따옴표면 그것과 마지막 따옴표를 떼므로, 그냥
+/// 넘기면 `"C:\Program Files\a.exe" "b c"` 가 `C:\Program Files\a.exe" "b c` 로 돈다.
+pub fn quoted_for_cmd(command: &str) -> String {
+    format!("\"{command}\"")
+}
+
 /// PATH 환경변수의 구분자.
 pub fn path_list_separator(platform: Platform) -> &'static str {
     if platform == Platform::Win32 {
@@ -59,4 +65,27 @@ pub fn folder_name_of(root: &str) -> &str {
 /// [`ExecHost::sandbox_enabled`]: crate::exec::ExecHost::sandbox_enabled
 pub fn bulk_approval_allowed(platform: Platform, sandbox_enabled: bool) -> bool {
     platform == Platform::Darwin && sandbox_enabled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cmd /?` 의 `/S` — 첫 글자가 따옴표면 그것과 줄의 마지막 따옴표를 뗀다.
+    fn read_by_cmd(line: &str) -> String {
+        let Some(rest) = line.strip_prefix('"') else {
+            return line.to_owned();
+        };
+        rest.rsplit_once('"')
+            .map_or_else(|| rest.to_owned(), |(a, b)| format!("{a}{b}"))
+    }
+
+    #[test]
+    fn cmd_runs_the_command_as_written() {
+        let program = r#""C:\Program Files\a.exe" "b c" -d"#;
+        assert_ne!(read_by_cmd(program), program, "그냥 넘기면 깨진다");
+        for c in [program, "dir", r#"echo "a  b""#, r#""a.exe""#, "\"", ""] {
+            assert_eq!(read_by_cmd(&quoted_for_cmd(c)), c);
+        }
+    }
 }
