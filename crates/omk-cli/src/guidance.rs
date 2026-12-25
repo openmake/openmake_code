@@ -38,6 +38,18 @@ const LIMITS: RequestLimits = RequestLimits {
     body_max_bytes: 256 * 1024,
 };
 
+/// 모델로 정한 대상에 이 모델이 드는가 — 서버가 고르는 법과 같다. 제공자를 뺀 이름(`qwen3-35b`)과 모델군(`qwen3`)으로도 정한다: 둘 다
+/// `local-llm:qwen3-35b` 에 맞고 `qwen35` 에는 맞지 않는다.
+fn model_in_scope(scope: &str, model: &str) -> bool {
+    let (scope, model) = (scope.to_lowercase(), model.to_lowercase());
+    !scope.is_empty()
+        && model.char_indices().any(|(at, _)| {
+            let starts = matches!(model[..at].chars().next_back(), None | Some(':' | '/'));
+            let rest = model[at..].strip_prefix(scope.as_str());
+            starts && rest.is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        })
+}
+
 /// 받아 둔 것 — 한 계정의 한 에이전트·모델 것 하나만 둔다.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Cache {
@@ -148,7 +160,7 @@ impl Cache {
         // 서버가 이미 골랐겠지만, 다른 대상의 것을 잘못 받아도 쓰지 않는다.
         let mine = |i: &&GuidanceItem| match i.scope.kind {
             ScopeType::Agent => i.scope.id == self.agent,
-            ScopeType::Model => i.scope.id == self.model,
+            ScopeType::Model => model_in_scope(&i.scope.id, &self.model),
             // 폴더의 해시는 PC 마다 달라 대상이 될 수 없다. 계약의 대상에도 없다.
             ScopeType::Repo => false,
             ScopeType::TaskType => i.scope.id == SURFACE,

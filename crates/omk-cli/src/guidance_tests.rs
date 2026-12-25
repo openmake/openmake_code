@@ -97,6 +97,37 @@ fn only_live_items_for_this_agent_and_model_are_used() {
     assert_eq!(ids(&c, NOW), ["agent", "model", "task"]);
 }
 
+/// 서버는 제공자를 뺀 이름이나 모델군으로 정한 것도 내려 준다 — 버리면 승인한 지침이 아무에게도 실리지 않는다.
+#[test]
+fn a_model_scope_may_leave_out_the_provider_or_name_a_family() {
+    let fits = |scope, model: &str| {
+        let mut c = cache(vec![item("a", ("model", scope), LATER)]);
+        c.model = model.into();
+        !ids(&c, NOW).is_empty()
+    };
+    for (scope, model) in [
+        ("local-llm:qwen3-35b", "local-llm:qwen3-35b"),
+        ("qwen3-35b", "local-llm:qwen3-35b"),
+        ("qwen3", "local-llm:qwen3-35b"),
+        ("Qwen3", "qwen/QWEN3.6-35b"),
+        ("local-llm", "local-llm:qwen3-35b"),
+        ("en3", "qwen3/en3"),
+    ] {
+        assert!(fits(scope, model), "{scope} {model}");
+    }
+    for (scope, model) in [
+        ("qwen3", "local-llm:qwen35"),
+        ("qwen3-35b", "local-llm:qwen3-35b2"),
+        ("wen3", "qwen3"),
+        ("35b", "local-llm:qwen3-35b"),
+        ("local-llm:qwen3-35b", "qwen3-35b"),
+        ("", "m"),
+        ("m", ""),
+    ] {
+        assert!(!fits(scope, model), "{scope} {model}");
+    }
+}
+
 #[test]
 fn items_end_at_their_time_and_an_hour_after_the_server_was_heard() {
     assert_eq!(STALE, HOUR);
