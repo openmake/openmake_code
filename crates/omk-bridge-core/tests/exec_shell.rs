@@ -1,0 +1,168 @@
+//! 실제 셸로 돌린 `exec` 의 답 — macOS·Linux 는 bash, Windows 는 cmd.exe. 같은 일을 하는 명령을 두 셸의 글로 적고 같은 답을 기대한다.
+//! bash 에만 있는 경계(신호·샌드박스·PATH 탐지)는 `exec_core.rs` 가 본다.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::time::{Duration, Instant};
+
+use omk_bridge_core::constants::{EXEC_TIMEOUT_MS, ExecStop, exec_stop_notice};
+use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
+use omk_bridge_core::exec::{ConfirmAnswer, ExecHost};
+use omk_bridge_core::msg::BridgeMsg;
+use omk_bridge_core::platform::Platform;
+use serde_json::{Value, json};
+use support::{TmpDir, runtime};
+
+const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+/// 셸이 느리게 뜨는 러너에서도 첫 출력은 이 안에 나온다.
+const SHORT_MS: u64 = if cfg!(windows) { 3_000 } else { 500 };
+const SECRETS: [&str; 3] = ["OMK_API_KEY", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"];
+
+fn sh<'a>(bash: &'a str, cmd: &'a str) -> &'a str {
+    if cfg!(windows) { cmd } else { bash }
+}
+
+/// 확인에 늘 허용하는 기기. 환경은 사용자의 것에 비밀을 더한 것이다.
+fn core(tmp: &TmpDir, exec_timeout_ms: u64) -> BridgeCore {
+    let home = tmp.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut env: Vec<(String, String)> = if cfg!(windows) {
+        let own = |(k, _): &(String, String)| !k.eq_ignore_ascii_case(HOME);
+        std::env::vars().filter(own).collect()
+    } else {
+        [("PATH", "/usr/bin:/bin"), ("SHELL", "/bin/sh")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .to_vec()
+    };
+    env.push((HOME.to_owned(), home.clone()));
+    env.extend(SECRETS.map(|k| (k.to_owned(), "x-secret".to_owned())));
+    let host = ExecHost {
+        confirm: Box::new(|_| Box::pin(async { ConfirmAnswer::Yes })),
+        env,
+        home,
+        platform: if cfg!(windows) {
+            Platform::Win32
+        } else {
+            Platform::Darwin
+        },
+        sandbox_enabled: false,
+        sandbox_profile_dir: tmp.join("prof"),
+        auto_approve_all: false,
+        on_auto_approve_change: None,
+        exec_timeout_ms,
+    };
+    let options = BridgeCoreOptions {
+        folder: tmp.path.clone(),
+        fs_timeout_ms: 15_000,
+        on_task_end: None,
+    };
+    BridgeCore::new(options).unwrap().with_exec_host(host)
+}
+
+fn exec(c: &BridgeCore, command: &str) -> Value {
+    let m = json!({"kind": "exec", "command": command});
+    runtime()
+        .block_on(c.handle_exec(&BridgeMsg::from_json(&m)))
+        .to_json()
+}
+
+fn done(stdout: &str, stderr: &str, code: i32) -> Value {
+    json!({"ok": true, "stdout": stdout, "stderr": stderr, "exitCode": code})
+}
+
+#[test]
+fn output_errors_and_exit_codes() {
+    let tmp = TmpDir::new();
+    let c = core(&tmp, EXEC_TIMEOUT_MS);
+    assert_eq!(exec(&c, "echo ok"), done(&format!("ok{NL}"), "", 0));
+    let fails = sh("echo e >&2; exit 2", "echo e>&2& exit 2");
+    assert_eq!(exec(&c, fails), done("", &format!("e{NL}"), 2));
+    let r = exec(&c, "no-such-program-here");
+    assert_eq!((&r["ok"], &r["stdout"]), (&json!(true), &json!("")), "{r}");
+    assert_ne!(r["exitCode"], 0, "{r}");
+    let why = r["stderr"].as_str().unwrap();
+    assert!(why.contains("no-such-program-here"), "{r}");
+}
+
+/// 따옴표로 시작하는 명령 — 빈칸이 든 경로의 프로그램을 따옴표 든 인자로 부른다.
+#[test]
+fn a_command_that_starts_with_a_quote() {
+    let tmp = TmpDir::new();
+    let c = core(&tmp, EXEC_TIMEOUT_MS);
+    std::fs::create_dir_all(tmp.join("my tools")).unwrap();
+    #[cfg(windows)]
+    std::fs::write(tmp.join("my tools/say.cmd"), "@echo [%~1] [%~2]\r\n").unwrap();
+    #[cfg(unix)]
+    support::write_exec(tmp.join("my tools/say"), "#!/bin/sh\necho \"[$1] [$2]\"\n");
+    let bash = r#""./my tools/say" "a  b" "c""#;
+    let cmd = r#""my tools\say.cmd" "a  b" "c""#;
+    let want = done(&format!("[a  b] [c]{NL}"), "", 0);
+    assert_eq!(exec(&c, sh(bash, cmd)), want);
+    let two = format!("{0} && {0}", sh(bash, cmd));
+    let twice = format!("[a  b] [c]{NL}").repeat(2);
+    assert_eq!(exec(&c, &two), done(&twice, "", 0));
+}
+
+/// 명령은 연결 폴더에서 돌고, 허용한 환경만 받는다.
+#[test]
+fn commands_get_the_folder_and_no_secrets() {
+    let tmp = TmpDir::new();
+    let c = core(&tmp, EXEC_TIMEOUT_MS);
+    std::fs::write(tmp.join("here.txt"), "in the folder").unwrap();
+    let r = exec(&c, sh("cat here.txt", "type here.txt"));
+    assert_eq!(r, done("in the folder", "", 0));
+    let r = exec(&c, sh("env", "set"));
+    let env = r["stdout"].as_str().unwrap();
+    let home = format!("{HOME}={}", tmp.join("home"));
+    assert!(env.lines().any(|l| l == home), "{env}");
+    for k in SECRETS {
+        assert!(!env.contains(k), "{k}: {env}");
+    }
+    assert!(!env.contains("x-secret"), "{env}");
+}
+
+/// 출력이 상한을 넘으면 자르고 그렇다고 말한다.
+#[test]
+fn output_over_the_limit_is_cut() {
+    let tmp = TmpDir::new();
+    let c = core(&tmp, EXEC_TIMEOUT_MS);
+    std::fs::write(tmp.join("big.txt"), "a".repeat(1_048_577)).unwrap();
+    let r = exec(&c, sh("cat big.txt", "type big.txt"));
+    assert_eq!(r["stdout"].as_str().map(str::len), Some(1_048_576));
+    let notice = exec_stop_notice(ExecStop::Overflow, EXEC_TIMEOUT_MS);
+    assert_eq!(
+        (&r["stderr"], &r["exitCode"], &r["truncated"]),
+        (&json!(notice), &json!(1), &json!(true))
+    );
+}
+
+/// 시간이 다 되면 끊고, 그때까지의 출력을 준다.
+#[test]
+fn a_command_is_cut_at_the_time_limit() {
+    let tmp = TmpDir::new();
+    let c = core(&tmp, SHORT_MS);
+    let command = sh("echo p; sleep 30", "echo p& ping -n 30 127.0.0.1 >nul");
+    let at = Instant::now();
+    let r = exec(&c, command);
+    let notice = exec_stop_notice(ExecStop::TimedOut, SHORT_MS);
+    let mut want = done(&format!("p{NL}"), &notice, 1);
+    want["timedOut"] = json!(true);
+    assert_eq!(r, want);
+    assert!(at.elapsed() < Duration::from_secs(20), "{:?}", at.elapsed());
+}
+
+/// 셸은 끝났는데 뒤에 띄운 것이 출력을 쥐고 있으면, 시간이 다 됐을 때 셸의 종료 코드로 답한다.
+#[test]
+fn a_background_child_does_not_hold_the_answer() {
+    let tmp = TmpDir::new();
+    let c = core(&tmp, SHORT_MS);
+    let command = sh(
+        "sleep 12 & echo fg; exit 3",
+        "start \"\" /b ping -n 13 127.0.0.1 >nul & echo fg& exit 3",
+    );
+    let at = Instant::now();
+    assert_eq!(exec(&c, command), done(&format!("fg{NL}"), "", 3));
+    assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+}
