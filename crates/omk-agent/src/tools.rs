@@ -183,7 +183,7 @@ fn tool_text(t: &ToolOutput, truncated: bool) -> String {
         ToolOutput::Diagnostics {
             server_kind: "none",
             ..
-        } => "진단할 도구가 없습니다 — tsconfig 와 node_modules 의 tsc 가 있는 TS·JS, 또는 .py 파일만 됩니다".to_owned(),
+        } => "진단하지 못했습니다(오류가 없다는 뜻이 아닙니다) — tsconfig 와 node_modules 의 typescript 가 있는 TS·JS, 또는 .py 파일만 됩니다. 도구가 끝나지 못했거나 tsconfig 가 잘못됐을 때도 이렇게 나옵니다".to_owned(),
         ToolOutput::Diagnostics {
             diagnostics,
             server_kind,

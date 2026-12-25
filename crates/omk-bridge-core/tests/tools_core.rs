@@ -347,6 +347,44 @@ fn slow_or_noisy_tsc_is_cut_and_parsed() {
     assert_eq!(got.server_kind, "tsc");
 }
 
+/// 검사를 마치지 못한 tsc 의 빈 결과는 "오류 없음"(`tsc`, 0건)이 아니라 검사하지 못한 것(`none`)이다. 글과 코드는 tsc 6.0.3 에서 쟀다.
+#[test]
+fn tsc_that_could_not_check_is_not_clean() {
+    let types = "echo \"error TS2688: Cannot find type definition file for 'x'.\"\nexit 2";
+    let unchecked = [
+        "exec /bin/sleep 30",
+        "kill -9 $$",
+        "echo 'env: node: No such file or directory' >&2\nexit 127",
+        "echo 'Error: Cannot find module' >&2\nexit 1",
+        types,
+    ];
+    let found = "echo 'a.ts(1,1): error TS2322: x'\nexit 2";
+    let done = [("exit 0", 0), (found, 1)];
+    let tmp = TmpDir::new();
+    let root = tmp.join("root");
+    write(&format!("{root}/tsconfig.json"), "{}");
+    write(&format!("{root}/a.ts"), "");
+    let tsc = format!("{root}/node_modules/.bin/tsc");
+    let run = || {
+        let (paths, env) = ([format!("{root}/a.ts")], direct_env(&tmp));
+        let gate = FsGate::new(15_000);
+        let got = diagnostics::collect(&root, &paths, &env, 1_000, &gate);
+        let got = runtime().block_on(got).unwrap();
+        (got.server_kind, got.diagnostics.len())
+    };
+    for body in unchecked {
+        script(&tsc, body);
+        assert_eq!(run(), ("none", 0), "{body}");
+    }
+    for (body, n) in done {
+        script(&tsc, body);
+        assert_eq!(run(), ("tsc", n), "{body}");
+    }
+    // 띄울 수 없는 파일.
+    std::fs::write(&tsc, "\0").unwrap();
+    assert_eq!(run(), ("none", 0));
+}
+
 /// 민감 파일 표는 모두 ASCII 다 — ASCII 대소문자 무시가 JS `u` 없는 `i` 와 같다는 전제(D-60). 비ASCII 가 들어오면 설계로 되돌린다.
 #[test]
 fn secret_table_is_ascii() {

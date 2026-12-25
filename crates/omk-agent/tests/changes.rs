@@ -397,7 +397,7 @@ fn diagnostics_follow_the_core() {
         let r = tools
             .call(Access::Full, "diagnostics", r#"{"path":"a.txt"}"#)
             .await;
-        assert!(r.ok && r.text.contains("도구가 없습니다"), "{r:?}");
+        assert!(r.ok && r.text.contains("진단하지 못했습니다"), "{r:?}");
         std::fs::write(t.0.join("w/package.json"), r#"{"scripts":{"test":"jest"}}"#).unwrap();
         let r = tools.call(Access::Full, "test_detect", "{}").await;
         assert_eq!((r.ok, r.text.as_str()), (true, "테스트 러너: npm"));
