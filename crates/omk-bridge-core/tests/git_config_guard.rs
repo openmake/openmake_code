@@ -8,7 +8,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -66,8 +65,7 @@ impl Lab {
     fn program(&self, name: &str, body: &str) -> String {
         let p = self.at(&format!("{name}.sh"));
         let mark = self.at(&format!("{name}.ran"));
-        std::fs::write(&p, format!("#!/bin/sh\necho x >> '{mark}'\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_exec(&p, format!("#!/bin/sh\necho x >> '{mark}'\n{body}\n"));
         p
     }
 

@@ -5,7 +5,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use omk_bridge_core::constants::{CACHE_SUBPATHS, EXEC_TIMEOUT_MS};
@@ -67,8 +66,7 @@ impl Work {
         );
         let p = self.join(rel);
         std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()).unwrap();
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_exec(&p, body);
     }
 
     fn exists(&self, rel: &str) -> bool {
@@ -306,8 +304,7 @@ fn tool_profile_blocks_network_exec_does_not() {
     let body = format!(
         "#!/bin/bash\n(exec 3<>/dev/tcp/127.0.0.1/{port}) && echo x > '{net_ok}'\nexit 0\n"
     );
-    std::fs::write(&tsc, body).unwrap();
-    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&tsc, body);
     let c = core(&w, true);
     let r = runtime()
         .block_on(c.handle_exec(&BridgeMsg::from_json(

@@ -6,7 +6,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -73,8 +72,8 @@ fn write(path: &str, content: &str) {
 }
 
 fn script(path: &str, body: &str) {
-    write(path, &format!("#!/bin/sh\n{body}\n"));
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+    support::write_exec(path, format!("#!/bin/sh\n{body}\n"));
 }
 
 /// n 번째 호출부터 참인 "지났나" 함수.
