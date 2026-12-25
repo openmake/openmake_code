@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use omk_bridge_core::platform::{Platform, path_list_separator};
 use serde_json::Value;
 
 pub mod browser;
@@ -11,6 +12,13 @@ pub mod browser_fs;
 pub mod browser_lab;
 pub mod flow_hooks;
 pub mod real_chrome;
+
+/// 이 기기에서 코어에 알리는 플랫폼 — Linux 도 macOS 로 본다(샌드박스를 끈 시험의 판정은 같다).
+pub const PLATFORM: Platform = if cfg!(windows) {
+    Platform::Win32
+} else {
+    Platform::Darwin
+};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -72,6 +80,50 @@ pub fn write_exec(path: impl AsRef<Path>, text: impl AsRef<str>) {
         .status()
         .unwrap();
     assert!(status.success(), "{}: {status}", path.as_ref().display());
+}
+
+/// 위와 같다. Windows 는 스크립트를 띄우지 못해 옆에 `<이름>.exe` 를 둔다. git 이 셸로 띄우는 것(필터·훅)은 스크립트를 그대로 쓴다.
+#[cfg(windows)]
+pub fn write_exec(path: impl AsRef<Path>, text: impl AsRef<str>) {
+    let path = path.as_ref().to_str().unwrap();
+    std::fs::write(path, text.as_ref()).unwrap();
+    let git = real_git();
+    let shell = Path::new(&git)
+        .ancestors()
+        .map(|d| d.join("bin/sh.exe"))
+        .find(|p| p.is_file())
+        .unwrap();
+    write_launcher(path, shell.to_str().unwrap());
+}
+
+/// 스크립트 `path` 를 `shell` 로 돌리는 `<path>.exe`(`launcher.rs`).
+pub fn write_launcher(path: &str, shell: &str) {
+    std::fs::copy(env!("CARGO_BIN_EXE_omk-fake-exe"), format!("{path}.exe")).unwrap();
+    std::fs::write(format!("{path}.shell"), shell).unwrap();
+}
+
+/// 스크립트와 git 설정에 적는 경로 — 둘 다 `\\` 를 이스케이프로 읽는다.
+pub fn slashed(p: &str) -> String {
+    if cfg!(windows) {
+        p.replace('\\', "/")
+    } else {
+        p.to_owned()
+    }
+}
+
+/// PATH 하나로 잇는다.
+pub fn path_list(dirs: &[&str]) -> String {
+    dirs.join(path_list_separator(PLATFORM))
+}
+
+/// 이 PC 의 git([`slashed`]).
+pub fn real_git() -> String {
+    let path = std::env::var_os("PATH").unwrap();
+    let git = std::env::split_paths(&path)
+        .map(|d| d.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
+        .find(|p| p.is_file())
+        .unwrap();
+    slashed(git.to_str().unwrap())
 }
 
 fn mkparent(p: &str) {
@@ -381,7 +433,26 @@ pub fn runner_env(tmp: &TmpDir) -> Vec<(String, String)> {
         ("LANG".to_owned(), "C".to_owned()),
     ];
     env.extend(FAKE_SECRETS.map(|(k, v)| (k.to_owned(), v.to_owned())));
+    env.extend(system_env());
     env
+}
+
+/// Windows 의 프로그램이 도는 데 필요한 값 — 다른 OS 에서는 없다.
+pub fn system_env() -> Vec<(String, String)> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    [
+        "SystemRoot",
+        "SystemDrive",
+        "ComSpec",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+    ]
+    .into_iter()
+    .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
+    .collect()
 }
 
 /// 자기 환경·cwd 를 `<tmp>/<name>.env`·`.cwd` 에 남기고 `.out` 의 글자를 찍은 뒤 code 로 끝나는 가짜 실행 파일.
