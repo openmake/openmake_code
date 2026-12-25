@@ -7,6 +7,7 @@
 mod agent;
 mod agent_config;
 mod api;
+mod approval_args;
 mod approval_question;
 mod args;
 mod ask_human;

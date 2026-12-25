@@ -11,7 +11,7 @@ use crate::text::{head16, len16};
 use crate::tty::{self, Dialog, Terminal, Tty};
 
 /// 먼저 보이는 명령 글자 수 — 넘으면 전체 보기(v)를 안내한다.
-const PREVIEW_CHARS: usize = 800;
+pub(crate) const PREVIEW_CHARS: usize = 800;
 
 /// 확인 창 제목 — 코어가 알려 주는 종류로만 정한다(본문은 서버가 정할 수 있는 글이다).
 fn title(kind: ConfirmKind) -> &'static str {
@@ -32,7 +32,7 @@ fn label(kind: ConfirmKind) -> &'static str {
 
 /// 묻는 글. 한 줄이면 그대로, 여러 줄이면 줄 수를 알리고 줄마다 번호를 붙인다 — 앞줄이 화면 밖으로 밀려도 마지막 줄의 번호로 안다.
 /// `lines` 는 명령 전체의 줄 수다(`shown` 은 앞부분만일 수 있다).
-fn command(shown: &str, lines: usize, label: &str) -> String {
+pub(crate) fn command(shown: &str, lines: usize, label: &str) -> String {
     if lines <= 1 {
         return visible::line(shown);
     }
