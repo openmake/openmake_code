@@ -3,7 +3,7 @@
 //! Ctrl+C 는 도는 턴만 멈춘다. 입력을 기다리는 중에는 두 번 잇달아 눌러야 끝난다. 입력은 확인 창과 같은 터미널 차례(`tty`)를 쓰므로, 턴이
 //! 도는 동안 친 글은 다음 질문이 되지 않는다.
 
-use omk_agent::{Access, Event, compact};
+use omk_agent::{Access, Began, Event, compact};
 use omk_bridge_host::visible;
 
 use crate::agent::{Desk, Session, mcp_line, show_sessions, stop};
@@ -11,6 +11,7 @@ use crate::context::Stop;
 use crate::out;
 use crate::run::{SIGINT_EXIT, Signals};
 use crate::screen::{Progress, Screen};
+use crate::sessions::unix_now;
 use crate::tty::Terminal;
 
 const PROMPT: &str = "\n> ";
@@ -151,7 +152,7 @@ pub(crate) async fn handle(
             }
         }
         Input::Sessions => show_sessions(&desk.store, s.id.as_deref())?,
-        Input::Ask(q) => desk.ask(s, q, screen).await?,
+        Input::Ask(q) => desk.ask(s, q, Began::at(unix_now()), screen).await?,
     }
     Ok(false)
 }

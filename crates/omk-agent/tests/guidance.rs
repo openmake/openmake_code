@@ -6,8 +6,8 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use omk_agent::{
-    Access, AgentOptions, ChangeAnswer, ChangePolicy, Conversation, Event, Evidence, Guidance,
-    GuidanceSlot, Mask, Subagent, Tools, run,
+    Access, AgentOptions, Began, ChangeAnswer, ChangePolicy, Conversation, Event, Evidence,
+    Guidance, GuidanceSlot, Mask, Subagent, Tools, run,
 };
 use omk_api::rsi::{DETAIL_MAX_BYTES, EvidenceEvent, SignalType};
 use serde_json::{Value, json};
@@ -276,10 +276,10 @@ fn emptying_the_slot_takes_effect_in_the_middle_and_evidence_keeps_the_ids() {
         Mask::new("k".into()),
         "/w",
         true,
-        || "2026-01-01T00:00:00Z".to_owned(),
+        || (0, "2026-01-01T00:00:00Z".to_owned()),
         Box::new(move |e| sink.lock().unwrap().push(e.clone())),
     );
-    let mut asked = evidence.asked(&o, "s", 1);
+    let mut asked = evidence.asked(&o, "s", 1, Began::at(0));
     let look = || asks(&[call("1", "read", json!({"path": "없음"}))]);
     let mut turns = 0;
     let bodies = ask(&tools, &o, vec![look(), look(), says("끝")], &mut |e| {
@@ -331,10 +331,10 @@ fn evidence_keeps_the_ids_of_notes_that_did_not_fit() {
         Mask::new("k".into()),
         "/w",
         true,
-        || "2026-01-01T00:00:00Z".to_owned(),
+        || (0, "2026-01-01T00:00:00Z".to_owned()),
         Box::new(move |e| sink.lock().unwrap().push(e.clone())),
     );
-    let mut asked = evidence.asked(&o, "s", 1);
+    let mut asked = evidence.asked(&o, "s", 1, Began::at(0));
     let miss = |id: &str| asks(&[call(id, "read", json!({"path": "없음"}))]);
     let other = of(&ids[8..]);
     ask(

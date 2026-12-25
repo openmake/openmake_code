@@ -20,6 +20,8 @@ pub const BATCH_MAX: usize = 100;
 pub const SURFACE: &str = "code_agent";
 /// `detail` 하나의 상한(bytes, JSON 글). 서버는 여기에 보낸 쪽의 이름과 버전(가장 길 때 128)을 더해 2048 까지 두고, 넘으면 통째로 버린다.
 pub const DETAIL_MAX_BYTES: usize = 2048 - 128;
+/// `detail.seconds` 의 상한(7일). 서버는 `ts` 에서 이만큼 뺀 때를 그 일을 시작한 때로 보고, 넘으면 이벤트를 버린다.
+pub const SECONDS_MAX: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,12 +95,12 @@ pub struct EvidenceEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct EvidenceReceipt {
-    /// 받아들인 수 — 이미 있던 것도 센다. 서버가 기능을 껐거나 사용자가 수집을 껐으면 0 이다(오류가 아니다).
+    /// 받아들인 수 — 이미 있던 것도 센다. 서버가 기능을 껐거나 이 사용자의 신호를 모으지 않으면 0 이다(오류가 아니다).
     pub accepted: u64,
     /// 버린 수 — 다시 보내도 받지 않는다.
     pub dropped: u64,
-    /// 이 사용자의 신호를 모으는가 — 서버의 `/api/rsi/collection` 이 쓰는 이름이다. 그 경로는 API 키를 받지 않아 여기로 받을 자리를 둔다.
-    /// 계약에는 아직 없다.
+    /// 이 사용자의 신호를 지금 모으는가. 사용자가 수집을 껐거나 웹에서 고지를 확인하지 않았으면 false 다 — 어느 쪽인지는 알 수 없다. 서버가 기능을
+    /// 껐거나 이 필드를 모르는 옛 서버면 없다.
     #[serde(default)]
     pub collecting: Option<bool>,
 }

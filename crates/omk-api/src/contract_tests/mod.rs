@@ -36,12 +36,11 @@ fn load(rel: &str) -> Value {
 
 const OPENAPI: &str = "../../contracts/openapi.v1.json";
 const FIELDS: &str = "tests/contracts/fields.json";
-const EXCEPTIONS: [&str; 5] = [
+const EXCEPTIONS: [&str; 4] = [
     "tests/contracts/exceptions-tasks.json",
     "tests/contracts/exceptions-approvals.json",
     "tests/contracts/exceptions-shares.json",
     "tests/contracts/exceptions-bridge.json",
-    "tests/contracts/exceptions-rsi.json",
 ];
 
 /// 예외 파일들을 `{exceptions: [...]}` 하나로 합친다.

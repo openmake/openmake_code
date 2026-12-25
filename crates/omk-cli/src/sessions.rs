@@ -99,6 +99,11 @@ pub(crate) fn day(t: OffsetDateTime) -> String {
     format!("{:04}-{:02}-{:02}", t.year(), u8::from(t.month()), t.day())
 }
 
+/// 지금(초, UNIX).
+pub(crate) fn unix_now() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+
 /// 지금([`stamp`]).
 pub(crate) fn now() -> String {
     stamp(OffsetDateTime::now_utc())

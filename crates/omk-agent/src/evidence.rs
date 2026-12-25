@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use omk_api::ApiError;
 use omk_api::rsi::{
-    DETAIL_MAX_BYTES, EvidenceEvent, Scope, ScopeType, SignalOutcome, SignalType, Surface,
+    DETAIL_MAX_BYTES, EvidenceEvent, SECONDS_MAX, Scope, ScopeType, SignalOutcome, SignalType,
+    Surface,
 };
 use omk_bridge_conn::device_id::uuid_v4;
 use serde_json::{Map, Value, json};
@@ -21,6 +22,36 @@ use crate::tools::{Cause, ToolResult};
 
 /// 이벤트 하나를 받는 곳. 실패는 받는 쪽이 처리한다 — 본작업은 증거 때문에 멈추지 않는다.
 pub type EvidenceSink = Box<dyn FnMut(&EvidenceEvent) + Send>;
+
+/// 지금 — 초(UNIX)와 그것을 적은 글(ISO-8601, UTC).
+pub type Clock = fn() -> (i64, String);
+
+/// 질문을 시작한 때 — 시각과 흐르는 시계를 함께 잡는다. 시각은 도는 사이에 바뀔 수 있고, 흐르는 시계는 PC 가 잠들면 멈출 수 있다.
+#[derive(Debug, Clone, Copy)]
+pub struct Began {
+    at: i64,
+    since: Instant,
+}
+
+impl Began {
+    /// 지금 시작한다 — `at` 은 지금의 시각(초, UNIX).
+    pub fn at(at: i64) -> Began {
+        Began {
+            at,
+            since: Instant::now(),
+        }
+    }
+
+    /// `now` 까지의 초. 서버는 사용자가 고지를 보기 전에 시작한 일을 버리려고 이것을 읽는다. 그래서 시작이 실제보다 늦어 보이게 적지 않는다: 두
+    /// 시계 중 긴 쪽을 쓰고, 상한을 넘으면 줄이지 않고 `None` 이다.
+    fn seconds(self, now: i64) -> Option<u64> {
+        let clock = u64::try_from(now - self.at).unwrap_or(0);
+        let ran = self.since.elapsed().as_secs();
+        // 시각끼리 빼면 시작한 초의 처음이 나온다. 흐른 시간은 내림이라 1초까지 모자란다.
+        let s = if ran > clock { ran + 1 } else { clock };
+        (s <= SECONDS_MAX).then_some(s)
+    }
+}
 
 /// 질문 하나가 남기는 도구 실패의 수 — 넘는 것은 끝 이벤트의 합계에만 들어간다.
 const TOOL_EVENTS_MAX: usize = 32;
@@ -42,7 +73,7 @@ pub struct Evidence {
     repo: String,
     /// 허용을 물을 수 있었는가 — 거절이 사람의 뜻인지 가린다.
     interactive: bool,
-    now: fn() -> String,
+    now: Clock,
     sink: Mutex<EvidenceSink>,
 }
 
@@ -52,7 +83,7 @@ pub struct Asked<'a> {
     opts: &'a AgentOptions,
     task_ref: String,
     question: usize,
-    began: Instant,
+    began: Began,
     /// 이 질문에서 만든 이벤트의 수.
     made: usize,
     turns: usize,
@@ -106,12 +137,12 @@ fn reason(cause: Cause) -> &'static str {
 }
 
 impl Evidence {
-    /// `folder` 는 심링크를 푼 작업 폴더, `now` 는 지금(ISO-8601, UTC).
+    /// `folder` 는 심링크를 푼 작업 폴더다.
     pub fn new(
         mask: Mask,
         folder: &str,
         interactive: bool,
-        now: fn() -> String,
+        now: Clock,
         sink: EvidenceSink,
     ) -> Evidence {
         Evidence {
@@ -129,13 +160,14 @@ impl Evidence {
         opts: &'a AgentOptions,
         session: &str,
         question: usize,
+        began: Began,
     ) -> Asked<'a> {
         Asked {
             to: self,
             opts,
             task_ref: self.mask.id("session", session),
             question,
-            began: Instant::now(),
+            began,
             made: 0,
             turns: 0,
             calls: 0,
@@ -221,7 +253,6 @@ impl Asked<'_> {
             "tool_calls": self.calls,
             "tool_errors": self.failed,
             "denied": self.denied,
-            "seconds": self.began.elapsed().as_secs(),
         }) else {
             return Map::new();
         };
@@ -281,28 +312,34 @@ impl Asked<'_> {
         model: &str,
         mut detail: Map<String, Value>,
     ) {
+        let (now, ts) = (self.to.now)();
+        let Some(seconds) = self.began.seconds(now) else {
+            return;
+        };
         self.made += 1;
+        let mut always = Map::new();
+        always.insert("question".to_owned(), self.question.into());
         // 같은 초에 같은 일이 두 번 있어도 서로 다른 이벤트다.
-        let place = [("question", self.question), ("n", self.made)];
-        let place = place.map(|(k, v)| (k.to_owned(), Value::from(v)));
-        detail.extend(place.clone());
+        always.insert("n".to_owned(), self.made.into());
+        always.insert("seconds".to_owned(), seconds.into());
         for (k, ids) in [
             ("guidance_ids", &self.guided),
             ("guidance_dropped_ids", &self.dropped),
         ] {
             if !ids.is_empty() {
-                detail.insert(k.to_owned(), ids.clone().into());
+                always.insert(k.to_owned(), ids.clone().into());
             }
         }
         if let Some(r) = &self.revision {
-            detail.insert("guidance_revision".to_owned(), r.clone().into());
+            always.insert("guidance_revision".to_owned(), r.clone().into());
         }
+        detail.extend(always.clone());
         if serde_json::to_string(&detail).map_or(usize::MAX, |s| s.len()) > DETAIL_MAX_BYTES {
-            detail = place.into_iter().collect();
+            detail = always;
         }
         let event = EvidenceEvent {
             id: uuid_v4().ok(),
-            ts: (self.to.now)(),
+            ts,
             signal_type,
             outcome,
             surface: Surface::CodeAgent,
@@ -334,7 +371,48 @@ impl Drop for Asked<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::program;
+    #![allow(clippy::unwrap_used)]
+    use std::sync::{Arc, Mutex};
+
+    use omk_api::rsi::{DETAIL_MAX_BYTES, SignalOutcome, SignalType};
+    use serde_json::{Map, Value};
+
+    use super::{Began, Evidence, program};
+    use crate::mask::Mask;
+    use crate::run::AgentOptions;
+
+    /// 상세가 상한을 넘어 줄여도, 서버가 그 일을 시작한 때를 셈할 것은 남는다.
+    #[test]
+    fn a_shrunken_detail_still_tells_when_it_began() {
+        let kept: Arc<Mutex<Vec<Map<String, Value>>>> = Arc::default();
+        let sink = Arc::clone(&kept);
+        let evidence = Evidence::new(
+            Mask::new("k".into()),
+            "/w",
+            true,
+            || (70, "2026-01-01T00:01:10Z".to_owned()),
+            Box::new(move |e| sink.lock().unwrap().push(e.detail.clone())),
+        );
+        let opts = AgentOptions::default();
+        let mut asked = evidence.asked(&opts, "s", 3, Began::at(0));
+        for len in [10, DETAIL_MAX_BYTES] {
+            let long = Map::from_iter([("tool".to_owned(), "a".repeat(len).into())]);
+            asked.emit(
+                SignalType::ToolError,
+                SignalOutcome::Failure,
+                None,
+                "m",
+                long,
+            );
+        }
+        asked.ended = true;
+        let kept = kept.lock().unwrap();
+        let has_tool: Vec<bool> = kept.iter().map(|d| d.contains_key("tool")).collect();
+        assert_eq!(has_tool, [true, false]);
+        for d in kept.iter() {
+            assert_eq!((&d["seconds"], &d["question"]), (&70.into(), &3.into()));
+        }
+    }
 
     #[test]
     fn only_listed_programs_are_named() {

@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 use support::agent::{asks, says};
-use support::rsi::{Contract, Fake, Reply, Wait, configure, lines, recorded, upload_dir};
+use support::rsi::{
+    Contract, Fake, Reply, Wait, arrived, configure, lines, recorded, unix_now, upload_dir, written,
+};
 use support::{Pc, Run};
 
 const NOTES: &str = "# Notes from the server";
@@ -26,11 +28,6 @@ fn note(id: u32, text: &str) -> Value {
 fn read(p: &Path) -> Value {
     let text = std::fs::read_to_string(p).unwrap_or_default();
     serde_json::from_str(&text).unwrap_or_default()
-}
-
-fn unix_now() -> i64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    now.unwrap().as_secs().try_into().unwrap()
 }
 
 struct World {
@@ -67,6 +64,21 @@ impl World {
                 std::fs::write(&p, v.to_string()).unwrap();
             }
         }
+    }
+
+    /// 기다리는 이벤트들이 난 때를 차례로 `secs` 초 전으로 옮긴다.
+    fn age(&self, secs: &[i64]) {
+        let all = self.waiting();
+        assert_eq!(all.len(), secs.len());
+        let mut text = String::new();
+        for (mut e, back) in all.into_iter().zip(secs) {
+            let at = time::OffsetDateTime::from_unix_timestamp(unix_now() - back).unwrap();
+            let (date, (h, m, s)) = (at.date(), at.to_hms());
+            e["ts"] = format!("{date}T{h:02}:{m:02}:{s:02}Z").into();
+            text += &format!("{e}\n");
+        }
+        let queue = upload_dir(&self.pc.home).unwrap().join("queue.jsonl");
+        std::fs::write(queue, text).unwrap();
     }
 
     /// 질문 하나를 돌린다. 모델은 지침을 확인하고 올리기가 `sent` 까지 간 뒤에 답한다 — 이 PC 가 답을 다 적은 뒤라 차례가 늘 같다. 올리는
@@ -173,9 +185,10 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     w.server(|c| {
         assert_eq!(
             (&c.guided[..], &c.took[..]),
-            (&[200, 304][..], &[(2, 0)][..])
+            // 받는 서버인지 모르는 처음에는 하나로 먼저 묻는다.
+            (&[200, 304][..], &[(1, 0), (1, 0)][..])
         );
-        assert_eq!(c.ledger, first);
+        arrived(&c.ledger, &first);
     });
     assert_eq!(w.prompt(), prompt);
     let second = recorded(&w.pc).split_off(2);
@@ -189,8 +202,8 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     let all = recorded(&w.pc);
     assert_eq!(all.len(), 7);
     w.server(|c| {
-        assert_eq!(c.took[1..], [(3, 0)]);
-        assert_eq!(c.ledger, all[..5]);
+        assert_eq!(c.took[2..], [(3, 0)]);
+        arrived(&c.ledger, &all[..5]);
     });
 
     // ── 버렸다는 것도 끝난 것이다 — 다시 보내지 않는다. 그 사이 지침이 바뀌었다: 하나는 멈춰 목록에서 빠졌고 하나는 새것이다.
@@ -203,7 +216,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     assert!(r.err.contains("서버가 준 지침 2개"), "{}", r.err);
     let notes = w.prompt();
     assert!(notes.ends_with("\n- NOTE-3.\n- NOTE-12."), "{notes}");
-    w.server(|c| assert_eq!(c.took[2..], [(1, 1)]));
+    w.server(|c| assert_eq!(c.took[3..], [(1, 1)]));
     let last = recorded(&w.pc).pop().unwrap();
     assert_eq!(last["detail"]["guidance_ids"], json!(["3", "12"]));
     assert!(last["detail"].get("guidance_dropped_ids").is_none());
@@ -221,7 +234,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     let kept = std::fs::read_to_string(w.guidance_file()).unwrap();
     assert!(!kept.contains("NOTE"), "{kept}");
     assert!(w.status().contains("서버가 지침을 껐습니다"));
-    w.server(|c| assert_eq!(c.took[3..], [(1, 0)]));
+    w.server(|c| assert_eq!(c.took[4..], [(1, 0)]));
     let last = recorded(&w.pc).pop().unwrap();
     let detail = last["detail"].as_object().unwrap();
     assert!(!detail.keys().any(|k| k.starts_with("guidance")), "{last}");
@@ -232,7 +245,7 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     assert!(w.prompt().contains("NOTE-12."));
     w.server(|c| assert_eq!(c.guided, [200, 304, 304, 200, 200, 200]));
 
-    // ── 사용자가 서버에서 수집을 껐다 — 그 답을 들은 때부터 보내지도 쌓지도 않는다. 지침은 따로다.
+    // ── 서버가 이 사용자의 신호를 모으지 않는다(수집을 껐거나 고지를 확인하지 않았다) — 그 답을 들은 때부터 보내지도 쌓지도 않는다. 지침은 따로다.
     let before = recorded(&w.pc).len();
     let stored = w.server(|c| {
         c.collecting = false;
@@ -241,13 +254,18 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     w.ask(failure(), emptied);
     w.pass(LATER);
     let r = w.ask(failure(), any);
-    assert!(r.err.contains("기록하지도 올리지도 않습니다"), "{}", r.err);
+    assert!(
+        r.err
+            .contains("웹에서 고지를 확인하지 않았거나 수집을 껐습니다"),
+        "{}",
+        r.err
+    );
     assert!(w.prompt().contains("NOTE-12."));
     assert_eq!((recorded(&w.pc).len(), w.waiting().len()), (before, 0));
-    w.server(|c| assert_eq!((&c.took[5..], c.ledger.len()), (&[(0, 1)][..], stored)));
+    w.server(|c| assert_eq!((&c.took[6..], c.ledger.len()), (&[(0, 1)][..], stored)));
     assert!(w.status().contains("쌓지 않는 중"));
 
-    // ── 하루가 지나면 다시 해 본다. 그 사이 사용자가 다시 켰으면 이어진다.
+    // ── 하루가 지나면 다시 해 본다. 그 사이 사용자가 켰거나 고지를 확인했으면 이어진다.
     w.server(|c| c.collecting = true);
     w.pass(DAY);
     w.ask(answer(), any);
@@ -255,13 +273,102 @@ fn from_the_notes_to_a_failure_and_back_to_the_server() {
     let all = recorded(&w.pc);
     assert_eq!(all.len(), before + 2);
     w.server(|c| {
-        assert_eq!(c.took[6..], [(1, 0)]);
-        assert_eq!(c.ledger.last(), Some(&all[before]));
+        assert_eq!(c.took[7..], [(1, 0)]);
+        arrived(&c.ledger[stored..], &all[before..=before]);
         // 주고받은 것이 모두 계약에 맞았고, 글은 한 번도 나가지 않았다.
         assert_eq!(c.wrong, Vec::<String>::new());
         let stored = Value::from(c.ledger.clone()).to_string();
         assert!(!stored.contains("SECRET") && !stored.contains("NOTE"));
     });
+}
+
+/// 고지를 보기 전에 시작한 질문의 것은 서버가 버린다. 그것으로 쉬지 않고, 본 뒤에 시작한 질문부터 모인다.
+#[test]
+fn only_questions_begun_after_the_notice_are_kept() {
+    let w = World::new();
+    w.ask(failure(), any);
+    w.age(&[600, 600]);
+    w.server(|c| c.noticed_at = unix_now() - 300);
+    w.ask(failure(), emptied);
+    w.ask(answer(), emptied);
+    let all = recorded(&w.pc);
+    assert_eq!(all.len(), 5);
+    w.server(|c| {
+        assert_eq!(c.took, [(0, 1), (0, 1), (1, 0), (1, 0)]);
+        arrived(&c.ledger, &all[2..4]);
+        assert_eq!(c.wrong, Vec::<String>::new());
+    });
+}
+
+/// 이 PC 의 시계가 2분 앞섰다. 고지 1분 전에 시작한 것은 이 PC 의 시계로는 1분 뒤로 보이지만 서버에 남지 않고, 1분 뒤에 시작한 것은 남는다.
+#[test]
+fn a_fast_clock_does_not_carry_old_questions_past_the_notice() {
+    let w = World::new();
+    w.server(|c| c.pc_ahead = 120);
+    w.ask(failure(), any);
+    // 이 PC 의 시계로 고지는 10분 전이다.
+    w.server(|c| c.noticed_at = unix_now() - 120 - 600);
+    w.age(&[600 + 60, 600 - 60]);
+    let second = w.waiting()[1]["id"].clone();
+    w.ask(answer(), emptied);
+    w.server(|c| {
+        assert_eq!(c.took, [(0, 1), (1, 0)]);
+        assert_eq!(c.ledger[0]["id"], second);
+        assert_eq!(c.wrong, Vec::<String>::new());
+    });
+}
+
+/// 서버가 RSI 를 껐거나, 코딩 클라이언트에는 아직 지침을 주지 않거나, 이 경로를 모르는 옛 서버다. 답은 그대로고, 알리는 것은 받지 않는 서버에
+/// 올리기를 멈췄다는 것뿐이다.
+#[test]
+fn a_server_that_is_off_or_old_is_passed_over_quietly() {
+    for server in ["off", "no surface", "404", "501"] {
+        let w = World::new();
+        w.server(|c| {
+            c.items = vec![note(1, "NOTE-1.")];
+            c.on = server != "off";
+            c.surface = server != "no surface";
+        });
+        if let Ok(status) = server.parse() {
+            w.fake.set(|s| {
+                s.contract = None;
+                s.rsi = Some((status, "text/html", "없음".to_owned()));
+            });
+        }
+        let run = |wait| {
+            w.fake.set(|s| {
+                s.model = failure().into();
+                s.wait = wait;
+            });
+            let r = w.pc.run(&["agent", "가"]);
+            assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{server}");
+            assert!(!r.err.contains("주의"), "{server}: {}", r.err);
+            r.err
+        };
+        let first = run(None);
+        let state = upload_dir(&w.pc.home).unwrap().join("state.json");
+        assert_eq!(run(Some(written(state, ""))), first, "{server}");
+        let third = run(None);
+        if server == "off" {
+            assert!(third.contains("올리기는 멈춰 두었습니다"), "{third}");
+        } else {
+            assert_eq!(third, first, "{server}");
+        }
+        // 받지 않는 곳에는 한 번 보내 본 뒤로 보내지 않는다.
+        if server != "no surface" {
+            assert_eq!(w.fake.seen("/api/rsi/evidence").len(), 1, "{server}");
+        }
+        // 올리는 곳이 어떻든 이 PC 의 기록은 이어진다.
+        assert_eq!(recorded(&w.pc).len(), 6, "{server}");
+        assert!(!w.fake.prompts().iter().any(|p| p.contains(NOTES)));
+        match server {
+            "off" => {
+                w.server(|c| assert_eq!((&c.took[..], &c.wrong[..]), (&[(0, 1)][..], &[][..])))
+            }
+            "no surface" => w.server(|c| assert_eq!((c.took[0], &c.wrong[..]), ((1, 0), &[][..]))),
+            _ => {}
+        }
+    }
 }
 
 /// 여러 창이 한 대기열과 한 지침 파일을 함께 쓴다 — 잃는 이벤트도, 서버에 두 번 남는 이벤트도 없다. 파일 잠금은 OS 마다 다르다.

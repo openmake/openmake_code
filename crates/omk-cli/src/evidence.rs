@@ -13,7 +13,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::config::{self, Config};
 use crate::private_file::{append_to, private_dir, read_text};
-use crate::sessions::{day, now};
+use crate::sessions::{day, now, stamp};
 use crate::upload::{self, Queue, Rest, Uploader};
 use crate::{out, tty};
 
@@ -83,7 +83,7 @@ impl Store {
 }
 
 /// 실패하면 처음 한 번만 알리고, 다음 이벤트부터 이어서 해 본다 — 읽는 쪽이 열고 있어 잠깐 막힌 것일 수 있다(Windows). `queue` 는 올릴 것을
-/// 모으는 곳이고, 적지 못한 것을 들고 있다가 다음에 적는다. 사용자가 서버에서 수집을 껐으면 이 PC 에도 쌓지 않는다.
+/// 모으는 곳이고, 적지 못한 것을 들고 있다가 다음에 적는다. 서버가 이 사용자의 신호를 모으지 않으면 이 PC 에도 쌓지 않는다.
 fn sink(dir: PathBuf, queue: Option<Queue>) -> EvidenceSink {
     let mut store = Store {
         dir,
@@ -91,7 +91,7 @@ fn sink(dir: PathBuf, queue: Option<Queue>) -> EvidenceSink {
     };
     let (mut missed, mut late) = (false, false);
     Box::new(move |e| {
-        if queue.as_ref().and_then(Queue::rest) == Some(Rest::OptedOut) {
+        if queue.as_ref().and_then(Queue::rest) == Some(Rest::NotCollecting) {
             return;
         }
         if let Err(why) = store.add(e)
@@ -134,7 +134,11 @@ pub(crate) fn open(
         None => None,
     };
     let put = sink(dir, upload.as_ref().map(|u| u.queue.clone()));
-    let evidence = Evidence::new(mask, folder, tty::interactive(), now, put);
+    let clock = || {
+        let t = OffsetDateTime::now_utc();
+        (t.unix_timestamp(), stamp(t))
+    };
+    let evidence = Evidence::new(mask, folder, tty::interactive(), clock, put);
     Ok((evidence, upload))
 }
 

@@ -6,7 +6,7 @@ mod support;
 use omk_api::ApiError;
 use omk_api::rsi::{BATCH_MAX, EvidenceEvent, EvidenceReceipt};
 use serde_json::{Value, json};
-use support::{Mock, SYNTH_KEY, client, json as reply, run};
+use support::{Behavior, Mock, SYNTH_KEY, client, json as reply, run};
 
 fn event() -> (Value, EvidenceEvent) {
     let v = json!({
@@ -89,6 +89,31 @@ fn refusals_keep_their_status_and_nothing_is_sent_beyond_the_limit() {
             assert!(matches!(r, Err(ApiError::InvalidInput(_))));
         }
         assert_eq!(m.requests().len(), 4);
+    });
+}
+
+/// 서버의 시각은 상태를 가리지 않고 머리말에서 읽는다. 로그인할 일이 아니라 키를 보내지 않는다.
+#[test]
+fn the_clock_of_the_server_is_read_without_the_key() {
+    run(async {
+        let date = "Thu, 01 Jan 2026 00:00:00 GMT";
+        let at = |status| {
+            let head = vec![("Date".to_owned(), date.to_owned())];
+            Behavior::Reply(status, b"x".to_vec(), head)
+        };
+        let m = Mock::start(vec![at(200), at(503), reply(200, "{}")]).await;
+        let c = client(&format!("{}/base/", m.base));
+        for _ in 0..2 {
+            assert_eq!(c.server_date().await.unwrap(), date);
+        }
+        let q = m.last();
+        assert_eq!(
+            (q.method.as_str(), q.target.as_str()),
+            ("GET", "/base/api/health")
+        );
+        assert_eq!((q.header("x-api-key"), q.body.len()), (None, 0));
+        // 시각을 알리지 않는 답이다.
+        assert!(matches!(c.server_date().await, Err(ApiError::Decode)));
     });
 }
 

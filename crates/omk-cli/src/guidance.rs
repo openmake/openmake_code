@@ -20,6 +20,7 @@ use crate::backoff::{Backoff, HOUR, MINUTE};
 use crate::config::Config;
 use crate::out;
 use crate::private_file::{again, read_text, replace};
+use crate::sessions::unix_now;
 
 const FILE: &str = "guidance.json";
 const FILE_MAX: u64 = 512 * 1024;
@@ -35,10 +36,6 @@ const LIMITS: RequestLimits = RequestLimits {
     timeout: Duration::from_secs(10),
     body_max_bytes: 256 * 1024,
 };
-
-fn unix_now() -> i64 {
-    OffsetDateTime::now_utc().unix_timestamp()
-}
 
 /// 받아 둔 것 — 한 서버의 한 에이전트·모델 것 하나만 둔다.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
