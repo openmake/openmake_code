@@ -88,7 +88,13 @@ async fn ask(p: &PendingApproval, term: &mut impl Terminal) -> Option<Reply> {
     };
     match q::kind(tool, args) {
         Kind::Tool => {
-            let line = format!("\n\x1b[33m승인 필요\x1b[0m: {body}\n  {TOOL_CHOICES}: ");
+            // 글은 도구에 준 인자다 — 무엇을 승인하는지는 늘 도구 이름이 먼저 말한다.
+            let name = visible::line(tool);
+            let what = match text.is_empty() {
+                true => name,
+                false => format!("{name} — {body}"),
+            };
+            let line = format!("\n\x1b[33m승인 필요\x1b[0m: {what}\n  {TOOL_CHOICES}: ");
             Some(yes_no(&term.ask(&line).await?))
         }
         // 선택지가 곧 답이다 — 웹 카드처럼 거절은 없다(중단도 선택지 하나다).
