@@ -36,6 +36,49 @@ fn help_is_shown_without_login() {
     }
 }
 
+/// 로그인한 PC 에서도 판과 도움말을 묻거나 옵션을 잘못 친 것이 서버에 닿지 않는다. Node 판은 작업을 만든다.
+#[test]
+fn an_option_alone_never_reaches_the_server() {
+    if support::on_node() {
+        return;
+    }
+    let (s, pc) = pc();
+    let version = format!("openmake-code {}\n", env!("CARGO_PKG_VERSION"));
+    for args in [&["--version"][..], &["-V"], &["--insecure-http", "-V"]] {
+        assert_eq!(pc.run(args), ok(version.clone()), "{args:?}");
+    }
+    for args in [
+        &["--versoin"][..],
+        &["--versoin", "가"],
+        &["--yes", "--versoin"],
+        &["agent", "--versoin"],
+    ] {
+        let want =
+            "\x1b[31m오류: 모르는 옵션입니다: --versoin. `openmake-code help` 참고.\x1b[0m\n";
+        assert_eq!(pc.run(args), failed("", want), "{args:?}");
+    }
+    let help = pc.run(&["help"]);
+    for line in ["agent [\"할 일\"]    (실험)", "--version "] {
+        let line = format!("\n  openmake-code {line}");
+        assert!(help.out.contains(&line), "{line}");
+    }
+    for args in [
+        &["login", "--help"][..],
+        &["status", "-h"],
+        &["tasks", "--help"],
+    ] {
+        assert_eq!(pc.run(args), help, "{args:?}");
+    }
+    let r = pc.run(&["agent", "--help"]);
+    assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
+    assert!(
+        r.out.starts_with("사용법: openmake-code agent "),
+        "{}",
+        r.out
+    );
+    assert!(s.all_requests().is_empty() && s.hellos().is_empty());
+}
+
 #[test]
 fn every_command_needs_login() {
     let pc = Pc::new();

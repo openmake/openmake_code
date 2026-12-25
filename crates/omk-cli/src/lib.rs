@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use omk_bridge_conn::runtime::host_runtime;
+use omk_bridge_host::visible;
 
 use args::Command;
 use context::{Context, Stop};
@@ -81,9 +82,19 @@ fn report(stop: &Stop) -> u8 {
 async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
     let tty = Arc::new(Tty::default());
     let ctx = match cmd {
-        Command::Help => {
-            out::say(args::HELP);
+        Command::Help(text) => {
+            out::say(text);
             return Ok(0);
+        }
+        Command::Version => {
+            out::say(&format!("openmake-code {}", env!("CARGO_PKG_VERSION")));
+            return Ok(0);
+        }
+        Command::Unknown(word) => {
+            let word = visible::line(&word);
+            return Err(Stop::Error(format!(
+                "모르는 옵션입니다: {word}. `openmake-code help` 참고."
+            )));
         }
         Command::Usage(text) => {
             out::err(text);
@@ -92,7 +103,7 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
         _ => Context::new(insecure_http)?,
     };
     match cmd {
-        Command::Help | Command::Usage(_) => Ok(0),
+        Command::Help(_) | Command::Version | Command::Unknown(_) | Command::Usage(_) => Ok(0),
         Command::Login => login::login(&ctx, &tty).await,
         Command::Status => login::status(&ctx).await,
         Command::Agent {
