@@ -64,7 +64,7 @@
 
 `identity.rs` 의 `UPDATE_PUBLIC_KEYS` 중 하나로 매니페스트 블록의 `size`·`signatures` 를 보고, 서명이 없거나 맞지 않는 새 판은
 권하지 않는다(`update::check`). 목록이 비면 서명을 요구하지 않는다(0.9.0 까지가 그랬다). 받기 전에도 다시 보고(`update::fetch`) 크기까지 맞춘다. 맞춘 sha256 이 서명한 값이라 설치 직전의 재확인은 sha256 만 본다. 서명하는 바이트는
-`signature.rs` 맨 위에 있고, `tests/update-signature.json`(공개된 시험 키)을 `tools/release.test.mjs` 와 함께 본다. 키를 넣고 바꾸는 절차는 루트 README "업데이트 서명".
+`signature.rs` 맨 위에 있고, `tests/update-signature.json`(공개된 시험 키)을 `tools/release.test.mjs` 와 함께 본다. 키를 넣고 바꾸는 절차는 [docs/releasing.md](../../docs/releasing.md) "업데이트 서명".
 
 서명해도 남는 것: 서버가 새 판을 숨기는 것, 지금 판보다 높지만 최신은 아닌 서명된 판을 내주는 것, 서명 키나 릴리스 워크플로가 뚫리는 것.
 
