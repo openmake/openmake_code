@@ -146,7 +146,7 @@ openmake-code help
   v0.10.0 부터 앱은 서명이 맞는 업데이트만 받는다 — 서버가 openmake_llm v1.204.0 보다 옛것이면 업데이트만 받지 못한다([docs/releasing.md](docs/releasing.md) "업데이트 서명").
 - **CLI**: 설치 명령을 다시 돌려 같은 자리에 덮어쓴다. 스스로 받거나 바꾸지 않는다.
   터미널에서 `status`·`connect`·`agent` 를 쓸 때 하루에 한 번, 연결한 서버에 게시된 판이 더 새것이면 한 줄로 알린다. 서버의 게시 판만 묻고(API key 는
-  싣지 않는다) 1초 안에 답이 없으면 그만둔다. 출력이 터미널이 아니면 묻지 않고, `OMK_NO_UPDATE_NOTICE=1` 이면 언제나 묻지 않는다.
+  싣지 않는다) 1초 안에 답이 없으면 그만둔다. 출력이 터미널이 아니면 묻지 않고, `OMK_NO_UPDATE_NOTICE=1`(또는 `true`)이면 언제나 묻지 않는다.
 - **제거**: macOS 는 응용 프로그램 폴더의 `OpenMake Code` 를 지운다. Windows 는 설정의 설치된 앱에서 `OpenMake Code` 를 제거한다. CLI 는 실행 파일을 지운다.
 
   남는 자료:
