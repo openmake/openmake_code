@@ -1295,19 +1295,24 @@ for p in $READ; do if cat "$p" >/dev/null 2>&1; then echo "r $p"; fi; done"#;
                         format!("setsid sleep {mark} >/dev/null 2>&1 </dev/null &\n{SERVER}");
                     let s = l.server(json!({"command": ["sh", "-c", script]}));
                     let c = connect(&s, &launch, Limits::default()).await.unwrap();
+                    let becomes = async |want: bool| {
+                        for _ in 0..150 {
+                            if running(&mark) == want {
+                                return true;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        false
+                    };
                     only_tool(&c).await;
-                    assert!(running(&mark));
+                    // 뒤에서 띄우는 것이라 서버가 먼저 답할 수 있다.
+                    assert!(becomes(true).await, "close={close}");
                     if close {
                         c.close().await;
                     } else {
                         drop(c);
                     }
-                    let mut left = 150;
-                    while running(&mark) && left > 0 {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        left -= 1;
-                    }
-                    assert!(!running(&mark), "close={close}");
+                    assert!(becomes(false).await, "close={close}");
                 }
             });
         }
