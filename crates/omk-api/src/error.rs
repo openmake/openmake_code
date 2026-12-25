@@ -23,6 +23,8 @@ pub enum Reason {
     TooManyRequests,
     /// 토큰이나 비용의 한도를 다 썼다.
     QuotaExceeded,
+    /// 작업의 목표가 너무 길다 — 적을 수 있는 글자 수.
+    GoalTooLong(u64),
 }
 
 impl Reason {
@@ -32,6 +34,7 @@ impl Reason {
             Some("AUTH_REQUIRED") => Some(Reason::AuthRequired),
             Some("TOO_MANY_REQUESTS") => Some(Reason::TooManyRequests),
             Some("QUOTA_EXCEEDED") => Some(Reason::QuotaExceeded),
+            Some("INVALID_FIELDS") => Reason::goal_too_long(&error["details"]["fields"]),
             Some(_) => None,
             None => match (error["type"].as_str(), error["code"].as_str()) {
                 (Some("tokens"), Some("rate_limit_exceeded"))
@@ -40,6 +43,16 @@ impl Reason {
                 }
                 _ => None,
             },
+        }
+    }
+
+    /// 틀린 값이 목표의 길이 하나일 때만 — 서버의 글이 검증기의 영어다. 다른 값은 서버의 글에 까닭이 더 있다.
+    fn goal_too_long(fields: &Value) -> Option<Reason> {
+        match fields.as_array()?.as_slice() {
+            [f] if f["field"] == "goal" && f["issue"] == "too_big" => {
+                f["maximum"].as_u64().map(Reason::GoalTooLong)
+            }
+            _ => None,
         }
     }
 }
@@ -98,19 +111,24 @@ impl ServerError {
         self.reason
     }
 
+    /// 서버가 까닭 코드를 주었는가 — 모르는 코드여도 참이다.
+    pub fn is_coded(&self) -> bool {
+        self.coded
+    }
+
     /// 다시 해 볼 수 있을 때까지 남은 초.
     pub fn retry_after(&self) -> Option<u64> {
         self.retry_after
     }
 
-    /// 한도나 자리를 다 써서 거절했다 — 잠깐 기다려도 풀리지 않는다. 너무 잦다는 것 말고는 모르는 코드도 여기로 본다. 까닭을 주지 않는 옛
-    /// 서버의 429 는 아니다.
+    /// 한도나 자리를 다 써서 거절했다 — 잠깐 기다려도 풀리지 않는다. 429 면 너무 잦다는 것 말고는 모르는 코드도 여기로 본다. 까닭을 주지
+    /// 않는 옛 서버의 429 는 아니다.
     pub fn is_spent(&self) -> bool {
-        self.status == 429
-            && match self.reason {
-                Some(r) => r != Reason::TooManyRequests,
-                None => self.coded,
-            }
+        match self.reason {
+            Some(Reason::TooManyRequests) => false,
+            Some(Reason::QuotaExceeded) => true,
+            _ => self.status == 429 && self.coded,
+        }
     }
 }
 
@@ -141,7 +159,7 @@ pub enum ApiError {
     Forbidden(ServerError),
     /// 409 — 생성의 "같은 키 처리 중"을 포함한다. 중복 성공은 200 + `deduplicated` 다.
     Conflict(ServerError),
-    /// 429
+    /// 429, 또는 서버가 한도라고 코드로 말한 것
     RateLimited(ServerError),
     /// 그 밖의 3xx(리디렉션은 따르지 않는다)·4xx
     Http(ServerError),
@@ -187,8 +205,12 @@ impl ApiError {
         }
     }
 
-    /// HTTP status 로 범주를 정한다(2xx 는 호출하지 않는다).
+    /// 범주를 정한다(2xx 는 호출하지 않는다) — 한도라는 코드가 있으면 그것이 먼저고, 없으면 HTTP status 다. 401·403 에 실려 와도 키를
+    /// 바꾸라고 하지 않게 한다.
     pub(crate) fn from_status(e: ServerError) -> ApiError {
+        if let Some(Reason::TooManyRequests | Reason::QuotaExceeded) = e.reason {
+            return ApiError::RateLimited(e);
+        }
         match e.status {
             401 => ApiError::Authentication(e),
             403 => ApiError::Forbidden(e),
@@ -256,6 +278,9 @@ impl std::error::Error for ApiError {}
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+    use serde_json::json;
+
     use super::{ApiError, SERVER_MESSAGE_MAX_BYTES, ServerError, sanitize_message};
 
     #[test]
@@ -274,6 +299,40 @@ mod tests {
         assert_eq!(cat(503), "Server(status=503)");
         assert_eq!(cat(404), "Http(status=404)");
         assert_eq!(cat(302), "Http(status=302)");
+    }
+
+    /// 한도라는 코드는 상태값보다 먼저다 — 401·403 에 실려 와도 키가 틀렸다는 범주가 되지 않는다. 다른 코드는 범주를 바꾸지 않는다.
+    #[test]
+    fn a_limit_is_a_limit_whatever_the_status() {
+        let of = |status, reason: &str| {
+            let error = json!({"details": {"reason": reason, "retryAfter": 7}});
+            let e =
+                ApiError::from_status(ServerError::new(status, None, None).because(&error, None));
+            (
+                format!("{e:?}"),
+                e.retry_in(),
+                e.server().unwrap().is_spent(),
+            )
+        };
+        for status in [400, 401, 403, 409, 429, 500, 503] {
+            let limited = format!("RateLimited(status={status})");
+            assert_eq!(
+                of(status, "TOO_MANY_REQUESTS"),
+                (limited.clone(), Some(7), false)
+            );
+            assert_eq!(of(status, "QUOTA_EXCEEDED"), (limited, None, true));
+        }
+        for (status, reason, want, spent) in [
+            (401, "AUTH_REQUIRED", "Authentication", false),
+            (403, "AUTH_REQUIRED", "Forbidden", false),
+            (403, "BRAND_NEW", "Forbidden", false),
+            (429, "AUTH_REQUIRED", "RateLimited", true),
+            (429, "BRAND_NEW", "RateLimited", true),
+            (503, "BRAND_NEW", "Server", false),
+        ] {
+            let want = format!("{want}(status={status})");
+            assert_eq!(of(status, reason), (want, None, spent), "{reason}");
+        }
     }
 
     #[test]

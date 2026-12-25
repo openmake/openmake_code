@@ -112,6 +112,41 @@ fn a_key_without_the_chat_scope_is_explained() {
     }
 }
 
+/// 코드와 상태가 어긋나면 코드를 믿는다 — 한도이거나 모르는 까닭인데 키를 바꾸거나 다시 로그인하라고 하지 않는다.
+#[test]
+fn a_reason_is_believed_over_the_status() {
+    for (status, reason, want) in [
+        (
+            401,
+            "TOO_MANY_REQUESTS",
+            "요청이 너무 잦습니다 — 약 2분 뒤에 다시 하세요",
+        ),
+        (
+            401,
+            "QUOTA_EXCEEDED",
+            "사용 한도를 다 썼습니다 — 약 2분 뒤에 풀립니다: 서버의 글",
+        ),
+        (
+            403,
+            "QUOTA_EXCEEDED",
+            "사용 한도를 다 썼습니다 — 약 2분 뒤에 풀립니다: 서버의 글",
+        ),
+        (403, "AUTH_REQUIRED", "로그인이 필요합니다"),
+        (403, "BRAND_NEW", "권한이 없습니다 (HTTP 403): 서버의 글"),
+    ] {
+        let body = json!({"success": false, "error": {"code": "FORBIDDEN", "message": "서버의 글",
+            "details": {"reason": reason, "retryAfter": 120}}});
+        let (url, server) = serve(vec![(status, "application/json", body.to_string())]);
+        let r = Pc::logged_in(&url).run(&["agent", "가", "--model", "m"]);
+        server.join().unwrap();
+        assert_eq!(r.code, Some(1));
+        assert!(r.err.contains(want), "{want}\n{}", r.err);
+        for wrong in ["스코프", "폐기"] {
+            assert!(!r.err.contains(wrong), "{}", r.err);
+        }
+    }
+}
+
 #[test]
 fn refusals_before_any_request() {
     assert_eq!(

@@ -91,8 +91,8 @@ pub(crate) fn reason(e: &ApiError) -> String {
         m => format!(": {}", visible::line(m)),
     };
     match e {
-        // 스코프 거절은 표준 envelope(`code: FORBIDDEN`)로 온다. 외부 provider 키가 없다는 403 은 OpenAI 꼴이라 code 가 없다.
-        ApiError::Forbidden(s) if s.server_code() == Some("FORBIDDEN") => format!(
+        // 스코프 거절은 까닭 코드 없이 표준 envelope(`code: FORBIDDEN`)로 온다. 외부 provider 키가 없다는 403 은 OpenAI 꼴이라 code 가 없다.
+        ApiError::Forbidden(s) if s.server_code() == Some("FORBIDDEN") && !s.is_coded() => format!(
             "이 API 키로는 모델을 부를 수 없습니다 — `agent` 에는 `chat` 스코프가 필요합니다(`bridge` 만 있는 키로는 안 됩니다). `chat` 스코프가 있는 키로 다시 로그인하세요 (HTTP 403){said}"
         ),
         ApiError::Authentication(_) => format!(

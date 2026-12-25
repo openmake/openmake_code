@@ -355,6 +355,24 @@ fn a_known_reason_is_told_in_our_own_words() {
             json!({"reason": "BRAND_NEW", "retryAfter": 5}),
             "서버의 글",
         ),
+        // 코드와 상태가 어긋나면 코드를 믿는다.
+        (
+            401,
+            json!({"reason": "TOO_MANY_REQUESTS", "retryAfter": 5}),
+            "요청이 너무 잦습니다 — 5초 뒤에 다시 하세요",
+        ),
+        // 목표의 길이가 아닌 값이 틀렸으면 서버의 글에 까닭이 있다.
+        (
+            400,
+            json!({"reason": "INVALID_FIELDS", "fields": [{"field": "goal", "issue": "custom"}]}),
+            "서버의 글",
+        ),
+        (
+            400,
+            json!({"reason": "INVALID_FIELDS", "fields": [
+                {"field": "goal", "issue": "too_big", "maximum": 9}, {"field": "deviceId", "issue": "too_big", "maximum": 64}]}),
+            "서버의 글",
+        ),
         (429, json!(null), "서버의 글"),
     ] {
         s.reset("GET /api/local-bridge/status");

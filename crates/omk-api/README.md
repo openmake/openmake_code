@@ -50,7 +50,7 @@ Keychain·파일·환경변수에서 읽는 일과 로그는 크레이트 밖이
 ApiFailure(2xx + success:false)·Network·Timeout·Decode·ResponseTooLarge. 서버 오류는 `ServerError` 에 status·code·message 를 보존한다.
 Display/Debug 에는 범주·status·고정 문구만 나온다(code 도 출력하지 않는다). 서버가 까닭 코드로 말한 것(`error.details.reason`, `/api/v1` 의
 한도 오류는 OpenAI 꼴의 `type`·`code`)은 `reason()` 이, 기다릴 초(`details.retryAfter`, 없으면 `Retry-After` 머리말)는 `retry_after()` 가 준다.
-아는 코드만 담으므로 `None` 이면 사유는 `server_message()` 로만 읽는다 — 같은 `BAD_REQUEST` 라도 사유가 다르다. message 는 제어 문자를 지우고 4096 bytes 로 자르지만 비밀값이 없다는 보장은 아니므로,
+한도라는 코드는 HTTP status 보다 먼저라 어느 status 로 와도 RateLimited 다(2xx 는 ApiFailure 그대로). 아는 코드만 담으므로 `None` 이면 사유는 `server_message()` 로만 읽는다 — 같은 `BAD_REQUEST` 라도 사유가 다르다. message 는 제어 문자를 지우고 4096 bytes 로 자르지만 비밀값이 없다는 보장은 아니므로,
 소비 UI/CLI 는 명시 접근 값만 화면에 표시하고 자동 로깅하지 않는다.
 
 응답은 표준 envelope 만 받는다: 2xx `success:true` 는 `data` 필수, success 없는 직접 payload 는 Decode. 미지 필드는 무시하고

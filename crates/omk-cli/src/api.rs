@@ -46,6 +46,9 @@ pub(crate) fn known(s: &ServerError) -> Option<String> {
             format!("사용 한도를 다 썼습니다 — {w} 뒤에 풀립니다")
         }
         (Reason::QuotaExceeded, None) => "사용 한도를 다 썼습니다".to_owned(),
+        (Reason::GoalTooLong(max), _) => {
+            format!("목표가 너무 깁니다 — {max}자까지 적을 수 있습니다")
+        }
     })
 }
 

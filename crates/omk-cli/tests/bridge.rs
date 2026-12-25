@@ -51,6 +51,24 @@ fn after_connected(out: &str) -> &str {
 const STARTED: &str = "\x1b[32m✓ 연결됨\x1b[0m — 작업을 생성합니다.\n";
 const RUNNING: &str = "\x1b[36m작업 t1 실행 중…\x1b[0m (Ctrl+C 로 CLI 종료)\n";
 
+/// 서버의 글은 검증기의 영어다.
+#[test]
+fn a_goal_that_is_too_long_says_how_long_it_may_be() {
+    let (s, pc) = setup(Hello::Ready);
+    s.on(
+        CREATE,
+        400,
+        json!({"code": "BAD_REQUEST", "message": "goal: Too big: expected string to have <=20000 characters",
+            "details": {"reason": "INVALID_FIELDS", "fields": [{"field": "goal", "issue": "too_big", "maximum": 20000}]}}),
+    );
+    let r = pc.run(&["파일", "만들기", "--dir", "."]);
+    assert_eq!(r.code, Some(1));
+    assert_eq!(
+        r.err,
+        "\x1b[31m오류: 목표가 너무 깁니다 — 20000자까지 적을 수 있습니다\x1b[0m\n"
+    );
+}
+
 #[test]
 fn goal_runs_to_completion() {
     let (s, pc) = setup(Hello::Ready);
