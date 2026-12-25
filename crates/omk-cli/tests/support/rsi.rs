@@ -34,6 +34,8 @@ pub struct Seen {
 
 #[derive(Default)]
 pub struct State {
+    /// 모델 목록 — id 와 내놓은 곳. 비면 `m` 하나다.
+    pub models: Vec<(&'static str, &'static str)>,
     pub model: VecDeque<Reply>,
     /// RSI 요청의 답 — 없으면 답하지 않고 붙들고 있는다. 2xx 면 옛 서버다: 모으는지를 API 키로는 답하지 않는다(401).
     pub rsi: Option<Reply>,
@@ -120,9 +122,15 @@ impl Fake {
         self.state.lock().unwrap().seen.push(q.clone());
         let mut tag = String::new();
         let reply = if line == "GET /api/v1/models" {
-            let slow = self.state.lock().unwrap().slow_start;
+            let (slow, models) = {
+                let s = self.state.lock().unwrap();
+                (s.slow_start, s.models.clone())
+            };
             std::thread::sleep(slow);
-            Some(listed(&[("m", "openmake")]))
+            Some(match models.is_empty() {
+                true => listed(&[("m", "openmake")]),
+                false => listed(&models),
+            })
         } else if line == "GET /api/health" {
             if self.state.lock().unwrap().clock_last {
                 until("모델의 답", || {

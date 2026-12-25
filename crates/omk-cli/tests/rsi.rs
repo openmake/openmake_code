@@ -402,6 +402,134 @@ fn guidance_is_asked_and_added_only_when_told() {
     assert!(notes.ends_with("\n- Run the tests. # Rules"), "{notes}");
 }
 
+/// 이 대상들로 정한 지침 — 글이 곧 대상이다. 서버가 거르지 않고 모두 준 것으로 본다.
+fn scoped(scopes: &[(&str, &str)]) -> Reply {
+    let items: Vec<Value> = scopes
+        .iter()
+        .enumerate()
+        .map(|(n, (kind, id))| {
+            json!({"id": format!("g-{n}"), "kind": "prompt", "scope": {"type": kind, "id": id},
+                "text": format!("{kind} {id}"), "expires_at": "2999-01-01T00:00:00Z", "stage": "active"})
+        })
+        .collect();
+    let data = json!({"revision": "r1", "kill_switch": false, "items": items});
+    let v = json!({"success": true, "data": data, "meta": {}});
+    (200, "application/json", v.to_string())
+}
+
+/// 관리자 화면이 안내하는 대상이 정말 그 질문에만 실리는가 — 에이전트는 `build`·`plan`, 모델은 목록의 id 그대로나 모델군이다.
+#[test]
+fn guidance_is_added_only_where_its_scope_says() {
+    const OWN: &str = "qwen3.6-35b";
+    const THEIRS: &str = "openrouter:qwen/qwen3.6-35b:free";
+    // 실리는 것은 한 번에 여덟까지다.
+    let own = [
+        ("model", OWN),
+        ("model", "QWEN3.6-35B"),
+        ("model", "qwen3.6"),
+        ("model", "qwen3"),
+    ];
+    let not_own = [
+        // 서버 모델의 id 에는 제공자가 붙지 않는다.
+        ("model", "local-llm:qwen3.6-35b"),
+        ("model", "local-llm"),
+        // 낱말의 가운데서 끊긴 것과 뒤의 조각.
+        ("model", "qwen"),
+        ("model", "qwen3.6-3"),
+        ("model", "35b"),
+        ("model", THEIRS),
+        ("agent", "Build"),
+        ("agent", "code_agent"),
+    ];
+    // 제공자를 붙여 띄우면 그 이름으로 알리고, 서버는 id 로 정한 것도 붙여 정한 것도 준다.
+    let named = [
+        ("model", OWN),
+        ("model", "QWEN3.6-35B"),
+        ("model", "qwen3"),
+        ("model", "local-llm:qwen3.6-35b"),
+        ("model", "local-llm"),
+    ];
+    let not_named = [
+        ("model", "local-llm:qwen3.6-3"),
+        ("model", "openrouter:qwen3.6-35b"),
+        ("model", "35b"),
+    ];
+    let theirs = [
+        ("model", THEIRS),
+        ("model", OWN),
+        ("model", "qwen3"),
+        ("model", "openrouter"),
+        ("model", "free"),
+    ];
+    let not_theirs = [
+        ("model", "local-llm:qwen3.6-35b"),
+        ("model", "openrouter:qwen3.6-35b"),
+        ("model", "35b"),
+    ];
+    let (build, plan) = (("agent", "build"), ("agent", "plan"));
+    for (args, asked, agent, other, fits, not) in [
+        (
+            &[][..],
+            "agent=build&model=qwen3.6-35b",
+            build,
+            plan,
+            &own[..],
+            &not_own[..],
+        ),
+        (
+            &["--plan"],
+            "agent=plan&model=qwen3.6-35b",
+            plan,
+            build,
+            &own,
+            &not_own,
+        ),
+        (
+            &["--model", "local-llm:qwen3.6-35b"],
+            "agent=build&model=local-llm%3Aqwen3.6-35b",
+            build,
+            plan,
+            &named,
+            &not_named,
+        ),
+        (
+            &["--model", THEIRS],
+            "agent=build&model=openrouter%3Aqwen%2Fqwen3.6-35b%3Afree",
+            build,
+            plan,
+            &theirs,
+            &not_theirs,
+        ),
+    ] {
+        let fake = Fake::new();
+        let pc = Pc::logged_in(&fake.url);
+        configure(&pc, &json!({"rsi": {"inject_guidance": true}}));
+        fake.set(|s| {
+            s.models = vec![(THEIRS, "openrouter"), (OWN, "openmake")];
+            s.guidance = Some(scoped(&[not, &[other, agent], fits].concat()));
+            s.model = (0..2).map(|_| says("답")).collect();
+        });
+        hold(&fake, &pc, GOT_R1);
+        let line = [&["agent", "가"], args].concat();
+        for _ in 0..2 {
+            let r = pc.run(&line);
+            assert_eq!(r.code, Some(0), "{args:?}: {}", r.err);
+        }
+        let lines: Vec<String> = fake.rsi().into_iter().map(|q| q.line).collect();
+        let want = format!("GET /api/rsi/guidance?client=omk-code&surface=code_agent&{asked}");
+        assert_eq!(lines, [want]);
+        let prompt = &fake.prompts()[1];
+        let (_, notes) = prompt.split_once(NOTES).unwrap();
+        let got: Vec<&str> = notes.lines().filter_map(|l| l.strip_prefix("- ")).collect();
+        let want: Vec<String> = [&[agent][..], fits]
+            .concat()
+            .iter()
+            .map(|(kind, id)| format!("{kind} {id}"))
+            .collect();
+        assert_eq!(got, want, "{args:?}");
+    }
+}
+
 /// 그대로면 304 로 이어 쓰고, 서버가 끄면 파일에서도 사라진다. 상태 명령이 그것을 보인다.
 #[test]
 fn guidance_is_kept_by_revision_until_the_server_turns_it_off() {
