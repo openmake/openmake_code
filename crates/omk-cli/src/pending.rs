@@ -9,7 +9,7 @@ use crate::approval_question::{
     TEXT_HINT, TOOL_CHOICES, TextAnswer,
 };
 use crate::tty::{Terminal, Tty};
-use crate::{approval_args, ask_human};
+use crate::{approval_args, approval_redact, ask_human};
 
 /// 사람이 정한 것.
 #[derive(Debug, PartialEq, Eq)]
@@ -95,7 +95,8 @@ async fn ask(p: &PendingApproval, term: &mut impl Terminal) -> Option<Reply> {
                 approval_args::risk(p)
             );
             if !text.is_empty() {
-                head.push_str(&format!(" — {body}"));
+                let text = approval_redact::text(&text, &mut 0);
+                head.push_str(&format!(" — {}", visible::question(&text)));
             }
             let d = approval_args::details(p, (!text.is_empty()).then_some("question"));
             for line in &d.brief {

@@ -1,11 +1,12 @@
 //! 서버 도구를 승인하기 전에 무엇을 하려는지 보이는 글 — 위험 등급, 인자, 바뀌는 내용. 웹의 승인 카드와 같은 것을 보인다.
-//! 비밀 값은 서버가 가려서 보낸다(`approval-redact.ts`). 키와 값은 모두 에이전트가 정한 글이라 보이는 꼴로 찍고, 우리가 붙이는 말은
+//! 비밀 값은 서버가 가려서 보내고 여기서도 가린다([`approval_redact`]). 키와 값은 모두 에이전트가 정한 글이라 보이는 꼴로 찍고, 우리가 붙이는 말은
 //! 색으로 구별한다(에이전트의 글은 색을 내지 못한다).
 
 use omk_api::types::PendingApproval;
 use omk_bridge_host::visible;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::approval_redact;
 use crate::confirm::{self, PREVIEW_CHARS};
 use crate::text::{head16, len16};
 
@@ -69,11 +70,17 @@ pub(crate) fn details(p: &PendingApproval, asked: Option<&str>) -> Details {
     let sites = |k: &str, v: &Value| {
         p.tool_name == BROWSER && v.is_array() && SITES.iter().any(|s| s.0 == k)
     };
-    let mut args: Vec<_> = p.args.iter().collect();
+    // 아래의 모든 줄은 가린 사본만 본다.
+    let mut hidden = 0;
+    let shown_args = p.args.iter();
+    let shown_args: Map<_, _> = shown_args
+        .map(|(k, v)| (k.clone(), approval_redact::entry(k, v, &mut hidden)))
+        .collect();
+    let mut args: Vec<_> = shown_args.iter().collect();
     args.retain(|(k, v)| Some(k.as_str()) != asked && !sites(k, v));
     args.sort_by_key(|(k, _)| *k != COMMAND);
 
-    let mut brief = site_lines(p);
+    let mut brief = site_lines(&p.tool_name, &shown_args);
     let mut cut = args.len() > MAX_ARGS;
     for (k, v) in args.iter().take(MAX_ARGS) {
         let max = match (p.tool_name.as_str(), k.as_str()) {
@@ -106,30 +113,36 @@ pub(crate) fn details(p: &PendingApproval, asked: Option<&str>) -> Details {
         brief.push(format!("  {}", ours(&rest)));
     }
     let preview = p.preview.as_deref().filter(|t| !t.is_empty());
+    let preview = preview.map(|t| approval_redact::text(t, &mut hidden));
     let name = match p.tool_name == SKILL_RUN {
         true => "실행될 절차",
         false => "바뀌는 내용",
     };
-    if let Some(t) = preview {
+    if let Some(t) = &preview {
         brief.push(format!("  {}: {}줄", ours(name), t.lines().count()));
     }
+    // 가린 자리의 표식은 에이전트도 적을 수 있다 — 정말 가렸는지는 색이 있는 이 줄이 말한다.
+    let note =
+        (hidden > 0).then(|| format!("  {}", ours(&format!("비밀 값 {hidden}개를 가렸습니다"))));
+    brief.extend(note.clone());
     let full = (cut || preview.is_some()).then(|| {
-        let mut out = site_lines(p);
+        let mut out = site_lines(&p.tool_name, &shown_args);
         out.extend(args.iter().map(|(k, v)| whole(&visible::line(k), v)));
-        out.extend(preview.map(|t| block(&ours(name), t)));
+        out.extend(preview.map(|t| block(&ours(name), &t)));
+        out.extend(note);
         out.join("\n")
     });
     Details { brief, full }
 }
 
 /// 서버가 계산한 사이트 줄 — 승인을 묻는 까닭이 이것이라 맨 위에, 자르지 않고 보인다.
-fn site_lines(p: &PendingApproval) -> Vec<String> {
+fn site_lines(tool: &str, args: &Map<String, Value>) -> Vec<String> {
     let mut out = Vec::new();
-    if p.tool_name != BROWSER {
+    if tool != BROWSER {
         return out;
     }
     for (key, what, title) in SITES {
-        let Some(list) = p.args.get(key).and_then(Value::as_array) else {
+        let Some(list) = args.get(key).and_then(Value::as_array) else {
             continue;
         };
         if !list.is_empty() {

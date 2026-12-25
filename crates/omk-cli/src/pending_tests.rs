@@ -230,6 +230,37 @@ fn sites_come_first_and_only_from_the_browser_tool() {
     assert!(said[0].contains("  siteUploads: [{"), "{}", said[0]);
 }
 
+/// 서버가 가리지 않은 비밀 값도 먼저 보이는 줄과 전체 보기 어디에도 나오지 않고, 가렸다고 말한다.
+#[test]
+fn secrets_the_server_missed_are_hidden_everywhere() {
+    let args = json!({
+        "command": "curl -H 'Authorization: Bearer s3cret-one' https://a.example",
+        "headers": {"X-Api-Key": "s3cret-two", "Accept": "text/html"},
+        "password": "s3cret three; rm -rf ~",
+        "body": format!("{} Bearer s3cret-four", "x".repeat(200)),
+        "max_tokens": 100,
+        "question": "Bearer s3cret-five 로 할까요?",
+    });
+    let preview = "+Authorization: token s3cret-six";
+    let p = tool("srv::x", json!({"args": args, "preview": preview}));
+    let (_, _, said) = shown(&p, &["v", "n"]);
+    for text in &said {
+        assert!(!text.contains("s3cret"), "{text}");
+        assert!(text.contains("\n  비밀 값 6개를 가렸습니다"), "{text}");
+        assert!(text.contains("curl -H 'Authorization: Bearer [REDACTED]' https://a.example"));
+        assert!(text.contains("\n  password: [REDACTED]\n"), "{text}");
+        assert!(text.contains("Accept") && text.contains("max_tokens: 100"));
+    }
+    assert!(said[0].starts_with("\n승인 필요: srv::x (외부 도구) — Bearer [REDACTED] 로 할까요?"));
+    assert!(said[1].contains("    │ +Authorization: token [REDACTED]"));
+    // 사이트 줄도 같다. 가린 것이 없으면 말하지 않는다 — 표식은 에이전트도 적을 수 있다.
+    let args = json!({"offListWrites": [{"host": "a.example", "detail": "Bearer s3cret-one"}]});
+    let said = shown(&tool("browser", json!({"args": args})), &["n"]).2;
+    assert!(said[0].contains("    a.example: Bearer [REDACTED]\n  비밀 값 1개를"));
+    let said = shown(&tool("t", json!({"args": {"a": "[REDACTED]"}})), &["n"]).2;
+    assert!(said[0].ends_with("\n  a: [REDACTED]"), "{}", said[0]);
+}
+
 #[test]
 fn free_text_question_needs_text_and_has_its_own_reject_word() {
     let args = json!({"question": "파일 이름은?"});
