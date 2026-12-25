@@ -1,7 +1,7 @@
 //! 편집 후 진단(lsp_diagnostics) — TS `diagnostics.ts`.
 //!
 //! 언어 서버 없이 프로젝트에 이미 있는 도구만 쓴다: TS/JS 는 레포의 `node_modules/.bin/tsc --noEmit -p <가장 가까운 tsconfig>`
-//! (tsconfig 마다 1회), Python 은 `python3 -I -m py_compile <파일>`(파일마다 1회). 도구가 없으면 실행하지 않는다.
+//! (tsconfig 마다 1회, Windows 는 [`tsc_file`]), Python 은 `python3 -I -m py_compile <파일>`(파일마다 1회). 도구가 없으면 실행하지 않는다.
 //! 실행 파일·인자는 코어가 고정 조립한다(서버 문자열은 명령줄에 들어가지 않는다). 자식은 exec 와 같은 샌드박스·환경
 //! 허용 목록 안에서 돈다(`tool_env`, D-65 — TS 는 밖에서 돈다). 파일 확인은 관문 안, 자식 실행은 관문 밖이다(D-64).
 //! 샌드박스가 꺼진 기기에서는 코어가 띄울 자식을 모두 정한 뒤([`jobs`]) 사용자 확인을 거쳐 띄운다([`run_jobs`], `tool_gate`).
@@ -17,6 +17,7 @@ use crate::constants::{
 use crate::js_regex::{self, JsRegex};
 use crate::js_text::{js_trim, utf16_prefix};
 use crate::node_path;
+use crate::platform::Platform;
 use crate::proc::ProcEnd;
 use crate::sandbox_profile::{ReadScope, reachable};
 use crate::timed_fs::FsGate;
@@ -89,7 +90,17 @@ struct Plan {
     py: Vec<String>,
 }
 
-fn plan(base: &str, abs_paths: &[String]) -> Plan {
+/// 프로젝트의 tsc. npm 이 Windows 에 두는 `.bin/tsc` 는 sh 스크립트라 띄울 수 없고 `tsc.cmd` 는 셸을 거쳐야 한다 — 그것들이 부르는 JS 를 node 로
+/// 직접 띄운다.
+fn tsc_file(platform: Platform) -> &'static str {
+    if platform == Platform::Win32 {
+        "node_modules/typescript/bin/tsc"
+    } else {
+        "node_modules/.bin/tsc"
+    }
+}
+
+fn plan(base: &str, abs_paths: &[String], platform: Platform) -> Plan {
     // base 의 엄격한 하위만 — 대상이 연결 폴더 자신이면(`paths: ['.']`, 이름이 `.ts` 로 끝나는 폴더) 위로 찾기가 폴더 **밖**에서
     // 시작해 조상의 tsconfig·tsc 를 실행했다(설계 D-9). 그 밖은 조용히 건너뛴다(디렉터리는 진단 대상이 아니다).
     let under = format!("{base}{}", node_path::SEP);
@@ -103,7 +114,7 @@ fn plan(base: &str, abs_paths: &[String]) -> Plan {
             continue;
         }
         let cfg = find_upward(f, base, "tsconfig.json");
-        let tsc = find_upward(f, base, "node_modules/.bin/tsc");
+        let tsc = find_upward(f, base, tsc_file(platform));
         if let (Some(cfg), Some(tsc)) = (cfg, tsc)
             && !projects.iter().any(|(c, _)| *c == cfg)
         {
@@ -210,18 +221,33 @@ fn cap(all: Vec<Diagnostic>) -> (Vec<Diagnostic>, bool) {
     (kept, truncated)
 }
 
-/// 끝난 이유와 무관하게 `stdout + "\n" + stderr`(띄우지 못하면 빈 출력)와 정상 종료(코드 0) 여부. sandbox-exec 자체 실패는
+/// 끝난 이유와 무관하게 `stdout + "\n" + stderr`(띄우지 못하면 빈 출력)와 스스로 끝났을 때의 종료 코드. sandbox-exec 자체 실패는
 /// 거절(`ToolEnv::run`).
 async fn run_tool(
     tool: &ToolEnv,
     c: &ToolCommand,
     cwd: &str,
     ms: u64,
-) -> Result<(String, bool), String> {
+) -> Result<(String, Option<i32>), String> {
     let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
     let out = tool.run(&c.file, &args, cwd, ms).await?;
-    let ok = matches!(out.end, ProcEnd::Exited(0));
-    Ok((format!("{}\n{}", out.stdout, out.stderr), ok))
+    let code = match out.end {
+        ProcEnd::Exited(n) => Some(n),
+        _ => None,
+    };
+    Ok((format!("{}\n{}", out.stdout, out.stderr), code))
+}
+
+/// 진단을 하나도 내지 않은 tsc 가 실은 검사하지 못했나 — "오류 없음" 으로 읽히면 안 된다. 띄우지 못함·시간 초과·신호, tsc 가 검사를 마치고 내는
+/// 코드(0, 오류가 있으면 2)가 아닌 것(node 없음 127, 깨진 설치 1), 그리고 자리가 없는 오류(`error TS18003: …`)다 — 설정이 잘못되면 tsc 는
+/// 그것만 말하고 타입은 보지 않는다. 실제 tsc 의 번호는 네 자리부터다.
+fn tsc_unchecked(out: &str, code: Option<i32>) -> bool {
+    let placeless = |l: &str| {
+        let number = js_trim(l).strip_prefix("error TS");
+        let number = number.and_then(|r| r.split_once(':')).map(|(n, _)| n);
+        number.is_some_and(|n| n.len() >= 4 && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    !matches!(code, Some(0 | 2)) || out.split('\n').any(placeless)
 }
 
 /// py_compile 이 그 파일을 검사하지 못했나(설계 D-21·§9 L1·A1) — 어떤 줄이 `PY_FATAL_MARKER` 로 시작하거나(인터프리터가 못 뜸),
@@ -287,7 +313,7 @@ pub async fn collect(
 
 /// [`collect`] + 도구 프로파일 읽기 범위(`reach` — 샌드박스가 켜졌을 때 코어가 준다, 설계 D-22). 있으면 닿지 않는 의존이 보이는
 /// tsconfig 묶음은 tsc 를 띄우지 않고, 출력에 `TSC_CONFIG_UNREADABLE` 이 있는 묶음의 진단은 버린다. 검사하지 못한 도구는
-/// `serverKind` 에서 뺀다(§9 N1 — py_compile 은 모든 파일이 "검사 못 함"일 때).
+/// `serverKind` 에서 뺀다(§9 N1 — py_compile 은 모든 파일이, tsc 는 모든 묶음이 "검사 못 함"일 때).
 pub async fn collect_with(
     base: &str,
     abs_paths: &[String],
@@ -303,15 +329,15 @@ pub async fn collect_with(
 /// 띄울 자식 전부 — 확인 창에 보인 것과 띄우는 것이 같도록 먼저 정한다.
 #[derive(Debug)]
 pub(crate) struct Jobs {
-    /// (tsconfig 폴더 = cwd, tsc).
-    tsc: Vec<(String, ToolCommand)>,
+    /// (tsconfig 폴더 = cwd, tsc) — Windows 에서 node 가 PATH 에 없으면 띄우지 않고 "검사 못 함"이다.
+    tsc: Vec<(String, Option<ToolCommand>)>,
     /// (.py 파일, python3) — python3 가 PATH 에 없으면 띄우지 않고 "검사 못 함"이다.
     py: Vec<(String, Option<ToolCommand>)>,
 }
 
 impl Jobs {
     pub(crate) fn commands(&self) -> Vec<ToolCommand> {
-        let tsc = self.tsc.iter().map(|(_, c)| c);
+        let tsc = self.tsc.iter().filter_map(|(_, c)| c.as_ref());
         let py = self.py.iter().filter_map(|(_, c)| c.as_ref());
         tsc.chain(py).cloned().collect()
     }
@@ -324,14 +350,29 @@ pub(crate) async fn jobs(
     tool: &ToolEnv,
     gate: &FsGate,
 ) -> Result<Jobs, String> {
-    let (b, paths) = (base.to_owned(), abs_paths.to_vec());
-    let plan = gate.run(LABEL, move || Ok(plan(&b, &paths))).await?;
+    let (b, paths, platform) = (base.to_owned(), abs_paths.to_vec(), tool.platform);
+    let plan = gate
+        .run(LABEL, move || Ok(plan(&b, &paths, platform)))
+        .await?;
+    let by_node = platform == Platform::Win32;
+    let mut node = None;
+    if by_node && !plan.projects.is_empty() {
+        let finder = tool.clone();
+        node = gate
+            .run(LABEL, move || Ok(finder.find_tool("node")))
+            .await?;
+    }
     let tsc = plan
         .projects
         .iter()
         .map(|(cfg, tsc)| {
-            let args = ["--noEmit", "--pretty", "false", "-p", cfg.as_str()];
-            (node_path::dirname(cfg), ToolCommand::new(tsc, &args))
+            let args = [tsc, "--noEmit", "--pretty", "false", "-p", cfg.as_str()];
+            let c = if by_node {
+                node.as_deref().map(|n| ToolCommand::new(n, &args))
+            } else {
+                Some(ToolCommand::new(tsc, &args[1..]))
+            };
+            (node_path::dirname(cfg), c)
         })
         .collect();
     let mut python = None;
@@ -367,6 +408,7 @@ pub(crate) async fn run_jobs(
     let mut all = Vec::new();
     let mut tsc_ran = 0usize;
     for (cwd, tsc) in &jobs.tsc {
+        let Some(tsc) = tsc else { continue };
         if let Some(scope) = reach {
             let (t, s) = (tsc.file.clone(), scope.clone());
             if gate
@@ -376,20 +418,24 @@ pub(crate) async fn run_jobs(
                 continue;
             }
         }
-        let (out, _) = run_tool(tool, tsc, cwd, timeout_ms).await?;
+        let (out, code) = run_tool(tool, tsc, cwd, timeout_ms).await?;
         if reach.is_some() && out.contains(TSC_CONFIG_UNREADABLE) {
             continue;
         }
-        all.extend(parse_tsc(&out, base, cwd));
+        let found = parse_tsc(&out, base, cwd);
+        if found.is_empty() && tsc_unchecked(&out, code) {
+            continue;
+        }
+        all.extend(found);
         tsc_ran += 1;
     }
     let mut py_checked = 0usize;
     for (f, python) in &jobs.py {
-        let (out, ok) = match python {
+        let (out, code) = match python {
             Some(py) => run_tool(tool, py, base, timeout_ms).await?,
-            None => ("\n".to_owned(), false),
+            None => ("\n".to_owned(), None),
         };
-        if py_unchecked(&out, ok) {
+        if py_unchecked(&out, code == Some(0)) {
             continue;
         }
         py_checked += 1;
