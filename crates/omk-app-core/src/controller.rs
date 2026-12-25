@@ -26,7 +26,7 @@ use crate::notice::{Notice, task_url};
 use crate::settings::SettingsStore;
 use crate::staging::Staged;
 use crate::tasks::{self, Load, Loaded, Tasks};
-use crate::update::{Choice, UpdateBlock};
+use crate::update::{Choice, UpdateBlock, unsigned};
 
 /// 기동 뒤(또는 서버를 바꾼 뒤) 업데이트를 물어보기까지.
 pub const UPDATE_DELAY: Duration = Duration::from_secs(5);
@@ -413,8 +413,8 @@ struct Controller<S> {
     busy: Busy,
     /// 확인·받기의 번호. 서버가 바뀌면 올려서, 그 전에 시작한 일의 결과를 버린다.
     turn: u64,
-    /// 확인해 둔 새 판 — 메뉴에 남긴다.
-    available: Option<String>,
+    /// 마지막 확인이 메뉴에 남긴 것 — 설치할 수 있는 새 판이나 서명 때문에 받지 않은 새 판.
+    found: menu::Update,
     /// 이번 실행에서 이미 물은 판. 자동 확인은 같은 판을 다시 묻지 않는다(메뉴에 있다).
     offered: Option<String>,
     update_file: Option<Staged>,
@@ -446,7 +446,7 @@ impl<S: Shell> Controller<S> {
             checked_at: None,
             busy: Busy::Idle,
             turn: 0,
-            available: None,
+            found: menu::Update::Check,
             offered: None,
             update_file: None,
             done: false,
@@ -488,10 +488,9 @@ impl<S: Shell> Controller<S> {
     /// 쌓인 할 일을 모두 실행한다.
     fn settle(&mut self) {
         loop {
-            self.model.set_update(match (&self.busy, &self.available) {
-                (Busy::Fetching(v), _) => menu::Update::Fetching(v.clone()),
-                (_, Some(v)) => menu::Update::Available(v.clone()),
-                _ => menu::Update::Check,
+            self.model.set_update(match &self.busy {
+                Busy::Fetching(v) => menu::Update::Fetching(v.clone()),
+                _ => self.found.clone(),
             });
             let effects = self.model.take_effects();
             if effects.is_empty() {
@@ -926,7 +925,7 @@ impl<S: Shell> Controller<S> {
     /// 서버가 바뀌었다 — 확인해 둔 판, 묻는 창, 받고 있는 파일은 옛 서버의 것이라 모두 버린다. 새 서버에는 기동 때처럼 곧 묻고, 사용자가
     /// 묻던 중이면 바로 묻는다.
     fn forget_updates(&mut self, now: Instant) {
-        (self.checked_at, self.available, self.offered) = (None, None, None);
+        (self.checked_at, self.found, self.offered) = (None, menu::Update::Check, None);
         self.model
             .drop_messages(|t| matches!(t, Then::Update(_) | Then::Fetching | Then::Settings));
         if let Some(f) = self.update_file.take() {
@@ -945,11 +944,17 @@ impl<S: Shell> Controller<S> {
     fn checked(&mut self, r: Result<Choice, Text>) {
         let asked = self.busy == Busy::Checking { asked: true };
         self.busy = Busy::Idle;
-        if r.is_ok() {
-            self.checked_at = Some(SystemTime::now());
-        }
-        if matches!(r, Ok(Choice::None | Choice::Latest)) {
-            self.available = None;
+        match &r {
+            // 확인에 성공한 것으로 치지 않는다 — 게시를 바로잡으면 하루를 기다리지 않고 곧 안다.
+            Ok(Choice::Refused(v)) => self.found = menu::Update::Refused(v.clone()),
+            Ok(c) => {
+                self.checked_at = Some(SystemTime::now());
+                if matches!(c, Choice::None | Choice::Latest) {
+                    self.found = menu::Update::Check;
+                }
+            }
+            // 닿지 못한 것은 아는 것을 바꾸지 않는다.
+            Err(_) => {}
         }
         let v = || Text::Raw(self.version.clone());
         let (title, body) = match r {
@@ -971,6 +976,7 @@ impl<S: Shell> Controller<S> {
                 return;
             }
             Err(t) => (Text::key(key!("update.failed.title")), t),
+            Ok(Choice::Refused(_)) => (Text::key(key!("update.failed.title")), unsigned()),
             Ok(Choice::None) => (
                 Text::key(key!("update.none.title")),
                 Text::Key(key!("update.none.body"), vec![v()]),
@@ -991,6 +997,11 @@ impl<S: Shell> Controller<S> {
 
     fn offer(&mut self, asked: bool, b: UpdateBlock) {
         let place = self.backend.place();
+        // 바꿔 넣을 수 없는 자리면 메뉴가 설치를 약속하지 않는다.
+        self.found = match place {
+            Place::Ready => menu::Update::Available(b.version.clone()),
+            _ => menu::Update::Check,
+        };
         if place == Place::NoBundle {
             if asked {
                 let why = Text::key(key!("update.noBundle"));
@@ -998,8 +1009,6 @@ impl<S: Shell> Controller<S> {
             }
             return;
         }
-        // 바꿔 넣을 수 없는 자리면 메뉴가 설치를 약속하지 않는다.
-        self.available = (place == Place::Ready).then(|| b.version.clone());
         if place == Place::Ready && self.hooks.auto_update {
             self.fetch_update(b);
             return;

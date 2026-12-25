@@ -69,7 +69,12 @@ pub enum Choice {
     /// 새 판이 없다.
     Latest,
     Update(UpdateBlock),
+    /// 새 판이라는데 묻은 키로 서명을 확인하지 못했다 — 받지 않는다. 서버가 말한 판(확인되지 않은 글이라 숫자·점 [`REFUSED_MAX`]자까지).
+    Refused(String),
 }
+
+/// 메뉴에 보일 만큼만.
+const REFUSED_MAX: usize = 20;
 
 /// `payload` 는 응답의 `data`.
 pub fn decide(payload: Option<&Value>, current: &str, os: Os) -> Choice {
@@ -130,7 +135,7 @@ pub fn is_secure_origin(server: &str) -> bool {
     })
 }
 
-/// 새 판이 있는지 묻는다. 묻은 키로 서명을 확인하지 못한 새 판은 권하지 않고 실패로 알린다.
+/// 새 판이 있는지 묻는다. 묻은 키로 서명을 확인하지 못한 새 판은 권하지 않는다([`Choice::Refused`]).
 pub async fn check(server: &str, current: &str, os: Os) -> Result<Choice, Text> {
     check_with(server, current, os, UPDATE_PUBLIC_KEYS).await
 }
@@ -149,7 +154,11 @@ async fn check_with(server: &str, current: &str, os: Os, keys: &[&str]) -> Resul
     let v: Value =
         serde_json::from_slice(&body).map_err(|_| Text::key(key!("tasks.err.decode")))?;
     match decide(v.get("data"), current, os) {
-        Choice::Update(b) if !signature::accepts(&b, keys) => Err(unsigned()),
+        // 판은 ASCII 숫자와 점뿐이라([`block`]) 자를 자리를 따지지 않는다.
+        Choice::Update(mut b) if !signature::accepts(&b, keys) => {
+            b.version.truncate(REFUSED_MAX);
+            Ok(Choice::Refused(b.version))
+        }
         c => Ok(c),
     }
 }
@@ -189,7 +198,7 @@ fn is_size(path: &Path, n: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() == n)
 }
 
-fn unsigned() -> Text {
+pub(crate) fn unsigned() -> Text {
     Text::key(key!("update.signature"))
 }
 

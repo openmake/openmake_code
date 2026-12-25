@@ -730,6 +730,40 @@ fn an_open_app_asks_again_but_only_once_for_a_version() {
     a.until("메뉴", |a| a.update_item() == "업데이트 확인…");
 }
 
+/// 서명이 맞지 않는 새 판은 자동 확인에서 창 없이 메뉴에만 드러난다. 누르면 까닭을 말하고, 게시를 바로잡으면 사라진다.
+#[test]
+fn a_new_version_without_our_signature_shows_in_the_menu_only() {
+    let every = Duration::from_millis(100);
+    let a = App::with(&[], Some(KEY), Hooks::default(), every, |w| {
+        w.update = Some(Choice::Refused("0.9.0".into()));
+    });
+    a.handle.launch();
+    let refused = "새 버전 v0.9.0 의 서명을 확인하지 못함…";
+    a.until("메뉴", |a| a.update_item() == refused);
+    // 거듭 확인해도 창은 없다.
+    let n = a.checks("https://a:1");
+    a.until("거듭 확인", |a| a.checks("https://a:1") >= n + 3);
+    assert_eq!(a.front(), None);
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("답", |a| a.front().is_some());
+    let v = a.rt.block_on(a.handle.dialog()).unwrap();
+    assert_eq!(v.title, "업데이트 확인 실패");
+    assert_eq!(v.body, "업데이트 서명이 없거나 올바르지 않습니다");
+    a.press(Button::Close);
+    // 닿지 못한 확인은 아는 것을 바꾸지 않는다.
+    a.fake.lock().check_fails = Some(Text::key("update.network"));
+    let n = a.checks("https://a:1");
+    a.until("닿지 못함", |a| a.checks("https://a:1") >= n + 2);
+    assert_eq!(a.update_item(), refused);
+    {
+        let mut w = a.fake.lock();
+        w.check_fails = None;
+        w.update = Some(Choice::Latest);
+    }
+    a.until("바로잡음", |a| a.update_item() == "업데이트 확인…");
+    assert!(!a.fake.all().iter().any(|l| l.starts_with("fetch")));
+}
+
 #[test]
 fn a_question_during_the_automatic_check_is_answered() {
     let (go, wait) = std::sync::mpsc::channel();

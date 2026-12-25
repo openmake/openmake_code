@@ -31,6 +31,7 @@
 "tasks.step.finalTurn" = "收尾";
 "menu.installUpdate" = "安装新版本 v%@…";
 "menu.fetchingUpdate" = "正在下载新版本 v%@…";
+"menu.refusedUpdate" = "无法验证新版本 v%@ 的签名…";
 "update.fetching.title" = "正在下载新版本 v%@";
 "update.fetching.body" = "下载完成后，应用会短暂退出并重新打开。可以关闭此窗口。";
 "update.download.title" = "无法下载更新";

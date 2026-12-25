@@ -51,6 +51,8 @@ pub enum Update {
     Check,
     /// 확인해 둔 새 판 — 물음에 "나중에" 라고 답한 뒤에도 남는다.
     Available(String),
+    /// 서명을 확인하지 못해 받지 않은 새 판 — 자동 확인은 창을 띄우지 않으므로 여기서만 드러난다.
+    Refused(String),
     Fetching(String),
 }
 
@@ -135,6 +137,7 @@ pub fn build(m: &State<'_>, s: &Strings) -> Menu {
     let update = match m.update {
         Update::Check => Text::key(key!("menu.checkUpdates")),
         Update::Available(v) => Text::with(key!("menu.installUpdate"), v.clone()),
+        Update::Refused(v) => Text::with(key!("menu.refusedUpdate"), v.clone()),
         Update::Fetching(v) => Text::with(key!("menu.fetchingUpdate"), v.clone()),
     };
     items.push(Item::Button(s.text(&update), Pick::CheckUpdates));
@@ -213,6 +216,10 @@ mod tests {
         for (u, label) in [
             (Update::Check, "업데이트 확인…"),
             (Update::Available("1.2.3".into()), "새 버전 v1.2.3 설치…"),
+            (
+                Update::Refused("1.2.3".into()),
+                "새 버전 v1.2.3 의 서명을 확인하지 못함…",
+            ),
             (Update::Fetching("1.2.3".into()), "새 버전 v1.2.3 받는 중…"),
         ] {
             let mut s = state(&st);

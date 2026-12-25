@@ -113,6 +113,10 @@ fn unsigned<T>() -> Result<T, Text> {
     Err(Text::key(key!("update.signature")))
 }
 
+fn refused(version: &str) -> Result<Choice, Text> {
+    Ok(Choice::Refused(version.to_owned()))
+}
+
 /// 그 블록을 `version` 판이라고 내주는 서버.
 fn manifest(b: &UpdateBlock, version: &str) -> String {
     let data = serde_json::json!({"data": {"macos": {
@@ -129,7 +133,7 @@ async fn the_product_refuses_an_update_without_our_signature() {
     sign(&mut other, &pair(1).0);
     for b in [block(SHA), other] {
         let url = manifest(&b, "9.0.0");
-        assert_eq!(check(&url, "0.9.0", Os::Mac).await, unsigned());
+        assert_eq!(check(&url, "0.9.0", Os::Mac).await, refused("9.0.0"));
     }
 }
 
@@ -148,10 +152,14 @@ async fn with_a_key_only_a_signed_new_version_is_offered() {
         ask(manifest(&good, v), "0.8.0").await,
         Ok(Choice::Update(good.clone()))
     );
-    assert_eq!(ask(manifest(&wrong, v), "0.8.0").await, unsigned());
-    assert_eq!(ask(manifest(&block(SHA), v), "0.8.0").await, unsigned());
+    assert_eq!(ask(manifest(&wrong, v), "0.8.0").await, refused(v));
+    assert_eq!(ask(manifest(&block(SHA), v), "0.8.0").await, refused(v));
     // 서명한 판의 숫자만 올려 새 판이라고 한다.
-    assert_eq!(ask(manifest(&good, "9.0.1"), v).await, unsigned());
+    assert_eq!(ask(manifest(&good, "9.0.1"), v).await, refused("9.0.1"));
+    // 확인되지 않은 글이라 메뉴에 보일 만큼만 남긴다.
+    let long = format!("9{}", ".1".repeat(250));
+    let cut = refused(&long[..20]);
+    assert_eq!(ask(manifest(&wrong, &long), v).await, cut);
     // 새 판이 아니면 서명과 상관없이 그대로 최신이다.
     assert_eq!(ask(manifest(&wrong, v), v).await, Ok(Choice::Latest));
 }

@@ -31,6 +31,7 @@
 "tasks.step.finalTurn" = "마무리";
 "menu.installUpdate" = "새 버전 v%@ 설치…";
 "menu.fetchingUpdate" = "새 버전 v%@ 받는 중…";
+"menu.refusedUpdate" = "새 버전 v%@ 의 서명을 확인하지 못함…";
 "update.fetching.title" = "새 버전 v%@ 을 받고 있습니다";
 "update.fetching.body" = "다 받으면 앱이 잠시 종료됐다가 다시 열립니다. 이 창은 닫아도 됩니다.";
 "update.download.title" = "업데이트를 받지 못했습니다";

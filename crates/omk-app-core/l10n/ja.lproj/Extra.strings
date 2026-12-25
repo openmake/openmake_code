@@ -31,6 +31,7 @@
 "tasks.step.finalTurn" = "仕上げ";
 "menu.installUpdate" = "新しいバージョン v%@ をインストール…";
 "menu.fetchingUpdate" = "新しいバージョン v%@ をダウンロード中…";
+"menu.refusedUpdate" = "新しいバージョン v%@ の署名を確認できません…";
 "update.fetching.title" = "新しいバージョン v%@ をダウンロードしています";
 "update.fetching.body" = "ダウンロードが終わると、アプリは一度終了してから再び開きます。このウィンドウは閉じてもかまいません。";
 "update.download.title" = "アップデートをダウンロードできませんでした";
