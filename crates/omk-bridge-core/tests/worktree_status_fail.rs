@@ -1,8 +1,6 @@
 //! worktree remove — status 가 실패하면(출력 상한·시간 초과 포함) 지우지 않는다(설계 2026-11-18 ignored-cleanup K4·F2).
 //! TS `worktree-status-fail.test.ts`. 호스트 PATH 맨 앞(연결 폴더 밖)에 `status` 에서만 실패하는 가짜 `git` 을 둔다.
 //! 샌드박스 꺼짐이라 리눅스 CI 에서도 돈다.
-// 가짜 `git` 이 `/bin/sh` 스크립트라 Unix 만(Windows 판 가짜 도구는 아직 없다).
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
@@ -13,22 +11,13 @@ use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::{ConfirmFn, ConfirmRequest, ExecHost};
 use omk_bridge_core::msg::BridgeMsg;
-use omk_bridge_core::platform::Platform;
 use serde_json::json;
-use support::{TmpDir, runner_env, runtime};
+use support::{PLATFORM, TmpDir, path_list, real_git, runner_env, runtime, slashed};
 
 const TASK: &str = "stfail01-1111-2222-3333-444455556666";
 
 fn no_confirm() -> ConfirmFn {
     Box::new(|req: ConfirmRequest| panic!("worktree 가 확인을 물었다: {}", req.command))
-}
-
-fn real_git() -> String {
-    let out = std::process::Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
 fn git(args: &[&str], cwd: &str) {
@@ -58,7 +47,7 @@ fn status_failure_keeps_worktree() {
     let fake = tmp.join("fakebin/git");
     let script = format!(
         "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = status ] && {{ echo x >> '{}'; exit 1; }}; done\nexec '{}' \"$@\"\n",
-        tmp.join("status.calls"),
+        slashed(&tmp.join("status.calls")),
         real_git()
     );
     support::write_exec(&fake, script);
@@ -66,7 +55,7 @@ fn status_failure_keeps_worktree() {
     let env: Vec<(String, String)> = runner_env(&tmp)
         .into_iter()
         .map(|(k, v)| match k.as_str() {
-            "PATH" => (k, format!("{fakebin}:{v}")),
+            "PATH" => (k, path_list(&[&fakebin, &v])),
             _ => (k, v),
         })
         .collect();
@@ -74,7 +63,7 @@ fn status_failure_keeps_worktree() {
         confirm: no_confirm(),
         env,
         home: tmp.join("home"),
-        platform: Platform::Darwin,
+        platform: PLATFORM,
         sandbox_enabled: false,
         sandbox_profile_dir: tmp.join("prof"),
         auto_approve_all: false,

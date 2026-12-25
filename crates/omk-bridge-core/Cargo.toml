@@ -36,5 +36,12 @@ winapi-util = "0.1.11"
 # 가짜 CDP 시나리오의 멈춘 시계(PR-1.6 D-73), 실제 Chrome 시험의 루프백 페이지 서버(net).
 tokio = { version = "1.54.1", default-features = false, features = ["test-util", "net"] }
 
+# 시험만 쓴다(Windows 의 가짜 git·tsc). 통합 시험에 경로를 알려 주는 것은 `[[bin]]` 뿐이다. 배포본은 `-p omk-cli` 로 묶어 들어가지 않는다.
+[[bin]]
+name = "omk-fake-exe"
+path = "tests/support/launcher.rs"
+test = false
+doc = false
+
 [lints]
 workspace = true

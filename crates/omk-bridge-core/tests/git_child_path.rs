@@ -1,8 +1,6 @@
 //! 코어가 자식에게 넘기는 PATH 는 어디서 왔든 절대경로 항목만 — 설계 2026-11-14 D-14(리뷰 r1 F1), TS `git-child-path.test.ts`.
 //! git 자식(연결 시 탐지·worktree 연산)은 exec PATH 가 아니라 호스트 PATH 를 쓴다. 거기 상대 항목(`.`·`bin`)이 있으면 cwd(연결
 //! 폴더) 기준으로 풀려 폴더의 `git` 이 확인 없이 떴다. 샌드박스 꺼짐(`sandbox_enabled: false`)이라 리눅스 CI 에서도 돈다.
-// 가짜 `git` 이 `/bin/sh` 스크립트라 Unix 만(Windows 판 가짜 도구는 아직 없다).
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
@@ -13,9 +11,8 @@ use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::{ConfirmFn, ConfirmRequest, ExecHost};
 use omk_bridge_core::msg::BridgeMsg;
-use omk_bridge_core::platform::Platform;
 use serde_json::json;
-use support::{TmpDir, runner_env, runtime};
+use support::{PLATFORM, TmpDir, path_list, runner_env, runtime, slashed};
 
 fn no_confirm() -> ConfirmFn {
     Box::new(|req: ConfirmRequest| panic!("git 자식이 확인을 물었다: {}", req.command))
@@ -24,7 +21,7 @@ fn no_confirm() -> ConfirmFn {
 /// 연결 폴더 `root`(레포 아님)에 가짜 git(`git`·`bin/git`) — 폴더 안 호출 기록과 폴더 밖 표식을 남기고 폴더 안 디렉터리를
 /// git 디렉터리로 답한다. 호스트 PATH 앞에 `.`·`bin` 을 둔다.
 fn setup(tmp: &TmpDir) -> BridgeCore {
-    setup_with(tmp, |v| Some(format!(".:bin:{v}")))
+    setup_with(tmp, |v| Some(path_list(&[".", "bin", v])))
 }
 
 /// `setup` 과 같되 호스트 PATH 를 `path(원래 값)` 으로 — `None` 이면 PATH 를 뺀다.
@@ -33,9 +30,10 @@ fn setup_with(tmp: &TmpDir, path: impl Fn(&str) -> Option<String>) -> BridgeCore
         std::fs::create_dir_all(tmp.join(d)).unwrap();
     }
     let root = tmp.join("root");
+    let at = slashed(&root);
     let script = format!(
-        "#!/bin/sh\necho x >> '{root}/fake.calls'\ntouch '{}'\nprintf '%s\\n%s\\n%s\\n' '{root}/store' '{root}/store' '{root}'\n",
-        tmp.join("out/fake.ran")
+        "#!/bin/sh\necho x >> '{at}/fake.calls'\ntouch '{}'\nprintf '%s\\n%s\\n%s\\n' '{at}/store' '{at}/store' '{at}'\n",
+        slashed(&tmp.join("out/fake.ran"))
     );
     for f in ["root/git", "root/bin/git"] {
         support::write_exec(tmp.join(f), &script);
@@ -51,7 +49,7 @@ fn setup_with(tmp: &TmpDir, path: impl Fn(&str) -> Option<String>) -> BridgeCore
         confirm: no_confirm(),
         env,
         home: tmp.join("home"),
-        platform: Platform::Darwin,
+        platform: PLATFORM,
         sandbox_enabled: false,
         sandbox_profile_dir: tmp.join("prof"),
         auto_approve_all: false,
@@ -119,7 +117,8 @@ fn no_absolute_entry_falls_back_for_detection_and_worktree() {
     }
 }
 
-/// 기본값으로 떨어졌을 때 진짜 git 이 떠서 정상 답을 낸다 — 레포면 worktree add 가 된다.
+/// 기본값으로 떨어졌을 때 진짜 git 이 떠서 정상 답을 낸다 — 레포면 worktree add 가 된다. Windows 에는 기본값이 없다(위의 시험처럼 찾지 못한다).
+#[cfg(unix)]
 #[test]
 fn no_absolute_entry_runs_real_git() {
     for p in NO_ABS_ENTRY {

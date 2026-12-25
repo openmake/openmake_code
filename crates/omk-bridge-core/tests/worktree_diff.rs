@@ -4,13 +4,11 @@
 //! 종전에는 이름 목록을 UTF-8 글로 읽어, 깨진 바이트가 든 이름의 제외 pathspec 이 맞지 않았다(Linux). 또 이름 조회와 본문 diff 가 git
 //! 두 번이라 그 사이 고친 `.env` 가 본문에 실렸다. 깨진 바이트 이름은 macOS 파일시스템에 만들 수 없어, 그런 이름이 든 커밋을 기준점으로 둬
 //! "지워짐"으로 본다.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
 
 use std::io::Write;
-use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -18,9 +16,8 @@ use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::{ConfirmAnswer, ExecHost};
 use omk_bridge_core::msg::BridgeMsg;
-use omk_bridge_core::platform::Platform;
 use serde_json::{Value, json};
-use support::{TmpDir, runner_env, runtime};
+use support::{PLATFORM, TmpDir, make_symlink, path_list, real_git, runner_env, runtime, slashed};
 
 const SECRET: &str = "TOP-SECRET-VALUE";
 const OMITTED: &str = "# 내용 생략 — 자격증명 파일";
@@ -49,6 +46,9 @@ impl Lab {
         }
         let root = lab.wt.clone();
         lab.git(&root, &["init", "-q", "-b", "main"], b"");
+        // Git for Windows 의 시스템 설정은 줄바꿈을 바꾸고 심링크를 글 파일로 꺼낸다.
+        lab.git(&root, &["config", "core.autocrlf", "false"], b"");
+        lab.git(&root, &["config", "core.symlinks", "true"], b"");
         lab.git(&root, &["add", "-A"], b"");
         lab.git(&root, &["commit", "-qm", "i"], b"");
         let added = lab.run(json!({"kind": "worktree", "op": "add", "taskId": TASK}));
@@ -106,13 +106,13 @@ impl Lab {
         let mut env = runner_env(&self.tmp);
         if let Some(bin) = &self.bin {
             let path = env.iter_mut().find(|(k, _)| k == "PATH").unwrap();
-            path.1 = format!("{bin}:{}", path.1);
+            path.1 = path_list(&[bin, &path.1]);
         }
         let host = ExecHost {
             confirm: Box::new(|_| Box::pin(async { ConfirmAnswer::Yes })),
             env,
             home: self.tmp.join("home"),
-            platform: Platform::Darwin,
+            platform: PLATFORM,
             sandbox_enabled: false,
             sandbox_profile_dir: self.tmp.join("prof"),
             auto_approve_all: false,
@@ -162,16 +162,12 @@ fn plain_file_with_broken_bytes_keeps_its_body() {
 fn env_changed_after_git_listed_names_is_not_sent() {
     let mut lab = Lab::new(&[("a.txt", "one\n"), (".env", "OLD\n")]);
     lab.put("a.txt", "two\n");
-    let real = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
-    let (bin, flag) = (lab.tmp.join("bin"), lab.tmp.join("changed"));
+    let real = real_git();
+    let (bin, flag) = (lab.tmp.join("bin"), slashed(&lab.tmp.join("changed")));
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
         "#!/bin/sh\n'{real}' \"$@\"; code=$?\nfor a; do\n  if [ \"$a\" = diff ] && [ ! -e '{flag}' ]; then : > '{flag}'; echo {SECRET} > '{}/.env'; fi\ndone\nexit $code\n",
-        lab.wt
+        slashed(&lab.wt)
     );
     support::write_exec(format!("{bin}/git"), script);
     lab.bin = Some(bin);
@@ -212,8 +208,12 @@ fn without_secrets_git_output_is_untouched() {
         "tab\there.txt",
         "line\nbreak.txt",
     ];
+    // Windows 가 만들 수 없는 이름은 뺀다.
+    let names = names
+        .into_iter()
+        .filter(|n| cfg!(unix) || !n.contains(['"', '\t', '\n']));
     let same = "same\n".repeat(20);
-    let mut files: Vec<(&str, &str)> = names.iter().map(|n| (*n, "one\n")).collect();
+    let mut files: Vec<(&str, &str)> = names.clone().map(|n| (n, "one\n")).collect();
     files.extend([
         ("move.txt", same.as_str()),
         ("kind.txt", "k\n"),
@@ -231,9 +231,14 @@ fn without_secrets_git_output_is_untouched() {
     }
     std::fs::rename(at("move.txt"), at("moved to.txt")).unwrap();
     std::fs::remove_file(at("kind.txt")).unwrap();
-    symlink("run.sh", at("kind.txt")).unwrap();
+    make_symlink("run.sh", &at("kind.txt"));
     std::fs::remove_file(at("gone.txt")).unwrap();
-    std::fs::set_permissions(at("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        at("run.sh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     lab.put("bin", "a\0c");
     lab.put("new file.txt", "n");
     let out = lab.diff();

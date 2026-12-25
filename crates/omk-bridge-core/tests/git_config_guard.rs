@@ -2,8 +2,6 @@
 //!
 //! 결함: 레포 설정이 `include.path` 로 연결 폴더 안의 파일을 끌어오면 서버가 확인 없는 `write` 로 그 파일에 필터·훅·외부 diff 를 넣을 수
 //! 있고, worktree 연산(확인 없음)이 그것을 사용자 권한으로 돌렸다. 샌드박스가 켜져 있으면 도구 프로파일이 가둔다.
-// 가짜 도구가 `/bin/sh` 스크립트라 Unix 만 — 판정은 `sandbox_enabled` 하나로 하므로 OS 와 무관하다.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
@@ -15,9 +13,8 @@ use omk_bridge_core::constants::{EXEC_TIMEOUT_MS, GIT_CONFIG_EXPOSED_ERROR};
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::ExecHost;
 use omk_bridge_core::msg::BridgeMsg;
-use omk_bridge_core::platform::Platform;
 use serde_json::{Value, json};
-use support::{TmpDir, runner_env, runtime};
+use support::{PLATFORM, TmpDir, path_list, runner_env, runtime, slashed};
 
 /// `root` = 연결 폴더(레포), `home` = 전역 설정, `<이름>.ran` = 그 프로그램이 돌았다는 표식(모두 폴더 밖).
 struct Lab {
@@ -30,7 +27,8 @@ impl Lab {
         for d in ["root", "home"] {
             std::fs::create_dir_all(lab.at(d)).unwrap();
         }
-        let user = "[user]\n\tname = t\n\temail = name@example.com\n";
+        // Git for Windows 의 시스템 설정은 꺼낼 때 줄바꿈을 바꾼다.
+        let user = "[user]\n\tname = t\n\temail = name@example.com\n[core]\n\tautocrlf = false\n";
         std::fs::write(lab.at("home/.gitconfig"), user).unwrap();
         lab.git(&["init", "-q", "-b", "main"]);
         lab
@@ -61,12 +59,16 @@ impl Lab {
         self.git(&["commit", "-qm", "i"]);
     }
 
+    fn script(&self, name: &str, body: &str) -> String {
+        let mark = slashed(&self.at(&format!("{name}.ran")));
+        format!("#!/bin/sh\necho x >> '{mark}'\n{body}\n")
+    }
+
     /// 돌면 표식을 남기고 `body` 를 하는 프로그램.
     fn program(&self, name: &str, body: &str) -> String {
         let p = self.at(&format!("{name}.sh"));
-        let mark = self.at(&format!("{name}.ran"));
-        support::write_exec(&p, format!("#!/bin/sh\necho x >> '{mark}'\n{body}\n"));
-        p
+        support::write_exec(&p, self.script(name, body));
+        slashed(&p)
     }
 
     fn ran(&self) -> Vec<String> {
@@ -93,7 +95,7 @@ impl Lab {
             confirm: Box::new(|r| panic!("git 자식이 확인을 물었다: {}", r.command)),
             env,
             home: self.at("home"),
-            platform: Platform::Darwin,
+            platform: PLATFORM,
             sandbox_enabled: false,
             sandbox_profile_dir: self.at("prof"),
             auto_approve_all: false,
@@ -274,7 +276,10 @@ fn config_that_appears_only_in_the_new_worktree() {
 #[test]
 fn attributes_file_inside_the_folder() {
     let lab = Lab::new();
-    let core = format!("[core]\n\tattributesFile = {}\n", lab.at("root/more"));
+    let core = format!(
+        "[core]\n\tattributesFile = {}\n",
+        slashed(&lab.at("root/more"))
+    );
     let team = [core.as_bytes(), &filter(&lab, b"z")].concat();
     through(&lab, b"", &team, b"*.txt filter=z\n");
 }
@@ -381,12 +386,8 @@ fn git_inside_the_folder_is_not_picked() {
     lab.commit();
     let bin = lab.at("root/node_modules/.bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(
-        lab.program("fakegit", "exit 0"),
-        Path::new(&bin).join("git"),
-    )
-    .unwrap();
-    let r = worktree(&lab.core("root", |p| format!("{bin}:{p}")), "add");
+    support::write_exec(Path::new(&bin).join("git"), lab.script("fakegit", "exit 0"));
+    let r = worktree(&lab.core("root", |p| path_list(&[&bin, p])), "add");
     assert_eq!((&r["ok"], lab.ran()), (&json!(true), vec![]), "{r}");
     let r = worktree(&lab.core("root", |_| bin.clone()), "diff");
     assert_eq!((&r["ok"], lab.ran()), (&json!(false), vec![]), "{r}");

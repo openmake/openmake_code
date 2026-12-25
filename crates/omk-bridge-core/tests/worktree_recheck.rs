@@ -2,8 +2,6 @@
 //! 요청 첫머리 검사와 그 git 사이에 git 3회가 낀다 — 그 사이에 `.openmake` 를 폴더 밖 심링크로 바꾸면 밖에 만들고
 //! 지울 수 있다. 가짜 git 이 첫 `rev-parse --absolute-git-dir`(git 디렉터리 대조) 때 한 번 바꿔 그 틈을 흉내 낸다.
 //! 그 앞에는 고정 인자(`GIT_FIXED_ARGS`·훅 끄기)가 온다.
-// 가짜 `git` 이 `/bin/sh` 스크립트라 Unix 만(Windows 판 가짜 도구는 아직 없다).
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
@@ -14,9 +12,8 @@ use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::{ConfirmFn, ConfirmRequest, ExecHost};
 use omk_bridge_core::msg::BridgeMsg;
-use omk_bridge_core::platform::Platform;
 use serde_json::{Value, json};
-use support::{TmpDir, git_isolated, runner_env, runtime};
+use support::{PLATFORM, TmpDir, git_isolated, path_list, real_git, runner_env, runtime, slashed};
 
 const TASK: &str = "wtlate01-recheck";
 
@@ -34,12 +31,7 @@ fn setup(tmp: &TmpDir) -> BridgeCore {
     std::fs::write(tmp.join("repo/a.txt"), "base\n").unwrap();
     git_isolated(tmp, &json!(["add", "."]), "repo");
     git_isolated(tmp, &json!(["commit", "-q", "-m", "base"]), "repo");
-    let real = std::process::Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
-    let swap = tmp.join("swap.sh");
+    let (real, swap) = (real_git(), slashed(&tmp.join("swap.sh")));
     let script = format!(
         "#!/bin/sh\ncase \" $* \" in *' rev-parse --absolute-git-dir '*) if [ -e '{swap}' ]; then sh '{swap}'; rm -f '{swap}'; fi;; esac\nexec '{real}' \"$@\"\n"
     );
@@ -48,14 +40,14 @@ fn setup(tmp: &TmpDir) -> BridgeCore {
     let mut env = runner_env(tmp);
     for (k, v) in &mut env {
         if k == "PATH" {
-            *v = format!("{}:{v}", tmp.join("bin"));
+            *v = path_list(&[&tmp.join("bin"), v]);
         }
     }
     let host = ExecHost {
         confirm: no_confirm(),
         env,
         home: tmp.join("home"),
-        platform: Platform::Darwin,
+        platform: PLATFORM,
         sandbox_enabled: false,
         sandbox_profile_dir: tmp.join("prof"),
         auto_approve_all: false,
@@ -81,7 +73,7 @@ fn send(rt: &tokio::runtime::Runtime, core: &BridgeCore, op: &str) -> Value {
 fn add_rechecks_scope_right_before_git_worktree_add() {
     let (tmp, rt) = (TmpDir::new(), runtime());
     let core = setup(&tmp);
-    let (out, repo) = (tmp.join("out"), tmp.join("repo"));
+    let (out, repo) = (slashed(&tmp.join("out")), slashed(&tmp.join("repo")));
     std::fs::write(
         tmp.join("swap.sh"),
         format!("ln -s '{out}' '{repo}/.openmake'\n"),
@@ -104,7 +96,7 @@ fn remove_rechecks_scope_right_before_git_worktree_remove() {
     let (tmp, rt) = (TmpDir::new(), runtime());
     let core = setup(&tmp);
     assert_eq!(send(&rt, &core, "add")["ok"], true);
-    let (out, repo) = (tmp.join("out"), tmp.join("repo"));
+    let (out, repo) = (slashed(&tmp.join("out")), slashed(&tmp.join("repo")));
     let swap = format!("mv '{repo}/.openmake' '{out}/om' && ln -s '{out}/om' '{repo}/.openmake'\n");
     std::fs::write(tmp.join("swap.sh"), swap).unwrap();
     let got = send(&rt, &core, "remove");
