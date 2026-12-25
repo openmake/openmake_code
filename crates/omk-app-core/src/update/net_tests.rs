@@ -81,6 +81,15 @@ async fn the_manifest_is_asked_without_a_key() {
     );
     let (url, _t) = serve(reply("500 Internal Server Error", "{}"));
     assert!(check_with(&url, "0.8.0", Os::Mac, &[]).await.is_err());
+    // 주소가 틀려 다른 페이지가 왔으면 작든 크든 같은 말이다 — 설치 파일이 알린 크기보다 크다는 말이 아니다.
+    for len in [10, 1024 * 1024 + 1] {
+        let (url, _t) = serve(reply("200 OK", &"<".repeat(len)));
+        assert_eq!(
+            check_with(&url, "0.8.0", Os::Mac, &[]).await,
+            Err(Text::key(key!("tasks.err.decode"))),
+            "{len}"
+        );
+    }
 }
 
 #[tokio::test]

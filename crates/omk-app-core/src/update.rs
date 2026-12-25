@@ -149,6 +149,8 @@ async fn check_with(server: &str, current: &str, os: Os, keys: &[&str]) -> Resul
         Ok(b) => b,
         // 배포가 없는 서버는 404 로 답한다.
         Err(Error::Status(404)) => return Ok(Choice::None),
+        // 판을 알리는 답은 이렇게 크지 않다 — 다른 페이지다. "알린 크기보다 크다"는 설치 파일의 말이다.
+        Err(Error::TooLarge) => return Err(Text::key(key!("tasks.err.decode"))),
         Err(e) => return Err(why(e)),
     };
     let v: Value =
