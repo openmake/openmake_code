@@ -7,6 +7,7 @@
 
 [릴리스](https://github.com/openmake/openmake_code/releases)의 실행 파일 하나다. 내려받아 PATH 에 둔다 — 명령은 [루트 README "터미널 CLI"](../../README.md#터미널-cli).
 설정(`~/.openmake`)은 Node 판과 같은 것을 쓰므로 다시 로그인하지 않는다. 판을 올릴 때는 같은 자리에 덮어쓴다.
+새 판이 나오면 하루에 한 번 알린다(받지는 않는다) — [루트 README "업데이트와 제거"](../../README.md#업데이트와-제거). 마지막으로 물은 때를 `~/.openmake/update-notice` 에 적는다.
 
 **Node 판을 먼저 지운다.** 명령 이름이 같아 둘 다 있으면 PATH 에서 앞선 쪽이 돈다.
 

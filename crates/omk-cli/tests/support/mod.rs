@@ -487,6 +487,8 @@ impl Pc {
             .env("USERPROFILE", &self.home)
             .env("TZ", "Asia/Seoul")
             .env("TERM", "xterm-256color")
+            // 새 판 알림은 `update_notice.rs` 만 켠다 — 다른 시험의 요청 수가 달라지지 않게.
+            .env("OMK_NO_UPDATE_NOTICE", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

@@ -1,9 +1,10 @@
 //! 클라이언트 — 공통 요청 경로와 작업 생성·조회·실행·재개.
 //!
-//! 시각을 묻는 것([`ApiClient::server_date`])만 빼고 모든 요청에 `X-API-Key`, body 가 있을 때만 JSON Content-Type. GET·DELETE·승인 결정에는 body 를 붙이지 않는다.
+//! 시각과 게시된 판을 묻는 것([`ApiClient::server_date`]·[`ApiClient::published_versions`])만 빼고 모든 요청에 `X-API-Key`, body 가 있을 때만 JSON Content-Type. GET·DELETE·승인 결정에는 body 를 붙이지 않는다.
 
 use hyper::header::{DATE, HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use url::Url;
 
 use crate::decode::decode;
@@ -19,6 +20,10 @@ use crate::types::{
 pub(crate) const API_KEY_HEADER: &str = "x-api-key";
 /// 서버의 시각을 묻는 곳 — 로그인하지 않아도 답한다.
 pub(crate) const HEALTH: &str = "/api/health";
+/// 서버가 게시한 앱의 새 판을 묻는 곳 — 로그인하지 않아도 답한다.
+const LATEST: &str = "/api/desktop/latest";
+/// 답에서 읽는 블록. `native` 는 이름이 바뀌기 전의 옛 앱이라 보지 않는다.
+const PUBLISHED: [&str; 2] = ["macos", "windows"];
 pub(crate) const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 
 /// `Send + Sync` — 3.2 가 `Arc<ApiClient>` 로 공유한다. TLS 설정은 생성 때 한 번 만든다.
@@ -93,11 +98,7 @@ impl ApiClient {
     /// 서버의 시각 — 응답의 `Date` 머리말 그대로(RFC 9110, 초까지). 2xx 가 아닌 답은 서버가 아니라 그 앞의 것(프록시, 로그인 화면)이 했을 수 있어 받지
     /// 않는다.
     pub async fn server_date(&self) -> Result<String, ApiError> {
-        let mut url = self.base.clone();
-        url.set_path(&format!(
-            "{}{HEALTH}",
-            self.base.path().trim_end_matches('/')
-        ));
+        let url = self.open_url(HEALTH);
         let ask = self.transport.open(Outgoing {
             method: "GET",
             url: &url,
@@ -111,6 +112,26 @@ impl ApiClient {
         }
         let date = res.headers().get(DATE).and_then(|v| v.to_str().ok());
         date.map(str::to_owned).ok_or(ApiError::Decode)
+    }
+
+    /// 서버가 게시한 앱의 판들 — 온 글 그대로라 꼴은 받는 쪽이 본다.
+    pub async fn published_versions(&self) -> Result<Vec<String>, ApiError> {
+        let ask = Outgoing {
+            method: "GET",
+            url: &self.open_url(LATEST),
+            headers: Vec::new(),
+            json_body: None,
+        };
+        let data: Value = decode(&self.transport.send(ask).await?)?;
+        let version = |os| data.get(os)?.get("version")?.as_str().map(str::to_owned);
+        Ok(PUBLISHED.into_iter().filter_map(version).collect())
+    }
+
+    /// 로그인하지 않아도 답하는 자리 — 키를 싣지 않고 묻는다.
+    fn open_url(&self, path: &str) -> Url {
+        let mut url = self.base.clone();
+        url.set_path(&format!("{}{path}", self.base.path().trim_end_matches('/')));
+        url
     }
 
     /// 작업 생성 — 실행하지 않는다(execute 는 소비자가 deduplicated·status 를 보고 부른다).
