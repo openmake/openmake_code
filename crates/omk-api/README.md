@@ -1,8 +1,8 @@
 # omk-api — OpenMake REST 클라이언트 (PR-3.1)
 
-CLI(openmake_llm 의 `apps/cli/src/api.ts`)의 18개 호출 전체와 폴더 조회 1개를 Rust 로 옮긴 크레이트다. REST 호출·응답 해석만 맡고,
-UI·폴링·자동 실행·자동 재시도·Keychain·상태 판정은 소비자(3.2 FFI, 3.3~3.5 앱, 4.1 CLI) 몫이다.
-macOS 제품 범위의 내부 크레이트이며 portable SDK 가 아니다(omk-bridge-conn 을 통해 Unix·bridge-core 의존이 따라온다 — Windows 는 PR-5.1).
+CLI(openmake_llm 의 `apps/cli/src/api.ts`)의 18개 호출 전체와 폴더 조회 1개를 Rust 로 옮기고 RSI 의 세 경로를 더한 크레이트다. REST 호출·응답 해석만 맡고,
+UI·폴링·자동 실행·자동 재시도·Keychain·상태 판정은 소비자(`omk-cli`·`omk-agent`·`omk-app-core`) 몫이다.
+macOS·Windows·Linux 에서 도는 내부 크레이트이며 portable SDK 가 아니다(omk-bridge-conn 을 통해 bridge-core 의존이 따라온다).
 
 ## 범위
 
@@ -57,16 +57,18 @@ Display/Debug 에는 범주·status·고정 문구만 나온다(code 도 출력�
 
 ## 계약 대조의 한계
 
-`contracts/openapi.v1.json`(openmake_llm 의 `packages/api-contracts/openapi.v1.json` 사본)은 43개 path 중 이 크레이트가 쓰는 것으로 작업 생성 POST 하나만 담고 있다.
+`contracts/openapi.v1.json`(openmake_llm 의 `packages/api-contracts/openapi.v1.json` 사본)에 있는 것 중 이 크레이트가 쓰는 것은 네 가지다 — 작업 생성(POST `/api/agent-tasks`)과
+RSI 의 수집 여부·증거·지침(`/api/rsi/collection`·`evidence`·`guidance`). 나머지는 문서에 없다.
 
-- 문서화된 생성 operation: 사용 필드의 type/enum/required 와 Idempotency-Key 위치·pattern 을 대조하고, 실제 생성 키를 pattern(regress)으로 검사한다.
+- 문서화된 네 operation(`tests/contracts/fields.json`): 사용 필드의 type/enum/required 와 Idempotency-Key 위치·pattern 을 대조하고, 실제 생성 키를 pattern(regress)으로 검사한다.
 - 미문서 18개 operation 과 생성 응답의 추가 task 필드: `tests/contracts/exceptions-*.json` 의 정확한 예외(사유·서버 근거·소비 PR·U-10)로만 통과한다.
 - DTO 직렬화 키 집합 = 문서 대조 ∪ 예외(교집합 없음), 실제 요청 query/body 키 = manifest. 모든 필드가 OpenAPI 와 일치한다는 뜻이 아니다.
 - 계약 보강은 단계 ①~④ 서버 무수정 원칙에 따라 단계 ④ 이후 별도 서버 PR(U-10)로 한다.
 
 **계약을 바꾸는 서버 PR 에서 이 테스트가 실패하면 그 PR 에서 오래된 예외를 문서 대조 대상으로 승격하고 DTO/fixture/manifest 를 함께 대조한다.**
 
-dev·main 필수 검사는 `CI Gate (Test → Build → Size → Lint)` 하나이며 `openmake-code` 는 비필수이므로, 계약 PR 이 openmake-code 실패 상태로 머지될 수 있다.
+서버(openmake_llm)의 CI 는 이 시험을 돌리지 않는다. 서버의 계약이 바뀌면 매일 도는 동기화 PR(`.github/workflows/contracts-sync.yml`)이 사본을 고치고, 거기서 이 시험이 돈다
+(`main` 의 필수 검사인 macOS job 에 들어 있다). 어긋나면 그 PR 이 멈추므로 이 저장소에서 맞춘다.
 
 ## 검사
 

@@ -1,7 +1,7 @@
 //! OpenMake REST 클라이언트(PR-3.1).
 //!
 //! CLI(openmake_llm 의 `apps/cli/src/api.ts`)의 18개 호출과 폴더 조회 1개를 Rust 로 옮긴다. REST 호출·응답 해석만 맡는다 —
-//! UI·폴링·자동 실행·자동 재시도·Keychain·상태 판정은 소비자(3.2 FFI·3.3~3.5 앱·4.1 CLI) 몫이다.
+//! UI·폴링·자동 실행·자동 재시도·Keychain·상태 판정은 소비자(`omk-cli`·`omk-agent`·`omk-app-core`) 몫이다.
 //!
 //! 모델 호출(`/api/v1` 의 OpenAI 호환 두 경로)은 [`OpenAiClient`] 가 따로 맡는다 — 응답이 표준 envelope 가 아니고 조각으로 온다.
 //!

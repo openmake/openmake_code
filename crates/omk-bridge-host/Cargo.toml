@@ -1,6 +1,6 @@
 [package]
 name = "omk-bridge-host"
-description = "브리지 호스트 — 주 actor·루트 표·확인 대기·종료 순서·잠금·호스트 값. omk-helper(stdio)와 omk-ffi(Swift)가 같이 쓴다(PR-3.2 D-223)"
+description = "브리지 호스트 — 주 actor·루트 표·확인 대기·종료 순서·잠금·호스트 값. omk-helper(stdio)·omk-cli·omk-app-core 가 같이 쓴다(PR-3.2 D-223)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

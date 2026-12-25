@@ -1,5 +1,5 @@
-//! 호스트 → 앱 이벤트 10종(D-93) — 타입 있는 값. stdio 줄의 글자(키 순서·JSON)는 `omk-helper/events.rs` 가, Swift 타입은
-//! `omk-ffi` 가 만든다. 문구는 TS 와 글자 단위로 같다.
+//! 호스트 → 앱 이벤트 10종(D-93) — 타입 있는 값. stdio 줄의 글자(키 순서·JSON)는 `omk-helper/events.rs` 가 만든다.
+//! 문구는 TS 와 글자 단위로 같다.
 
 use std::fmt;
 use std::sync::Arc;

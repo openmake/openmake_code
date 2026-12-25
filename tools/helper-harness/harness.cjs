@@ -1,5 +1,5 @@
 /**
- * Companion 헬퍼 헤드리스 하네스 — helper.cjs 를 실프로세스로 spawn 해 회귀 검증.
+ * Companion 헬퍼 헤드리스 하네스 — 헬퍼(omk-helper)를 실프로세스로 spawn 해 회귀 검증.
  *
  * CLI 브리지와 같은 코어를 쓰되 네이티브 앱 호스트 차이를 검증한다:
  *  - 인증: Authorization Bearer(API key) 헤더, Origin 없음 (CLI 계약과 동일)
@@ -10,9 +10,8 @@
  *
  * 실행: node tools/helper-harness/harness.cjs --helper <실행 파일>     — 그 실행 파일(예: target/debug/omk-helper)을 직접 띄운다
  *      (사전: tools/helper-harness 에서 npm ci --ignore-scripts)
- *      Node 헬퍼(dist/helper.cjs)는 이 저장소에 없다 — openmake_llm 의 apps/desktop-native/helper/harness.cjs 가 그쪽을 띄운다.
  *      --helper 를 주지 않으면 고정 문구로 실패한다(종료코드 2).
- * 두 헬퍼가 같은 단언을 통과해야 한다 — 헬퍼별 분기는 띄우는 방법(spawnHelper) 한 곳뿐이다.
+ * 단언은 옛 Node 헬퍼를 보던 것 그대로다(openmake_llm 에서 옮겼다. 그쪽 것은 지워졌다).
  * 종료코드 0 = 전 케이스 통과.
  */
 const assert = require('node:assert');
@@ -22,7 +21,7 @@ const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const { WebSocketServer } = require('ws');
 
-// --helper <실행 파일>: 그 실행 파일을 같은 인자(--server …)로 띄운다. 이 저장소에는 Node 헬퍼 번들이 없어 반드시 준다.
+// --helper <실행 파일>: 그 실행 파일을 같은 인자(--server …)로 띄운다. 반드시 준다.
 const HELPER_BIN = (() => {
     const i = process.argv.indexOf('--helper');
     return i >= 0 && process.argv[i + 1] ? path.resolve(process.argv[i + 1]) : null;
