@@ -51,4 +51,8 @@ cargo build -p omk-app --features smoke
 node tools/app-smoke/smoke.cjs target/debug/omk-app [--shots <폴더>]
 ```
 
+깔린 앱이 스스로 바뀌는 길은 `tools/app-smoke/update.cjs` 가 Windows CI 에서 진짜 설치 프로그램으로 돈다: 판을 0.0.1 로 낮추고 임시 공개 키를 넣은
+옛 판을 깔아, 이번 판을 받게 한다. 파일이 서명과 다르면 버리는 것과, 바뀐 앱이 다시 켜져 같은 서버를 쓰는 것까지 본다. 릴리스 키는 쓰지 않는다.
+macOS 에서는 임시 폴더에서 손으로 돌릴 수 있다(쓰는 법은 그 파일의 머리말).
+
 `smoke` 기능은 표준 입력으로 메뉴를 고르고 화면을 읽는 길을 연다(격리 실행에서만 듣는다). **배포 빌드에는 넣지 않는다** — 켠 빌드는 표식을 찍고, 릴리스가 그 표식을 찾으면 멈춘다(`tools/release.mjs`).
