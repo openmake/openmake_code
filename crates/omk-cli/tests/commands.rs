@@ -36,9 +36,9 @@ fn help_is_shown_without_login() {
     }
 }
 
-/// 로그인한 PC 에서도 판과 도움말을 묻거나 옵션을 잘못 친 것이 서버에 닿지 않는다. Node 판은 작업을 만든다.
+/// 로그인한 PC 에서도 판과 도움말을 묻거나 옵션을 잘못 친 것이 서버에 닿지 않는다. Node 판은 작업을 만들거나 그 옵션을 무시한다.
 #[test]
-fn an_option_alone_never_reaches_the_server() {
+fn a_mistyped_option_never_reaches_the_server() {
     if support::on_node() {
         return;
     }
@@ -47,16 +47,36 @@ fn an_option_alone_never_reaches_the_server() {
     for args in [&["--version"][..], &["-V"], &["--insecure-http", "-V"]] {
         assert_eq!(pc.run(args), ok(version.clone()), "{args:?}");
     }
-    for args in [
-        &["--versoin"][..],
-        &["--versoin", "가"],
-        &["--yes", "--versoin"],
-        &["agent", "--versoin"],
+    for (args, word, see) in [
+        (&["--versoin"][..], "--versoin", "help"),
+        (&["--versoin", "가"], "--versoin", "help"),
+        (&["--yes", "--versoin"], "--versoin", "help"),
+        (&["agent", "--versoin"], "--versoin", "agent --help"),
+        (&["agent", "rsi", "--versoin"], "--versoin", "agent --help"),
+        // 무시하면 diff 까지 공개된다.
+        (
+            &["share", "t1", "--no-dif", "--yes"],
+            "--no-dif",
+            "share --help",
+        ),
+        (&["show", "t1", "--step"], "--step", "show --help"),
+        (&["resume", "t1", "--ye"], "--ye", "resume --help"),
+        (&["tasks", "--al"], "--al", "help"),
+        (&["status", "--al"], "--al", "help"),
+        (&["login", "--url"], "--url", "help"),
+        (&["connect", "--dir", "."], "--dir", "help"),
+        // 글에 붙이면 지금 폴더에서 돈다.
+        (&["가", "--dir=w"], "--dir=w", "help"),
+        (&["agent", "가", "--pla"], "--pla", "agent --help"),
     ] {
-        let want =
-            "\x1b[31m오류: 모르는 옵션입니다: --versoin. `openmake-code help` 참고.\x1b[0m\n";
+        let want = format!(
+            "\x1b[31m오류: 모르는 옵션입니다: {word}. `openmake-code {see}` 참고.\x1b[0m\n"
+        );
         assert_eq!(pc.run(args), failed("", want), "{args:?}");
     }
+    let r = pc.run(&["share", "t1", "no-diff", "--yes"]);
+    let want = "\x1b[31m오류: 받지 않는 인자입니다: \"no-diff\". `openmake-code share --help` 참고.\x1b[0m\n";
+    assert_eq!(r, failed("", want));
     let help = pc.run(&["help"]);
     for line in ["agent [\"할 일\"]    (실험)", "--version "] {
         let line = format!("\n  openmake-code {line}");
@@ -230,6 +250,11 @@ fn the_option_or_the_variable_lets_a_plain_remote_server_through() {
             .unwrap();
         let err = String::from_utf8(out.stderr).unwrap();
         assert_eq!(err.starts_with("상태 조회 실패"), through, "{value}: {err}");
+    }
+    // `--` 뒤의 것은 목표 글이지 허용이 아니다.
+    if !support::on_node() {
+        let r = pc.run(&["가", "--", "--insecure-http"]);
+        assert_eq!((r.code, r.err.as_str()), (Some(1), REFUSED));
     }
 }
 
