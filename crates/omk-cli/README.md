@@ -14,7 +14,7 @@
 npm rm -g @openmake/cli      # npm link 로 깐 경우. alias 로 쓰고 있었으면 셸 설정에서 그 줄을 지운다
 ```
 
-실행 파일에 든 외부 소프트웨어의 라이선스 글은 같은 릴리스의 `THIRD_PARTY_LICENSES-macos-arm64.txt`·`THIRD_PARTY_LICENSES-windows-x64.txt` 에 있다.
+실행 파일에 든 외부 소프트웨어의 라이선스 글은 같은 릴리스의 `THIRD_PARTY_LICENSES-<OS>.txt` 에 있다.
 
 ## 명령
 

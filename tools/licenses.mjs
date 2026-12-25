@@ -1,5 +1,5 @@
 /**
- * 배포물(앱·CLI)에 링크되는 외부 크레이트와 Rust 표준 라이브러리의 라이선스 글을 한 파일로 모은다. 릴리스마다 새로 만들고 커밋하지 않는다.
+ * 배포물(앱·CLI)에 링크되는 외부 크레이트와 Rust 표준 라이브러리(musl 판은 그 C 라이브러리도)의 라이선스 글을 한 파일로 모은다. 릴리스마다 새로 만들고 커밋하지 않는다.
  *
  *   node tools/licenses.mjs make                 이 OS 의 것을 target/licenses/THIRD_PARTY_LICENSES.txt 로 만든다.
  *   node tools/licenses.mjs check <실행 파일>…    실행 파일에 소스 경로가 남은 크레이트가 그 파일에 모두 있는지 본다.
@@ -14,8 +14,10 @@ import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 export const OUT = path.join(ROOT, 'target/licenses/THIRD_PARTY_LICENSES.txt');
-export const TARGETS = { darwin: 'aarch64-apple-darwin', win32: 'x86_64-pc-windows-msvc' };
+export const TARGETS = { darwin: 'aarch64-apple-darwin', win32: 'x86_64-pc-windows-msvc', linux: 'x86_64-unknown-linux-musl' };
 const BINARIES = { 'omk-app': '앱', 'omk-cli': 'CLI' };
+/** 이 대상으로 내보내는 것 — Linux 에는 앱이 없다. */
+const shipped = (target) => Object.keys(BINARIES).filter((pkg) => pkg !== 'omk-app' || !target.includes('-linux-'));
 const LICENSE_FILE = /^(licen[sc]e|copying|copyright|notice|unlicense|patents)([-._].*)?$/i;
 
 const run = (cmd, args) => execFileSync(cmd, args, { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] });
@@ -24,7 +26,7 @@ const clean = (s) => s.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').replace(/[
 /** `이름 판` → 그것이 들어가는 실행 파일들. 이 저장소의 크레이트도 들어 있다. */
 export function linked(target) {
   const found = new Map();
-  for (const pkg of Object.keys(BINARIES)) {
+  for (const pkg of shipped(target)) {
     const tree = run('cargo', ['tree', '--locked', '-p', pkg, '-e', 'normal,no-proc-macro', '--target', target, '--prefix', 'none', '--format', '{p}']);
     for (const line of tree.split('\n').filter(Boolean)) {
       const m = /^(\S+) v(\S+)/.exec(line);
@@ -107,7 +109,25 @@ export function standardLibrary(target) {
     return { id: `${from.name} ${built ?? from.version}`, license: from.license, texts: from.texts };
   });
   const used = fs.readdirSync(path.join(doc, 'licenses')).filter((f) => own.includes(f.replace(/\.txt$/, ''))).sort();
-  return { version, own, crates, texts: used.map((name) => ({ name, text: clean(fs.readFileSync(path.join(doc, 'licenses', name), 'utf8')) })) };
+  const c = target.endsWith('-musl') ? cParts(path.join(lib, 'self-contained')) : [];
+  return { version, own, crates, c, texts: used.map((name) => ({ name, text: clean(fs.readFileSync(path.join(doc, 'licenses', name), 'utf8')) })) };
+}
+
+/** Rust 툴체인이 musl 실행 파일에 넣는 C 쪽(`self-contained` 폴더). 글은 툴체인에 없어 tools/licenses/ 의 것을 쓴다. */
+const C_PARTS = [
+  { id: 'musl 1.2.5', files: ['libc.a', 'crt1.o', 'Scrt1.o', 'rcrt1.o', 'crti.o', 'crtn.o'], license: 'MIT', repository: 'https://musl.libc.org', text: 'musl/COPYRIGHT' },
+  { id: 'LLVM libunwind', files: ['libunwind.a'], license: 'Apache-2.0 WITH LLVM-exception', repository: 'https://github.com/llvm/llvm-project', text: 'llvm/llvm-project/libunwind-LICENSE.TXT' },
+  { id: 'LLVM compiler-rt', files: ['crtbegin.o', 'crtbeginS.o', 'crtend.o', 'crtendS.o'], license: 'Apache-2.0 WITH LLVM-exception', repository: 'https://github.com/llvm/llvm-project', text: 'llvm/llvm-project/compiler-rt-LICENSE.TXT' },
+];
+
+/** `dir`(이 대상의 `self-contained`)에 든 C 쪽 — 모르는 파일이 있거나 musl 의 판이 다르면 멈춘다. 툴체인을 올릴 때 글을 다시 맞추게 된다. */
+export function cParts(dir) {
+  const known = new Set(C_PARTS.flatMap((c) => c.files));
+  const strange = fs.readdirSync(dir).filter((f) => !known.has(f));
+  if (strange.length) throw new Error(`툴체인의 self-contained 에 모르는 파일이 있다: ${strange.join(', ')} — 라이선스를 찾아 tools/licenses/ 에 둔다`);
+  const musl = /\0(\d+\.\d+\.\d+)\0/.exec(fs.readFileSync(path.join(dir, 'libc.a'), 'latin1'))?.[1];
+  if (`musl ${musl}` !== C_PARTS[0].id) throw new Error(`툴체인의 musl 이 ${musl} 이다 — tools/licenses/musl/COPYRIGHT 는 ${C_PARTS[0].id} 의 것이다`);
+  return C_PARTS.map(({ text, ...c }) => ({ ...c, texts: [{ name: path.basename(text), text: clean(fs.readFileSync(path.join(ROOT, 'tools/licenses', text), 'utf8')) }] }));
 }
 
 /** 이 대상에 링크되는 외부 크레이트 — [{ id, license, repository, binaries, texts }]. */
@@ -139,13 +159,14 @@ export function notice(target, crates, std) {
   const refs = (id, list) => [...new Set(number(id, list))].map((n) => `[${n}]`).join(' ');
   const lines = [
     'OpenMake Code — third-party licenses',
-    `대상: ${target}. 앱(OpenMake Code)과 터미널 CLI(openmake-code)에 링크되는 외부 소프트웨어다. tools/licenses.mjs 가 만들었다.`,
+    `대상: ${target}. ${shipped(target).includes('omk-app') ? '앱(OpenMake Code)과 ' : ''}터미널 CLI(openmake-code)에 링크되는 외부 소프트웨어다. tools/licenses.mjs 가 만들었다.`,
     '줄마다: 이름 판 | 라이선스 | 들어가는 곳 | 저장소 | 아래 글의 번호', '',
     `== 크레이트 ${crates.length} ==`, '',
     ...crates.map((c) => `${c.id} | ${c.license} | ${c.binaries.map((b) => BINARIES[b]).join('·')} | ${c.repository} | ${refs(c.id, c.texts)}`), '',
     `== Rust ${std.version} 표준 라이브러리 — 외부 크레이트 ${std.crates.length} ==`, '',
     std.own, '', `글: ${refs('Rust 표준 라이브러리', std.texts)}`, '',
     ...std.crates.map((c) => `${c.id} | ${c.license} | ${refs(c.id, c.texts)}`), '',
+    ...(std.c?.length ? [`== C 라이브러리 ${std.c.length} ==`, '', ...std.c.map((c) => `${c.id} | ${c.license} | ${c.repository} | ${refs(c.id, c.texts)}`), ''] : []),
     `== 라이선스 글 ${all.size} ==`,
   ];
   for (const t of all.values()) lines.push('', '='.repeat(80), `[${t.n}] ${t.users.join(', ')}`, '-'.repeat(80), t.text);
@@ -172,7 +193,7 @@ function make() {
   const text = notice(target, crates, std);
   fs.mkdirSync(path.dirname(OUT), { recursive: true });
   fs.writeFileSync(OUT, text);
-  console.log(`${path.relative(ROOT, OUT)}: 크레이트 ${crates.length}, 표준 라이브러리의 외부 크레이트 ${std.crates.length}, ${Buffer.byteLength(text)} 바이트`);
+  console.log(`${path.relative(ROOT, OUT)}: 크레이트 ${crates.length}, 표준 라이브러리의 외부 크레이트 ${std.crates.length}, C 라이브러리 ${std.c.length}, ${Buffer.byteLength(text)} 바이트`);
 }
 
 function check(...exes) {
