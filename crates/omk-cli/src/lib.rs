@@ -96,6 +96,12 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
                 "모르는 옵션입니다: {word}. `openmake-code {help}` 참고."
             )));
         }
+        Command::Extra { word, help } => {
+            let word = visible::line(&word);
+            return Err(Stop::Error(format!(
+                "받지 않는 인자입니다: \"{word}\". `openmake-code {help}` 참고."
+            )));
+        }
         Command::Usage(text) => {
             out::err(text);
             return Ok(1);
@@ -103,7 +109,11 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
         _ => Context::new(insecure_http)?,
     };
     match cmd {
-        Command::Help(_) | Command::Version | Command::Unknown { .. } | Command::Usage(_) => Ok(0),
+        Command::Help(_)
+        | Command::Version
+        | Command::Unknown { .. }
+        | Command::Extra { .. }
+        | Command::Usage(_) => Ok(0),
         Command::Login => login::login(&ctx, &tty).await,
         Command::Status => login::status(&ctx).await,
         Command::Agent {

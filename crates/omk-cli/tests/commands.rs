@@ -65,12 +65,18 @@ fn a_mistyped_option_never_reaches_the_server() {
         (&["status", "--al"], "--al", "help"),
         (&["login", "--url"], "--url", "help"),
         (&["connect", "--dir", "."], "--dir", "help"),
+        // 글에 붙이면 지금 폴더에서 돈다.
+        (&["가", "--dir=w"], "--dir=w", "help"),
+        (&["agent", "가", "--pla"], "--pla", "agent --help"),
     ] {
         let want = format!(
             "\x1b[31m오류: 모르는 옵션입니다: {word}. `openmake-code {see}` 참고.\x1b[0m\n"
         );
         assert_eq!(pc.run(args), failed("", want), "{args:?}");
     }
+    let r = pc.run(&["share", "t1", "no-diff", "--yes"]);
+    let want = "\x1b[31m오류: 받지 않는 인자입니다: \"no-diff\". `openmake-code share --help` 참고.\x1b[0m\n";
+    assert_eq!(r, failed("", want));
     let help = pc.run(&["help"]);
     for line in ["agent [\"할 일\"]    (실험)", "--version "] {
         let line = format!("\n  openmake-code {line}");
@@ -244,6 +250,11 @@ fn the_option_or_the_variable_lets_a_plain_remote_server_through() {
             .unwrap();
         let err = String::from_utf8(out.stderr).unwrap();
         assert_eq!(err.starts_with("상태 조회 실패"), through, "{value}: {err}");
+    }
+    // `--` 뒤의 것은 목표 글이지 허용이 아니다.
+    if !support::on_node() {
+        let r = pc.run(&["가", "--", "--insecure-http"]);
+        assert_eq!((r.code, r.err.as_str()), (Some(1), REFUSED));
     }
 }
 
