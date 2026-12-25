@@ -90,6 +90,8 @@ impl Lab {
                 "HOME" => (k, self.at("home")),
                 _ => (k, v),
             })
+            // Windows 의 자식은 HOME 을 받지 않고, git 은 여기서 사용자 설정을 찾는다.
+            .chain([("USERPROFILE".to_owned(), self.at("home"))])
             .collect();
         let host = ExecHost {
             confirm: Box::new(|r| panic!("git 자식이 확인을 물었다: {}", r.command)),
