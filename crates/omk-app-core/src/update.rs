@@ -198,7 +198,7 @@ fn why(e: Error) -> Text {
         Error::Address => Text::key(key!("update.badBackend")),
         Error::Network => Text::key(key!("update.network")),
         Error::Status(s) => Text::with(key!("tasks.err.server"), s.to_string()),
-        Error::TooLarge => Text::key(key!("update.badDownload")),
+        Error::TooLarge => Text::key(key!("update.tooLarge")),
         Error::File => Text::key(key!("update.launch")),
     }
 }

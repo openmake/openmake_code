@@ -165,13 +165,18 @@ async fn with_a_key_only_the_signed_file_is_kept() {
     let none = fetch("http://127.0.0.1:1", &block(SHA), &dir, &keys).await;
     assert_eq!(none, unsigned::<Staged>());
     assert!(!dir.exists());
-    for (size, ok) in [(7, true), (6, false), (8, false)] {
+    // 알린 것보다 크면 다 받지 않고 그치고, 작으면 받은 뒤에 버린다. 까닭은 둘 다 파일이 다르다는 것이다.
+    for (size, why) in [
+        (7, None),
+        (6, Some(key!("update.tooLarge"))),
+        (8, Some(key!("update.checksum"))),
+    ] {
         let mut b = block(SHA);
         b.size = Some(size);
         sign(&mut b, &k);
         let (url, _t) = serve(reply("200 OK", "new app"));
         let got = fetch(&url, &b, &dir, &keys).await;
-        assert_eq!(got.is_ok(), ok, "{size}");
+        assert_eq!(got.as_ref().err(), why.map(Text::key).as_ref(), "{size}");
         if let Ok(s) = got {
             s.discard();
         }
