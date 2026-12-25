@@ -64,7 +64,27 @@ test('연기 시험 빌드와 C 런타임이 따로 있어야 하는 빌드는 �
   assert.ok(read('crates/omk-app/src/smoke.rs').includes(`println!("${SMOKE_MARK}")`));
 });
 
-test('두 OS 의 파일이 다 있을 때만 sha256 을 쓴다', (t) => {
+test('Linux 실행 파일은 정적으로 링크한 것만 내보낸다', (t) => {
+  const dir = temp(t);
+  // 프로그램 헤더 둘만 있는 ELF64. 형식: https://refspecs.linuxfoundation.org/elf/gabi4+/ch5.pheader.html
+  const elf = (name, ...types) => {
+    const b = Buffer.alloc(64 + 56 * types.length);
+    b.write('\x7fELF', 'latin1');
+    b.writeBigUInt64LE(64n, 0x20);
+    b.writeUInt16LE(56, 0x36);
+    b.writeUInt16LE(types.length, 0x38);
+    types.forEach((type, i) => b.writeUInt32LE(type, 64 + 56 * i));
+    fs.writeFileSync(path.join(dir, name), b);
+    return path.join(dir, name);
+  };
+  const [LOAD, DYNAMIC, INTERP] = [1, 2, 3];
+  assert.equal(run(['check', elf('static-pie', LOAD, DYNAMIC)]).status, 0);
+  const r = run(['check', elf('dynamic', LOAD, INTERP)]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /정적으로 링크하지 않은/);
+});
+
+test('세 OS 의 파일이 다 있을 때만 sha256 을 쓴다', (t) => {
   const dir = temp(t);
   for (const n of names.slice(1)) fs.writeFileSync(path.join(dir, n), 'abc');
   assert.equal(run(['sums', dir]).status, 1);
@@ -75,9 +95,9 @@ test('두 OS 의 파일이 다 있을 때만 sha256 을 쓴다', (t) => {
   fs.rmSync(path.join(dir, 'extra'));
   assert.equal(run(['sums', dir]).status, 0);
   const lines = fs.readFileSync(path.join(dir, 'SHA256SUMS'), 'utf8').trimEnd().split('\n');
-  assert.equal(lines.length, 9);
+  assert.equal(lines.length, 11);
   assert.ok(lines.includes(`ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  ${names[0]}`));
-  for (const n of ['THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES-macos-arm64.txt', 'THIRD_PARTY_LICENSES-windows-x64.txt']) {
+  for (const n of ['THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES-macos-arm64.txt', 'THIRD_PARTY_LICENSES-windows-x64.txt', 'THIRD_PARTY_LICENSES-linux-x64.txt']) {
     assert.ok(lines.some((l) => l.endsWith(`  ${n}`)), n);
   }
 });
@@ -127,6 +147,7 @@ test('키마다 OS 별 파일에 서명하고, 개인 키는 어디에도 남기
   assert.deepEqual(Object.keys(all).sort(), [...names].sort());
   assert.equal(all[names[0]].os, 'macos');
   assert.equal(all[names.find((n) => n.endsWith('.exe'))].os, 'windows');
+  assert.equal(all[names.find((n) => n.endsWith('-linux-x64'))].os, 'linux');
   for (const [file, e] of Object.entries(all)) {
     assert.equal(e.version, version);
     assert.equal(e.size, Buffer.byteLength(`file ${file}`));

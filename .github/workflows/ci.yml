@@ -240,6 +240,26 @@ jobs:
           OMK_TEST_BWRAP: "on"
         run: cargo test --locked --no-fail-fast
 
+      # 릴리스에 싣는 CLI 는 musl 에 정적으로 링크한다(release.yml). 거기 드는 크레이트를 그 대상으로 한 번 더 시험하고, 만든 실행 파일이 내보낼 수
+      # 있는 꼴인지, 라이선스 글이 다 있는지 본다.
+      - name: Setup Node
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - name: Test (musl, the released CLI)
+        if: ${{ !cancelled() }}
+        env:
+          OMK_TEST_BWRAP: "on"
+          TARGET: x86_64-unknown-linux-musl
+        run: |
+          rustup target add "$TARGET"
+          sudo apt-get install -y -qq --no-install-recommends musl-tools
+          cargo test --locked --no-fail-fast --target "$TARGET" -p omk-cli -p omk-agent -p omk-api -p omk-mcp -p omk-bridge-core -p omk-bridge-conn -p omk-bridge-host
+          node tools/licenses.mjs make
+          node tools/licenses.mjs check "target/$TARGET/debug/openmake-code"
+          node tools/release.mjs check "target/$TARGET/debug/openmake-code"
+
       - name: Test (no bwrap)
         if: ${{ !cancelled() }}
         run: |

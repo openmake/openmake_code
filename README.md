@@ -18,7 +18,7 @@
 
 - 접속할 OpenMake 서버의 주소 — 브라우저에서 OpenMake 를 여는 주소 그대로다(예: `https://chat.회사.co.kr`).
 - 그 서버의 웹 "API 액세스" 페이지에서 발급한 **bridge 스코프 API key**(`omk_live_…`).
-- 지원 환경: **macOS 14 이상(Apple Silicon)**, **Windows x64**. 그 밖은 릴리스 파일이 없다 — [소스에서 빌드](#소스에서-빌드).
+- 지원 환경: **macOS 14 이상(Apple Silicon)**, **Windows x64**, **Linux x64**(터미널 CLI 만 — 0.10.0 다음 판부터). 그 밖은 릴리스 파일이 없다 — [소스에서 빌드](#소스에서-빌드).
 
 파일은 모두 [릴리스](https://github.com/openmake/openmake_code/releases/latest)에 있다. 앱은 서버의 다운로드 화면에서도 같은 파일을 받는다.
 
@@ -82,6 +82,20 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 
 새 터미널에서 `where.exe openmake-code` 로 하나만 나오는지 본다.
 
+Linux(x64 — 0.10.0 다음 판부터):
+
+```bash
+V=$(curl -fsS -o /dev/null -w '%{redirect_url}' https://github.com/openmake/openmake_code/releases/latest | sed 's|.*/v||')   # 최신 판 번호
+url="https://github.com/openmake/openmake_code/releases/download/v$V"
+curl -fLO "$url/openmake-code-$V-linux-x64"
+curl -fsSL "$url/SHA256SUMS" | grep "openmake-code-$V-linux-x64" | sha256sum -c   # "OK"(또는 "성공") 가 나와야 한다
+mkdir -p ~/.local/bin && install -m 755 "openmake-code-$V-linux-x64" ~/.local/bin/openmake-code
+hash -r; which -a openmake-code      # ~/.local/bin/openmake-code 하나만 나와야 한다
+```
+
+정적으로 링크한 파일 하나라 배포판을 가리지 않는다. 대신 서버 이름은 `/etc/hosts` 와 DNS 로만 찾는다 — `.local`(mDNS) 이름이나, AAAA 물음을 거절하는
+DNS 에만 있는 이름은 찾지 못한다. 그때는 `/etc/hosts` 에 적거나 [소스에서 빌드](#소스에서-빌드)한다. 명령을 가두는 데는 배포판의 `bubblewrap` 을 쓴다.
+
 ### 소스에서 빌드
 
 Rust 는 `rust-toolchain.toml` 의 판을 쓴다(`rustup` 이 알아서 받는다).
@@ -91,7 +105,7 @@ git clone https://github.com/openmake/openmake_code.git && cd openmake_code
 cargo build --release --locked -p omk-cli      # → target/release/openmake-code
 ```
 
-CI 는 macOS·Windows·Linux 에서 시험하지만 릴리스 파일은 macOS·Windows 것만 나온다. 앱 묶음(.dmg·설치 파일)은 [crates/omk-app/README.md](crates/omk-app/README.md) "빌드".
+CI 는 macOS·Windows·Linux 에서 시험하지만 앱과 그 릴리스 파일은 macOS·Windows 에만 있다. 앱 묶음(.dmg·설치 파일)은 [crates/omk-app/README.md](crates/omk-app/README.md) "빌드".
 
 ## 처음 쓰기
 
@@ -196,4 +210,4 @@ Linux 의 bubblewrap 가둠은 `crates/omk-bridge-core/tests/linux_sandbox.rs` �
 ## 라이선스
 
 Apache-2.0 — [LICENSE](LICENSE)·[NOTICE](NOTICE). 외부 소프트웨어의 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), 실행 파일에 든 크레이트의 라이선스 글은
-릴리스의 `THIRD_PARTY_LICENSES-macos-arm64.txt`·`THIRD_PARTY_LICENSES-windows-x64.txt` 에 있다.
+릴리스의 `THIRD_PARTY_LICENSES-<OS>.txt` 에 있다.

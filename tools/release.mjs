@@ -2,9 +2,9 @@
  * 릴리스 파일 — .github/workflows/release.yml 과 손 확인이 함께 쓴다.
  *
  *   node tools/release.mjs version              워크스페이스 판을 찍는다. 태그에서 돌면(GITHUB_REF_*) 태그와 같은지 본다.
- *   node tools/release.mjs collect <폴더>       이 OS 에서 만든 묶음과 CLI, 라이선스 글(tools/licenses.mjs)을 릴리스 이름으로 모은다.
+ *   node tools/release.mjs collect <폴더>       이 OS 에서 만든 묶음(Linux 는 없다)과 CLI, 라이선스 글(tools/licenses.mjs)을 릴리스 이름으로 모은다.
  *   node tools/release.mjs check <실행 파일>…   배포해도 되는 실행 파일인지 본다.
- *   node tools/release.mjs sums <폴더>          두 OS 의 파일이 다 있는지 보고 고지와 SHA256SUMS 를 더한다.
+ *   node tools/release.mjs sums <폴더>          세 OS 의 파일이 다 있는지 보고 고지와 SHA256SUMS 를 더한다.
  *   node tools/release.mjs sign <폴더>          OMK_UPDATE_SIGNING_KEY 의 개인 키로 OS 별 파일에 서명해 SIGNATURES.json 을 더한다. 키가 없으면 건너뛰되, 앱에 공개 키가 있으면 멈춘다.
  *   node tools/release.mjs keygen <파일>        서명 키를 새로 만들어 개인 키를 파일에 쓰고 공개 키를 찍는다. 배포하는 사람이 제 PC 에서 돌린다.
  *
@@ -21,7 +21,7 @@ const SIGNATURES = 'SIGNATURES.json';
 /** 개인 키(PKCS#8 PEM)를 받는 환경 변수. 키를 바꾸는 동안에는 PEM 을 여러 개 잇는다 — 키마다 서명한다. */
 const KEY_ENV = 'OMK_UPDATE_SIGNING_KEY';
 /** 매니페스트·서명에 쓰는 OS 이름. */
-const OS_NAMES = { darwin: 'macos', win32: 'windows' };
+const OS_NAMES = { darwin: 'macos', win32: 'windows', linux: 'linux' };
 
 /** `smoke` 기능을 켠 앱만 찍는 글(crates/omk-app/src/smoke.rs). 연기 시험이 켠 빌드에는 있음을 본다. */
 export const SMOKE_MARK = 'omk-app smoke build';
@@ -49,6 +49,11 @@ export function files(version) {
       ['openmake-code.exe', `openmake-code-${version}-windows-x64.exe`],
       ['../licenses/THIRD_PARTY_LICENSES.txt', 'THIRD_PARTY_LICENSES-windows-x64.txt'],
     ],
+    // 앱은 없다. musl 에 정적으로 링크해 배포판과 glibc 의 판을 가리지 않는다.
+    linux: [
+      ['../x86_64-unknown-linux-musl/release/openmake-code', `openmake-code-${version}-linux-x64`],
+      ['../licenses/THIRD_PARTY_LICENSES.txt', 'THIRD_PARTY_LICENSES-linux-x64.txt'],
+    ],
   };
 }
 
@@ -70,6 +75,12 @@ function collect(out) {
   }
 }
 
+/** ELF 가 동적 링커를 부르는가(`PT_INTERP`) — 그러면 그 배포판의 C 라이브러리가 있어야 돈다. */
+function needsLoader(elf) {
+  const [at, size, count] = [Number(elf.readBigUInt64LE(0x20)), elf.readUInt16LE(0x36), elf.readUInt16LE(0x38)];
+  return Array.from({ length: count }, (_, i) => elf.readUInt32LE(at + i * size)).includes(3);
+}
+
 function check(...exes) {
   if (!exes.length) throw new Error('볼 실행 파일이 없다');
   for (const exe of exes) {
@@ -77,6 +88,7 @@ function check(...exes) {
     if (bytes.includes(SMOKE_MARK)) throw new Error(`연기 시험 기능이 켜진 빌드다: ${exe}`);
     // 이 DLL 은 Windows 에 들어 있지 않다 — 없는 PC 에서는 실행 파일이 뜨지 않는다.
     if (bytes.includes('VCRUNTIME140')) throw new Error(`Visual C++ 재배포 패키지가 있어야 도는 빌드다: ${exe}`);
+    if (bytes.subarray(0, 4).equals(Buffer.from('\x7fELF', 'latin1')) && needsLoader(bytes)) throw new Error(`정적으로 링크하지 않은 빌드다: ${exe}`);
     console.log(`통과: ${exe}`);
   }
 }
