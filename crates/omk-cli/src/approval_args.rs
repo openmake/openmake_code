@@ -12,22 +12,30 @@ use crate::text::{head16, len16};
 
 /// 먼저 보이는 값의 글자 수. 명령은 기기의 확인 창과 같이, 저장할 기억은 읽고 정하는 것이 그 문장이라 [`PREVIEW_CHARS`] 까지 보인다.
 const VALUE_CHARS: usize = 160;
-/// 먼저 보이는 인자의 수.
+/// 먼저 보이는 인자의 수 — [`LEAD`] 는 세지 않는다.
 const MAX_ARGS: usize = 8;
 
 const COMMAND: &str = "command";
 const CONTENT: &str = "content";
-/// 먼저 보이는 인자의 차례 — 무엇에 하는지를 말하는 이름이 앞선다. 모델이 쓸모없는 인자를 여럿 넣어도 이것들은 `외 N개` 뒤로 밀리지 않게,
-/// [`MAX_ARGS`] 를 넘지 않는다.
-const LEAD: [&str; MAX_ARGS] = [
+/// 언제나 먼저 보이는 인자와 그 차례 — 무엇을 어디에 하는지를 말하는 이름이다. 모델이 이 이름이나 쓸모없는 인자를 아무리 넣어도 `외 N개` 뒤로
+/// 밀리지 않는다.
+const LEAD: [&str; 16] = [
     COMMAND,
+    "script",
+    "sql",
     "path",
-    "url",
-    "file",
-    "target",
     "file_path",
+    "filePath",
+    "file",
+    "url",
+    "destination",
+    "target",
+    "host",
     "server",
     "tool",
+    "to",
+    "cwd",
+    "query",
 ];
 /// 그다음 차례 — 이름에 이 낱말이 든 것(`filePath`·`target_url`).
 const LEAD_WORDS: [&str; 10] = [
@@ -98,8 +106,8 @@ fn rank(tool: &str, key: &str) -> usize {
     let words = || approval_redact::words(key);
     match LEAD.iter().position(|l| *l == key) {
         Some(i) => 1 + i,
-        None if words().iter().any(|w| LEAD_WORDS.contains(&w.as_str())) => 1 + MAX_ARGS,
-        None => 2 + MAX_ARGS,
+        None if words().iter().any(|w| LEAD_WORDS.contains(&w.as_str())) => 1 + LEAD.len(),
+        None => 2 + LEAD.len(),
     }
 }
 
@@ -128,10 +136,12 @@ pub(crate) fn details(p: &PendingApproval, asked: Option<&str>) -> Details {
     args.retain(|(k, v)| !sites(k, v));
 
     let mut brief = site_lines(&p.tool_name, &shown_args);
-    let mut cut = args.len() > MAX_ARGS || args.len() < every.len();
-    for (k, v) in args.iter().take(MAX_ARGS) {
+    let lead = args.iter().filter(|(k, _)| LEAD.contains(&k.as_str()));
+    let most = MAX_ARGS + lead.count();
+    let mut cut = args.len() > most || args.len() < every.len();
+    for (k, v) in args.iter().take(most) {
         let max = match (p.tool_name.as_str(), k.as_str()) {
-            (MEMORY_SAVE, CONTENT) | (_, COMMAND) => PREVIEW_CHARS,
+            (MEMORY_SAVE, CONTENT) | (_, COMMAND | "script" | "sql") => PREVIEW_CHARS,
             _ => VALUE_CHARS,
         };
         let text = plain(v);
@@ -153,8 +163,8 @@ pub(crate) fn details(p: &PendingApproval, asked: Option<&str>) -> Details {
         };
         brief.push(format!("  {}: {shown}{more}", visible::line(k)));
     }
-    if args.len() > MAX_ARGS {
-        let rest = format!("… 외 {}개", args.len() - MAX_ARGS);
+    if args.len() > most {
+        let rest = format!("… 외 {}개", args.len() - most);
         brief.push(format!("  {}", ours(&rest)));
     }
     let preview = p.preview.as_deref().filter(|t| !t.is_empty());

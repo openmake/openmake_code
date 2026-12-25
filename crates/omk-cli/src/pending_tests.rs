@@ -180,28 +180,33 @@ fn many_arguments_are_counted_not_hidden() {
 fn junk_arguments_cannot_push_the_target_away() {
     let mut args: serde_json::Map<_, _> =
         (0..20).map(|i| (format!("a{i}_path"), json!(i))).collect();
-    for k in [
-        "zFilePath",
-        "note",
-        "path",
-        "url",
-        "file",
-        "target",
+    // 앞자리 이름을 여덟 넣어도 다른 앞자리 이름이 밀리지 않는다.
+    let lead = [
         "command",
-    ] {
-        args.insert(k.into(), json!("x"));
+        "sql",
+        "path",
+        "file_path",
+        "filePath",
+        "file",
+        "url",
+        "destination",
+        "target",
+        "host",
+        "server",
+        "tool",
+    ];
+    for k in lead.iter().chain(&["zFilePath", "note"]) {
+        args.insert((*k).into(), json!("x"));
     }
     let keys = |tool_name: &str, args: &serde_json::Map<String, Value>| -> Vec<String> {
         let (_, _, said) = shown(&tool(tool_name, json!({"args": args})), &["n"]);
         let lines = said[0].lines().skip(2).filter_map(|l| l.split_once(':'));
         lines.map(|(k, _)| k.trim().to_owned()).collect()
     };
-    assert_eq!(
-        keys("t", &args),
-        [
-            "command", "path", "url", "file", "target", "a0_path", "a10_path", "a11_path"
-        ]
-    );
+    let got = keys("t", &args);
+    assert_eq!(got[..lead.len()], lead);
+    assert_eq!(got[lead.len()..][..2], ["a0_path", "a10_path"]);
+    assert_eq!(got.len(), lead.len() + 8, "{got:?}");
     args.insert("content".into(), json!("기억"));
     assert_eq!(keys("memory_save", &args)[..2], ["content", "command"]);
     let few = json!({"alpha": 1, "beta": 2, "targetUrl": 3});
