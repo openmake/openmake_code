@@ -43,6 +43,7 @@ mod tasks;
 mod text;
 mod tty;
 mod tui;
+mod undo_store;
 mod update_notice;
 mod upload;
 

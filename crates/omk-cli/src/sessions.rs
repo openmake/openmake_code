@@ -142,6 +142,10 @@ impl Store {
         })
     }
 
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn file(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.{EXT}"))
     }
@@ -303,7 +307,12 @@ impl Store {
             } else {
                 failed("지우지 못했습니다", &path, &e)
             }
-        })
+        })?;
+        let undo = self.dir.join(format!("{id}.undo"));
+        if fs::symlink_metadata(&undo).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+            let _ = fs::remove_dir_all(&undo);
+        }
+        Ok(())
     }
 
     /// 이 폴더의 세션을 모두 지운다 — 지운 수와, 지우지 못한 것(id, 까닭).
