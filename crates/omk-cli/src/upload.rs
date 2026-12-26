@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -44,8 +45,10 @@ const KEEP: i64 = 7 * DAY;
 const REST: i64 = DAY;
 /// 한 번에 이어서 보내는 묶음의 수.
 const BATCHES_MAX: usize = 10;
-/// 파일에 적지 못해 들고 있는 것의 상한(bytes).
-const LATE_MAX: usize = 64 * 1024;
+/// 대기열에 적지 못한 이벤트 하나를 따로 적어 두는 파일의 앞머리와 끝, 그런 파일의 상한. 넘으면 더 적지 않는다.
+const ASIDE: &str = "late-";
+const ASIDE_END: &str = ".jsonl";
+const ASIDE_MAX: usize = 200;
 const BUSY: &str = "다른 창이 쓰고 있습니다";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 끝날 때 서버의 답을 기다리는 횟수([`PAUSE`] 마다).
@@ -141,8 +144,6 @@ pub(crate) struct Queue {
     dir: PathBuf,
     /// 지금 도는 질문 — 복사한 것끼리 나눠 갖는다.
     question: Arc<Mutex<Question>>,
-    /// 아직 파일에 적지 못한 줄들 — 복사한 것끼리 나눠 갖는다.
-    late: Arc<Mutex<String>>,
     /// 지금 쉬는가 — 복사한 것끼리 나눠 갖는다.
     rest: Arc<Mutex<Option<Rest>>>,
 }
@@ -153,7 +154,6 @@ impl Queue {
             rest: Arc::new(Mutex::new(State::load(&dir).rest(unix_now()))),
             dir,
             question: Arc::new(Mutex::new(Arc::new(Mutex::new(Ahead::Unknown)))),
-            late: Arc::default(),
         }
     }
 
@@ -165,8 +165,14 @@ impl Queue {
         *held(&self.rest) = r;
     }
 
-    fn late(&self) -> MutexGuard<'_, String> {
-        held(&self.late)
+    /// 쉬는가 — 다른 창이 들었으면 상태 파일에 있다.
+    fn resting(&self) -> bool {
+        let theirs = || State::load(&self.dir).rest(unix_now());
+        let why = self.rest().or_else(theirs);
+        if why.is_some() {
+            self.set_rest(why);
+        }
+        why.is_some()
     }
 
     /// 잠금을 잡으면 하고, 남이 쥐고 있으면 `None`. 기다리지 않는다.
@@ -207,12 +213,29 @@ impl Queue {
         Ok(String::new())
     }
 
-    /// 옮겨 둔 것이 오래됐으면 지운다. 지우지 못한 것은 다음에 다시 본다.
+    /// 옮겨 둔 것과 따로 적다 만 것이 오래됐으면 지운다. 지우지 못한 것은 다음에 다시 본다.
     fn tidy(&self) {
-        let bad = self.dir.join(QUEUE_BAD);
-        if bad.symlink_metadata().is_ok_and(|m| outdated(&m)) {
-            let _ = fs::remove_file(&bad);
+        for p in self.files(|n| n == QUEUE_BAD || n.starts_with(ASIDE)) {
+            if p.symlink_metadata().is_ok_and(|m| outdated(&m)) {
+                let _ = fs::remove_file(&p);
+            }
         }
+    }
+
+    /// 이 폴더에서 이름이 맞는 것들 — 이름의 차례로.
+    fn files(&self, want: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+        let all = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        let mut found: Vec<PathBuf> = all
+            .filter(|e| e.file_name().to_str().is_some_and(&want))
+            .map(|e| e.path())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// 따로 적어 둔 것들 — 적은 차례로.
+    fn asides(&self) -> Vec<PathBuf> {
+        self.files(|n| n.starts_with(ASIDE) && n.ends_with(ASIDE_END))
     }
 
     /// 새 질문을 시작한다 — 앞 질문에서 난 것은 앞 질문의 시계로 간다.
@@ -227,7 +250,6 @@ impl Queue {
         let mut q = held(q);
         if let Ahead::Asking(waiting) = std::mem::replace(&mut *q, Ahead::Known(ahead)) {
             for e in &waiting {
-                // 적지 못한 것은 들고 있다가 다음에 적는다.
                 let _ = self.add(e, ahead);
             }
         }
@@ -253,7 +275,8 @@ impl Queue {
         Ok(())
     }
 
-    /// 때를 `ahead` 초 당겨 더한다 — 쉬는 동안에는 버린다. 지금 적지 못하면 들고 있다가 다음에 함께 적는다.
+    /// 때를 `ahead` 초 당겨 더한다 — 쉬는 동안에는 버린다. 지금 적지 못하면 기다리지 않고 따로 적어 두고, 다음에 함께 옮긴다. 들고만 있으면 막힌 채로
+    /// 프로그램이 끝날 때 잃는다.
     fn add(&self, e: &EvidenceEvent, ahead: i64) -> Result<(), String> {
         if self.rest().is_some() {
             return Ok(());
@@ -267,38 +290,67 @@ impl Queue {
             ..e.clone()
         };
         let line = serde_json::to_string(&e).map_err(|e| e.to_string())? + "\n";
-        {
-            let mut late = self.late();
-            late.push_str(&line);
-            if late.len() > LATE_MAX {
-                *late = newest(&late, LATE_MAX).to_owned();
+        let put = || self.absorb().and_then(|()| self.append(&line));
+        match self.once(put) {
+            Ok(Some(())) => Ok(()),
+            Ok(None) => self.aside(&line),
+            Err(why) => {
+                let _ = self.aside(&line);
+                Err(why)
             }
         }
-        self.once(|| self.settle()).map(drop)
     }
 
-    /// 들고 있던 것을 파일에 적는다 — 잠금을 쥐고 부른다. 그 사이 쉬기로 했으면(다른 창이 들었으면 상태 파일에 있다) 버린다: 쉬기 시작할 때 비운
-    /// 대기열에 뒤늦게 적으면 쉰 뒤에 올라간다.
-    fn settle(&self) -> Result<(), String> {
-        let mut late = self.late();
-        if late.is_empty() {
-            return Ok(());
-        }
-        let theirs = || State::load(&self.dir).rest(unix_now());
-        if let Some(why) = self.rest().or_else(theirs) {
-            self.set_rest(Some(why));
-            late.clear();
+    /// 대기열에 줄들을 덧붙인다 — 잠금을 쥐고 부른다. 그 사이 쉬기로 했으면 버린다: 쉬기 시작할 때 비운 대기열에 뒤늦게 적으면 쉰 뒤에 올라간다.
+    fn append(&self, lines: &str) -> Result<(), String> {
+        if self.resting() {
             return Ok(());
         }
         let p = self.dir.join(QUEUE);
         let len = look(&p)?.map_or(0, |m| m.len());
-        if len + late.len() as u64 > QUEUE_MAX {
+        if len + lines.len() as u64 > QUEUE_MAX {
             // 넘을 때마다 통째로 다시 쓰지 않게 조금 넉넉히 비운다.
             let text = self.text()?;
             replace(&self.dir, QUEUE, newest(&text, QUEUE_MAX as usize / 4 * 3))?;
         }
-        append_to(&p, &late, QUEUE_MAX)?;
-        late.clear();
+        append_to(&p, lines, QUEUE_MAX)
+    }
+
+    /// 한 줄을 새 파일에 따로 적는다 — 잠금이 없어도 된다. 다음에 적거나 올리는 창이 대기열로 옮긴다([`Queue::absorb`]).
+    fn aside(&self, line: &str) -> Result<(), String> {
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        if self.asides().len() >= ASIDE_MAX {
+            return Ok(());
+        }
+        let ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+        let (pid, nth) = (std::process::id(), MADE.fetch_add(1, Ordering::Relaxed));
+        let name = format!("{ASIDE}{ms}-{pid}-{nth:06}{ASIDE_END}");
+        let put = replace(&self.dir, &name, line);
+        // 적은 뒤에 본다. 다른 창은 쉰다고 적고 나서 비우므로, 비운 뒤에 적은 것이면 여기서 안다.
+        if self.resting() {
+            let _ = fs::remove_file(self.dir.join(&name));
+            return Ok(());
+        }
+        put
+    }
+
+    /// 따로 적어 둔 것을 대기열로 옮긴다 — 잠금을 쥐고 부른다. 지우기 전에 끝나면 둘 다에 남는다: 서버가 `id` 로 거른다.
+    fn absorb(&self) -> Result<(), String> {
+        let (mut lines, mut read) = (String::new(), Vec::new());
+        for p in self.asides() {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            // 지금 읽지 못한 것은 다음에 다시 본다.
+            if let Ok(Some(t)) = read_text(&self.dir, &name, QUEUE_MAX / 4, false) {
+                lines += &t;
+                read.push(p);
+            }
+        }
+        if !lines.is_empty() {
+            self.append(newest(&lines, QUEUE_MAX as usize / 4))?;
+        }
+        for p in read {
+            let _ = fs::remove_file(p);
+        }
         Ok(())
     }
 
@@ -306,7 +358,7 @@ impl Queue {
     pub(crate) fn peek(&self) -> (usize, State) {
         let waiting = self.read().ok().flatten();
         let waiting = waiting.map_or(0, |t| t.lines().count());
-        (waiting, State::load(&self.dir))
+        (waiting + self.asides().len(), State::load(&self.dir))
     }
 
     /// 앞의 `max` 개 — 줄과 이벤트. `there` 는 서버의 지금이다. 오래된 것과 깨진 줄, 시작한 때를 알 수 없는 줄은 여기서 버린다.
@@ -318,7 +370,7 @@ impl Queue {
             (at.unix_timestamp() >= there - KEEP && took <= SECONDS_MAX).then_some(e)
         };
         self.locked(|| {
-            self.settle()?;
+            self.absorb()?;
             let text = self.text()?;
             let good: Vec<(&str, EvidenceEvent)> =
                 text.lines().filter_map(|l| Some((l, ready(l)?))).collect();
@@ -332,18 +384,19 @@ impl Queue {
         .await
     }
 
-    /// 모두 버린다 — 읽을 수 없어 옮겨 둔 것도.
+    /// 모두 버린다 — 읽을 수 없어 옮겨 둔 것과 따로 적어 둔 것도.
     async fn clear(&self) -> Result<(), String> {
         self.locked(|| {
-            self.late().clear();
             replace(&self.dir, QUEUE, "")?;
-            let bad = self.dir.join(QUEUE_BAD);
-            match fs::remove_file(&bad) {
-                Err(e) if e.kind() != ErrorKind::NotFound => {
-                    Err(failed("지우지 못했습니다", &bad, &e))
+            for p in self.files(|n| n == QUEUE_BAD || n.starts_with(ASIDE)) {
+                match fs::remove_file(&p) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => {
+                        return Err(failed("지우지 못했습니다", &p, &e));
+                    }
+                    _ => {}
                 }
-                _ => Ok(()),
             }
+            Ok(())
         })
         .await
     }
@@ -357,25 +410,6 @@ impl Queue {
             replace(&self.dir, QUEUE, &left)
         })
         .await
-    }
-}
-
-/// 프로그램이 끝난다 — 들고 있던 것이 있을 때만 적어 보고, 막혀 있으면 조금 기다린다.
-impl Drop for Queue {
-    fn drop(&mut self) {
-        // 복사한 것이 남았으면 그쪽이 적는다.
-        if Arc::strong_count(&self.late) > 1 {
-            return;
-        }
-        for _ in 0..20 {
-            if self.late().is_empty() {
-                return;
-            }
-            if matches!(self.once(|| self.settle()), Ok(Some(()))) {
-                return;
-            }
-            std::thread::sleep(PAUSE);
-        }
     }
 }
 

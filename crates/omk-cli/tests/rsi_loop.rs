@@ -7,6 +7,7 @@ mod support;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::agent::{asks, says};
@@ -135,7 +136,14 @@ impl World {
 
 /// 보낼 것이 없거나 다 보냈다.
 fn emptied(d: &Path) -> bool {
-    std::fs::read_to_string(d.join("queue.jsonl")).is_ok_and(|t| t.is_empty())
+    asides(d) == 0 && std::fs::read_to_string(d.join("queue.jsonl")).is_ok_and(|t| t.is_empty())
+}
+
+/// 대기열이 막혀 있어 따로 적어 둔 수.
+fn asides(d: &Path) -> usize {
+    let all = std::fs::read_dir(d).into_iter().flatten().flatten();
+    all.filter(|e| e.file_name().to_string_lossy().starts_with("late-"))
+        .count()
 }
 
 fn failed_once(d: &Path) -> bool {
@@ -393,17 +401,26 @@ fn a_server_that_is_off_or_old_is_passed_over_quietly() {
     }
 }
 
+/// 이벤트들의 `id` — 차례는 보지 않는다.
+fn ids(all: &[Value]) -> Vec<String> {
+    let mut ids: Vec<String> = all.iter().map(|e| e["id"].to_string()).collect();
+    ids.sort();
+    ids
+}
+
 /// 여러 창이 한 대기열과 한 지침 파일을 함께 쓴다 — 잃는 이벤트도, 서버에 두 번 남는 이벤트도 없다. 파일 잠금은 OS 마다 다르다.
 #[test]
 fn windows_running_at_once_lose_and_repeat_nothing() {
     let w = World::new();
     for round in 1..=2 {
-        // 네 창이 모두 물은 뒤에 답한다 — 끝날 때 그 답을 기다리는 것은 1초까지다.
+        // 네 창이 모두 답을 들은 뒤에 모델이 답한다. 끝날 때 그 답을 기다리는 것은 1초까지고 그 뒤에는 버리므로, 물었는지만 보면 서버의 답이
+        // 늦을 때 버린 것을 잃은 것으로 센다 — 한 번은 그보다 늦춘다.
         let fake = w.fake.clone();
-        let asked: Wait = Arc::new(move || fake.asked() >= 4 * round);
+        let told: Wait = Arc::new(move || fake.told() >= 4 * round);
         w.fake.set(|s| {
-            s.wait = Some(asked);
+            s.wait = Some(told);
             s.model = (0..4).map(|_| says("답")).collect();
+            s.late = Duration::from_secs(if round == 1 { 2 } else { 0 });
         });
         let start = |_| w.pc.command(&["agent", "가"]).spawn().unwrap();
         let running: Vec<_> = (0..4).map(start).collect();
@@ -416,17 +433,35 @@ fn windows_running_at_once_lose_and_repeat_nothing() {
     }
     w.pass(LATER);
     w.ask(answer(), emptied);
-    let ids = |all: &[Value]| {
-        let mut ids: Vec<String> = all.iter().map(|e| e["id"].to_string()).collect();
-        ids.sort();
-        ids
-    };
     // 마지막 질문의 것은 아직 이 PC 에만 있다.
     let kept = recorded(&w.pc);
     let (_, sent) = kept.split_last().unwrap();
     assert_eq!(sent.len(), 8);
     w.server(|c| {
         assert_eq!(ids(&c.ledger), ids(sent));
+        assert_eq!(c.wrong, Vec::<String>::new());
+    });
+}
+
+/// 다른 창이 대기열을 쥔 동안에 끝난 질문의 것도 잃지 않는다 — 본작업은 기다리지 않고 끝나고, 다음 질문이 올린다.
+#[test]
+fn a_question_that_ends_while_the_queue_is_held_loses_nothing() {
+    let w = World::new();
+    w.ask(answer(), |_| true);
+    let dir = upload_dir(&w.pc.home).unwrap();
+    let held = std::fs::File::options()
+        .write(true)
+        .open(dir.join("queue.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let r = w.ask(failure(), |_| true);
+    assert!(!r.err.contains("주의"), "{}", r.err);
+    let kept = recorded(&w.pc);
+    assert_eq!((kept.len() > 2, asides(&dir)), (true, kept.len() - 1));
+    held.unlock().unwrap();
+    w.ask(answer(), emptied);
+    w.server(|c| {
+        assert_eq!(ids(&c.ledger), ids(&kept));
         assert_eq!(c.wrong, Vec::<String>::new());
     });
 }

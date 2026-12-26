@@ -83,7 +83,7 @@ impl Store {
 }
 
 /// 실패하면 처음 한 번만 알리고, 다음 이벤트부터 이어서 해 본다 — 읽는 쪽이 열고 있어 잠깐 막힌 것일 수 있다(Windows). `queue` 는 올릴 것을
-/// 모으는 곳이고, 적지 못한 것을 들고 있다가 다음에 적는다. 서버가 이 사용자의 신호를 모으지 않으면 이 PC 에도 쌓지 않는다.
+/// 모으는 곳이고, 적지 못한 것은 따로 두었다가 다음에 적는다. 서버가 이 사용자의 신호를 모으지 않으면 이 PC 에도 쌓지 않는다.
 fn sink(dir: PathBuf, queue: Option<Queue>) -> EvidenceSink {
     let mut store = Store {
         dir,

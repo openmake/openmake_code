@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::{
-    Ahead, BATCHES_MAX, BUSY, LIMITS, QUEUE, QUEUE_BAD, QUEUE_LOCK, QUEUE_MAX, Queue, Rest,
-    SEND_LOCK, STATE, State, Uploader, held,
+    ASIDE_MAX, Ahead, BATCHES_MAX, BUSY, LIMITS, QUEUE, QUEUE_BAD, QUEUE_LOCK, QUEUE_MAX, Queue,
+    Rest, SEND_LOCK, STATE, State, Uploader, held,
 };
 use crate::backoff::{DAY, HOUR, MINUTE};
 use crate::private_file::PAUSE;
@@ -666,7 +666,7 @@ fn only_what_the_server_agreed_to_take_is_written() {
     }
 }
 
-/// 대기열이 막혀 들고 있던 것은, 그 사이 쉬기로 했으면 적지 않는다 — 적으면 쉰 뒤에 올라간다. 다른 창이 들은 것도 적기 전에 안다.
+/// 대기열이 막혀 따로 적어 둔 것은, 그 사이 쉬기로 했으면 옮기지 않고 버린다 — 옮기면 쉰 뒤에 올라간다. 다른 창이 들은 것도 적기 전에 안다.
 #[test]
 fn what_was_held_back_is_dropped_once_the_rest_begins() {
     let (_t, q) = queue("held");
@@ -675,21 +675,34 @@ fn what_was_held_back_is_dropped_once_the_rest_begins() {
     put(&q, &event(NOW, 2));
     q.set_rest(Some(Rest::Refused));
     drop(busy);
-    q.once(|| q.settle()).unwrap().unwrap();
+    q.once(|| q.absorb()).unwrap().unwrap();
     q.set_rest(None);
-    q.once(|| q.settle()).unwrap().unwrap();
-    assert_eq!(numbers(&q), [1]);
+    q.once(|| q.absorb()).unwrap().unwrap();
+    assert_eq!((numbers(&q), q.asides().len()), (vec![1], 0));
+
+    // 쉬기 시작할 때 비우면 따로 적어 둔 것도 없다.
+    let busy = lock(q.dir.join(QUEUE_LOCK));
+    put(&q, &event(NOW, 2));
+    assert_eq!((q.peek().0, q.asides().len()), (2, 1));
+    drop(busy);
+    block(q.clear());
+    assert_eq!((q.peek().0, q.asides().len()), (0, 0));
+    put(&q, &event(NOW, 1));
 
     let theirs = State {
         rest: Some((Rest::NotCollecting, unix_now() + HOUR)),
         ..State::default()
     };
     theirs.save(&q.dir).unwrap();
-    put(&q, &event(NOW, 3));
-    assert_eq!(
-        (q.rest(), numbers(&q)),
-        (Some(Rest::NotCollecting), vec![1])
-    );
+    for blocked in [true, false] {
+        q.set_rest(None);
+        let _busy = blocked.then(|| lock(q.dir.join(QUEUE_LOCK)));
+        put(&q, &event(NOW, 3));
+        assert_eq!(
+            (q.rest(), numbers(&q), q.asides().len()),
+            (Some(Rest::NotCollecting), vec![1], 0)
+        );
+    }
 }
 
 /// 끝날 때 서버의 답이 오는 중이면 조금 기다리고, 오지 않으면 그냥 끝낸다. 들고 있는 것이 없으면 기다리지 않는다. 기다릴 일만 남으면 저절로 가는
@@ -871,7 +884,7 @@ fn a_released_lock_does_not_stay_with_a_child() {
     drop(child);
 }
 
-/// 대기열이 막혀 있어도 본작업은 기다리지 않는다. 들고 있던 것은 풀린 뒤에 차례대로 적힌다.
+/// 대기열이 막혀 있어도 본작업은 기다리지 않는다. 따로 적어 둔 것은 풀린 뒤에 차례대로 옮긴다.
 #[test]
 fn a_busy_queue_is_not_waited_for_and_nothing_is_lost() {
     let (_t, q) = queue("busy");
@@ -888,18 +901,48 @@ fn a_busy_queue_is_not_waited_for_and_nothing_is_lost() {
     put(&q, &event(NOW, 22));
     assert_eq!(numbers(&q), (1..=22).collect::<Vec<_>>());
 
-    // 더 올 것이 없으면 올릴 때, 그것도 없으면 끝날 때 적는다.
-    let hold = |n: usize| {
-        let _other = lock(q.dir.join(QUEUE_LOCK));
-        put(&q, &event(NOW, n));
-    };
-    hold(23);
-    assert_eq!(block(q.first(NOW, BATCH_MAX)).len(), 23);
-    hold(24);
-    assert_eq!(numbers(&q).len(), 23);
-    let look = Queue::new(q.dir.clone());
+    // 막힌 채로 끝나도 남는다 — 다음에 올리는 창이 옮긴다.
+    let next = Queue::new(q.dir.clone());
+    let other = lock(q.dir.join(QUEUE_LOCK));
+    put(&q, &event(NOW, 23));
     drop(q);
-    assert_eq!(numbers(&look).len(), 24);
+    assert_eq!((numbers(&next).len(), next.peek().0), (22, 23));
+    drop(other);
+    let sent = block(next.first(NOW, BATCH_MAX));
+    let last = sent.last().unwrap().1.id.as_deref();
+    assert_eq!((sent.len(), last), (23, Some("id-23")));
+    assert_eq!(next.asides().len(), 0);
+}
+
+/// 오래 막혀 있어도 따로 적는 것은 끝없이 늘지 않는다. 적다 만 것과 읽을 수 없는 것은 오래되면 지운다.
+#[test]
+fn what_is_kept_aside_has_a_limit() {
+    let (_t, q) = queue("late");
+    put(&q, &event(NOW, 0));
+    let other = lock(q.dir.join(QUEUE_LOCK));
+    for n in 1..=ASIDE_MAX + 5 {
+        put(&q, &event(NOW, n));
+    }
+    drop(other);
+    assert_eq!(q.asides().len(), ASIDE_MAX);
+    put(&q, &event(NOW, 999));
+    let kept = numbers(&q);
+    assert_eq!((kept.len(), kept.last()), (ASIDE_MAX + 2, Some(&999)));
+
+    let (new, old) = (
+        q.dir.join("late-1.jsonl"),
+        q.dir.join("late-0.jsonl.9-9.tmp"),
+    );
+    for p in [&new, &old] {
+        std::fs::write(p, [0xff]).unwrap();
+    }
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+    let f = std::fs::File::options().write(true).open(&old).unwrap();
+    f.set_modified(long_ago).unwrap();
+    q.once(|| q.absorb()).unwrap().unwrap();
+    q.tidy();
+    assert_eq!((new.exists(), old.exists()), (true, false));
+    assert_eq!(numbers(&q).len(), ASIDE_MAX + 2);
 }
 
 /// 파일을 바꾸지 못해도(Windows 에서 읽는 쪽이 열고 있을 때처럼) 모으기는 이어진다.
