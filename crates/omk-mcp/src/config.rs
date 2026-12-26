@@ -60,7 +60,7 @@ pub struct McpConfig {
     spilled: Spilled,
 }
 
-/// 틀린 서버의 설정에 적힌 비밀 — 띄우지 않아도 설정 파일에는 있다. 찍지 않는다.
+/// 설정 파일에 적힌 그대로의 비밀 — 틀린 서버의 것(띄우지 않아도 파일에는 있다)과 `{env:…}` 를 풀기 전의 것. 찍지 않는다.
 #[derive(Clone, Default)]
 struct Spilled(Vec<String>);
 
@@ -165,20 +165,35 @@ impl McpConfig {
                     "이름은 영문·숫자로 시작하는 영문·숫자·-·_ 32자 이하여야 합니다(__ 와 끝의 _ 는 안 됩니다)",
                 );
             }
-            let mut secrets = Vec::new();
-            spill("", &v, env, &mut secrets);
+            let mut spill = Spill {
+                json,
+                env,
+                out: Vec::new(),
+            };
+            let kept = v.clone();
+            let literal = literal_env(&v);
             match server(name.clone(), v, common, env) {
                 Ok((s, notes)) => {
                     config.servers.push(s);
                     config.notes.extend(notes);
+                    config
+                        .notes
+                        .extend(literal.map(|told| format!("{name}: {told}")));
+                    for key in ["environment", "headers"] {
+                        spill.unresolved(key, &kept[key]);
+                    }
                 }
                 Err(e) => {
                     let prefix = format!("서버 {name:?}: ");
-                    let why = e.0.strip_prefix(&prefix).unwrap_or(&e.0).to_owned();
+                    let mut why = e.0.strip_prefix(&prefix).unwrap_or(&e.0).to_owned();
+                    if let Some(told) = literal {
+                        why = format!("{why} ({told})");
+                    }
                     config.broken.push(Broken { name, why });
-                    config.spilled.0.extend(secrets);
+                    spill.all("", "", &kept);
                 }
             }
+            config.spilled.0.extend(spill.out);
         }
         Ok(config)
     }
@@ -197,7 +212,7 @@ impl McpConfig {
         &self.notes
     }
 
-    /// 모든 서버의 비밀을 가린다([`ServerConfig::redact`]) — 틀린 서버의 것도.
+    /// 모든 서버의 비밀을 가린다([`ServerConfig::redact`]) — 틀린 서버의 것과 `{env:…}` 를 풀기 전의 글도.
     pub fn redact(&self, text: &str) -> String {
         let good = self.servers.iter().flat_map(ServerConfig::secrets);
         hide(
@@ -269,16 +284,27 @@ fn hide(text: &str, mut values: Vec<&str>) -> String {
         .fold(text.to_owned(), |t, v| t.replace(v, REDACTED))
 }
 
-/// 이름이 비밀 같은 인자의 값.
+/// 이름이 비밀 같은 인자의 값과, `--header "Authorization: Bearer …"` 처럼 인자로 준 헤더의 값.
 fn argument_secrets<'a>(args: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
-    let (mut out, mut named) = (Vec::new(), false);
+    let (mut out, mut named, mut header) = (Vec::new(), false, false);
     for a in args {
+        let given = a.strip_prefix("--header=").or(header.then_some(a));
+        let given = given.or(a.strip_prefix("-H").filter(|v| !v.is_empty()));
+        if let Some((_, v)) = given
+            .and_then(|h| h.split_once(':'))
+            .filter(|(k, _)| secret_name(k))
+        {
+            let v = v.trim();
+            out.push(v);
+            out.extend(v.split_once(' ').map(|(_, token)| token));
+        }
         match a.split_once('=') {
             Some((k, v)) if secret_name(k) => out.push(v),
             _ if named => out.push(a),
             _ => {}
         }
         named = a.starts_with('-') && !a.contains('=') && secret_name(a);
+        header = matches!(a, "--header" | "-H");
     }
     out
 }
@@ -291,33 +317,178 @@ fn query_secrets(url: &Url) -> impl Iterator<Item = &str> {
         .map(|(_, v)| v)
 }
 
-/// 틀린 서버의 설정에서 비밀로 보이는 글을 모은다. 꼴이 틀렸을 수 있어(`environment` 를 `env` 로 적은 것 등) 자리를 가리지 않고 이름과 값으로 본다.
-fn spill(key: &str, v: &Value, env: &dyn Fn(&str) -> Option<String>, out: &mut Vec<String>) {
-    match v {
-        Value::Object(m) => m.iter().for_each(|(k, v)| spill(k, v, env, out)),
-        Value::Array(items) if key == "command" => {
-            let args = argument_secrets(items.iter().filter_map(Value::as_str));
-            out.extend(args.into_iter().map(str::to_owned));
+/// 서버의 설정에 **적힌 그대로의** 비밀을 모은다 — 셸 명령이 설정 파일을 읽으면 푼 값이 아니라 이 글이 나온다.
+struct Spill<'a> {
+    json: &'a str,
+    env: &'a dyn Fn(&str) -> Option<String>,
+    out: Vec<String>,
+}
+
+impl Spill<'_> {
+    /// 멀쩡한 서버 — 나머지는 [`ServerConfig::secrets`] 가 안다. 푼 값과 적힌 글이 다른 `{env:…}` 섞인 값만 모은다.
+    fn unresolved(&mut self, key: &str, v: &Value) {
+        match v {
+            Value::Object(m) => m.iter().for_each(|(k, v)| self.unresolved(k, v)),
+            Value::String(s) => self.written(key, s),
+            _ => {}
         }
-        Value::Array(items) => items.iter().for_each(|v| spill(key, v, env, out)),
-        Value::String(s) if key == "url" => match Url::parse(s) {
-            Ok(url) => {
-                out.extend(query_secrets(&url).map(str::to_owned));
-                out.extend(url.password().map(str::to_owned));
-                out.push(url.username().to_owned());
-            }
-            Err(_) => out.push(s.clone()),
-        },
-        Value::String(s) => {
-            let s = expand("", s, env).unwrap_or_else(|_| s.clone());
-            if secret_name(key) || !plain(&s) {
-                out.extend(s.split_once(' ').map(|(_, token)| token.to_owned()));
-                out.push(s);
-            }
-        }
-        _ => {}
     }
-    out.retain(|v| v.len() >= SECRET_MIN);
+
+    /// 틀린 서버 — 꼴이 틀렸을 수 있어(`environment` 를 `env` 로 적은 것 등) 자리를 가리지 않고 이름과 값으로 본다.
+    fn all(&mut self, parent: &str, key: &str, v: &Value) {
+        // 비밀이 아닌데 흔한 글이다 — 가리면 모델이 읽는 글이 망가진다. 환경 변수나 헤더의 이름이면 본다.
+        if matches!(key, "cwd" | "type") && !matches!(parent, "environment" | "env" | "headers") {
+            return;
+        }
+        match v {
+            Value::Object(m) => {
+                // `"auth": {"value": …}` 와 `{"name": "API_KEY", "value": …}` 의 이름은 `value` 가 아니다.
+                let named = m.get("name").and_then(Value::as_str);
+                let named = named.filter(|_| m.contains_key("value"));
+                let name = named.unwrap_or(key);
+                for (k, v) in m.iter().filter(|(k, _)| named.is_none() || *k != "name") {
+                    self.all(key, if k == "value" { name } else { k }, v);
+                }
+            }
+            Value::Array(items) if matches!(key, "command" | "args") => {
+                self.add(argument_secrets(items.iter().filter_map(Value::as_str)));
+            }
+            Value::Array(items) => items.iter().for_each(|v| self.all(parent, key, v)),
+            Value::String(s) => {
+                self.written(key, s);
+                if key == "url" {
+                    let parsed = Url::parse(s);
+                    // 계정 정보나 `#` 이 있는 주소는 통째로 — 나눠 둔 글과 다르게 찍히기도 한다.
+                    if parsed.as_ref().map_or(true, |u| {
+                        !u.username().is_empty() || u.password().is_some() || u.fragment().is_some()
+                    }) {
+                        self.add([s.as_str()]);
+                    }
+                    self.add(address_secrets(s));
+                    if let Ok(url) = parsed {
+                        self.add(query_secrets(&url).chain(url.password()));
+                    }
+                    return;
+                }
+                if matches!(key, "command" | "args") {
+                    self.add(argument_secrets(s.split_whitespace()));
+                }
+                let s = expand("", s, self.env).unwrap_or_else(|_| s.clone());
+                if secret_name(key) || !plain(&s) {
+                    self.add(s.split_once(' ').map(|(_, token)| token));
+                    self.add([s.as_str()]);
+                }
+            }
+            Value::Number(n) if secret_name(key) => {
+                self.add([n.to_string().as_str()]);
+                // 큰 수는 읽으면서 자릿수를 잃는다 — 파일에 적힌 글을 찾는다.
+                if let Some(n) = n.as_f64().filter(|_| !n.is_i64() && !n.is_u64()) {
+                    let digit = |c: char| c.is_ascii_digit() || ".eE+-".contains(c);
+                    let written = self.json.split(|c| !digit(c));
+                    self.add(written.filter(|t| t.parse() == Ok(n)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `{env:…}` 가 든 글의 풀기 전 꼴과 그 안의 비밀 조각. 변수 하나뿐이면(`Bearer {env:TOKEN}`) 비밀이 없는 글이다.
+    fn written(&mut self, key: &str, s: &str) {
+        let (literals, names) = split_env(s);
+        if names.is_empty() {
+            return;
+        }
+        // 이름 자리에 붙여 넣은 키.
+        self.add(
+            names
+                .into_iter()
+                .filter(|n| !valid_env(n) || looks_like_key(n)),
+        );
+        let token =
+            |s: &'_ str| -> String { s.split_once(' ').map_or(s, |(_, token)| token).to_owned() };
+        if token(&literals.concat()).is_empty() || !(secret_name(key) || !plain(s)) {
+            return;
+        }
+        self.add([s, token(s).as_str()]);
+        let mut parts = address_secrets(s);
+        if secret_name(key) && !s.contains("://") {
+            parts.push(s);
+        }
+        for part in parts {
+            self.add([part]);
+            for literal in split_env(part).0 {
+                self.add([token(literal).as_str()]);
+            }
+        }
+    }
+
+    fn add<'v>(&mut self, values: impl IntoIterator<Item = &'v str>) {
+        let long = values.into_iter().filter(|v| v.len() >= SECRET_MIN);
+        self.out.extend(long.map(str::to_owned));
+    }
+}
+
+/// 주소에 적힌 그대로의 계정 정보와, `?`·`#` 뒤의 비밀 — [`Url`] 은 글자를 바꿔 담아 파일의 글과 다를 수 있다.
+fn address_secrets(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let Some((_, rest)) = s.split_once("://") else {
+        return out;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if let Some((account, _)) = rest[..end].rsplit_once('@') {
+        out.push(account);
+        out.extend(account.split_once(':').map(|(_, password)| password));
+    }
+    if let Some((_, query)) = rest.split_once(['?', '#']) {
+        let pairs = query
+            .split(['&', '?', '#'])
+            .filter_map(|p| p.split_once('='));
+        out.extend(
+            pairs
+                .filter(|(k, v)| secret_name(k) || !plain(v))
+                .map(|(_, v)| v),
+        );
+    }
+    out
+}
+
+/// `{env:…}` 를 뺀 글 조각들과, 그 안의 이름들.
+fn split_env(s: &str) -> (Vec<&str>, Vec<&str>) {
+    let (mut literals, mut names, mut rest) = (Vec::new(), Vec::new(), s);
+    while let Some((before, name, after)) = rest.split_once("{env:").and_then(|(before, inner)| {
+        let (name, after) = inner.split_once('}')?;
+        Some((before, name, after))
+    }) {
+        literals.push(before);
+        names.push(name);
+        rest = after;
+    }
+    literals.push(rest);
+    (literals, names)
+}
+
+fn valid_env(name: &str) -> bool {
+    let first = name.bytes().next();
+    first.is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// 변수 이름의 글자만으로 된 키인가 — 알려진 머리말이 붙었거나, `_` 로 나눈 한 토막이 길고 숫자가 섞였다.
+pub fn looks_like_key(n: &str) -> bool {
+    const HEADS: [&str; 10] = [
+        "sk_",
+        "gsk_",
+        "hf_",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "glpat_",
+        "xai_",
+        "nvapi_",
+        "r8_",
+    ];
+    let long_mixed = |part: &str| part.len() >= 16 && part.bytes().any(|b| b.is_ascii_digit());
+    (n.len() >= 20 && HEADS.iter().any(|h| n.starts_with(h))) || n.split('_').any(long_mixed)
 }
 
 /// 경로나 낱말 하나(`/Users/…`, `C:\\…`, `production`) — 가리면 결과의 멀쩡한 글까지 망가진다.
@@ -452,6 +623,23 @@ fn server(
     ))
 }
 
+/// `{env:…}` 를 풀지 않는 자리에 적었으면 알릴 글.
+fn literal_env(v: &Value) -> Option<String> {
+    let has = |v: &Value| match v {
+        Value::String(s) => s.contains("{env:"),
+        Value::Array(items) => {
+            let mut texts = items.iter().filter_map(Value::as_str);
+            texts.any(|s| s.contains("{env:"))
+        }
+        _ => false,
+    };
+    let keys = ["command", "url", "cwd", "allow_paths"];
+    let key = keys.into_iter().find(|k| has(&v[*k]))?;
+    Some(format!(
+        "{key} 의 {{env:…}} 는 풀지 않습니다 — environment·headers 의 값에서만 풉니다"
+    ))
+}
+
 /// `{startup, catalog, execution}` — 양의 정수(ms)만.
 fn timeouts(at: &str, v: Value) -> Result<Timeouts, ConfigError> {
     let Value::Object(m) = v else {
@@ -501,12 +689,14 @@ fn expand(
             return Ok(out);
         };
         let name = &inner[..close];
-        let valid = name
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !valid {
+        // 이름을 적지 않는다 — 여기에 키를 붙여 넣는 일이 있다.
+        if looks_like_key(name) {
+            return err(
+                at,
+                "{env:…} 에는 환경 변수의 이름을 적습니다 — 키는 환경 변수에 두고 그 이름을 적으세요",
+            );
+        }
+        if !valid_env(name) {
             return err(at, "환경 변수 이름이 올바르지 않습니다");
         }
         let upper = name.to_ascii_uppercase();
@@ -1075,5 +1265,122 @@ mod tests {
         let kept = "/work/dir local remote https://example.com/mcp";
         assert_eq!(c.redact(kept), kept);
         assert!(!format!("{c:?}").contains("s3cret"), "{c:?}");
+    }
+
+    /// 검토가 찾은 것들 — 틀린 서버의 설정 파일이 그대로 찍혀도 가린다.
+    #[test]
+    fn a_broken_server_hides_what_the_file_says() {
+        let big = "55554444333322221111000099998888";
+        let json = format!(
+            r#"{{"mcp":{{"servers":{{
+              "a":{{"type":"remote","url":"https://user:p;a|s^s3cret==@example.com/mcp"}},
+              "b":{{"type":"remote","url":"https://example.com/mcp#access_token=frag-s3cret"}},
+              "c":{{"type":"local","command":["x"],"environment":{{"ACCESS_TOKEN":9876543210,"MY_KEY":{big},"PORT":80808080}}}},
+              "d":{{"type":"local","command":["x"],"nope":1,"cwd":"src/app",
+                   "environment":{{"DB":"postgres://u:mixed-s3cret@{{env:HOST}}/db"}}}},
+              "e":{{"type":"local","command":["x"],"args":["--api-key","onlyletters","--verbose"],
+                   "auth":{{"type":"api-key","value":"moreletters"}}}},
+              "f":{{"type":"local","command":["x"],"env":[{{"name":"API_KEY","value":"listletters"}}]}},
+              "h":{{"type":"remote","url":"https://example.com/mcp#bare-s3cret"}},
+              "g":{{"type":"local","command":["x"],"environment":{{"A":"{{env:sk_live_0123456789abcdef}}","B":"{{env:sk-dash-0123}}"}}}}}}}}}}"#
+        );
+        let c = McpConfig::parse_with(&json, &env_of(&[("HOST", "db.example.com")])).unwrap();
+        assert_eq!(c.broken().len(), 8);
+        let shown = c.redact(&json);
+        for secret in [
+            "s^s3cret",
+            "frag-s3cret",
+            "bare-s3cret",
+            "9876543210",
+            big,
+            "mixed-s3cret",
+            "onlyletters",
+            "moreletters",
+            "listletters",
+            "sk_live_",
+            "sk-dash",
+        ] {
+            assert!(!shown.contains(secret), "{secret}: {shown}");
+        }
+        // 조각만 찍혀도 — 비밀번호, 푼 값.
+        for text in [
+            "p;a|s^s3cret==",
+            "mixed-s3cret",
+            "postgres://u:mixed-s3cret@db.example.com/db",
+        ] {
+            assert_eq!(c.redact(text), REDACTED, "{text}");
+        }
+        let kept = "src/app API_KEY api-key --verbose local 80808080 https://example.com/mcp";
+        assert_eq!(c.redact(kept), kept);
+        assert!(!format!("{c:?}").contains("s3cret") && !format!("{c:?}").contains("sk_live"));
+    }
+
+    /// `{env:}` 를 섞어 적은 멀쩡한 서버 — 파일에는 풀기 전의 글이 있다.
+    #[test]
+    fn values_mixed_with_env_are_hidden_as_written() {
+        let json = r#"{"mcp":{"servers":{
+          "db":{"type":"local","command":["x"],"environment":{
+            "DATABASE_URL":"postgres://u:pass-s3cret@{env:DB_HOST}/db","MODE":"{env:DB_HOST}",
+            "BASE":"https://api.example.com/{env:DB_HOST}"}},
+          "web":{"type":"remote","url":"https://example.com/mcp","headers":{
+            "Authorization":"Bearer head-s3cret-{env:DB_HOST}","X-Key":"Bearer {env:DB_HOST}"}}}}}"#;
+        let env = env_of(&[("DB_HOST", "db.example.com")]);
+        let c = McpConfig::parse_with(json, &env).unwrap();
+        assert!(c.broken().is_empty(), "{:?}", c.broken());
+        let shown = c.redact(json);
+        assert!(!shown.contains("s3cret"), "{shown}");
+        for text in [
+            "pass-s3cret",
+            "head-s3cret-",
+            "head-s3cret-{env:DB_HOST}",
+            "Bearer head-s3cret-db.example.com",
+        ] {
+            assert_eq!(c.redact(text), REDACTED, "{text}");
+        }
+        // 비밀이 없는 글은 그대로다.
+        let kept = "Bearer {env:DB_HOST} https://api.example.com/ postgres://";
+        assert_eq!(c.redact(kept), kept);
+        assert!(!format!("{c:?}").contains("s3cret"), "{c:?}");
+    }
+
+    #[test]
+    fn headers_given_as_arguments_are_hidden() {
+        for args in [
+            r#""--header","Authorization: Bearer arg-s3cret==""#,
+            r#""-H","Authorization:Bearer arg-s3cret==""#,
+            r#""--header=Authorization: Bearer arg-s3cret==""#,
+            r#""-HAuthorization: Bearer arg-s3cret==""#,
+        ] {
+            let c = one(&format!(
+                r#"{{"type":"local","command":["x",{args},"--header","Accept: text/plain"]}}"#
+            ))
+            .unwrap();
+            let s = &c.servers()[0];
+            assert_eq!(s.redact("arg-s3cret=="), REDACTED, "{args}");
+            assert_eq!(
+                s.redact("Bearer arg-s3cret== text/plain"),
+                "[REDACTED] text/plain"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_in_the_place_of_a_name_and_an_env_that_is_not_read() {
+        let c = one(
+            r#"{"type":"local","command":["x"],"environment":{"A":"{env:sk_live_0123456789abcdef}"}}"#,
+        )
+        .unwrap();
+        let why = &c.broken()[0].why;
+        assert!(
+            why.contains("이름을 적습니다") && !why.contains("sk_live"),
+            "{why}"
+        );
+
+        let c = one(r#"{"type":"local","command":["x","{env:DIR}"]}"#).unwrap();
+        assert_eq!(c.servers()[0].name(), "s");
+        assert!(c.notes()[0].starts_with("s: command 의 {env:…} 는 풀지 않습니다"));
+        let c = one(r#"{"type":"remote","url":"https://{env:HOST}/mcp"}"#).unwrap();
+        let why = &c.broken()[0].why;
+        assert!(why.contains("url 의 {env:…} 는 풀지 않습니다"), "{why}");
     }
 }
