@@ -51,11 +51,27 @@ impl Source {
         }
     }
 
-    fn allow(&self, base: &Path, folder: &str, s: &UntrustedServer) -> Result<(), String> {
+    fn refused(&self, t: &Trust, folder: &str, s: &UntrustedServer) -> bool {
         let digest = trust::digest(s.raw());
-        trust::update(base, |t| match self {
-            Source::Project => t.allow_mcp(folder, s.name(), &digest),
-            Source::Bundle(name) => t.allow_bundle_mcp(name, s.name(), &digest),
+        match self {
+            Source::Project => t.mcp_refused(folder, s.name(), &digest),
+            Source::Bundle(name) => t.bundle_mcp_refused(name, s.name(), &digest),
+        }
+    }
+
+    fn answer(
+        &self,
+        base: &Path,
+        folder: &str,
+        s: &UntrustedServer,
+        yes: bool,
+    ) -> Result<(), String> {
+        let digest = trust::digest(s.raw());
+        trust::update(base, |t| match (self, yes) {
+            (Source::Project, true) => t.allow_mcp(folder, s.name(), &digest),
+            (Source::Project, false) => t.refuse_mcp(folder, s.name(), &digest),
+            (Source::Bundle(name), true) => t.allow_bundle_mcp(name, s.name(), &digest),
+            (Source::Bundle(name), false) => t.refuse_bundle_mcp(name, s.name(), &digest),
         })
     }
 }
@@ -208,17 +224,21 @@ pub(crate) async fn allowed(
                 Use::Unconfined => notices.push(not_used(
                     "받은 로컬 서버는 가둬서만 띄우는데 이 PC 에서는 가두지 못합니다",
                 )),
+                Use::Ask | Use::NoTerminal if source.refused(&known, folder, s) => {
+                    notices.push(not_used(
+                        "쓰지 않기로 했습니다(바꾸려면 ~/.openmake/trust.json 의 refused 에서 지우세요)",
+                    ));
+                }
                 Use::NoTerminal => {
                     notices.push(not_used("대화형에서 허락할 수 있습니다"));
                 }
                 Use::Ask => match described(Window::new(), source, s, folder) {
                     None => notices.push(not_used(TOO_LONG)),
                     Some(what) => {
-                        if !crate::front::early(tty, &what, "사용").await {
-                            continue;
-                        }
-                        match source.allow(base, folder, s) {
-                            Ok(()) => names.push(s.name()),
+                        let yes = crate::front::early(tty, &what, "사용").await;
+                        match source.answer(base, folder, s, yes) {
+                            Ok(()) if yes => names.push(s.name()),
+                            Ok(()) => {}
                             Err(why) => notices.push(not_used(&format!(
                                 "답을 적지 못했습니다(trust.json: {why})"
                             ))),

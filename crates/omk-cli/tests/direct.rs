@@ -1447,10 +1447,41 @@ fn project_extensions_need_a_yes() {
         body.contains("MARK-ship") && body.contains("MARK-test"),
         "{body}"
     );
-    // 본문만 바뀌면 묻지 않는다.
+    // 본문만 바뀌면 묻지 않고 한 번 알린다.
+    let changed = "확장의 글이 지난번과 달라졌습니다";
+    let (said, _) = ask(None, &[]);
+    assert!(!said.contains(changed), "{said}");
     skill(&pc, "ship", "바뀐 글");
-    let (_, body) = ask(None, &[]);
+    let (said, body) = ask(None, &[]);
+    assert!(said.contains(changed), "{said}");
     assert!(body.contains("MARK-ship"), "{body}");
+    assert!(!ask(None, &[]).0.contains(changed));
+
+    // 자동 승인이면 가둘 수 있어도 허락한 글을 쓰지 않는다.
+    let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+    let link = json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768});
+    providers(
+        &pc,
+        &json!({"default": "l", "providers": {"l": link}}).to_string(),
+    );
+    let mut c = pc.command(&["agent", "질문"]);
+    c.env("OMK_BRIDGE_AUTO_APPROVE", "1")
+        .stdin(std::process::Stdio::null());
+    let r = c.output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(
+        err.contains("자동 승인이 켜져 있어 이 폴더의 확장을 쓰지 않습니다"),
+        "{err}"
+    );
+    let body = server.join().unwrap().pop().unwrap();
+    assert!(!body.contains("MARK-"), "{body}");
+
+    // 파일 변경을 묻지 않는 실행이면 창도 그렇게 말한다.
+    skill(&pc, "third", "셋째");
+    let mut t = pc.terminal(&["agent", "질문", "--auto-edit"]);
+    t.until("파일 변경은 묻지 않고 합니다");
+    t.answer("[y/N]: ", "n");
+    t.end();
 }
 
 /// 전체 화면의 자동완성에 사용자의 명령과 허락한 폴더의 명령이 차례로 보이고, 고르면 그 명령이 간다.
@@ -1574,6 +1605,12 @@ fn a_bundle_is_added_after_a_look_and_dropped_when_changed() {
         (r.err, server.join().unwrap().pop().unwrap())
     };
     assert!(ask().1.contains("MARK-ship"));
+    let mut c = pc.command(&["agent", "질문"]);
+    c.env("OMK_BRIDGE_AUTO_APPROVE", "1")
+        .stdin(std::process::Stdio::null());
+    let r = c.output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(err.contains("꾸러미의 글을 쓰지 않습니다: tools"), "{err}");
     std::fs::write(&kept, text.replace("글", "바뀐 글")).unwrap();
     let (said, body) = ask();
     assert!(
@@ -1663,11 +1700,20 @@ done
     assert_eq!(t.end().code, Some(0));
     server.join().unwrap();
     assert_eq!(starts(), 0);
+    // "아니오" 는 항목이 그대로인 동안 다시 묻지 않는다.
+    let server = connect(false);
+    let mut t = pc.terminal(&["agent", "질문"]);
+    t.until("쓰지 않기로 했습니다");
+    let r = t.end();
+    assert!(r.code == Some(0) && !r.out.contains("[y/N]"), "{}", r.out);
+    server.join().unwrap();
+    write("  ");
 
     let server = connect(true);
     let mut t = pc.terminal(&["agent", "--no-tui"]);
     t.until("WHERE_TOKEN={env:HOME}");
     t.answer("[y/N]: ", "y");
+    t.until("받은 서버의 격리는 풀 수 없습니다");
     t.until("MCP docs: 도구 1개 · 격리");
     t.answer("\n> ", "질문");
     t.answer("n=거부: ", "y");

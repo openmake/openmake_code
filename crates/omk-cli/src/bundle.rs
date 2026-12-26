@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use omk_bridge_host::visible;
 use serde_json::Value;
@@ -19,6 +20,13 @@ const DEPTH_MAX: usize = 16;
 const DESCRIPTION_SHOWN: usize = 200;
 /// 꾸러미에서 읽는 것 — 나머지는 복사하지 않고 알린다.
 const TOP: [&str; 5] = ["bundle.json", "skills", "commands", "agents", "mcp.json"];
+
+/// 묻는 동안 복사해 두는 자리의 앞부분.
+const INCOMING: &str = ".incoming-";
+const LEFT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+const SKIPPED_SHOWN: usize = 5;
+/// 더할 때는 어떻게 쓸지 모른다.
+const ASKS: &str = "명령 실행은 그대로 묻습니다. 파일 변경도 --auto-edit 이 아니면 묻습니다.";
 
 /// 꾸러미를 두는 자리.
 pub(crate) fn store(home: &str, local_app_data: Option<&str>) -> PathBuf {
@@ -73,6 +81,8 @@ fn manifest(text: &str) -> Result<Manifest, String> {
 #[derive(Default)]
 struct Copy {
     files: usize,
+    /// 폴더와 복사하지 않은 것까지 — 빈 폴더만 많은 것도 끝없이 훑지 않는다.
+    entries: usize,
     bytes: u64,
     /// 최상위의 모르는 것 — 복사하지 않았다.
     skipped: Vec<String>,
@@ -87,6 +97,10 @@ impl Copy {
         new_folder(to).map_err(|_| "복사할 자리를 만들지 못했습니다".to_owned())?;
         for entry in std::fs::read_dir(from).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
+            self.entries += 1;
+            if self.entries > trust::TREE_ENTRIES_MAX {
+                return Err(format!("파일이 너무 많습니다(상한 {FILES_MAX}개)"));
+            }
             let name = entry.file_name();
             let name = name.to_str().ok_or("파일 이름이 UTF-8이 아닙니다")?;
             if depth == 0 && !TOP.contains(&name) {
@@ -165,8 +179,8 @@ pub(crate) async fn add(ctx: &Context, tty: &Tty, from: &str) -> Result<u8, Stop
     let name = read_manifest(from)?.name;
     let place = store(&ctx.home, std::env::var("LOCALAPPDATA").ok().as_deref());
     std::fs::create_dir_all(&place).map_err(|_| "꾸러미 자리를 만들지 못했습니다".to_owned())?;
-    let incoming = place.join(format!(".incoming-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&incoming);
+    clean(&place, &name);
+    let incoming = place.join(format!("{INCOMING}{name}-{}", std::process::id()));
     let added = offer(ctx, tty, from, &place, &incoming, &name).await;
     let _ = std::fs::remove_dir_all(&incoming);
     match added? {
@@ -174,6 +188,24 @@ pub(crate) async fn add(ctx: &Context, tty: &Tty, from: &str) -> Result<u8, Stop
         false => out::say("더하지 않았습니다"),
     }
     Ok(0)
+}
+
+/// 묻는 동안 끊겨 남은 복사본을 지운다 — 같은 이름의 것과 하루가 지난 것. 다른 창이 막 묻고 있는 것은 두어야 한다.
+fn clean(place: &Path, name: &str) {
+    for entry in std::fs::read_dir(place).into_iter().flatten().flatten() {
+        let found = entry.file_name();
+        let Some(rest) = found.to_str().and_then(|f| f.strip_prefix(INCOMING)) else {
+            continue;
+        };
+        let same = rest.rsplit_once('-').is_some_and(|(n, _)| n == name);
+        let made = entry.metadata().and_then(|m| m.modified()).ok();
+        let old = made
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d >= LEFT_FOR);
+        if same || old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// 복사하고, 복사한 것을 보이고, 허락하면 자리에 넣는다. 더했으면 참.
@@ -187,8 +219,14 @@ async fn offer(
 ) -> Result<bool, String> {
     let mut copy = Copy::default();
     copy.folder(from, incoming, 0)?;
-    for skipped in &copy.skipped {
-        out::err(&format!("복사하지 않았습니다: {}", visible::line(skipped)));
+    for skipped in copy.skipped.iter().take(SKIPPED_SHOWN) {
+        out::err(&format!(
+            "복사하지 않았습니다: {}",
+            visible::line(&short(skipped))
+        ));
+    }
+    if let more @ 1.. = copy.skipped.len().saturating_sub(SKIPPED_SHOWN) {
+        out::err(&format!("복사하지 않은 것이 {more}개 더 있습니다"));
     }
     let now = read_manifest(incoming)?;
     if now.name != name {
@@ -203,7 +241,7 @@ async fn offer(
     ));
     w.given(&now.version);
     w.given(&short(&now.description));
-    received::describe(&mut w, &found, received::ASKS);
+    received::describe(&mut w, &found, ASKS);
     if let servers @ 1.. = mcp_servers(incoming)? {
         w.say(&format!(
             "MCP 서버 {servers}개는 대화를 시작할 때 서버마다 따로 묻습니다"
@@ -230,7 +268,7 @@ async fn offer(
     let trusted = BundleTrust {
         version: now.version,
         digest,
-        mcp: Default::default(),
+        ..BundleTrust::default()
     };
     let placed = std::fs::rename(incoming, &target)
         .map_err(|_| "꾸러미를 넣지 못했습니다".to_owned())
@@ -275,6 +313,37 @@ mod tests {
         std::fs::create_dir_all(d.join("from/skills/a")).unwrap();
         std::fs::write(d.join("from/bundle.json"), "{}").unwrap();
         Tmp(d)
+    }
+
+    #[test]
+    fn copies_left_behind_are_removed() {
+        let t = tmp("left");
+        for name in [
+            ".incoming-kit-1",
+            ".incoming-other-2",
+            ".incoming-kit-old-3",
+            "kit",
+        ] {
+            std::fs::create_dir_all(t.0.join(name)).unwrap();
+        }
+        clean(&t.0, "kit");
+        let left = |name: &str| t.0.join(name).exists();
+        assert!(!left(".incoming-kit-1"));
+        // 다른 창이 묻고 있을 수 있는 것과 더해 둔 것은 둔다.
+        assert!(left(".incoming-other-2") && left(".incoming-kit-old-3") && left("kit"));
+    }
+
+    #[test]
+    fn empty_folders_are_counted_too() {
+        let t = tmp("many");
+        let from = t.0.join("from/skills");
+        std::fs::create_dir_all(&from).unwrap();
+        for i in 0..trust::TREE_ENTRIES_MAX {
+            std::fs::create_dir(from.join(i.to_string())).unwrap();
+        }
+        let mut copy = Copy::default();
+        let why = copy.folder(&t.0.join("from"), &t.0.join("to"), 0);
+        assert!(why.unwrap_err().contains("너무 많습니다"));
     }
 
     #[test]

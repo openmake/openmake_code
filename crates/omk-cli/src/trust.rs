@@ -15,7 +15,7 @@ pub(crate) const FILE: &str = "trust.json";
 const FILE_MAX: u64 = 1 << 20;
 const TREE_FILES_MAX: usize = 2_000;
 /// 폴더까지 센 항목의 상한 — 빈 폴더만 많은 것도 끝없이 훑지 않는다.
-const TREE_ENTRIES_MAX: usize = 2 * TREE_FILES_MAX;
+pub(crate) const TREE_ENTRIES_MAX: usize = 2 * TREE_FILES_MAX;
 const TREE_BYTES_MAX: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +30,11 @@ pub(crate) struct FolderTrust {
     pub(crate) text: Option<Text>,
     pub(crate) perms: Option<String>,
     pub(crate) decided: String,
+    /// 허락한 글의 본문 — 바뀌면 알리기만 한다.
+    pub(crate) body: Option<String>,
     pub(crate) mcp: BTreeMap<String, String>,
+    /// 쓰지 않기로 한 서버 — 항목이 그대로인 동안 다시 묻지 않는다.
+    pub(crate) refused: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,6 +42,7 @@ pub(crate) struct BundleTrust {
     pub(crate) version: String,
     pub(crate) digest: String,
     pub(crate) mcp: BTreeMap<String, String>,
+    pub(crate) refused: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -117,6 +122,37 @@ impl Trust {
         folder.decided = now.to_owned();
     }
 
+    pub(crate) fn body(&self, path: &str) -> Option<&str> {
+        self.folder(path)?.body.as_deref()
+    }
+
+    pub(crate) fn set_body(&mut self, path: &str, body: &str) {
+        self.folder_mut(path).body = Some(body.to_owned());
+    }
+
+    pub(crate) fn mcp_refused(&self, path: &str, server: &str, digest: &str) -> bool {
+        let found = self.folder(path).and_then(|f| f.refused.get(server));
+        found.is_some_and(|d| d == digest)
+    }
+
+    pub(crate) fn refuse_mcp(&mut self, path: &str, server: &str, digest: &str) {
+        let folder = self.folder_mut(path);
+        folder.mcp.remove(server);
+        folder.refused.insert(server.to_owned(), digest.to_owned());
+    }
+
+    pub(crate) fn bundle_mcp_refused(&self, name: &str, server: &str, digest: &str) -> bool {
+        let found = self.bundles.get(name).and_then(|b| b.refused.get(server));
+        found.is_some_and(|d| d == digest)
+    }
+
+    pub(crate) fn refuse_bundle_mcp(&mut self, name: &str, server: &str, digest: &str) {
+        if let Some(b) = self.bundles.get_mut(name) {
+            b.mcp.remove(server);
+            b.refused.insert(server.to_owned(), digest.to_owned());
+        }
+    }
+
     pub(crate) fn mcp_allowed(&self, path: &str, server: &str, digest: &str) -> bool {
         !digest.is_empty()
             && self
@@ -127,6 +163,7 @@ impl Trust {
 
     pub(crate) fn allow_mcp(&mut self, path: &str, server: &str, digest: &str) {
         let folder = self.folder_mut(path);
+        folder.refused.remove(server);
         folder.mcp.insert(server.to_owned(), digest.to_owned());
     }
 
@@ -146,6 +183,7 @@ impl Trust {
     /// 적히지 않은 꾸러미의 서버는 적지 않는다.
     pub(crate) fn allow_bundle_mcp(&mut self, name: &str, server: &str, digest: &str) {
         if let Some(b) = self.bundles.get_mut(name) {
+            b.refused.remove(server);
             b.mcp.insert(server.to_owned(), digest.to_owned());
         }
     }
@@ -277,10 +315,12 @@ fn text_of(v: &Value, key: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn mcp_of(v: &Value) -> Result<BTreeMap<String, String>, String> {
+fn mcp_of(v: &Value, key: &str) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
-    if let Some(mcp) = v.get("mcp") {
-        let mcp = mcp.as_object().ok_or("mcp가 객체가 아닙니다")?;
+    if let Some(mcp) = v.get(key) {
+        let mcp = mcp
+            .as_object()
+            .ok_or_else(|| format!("{key}가 객체가 아닙니다"))?;
         for (name, digest) in mcp {
             out.insert(
                 name.clone(),
@@ -294,7 +334,10 @@ fn mcp_of(v: &Value) -> Result<BTreeMap<String, String>, String> {
 fn parse_folder(v: &Value) -> Result<FolderTrust, String> {
     let obj = v.as_object().ok_or("폴더 항목이 객체가 아닙니다")?;
     for key in obj.keys() {
-        if !matches!(key.as_str(), "path" | "text" | "perms" | "decided" | "mcp") {
+        if !matches!(
+            key.as_str(),
+            "path" | "text" | "perms" | "decided" | "body" | "mcp" | "refused"
+        ) {
             return Err(format!("모르는 키입니다: {key}"));
         }
     }
@@ -308,21 +351,24 @@ fn parse_folder(v: &Value) -> Result<FolderTrust, String> {
         },
         perms: text_of(v, "perms")?,
         decided: text_of(v, "decided")?.unwrap_or_default(),
-        mcp: mcp_of(v)?,
+        body: text_of(v, "body")?,
+        mcp: mcp_of(v, "mcp")?,
+        refused: mcp_of(v, "refused")?,
     })
 }
 
 fn parse_bundle(v: &Value) -> Result<BundleTrust, String> {
     let obj = v.as_object().ok_or("꾸러미 항목이 객체가 아닙니다")?;
     for key in obj.keys() {
-        if !matches!(key.as_str(), "version" | "digest" | "mcp") {
+        if !matches!(key.as_str(), "version" | "digest" | "mcp" | "refused") {
             return Err(format!("모르는 키입니다: {key}"));
         }
     }
     Ok(BundleTrust {
         version: text_of(v, "version")?.unwrap_or_default(),
         digest: text_of(v, "digest")?.unwrap_or_default(),
-        mcp: mcp_of(v)?,
+        mcp: mcp_of(v, "mcp")?,
+        refused: mcp_of(v, "refused")?,
     })
 }
 
@@ -338,7 +384,9 @@ fn serialize(trust: &Trust) -> String {
                     "text": f.text.map(|t| match t { Text::Allow => "allow", Text::Deny => "deny" }),
                     "perms": f.perms,
                     "decided": f.decided,
+                    "body": f.body,
                     "mcp": f.mcp,
+                    "refused": f.refused,
                 }),
             )
         })
@@ -349,7 +397,7 @@ fn serialize(trust: &Trust) -> String {
         .map(|(name, b)| {
             (
                 name.clone(),
-                json!({"version": b.version, "digest": b.digest, "mcp": b.mcp}),
+                json!({"version": b.version, "digest": b.digest, "mcp": b.mcp, "refused": b.refused}),
             )
         })
         .collect();

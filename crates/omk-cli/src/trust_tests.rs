@@ -54,6 +54,7 @@ fn each_update_keeps_what_others_wrote() {
             version: "1.2.0".into(),
             digest: "d".into(),
             mcp: BTreeMap::from([("docs".to_owned(), "m".to_owned())]),
+            ..BundleTrust::default()
         };
         trust.set_bundle("kit", b);
     })
@@ -62,6 +63,20 @@ fn each_update_keeps_what_others_wrote() {
     assert_eq!(trust.text("/a", "p"), Some(Text::Allow));
     assert_eq!(trust.text("/b", "p"), Some(Text::Deny));
     assert_eq!(trust.bundle("kit").unwrap().mcp["docs"], "m");
+    // "아니오" 는 그 항목 그대로인 동안만이고, 앞의 허락을 지운다.
+    update(&t.0, |t| {
+        t.set_body("/a", "b1");
+        t.allow_mcp("/a", "s", "d1");
+        t.refuse_mcp("/a", "s", "d2");
+        t.refuse_bundle_mcp("kit", "docs", "m2");
+    })
+    .unwrap();
+    let trust = load(&t.0).unwrap();
+    assert_eq!(trust.body("/a"), Some("b1"));
+    assert!(trust.mcp_refused("/a", "s", "d2") && !trust.mcp_refused("/a", "s", "d3"));
+    assert!(!trust.mcp_allowed("/a", "s", "d1") && !trust.mcp_refused("/b", "s", "d2"));
+    assert!(trust.bundle_mcp_refused("kit", "docs", "m2"));
+    assert!(!trust.bundle_mcp_allowed("kit", "docs", "m"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

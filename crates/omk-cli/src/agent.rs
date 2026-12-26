@@ -404,21 +404,19 @@ impl<'a> Desk<'a> {
         };
         let skills_on = extra_tools(settings.tools, link.is_direct()).skill;
         let auto = std::env::var("OMK_BRIDGE_AUTO_APPROVE").ok();
-        let confined = omk_bridge_core::sandbox::sandbox_enabled(
-            omk_bridge_host::host::platform(),
-            std::env::var("OMK_BRIDGE_SANDBOX").ok().as_deref(),
-        );
+        let auto = auto_approve_from_env(auto.as_deref());
+        let auto_edit = args.auto_edit.unwrap_or(settings.auto_edit);
         let (project, told) = received::allowed_project(
             &ctx.dir,
             &ctx.home,
             &folder,
             skills_on,
-            !confined && auto_approve_from_env(auto.as_deref()),
+            (auto, auto_edit),
             tty,
         )
         .await;
         let (mut bundles, bundles_told) =
-            received::allowed_bundles(&ctx.dir, &ctx.home, &folder, skills_on);
+            received::allowed_bundles(&ctx.dir, &ctx.home, &folder, skills_on, auto);
         let bundle_mcp = bundles.iter_mut().filter_map(|b| b.mcp.take()).collect();
         let received = bundles.into_iter().chain(project).collect();
         let mut gathered = extensions::gather(&ctx.home, &folder, skills_on, received);
@@ -719,7 +717,7 @@ impl<'a> Desk<'a> {
         };
         for s in self.settings.mcp.servers().iter().filter(|s| s.enabled()) {
             if let Some(dir) = launch.new_data_dir(s) {
-                out::err(&first_isolated(s.name(), &self.short(&dir)));
+                out::err(&first_isolated(s.name(), &self.short(&dir), s.received()));
             }
         }
         self.mcp = Arc::new(McpServers::start(&self.settings.mcp, &launch).await);
@@ -1246,10 +1244,15 @@ pub(crate) async fn agent(
 }
 
 /// 처음 가두는 서버에 한 번 — 종전에는 가두지 않았으므로 무엇이 달라지는지와 푸는 법을 알린다.
-fn first_isolated(name: &str, dir: &str) -> String {
+fn first_isolated(name: &str, dir: &str, received: bool) -> String {
+    let how = if received {
+        how_to_open_received(name)
+    } else {
+        how_to_open(name)
+    };
     format!(
         "MCP {name}: 처음으로 격리해서 띄웁니다 — 작업 폴더와 {dir} 에만 쓰고, 문서·데스크톱·사진 같은 개인 폴더와 자격 파일은 읽지 못합니다. 패키지는 한 번 다시 받고, 서버가 홈의 다른 곳에 두던 자료는 이어지지 않습니다.\n  {}",
-        how_to_open(name)
+        how
     )
 }
 
