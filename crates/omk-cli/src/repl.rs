@@ -442,7 +442,7 @@ fn wish(arg: &str, servers: &[omk_agent::ServerStatus]) -> Wish {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
     {
-        return Wish::Refused("열 수 없는 주소입니다");
+        return Wish::Refused(open_url::NOT_HERE);
     }
     match shows(arg) {
         true => Wish::File(arg.to_owned()),
@@ -484,11 +484,14 @@ mod open_tests {
         // 다른 호스트는 `open_url::url` 이 거절한다.
         let far = "http://example.com/";
         assert_eq!(wish(far, &[]), Wish::Url(far.into()));
-        assert!(crate::open_url::url(far).is_err());
+        assert_eq!(
+            crate::open_url::url(far),
+            Err(crate::open_url::NOT_HERE.to_owned())
+        );
         for bad in ["file:///etc/passwd", "javascript:alert(1)", "x-app:go.html"] {
             assert_eq!(
                 wish(bad, &[]),
-                Wish::Refused("열 수 없는 주소입니다"),
+                Wish::Refused(crate::open_url::NOT_HERE),
                 "{bad}"
             );
         }

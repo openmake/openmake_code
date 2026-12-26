@@ -13,10 +13,13 @@ pub(crate) enum Target {
 
 const URL_MAX: usize = 2048;
 
+/// 거절할 때 — 무엇을 열 수 있는지까지 말한다.
+pub(crate) const NOT_HERE: &str = "이 PC 의 주소(http://localhost:포트)와 이 폴더의 파일만 엽니다";
+
 /// http·https, 호스트가 localhost·127.x.x.x·[::1], 사용자 정보 없음, 제어 문자·공백 없음.
 /// `localhost.`(끝의 점)와 `LOCALHOST`는 같은 호스트라 받는다.
 pub(crate) fn url(text: &str) -> Result<Target, String> {
-    let refuse = || "열 수 없는 주소입니다".to_owned();
+    let refuse = || NOT_HERE.to_owned();
     if text.chars().count() > URL_MAX
         || text
             .chars()
