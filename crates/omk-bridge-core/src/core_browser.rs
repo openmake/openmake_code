@@ -205,6 +205,7 @@ impl UploadAsk {
             base: &self.base,
             ticket: &self.ticket,
             on_abandoned: self.on_abandoned.as_deref(),
+            long: false,
         };
         ExecState::approve_upload(self.state.as_deref(), host.as_deref(), &paths, &asking).await?;
         if self.resolve(&files).await? != paths {

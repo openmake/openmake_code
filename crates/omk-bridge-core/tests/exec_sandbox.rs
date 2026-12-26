@@ -400,3 +400,84 @@ fn timed_out_command_leaves_no_grandchild() {
     }
     assert!(!left, "샌드박스 안 손자 {pid} 가 남았다");
 }
+
+/// 계속 도는 명령도 `exec` 와 같은 프로파일에 갇히고, 버리면 안의 손자까지 끝난다.
+#[test]
+fn a_long_command_is_confined_like_exec() {
+    for sandbox in [true, false] {
+        let w = Work::new();
+        let a = w.mkdir("A");
+        let (c, _p) = prepared(&w, &a, sandbox);
+        let command = "echo x > in.txt; echo x > ../outside.txt; sleep 60 & echo $! > pid; wait";
+        runtime().block_on(async {
+            let child = c.start_long(command).await.unwrap();
+            let read = || std::fs::read_to_string(format!("{a}/pid")).unwrap_or_default();
+            for _ in 0..400 {
+                if read().ends_with('\n') {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let pid = read().trim().to_owned();
+            assert!(!pid.is_empty(), "{}", child.tail());
+            let blocked = child.tail().contains("Operation not permitted");
+            let made = std::fs::metadata(w.join("outside.txt")).is_ok();
+            assert_eq!((blocked, made), (sandbox, !sandbox), "{}", child.tail());
+            assert!(std::fs::metadata(format!("{a}/in.txt")).is_ok());
+            drop(child);
+            let gone = (0..80).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let kill = std::process::Command::new("/bin/kill")
+                    .args(["-0", &pid])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                !kill.unwrap().success()
+            });
+            assert!(gone, "sandbox={sandbox}: 손자 {pid} 가 남았다");
+        });
+    }
+}
+
+/// 작업에 준 일괄 승인은 `exec` 에만 듣는다 — 계속 도는 명령은 그 뒤에도 묻고, 그 답도 등록되지 않는다.
+#[test]
+fn a_bulk_approval_does_not_cover_a_long_command() {
+    let w = Work::new();
+    let a = w.mkdir("A");
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&asked);
+    let home = w.join("home");
+    let host = ExecHost {
+        confirm: Box::new(move |r| {
+            seen.lock().unwrap().push(r.long);
+            Box::pin(async { ConfirmAnswer::All })
+        }),
+        env: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+        home,
+        platform: Platform::Darwin,
+        sandbox_enabled: true,
+        sandbox_profile_dir: w.join("prof"),
+        auto_approve_all: false,
+        on_auto_approve_change: None,
+        exec_timeout_ms: EXEC_TIMEOUT_MS,
+    };
+    let opts = BridgeCoreOptions {
+        folder: a,
+        fs_timeout_ms: 15_000,
+        on_task_end: None,
+    };
+    let c = BridgeCore::new(opts).unwrap().with_exec_host(host);
+    let bulk = json!({"kind": "exec", "command": "true", "taskId": "t"});
+    runtime().block_on(async {
+        c.prepare().await;
+        for _ in 0..2 {
+            assert!(ran_ok(
+                &c.handle_exec(&BridgeMsg::from_json(&bulk)).await.to_json()
+            ));
+        }
+        for _ in 0..2 {
+            c.start_long("true").await.unwrap();
+        }
+    });
+    assert_eq!(*asked.lock().unwrap(), [false, true, true]);
+    assert_eq!(c.auto_approved_count(), 1);
+}

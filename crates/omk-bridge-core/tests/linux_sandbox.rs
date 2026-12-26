@@ -489,3 +489,49 @@ fn without_bwrap_a_folder_that_cannot_be_made_does_not_stop_the_servers() {
         Ok(Some(_)) => panic!("링크를 전용 폴더로 받았다"),
     }
 }
+
+/// 계속 도는 명령도 `exec` 처럼 갇히고, 멈추거나 버리면 안의 셸과 손자까지 끝난다. 안쪽은 다른 세션이라 멈출 때 `grace` 를 기다리지 않는다.
+#[test]
+fn a_long_command_is_confined_and_ends_with_its_handle() {
+    let home = Home::new();
+    let Some((confined, free)) = pair(&home, &home.root()) else {
+        return;
+    };
+    let secret = home.at(".ssh/id_ed25519");
+    // 차단 목록은 스크립트 안을 모른다 — 막는 것이 샌드박스임을 본다.
+    let script = format!("cat '{secret}'; echo; sleep 60 & echo $$ $!. ; wait");
+    std::fs::write(home.at("Documents/repo/run.sh"), script).unwrap();
+    let grace = Duration::from_secs(20);
+    for (b, open, stop) in [
+        (&confined, false, true),
+        (&confined, false, false),
+        (&free, true, true),
+    ] {
+        runtime().block_on(async {
+            let mut child = b.core.start_long("sh ./run.sh").await.unwrap();
+            for _ in 0..400 {
+                if child.tail().contains(".\n") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let tail = child.tail();
+            assert_eq!(tail.contains("body"), open, "{tail}");
+            let last = tail.trim_end().trim_end_matches('.').lines().last();
+            let pids: Vec<u32> = last
+                .unwrap()
+                .split_whitespace()
+                .map(|p| p.parse().unwrap())
+                .collect();
+            assert_eq!(pids.len(), 2, "{tail}");
+            if stop {
+                let t = std::time::Instant::now();
+                child.stop(grace).await;
+                assert!(t.elapsed() < grace / 2, "{:?}", t.elapsed());
+                assert!(child.exited().is_some());
+            }
+            drop(child);
+            assert_eq!(pids.iter().map(|p| dies(*p)).collect::<Vec<_>>(), [true; 2]);
+        });
+    }
+}

@@ -13,17 +13,19 @@
 //! 기다리던 쪽이 [`run`] 을 도중에 버려도 같다 — 직접 자식을 거두기 전이면 그룹(트리)째 끝낸다.
 //! 시간 초과 때 직접 자식이 이미 끝나 있었으면 그 종료 코드를 [`ProcEnd::TimedOut`] 에 싣는다 — `execFile` 은 그것을
 //! 결과로 내고 `execFileSync` 는 실패로 던지므로, 판정(종료 코드를 무엇으로 볼지)은 부르는 자리가 한다.
+//! 끝나기를 기다리지 않는 자식(개발 서버)은 [`LongChild`] 다 — 같은 그룹으로 뜨고 같은 길로 끝낸다.
 //! tokio 런타임(시간 + I/O)이 켜져 있어야 한다.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::task::JoinHandle;
 
 /// 자식의 stdin. Node `execFile` 은 쓰지 않는 파이프를 연 채로 두고(입력을 기다리는 명령은 시간 초과까지 멈춘다),
 /// `execFileSync` 는 바로 닫는다.
@@ -198,26 +200,39 @@ pub(crate) fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<tokio:
     cmd.spawn()
 }
 
-pub async fn run(spec: ProcSpec) -> ProcOutput {
-    let mut cmd = tokio::process::Command::new(&spec.file);
-    push_args(&mut cmd, &spec.args, spec.verbatim);
+/// 자기 그룹의 우두머리로 뜰 명령 — stdin 과 stderr 는 부르는 자리가 정한다.
+fn command(
+    file: &str,
+    args: &[String],
+    verbatim: bool,
+    env: &BTreeMap<String, String>,
+    cwd: Option<&str>,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(file);
+    push_args(&mut cmd, args, verbatim);
     cmd.env_clear()
-        .envs(&spec.env)
+        .envs(env)
         .kill_on_drop(true)
-        .stdout(Stdio::piped())
-        .stdin(match spec.stdin {
-            Stdin::HeldOpen => Stdio::piped(),
-            Stdin::Null => Stdio::null(),
-        })
-        .stderr(match spec.stderr {
-            Stderr::Capture => Stdio::piped(),
-            Stderr::Null => Stdio::null(),
-        });
-    if let Some(cwd) = &spec.cwd {
+        .stdout(Stdio::piped());
+    if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
     #[cfg(unix)]
     cmd.process_group(0);
+    cmd
+}
+
+pub async fn run(spec: ProcSpec) -> ProcOutput {
+    let cwd = spec.cwd.as_deref();
+    let mut cmd = command(&spec.file, &spec.args, spec.verbatim, &spec.env, cwd);
+    cmd.stdin(match spec.stdin {
+        Stdin::HeldOpen => Stdio::piped(),
+        Stdin::Null => Stdio::null(),
+    })
+    .stderr(match spec.stderr {
+        Stderr::Capture => Stdio::piped(),
+        Stderr::Null => Stdio::null(),
+    });
     let mut child = match spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => {
@@ -290,6 +305,191 @@ pub async fn run(spec: ProcSpec) -> ProcOutput {
     }
 }
 
+/// 오래 도는 자식 하나 — [`ProcSpec`] 에서 시간·크기 상한을 뺀 것. stdin 은 닫혀 있다.
+pub struct LongSpec {
+    pub file: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    /// 자식의 환경 전체([`ProcSpec::env`] 와 같다).
+    pub env: BTreeMap<String, String>,
+    /// 출력에서 끝의 몇 바이트를 들고 있을지.
+    pub tail_max: usize,
+    /// [`ProcSpec::verbatim`] 과 같다.
+    pub verbatim: bool,
+}
+
+/// 자식이 끝난 뒤 남은 출력을 읽기를 기다리는 상한 — 그룹을 벗어난 손자가 파이프를 쥐고 있을 수 있다.
+const OUTPUT_WAIT: Duration = Duration::from_millis(300);
+/// 끝내 달라고 한 뒤 그룹이 비었는지 보는 간격.
+#[cfg(not(windows))]
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// 띄우고 기다리지 않는 자식. 버리면 그룹(Windows 는 트리)째 끝난다 — 다만 스스로 세션을 바꾼 것(`setsid`)은 닿지 않고, Windows 와 bwrap
+/// 안에서는 직접 자식이 먼저 끝난 뒤에 남은 것을 찾지 못한다.
+pub struct LongChild {
+    // 필드는 적힌 차례로 버려진다 — 그룹을 끝낼 때 직접 자식은 아직 거두지 않은 것이어야 한다.
+    group: GroupOnDrop,
+    child: tokio::process::Child,
+    kept: Arc<Mutex<VecDeque<u8>>>,
+    tail_max: usize,
+    readers: Vec<JoinHandle<()>>,
+    /// 종료 코드와 그것을 안 때.
+    ended: Option<(i32, Instant)>,
+}
+
+impl LongChild {
+    /// 띄운다. 출력은 지금 도는 런타임에서 계속 읽는다 — 읽지 않으면 파이프가 차서 자식이 멈춘다.
+    pub fn start(spec: &LongSpec) -> std::io::Result<LongChild> {
+        let cwd = spec.cwd.as_deref();
+        let mut cmd = command(&spec.file, &spec.args, spec.verbatim, &spec.env, cwd);
+        cmd.stdin(Stdio::null()).stderr(Stdio::piped());
+        let mut child = spawn(&mut cmd)?;
+        let group = GroupOnDrop(child.id());
+        let kept = Arc::new(Mutex::new(VecDeque::new()));
+        let out = child.stdout.take().map(|p| keep(p, &kept, spec.tail_max));
+        let err = child.stderr.take().map(|p| keep(p, &kept, spec.tail_max));
+        Ok(LongChild {
+            group,
+            child,
+            kept,
+            tail_max: spec.tail_max,
+            readers: out.into_iter().chain(err).collect(),
+            ended: None,
+        })
+    }
+
+    /// 직접 자식의 pid — 끝난 것을 안 뒤에는 없다.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// 표준 출력과 오류를 온 차례로 — 끝의 `tail_max` 바이트.
+    pub fn tail(&self) -> String {
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes: Vec<u8> = kept.iter().copied().collect();
+        drop(kept);
+        // 앞을 잘랐으면 반쪽 글자(많아야 3바이트)로 시작할 수 있다.
+        let half = bytes.iter().take(3).take_while(|b| **b & 0xC0 == 0x80);
+        let from = if bytes.len() < self.tail_max {
+            0
+        } else {
+            half.count()
+        };
+        String::from_utf8_lossy(&bytes[from..]).into_owned()
+    }
+
+    /// 끝났으면 종료 코드(신호로 끝났으면 1). 끝나기 직전의 출력까지 읽은 뒤에 알린다 — 그래서 [`OUTPUT_WAIT`] 만큼 늦을 수 있다.
+    /// 직접 자식(셸)만 끝났으면 뒤에 남긴 것(`npm run dev &`)도 이때 끝낸다 — 끝낼 손잡이가 없는 서버를 남기지 않는다.
+    pub fn exited(&mut self) -> Option<i32> {
+        if self.ended.is_none() {
+            let status = self.child.try_wait().ok().flatten()?;
+            self.ended = Some((status.code().unwrap_or(1), Instant::now()));
+            // 거둔 pid 는 다시 쓰일 수 있지만, 그룹에 남은 것이 있으면 그 번호는 새 프로세스에 가지 않는다. 비었어도 거둔 바로 뒤라 번호가 한 바퀴
+            // 돌 틈이 없다. Windows 에는 그룹이 없다 — 끝난 자식의 자손은 찾지 못한다.
+            #[cfg(windows)]
+            {
+                self.group.0 = None;
+            }
+            drop(std::mem::replace(&mut self.group, GroupOnDrop(None)));
+        }
+        let (code, at) = self.ended?;
+        let read = self.readers.iter().all(JoinHandle::is_finished);
+        (read || at.elapsed() >= OUTPUT_WAIT).then_some(code)
+    }
+
+    /// 끝낸다 — SIGTERM, 그룹에 남은 것이 없거나 `grace` 가 지날 때까지 기다림, 그룹째 강제 종료. SIGTERM 이 안까지 닿지 않는 bwrap 과 그런
+    /// 신호가 없는 Windows 는 바로 강제로 끝낸다. 도중에 버려도 [`LongChild`] 를 버릴 때 끝난다.
+    pub async fn stop(&mut self, grace: Duration) {
+        // 기다리는 동안 직접 자식을 거두지 않는다 — 거두면 그룹 번호가 풀려 마지막 강제 종료가 엉뚱한 곳에 갈 수 있다.
+        if let Some(id) = self.child.id() {
+            #[cfg(not(windows))]
+            if !is_bwrap(id) {
+                let _ = tokio::time::timeout(grace, ask_to_end(id)).await;
+            }
+            #[cfg(windows)]
+            let _ = grace;
+            kill_group(id).await;
+            let _ = self.child.start_kill();
+            if let Ok(Ok(status)) = tokio::time::timeout(REAP_WAIT, self.child.wait()).await {
+                self.ended = Some((status.code().unwrap_or(1), Instant::now()));
+            }
+            self.group.0 = None;
+        }
+        let read = async {
+            for r in &mut self.readers {
+                if !r.is_finished() {
+                    let _ = r.await;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(OUTPUT_WAIT, read).await;
+    }
+}
+
+impl Drop for LongChild {
+    /// 그룹은 `group` 이, 직접 자식은 `child` 가 버려지며 끝낸다.
+    fn drop(&mut self) {
+        for r in &self.readers {
+            r.abort();
+        }
+    }
+}
+
+/// `from` 을 끝까지 읽어 끝의 `max` 바이트만 `kept` 에 둔다.
+fn keep(
+    mut from: impl AsyncRead + Unpin + Send + 'static,
+    kept: &Arc<Mutex<VecDeque<u8>>>,
+    max: usize,
+) -> JoinHandle<()> {
+    let kept = Arc::clone(kept);
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n @ 1..) = from.read(&mut chunk).await {
+            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.extend(&chunk[..n]);
+            let over = kept.len().saturating_sub(max);
+            kept.drain(..over);
+        }
+    })
+}
+
+/// 그룹에 SIGTERM 을 보내고 모두 끝나기를 기다린다.
+#[cfg(not(windows))]
+async fn ask_to_end(pgid: u32) {
+    let mut cmd = std::process::Command::new(KILL_BIN);
+    cmd.args(["-TERM", "--", &format!("-{pgid}")]).env_clear();
+    let mut cmd = tokio::process::Command::from(quiet(cmd));
+    if let Ok(mut k) = spawn(cmd.kill_on_drop(true)) {
+        let _ = k.wait().await;
+    }
+    while living(pgid).await {
+        tokio::time::sleep(STOP_POLL).await;
+    }
+}
+
+/// 그룹에 도는 것이 있는가 — 거두지 않은 좀비는 끝난 것이다. 볼 수 없으면 있다고 본다.
+#[cfg(not(windows))]
+async fn living(pgid: u32) -> bool {
+    let all = run(ProcSpec {
+        file: "/bin/ps".to_owned(),
+        args: ["-A", "-o", "pgid=,stat="].map(str::to_owned).to_vec(),
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout_ms: 1_000,
+        max_buffer: 1024 * 1024,
+        stdin: Stdin::Null,
+        stderr: Stderr::Null,
+        verbatim: false,
+    })
+    .await;
+    let id = pgid.to_string();
+    let runs = |l: &str| {
+        let mut w = l.split_whitespace();
+        w.next() == Some(&id) && w.next().is_some_and(|s| !s.starts_with('Z'))
+    };
+    !matches!(all.end, ProcEnd::Exited(0)) || all.stdout.lines().any(runs)
+}
+
 /// 기다리던 쪽이 [`run`] 을 도중에 버렸을 때(Ctrl+C·런타임 종료) 그룹째 끝낸다 — `kill_on_drop` 은 직접 자식만 끝내 손자가 남았다.
 /// 직접 자식을 거뒀으면 `None` 으로 바꿔 둔다(거둔 pid 는 다시 쓰일 수 있다). 버리는 자리는 기다릴 수 없어 동기로 띄운다.
 struct GroupOnDrop(Option<u32>);
@@ -342,11 +542,11 @@ fn kill_command(pgid: u32) -> std::process::Command {
 /// 셸은 따라 끝나지만 셸이 띄운 것(`npm test` 의 node)은 계속 돈다. 그 그룹 번호는 bwrap 의 자식 pid 다(pid 네임스페이스를 나누지 않는다).
 #[cfg(target_os = "linux")]
 fn inside_bwrap(pid: u32) -> Vec<u32> {
-    let read = |f: String| std::fs::read_to_string(f).unwrap_or_default();
-    if read(format!("/proc/{pid}/comm")).trim_end() != "bwrap" {
+    if !is_bwrap(pid) {
         return Vec::new();
     }
-    read(format!("/proc/{pid}/task/{pid}/children"))
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .unwrap_or_default()
         .split_whitespace()
         .filter_map(|p| p.parse().ok())
         .collect()
@@ -354,6 +554,15 @@ fn inside_bwrap(pid: u32) -> Vec<u32> {
 #[cfg(not(any(target_os = "linux", windows)))]
 fn inside_bwrap(_: u32) -> Vec<u32> {
     Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn is_bwrap(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_end() == "bwrap")
+}
+#[cfg(not(any(target_os = "linux", windows)))]
+fn is_bwrap(_: u32) -> bool {
+    false
 }
 
 /// 자식 `pid` 와 그 자손 트리를 강제로 끝내는 명령(`taskkill /T /F`). 환경은 `SystemRoot` 하나만 남긴다.

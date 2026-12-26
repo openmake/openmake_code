@@ -10,7 +10,7 @@
 CDP·Chrome 기동·실행 조정·다운로드 추적·`LocalBrowser`·액션 14종(PR-1.6b)이다.
 `exec`·`worktree`·`lsp_diagnostics`·`test_runner` 는 호스트가 `BridgeCore::with_exec_host(ExecHost { … })` 로 확인 창·환경 사본·홈·플랫폼·샌드박스 설정을 얹어야 돈다
 (코어는 프로세스 환경을 읽지 않는다). 호스트가 없는 코어는 exec 를 "거부"(126)로, worktree·lsp_diagnostics·test_runner 를 거절로 끝낸다
-(code_nav 는 호스트 없이 돈다). 가둔 exec 는 연결 폴더마다의 전용 캐시(`~/.openmake/exec-cache/<키>`, `exec_cache`)를 쓰고 사용자의 공용 캐시에는 쓰지 못한다.
+(code_nav 는 호스트 없이 돈다). 계속 도는 명령(개발 서버)은 `BridgeCore::start_long` 으로 띄운다 — `exec` 와 같은 문을 지나되 매번 묻고(자동 승인은 듣는다), 기다리지 않고 손잡이(`proc::LongChild`)를 돌려준다. 손잡이를 버리면 그룹째 끝난다. 브리지 메시지에는 없는 길이다. 가둔 exec 는 연결 폴더마다의 전용 캐시(`~/.openmake/exec-cache/<키>`, `exec_cache`)를 쓰고 사용자의 공용 캐시에는 쓰지 못한다.
 가두지 못하면 확인 창에 그렇게 알린다(`ConfirmRequest::confined`). 파일 kind 는 폴더를 연 채로 그 폴더 기준으로 만들고 지운다(`held_dir`). 도구 자식(tsc·python3)은 exec 와 같은 샌드박스 안에서 돈다. 샌드박스가 꺼진 기기(Windows, `OMK_BRIDGE_SANDBOX=0`)에서는
 가둘 것이 없으므로 띄우기 직전에 exec 와 같은 확인을 거치고(요청마다 한 번, 띄울 것이 없으면 묻지 않는다), exec PATH 를 계산할 때 연결 폴더에서 mise 를 띄우지 않는다.
 확인 없이 도는 git(연결 탐지·worktree)은 그때 연결 폴더 밖의 절대경로로 띄우고, 설정으로 적은 훅을 끈다. 레포의 git 설정이 폴더 안의 파일을 `include` 하면
