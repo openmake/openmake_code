@@ -120,6 +120,7 @@ openmake-code agent setup
 | `/diff [all]` | 마지막 질문에서(`all`: 이 세션에서) 바뀐 파일의 차이 |
 | `/undo`, `/redo` | 마지막 질문에서 바뀐 파일을 되돌린다, 다시 한다 |
 | `/todo` | 모델이 적은 할 일 |
+| `/skills` | 설치된 스킬 |
 | `/servers [stop <이름>]` | 모델이 띄운 서버를 보거나 끝낸다 |
 | `/open [주소\|파일]` | 띄운 서버의 주소를, 또는 이 PC 의 주소나 작업 폴더 안의 파일을 연다 |
 | `/exit`, Ctrl+D | 끝낸다 |
@@ -352,6 +353,28 @@ openmake-code agent rsi
   - 막혀서 실패한 호출에는 그 까닭과 여는 법이 붙는다.
 - **Windows, bwrap 을 쓸 수 없는 Linux(아래 "확인 창"), `"sandbox": false`, `OMK_BRIDGE_SANDBOX=0` 에서는 가두지 않는다** — 서버가 사용자 권한으로 돈다. 상태 줄에 `격리 없음`, 확인 창에 그 뜻이 나온다. 믿는 것만 적는다.
 - 서버의 현재 폴더는 작업 폴더가 아니라 홈이다 — 받은 저장소의 `.npmrc` 같은 파일이 서버를 바꾸지 못하게.
+
+#### 스킬·명령·에이전트 파일
+
+| 무엇 | 자리 | 꼴 |
+|---|---|---|
+| 스킬 | `~/.agents/skills/<id>/SKILL.md`, `~/.claude/skills/<id>/SKILL.md` | 머리에 `description`. 모델이 필요할 때 본문과 그 폴더의 파일을 읽는다 |
+| 명령 | `~/.openmake/commands/<이름>.md` | 본문이 질문의 틀이다. `$ARGUMENTS`·`$1`…`$9` 를 채운다. 머리에 `description`, `agent`(`plan` 또는 `build`) |
+| 하위 에이전트 | `~/.openmake/agents/<이름>.md` | 본문이 지시문이다. 머리에 `description`(필수), `tools`(`read_only` 또는 `all`, 없으면 `read_only`), `model`, `steps` |
+
+```markdown
+---
+description: 바뀐 곳을 검토한다
+agent: plan
+---
+$ARGUMENTS 를 검토하고 위험한 곳부터 적어 줘.
+```
+
+- `~/.openmake/commands/review.md` 로 두면 `/review 로그인 화면` 으로 부른다. 펼친 글이 화면에 보인다.
+- 스킬의 스크립트는 셸 명령으로 돌고 그때마다 묻는다. 글이 권한을 주지 못한다 — `allowed-tools` 는 읽지 않는다.
+- **스킬 폴더에 비밀을 두지 않는다.** `.env` 같은 이름은 거절하지만 이름이 평범한 파일에 든 비밀은 모델로 간다.
+- 이름이 겹치면 내장, `agent.json`, 파일의 차례로 앞의 것을 쓰고 알린다.
+- opencode 와 다른 점: 명령의 `` !`셸` `` 은 돌리지 않는다. `model`·`subagent` 와 `permissions` 는 읽지 않는다.
 
 #### 계획 모드와 하위 에이전트
 
