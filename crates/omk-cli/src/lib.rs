@@ -16,6 +16,7 @@ mod backoff;
 mod bridge;
 mod browser_owner;
 mod change_confirm;
+mod commands;
 mod config;
 mod confirm;
 mod context;
