@@ -215,11 +215,19 @@ pub(crate) fn spawn(
     let Some((program, args)) = server.command.split_first() else {
         return Err(McpError::Spawn(io::ErrorKind::InvalidInput));
     };
+    let cwd = match server.cwd() {
+        Some(cwd) => {
+            if !std::path::Path::new(cwd).is_dir() {
+                return Err(McpError::Cwd(cwd.to_owned()));
+            }
+            std::path::PathBuf::from(cwd)
+        }
+        None => ctx.cwd.clone(),
+    };
     let mut env = ctx.env.clone();
     let mut cmd = match &ctx.isolation {
         Isolation::On(sandbox) if server.sandbox => {
-            let cwd = ctx
-                .cwd
+            let cwd = cwd
                 .to_str()
                 .ok_or(McpError::Spawn(io::ErrorKind::InvalidInput))?;
             let confined = sandbox
@@ -240,7 +248,7 @@ pub(crate) fn spawn(
         }
     };
     cmd.args(args)
-        .current_dir(&ctx.cwd)
+        .current_dir(&cwd)
         .env_clear()
         .envs(&env)
         .kill_on_drop(true)

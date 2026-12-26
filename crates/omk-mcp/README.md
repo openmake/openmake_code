@@ -27,11 +27,14 @@ for server in config.servers().iter().filter(|s| s.enabled()) {
 }}}
 ```
 
-- `mcp` 가 없으면 빈 설정이다. `mcp` 밖의 키는 보지 않고, 안의 **모르는 키는 거절한다**. 하나라도 틀리면 전체를 거절한다. 오류에는 값을 적지 않는다.
+- `mcp` 가 없으면 빈 설정이다. `mcp` 밖의 키는 보지 않고, 안의 **모르는 키는 거절한다**. 서버 하나가 틀리면 그 서버만 쓰지 않고(`broken()` 에 까닭이 든다) 나머지는 읽는다. `mcp`·`servers`·`timeout`(공통값)의 꼴이나 서버 이름이 틀리면 전체를 거절한다. 오류에는 값을 적지 않는다.
 - 서버 이름: 영문·숫자로 시작하는 `[A-Za-z0-9_-]` 32자 이하, `__` 와 끝의 `_` 는 안 된다.
 - `command` 의 실행 파일: 이름만(PATH 에서 찾는다) 또는 절대 경로. Windows 의 `npx` 는 `npx.cmd` 로 적는다.
-- `environment` 에 `OMK_`·`OPENMAKE_` 로 시작하는 이름은 쓸 수 없다. `{env:…}` 같은 치환은 하지 않는다.
+- `environment` 에 `OMK_`·`OPENMAKE_` 로 시작하는 이름은 쓸 수 없다. `environment`·`headers` 의 값 안에서 `{env:이름}` 을 푼다 — 없는 변수와 `OMK_`·`OPENMAKE_` 로 시작하는 이름이면 그 서버가 틀린 것이다. `{file:…}` 은 지원하지 않는다.
 - `sandbox`(로컬만, 기본 `true`): `false` 면 이 서버를 가두지 않는다. `allow_paths`(로컬만): 가둔 채로 읽기·쓰기를 더 여는 절대 경로의 배열(`~` 는 풀지 않는다).
+- `cwd`(로컬만): 서버의 현재 폴더(절대 경로). 적지 않으면 홈이다. 가두면 그 폴더도 `allow_paths` 에 적어야 읽는다.
+- `timeout`: `{"startup": …, "catalog": …, "execution": …}`(ms) — 붙기, 도구 목록, 도구 호출의 시간. `mcp.timeout` 은 모든 서버의 기본값이다. `startup`·`catalog` 는 5분, `execution` 은 1시간까지다.
+- `disabled` 는 `enabled` 의 반대다(함께 쓰면 틀린 것). `oauth` 는 `false` 만 받는다. `codemode`·`pool`·`protocol` 은 읽고 쓰지 않는다(`notes()` 로 알린다).
 - `headers` 로 `Host`·`Content-*`·`Accept`·`Mcp-*` 처럼 전송이 정하는 헤더는 바꿀 수 없다.
 
 ## 프로토콜 판
