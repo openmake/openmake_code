@@ -278,7 +278,7 @@ impl Client {
             return Ok(ToolList::default());
         }
         let mirrors = session.modern() && matches!(self.wire, Wire::Http(_));
-        self.within(self.limits.call_timeout, async {
+        self.within(self.limits.catalog_timeout, async {
             let mut found = Collector::new(&self.server, mirrors);
             let mut cursor: Option<String> = None;
             for _ in 0..PAGES_MAX {
