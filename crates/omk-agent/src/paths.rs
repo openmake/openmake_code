@@ -38,7 +38,7 @@ fn private_name(name: &str) -> bool {
 }
 
 /// 루트 아래 경로가 자격증명 자리를 지나는가.
-fn private_path(rel: &Path) -> bool {
+pub(crate) fn private_path(rel: &Path) -> bool {
     let names: Vec<String> = rel
         .components()
         .filter_map(|c| match c {

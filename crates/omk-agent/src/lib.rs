@@ -33,6 +33,7 @@ mod redact;
 mod run;
 mod server;
 mod server_url;
+mod skill;
 mod spec;
 mod sse;
 mod todo;
@@ -60,5 +61,6 @@ pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, 
 pub use server::{ServerEvent, ServerHook, ServerStatus};
 pub use server_url::{FoundUrl, find_urls, is_exposed};
 pub use todo::{TodoItem, TodoState};
+pub use skill::{Origin, Skill, scan_skills};
 pub use tools::{Cause, ToolResult, Tools};
 pub use undo::{ChangeLog, ChangeRecord, Restored};
