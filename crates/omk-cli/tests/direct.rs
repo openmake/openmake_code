@@ -1,0 +1,220 @@
+//! 직접 연결(`providers.json`) 배선 — 로그인만 있는 PC 의 출력은 `agent.rs` 가 그대로 본다.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::io::ErrorKind;
+use std::net::TcpListener;
+use std::path::Path;
+
+use support::agent::{listed, says, serve};
+use support::{Pc, Run};
+
+fn write_private(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+fn providers(pc: &Pc, text: &str) {
+    write_private(&pc.home.join(".openmake/providers.json"), text);
+}
+
+fn run_env(pc: &Pc, args: &[&str], env: &[(&str, &str)]) -> Run {
+    let mut c = pc.command(args);
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let o = c.output().unwrap();
+    Run {
+        out: String::from_utf8(o.stdout).unwrap(),
+        err: String::from_utf8(o.stderr).unwrap(),
+        code: o.status.code(),
+    }
+}
+
+fn listing(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries {
+            let p = e.unwrap().path();
+            out.push(p.strip_prefix(dir).unwrap().display().to_string());
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// 가짜 서버(`serve`)는 답을 다 줄 때까지 기다린다 — 종료 코드를 먼저 보아야 실패한 실행에서 멈추지 않는다.
+
+/// 아무도 붙으면 안 되는 서버.
+fn quiet() -> (TcpListener, String) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    (l, url)
+}
+
+fn assert_untouched(l: &TcpListener) {
+    let e = l.accept().expect_err("붙으면 안 되는 서버에 붙었다");
+    assert_eq!(e.kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn direct_answers_without_a_login() {
+    let (url, server) = serve(vec![listed(&[("m", "local")]), says("직접 답")]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m"}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문", "--model", "m"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (Some(0), "직접 답\n"),
+        "{}",
+        r.err
+    );
+    let seen = server.join().unwrap();
+    assert!(r.err.contains("직접 연결 local"), "{}", r.err);
+    assert!(seen[0].starts_with("GET /v1/models "), "{seen:?}");
+    assert!(
+        seen[1].starts_with("POST /v1/chat/completions "),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn direct_talks_only_to_the_compatible_server_and_leaves_queues() {
+    // 올리기를 끈 설정은 로그인 연결에서라면 대기열을 버린다.
+    for rsi in [
+        r#"{"rsi":{"record_evidence":true,"upload_evidence":true,"inject_guidance":true}}"#,
+        r#"{"rsi":{"record_evidence":true,"upload_evidence":false}}"#,
+    ] {
+        let (openmake, openmake_url) = quiet();
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("직접 답")]);
+        let pc = Pc::logged_in(&openmake_url);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","api_key_env":"DIRECT_TEST_KEY","model":"m"}}}}}}"#
+            ),
+        );
+        write_private(&pc.home.join(".openmake/agent.json"), rsi);
+        let evidence = pc.home.join(".openmake/evidence");
+        let waiting = evidence.join("send-0123456789ab/waiting.jsonl");
+        write_private(&waiting, "{}");
+        let before = listing(&evidence);
+
+        let r = run_env(
+            &pc,
+            &["agent", "질문", "--model", "m"],
+            &[("DIRECT_TEST_KEY", "omk_test_SYNTH_direct")],
+        );
+        assert_eq!(
+            (r.code, r.out.as_str()),
+            (Some(0), "직접 답\n"),
+            "{}",
+            r.err
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(
+            r.err
+                .matches("직접 연결에서는 증거를 기록하거나 올리지 않고")
+                .count(),
+            1,
+            "{}",
+            r.err
+        );
+        assert!(!r.err.contains("SYNTH"), "{}", r.err);
+        for asked in &seen {
+            let asked = asked.to_lowercase();
+            assert!(
+                asked.contains("authorization: bearer omk_test_synth_direct"),
+                "{asked}"
+            );
+            assert!(!asked.contains("x-api-key"), "{asked}");
+            assert!(!asked.contains("x-openmake-raw"), "{asked}");
+            // 로그인 키는 어떤 꼴로도 나가지 않는다.
+            assert!(!asked.contains(&support::KEY.to_lowercase()), "{asked}");
+        }
+        assert_untouched(&openmake);
+        assert_eq!(listing(&evidence), before);
+        assert_eq!(std::fs::read_to_string(&waiting).unwrap(), "{}");
+    }
+}
+
+#[test]
+fn provider_openmake_uses_the_login() {
+    let (openmake_url, openmake) = serve(vec![says("로그인 답")]);
+    let (direct, url) = quiet();
+    let pc = Pc::logged_in(&openmake_url);
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m"}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문", "--model", "m", "--provider", "openmake"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (Some(0), "로그인 답\n"),
+        "{}",
+        r.err
+    );
+    let seen = openmake.join().unwrap();
+    assert!(!r.err.contains("직접 연결"), "{}", r.err);
+    assert!(
+        seen[0].starts_with("POST /api/v1/chat/completions "),
+        "{seen:?}"
+    );
+    assert_untouched(&direct);
+}
+
+#[test]
+fn unknown_and_broken_providers_are_told() {
+    let pc = Pc::new();
+    providers(
+        &pc,
+        r#"{"providers":{"local":{"base_url":"http://127.0.0.1:1/v1"}}}"#,
+    );
+    let r = pc.run(&["agent", "질문", "--provider", "nope"]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("없는 제공자입니다: nope"), "{}", r.err);
+    assert!(r.err.contains("local"), "{}", r.err);
+
+    providers(&pc, r#"{"providers":{"local":{"api_key":"SECRET"}}}"#);
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    assert!(
+        r.err.contains("providers.json 을 읽지 못했습니다"),
+        "{}",
+        r.err
+    );
+    assert!(!r.err.contains("SECRET"), "{}", r.err);
+}
+
+#[test]
+fn a_missing_env_key_names_only_the_variable() {
+    let pc = Pc::new();
+    providers(
+        &pc,
+        r#"{"default":"local","providers":{"local":{"base_url":"http://127.0.0.1:1/v1","api_key_env":"DIRECT_MISSING_XYZ_123"}}}"#,
+    );
+    let mut c = pc.command(&["agent", "질문"]);
+    c.env_remove("DIRECT_MISSING_XYZ_123");
+    let o = c.output().unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err.contains("DIRECT_MISSING_XYZ_123"), "{err}");
+}

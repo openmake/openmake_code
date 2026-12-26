@@ -2,8 +2,6 @@
 //!
 //! API 키가 들 수 있는 파일이라 나만 읽고 쓰는 권한으로만 읽고, 오류 글과 `Debug` 에는 키 값을 적지 않는다.
 
-#![allow(dead_code)] // P07b 가 잇고 뗀다
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -78,6 +76,7 @@ impl Providers {
     }
 
     /// 같은 이름이면 바꾼다.
+    #[allow(dead_code)] // P11a
     pub(crate) fn put(&mut self, p: Provider) {
         match self.all.iter_mut().find(|old| old.name == p.name) {
             Some(old) => *old = p,
@@ -120,6 +119,7 @@ impl Provider {
         }
     }
 
+    #[allow(dead_code)] // P08
     pub(crate) fn context_of(&self, model: &str) -> Option<usize> {
         self.models.get(model).copied().or(self.context_tokens)
     }
@@ -323,6 +323,7 @@ pub(crate) fn load(base: &Path) -> Result<Option<Providers>, String> {
 
 /// 파일을 **다시 읽어**(없으면 빈 것) `change` 를 적용하고 바꿔 넣는다. 규칙에 어긋나거나
 /// 지금 파일을 읽지 못하면 쓰지 않는다 — 옛 파일이 그대로 남는다.
+#[allow(dead_code)] // P11a
 pub(crate) fn update(base: &Path, change: impl FnOnce(&mut Providers)) -> Result<(), String> {
     let mut providers = load(base)?.unwrap_or_default();
     change(&mut providers);
@@ -334,6 +335,7 @@ pub(crate) fn update(base: &Path, change: impl FnOnce(&mut Providers)) -> Result
 
 /// 읽지 못하는 파일을 `providers.json.broken-<unix 초>` 로 옮긴다 — 옮긴 이름.
 /// 링크·남의 것은 거절하고, 같은 이름이 이미 있으면 덮어쓰지 않는다.
+#[allow(dead_code)] // P11a
 pub(crate) fn set_aside(base: &Path, now: u64) -> Result<String, String> {
     let from = base.join(FILE);
     if look(&from)?.is_none() {

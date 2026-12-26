@@ -1,8 +1,6 @@
 //! 무엇으로 붙을지 정하기 — `--provider`, `providers.json`의 `default`, 로그인 차례다.
 //! 깨진 설정 파일이 있으면 말없이 다른 곳으로 붙지 않는다.
 
-#![allow(dead_code)] // P07b 가 잇고 뗀다
-
 use omk_bridge_host::visible;
 
 use crate::config::Config;
@@ -70,11 +68,13 @@ pub(crate) fn choose(
 }
 
 impl Link {
+    #[allow(dead_code)] // P08
     pub(crate) fn is_direct(&self) -> bool {
         matches!(self, Link::Direct(_))
     }
 
     /// 세션에 적을 것 — (제공자 이름, 주소). OpenMake는 ("openmake", 서버 주소).
+    #[allow(dead_code)] // P08
     pub(crate) fn dest(&self) -> (String, String) {
         match self {
             Link::OpenMake(config) => (OPENMAKE.to_owned(), config.server_url.clone()),

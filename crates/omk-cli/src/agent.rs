@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use omk_agent::{
     Access, AgentError, AgentOptions, Asker, Began, ChangePolicy, ChatClient, Conversation, Event,
-    Evidence, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Tools,
+    Evidence, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Redactor, Tools,
     external_provider, find_model, instructions, overhead, run,
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
@@ -24,10 +24,12 @@ use omk_mcp::{Isolation, LaunchContext, ServerKind};
 
 use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::context::{self, Context, Stop, fail};
 use crate::front::Front;
 use crate::guidance::Advisor;
+use crate::link::{self, Link};
+use crate::providers;
 use crate::run::interrupted;
 use crate::screen::{Progress, Screen};
 use crate::sessions::{Store, unix_now};
@@ -73,7 +75,6 @@ pub(crate) enum SessionsCommand {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct AgentArgs {
     pub(crate) model: Option<String>,
-    #[allow(dead_code)] // P07b
     pub(crate) provider: Option<String>,
     /// 파일 변경을 묻지 않는다. 셸 실행은 그대로 묻는다.
     pub(crate) auto_edit: Option<bool>,
@@ -119,6 +120,9 @@ pub(crate) fn stop(e: AgentError) -> Stop {
 
 /// 에이전트를 돌리는 데 드는 것 한 벌.
 pub(crate) struct Desk<'a> {
+    /// 무엇으로 붙었는가.
+    #[allow(dead_code)] // P08
+    pub(crate) link: Link,
     ctx: &'a Context,
     pub(crate) tty: &'a Arc<Tty>,
     /// 허용을 묻는 자리.
@@ -155,8 +159,13 @@ impl<'a> Desk<'a> {
         front: Front,
         dir: &str,
         args: AgentArgs,
+        link: Link,
+        secrets: Vec<String>,
     ) -> Result<Desk<'a>, Stop> {
-        let cfg = ctx.require_config()?;
+        match &link {
+            Link::OpenMake(cfg) => ctx.refuse_insecure_http(&cfg.server_url)?,
+            Link::Direct(p) => ctx.refuse_insecure_http(&p.base_url)?,
+        }
         let folder = context::realpath(&context::resolve(dir)?)?;
         let (settings, notice) = agent_config::load(&ctx.dir, &folder)?;
         if let Some(n) = notice {
@@ -166,23 +175,57 @@ impl<'a> Desk<'a> {
             timeout: CALL_TIMEOUT,
             body_max_bytes: RESPONSE_MAX,
         };
-        let client = ApiKey::new(cfg.api_key.as_str())
-            .and_then(|k| OpenAiClient::new(&cfg.server_url, k, limits, ctx.insecure_http))
-            .map(ChatClient::new)
-            .map_err(|e| reason(&e))?;
-        let models = client.models().await.map_err(|e| reason(&e))?;
-        let (evidence, upload) = open_evidence(&ctx.dir, &folder, &settings, &cfg);
-        let advisor = match settings.rsi.inject {
-            true => {
-                out::err(
-                    "설정에 따라 서버의 지침을 받아 참고로 씁니다(도구 권한과 확인은 그대로).",
-                );
-                Some(Arc::new(Advisor::new(&ctx.dir, &cfg)?))
+        let env = |name: &str| std::env::var(name).ok();
+        let client = match &link {
+            Link::OpenMake(cfg) => {
+                warn_short(&cfg.api_key);
+                ApiKey::new(cfg.api_key.as_str())
+                    .and_then(|k| OpenAiClient::new(&cfg.server_url, k, limits, ctx.insecure_http))
+                    .map(ChatClient::new)
+                    .map_err(|e| reason(&e))?
             }
-            false => None,
+            Link::Direct(p) => {
+                let key = p.key(&env)?;
+                if let Some(k) = &key {
+                    warn_short(k);
+                }
+                let key = key
+                    .map(|k| ApiKey::new(&k))
+                    .transpose()
+                    .map_err(|e| reason(&e))?;
+                OpenAiClient::direct(&p.base_url, key, limits, ctx.insecure_http)
+                    .map(|http| ChatClient::new(http).usage_in_stream(p.usage_in_stream))
+                    .map_err(|e| reason(&e))?
+            }
+        }
+        .redacting(Redactor::new(secrets));
+        let models = client.models().await.map_err(|e| reason(&e))?;
+        let (evidence, upload, advisor) = match &link {
+            Link::OpenMake(cfg) => {
+                let (evidence, upload) = open_evidence(&ctx.dir, &folder, &settings, cfg);
+                let advisor = match settings.rsi.inject {
+                    true => {
+                        out::err(
+                            "설정에 따라 서버의 지침을 받아 참고로 씁니다(도구 권한과 확인은 그대로).",
+                        );
+                        Some(Arc::new(Advisor::new(&ctx.dir, cfg)?))
+                    }
+                    false => None,
+                };
+                (evidence, upload, advisor)
+            }
+            Link::Direct(_) => {
+                if settings.rsi.record || settings.rsi.upload || settings.rsi.inject {
+                    out::err(
+                        "직접 연결에서는 증거를 기록하거나 올리지 않고 서버 지침을 받지 않습니다(설정과 대기열은 그대로입니다).",
+                    );
+                }
+                (None, None, None)
+            }
         };
         Ok(Desk {
             store: Store::new(&ctx.dir, &folder)?,
+            link,
             ctx,
             tty,
             front,
@@ -550,6 +593,13 @@ impl<'a> Desk<'a> {
     }
 }
 
+/// `Redactor` 가 가리지 않는 길이의 키를 쓰면 알린다.
+fn warn_short(key: &str) {
+    if key.len() < 6 {
+        out::err("이 키는 짧아 가리지 못합니다 — 화면과 기록에 그대로 남을 수 있습니다.");
+    }
+}
+
 /// 증거 기록을 연다 — 열지 못해도 알리고 계속한다.
 fn open_evidence(
     base: &Path,
@@ -602,6 +652,21 @@ pub(crate) async fn agent(
     if question.is_none() && !tty::interactive() {
         return Err(fail(AGENT_USAGE));
     }
+    let env = |name: &str| std::env::var(name).ok();
+    let loaded = providers::load(&ctx.dir);
+    // 고르지 않은 제공자의 키도 가린다 — 명령의 출력에 섞여 모델로 갈 수 있다.
+    let mut secrets: Vec<String> = loaded
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|p| p.secrets(&env))
+        .unwrap_or_default();
+    let login = config::load(&ctx.dir);
+    if let Some(cfg) = &login {
+        secrets.push(cfg.api_key.clone());
+    }
+    let link =
+        link::choose(args.provider.as_deref(), loaded, login).map_err(|e| fail(&e.told()))?;
     // 전체 화면은 준비가 끝난 뒤에 띄운다 — 준비하다 실패한 까닭은 보통 화면에 남아야 한다. 그때까지 알린 것은 모아서 화면에도 보인다.
     let full = (question.is_none() && !args.no_tui && tui::usable()).then(tui::channel);
     let front = match &full {
@@ -611,8 +676,15 @@ pub(crate) async fn agent(
         }
         None => Front::Lines(Arc::clone(tty)),
     };
-    update_notice::tell(ctx).await;
-    let mut desk = stoppable(Desk::new(ctx, tty, front, dir, args)).await?;
+    match &link {
+        Link::OpenMake(_) => update_notice::tell(ctx).await,
+        Link::Direct(_) => {
+            if let Some(told) = link.told() {
+                out::err(&told);
+            }
+        }
+    }
+    let mut desk = stoppable(Desk::new(ctx, tty, front, dir, args, link, secrets)).await?;
     // 도중에 멈추면 띄우던 MCP 서버는 버려지며 끝난다. 한 번 묻는 꼴은 잇는 세션이 있을 때만 저장한다.
     let mut session = stoppable(desk.begin(question.is_none())).await?;
     let done = match question {
