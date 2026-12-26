@@ -20,6 +20,7 @@ mod config;
 mod confirm;
 mod context;
 mod evidence;
+mod extensions;
 mod front;
 mod guidance;
 mod insecure_http;
