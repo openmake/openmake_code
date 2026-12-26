@@ -144,6 +144,14 @@ fn a_turn_is_shown_as_it_happens() {
     assert_eq!((mark(3), mark(4)), (Color::Green, Color::Red));
 }
 
+/// 사용량은 서버가 준 수다 — 터무니없이 커도 화면이 죽지 않는다.
+#[test]
+fn an_absurd_usage_is_drawn() {
+    let mut f = Fake::new(60, 8);
+    f.app.take(Msg::Used(usize::MAX));
+    assert!(f.screen().last().unwrap().contains("컨텍스트 "));
+}
+
 /// 도는 동안 친 글은 남고, 보내지는 않는다.
 #[test]
 fn text_typed_during_a_turn_waits() {
