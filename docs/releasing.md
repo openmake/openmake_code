@@ -38,12 +38,13 @@ Rust 툴체인을 올려 그 안의 musl 이 바뀌면 Linux 판의 `licenses.mj
 
 ### macOS 장비를 받지 못했을 때
 
-GitHub 이 `macos-latest` 를 오래 배정하지 못하면 그 job 을 취소하고 실행은 실패로 끝난다(20~40분 기다린 끝에 취소된 적도, 한 시간을 기다려 배정된 적도 있다). 릴리스는 만들어지지 않는다. 코드의 문제가 아닌지는 job 의 주석으로 가린다.
+GitHub 이 `macos-latest` 를 오래 배정하지 못하면 그 job 을 취소하고 실행은 실패로 끝난다(20~40분 기다린 끝에 취소된 적도, 한 시간을 기다려 배정된 적도 있다). 릴리스는 만들어지지 않는다. 코드의 문제가 아닌지는 job 의 주석으로 가린다 —
+"The job was not acquired by Runner of type hosted even after multiple attempts" 면 러너를 받지 못한 것이다.
 
 ```bash
 R=openmake/openmake_code; RUN=<실행>
 JOB=$(gh run view $RUN -R $R --json jobs --jq '.jobs[] | select(.name == "macOS arm64") | .databaseId')
-gh api repos/$R/check-runs/$JOB/annotations --jq '.[].message'   # "The job was not acquired by Runner of type hosted even after multiple attempts"
+gh api repos/$R/check-runs/$JOB/annotations --jq '.[].message'
 gh run rerun $RUN -R $R --failed
 ```
 
@@ -56,19 +57,26 @@ gh run rerun $RUN -R $R --failed
 staging 에서 두 OS 의 업데이트를 확인한 뒤 운영에 같은 파일을 게시한다. 게시 스크립트는 openmake_llm 의 것을 그대로 쓴다. 파일 하나를 받아 게시 폴더에 복사하고
 `latest.json` 의 제 블록(`macos`·`windows`)만 바꾼다. API 를 다시 띄울 필요는 없다.
 
+1) 받아서 맞춰 본다. `SIGNATURES.json` 은 설치 파일과 같은 폴더에 둔다 — 게시 스크립트가 옆에서 찾는다.
+
 ```bash
-# 1) 받아서 맞춰 본다. SIGNATURES.json 은 설치 파일과 같은 폴더에 둔다 — 게시 스크립트가 옆에서 찾는다
 mkdir omk-release && cd omk-release
 gh release download vX.Y.Z -R openmake/openmake_code
 shasum -a 256 -c SHA256SUMS
+```
 
-# 2) 그 서버의 openmake_llm 체크아웃에서. 게시 폴더는 서버 .env 의 DESKTOP_UPDATE_DIR, 없으면 <체크아웃>/data/desktop-updates
+2) 그 서버의 openmake_llm 체크아웃에서 게시한다. 게시 폴더는 서버 `.env` 의 `DESKTOP_UPDATE_DIR`, 없으면 `<체크아웃>/data/desktop-updates` 다.
+
+```bash
 export DESKTOP_UPDATE_DIR=<게시 폴더>
 cp "$DESKTOP_UPDATE_DIR/latest.json" "$DESKTOP_UPDATE_DIR/latest.json.before-X.Y.Z"
 bash scripts/publish-desktop.sh         <받은 폴더>/OpenMake-Code-X.Y.Z-arm64.dmg
 bash scripts/publish-desktop-windows.sh <받은 폴더>/OpenMake-Companion-Setup-X.Y.Z.exe
+```
 
-# 3) 받은 폴더(omk-release)에서, 사용자가 쓰는 공개 주소로 본다. 두 OS 모두 true 이고 두 파일 모두 OK 여야 한다
+3) 받은 폴더(`omk-release`)에서, 사용자가 쓰는 공개 주소로 본다. 두 OS 모두 `true` 이고 두 파일 모두 `OK` 여야 한다.
+
+```bash
 S=https://<서버>
 curl -fsS "$S/api/desktop/latest" | jq -r --slurpfile sig SIGNATURES.json '
   .data.macos, .data.windows | . as $b | $sig[0][$b.file] as $x
@@ -118,8 +126,10 @@ secret 을 넣거나 바꾼 뒤에는 릴리스를 시험 실행해 `release-fil
 S=https://<서버>
 cp "$DESKTOP_UPDATE_DIR/latest.json" "$DESKTOP_UPDATE_DIR/latest.json.rolled-back-X.Y.Z"
 cp "$DESKTOP_UPDATE_DIR/latest.json.before-X.Y.Z" "$DESKTOP_UPDATE_DIR/latest.json"
-curl -fsS "$S/api/desktop/latest" | jq -r '.data.macos, .data.windows | "\(.version)  \(.file)"'   # 이전 판
+curl -fsS "$S/api/desktop/latest" | jq -r '.data.macos, .data.windows | "\(.version)  \(.file)"'
 ```
+
+마지막 줄에 이전 판이 나와야 한다.
 
 한 OS 만 되돌리거나 백업이 없으면, 이전 파일을 밖으로 복사해 게시 스크립트를 한 번 더 돌린다. 그 블록만 바뀐다(게시 폴더 안의 파일을 바로 넘기면 자기 자신에 복사하려다 멈춘다).
 v0.9.0 보다 높은 판은 그 릴리스의 `SIGNATURES.json` 도 함께 옆에 둔다.
