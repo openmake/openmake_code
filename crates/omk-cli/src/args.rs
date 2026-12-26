@@ -37,6 +37,7 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
 /// 실험 명령이라 도움말(`HELP`)에는 한 줄만 싣는다.
 pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--provider <이름>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
         openmake-code agent setup
+        openmake-code agent bundle add <폴더>
         openmake-code agent sessions [--delete <세션 id> | --delete-all] [--dir .]
         openmake-code agent rsi [--dir .]
         (질문이 없으면 대화형 — 표준 입력이 터미널일 때만)
@@ -95,6 +96,10 @@ pub(crate) enum Command {
     },
     /// 모델 서버 설정 마법사.
     AgentSetup,
+    /// 확장 꾸러미를 더한다.
+    BundleAdd {
+        from: String,
+    },
     /// 자기개선(RSI)의 상태.
     AgentRsi {
         dir: String,
@@ -391,6 +396,17 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
             return Command::AgentSetup;
         }
         Some("setup") => return Command::Usage(AGENT_USAGE),
+        Some("bundle") => {
+            return match &argv[at + 1..] {
+                [add, from] if add == "add" && !like_option(from) => {
+                    Command::BundleAdd { from: from.clone() }
+                }
+                [add] if add == "add" && literal.len() == 1 => Command::BundleAdd {
+                    from: literal[0].clone(),
+                },
+                _ => Command::Usage(AGENT_USAGE),
+            };
+        }
         Some("sessions") if literal.is_empty() => return parse_sessions(&without(at)),
         Some("sessions") => return Command::Usage(AGENT_USAGE),
         // 뒤에 다른 말이 붙으면 질문이다. 옵션이 붙으면 명령이다 — 잘못 친 옵션을 모델에 보내지 않는다.
@@ -1130,6 +1146,19 @@ mod tests {
     fn agent_setup_is_always_a_command() {
         assert_eq!(p(&["agent", "setup"]), Command::AgentSetup);
         assert_eq!(p(&["agent", "setup", "해줘"]), Command::Usage(AGENT_USAGE));
+        let add = |from: &str| Command::BundleAdd {
+            from: from.to_owned(),
+        };
+        assert_eq!(p(&["agent", "bundle", "add", "./b"]), add("./b"));
+        for bad in [
+            &["agent", "bundle"][..],
+            &["agent", "bundle", "add"],
+            &["agent", "bundle", "add", "a", "b"],
+            &["agent", "bundle", "add", "--dir"],
+            &["agent", "bundle", "remove", "a"],
+        ] {
+            assert_eq!(p(bad), Command::Usage(AGENT_USAGE), "{bad:?}");
+        }
         assert!(HELP.contains("agent setup"));
     }
 }

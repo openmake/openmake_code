@@ -1452,3 +1452,60 @@ fn project_extensions_need_a_yes() {
     let (_, body) = ask(None, &[]);
     assert!(body.contains("MARK-ship"), "{body}");
 }
+
+/// 꾸러미는 내용을 보고 더하고, 더한 뒤에 파일이 바뀌면 쓰지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_bundle_is_added_after_a_look_and_dropped_when_changed() {
+    let pc = Pc::new();
+    let from = pc.home.join("made/tools");
+    write_private(
+        &from.join("bundle.json"),
+        r#"{"name":"tools","version":"1.0","description":"시험용"}"#,
+    );
+    let text = "---\ndescription: MARK-ship\n---\n글\n";
+    write_private(&from.join("skills/ship/SKILL.md"), text);
+    let from = from.to_str().unwrap();
+    let store = pc.home.join(".local/share/openmake-code/bundles");
+
+    let add = |shown: &str, answer: &str| {
+        let mut t = pc.terminal(&["agent", "bundle", "add", from]);
+        t.until(shown);
+        t.answer("[y/N]: ", answer);
+        let r = t.end();
+        assert_eq!(r.code, Some(0), "{}", r.out);
+        r.out
+    };
+    add("ship", "n");
+    assert!(listing(&store).is_empty(), "{:?}", listing(&store));
+    assert!(add("ship", "y").contains("더했습니다"));
+    add("tools 1.0 을 1.0 으로 바꿉니다", "y");
+    let kept = store.join("tools/skills/ship/SKILL.md");
+    assert!(kept.is_file());
+    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
+
+    let ask = || {
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        let r = pc.run(&["agent", "질문"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        (r.err, server.join().unwrap().pop().unwrap())
+    };
+    assert!(ask().1.contains("MARK-ship"));
+    std::fs::write(&kept, text.replace("글", "바뀐 글")).unwrap();
+    let (said, body) = ask();
+    assert!(
+        said.contains("꾸러미 tools 의 파일이 바뀌었습니다"),
+        "{said}"
+    );
+    assert!(!body.contains("MARK-ship"), "{body}");
+
+    // 터미널이 아니면 묻지 못하니 더하지 않는다.
+    let r = pc.run(&["agent", "bundle", "add", from]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+}

@@ -15,6 +15,7 @@ mod ask_human;
 mod backoff;
 mod bridge;
 mod browser_owner;
+mod bundle;
 mod change_confirm;
 mod commands;
 mod config;
@@ -158,6 +159,7 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
             dir,
             opts,
         } => agent::agent(&ctx, &tty, question.as_deref(), &dir, opts).await,
+        Command::BundleAdd { from } => bundle::add(&ctx, &tty, &from).await,
         Command::AgentSetup => setup::open(&ctx, &tty, true, false).await.map(|_| 0),
         Command::AgentSessions { dir, what } => agent::sessions(&ctx, &dir, &what),
         Command::AgentRsi { dir } => rsi::status(&ctx, &dir),

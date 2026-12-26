@@ -415,8 +415,11 @@ impl<'a> Desk<'a> {
             tty,
         )
         .await;
-        let mut gathered =
-            extensions::gather(&ctx.home, &folder, skills_on, project.into_iter().collect());
+        let (bundles, bundles_told) =
+            received::allowed_bundles(&ctx.dir, &ctx.home, &folder, skills_on);
+        let received = bundles.into_iter().chain(project).collect();
+        let mut gathered = extensions::gather(&ctx.home, &folder, skills_on, received);
+        gathered.notices.extend(bundles_told);
         // 알림이 많으면 뒤의 것은 수만 보인다 — 이 폴더의 것을 쓰는지가 먼저다.
         gathered.notices.splice(0..0, told);
         let mut agents = settings.subagents.clone();
