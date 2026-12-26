@@ -64,7 +64,7 @@ npm rm -g @openmake/cli
 
 #### 서버 없이 쓰기(직접 연결)
 
-OpenMake 서버에 로그인하지 않고 OpenAI 호환 모델 서버에 바로 붙는다. 이 PC 의 llama.cpp·Ollama 도, 키가 있는 바깥 제공자도 된다.
+OpenMake 서버에 로그인하지 않고 OpenAI 호환 모델 서버에 바로 붙는다(0.11.0 부터). 이 PC 의 llama.cpp·Ollama 도, 키가 있는 바깥 제공자도 된다.
 
 ```bash
 openmake-code agent setup
