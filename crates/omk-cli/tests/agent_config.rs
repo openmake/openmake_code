@@ -132,6 +132,9 @@ fn the_users_settings_apply_and_the_folders_do_not() {
 
     let confined = confines();
     let isolated = if confined { "격리" } else { "격리 없음" };
+    if !confined {
+        stays_shut(&json!({"bad": broken_server()}), None);
+    }
     let r = pc.run(&["agent", "가"]);
     assert_eq!((r.code, r.out.as_str()), (Some(0), "끝\n"), "{}", r.err);
     for want in [
@@ -194,17 +197,25 @@ fn a_wrong_settings_file_stops_before_anything_is_sent() {
     assert!(r.err.contains("chmod 600"), "{}", r.err);
 }
 
-/// 틀린 MCP 서버는 까닭과 함께 보이고 나머지는 뜬다. 설정의 현재 폴더·시간을 쓰고, 틀린 서버에 적힌 비밀도 모델로 나가지 않는다.
+/// 틀린 MCP 서버는 까닭과 함께 보이고 나머지는 뜬다. 설정의 현재 폴더·시간을 쓴다. 설정 파일에 닿지 못하는 곳에서만이다.
 #[test]
 fn a_broken_mcp_server_is_shown_and_the_others_run() {
-    let (url, server) = serve(vec![asks("good__look", json!({})), says("끝"), says("끝")]);
+    if !confines() {
+        return;
+    }
+    let (url, server) = serve(vec![
+        asks("good__look", json!({})),
+        says("끝"),
+        says("끝"),
+        says("끝"),
+    ]);
     let pc = Pc::logged_in(&url);
     let work = pc.work.canonicalize().unwrap();
     let mut good = local(&pc, SERVER);
     good["cwd"] = json!(work);
     good["codemode"] = json!(true);
     good["timeout"] = json!({"execution": 36_000_000});
-    let bad = json!({"type": "local", "command": ["x"], "env": {"A": "env-s3cret"}});
+    let bad = broken_server();
     let mut slow = local(&pc, "sleep 300");
     slow["timeout"] = json!({"startup": 300});
     let allow = json!({"mcp": {"good": {"look": "allow"}, "bad": "allow"}});
@@ -213,7 +224,7 @@ fn a_broken_mcp_server_is_shown_and_the_others_run() {
         &json!({"model": "m", "permissions": allow, "mcp": {"servers": {"bad": bad, "good": good, "slow": slow}}}),
     );
     let start = Instant::now();
-    let r = pc.run(&["agent", "가 env-s3cret"]);
+    let r = pc.run(&["agent", "가"]);
     assert!(
         start.elapsed() < Duration::from_secs(30),
         "startup 을 쓰지 않았다"
@@ -231,18 +242,68 @@ fn a_broken_mcp_server_is_shown_and_the_others_run() {
 
     let only = json!({"model": "m", "permissions": {"mcp": {"bad": "allow"}}, "mcp": {"servers": {"bad": bad}}});
     configure(&pc, &only);
-    let r = pc.run(&["agent", "나 env-s3cret"]);
+    let r = pc.run(&["agent", "나"]);
     assert_eq!(r.code, Some(0), "{}", r.err);
     assert!(r.err.contains("MCP bad: 쓰지 못합니다"), "{}", r.err);
     assert!(!r.err.contains("띄우는 중"), "{}", r.err);
 
+    assert!(!r.err.contains("s3cret"), "{}", r.err);
+
+    // 끈 서버는 격리를 풀었어도 뜨지 않는다.
+    let mut off = local(&pc, SERVER);
+    off["sandbox"] = json!(false);
+    off["enabled"] = json!(false);
+    configure(
+        &pc,
+        &json!({"model": "m", "mcp": {"servers": {"bad": bad, "off": off}}}),
+    );
+    let r = pc.run(&["agent", "다"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+
     let seen = server.join().unwrap();
     let there = format!("found [REDACTED] in {}", work.display());
     assert!(seen[1].contains(&there), "{}", seen[1]);
-    assert!(seen[0].contains("가 [REDACTED]") && seen[2].contains("나 [REDACTED]"));
-    for s in seen.iter().chain([&r.err]) {
-        assert!(!s.contains("s3cret"), "{s}");
+}
+
+/// 틀린 서버가 있는데 허락한 명령이나 서버가 설정 파일을 읽을 수 있으면 시작하지 않는다 — 아무 데도 붙지 않고, 어느 서버가 왜 틀렸는지 알린다.
+fn stays_shut(servers: &Value, sandbox: Option<&str>) {
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let pc = Pc::logged_in(&format!("http://{}", nobody.local_addr().unwrap()));
+    // 붙으면 적고 바로 끊는다 — 답을 기다리느라 시험이 멈추지 않게.
+    let (tx, came) = std::sync::mpsc::channel();
+    std::thread::spawn(move || nobody.incoming().for_each(|_| tx.send(()).unwrap()));
+    configure(&pc, &json!({"model": "m", "mcp": {"servers": servers}}));
+    let mut c = pc.command(&["agent", "가"]);
+    c.stdin(std::process::Stdio::null());
+    if let Some(v) = sandbox {
+        c.env("OMK_BRIDGE_SANDBOX", v);
     }
+    let r = c.output().unwrap();
+    let err = String::from_utf8(r.stderr).unwrap();
+    assert_eq!(r.status.code(), Some(1), "{err}");
+    for want in [
+        "시작하지 않습니다",
+        "  bad: 모르는 키 \"env\"",
+        "그 서버를 고치거나 빼면 시작합니다",
+    ] {
+        assert!(err.contains(want), "{want}: {err}");
+    }
+    assert!(
+        !err.contains("s3cret") && !err.contains("띄우는 중"),
+        "{err}"
+    );
+    assert!(came.try_recv().is_err(), "서버에 붙었다");
+}
+
+fn broken_server() -> Value {
+    json!({"type": "local", "command": ["x"], "env": {"A": "env-s3cret"}})
+}
+
+#[test]
+fn a_broken_mcp_server_stops_where_the_settings_can_be_read() {
+    let open = json!({"type": "local", "command": ["/bin/sh"], "sandbox": false});
+    stays_shut(&json!({"bad": broken_server()}), Some("0"));
+    stays_shut(&json!({"bad": broken_server(), "open": open}), None);
 }
 
 /// Ctrl+C 로 끝나도 MCP 서버가 남지 않는다 — 붙은 뒤에도, 붙는 중에도.

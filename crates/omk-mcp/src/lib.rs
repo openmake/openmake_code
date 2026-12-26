@@ -24,7 +24,6 @@ mod tool;
 pub use client::{Client, connect};
 pub use config::{
     Broken, ConfigError, LocalServer, McpConfig, RemoteServer, ServerConfig, ServerKind, Timeouts,
-    looks_like_key,
 };
 pub use error::{ConnectError, McpError};
 pub use limits::Limits;

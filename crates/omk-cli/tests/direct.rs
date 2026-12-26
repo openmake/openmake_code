@@ -69,6 +69,27 @@ fn assert_untouched(l: &TcpListener) {
     assert_eq!(e.kind(), ErrorKind::WouldBlock);
 }
 
+/// Windows 는 허락한 명령을 가두지 못한다 — 틀린 MCP 서버가 있으면 시작하지 않는다(unix 는 `agent_config.rs`).
+#[cfg(windows)]
+#[test]
+fn a_broken_mcp_server_stops_the_start() {
+    let (quiet, url) = quiet();
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &json!({"default": "l", "providers": {"l": {"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768}}}).to_string(),
+    );
+    write_private(
+        &pc.home.join(".openmake/agent.json"),
+        r#"{"mcp":{"servers":{"bad":{"type":"local","command":["x"],"env":{"A":"env-s3cret"}}}}}"#,
+    );
+    let r = pc.run(&["agent", "가"]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(r.err.contains("bad: 모르는 키 \"env\""), "{}", r.err);
+    assert!(!r.err.contains("s3cret"), "{}", r.err);
+    assert_untouched(&quiet);
+}
+
 #[test]
 fn direct_answers_without_a_login() {
     let (url, server) = serve(vec![listed(&[("m", "local")]), says("직접 답")]);
