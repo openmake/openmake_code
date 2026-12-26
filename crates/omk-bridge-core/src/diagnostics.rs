@@ -1,7 +1,7 @@
 //! 편집 후 진단(lsp_diagnostics) — TS `diagnostics.ts`.
 //!
 //! 언어 서버 없이 프로젝트에 이미 있는 도구만 쓴다: TS/JS 는 레포의 `node_modules/.bin/tsc --noEmit -p <가장 가까운 tsconfig>`
-//! (tsconfig 마다 1회, Windows 는 [`tsc_file`]), Python 은 `python3 -I -m py_compile <파일>`(파일마다 1회). 도구가 없으면 실행하지 않는다.
+//! (tsconfig 마다 1회, 물은 파일을 봤는지는 [`tsc_files`], Windows 는 [`tsc_file`]), Python 은 `python3 -I -m py_compile <파일>`(파일마다 1회). 도구가 없으면 실행하지 않는다.
 //! 실행 파일·인자는 코어가 고정 조립한다(서버 문자열은 명령줄에 들어가지 않는다). 자식은 exec 와 같은 샌드박스·환경
 //! 허용 목록 안에서 돈다(`tool_env`, D-65 — TS 는 밖에서 돈다). 파일 확인은 관문 안, 자식 실행은 관문 밖이다(D-64).
 //! 샌드박스가 꺼진 기기에서는 코어가 띄울 자식을 모두 정한 뒤([`jobs`]) 사용자 확인을 거쳐 띄운다([`run_jobs`], `tool_gate`).
@@ -11,8 +11,8 @@ use std::sync::LazyLock;
 use serde_json::{Value, json};
 
 use crate::constants::{
-    DIAG_MAX_PER_FILE, DIAG_MAX_TOTAL, DIAG_MSG_MAX, PY_FATAL_MARKER, TSC_CONFIG_UNREADABLE,
-    TSC_LINK_SCAN_MAX,
+    DIAG_MAX_PER_FILE, DIAG_MAX_TOTAL, DIAG_MSG_MAX, MAX_BUFFER, PY_FATAL_MARKER,
+    TSC_CONFIG_UNREADABLE, TSC_LINK_SCAN_MAX,
 };
 use crate::js_regex::{self, JsRegex};
 use crate::js_text::{js_trim, utf16_prefix};
@@ -23,6 +23,7 @@ use crate::sandbox_profile::{ReadScope, reachable};
 use crate::timed_fs::FsGate;
 use crate::tool_env::{ToolEnv, exists};
 use crate::tool_gate::ToolCommand;
+use crate::tsc_files::{self, Seen};
 
 const LABEL: &str = "lsp_diagnostics";
 const TS_EXT: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
@@ -135,9 +136,17 @@ fn find_upward(file: &str, base: &str, rel: &str) -> Option<String> {
     }
 }
 
-/// 실행 계획 — (tsconfig, tsc) 를 처음 본 순서로(같은 tsconfig 는 한 번), 그리고 .py 파일들. `no_tool` 은 tsconfig 나 tsc 를 찾지 못한 TS·JS 파일이다.
+/// tsconfig 하나와 그것으로 볼 파일들.
+#[derive(Debug)]
+struct Project {
+    config: String,
+    tsc: String,
+    files: Vec<(String, Seen)>,
+}
+
+/// 실행 계획 — tsconfig 를 처음 본 순서로(같은 것은 한 번), 그리고 .py 파일들. `no_tool` 은 tsconfig 나 tsc 를 찾지 못한 TS·JS 파일이다.
 struct Plan {
-    projects: Vec<(String, String)>,
+    projects: Vec<Project>,
     py: Vec<String>,
     no_tool: Vec<String>,
 }
@@ -160,7 +169,7 @@ fn plan(base: &str, abs_paths: &[String], platform: Platform) -> Plan {
         .iter()
         .filter(|p| p.as_str() != base && p.starts_with(&under))
         .collect();
-    let mut projects: Vec<(String, String)> = Vec::new();
+    let mut projects: Vec<Project> = Vec::new();
     let mut no_tool = Vec::new();
     for f in abs_paths.iter().copied() {
         if !TS_EXT.contains(&node_path::extname(f).as_str()) {
@@ -168,12 +177,18 @@ fn plan(base: &str, abs_paths: &[String], platform: Platform) -> Plan {
         }
         let cfg = find_upward(f, base, "tsconfig.json");
         let tsc = find_upward(f, base, tsc_file(platform));
-        match (cfg, tsc) {
-            (Some(cfg), Some(tsc)) if !projects.iter().any(|(c, _)| *c == cfg) => {
-                projects.push((cfg, tsc));
-            }
-            (Some(_), Some(_)) => {}
-            _ => no_tool.push(f.clone()),
+        let (Some(config), Some(tsc)) = (cfg, tsc) else {
+            no_tool.push(f.clone());
+            continue;
+        };
+        let file = (f.clone(), tsc_files::seen(&config, f));
+        match projects.iter_mut().find(|p| p.config == config) {
+            Some(p) => p.files.push(file),
+            None => projects.push(Project {
+                config,
+                tsc,
+                files: vec![file],
+            }),
         }
     }
     let py = abs_paths
@@ -186,6 +201,73 @@ fn plan(base: &str, abs_paths: &[String], platform: Platform) -> Plan {
         py,
         no_tool,
     }
+}
+
+/// 글 속의 절대경로를 연결 폴더 기준으로 바꾼다(위의 폴더는 `../`) — 서버로 가는 글에 이 기기의 폴더 이름을 싣지 않는다. Windows 의 경로는 `\`·`/`
+/// 로도, 파이썬이 따옴표 안에 쓰는 `\\` 로도 온다.
+fn inside(msg: &str, base: &str, windows: bool) -> String {
+    let seps: &[char] = if windows { &['\\', '/'] } else { &['/'] };
+    let word = |c: char| c.is_alphanumeric() || "_-.".contains(c);
+    let ends = |c: char| c.is_whitespace() || "'\"`)>,;:".contains(c);
+    let (mut dirs, mut dir, mut up) = (Vec::new(), base.trim_end_matches(seps), String::new());
+    while let Some(at) = dir.rfind(seps) {
+        if dir.trim_matches(seps).is_empty() {
+            break;
+        }
+        dirs.push((dir, up.clone()));
+        up.push_str("../");
+        dir = &dir[..at];
+    }
+    let (mut out, mut rest) = (String::new(), msg);
+    while let Some(c) = rest.chars().next() {
+        let found = dirs.iter().find_map(|(dir, up)| {
+            let after = after_dir(rest, dir, windows)?;
+            (!after.starts_with(word)).then_some((after, up))
+        });
+        match found.filter(|_| !out.ends_with(word)) {
+            Some((after, up)) => {
+                rest = after.trim_start_matches(seps);
+                let here = rest.is_empty() || rest.starts_with(ends);
+                out.push_str(if !here {
+                    up
+                } else if up.is_empty() {
+                    "."
+                } else {
+                    up.trim_end_matches('/')
+                });
+            }
+            None => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
+/// `text` 가 폴더 `dir` 로 시작하면 그 뒤. Windows 에서는 대소문자를 가리지 않고, 이어진 구분자를 하나로 본다.
+fn after_dir<'a>(text: &'a str, dir: &str, windows: bool) -> Option<&'a str> {
+    if !windows {
+        return text.strip_prefix(dir);
+    }
+    let sep: &[char] = &['\\', '/'];
+    let mut rest = text;
+    for (i, part) in dir.split(sep).filter(|p| !p.is_empty()).enumerate() {
+        if i > 0 || dir.starts_with(sep) {
+            rest = rest.strip_prefix(sep)?.trim_start_matches(sep);
+        }
+        let head = rest.get(..part.len())?;
+        rest = head
+            .eq_ignore_ascii_case(part)
+            .then(|| &rest[part.len()..])?;
+    }
+    Some(rest)
+}
+
+/// 도구의 글 한 줄 — 연결 폴더 기준으로 바꾸고 상한에서 자른다.
+fn message(text: &str, base: &str) -> String {
+    let text = inside(text, base, node_path::SEP == '\\');
+    utf16_prefix(&text, DIAG_MSG_MAX).to_owned()
 }
 
 /// tsc 출력 해석 — 줄마다 `trim` 후 형식이 맞는 줄만. 경로는 `relative(base, resolve(cwd, m[1]))`(base 밖이면 `../` 그대로).
@@ -215,7 +297,7 @@ fn parse_tsc(out: &str, base: &str, cwd: &str) -> Vec<Diagnostic> {
             col,
             severity,
             code: Some(group(5)),
-            message: utf16_prefix(&group(6), DIAG_MSG_MAX).to_owned(),
+            message: message(&group(6), base),
             source: "tsc",
         });
     }
@@ -248,7 +330,7 @@ fn parse_py_compile(out: &str, base: &str, file: &str) -> Vec<Diagnostic> {
         col: 1,
         severity: "error",
         code: None,
-        message: utf16_prefix(js_trim(last), DIAG_MSG_MAX).to_owned(),
+        message: message(js_trim(last), base),
         source: "py_compile",
     }]
 }
@@ -295,12 +377,14 @@ async fn run_tool(
     c: &ToolCommand,
     cwd: &str,
     ms: u64,
+    max: usize,
 ) -> Result<(String, End), String> {
     let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
-    let out = tool.run(&c.file, &args, cwd, ms).await?;
+    let out = tool.run_up_to(max, &c.file, &args, cwd, ms).await?;
     let end = match out.end {
-        ProcEnd::Exited(n) => End::Code(n),
-        ProcEnd::TimedOut { .. } => End::Cut("시간 안에 끝나지 않음"),
+        // 도구는 끝났고 뒤에 남긴 프로세스가 출력을 쥐고 있던 것이면 나올 것은 다 나왔다.
+        ProcEnd::Exited(n) | ProcEnd::TimedOut { exited: Some(n) } => End::Code(n),
+        ProcEnd::TimedOut { exited: None } => End::Cut("시간 안에 끝나지 않음"),
         ProcEnd::Overflow => End::Cut("출력이 너무 많아 끊음"),
         ProcEnd::SpawnFailed(_) => End::Cut("띄우지 못함"),
         ProcEnd::Signaled => End::Cut("중간에 죽음"),
@@ -323,6 +407,26 @@ fn tsc_unchecked(out: &str, end: End) -> Option<String> {
         End::Code(0 | 2) => out.split('\n').find_map(placeless),
         End::Code(n) => Some(failed(n)),
     }
+}
+
+/// 물은 파일 가운데 tsc 가 보지 않은 것. 진단이 나온 파일은 본 것이다.
+fn unseen(
+    base: &str,
+    files: &[(String, Seen)],
+    found: &[Diagnostic],
+    out: &str,
+) -> Vec<(String, Seen)> {
+    let list = tsc_files::listed(out);
+    let saw = |(f, seen): &(String, Seen)| {
+        let path = node_path::relative_slash(base, f);
+        let told = || found.iter().any(|d| d.path == path);
+        match seen {
+            Seen::Yes => true,
+            Seen::No => told(),
+            Seen::Ask => told() || tsc_files::holds(&list, f),
+        }
+    };
+    files.iter().filter(|f| !saw(f)).cloned().collect()
 }
 
 /// 진단을 내던 tsc 가 끝까지 돌지 못했으면 그 까닭. tsc 가 스스로 내는 코드는 4 까지다 — 메모리가 모자라 죽으면 Windows 에서는 신호 대신 큰 코드로 끝난다.
@@ -417,8 +521,8 @@ pub async fn collect_with(
 /// 띄울 자식 전부 — 확인 창에 보인 것과 띄우는 것이 같도록 먼저 정한다.
 #[derive(Debug)]
 pub(crate) struct Jobs {
-    /// (tsconfig 폴더 = cwd, tsc) — Windows 에서 node 가 PATH 에 없으면 띄우지 않고 "검사 못 함"이다.
-    tsc: Vec<(String, Option<ToolCommand>)>,
+    /// (tsconfig 와 그것으로 볼 파일들, tsc) — Windows 에서 node 가 PATH 에 없으면 띄우지 않고 "검사 못 함"이다.
+    tsc: Vec<(Project, Option<ToolCommand>)>,
     /// (.py 파일, python3) — python3 가 PATH 에 없으면 띄우지 않고 "검사 못 함"이다.
     py: Vec<(String, Option<ToolCommand>)>,
     /// 돌릴 도구를 찾지 못한 TS·JS 파일 — "검사 못 함"이다.
@@ -454,15 +558,19 @@ pub(crate) async fn jobs(
     }
     let tsc = plan
         .projects
-        .iter()
-        .map(|(cfg, tsc)| {
-            let args = [tsc, "--noEmit", "--pretty", "false", "-p", cfg.as_str()];
+        .into_iter()
+        .map(|p| {
+            let tsc = p.tsc.as_str();
+            let mut args = vec![tsc, "--noEmit", "--pretty", "false", "-p", &p.config];
+            if p.files.iter().any(|(_, s)| *s == Seen::Ask) {
+                args.push("--listFiles");
+            }
             let c = if by_node {
                 node.as_deref().map(|n| ToolCommand::new(n, &args))
             } else {
                 Some(ToolCommand::new(tsc, &args[1..]))
             };
-            (node_path::dirname(cfg), c)
+            (p, c)
         })
         .collect();
     let mut python = None;
@@ -512,10 +620,10 @@ pub(crate) async fn run_jobs(
             ran,
         });
     };
-    for (cwd, tsc) in &jobs.tsc {
-        let config = node_path::join(&[cwd, "tsconfig.json"]);
+    for (project, tsc) in &jobs.tsc {
+        let (config, cwd) = (&project.config, &node_path::dirname(&project.config));
         let Some(tsc) = tsc else {
-            missed("tsc", &config, "PATH 에 node 가 없음".to_owned(), false);
+            missed("tsc", config, "PATH 에 node 가 없음".to_owned(), false);
             continue;
         };
         if let Some(scope) = reach {
@@ -524,28 +632,56 @@ pub(crate) async fn run_jobs(
                 .run(LABEL, move || Ok(unreachable_link(&t, &s)))
                 .await?
             {
-                missed("tsc", &config, OUT_OF_REACH.to_owned(), false);
+                missed("tsc", config, OUT_OF_REACH.to_owned(), false);
                 continue;
             }
         }
-        let (out, end) = run_tool(tool, tsc, cwd, timeout_ms).await?;
+        let ask = project.files.iter().any(|(_, s)| *s == Seen::Ask);
+        let max = if ask {
+            tsc_files::LIST_MAX
+        } else {
+            MAX_BUFFER as usize
+        };
+        let (out, mut end) = run_tool(tool, tsc, cwd, timeout_ms, max).await?;
         if reach.is_some() && out.contains(TSC_CONFIG_UNREADABLE) {
-            missed("tsc", &config, OUT_OF_REACH.to_owned(), false);
+            missed("tsc", config, OUT_OF_REACH.to_owned(), false);
             continue;
+        }
+        // 목록은 진단을 다 낸 뒤에 나온다 — 목록을 적다가 끊겼으면 진단은 빠진 것이 없다.
+        let part = cut_short(end).is_some();
+        if ask && matches!(end, End::Cut(_)) && !tsc_files::listed(&out).is_empty() {
+            end = End::Code(0);
         }
         let found = parse_tsc(&out, base, cwd);
         if found.is_empty() {
             if let Some(why) = tsc_unchecked(&out, end) {
-                missed("tsc", &config, why, false);
+                missed("tsc", config, why, false);
                 continue;
             }
             if end == End::Code(2) {
                 let why = "오류가 있다며 끝났지만(종료 코드 2) 읽을 수 있는 줄이 없음";
-                missed("tsc", &config, why.to_owned(), true);
+                missed("tsc", config, why.to_owned(), true);
             }
         } else if let Some(why) = cut_short(end) {
             cut = true;
-            missed("tsc", &config, format!("{why}, 나온 것은 일부"), true);
+            missed("tsc", config, format!("{why}, 나온 것은 일부"), true);
+        }
+        let (files, said) = (project.files.clone(), found.clone());
+        let (b, text) = (base.to_owned(), out);
+        let unseen = gate
+            .run(LABEL, move || Ok(unseen(&b, &files, &said, &text)))
+            .await?;
+        for (f, seen) in &unseen {
+            let why = match seen {
+                Seen::No => "allowJs 가 없어 tsc 가 보지 않음",
+                _ if part => "파일 목록이 끊겨 tsc 가 봤는지 알 수 없음",
+                _ => "tsconfig 에 들지 않아 tsc 가 보지 않음",
+            };
+            missed("tsc", f, why.to_owned(), false);
+        }
+        // 물은 것을 하나도 보지 않았고 다른 말도 없으면 검사한 것이 아니다.
+        if found.is_empty() && unseen.len() == project.files.len() {
+            continue;
         }
         all.extend(found);
         tsc_ran += 1;
@@ -561,7 +697,7 @@ pub(crate) async fn run_jobs(
             missed("py_compile", f, why.to_owned(), false);
             continue;
         };
-        let (out, end) = run_tool(tool, python, base, timeout_ms).await?;
+        let (out, end) = run_tool(tool, python, base, timeout_ms, MAX_BUFFER as usize).await?;
         if py_unchecked(&out, end == End::Code(0)) {
             let why = match end {
                 End::Cut(why) => why.to_owned(),
@@ -592,7 +728,7 @@ pub(crate) async fn run_jobs(
 
 #[cfg(test)]
 mod tests {
-    use super::{TSC_RE, first_line_number, parse_tsc};
+    use super::{TSC_RE, first_line_number, inside, parse_tsc};
 
     /// TS `TSC_LINE.exec(줄)` — Node 24.22.2 실측 캡처(경로·줄·열·심각도·코드·메시지).
     #[test]
@@ -632,6 +768,64 @@ mod tests {
         let d = parse_tsc(out, "/work", "/work");
         assert_eq!(d.len(), 1);
         assert_eq!((d[0].line, d[0].col), (2, 3));
+    }
+
+    /// 글 속의 절대경로는 연결 폴더 기준이 된다. TS6305 와 파이썬의 글은 실측 캡처다(폴더 이름만 바꿈).
+    #[test]
+    fn paths_in_messages_are_relative() {
+        let posix = [
+            (
+                "Output file '/w/me/app/lib/dist/x.d.ts' has not been built from source file '/w/me/app/lib/x.ts'.",
+                "Output file 'lib/dist/x.d.ts' has not been built from source file 'lib/x.ts'.",
+            ),
+            (
+                "FileNotFoundError: [Errno 2] No such file or directory: '/w/me/app/없음.py'",
+                "FileNotFoundError: [Errno 2] No such file or directory: '없음.py'",
+            ),
+            (
+                "at '/w/me/app' and /w/me/app/, /w/me/app",
+                "at '.' and ., .",
+            ),
+            ("'/w/me/app/[id]/(g)/+page.ts'", "'[id]/(g)/+page.ts'"),
+            // 이름의 앞부분만 같은 옆 폴더, 위의 폴더.
+            (
+                "/w/me/app2/a.ts /w/me/app-x/b.ts",
+                "../app2/a.ts ../app-x/b.ts",
+            ),
+            (
+                "'/w/me/.cache/x' '/w/me' /w/z",
+                "'../.cache/x' '..' ../../z",
+            ),
+            // 상대경로의 가운데와 다른 곳의 경로는 그대로다.
+            (
+                "src/w/me/app/a.ts /opt/w/me/app/a.ts",
+                "src/w/me/app/a.ts /opt/w/me/app/a.ts",
+            ),
+            (
+                "Type 'string' is not assignable to type 'number'.",
+                "Type 'string' is not assignable to type 'number'.",
+            ),
+        ];
+        for (msg, want) in posix {
+            assert_eq!(inside(msg, "/w/me/app", false), want);
+        }
+        let windows = [
+            ("'C:/Users/me/app/lib/x.ts'", "'lib/x.ts'"),
+            (r"'c:\users\Me\app\lib\x.ts'", r"'lib\x.ts'"),
+            (
+                r"directory: 'C:\\Users\\me\\app\\b.py'",
+                "directory: 'b.py'",
+            ),
+            (r"C:\Users\me\app2\a.ts", r"../app2\a.ts"),
+            (r"'C:\Users\me\app\'", "'.'"),
+            (r"D:\Users\me\app\a.ts", r"D:\Users\me\app\a.ts"),
+        ];
+        for (msg, want) in windows {
+            assert_eq!(inside(msg, r"C:\Users\me\app", true), want);
+        }
+        assert_eq!(inside(r"\\srv\s\app\a.ts", r"\\srv\s\app", true), "a.ts");
+        assert_eq!(inside("/a.ts /", "/", false), "/a.ts /");
+        assert_eq!(inside(r"C:\a.ts", r"C:\", true), r"C:\a.ts");
     }
 
     #[test]

@@ -54,7 +54,7 @@ impl CodeNavResult {
 pub enum ToolOutput {
     Diagnostics {
         diagnostics: Vec<Diagnostic>,
-        /// 확인하지 못한 것 — 서버에는 목록이 빌 때만 경고로 보낸다(`diagnostics::for_server`).
+        /// 확인하지 못한 것 — 서버에는 목록이 빌 때만 경고로 보낸다. 종료 코드 2 인데 읽을 줄이 없던 것은 그때도 보내지 않는다(`diagnostics::for_server`).
         unchecked: Vec<Unchecked>,
         /// `none`·`tsc`·`py_compile`·`tsc+py_compile`.
         server_kind: &'static str,

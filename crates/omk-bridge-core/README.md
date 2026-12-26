@@ -19,9 +19,13 @@ git-lfs 같은 필터와 줄 끝 변환도 끄고, 끌 수 없는 git(2.41 미�
 읽기 전용 도구의 시간 제한은 호스트가 `with_tool_timeouts(ToolTimeouts { code_nav_ms, diag_ms })` 로 얹는다
 (`timed_fs::ms_from_env` 로 `OMK_BRIDGE_CODE_NAV_TIMEOUT_MS`·`OMK_BRIDGE_DIAG_TIMEOUT_MS` 를 채운다, 기본 15초).
 진단 도구가 검사를 마치지 못했으면(띄우지 못함·시간 초과·신호·깨진 설치, tsconfig 가 잘못돼 타입을 보지 않음) 그 도구를 `serverKind` 에서 뺀다 —
-"오류 0건" 과 "검사하지 못함"(`none`)은 다르다. 일부만 확인했으면(tsconfig 둘 가운데 하나, `.py` 만) 그 자리와 까닭을 `ToolOutput::Diagnostics` 의
-`unchecked` 에 담는다. 서버로는 진단 목록이 빌 때만 도구마다 경고(`severity: "warning"`) 한 줄로 보내고(빈 목록은 "문제가 없었다" 이다), 진단을 내던 도구가 끊겼으면
-`truncated` 를 켠다. Windows 의 tsc 는 `node_modules/typescript/bin/tsc` 를 PATH 의 `node.exe` 로 띄운다(npm 이 두는 `.bin/tsc` 는 sh 스크립트다).
+"오류 0건" 과 "검사하지 못함"(`none`)은 다르다. 일부만 확인했으면(tsconfig 둘 가운데 하나, `.py` 만, tsconfig 에 들지 않은 파일) 그 자리와 까닭을
+`ToolOutput::Diagnostics` 의 `unchecked` 에 담는다. 서버로는 진단 목록이 빌 때만 도구마다 경고(`severity: "warning"`) 한 줄로 보낸다(빈 목록은 "문제가
+없었다" 이다). 하나만 예외다: tsc 가 종료 코드 2 로 끝났는데 읽을 수 있는 줄이 없으면 계약대로 빈 목록을 보내고 `unchecked` 에만 남긴다.
+진단을 내던 도구가 끊겼으면 `truncated` 를 켠다. 진단의 글에 든 절대경로는 연결 폴더 기준으로 바꾼다.
+
+tsc 는 tsconfig 가 넣은 파일만 본다. 물은 파일이 들었는지 설정만으로 확실하지 않으면 `--listFiles` 를 붙여 본 파일의 목록을 받아 확인한다(`tsc_files.rs`).
+Windows 의 tsc 는 `node_modules/typescript/bin/tsc` 를 PATH 의 `node.exe` 로 띄운다(npm 이 두는 `.bin/tsc` 는 sh 스크립트다).
 
 ## 런타임과 종료
 

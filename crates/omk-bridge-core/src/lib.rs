@@ -48,3 +48,4 @@ pub mod test_runner;
 pub mod tool_env;
 pub mod tool_gate;
 pub mod tool_output;
+mod tsc_files;

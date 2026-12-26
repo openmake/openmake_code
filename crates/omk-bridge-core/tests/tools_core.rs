@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use omk_bridge_core::code_nav;
-use omk_bridge_core::constants::{BRIDGE_KINDS, CODE_NAV_EXCLUDED_FILES, EXEC_TIMEOUT_MS};
+use omk_bridge_core::constants::{
+    BRIDGE_KINDS, CODE_NAV_EXCLUDED_FILES, EXEC_TIMEOUT_MS, TSC_CONFIG_UNREADABLE,
+};
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions, ToolTimeouts};
 use omk_bridge_core::diagnostics;
 use omk_bridge_core::exec::{ConfirmAnswer, ExecHost};
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
 use omk_bridge_core::platform::Platform;
+use omk_bridge_core::sandbox_profile::ReadScope;
 use omk_bridge_core::timed_fs::FsGate;
 use omk_bridge_core::tool_env::{ToolEnv, ToolSandbox};
 use serde_json::{Value, json};
@@ -512,6 +515,301 @@ fn a_partial_check_is_not_clean() {
         assert_eq!(list, sent, "{files:?}");
         assert!(!v.to_string().contains(&root), "{v}");
     }
+}
+
+/// tsc 는 tsconfig 가 넣은 파일만 본다 — 물은 파일이 들지 않았으면 0건이어도 깨끗한 것이 아니고, 들었으면 아무 말도 하지 않는다. 가짜 tsc 는 진짜처럼
+/// 진단 뒤에 본 파일을 적는다(`LIST` 의 것, 6.0.3 에서 쟀다).
+#[test]
+fn a_file_tsc_did_not_see_is_not_clean() {
+    const OUT: &str = "tsconfig 에 들지 않아 tsc 가 보지 않음";
+    const JS: &str = "allowJs 가 없어 tsc 가 보지 않음";
+    const CUT: &str = "파일 목록이 끊겨 tsc 가 봤는지 알 수 없음";
+    const VITE: &str = r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#;
+    const TESTS: &str = r#"{"include":["src"],"exclude":["**/*.test.ts"]}"#;
+    const ALLOW: &str = r#"{"compilerOptions":{"allowJs":true}}"#;
+    let found = |f: &str| format!("echo '{f}(1,1): error TS2322: x'");
+    // (tsconfig, 진단, 적은 뒤, 본 파일, 물은 파일) → (목록을 달라고 했나, serverKind, 진단 수, 못 본 것)
+    type Case<'a> = (
+        [&'a str; 3],
+        &'a str,
+        &'a [&'a str],
+        (bool, &'a str, usize),
+        &'a [(&'a str, &'a str)],
+    );
+    let (in_a, in_test) = (found("src/a.ts"), found("src/a.test.ts"));
+    let died = format!("{in_a}\nexit 134");
+    let a: &[&str] = &["src/a.ts"];
+    let pair: &[&str] = &["src/a.ts", "src/a.test.ts"];
+    let with_js: &[&str] = &["src/a.ts", "src/b.js"];
+    let cases: [Case; 14] = [
+        // 정상 — 말이 없어야 한다.
+        (["{}", "", ""], "", a, (false, "tsc", 0), &[]),
+        (
+            [r#"{"include":["src"]}"#, "", ""],
+            "src/a.ts",
+            a,
+            (true, "tsc", 0),
+            &[],
+        ),
+        (
+            ["{ /* 설명 */ }", "", ""],
+            "src/a.ts",
+            a,
+            (true, "tsc", 0),
+            &[],
+        ),
+        (
+            [ALLOW, "", ""],
+            "src/a.ts src/b.js",
+            with_js,
+            (true, "tsc", 0),
+            &[],
+        ),
+        // 뺐지만 다른 파일이 불러 본 것.
+        (
+            [TESTS, "", ""],
+            "src/a.ts src/a.test.ts",
+            pair,
+            (true, "tsc", 0),
+            &[],
+        ),
+        // 진단이 나온 파일은 목록에 없어도 본 것이다.
+        (
+            [TESTS, &in_test, ""],
+            "src/a.ts",
+            pair,
+            (true, "tsc", 1),
+            &[],
+        ),
+        // 보지 않은 것. 물은 것을 하나도 보지 않았으면 검사한 것이 아니다.
+        (
+            [VITE, "", ""],
+            "",
+            a,
+            (true, "none", 0),
+            &[("src/a.ts", OUT)],
+        ),
+        (
+            [TESTS, "", ""],
+            "src/a.ts",
+            pair,
+            (true, "tsc", 0),
+            &[("src/a.test.ts", OUT)],
+        ),
+        (
+            [TESTS, "", ""],
+            "src/a.ts",
+            &["src/a.test.ts"],
+            (true, "none", 0),
+            &[("src/a.test.ts", OUT)],
+        ),
+        (
+            ["{}", "", ""],
+            "",
+            with_js,
+            (false, "tsc", 0),
+            &[("src/b.js", JS)],
+        ),
+        // 다른 파일의 오류가 있으면 그것을 보내고, 이 기기에는 못 본 것도 남긴다.
+        (
+            [TESTS, &in_a, "exit 2"],
+            "src/a.ts",
+            &["src/a.test.ts"],
+            (true, "tsc", 1),
+            &[("src/a.test.ts", OUT)],
+        ),
+        // 목록이 상한을 넘어도 진단은 이미 다 나왔다. 못 찾은 것은 안 봤다고 하지 않는다.
+        (
+            [TESTS, &in_a, "exec /usr/bin/yes /x/y.ts"],
+            "src/a.ts",
+            a,
+            (true, "tsc", 1),
+            &[],
+        ),
+        (
+            [TESTS, "", "exec /usr/bin/yes /x/y.ts"],
+            "src/a.ts",
+            pair,
+            (true, "tsc", 0),
+            &[("src/a.test.ts", CUT)],
+        ),
+        // 진단을 내다 죽어 목록이 오지 않았다 — 들지 않았다고 하지 않는다.
+        (
+            [TESTS, &died, ""],
+            "",
+            pair,
+            (true, "tsc", 1),
+            &[
+                (
+                    "tsconfig.json",
+                    "끝까지 돌지 못함, 종료 코드 134, 나온 것은 일부",
+                ),
+                ("src/a.test.ts", CUT),
+            ],
+        ),
+    ];
+    let tmp = TmpDir::new();
+    let root = tmp.join("root");
+    for f in ["src/a.ts", "src/a.test.ts", "src/b.js"] {
+        write(&format!("{root}/{f}"), "");
+    }
+    for ([config, said, then], saw, files, (asked, kind, count), missed) in cases {
+        write(&format!("{root}/tsconfig.json"), config);
+        let body = format!(
+            "echo \"$*\" > args\n{said}\ncase \"$*\" in *--listFiles*) for f in {saw}; do echo \"$PWD/$f\"; done\n{then};; esac"
+        );
+        script(&format!("{root}/node_modules/.bin/tsc"), &body);
+        let paths: Vec<String> = files.iter().map(|f| format!("{root}/{f}")).collect();
+        let (env, gate) = (direct_env(&tmp), FsGate::new(15_000));
+        let got = diagnostics::collect(&root, &paths, &env, 20_000, &gate);
+        let got = runtime().block_on(got).unwrap();
+        let args = std::fs::read_to_string(format!("{root}/args")).unwrap();
+        assert_eq!(args.contains("--listFiles"), asked, "{config} {args}");
+        assert_eq!(
+            (got.server_kind, got.diagnostics.len()),
+            (kind, count),
+            "{config} {files:?}"
+        );
+        let died = said.ends_with("exit 134");
+        assert_eq!(got.truncated, died, "{config} {files:?}");
+        let at: Vec<_> = got
+            .unchecked
+            .iter()
+            .map(|u| (u.path.as_str(), u.why.as_str()))
+            .collect();
+        assert_eq!(at, missed, "{config} {files:?}");
+        assert!(
+            got.unchecked
+                .iter()
+                .all(|u| u.ran == (u.path == "tsconfig.json")),
+            "{config} {files:?}"
+        );
+    }
+}
+
+/// 도구는 끝났고 뒤에 남긴 프로세스가 출력을 쥐고 있을 뿐이면 나온 것이 전부다.
+#[test]
+fn a_leftover_process_does_not_cut_the_result() {
+    let tmp = TmpDir::new();
+    let root = tmp.join("root");
+    write(&format!("{root}/tsconfig.json"), "{}");
+    let mut env = direct_env(&tmp);
+    env.exec_path = format!("{}:{}", tmp.join("bin"), env.exec_path);
+    let left = "/bin/sleep 30 &";
+    script(&tmp.join("bin/python3"), left);
+    let found = format!("echo 'a.ts(1,1): error TS2322: x'\n{left}\nexit 2");
+    for (tsc, count) in [(found.as_str(), 1), (left, 0)] {
+        script(&format!("{root}/node_modules/.bin/tsc"), tsc);
+        let (paths, gate) = (
+            [format!("{root}/a.ts"), format!("{root}/a.py")],
+            FsGate::new(15_000),
+        );
+        let got = diagnostics::collect(&root, &paths, &env, 1_000, &gate);
+        let got = runtime().block_on(got).unwrap();
+        assert_eq!(
+            (got.server_kind, got.diagnostics.len()),
+            ("tsc+py_compile", count),
+            "{got:?}"
+        );
+        assert!(!got.truncated && got.unchecked.is_empty(), "{got:?}");
+    }
+}
+
+/// 띄우지 못했거나 읽을 수 없어 넘어간 것도 까닭과 함께 남는다.
+#[test]
+fn what_was_skipped_is_recorded() {
+    const REACH: &str = "설정이나 의존이 샌드박스가 읽지 못하는 곳에 있음";
+    let tmp = TmpDir::new();
+    let (root, out) = (tmp.join("root"), tmp.join("out"));
+    for p in ["p1", "p2"] {
+        write(&format!("{root}/{p}/tsconfig.json"), "{}");
+    }
+    // p1 의 typescript 는 읽을 수 없는 곳으로 이어지는 링크, p2 의 tsc 는 설정을 읽지 못했다고 말한다.
+    script(&format!("{out}/typescript/bin/tsc"), "exit 0");
+    std::fs::create_dir_all(format!("{root}/p1/node_modules/.bin")).unwrap();
+    std::os::unix::fs::symlink(
+        format!("{out}/typescript/bin/tsc"),
+        format!("{root}/p1/node_modules/.bin/tsc"),
+    )
+    .unwrap();
+    script(
+        &format!("{root}/p2/node_modules/.bin/tsc"),
+        &format!("echo \"error {TSC_CONFIG_UNREADABLE} '$PWD/base.json'.\"\nexit 2"),
+    );
+    let scope = ReadScope {
+        home: tmp.path.clone(),
+        allow: vec![root.clone()],
+        literals: vec![],
+    };
+    let env = ToolEnv {
+        exec_path: tmp.join("no-bin"),
+        ..direct_env(&tmp)
+    };
+    let paths = ["p1/a.ts", "p2/a.ts", "a.py"].map(|f| format!("{root}/{f}"));
+    let gate = FsGate::new(15_000);
+    let got = diagnostics::collect_with(&root, &paths, &env, 10_000, &gate, Some(&scope));
+    let got = runtime().block_on(got).unwrap();
+    let at: Vec<_> = got
+        .unchecked
+        .iter()
+        .map(|u| (u.tool, u.path.as_str(), u.why.as_str()))
+        .collect();
+    let want = [
+        ("tsc", "p1/tsconfig.json", REACH),
+        ("tsc", "p2/tsconfig.json", REACH),
+        ("py_compile", "a.py", "PATH 에 python3 가 없음"),
+    ];
+    assert_eq!(at, want);
+    assert_eq!(got.server_kind, "none");
+}
+
+/// 코어가 서버로 보내는 답에도 확인하지 못한 것이 실린다.
+#[test]
+fn the_core_sends_what_was_not_checked() {
+    let tmp = TmpDir::new();
+    let root = tmp.join("root");
+    write(&format!("{root}/tsconfig.json"), "{}");
+    script(&format!("{root}/node_modules/.bin/tsc"), "exit 0");
+    let c = bare(&root).with_exec_host(host(&tmp, false, None));
+    let v = send(
+        &c,
+        json!({"kind": "lsp_diagnostics", "paths": ["a.ts", "b.js"]}),
+    );
+    assert_eq!(v["serverKind"], "tsc", "{v}");
+    let list = v["diagnostics"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{v}");
+    assert_eq!(
+        (&list[0]["path"], &list[0]["severity"]),
+        (&json!("b.js"), &json!("warning"))
+    );
+}
+
+/// 도구의 글에 든 절대경로는 서버로 가지 않는다. 글은 tsc 6.0.3 과 파이썬 3.9 의 것이다.
+#[test]
+fn messages_do_not_carry_absolute_paths() {
+    let tmp = TmpDir::new();
+    let root = tmp.join("root");
+    write(&format!("{root}/tsconfig.json"), "{}");
+    script(
+        &format!("{root}/node_modules/.bin/tsc"),
+        "echo \"a.ts(1,17): error TS6305: Output file '$PWD/lib/dist/x.d.ts' has not been built from source file '$PWD/lib/src/x.ts'.\"\nexit 2",
+    );
+    script(
+        &tmp.join("bin/python3"),
+        "echo \"FileNotFoundError: [Errno 2] No such file or directory: '$4'\" >&2\nexit 1",
+    );
+    let mut env = direct_env(&tmp);
+    env.exec_path = format!("{}:{}", tmp.join("bin"), env.exec_path);
+    let paths = [format!("{root}/a.ts"), format!("{root}/sub/b.py")];
+    let gate = FsGate::new(15_000);
+    let got = diagnostics::collect(&root, &paths, &env, 10_000, &gate);
+    let got = runtime().block_on(got).unwrap();
+    let said: Vec<&str> = got.diagnostics.iter().map(|d| d.message.as_str()).collect();
+    let want = [
+        "Output file 'lib/dist/x.d.ts' has not been built from source file 'lib/src/x.ts'.",
+        "FileNotFoundError: [Errno 2] No such file or directory: 'sub/b.py'",
+    ];
+    assert_eq!(said, want);
 }
 
 /// 검사를 마치지 못한 tsc 의 빈 결과는 "오류 없음"(`tsc`, 0건)이 아니라 검사하지 못한 것(`none`)이다. 글과 코드는 tsc 6.0.3 에서 쟀다.

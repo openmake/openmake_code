@@ -145,6 +145,24 @@ impl ToolEnv {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()));
         spec.env.extend(extra);
+        self.run_spec(file, spec).await
+    }
+
+    /// [`ToolEnv::run`] + 출력 상한 — 파일 목록처럼 길 수 있는 출력.
+    pub(crate) async fn run_up_to(
+        &self,
+        max: usize,
+        file: &str,
+        args: &[&str],
+        cwd: &str,
+        timeout_ms: u64,
+    ) -> Result<ProcOutput, String> {
+        let mut spec = self.spec(file, args, cwd, timeout_ms)?;
+        spec.max_buffer = max;
+        self.run_spec(file, spec).await
+    }
+
+    async fn run_spec(&self, file: &str, spec: ProcSpec) -> Result<ProcOutput, String> {
         let out = proc::run(spec).await;
         let wrapped = matches!(self.sandbox, ToolSandbox::Profile(_));
         let code = out.end.exec_file_code();
