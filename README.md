@@ -8,13 +8,16 @@
 | **앱** `OpenMake Code` | 메뉴바(macOS)·트레이(Windows)에 상주한다. 폴더를 연결해 두고 작업은 웹에서 시작한다 | 웹에서 쓰는 사람 |
 | **터미널 CLI** `openmake-code` | 터미널에서 폴더를 연결하거나 작업을 바로 만들어 따라간다 | 터미널에서 쓰는 사람 |
 
-둘 다 **OpenMake 서버**([openmake_llm](https://github.com/openmake/openmake_llm))가 있어야 쓴다. 이 저장소에는 서버가 없다.
+앱과 CLI 의 대부분은 **OpenMake 서버**([openmake_llm](https://github.com/openmake/openmake_llm))가 있어야 쓴다. 이 저장소에는 서버가 없다.
+서버 없이 쓸 수 있는 것은 하나, CLI 의 로컬 에이전트(`openmake-code agent`, 실험)다 — [서버 없이 쓰기](#서버-없이-쓰기).
 
 - [설치](#설치) · [처음 쓰기](#처음-쓰기) · [업데이트와 제거](#업데이트와-제거) · [문서](#문서) · [개발](#개발)
 
 ## 설치
 
 ### 준비물
+
+로컬 에이전트만 서버 없이 쓸 것이면 앞의 둘은 없어도 된다.
 
 - 접속할 OpenMake 서버의 주소 — 브라우저에서 OpenMake 를 여는 주소 그대로다(예: `https://chat.회사.co.kr`).
 - 그 서버의 웹 "API 액세스" 페이지에서 발급한 **bridge 스코프 API key**(`omk_live_…`).
@@ -44,12 +47,14 @@ open "OpenMake-Code-$V-arm64.dmg"
 
 ### 앱 — Windows
 
-[릴리스](https://github.com/openmake/openmake_code/releases/latest)에서 `OpenMake-Companion-Setup-<판>.exe` 를 받아 실행한다(파일 이름만 옛 이름이고, 깔리는 앱은 `OpenMake Code` 다).
-서명이 없어 Windows 가 경고할 수 있다. 받은 파일이 맞는지는 PowerShell 로 본다 — 릴리스의 `SHA256SUMS` 에 적힌 값과 같아야 한다.
+[릴리스](https://github.com/openmake/openmake_code/releases/latest)의 파일 목록에서 `OpenMake-Companion-Setup-<판>.exe` 하나를 받는다(`<판>` 은 그 릴리스의 번호다. 파일 이름만 옛 이름이고, 깔리는 앱은 `OpenMake Code` 다).
+**실행하기 전에** 받은 파일이 맞는지 PowerShell 로 본다 — 같은 릴리스의 `SHA256SUMS` 에 적힌 값과 같아야 한다.
 
 ```powershell
 (Get-FileHash .\OpenMake-Companion-Setup-<판>.exe).Hash
 ```
+
+서명이 없어 Windows 가 막을 수 있다. 값이 같을 때만 **추가 정보** → **실행**을 누른다. 다르면 지우고 다시 받는다.
 
 설치하면 트레이에 아이콘이 생긴다. 옛 `OpenMake Companion`(Electron)이 깔려 있으면 설치 프로그램이 지우고, 서버 주소·폴더는 이어진다(API key 는 한 번 다시 넣는다).
 
@@ -111,6 +116,8 @@ CI 는 macOS·Windows·Linux 에서 시험하지만 앱과 그 릴리스 파일�
 
 ## 처음 쓰기
 
+에이전트가 명령을 실행하려 하면 확인 창이 뜬다. **Windows 와 bubblewrap 을 쓸 수 없는 Linux 에서는 허용한 명령이 내 권한 그대로 돈다** — 끝까지 읽고 허용한다("알아 둘 것"의 격리).
+
 ### 앱
 
 1. 메뉴바·트레이 아이콘 → **설정…**
@@ -136,12 +143,41 @@ openmake-code help
 
 판은 `openmake-code --version` 으로 본다(0.10.0 부터). **0.9.0 까지는 `--version` 같은 모르는 첫 인자도 "목표"가 되어 작업을 만든다** — 도움말은 `help` 로 본다.
 모든 명령과 옵션, 실험 기능인 로컬 에이전트(`openmake-code agent`)는 [crates/omk-cli/README.md](crates/omk-cli/README.md).
-로컬 에이전트는 OpenMake 서버 없이 이 PC 의 모델 서버(llama.cpp, Ollama)나 OpenAI 호환 제공자에 바로 붙여 쓸 수도 있다(0.11.0 부터) — `openmake-code agent setup`.
+
+### 서버 없이 쓰기
+
+로컬 에이전트는 로그인하지 않고 이 PC 의 모델 서버(llama.cpp, Ollama)나 OpenAI 호환 제공자에 바로 붙여 쓸 수 있다(0.11.0 부터).
+
+```bash
+openmake-code agent setup
+mkdir -p ~/work/my-project
+openmake-code agent --dir ~/work/my-project
+```
+
+- `--dir` 의 폴더는 먼저 만들어 둔다. 없으면 만들지 않고 끝난다.
+- `agent setup` — 도는 모델 서버를 찾거나 주소를 적어 연결을 시험하고 `~/.openmake/providers.json` 에 저장한다.
+- 질문, 에이전트가 읽은 파일의 내용, 명령의 출력은 고른 주소로 간다. 바깥 주소는 `https` 로 적는다. OpenMake 서버로는 보내지 않는다. 새 판 알림도 없으니 [릴리스](https://github.com/openmake/openmake_code/releases/latest)를 직접 본다.
+- 확인한 서버와 키를 두는 법은 [crates/omk-cli/README.md](crates/omk-cli/README.md) "서버 없이 쓰기(직접 연결)".
+
+### CLI 의 설정 파일
+
+`~/.openmake`(Windows 는 `%USERPROFILE%\.openmake`)에 있다.
+
+| 파일 | 들어 있는 것 | 지우면 |
+|---|---|---|
+| `config.json` | OpenMake 서버의 주소와 API key | 로그인이 풀린다 |
+| `providers.json` | 직접 연결의 주소·모델·키 | 직접 연결이 없어진다 |
+| `agent.json` | 로컬 에이전트의 모델·권한·MCP 서버 | 기본값으로 돈다 |
+| `AGENTS.md` | 로컬 에이전트에게 늘 붙이는 지침 | 지침 없이 돈다 |
+
+앞의 셋에는 키가 들 수 있어 나만 읽는 권한(0600)으로 둔다. **`~/.openmake` 를 연결 폴더로 주지 않는다** — 저장한 키를 에이전트의 명령이 읽을 수 있다. 자세한 것은 [crates/omk-cli/README.md](crates/omk-cli/README.md) "설정 파일".
 
 ### 알아 둘 것
 
 - **`http://` 서버**: 이 컴퓨터(`localhost`·`127.0.0.1`·`[::1]`)가 아닌 `http://` 주소에는 연결하지 않는다 — API key 와 파일 내용이 암호화 없이 나간다.
   믿을 수 있는 망이면 CLI 는 `--insecure-http`(또는 `OMK_INSECURE_HTTP=1`)로 허용한다. 앱은 0.9.0 까지 허용할 길이 없고, 0.10.0 부터 설정 창에서 그 주소에만 허용한다.
+- **격리**: 허용한 명령은 macOS 와 bubblewrap 이 있는 Linux 에서 샌드박스에 갇힌다. **Windows 와 bubblewrap 을 쓸 수 없는 Linux 에서는 가두지 않는다** — 명령이 사용자의 권한 그대로 돈다.
+  Windows 에서 CLI 를 가두어 쓰려면 WSL 2 안에서 Linux 판을 쓴다([crates/omk-cli/README.md](crates/omk-cli/README.md) "확인 창").
 - **브라우저 기능**: 에이전트가 전용 프로필의 Chrome 을 조작하는 기능은 macOS 에서만 되고 Chrome 이 깔려 있어야 한다. 앱은 설정의 "에이전트의 브라우저 사용 허용", CLI 는 `OMK_BRIDGE_BROWSER=1` 로 켠다. Windows 에서는 켜도 쓰지 않는다.
 - **자기개선(RSI)**: CLI 의 `agent` 는 실패 신호를 서버에 올리고 서버가 만든 지침을 받을 수 있다. **기본은 모두 꺼짐이다.** 켜고 끄는 법, 서버로 가는 것과 가지 않는 것은
   [crates/omk-cli/README.md](crates/omk-cli/README.md) "증거 기록과 서버 지침(RSI)".
