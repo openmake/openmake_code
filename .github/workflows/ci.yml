@@ -36,7 +36,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: never
       # cargo-deny 는 버전을 고정해 자체 Cargo.lock 으로 빌드한다(--locked).
-      CARGO_DENY_VERSION: 0.20.2
+      CARGO_DENY_VERSION: 0.22.3
 
     steps:
       # pull_request 의 checkout 은 병합 커밋이라 HEAD^1 이 기준 브랜치다 — 아래 사본 지킴이가 쓴다.
