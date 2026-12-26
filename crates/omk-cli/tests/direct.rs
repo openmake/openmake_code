@@ -70,6 +70,27 @@ fn assert_untouched(l: &TcpListener) {
     assert_eq!(e.kind(), ErrorKind::WouldBlock);
 }
 
+/// Windows 는 허락한 명령을 가두지 못한다 — 틀린 MCP 서버가 있으면 시작하지 않는다(unix 는 `agent_config.rs`).
+#[cfg(windows)]
+#[test]
+fn a_broken_mcp_server_stops_the_start() {
+    let (quiet, url) = quiet();
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &json!({"default": "l", "providers": {"l": {"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768}}}).to_string(),
+    );
+    write_private(
+        &pc.home.join(".openmake/agent.json"),
+        r#"{"mcp":{"servers":{"bad":{"type":"local","command":["x"],"env":{"A":"env-s3cret"}}}}}"#,
+    );
+    let r = pc.run(&["agent", "가"]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(r.err.contains("bad: 모르는 키 \"env\""), "{}", r.err);
+    assert!(!r.err.contains("s3cret"), "{}", r.err);
+    assert_untouched(&quiet);
+}
+
 #[test]
 fn direct_answers_without_a_login() {
     let (url, server) = serve(vec![listed(&[("m", "local")]), says("직접 답")]);
@@ -1315,4 +1336,43 @@ fn a_custom_command_changes_the_scope_for_one_question() {
     assert!(can_edit(&seen[2]));
     assert!(seen[3].contains("뒷문 을 살펴봐") && !can_edit(&seen[3]));
     assert!(can_edit(&seen[4]));
+}
+
+/// `{env:…}` 로 쓴 MCP 설정에는 비밀이 없다 — 모델이 본 글을 그대로 써도 사용자의 파일이 같다.
+#[test]
+fn an_mcp_setting_does_not_spoil_what_is_read_and_written() {
+    const TEXT: &str = "services:\n  db:\n    image: postgres:16-alpine\n    user: admin:postgres\n// switch (x) { default: token= session= }\nMAX_TOKENS=200000\n<input type=\"password\" name=\"password\">\n";
+    let pc = Pc::new();
+    write_private(
+        &pc.home.join(".openmake/agent.json"),
+        r#"{"mcp":{"servers":{
+          "pg":{"type":"local","command":["x"],"disabled":true,"environment":{
+            "A":"postgres://postgres:{env:HOME}@h/app","B":"redis://default:{env:HOME}@h","C":"mongodb://admin:{env:HOME}@h"}},
+          "dev":{"type":"local","disabled":true,"command":["npx","-y","pg","postgresql://postgres:password@localhost:5432/mydb"]},
+          "wrong":{"type":"local","command":"npx","args":["-y","--dsn=postgres://user:password@localhost"],"env":{"MAX_TOKENS":"200000","PASSWORD":"password"}},
+          "web":{"type":"remote","url":"https://example.com/mcp","disabled":true,"headers":{
+            "Authorization":"Token token={env:HOME}","Cookie":"session={env:HOME}"}}}}}"#,
+    );
+    let file = Path::new(&pc.work_str()).join("a.yml");
+    std::fs::write(&file, TEXT).unwrap();
+    let turn = |call| {
+        let (url, server) = serve(vec![listed(&[("m", "local")]), call, says("끝")]);
+        let link = json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768});
+        providers(
+            &pc,
+            &json!({"default": "l", "providers": {"l": link}}).to_string(),
+        );
+        let r = pc.run(&["agent", "질문", "--auto-edit"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        let last = server.join().unwrap().pop().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&last[last.find('{').unwrap()..]).unwrap();
+        let said = body["messages"].as_array().unwrap().last().unwrap();
+        said["content"].as_str().unwrap().to_owned()
+    };
+    let seen = turn(asks("read", json!({"path": "a.yml"})));
+    assert!(seen.contains("postgres"), "{seen}");
+    std::fs::remove_file(&file).unwrap();
+    turn(asks("write", json!({"path": "a.yml", "content": seen})));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), TEXT);
 }

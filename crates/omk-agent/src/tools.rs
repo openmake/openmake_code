@@ -389,7 +389,7 @@ impl Tools {
 
     pub(crate) fn hide(&self, text: String) -> String {
         match &self.mcp {
-            Some(m) => m.servers.hide(text),
+            Some(m) => m.servers.hide(&text),
             None => text,
         }
     }

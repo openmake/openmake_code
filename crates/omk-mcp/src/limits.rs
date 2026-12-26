@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::config::Timeouts;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// 띄우기·접속부터 판을 정할 때까지. `npx` 처럼 첫 실행에 내려받는 서버가 있어 길다.
@@ -10,6 +12,8 @@ pub struct Limits {
     pub probe_timeout: Duration,
     /// 요청 하나(응답 본문 끝까지). 목록은 모든 페이지를 합쳐 이 시간이다.
     pub call_timeout: Duration,
+    /// 도구 목록을 받는 시간. 기본값은 `call_timeout`의 기본값과 같다.
+    pub catalog_timeout: Duration,
     /// 끝낼 때 자식이 스스로 끝나기를 기다리는 시간.
     pub shutdown_grace: Duration,
     /// 메시지 하나(stdio 한 줄, HTTP JSON 본문, SSE 이벤트 하나, 보내는 요청)의 바이트.
@@ -26,11 +30,56 @@ impl Default for Limits {
             connect_timeout: Duration::from_secs(60),
             probe_timeout: Duration::from_secs(5),
             call_timeout: Duration::from_secs(120),
+            catalog_timeout: Duration::from_secs(120),
             shutdown_grace: Duration::from_secs(2),
             message_max_bytes: 4 << 20,
             stream_max_bytes: 32 << 20,
             result_max_bytes: 256 << 10,
         }
+    }
+}
+
+impl Limits {
+    /// 설정의 시간으로 덮는다. 둘째는 알릴 글(상한으로 줄인 것).
+    pub fn with(mut self, t: Timeouts) -> (Limits, Vec<String>) {
+        let mut notes = Vec::new();
+        let mut cap = |name: &str, value: Option<Duration>, max: Duration, slot: &mut Duration| {
+            if let Some(v) = value {
+                if v > max {
+                    notes.push(format!("{name} 을 {} 으로 줄였습니다", shown(max)));
+                    *slot = max;
+                } else {
+                    *slot = v;
+                }
+            }
+        };
+        cap(
+            "startup",
+            t.startup,
+            Duration::from_secs(5 * 60),
+            &mut self.connect_timeout,
+        );
+        cap(
+            "catalog",
+            t.catalog,
+            Duration::from_secs(5 * 60),
+            &mut self.catalog_timeout,
+        );
+        cap(
+            "execution",
+            t.execution,
+            Duration::from_secs(60 * 60),
+            &mut self.call_timeout,
+        );
+        (self, notes)
+    }
+}
+
+fn shown(d: Duration) -> String {
+    match d.as_secs() {
+        s if s % 3600 == 0 => format!("{}시간", s / 3600),
+        s if s % 60 == 0 => format!("{}분", s / 60),
+        s => format!("{s}초"),
     }
 }
 
@@ -62,4 +111,41 @@ pub(crate) fn cut(s: &mut String, max: usize) -> bool {
 
 pub(crate) fn short(s: &str) -> String {
     s[..s.floor_char_boundary(SHORT_TEXT_MAX)].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_overrides_and_caps() {
+        let (l, notes) = Limits::default().with(Timeouts::default());
+        assert_eq!(l, Limits::default());
+        assert!(notes.is_empty());
+        let (l, notes) = Limits::default().with(Timeouts {
+            startup: Some(Duration::from_secs(3)),
+            catalog: None,
+            execution: None,
+        });
+        assert_eq!(l.connect_timeout, Duration::from_secs(3));
+        assert_eq!(l.catalog_timeout, Limits::default().catalog_timeout);
+        assert!(notes.is_empty());
+        let (l, notes) = Limits::default().with(Timeouts {
+            startup: Some(Duration::from_secs(3600)),
+            catalog: Some(Duration::from_secs(3600)),
+            execution: Some(Duration::from_secs(7200)),
+        });
+        assert_eq!(l.connect_timeout, Duration::from_secs(300));
+        assert_eq!(l.catalog_timeout, Duration::from_secs(300));
+        assert_eq!(l.call_timeout, Duration::from_secs(3600));
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(
+            notes[0].contains("startup") && notes[0].contains("5분"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[2].contains("execution") && notes[2].contains("1시간"),
+            "{notes:?}"
+        );
+    }
 }

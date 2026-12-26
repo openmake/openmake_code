@@ -22,7 +22,7 @@ use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
 use omk_bridge_host::host::{Host, env_snapshot};
 use omk_bridge_host::visible;
-use omk_mcp::{Isolation, LaunchContext, ServerKind};
+use omk_mcp::{Broken, Isolation, LaunchContext, Limits, ServerKind};
 
 use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
@@ -41,7 +41,9 @@ use crate::setup;
 use crate::tty::{self, Tty};
 use crate::undo_store::{self, UndoStore};
 use crate::upload::{Rest, Uploader};
-use crate::{api, confirm, evidence, open_url, out, repl, text, tui, unconfined, update_notice};
+use crate::{
+    api, confirm, evidence, open_url, out, private_file, repl, text, tui, unconfined, update_notice,
+};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -299,6 +301,9 @@ impl<'a> Desk<'a> {
         // 서버에 닿기 전에 한다 — 연결하지 못하고 끝나도 끈 것이 남는다.
         if !settings.rsi.upload {
             evidence::forget_queues(&ctx.dir, settings.told);
+        }
+        if !settings.mcp.broken().is_empty() && !settings_are_closed(ctx, &settings)? {
+            return Err(broken_servers(settings.mcp.broken()).into());
         }
         let limits = RequestLimits {
             timeout: CALL_TIMEOUT,
@@ -641,9 +646,31 @@ impl<'a> Desk<'a> {
     /// 설정의 MCP 서버를 띄우고 알린다. 서버의 현재 폴더는 사용자 홈이다 — 받은 저장소에서 띄우면 그 안의 설정(`.npmrc` 등)이 서버의
     /// 명령을 바꿀 수 있다.
     async fn connect(&mut self) {
-        if self.settings.mcp.servers().is_empty() {
+        let mcp = &self.settings.mcp;
+        if mcp.servers().is_empty() && mcp.broken().is_empty() && mcp.notes().is_empty() {
             return;
         }
+        for note in mcp.notes() {
+            out::err(&format!("MCP {}", visible::line(note)));
+        }
+        for s in mcp.servers() {
+            for note in Limits::default().with(s.timeouts()).1 {
+                out::err(&visible::line(&format!("MCP {}: {note}", s.name())));
+            }
+        }
+        self.mcp = Arc::new(McpServers::unstarted(mcp));
+        if !mcp.servers().is_empty() {
+            self.start_servers().await;
+        }
+        for s in self.mcp.status() {
+            if s.state != McpState::Off {
+                out::err(&mcp_line(&s));
+            }
+        }
+        self.check_grants();
+    }
+
+    async fn start_servers(&mut self) {
         out::err("MCP 서버를 띄우는 중…");
         let launch = match LaunchContext::from_process(self.ctx.home.clone().into()) {
             Ok(l) => l.with_isolation(self.isolation().await),
@@ -658,11 +685,10 @@ impl<'a> Desk<'a> {
             }
         }
         self.mcp = Arc::new(McpServers::start(&self.settings.mcp, &launch).await);
-        for s in self.mcp.status() {
-            if s.state != McpState::Off {
-                out::err(&mcp_line(&s));
-            }
-        }
+    }
+
+    /// 설정이 허용한 도구 이름의 오타를 알린다.
+    fn check_grants(&self) {
         for (server, grant) in &self.settings.mcp_allow {
             let McpGrant::Tools(names) = grant else {
                 continue;
@@ -699,15 +725,7 @@ impl<'a> Desk<'a> {
     }
 
     fn host(&self) -> Result<Host, String> {
-        let ctx = self.ctx;
-        let id = ctx.identity()?;
-        Ok(Host::new(
-            ctx.home.clone(),
-            &ctx.dir,
-            id,
-            false,
-            env_snapshot(),
-        ))
+        host(self.ctx)
     }
 
     /// 도구 한 벌 — "모두 허용"의 상태는 여기 있어 새로 만들면 풀린다.
@@ -1023,6 +1041,43 @@ impl<'a> Desk<'a> {
         }
         Ok(())
     }
+}
+
+fn host(ctx: &Context) -> Result<Host, String> {
+    let id = ctx.identity()?;
+    Ok(Host::new(
+        ctx.home.clone(),
+        &ctx.dir,
+        id,
+        false,
+        env_snapshot(),
+    ))
+}
+
+/// 허락한 명령도 MCP 서버도 설정 파일을 읽지 못하는가. 틀린 서버에 적힌 비밀은 가리지 못하므로, 틀린 서버가 있으면 이럴 때만 나머지로 시작한다.
+/// macOS 에서만 그렇다 — Linux 의 bwrap 은 셸 명령만 가두고 진단은 가두지 않는다. 이 PC 의 원격 서버는 가두지 않은 서버와 같다.
+/// 파일의 다른 이름(하드 링크)은 샌드박스가 막지 못한다.
+fn settings_are_closed(ctx: &Context, settings: &Settings) -> Result<bool, String> {
+    let mut on = settings.mcp.servers().iter().filter(|s| s.enabled());
+    Ok(cfg!(target_os = "macos")
+        && host(ctx)?.sandbox_enabled
+        && on.all(|s| match s.kind() {
+            ServerKind::Local(l) => l.sandboxed(),
+            ServerKind::Remote(r) => !r.on_this_pc(),
+            _ => false,
+        })
+        && private_file::one_name(&ctx.dir, agent_config::FILE))
+}
+
+fn broken_servers(broken: &[Broken]) -> String {
+    let mut out =
+        "MCP 서버의 설정이 틀려 시작하지 않습니다 — 허락한 명령이나 서버가 설정 파일을 읽을 수 있어, 틀린 서버에 적힌 비밀을 지키지 못합니다."
+            .to_owned();
+    for b in broken {
+        out.push_str("\n  ");
+        out.push_str(&visible::line(&format!("{}: {}", b.name, b.why)));
+    }
+    out + "\n그 서버를 고치거나 빼면 시작합니다(~/.openmake/agent.json)."
 }
 
 /// `Redactor` 가 가리지 않는 길이의 키를 쓰면 알린다.

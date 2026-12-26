@@ -342,6 +342,38 @@ fn a_server_without_tools_is_not_asked() {
     });
 }
 
+/// 목록의 시간과 호출의 시간은 따로다.
+#[test]
+fn the_catalog_time_is_only_for_the_list() {
+    run(true, async {
+        let limits = Limits {
+            catalog_timeout: Duration::from_secs(1),
+            call_timeout: Duration::from_secs(100),
+            ..Limits::default()
+        };
+        let mut lists = 0;
+        let (w, _) = fake(
+            move |m| match m["method"].as_str() {
+                Some("server/discover") => discovered(m),
+                Some("tools/list") if lists == 0 => {
+                    lists += 1;
+                    ok(m, json!({"tools": [tool("t")]}))
+                }
+                _ => vec![],
+            },
+            limits,
+        );
+        let c = Client::open("srv", w, limits).await.unwrap();
+        let t = only_tool(&c).await;
+        let start = tokio::time::Instant::now();
+        assert!(c.list_tools().await.is_err());
+        assert_eq!(start.elapsed().as_secs(), 1);
+        let start = tokio::time::Instant::now();
+        assert!(c.call_tool(&t, &Map::new()).await.is_err());
+        assert_eq!(start.elapsed().as_secs(), 100);
+    });
+}
+
 #[test]
 fn errors_reach_the_caller() {
     run(true, async {
@@ -883,7 +915,7 @@ fn http_legacy_answers_requests_inside_sse() {
         })
         .await;
         let limits = Limits {
-            call_timeout: Duration::from_secs(1),
+            catalog_timeout: Duration::from_secs(1),
             ..Limits::default()
         };
         let c = dial(&url, limits).await.unwrap();

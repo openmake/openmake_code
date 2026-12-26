@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use omk_bridge_core::exec_env::build_exec_env;
 use omk_bridge_core::platform::{Platform, path_list_separator};
+use omk_bridge_core::proc::spawn_lock;
 use omk_bridge_core::server_sandbox::ServerSandbox;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -148,11 +149,6 @@ fn absolute_entries(path: &str) -> String {
         .join(sep)
 }
 
-/// "파이프 만들기 → 띄우기" 를 하나씩 — macOS 에는 `pipe2` 가 없어, 동시에 띄운 다른 자식이 이 파이프를 물려받을 수 있다
-/// (`omk_bridge_core::proc` 의 `SPAWN_LOCK` 과 같은 까닭. 그 잠금은 비공개라 두 크레이트 사이는 막지 못한다 — 그때는 stdin 을 닫아도 서버가
-/// 모르고, 끝내기가 신호로 넘어간다).
-static SPAWN_LOCK: Mutex<()> = Mutex::new(());
-
 /// 자식의 표준 오류를 계속 읽어 끝부분만 들고 있는다 — 읽지 않으면 파이프가 차서 서버가 멈춘다.
 pub(crate) struct StderrTail {
     kept: Arc<Mutex<Vec<u8>>>,
@@ -215,11 +211,19 @@ pub(crate) fn spawn(
     let Some((program, args)) = server.command.split_first() else {
         return Err(McpError::Spawn(io::ErrorKind::InvalidInput));
     };
+    let cwd = match server.cwd() {
+        Some(cwd) => {
+            if !std::path::Path::new(cwd).is_dir() {
+                return Err(McpError::Cwd(cwd.to_owned()));
+            }
+            std::path::PathBuf::from(cwd)
+        }
+        None => ctx.cwd.clone(),
+    };
     let mut env = ctx.env.clone();
     let mut cmd = match &ctx.isolation {
         Isolation::On(sandbox) if server.sandbox => {
-            let cwd = ctx
-                .cwd
+            let cwd = cwd
                 .to_str()
                 .ok_or(McpError::Spawn(io::ErrorKind::InvalidInput))?;
             let confined = sandbox
@@ -240,7 +244,7 @@ pub(crate) fn spawn(
         }
     };
     cmd.args(args)
-        .current_dir(&ctx.cwd)
+        .current_dir(&cwd)
         .env_clear()
         .envs(&env)
         .kill_on_drop(true)
@@ -251,7 +255,8 @@ pub(crate) fn spawn(
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = {
-        let _held = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        // 셸 명령과 같은 잠금 — 오래 사는 서버가 그 파이프를 물려받으면 끝난 명령이 끝나지 않은 것으로 보인다.
+        let _held = spawn_lock();
         #[cfg(unix)]
         close_fds::set_fds_cloexec_threadsafe(3, &[]);
         cmd.spawn().map_err(|e| McpError::Spawn(e.kind()))?
@@ -383,5 +388,59 @@ mod tests {
     #[test]
     fn cwd_must_be_absolute() {
         assert!(LaunchContext::from_process(PathBuf::from("x")).is_err());
+    }
+
+    /// 셸 명령과 서버는 같은 잠금으로 하나씩 뜬다. 나란히 뜨면 서버가 명령의 파이프를 물려받아, 끝난 명령이 서버가 끝날 때까지
+    /// 끝나지 않은 것으로 보인다(드물어서 그 증상으로는 볼 수 없다).
+    #[cfg(unix)]
+    #[test]
+    fn a_server_and_a_command_are_not_spawned_at_once() {
+        use crate::config::McpConfig;
+        use omk_bridge_core::proc::{ProcSpec, Stderr, Stdin, run};
+
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let config = McpConfig::parse(
+            r#"{"mcp":{"servers":{"s":{"type":"local","command":["/bin/sleep","60"]}}}}"#,
+        )
+        .unwrap();
+        let ServerKind::Local(server) = config.servers()[0].kind() else {
+            panic!("{config:?}")
+        };
+        let held = spawn_lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let up = tx.clone();
+            s.spawn(move || {
+                let rt = runtime();
+                let _in = rt.enter();
+                let ctx = LaunchContext::new("/".into(), []).unwrap();
+                let server = spawn("s", server, &ctx).unwrap();
+                up.send("서버").unwrap();
+                drop(server);
+            });
+            s.spawn(move || {
+                runtime().block_on(run(ProcSpec {
+                    file: "/usr/bin/true".to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: 10_000,
+                    max_buffer: 1024,
+                    stdin: Stdin::HeldOpen,
+                    stderr: Stderr::Capture,
+                    verbatim: false,
+                }));
+                tx.send("명령").unwrap();
+            });
+            let early = rx.recv_timeout(Duration::from_millis(500));
+            drop(held);
+            assert!(early.is_err(), "잠금을 쥔 동안 떴다: {early:?}");
+        });
+        assert_eq!(rx.iter().count(), 2);
     }
 }

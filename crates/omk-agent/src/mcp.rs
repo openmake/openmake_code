@@ -103,7 +103,11 @@ struct Server {
 
 /// 붙여 둔 서버들 — 대화를 새로 시작해도 그대로 쓴다. 다 쓰면 [`McpServers::close`]. 그냥 버리면 자식을 바로 강제로 끝낸다.
 #[derive(Default)]
-pub struct McpServers(Vec<Server>);
+pub struct McpServers {
+    servers: Vec<Server>,
+    /// 가릴 비밀과 틀린 서버(상태에만 보인다).
+    config: McpConfig,
+}
 
 /// 함께 돌려 차례대로 모은다. 태스크로 띄우지 않는다 — 버리면 그 자리에서 모두 버려져, 바로 이어 프로그램이 끝나도 자식이 남지 않는다.
 async fn together<T>(jobs: impl Iterator<Item = impl Future<Output = T>>) -> Vec<T> {
@@ -132,7 +136,7 @@ async fn open(config: &ServerConfig, launch: &LaunchContext) -> State {
         why: config.redact(&why),
         stderr,
     };
-    let client = match connect(config, launch, Limits::default()).await {
+    let client = match connect(config, launch, Limits::default().with(config.timeouts()).0).await {
         Ok(c) => c,
         Err(e) => return failed(e.error.to_string(), e.stderr),
     };
@@ -162,7 +166,18 @@ impl McpServers {
             isolated: launch.isolates(c),
             state: open(c, launch).await,
         };
-        McpServers(together(config.servers().iter().map(one)).await)
+        McpServers {
+            servers: together(config.servers().iter().map(one)).await,
+            config: config.clone(),
+        }
+    }
+
+    /// 하나도 띄우지 않는다 — 틀린 서버를 상태에 보이고 설정의 비밀은 가린다.
+    pub fn unstarted(config: &McpConfig) -> McpServers {
+        McpServers {
+            servers: Vec::new(),
+            config: config.clone(),
+        }
     }
 
     pub fn status(&self) -> Vec<McpStatus> {
@@ -183,12 +198,21 @@ impl McpServers {
             isolated: s.isolated,
             state: state(&s.state),
         };
-        self.0.iter().map(row).collect()
+        let mut out: Vec<McpStatus> = self.servers.iter().map(row).collect();
+        out.extend(self.config.broken().iter().map(|b| McpStatus {
+            name: b.name.clone(),
+            isolated: None,
+            state: McpState::Failed {
+                why: b.why.clone(),
+                stderr: String::new(),
+            },
+        }));
+        out
     }
 
     /// 서버가 가진 도구인가 — 설정의 오타를 알리는 데 쓴다. 붙지 못한 서버면 알 수 없어 `None`.
     pub fn has_tool(&self, server: &str, tool: &str) -> Option<bool> {
-        self.0.iter().find_map(|s| match &s.state {
+        self.servers.iter().find_map(|s| match &s.state {
             State::Up(u) if s.config.name() == server => {
                 Some(u.tools.iter().any(|t| t.name() == tool))
             }
@@ -206,23 +230,23 @@ impl McpServers {
             }
             _ => None,
         };
-        together(self.0.iter().filter_map(take).map(Client::close)).await;
+        together(self.servers.iter().filter_map(take).map(Client::close)).await;
     }
 
     /// 모든 서버의 설정에 적힌 비밀을 가린다 — 셸 명령이 설정 파일을 읽어도 모델로 나가지 않게.
-    pub(crate) fn hide(&self, text: String) -> String {
-        self.0.iter().fold(text, |t, s| s.config.redact(&t))
+    pub(crate) fn hide(&self, text: &str) -> String {
+        self.config.redact(text)
     }
 
     fn isolated(&self, server: &str) -> Option<bool> {
-        self.0
+        self.servers
             .iter()
             .find(|s| s.config.name() == server)
             .and_then(|s| s.isolated)
     }
 
     fn tools(&self) -> impl Iterator<Item = (&Up, &Tool)> {
-        self.0
+        self.servers
             .iter()
             .filter_map(|s| match &s.state {
                 State::Up(u) => Some(u),
