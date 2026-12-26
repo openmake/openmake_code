@@ -1,6 +1,6 @@
 //! 로컬 에이전트의 진행 표시 — 답은 표준 출력, 나머지는 표준 오류. 모델이 준 글은 모두 보이는 꼴(`visible`)로 찍는다.
 
-use omk_agent::{Event, ToolCall, ToolResult};
+use omk_agent::{Event, TodoItem, TodoState, ToolCall, ToolResult};
 use omk_bridge_host::visible;
 use serde_json::Value;
 
@@ -35,12 +35,41 @@ pub(crate) trait Progress: Send {
     fn close_line(&mut self);
 }
 
+/// 할 일 한 줄 — `할 일 2/5 — ▶ 라우팅`. 목록이 없으면 비었다. 항목은 모델의 글이다.
+pub(crate) fn todo_line(items: &[TodoItem]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let done = items.iter().filter(|i| i.state == TodoState::Done).count();
+    let doing = items.iter().find(|i| i.state == TodoState::Doing);
+    let doing = doing.map_or(String::new(), |i| {
+        format!(" — ▶ {}", visible::line(&i.text))
+    });
+    format!("할 일 {done}/{}{doing}", items.len())
+}
+
+/// `/todo` 의 줄들.
+pub(crate) fn todo_lines(items: &[TodoItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|i| {
+            let mark = match i.state {
+                TodoState::Pending => "○",
+                TodoState::Doing => "▶",
+                TodoState::Done => "✓",
+            };
+            format!("{mark} {}", visible::line(&i.text))
+        })
+        .collect()
+}
+
 /// 도구와 답이 아닌 진행의 문구.
 pub(crate) fn note(e: &Event<'_>) -> Option<String> {
     Some(match e {
         Event::Waiting(secs) => {
             format!("요청이 너무 잦아 {secs}초 기다렸다가 다시 부릅니다…")
         }
+        Event::Todo(items) if !items.is_empty() => todo_line(items),
         Event::Summarizing => "대화의 앞부분을 요약하는 중…".to_owned(),
         Event::Compacted(c) => format!(
             "컨텍스트를 줄였습니다: 약 {} → {} 토큰({})",

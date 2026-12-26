@@ -78,6 +78,10 @@ pub(crate) struct App {
     asks: VecDeque<Asking>,
     pub(crate) status: Status,
     pub(crate) running: Option<Instant>,
+    /// 할 일 한 줄 — 비었으면 자리가 없다.
+    pub(crate) todo: String,
+    /// 지금 도는 도구를 사람이 허용했다 — 바뀔 것을 창에서 이미 봤다.
+    allowed: bool,
     /// 입력 창 위의 한 줄 안내 — 다음 키에 지워진다.
     pub(crate) hint: Option<&'static str>,
     /// Ctrl+C 를 한 번 눌렀다.
@@ -94,6 +98,8 @@ impl App {
             input: Input::default(),
             popup: None,
             dismissed: false,
+            todo: String::new(),
+            allowed: false,
             listed: None,
             asks: VecDeque::new(),
             status: Status::default(),
@@ -166,8 +172,17 @@ impl App {
             Msg::Note(s, indent) => self.talk.say(&s, indent),
             Msg::Text(t) => self.talk.answer(&t),
             Msg::TurnEnd => self.talk.end_answer(),
-            Msg::ToolStart(l, indent) => self.talk.tool_start(&l, indent),
+            Msg::ToolStart(l, indent) => {
+                self.allowed = false;
+                self.talk.tool_start(&l, indent);
+            }
             Msg::ToolEnd(l) => self.talk.tool_end(&l),
+            Msg::Todo(line) => self.todo = line,
+            Msg::Changed(summary, lines) => {
+                if !self.allowed {
+                    self.talk.fold(summary, lines);
+                }
+            }
             Msg::Used(n) => self.status.used = n,
             Msg::Ask(ask, reply) => self.asks.push_back(Asking {
                 ask,
@@ -184,6 +199,7 @@ impl App {
             return;
         };
         let what = a.ask.what.split('\n').next().unwrap_or("");
+        self.allowed = !matches!(answer, Answer::No);
         let said = match answer {
             Answer::Yes => a.ask.yes,
             Answer::All => a.ask.all.unwrap_or(""),
@@ -252,6 +268,7 @@ impl App {
                 return self.insert("\n");
             }
             KeyCode::Char('j') if ctrl => return self.insert("\n"),
+            KeyCode::Char('o') if ctrl => self.talk.unfold(),
             KeyCode::Enter => return self.submit(),
             KeyCode::Char('d') if ctrl => {
                 if self.input.text().is_empty() && self.running.is_none() {
@@ -427,6 +444,7 @@ const KEYS: &str = "키:
   Shift+Enter          줄바꿈(구별하지 못하는 터미널에서는 Alt+Enter 나 Ctrl+J)
   위/아래              줄을 옮기고, 끝에서는 보낸 글의 기록
   PageUp/PageDown      대화를 넘겨 본다
+  Ctrl+O               묻지 않고 바꾼 파일의 비교를 펼치고 접는다
   /                    명령 자동완성
   @                    폴더 안 파일 이름 자동완성
   Tab, Esc             자동완성을 고르고, 닫는다

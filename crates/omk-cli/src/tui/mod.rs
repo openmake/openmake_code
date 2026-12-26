@@ -26,10 +26,11 @@ use tokio::time::sleep_until;
 
 use crate::agent::{Desk, Session};
 use crate::context::Stop;
+use crate::link::Link;
 use crate::repl::{self, Input};
 use crate::run::{SIGINT_EXIT, Signals};
-use crate::screen::{Progress, note, shown_call, tool_line};
-use crate::{out, tty};
+use crate::screen::{Progress, note, shown_call, todo_line, tool_line};
+use crate::{change_confirm, out, tty};
 use app::{Act, App, Status};
 use term::{Full, Keys};
 
@@ -66,6 +67,10 @@ pub(crate) enum Msg {
     ToolStart(String, usize),
     ToolEnd(String),
     Used(usize),
+    /// 할 일 한 줄 — 비었으면 줄을 두지 않는다.
+    Todo(String),
+    /// 묻지 않고 바꾼 것의 요약과 접어 둘 줄들.
+    Changed(String, Vec<String>),
     Ask(Ask, oneshot::Sender<Answer>),
 }
 
@@ -118,6 +123,12 @@ impl Feed {
                 self.send(Msg::ToolStart(line, indent));
             }
             Event::ToolEnd(c, r) => self.send(Msg::ToolEnd(tool_line(c, r))),
+            Event::Todo(items) => self.send(Msg::Todo(todo_line(items))),
+            Event::Changed(c) => {
+                if let Some((summary, lines)) = change_confirm::folded(c) {
+                    self.send(Msg::Changed(summary, lines));
+                }
+            }
             e => {
                 if let Some(n) = note(e) {
                     self.send(Msg::Note(n, indent));
@@ -271,7 +282,10 @@ impl Ui {
 
 fn status(desk: &Desk<'_>, s: &mut Session) -> Status {
     Status {
-        model: s.opts.model.clone(),
+        model: match &desk.link {
+            Link::Direct(p) => format!("{} ({})", s.opts.model, p.name),
+            Link::OpenMake(_) => s.opts.model.clone(),
+        },
         folder: desk.short_folder(),
         plan: s.opts.access == Access::ReadOnly,
         used: usage(&desk.client, &s.tools, &s.opts, &mut s.talk),
@@ -339,6 +353,7 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
     let mut feed = Feed(wire);
     loop {
         ui.app.status = status(desk, s);
+        ui.app.todo = todo_line(s.talk.todos());
         let line = match ui.pump(&s.tools, std::future::pending::<()>()).await? {
             Woke::Submit(l) => l,
             Woke::Quit => return Ok(()),

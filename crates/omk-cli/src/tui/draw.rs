@@ -83,6 +83,16 @@ pub(crate) fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
         return;
     }
     let (top, cursor) = input(app, &mut page, bottom, now);
+    let top = match top
+        .checked_sub(1)
+        .filter(|t| !app.todo.is_empty() && *t > TALK_MIN)
+    {
+        Some(y) => {
+            page.put(0, y, &fit(&app.todo, page.width), color(Color::Cyan));
+            y
+        }
+        None => top,
+    };
     let top = popup(app, &mut page, top);
     talk(app, &mut page, top);
     let (x, y) = cursor;

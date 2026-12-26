@@ -12,8 +12,10 @@ const LINES_MAX: usize = 20_000;
 struct Line {
     spans: Spans,
     indent: usize,
-    /// 지금 폭에서 접힌 줄 수.
+    /// 지금 폭에서 접힌 줄 수 — 가려 둔 비교는 0 이다.
     rows: usize,
+    /// Ctrl+O 로 보이고 감추는 줄.
+    fold: bool,
 }
 
 pub(crate) struct Talk {
@@ -29,6 +31,10 @@ pub(crate) struct Talk {
     writing: bool,
     /// 시작했지만 끝나지 않은 도구 호출의 줄 — 하위 에이전트의 것은 부모의 것 뒤에 온다.
     running: Vec<usize>,
+    /// 다음 도구 줄이 끝나면 그 아래에 둘 비교 — 요약과 줄들.
+    waiting: Option<(String, Vec<String>)>,
+    /// 비교를 펼쳐 두었다.
+    open: bool,
 }
 
 impl Talk {
@@ -41,6 +47,8 @@ impl Talk {
             up: 0,
             writing: false,
             running: Vec::new(),
+            waiting: None,
+            open: false,
         }
     }
 
@@ -57,11 +65,19 @@ impl Talk {
     }
 
     fn add(&mut self, spans: Spans, indent: usize) -> usize {
-        let rows = self.rows_of(&spans, indent);
+        self.put(spans, indent, false)
+    }
+
+    fn put(&mut self, spans: Spans, indent: usize, fold: bool) -> usize {
+        let rows = match fold && !self.open {
+            true => 0,
+            false => self.rows_of(&spans, indent),
+        };
         self.lines.push_back(Line {
             spans,
             indent,
             rows,
+            fold,
         });
         self.resized(0, rows);
         while self.lines.len() > LINES_MAX {
@@ -153,14 +169,36 @@ impl Talk {
     }
 
     pub(crate) fn tool_end(&mut self, line: &str) {
-        if let Some(id) = self.running.pop() {
-            self.replace(id, styled(line).concat());
+        let Some(id) = self.running.pop() else {
+            return;
+        };
+        self.replace(id, styled(line).concat());
+        let indent = id.checked_sub(self.gone).and_then(|i| self.lines.get(i));
+        let indent = indent.map_or(0, |l| l.indent);
+        if let Some((summary, lines)) = self.waiting.take() {
+            self.put(styled(&summary).concat(), indent, false);
+            for l in lines {
+                self.put(styled(&l).concat(), indent, true);
+            }
         }
+    }
+
+    /// 도는 도구가 파일을 바꿨다 — 비교는 그 도구의 줄 아래에 접어 둔다.
+    pub(crate) fn fold(&mut self, summary: String, lines: Vec<String>) {
+        self.waiting = Some((summary, lines));
+    }
+
+    /// 접어 둔 비교를 모두 펼치거나 접는다.
+    pub(crate) fn unfold(&mut self) {
+        self.open = !self.open;
+        self.up = 0;
+        self.count();
     }
 
     /// 턴이 끝났다 — 도중에 멈춘 도구 호출이 도는 것처럼 남지 않게 한다.
     pub(crate) fn settle(&mut self) {
         self.end_answer();
+        self.waiting = None;
         for id in std::mem::take(&mut self.running) {
             let Some(l) = id.checked_sub(self.gone).and_then(|i| self.lines.get(i)) else {
                 continue;
@@ -184,9 +222,16 @@ impl Talk {
             return;
         }
         self.width = width;
+        self.count();
+    }
+
+    fn count(&mut self) {
         self.total = 0;
         for l in &mut self.lines {
-            l.rows = wrap(&l.spans, width.saturating_sub(l.indent), false).len();
+            l.rows = match l.fold && !self.open {
+                true => 0,
+                false => wrap(&l.spans, self.width.saturating_sub(l.indent), false).len(),
+            };
             self.total += l.rows;
         }
     }
