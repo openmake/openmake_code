@@ -1100,6 +1100,59 @@ fn closing_the_window_ends_the_program_and_its_servers() {
     );
 }
 
+/// 요약 뒤에 남는 스킬의 이름은 지금 허락한 것만이다 — 거절했거나, 읽은 뒤에 허락이 풀린 것은 들지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_summary_names_only_the_received_skills_allowed_now() {
+    const KEPT: &str = "Skills read earlier";
+    let list = || listed(&[("m", "local")]);
+    // (처음 답, 읽은 뒤에 폴더를 바꾸고 다시 물을 때의 답, 이름이 남는가)
+    for (first, again, kept) in [
+        ("y", None, true),
+        ("n", None, false),
+        ("y", Some("n"), false),
+    ] {
+        let case = format!("{first} {again:?}");
+        let mut replies = vec![list(), asks("skill", serde_json::json!({"id": "ship"}))];
+        replies.extend((0..5).map(|_| says("답했다")));
+        replies.extend(again.map(|_| list()));
+        replies.extend([says("요약함"), says("끝 답")]);
+        let (url, server) = serve(replies);
+        let pc = Pc::new();
+        let link = serde_json::json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 1 << 20});
+        let all = serde_json::json!({"default": "l", "providers": {"l": link}});
+        providers(&pc, &all.to_string());
+        let skill = |dir: &str, id: &str| {
+            let file = format!("{dir}/.agents/skills/{id}/SKILL.md");
+            write_private(Path::new(&file), "---\ndescription: d\n---\n본문\n");
+        };
+        skill(pc.home.to_str().unwrap(), "mine");
+        skill(&pc.work_str(), "ship");
+        let mut t = pc.terminal(&["agent", "--no-tui"]);
+        t.answer("[y/N]: ", first);
+        for _ in 0..5 {
+            t.answer("\n> ", "질문");
+            t.until("답했다");
+        }
+        if let Some(line) = again {
+            t.answer("\n> ", "/exit");
+            assert_eq!(t.end().code, Some(0), "{case}");
+            skill(&pc.work_str(), "more");
+            t = pc.terminal(&["agent", "--no-tui", "--continue"]);
+            t.answer("[y/N]: ", line);
+        }
+        t.answer("\n> ", "/compact");
+        t.answer("\n> ", "마지막");
+        t.until("끝 답");
+        t.answer("\n> ", "/exit");
+        assert_eq!(t.end().code, Some(0), "{case}");
+        let last = server.join().unwrap().pop().unwrap();
+        assert!(last.contains("요약함"), "{case} {last}");
+        assert_eq!(last.contains(KEPT), kept, "{case} {last}");
+        assert_eq!(last.contains("still needed): ship"), kept, "{case} {last}");
+    }
+}
+
 /// 다시 연 대화의 모델은 전에 띄운 서버가 끝난 것을 안다. 한 번만 알리고, 띄운 적이 없으면 알리지 않는다.
 #[cfg(target_os = "macos")]
 #[test]
