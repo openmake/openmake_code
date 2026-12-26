@@ -43,14 +43,18 @@ pub struct State {
     pub guidance: Option<Reply>,
     /// 있으면 RSI 요청은 모두 이것이 답한다.
     pub contract: Option<Contract>,
-    /// 지침의 답을 이만큼 늦춘다.
+    /// RSI 요청의 답을 이만큼 늦춘다.
     pub late: Duration,
     /// 시각을 묻는 것에는 모델이 다 답한 조금 뒤에 답한다.
     pub clock_last: bool,
     /// 모델 목록의 답을 이만큼 늦춘다 — 질문을 돌리기 전의 준비가 길어진다.
     pub slow_start: Duration,
     pub wait: Option<Wait>,
+    /// 모으는지 묻는 것에는 이것이 참일 때까지 답하지 않는다.
+    pub gate: Option<Wait>,
     seen: Vec<Seen>,
+    /// 모으는지 물은 것에 답을 다 보낸 수.
+    told: usize,
 }
 
 #[derive(Clone)]
@@ -86,7 +90,7 @@ fn request(s: &mut TcpStream) -> Option<Seen> {
     }
 }
 
-fn until(what: &str, f: impl Fn() -> bool) {
+pub fn until(what: &str, f: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !f() {
         assert!(Instant::now() < end, "시간 초과: {what}");
@@ -145,6 +149,10 @@ impl Fake {
         } else if line.contains("/api/rsi/") {
             let late = self.state.lock().unwrap().late;
             std::thread::sleep(late);
+            let gate = self.state.lock().unwrap().gate.clone();
+            if let Some(open) = gate.filter(|_| line == COLLECTION) {
+                until("모으는지 묻는 것의 답", || open());
+            }
             let mut s = self.state.lock().unwrap();
             if let Some(c) = &mut s.contract {
                 let Some(reply) = c.answer(&q) else { return };
@@ -176,6 +184,9 @@ impl Fake {
             "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\n{tag}content-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
+        if line == COLLECTION {
+            self.state.lock().unwrap().told += 1;
+        }
     }
 
     pub fn set(&self, f: impl FnOnce(&mut State)) {
@@ -204,6 +215,11 @@ impl Fake {
     /// 모으는지 물은 수.
     pub fn asked(&self) -> usize {
         self.seen(COLLECTION).len()
+    }
+
+    /// 모으는지 물은 것에 답을 다 보낸 수 — 받은 수([`Fake::asked`])와 달리, 묻는 쪽이 이제 읽을 수 있다.
+    pub fn told(&self) -> usize {
+        self.state.lock().unwrap().told
     }
 
     /// 모델에 보낸 시스템 프롬프트들.

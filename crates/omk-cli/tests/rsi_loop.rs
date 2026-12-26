@@ -7,12 +7,13 @@ mod support;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::agent::{asks, says};
 use support::rsi::{
     Contract, Fake, Reply, Wait, arrived, blank, configure, heard, idle, lines, recorded, settled,
-    unix_now, upload_dir,
+    unix_now, until, upload_dir,
 };
 use support::{Pc, Run};
 
@@ -133,9 +134,14 @@ impl World {
     }
 }
 
-/// 보낼 것이 없거나 다 보냈다.
+/// 모으는지 들었고, 보낼 것이 없거나 다 보냈거나 버렸다.
 fn emptied(d: &Path) -> bool {
-    std::fs::read_to_string(d.join("queue.jsonl")).is_ok_and(|t| t.is_empty())
+    (d.join("pass").exists() || rested(d)) && lines(&d.join("queue.jsonl")).is_empty()
+}
+
+/// 모으지 않는다고 들었다.
+fn rested(d: &Path) -> bool {
+    read(&d.join("state.json"))["rest_until"].is_i64()
 }
 
 fn failed_once(d: &Path) -> bool {
@@ -398,12 +404,16 @@ fn a_server_that_is_off_or_old_is_passed_over_quietly() {
 fn windows_running_at_once_lose_and_repeat_nothing() {
     let w = World::new();
     for round in 1..=2 {
-        // 네 창이 모두 물은 뒤에 답한다 — 끝날 때 그 답을 기다리는 것은 1초까지다.
+        // 앞 차례에 보내던 것이 끊겼으면 1분을 물러나 있어 네 창이 묻지 않는다.
+        w.pass(LATER);
+        // 네 창이 모두 답을 들은 뒤에 모델이 답한다. 끝날 때 그 답을 기다리는 것은 1초까지고 그 뒤에는 버리므로, 물었는지만 보면 서버의 답이
+        // 늦을 때 버린 것을 잃은 것으로 센다 — 한 번은 그보다 늦춘다.
         let fake = w.fake.clone();
-        let asked: Wait = Arc::new(move || fake.asked() >= 4 * round);
+        let told: Wait = Arc::new(move || fake.told() >= 4 * round);
         w.fake.set(|s| {
-            s.wait = Some(asked);
+            s.wait = Some(told);
             s.model = (0..4).map(|_| says("답")).collect();
+            s.late = Duration::from_secs(if round == 1 { 2 } else { 0 });
         });
         let start = |_| w.pc.command(&["agent", "가"]).spawn().unwrap();
         let running: Vec<_> = (0..4).map(start).collect();
@@ -429,4 +439,276 @@ fn windows_running_at_once_lose_and_repeat_nothing() {
         assert_eq!(ids(&c.ledger), ids(sent));
         assert_eq!(c.wrong, Vec::<String>::new());
     });
+}
+
+/// 서버가 모으지 않는다고 답한 때에 다른 창이 대기열을 쥐고 있어도, 하루 뒤 다시 모을 때 그때 있던 것은 서버에 가지 않는다.
+#[test]
+fn what_was_left_when_collecting_stopped_never_arrives() {
+    let w = World::new();
+    w.ask(failure(), |_| true);
+    assert_ne!(w.waiting(), Vec::<Value>::new());
+    let dir = upload_dir(&w.pc.home).unwrap();
+    let held = std::fs::File::options()
+        .write(true)
+        .open(dir.join("queue.lock"))
+        .unwrap();
+    // 허락이 없는 것은 올릴 것이 아니다 — 상태가 그렇게 알린다.
+    assert!(w.status().contains(", 마지막으로 올린 때") && !w.status().contains("멈춤"));
+    let (pass, aside) = (dir.join("pass"), dir.join("aside"));
+    std::fs::rename(&pass, &aside).unwrap();
+    assert!(w.status().contains("아직 버리지 못해 멈춤"));
+    std::fs::rename(&aside, &pass).unwrap();
+
+    held.lock().unwrap();
+    w.server(|c| c.collecting = false);
+    w.ask(answer(), rested);
+    held.unlock().unwrap();
+    // 쥐고 있어도 버린다.
+    assert_eq!(w.waiting(), Vec::<Value>::new());
+
+    w.server(|c| c.collecting = true);
+    w.pass(DAY + 1);
+    w.ask(answer(), emptied);
+    w.ask(answer(), emptied);
+    // 하루 뒤의 첫 질문에서 난 것만 갔다.
+    let kept = recorded(&w.pc);
+    w.server(|c| {
+        assert_eq!(c.ledger.len(), 1);
+        assert_eq!(c.ledger[0]["id"], kept[kept.len() - 2]["id"]);
+        assert_eq!(c.wrong, Vec::<String>::new());
+    });
+}
+
+impl World {
+    /// 질문이 도는 창을 띄우고, 모은다는 답을 듣고 모델을 부를 때까지 기다린다. 깃발을 올리면 모델이 답한다.
+    fn running(&self) -> (std::process::Child, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let up = Arc::clone(&flag);
+        let (told, calls) = (self.fake.told(), self.fake.prompts().len());
+        self.fake
+            .set(|s| s.wait = Some(Arc::new(move || up.load(Ordering::SeqCst))));
+        let child = self.pc.command(&["agent", "가"]).spawn().unwrap();
+        until("도는 창", || {
+            let heard = upload_dir(&self.pc.home).is_some_and(|d| d.join("pass").exists());
+            self.fake.told() > told && self.fake.prompts().len() > calls && heard
+        });
+        self.fake.set(|s| s.wait = None);
+        (child, flag)
+    }
+
+    /// 사용자가 설정에서 올리기를 켜거나 끈다.
+    fn upload(&self, on: bool) {
+        let rsi = json!({"record_evidence": true, "upload_evidence": on, "inject_guidance": true});
+        configure(&self.pc, &json!({"rsi": rsi}));
+    }
+
+    /// 끈 채로 다른 창을 한 번 돌린다 — 모아 둔 것을 버린다.
+    fn runs_while_off(&self) {
+        self.fake.set(|s| {
+            s.wait = None;
+            s.model = answer().into();
+        });
+        assert_eq!(self.pc.run(&["agent", "가"]).code, Some(0));
+        assert_eq!(upload_dir(&self.pc.home), None);
+    }
+
+    /// 도는 창이 실패를 겪고 끝난다.
+    fn fails(&self, (child, flag): (std::process::Child, Arc<AtomicBool>)) {
+        self.fake.set(|s| {
+            s.wait = None;
+            s.model = failure().into();
+        });
+        flag.store(true, Ordering::SeqCst);
+        ended(child);
+    }
+
+    fn rest(&self) -> Option<i64> {
+        let dir = upload_dir(&self.pc.home)?;
+        read(&dir.join("state.json"))["rest_until"].as_i64()
+    }
+
+    /// 다시 모으게 된 뒤의 첫 질문에서 난 것만 서버에 간다.
+    fn only_the_new_arrives(&self) {
+        self.fake.set(|s| s.gate = None);
+        self.server(|c| c.collecting = true);
+        self.ask(answer(), emptied);
+        self.ask(answer(), emptied);
+        self.server(|c| assert_eq!((c.ledger.len(), &c.wrong), (1, &vec![])));
+    }
+}
+
+fn ended(child: std::process::Child) {
+    let o = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+}
+
+/// 두 창이 1초 넘게 어긋나게 시작해 함께 모으지 않는다고 듣고, 먼저 시작한 창이 나중에 버린다. 그 뒤 이미 돌던 창에서 난 것은 다시 모으게 되어도
+/// 서버에 가지 않는다.
+#[test]
+fn windows_told_no_together_do_not_let_a_running_one_leak() {
+    let w = World::new();
+    let running = w.running();
+    let dir = upload_dir(&w.pc.home).unwrap();
+    let held = std::fs::File::options()
+        .write(true)
+        .open(dir.join("queue.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    // 둘 다 물은 뒤에 먼저 온 창이 답을 듣고, 그 창이 쉬는 날을 적은 뒤에 나중 창이 듣는다.
+    let first = std::sync::Mutex::new(None);
+    let (state, fake, asked) = (dir.clone(), w.fake.clone(), w.fake.asked());
+    let gate: Wait = Arc::new(move || {
+        let me = std::thread::current().id();
+        let first = *first.lock().unwrap().get_or_insert(me) == me;
+        match first {
+            true => fake.asked() >= asked + 2,
+            false => rested(&state),
+        }
+    });
+    w.server(|c| c.collecting = false);
+    let told = w.fake.told();
+    // 두 창이 버릴 때까지 모델이 답하지 않는다 — 먼저 끝나면 버리지 못한다.
+    let done = Arc::new(AtomicBool::new(false));
+    let end = Arc::clone(&done);
+    w.fake.set(|s| {
+        s.gate = Some(gate);
+        s.wait = Some(Arc::new(move || end.load(Ordering::SeqCst)));
+        s.model = [says("답"), says("답")].into();
+    });
+    let start = || w.pc.command(&["agent", "가"]).spawn().unwrap();
+    let a = start();
+    until("먼저 온 창의 물음", || w.fake.asked() > asked);
+    std::thread::sleep(Duration::from_millis(1100));
+    let b = start();
+    until("두 창의 답", || w.fake.told() >= told + 2);
+    // 나중 창도 적을 만큼만 — 먼저 온 창이 잠금을 기다리는 동안이다.
+    std::thread::sleep(Duration::from_millis(50));
+    held.unlock().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    done.store(true, Ordering::SeqCst);
+    [a, b].into_iter().for_each(ended);
+    assert!(w.rest().is_some());
+    w.fails(running);
+    assert_eq!(w.waiting(), Vec::<Value>::new());
+
+    w.pass(DAY + 1);
+    w.only_the_new_arrives();
+}
+
+/// 이미 돌던 창이 있는데 올리기를 껐다 켜도, 끄기 전의 것과 그 창에서 난 것은 서버에 가지 않는다. 모으지 않는다고 들은 뒤여도 같다.
+#[test]
+fn off_and_on_again_does_not_let_a_running_window_leak() {
+    for told_no in [true, false] {
+        let w = World::new();
+        let running = w.running();
+        if told_no {
+            w.server(|c| c.collecting = false);
+            w.ask(answer(), rested);
+        } else {
+            w.ask(answer(), emptied);
+            assert_ne!(w.waiting(), Vec::<Value>::new());
+        }
+        w.upload(false);
+        w.runs_while_off();
+        w.fails(running);
+        w.upload(true);
+        w.only_the_new_arrives();
+    }
+}
+
+/// 모으는지 묻고 답을 기다리는 사이에 껐으면, 그 뒤에 모은다고 들어도 그 질문의 것은 쌓이지도 가지도 않는다.
+#[test]
+fn turning_off_while_a_window_is_asking_keeps_its_question_here() {
+    let w = World::new();
+    let (open, up) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (o, u) = (Arc::clone(&open), Arc::clone(&up));
+    w.fake.set(|s| {
+        s.gate = Some(Arc::new(move || o.load(Ordering::SeqCst)));
+        s.wait = Some(Arc::new(move || u.load(Ordering::SeqCst)));
+    });
+    let (asked, told) = (w.fake.asked(), w.fake.told());
+    let child = w.pc.command(&["agent", "가"]).spawn().unwrap();
+    until("묻는 창", || {
+        w.fake.asked() > asked && !w.fake.prompts().is_empty()
+    });
+    w.upload(false);
+    w.runs_while_off();
+    open.store(true, Ordering::SeqCst);
+    until("답", || w.fake.told() > told);
+    w.fails((child, up));
+    assert_eq!(upload_dir(&w.pc.home), None);
+    w.upload(true);
+    w.only_the_new_arrives();
+}
+
+#[cfg(target_os = "macos")]
+const TOLD: &str = "이 창에서는 증거를 더 올리지 않습니다";
+
+/// 열려 있던 창은 끈 뒤의 질문부터 올리지 않고 그렇게 알린다. 다시 켜도 새로 띄울 때까지 그대로다. 끈 채로 다른 창을 돌렸는지와 상관없다.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_open_window_stops_once_turned_off() {
+    for other in [false, true] {
+        let w = World::new();
+        w.fake.set(|s| s.model = answer().into());
+        let mut t = w.pc.terminal(&["agent", "--no-tui"]);
+        t.answer("\n> ", "하나");
+        t.until("답");
+        until("첫 질문의 허락", || {
+            upload_dir(&w.pc.home).is_some_and(|d| d.join("pass").exists())
+        });
+        w.upload(false);
+        if other {
+            w.runs_while_off();
+            // 이 창이 묻기 전에 다시 켠다.
+            w.upload(true);
+        }
+        for _ in 0..2 {
+            w.fake.set(|s| s.model = failure().into());
+            t.answer("\n> ", "다음");
+            t.until("답");
+            w.upload(true);
+        }
+        t.answer("\n> ", "/exit");
+        let r = t.end();
+        assert_eq!((r.code, r.out.matches(TOLD).count()), (Some(0), 1));
+        assert_eq!(upload_dir(&w.pc.home), None);
+        w.only_the_new_arrives();
+    }
+}
+
+/// 설정 파일이 없어지거나 깨지면 켜 둔 것인지 알 수 없다 — 열려 있던 창은 멈추고, 파일이 돌아와도 그대로다.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_open_window_stops_when_its_settings_are_gone_or_broken() {
+    for broken in [false, true] {
+        let w = World::new();
+        w.fake.set(|s| s.model = answer().into());
+        let mut t = w.pc.terminal(&["agent", "--no-tui"]);
+        t.answer("\n> ", "하나");
+        t.until("답");
+        until("첫 질문의 허락", || {
+            upload_dir(&w.pc.home).is_some_and(|d| d.join("pass").exists())
+        });
+        let asked = w.fake.asked();
+        let settings = w.pc.home.join(".openmake/agent.json");
+        match broken {
+            true => std::fs::write(settings, "{").unwrap(),
+            false => std::fs::remove_file(settings).unwrap(),
+        }
+        for _ in 0..2 {
+            w.fake.set(|s| s.model = answer().into());
+            t.answer("\n> ", "다음");
+            t.until("답");
+            w.upload(true);
+        }
+        t.answer("\n> ", "/exit");
+        let r = t.end();
+        assert_eq!((r.code, r.out.matches(TOLD).count()), (Some(0), 1));
+        assert_eq!(w.fake.asked(), asked);
+    }
 }
