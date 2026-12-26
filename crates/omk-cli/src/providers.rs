@@ -138,6 +138,28 @@ fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 32 && n.bytes().all(ok)
 }
 
+/// 이름 자리에 키가 왔을 때의 글 — 온 값은 보이지 않는다.
+pub(crate) const ENV_NAME_HERE: &str =
+    "환경 변수의 이름을 적는 자리입니다 — 키는 환경 변수에 두고 그 이름을 적으세요";
+
+/// 변수 이름의 글자만으로 된 키인가 — 알려진 머리말이 붙었거나, `_` 로 나눈 한 토막이 길고 숫자가 섞였다.
+pub(crate) fn looks_like_key(n: &str) -> bool {
+    const HEADS: [&str; 10] = [
+        "sk_",
+        "gsk_",
+        "hf_",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "glpat_",
+        "xai_",
+        "nvapi_",
+        "r8_",
+    ];
+    let long_mixed = |part: &str| part.len() >= 16 && part.bytes().any(|b| b.is_ascii_digit());
+    (n.len() >= 20 && HEADS.iter().any(|h| n.starts_with(h))) || n.split('_').any(long_mixed)
+}
+
 fn valid_env_name(n: &str) -> bool {
     let mut bytes = n.bytes();
     let first = bytes
@@ -191,6 +213,10 @@ fn provider(name: String, v: Value) -> Result<Provider, String> {
         }
         (Some(v), None) => KeySource::Value(v),
         (None, Some(name)) => {
+            // 값은 적지 않는다 — 여기에 키를 붙여 넣는 일이 있다.
+            if looks_like_key(&name) {
+                return Err(format!("{at}.api_key_env: {ENV_NAME_HERE}"));
+            }
             if !valid_env_name(&name) {
                 return Err(format!("{at}.api_key_env: 쓸 수 없는 환경 변수 이름입니다"));
             }

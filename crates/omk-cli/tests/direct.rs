@@ -422,3 +422,29 @@ fn keys_of_other_connections_are_hidden_from_the_model() {
     assert!(!last.contains("SYNTH"), "{last}");
     assert_untouched(&openmake);
 }
+
+/// 변수 이름 자리에 붙여 넣은 키는 화면에 나오지 않는다.
+#[test]
+fn a_key_in_the_place_of_a_variable_name_is_not_shown() {
+    for key in [
+        "gsk_madeupmadeupmadeup",
+        "hf_MadeUpMadeUpMadeUp",
+        "abcdef0123456789abcdef",
+    ] {
+        let pc = Pc::new();
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"http://127.0.0.1:1/v1","model":"m","api_key_env":"{key}"}}}}}}"#
+            ),
+        );
+        let r = pc.run(&["agent", "질문"]);
+        assert_eq!(r.code, Some(1));
+        assert!(
+            r.err.contains("환경 변수의 이름을 적는 자리입니다"),
+            "{}",
+            r.err
+        );
+        assert!(!format!("{}{}", r.out, r.err).contains(key), "{}", r.err);
+    }
+}

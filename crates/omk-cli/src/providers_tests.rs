@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use super::{KeySource, Provider, Providers, load, parse, set_aside, update};
+use super::{KeySource, Provider, Providers, load, looks_like_key, parse, set_aside, update};
 
 const MARKER: &str = "omk_test_SYNTH_secret";
 
@@ -191,6 +191,22 @@ fn every_rule_is_checked_without_echoing_the_key() {
         parse(r#"{"version":2}"#).unwrap_err(),
         "더 새로운 판이 쓴 파일입니다"
     );
+}
+
+#[test]
+fn a_key_is_told_from_a_variable_name() {
+    for name in [
+        "DEEPSEEK_API_KEY",
+        "openai_api_key_2",
+        "hf_token",
+        "MY_TEAM_2_VERY_LONG_NAME_OF_THE_KEY_V10",
+        "AZUREOPENAIAPIKEY",
+    ] {
+        assert!(!looks_like_key(name), "{name}");
+    }
+    for key in ["gsk_madeupmadeupmadeup", "MADEUP1MADEUP2MADEUP"] {
+        assert!(looks_like_key(key), "{key}");
+    }
 }
 
 #[test]
