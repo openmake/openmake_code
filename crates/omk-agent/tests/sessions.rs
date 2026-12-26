@@ -6,8 +6,8 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use omk_agent::{
-    AgentError, AgentOptions, Conversation, Event, Header, Message, Tools, compact, load, run,
-    usage,
+    AgentError, AgentOptions, Conversation, Event, ExtraTools, Header, Message, Tools, compact,
+    load, run, usage,
 };
 use serde_json::{Value, json};
 use support::*;
@@ -524,4 +524,90 @@ fn an_old_session_without_a_link_line_loads_the_same() {
             );
         }
     }
+}
+
+/// 목록의 주인은 대화다 — 세션 줄로 남고, 다시 열면 살아나고, 앞이 요약되어도 모델이 본다.
+#[test]
+fn the_todo_list_survives_a_resume_and_a_summary() {
+    let t = folder();
+    block(async {
+        let tools = tools(&t).await.with_extras(ExtraTools {
+            todo: true,
+            ..ExtraTools::default()
+        });
+        let (mut talk, lines) = saved();
+        let items = json!({"items": "[x] 읽기\n[~] 고치기"});
+        let long = "설명 ".repeat(1500);
+        let mut replies = vec![asks(&[call("t", "todo", items)]), says("적었다")];
+        replies.extend((0..5).map(|_| says(&long)));
+        replies.extend([says("요약함"), says("마지막")]);
+        let (url, seen) = serve(replies).await;
+        let (r, log) = ask(&url, &tools, 1 << 20, &mut talk, "계획").await;
+        r.unwrap();
+        let (told, ended) = (log.find("Todo(").unwrap(), log.find("ToolEnd").unwrap());
+        assert!(told < ended, "{log}");
+        assert_eq!(talk.todos().len(), 2);
+
+        let mut back = load(file(&lines).as_bytes()).unwrap();
+        assert_eq!(back.notices, [""; 0]);
+        assert_eq!(back.conversation.todos(), talk.todos());
+        // 모르는 줄로 건너뛰는 옛 판도 메시지는 그대로 읽는다.
+        let old: String = file(&lines).replace("\"type\":\"todo\"", "\"type\":\"later\"");
+        let old = load(old.as_bytes()).unwrap().conversation;
+        // (시스템 글은 적지 않고 실행할 때 붙인다.)
+        assert_eq!(old.messages()[1..], talk.messages()[1..]);
+        assert!(old.todos().is_empty());
+
+        for i in 0..5 {
+            ask(
+                &url,
+                &tools,
+                24_000,
+                &mut back.conversation,
+                &format!("질문{i}"),
+            )
+            .await
+            .0
+            .unwrap();
+        }
+        let (r, log) = ask(&url, &tools, 12_000, &mut back.conversation, "질문5").await;
+        assert_eq!(r.unwrap(), "마지막");
+        assert!(log.contains("summarized: true"), "{log}");
+        let seen = seen.lock().unwrap();
+        let first = seen.last().unwrap().1["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            first.contains("Current todo list:") && first.contains("고치기"),
+            "{first}"
+        );
+    });
+}
+
+#[test]
+fn a_broken_todo_line_is_skipped() {
+    let line = |v: Value| json!({"type": "todo", "items": v}).to_string();
+    let good = line(json!([{"state": "pending", "text": "가"}]));
+    let many: Vec<Value> = (0..51)
+        .map(|_| json!({"state": "done", "text": "x"}))
+        .collect();
+    for bad in [
+        json!([{"state": "later", "text": "나"}]),
+        json!([{"state": "done", "text": "x".repeat(201)}]),
+        json!(many),
+        json!("글"),
+    ] {
+        let text = [header().line(), good.clone(), line(bad)].join("\n") + "\n";
+        let got = load(text.as_bytes()).unwrap();
+        assert!(
+            got.notices.join("\n").contains("(줄 3)"),
+            "{:?}",
+            got.notices
+        );
+        assert_eq!(got.conversation.todos()[0].text, "가");
+    }
+    let text = [header().line(), good, line(json!([]))].join("\n") + "\n";
+    let got = load(text.as_bytes()).unwrap();
+    assert!(got.notices.is_empty() && got.conversation.todos().is_empty());
 }

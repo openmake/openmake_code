@@ -682,3 +682,47 @@ fn the_first_run_sets_up_and_goes_on_to_talk() {
     let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(saved["default"], "local");
 }
+
+/// 켜서 쓰는 도구 — 직접 연결은 적지 않으면 켜져 있고, OpenMake 연결은 적어야 켜진다.
+#[test]
+fn extra_tools_follow_the_link_and_the_settings() {
+    let has = |body: &str| body.contains("\"name\":\"todo\"");
+    for (settings, on) in [
+        (None, true),
+        (Some(r#"{"tools":{"todo":false}}"#), false),
+        (Some(r#"{"tools":{"skill":false}}"#), true),
+    ] {
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+        let pc = Pc::new();
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"l","providers":{{"l":{{"base_url":"{url}/v1","context_tokens":32768}}}}}}"#
+            ),
+        );
+        if let Some(s) = settings {
+            write_private(&pc.home.join(".openmake/agent.json"), s);
+        }
+        let r = pc.run(&["agent", "질문", "--model", "m"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        assert_eq!(has(&server.join().unwrap()[1]), on, "{settings:?}");
+    }
+    let (url, server) = serve(vec![says("답")]);
+    let pc = Pc::logged_in(&url);
+    write_private(
+        &pc.home.join(".openmake/agent.json"),
+        r#"{"tools":{"todo":true}}"#,
+    );
+    let r = pc.run(&["agent", "질문", "--model", "m"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(has(&server.join().unwrap()[0]));
+
+    let pc = Pc::logged_in("http://127.0.0.1:1");
+    write_private(
+        &pc.home.join(".openmake/agent.json"),
+        r#"{"tools":{"todos":true}}"#,
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("todos"), "{}", r.err);
+}
