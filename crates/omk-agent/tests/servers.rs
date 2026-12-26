@@ -6,12 +6,15 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use omk_agent::{AgentOptions, ChangePolicy, Conversation, ExtraTools, Tools, run};
+use omk_agent::{
+    AgentOptions, ChangePolicy, Conversation, ExtraTools, Origin, Tools, compact, run, scan_skills,
+};
 use omk_bridge_core::exec::ConfirmAnswer;
 use serde_json::{Value, json};
 use support::{Asked, Tmp, asks, block, call, chat, exec_core, folder, says, serve};
 
 const UP: &str = "echo http://localhost:5173/; exec sleep 60";
+const UNTIL_TOLD: &str = "echo http://localhost:5174/; while [ ! -e told ]; do sleep 0.05; done";
 
 async fn with_server(t: &Tmp, a: &Asked<ConfirmAnswer>) -> Tools {
     Tools::new(exec_core(t, a), 5000, ChangePolicy::Allow)
@@ -277,5 +280,84 @@ fn a_key_at_the_cut_is_hidden() {
             assert!(!out.contains("omk_"), "{name}");
         }
         tools.close_servers().await;
+    });
+}
+
+/// 앞이 요약되어도 읽은 스킬과 떠 있는 서버의 이름은 남는다 — 스킬의 글은 붙이지 않는다.
+#[test]
+fn a_summary_keeps_the_names_of_skills_and_servers() {
+    let t = folder();
+    let home = folder();
+    for id in ["tidy", "other"] {
+        let dir = home.0.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("---\nname: {id}\ndescription: d\n---\nRULE-OF-{id}\n");
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+    let a = Asked::new([ConfirmAnswer::Yes, ConfirmAnswer::Yes]);
+    block(async {
+        let (skills, _) = scan_skills(&[(home.0.clone(), Origin::User)]);
+        let tools = Tools::new(exec_core(&t, &a), 5000, ChangePolicy::Allow)
+            .await
+            .unwrap()
+            .with_extras(ExtraTools {
+                server: true,
+                skill: true,
+                ..ExtraTools::default()
+            })
+            .with_skills(skills);
+        let long = "설명 ".repeat(1500);
+        let mut replies = vec![
+            asks(&[call("s", "skill", json!({"id": "tidy"}))]),
+            asks(&[call("w", "server", start("web", UP))]),
+            asks(&[call("e", "server", start("ended", UNTIL_TOLD))]),
+        ];
+        replies.extend((0..5).map(|_| says(&long)));
+        replies.extend([says("요약함"), says("요약함"), says("요약함")]);
+        let (url, _) = serve(replies).await;
+        let c = chat(&url, 1 << 20);
+        let o = AgentOptions {
+            model: "m".into(),
+            max_steps: 20,
+            stream: false,
+            context_tokens: 1 << 20,
+            ..AgentOptions::default()
+        };
+        let mut talk = Conversation::default();
+        for q in ["하나", "둘", "셋", "넷", "다섯"] {
+            run(&c, &tools, &o, &mut talk, q, &mut |_| {})
+                .await
+                .unwrap();
+        }
+        // 스스로 끝난 서버는 목록에 남지만 떠 있지 않다.
+        std::fs::write(t.0.join("w/told"), "").unwrap();
+        let ended = async {
+            while tools.servers().await.iter().all(|s| s.exited.is_none()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), ended)
+            .await
+            .unwrap();
+        let mut quiet = |_: omk_agent::Event<'_>| {};
+        let done = compact(&c, &tools, &o, &mut talk, &mut quiet).await;
+        assert!(done.unwrap().unwrap().summarized);
+        let all = format!("{:?}", talk.messages());
+        assert!(all.contains("still needed): tidy"), "{all}");
+        assert!(all.contains("(server tool): web"), "{all}");
+        assert!(!all.contains("web, ended"), "{all}");
+        assert!(!all.contains("RULE-OF-"), "{all}");
+
+        // 멈춘 서버도 적지 않는다.
+        tools.stop_server("web").await.unwrap();
+        run(&c, &tools, &o, &mut talk, "여섯", &mut |_| {})
+            .await
+            .unwrap();
+        compact(&c, &tools, &o, &mut talk, &mut quiet)
+            .await
+            .unwrap();
+        let all = format!("{:?}", talk.messages());
+        assert!(all.contains("still needed): tidy"), "{all}");
+        assert!(!all.contains("Servers running now"), "{all}");
     });
 }

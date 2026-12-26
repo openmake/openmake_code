@@ -1079,6 +1079,41 @@ fn closing_the_window_ends_the_program_and_its_servers() {
     );
 }
 
+/// 다시 연 대화의 모델은 전에 띄운 서버가 끝난 것을 안다. 한 번만 알리고, 띄운 적이 없으면 알리지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_reopened_talk_knows_its_servers_are_gone() {
+    const GONE: &str = "Servers started earlier are no longer running";
+    let list = || listed(&[("m", "local")]);
+    let start = serde_json::json!({"action": "start", "name": "web", "command": "exec sleep 295"});
+    for up in [true, false] {
+        let (url, server) = serve(vec![
+            list(),
+            asks("server", start.clone()),
+            says("첫 답"),
+            list(),
+            says("둘째 답"),
+            list(),
+            says("셋째 답"),
+        ]);
+        let pc = direct_pc(&url);
+        let mut t = pc.terminal(&["agent", "--no-tui"]);
+        t.answer("> ", "띄워 줘");
+        t.answer("n=거부: ", if up { "y" } else { "n" });
+        t.until("첫 답");
+        t.answer("> ", "/exit");
+        assert_eq!(t.end().code, Some(0));
+        for q in ["둘째", "셋째"] {
+            let r = pc.run(&["agent", "--continue", q]);
+            assert_eq!(r.code, Some(0), "{}", r.err);
+        }
+        let seen = server.join().unwrap();
+        let told = |i: usize| seen[i].matches(GONE).count();
+        let once = usize::from(up);
+        assert_eq!((told(2), told(4), told(6)), (0, once, once), "{up}");
+    }
+}
+
 /// 끊기거나 오류로 끝난 질문이 바꾼 파일이 있으면 되돌리는 법을 알린다.
 #[cfg(target_os = "macos")]
 #[test]

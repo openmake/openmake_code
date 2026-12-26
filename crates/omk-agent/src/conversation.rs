@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::agents::BUILD_PROMPT;
 use crate::chat::{Message, ToolCall};
 use crate::record;
+use crate::server;
 
 /// 줄인 도구 결과의 자리에 두는 글.
 pub(crate) const OMITTED: &str = "(결과 생략 — 필요하면 다시 읽을 것)";
@@ -172,9 +173,46 @@ impl Conversation {
         self.log.iter().flatten()
     }
 
+    /// `end` 앞에서 결과를 받은 `tool` 호출 — (인자, 결과), 시간 순서.
+    pub(crate) fn calls<'a>(
+        &'a self,
+        end: usize,
+        tool: &'a str,
+    ) -> impl DoubleEndedIterator<Item = (&'a str, &'a str)> {
+        let log = &self.log[..end.min(self.log.len())];
+        log.iter().enumerate().filter_map(move |(i, m)| {
+            let Some(Message::Tool { call_id, content }) = m else {
+                return None;
+            };
+            // 같은 id 를 다시 쓰는 서버가 있다 — 바로 앞의 부른 턴에서 찾는다.
+            let asked = log[..i].iter().rev().find_map(|m| match m {
+                Some(Message::Assistant { tool_calls, .. }) => Some(tool_calls),
+                _ => None,
+            })?;
+            let call = asked.iter().find(|c| c.id == *call_id && c.name == tool)?;
+            Some((call.arguments.as_str(), content.as_str()))
+        })
+    }
+
+    /// 다시 연 대화에서 전에 띄운 서버가 있고, 이제 없다고 아직 모델에 알리지 않았으면 알릴 줄.
+    pub fn servers_gone(&self) -> Option<&'static str> {
+        let told = |m: &Option<Message>| matches!(m, Some(Message::User(t)) if t.starts_with(server::SERVERS_GONE));
+        let after = self.log.iter().rposition(told).unwrap_or(0);
+        let before = self.calls(after, server::SERVER).count();
+        self.calls(self.len(), server::SERVER)
+            .skip(before)
+            .any(|(asked, result)| server::started(asked, result))
+            .then_some(server::SERVERS_GONE)
+    }
+
     /// 모델이 바뀌면 앞 모델의 사용량으로 어림하지 않는다.
     pub fn forget_usage(&mut self) {
         self.scale = 1.0;
+    }
+
+    /// 하위 에이전트의 대화인가.
+    pub(crate) fn is_child(&self) -> bool {
+        self.parent.is_some()
     }
 
     pub(crate) fn len(&self) -> usize {

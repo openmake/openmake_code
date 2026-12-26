@@ -152,6 +152,15 @@ pub(crate) fn shown(s: &ServerStatus) -> String {
     out
 }
 
+/// 다시 연 대화의 첫 질문 앞에 붙일 줄(영어) — 띄운 서버는 대화를 닫을 때 함께 끝난다.
+pub(crate) const SERVERS_GONE: &str = "[This conversation was reopened. Servers started earlier are no longer running; start them again if you need them.]";
+
+/// 서버를 띄운 호출인가 — 거절되거나 바로 끝난 것은 아니다.
+pub(crate) fn started(arguments: &str, result: &str) -> bool {
+    matches!(parse(arguments), Ok(Action::Start { name, .. })
+        if result.starts_with(&format!("{name}: running (pid ")))
+}
+
 /// `stop` 이 정리할 틈으로 주는 시간.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 /// 가릴 값을 지운 글 — 자르기 전에 부른다. 잘린 키는 키로 보이지 않는다.

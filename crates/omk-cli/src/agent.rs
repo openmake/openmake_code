@@ -891,12 +891,12 @@ impl<'a> Desk<'a> {
         }
         Ok(Session {
             id,
+            undone_note: talk.servers_gone().map(str::to_owned),
             talk,
             tools,
             opts,
             undo,
             question,
-            undone_note: None,
             undo_told: false,
             exposed_told: BTreeSet::new(),
         })

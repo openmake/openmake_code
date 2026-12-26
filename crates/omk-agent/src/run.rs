@@ -322,7 +322,7 @@ pub async fn compact(
     };
     talk.set_system(me.system(me.guidance().as_deref()));
     let base = tokens_of_definitions(&me.definitions());
-    compact::squeeze(client, opts, base, talk, true, on_event).await
+    compact::squeeze(client, tools, opts, base, talk, true, on_event).await
 }
 
 /// 질문 하나를 끝까지 돌리며 `talk` 에 잇는다. 도중에 버리면 모델 호출은 끊기고 실행 중인 명령은 그룹째 끝난다. 그때까지의 기록은 `talk` 에
@@ -381,7 +381,7 @@ async fn turns(
             }
         }
         tell_save_error(talk, on_event);
-        compact::squeeze(client, opts, base, talk, false, on_event).await?;
+        compact::squeeze(client, me.tools, opts, base, talk, false, on_event).await?;
         let mut done = again::call(client, opts, &talk.messages(), &defs, true, on_event).await?;
         on_event(Event::TurnEnd);
         if done.tool_calls.is_empty() {
