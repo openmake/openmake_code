@@ -685,6 +685,59 @@ fn the_full_screen_asks_and_gives_the_terminal_back() {
     server.join().unwrap();
 }
 
+/// 터미널 창이 닫히면 어느 화면에서든 끝난다 — 남아서 CPU 를 쓰지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_the_window_ends_the_program() {
+    type Scene = (&'static str, fn(&Pc) -> Live);
+    // 터미널의 물음에 답하기 전, 대화 화면, 확인 창, 설정 화면.
+    let scenes: [Scene; 4] = [
+        ("켜는 중", |pc| {
+            let mut t = pc.full_terminal(&["agent"]);
+            t.shown("\x1b[c");
+            t
+        }),
+        ("대화 화면", |pc| open_full(pc, &["agent"])),
+        ("확인 창", |pc| {
+            let mut t = open_full(pc, &["agent"]);
+            t.keys("go\r");
+            t.shown("y=");
+            t
+        }),
+        ("설정 화면", |pc| {
+            let mut t = pc.full_terminal(&["agent", "setup"]);
+            t.shown("\x1b[c");
+            t.keys("\x1b[?62c");
+            t.shown("\x1b[?1049h");
+            t
+        }),
+    ];
+    let left = |open: fn(&Pc) -> Live| {
+        let (url, _server) = serve(vec![asks("exec", json!({"command": "touch no"}))]);
+        let pc = Pc::logged_in(&url);
+        let t = open(&pc);
+        let pid = std::fs::read_to_string(pc.home.join("pid")).unwrap();
+        let kill = |how: &str| {
+            let mut c = std::process::Command::new("/bin/kill");
+            c.args([how, pid.trim()]).output().unwrap().status.success()
+        };
+        assert!(kill("-0"));
+        // 의사 터미널의 주인이 죽으면 창을 닫은 것과 같다.
+        t.kill();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while kill("-0") && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        kill("-KILL")
+    };
+    let left: Vec<&str> = std::thread::scope(|s| {
+        let runs = scenes.map(|(name, open)| (name, s.spawn(move || left(open))));
+        let left = runs.map(|(name, r)| r.join().unwrap().then_some(name));
+        left.into_iter().flatten().collect()
+    });
+    assert!(left.is_empty(), "끝나지 않았다: {left:?}");
+}
+
 /// 종료 신호로 끝나도 터미널이 돌아온다.
 #[cfg(target_os = "macos")]
 #[test]
