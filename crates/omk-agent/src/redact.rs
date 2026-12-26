@@ -2,12 +2,11 @@
 
 use std::fmt;
 
-/// 이보다 짧은 값은 가리지 않는다 — `mcp/config.rs`의 `SECRET_MIN`과 같은 값.
-const MIN_BYTES: usize = 6;
+use omk_api::REDACT_MIN_BYTES;
 
 const REDACTED: &str = "[REDACTED]";
 
-/// 가릴 값들 — 긴 것부터, 같은 값은 한 번만. `Debug`는 개수만 보인다.
+/// 가릴 값들 — 앞뒤 공백을 뗀 것을 긴 것부터, 같은 값은 한 번만. `Debug`는 개수만 보인다.
 #[derive(Clone, Default)]
 pub struct Redactor(Vec<String>);
 
@@ -21,7 +20,8 @@ impl Redactor {
     pub fn new(secrets: impl IntoIterator<Item = String>) -> Redactor {
         let mut values: Vec<String> = secrets
             .into_iter()
-            .filter(|v| v.len() >= MIN_BYTES)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| v.len() >= REDACT_MIN_BYTES)
             .collect();
         values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         values.dedup();

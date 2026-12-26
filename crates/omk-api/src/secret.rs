@@ -9,6 +9,10 @@ use hyper::header::HeaderValue;
 
 use crate::error::ApiError;
 
+/// 이보다 짧은 값은 가리지 않는다. 키를 보지 않는 서버에 적는 `none`·`x` 같은 값을 가리면 흔한 글이 망가지고, 모델이 그 글을 파일에
+/// 다시 쓴다.
+pub const REDACT_MIN_BYTES: usize = 6;
+
 pub struct ApiKey(String);
 
 impl ApiKey {
@@ -37,8 +41,11 @@ impl ApiKey {
         v
     }
 
-    /// 서버가 문구에 키를 되돌려 적었으면 가린다.
+    /// 서버가 문구에 키를 되돌려 적었으면 가린다. [`REDACT_MIN_BYTES`] 보다 짧은 키는 그대로 둔다.
     pub(crate) fn redact(&self, text: &str) -> String {
+        if self.0.len() < REDACT_MIN_BYTES {
+            return text.to_owned();
+        }
         text.replace(&self.0, "[REDACTED]")
     }
 }
@@ -62,6 +69,16 @@ mod tests {
         let d = format!("{k:?}");
         assert!(!d.contains("SYNTHETIC"), "{d}");
         assert_eq!(d, "ApiKey([REDACTED])");
+    }
+
+    #[test]
+    fn short_keys_leave_the_text_alone() {
+        let hide = |key: &str, text: &str| ApiKey::new(key).unwrap().redact(text);
+        for key in ["x", "none", "EMPTY"] {
+            let text = format!("display: {key}; box");
+            assert_eq!(hide(key, &text), text);
+        }
+        assert_eq!(hide("sixsix", "a sixsix b"), "a [REDACTED] b");
     }
 
     #[test]

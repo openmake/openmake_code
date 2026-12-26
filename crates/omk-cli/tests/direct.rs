@@ -7,7 +7,8 @@ use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::Path;
 
-use support::agent::{listed, says, serve};
+use serde_json::json;
+use support::agent::{asks, listed, says, serve};
 use support::{Pc, Run};
 
 fn write_private(path: &Path, text: &str) {
@@ -349,4 +350,75 @@ fn a_remote_address_is_told_once() {
     assert_eq!(r.code, Some(1), "{}", r.err);
     let told = "주의: 읽은 파일 내용이 https://model.invalid/v1 로 나갑니다.";
     assert_eq!(r.err.matches(told).count(), 1, "{}", r.err);
+}
+
+/// 키를 보지 않는 서버에 적는 짧은 값(`none`)은 흔한 글이다 — 모델이 보는 글도, 다시 쓴 파일도 그대로여야 한다.
+#[test]
+fn a_short_key_does_not_spoil_what_is_read_and_written() {
+    const CSS: &str = ".box { display: none; }\n";
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("read", json!({"path": "a.css"})),
+        asks("write", json!({"path": "a.css", "content": CSS})),
+        says("끝"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","api_key":"none","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let work = pc.home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.css"), CSS).unwrap();
+    let r = pc.run(&[
+        "agent",
+        "질문",
+        "--auto-edit",
+        "--dir",
+        work.to_str().unwrap(),
+    ]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    for asked in &server.join().unwrap()[1..] {
+        assert!(!asked.contains("[REDACTED]"), "{asked}");
+    }
+    assert_eq!(std::fs::read_to_string(work.join("a.css")).unwrap(), CSS);
+}
+
+/// 고르지 않은 제공자의 키와 로그인 키도 모델로 가지 않는다 — 환경 변수의 값에 줄바꿈이 붙어 있어도 같다.
+#[test]
+fn keys_of_other_connections_are_hidden_from_the_model() {
+    const STORED: &str = "omk_test_SYNTH_stored";
+    const FROM_ENV: &str = "omk_test_SYNTH_from_env";
+    let (openmake, openmake_url) = quiet();
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("read", json!({"path": "keys.txt"})),
+        says("끝"),
+    ]);
+    let pc = Pc::logged_in(&openmake_url);
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{
+                "local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}},
+                "stored":{{"base_url":"https://a.example/v1","api_key":"{STORED}"}},
+                "env":{{"base_url":"https://b.example/v1","api_key_env":"DIRECT_TEST_OTHER"}}}}}}"#
+        ),
+    );
+    let work = pc.home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let keys = format!("1 {STORED}\n2 {FROM_ENV}\n3 {}\n", support::KEY);
+    std::fs::write(work.join("keys.txt"), keys).unwrap();
+    let r = run_env(
+        &pc,
+        &["agent", "질문", "--dir", work.to_str().unwrap()],
+        &[("DIRECT_TEST_OTHER", &format!("{FROM_ENV}\n"))],
+    );
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    let last = server.join().unwrap().pop().unwrap();
+    assert_eq!(last.matches("[REDACTED]").count(), 3, "{last}");
+    assert!(!last.contains("SYNTH"), "{last}");
+    assert_untouched(&openmake);
 }
