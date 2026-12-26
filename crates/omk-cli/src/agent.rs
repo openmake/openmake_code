@@ -160,6 +160,10 @@ impl<'a> Desk<'a> {
         if let Some(n) = notice {
             out::err(&format!("주의: {n}"));
         }
+        // 서버에 닿기 전에 한다 — 연결하지 못하고 끝나도 끈 것이 남는다.
+        if !settings.rsi.upload {
+            evidence::forget_queues(&ctx.dir, settings.told);
+        }
         let limits = RequestLimits {
             timeout: CALL_TIMEOUT,
             body_max_bytes: RESPONSE_MAX,
@@ -579,9 +583,6 @@ fn open_evidence(
     cfg: &Config,
 ) -> (Option<Evidence>, Option<Arc<Uploader>>) {
     let rsi = settings.rsi;
-    if !rsi.upload {
-        evidence::forget_queues(base, settings.told);
-    }
     if !rsi.record {
         return (None, None);
     }

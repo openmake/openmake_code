@@ -3,6 +3,7 @@
 
 mod support;
 
+use std::fs;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -171,6 +172,31 @@ fn turning_it_off_forgets_what_was_waiting() {
         assert_ne!(ids[0], ids[2]);
         assert!(fake.evidence().iter().all(blank));
     }
+}
+
+/// 끄고 돌린 창이 서버에 닿지 못하고 끝나도 끈 것이다 — 도는 다른 창이 다시 켠 뒤에 올리지 않는다.
+#[test]
+fn turning_it_off_counts_even_when_the_server_is_out_of_reach() {
+    let fake = Fake::new();
+    let pc = Pc::logged_in(&fake.url);
+    configure(&pc, &on());
+    let done = settled(&pc, &fake);
+    fake.set(|s| {
+        s.rsi = Some(accepted());
+        s.wait = Some(done);
+        s.model = [says("답")].into();
+    });
+    assert_eq!(pc.run(&["agent", "가"]).code, Some(0));
+    let number = pc.home.join(".openmake/evidence-on");
+    assert!(number.exists() && upload_dir(&pc.home).is_some());
+
+    configure(&pc, &json!({}));
+    let login = pc.home.join(".openmake/config.json");
+    let text = fs::read_to_string(&login).unwrap();
+    assert!(text.contains(&fake.url));
+    fs::write(&login, text.replace(&fake.url, "http://127.0.0.1:1")).unwrap();
+    assert_ne!(pc.run(&["agent", "가"]).code, Some(0));
+    assert!(!number.exists() && upload_dir(&pc.home).is_none());
 }
 
 /// 홈 폴더에서 돌리면 설정을 읽지 않는다 — 꺼진 것으로 돌지만 사용자가 끈 것은 아니므로 모아 둔 것을 지우지 않는다.
