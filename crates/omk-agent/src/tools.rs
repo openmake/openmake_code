@@ -297,6 +297,11 @@ impl Tools {
         })
     }
 
+    /// Linux 에서 셸 명령을 bwrap 으로 가두는가 — 도구를 만들 때 띄워 보고 안다.
+    pub fn uses_bwrap(&self) -> bool {
+        self.core.uses_bwrap()
+    }
+
     /// 확인 창이 누가 묻는지 알 수 있게 — 확인을 만드는 쪽과 같은 것을 준다.
     pub fn asked_by(mut self, asker: Asker) -> Tools {
         self.asker = asker;

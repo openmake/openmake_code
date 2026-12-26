@@ -50,6 +50,7 @@ mod tty;
 mod tui;
 mod undo;
 mod undo_store;
+mod unconfined;
 mod update_notice;
 mod upload;
 

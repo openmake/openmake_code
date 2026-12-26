@@ -40,7 +40,7 @@ use crate::setup;
 use crate::tty::{self, Tty};
 use crate::undo_store::{self, UndoStore};
 use crate::upload::{Rest, Uploader};
-use crate::{api, confirm, evidence, open_url, out, repl, text, tui, update_notice};
+use crate::{api, confirm, evidence, open_url, out, repl, text, tui, unconfined, update_notice};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -686,7 +686,8 @@ impl<'a> Desk<'a> {
         let host = self.host()?;
         let asker = Asker::default();
         // 일괄 승인은 exec 샌드박스가 켜졌을 때만(코어도 같은 값으로 거른다).
-        let bulk = host.sandbox_enabled.then_some("이 세션");
+        let sandboxed = host.sandbox_enabled;
+        let bulk = sandboxed.then_some("이 세션");
         let (t, who) = (self.front.clone(), asker.clone());
         let ask: ConfirmFn = Box::new(move |req| {
             let (front, who) = (t.clone(), who.subagent());
@@ -726,6 +727,7 @@ impl<'a> Desk<'a> {
         };
         let fs_ms = fs_timeout_from_env(std::env::var("OMK_BRIDGE_FS_TIMEOUT_MS").ok().as_deref());
         let tools = Tools::new(core, fs_ms, changes).await?;
+        unconfined::tell_once(sandboxed || tools.uses_bwrap(), &self.link);
         let tools = tools.log_changes(Box::new(move |r| {
             undo.lock()
                 .unwrap_or_else(PoisonError::into_inner)
