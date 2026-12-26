@@ -1,0 +1,353 @@
+//! 사용자가 직접 붙이는 제공자 설정 — `~/.openmake/providers.json`.
+//!
+//! API 키가 들 수 있는 파일이라 나만 읽고 쓰는 권한으로만 읽고, 오류 글과 `Debug` 에는 키 값을 적지 않는다.
+
+#![allow(dead_code)] // P07b 가 잇고 뗀다
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use omk_bridge_conn::endpoints::normalize_server_address;
+use serde_json::{Map, Value, json};
+
+use crate::agent::CONTEXT_MIN;
+use crate::agent_config::Fields;
+use crate::private_file::{failed, look, private_dir, read_text, replace};
+
+pub(crate) const FILE: &str = "providers.json";
+
+/// API 키를 어디서 얻는가.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum KeySource {
+    None,
+    Env(String),
+    Value(String),
+}
+
+impl fmt::Debug for KeySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeySource::None => f.write_str("None"),
+            KeySource::Env(name) => write!(f, "Env({name:?})"),
+            // 값은 찍지 않는다.
+            KeySource::Value(_) => f.write_str("Value(…)"),
+        }
+    }
+}
+
+/// 제공자 하나.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Provider {
+    pub(crate) name: String,
+    pub(crate) base_url: String,
+    pub(crate) key: KeySource,
+    pub(crate) model: Option<String>,
+    pub(crate) context_tokens: Option<usize>,
+    /// 모델 id → 컨텍스트 크기.
+    pub(crate) models: BTreeMap<String, usize>,
+    /// 기본은 켜짐 — `stream_options` 를 받지 않는 서버만 끈다.
+    pub(crate) usage_in_stream: bool,
+}
+
+impl fmt::Debug for Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Provider")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("key", &self.key)
+            .field("model", &self.model)
+            .field("context_tokens", &self.context_tokens)
+            .field("models", &self.models)
+            .field("usage_in_stream", &self.usage_in_stream)
+            .finish()
+    }
+}
+
+/// 파일 전체.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Providers {
+    pub(crate) default: Option<String>,
+    pub(crate) all: Vec<Provider>,
+}
+
+impl Providers {
+    pub(crate) fn get(&self, name: &str) -> Option<&Provider> {
+        self.all.iter().find(|p| p.name == name)
+    }
+
+    /// 같은 이름이면 바꾼다.
+    pub(crate) fn put(&mut self, p: Provider) {
+        match self.all.iter_mut().find(|old| old.name == p.name) {
+            Some(old) => *old = p,
+            None => self.all.push(p),
+        }
+    }
+
+    /// 가릴 값 — 파일의 값과 환경 변수에서 읽은 값 모두(길이는 거르지 않는다 — Redactor 가 한다).
+    /// 환경 변수가 없으면 건너뛴다.
+    pub(crate) fn secrets(&self, env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.all {
+            match &p.key {
+                KeySource::None => {}
+                KeySource::Value(v) => out.push(v.clone()),
+                KeySource::Env(name) => {
+                    if let Some(v) = env(name) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Provider {
+    /// `Env` 인데 변수가 없거나 비었으면 오류 — 글에는 변수 이름만 적는다.
+    pub(crate) fn key(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Option<String>, String> {
+        match &self.key {
+            KeySource::None => Ok(None),
+            KeySource::Value(v) => Ok(Some(v.clone())),
+            KeySource::Env(name) => env(name)
+                .filter(|v| !v.is_empty())
+                .map(Some)
+                .ok_or_else(|| format!("환경 변수 {name} — 없거나 비었습니다")),
+        }
+    }
+
+    pub(crate) fn context_of(&self, model: &str) -> Option<usize> {
+        self.models.get(model).copied().or(self.context_tokens)
+    }
+
+    /// 알림에 쓸 글.
+    pub(crate) fn key_shown(&self) -> String {
+        match &self.key {
+            KeySource::None => "키 없음".to_owned(),
+            KeySource::Env(name) => format!("키: 환경 변수 {name}"),
+            KeySource::Value(_) => "키: 저장됨".to_owned(),
+        }
+    }
+}
+
+fn valid_name(n: &str) -> bool {
+    let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_';
+    !n.is_empty() && n.len() <= 32 && n.bytes().all(ok)
+}
+
+fn valid_env_name(n: &str) -> bool {
+    let mut bytes = n.bytes();
+    let first = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+    // Windows 의 환경 변수는 대소문자를 가리지 않는다 — `omk_api_key` 도 우리 로그인 키다.
+    let upper = n.to_ascii_uppercase();
+    first
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !upper.starts_with("OMK_")
+        && !upper.starts_with("OPENMAKE_")
+}
+
+/// https, 또는 루프백 http. 그 밖의 http 는 받아 두고 붙을 때 `--insecure-http` 규칙이 가른다.
+fn valid_base_url(url: &str) -> bool {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return false;
+    }
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        || url.contains('?')
+        || url.contains('#')
+    {
+        return false;
+    }
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    !authority.is_empty() && !authority.contains('@') && normalize_server_address(url).is_some()
+}
+
+fn provider(name: String, v: Value) -> Result<Provider, String> {
+    let at = format!("{FILE}.providers.{name}");
+    let mut f = Fields::new(&at, v)?;
+    let base_url = f
+        .text("base_url")?
+        .ok_or_else(|| format!("{at}.base_url: 있어야 합니다"))?;
+    if !valid_base_url(&base_url) {
+        // 주소는 적지 않는다 — 잘못 붙여 넣은 키나 비밀번호가 있을 수 있다.
+        return Err(format!("{at}.base_url: 쓸 수 없는 주소입니다"));
+    }
+    let api_key = f.text("api_key")?;
+    let api_key_env = f.text("api_key_env")?;
+    let key = match (api_key, api_key_env) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{at}: api_key 와 api_key_env 를 함께 쓸 수 없습니다"
+            ));
+        }
+        (Some(v), None) => KeySource::Value(v),
+        (None, Some(name)) => {
+            if !valid_env_name(&name) {
+                return Err(format!("{at}.api_key_env: 쓸 수 없는 환경 변수 이름입니다"));
+            }
+            KeySource::Env(name)
+        }
+        (None, None) => KeySource::None,
+    };
+    let model = f.text("model")?;
+    let context_tokens = f.number("context_tokens", CONTEXT_MIN)?;
+    let mut models = BTreeMap::new();
+    for (id, v) in f.inner("models")?.left {
+        if id.trim().is_empty() {
+            return Err(format!("{at}.models: 모델 id 가 비었습니다"));
+        }
+        // 모델 id 는 오류 글에 적지 않는다.
+        let mut m = Fields::new(&format!("{at}.models"), v)?;
+        let size = m
+            .number("context_tokens", CONTEXT_MIN)?
+            .ok_or_else(|| format!("{at}.models.context_tokens: 있어야 합니다"))?;
+        m.done()?;
+        models.insert(id, size);
+    }
+    let usage_in_stream = match f.left.remove("usage_in_stream") {
+        None => true,
+        Some(Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(format!("{at}.usage_in_stream: true 또는 false 여야 합니다"));
+        }
+    };
+    f.done()?;
+    Ok(Provider {
+        name,
+        base_url,
+        key,
+        model,
+        context_tokens,
+        models,
+        usage_in_stream,
+    })
+}
+
+pub(crate) fn parse(text: &str) -> Result<Providers, String> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|e| format!("JSON 이 아닙니다({}행 {}열)", e.line(), e.column()))?;
+    let mut f = Fields::new(FILE, v)?;
+    if let Some(version) = f.left.remove("version") {
+        match version.as_u64() {
+            Some(1) => {}
+            Some(n) if n > 1 => return Err("더 새로운 판이 쓴 파일입니다".to_owned()),
+            _ => return Err(format!("{FILE}.version: 1 이상의 정수여야 합니다")),
+        }
+    }
+    let default = f.text("default")?;
+    let mut all = Vec::new();
+    for (name, v) in f.inner("providers")?.left {
+        if name == "openmake" {
+            return Err(format!(
+                "{FILE}.providers: openmake 는 쓸 수 없는 이름입니다"
+            ));
+        }
+        if !valid_name(&name) {
+            // 이름은 적지 않는다.
+            return Err(format!(
+                "{FILE}.providers: 이름은 영문 소문자·숫자·-·_ 32자 이하여야 합니다"
+            ));
+        }
+        all.push(provider(name, v)?);
+    }
+    f.done()?;
+    if let Some(d) = &default
+        && !all.iter().any(|p| &p.name == d)
+    {
+        return Err(format!("{FILE}.default: providers 에 없는 이름입니다"));
+    }
+    Ok(Providers { default, all })
+}
+
+fn serialize(providers: &Providers) -> String {
+    let mut all = Map::new();
+    for p in &providers.all {
+        let mut o = Map::new();
+        o.insert("base_url".to_owned(), json!(p.base_url));
+        match &p.key {
+            KeySource::None => {}
+            KeySource::Env(name) => {
+                o.insert("api_key_env".to_owned(), json!(name));
+            }
+            KeySource::Value(v) => {
+                o.insert("api_key".to_owned(), json!(v));
+            }
+        }
+        if let Some(model) = &p.model {
+            o.insert("model".to_owned(), json!(model));
+        }
+        if let Some(n) = p.context_tokens {
+            o.insert("context_tokens".to_owned(), json!(n));
+        }
+        if !p.models.is_empty() {
+            let models: Map<String, Value> = p
+                .models
+                .iter()
+                .map(|(id, n)| (id.clone(), json!({ "context_tokens": n })))
+                .collect();
+            o.insert("models".to_owned(), Value::Object(models));
+        }
+        if !p.usage_in_stream {
+            o.insert("usage_in_stream".to_owned(), json!(false));
+        }
+        all.insert(p.name.clone(), Value::Object(o));
+    }
+    let mut top = Map::new();
+    top.insert("version".to_owned(), json!(1));
+    if let Some(d) = &providers.default {
+        top.insert("default".to_owned(), json!(d));
+    }
+    top.insert("providers".to_owned(), Value::Object(all));
+    let mut text = serde_json::to_string_pretty(&Value::Object(top)).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
+/// 파일이 없으면 `Ok(None)`.
+pub(crate) fn load(base: &Path) -> Result<Option<Providers>, String> {
+    match read_text(base, FILE, 1 << 20, true)? {
+        Some(text) => parse(&text).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// 파일을 **다시 읽어**(없으면 빈 것) `change` 를 적용하고 바꿔 넣는다. 규칙에 어긋나거나
+/// 지금 파일을 읽지 못하면 쓰지 않는다 — 옛 파일이 그대로 남는다.
+pub(crate) fn update(base: &Path, change: impl FnOnce(&mut Providers)) -> Result<(), String> {
+    let mut providers = load(base)?.unwrap_or_default();
+    change(&mut providers);
+    let text = serialize(&providers);
+    parse(&text)?;
+    private_dir(base)?;
+    replace(base, FILE, &text)
+}
+
+/// 읽지 못하는 파일을 `providers.json.broken-<unix 초>` 로 옮긴다 — 옮긴 이름.
+/// 링크·남의 것은 거절하고, 같은 이름이 이미 있으면 덮어쓰지 않는다.
+pub(crate) fn set_aside(base: &Path, now: u64) -> Result<String, String> {
+    let from = base.join(FILE);
+    if look(&from)?.is_none() {
+        return Err(format!("파일이 없습니다: {}", from.display()));
+    }
+    let name = format!("{FILE}.broken-{now}");
+    let to = base.join(&name);
+    if look(&to)?.is_some() {
+        return Err(format!("이미 있습니다: {}", to.display()));
+    }
+    fs::rename(&from, &to).map_err(|e| failed("파일을 옮기지 못했습니다", &from, &e))?;
+    Ok(name)
+}
+
+#[cfg(test)]
+#[path = "providers_tests.rs"]
+mod tests;

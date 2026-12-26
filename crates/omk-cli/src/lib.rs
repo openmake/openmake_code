@@ -28,6 +28,7 @@ mod mcp_confirm;
 mod out;
 mod pending;
 mod private_file;
+mod providers;
 mod register;
 mod repl;
 mod rsi;
