@@ -30,6 +30,7 @@ fn the_local_branch_runs_to_the_end() {
     assert_eq!(s.step(), &Step::Model(vec!["qwen3:30b".to_owned()]));
     s.choose(0);
     assert_eq!(s.step(), &Step::Name);
+    assert!(s.shown().lines[0].contains("이름을 소문자로"));
     s.typed("ollama");
     let p = done(&s);
     assert_eq!(p.name, "ollama");

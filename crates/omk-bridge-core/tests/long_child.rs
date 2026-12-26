@@ -255,17 +255,50 @@ fn the_end_of_the_output_is_kept() {
         assert!(child.exited().is_none() || child.tail().contains("late"));
 
         let many = sh(
-            "i=0; while [ $i -lt 9000 ]; do echo 가나다라-$i; i=$((i+1)); done; echo last",
-            "(for /l %i in (1,1,9000) do @echo abcdefgh-%i)& echo last",
+            "i=0; while [ $i -lt 20000 ]; do echo 가나다라-$i; i=$((i+1)); done; echo last",
+            "(for /l %i in (1,1,20000) do @echo abcdefgh-%i)& echo last",
         );
         let mut child = c.start_long(many).await.unwrap();
         assert_eq!(ended(&mut child).await, 0);
         let tail = child.tail();
         assert!(tail.trim_end().ends_with("last"), "{}", tail.len());
         assert!(!tail.contains("-1\n") && !tail.contains("-1\r"));
-        assert!((60_000..=64 * 1024).contains(&tail.len()), "{}", tail.len());
+        assert!(
+            (250_000..=256 * 1024).contains(&tail.len()),
+            "{}",
+            tail.len()
+        );
         assert!(!tail.contains('\u{fffd}'), "반쪽 글자가 남았다");
+        // 앞이 잘린 줄은 통째로 뺀다 — 키의 뒷부분만 남으면 가리지 못한다.
+        let first = tail.lines().next().unwrap();
+        assert!(first.starts_with(sh("가나다라-", "abcdefgh-")), "{first:?}");
+
+        // 줄이 없는 긴 글도 앞을 조금 뺄 뿐이다.
+        #[cfg(unix)]
+        {
+            let one = "head -c 300000 /dev/zero | tr '\\0' a";
+            let mut child = c.start_long(one).await.unwrap();
+            assert_eq!(ended(&mut child).await, 0);
+            assert_eq!(child.tail().len(), 252 * 1024);
+        }
     });
+}
+
+/// 파이썬 서버가 찍은 주소가 바로 보이게 한다.
+#[test]
+fn python_is_told_not_to_hold_its_output() {
+    let tmp = TmpDir::new();
+    let c = yes(&tmp);
+    let command = sh(
+        "echo \"held=$PYTHONUNBUFFERED\"",
+        "echo held=%PYTHONUNBUFFERED%",
+    );
+    let shown = block(async {
+        let mut child = c.start_long(command).await.unwrap();
+        ended(&mut child).await;
+        child.tail()
+    });
+    assert!(format!("{shown:?}").contains("held=1"), "{shown:?}");
 }
 
 /// 멈추거나 버리면 손자까지 끝나 포트가 빈다.

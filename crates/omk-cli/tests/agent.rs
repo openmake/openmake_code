@@ -773,6 +773,36 @@ fn the_full_screen_can_be_turned_off() {
     }
 }
 
+/// 글이 아닌 파일을 지워도 OpenMake 로 가는 도구 결과에는 되돌리기의 사정이 섞이지 않는다.
+#[test]
+fn a_deleted_binary_file_reads_the_same_to_openmake() {
+    let (url, server) = serve(vec![
+        models(),
+        asks("delete", json!({"path": "img.png"})),
+        says("답"),
+    ]);
+    let pc = Pc::logged_in(&url);
+    std::fs::write(
+        std::path::Path::new(&pc.work_str()).join("img.png"),
+        b"\x89PNG\0\xff",
+    )
+    .unwrap();
+    let r = pc.run(&["agent", "지워 줘", "--model", "first", "--auto-edit"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    let seen = server.join().unwrap();
+    let body = seen[2].split_once("\r\n\r\n").unwrap().1;
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    let last = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "tool");
+    assert_eq!(last["content"], "지웠습니다: img.png");
+    // 사용자에게는 알린다.
+    assert!(
+        r.err.contains("/undo 로 되돌릴 수 없습니다: img.png"),
+        "{}",
+        r.err
+    );
+}
+
 /// OpenMake 연결에서 모델에 보내는 첫 요청의 본문 — 직접 연결에만 켜는 도구가 이쪽으로 새면 글자가 달라진다.
 #[test]
 fn the_openmake_request_body_stays_the_same() {

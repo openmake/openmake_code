@@ -3,7 +3,7 @@
 //! 터미널 제어 글을 걷은 뒤 `http://`·`https://` 로 시작하는 주소만 본다. `localhost:3000` 처럼
 //! 스킴이 없는 글은 추측하지 않고, 사용자 정보가 든 주소는 내지 않는다.
 
-/// 찾은 주소의 개수 상한.
+/// 찾은 주소의 개수 상한 — 이 PC 의 것과 바깥의 것을 따로 센다. 설치 기록의 바깥 주소가 앞에 쌓여도 이 PC 의 것을 찾는다.
 const FOUND_MAX: usize = 32;
 
 /// 주소 하나의 바이트 상한 — 넘으면 버린다.
@@ -22,15 +22,16 @@ pub struct FoundUrl {
 pub fn find_urls(output: &str) -> Vec<FoundUrl> {
     let mut found: Vec<FoundUrl> = Vec::new();
     scan(output, &mut |url, _exposed| {
-        if !found.iter().any(|f| f.url == url.url) {
+        let same = found.iter().filter(|f| f.loopback == url.loopback).count();
+        if same < FOUND_MAX && !found.contains(&url) {
             found.push(url);
         }
-        found.len() < FOUND_MAX
+        found.iter().filter(|f| f.loopback).count() < FOUND_MAX
     });
     found
 }
 
-/// 찾은 주소 가운데 이 PC 밖에서도 열릴 수 있는 것이 있는가.
+/// 같은 망에서도 열릴 수 있는 주소가 있는가 — 모든 주소에 붙은 것(`0.0.0.0`, `[::]`)과 사설망의 주소만이다. 개발 서버는 문서의 주소도 찍는다.
 pub fn is_exposed(output: &str) -> bool {
     let mut exposed = false;
     scan(output, &mut |_url, here| {
@@ -41,7 +42,7 @@ pub fn is_exposed(output: &str) -> bool {
 }
 
 /// 걷은 글에서 주소 후보를 차례로 `visit` 에 넘긴다 — `visit` 이 거짓을 돌려주면 멈춘다.
-/// 둘째 인자는 그 주소가 이 PC 밖에서도 열릴 수 있는가다. 자르는 자리는 모두 ASCII 글자의
+/// 둘째 인자는 그 주소가 같은 망에서도 열릴 수 있는가다. 자르는 자리는 모두 ASCII 글자의
 /// 경계이거나 글자 단위로 센 자리라, 여러 바이트 글자가 섞여도 패닉하지 않는다.
 fn scan(output: &str, visit: &mut dyn FnMut(FoundUrl, bool) -> bool) {
     let text = strip_controls(output);
@@ -128,7 +129,7 @@ fn trim_end(candidate: &str) -> &str {
     &candidate[..end]
 }
 
-/// 주소 하나를 가른다 — 버릴 주소면 `None`. 둘째 값은 밖에서도 열리는가다.
+/// 주소 하나를 가른다 — 버릴 주소면 `None`. 둘째 값은 같은 망에서도 열리는가다.
 fn parse(candidate: &str) -> Option<(FoundUrl, bool)> {
     if candidate.len() > URL_MAX_BYTES {
         return None;
@@ -172,8 +173,24 @@ fn parse(candidate: &str) -> Option<(FoundUrl, bool)> {
             url: candidate.to_owned(),
             loopback: false,
         },
-        true,
+        is_private(host),
     ))
+}
+
+/// 사설망이나 링크 로컬의 주소인가.
+fn is_private(host: &str) -> bool {
+    if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        // 링크 로컬에는 `%en0` 이 붙을 수 있다.
+        let v6 = v6.split('%').next().unwrap_or_default();
+        return v6.parse::<std::net::Ipv6Addr>().is_ok_and(|a| {
+            a.is_unique_local()
+                || a.is_unicast_link_local()
+                || a.to_ipv4_mapped()
+                    .is_some_and(|a| a.is_private() || a.is_link_local())
+        });
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|a| a.is_private() || a.is_link_local())
 }
 
 /// 호스트와, 주소 안에서 호스트가 끝나는 자리. 대괄호 뒤에 포트가 아닌 글이 붙었으면 전부를
@@ -392,7 +409,7 @@ mod tests {
                 22,
                 "http://localhost.example.com:3000/",
                 &[("http://localhost.example.com:3000/", false)],
-                true,
+                false,
             ),
             (
                 23,
@@ -407,7 +424,7 @@ mod tests {
                 28,
                 "http://127.evil.example:8080/",
                 &[("http://127.evil.example:8080/", false)],
-                true,
+                false,
             ),
         ];
         for (line, output, expected, exposed) in cases {
@@ -444,8 +461,43 @@ mod tests {
     fn text_after_a_bracketed_host_is_not_this_machine() {
         for url in ["http://[::]evil.example/", "http://[::1]evil.example:80/"] {
             assert_eq!(shown(url), [(url.to_owned(), false)]);
-            assert!(is_exposed(url), "{url}");
+            assert!(!is_exposed(url), "{url}");
         }
+    }
+
+    /// 개발 서버가 찍는 문서의 주소를 같은 망의 주소라고 하지 않는다.
+    #[test]
+    fn only_addresses_of_the_local_network_are_exposed() {
+        for (url, exposed) in [
+            ("https://vite.dev/guide", false),
+            ("http://8.8.8.8/", false),
+            ("http://[2001:db8::1]:80/", false),
+            ("http://10.0.0.5:3000", true),
+            ("http://172.16.0.1/", true),
+            ("http://172.32.0.1/", false),
+            ("http://169.254.1.1/", true),
+            ("http://[fd00::1]:3000/", true),
+            ("http://[fe80::1%en0]:3000/", true),
+            ("http://[::ffff:192.168.0.2]/", true),
+            ("http://0.0.0.0:3000/", true),
+            ("http://[::]:3000/", true),
+        ] {
+            assert_eq!(is_exposed(url), exposed, "{url}");
+        }
+    }
+
+    #[test]
+    fn addresses_of_others_do_not_use_up_ours() {
+        let mut output = (0..40)
+            .map(|i| format!("https://docs.example/{i}\n"))
+            .collect::<String>();
+        output.push_str("http://localhost:3000/");
+        let found = shown(&output);
+        assert_eq!(found.len(), 33);
+        assert_eq!(
+            found.last(),
+            Some(&("http://localhost:3000/".to_owned(), true))
+        );
     }
 
     #[test]

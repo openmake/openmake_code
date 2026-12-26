@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::chat::{Message, ToolCall};
 use crate::conversation::Conversation;
+use crate::todo::{ITEMS_MAX, TEXT_MAX, TodoItem, TodoState};
 
 /// 형식의 판 — 옛 판이 잘못 읽을 변경이면 올린다.
 const VERSION: u64 = 1;
@@ -71,6 +72,23 @@ pub(crate) fn trim(before: usize) -> String {
 
 pub(crate) fn link(provider: &str, dest: &str) -> String {
     json!({"type": "link", "provider": provider, "dest": dest}).to_string()
+}
+
+pub(crate) fn todo(items: &[TodoItem]) -> String {
+    let items: Vec<Value> = items
+        .iter()
+        .map(|i| {
+            json!({
+                "state": match i.state {
+                    TodoState::Pending => "pending",
+                    TodoState::Doing => "doing",
+                    TodoState::Done => "done",
+                },
+                "text": i.text,
+            })
+        })
+        .collect();
+    json!({"type": "todo", "items": items}).to_string()
 }
 
 pub(crate) fn summary(before: usize, text: &str) -> String {
@@ -184,6 +202,38 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
     let done = match kind.as_str() {
         "trim" => c.restore_trim(f.number("before")?),
         "summary" => c.restore_summary(f.number("before")?, f.text("text")?),
+        "todo" => {
+            let Value::Array(list) = f.0.remove("items")? else {
+                return None;
+            };
+            if list.len() > ITEMS_MAX {
+                return None;
+            }
+            let items = list
+                .into_iter()
+                .map(|item| {
+                    let Value::Object(item) = item else {
+                        return None;
+                    };
+                    let mut f = Fields(item);
+                    let state = match f.text("state")?.as_str() {
+                        "pending" => TodoState::Pending,
+                        "doing" => TodoState::Doing,
+                        "done" => TodoState::Done,
+                        _ => return None,
+                    };
+                    let text = f.text("text")?;
+                    // 잘린 글은 `…` 하나만큼 더 길다.
+                    if text.chars().count() > TEXT_MAX + 1 {
+                        return None;
+                    }
+                    notes.leftover(f);
+                    Some(TodoItem { state, text })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            c.restore_todos(items);
+            true
+        }
         "link" => {
             let provider = f.text("provider")?;
             let dest = f.text("dest")?;

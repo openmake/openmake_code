@@ -10,11 +10,14 @@ use serde_json::Value;
 
 use crate::again;
 use crate::agents::{self, Access, Subagent};
+use crate::change::Change;
 use crate::chat::{ChatClient, Message, ToolCall};
 use crate::compact::{self, Compacted};
 use crate::conversation::{Conversation, text_tokens};
+use crate::extras::MAIN_ONLY;
 use crate::guidance::{Guidance, GuidanceSlot};
 use crate::spec::TASK;
+use crate::todo::{TODO, TodoItem};
 use crate::tools::{Cause, ToolResult, Tools};
 
 /// 한 턴에 실행하는 도구 호출 수 — 넘는 것은 실행하지 않고 그렇게 알린다.
@@ -49,6 +52,10 @@ pub enum Event<'a> {
     /// 모델의 한 턴이 끝났다.
     TurnEnd,
     ToolStart(&'a ToolCall),
+    /// 방금 호출이 파일을 바꿨다 — `ToolEnd` 바로 앞.
+    Changed(&'a Change),
+    /// 할 일 목록이 바뀌었다 — `ToolEnd` 바로 앞.
+    Todo(&'a [TodoItem]),
     ToolEnd(&'a ToolCall, &'a ToolResult),
     /// 서버가 너무 잦다고 해 이만큼(초) 기다렸다가 다시 부른다.
     Waiting(u64),
@@ -181,7 +188,16 @@ impl<'a> Runner<'a> {
     }
 
     fn definitions(&self) -> Vec<Value> {
-        let mut defs = self.tools.definitions(self.access());
+        let mut defs = self
+            .tools
+            .definitions(self.access(), self.opts.context_tokens);
+        if self.sub.is_some() {
+            defs.retain(|d| {
+                !d["function"]["name"]
+                    .as_str()
+                    .is_some_and(|n| MAIN_ONLY.contains(&n))
+            });
+        }
         defs.extend(agents::task_definition(self.subagents()));
         defs
     }
@@ -200,7 +216,12 @@ impl<'a> Runner<'a> {
     }
 
     fn system(&self, guidance: Option<&Guidance>) -> String {
-        self.hide(&agents::system(self.opts, self.sub, guidance))
+        self.hide(&agents::system(
+            self.opts,
+            self.sub,
+            guidance,
+            &self.tools.extra_prompt(self.access(), self.sub.is_none()),
+        ))
     }
 
     /// `task` 하나(`turn` 은 맡긴 `assistant` 의 기록 번호) — 실패도 부모에게 돌려줄 글이다. 부모의 모델 호출이 아니라서 부모를 멈추지 않는다.
@@ -301,7 +322,7 @@ pub async fn compact(
     };
     talk.set_system(me.system(me.guidance().as_deref()));
     let base = tokens_of_definitions(&me.definitions());
-    compact::squeeze(client, opts, base, talk, true, on_event).await
+    compact::squeeze(client, tools, opts, base, talk, true, on_event).await
 }
 
 /// 질문 하나를 끝까지 돌리며 `talk` 에 잇는다. 도중에 버리면 모델 호출은 끊기고 실행 중인 명령은 그룹째 끝난다. 그때까지의 기록은 `talk` 에
@@ -360,7 +381,7 @@ async fn turns(
             }
         }
         tell_save_error(talk, on_event);
-        compact::squeeze(client, opts, base, talk, false, on_event).await?;
+        compact::squeeze(client, me.tools, opts, base, talk, false, on_event).await?;
         let mut done = again::call(client, opts, &talk.messages(), &defs, true, on_event).await?;
         on_event(Event::TurnEnd);
         if done.tool_calls.is_empty() {
@@ -405,6 +426,9 @@ async fn turns(
         talk.measured(base, done.used_tokens);
         on_event(Event::Used(talk.tokens(base)));
         for (i, call) in done.tool_calls.iter().enumerate() {
+            // 앞 호출의 것이 다음 호출의 것으로 새지 않게 비운다.
+            let _ = me.tools.take_change();
+            let _ = me.tools.take_todos();
             on_event(Event::ToolStart(call));
             let mut same = 0;
             let result = if cut_off {
@@ -418,8 +442,17 @@ async fn turns(
                     format!("한 번에 {CALLS_PER_TURN_MAX}개까지만 실행합니다 — 다시 요청하세요"),
                 )
             } else {
-                let mut r = if call.name == TASK && !me.subagents().is_empty() {
+                let mut r = if me.sub.is_some()
+                    && MAIN_ONLY.contains(&call.name.as_str())
+                    && me.tools.has_extra(&call.name)
+                {
+                    ToolResult::failed(Cause::BadCall, "this tool is not available to sub-agents")
+                } else if call.name == TASK && !me.subagents().is_empty() {
                     me.task(talk, asked_at, call, on_event).await
+                } else if call.name == TODO && me.tools.has_extra(TODO) {
+                    // 긴 글은 잘리므로 먼저 가린다 — 잘린 키는 키로 보이지 않는다.
+                    let args = me.hide(&call.arguments);
+                    me.tools.call(me.access(), &call.name, &args).await
                 } else {
                     me.tools
                         .call(me.access(), &call.name, &call.arguments)
@@ -429,6 +462,17 @@ async fn turns(
                 same = failures.note(call, r.ok);
                 r
             };
+            if let Some(change) = me.tools.take_change() {
+                on_event(Event::Changed(&change));
+            }
+            if let Some(mut items) = me.tools.take_todos() {
+                // 세션 파일에 남고 압축 뒤의 요청에 다시 실린다 — 다른 도구 결과처럼 가린다.
+                for item in &mut items {
+                    item.text = crate::todo::fit(&me.hide(&item.text));
+                }
+                on_event(Event::Todo(&items));
+                talk.set_todos(items);
+            }
             on_event(Event::ToolEnd(call, &result));
             talk.push(Message::Tool {
                 call_id: call.id.clone(),

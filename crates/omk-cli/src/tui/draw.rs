@@ -77,12 +77,30 @@ pub(crate) fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
     }
     let bottom = page.height - 1;
     status(&app.status, &mut page, bottom);
+    // 화면이 낮으면 물음과 입력이 먼저다.
+    let bottom = if app.status.servers.is_empty() || bottom < 8 {
+        bottom
+    } else {
+        let line = fit(&app.status.servers, page.width);
+        page.put(0, bottom - 1, &line, dim());
+        bottom - 1
+    };
     if app.asking().is_some() {
         let top = ask(app, &mut page, bottom, now);
         talk(app, &mut page, top);
         return;
     }
     let (top, cursor) = input(app, &mut page, bottom, now);
+    let top = match top
+        .checked_sub(1)
+        .filter(|t| !app.todo.is_empty() && *t > TALK_MIN)
+    {
+        Some(y) => {
+            page.put(0, y, &fit(&app.todo, page.width), color(Color::Cyan));
+            y
+        }
+        None => top,
+    };
     let top = popup(app, &mut page, top);
     talk(app, &mut page, top);
     let (x, y) = cursor;
@@ -190,7 +208,7 @@ fn popup(app: &App, page: &mut Page<'_>, bottom: usize) -> usize {
         };
         let y = top + i - from;
         page.put(0, y, &format!("{mark}{}", plain(&item.show)), style);
-        page.put(names + 4, y, item.help, dim());
+        page.put(names + 4, y, &item.help, dim());
     }
     top
 }

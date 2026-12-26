@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use omk_agent::{Change, ChangeKind, DiffLine};
+use omk_agent::{Change, ChangeKind, DiffLine, TodoItem, TodoState};
 use ratatui_core::backend::TestBackend;
 use ratatui_core::buffer::CellWidth;
 use ratatui_core::style::Color;
@@ -12,8 +12,10 @@ use ratatui_core::terminal::Terminal;
 use tokio::sync::oneshot;
 
 use super::app::{Act, App, QUIET};
+use super::text::width;
 use super::{Answer, Ask, Msg, draw, drawable};
 use crate::change_confirm;
+use crate::screen::todo_line;
 
 struct Fake {
     app: App,
@@ -150,6 +152,18 @@ fn an_absurd_usage_is_drawn() {
     let mut f = Fake::new(60, 8);
     f.app.take(Msg::Used(usize::MAX));
     assert!(f.screen().last().unwrap().contains("컨텍스트 "));
+}
+
+/// 도는 서버는 상태 줄 위에 한 줄로 보이고, 낮은 화면에서는 입력에 자리를 내준다.
+#[test]
+fn running_servers_take_a_line_above_the_status() {
+    let line = "서버: web http://localhost:5173";
+    let mut f = Fake::new(60, 12);
+    f.app.status.servers = line.to_owned();
+    assert_eq!(f.screen()[10], line);
+    let mut f = Fake::new(60, 8);
+    f.app.status.servers = line.to_owned();
+    assert!(!f.screen().contains(&line.to_owned()));
 }
 
 /// 도는 동안 친 글은 남고, 보내지는 않는다.
@@ -318,6 +332,70 @@ fn the_next_question_starts_over() {
     f.typed("y");
     assert_eq!(one.try_recv(), Ok(Answer::Yes));
     assert!(two.try_recv().is_err());
+}
+
+/// 할 일은 입력 위의 한 줄이고, 좁으면 `…` 로 끝난다. 없으면 자리도 없다.
+#[test]
+fn the_todo_line_sits_above_the_input_and_fits() {
+    let items = [
+        (TodoState::Done, "읽기"),
+        (
+            TodoState::Doing,
+            "라우팅을 고치고\x1b[2J 시험을 더해 모두 돌려 보기",
+        ),
+        (TodoState::Pending, "정리"),
+    ]
+    .map(|(state, text)| TodoItem {
+        state,
+        text: text.to_owned(),
+    });
+    let mut f = Fake::new(40, 12);
+    assert!(!f.all().contains("할 일"));
+    f.app.take(Msg::Todo(todo_line(&items)));
+    let row = f.screen()[8].clone();
+    assert!(
+        row.starts_with("할 일 1/3 — ▶ 라우팅을 고치고\\x1b"),
+        "{row}"
+    );
+    assert!(row.ends_with('…') && width(&row) <= 40, "{row}");
+    f.app.take(Msg::Todo(todo_line(&[])));
+    assert!(!f.all().contains("할 일"));
+}
+
+/// 묻지 않고 바꾼 것만 접어 보이고, Ctrl+O 로 펼친다.
+#[test]
+fn an_unasked_change_is_folded_below_its_tool() {
+    let change = Change {
+        path: "a.txt".into(),
+        real: None,
+        what: ChangeKind::Edit(vec![
+            DiffLine::Removed("옛 줄".into()),
+            DiffLine::Added("새 줄".into()),
+        ]),
+    };
+    let send = |f: &mut Fake| {
+        let (summary, lines) = change_confirm::folded(&change).unwrap();
+        f.app.take(Msg::Changed(summary, lines));
+        f.app.take(Msg::ToolEnd("✓ edit a.txt".into()));
+    };
+    let mut f = Fake::new(60, 14);
+    f.app.take(Msg::ToolStart("· edit a.txt".into(), 0));
+    send(&mut f);
+    let s = f.all();
+    assert!(s.contains("+1 -1 (Ctrl+O") && !s.contains("새 줄"), "{s}");
+    f.ctrl('o');
+    let s = f.all();
+    assert!(s.contains("- 옛 줄") && s.contains("+ 새 줄"), "{s}");
+
+    // 창에서 보고 허용한 것은 다시 보이지 않는다.
+    let mut f = Fake::new(60, 14);
+    f.app.take(Msg::ToolStart("· edit a.txt".into(), 0));
+    let _answer = f.asked("⚠ 에이전트가 파일을 고치려 합니다");
+    f.screen();
+    f.wait(1_000);
+    f.key(KeyCode::Char('y'));
+    send(&mut f);
+    assert!(!f.all().contains("Ctrl+O"), "{}", f.all());
 }
 
 #[test]

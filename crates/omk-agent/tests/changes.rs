@@ -404,3 +404,324 @@ fn diagnostics_follow_the_core() {
     });
     assert_eq!(a.count(), 2);
 }
+
+#[test]
+fn changes_are_logged_after_they_succeed() {
+    use std::sync::{Arc, Mutex};
+
+    use omk_agent::ChangeRecord;
+    let t = folder();
+    std::fs::write(t.0.join("w/crlf.txt"), "a\r\nb\r\n").unwrap();
+    let records: Arc<Mutex<Vec<ChangeRecord>>> = Arc::default();
+    let sink = Arc::clone(&records);
+    block(async {
+        let tools = tools(&t).await.log_changes(Box::new(move |r| {
+            sink.lock().unwrap().push(r.clone());
+        }));
+        let call =
+            async |name: &str, args: Value| tools.call(Access::Full, name, &args.to_string()).await;
+        assert!(
+            call("write", json!({"path": "새.txt", "content": "가\n"}))
+                .await
+                .ok
+        );
+        assert!(
+            call("edit", json!({"path": "crlf.txt", "old": "a", "new": "x"}))
+                .await
+                .ok
+        );
+        assert!(call("delete", json!({"path": "새.txt"})).await.ok);
+        // 이미 같은 내용과 실패한 변경은 기록이 없다.
+        assert!(
+            call(
+                "write",
+                json!({"path": "crlf.txt", "content": "x\r\nb\r\n"})
+            )
+            .await
+            .ok
+        );
+        assert!(!call("delete", json!({"path": "없음.txt"})).await.ok);
+    });
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), 3, "{records:?}");
+    assert_eq!(records[0].before, None);
+    assert_eq!(records[0].after.as_deref(), Some("가\n"));
+    assert_eq!(records[1].before.as_deref(), Some("a\r\nb\r\n"));
+    assert_eq!(records[1].after.as_deref(), Some("x\r\nb\r\n"));
+    assert_eq!(records[2].before.as_deref(), Some("가\n"));
+    assert_eq!(records[2].after, None);
+}
+
+#[test]
+fn a_refused_change_is_not_logged() {
+    let t = folder();
+    let a = Asked::new([ChangeAnswer::No]);
+    block(async {
+        let tools = asked_tools(&t, &a)
+            .await
+            .log_changes(Box::new(|_| panic!("거절된 변경은 기록하지 않는다")));
+        let r = tools
+            .call(
+                Access::Full,
+                "write",
+                &json!({"path": "새.txt", "content": "가"}).to_string(),
+            )
+            .await;
+        assert!(!r.ok, "{r:?}");
+    });
+}
+
+/// 되돌릴 자료를 못 담아도 도구 결과는 그대로다 — 되돌리기가 없던 때와 모델에 가는 글이 같아야 한다.
+#[test]
+fn a_change_that_cannot_be_kept_is_logged_but_not_told_to_the_model() {
+    use std::sync::{Arc, Mutex};
+
+    use omk_agent::ChangeRecord;
+    let t = folder();
+    let make = || {
+        std::fs::write(t.0.join("w/img.png"), b"\x89PNG\0\xff").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("img.png", t.0.join("w/link.png")).unwrap();
+    };
+    let names: &[&str] = if cfg!(unix) {
+        &["link.png", "img.png"]
+    } else {
+        &["img.png"]
+    };
+    let records: Arc<Mutex<Vec<ChangeRecord>>> = Arc::default();
+    let sink = Arc::clone(&records);
+    block(async {
+        let plain = tools(&t).await;
+        let logged = tools(&t)
+            .await
+            .log_changes(Box::new(move |r| sink.lock().unwrap().push(r.clone())));
+        for tools in [&plain, &logged] {
+            make();
+            for name in names {
+                let r = tools
+                    .call(Access::Full, "delete", &json!({"path": name}).to_string())
+                    .await;
+                assert!(r.ok, "{r:?}");
+                assert_eq!(r.text, format!("지웠습니다: {name}"));
+            }
+        }
+    });
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), names.len());
+    assert!(records.iter().all(|r| r.lost), "{records:?}");
+}
+
+#[test]
+fn restore_writes_and_deletes_without_asking() {
+    let t = folder();
+    block(async {
+        // 묻는 정책이어도 사용자가 시킨 되돌리기는 묻지 않는다.
+        let a = Asked::new([]);
+        let tools = asked_tools(&t, &a).await;
+        tools
+            .restore("새.txt", to(Some("가\n")), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(text(&t, "새.txt"), "가\n");
+        assert_eq!(tools.text("새.txt").await.unwrap().as_deref(), Some("가\n"));
+        tools.restore("새.txt", to(None), |_| true).await.unwrap();
+        assert!(!t.0.join("w/새.txt").exists());
+        assert_eq!(tools.text("새.txt").await.unwrap(), None);
+        // 없는 파일을 None으로 되돌리면 Ok다.
+        tools.restore("새.txt", to(None), |_| true).await.unwrap();
+        assert_eq!(a.count(), 0);
+    });
+}
+
+#[test]
+fn restore_refuses_the_same_paths_as_the_tools() {
+    let t = folder();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(t.0.join("밖.txt"), t.0.join("w/link")).unwrap();
+    block(async {
+        let tools = tools(&t).await;
+        for p in ["../밖.txt", ".env", ".git/config", ".openmake/config.json"] {
+            assert!(
+                tools.restore(p, to(Some("x")), |_| true).await.is_err(),
+                "{p}"
+            );
+            assert!(tools.text(p).await.is_err(), "{p}");
+        }
+        #[cfg(unix)]
+        {
+            assert!(
+                tools
+                    .restore("link", to(Some("x")), |_| true)
+                    .await
+                    .is_err()
+            );
+            assert!(tools.text("link").await.is_err());
+        }
+    });
+    assert_eq!(
+        std::fs::read_to_string(t.0.join("밖.txt")).unwrap(),
+        "OUTSIDE"
+    );
+}
+
+fn to(content: Option<&str>) -> omk_agent::Restored<'_> {
+    omk_agent::Restored {
+        content,
+        mode: None,
+        remade: false,
+    }
+}
+
+/// 계획을 세운 뒤 쓰기 직전까지 바뀐 파일은 덮지도 지우지도 않는다.
+#[test]
+fn restore_looks_again_right_before_writing() {
+    let t = folder();
+    std::fs::write(t.0.join("w/a.txt"), "사람이 방금 고침").unwrap();
+    block(async {
+        let tools = tools(&t).await;
+        for content in [Some("앞"), None] {
+            let r = tools
+                .restore("a.txt", to(content), |now| now == Some("에이전트가 쓴 것"))
+                .await;
+            assert!(r.unwrap_err().contains("바뀌었습니다"));
+            assert_eq!(text(&t, "a.txt"), "사람이 방금 고침");
+        }
+    });
+}
+
+/// 지운 파일을 되살릴 때 권한이 넓어지지 않는다.
+#[cfg(unix)]
+#[test]
+fn a_restored_file_is_not_opened_to_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = folder();
+    let p = t.0.join("w/a.txt");
+    let mode = || std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    block(async {
+        let tools = tools(&t).await;
+        for (known, want) in [
+            (Some(0o600), 0o600),
+            (Some(0o644), 0o644),
+            (Some(0o755), 0o755),
+            (Some(0o400), 0o400),
+            (None, 0o600),
+        ] {
+            let _ = std::fs::remove_file(&p);
+            let shape = omk_agent::Restored {
+                mode: known,
+                ..to(Some("비밀\n"))
+            };
+            tools
+                .restore("a.txt", shape, |now| now.is_none())
+                .await
+                .unwrap();
+            assert_eq!((mode(), text(&t, "a.txt").as_str()), (want, "비밀\n"));
+        }
+        // 있던 파일의 권한은 그대로 두고, 지웠다 다시 만든 것만 앞의 것으로 한다.
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, "x").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for (remade, want) in [(false, 0o644), (true, 0o600)] {
+            let shape = omk_agent::Restored {
+                mode: Some(0o600),
+                remade,
+                ..to(Some("y"))
+            };
+            tools.restore("a.txt", shape, |_| true).await.unwrap();
+            assert_eq!(mode(), want);
+        }
+    });
+}
+
+/// 되살리는 파일은 다 쓴 뒤에야 그 이름으로 보인다 — 도중에 끊겨도 빈 파일이 남지 않는다. 그 사이 다른 것이 생기면 덮지 않는다.
+#[test]
+fn a_restored_file_appears_whole() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let t = folder();
+    let w = t.0.join("w");
+    let p = w.join("sub/a.txt");
+    let names = || -> Vec<String> {
+        let all = std::fs::read_dir(w.join("sub")).unwrap();
+        all.map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let big = "가나다라\n".repeat(60_000);
+    block(async {
+        let tools = tools(&t).await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done, at) = (Arc::clone(&stop), p.clone());
+        let watch = std::thread::spawn(move || {
+            let mut sizes = std::collections::BTreeSet::new();
+            while !done.load(Ordering::Relaxed) {
+                if let Ok(m) = std::fs::metadata(&at) {
+                    sizes.insert(m.len());
+                }
+            }
+            sizes
+        });
+        for _ in 0..20 {
+            let _ = std::fs::remove_file(&p);
+            tools
+                .restore("sub/a.txt", to(Some(&big)), |now| now.is_none())
+                .await
+                .unwrap();
+            // 보는 쪽이 한 번은 보게 한다.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let seen = watch.join().unwrap();
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [big.len() as u64]);
+        assert_eq!(names(), ["a.txt"]);
+
+        // 견준 바로 뒤에 다른 프로그램이 같은 이름을 만들었다.
+        std::fs::remove_file(&p).unwrap();
+        let r = tools
+            .restore("sub/a.txt", to(Some("앞")), |now| {
+                std::fs::write(&p, "남의 글").unwrap();
+                now.is_none()
+            })
+            .await;
+        assert!(r.unwrap_err().contains("바뀌었습니다"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "남의 글");
+        assert_eq!(names(), ["a.txt"], "임시 파일이 남았다");
+    });
+}
+
+/// 폴더 안의 링크나 대소문자가 다른 이름으로 고쳐도 한 파일로 적힌다.
+#[cfg(unix)]
+#[test]
+fn one_file_under_two_names_is_recorded_as_one() {
+    use std::sync::{Arc, Mutex};
+    let t = folder();
+    let w = t.0.join("w");
+    std::fs::write(w.join("one.txt"), "1").unwrap();
+    std::os::unix::fs::symlink("one.txt", w.join("link.txt")).unwrap();
+    let mut names = vec!["one.txt", "link.txt"];
+    // 대소문자를 가리지 않는 디스크에서만.
+    if w.join("ONE.TXT").exists() {
+        names.push("ONE.TXT");
+    }
+    let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    block(async {
+        let log = Arc::clone(&seen);
+        let tools = tools(&t).await.log_changes(Box::new(move |r| {
+            log.lock().unwrap().push((r.path.clone(), r.lost));
+        }));
+        for name in &names {
+            let args = json!({"path": name, "content": format!("{name} 로 고침")});
+            let r = tools
+                .call(omk_agent::Access::Full, "write", &args.to_string())
+                .await;
+            assert!(r.ok, "{}", r.text);
+        }
+        // 링크를 지운 것은 링크의 일이다.
+        let r = tools
+            .call(omk_agent::Access::Full, "delete", r#"{"path":"link.txt"}"#)
+            .await;
+        assert!(r.ok, "{}", r.text);
+    });
+    let mut want = vec![("one.txt".to_owned(), false); names.len()];
+    want.push(("link.txt".to_owned(), true));
+    assert_eq!(*seen.lock().unwrap(), want);
+}

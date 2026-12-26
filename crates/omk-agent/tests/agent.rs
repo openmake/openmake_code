@@ -769,3 +769,39 @@ fn the_confirmation_is_not_redacted_but_the_conversation_is() {
         }
     });
 }
+
+#[test]
+fn a_successful_change_is_announced_before_tool_end() {
+    let (r, log, _) = go(
+        vec![
+            asks(&[call(
+                "c1",
+                "write",
+                json!({"path": "새.txt", "content": "가\n"}),
+            )]),
+            says("끝"),
+        ],
+        5,
+        false,
+    );
+    r.unwrap();
+    let start = log.find("ToolStart").unwrap();
+    let changed = log.find("Changed").unwrap();
+    let end = log.find("ToolEnd").unwrap();
+    assert!(start < changed && changed < end, "{log}");
+    assert!(log.contains("새.txt"), "{log}");
+}
+
+#[test]
+fn a_refused_change_is_not_announced() {
+    let (r, log, _) = go(
+        vec![
+            asks(&[call("c1", "write", json!({"path": ".env", "content": "x"}))]),
+            says("끝"),
+        ],
+        5,
+        false,
+    );
+    r.unwrap();
+    assert!(!log.contains("Changed"), "{log}");
+}

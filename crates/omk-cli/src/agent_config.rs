@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::agent::CONTEXT_MIN;
 use crate::private_file::read_text;
 
-const FILE: &str = "agent.json";
+pub(crate) const FILE: &str = "agent.json";
 const SHOWN: &str = "~/.openmake/agent.json";
 const GUIDE: &str = "AGENTS.md";
 const FILE_MAX: u64 = 1 << 20;
@@ -30,9 +30,17 @@ pub(crate) struct Settings {
     pub(crate) mcp: McpConfig,
     pub(crate) mcp_allow: BTreeMap<String, McpGrant>,
     pub(crate) subagents: Vec<Subagent>,
+    pub(crate) tools: ToolSwitches,
     pub(crate) rsi: Rsi,
     /// 설정 파일에서 읽었다 — 아니면 모두 기본값이고, 꺼져 있는 것도 사용자가 끈 것이 아니다.
     pub(crate) told: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ToolSwitches {
+    pub(crate) skill: Option<bool>,
+    pub(crate) todo: Option<bool>,
+    pub(crate) server: Option<bool>,
 }
 
 /// 자기개선(RSI)에 참여하는 정도 — 저마다 따로 켜고, 기본은 모두 꺼짐이다.
@@ -56,6 +64,7 @@ impl Default for Settings {
             mcp: McpConfig::default(),
             mcp_allow: BTreeMap::new(),
             subagents: Subagent::defaults(),
+            tools: ToolSwitches::default(),
             rsi: Rsi::default(),
             told: false,
         }
@@ -114,9 +123,14 @@ impl Fields {
 
     /// 켜고 끄는 값 — 없으면 꺼짐.
     pub(crate) fn switch(&mut self, k: &str) -> Result<bool, String> {
+        Ok(self.maybe_switch(k)?.unwrap_or(false))
+    }
+
+    /// 적지 않았으면 `None`.
+    pub(crate) fn maybe_switch(&mut self, k: &str) -> Result<Option<bool>, String> {
         match self.left.remove(k) {
-            None => Ok(false),
-            Some(Value::Bool(b)) => Ok(b),
+            None => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(b)),
             Some(_) => Err(format!("{}: true 또는 false 여야 합니다", self.name(k))),
         }
     }
@@ -154,6 +168,10 @@ fn grants(f: Fields, mcp: &McpConfig) -> Result<BTreeMap<String, McpGrant>, Stri
     for (server, v) in f.left {
         let at = format!("{}.{server}", f.at);
         if !mcp.servers().iter().any(|s| s.name() == server) {
+            // 틀린 서버의 이름이면 전체를 거절하지 않는다 — 그 서버는 뜨지 않으니 권한도 쓰지 않는다.
+            if mcp.broken().iter().any(|b| b.name == server) {
+                continue;
+            }
             return Err(format!("{at:?}: mcp.servers 에 없는 서버입니다"));
         }
         if let Value::Object(tools) = v {
@@ -171,7 +189,7 @@ fn grants(f: Fields, mcp: &McpConfig) -> Result<BTreeMap<String, McpGrant>, Stri
     Ok(out)
 }
 
-fn valid_agent_name(n: &str) -> bool {
+pub(crate) fn valid_agent_name(n: &str) -> bool {
     let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_';
     !n.is_empty() && n.len() <= AGENT_NAME_MAX && n.bytes().all(ok)
 }
@@ -241,6 +259,16 @@ fn rsi(mut f: Fields) -> Result<Rsi, String> {
     Ok(r)
 }
 
+fn tool_switches(mut f: Fields) -> Result<ToolSwitches, String> {
+    let switches = ToolSwitches {
+        skill: f.maybe_switch("skill")?,
+        todo: f.maybe_switch("todo")?,
+        server: f.maybe_switch("server")?,
+    };
+    f.done()?;
+    Ok(switches)
+}
+
 fn parse(text: &str) -> Result<Settings, String> {
     let v: Value = serde_json::from_str(text)
         .map_err(|e| format!("JSON 이 아닙니다({}행 {}열)", e.line(), e.column()))?;
@@ -257,6 +285,7 @@ fn parse(text: &str) -> Result<Settings, String> {
         auto_edit: permissions.word("file_changes", ASK)?.unwrap_or(false),
         mcp_allow: grants(permissions.inner("mcp")?, &mcp)?,
         subagents: subagents(f.inner("agents")?)?,
+        tools: tool_switches(f.inner("tools")?)?,
         rsi: rsi(f.inner("rsi")?)?,
         told: true,
         mcp,
@@ -268,7 +297,7 @@ fn parse(text: &str) -> Result<Settings, String> {
 
 /// `~/.openmake` 가 작업 폴더 안에 있는가 — 홈이나 그 위를 작업 폴더로 열었을 때다.
 /// 둘 다 같은 꼴로 푼 뒤 견준다 — Windows 의 `\\?\` 접두가 한쪽에만 있으면 안의 것도 밖으로 보인다.
-fn inside(base: &Path, folder: &str) -> bool {
+pub(crate) fn inside(base: &Path, folder: &str) -> bool {
     let Ok(base) = realpath::native(base) else {
         return false;
     };

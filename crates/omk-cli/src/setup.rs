@@ -442,6 +442,9 @@ impl Setup {
                             .to_owned(),
                         "바꾸려면 같은 이름을 한 번 더 적으세요".to_owned(),
                     ];
+                } else {
+                    shown.lines =
+                        vec!["이 연결을 부를 이름을 소문자로 적으세요 (예: local)".to_owned()];
                 }
                 shown.input = Some(Input::Plain);
             }

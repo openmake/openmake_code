@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -172,12 +172,18 @@ impl ProcEnd {
 /// "파이프 만들기 → 띄우기" 구간을 프로세스 전체에서 하나씩 지나게 한다. macOS 에는 `pipe2` 가 없어 표준 라이브러리가
 /// `pipe()` 뒤에 따로 `FD_CLOEXEC` 를 건다 — 그 사이 다른 스레드가 띄운 자식이 이 파이프의 쓰는 쪽을 물려받으면 짧은
 /// 명령이 끝나도 파이프가 그 자식이 끝날 때까지 닫히지 않는다(설계 2026-11-15 D-5, `tests/exec_spawn_race.rs`).
-/// 이 크레이트에서 자식을 띄우는 모든 자리(`run`·`kill_group`·Chrome)가 이것을 거친다. `spawn()` 호출 동안만 쥔다.
+/// 이 크레이트에서 자식을 띄우는 모든 자리(`run`·`kill_group`·Chrome)와 MCP 서버(`omk-mcp`)가 이것을 거친다 — 잠금이 둘이면 서로를 막지
+/// 못한다. `spawn()` 호출 동안만 쥔다.
 /// 알려진 범위: `spawn` 이 막히면(막힌 볼륨의 cwd 등) 그동안 다른 띄우기도 모두 기다린다.
 /// 소켓(`socket()` 뒤 `FD_CLOEXEC`)의 같은 창과 호스트(헬퍼·FFI) 기동 때 `hostname`(`omk-bridge-host`)은 다루지 않는다 —
 /// `hostname` 은 이 잠금·[`SpawnHook`] 밖이라 앱 안에서는 앱의 비-CLOEXEC fd 를 잠깐 물려받지만, 시스템 바이너리(절대경로,
 /// 환경 없음)가 곧 끝나므로 위험을 무시한다.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// 자식을 직접 띄우는 자리가 `spawn()` 동안 쥔다 — 까닭은 `SPAWN_LOCK` 에.
+pub fn spawn_lock() -> MutexGuard<'static, ()> {
+    SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// 띄우기 직전 `std::process::Command` 를 고치는 훅(PR-3.2 D-241(r3)) — 앱 프로세스 안에서 띄울 때 앱이 연 비-CLOEXEC
 /// fd 가 자식(샌드박스 명령·Chrome)에 넘어가지 않게 `omk-app-core` 가 단다. 비-CLOEXEC fd 는 프로세스 전체의 성질이라 전역 하나다.
@@ -192,7 +198,7 @@ pub fn set_spawn_hook(hook: SpawnHook) -> bool {
 }
 
 pub(crate) fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
-    let _held = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let _held = spawn_lock();
     // 호출부가 환경·stdio·그룹을 다 정한 뒤 — 훅이 그 위에 덧댄다.
     if let Some(hook) = SPAWN_HOOK.get() {
         hook(cmd.as_std_mut());
@@ -320,6 +326,8 @@ pub struct LongSpec {
 
 /// 자식이 끝난 뒤 남은 출력을 읽기를 기다리는 상한 — 그룹을 벗어난 손자가 파이프를 쥐고 있을 수 있다.
 const OUTPUT_WAIT: Duration = Duration::from_millis(300);
+/// 앞이 잘린 첫 줄에서 뺄 바이트의 상한 — 키는 이보다 짧다.
+const HALF_LINE_MAX: usize = 4 * 1024;
 /// 끝내 달라고 한 뒤 그룹이 비었는지 보는 간격.
 #[cfg(not(windows))]
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -363,17 +371,23 @@ impl LongChild {
         self.child.id()
     }
 
-    /// 표준 출력과 오류를 온 차례로 — 끝의 `tail_max` 바이트.
+    /// 표준 출력과 오류를 온 차례로 — 끝의 `tail_max` 바이트. 앞을 잘랐으면 반쪽 줄은 뺀다: 키의 뒷부분만 남으면 부르는 쪽이 가리지 못한다.
     pub fn tail(&self) -> String {
         let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let bytes: Vec<u8> = kept.iter().copied().collect();
         drop(kept);
-        // 앞을 잘랐으면 반쪽 글자(많아야 3바이트)로 시작할 수 있다.
-        let half = bytes.iter().take(3).take_while(|b| **b & 0xC0 == 0x80);
         let from = if bytes.len() < self.tail_max {
             0
         } else {
-            half.count()
+            // 줄이 아주 길면 이만큼만 뺀다. 그 자리는 글자의 가운데(많아야 3바이트)일 수 있다.
+            let edge = HALF_LINE_MAX.min(bytes.len() / 4);
+            match bytes[..edge].iter().position(|b| *b == b'\n') {
+                Some(end) => end + 1,
+                None => {
+                    let half = bytes[edge..].iter().take(3);
+                    edge + half.take_while(|b| **b & 0xC0 == 0x80).count()
+                }
+            }
         };
         String::from_utf8_lossy(&bytes[from..]).into_owned()
     }
@@ -499,7 +513,7 @@ impl Drop for GroupOnDrop {
         if let Some(id) = self.0 {
             let mut cmd = kill_command(id);
             let child = {
-                let _held = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                let _held = spawn_lock();
                 if let Some(hook) = SPAWN_HOOK.get() {
                     hook(&mut cmd);
                 }
@@ -611,7 +625,7 @@ mod tests {
 
     use super::cut_at_char_boundary;
     #[cfg(unix)]
-    use super::{ProcEnd, ProcSpec, Stderr, Stdin, run, set_spawn_hook, spawn};
+    use super::{ProcEnd, ProcSpec, Stderr, Stdin, run, set_spawn_hook, spawn, spawn_lock};
 
     #[cfg(unix)]
     const HOOK_CHILD: &str = "OMK_SPAWN_HOOK_CHILD";
@@ -623,15 +637,19 @@ mod tests {
     #[test]
     fn spawn_hook_applies() {
         if std::env::var_os(HOOK_CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "proc::tests::spawn_hook_applies",
-                    "--test-threads=1",
-                ])
-                .env(HOOK_CHILD, "1")
-                .output()
-                .unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "proc::tests::spawn_hook_applies",
+                "--test-threads=1",
+            ])
+            .env(HOOK_CHILD, "1")
+            .stdout(std::process::Stdio::piped());
+            // 나란히 도는 시험의 자식이 이 파이프를 물려받지 않게.
+            let held = spawn_lock();
+            let child = cmd.spawn();
+            drop(held);
+            let out = child.unwrap().wait_with_output().unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             assert!(out.status.success() && text.contains("1 passed"), "{text}");
             return;

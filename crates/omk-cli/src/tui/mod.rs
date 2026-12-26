@@ -18,23 +18,28 @@ use std::future::Future;
 use std::io::IsTerminal;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use omk_agent::{Access, Event, Message, Tools, usage};
+use omk_bridge_host::visible;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep_until;
 
 use crate::agent::{Desk, Session};
 use crate::context::Stop;
+use crate::link::Link;
 use crate::repl::{self, Input};
 use crate::run::{SIGINT_EXIT, Signals};
-use crate::screen::{Progress, note, shown_call, tool_line};
-use crate::{out, tty};
+use crate::screen::{Progress, note, shown_call, todo_line, tool_line};
+use crate::{change_confirm, out, tty};
 use app::{Act, App, Status};
 use term::{Full, Keys};
 
 /// 글이 쏟아질 때 다시 그리는 간격.
 const FRAME: Duration = Duration::from_millis(33);
+/// 도는 서버를 다시 보는 간격.
+const SERVERS_EVERY: Duration = Duration::from_secs(1);
 /// 하위 에이전트의 진행을 들여 쓰는 칸.
 const NESTED: usize = 4;
 
@@ -66,6 +71,10 @@ pub(crate) enum Msg {
     ToolStart(String, usize),
     ToolEnd(String),
     Used(usize),
+    /// 할 일 한 줄 — 비었으면 줄을 두지 않는다.
+    Todo(String),
+    /// 묻지 않고 바꾼 것의 요약과 접어 둘 줄들.
+    Changed(String, Vec<String>),
     Ask(Ask, oneshot::Sender<Answer>),
 }
 
@@ -118,6 +127,12 @@ impl Feed {
                 self.send(Msg::ToolStart(line, indent));
             }
             Event::ToolEnd(c, r) => self.send(Msg::ToolEnd(tool_line(c, r))),
+            Event::Todo(items) => self.send(Msg::Todo(todo_line(items))),
+            Event::Changed(c) => {
+                if let Some((summary, lines)) = change_confirm::folded(c) {
+                    self.send(Msg::Changed(summary, lines));
+                }
+            }
             e => {
                 if let Some(n) = note(e) {
                     self.send(Msg::Note(n, indent));
@@ -163,6 +178,8 @@ struct Ui {
     app: App,
     listing: Option<Listing>,
     drawn: Option<Instant>,
+    /// 도는 서버를 다시 볼 때.
+    servers_due: Instant,
 }
 
 /// 이미 읽는 중인 폴더 목록 — 없으면 끝나지 않는다.
@@ -249,6 +266,14 @@ impl Ui {
                     Act::None
                 }
                 () = timer => Act::None,
+                now = running(tools, self.servers_due) => {
+                    self.servers_due = Instant::now() + SERVERS_EVERY;
+                    if now == self.app.status.servers {
+                        continue;
+                    }
+                    self.app.status.servers = now;
+                    Act::None
+                }
             };
             dirty = true;
             match act {
@@ -271,12 +296,36 @@ impl Ui {
 
 fn status(desk: &Desk<'_>, s: &mut Session) -> Status {
     Status {
-        model: s.opts.model.clone(),
+        model: match &desk.link {
+            Link::Direct(p) => format!("{} ({})", s.opts.model, p.name),
+            Link::OpenMake(_) => s.opts.model.clone(),
+        },
         folder: desk.short_folder(),
         plan: s.opts.access == Access::ReadOnly,
         used: usage(&desk.client, &s.tools, &s.opts, &mut s.talk),
         limit: s.opts.context_tokens,
         session: s.id.clone().filter(|_| s.talk.is_saving()),
+        servers: String::new(),
+    }
+}
+
+/// 도는 서버의 이름과 주소.
+async fn running(tools: &Tools, at: Instant) -> String {
+    sleep_until(at.into()).await;
+    let all = tools.servers().await;
+    let up: Vec<String> = all
+        .iter()
+        .filter(|s| s.exited.is_none())
+        .map(|s| {
+            // `/open` 이 여는 것과 같은 주소.
+            let url = s.urls.iter().find(|u| u.loopback).or(s.urls.first());
+            let url = url.map_or("", |u| u.url.as_str());
+            visible::line(format!("{} {url}", s.name).trim_end())
+        })
+        .collect();
+    match up.is_empty() {
+        true => String::new(),
+        false => format!("서버: {}", up.join(" · ")),
     }
 }
 
@@ -327,10 +376,17 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
         app: App::new(),
         listing: None,
         drawn: None,
+        servers_due: Instant::now(),
     };
     for l in kept {
         ui.app.talk.say(&l, 0);
     }
+    ui.app.custom_commands = desk
+        .gathered
+        .commands
+        .iter()
+        .map(|c| (c.name.clone(), c.description.clone()))
+        .collect();
     show_past(&mut ui.app, s.talk.history());
     out::err(repl::WELCOME);
     if s.opts.access == Access::ReadOnly {
@@ -338,7 +394,12 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
     }
     let mut feed = Feed(wire);
     loop {
-        ui.app.status = status(desk, s);
+        let servers = std::mem::take(&mut ui.app.status.servers);
+        ui.app.status = Status {
+            servers,
+            ..status(desk, s)
+        };
+        ui.app.todo = todo_line(s.talk.todos());
         let line = match ui.pump(&s.tools, std::future::pending::<()>()).await? {
             Woke::Submit(l) => l,
             Woke::Quit => return Ok(()),
@@ -351,6 +412,7 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
         }
         ui.app.begin(&line, Instant::now());
         let tools = Arc::clone(&s.tools);
+        let before = s.question.load(Ordering::SeqCst);
         let done = ui
             .pump(&tools, repl::handle(desk, s, &line, &mut feed))
             .await?;
@@ -360,10 +422,16 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
             Woke::Done(Ok(true)) | Woke::Quit => return Ok(()),
             Woke::Done(Ok(false)) if what == Input::Help => ui.app.keys_help(),
             Woke::Done(Ok(false)) | Woke::Submit(_) => {}
-            Woke::Done(Err(Stop::Error(m))) => out::err(&format!("\x1b[31m오류: {m}\x1b[0m")),
+            Woke::Done(Err(Stop::Error(m))) => {
+                out::err(&format!("\x1b[31m오류: {m}\x1b[0m"));
+                repl::tell_left(s, before);
+            }
             // 이미 알렸다.
             Woke::Done(Err(Stop::Exit(_))) => {}
-            Woke::Stop => out::err(&format!("\x1b[33m{}\x1b[0m", repl::STOPPED)),
+            Woke::Stop => {
+                out::err(&format!("\x1b[33m{}\x1b[0m", repl::STOPPED));
+                repl::tell_left(s, before);
+            }
             Woke::Signal(code) => return Err(Stop::Exit(code)),
         }
     }

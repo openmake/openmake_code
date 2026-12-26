@@ -13,12 +13,15 @@ use serde_json::{Map, Value, json};
 
 use crate::agents::{Access, Asker};
 use crate::change::{ChangePolicy, Changes};
+use crate::extras::{ExtraTools, Extras};
 use crate::mcp::{McpPolicy, McpServers, McpTools};
 use crate::paths::{locate, locate_file, private_root};
 use crate::read::window;
+use crate::redact::Redactor;
 use crate::spec::{
     self, CODE_NAV, DELETE, DIAGNOSTICS, EDIT, EXEC, LIST, READ, TEST_DETECT, WRITE, text,
 };
+use crate::todo::TodoItem;
 
 /// 모델에 돌려주는 결과 하나의 상한(bytes). 명령 출력은 표준 출력·오류가 반씩 쓴다.
 pub(crate) const RESULT_MAX_BYTES: usize = 64 * 1024;
@@ -116,6 +119,8 @@ pub struct Tools {
     pub(crate) changes: Changes,
     pub(crate) asker: Asker,
     mcp: Option<McpTools>,
+    extras: Extras,
+    secrets: Redactor,
 }
 
 /// 앞부분만 남긴다.
@@ -234,15 +239,26 @@ fn tool_text(t: &ToolOutput, truncated: bool) -> String {
     }
 }
 
+/// 상한에서 잘린 글의 반쪽 줄을 뺀다 — 키의 앞부분만 남으면 가리지 못한다. 줄이 아주 길면 4KiB 만 뺀다.
+fn without_half_line(text: &str) -> &str {
+    let from = text.floor_char_boundary(text.len().saturating_sub(4 * 1024));
+    let end = text[from..].rfind('\n').map_or(from, |at| from + at + 1);
+    &text[..end]
+}
+
 /// 명령 결과 — 종료 코드가 0 이 아니면 실패다.
-fn exec_result(r: &BridgeResult) -> ToolResult {
+fn exec_result(r: &BridgeResult, clean: &dyn Fn(&str) -> String) -> ToolResult {
     let code = r.exit_code.unwrap_or(1);
     let mut text = format!("종료 코드: {code}");
     for (name, out) in [("stdout", &r.stdout), ("stderr", &r.stderr)] {
         if let Some(out) = out.as_deref().filter(|o| !o.is_empty()) {
+            let out = match r.truncated == Some(true) && name == "stdout" {
+                true => without_half_line(out),
+                false => out,
+            };
             text.push_str(&format!(
                 "\n--- {name} ---\n{}",
-                cut_middle(out, RESULT_MAX_BYTES / 2)
+                cut_middle(&clean(out), RESULT_MAX_BYTES / 2)
             ));
         }
     }
@@ -276,7 +292,14 @@ impl Tools {
             changes: Changes::new(changes),
             asker: Asker::default(),
             mcp: None,
+            extras: Extras::default(),
+            secrets: Redactor::default(),
         })
+    }
+
+    /// Linux 에서 셸 명령을 bwrap 으로 가두는가 — 도구를 만들 때 띄워 보고 안다.
+    pub fn uses_bwrap(&self) -> bool {
+        self.core.uses_bwrap()
     }
 
     /// 확인 창이 누가 묻는지 알 수 있게 — 확인을 만드는 쪽과 같은 것을 준다.
@@ -291,19 +314,82 @@ impl Tools {
         self
     }
 
-    /// 모델에 알리는 도구 정의(`task` 제외).
-    pub fn definitions(&self, access: Access) -> Vec<Value> {
+    /// 켜서 쓰는 도구(todo 등)를 낸다.
+    pub fn with_extras(mut self, on: ExtraTools) -> Tools {
+        // 먼저 건 `on_server` 를 잃지 않는다.
+        let mut extras = Extras::new(on);
+        extras.servers = self.extras.servers;
+        self.extras = extras;
+        self
+    }
+
+    /// 켜 둔 도구의 이름인가 — 끈 도구는 모르는 도구와 똑같이 거절된다.
+    pub(crate) fn has_extra(&self, name: &str) -> bool {
+        self.extras.has(name)
+    }
+
+    pub(crate) fn extra_prompt(&self, access: Access, main: bool) -> String {
+        self.extras.prompt(access, main)
+    }
+
+    /// 방금 끝난 호출이 목록을 바꿨으면 그 목록 — 한 번 꺼내면 비운다.
+    pub(crate) fn take_todos(&self) -> Option<Vec<TodoItem>> {
+        self.extras.take_todos()
+    }
+
+    /// 서버를 띄우고 끝낼 때마다 불린다 — 우리가 강제로 죽었을 때 남은 것을 알리려고 부르는 쪽이 적어 둔다.
+    pub fn on_server(self, hook: crate::server::ServerHook) -> Tools {
+        let _ = self.extras.servers.hook.set(hook);
+        self
+    }
+
+    /// `server` 도구로 띄운 것들의 지금 상태.
+    pub async fn servers(&self) -> Vec<crate::server::ServerStatus> {
+        self.extras.servers.status().await
+    }
+
+    pub async fn stop_server(&self, name: &str) -> Result<(), String> {
+        self.extras.servers.stop(name).await
+    }
+
+    /// 끝낼 때 — 모두 끝낸다.
+    pub async fn close_servers(&self) {
+        self.extras.servers.close().await;
+    }
+
+    pub fn with_skills(mut self, skills: Vec<crate::skill::Skill>) -> Tools {
+        self.extras.with_skills(skills);
+        self
+    }
+
+    pub fn skills(&self) -> &[crate::skill::Skill] {
+        self.extras.skills()
+    }
+
+    /// 모델에 알리는 도구 정의(`task` 제외) — 스킬 목록의 길이는 컨텍스트 크기를 따른다.
+    pub fn definitions(&self, access: Access, context_tokens: usize) -> Vec<Value> {
         let mut all = spec::definitions(access);
         if let (Access::Full, Some(m)) = (access, &self.mcp) {
             all.extend(m.servers.definitions());
         }
+        all.extend(self.extras.definitions(access, context_tokens));
         all
     }
 
     /// MCP 설정의 비밀을 가린다.
+    /// 자르기 전에 지울 것을 단다 — 자른 뒤에 지우면 자른 자리에 걸친 키의 일부가 남는다. 부르는 쪽은 결과를 한 번 더 지운다.
+    pub fn hiding(mut self, secrets: Redactor) -> Tools {
+        self.secrets = secrets;
+        self
+    }
+
+    fn clean(&self, text: &str) -> String {
+        self.hide(self.secrets.hide(text))
+    }
+
     pub(crate) fn hide(&self, text: String) -> String {
         match &self.mcp {
-            Some(m) => m.servers.hide(text),
+            Some(m) => m.servers.hide(&text),
             None => text,
         }
     }
@@ -313,6 +399,12 @@ impl Tools {
         let mcp = self.mcp.as_ref();
         let r = match mcp.filter(|m| access == Access::Full && m.has(name)) {
             Some(m) => m.call(name, arguments).await,
+            None if self.extras.has(name) => {
+                let clean = |t: &str| self.clean(t);
+                self.extras
+                    .call(&self.core, access, name, arguments, &clean)
+                    .await
+            }
             None => match spec::parse(access, name, arguments) {
                 Ok((name, args)) => self.dispatch(name, &args).await,
                 Err(e) => Err(Failed::new(Cause::BadCall, e)),
@@ -320,7 +412,7 @@ impl Tools {
         };
         let r = r.unwrap_or_else(|e| ToolResult::failed(e.cause, e.text));
         ToolResult {
-            text: cut(r.text),
+            text: cut(self.clean(&r.text)),
             ..r
         }
     }
@@ -366,7 +458,7 @@ impl Tools {
         };
         let r = self.send(&req).await.map_err(Failed::from_core)?;
         if name == EXEC {
-            return Ok(exec_result(&r));
+            return Ok(exec_result(&r, &|t| self.clean(t)));
         }
         let text = if let Some(mut lines) = r.entries {
             if let Some(ToolOutput::Skipped(n)) = r.tool.as_deref() {
@@ -383,6 +475,20 @@ impl Tools {
             window(&r.content.unwrap_or_default(), args)?
         };
         Ok(done(text))
+    }
+
+    /// 작업 폴더 안에 있는 보통 파일의 실제 경로 — 다른 도구와 같은 경로 검사를 지난다. 사용자가 여는 데 쓴다.
+    pub async fn real_file(&self, path: &str) -> Result<String, String> {
+        let at = path.to_owned();
+        self.on_disk(move |root| {
+            let spot = locate(root, Some(&at))?;
+            let real = std::path::Path::new(root).join(spot.real.unwrap_or(spot.rel));
+            match std::fs::metadata(&real) {
+                Ok(m) if m.is_file() => Ok(real.to_string_lossy().into_owned()),
+                _ => Err(format!("파일이 없습니다: {at}")),
+            }
+        })
+        .await
     }
 
     /// 폴더 하나의 이름(하위 폴더는 `/` 로 끝난다) — 모델이 아니라 사용자의 입력 자동완성에 쓴다. `list` 와 같은 길로 읽고, 도구가 거절할
@@ -479,6 +585,9 @@ mod tests {
     #[test]
     fn long_output_keeps_both_ends() {
         assert_eq!(cut_middle("짧다", 6), "짧다");
+        // 상한에서 잘린 글은 반쪽 줄을 뺀다. 줄이 없으면 끝을 조금 뺀다.
+        assert_eq!(super::without_half_line("a\n가\nomk_te"), "a\n가\n");
+        assert_eq!(super::without_half_line(&"가".repeat(2000)).len(), 1902);
         let s = cut_middle(&format!("처음{}끝", "가".repeat(100)), 20);
         assert!(s.starts_with("처음") && s.ends_with("끝"), "{s}");
         assert!(s.contains("가운데"), "{s}");

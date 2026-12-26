@@ -4,10 +4,11 @@
 //! 답은 표준 출력, 고른 모델과 도구 진행은 표준 오류로 낸다. 모델이 준 글은 모두 보이는 꼴(`visible`)로 찍는다. 코어는 서버에 연결할 때와
 //! 같은 값(`omk-bridge-host` 의 `Host`)으로 만들고 브라우저만 뺀다.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use omk_agent::{
@@ -21,23 +22,28 @@ use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
 use omk_bridge_host::host::{Host, env_snapshot};
 use omk_bridge_host::visible;
-use omk_mcp::{Isolation, LaunchContext, ServerKind};
+use omk_mcp::{Broken, Isolation, LaunchContext, Limits, ServerKind};
 
 use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
 use crate::config::{self, Config};
 use crate::context::{self, Context, Stop, fail};
+use crate::extensions::{self, Gathered};
 use crate::front::{self, Front};
 use crate::guidance::Advisor;
 use crate::link::{self, Link, NoLink};
 use crate::providers;
 use crate::run::interrupted;
 use crate::screen::{Progress, Screen};
+use crate::server_log::{self, ServerLog};
 use crate::sessions::{Store, linked, unix_now};
 use crate::setup;
 use crate::tty::{self, Tty};
+use crate::undo_store::{self, UndoStore};
 use crate::upload::{Rest, Uploader};
-use crate::{api, confirm, evidence, out, repl, text, tui, update_notice};
+use crate::{
+    api, confirm, evidence, open_url, out, private_file, repl, text, tui, unconfined, update_notice,
+};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -128,6 +134,12 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
             visible::line(&p.base_url)
         );
     }
+    if matches!(e, ApiError::Network) {
+        return format!(
+            "{e} — 모델 서버가 켜져 있는지 확인하세요: {}",
+            visible::line(&p.base_url)
+        );
+    }
     match e.status() {
         Some(401 | 403) => format!(
             "키가 받아들여지지 않았습니다 — providers.json 의 {} 을 확인하세요",
@@ -179,12 +191,21 @@ pub(crate) struct Desk<'a> {
     pub(crate) store: Store,
     /// 이을 세션이 마지막으로 붙은 곳 — 지금과 다르면 옮겨도 되는지 이미 물었다.
     last_link: Option<(String, String)>,
+    /// 지금 쓰는 도구 — 띄운 서버를 끝낼 때 찾는다.
+    live: Mutex<Option<Arc<Tools>>>,
+    servers: Arc<ServerLog>,
+    /// `/open` 이 복사한 것.
+    pub(crate) shelf: open_url::Shelf,
+    /// 도구가 결과를 자르기 전에 가릴 값.
+    secrets: Redactor,
     /// 설정이 켰을 때만.
     evidence: Option<Evidence>,
     /// 증거를 올리도록 설정했을 때만.
     upload: Option<Arc<Uploader>>,
     /// 서버의 지침을 받도록 설정했을 때만.
     advisor: Option<Arc<Advisor>>,
+    /// 사용자 확장 — 확인 창의 닫힘도 쥔다.
+    pub(crate) gathered: Arc<Gathered>,
 }
 
 /// 세션이 마지막으로 붙은 곳(`last`)과 지금(`now`)이 다르면 알리고 묻는다 — 지금까지의 대화가 그리로 나간다.
@@ -234,6 +255,28 @@ pub(crate) struct Session {
     /// 전체 화면은 턴이 도는 동안에도 파일 이름을 여기서 찾는다.
     pub(crate) tools: Arc<Tools>,
     pub(crate) opts: AgentOptions,
+    pub(crate) undo: Arc<Mutex<UndoStore>>,
+    /// 지금 질문의 번호 — 변경 기록의 닫힘이 읽는다.
+    pub(crate) question: Arc<AtomicUsize>,
+    /// 다음 질문 앞에 붙일 줄.
+    pub(crate) undone_note: Option<String>,
+    /// 셸 명령 안내를 이미 했는가.
+    pub(crate) undo_told: bool,
+    /// 같은 망에 열렸다고 이미 알린 서버의 pid.
+    exposed_told: BTreeSet<u32>,
+}
+
+impl Session {
+    pub(crate) fn store(&self) -> MutexGuard<'_, UndoStore> {
+        self.undo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_access(&mut self, access: Access) {
+        if std::mem::replace(&mut self.opts.access, access) != access {
+            // 도구 정의와 시스템 프롬프트가 달라졌다.
+            self.talk.forget_usage();
+        }
+    }
 }
 
 impl<'a> Desk<'a> {
@@ -259,11 +302,15 @@ impl<'a> Desk<'a> {
         if !settings.rsi.upload {
             evidence::forget_queues(&ctx.dir, settings.told);
         }
+        if !settings.mcp.broken().is_empty() && !settings_are_closed(ctx, &settings)? {
+            return Err(broken_servers(settings.mcp.broken()).into());
+        }
         let limits = RequestLimits {
             timeout: CALL_TIMEOUT,
             body_max_bytes: RESPONSE_MAX,
         };
         let env = |name: &str| std::env::var(name).ok();
+        let secrets = Redactor::new(secrets);
         let client = match &link {
             Link::OpenMake(cfg) => {
                 warn_short(&cfg.api_key);
@@ -286,7 +333,7 @@ impl<'a> Desk<'a> {
                     .map_err(|e| reason(&e))?
             }
         }
-        .redacting(Redactor::new(secrets));
+        .redacting(secrets.clone());
         let determined = args
             .model
             .as_deref()
@@ -352,7 +399,24 @@ impl<'a> Desk<'a> {
                 (None, None, None)
             }
         };
+        let mut gathered = extensions::gather(
+            &ctx.home,
+            &folder,
+            extra_tools(settings.tools, link.is_direct()).skill,
+        );
+        let mut agents = settings.subagents.clone();
+        let lost = extensions::add_agents(&mut agents, &gathered.agents);
+        gathered.notices.extend(
+            lost.iter()
+                .map(|n| format!("에이전트 {n}: 같은 이름이 이미 있어 파일의 것은 쓰지 않습니다")),
+        );
+        extensions::tell(&gathered.notices);
         Ok(Desk {
+            servers: Arc::new(ServerLog::new(store.dir().to_owned())),
+            shelf: open_url::Shelf::new(store.dir()),
+            secrets,
+            live: Mutex::default(),
+            gathered: Arc::new(gathered),
             store,
             last_link,
             link,
@@ -373,6 +437,11 @@ impl<'a> Desk<'a> {
     }
 
     /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
+    /// 스킬 도구가 켜져 있는가 — 꺼져 있으면 스킬을 찾지 않았다.
+    pub(crate) fn skills_on(&self) -> bool {
+        extra_tools(self.settings.tools, self.link.is_direct()).skill
+    }
+
     pub(crate) fn short_folder(&self) -> String {
         self.short(&self.folder)
     }
@@ -514,6 +583,7 @@ impl<'a> Desk<'a> {
     /// 모델 말고 나머지 — 하위 에이전트가 외부 모델을 쓰면 알린다.
     fn options(&self) -> AgentOptions {
         let mut subagents = self.settings.subagents.clone();
+        extensions::add_agents(&mut subagents, &self.gathered.agents);
         for a in &mut subagents {
             let Some(model) = &a.model else { continue };
             a.context_tokens = a.context_tokens.or_else(|| match &self.link {
@@ -576,9 +646,31 @@ impl<'a> Desk<'a> {
     /// 설정의 MCP 서버를 띄우고 알린다. 서버의 현재 폴더는 사용자 홈이다 — 받은 저장소에서 띄우면 그 안의 설정(`.npmrc` 등)이 서버의
     /// 명령을 바꿀 수 있다.
     async fn connect(&mut self) {
-        if self.settings.mcp.servers().is_empty() {
+        let mcp = &self.settings.mcp;
+        if mcp.servers().is_empty() && mcp.broken().is_empty() && mcp.notes().is_empty() {
             return;
         }
+        for note in mcp.notes() {
+            out::err(&format!("MCP {}", visible::line(note)));
+        }
+        for s in mcp.servers() {
+            for note in Limits::default().with(s.timeouts()).1 {
+                out::err(&visible::line(&format!("MCP {}: {note}", s.name())));
+            }
+        }
+        self.mcp = Arc::new(McpServers::unstarted(mcp));
+        if !mcp.servers().is_empty() {
+            self.start_servers().await;
+        }
+        for s in self.mcp.status() {
+            if s.state != McpState::Off {
+                out::err(&mcp_line(&s));
+            }
+        }
+        self.check_grants();
+    }
+
+    async fn start_servers(&mut self) {
         out::err("MCP 서버를 띄우는 중…");
         let launch = match LaunchContext::from_process(self.ctx.home.clone().into()) {
             Ok(l) => l.with_isolation(self.isolation().await),
@@ -593,11 +685,10 @@ impl<'a> Desk<'a> {
             }
         }
         self.mcp = Arc::new(McpServers::start(&self.settings.mcp, &launch).await);
-        for s in self.mcp.status() {
-            if s.state != McpState::Off {
-                out::err(&mcp_line(&s));
-            }
-        }
+    }
+
+    /// 설정이 허용한 도구 이름의 오타를 알린다.
+    fn check_grants(&self) {
         for (server, grant) in &self.settings.mcp_allow {
             let McpGrant::Tools(names) = grant else {
                 continue;
@@ -634,32 +725,36 @@ impl<'a> Desk<'a> {
     }
 
     fn host(&self) -> Result<Host, String> {
-        let ctx = self.ctx;
-        let id = ctx.identity()?;
-        Ok(Host::new(
-            ctx.home.clone(),
-            &ctx.dir,
-            id,
-            false,
-            env_snapshot(),
-        ))
+        host(self.ctx)
     }
 
     /// 도구 한 벌 — "모두 허용"의 상태는 여기 있어 새로 만들면 풀린다.
-    pub(crate) async fn tools(&self) -> Result<Arc<Tools>, Stop> {
+    pub(crate) async fn tools(
+        &self,
+        undo: Arc<Mutex<UndoStore>>,
+        question: Arc<AtomicUsize>,
+    ) -> Result<Arc<Tools>, Stop> {
+        // `/clear` — 옛 도구가 띄운 서버는 새 세션이 끝낼 수 없다.
+        self.close_servers().await;
         let host = self.host()?;
         let asker = Asker::default();
         // 일괄 승인은 exec 샌드박스가 켜졌을 때만(코어도 같은 값으로 거른다).
-        let bulk = host.sandbox_enabled.then_some("이 세션");
-        let (t, who) = (self.front.clone(), asker.clone());
+        let sandboxed = host.sandbox_enabled;
+        let bulk = sandboxed.then_some("이 세션");
+        let (t, who, gathered) = (
+            self.front.clone(),
+            asker.clone(),
+            Arc::clone(&self.gathered),
+        );
         let ask: ConfirmFn = Box::new(move |req| {
+            let note = extensions::skill_note(&req.command, &gathered.skills);
             let (front, who) = (t.clone(), who.subagent());
             Box::pin(async move {
                 if !tty::interactive() {
                     out::err("  표준 입력이 터미널이 아니라 물을 수 없어 명령을 거절합니다.");
                     return ConfirmAnswer::No;
                 }
-                front.exec(req, bulk, who.as_deref()).await
+                front.exec(req, bulk, who.as_deref(), note).await
             })
         });
         let core = host
@@ -690,9 +785,48 @@ impl<'a> Desk<'a> {
         };
         let fs_ms = fs_timeout_from_env(std::env::var("OMK_BRIDGE_FS_TIMEOUT_MS").ok().as_deref());
         let tools = Tools::new(core, fs_ms, changes).await?;
-        Ok(Arc::new(
-            tools.asked_by(asker).with_mcp(Arc::clone(&self.mcp), mcp),
-        ))
+        unconfined::tell_once(sandboxed || tools.uses_bwrap(), &self.link);
+        let tools = tools.log_changes(Box::new(move |r| {
+            undo.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .add(question.load(Ordering::SeqCst), r);
+        }));
+        let log = Arc::clone(&self.servers);
+        let tools = Arc::new(
+            tools
+                .on_server(Arc::new(move |e| log.see(e)))
+                .hiding(self.secrets.clone())
+                .asked_by(asker)
+                .with_mcp(Arc::clone(&self.mcp), mcp)
+                .with_extras(extra_tools(self.settings.tools, self.link.is_direct()))
+                .with_skills(self.gathered.skills.clone()),
+        );
+        *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&tools));
+        Ok(tools)
+    }
+
+    /// 띄운 서버를 모두 끝낸다.
+    async fn close_servers(&self) {
+        let live = self
+            .live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(tools) = live {
+            tools.close_servers().await;
+        }
+    }
+
+    /// 같은 망에 열린 서버를 서버마다 한 번 알린다.
+    async fn tell_exposed(tools: &Tools, told: &mut BTreeSet<u32>) {
+        for server in tools.servers().await {
+            if server.exposed && server.pid.is_some_and(|pid| told.insert(pid)) {
+                out::err(&format!(
+                    "주의: 서버 {} 는 같은 망의 다른 기기에서도 보일 수 있습니다.",
+                    visible::line(&server.name)
+                ));
+            }
+        }
     }
 
     /// 지침 파일을 읽어 시스템 프롬프트에 붙일 글로 만든다. 쓰지 못하는 것은 알리고 넘어간다.
@@ -758,7 +892,13 @@ impl<'a> Desk<'a> {
         if save || !self.args.plan {
             self.connect().await;
         }
-        let tools = self.tools().await?;
+        undo_store::sweep(self.store.dir());
+        open_url::sweep(self.store.dir());
+        for told in server_log::leftovers(self.store.dir()) {
+            out::err(&told);
+        }
+        let (undo, question) = self.undo_of(id.as_deref());
+        let tools = self.tools(Arc::clone(&undo), Arc::clone(&question)).await?;
         opts.instructions = self.guide(&tools).await;
         let fixed = overhead(&self.client, &tools, &opts);
         if fixed > opts.context_tokens / 2 {
@@ -769,9 +909,14 @@ impl<'a> Desk<'a> {
         }
         Ok(Session {
             id,
+            undone_note: talk.servers_gone().map(str::to_owned),
             talk,
             tools,
             opts,
+            undo,
+            question,
+            undo_told: false,
+            exposed_told: BTreeSet::new(),
         })
     }
 
@@ -784,6 +929,22 @@ impl<'a> Desk<'a> {
         }
         talk.set_link(&now.0, &now.1);
         Ok(())
+    }
+
+    /// 그 세션의 되돌리기 저장소와 질문 번호 — 저장하지 않는 대화면 메모리에만 둔다.
+    pub(crate) fn undo_of(&self, id: Option<&str>) -> (Arc<Mutex<UndoStore>>, Arc<AtomicUsize>) {
+        let mut store = match id {
+            Some(id) => UndoStore::open(self.store.dir(), id),
+            None => UndoStore::in_memory(),
+        };
+        if let Some(notice) = store.take_notice() {
+            out::err(&notice);
+        }
+        let question = store.last_question();
+        (
+            Arc::new(Mutex::new(store)),
+            Arc::new(AtomicUsize::new(question)),
+        )
     }
 
     /// 저장하는 빈 대화.
@@ -840,12 +1001,17 @@ impl<'a> Desk<'a> {
             Some(a) => Some(a.ready(s.opts.access.agent_id(), &s.opts.model).await),
             None => None,
         };
+        s.question.fetch_add(1, Ordering::SeqCst);
+        let sent = match s.undone_note.take() {
+            Some(note) => format!("{note}\n{question}"),
+            None => question.to_owned(),
+        };
         let done = run(
             &self.client,
             &s.tools,
             &s.opts,
             &mut s.talk,
-            question,
+            &sent,
             &mut |e| {
                 if let (Event::Guided(g), Some(a)) = (&e, &self.advisor) {
                     screen.close_line();
@@ -862,6 +1028,10 @@ impl<'a> Desk<'a> {
             a.end(&done);
         }
         screen.close_line();
+        if let Some(notice) = s.store().take_notice() {
+            out::err(&notice);
+        }
+        Self::tell_exposed(&s.tools, &mut s.exposed_told).await;
         let done = done.map_err(|e| self.stop(e, &s.opts.model))?;
         if done.cut_off {
             out::err("모델의 길이 상한에 걸려 답이 잘렸습니다.");
@@ -871,6 +1041,43 @@ impl<'a> Desk<'a> {
         }
         Ok(())
     }
+}
+
+fn host(ctx: &Context) -> Result<Host, String> {
+    let id = ctx.identity()?;
+    Ok(Host::new(
+        ctx.home.clone(),
+        &ctx.dir,
+        id,
+        false,
+        env_snapshot(),
+    ))
+}
+
+/// 허락한 명령도 MCP 서버도 설정 파일을 읽지 못하는가. 틀린 서버에 적힌 비밀은 가리지 못하므로, 틀린 서버가 있으면 이럴 때만 나머지로 시작한다.
+/// macOS 에서만 그렇다 — Linux 의 bwrap 은 셸 명령만 가두고 진단은 가두지 않는다. 이 PC 의 원격 서버는 가두지 않은 서버와 같다.
+/// 파일의 다른 이름(하드 링크)은 샌드박스가 막지 못한다.
+fn settings_are_closed(ctx: &Context, settings: &Settings) -> Result<bool, String> {
+    let mut on = settings.mcp.servers().iter().filter(|s| s.enabled());
+    Ok(cfg!(target_os = "macos")
+        && host(ctx)?.sandbox_enabled
+        && on.all(|s| match s.kind() {
+            ServerKind::Local(l) => l.sandboxed(),
+            ServerKind::Remote(r) => !r.on_this_pc(),
+            _ => false,
+        })
+        && private_file::one_name(&ctx.dir, agent_config::FILE))
+}
+
+fn broken_servers(broken: &[Broken]) -> String {
+    let mut out =
+        "MCP 서버의 설정이 틀려 시작하지 않습니다 — 허락한 명령이나 서버가 설정 파일을 읽을 수 있어, 틀린 서버에 적힌 비밀을 지키지 못합니다."
+            .to_owned();
+    for b in broken {
+        out.push_str("\n  ");
+        out.push_str(&visible::line(&format!("{}: {}", b.name, b.why)));
+    }
+    out + "\n그 서버를 고치거나 빼면 시작합니다(~/.openmake/agent.json)."
 }
 
 /// `Redactor` 가 가리지 않는 길이의 키를 쓰면 알린다.
@@ -995,7 +1202,7 @@ pub(crate) async fn agent(
             u.finish().await;
         }
     };
-    tokio::join!(desk.mcp.close(), sent);
+    tokio::join!(desk.mcp.close(), desk.close_servers(), sent);
     done
 }
 
@@ -1124,4 +1331,36 @@ pub(crate) fn sessions(ctx: &Context, dir: &str, what: &SessionsCommand) -> Resu
         }
     }
     Ok(0)
+}
+
+/// 적은 값 그대로. 적지 않은 것은 `direct`(직접 연결이면 true).
+fn extra_tools(s: crate::agent_config::ToolSwitches, direct: bool) -> omk_agent::ExtraTools {
+    omk_agent::ExtraTools {
+        skill: s.skill.unwrap_or(direct),
+        todo: s.todo.unwrap_or(direct),
+        server: s.server.unwrap_or(direct),
+    }
+}
+
+#[cfg(test)]
+mod extra_tools_tests {
+    use super::extra_tools;
+    use crate::agent_config::ToolSwitches;
+
+    #[test]
+    fn extra_tools_table() {
+        let none = ToolSwitches::default();
+        assert!(!extra_tools(none, false).todo);
+        assert!(extra_tools(none, true).todo);
+        let off = ToolSwitches {
+            todo: Some(false),
+            ..ToolSwitches::default()
+        };
+        assert!(!extra_tools(off, true).todo);
+        let on = ToolSwitches {
+            todo: Some(true),
+            ..ToolSwitches::default()
+        };
+        assert!(extra_tools(on, false).todo);
+    }
 }

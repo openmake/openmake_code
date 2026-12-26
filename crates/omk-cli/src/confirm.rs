@@ -14,8 +14,9 @@ use crate::tty::{self, Dialog, Terminal, Tty};
 pub(crate) const PREVIEW_CHARS: usize = 800;
 
 /// 확인 창 제목 — 코어가 알려 주는 종류로만 정한다(본문은 서버가 정할 수 있는 글이다).
-fn title(kind: ConfirmKind) -> &'static str {
+fn title(kind: ConfirmKind, long: bool) -> &'static str {
     match kind {
+        ConfirmKind::Exec if long => "에이전트가 계속 도는 서버를 띄우려 합니다",
         ConfirmKind::Exec => "에이전트가 셸 명령을 실행하려 합니다",
         ConfirmKind::Tool => "에이전트가 개발 도구를 실행하려 합니다",
         ConfirmKind::Upload => "에이전트가 이 PC 의 파일을 웹사이트에 올리려 합니다",
@@ -85,13 +86,20 @@ fn unconfined_notice(platform: Platform, opted_out: bool) -> String {
 }
 
 /// 무엇을 묻는지와 어느 폴더인지 — 한 줄. 가두지 못하면 그 아래 한 줄 더.
-fn head(req: &ConfirmRequest, subagent: Option<&str>) -> String {
+fn head(req: &ConfirmRequest, subagent: Option<&str>, note: Option<&str>) -> String {
     let mut out = format!(
         "\x1b[33m⚠ {}{}\x1b[0m (폴더: {})",
         from(subagent),
-        title(req.kind),
+        title(req.kind, req.long),
         visible::line(&req.base)
     );
+    if req.long {
+        out.push_str("\n  끝낼 때까지 돌며 포트를 엽니다. 네트워크는 막지 않습니다.");
+    }
+    // 스킬 줄은 알림이지 경계가 아니다.
+    if let Some(note) = note {
+        out.push_str(&format!("\n\x1b[33m{}\x1b[0m", visible::line(note)));
+    }
     if !req.confined {
         let opted_out = std::env::var("OMK_BRIDGE_SANDBOX").is_ok_and(|v| v == "0");
         out.push('\n');
@@ -104,32 +112,43 @@ fn head(req: &ConfirmRequest, subagent: Option<&str>) -> String {
 }
 
 /// 전체 화면의 확인 창에 보일 글 — 자르지 않은 전문이다.
-pub(crate) fn whole(req: &ConfirmRequest, subagent: Option<&str>) -> String {
+pub(crate) fn whole(req: &ConfirmRequest, subagent: Option<&str>, note: Option<&str>) -> String {
     let lines = req.command.split('\n').count();
     format!(
         "{}\n  {}",
-        head(req, subagent),
+        head(req, subagent, note),
         command(&req.command, lines, label(req.kind))
     )
 }
 
 /// 일괄 승인을 내놓아도 되는가 — [`choices`] 와 같은 판정이다.
 pub(crate) fn offers_all(req: &ConfirmRequest, bulk: Option<&str>) -> bool {
-    choices(req.task_id.as_deref(), false, bulk).1
+    choices(req.task_id.as_deref(), false, bulk.filter(|_| !req.long)).1
 }
 
 pub(crate) async fn ask(
     tty: &Tty,
-    req: ConfirmRequest,
+    mut req: ConfirmRequest,
     bulk: Option<&str>,
     subagent: Option<&str>,
+    note: Option<String>,
 ) -> ConfirmAnswer {
     if !tty::interactive() {
         return ConfirmAnswer::No;
     }
-    let mut dialog = tty.dialog().await;
-    let answer = ask_on(&mut dialog, &req, bulk, subagent).await;
-    hold(dialog, req.settled);
+    // 코어는 이 물음을 따로 띄운 태스크로 돌린다 — 질문을 끊어도 남아 입력의 차례를 쥐므로, 기다리던 쪽이 사라지면 스스로 거둔다.
+    let mut settled = std::mem::replace(&mut req.settled, oneshot::channel().1);
+    let asked = async {
+        let mut dialog = tty.dialog().await;
+        let answer = ask_on(&mut dialog, &req, bulk, subagent, note.as_deref()).await;
+        (dialog, answer)
+    };
+    let (dialog, answer) = tokio::select! {
+        biased;
+        _ = &mut settled => return ConfirmAnswer::No,
+        done = asked => done,
+    };
+    hold(dialog, settled);
     answer
 }
 
@@ -152,6 +171,7 @@ async fn ask_on(
     req: &ConfirmRequest,
     bulk: Option<&str>,
     subagent: Option<&str>,
+    note: Option<&str>,
 ) -> ConfirmAnswer {
     // 긴 명령은 앞부분만 보이되 잘렸음을 알리고, 전문을 본 뒤 정하게 한다 — 뒤쪽을 못 본 채 허용하지 않게.
     let len = len16(&req.command);
@@ -166,8 +186,8 @@ async fn ask_on(
     } else {
         command(&req.command, lines, label)
     };
-    term.say(&format!("\n{}\n  {shown}", head(req, subagent)));
-    let (line, allow_all) = choices(req.task_id.as_deref(), cut, bulk);
+    term.say(&format!("\n{}\n  {shown}", head(req, subagent, note)));
+    let (line, allow_all) = choices(req.task_id.as_deref(), cut, bulk.filter(|_| !req.long));
     loop {
         // 입력이 끝났으면 답할 사람이 없다 — 거부.
         let Some(a) = term.ask(&format!("  {line}: ")).await else {
@@ -190,7 +210,7 @@ mod tests {
 
     use tokio::sync::oneshot;
 
-    use super::{answer, ask_on, choices, command, hold, unconfined_notice, whole};
+    use super::{answer, ask_on, choices, command, hold, offers_all, unconfined_notice, whole};
     use crate::pending::testing::{FakeTerm, run};
     use crate::tty::Tty;
     use omk_bridge_core::pending_exec::Gone;
@@ -252,6 +272,40 @@ mod tests {
         }
     }
 
+    /// 계속 도는 서버는 다르게 묻고, "모두" 를 내놓지 않는다.
+    #[test]
+    fn a_long_command_is_told_apart_and_never_bulk() {
+        let long = ConfirmRequest {
+            long: true,
+            ..req("npm run dev", Some("t"))
+        };
+        let said = whole(&long, None, None);
+        assert!(said.contains("계속 도는 서버") && said.contains("네트워크는 막지 않습니다"));
+        assert!(!offers_all(&long, Some("이 세션")));
+        let short = req("npm run dev", Some("t"));
+        assert!(offers_all(&short, Some("이 세션")));
+        assert!(!whole(&short, None, None).contains("계속 도는"));
+        let mut t = FakeTerm::new(&["a"]);
+        let got = run(ask_on(&mut t, &long, Some("이 세션"), None, None));
+        assert!(matches!(got, ConfirmAnswer::No));
+        assert!(!t.asked[0].contains("a="), "{}", t.asked[0]);
+    }
+
+    #[test]
+    fn the_skill_line_shows_only_when_there_is_one() {
+        let r = req("sh ~/.agents/skills/a/x.sh", None);
+        let without = whole(&r, None, None);
+        let with = whole(&r, None, Some("스킬 a 의\u{1b}[2J 파일"));
+        assert!(!without.contains("스킬 a 의"));
+        assert!(
+            with.contains("스킬 a 의") && !with.contains("\u{1b}[2J"),
+            "{with:?}"
+        );
+        let mut t = FakeTerm::new(&["n"]);
+        run(ask_on(&mut t, &r, None, None, Some("스킬 a 의 파일")));
+        assert!(t.said[0].contains("스킬 a 의 파일"), "{}", t.said[0]);
+    }
+
     #[test]
     fn long_command_is_cut_and_v_shows_it_all() {
         let long = format!("echo {}", "가".repeat(900));
@@ -260,6 +314,7 @@ mod tests {
             &mut t,
             &req(&long, Some("t")),
             Some("이 작업"),
+            None,
             None,
         ));
         assert!(matches!(got, ConfirmAnswer::Yes));
@@ -294,7 +349,13 @@ mod tests {
     /// 확인 창에 찍힌 글.
     fn shown(command: &str, inputs: &[&str]) -> Vec<String> {
         let mut t = FakeTerm::new(inputs);
-        run(ask_on(&mut t, &req(command, None), Some("이 작업"), None));
+        run(ask_on(
+            &mut t,
+            &req(command, None),
+            Some("이 작업"),
+            None,
+            None,
+        ));
         t.said
     }
 
@@ -341,7 +402,7 @@ mod tests {
         let mut t = FakeTerm::new(&["n"]);
         let mut r = req("rm a", None);
         r.base = "/w)\n  ls\x1b[8m".into();
-        run(ask_on(&mut t, &r, None, None));
+        run(ask_on(&mut t, &r, None, None, None));
         assert!(
             t.said[0].ends_with("(폴더: /w)\\n  ls\\x1b[8m)\n  rm a"),
             "{}",
@@ -356,7 +417,7 @@ mod tests {
             let mut t = FakeTerm::new(&["a"]);
             let mut r = req(text, None);
             r.kind = kind;
-            let got = run(ask_on(&mut t, &r, Some("이 세션"), None));
+            let got = run(ask_on(&mut t, &r, Some("이 세션"), None, None));
             assert!(matches!(got, ConfirmAnswer::No), "a 는 내놓지 않았다");
             t.said.remove(0)
         };
@@ -372,7 +433,13 @@ mod tests {
     #[test]
     fn a_subagent_is_named_in_the_title() {
         let mut t = FakeTerm::new(&["n"]);
-        run(ask_on(&mut t, &req("ls", None), None, Some("general")));
+        run(ask_on(
+            &mut t,
+            &req("ls", None),
+            None,
+            Some("general"),
+            None,
+        ));
         assert!(
             t.said[0].contains("⚠ [하위 에이전트가 요청: general] 에이전트가 셸 명령을"),
             "{}",
@@ -386,8 +453,8 @@ mod tests {
         let mut t = FakeTerm::new(&["n"]);
         let mut r = req("cat notes", None);
         r.confined = false;
-        run(ask_on(&mut t, &r, None, None));
-        for said in [t.said.remove(0), format!("\n{}", whole(&r, None))] {
+        run(ask_on(&mut t, &r, None, None, None));
+        for said in [t.said.remove(0), format!("\n{}", whole(&r, None, None))] {
             let lines: Vec<&str> = said.split('\n').collect();
             assert!(lines[1].contains("셸 명령을 실행하려"), "{said}");
             assert!(
@@ -412,7 +479,13 @@ mod tests {
     #[test]
     fn end_of_input_refuses() {
         let mut t = FakeTerm::new(&[]);
-        let got = run(ask_on(&mut t, &req("ls", None), Some("이 작업"), None));
+        let got = run(ask_on(
+            &mut t,
+            &req("ls", None),
+            Some("이 작업"),
+            None,
+            None,
+        ));
         assert!(matches!(got, ConfirmAnswer::No));
         assert_eq!(
             t.said,

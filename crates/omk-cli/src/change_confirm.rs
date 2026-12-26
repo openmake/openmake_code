@@ -12,7 +12,7 @@ const PREVIEW_LINES: usize = 40;
 const PREVIEW_CHARS: usize = 4000;
 
 /// 화면의 한 줄 — 색, 앞의 표, 내용(원문).
-struct Row {
+pub(crate) struct Row {
     color: &'static str,
     mark: String,
     text: String,
@@ -29,7 +29,7 @@ impl Row {
     }
 }
 
-fn rows(what: &ChangeKind) -> Vec<Row> {
+pub(crate) fn rows(what: &ChangeKind) -> Vec<Row> {
     let row = |color, mark: &str, text: &str| Row {
         color,
         mark: mark.to_owned(),
@@ -53,13 +53,36 @@ fn rows(what: &ChangeKind) -> Vec<Row> {
     }
 }
 
+/// 접어 둘 비교의 줄 수.
+const FOLDED_LINES: usize = 400;
+
+/// 묻지 않고 바꾼 것을 도구 줄 아래에 접어 보일 글 — (요약, 펼친 줄). 지운 것은 보일 줄이 없다.
+pub(crate) fn folded(c: &Change) -> Option<(String, Vec<String>)> {
+    let all = rows(&c.what);
+    let count = |mark: &str| all.iter().filter(|r| r.mark == mark).count();
+    let (added, removed) = (count("+ "), count("- "));
+    if added + removed == 0 {
+        return None;
+    }
+    let mut lines: Vec<String> = all
+        .iter()
+        .take(FOLDED_LINES)
+        .map(|r| r.show(&r.text))
+        .collect();
+    if let Some(left) = all.len().checked_sub(FOLDED_LINES + 1) {
+        lines.push(format!("  \x1b[2m… {}줄 더 있음 (/diff)\x1b[0m", left + 1));
+    }
+    let summary = format!("\x1b[2m  +{added} -{removed} (Ctrl+O 로 펼치고 접기)\x1b[0m");
+    Some((summary, lines))
+}
+
 fn whole(rows: &[Row]) -> String {
     let lines: Vec<String> = rows.iter().map(|r| r.show(&r.text)).collect();
     lines.join("\n")
 }
 
 /// 앞부분과, 잘렸는지.
-fn preview(rows: &[Row]) -> (String, bool) {
+pub(crate) fn preview(rows: &[Row]) -> (String, bool) {
     let mut left = PREVIEW_CHARS;
     let mut lines = Vec::new();
     let mut cut = rows.len() > PREVIEW_LINES;

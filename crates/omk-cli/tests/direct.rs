@@ -8,6 +8,7 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use serde_json::json;
+
 use support::agent::{asks, listed, says, serve};
 use support::{Pc, Run};
 
@@ -67,6 +68,27 @@ fn quiet() -> (TcpListener, String) {
 fn assert_untouched(l: &TcpListener) {
     let e = l.accept().expect_err("붙으면 안 되는 서버에 붙었다");
     assert_eq!(e.kind(), ErrorKind::WouldBlock);
+}
+
+/// Windows 는 허락한 명령을 가두지 못한다 — 틀린 MCP 서버가 있으면 시작하지 않는다(unix 는 `agent_config.rs`).
+#[cfg(windows)]
+#[test]
+fn a_broken_mcp_server_stops_the_start() {
+    let (quiet, url) = quiet();
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &json!({"default": "l", "providers": {"l": {"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768}}}).to_string(),
+    );
+    write_private(
+        &pc.home.join(".openmake/agent.json"),
+        r#"{"mcp":{"servers":{"bad":{"type":"local","command":["x"],"env":{"A":"env-s3cret"}}}}}"#,
+    );
+    let r = pc.run(&["agent", "가"]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(r.err.contains("bad: 모르는 키 \"env\""), "{}", r.err);
+    assert!(!r.err.contains("s3cret"), "{}", r.err);
+    assert_untouched(&quiet);
 }
 
 #[test]
@@ -191,6 +213,24 @@ fn provider_openmake_uses_the_login() {
         "{seen:?}"
     );
     assert_untouched(&direct);
+}
+
+/// 모델 서버가 꺼져 있으면 어디로 붙으려 했는지와 볼 곳을 알린다.
+#[test]
+fn a_model_server_that_is_off_is_told_with_its_address() {
+    let pc = Pc::new();
+    providers(
+        &pc,
+        r#"{"default":"local","providers":{"local":{"base_url":"http://127.0.0.1:1/v1"}}}"#,
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    assert!(
+        r.err
+            .contains("모델 서버가 켜져 있는지 확인하세요: http://127.0.0.1:1/v1"),
+        "{}",
+        r.err
+    );
 }
 
 #[test]
@@ -681,4 +721,664 @@ fn the_first_run_sets_up_and_goes_on_to_talk() {
     let saved = std::fs::read_to_string(pc.home.join(".openmake/providers.json")).unwrap();
     let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(saved["default"], "local");
+}
+
+/// 켜서 쓰는 도구 — 직접 연결은 적지 않으면 켜져 있고, OpenMake 연결은 적어야 켜진다.
+#[test]
+fn extra_tools_follow_the_link_and_the_settings() {
+    let has = |body: &str| body.contains("\"name\":\"todo\"");
+    for (settings, on) in [
+        (None, true),
+        (Some(r#"{"tools":{"todo":false}}"#), false),
+        (Some(r#"{"tools":{"skill":false}}"#), true),
+    ] {
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+        let pc = Pc::new();
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"l","providers":{{"l":{{"base_url":"{url}/v1","context_tokens":32768}}}}}}"#
+            ),
+        );
+        if let Some(s) = settings {
+            write_private(&pc.home.join(".openmake/agent.json"), s);
+        }
+        let r = pc.run(&["agent", "질문", "--model", "m"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        assert_eq!(has(&server.join().unwrap()[1]), on, "{settings:?}");
+    }
+    // OpenMake 연결 — 적지 않으면 추가 도구의 정의도, 쓰는 법도 나가지 않는다(서버의 평가가 보는 요청이 그대로다).
+    for settings in [None, Some(r#"{"tools":{"todo":true}}"#)] {
+        let (url, server) = serve(vec![says("답")]);
+        let pc = Pc::logged_in(&url);
+        if let Some(s) = settings {
+            write_private(&pc.home.join(".openmake/agent.json"), s);
+        }
+        let r = pc.run(&["agent", "질문", "--model", "m"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        let body = &server.join().unwrap()[0];
+        assert_eq!(has(body), settings.is_some(), "{body}");
+        assert_eq!(body.contains("todo tool"), settings.is_some(), "{body}");
+        for name in ["skill", "server"] {
+            assert!(!body.contains(&format!("\"name\":\"{name}\"")), "{body}");
+        }
+    }
+
+    let pc = Pc::logged_in("http://127.0.0.1:1");
+    write_private(
+        &pc.home.join(".openmake/agent.json"),
+        r#"{"tools":{"todos":true}}"#,
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("todos"), "{}", r.err);
+}
+
+#[cfg(target_os = "macos")]
+fn local(pc: &Pc, url: &str) {
+    providers(
+        pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+}
+
+/// 한 질문의 두 변경 사이에 다른 손이 고친 파일은 되돌리지 않는다 — 고친 파일도, 새로 만들어 통째로 지울 파일도. 그 글이 있는 자리를
+/// 알린다. 하나도 못 되돌린 질문은 한 번 더 치면 지나간다.
+#[cfg(target_os = "macos")]
+#[test]
+fn undo_keeps_what_someone_else_wrote_in_the_middle_of_a_question() {
+    let write =
+        |path: &str, content: &str| asks("write", json!({"path": path, "content": content}));
+    let shell = "printf '사람 a\\n' >> a.txt; printf '사람 new\\n' >> new.txt";
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        write("first.txt", "하나\n"),
+        says("첫 답"),
+        asks("read", json!({"path": "a.txt"})),
+        write("a.txt", "둘\n"),
+        write("new.txt", "새 것\n"),
+        asks("exec", json!({"command": shell})),
+        write("a.txt", "둘\n사람 a\n셋\n"),
+        write("new.txt", "새 것\n사람 new\n더\n"),
+        says("둘째 답"),
+    ]);
+    let pc = Pc::new();
+    local(&pc, &url);
+    let at = |name: &str| Path::new(&pc.work_str()).join(name);
+    let read = |name: &str| std::fs::read_to_string(at(name)).unwrap();
+    std::fs::write(at("a.txt"), "하나\n").unwrap();
+    let mut t = pc.terminal(&["agent", "--no-tui", "--auto-edit"]);
+    t.answer("> ", "첫 질문");
+    t.until("첫 답");
+    t.answer("> ", "둘째 질문");
+    t.answer("n=거부: ", "y");
+    t.until("둘째 답");
+    t.answer("> ", "/undo");
+    t.until("a.txt — 사이에 다른 변경이 있어 건드리지 않았습니다");
+    t.until("사이에 바뀐 내용: ");
+    t.until("new.txt — 사이에 다른 변경이 있어 건드리지 않았습니다");
+    t.until("한 번 더 치세요");
+    assert_eq!(read("a.txt"), "둘\n사람 a\n셋\n");
+    assert_eq!(read("new.txt"), "새 것\n사람 new\n더\n");
+    assert!(at("first.txt").exists());
+    t.answer("> ", "/undo");
+    t.until("first.txt — 새로 만든 파일이라 지웠습니다");
+    assert!(!at("first.txt").exists());
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    server.join().unwrap();
+    // 알려 준 자리에 그 글이 있다.
+    let blobs = listing(&pc.home.join(".openmake/sessions"));
+    assert!(blobs.iter().any(|p| {
+        p.contains("/blobs/")
+            && std::fs::read_to_string(pc.home.join(".openmake/sessions").join(p)).unwrap()
+                == "둘\n사람 a\n"
+    }));
+}
+
+/// 글이 아닌 파일만 지운 질문 뒤의 `/undo` 는 그 앞 질문을 되돌리지 않는다. 지운 `0600` 파일은 `0600` 으로 돌아온다.
+#[cfg(target_os = "macos")]
+#[test]
+fn undo_stops_at_what_it_cannot_bring_back_and_keeps_files_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("delete", json!({"path": "mine.txt"})),
+        says("첫 답"),
+        asks("delete", json!({"path": "img.png"})),
+        says("둘째 답"),
+    ]);
+    let pc = Pc::new();
+    local(&pc, &url);
+    let at = |name: &str| Path::new(&pc.work_str()).join(name);
+    write_private(&at("mine.txt"), "나만\n");
+    std::fs::write(at("img.png"), b"\x89PNG\0\xff").unwrap();
+    let mut t = pc.terminal(&["agent", "--no-tui", "--auto-edit"]);
+    t.answer("> ", "첫 질문");
+    t.until("첫 답");
+    t.answer("> ", "둘째 질문");
+    t.until("/undo 로 되돌릴 수 없습니다: img.png");
+    t.answer("> ", "/undo");
+    t.until("img.png — 되돌릴 자료가 없어 건드리지 않았습니다");
+    t.until("한 번 더 치세요");
+    assert!(!at("mine.txt").exists());
+    t.answer("> ", "/undo");
+    t.until("되돌렸습니다: mine.txt");
+    t.answer("> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+    server.join().unwrap();
+    let mode = std::fs::metadata(at("mine.txt"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// 할 일의 글에 든 키는 세션 파일에도 남지 않는다. 길어서 잘리는 자리에 걸친 키도 같다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_key_in_a_todo_is_not_kept() {
+    const STORED: &str = "todo-test-SYNTH-0123456789";
+    let long = format!("{}{STORED}", "가".repeat(190));
+    let items = format!("[~] 키 {STORED} 를 쓴다\n[ ] {long}");
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("todo", json!({"items": items})),
+        says("끝"),
+        listed(&[("m", "local")]),
+        says("마지막 답"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768,"api_key":"{STORED}"}}}}}}"#
+        ),
+    );
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.answer("> ", "질문");
+    t.until("끝");
+    t.answer("> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+    let sessions = pc.home.join(".openmake/sessions");
+    let kept: Vec<String> = listing(&sessions)
+        .into_iter()
+        .filter(|p| p.ends_with(".jsonl"))
+        .map(|p| std::fs::read_to_string(sessions.join(p)).unwrap())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let todo = kept[0].lines().find(|l| l.contains(r#""type":"todo""#));
+    let todo = todo.expect("할 일이 남지 않았다");
+    assert!(
+        todo.contains("[REDACTED]") && !todo.contains("todo-test"),
+        "{todo}"
+    );
+    // 잘린 글이 든 목록도 다시 열린다.
+    let mut t = pc.terminal(&["agent", "--no-tui", "--continue"]);
+    t.answer("> ", "/todo");
+    t.until("[REDACTED]");
+    t.answer("> ", "이어서");
+    t.until("마지막 답");
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0));
+    assert!(
+        !r.out.contains("깨진") && !r.out.contains("todo-test"),
+        "{}",
+        r.out
+    );
+    server.join().unwrap();
+}
+
+/// 한 질문에서 바뀐 파일을 되돌리고 다시 한다. 다음 질문에는 그 사실이 실린다. `/clear` 뒤에는 되돌릴 것이 없다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_question_is_undone_and_redone_as_a_whole() {
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("read", serde_json::json!({"path": "a.txt"})),
+        asks(
+            "write",
+            serde_json::json!({"path": "a.txt", "content": "둘\n"}),
+        ),
+        asks(
+            "write",
+            serde_json::json!({"path": "new.txt", "content": "새 것\n"}),
+        ),
+        says("고쳤습니다"),
+        says("알겠습니다"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let old = Path::new(&pc.work_str()).join("a.txt");
+    let new = Path::new(&pc.work_str()).join("new.txt");
+    std::fs::write(&old, "하나\n").unwrap();
+    let mut t = pc.terminal(&["agent", "--no-tui", "--auto-edit"]);
+    t.answer("> ", "고쳐 줘");
+    t.until("고쳤습니다");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "둘\n");
+    t.answer("> ", "/undo");
+    t.until("new.txt");
+    t.answer("> ", "/provider");
+    t.until("바꾸려면 끝내고");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "하나\n");
+    assert!(!new.exists());
+    t.answer("> ", "/redo");
+    t.until("new.txt");
+    t.answer("> ", "/provider");
+    t.until("바꾸려면 끝내고");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "둘\n");
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "새 것\n");
+    // 남이 고친 파일은 건드리지 않는다.
+    std::fs::write(&old, "사람이 고침\n").unwrap();
+    t.answer("> ", "/undo");
+    t.until("그 뒤에 바뀌어 건드리지 않았습니다");
+    t.answer("> ", "그다음");
+    t.until("알겠습니다");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "사람이 고침\n");
+    assert!(!new.exists());
+    t.answer("> ", "/clear");
+    t.answer("> ", "/redo");
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(!new.exists(), "새 세션이 옛 세션의 것을 다시 했다");
+    let last = server.join().unwrap().pop().unwrap();
+    assert!(
+        last.contains("[The user undid the file changes of the previous request: new.txt]"),
+        "{last}"
+    );
+}
+
+/// 띄운 서버는 끝낼 때 함께 끝나고, 기록도 남지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn servers_end_with_the_conversation() {
+    let command = "echo 'Local: http://127.0.0.1:43210/'; exec sleep 297";
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks(
+            "server",
+            serde_json::json!({"action": "start", "name": "web", "command": command}),
+        ),
+        says("띄웠습니다"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let records = || {
+        listing(&pc.home.join(".openmake/sessions"))
+            .into_iter()
+            .filter(|f| f.contains("servers-"))
+            .count()
+    };
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.answer("> ", "띄워 줘");
+    t.until("계속 도는 서버");
+    t.answer("n=거부: ", "y");
+    t.until("띄웠습니다");
+    assert_eq!(records(), 1);
+    t.answer("> ", "/servers");
+    t.until("도는 중 pid ");
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    let pid = r.out.split("도는 중 pid ").nth(1).unwrap();
+    assert!(
+        pid.lines()
+            .next()
+            .unwrap()
+            .contains("  http://127.0.0.1:43210/"),
+        "{pid}"
+    );
+    let pid: String = pid.chars().take_while(char::is_ascii_digit).collect();
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid])
+        .output()
+        .unwrap();
+    assert!(!alive.status.success(), "{pid}");
+    assert_eq!(records(), 0);
+    let asked = server.join().unwrap();
+    assert!(asked[2].contains("http://127.0.0.1:43210"), "{}", asked[2]);
+}
+
+/// 전체 화면을 연 채 터미널 창이 닫혀도 끝난다 — 띄운 서버도 함께.
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_the_window_ends_the_program_and_its_servers() {
+    let (url, _server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks(
+            "server",
+            serde_json::json!({"action": "start", "name": "web", "command": "echo $$ > server-pid; exec sleep 296"}),
+        ),
+        says("STARTED"),
+    ]);
+    let pc = direct_pc(&url);
+    let mut t = pc.full_terminal(&["agent"]);
+    t.shown("\x1b[c");
+    t.keys("\x1b[?62c");
+    t.shown("build");
+    t.keys("go\r");
+    t.shown("y=");
+    t.keys("y");
+    t.shown("STARTED");
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap().trim().to_owned();
+    let pids = [read(pc.home.join("pid")), read(pc.work.join("server-pid"))];
+    let alive = |pid: &String| {
+        let mut c = std::process::Command::new("/bin/kill");
+        c.args(["-0", pid]).output().unwrap().status.success()
+    };
+    assert!(pids.iter().all(alive), "{pids:?}");
+    // 의사 터미널의 주인을 죽이면 창을 닫은 것과 같다.
+    t.kill();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while pids.iter().any(alive) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let left: Vec<&String> = pids.iter().filter(|p| alive(p)).collect();
+    for pid in &left {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-9", pid])
+            .status();
+    }
+    assert!(
+        left.is_empty(),
+        "남았다: {left:?} (프로그램, 서버 {pids:?})"
+    );
+}
+
+/// 다시 연 대화의 모델은 전에 띄운 서버가 끝난 것을 안다. 한 번만 알리고, 띄운 적이 없으면 알리지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_reopened_talk_knows_its_servers_are_gone() {
+    const GONE: &str = "Servers started earlier are no longer running";
+    let list = || listed(&[("m", "local")]);
+    let start = serde_json::json!({"action": "start", "name": "web", "command": "exec sleep 295"});
+    for up in [true, false] {
+        let (url, server) = serve(vec![
+            list(),
+            asks("server", start.clone()),
+            says("첫 답"),
+            list(),
+            says("둘째 답"),
+            list(),
+            says("셋째 답"),
+        ]);
+        let pc = direct_pc(&url);
+        let mut t = pc.terminal(&["agent", "--no-tui"]);
+        t.answer("> ", "띄워 줘");
+        t.answer("n=거부: ", if up { "y" } else { "n" });
+        t.until("첫 답");
+        t.answer("> ", "/exit");
+        assert_eq!(t.end().code, Some(0));
+        for q in ["둘째", "셋째"] {
+            let r = pc.run(&["agent", "--continue", q]);
+            assert_eq!(r.code, Some(0), "{}", r.err);
+        }
+        let seen = server.join().unwrap();
+        let told = |i: usize| seen[i].matches(GONE).count();
+        let once = usize::from(up);
+        assert_eq!((told(2), told(4), told(6)), (0, once, once), "{up}");
+    }
+}
+
+/// 끊기거나 오류로 끝난 질문이 바꾼 파일이 있으면 되돌리는 법을 알린다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_question_that_did_not_finish_says_what_it_changed() {
+    const LEFT: &str = "파일 1개가 바뀌었습니다 — /undo 로 되돌립니다.";
+    let write = |path: &str| {
+        asks(
+            "write",
+            serde_json::json!({"path": path, "content": "새 글"}),
+        )
+    };
+    let wait = || asks("exec", serde_json::json!({"command": "true"}));
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        write("a.txt"),
+        wait(),
+        wait(),
+        write("b.txt"),
+        (400, "application/json", "{}".to_owned()),
+    ]);
+    let pc = direct_pc(&url);
+    let mut t = pc.terminal(&["agent", "--no-tui", "--auto-edit"]);
+    t.answer("> ", "하나");
+    t.shown("n=거부: ");
+    t.keys("\x03");
+    t.until("멈췄습니다");
+    t.until(LEFT);
+    // 바꾼 것이 없으면 말하지 않는다.
+    t.answer("> ", "둘");
+    t.shown("n=거부: ");
+    t.keys("\x03");
+    t.answer("> ", "/undo");
+    t.answer("> ", "셋");
+    t.until("오류: ");
+    t.until(LEFT);
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.out.matches("/undo 로 되돌립니다").count(), 2, "{}", r.out);
+    assert!(!pc.work.join("a.txt").exists() && pc.work.join("b.txt").exists());
+    server.join().unwrap();
+}
+
+/// 직접 연결 하나를 기본으로 둔 PC — 모델은 `m`.
+fn direct_pc(url: &str) -> Pc {
+    let pc = Pc::new();
+    let link =
+        serde_json::json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768});
+    let all = serde_json::json!({"default": "l", "providers": {"l": link}});
+    providers(&pc, &all.to_string());
+    pc
+}
+
+fn put(pc: &Pc, path: &str, text: &str) {
+    let file = pc.home.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+const SKILL: &str = "---\ndescription: 검토할 때 읽는다\n---\n꼼꼼히 볼 것\n";
+
+#[test]
+fn a_skill_is_offered_and_read() {
+    let list = || listed(&[("m", "local")]);
+    let (url, server) = serve(vec![
+        list(),
+        asks("skill", serde_json::json!({"id": "review"})),
+        says("봤습니다"),
+    ]);
+    let pc = direct_pc(&url);
+    put(&pc, ".agents/skills/review/SKILL.md", SKILL);
+    let r = pc.run(&["agent", "검토해 줘"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (Some(0), "봤습니다\n"),
+        "{}",
+        r.err
+    );
+    let seen = server.join().unwrap();
+    assert!(
+        seen[1].contains("- review: 검토할 때 읽는다"),
+        "{}",
+        seen[1]
+    );
+    assert!(!seen[1].contains("꼼꼼히 볼 것"));
+    assert!(seen[2].contains("꼼꼼히 볼 것"), "{}", seen[2]);
+
+    // 스킬이 없거나, 도구를 껐거나, 홈이 작업 폴더 안이면 정의가 없다.
+    let offered = |body: &str| body.contains("\"name\":\"skill\"");
+    for (skill, off, inside) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let (url, server) = serve(vec![list(), says("답")]);
+        let pc = direct_pc(&url);
+        if skill {
+            put(&pc, ".agents/skills/review/SKILL.md", SKILL);
+        }
+        if off {
+            write_private(
+                &pc.home.join(".openmake/agent.json"),
+                r#"{"tools":{"skill":false}}"#,
+            );
+        }
+        let home = pc.home.to_string_lossy().into_owned();
+        let mut args = vec!["agent", "질문"];
+        if inside {
+            args.extend(["--dir", &home]);
+        }
+        let r = pc.run(&args);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        assert_eq!(r.err.contains("사용자 확장"), inside, "{}", r.err);
+        assert!(
+            !offered(&server.join().unwrap()[1]),
+            "{skill} {off} {inside}"
+        );
+    }
+}
+
+/// 스킬의 파일을 실행하는 명령이면 확인 창이 그렇다고 말한다.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_dialog_says_a_command_runs_a_file_of_a_skill() {
+    let command = "sh ~/.agents/skills/review/a.sh";
+    let call = asks("exec", serde_json::json!({"command": command}));
+    let (url, server) = serve(vec![listed(&[("m", "local")]), call, says("끝")]);
+    let pc = direct_pc(&url);
+    put(&pc, ".agents/skills/review/SKILL.md", SKILL);
+    let mut t = pc.terminal(&["agent", "--no-tui", "돌려 줘"]);
+    t.until("스킬 review 의 파일을 실행합니다: ~/.agents/skills/review/a.sh");
+    t.answer("n=거부: ", "n");
+    assert_eq!(t.end().code, Some(0));
+    server.join().unwrap();
+}
+
+#[test]
+fn an_agent_file_joins_the_task_tool() {
+    let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+    let pc = direct_pc(&url);
+    put(
+        &pc,
+        ".openmake/agents/checker.md",
+        "---\ndescription: 따로 본다\n---\n꼼꼼히\n",
+    );
+    put(
+        &pc,
+        ".openmake/agents/explore.md",
+        "---\ndescription: 바꿔치기\n---\n글\n",
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(r.err.contains("에이전트 explore: 같은 이름"), "{}", r.err);
+    let body = server.join().unwrap().remove(1);
+    assert!(
+        body.contains("checker") && body.contains("따로 본다"),
+        "{body}"
+    );
+    assert!(!body.contains("바꿔치기"), "{body}");
+}
+
+/// 명령이 정한 범위는 그 질문에만 — 오류로 끝나도 돌아온다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_custom_command_changes_the_scope_for_one_question() {
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        says("하나"),
+        says("둘"),
+        (
+            400,
+            "application/json",
+            r#"{"error":{"message":"no"}}"#.to_owned(),
+        ),
+        says("셋"),
+    ]);
+    let pc = direct_pc(&url);
+    put(
+        &pc,
+        ".openmake/commands/look.md",
+        "---\ndescription: 읽기만\nagent: plan\n---\n$1 을 살펴봐\n",
+    );
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.answer("> ", "/look 대문");
+    t.until("하나");
+    t.answer("> ", "그냥 질문");
+    t.until("둘");
+    t.answer("> ", "/look 뒷문");
+    t.until("오류");
+    t.answer("> ", "끝 질문");
+    t.until("셋");
+    t.answer("> ", "/skills");
+    t.until("스킬이 없습니다");
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    let seen = server.join().unwrap();
+    let can_edit = |b: &str| b.contains("\"name\":\"edit\"");
+    assert!(seen[1].contains("대문 을 살펴봐") && !can_edit(&seen[1]));
+    assert!(can_edit(&seen[2]));
+    assert!(seen[3].contains("뒷문 을 살펴봐") && !can_edit(&seen[3]));
+    assert!(can_edit(&seen[4]));
+}
+
+/// `{env:…}` 로 쓴 MCP 설정에는 비밀이 없다 — 모델이 본 글을 그대로 써도 사용자의 파일이 같다.
+#[test]
+fn an_mcp_setting_does_not_spoil_what_is_read_and_written() {
+    const TEXT: &str = "services:\n  db:\n    image: postgres:16-alpine\n    user: admin:postgres\n// switch (x) { default: token= session= }\nMAX_TOKENS=200000\n<input type=\"password\" name=\"password\">\n";
+    let pc = Pc::new();
+    let mut servers = json!({
+        "pg": {"type": "local", "command": ["x"], "disabled": true, "environment": {
+            "A": "postgres://postgres:{env:HOME}@h/app", "B": "redis://default:{env:HOME}@h", "C": "mongodb://admin:{env:HOME}@h"}},
+        "dev": {"type": "local", "disabled": true, "command": ["npx", "-y", "pg", "postgresql://postgres:password@localhost:5432/mydb"]},
+        "web": {"type": "remote", "url": "https://example.com/mcp", "disabled": true, "headers": {
+            "Authorization": "Token token={env:HOME}", "Cookie": "session={env:HOME}"}},
+    });
+    // 틀린 서버가 있으면 macOS 에서만 시작한다.
+    if cfg!(target_os = "macos") {
+        servers["wrong"] = json!({"type": "local", "command": "npx", "args": ["-y", "--dsn=postgres://user:password@localhost"],
+            "env": {"MAX_TOKENS": "200000", "PASSWORD": "password"}});
+    }
+    write_private(
+        &pc.home.join(".openmake/agent.json"),
+        &json!({"mcp": {"servers": servers}}).to_string(),
+    );
+    let file = Path::new(&pc.work_str()).join("a.yml");
+    std::fs::write(&file, TEXT).unwrap();
+    let turn = |call| {
+        let (url, server) = serve(vec![listed(&[("m", "local")]), call, says("끝")]);
+        let link = json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768});
+        providers(
+            &pc,
+            &json!({"default": "l", "providers": {"l": link}}).to_string(),
+        );
+        let r = pc.run(&["agent", "질문", "--auto-edit"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        let last = server.join().unwrap().pop().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&last[last.find('{').unwrap()..]).unwrap();
+        let said = body["messages"].as_array().unwrap().last().unwrap();
+        said["content"].as_str().unwrap().to_owned()
+    };
+    let seen = turn(asks("read", json!({"path": "a.yml"})));
+    assert!(seen.contains("postgres"), "{seen}");
+    std::fs::remove_file(&file).unwrap();
+    turn(asks("write", json!({"path": "a.yml", "content": seen})));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), TEXT);
 }
