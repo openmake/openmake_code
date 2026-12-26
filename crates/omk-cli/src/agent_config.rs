@@ -154,6 +154,10 @@ fn grants(f: Fields, mcp: &McpConfig) -> Result<BTreeMap<String, McpGrant>, Stri
     for (server, v) in f.left {
         let at = format!("{}.{server}", f.at);
         if !mcp.servers().iter().any(|s| s.name() == server) {
+            // 틀린 서버의 이름이면 전체를 거절하지 않는다 — 그 서버는 뜨지 않으니 권한도 쓰지 않는다.
+            if mcp.broken().iter().any(|b| b.name == server) {
+                continue;
+            }
             return Err(format!("{at:?}: mcp.servers 에 없는 서버입니다"));
         }
         if let Value::Object(tools) = v {
