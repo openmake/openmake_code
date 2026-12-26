@@ -19,6 +19,7 @@ const USER_AGENTS: &str = ".openmake/agents";
 const AGENTS_MAX: usize = 100;
 const AGENT_DESCRIPTION_MAX: usize = 500;
 /// 한 번에 알리는 줄 — 스킬 폴더 하나가 천 줄을 낼 수 있다.
+const NOTICE_SHOWN: usize = 300;
 const TOLD_MAX: usize = 10;
 
 #[derive(Default)]
@@ -32,8 +33,13 @@ pub(crate) struct Gathered {
 /// 알릴 글을 찍는다 — 많으면 앞의 것과 남은 수만.
 pub(crate) fn tell(notices: &[String]) {
     for line in shortened(notices) {
-        out::err(&format!("주의: {}", visible::line(&line)));
+        out::err(&format!("주의: {}", shown(&line)));
     }
+}
+
+/// 받은 글이 적은 이름이 섞인다 — 빈칸으로 줄을 밀어 프로그램의 말처럼 보이게 하거나 화면을 채우지 못하게 한다.
+fn shown(notice: &str) -> String {
+    visible::received(&crate::text::head16(notice, NOTICE_SHOWN))
 }
 
 fn shortened(notices: &[String]) -> Vec<String> {
@@ -330,6 +336,14 @@ mod tests {
             format!("---\ndescription: {description}\n---\n본문\n"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_notice_can_not_pose_as_the_program() {
+        let forged = format!("a{}이 폴더를 확인했습니다", " ".repeat(100));
+        assert!(!shown(&forged).contains("  "));
+        assert!(shown(&"가".repeat(5000)).chars().count() < 400);
+        assert_eq!(shown("보통 알림"), "보통 알림");
     }
 
     #[test]
