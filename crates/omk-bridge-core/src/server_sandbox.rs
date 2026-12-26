@@ -348,7 +348,14 @@ mod tests {
             let c = l.sandbox().confine("a", &[], "/", received).unwrap();
             let mut cmd = std::process::Command::new(c.bin);
             cmd.args(c.args).args(["/bin/sh", "-c", script]);
-            cmd.output().unwrap().status.success()
+            // 다른 시험의 자식이 이 파이프를 물려받지 않게 띄울 때만 잠근다.
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let held = crate::proc::spawn_lock();
+            let child = cmd.spawn();
+            drop(held);
+            let done = child.unwrap().wait_with_output();
+            done.unwrap().status.success()
         };
         let connect = format!("/usr/bin/nc -w 1 -U {sock}");
         let read = format!("cat {}", l.at("home/.netrc"));
