@@ -194,6 +194,24 @@ fn provider_openmake_uses_the_login() {
     assert_untouched(&direct);
 }
 
+/// 모델 서버가 꺼져 있으면 어디로 붙으려 했는지와 볼 곳을 알린다.
+#[test]
+fn a_model_server_that_is_off_is_told_with_its_address() {
+    let pc = Pc::new();
+    providers(
+        &pc,
+        r#"{"default":"local","providers":{"local":{"base_url":"http://127.0.0.1:1/v1"}}}"#,
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    assert!(
+        r.err
+            .contains("모델 서버가 켜져 있는지 확인하세요: http://127.0.0.1:1/v1"),
+        "{}",
+        r.err
+    );
+}
+
 #[test]
 fn unknown_and_broken_providers_are_told() {
     let pc = Pc::new();

@@ -132,6 +132,12 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
             visible::line(&p.base_url)
         );
     }
+    if matches!(e, ApiError::Network) {
+        return format!(
+            "{e} — 모델 서버가 켜져 있는지 확인하세요: {}",
+            visible::line(&p.base_url)
+        );
+    }
     match e.status() {
         Some(401 | 403) => format!(
             "키가 받아들여지지 않았습니다 — providers.json 의 {} 을 확인하세요",
