@@ -343,7 +343,7 @@ fn hide<'a>(text: &str, values: impl Iterator<Item = &'a str>) -> String {
         .fold(text.to_owned(), |t, v| t.replace(v, REDACTED))
 }
 
-fn valid_env(name: &str) -> bool {
+pub(crate) fn valid_env(name: &str) -> bool {
     let first = name.bytes().next();
     first.is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -397,6 +397,12 @@ impl RemoteServer {
             Some(Host::Ipv6(ip)) => here(ip.to_canonical()),
             None => true,
         }
+    }
+
+    /// 받은 서버의 허락 창에 보일 주소 — 한 호스트를 여럿이 쓰면 경로가 받을 사람을 정한다. 쿼리는 있다는 것만 보인다.
+    pub fn address(&self) -> String {
+        let query = self.url.query().map_or("", |_| "?…");
+        format!("{}{}{query}", self.origin(), self.url.path())
     }
 }
 

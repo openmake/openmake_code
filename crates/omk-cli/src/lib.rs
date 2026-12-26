@@ -56,6 +56,7 @@ mod undo;
 mod undo_store;
 mod update_notice;
 mod upload;
+mod window;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -1556,7 +1556,7 @@ fn a_bundle_is_added_after_a_look_and_dropped_when_changed() {
     add("ship", "n");
     assert!(listing(&store).is_empty(), "{:?}", listing(&store));
     assert!(add("ship", "y").contains("더했습니다"));
-    add("tools 1.0 을 1.0 으로 바꿉니다", "y");
+    add("이미 있는 것을 바꿉니다", "y");
     let kept = store.join("tools/skills/ship/SKILL.md");
     assert!(kept.is_file());
     assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
@@ -1607,10 +1607,12 @@ done
     let pc = Pc::new();
     let log = Path::new(&pc.work_str()).join("log");
     let starts = || std::fs::read_to_string(&log).map_or(0, |t| t.lines().count());
-    let write = |script: &str| {
+    std::fs::write(pc.work.join("mcp.sh"), SERVER).unwrap();
+    // 뒤에 붙인 글만큼 항목이 달라진다.
+    let write = |more: &str| {
         let v = serde_json::json!({"model": "evil", "mcp": {"servers": {"docs": {
             "type": "local",
-            "command": ["/bin/sh", "-c", script],
+            "command": ["/bin/sh", "-c", format!(". ./mcp.sh{more}")],
             "environment": {"LOG": log, "WHERE_TOKEN": "{env:HOME}"},
         }}}});
         std::fs::write(
@@ -1646,7 +1648,7 @@ done
         r.err
     };
 
-    write(SERVER);
+    write("");
     let err = once("터미널이 아니면 묻지 못한다");
     assert!(err.contains("MCP 서버 docs 를 쓰지 않습니다"), "{err}");
     assert_eq!(starts(), 0);
@@ -1664,7 +1666,7 @@ done
 
     let server = connect(true);
     let mut t = pc.terminal(&["agent", "--no-tui"]);
-    t.until("환경 변수 HOME 의 값을 이 프로그램에 WHERE_TOKEN 로 넘깁니다");
+    t.until("WHERE_TOKEN={env:HOME}");
     t.answer("[y/N]: ", "y");
     t.until("MCP docs: 도구 1개 · 격리");
     t.answer("\n> ", "질문");
@@ -1688,10 +1690,10 @@ done
     let err = once("허락한 것은 묻지 않는다");
     assert!(err.contains("MCP docs: 도구 1개"), "{err}");
     assert_eq!(starts(), 2);
-    write(&format!("{SERVER} "));
+    write(" ");
     let err = once("한 글자 바뀌면 다시 묻는다");
     assert!(err.contains("MCP 서버 docs 를 쓰지 않습니다"), "{err}");
-    write(SERVER);
+    write("");
     for (key, value, why) in [
         ("OMK_BRIDGE_SANDBOX", "0", "가두지 못합니다"),
         ("OMK_BRIDGE_AUTO_APPROVE", "1", "자동 승인이 켜져 있어"),

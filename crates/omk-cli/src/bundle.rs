@@ -10,11 +10,13 @@ use crate::commands::{one_line, read_text};
 use crate::context::{Context, Stop};
 use crate::trust::{self, BundleTrust};
 use crate::tty::{self, Tty};
+use crate::window::Window;
 use crate::{front, out, received};
 
 const FILES_MAX: usize = 2_000;
 const BYTES_MAX: u64 = 64 << 20;
 const DEPTH_MAX: usize = 16;
+const DESCRIPTION_SHOWN: usize = 200;
 /// 꾸러미에서 읽는 것 — 나머지는 복사하지 않고 알린다.
 const TOP: [&str; 5] = ["bundle.json", "skills", "commands", "agents", "mcp.json"];
 
@@ -124,6 +126,16 @@ impl Copy {
     }
 }
 
+/// 창에 보일 설명 — 길면 자른다.
+fn short(description: &str) -> String {
+    let mut chars = description.chars();
+    let mut out: String = chars.by_ref().take(DESCRIPTION_SHOWN).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
 fn new_folder(p: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -185,15 +197,16 @@ async fn offer(
     let digest = trust::tree_digest(incoming)?;
     let (found, notices) = received::bundle(incoming);
     crate::extensions::tell(&notices);
-    let mut shown = format!(
-        "꾸러미 {name} {} — {}\n{}",
-        visible::line(&now.version),
-        visible::line(&now.description),
-        received::described(&found)
-    );
+    let mut w = Window::new();
+    w.say(&format!(
+        "꾸러미 {name} 을 더합니다. 꾸러미가 적은 판과 설명"
+    ));
+    w.given(&now.version);
+    w.given(&short(&now.description));
+    received::describe(&mut w, &found, received::ASKS);
     if let servers @ 1.. = mcp_servers(incoming)? {
-        shown.push_str(&format!(
-            "\nMCP 서버 {servers}개는 대화를 시작할 때 서버마다 따로 묻습니다"
+        w.say(&format!(
+            "MCP 서버 {servers}개는 대화를 시작할 때 서버마다 따로 묻습니다"
         ));
     }
     let target = place.join(name);
@@ -201,13 +214,11 @@ async fn offer(
     let had_old = std::fs::symlink_metadata(&target).is_ok();
     if had_old {
         let old = read_manifest(&target).map_or_else(|_| "(판을 모름)".to_owned(), |m| m.version);
-        shown.push_str(&format!(
-            "\n{name} {} 을 {} 으로 바꿉니다",
-            visible::line(&old),
-            visible::line(&now.version)
-        ));
+        w.say("이미 있는 것을 바꿉니다. 지금 있는 판");
+        w.given(&old);
     }
-    if !front::early(tty, &format!("{shown}\n "), "추가").await {
+    let shown = w.text().ok_or(received::TOO_MANY)?;
+    if !front::early(tty, &shown, "추가").await {
         return Ok(false);
     }
     // 옛것을 옮긴 뒤 새것을 넣고, 실패하면 되돌린다.

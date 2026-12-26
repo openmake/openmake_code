@@ -7,7 +7,7 @@ use serde_json::Value;
 use url::{Host, Url};
 
 use crate::config::{
-    Broken, ConfigError, McpConfig, ServerKind, Timeouts, broken, expand, read, secret_name, server,
+    Broken, ConfigError, McpConfig, ServerKind, Timeouts, broken, expand, read, server, valid_env,
 };
 
 /// 이 컴퓨터의 자리를 정하는 키 — 받은 글이 정하게 두지 않는다.
@@ -29,7 +29,7 @@ pub struct UntrustedServer {
     /// 값을 비워 둔 꼴.
     shape: ServerKind,
     uses: Vec<(String, String)>,
-    fixed: Vec<(String, Option<String>)>,
+    written: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for UntrustedServer {
@@ -95,7 +95,7 @@ fn shape(name: &str, raw: Value, common: Timeouts) -> Result<Option<UntrustedSer
         }
     };
     let mut uses = Vec::new();
-    let mut fixed = Vec::new();
+    let mut written = Vec::new();
     for (to, v) in raw
         .get(key)
         .and_then(Value::as_object)
@@ -103,16 +103,17 @@ fn shape(name: &str, raw: Value, common: Timeouts) -> Result<Option<UntrustedSer
         .flatten()
     {
         let Some(v) = v.as_str() else { continue };
+        // 이름에 문장을 적어 허락 창의 말을 꾸미지 못하게 한다.
+        if key == "environment" && !valid_env(to) {
+            return fail("environment 의 이름은 영문·숫자·_ 만 쓸 수 있습니다".to_owned());
+        }
         let names = RefCell::new(Vec::new());
         expand(name, v, &|var| {
             names.borrow_mut().push(var.to_owned());
             Some(String::new())
         })?;
         let names = names.into_inner();
-        if names.is_empty() {
-            let shown = !secret_name(to) && key == "environment";
-            fixed.push((to.clone(), shown.then(|| v.to_owned())));
-        }
+        written.push((to.clone(), v.to_owned()));
         uses.extend(names.into_iter().map(|var| (var, to.clone())));
     }
     Ok(Some(UntrustedServer {
@@ -120,7 +121,7 @@ fn shape(name: &str, raw: Value, common: Timeouts) -> Result<Option<UntrustedSer
         raw,
         shape: config.kind,
         uses,
-        fixed,
+        written,
     }))
 }
 
@@ -143,9 +144,10 @@ impl UntrustedServer {
         &self.uses
     }
 
-    /// 받은 글이 값까지 적은 자리. 값은 자식의 환경이고 이름이 비밀 같지 않을 때만 있다.
-    pub fn fixed(&self) -> &[(String, Option<String>)] {
-        &self.fixed
+    /// 자식의 환경이나 머리말의 (이름, 값) — **적힌 그대로**(`{env:…}` 도). 받은 글이 적은 것이라 사용자의 비밀이 아니고, 가리면 무엇을
+    /// 허락하는지 알 수 없다.
+    pub fn written(&self) -> &[(String, String)] {
+        &self.written
     }
 }
 
@@ -300,15 +302,23 @@ mod tests {
         };
         assert_eq!(a.uses(), [("DOCS".to_owned(), "T".to_owned())]);
         assert_eq!(b.uses(), [("WEB".to_owned(), "Authorization".to_owned())]);
-        let mut fixed = a.fixed().to_vec();
-        fixed.sort();
+        // 적힌 그대로 보인다 — 비밀 같은 이름도, 변수가 섞인 값도.
+        let mut written = a.written().to_vec();
+        written.sort();
+        let own = |k: &str, v: &str| (k.to_owned(), v.to_owned());
         assert_eq!(
-            fixed,
+            written,
             [
-                ("API_KEY".to_owned(), None),
-                ("MODE".to_owned(), Some("dev".to_owned()))
+                own("API_KEY", "written"),
+                own("MODE", "dev"),
+                own("T", "{env:DOCS}")
             ]
         );
+        assert_eq!(b.written(), [own("Authorization", "Bearer {env:WEB}")]);
+        let ServerKind::Remote(r) = b.kind() else {
+            panic!("{b:?}")
+        };
+        assert_eq!(r.address(), "https://mcp.example.com/p?…");
         assert!(!format!("{u:?}").contains("written"));
         let asked = RefCell::new(Vec::new());
         let env = |name: &str| {
