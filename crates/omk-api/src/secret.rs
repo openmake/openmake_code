@@ -29,6 +29,14 @@ impl ApiKey {
         v
     }
 
+    /// `Authorization: Bearer <키>` 헤더 값 — sensitive 표시를 붙인다.
+    pub(crate) fn bearer_value(&self) -> HeaderValue {
+        let mut v = HeaderValue::from_str(&format!("Bearer {}", self.0))
+            .unwrap_or_else(|_| HeaderValue::from_static(""));
+        v.set_sensitive(true);
+        v
+    }
+
     /// 서버가 문구에 키를 되돌려 적었으면 가린다.
     pub(crate) fn redact(&self, text: &str) -> String {
         text.replace(&self.0, "[REDACTED]")
@@ -65,6 +73,14 @@ mod tests {
                 "오류에 값이 실리면 안 된다"
             );
         }
+    }
+
+    #[test]
+    fn bearer_value_is_sensitive() {
+        let v = ApiKey::new(SYNTH).unwrap().bearer_value();
+        assert!(v.is_sensitive());
+        assert_eq!(v.to_str().unwrap(), format!("Bearer {SYNTH}"));
+        assert!(!format!("{v:?}").contains("SYNTHETIC"));
     }
 
     #[test]

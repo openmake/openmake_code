@@ -8,7 +8,7 @@
 
 use http_body_util::BodyExt;
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_TYPE, HeaderName, HeaderValue};
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::Value;
 use tokio::time::Instant;
 use url::{Host, Url};
@@ -25,7 +25,9 @@ const RAW_HEADER: &str = "x-openmake-raw";
 /// 키를 담으므로 Debug 를 두지 않는다.
 pub struct OpenAiClient {
     base: Url,
-    key: ApiKey,
+    key: Option<ApiKey>,
+    /// 직접 연결(OpenAI 호환 서버)인가 — 아니면 OpenMake 방언이다.
+    direct: bool,
     transport: Transport,
 }
 
@@ -47,6 +49,17 @@ fn plain_http_allowed(u: &Url) -> bool {
     }
 }
 
+/// 주소를 읽고 평문 http 규칙을 건다 — 두 방언이 함께 쓴다.
+fn checked_base(url: &str, plain_remote: bool) -> Result<Url, ApiError> {
+    let base = parse_base(url)?;
+    if base.scheme() != "https" && !plain_remote && !plain_http_allowed(&base) {
+        return Err(ApiError::InvalidInput(
+            "평문 http 서버는 localhost·127.0.0.1·[::1] 만 쓸 수 있습니다 — https 주소를 쓰세요",
+        ));
+    }
+    Ok(base)
+}
+
 impl OpenAiClient {
     pub fn new(
         server_url: &str,
@@ -54,17 +67,66 @@ impl OpenAiClient {
         limits: RequestLimits,
         plain_remote: bool,
     ) -> Result<OpenAiClient, ApiError> {
-        let base = parse_base(server_url)?;
-        if base.scheme() != "https" && !plain_remote && !plain_http_allowed(&base) {
-            return Err(ApiError::InvalidInput(
-                "평문 http 서버는 localhost·127.0.0.1·[::1] 만 쓸 수 있습니다 — https 주소를 쓰세요",
-            ));
-        }
+        let base = checked_base(server_url, plain_remote)?;
+        Ok(OpenAiClient {
+            base,
+            key: Some(key),
+            direct: false,
+            transport: Transport::new(limits)?,
+        })
+    }
+
+    /// OpenAI 호환 서버에 직접 붙는다 — `<base>/models`·`<base>/chat/completions` 로 보내고,
+    /// 키가 있으면 `Authorization: Bearer` 만 싣는다. 평문 http 규칙은 [`OpenAiClient::new`] 와 같다.
+    pub fn direct(
+        base_url: &str,
+        key: Option<ApiKey>,
+        limits: RequestLimits,
+        plain_remote: bool,
+    ) -> Result<OpenAiClient, ApiError> {
+        let base = checked_base(base_url, plain_remote)?;
         Ok(OpenAiClient {
             base,
             key,
+            direct: true,
             transport: Transport::new(limits)?,
         })
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.direct
+    }
+
+    /// `scheme://호스트[:포트]` — 키를 보내기 전의 확인 글에 쓴다.
+    pub fn origin(&self) -> String {
+        self.base.origin().ascii_serialization()
+    }
+
+    /// `plain_http_allowed` 와 같은 판정.
+    pub fn is_loopback(&self) -> bool {
+        plain_http_allowed(&self.base)
+    }
+
+    /// 직접 연결이고 루프백일 때만 — 주소의 출처에 `path` 를 붙여 GET 한다. 주소의 경로와
+    /// 쿼리는 버린다. 조각은 `[A-Za-z0-9._-]` 만이고 `.`·`..` 는 거절한다. 키는 싣는다(그 서버의 키다).
+    pub async fn probe(&self, path: &[&str]) -> Result<OpenAiResponse, ApiError> {
+        let ok = |s: &str| {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        };
+        if !self.direct || !self.is_loopback() || path.is_empty() || !path.iter().all(|s| ok(s)) {
+            return Err(ApiError::InvalidInput("확인할 수 없는 주소입니다"));
+        }
+        let mut url = self.base.clone();
+        url.set_path("/");
+        url.path_segments_mut()
+            .map_err(|()| ApiError::InvalidInput("서버 주소가 올바르지 않습니다"))?
+            .pop_if_empty()
+            .extend(path);
+        self.send_url("GET", url, None).await
     }
 
     pub async fn models(&self) -> Result<OpenAiResponse, ApiError> {
@@ -85,11 +147,14 @@ impl OpenAiClient {
 
     /// 글에 든 API 키를 가린다 — 이 PC 의 명령 출력에 키가 섞여도 모델·화면으로 나가지 않게.
     pub fn redact(&self, text: &str) -> String {
-        self.key.redact(text)
+        match &self.key {
+            Some(key) => key.redact(text),
+            None => text.to_owned(),
+        }
     }
 
     fn server_error(&self, status: u16, retry_after: Option<u64>, body: &Value) -> ServerError {
-        let text = |k: &str| body["error"][k].as_str().map(|s| self.key.redact(s));
+        let text = |k: &str| body["error"][k].as_str().map(|s| self.redact(s));
         ServerError::new(status, text("code"), text("message")).because(&body["error"], retry_after)
     }
 
@@ -100,20 +165,38 @@ impl OpenAiClient {
         json_body: Option<Vec<u8>>,
     ) -> Result<OpenAiResponse, ApiError> {
         let mut url = self.base.clone();
-        url.path_segments_mut()
-            .map_err(|()| ApiError::InvalidInput("서버 주소가 올바르지 않습니다"))?
-            .pop_if_empty()
-            .extend(["api", "v1"])
-            .extend(path);
-        let mut headers = vec![(
-            HeaderName::from_static(API_KEY_HEADER),
-            self.key.header_value(),
-        )];
-        if json_body.is_some() {
-            headers.push((
-                HeaderName::from_static(RAW_HEADER),
-                HeaderValue::from_static("1"),
-            ));
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|()| ApiError::InvalidInput("서버 주소가 올바르지 않습니다"))?;
+            segments.pop_if_empty();
+            if !self.direct {
+                segments.extend(["api", "v1"]);
+            }
+            segments.extend(path);
+        }
+        self.send_url(method, url, json_body).await
+    }
+
+    async fn send_url(
+        &self,
+        method: &'static str,
+        url: Url,
+        json_body: Option<Vec<u8>>,
+    ) -> Result<OpenAiResponse, ApiError> {
+        let mut headers = Vec::new();
+        if self.direct {
+            if let Some(key) = &self.key {
+                headers.push((AUTHORIZATION, key.bearer_value()));
+            }
+        } else if let Some(key) = &self.key {
+            headers.push((HeaderName::from_static(API_KEY_HEADER), key.header_value()));
+            if json_body.is_some() {
+                headers.push((
+                    HeaderName::from_static(RAW_HEADER),
+                    HeaderValue::from_static("1"),
+                ));
+            }
         }
         let limits = self.transport.limits();
         let now = Instant::now();
