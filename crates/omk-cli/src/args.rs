@@ -35,10 +35,11 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
                                    나갑니다. OMK_INSECURE_HTTP=1 과 같음)";
 
 /// 실험 명령이라 도움말(`HELP`)에는 한 줄만 싣는다.
-pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
+pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--provider <이름>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
         openmake-code agent sessions [--delete <세션 id> | --delete-all] [--dir .]
         openmake-code agent rsi [--dir .]
-        (질문이 없으면 대화형 — 표준 입력이 터미널일 때만)";
+        (질문이 없으면 대화형 — 표준 입력이 터미널일 때만)
+  --provider <이름>   providers.json 의 제공자로 붙는다(openmake = 로그인한 서버)";
 const SHOW_USAGE: &str = "사용법: openmake-code show <taskId> [--steps] [--diff]";
 const SHARE_USAGE: &str = "사용법: openmake-code share <taskId> [--link] [--no-steps] [--no-diff] [--no-artifacts] [--preview] [--republish] [--open] [--off] [--yes]";
 const RESUME_USAGE: &str = "사용법: openmake-code resume <taskId> [--dir .] [--yes]";
@@ -166,9 +167,10 @@ fn mistyped(a: &str, known: &[&str]) -> bool {
 
 /// `--dir=w` 처럼 값을 `=` 로 붙인 낱말이면 그 옵션과 값의 자리. `options` 는 그 자리에서 쓸 수 있는 옵션이다([`Command::Unknown`]).
 pub(crate) fn joined(word: &str, options: &str) -> Option<(&'static str, &'static str)> {
-    const VALUED: [(&str, &str); 4] = [
+    const VALUED: [(&str, &str); 5] = [
         ("--dir", "<폴더>"),
         ("--model", "<id>"),
+        ("--provider", "<이름>"),
         ("--max-steps", "<수>"),
         ("--context-tokens", "<수>"),
     ];
@@ -196,6 +198,7 @@ const GOAL_OPTIONS: &[&str] = &["dir", "yes", "resume", "insecure-http"];
 const AGENT_OPTIONS: &[&str] = &[
     "dir",
     "model",
+    "provider",
     "plan",
     "no-tui",
     "auto-edit",
@@ -398,6 +401,10 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
             },
             "--model" => match it.next() {
                 Some(v) => opts.model = Some(v.clone()),
+                None => return Command::Usage(AGENT_USAGE),
+            },
+            "--provider" => match it.next() {
+                Some(v) => opts.provider = Some(v.clone()),
                 None => return Command::Usage(AGENT_USAGE),
             },
             "--plan" => opts.plan = true,
@@ -616,6 +623,35 @@ mod tests {
             p(&["agent 고치기"]),
             goal("agent 고치기", ".", false, false)
         );
+    }
+
+    #[test]
+    fn agent_takes_a_provider() {
+        for a in [
+            &["agent", "--provider", "x", "질문"][..],
+            &["agent", "질문", "--provider", "x"][..],
+        ] {
+            let Command::Agent { question, opts, .. } = p(a) else {
+                panic!("{a:?}");
+            };
+            assert_eq!(question.as_deref(), Some("질문"), "{a:?}");
+            assert_eq!(opts.provider.as_deref(), Some("x"), "{a:?}");
+        }
+        // `--model` 과 같이 `=` 꼴은 받지 않는다.
+        assert_eq!(
+            refused(&["agent", "가", "--provider=x"]),
+            ("--provider=x".to_owned(), "agent --help")
+        );
+        assert_eq!(
+            p(&["agent", "가", "--provider"]),
+            Command::Usage(AGENT_USAGE)
+        );
+        // `--` 뒤의 `--provider` 는 질문이다.
+        let Command::Agent { question, opts, .. } = p(&["agent", "--", "--provider", "x"]) else {
+            panic!("질문이어야 한다");
+        };
+        assert_eq!(question.as_deref(), Some("--provider x"));
+        assert_eq!(opts.provider, None);
     }
 
     #[test]

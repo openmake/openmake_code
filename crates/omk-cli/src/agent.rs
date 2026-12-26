@@ -73,6 +73,8 @@ pub(crate) enum SessionsCommand {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct AgentArgs {
     pub(crate) model: Option<String>,
+    #[allow(dead_code)] // P07b
+    pub(crate) provider: Option<String>,
     /// 파일 변경을 묻지 않는다. 셸 실행은 그대로 묻는다.
     pub(crate) auto_edit: Option<bool>,
     pub(crate) max_steps: Option<usize>,
