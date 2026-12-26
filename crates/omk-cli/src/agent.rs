@@ -1214,8 +1214,5 @@ mod extra_tools_tests {
             ..ToolSwitches::default()
         };
         assert!(extra_tools(on, false).todo);
-        // 고정 본문 시험의 상수는 적용자가 P12a 앞의 커밋에서 뽑아 채운다.
-        const PINNED_BODY_SHA256: &str = "적용자가 채운다";
-        assert_eq!(PINNED_BODY_SHA256, "적용자가 채운다");
     }
 }

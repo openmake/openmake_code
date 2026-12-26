@@ -52,6 +52,20 @@ fn added_entries_survive_a_reopen_and_share_blobs() {
     assert!(again.blob("../index.jsonl").is_err());
 }
 
+/// 너무 큰 파일은 앞이든 뒤든 담지 않고, 그 변경을 되돌릴 수 있다고 적지도 않는다.
+#[test]
+fn a_file_over_the_limit_is_not_kept() {
+    let t = tmp("large");
+    let mut store = UndoStore::open(&t.0, ID).unwrap();
+    let max = usize::try_from(FILE_MAX).unwrap();
+    let (fits, large) = ("a".repeat(max), "a".repeat(max + 1));
+    assert!(store.add(1, &record("a", Some(&large), None)).is_err());
+    assert!(store.add(1, &record("a", None, Some(&large))).is_err());
+    assert!(store.all().is_empty());
+    store.add(1, &record("a", None, Some(&fits))).unwrap();
+    assert_eq!(store.all().len(), 1);
+}
+
 #[test]
 fn undo_and_redo_follow_the_table() {
     let mut store = UndoStore::in_memory();

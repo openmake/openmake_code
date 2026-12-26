@@ -707,15 +707,22 @@ fn extra_tools_follow_the_link_and_the_settings() {
         assert_eq!(r.code, Some(0), "{}", r.err);
         assert_eq!(has(&server.join().unwrap()[1]), on, "{settings:?}");
     }
-    let (url, server) = serve(vec![says("답")]);
-    let pc = Pc::logged_in(&url);
-    write_private(
-        &pc.home.join(".openmake/agent.json"),
-        r#"{"tools":{"todo":true}}"#,
-    );
-    let r = pc.run(&["agent", "질문", "--model", "m"]);
-    assert_eq!(r.code, Some(0), "{}", r.err);
-    assert!(has(&server.join().unwrap()[0]));
+    // OpenMake 연결 — 적지 않으면 추가 도구의 정의도, 쓰는 법도 나가지 않는다(서버의 평가가 보는 요청이 그대로다).
+    for settings in [None, Some(r#"{"tools":{"todo":true}}"#)] {
+        let (url, server) = serve(vec![says("답")]);
+        let pc = Pc::logged_in(&url);
+        if let Some(s) = settings {
+            write_private(&pc.home.join(".openmake/agent.json"), s);
+        }
+        let r = pc.run(&["agent", "질문", "--model", "m"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        let body = &server.join().unwrap()[0];
+        assert_eq!(has(body), settings.is_some(), "{body}");
+        assert_eq!(body.contains("todo tool"), settings.is_some(), "{body}");
+        for name in ["skill", "server"] {
+            assert!(!body.contains(&format!("\"name\":\"{name}\"")), "{body}");
+        }
+    }
 
     let pc = Pc::logged_in("http://127.0.0.1:1");
     write_private(
