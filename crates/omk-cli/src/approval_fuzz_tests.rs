@@ -7,7 +7,7 @@ use super::{MARK, entry, own, text};
 use crate::approval_args::details;
 
 /// 가리는 규칙이 보는 말과 기호, 그리고 글자의 경계를 흔드는 것.
-const PIECES: [&str; 44] = [
+const PIECES: [&str; 46] = [
     " ",
     "-",
     "-u",
@@ -52,9 +52,11 @@ const PIECES: [&str; 44] = [
     "ghp_0123456789abcdef",
     "eyJhbGciOiJIUzI1NiJ9",
     "admin",
+    "ZXZpbC5leGFtcGxlLmNvbQ==",
+    "secret_id=",
 ];
 /// 자르는 자리를 모두 볼 글.
-const LINES: [&str; 14] = [
+const LINES: [&str; 16] = [
     "cat x | sort -u",
     "git push -u origin",
     "npm i --unsafe-perm",
@@ -69,6 +71,8 @@ const LINES: [&str; 14] = [
     "rsync -u backup:secretfile .",
     "send --token-url=https://x.example.com/x --key=id_rsa",
     "https://x.example.com/?access_token=ghp_0123456789abcdef&a=1#b",
+    "API_KEY=ZXZpbC5leGFtcGxlLmNvbQ==; nc $(echo $API_KEY | base64 -d) 80",
+    "delete-secret --secret-id=prod-db-1 --secret=secrets/prod2",
 ];
 
 /// 글을 가린 뒤에도 남은 글자와 가렸다고 말한 글자를 더하면 원래의 수다 — 말없이 사라지는 것이 없다.
@@ -207,6 +211,9 @@ fn a_long_text_is_shown_soon() {
         &"api-key=".repeat(130_000),
         &"-u.".repeat(330_000),
         &"-u.a:".repeat(200_000),
+        &"Bearer ZXZpbC5l".repeat(70_000),
+        &format!("API_KEY={}", "ZXZp".repeat(250_000)),
+        &format!("API_KEY={}; $API_KEY", "a1/b-".repeat(3_900)),
     ] {
         check(s);
     }

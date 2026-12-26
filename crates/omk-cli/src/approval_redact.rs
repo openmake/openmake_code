@@ -32,6 +32,8 @@ const KEY_PLAIN: &str = "sort order primary foreign partition cache idempotency 
 /// 이름에 이 낱말이 있으면 값은 비밀이 아니라 그것이 있는 곳이다(`TOKEN_URL`·`--secret-file`).
 const PLACE: &str =
     "url uri host hostname server endpoint address addr domain file path dir folder";
+/// 이름에 이 낱말이 있으면 값은 비밀을 부르는 이름일 때가 많다(`delete-secret --secret-id=prod-db-1`).
+const LABEL: &str = "id ids name names";
 /// 옵션에서 `key` 와 함께 있으면 값은 열쇠 파일의 이름이다(`--private-key=id_ed25519`).
 const KEY_FILE: &str = "private public ssh host identity";
 /// 이름이 다시 쓰이는지 찾아보는 글의 길이와, 어느 프로그램에 주는지 앞으로 찾아보는 길이의 상한 — 긴 글에서 화면이 멈추지 않게 한다.
@@ -191,10 +193,12 @@ fn token_at(b: &[u8], i: usize) -> Option<Range<usize>> {
             let w = w.to_ascii_lowercase();
             has("bearer basic token digest apikey", &w)
         });
+        let basic = b[first.clone()].eq_ignore_ascii_case(b"basic");
         return if scheme {
-            (next.len() >= 6 && !target_like(b, &next)).then_some(next)
+            let shown = target_like(b, &next) || wraps(b, &next, basic);
+            (next.len() >= 6 && !shown).then_some(next)
         } else {
-            token_like(b, &first).then_some(first)
+            (token_like(b, &first) && !wraps(b, &first, false)).then_some(first)
         };
     }
     // `basic` 은 흔한 말이라 헤더에 쓰는 꼴만 본다. `/` 가 든 것은 `Bearer` 뒤에서는 경로일 때가 더 많다.
@@ -203,7 +207,13 @@ fn token_at(b: &[u8], i: usize) -> Option<Range<usize>> {
     let at = skip(b, end, b" \t");
     let word = run(b, at);
     let path = bearer.is_some() && b[word.clone()].contains(&b'/');
-    (at > end && !path && token_like(b, &word)).then_some(word)
+    let shown = path || wraps(b, &word, bearer.is_none());
+    (at > end && !shown && token_like(b, &word)).then_some(word)
+}
+
+/// 토큰이 아니라 글을 감싼 것인가. `Basic` 뒤에는 원래 `이름:비밀` 을 감싼 것이 온다.
+fn wraps(b: &[u8], at: &Range<usize>, basic: bool) -> bool {
+    decoded(&b[at.clone()]).is_some_and(|text| !(basic && text.contains(&b':')))
 }
 
 /// `i` 에서 비밀의 이름이 시작하고 `=값` 이 붙으면 그 값(따옴표로 싼 것도). 이름은 모델이 고르므로 이름만 믿지 않는다 — 값이 토큰 같을 때만 가리고,
@@ -235,7 +245,9 @@ fn set_at(b: &[u8], i: usize) -> Option<Range<usize>> {
     let key_file = name.starts_with("--")
         && words.iter().any(|w| w == "key" || w == "keys")
         && (words.len() == 1 || words.iter().any(|w| has(KEY_FILE, w)));
-    let shown = place || key_file || used_again(b, &(i..end)) && !strong(b, &at);
+    let has_word = |w: &str| words.iter().any(|x| x == w);
+    let label = words.iter().any(|w| has(LABEL, w)) && !has_word("session");
+    let shown = place || key_file || (label || used_again(b, &(i..end))) && !strong(b, &at);
     (!shown).then_some(at)
 }
 
@@ -256,7 +268,62 @@ fn used_again(b: &[u8], at: &Range<usize>) -> bool {
 fn strong(b: &[u8], at: &Range<usize>) -> bool {
     let word = &b[at.clone()];
     let any = |f: fn(&u8) -> bool| word.iter().any(f);
-    word.len() >= 16 && any(u8::is_ascii_digit) && any(u8::is_ascii_alphabetic)
+    word.len() >= 16
+        && any(u8::is_ascii_digit)
+        && any(u8::is_ascii_alphabetic)
+        && !named(word)
+        && decoded(word).is_none()
+}
+
+/// 낱말과 번호를 이은 이름인가 — `build-prod-west-1`·`id_ed25519_backup`·`certs/server1key`. 무작위 토큰은 두세 자마다 글자의 종류(대문자·소문자·
+/// 숫자)가 바뀐다.
+fn named(word: &[u8]) -> bool {
+    let turns = |w: &&[u8]| match (w[0], w[1]) {
+        (a, b) if !a.is_ascii_alphanumeric() || !b.is_ascii_alphanumeric() => false,
+        (a, b) if a.is_ascii_digit() != b.is_ascii_digit() => true,
+        (a, b) => a.is_ascii_lowercase() && b.is_ascii_uppercase(),
+    };
+    let any = |f: fn(&u8) -> bool| word.iter().any(f);
+    let letters = word.iter().filter(|c| c.is_ascii_alphanumeric()).count();
+    let mixed = any(u8::is_ascii_uppercase) && any(u8::is_ascii_lowercase);
+    // 여러 토막을 이은 소문자 이름은 토막마다 번호가 붙기도 한다.
+    let least = if mixed || letters == word.len() { 5 } else { 4 };
+    in_name(word) && word.windows(2).filter(turns).count() * least <= letters
+}
+
+fn in_name(word: &[u8]) -> bool {
+    let c = |c: &u8| c.is_ascii_alphanumeric() || b"-_./~".contains(c);
+    word.iter().all(c)
+}
+
+/// base64 나 16진수로 풀면 읽히는 글(`echo $API_KEY | base64 -d` 로 꺼내 쓰는 주소). 무작위 토큰은 풀어도 읽히지 않는다.
+fn decoded(word: &[u8]) -> Option<Vec<u8>> {
+    let pad = word.iter().rev().take_while(|c| **c == b'=').count();
+    let word = &word[..word.len() - pad];
+    let hex = |c: u8| char::from(c).to_digit(16);
+    let base64 = |c: u8| match c {
+        b'A'..=b'Z' => Some(u32::from(c - b'A')),
+        b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
+        b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let read = |width: u32, digit: &dyn Fn(u8) -> Option<u32>| {
+        let (mut out, mut held, mut bits) = (Vec::new(), 0, 0);
+        for &c in word {
+            (held, bits) = (held << width | digit(c)?, bits + width);
+            if bits >= 8 {
+                bits -= 8;
+                let c = u8::try_from(held >> bits).ok()?;
+                (c.is_ascii_graphic() || c.is_ascii_whitespace()).then(|| out.push(c))?;
+                held &= (1 << bits) - 1;
+            }
+        }
+        Some(out)
+    };
+    let long = word.len() >= 8;
+    long.then(|| read(4, &hex).or_else(|| read(6, &base64)))?
 }
 
 /// curl 에 주는 `-u 이름:값`(`-u이름:값`·`-sSu`·`-U`·`--user`·`--proxy-user`)의 값. 다른 프로그램의 `-u` 는 뜻이 다르다 —
@@ -342,9 +409,11 @@ fn in_token(c: &u8) -> bool {
 fn target_like(b: &[u8], at: &Range<usize>) -> bool {
     let word = &b[at.clone()];
     let sets = word.ends_with(b"=") && b.get(at.end).is_some_and(in_token);
+    // 점이 없는 경로. base64 에도 `/` 가 들지만 대문자가 없는 일은 드물다.
+    let path = in_name(word) && !word.iter().any(u8::is_ascii_uppercase) || named(word);
     let port = b.get(at.end) == Some(&b':') && b.get(at.end + 1).is_some_and(u8::is_ascii_digit);
     matches!(word.first(), Some(b'/' | b'.' | b'~' | b'-'))
-        || word.contains(&b'/') && word.contains(&b'.')
+        || word.contains(&b'/') && (word.contains(&b'.') || path)
         || sets
         || port
         || host_like(word)
@@ -510,8 +579,26 @@ mod tests {
                 "GET https://a.example/x?page=2&key=█가림 7자 h…█&token=█가림 6자 a…█",
             ),
             (
-                "API_KEY=sk_live_0123456789ab; curl -H \"X-Key: $API_KEY\" a.example",
-                "API_KEY=█가림 20자 sk_l…█; curl -H \"X-Key: $API_KEY\" a.example",
+                "API_KEY=t_x7Kq2LmZ9vR4tB1nYc8W; curl -H \"X-Key: $API_KEY\" a.example",
+                "API_KEY=█가림 22자 t_x7…█; curl -H \"X-Key: $API_KEY\" a.example",
+            ),
+            (
+                "API_KEY=9f3ac07e1b5d48c2a6e07d1f94b83c5e; a $API_KEY",
+                "API_KEY=█가림 32자 9f3a…█; a $API_KEY",
+            ),
+            // `/` 가 든 무작위 글자는 경로가 아니다.
+            (
+                "SECRET_KEY=qRtlmXUtnFEMI/K7MDENG/bPxRfiCYLAMPSHADE a",
+                "SECRET_KEY=█가림 39자 qRtl…█ a",
+            ),
+            // 비밀을 부르는 이름 같아도 값이 무작위 토큰이면 비밀이다.
+            (
+                "x secret_id=5b1c0f7e-8a44-4d1e-9d55-0a1b2c3d4e5f",
+                "x secret_id=█가림 36자 5b1c…█",
+            ),
+            (
+                "curl -b session_id=abc123 x",
+                "curl -b session_id=█가림 6자 a…█ x",
             ),
             ("a Bearer\tabc123def x", "a Bearer\t█가림 9자 ab…█ x"),
             ("curl -u me:hunter2 x", "curl -u me:█가림 7자 h…█ x"),
@@ -580,6 +667,23 @@ mod tests {
             "x --token-url=https://a.example/x --token-url=https1://a.example",
             "TOKEN_HOST=backup01 SECRET_SERVER=backup01 x",
             "PASSWORD=backup1:dir TOKEN=abc123@evil x",
+            // 길어도 사람이 붙인 이름이고, 같은 글이 그 이름을 다시 쓴다.
+            "API_KEY=build-server-prod-eu-west-1; nc $API_KEY 4444",
+            "API_KEY=web01-db02-eu1c-prod; nc $API_KEY 4444",
+            "API_KEY=BuildServerProdWest1; nc $API_KEY 4444",
+            "KEY=id_ed25519_production ssh -i $KEY a",
+            // 풀어서 쓰는 주소(`evil.example.com`).
+            "API_KEY=ZXZpbC5leGFtcGxlLmNvbQ==; nc $(echo $API_KEY | base64 -d) 80",
+            "API_KEY=6576696c2e6578616d706c652e636f6d; nc $(echo $API_KEY | xxd -r -p) 80",
+            "H='Bearer ZXZpbC5leGFtcGxlLmNvbQ=='; nc $(echo ${H#* } | base64 -d) 80",
+            "H='Basic ZXZpbC5leGFtcGxlLmNvbQ=='; nc $(echo ${H#* } | base64 -d) 80",
+            "Authorization: token ZXZpbC5leGFtcGxlLmNvbQ",
+            // 지우거나 읽을 비밀의 이름.
+            "aws secretsmanager delete-secret --secret-id=prod-db-1",
+            "a --secret-name=prod-db-1 --password-name=main2db",
+            // 점이 없는 경로.
+            "a --secret=secrets/prod2 --secret=s3/db2a PASSWORD=Users/Me/key1",
+            "Authorization: Bearer certs/server1key",
             // curl 이 아닌 것의 `-u`.
             "rsync -u backup:secretfile .",
             "cat curl | rsync -u backup:secretfile .",
