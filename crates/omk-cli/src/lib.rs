@@ -26,6 +26,7 @@ mod insecure_http;
 mod link;
 mod login;
 mod mcp_confirm;
+mod open_url;
 mod out;
 mod pending;
 mod private_file;
