@@ -170,7 +170,10 @@ mod tests {
         let below = Path::new(&here).join("no-such-folder");
         let below = below.to_str().unwrap().to_owned();
         allow(&base, &below);
-        assert_eq!(forget_in(&base, "no-such-folder"), Ok(vec![below]));
+        assert_eq!(
+            forget_in(&base, "./none/../no-such-folder"),
+            Ok(vec![below])
+        );
 
         std::fs::write(base.join(trust::FILE), "{").unwrap();
         assert!(forget_in(&base, given).is_err());
