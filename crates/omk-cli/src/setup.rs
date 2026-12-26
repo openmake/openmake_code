@@ -1,17 +1,25 @@
 //! 설정 마법사의 상태 기계 — 화면 없이 전이만 정한다. 키 값은 `Shown`·`Debug`·오류 글에 나오지 않는다.
 
-#![allow(dead_code)] // P11a 가 잇고 뗀다
-
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use omk_agent::ChatClient;
 use omk_api::{ApiKey, OpenAiClient, RequestLimits};
+use omk_bridge_core::platform::Platform;
+use omk_bridge_core::sandbox::sandbox_enabled;
+use omk_bridge_core::server_sandbox::ServerSandbox;
+use omk_bridge_host::host::{env_snapshot, platform};
 use omk_bridge_host::visible;
 
+use crate::context::{Context, Stop};
+use crate::out;
 use crate::providers::{
-    ENV_NAME_HERE, KeySource, Provider, looks_like_key, valid_base_url, valid_env_name, valid_name,
+    self, ENV_NAME_HERE, KeySource, Provider, looks_like_key, valid_base_url, valid_env_name,
+    valid_name,
 };
+use crate::sessions::unix_now;
+use crate::tty::{self, Terminal, Tty};
 
 pub(crate) const LOCAL_PORTS: [(u16, &str); 4] = [
     (11434, "Ollama"),
@@ -19,6 +27,9 @@ pub(crate) const LOCAL_PORTS: [(u16, &str); 4] = [
     (8080, "llama.cpp"),
     (8000, "vLLM"),
 ];
+
+/// 샌드박스를 알아보는 파일 읽기의 한도.
+const FS_TIMEOUT_MS: u64 = 10_000;
 
 pub(crate) const NO_UPDATE_NOTICE: &str =
     "직접 연결에서는 새 판 알림이 없습니다 — 릴리스 페이지에서 확인하세요.";
@@ -478,6 +489,291 @@ pub(crate) async fn test(
             Some(401 | 403) => Err("키가 받아들여지지 않았습니다".to_owned()),
             _ => Err(e.to_string()),
         },
+    }
+}
+
+/// 저장된 것을 읽고 마법사를 연다. 읽지 못하는 파일은 옮기지 않고, 저장할 때 옮긴다고 알린다 —
+/// 그만두면 아무 파일도 바뀌지 않는다.
+pub(crate) async fn begin(ctx: &Context) -> Result<Setup, Stop> {
+    let taken = match providers::load(&ctx.dir) {
+        Ok(Some(p)) => p.all.iter().map(|p| p.name.clone()).collect(),
+        Ok(None) => Vec::new(),
+        Err(_) => {
+            out::err("읽지 못하는 providers.json 이 있습니다 — 저장할 때 옮기고 새로 만듭니다.");
+            Vec::new()
+        }
+    };
+    Ok(Setup::new(unconfined(ctx).await, taken))
+}
+
+/// 명령을 가두지 못하는 PC인가 — 알아보다 실패하면 참으로 본다(더 조심스러운 쪽).
+/// [`omk_bridge_host::host::Host`] 를 만들지 않는다 — 그러려면 `device-id` 를 만들어야 하는데, 그만두면 아무 파일도 생기지 않아야 한다.
+async fn unconfined(ctx: &Context) -> bool {
+    let env = env_snapshot();
+    let asked = env
+        .iter()
+        .find(|(k, _)| k == "OMK_BRIDGE_SANDBOX")
+        .map(|(_, v)| v.as_str());
+    match platform() {
+        Platform::Linux => {
+            let Ok(folder) = crate::context::cwd().and_then(|d| crate::context::realpath(&d))
+            else {
+                return true;
+            };
+            // 아직 없을 수 있는 `~/.openmake` 대신 홈을 준다 — bwrap 이 도는지만 본다.
+            let found = ServerSandbox::detect(
+                &folder,
+                &env,
+                Platform::Linux,
+                &ctx.home,
+                &ctx.home,
+                FS_TIMEOUT_MS,
+            )
+            .await;
+            !matches!(found, Ok(Some(_)))
+        }
+        other => !sandbox_enabled(other, asked),
+    }
+}
+
+/// `Done(provider)`를 저장한다: `providers::update`로 `put`하고 `default`를 그 이름으로.
+pub(crate) fn save(base: &Path, p: Provider) -> Result<(), String> {
+    providers::update(base, |all| {
+        all.default = Some(p.name.clone());
+        all.put(p);
+    })
+}
+
+/// 저장하고 끝의 글을 찍는다. 읽지 못하는 파일이 있으면 저장 직전에 옮긴다.
+pub(crate) fn finish(ctx: &Context, p: &Provider) -> Result<(), Stop> {
+    if providers::load(&ctx.dir).is_err() {
+        let moved = providers::set_aside(&ctx.dir, unix_now())?;
+        out::say(&format!(
+            "읽지 못하는 providers.json 을 {moved} 으로 옮겼습니다"
+        ));
+    }
+    save(&ctx.dir, p.clone())?;
+    out::say(&format!("{} 을 저장했습니다.", visible::line(&p.name)));
+    out::say("openmake-code agent 로 시작하세요.");
+    out::say(NO_UPDATE_NOTICE);
+    Ok(())
+}
+
+/// 줄 단위 마법사 — 저장까지 한다. 그만두면 `Ok(None)`.
+pub(crate) async fn run_lines(ctx: &Context, tty: &Tty) -> Result<Option<Provider>, Stop> {
+    if !tty::interactive() {
+        out::err("터미널에서 실행하세요. providers.json 을 직접 적어도 됩니다:");
+        out::err(EXAMPLE);
+        return Err(Stop::Exit(1));
+    }
+    let mut setup = begin(ctx).await?;
+    let mut dialog = tty.dialog().await;
+    let Some(p) = run_lines_on(&mut dialog, &mut setup, ctx.insecure_http).await else {
+        return Ok(None);
+    };
+    finish(ctx, &p)?;
+    Ok(Some(p))
+}
+
+const EXAMPLE: &str = "{\n  \"version\": 1,\n  \"default\": \"local\",\n  \"providers\": {\n    \"local\": {\n      \"base_url\": \"http://127.0.0.1:11434/v1\",\n      \"model\": \"<모델 이름>\"\n    }\n  }\n}";
+
+/// 줄 단위 물음의 알맹이 — 저장하지 않는다.
+async fn run_lines_on(
+    term: &mut impl Terminal,
+    setup: &mut Setup,
+    plain_remote: bool,
+) -> Option<Provider> {
+    loop {
+        match setup.step().clone() {
+            Step::Done(p) => return Some(p),
+            Step::Login => {
+                term.say("openmake-code login 으로 로그인하세요");
+                return None;
+            }
+            Step::Quit => return None,
+            Step::Scanning => {
+                term.say("이 PC 에서 모델 서버를 찾는 중입니다");
+                let found = scan().await;
+                setup.scanned(found);
+            }
+            Step::Testing => {
+                let r = match setup.to_test(&|name| std::env::var(name).ok()) {
+                    Ok((base_url, key)) => test(&base_url, key.as_deref(), plain_remote).await,
+                    Err(e) => Err(e),
+                };
+                setup.tested(r);
+            }
+            _ => {
+                let shown = setup.shown();
+                term.say(&shown.title);
+                for line in &shown.lines {
+                    term.say(line);
+                }
+                if let Some(error) = &shown.error {
+                    term.say(&format!("주의: {error}"));
+                }
+                if shown.choices.is_empty() {
+                    let answer = term.ask("> ").await?;
+                    if answer.trim().is_empty() {
+                        setup.back();
+                    } else {
+                        setup.typed(&answer);
+                    }
+                } else {
+                    // 줄 단위 화면은 키 값을 가릴 수 없어 "값"을 내놓지 않는다.
+                    let hide_value = matches!(setup.step(), Step::KeyHow);
+                    let shown_choices: Vec<(usize, &String)> = shown
+                        .choices
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !(hide_value && *i == 1))
+                        .collect();
+                    for (n, (_, choice)) in shown_choices.iter().enumerate() {
+                        term.say(&format!("  {}. {choice}", n + 1));
+                    }
+                    if hide_value {
+                        term.say("값을 넣으려면 전체 화면에서 하거나 파일에 직접 적으세요");
+                    }
+                    let answer = term.ask("> ").await?;
+                    match answer.trim() {
+                        "q" => return None,
+                        "b" => setup.back(),
+                        "" => {
+                            let at = shown_choices
+                                .iter()
+                                .position(|(i, _)| *i == shown.picked)
+                                .unwrap_or(0);
+                            if let Some((i, _)) = shown_choices.get(at) {
+                                setup.choose(*i);
+                            }
+                        }
+                        n => match n.parse::<usize>() {
+                            Ok(n) if (1..=shown_choices.len()).contains(&n) => {
+                                setup.choose(shown_choices[n - 1].0);
+                            }
+                            _ => term.say("번호로 고르세요. b 는 뒤로, q 는 그만입니다."),
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lines_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::pending::testing::{FakeTerm, run};
+    use std::io::{Read, Write};
+
+    fn fake_models() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let body = r#"{"data":[{"id":"m1"}]}"#;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn the_line_wizard_runs_to_the_end_and_saves() {
+        let url = fake_models();
+        let mut setup = Setup::new(false, Vec::new());
+        // 주소 넣기 → 주소 → 키 없음(값은 내놓지 않는다) → 모델 → 이름
+        let mut term = FakeTerm::new(&["2", &url, "2", "1", "local"]);
+        // 실제 소켓에 붙는다 — `pending` 의 `run` 은 시간만 켠다.
+        let p = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_lines_on(&mut term, &mut setup, false))
+            .unwrap();
+        assert_eq!(p.name, "local");
+        assert_eq!(p.model.as_deref(), Some("m1"));
+        assert!(
+            term.said.iter().any(|l| l.contains("전체 화면")),
+            "{:?}",
+            term.said
+        );
+        assert!(
+            !term.said.iter().any(|l| l.contains("키 값 직접")),
+            "{:?}",
+            term.said
+        );
+
+        let dir = std::env::temp_dir().join(format!("omk-setup-lines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save(&dir, p).unwrap();
+        let saved = providers::load(&dir).unwrap().unwrap();
+        assert_eq!(saved.default.as_deref(), Some("local"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("providers.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quitting_changes_nothing_and_a_broken_file_moves_on_save() {
+        let mut setup = Setup::new(false, Vec::new());
+        let mut term = FakeTerm::new(&["q"]);
+        assert!(run(run_lines_on(&mut term, &mut setup, false)).is_none());
+
+        let dir = std::env::temp_dir().join(format!("omk-setup-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("providers.json"), "{깨짐").unwrap();
+        let ctx = Context {
+            home: dir.to_string_lossy().into_owned(),
+            dir: dir.clone(),
+            insecure_http: false,
+        };
+        let p = Provider {
+            name: "local".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            key: KeySource::None,
+            model: None,
+            context_tokens: None,
+            models: Default::default(),
+            usage_in_stream: true,
+        };
+        assert!(finish(&ctx, &p).is_ok());
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("providers.json.broken-")),
+            "{names:?}"
+        );
+        assert_eq!(
+            providers::load(&dir).unwrap().unwrap().default.as_deref(),
+            Some("local")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_example_shows_a_local_provider() {
+        assert!(EXAMPLE.contains("\"local\"") && EXAMPLE.contains("127.0.0.1"));
     }
 }
 

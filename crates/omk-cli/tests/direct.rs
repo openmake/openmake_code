@@ -593,3 +593,21 @@ fn a_direct_session_does_not_go_to_openmake_unasked() {
     assert!(r.err.contains(moved), "{}", r.err);
     server.join().unwrap();
 }
+
+#[test]
+fn setup_without_a_terminal_shows_an_example_and_leaves_no_file() {
+    let pc = Pc::new();
+    let before = listing(&pc.home);
+    let r = pc.run(&["agent", "setup"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+    assert!(r.err.contains("\"base_url\""), "{}", r.err);
+    let after = listing(&pc.home);
+    assert!(
+        !after
+            .iter()
+            .any(|f| f.contains("device-id") || f.contains("providers")),
+        "{before:?} {after:?}"
+    );
+    let r = pc.run(&["agent", "setup", "local"]);
+    assert_ne!(r.code, Some(0), "{}", r.err);
+}

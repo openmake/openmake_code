@@ -26,7 +26,7 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
                                     --link 는 링크를 아는 누구나. --no-steps/--no-diff/--no-artifacts 로 범위 축소,
                                     --open 은 공유된 산출물의 열람 URL 발급)
   openmake-code \"목표\" --resume    재개 가능한 최근 작업이 있으면 그것을 이어감 (없으면 새 작업)
-  openmake-code agent [\"할 일\"]    (실험) 서버에 작업을 만들지 않고 이 PC 에서 도는 에이전트 (옵션은 agent --help)
+  openmake-code agent              터미널에서 말로 시킨다(서버 없이도 된다 — agent setup)
   openmake-code --version          버전 표시
 
 모든 명령에 쓰는 옵션:
@@ -36,6 +36,7 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
 
 /// 실험 명령이라 도움말(`HELP`)에는 한 줄만 싣는다.
 pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--provider <이름>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
+        openmake-code agent setup
         openmake-code agent sessions [--delete <세션 id> | --delete-all] [--dir .]
         openmake-code agent rsi [--dir .]
         (질문이 없으면 대화형 — 표준 입력이 터미널일 때만)
@@ -92,6 +93,8 @@ pub(crate) enum Command {
         dir: String,
         what: SessionsCommand,
     },
+    /// 모델 서버 설정 마법사.
+    AgentSetup,
     /// 자기개선(RSI)의 상태.
     AgentRsi {
         dir: String,
@@ -383,6 +386,11 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
     };
     let without = |i: usize| [&argv[..i], &argv[i + 1..]].concat();
     match argv.get(at).map(String::as_str) {
+        // 언제나 명령이다 — 뒤에 낱말이 더 있으면 사용법 오류다.
+        Some("setup") if literal.is_empty() && argv.len() == at + 1 => {
+            return Command::AgentSetup;
+        }
+        Some("setup") => return Command::Usage(AGENT_USAGE),
         Some("sessions") if literal.is_empty() => return parse_sessions(&without(at)),
         Some("sessions") => return Command::Usage(AGENT_USAGE),
         // 뒤에 다른 말이 붙으면 질문이다. 옵션이 붙으면 명령이다 — 잘못 친 옵션을 모델에 보내지 않는다.
@@ -1116,5 +1124,12 @@ mod tests {
             p(&["tasks", "--dir", "—w", "--all"]),
             Command::Tasks { all: true, dir }
         );
+    }
+
+    #[test]
+    fn agent_setup_is_always_a_command() {
+        assert_eq!(p(&["agent", "setup"]), Command::AgentSetup);
+        assert_eq!(p(&["agent", "setup", "해줘"]), Command::Usage(AGENT_USAGE));
+        assert!(HELP.contains("agent setup"));
     }
 }
