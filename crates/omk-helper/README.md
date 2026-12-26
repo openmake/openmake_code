@@ -17,7 +17,7 @@
 
 1. 주소 찾기가 끝나기 전에 `connect` → `disconnect` 가 이어 오면 `disconnect` 가 먼저 처리돼(아직 루트 없음) 결국 연결된다. `connect` 만 주소 찾기를 기다린다.
 2. `connected` 이벤트는 "connect 를 처리했다"는 뜻이다(실제 연결은 `status connected`). 순서는 `connected` → `연결 중…` → `연결됨`.
-3. 루트를 해제하면 `disconnected` 뒤에 그 연결의 `status closed`(폴더 있음)가 늦게 온다. 재연결 대기 중(예: 인증 사유로 닫힘)이던 루트는 `closed` 가 없다.
+3. 루트를 해제하면 `disconnected` 뒤에 그 연결의 `status closed`(폴더 있음)가 늦게 온다(연결 태스크가 따로 내서 드물게 앞선다). 재연결 대기 중(예: 인증 사유로 닫힘)이던 루트는 `closed` 가 없다.
    `connect` 직후에 해제하면 그 폴더의 `status connecting` 도 `disconnected` 뒤에 올 수 있다(계약에 없는 순서 — D-93).
 4. `api_key_required`·`folder_open_failed` 는 폴더 필드가 없다.
 5. 같은 루트 재연결은 `disconnected` 없이 연결만 바뀐다. 없는 루트의 `disconnect` 는 아무 이벤트도 내지 않는다. 루트가 없을 때 종료하면 해제 이벤트·`idle` 이 없다.
