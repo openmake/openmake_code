@@ -245,6 +245,20 @@ fn only_mine(_: &File) -> bool {
     true
 }
 
+/// 이 파일을 가리키는 이름이 하나뿐인가. 심볼릭 링크는 [`read_text`] 가 거절한다.
+#[cfg(unix)]
+pub(crate) fn one_name(dir: &Path, name: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    dir.join(name)
+        .symlink_metadata()
+        .is_ok_and(|m| m.nlink() == 1)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn one_name(_: &Path, _: &str) -> bool {
+    false
+}
+
 /// 폴더 `dir` 의 글 파일 하나 — 없으면 `None`. `secret` 이면 0600 이어야 한다.
 pub(crate) fn read_text(
     dir: &Path,

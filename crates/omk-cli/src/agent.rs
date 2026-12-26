@@ -37,7 +37,7 @@ use crate::sessions::{Store, linked, unix_now};
 use crate::setup;
 use crate::tty::{self, Tty};
 use crate::upload::{Rest, Uploader};
-use crate::{api, confirm, evidence, out, repl, text, tui, update_notice};
+use crate::{api, confirm, evidence, out, private_file, repl, text, tui, update_notice};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -259,9 +259,7 @@ impl<'a> Desk<'a> {
         if !settings.rsi.upload {
             evidence::forget_queues(&ctx.dir, settings.told);
         }
-        if !settings.mcp.broken().is_empty()
-            && !settings_are_closed(ctx, &folder, &settings).await?
-        {
+        if !settings.mcp.broken().is_empty() && !settings_are_closed(ctx, &settings)? {
             return Err(broken_servers(settings.mcp.broken()).into());
         }
         let limits = RequestLimits {
@@ -903,39 +901,24 @@ fn host(ctx: &Context) -> Result<Host, String> {
     ))
 }
 
-/// 허락한 셸 명령도 MCP 서버도 설정 파일을 읽지 못하는가 — 셸 명령을 가두고, 켜진 로컬 서버도 모두 가둔다. 파일 도구는 늘 읽지 못한다.
-/// 틀린 서버에 적힌 비밀은 가리지 못하므로, 틀린 서버가 있으면 이럴 때만 나머지로 시작한다.
-async fn settings_are_closed(
-    ctx: &Context,
-    folder: &str,
-    settings: &Settings,
-) -> Result<bool, String> {
-    let host = host(ctx)?;
-    let on = settings.mcp.servers().iter().filter(|s| s.enabled());
-    let local = on.filter_map(|s| match s.kind() {
-        ServerKind::Local(l) => Some(l.sandboxed()),
-        _ => None,
-    });
-    let local: Vec<bool> = local.collect();
-    // Linux 는 서버를 가두는 bwrap 도 실제로 떠야 한다. 준비하지 못한 것(`Err`)이면 서버가 뜨지 않는다.
-    if local.contains(&false)
-        || (!local.is_empty() && matches!(host.server_sandbox(folder).await, Ok(None)))
-    {
-        return Ok(false);
-    }
-    if host.sandbox_enabled {
-        return Ok(true);
-    }
-    // 띄워 보기만 하는 것 — 명령을 받지 않는다.
-    let no: ConfirmFn = Box::new(|_| Box::pin(async { ConfirmAnswer::No }));
-    let core = host.build_core(folder, no, Box::new(|| {}), Box::new(|_, _| {}))?;
-    core.prepare().await;
-    Ok(core.uses_bwrap())
+/// 허락한 명령도 MCP 서버도 설정 파일을 읽지 못하는가. 틀린 서버에 적힌 비밀은 가리지 못하므로, 틀린 서버가 있으면 이럴 때만 나머지로 시작한다.
+/// macOS 에서만 그렇다 — Linux 의 bwrap 은 셸 명령만 가두고 진단은 가두지 않는다. 이 PC 의 원격 서버는 가두지 않은 서버와 같다.
+/// 파일의 다른 이름(하드 링크)은 샌드박스가 막지 못한다.
+fn settings_are_closed(ctx: &Context, settings: &Settings) -> Result<bool, String> {
+    let mut on = settings.mcp.servers().iter().filter(|s| s.enabled());
+    Ok(cfg!(target_os = "macos")
+        && host(ctx)?.sandbox_enabled
+        && on.all(|s| match s.kind() {
+            ServerKind::Local(l) => l.sandboxed(),
+            ServerKind::Remote(r) => !r.on_this_pc(),
+            _ => false,
+        })
+        && private_file::one_name(&ctx.dir, agent_config::FILE))
 }
 
 fn broken_servers(broken: &[Broken]) -> String {
     let mut out =
-        "MCP 서버의 설정이 틀려 시작하지 않습니다 — 허락한 명령이나 가두지 않은 서버가 설정 파일을 읽을 수 있어, 틀린 서버에 적힌 비밀을 지키지 못합니다."
+        "MCP 서버의 설정이 틀려 시작하지 않습니다 — 허락한 명령이나 서버가 설정 파일을 읽을 수 있어, 틀린 서버에 적힌 비밀을 지키지 못합니다."
             .to_owned();
     for b in broken {
         out.push_str("\n  ");

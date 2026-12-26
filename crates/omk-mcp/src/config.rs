@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -328,6 +329,19 @@ impl RemoteServer {
     /// `https://host[:port]` — 경로·쿼리에는 토큰이 있을 수 있어 내주지 않는다.
     pub fn origin(&self) -> String {
         self.url.origin().ascii_serialization()
+    }
+
+    /// 주소가 이 PC 인가. 이름이 이 PC 로 풀리는 것은 알 수 없다.
+    pub fn on_this_pc(&self) -> bool {
+        let here = |ip: IpAddr| ip.is_loopback() || ip.is_unspecified();
+        match self.url.host() {
+            Some(Host::Domain(d)) => {
+                d.trim_end_matches('.').rsplit('.').next() == Some("localhost")
+            }
+            Some(Host::Ipv4(ip)) => here(ip.into()),
+            Some(Host::Ipv6(ip)) => here(ip.to_canonical()),
+            None => true,
+        }
     }
 }
 
@@ -689,6 +703,35 @@ mod tests {
 
     fn one(server: &str) -> Result<McpConfig, ConfigError> {
         McpConfig::parse(&format!(r#"{{"mcp":{{"servers":{{"s":{server}}}}}}}"#))
+    }
+
+    #[test]
+    fn an_address_of_this_pc_is_known() {
+        for (host, here) in [
+            ("localhost:1", true),
+            ("LOCALHOST.", true),
+            ("app.localhost", true),
+            ("127.0.0.1", true),
+            ("127.1.2.3", true),
+            ("0.0.0.0", true),
+            ("[::1]", true),
+            ("[::]", true),
+            ("[::ffff:127.0.0.1]", true),
+            ("example.com", false),
+            ("localhost.example.com", false),
+            ("mylocalhost", false),
+            ("192.0.2.1", false),
+            ("[2001:db8::1]", false),
+        ] {
+            let c = one(&format!(
+                r#"{{"type":"remote","url":"https://{host}/mcp"}}"#
+            ))
+            .unwrap();
+            let ServerKind::Remote(r) = c.servers()[0].kind() else {
+                panic!("{host}")
+            };
+            assert_eq!(r.on_this_pc(), here, "{host}");
+        }
     }
 
     #[test]

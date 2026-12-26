@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::agent::CONTEXT_MIN;
 use crate::private_file::read_text;
 
-const FILE: &str = "agent.json";
+pub(crate) const FILE: &str = "agent.json";
 const SHOWN: &str = "~/.openmake/agent.json";
 const GUIDE: &str = "AGENTS.md";
 const FILE_MAX: u64 = 1 << 20;
