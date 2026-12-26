@@ -5,11 +5,12 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use omk_bridge_core::platform::Platform;
+use omk_bridge_core::proc::spawn_lock;
 use serde_json::Value;
 
 use crate::private_file;
@@ -234,13 +235,14 @@ fn browser() -> String {
         let at = PathBuf::from(std::env::var_os("HOME")?).join(
             "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist",
         );
-        let out = Command::new("/usr/bin/plutil")
+        let mut asking = Command::new("/usr/bin/plutil");
+        asking
             .args(["-extract", "LSHandlers", "json", "-o", "-"])
             .arg(at)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let out = start(&mut asking).ok()?.wait_with_output().ok()?;
         https_app(&serde_json::from_slice(&out.stdout).ok()?)
     };
     read().unwrap_or_else(|| SAFARI.to_owned())
@@ -297,17 +299,23 @@ pub(crate) fn here() -> Platform {
     }
 }
 
+/// 셸 명령·서버와 같은 잠금으로 하나씩 띄운다 — 나란히 뜨면 서로의 파이프를 물려받아, 끝난 것이 끝나지 않은 것으로 보인다.
+fn start(cmd: &mut Command) -> std::io::Result<Child> {
+    let _held = spawn_lock();
+    cmd.spawn()
+}
+
 /// 띄우고 기다리지 않는다. 표준 입출력은 닫는다.
 /// 좀비로 남지 않게, 기다리는 일은 따로 띄운 스레드가 맡는다.
 pub(crate) fn open(t: &Target) -> Result<(), String> {
     let (file, args) = command(t, here(), &browser);
-    let mut child = Command::new(&file)
+    let mut opening = Command::new(&file);
+    opening
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "여는 명령을 띄우지 못했습니다".to_owned())?;
+        .stderr(Stdio::null());
+    let mut child = start(&mut opening).map_err(|_| "여는 명령을 띄우지 못했습니다".to_owned())?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -318,6 +326,24 @@ pub(crate) fn open(t: &Target) -> Result<(), String> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn it_is_not_spawned_while_another_child_is() {
+        let held = spawn_lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let starting = std::thread::spawn(move || {
+            let me = std::env::current_exe().unwrap();
+            let mut cmd = Command::new(me);
+            let mut child = start(cmd.arg("--list").stdout(Stdio::null())).unwrap();
+            tx.send(()).unwrap();
+            child.wait().unwrap();
+        });
+        let wait = std::time::Duration::from_millis(300);
+        assert!(rx.recv_timeout(wait).is_err());
+        drop(held);
+        starting.join().unwrap();
+        rx.recv().unwrap();
+    }
 
     #[test]
     fn only_loopback_urls_are_opened() {

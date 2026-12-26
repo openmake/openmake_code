@@ -153,7 +153,7 @@ openmake-code agent setup
 { "tools": { "todo": true, "server": false } }
 ```
 
-이 키를 모르는 옛 판(0.10.3 이하)은 `agent.json` 에 `tools` 가 있으면 시작하지 않는다. 증거 기록을 켜고 OpenMake 연결에서 이 도구들을 켜면 기록에는 `unknown` 으로 적힌다.
+이 키를 모르는 옛 판(0.11.0 이하)은 `agent.json` 에 `tools` 가 있으면 시작하지 않는다. 증거 기록을 켜고 OpenMake 연결에서 이 도구들을 켜면 기록에는 `unknown` 으로 적힌다.
 
 #### 개발 서버
 
@@ -247,6 +247,7 @@ openmake-code agent sessions --delete-all
 ```
 
 - 권한은 0600 이어야 한다(토큰이 들어간다). 심볼릭 링크와 남의 것은 거절한다. 모르는 키나 틀린 값이 있으면 어느 키인지 알리고 끝난다. MCP 서버 하나의 설정만 틀리면 macOS 에서는 그 서버만 쓰지 않고, 시작할 때와 `/mcp` 에 까닭이 보인다. Windows·Linux 에서는 까닭을 알리고 시작하지 않는다. macOS 라도 허락한 명령이나 서버가 이 파일을 읽을 수 있으면(`OMK_BRIDGE_SANDBOX=0`, `"sandbox": false` 인 서버나 이 PC 의 원격 서버가 켜짐, 파일에 하드 링크가 있음) 같다 — 틀린 서버에 적힌 비밀은 가리지 못한다.
+- MCP 서버의 토큰은 값 대신 `"{env:이름}"` 으로 적을 수 있다(`environment`·`headers` 에서만). 서버마다 `cwd`(로컬만, 절대 경로)와 `timeout`(`startup`·`catalog`·`execution`, ms)도 정한다. 옛 판(0.11.0 이하)은 `cwd` 와 `timeout` 이 있으면 시작하지 않는다. 자세한 것은 [`omk-mcp`](../omk-mcp/README.md).
 - **작업 폴더 안의 파일은 설정이 될 수 없다.** 폴더의 `.openmake/`·`opencode.json` 은 읽지 않고, 홈을 작업 폴더로 열면 이 파일도 쓰지 않는다(알린다).
 - `permissions` 의 값은 `"ask"`(기본)와 `"allow"`(묻지 않음)다. 셸 명령을 묻지 않게 하는 설정은 없다.
 - `agents` 는 기본 종류(`explore`·`general`)를 고치거나 새 종류를 더한다. 새 종류에는 `description` 과 `tools`(`"read_only"` 또는 `"all"`)가 있어야 한다.
