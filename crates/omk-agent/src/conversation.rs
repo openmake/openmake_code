@@ -49,6 +49,7 @@ pub struct Conversation {
     link: Option<(String, String)>,
     /// 다음 질문 앞에 기록할 연결.
     next_link: Option<(String, String)>,
+    todos: Vec<crate::todo::TodoItem>,
     /// 서버가 준 사용량 ÷ 글자 수 어림.
     scale: f64,
     /// 하위 에이전트의 대화와 나눠 갖는다 — 한쪽이 쓰다 실패하면 양쪽 다 멈춘다.
@@ -66,6 +67,7 @@ impl Default for Conversation {
             summary: None,
             link: None,
             next_link: None,
+            todos: Vec::new(),
             scale: 1.0,
             journal: Arc::default(),
             save_error: None,
@@ -193,6 +195,21 @@ impl Conversation {
             drop(journal);
             self.save_error = Some(e);
         }
+    }
+
+    /// 지금의 할 일 목록 — 마지막 `todo` 줄의 것.
+    pub fn todos(&self) -> &[crate::todo::TodoItem] {
+        &self.todos
+    }
+
+    /// 목록을 바꾸고 `todo` 줄을 남긴다.
+    pub fn set_todos(&mut self, items: Vec<crate::todo::TodoItem>) {
+        self.save(&record::todo(&items));
+        self.todos = items;
+    }
+
+    pub(crate) fn restore_todos(&mut self, items: Vec<crate::todo::TodoItem>) {
+        self.todos = items;
     }
 
     /// 마지막으로 붙은 곳 — (제공자 이름, 주소). 기록이 없으면 None, 마지막 기록이 깨졌으면 둘 다 빈 글이다.

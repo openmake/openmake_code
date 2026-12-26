@@ -17,6 +17,7 @@ use crate::conversation::{Conversation, text_tokens};
 use crate::extras::MAIN_ONLY;
 use crate::guidance::{Guidance, GuidanceSlot};
 use crate::spec::TASK;
+use crate::todo::TodoItem;
 use crate::tools::{Cause, ToolResult, Tools};
 
 /// 한 턴에 실행하는 도구 호출 수 — 넘는 것은 실행하지 않고 그렇게 알린다.
@@ -53,6 +54,8 @@ pub enum Event<'a> {
     ToolStart(&'a ToolCall),
     /// 방금 호출이 파일을 바꿨다 — `ToolEnd` 바로 앞.
     Changed(&'a Change),
+    /// 할 일 목록이 바뀌었다 — `ToolEnd` 바로 앞.
+    Todo(&'a [TodoItem]),
     ToolEnd(&'a ToolCall, &'a ToolResult),
     /// 서버가 너무 잦다고 해 이만큼(초) 기다렸다가 다시 부른다.
     Waiting(u64),
@@ -423,6 +426,7 @@ async fn turns(
         for (i, call) in done.tool_calls.iter().enumerate() {
             // 앞 호출의 것이 다음 호출의 것으로 새지 않게 비운다.
             let _ = me.tools.take_change();
+            let _ = me.tools.take_todos();
             on_event(Event::ToolStart(call));
             let mut same = 0;
             let result = if cut_off {
@@ -454,6 +458,10 @@ async fn turns(
             };
             if let Some(change) = me.tools.take_change() {
                 on_event(Event::Changed(&change));
+            }
+            if let Some(items) = me.tools.take_todos() {
+                on_event(Event::Todo(&items));
+                talk.set_todos(items);
             }
             on_event(Event::ToolEnd(call, &result));
             talk.push(Message::Tool {
