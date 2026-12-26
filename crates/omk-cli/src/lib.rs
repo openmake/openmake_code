@@ -36,6 +36,7 @@ mod rsi;
 mod run;
 mod screen;
 mod sessions;
+mod setup;
 mod share;
 mod show;
 mod tasks;

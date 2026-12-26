@@ -133,7 +133,7 @@ impl Provider {
     }
 }
 
-fn valid_name(n: &str) -> bool {
+pub(crate) fn valid_name(n: &str) -> bool {
     let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_';
     !n.is_empty() && n.len() <= 32 && n.bytes().all(ok)
 }
@@ -160,7 +160,7 @@ pub(crate) fn looks_like_key(n: &str) -> bool {
     (n.len() >= 20 && HEADS.iter().any(|h| n.starts_with(h))) || n.split('_').any(long_mixed)
 }
 
-fn valid_env_name(n: &str) -> bool {
+pub(crate) fn valid_env_name(n: &str) -> bool {
     let mut bytes = n.bytes();
     let first = bytes
         .next()
@@ -174,7 +174,7 @@ fn valid_env_name(n: &str) -> bool {
 }
 
 /// https, 또는 루프백 http. 그 밖의 http 는 받아 두고 붙을 때 `--insecure-http` 규칙이 가른다.
-fn valid_base_url(url: &str) -> bool {
+pub(crate) fn valid_base_url(url: &str) -> bool {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return false;
     }
