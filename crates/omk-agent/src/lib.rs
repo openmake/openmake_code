@@ -24,6 +24,7 @@ mod guide;
 mod mask;
 mod mcp;
 mod paths;
+mod probe;
 mod read;
 mod record;
 mod run;
@@ -44,6 +45,9 @@ pub use guide::{GUIDE_MAX_BYTES, Guide, instructions};
 pub use mask::{Mask, model_name};
 pub use mcp::{
     McpAnswer, McpCall, McpConfirm, McpGrant, McpPolicy, McpServers, McpState, McpStatus,
+};
+pub use probe::{
+    context_from_llamacpp_props, context_from_lmstudio_models, context_from_ollama_ps,
 };
 pub use record::{Header, Loaded, load};
 pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, usage};
