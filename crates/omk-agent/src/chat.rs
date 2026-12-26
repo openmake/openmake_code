@@ -3,6 +3,7 @@
 use omk_api::{ApiError, OpenAiClient, OpenAiResponse};
 use serde_json::{Value, json};
 
+use crate::redact::Redactor;
 use crate::sse::Events;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +163,7 @@ pub fn external_provider(models: &[Model], id: &str) -> Option<String> {
 pub struct ChatClient {
     http: OpenAiClient,
     usage_in_stream: bool,
+    more: Redactor,
 }
 
 impl ChatClient {
@@ -169,6 +171,7 @@ impl ChatClient {
         ChatClient {
             http,
             usage_in_stream: true,
+            more: Redactor::default(),
         }
     }
 
@@ -179,13 +182,19 @@ impl ChatClient {
         self
     }
 
+    /// API 키 말고도 가릴 값을 더한다.
+    pub fn redacting(mut self, more: Redactor) -> ChatClient {
+        self.more = more;
+        self
+    }
+
     pub fn is_direct(&self) -> bool {
         self.http.is_direct()
     }
 
-    /// 글에 든 API 키를 가린다.
+    /// 글에 든 API 키를 가린다. 목록(긴 것부터)이 먼저다 — 이 연결의 키가 다른 키의 앞부분이면, 먼저 지울 때 긴 키의 뒤가 남는다.
     pub(crate) fn redact(&self, text: &str) -> String {
-        self.http.redact(text)
+        self.http.redact(&self.more.hide(text))
     }
 
     /// 쓸 수 있는 모델 — 서버가 준 순서.
@@ -303,4 +312,37 @@ fn finished(b: Building) -> Result<Completion, ApiError> {
         return Err(ApiError::Network);
     }
     Ok(b.done)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::time::Duration;
+
+    use omk_api::{ApiKey, OpenAiClient, RequestLimits};
+
+    use super::ChatClient;
+    use crate::redact::Redactor;
+
+    #[test]
+    fn a_key_that_starts_another_key_leaves_no_tail() {
+        let limits = RequestLimits {
+            timeout: Duration::from_secs(1),
+            body_max_bytes: 1024,
+        };
+        let key = "omk_test_SYNTH";
+        let http = OpenAiClient::direct(
+            "https://api.example.com/v1",
+            Some(ApiKey::new(key).unwrap()),
+            limits,
+            false,
+        )
+        .unwrap();
+        let longer = format!("{key}_TAIL");
+        let client = ChatClient::new(http).redacting(Redactor::new([longer.clone()]));
+        assert_eq!(
+            client.redact(&format!("{longer} {key}")),
+            "[REDACTED] [REDACTED]"
+        );
+    }
 }

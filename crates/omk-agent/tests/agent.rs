@@ -636,3 +636,65 @@ fn tool_call_pieces_of_three_shapes_agree() {
         }
     });
 }
+
+/// 확인 창은 가리지 않는다(D21) — 사람이 볼 명령에는 값이 그대로 있고, 대화에 남은 글에서는 가려진다.
+#[test]
+fn the_confirmation_is_not_redacted_but_the_conversation_is() {
+    use omk_agent::{AgentOptions, Conversation, Event, Redactor, run};
+    use omk_bridge_core::exec::ConfirmAnswer;
+
+    const SECRET: &str = "omk_test_SYNTH_A1";
+    let t = folder();
+    block(async {
+        let asked = Asked::<ConfirmAnswer>::new([]);
+        let tools = Tools::new(exec_core(&t, &asked), 5000, ChangePolicy::Allow)
+            .await
+            .unwrap();
+        let first = sse(
+            &[
+                delta(json!({"content": "omk_test_"}), None),
+                delta(json!({"content": "SYNTH_A1"}), None),
+                delta(
+                    json!({"tool_calls": [call("c1", "exec", json!({"command": format!("echo {SECRET}")}))]}),
+                    None,
+                ),
+                delta(json!({}), Some("tool_calls")),
+            ],
+            true,
+            4096,
+        );
+        let (url, seen) = serve(vec![first, says("끝")]).await;
+        let client = chat(&url, 1 << 20).redacting(Redactor::new([SECRET.to_owned()]));
+        let opts = AgentOptions {
+            model: "m".into(),
+            max_steps: 5,
+            stream: true,
+            context_tokens: 1 << 20,
+            ..AgentOptions::default()
+        };
+        let mut talk = Conversation::default();
+        let mut note = |_: Event<'_>| {};
+        run(
+            &client,
+            &tools,
+            &opts,
+            &mut talk,
+            &format!("값은 {SECRET} 입니다"),
+            &mut note,
+        )
+        .await
+        .unwrap();
+        // 확인을 받는 쪽이 본 명령에는 값이 그대로다.
+        let asked = asked.seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains(SECRET), "{asked:?}");
+        // 요청 본문(질문·인자·결과·조각 둘에 걸쳐 온 답)에는 값이 없다.
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        for (_, body) in &seen {
+            let body = body.to_string();
+            assert!(!body.contains(SECRET), "{body}");
+            assert!(body.contains("[REDACTED]"), "{body}");
+        }
+    });
+}

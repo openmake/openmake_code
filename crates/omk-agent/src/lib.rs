@@ -27,6 +27,7 @@ mod paths;
 mod probe;
 mod read;
 mod record;
+mod redact;
 mod run;
 mod server_url;
 mod spec;
@@ -50,6 +51,7 @@ pub use probe::{
     context_from_llamacpp_props, context_from_lmstudio_models, context_from_ollama_ps,
 };
 pub use record::{Header, Loaded, load};
+pub use redact::Redactor;
 pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, usage};
 pub use server_url::{FoundUrl, find_urls, is_exposed};
 pub use tools::{Cause, ToolResult, Tools};
