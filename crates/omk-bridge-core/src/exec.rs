@@ -717,11 +717,15 @@ pub(crate) async fn start_long(
         Ok(c) => c,
         Err(answer) => return Err(answer.error.unwrap_or_default()),
     };
+    let mut env = c.env;
+    // 파이썬은 파이프로 나가는 글을 모아 두어, 계속 도는 서버가 찍은 주소가 끝날 때까지 보이지 않는다.
+    env.entry("PYTHONUNBUFFERED".to_owned())
+        .or_insert_with(|| "1".to_owned());
     let spec = LongSpec {
         file: c.file,
         args: c.args,
         cwd: Some(asking.base.to_owned()),
-        env: c.env,
+        env,
         tail_max: LONG_TAIL_MAX,
         verbatim: c.verbatim,
     };

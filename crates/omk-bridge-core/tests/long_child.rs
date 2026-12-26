@@ -272,6 +272,23 @@ fn the_end_of_the_output_is_kept() {
     });
 }
 
+/// 파이썬 서버가 찍은 주소가 바로 보이게 한다.
+#[test]
+fn python_is_told_not_to_hold_its_output() {
+    let tmp = TmpDir::new();
+    let c = yes(&tmp);
+    let command = sh(
+        "echo \"held=$PYTHONUNBUFFERED\"",
+        "echo held=%PYTHONUNBUFFERED%",
+    );
+    let shown = block(async {
+        let mut child = c.start_long(command).await.unwrap();
+        ended(&mut child).await;
+        child.tail()
+    });
+    assert!(format!("{shown:?}").contains("held=1"), "{shown:?}");
+}
+
 /// 멈추거나 버리면 손자까지 끝나 포트가 빈다.
 #[test]
 fn stopping_or_dropping_frees_the_port() {
