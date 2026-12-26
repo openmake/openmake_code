@@ -185,6 +185,8 @@ pub(crate) struct Desk<'a> {
     /// 지금 쓰는 도구 — 띄운 서버를 끝낼 때 찾는다.
     live: Mutex<Option<Arc<Tools>>>,
     servers: Arc<ServerLog>,
+    /// 도구가 결과를 자르기 전에 가릴 값.
+    secrets: Redactor,
     /// 설정이 켰을 때만.
     evidence: Option<Evidence>,
     /// 증거를 올리도록 설정했을 때만.
@@ -285,6 +287,7 @@ impl<'a> Desk<'a> {
             body_max_bytes: RESPONSE_MAX,
         };
         let env = |name: &str| std::env::var(name).ok();
+        let secrets = Redactor::new(secrets);
         let client = match &link {
             Link::OpenMake(cfg) => {
                 warn_short(&cfg.api_key);
@@ -307,7 +310,7 @@ impl<'a> Desk<'a> {
                     .map_err(|e| reason(&e))?
             }
         }
-        .redacting(Redactor::new(secrets));
+        .redacting(secrets.clone());
         let determined = args
             .model
             .as_deref()
@@ -375,6 +378,7 @@ impl<'a> Desk<'a> {
         };
         Ok(Desk {
             servers: Arc::new(ServerLog::new(store.dir().to_owned())),
+            secrets,
             live: Mutex::default(),
             store,
             last_link,
@@ -728,6 +732,7 @@ impl<'a> Desk<'a> {
         let tools = Arc::new(
             tools
                 .on_server(Arc::new(move |e| log.see(e)))
+                .hiding(self.secrets.clone())
                 .asked_by(asker)
                 .with_mcp(Arc::clone(&self.mcp), mcp)
                 .with_extras(extra_tools(self.settings.tools, self.link.is_direct())),

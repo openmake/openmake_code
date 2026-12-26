@@ -154,7 +154,9 @@ pub(crate) fn shown(s: &ServerStatus) -> String {
 
 /// `stop` 이 정리할 틈으로 주는 시간.
 const STOP_GRACE: Duration = Duration::from_secs(2);
-/// 기억할 주소의 수.
+/// 가릴 값을 지운 글 — 자르기 전에 부른다. 잘린 키는 키로 보이지 않는다.
+pub(crate) type Clean<'a> = &'a (dyn Fn(&str) -> String + Send + Sync);
+/// 기억할 주소의 수 — 이 PC 의 것과 바깥의 것을 따로 센다.
 const URLS_MAX: usize = 8;
 
 /// 띄우거나 끝낸 서버 하나.
@@ -185,16 +187,22 @@ struct Running {
     /// 한 번 본 주소 — 출력이 길어지면 끝부분만 남아 처음에 찍은 주소가 밀려난다.
     urls: Vec<FoundUrl>,
     exposed: bool,
-    /// `child` 뒤에 버려진다 — 끝낸 다음에 알린다.
-    _mark: Option<Mark>,
+    /// `child` 뒤에 버려진다 — 끝낸 다음에 알린다. 스스로 끝난 것은 그것을 안 때 버린다.
+    mark: Option<Mark>,
 }
 
 impl Running {
-    fn new(name: String, command: String, child: LongChild, hook: Option<&ServerHook>) -> Running {
+    fn new(
+        name: String,
+        command: String,
+        child: LongChild,
+        hook: Option<&ServerHook>,
+        clean: Clean<'_>,
+    ) -> Running {
         let mark = child.pid().zip(hook).map(|(pid, hook)| {
             hook(ServerEvent::Up {
                 pid,
-                command: command.clone(),
+                command: clean(&command),
             });
             Mark {
                 pid,
@@ -202,7 +210,7 @@ impl Running {
             }
         });
         Running {
-            _mark: mark,
+            mark,
             name,
             command,
             child,
@@ -212,10 +220,15 @@ impl Running {
     }
 
     fn status(&mut self) -> ServerStatus {
-        let exited = self.child.exited();
+        let exited = self.exited();
         let tail = self.child.tail();
         for u in find_urls(&tail) {
-            if self.urls.len() < URLS_MAX && !self.urls.contains(&u) {
+            let same = self
+                .urls
+                .iter()
+                .filter(|k| k.loopback == u.loopback)
+                .count();
+            if same < URLS_MAX && !self.urls.contains(&u) {
                 self.urls.push(u);
             }
         }
@@ -230,12 +243,20 @@ impl Running {
         }
     }
 
-    fn runs(&mut self) -> bool {
-        self.child.exited().is_none()
+    /// 끝났으면 종료 코드. 끝난 것의 기록은 남기지 않는다 — 그 pid 는 다른 프로그램의 것이 될 수 있다.
+    fn exited(&mut self) -> Option<i32> {
+        let code = self.child.exited()?;
+        self.mark = None;
+        Some(code)
     }
 
-    fn output(&self, lines: usize) -> String {
-        cut_middle(last_lines(&self.child.tail(), lines), RESULT_MAX_BYTES)
+    fn runs(&mut self) -> bool {
+        self.exited().is_none()
+    }
+
+    fn output(&self, lines: usize, clean: Clean<'_>) -> String {
+        let text = clean(last_lines(&self.child.tail(), lines));
+        cut_middle(&text, RESULT_MAX_BYTES)
     }
 }
 
@@ -282,7 +303,12 @@ fn room(list: &mut [Running], name: &str) -> Result<(), String> {
 }
 
 impl Servers {
-    pub(crate) async fn call(&self, core: &BridgeCore, a: Action) -> Result<ToolResult, Failed> {
+    pub(crate) async fn call(
+        &self,
+        core: &BridgeCore,
+        a: Action,
+        clean: Clean<'_>,
+    ) -> Result<ToolResult, Failed> {
         match a {
             Action::List => {
                 let all: Vec<String> = self.status().await.iter().map(shown).collect();
@@ -297,8 +323,8 @@ impl Servers {
                 let Some(at) = list.iter().position(|r| r.name == name) else {
                     return Err(unknown(&list, &name).into());
                 };
-                let exited = list[at].child.exited();
-                let mut text = list[at].output(lines);
+                let exited = list[at].exited();
+                let mut text = list[at].output(lines, clean);
                 if let Some(code) = exited {
                     text.push_str(&format!("\n(exited with code {code})"));
                 }
@@ -308,7 +334,7 @@ impl Servers {
                 self.stop(&name).await?;
                 Ok(done(format!("stopped {name}")))
             }
-            Action::Start { name, command } => self.start(core, name, command).await,
+            Action::Start { name, command } => self.start(core, name, command, clean).await,
         }
     }
 
@@ -317,10 +343,11 @@ impl Servers {
         core: &BridgeCore,
         name: String,
         command: String,
+        clean: Clean<'_>,
     ) -> Result<ToolResult, Failed> {
         room(&mut self.list.lock().await, &name)?;
         let child = core.start_long(&command).await?;
-        let mut new = Running::new(name, command, child, self.hook.get());
+        let mut new = Running::new(name, command, child, self.hook.get(), clean);
         // 목록에는 기다린 뒤에 넣는다 — 턴이 취소돼 이 미래가 버려지면 띄운 것도 함께 끝난다.
         let deadline = tokio::time::Instant::now() + START_WAIT;
         let status = loop {
@@ -334,7 +361,7 @@ impl Servers {
                 };
                 return Err(format!(
                     "the server exited with code {code}{hint}\n{}",
-                    new.output(LINES_DEFAULT)
+                    new.output(LINES_DEFAULT, clean)
                 )
                 .into());
             }
@@ -343,7 +370,7 @@ impl Servers {
             }
             tokio::time::sleep(START_STEP).await;
         };
-        let text = format!("{}\n{}", shown(&status), new.output(LINES_DEFAULT));
+        let text = format!("{}\n{}", shown(&status), new.output(LINES_DEFAULT, clean));
         let mut list = self.list.lock().await;
         // 기다리는 동안 다른 것이 떴을 수 있다.
         if let Err(why) = room(&mut list, &new.name) {

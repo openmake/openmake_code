@@ -62,6 +62,7 @@ impl Extras {
         access: Access,
         name: &str,
         arguments: &str,
+        clean: server::Clean<'_>,
     ) -> Result<ToolResult, Failed> {
         if !self.has(name) {
             return Err(Failed::new(Cause::BadCall, not_run("unknown tool")));
@@ -71,7 +72,7 @@ impl Extras {
                 return Err(Failed::new(Cause::BadCall, not_run("unknown tool")));
             }
             let action = server::parse(arguments).map_err(|e| Failed::new(Cause::BadCall, e))?;
-            return self.servers.call(core, action).await;
+            return self.servers.call(core, action, clean).await;
         }
         let (items, cut) = todo::parse(arguments).map_err(|e| Failed::new(Cause::BadCall, e))?;
         let mut text = todo::shown(&items);

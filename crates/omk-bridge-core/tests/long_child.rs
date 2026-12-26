@@ -269,6 +269,18 @@ fn the_end_of_the_output_is_kept() {
             tail.len()
         );
         assert!(!tail.contains('\u{fffd}'), "반쪽 글자가 남았다");
+        // 앞이 잘린 줄은 통째로 뺀다 — 키의 뒷부분만 남으면 가리지 못한다.
+        let first = tail.lines().next().unwrap();
+        assert!(first.starts_with(sh("가나다라-", "abcdefgh-")), "{first:?}");
+
+        // 줄이 없는 긴 글도 앞을 조금 뺄 뿐이다.
+        #[cfg(unix)]
+        {
+            let one = "head -c 300000 /dev/zero | tr '\\0' a";
+            let mut child = c.start_long(one).await.unwrap();
+            assert_eq!(ended(&mut child).await, 0);
+            assert_eq!(child.tail().len(), 252 * 1024);
+        }
     });
 }
 

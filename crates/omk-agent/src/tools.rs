@@ -17,6 +17,7 @@ use crate::extras::{ExtraTools, Extras};
 use crate::mcp::{McpPolicy, McpServers, McpTools};
 use crate::paths::{locate, locate_file, private_root};
 use crate::read::window;
+use crate::redact::Redactor;
 use crate::spec::{
     self, CODE_NAV, DELETE, DIAGNOSTICS, EDIT, EXEC, LIST, READ, TEST_DETECT, WRITE, text,
 };
@@ -119,6 +120,7 @@ pub struct Tools {
     pub(crate) asker: Asker,
     mcp: Option<McpTools>,
     extras: Extras,
+    secrets: Redactor,
 }
 
 /// 앞부분만 남긴다.
@@ -237,15 +239,26 @@ fn tool_text(t: &ToolOutput, truncated: bool) -> String {
     }
 }
 
+/// 상한에서 잘린 글의 반쪽 줄을 뺀다 — 키의 앞부분만 남으면 가리지 못한다. 줄이 아주 길면 4KiB 만 뺀다.
+fn without_half_line(text: &str) -> &str {
+    let from = text.floor_char_boundary(text.len().saturating_sub(4 * 1024));
+    let end = text[from..].rfind('\n').map_or(from, |at| from + at + 1);
+    &text[..end]
+}
+
 /// 명령 결과 — 종료 코드가 0 이 아니면 실패다.
-fn exec_result(r: &BridgeResult) -> ToolResult {
+fn exec_result(r: &BridgeResult, clean: &dyn Fn(&str) -> String) -> ToolResult {
     let code = r.exit_code.unwrap_or(1);
     let mut text = format!("종료 코드: {code}");
     for (name, out) in [("stdout", &r.stdout), ("stderr", &r.stderr)] {
         if let Some(out) = out.as_deref().filter(|o| !o.is_empty()) {
+            let out = match r.truncated == Some(true) && name == "stdout" {
+                true => without_half_line(out),
+                false => out,
+            };
             text.push_str(&format!(
                 "\n--- {name} ---\n{}",
-                cut_middle(out, RESULT_MAX_BYTES / 2)
+                cut_middle(&clean(out), RESULT_MAX_BYTES / 2)
             ));
         }
     }
@@ -280,6 +293,7 @@ impl Tools {
             asker: Asker::default(),
             mcp: None,
             extras: Extras::default(),
+            secrets: Redactor::default(),
         })
     }
 
@@ -349,6 +363,16 @@ impl Tools {
     }
 
     /// MCP 설정의 비밀을 가린다.
+    /// 자르기 전에 지울 것을 단다 — 자른 뒤에 지우면 자른 자리에 걸친 키의 일부가 남는다. 부르는 쪽은 결과를 한 번 더 지운다.
+    pub fn hiding(mut self, secrets: Redactor) -> Tools {
+        self.secrets = secrets;
+        self
+    }
+
+    fn clean(&self, text: &str) -> String {
+        self.hide(self.secrets.hide(text))
+    }
+
     pub(crate) fn hide(&self, text: String) -> String {
         match &self.mcp {
             Some(m) => m.servers.hide(text),
@@ -362,7 +386,10 @@ impl Tools {
         let r = match mcp.filter(|m| access == Access::Full && m.has(name)) {
             Some(m) => m.call(name, arguments).await,
             None if self.extras.has(name) => {
-                self.extras.call(&self.core, access, name, arguments).await
+                let clean = |t: &str| self.clean(t);
+                self.extras
+                    .call(&self.core, access, name, arguments, &clean)
+                    .await
             }
             None => match spec::parse(access, name, arguments) {
                 Ok((name, args)) => self.dispatch(name, &args).await,
@@ -371,7 +398,7 @@ impl Tools {
         };
         let r = r.unwrap_or_else(|e| ToolResult::failed(e.cause, e.text));
         ToolResult {
-            text: cut(r.text),
+            text: cut(self.clean(&r.text)),
             ..r
         }
     }
@@ -417,7 +444,7 @@ impl Tools {
         };
         let r = self.send(&req).await.map_err(Failed::from_core)?;
         if name == EXEC {
-            return Ok(exec_result(&r));
+            return Ok(exec_result(&r, &|t| self.clean(t)));
         }
         let text = if let Some(mut lines) = r.entries {
             if let Some(ToolOutput::Skipped(n)) = r.tool.as_deref() {
@@ -544,6 +571,9 @@ mod tests {
     #[test]
     fn long_output_keeps_both_ends() {
         assert_eq!(cut_middle("짧다", 6), "짧다");
+        // 상한에서 잘린 글은 반쪽 줄을 뺀다. 줄이 없으면 끝을 조금 뺀다.
+        assert_eq!(super::without_half_line("a\n가\nomk_te"), "a\n가\n");
+        assert_eq!(super::without_half_line(&"가".repeat(2000)).len(), 1902);
         let s = cut_middle(&format!("처음{}끝", "가".repeat(100)), 20);
         assert!(s.starts_with("처음") && s.ends_with("끝"), "{s}");
         assert!(s.contains("가운데"), "{s}");

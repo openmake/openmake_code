@@ -316,7 +316,9 @@ async fn running(tools: &Tools, at: Instant) -> String {
         .iter()
         .filter(|s| s.exited.is_none())
         .map(|s| {
-            let url = s.urls.first().map_or("", |u| u.url.as_str());
+            // `/open` 이 여는 것과 같은 주소.
+            let url = s.urls.iter().find(|u| u.loopback).or(s.urls.first());
+            let url = url.map_or("", |u| u.url.as_str());
             visible::line(format!("{} {url}", s.name).trim_end())
         })
         .collect();

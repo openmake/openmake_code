@@ -320,6 +320,8 @@ pub struct LongSpec {
 
 /// 자식이 끝난 뒤 남은 출력을 읽기를 기다리는 상한 — 그룹을 벗어난 손자가 파이프를 쥐고 있을 수 있다.
 const OUTPUT_WAIT: Duration = Duration::from_millis(300);
+/// 앞이 잘린 첫 줄에서 뺄 바이트의 상한 — 키는 이보다 짧다.
+const HALF_LINE_MAX: usize = 4 * 1024;
 /// 끝내 달라고 한 뒤 그룹이 비었는지 보는 간격.
 #[cfg(not(windows))]
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -363,17 +365,23 @@ impl LongChild {
         self.child.id()
     }
 
-    /// 표준 출력과 오류를 온 차례로 — 끝의 `tail_max` 바이트.
+    /// 표준 출력과 오류를 온 차례로 — 끝의 `tail_max` 바이트. 앞을 잘랐으면 반쪽 줄은 뺀다: 키의 뒷부분만 남으면 부르는 쪽이 가리지 못한다.
     pub fn tail(&self) -> String {
         let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let bytes: Vec<u8> = kept.iter().copied().collect();
         drop(kept);
-        // 앞을 잘랐으면 반쪽 글자(많아야 3바이트)로 시작할 수 있다.
-        let half = bytes.iter().take(3).take_while(|b| **b & 0xC0 == 0x80);
         let from = if bytes.len() < self.tail_max {
             0
         } else {
-            half.count()
+            // 줄이 아주 길면 이만큼만 뺀다. 그 자리는 글자의 가운데(많아야 3바이트)일 수 있다.
+            let edge = HALF_LINE_MAX.min(bytes.len() / 4);
+            match bytes[..edge].iter().position(|b| *b == b'\n') {
+                Some(end) => end + 1,
+                None => {
+                    let half = bytes[edge..].iter().take(3);
+                    edge + half.take_while(|b| **b & 0xC0 == 0x80).count()
+                }
+            }
         };
         String::from_utf8_lossy(&bytes[from..]).into_owned()
     }
