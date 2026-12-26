@@ -27,7 +27,7 @@ npm rm -g @openmake/cli
 | `status` | 서버의 로컬 실행 기능, PC·폴더 id, 접속 기기 | 0, 조회 실패 1 |
 | `connect [dir]` | 폴더를 상주 연결한다 | Ctrl+C 로 끝내면 0 |
 | `"목표" [--dir .] [--yes] [--resume]` | 작업을 만들어 끝까지 따라간다 | 완료 0, 그 밖 1 |
-| `tasks [--all] [--dir .]` | 이 폴더에서 만든 작업 목록 | 0 |
+| `tasks [--all] [--dir .]` | 이 폴더에서 만든 작업 목록. 줄 앞의 작업 ID 를 `show`·`resume`·`share` 에 그대로 쓴다 | 0 |
 | `show <taskId> [--steps] [--diff]` | 작업 기록을 다시 본다 | 0 |
 | `resume <taskId> [--dir .] [--yes]` | 이어하기(진행 중이면 따라가기) | 완료 0, 그 밖 1 |
 | `share <taskId> [--link] [--preview] [--off] [--open] [--republish] [--no-steps] [--no-diff] [--no-artifacts] [--yes]` | 읽기 전용 링크 | 0, 비대화형에서 `--yes` 없으면 1 |

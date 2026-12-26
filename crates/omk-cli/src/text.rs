@@ -47,15 +47,6 @@ pub(crate) fn percent(progress: Option<f64>) -> String {
     format!("{}", (progress.unwrap_or(0.0) + 0.5).floor() + 0.0)
 }
 
-/// 작업 id 의 짧은 표시 — 12자를 넘으면 앞 8자.
-pub(crate) fn short_id(id: &str) -> String {
-    if len16(id) > 12 {
-        format!("{}…", head16(id, 8))
-    } else {
-        id.to_owned()
-    }
-}
-
 /// 작업 시각 `월/일 시:분`(이 PC 의 시간대). 없거나 읽지 못하면 `-`.
 pub(crate) fn when(iso: Option<&str>) -> String {
     let Some(t) = iso.and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok()) else {
@@ -73,7 +64,7 @@ pub(crate) fn when(iso: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{head16, len16, one_line, pad_end, pad_start, percent, short_id, when};
+    use super::{head16, len16, one_line, pad_end, pad_start, percent, when};
 
     #[test]
     fn lengths_are_utf16_units() {
@@ -109,9 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn short_ids_and_unreadable_times() {
-        assert_eq!(short_id("task-1234567"), "task-1234567");
-        assert_eq!(short_id("task-12345678"), "task-123…");
+    fn unreadable_times() {
         assert_eq!(when(None), "-");
         assert_eq!(when(Some("")), "-");
         assert_eq!(when(Some("어제")), "-");

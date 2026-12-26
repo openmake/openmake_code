@@ -5,7 +5,7 @@ use omk_api::types::Task;
 use crate::context::{self, Context, Stop};
 use crate::out;
 use crate::run::is_live;
-use crate::text::{head16, one_line, pad_end, pad_start, percent, short_id, when};
+use crate::text::{head16, one_line, pad_end, pad_start, percent, when};
 
 pub(crate) async fn tasks(ctx: &Context, all: bool, dir: &str) -> Result<u8, Stop> {
     let cfg = ctx.require_config()?;
@@ -59,9 +59,10 @@ fn row(t: &Task) -> String {
         Some(f) if !f.is_empty() => format!(" · 폴더 {f}"),
         _ => String::new(),
     };
+    // `show`·`resume`·`share` 는 전체 ID 로만 찾는다 — 옮겨 적을 수 있게 줄이지 않고, 좁은 터미널에서도 끊기지 않게 맨 앞에 둔다.
     format!(
         "  {} {} {}%  {}  omk-task/{}{folder}{flag}",
-        pad_end(&short_id(&t.id), 10),
+        pad_end(&t.id, 10),
         pad_end(&t.status, 9),
         pad_start(&percent(t.progress), 3),
         when(t.created_at.as_deref()),

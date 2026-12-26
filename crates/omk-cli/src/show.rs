@@ -5,7 +5,7 @@ use omk_bridge_conn::js_string;
 
 use crate::context::{Context, Stop};
 use crate::out;
-use crate::text::{head16, len16, one_line, percent, short_id, when};
+use crate::text::{head16, len16, one_line, percent, when};
 
 pub(crate) async fn show(ctx: &Context, id: &str, steps: bool, diff: bool) -> Result<u8, Stop> {
     let api = ctx.require_config()?.client()?;
@@ -58,7 +58,7 @@ fn summary(task: &Task, log: &[TaskStep], diffs: usize) {
     };
     out::say(&format!(
         "\x1b[1m{}\x1b[0m  {tone}{}\x1b[0m {}%  {}",
-        short_id(&task.id),
+        task.id,
         task.status,
         percent(task.progress),
         when(task.created_at.as_deref())
