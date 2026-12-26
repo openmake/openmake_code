@@ -91,8 +91,13 @@ impl World {
     /// 질문 하나를 돌린다. 모델은 지침을 확인하고 올리기가 `sent` 까지 간 뒤에 답한다 — 이 PC 가 답을 다 적은 뒤라 차례가 늘 같다. 올리는
     /// 폴더는 첫 이벤트가 날 때 생긴다.
     fn ask(&self, model: Vec<Reply>, sent: fn(&Path) -> bool) -> Run {
-        let home = self.pc.home.clone();
-        let sent = move || sent(&upload_dir(&home).unwrap_or_default()) && idle(&home);
+        let (home, fake, before) = (self.pc.home.clone(), self.fake.clone(), self.fake.asked());
+        // 앞의 질문이나 다른 창이 남긴 파일만 보면, 이 질문의 올리는 쪽이 잠금을 쥐기도 전에 끝났다고 본다. 묻는 쪽은 잠금부터 쥔다 —
+        // 물은 것을 먼저 보고 잠금을 나중에 본다.
+        let sent = move || {
+            let dir = upload_dir(&home).unwrap_or_default();
+            (fake.asked() > before || resting(&dir)) && sent(&dir) && idle(&home)
+        };
         self.ask_when(model, Arc::new(sent))
     }
 
@@ -142,6 +147,12 @@ fn emptied(d: &Path) -> bool {
 /// 모으지 않는다고 들었다.
 fn rested(d: &Path) -> bool {
     read(&d.join("state.json"))["rest_until"].is_i64()
+}
+
+/// 쉬는 날이 남았다 — 올리는 쪽이 묻지 않는다.
+fn resting(d: &Path) -> bool {
+    let until = read(&d.join("state.json"))["rest_until"].as_i64();
+    until.is_some_and(|t| t > unix_now())
 }
 
 fn failed_once(d: &Path) -> bool {
@@ -490,7 +501,10 @@ impl World {
         let child = self.pc.command(&["agent", "가"]).spawn().unwrap();
         until("도는 창", || {
             let heard = upload_dir(&self.pc.home).is_some_and(|d| d.join("pass").exists());
-            self.fake.told() > told && self.fake.prompts().len() > calls && heard
+            self.fake.told() > told
+                && self.fake.prompts().len() > calls
+                && heard
+                && idle(&self.pc.home)
         });
         self.fake.set(|s| s.wait = None);
         (child, flag)
@@ -654,13 +668,19 @@ const TOLD: &str = "이 창에서는 증거를 더 올리지 않습니다";
 fn an_open_window_stops_once_turned_off() {
     for other in [false, true] {
         let w = World::new();
-        w.fake.set(|s| s.model = answer().into());
+        // 첫 답의 증거는 올리는 쪽이 끝난 뒤에 난다 — 먼저 나면 끄기 전에 서버로 간다.
+        let sent = settled(&w.pc, &w.fake);
+        w.fake.set(|s| {
+            s.model = answer().into();
+            s.wait = Some(sent);
+        });
         let mut t = w.pc.terminal(&["agent", "--no-tui"]);
         t.answer("\n> ", "하나");
         t.until("답");
         until("첫 질문의 허락", || {
             upload_dir(&w.pc.home).is_some_and(|d| d.join("pass").exists())
         });
+        w.fake.set(|s| s.wait = None);
         w.upload(false);
         if other {
             w.runs_while_off();
