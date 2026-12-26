@@ -174,6 +174,30 @@ impl Tools {
         Ok(Some(content))
     }
 
+    /// 파일의 내용(없으면 None) — 경로 검사는 다른 도구와 같다. 글이 아니면 Err.
+    pub async fn text(&self, path: &str) -> Result<Option<String>, String> {
+        let spot = self.file(path).await?;
+        self.content(&spot).await
+    }
+
+    /// 묻지 않고 그 내용으로 되돌린다(None이면 지운다). 사용자가 친 명령(/undo·/redo)만 부른다.
+    /// `ChangePolicy`를 보지 않고 `log`에도 넘기지 않는다.
+    pub async fn restore(&self, path: &str, content: Option<&str>) -> Result<(), String> {
+        // 쓰기 직전에 경로 검사를 다시 지난다 — 링크가 끼어들면 거절한다.
+        let spot = self.file(path).await?;
+        if content.is_none() && spot.len.is_none() {
+            return Ok(());
+        }
+        let req = match content {
+            Some(new) => {
+                json!({"kind": "write", "path": spot.rel, "contentB64": base64(new.as_bytes())})
+            }
+            None => json!({"kind": "delete", "path": spot.rel}),
+        };
+        self.send(&req).await?;
+        Ok(())
+    }
+
     /// 한 일을 한 줄로 돌려준다.
     pub(crate) async fn change(
         &self,

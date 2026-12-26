@@ -490,3 +490,45 @@ fn a_refused_change_is_not_logged_and_a_failed_log_is_told() {
         assert_eq!(text(&t, "새.txt"), "가");
     });
 }
+
+#[test]
+fn restore_writes_and_deletes_without_asking() {
+    let t = folder();
+    block(async {
+        // 묻는 정책이어도 사용자가 시킨 되돌리기는 묻지 않는다.
+        let a = Asked::new([]);
+        let tools = asked_tools(&t, &a).await;
+        tools.restore("새.txt", Some("가\n")).await.unwrap();
+        assert_eq!(text(&t, "새.txt"), "가\n");
+        assert_eq!(tools.text("새.txt").await.unwrap().as_deref(), Some("가\n"));
+        tools.restore("새.txt", None).await.unwrap();
+        assert!(!t.0.join("w/새.txt").exists());
+        assert_eq!(tools.text("새.txt").await.unwrap(), None);
+        // 없는 파일을 None으로 되돌리면 Ok다.
+        tools.restore("새.txt", None).await.unwrap();
+        assert_eq!(a.count(), 0);
+    });
+}
+
+#[test]
+fn restore_refuses_the_same_paths_as_the_tools() {
+    let t = folder();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(t.0.join("밖.txt"), t.0.join("w/link")).unwrap();
+    block(async {
+        let tools = tools(&t).await;
+        for p in ["../밖.txt", ".env", ".git/config", ".openmake/config.json"] {
+            assert!(tools.restore(p, Some("x")).await.is_err(), "{p}");
+            assert!(tools.text(p).await.is_err(), "{p}");
+        }
+        #[cfg(unix)]
+        {
+            assert!(tools.restore("link", Some("x")).await.is_err());
+            assert!(tools.text("link").await.is_err());
+        }
+    });
+    assert_eq!(
+        std::fs::read_to_string(t.0.join("밖.txt")).unwrap(),
+        "OUTSIDE"
+    );
+}
