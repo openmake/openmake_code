@@ -3,13 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use omk_agent::{Access, Origin, Skill, Subagent, scan_skills, split_frontmatter};
-use omk_bridge_host::visible;
 
 use crate::agent_config::{inside, valid_agent_name};
 use crate::commands::{self, Custom};
 use crate::out;
 use crate::received::{PROJECT_SKILLS, Project};
 use crate::repl::COMMANDS;
+use crate::window;
 
 /// 홈 아래의 사용자 스킬 폴더 — 앞의 것이 이긴다.
 const USER_SKILLS: [&str; 2] = [".agents/skills", ".claude/skills"];
@@ -33,13 +33,16 @@ pub(crate) struct Gathered {
 /// 알릴 글을 찍는다 — 많으면 앞의 것과 남은 수만.
 pub(crate) fn tell(notices: &[String]) {
     for line in shortened(notices) {
-        out::err(&format!("주의: {}", shown(&line)));
+        out::err(&shown(&line));
     }
 }
 
 /// 받은 글이 적은 이름이 섞인다 — 빈칸으로 줄을 밀어 프로그램의 말처럼 보이게 하거나 화면을 채우지 못하게 한다.
 fn shown(notice: &str) -> String {
-    visible::received(&crate::text::head16(notice, NOTICE_SHOWN))
+    window::notice(&format!(
+        "주의: {}",
+        crate::text::head16(notice, NOTICE_SHOWN)
+    ))
 }
 
 fn shortened(notices: &[String]) -> Vec<String> {
@@ -341,9 +344,9 @@ mod tests {
     #[test]
     fn a_notice_can_not_pose_as_the_program() {
         let forged = format!("a{}이 폴더를 확인했습니다", " ".repeat(100));
-        assert!(!shown(&forged).contains("  "));
+        assert!(!shown(&forged).replace("\n  │ ", "").contains("  "));
         assert!(shown(&"가".repeat(5000)).chars().count() < 400);
-        assert_eq!(shown("보통 알림"), "보통 알림");
+        assert_eq!(shown("보통 알림"), "주의: 보통 알림");
     }
 
     #[test]

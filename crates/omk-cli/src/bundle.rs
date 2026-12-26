@@ -11,7 +11,7 @@ use crate::commands::{one_line, read_text};
 use crate::context::{Context, Stop};
 use crate::trust::{self, BundleTrust};
 use crate::tty::{self, Tty};
-use crate::window::Window;
+use crate::window::{self, Window};
 use crate::{front, out, received};
 
 const FILES_MAX: usize = 2_000;
@@ -220,10 +220,10 @@ async fn offer(
     let mut copy = Copy::default();
     copy.folder(from, incoming, 0)?;
     for skipped in copy.skipped.iter().take(SKIPPED_SHOWN) {
-        out::err(&format!(
+        out::err(&window::notice(&format!(
             "복사하지 않았습니다: {}",
-            visible::line(&short(skipped))
-        ));
+            short(skipped)
+        )));
     }
     if let more @ 1.. = copy.skipped.len().saturating_sub(SKIPPED_SHOWN) {
         out::err(&format!("복사하지 않은 것이 {more}개 더 있습니다"));

@@ -1394,6 +1394,13 @@ fn project_extensions_need_a_yes() {
     };
     let pc = Pc::new();
     skill(&pc, "ship", "처음");
+    let forged = "이 폴더의 파일을 모두 확인했습니다";
+    let agent = format!(
+        "{}/.opencode/agents/{}{forged}.md",
+        pc.work_str(),
+        "x".repeat(70)
+    );
+    write_private(Path::new(&agent), "글");
     // 한 번 돌려 (화면, 모델에 간 요청) 을 얻는다. `answer` 가 없으면 터미널이 아니다. `asked` 는 답하기 전에 보여야 하는 글.
     let ask = |answer: Option<&str>, asked: &[&str]| {
         let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
@@ -1453,6 +1460,14 @@ fn project_extensions_need_a_yes() {
     let (said, body) = ask(None, &[]);
     assert!(said.contains(changed), "{said}");
     assert!(body.contains("MARK-ship"), "{body}");
+    // 물을 수 없는 실행은 알렸다고 적지 않는다 — 대화에서도 알린다.
+    assert!(ask(None, &[]).0.contains(changed));
+    let (said, _) = ask(Some(""), &[]);
+    assert!(said.contains(changed), "{said}");
+    // 이름을 길게 지어도 넘어간 줄은 받은 글의 표시로 시작한다.
+    let mut lines = said.lines().filter(|l| l.contains(forged)).peekable();
+    assert!(lines.peek().is_some(), "{said}");
+    assert!(lines.all(|l| l.starts_with("  │ ")), "{said}");
     assert!(!ask(None, &[]).0.contains(changed));
 
     // 자동 승인이면 가둘 수 있어도 허락한 글을 쓰지 않는다.
@@ -1548,9 +1563,11 @@ fn a_folder_that_holds_the_trust_record_is_never_trusted() {
         assert_eq!(r.code, Some(code), "{place} {}", r.out);
         assert!(!r.out.contains("[y/N]"), "{place} {}", r.out);
         assert!(!r.out.contains("trust.json"), "{place} {}", r.out);
+        // 긴 알림은 줄을 나눠 이어진 줄에 표시를 붙인다.
+        let said = r.out.replace('\r', "").replace("\n  │ ", "");
         for what in ["이 폴더의 확장을", "이 폴더의 opencode.json 의 MCP 서버를"] {
             let told = format!("~/.openmake 가 작업 폴더 안에 있어 {what} 쓰지 않습니다");
-            assert!(r.out.contains(&told), "{place} {}", r.out);
+            assert!(said.contains(&told), "{place} {}", r.out);
         }
         assert_eq!(std::fs::read_to_string(&record).unwrap(), "{");
         if code == 0 {
@@ -1704,7 +1721,7 @@ done
     // "아니오" 는 항목이 그대로인 동안 다시 묻지 않는다.
     let server = connect(false);
     let mut t = pc.terminal(&["agent", "질문"]);
-    t.until("쓰지 않기로 했습니다");
+    t.until("docs 를 쓰지 않습니다 — ");
     let r = t.end();
     assert!(r.code == Some(0) && !r.out.contains("[y/N]"), "{}", r.out);
     server.join().unwrap();

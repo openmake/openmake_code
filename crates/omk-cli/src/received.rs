@@ -340,8 +340,10 @@ pub(crate) async fn allowed_project(
         ProjectUse::Nothing => return (None, notices),
         ProjectUse::Use => {
             if known.as_deref() != Some(body.as_str()) {
-                // 적지 못하면 다음에 또 알린다.
-                let _ = trust::update(base, |t| t.set_body(folder, &body));
+                // 적지 못하면 다음에 또 알린다. 물을 수 없는 실행은 적지 않는다 — 파이프로 한 번 돌린 뒤 대화에서 보지 못하지 않게.
+                if known.is_none() || tty::interactive() {
+                    let _ = trust::update(base, |t| t.set_body(folder, &body));
+                }
                 if known.is_some() {
                     notices.insert(0, CHANGED.to_owned());
                 }

@@ -43,7 +43,7 @@ use crate::undo_store::{self, UndoStore};
 use crate::upload::{Rest, Uploader};
 use crate::{
     api, confirm, evidence, open_url, out, private_file, received, received_mcp, repl, text, tui,
-    unconfined, update_notice,
+    unconfined, update_notice, window,
 };
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
@@ -679,7 +679,7 @@ impl<'a> Desk<'a> {
         let (more, told) =
             received_mcp::allowed(received, &self.ctx.dir, &self.folder, confined, self.tty).await;
         for t in told {
-            out::err(&format!("주의: {}", visible::line(&t)));
+            out::err(&window::notice(&format!("주의: {t}")));
         }
         self.settings.mcp = std::mem::take(&mut self.settings.mcp).merged(more);
         let mcp = &self.settings.mcp;
@@ -687,7 +687,7 @@ impl<'a> Desk<'a> {
             return;
         }
         for note in mcp.notes() {
-            out::err(&format!("MCP {}", visible::line(note)));
+            out::err(&window::notice(&format!("MCP {note}")));
         }
         for s in mcp.servers() {
             for note in Limits::default().with(s.timeouts()).1 {
@@ -1276,9 +1276,12 @@ pub(crate) fn mcp_line(s: &McpStatus) -> String {
         McpState::Off => format!("MCP {}: 꺼짐(설정)", s.name),
         McpState::Failed { why, stderr } => {
             let mut out = format!(
-                "\x1b[33mMCP {}: 쓰지 못합니다 — {}\x1b[0m",
-                s.name,
-                short(why)
+                "\x1b[33m{}\x1b[0m",
+                window::notice(&format!(
+                    "MCP {}: 쓰지 못합니다 — {}",
+                    s.name,
+                    text::head16(why, MCP_SHOWN)
+                ))
             );
             for l in stderr.lines() {
                 out.push_str(&format!("\n  │ {}", visible::line(l)));
