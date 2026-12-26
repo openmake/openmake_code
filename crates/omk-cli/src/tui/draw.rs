@@ -17,15 +17,29 @@ const POPUP_ROWS: usize = 8;
 const TALK_MIN: usize = 3;
 
 /// 칸 단위로 쓴다 — 화면 밖은 버린다.
-struct Page<'a> {
+pub(super) struct Page<'a> {
     buf: &'a mut Buffer,
     width: usize,
     height: usize,
 }
 
-impl Page<'_> {
+impl<'a> Page<'a> {
+    pub(super) fn new(frame: &'a mut Frame<'_>) -> Page<'a> {
+        let area = frame.area();
+        Page {
+            width: area.width.into(),
+            height: area.height.into(),
+            buf: frame.buffer_mut(),
+        }
+    }
+
+    /// (칸, 줄)
+    pub(super) fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
     /// 쓴 뒤의 칸을 돌려준다.
-    fn put(&mut self, x: usize, y: usize, text: &str, style: Style) -> usize {
+    pub(super) fn put(&mut self, x: usize, y: usize, text: &str, style: Style) -> usize {
         if x >= self.width || y >= self.height {
             return x;
         }
@@ -36,7 +50,7 @@ impl Page<'_> {
         usize::from(end - area.x)
     }
 
-    fn line(&mut self, x: usize, y: usize, line: &[Span]) {
+    pub(super) fn line(&mut self, x: usize, y: usize, line: &[Span]) {
         let mut x = x;
         for s in line {
             x = self.put(x, y, &s.text, s.style);
@@ -57,11 +71,7 @@ impl Page<'_> {
 
 pub(crate) fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
     let area = frame.area();
-    let mut page = Page {
-        width: area.width.into(),
-        height: area.height.into(),
-        buf: frame.buffer_mut(),
-    };
+    let mut page = Page::new(frame);
     if page.width == 0 || page.height == 0 {
         return;
     }

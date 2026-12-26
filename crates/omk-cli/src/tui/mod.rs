@@ -7,6 +7,7 @@ mod app;
 mod complete;
 mod draw;
 mod input;
+pub(crate) mod setup;
 mod talk;
 mod term;
 #[cfg(test)]

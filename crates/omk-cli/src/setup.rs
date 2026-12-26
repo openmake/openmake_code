@@ -559,8 +559,16 @@ pub(crate) fn finish(ctx: &Context, p: &Provider) -> Result<(), Stop> {
     Ok(())
 }
 
+/// 설정 화면 — 전체 화면을 쓸 수 있으면 그것을, 아니면 줄 단위로. 저장까지 한다. 그만두면 `Ok(None)`.
+pub(crate) async fn open(ctx: &Context, tty: &Tty) -> Result<Option<Provider>, Stop> {
+    if crate::tui::usable() {
+        return crate::tui::setup::run(ctx).await;
+    }
+    run_lines(ctx, tty).await
+}
+
 /// 줄 단위 마법사 — 저장까지 한다. 그만두면 `Ok(None)`.
-pub(crate) async fn run_lines(ctx: &Context, tty: &Tty) -> Result<Option<Provider>, Stop> {
+async fn run_lines(ctx: &Context, tty: &Tty) -> Result<Option<Provider>, Stop> {
     if !tty::interactive() {
         out::err("터미널에서 실행하세요. providers.json 을 직접 적어도 됩니다:");
         out::err(EXAMPLE);
