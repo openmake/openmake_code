@@ -1079,6 +1079,48 @@ fn closing_the_window_ends_the_program_and_its_servers() {
     );
 }
 
+/// 끊기거나 오류로 끝난 질문이 바꾼 파일이 있으면 되돌리는 법을 알린다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_question_that_did_not_finish_says_what_it_changed() {
+    const LEFT: &str = "파일 1개가 바뀌었습니다 — /undo 로 되돌립니다.";
+    let write = |path: &str| {
+        asks(
+            "write",
+            serde_json::json!({"path": path, "content": "새 글"}),
+        )
+    };
+    let wait = || asks("exec", serde_json::json!({"command": "true"}));
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        write("a.txt"),
+        wait(),
+        wait(),
+        write("b.txt"),
+        (400, "application/json", "{}".to_owned()),
+    ]);
+    let pc = direct_pc(&url);
+    let mut t = pc.terminal(&["agent", "--no-tui", "--auto-edit"]);
+    t.answer("> ", "하나");
+    t.shown("n=거부: ");
+    t.keys("\x03");
+    t.until("멈췄습니다");
+    t.until(LEFT);
+    // 바꾼 것이 없으면 말하지 않는다.
+    t.answer("> ", "둘");
+    t.shown("n=거부: ");
+    t.keys("\x03");
+    t.answer("> ", "/undo");
+    t.answer("> ", "셋");
+    t.until("오류: ");
+    t.until(LEFT);
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.out.matches("/undo 로 되돌립니다").count(), 2, "{}", r.out);
+    assert!(!pc.work.join("a.txt").exists() && pc.work.join("b.txt").exists());
+    server.join().unwrap();
+}
+
 /// 직접 연결 하나를 기본으로 둔 PC — 모델은 `m`.
 fn direct_pc(url: &str) -> Pc {
     let pc = Pc::new();

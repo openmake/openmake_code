@@ -1,6 +1,7 @@
 //! 되돌리기 — 계획은 순수 함수이고, 실행은 도구의 경로 검사를 그대로 지난다.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 
 use omk_agent::Restored;
 use omk_bridge_conn::sha256_hex;
@@ -136,6 +137,16 @@ pub(crate) fn note(paths: &[String], redo: bool) -> String {
         "[The user {what} the file changes of the previous request: {}]",
         paths.join(", ")
     )
+}
+
+/// 끝까지 가지 못한 질문이 이미 바꾼 파일이 있으면 알릴 줄. `before` 는 부르기 전의 질문 번호 — 질문이 아니었으면 그대로다.
+pub(crate) fn left_behind(session: &Session, before: usize) -> Option<String> {
+    let now = session.question.load(Ordering::SeqCst);
+    if now == before {
+        return None;
+    }
+    let n = span(&session.store().left(now, false)).len();
+    (n > 0).then(|| format!("파일 {n}개가 바뀌었습니다 — /undo 로 되돌립니다."))
 }
 
 fn sha(content: Option<&str>) -> Option<String> {

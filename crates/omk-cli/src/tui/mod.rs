@@ -18,6 +18,7 @@ use std::future::Future;
 use std::io::IsTerminal;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use omk_agent::{Access, Event, Message, Tools, usage};
@@ -411,6 +412,7 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
         }
         ui.app.begin(&line, Instant::now());
         let tools = Arc::clone(&s.tools);
+        let before = s.question.load(Ordering::SeqCst);
         let done = ui
             .pump(&tools, repl::handle(desk, s, &line, &mut feed))
             .await?;
@@ -420,10 +422,16 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
             Woke::Done(Ok(true)) | Woke::Quit => return Ok(()),
             Woke::Done(Ok(false)) if what == Input::Help => ui.app.keys_help(),
             Woke::Done(Ok(false)) | Woke::Submit(_) => {}
-            Woke::Done(Err(Stop::Error(m))) => out::err(&format!("\x1b[31m오류: {m}\x1b[0m")),
+            Woke::Done(Err(Stop::Error(m))) => {
+                out::err(&format!("\x1b[31m오류: {m}\x1b[0m"));
+                repl::tell_left(s, before);
+            }
             // 이미 알렸다.
             Woke::Done(Err(Stop::Exit(_))) => {}
-            Woke::Stop => out::err(&format!("\x1b[33m{}\x1b[0m", repl::STOPPED)),
+            Woke::Stop => {
+                out::err(&format!("\x1b[33m{}\x1b[0m", repl::STOPPED));
+                repl::tell_left(s, before);
+            }
             Woke::Signal(code) => return Err(Stop::Exit(code)),
         }
     }

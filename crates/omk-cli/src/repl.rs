@@ -4,6 +4,7 @@
 //! 도는 동안 친 글은 다음 질문이 되지 않는다.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use omk_agent::{Access, Began, Event, compact};
 use omk_bridge_host::visible;
@@ -353,6 +354,13 @@ pub(crate) async fn handle(
     Ok(false)
 }
 
+/// 끊기거나 오류로 끝난 질문이 바꾼 파일이 있으면 알린다.
+pub(crate) fn tell_left(s: &Session, before: usize) {
+    if let Some(l) = undo::left_behind(s, before) {
+        out::err(&l);
+    }
+}
+
 pub(crate) async fn repl(desk: &Desk<'_>, mut s: Session) -> Result<u8, Stop> {
     let mut signals = Signals::new();
     let mut screen = Screen::live();
@@ -386,6 +394,7 @@ pub(crate) async fn repl(desk: &Desk<'_>, mut s: Session) -> Result<u8, Stop> {
             out::say("");
             break;
         };
+        let before = s.question.load(Ordering::SeqCst);
         let done = tokio::select! {
             r = handle(desk, &mut s, &line, &mut screen) => r,
             code = signals.next() => {
@@ -395,13 +404,17 @@ pub(crate) async fn repl(desk: &Desk<'_>, mut s: Session) -> Result<u8, Stop> {
                     return Err(Stop::Exit(code));
                 }
                 out::err(STOPPED);
+                tell_left(&s, before);
                 continue;
             }
         };
         match done {
             Ok(true) => break,
             Ok(false) => {}
-            Err(Stop::Error(m)) => out::err(&format!("\x1b[31m오류: {m}\x1b[0m")),
+            Err(Stop::Error(m)) => {
+                out::err(&format!("\x1b[31m오류: {m}\x1b[0m"));
+                tell_left(&s, before);
+            }
             // 이미 알렸다.
             Err(Stop::Exit(_)) => {}
         }
