@@ -307,35 +307,30 @@ fn inside(msg: &str, base: &str, windows: bool) -> String {
             '"' | '`' => {
                 at = append_literal(&mut out, msg, at, msg.len(), &dirs, seps, windows);
             }
-            '\'' if opens_quote(msg, at) => match closing_quote(msg, at + 1) {
-                Some(close) => {
-                    let after = &msg[close + 1..];
-                    let after = &after[..after.floor_char_boundary(after.len().min(64))];
-                    let os_error = os_at.partition_point(|&i| i < at) > 0;
-                    let replaced = if single_quote_path(tail(&msg[..at]), after, os_error) {
-                        relative_to(&dirs, seps, windows, &msg[at + 1..], '\'')
-                    } else {
-                        None
-                    };
-                    out.push('\'');
-                    match replaced {
-                        Some((to, n)) => {
-                            out.push_str(&to);
-                            out.push_str(&msg[at + 1 + n..=close]);
-                        }
-                        None => {
-                            append_inner(&mut out, msg, at + 1, close, &dirs, seps, windows);
-                            out.push('\'');
-                        }
-                    }
-                    at = close + 1;
-                }
-                None => {
-                    out.push('\'');
+            '\'' if opens_quote(msg, at) => {
+                let path = relative_to(&dirs, seps, windows, &msg[at + 1..], '\'');
+                // 폴더 이름에도 닫는 꼴(`parents' docs`)이 있을 수 있다 — 바꿀 앞부분은 건너뛰고 찾는다.
+                let from = at + 1 + path.as_ref().map_or(0, |(_, n)| *n);
+                out.push('\'');
+                let Some(close) = closing_quote(msg, from) else {
                     append_inner(&mut out, msg, at + 1, msg.len(), &dirs, seps, windows);
                     break;
+                };
+                let after = &msg[close + 1..];
+                let after = &after[..after.floor_char_boundary(after.len().min(64))];
+                let os_error = os_at.partition_point(|&i| i < at) > 0;
+                match path.filter(|_| single_quote_path(tail(&msg[..at]), after, os_error)) {
+                    Some((to, _)) => {
+                        out.push_str(&to);
+                        out.push_str(&msg[from..=close]);
+                    }
+                    None => {
+                        append_inner(&mut out, msg, at + 1, close, &dirs, seps, windows);
+                        out.push('\'');
+                    }
                 }
-            },
+                at = close + 1;
+            }
             _ => {
                 out.push(c);
                 at += c.len_utf8();
@@ -1176,6 +1171,23 @@ mod tests {
             ),
             "Module 'it's' was resolved to 'it's.tsx', but '--jsx' is not set."
         );
+        // 폴더 이름에 닫는 꼴의 작은따옴표가 있어도 멈추지 않고 끝까지 바꾼다.
+        for (msg, want) in [
+            (
+                "no file '/w/parents' docs/app/a.ts' here",
+                "no file 'a.ts' here",
+            ),
+            (
+                "[Errno 2] No such file: '/w/parents' docs/app'",
+                "[Errno 2] No such file: '.'",
+            ),
+            (
+                "type '/w/parents' docs/app/a.ts' is",
+                "type '/w/parents' docs/app/a.ts' is",
+            ),
+        ] {
+            assert_eq!(inside(msg, "/w/parents' docs/app", false), want);
+        }
         // 맨 위 폴더는 경로의 자리에서도 바꾸지 않는다.
         for (msg, base) in [
             (
