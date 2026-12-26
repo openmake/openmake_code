@@ -36,6 +36,8 @@ const QUEUE_BAD: &str = "queue.jsonl.bad";
 const QUEUE_LOCK: &str = "queue.lock";
 const SEND_LOCK: &str = "send.lock";
 const STATE: &str = "state.json";
+/// 비워야 하는데 아직 다 비우지 못했다는 표시. 있는 동안에는 묻지도 적지도 보내지도 않는다([`Queue::owes`]).
+const PENDING: &str = "clear.pending";
 /// 대기열의 상한(bytes) — 넘으면 오래된 것부터 버린다.
 const QUEUE_MAX: u64 = 512 * 1024;
 /// 이보다 오래된 것은 올리지 않고 버린다(초).
@@ -44,8 +46,9 @@ const KEEP: i64 = 7 * DAY;
 const REST: i64 = DAY;
 /// 한 번에 이어서 보내는 묶음의 수.
 const BATCHES_MAX: usize = 10;
-/// 파일에 적지 못해 들고 있는 것의 상한(bytes).
+/// 파일에 적지 못해 들고 있는 것의 상한(bytes)과 때(초) — 더 오래 들고 있었으면 그 사이 다른 창이 하루를 쉬고 비웠을 수 있다.
 const LATE_MAX: usize = 64 * 1024;
+const LATE_KEEP: u64 = 60 * 60;
 const BUSY: &str = "다른 창이 쓰고 있습니다";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 끝날 때 서버의 답을 기다리는 횟수([`PAUSE`] 마다).
@@ -84,6 +87,12 @@ fn lock(p: &Path) -> Result<Option<Lock>, String> {
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(broken(e)),
     }
+}
+
+/// 이 대기열을 비워야 한다고 남긴다 — 비우기 전에 적는다. 못 비우거나 비우다 끝나도 다음 질문이 안다.
+pub(crate) fn owe(dir: &Path) -> Result<(), String> {
+    private_dir(dir)?;
+    append_to(&dir.join(PENDING), "", 0)
 }
 
 /// 마지막으로 쓴 지 [`KEEP`] 이 지났는가.
@@ -141,8 +150,8 @@ pub(crate) struct Queue {
     dir: PathBuf,
     /// 지금 도는 질문 — 복사한 것끼리 나눠 갖는다.
     question: Arc<Mutex<Question>>,
-    /// 아직 파일에 적지 못한 줄들 — 복사한 것끼리 나눠 갖는다.
-    late: Arc<Mutex<String>>,
+    /// 아직 파일에 적지 못한 줄들과 그 첫 줄의 때(초, UNIX) — 복사한 것끼리 나눠 갖는다.
+    late: Arc<Mutex<(String, i64)>>,
     /// 지금 쉬는가 — 복사한 것끼리 나눠 갖는다.
     rest: Arc<Mutex<Option<Rest>>>,
 }
@@ -165,8 +174,25 @@ impl Queue {
         *held(&self.rest) = r;
     }
 
-    fn late(&self) -> MutexGuard<'_, String> {
+    fn late(&self) -> MutexGuard<'_, (String, i64)> {
         held(&self.late)
+    }
+
+    /// 비울 것이 남았는가 — 표시가 있거나 쉬는 날이 적혀 있다. 쉬는 날은 끝난 뒤에도 비울 때까지 적혀 있으므로, 둘 중 하나만 적었어도 안다.
+    fn owes(&self) -> bool {
+        let marked = self.dir.join(PENDING).symlink_metadata();
+        !marked.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            || State::load(&self.dir).rest.is_some()
+    }
+
+    /// 지금 난 것을 적으면 안 되는가 — 쉬거나(다른 창이 들었으면 상태 파일에 있다) 비울 것이 남았다.
+    fn closed(&self) -> bool {
+        let theirs = || State::load(&self.dir).rest(unix_now());
+        let why = self.rest().or_else(theirs);
+        if why.is_some() {
+            self.set_rest(why);
+        }
+        why.is_some() || self.owes()
     }
 
     /// 잠금을 잡으면 하고, 남이 쥐고 있으면 `None`. 기다리지 않는다.
@@ -268,25 +294,31 @@ impl Queue {
         };
         let line = serde_json::to_string(&e).map_err(|e| e.to_string())? + "\n";
         {
-            let mut late = self.late();
+            let (late, since) = &mut *self.late();
+            if late.is_empty() {
+                *since = unix_now();
+            }
             late.push_str(&line);
             if late.len() > LATE_MAX {
-                *late = newest(&late, LATE_MAX).to_owned();
+                *late = newest(late, LATE_MAX).to_owned();
             }
         }
-        self.once(|| self.settle()).map(drop)
+        // 막혀 있어 들고 있게 되면 쉬는 동안의 것이 아닌지 지금 본다 — 쉰 뒤에는 알 수 없다.
+        let put = self.once(|| self.settle());
+        if !matches!(put, Ok(Some(()))) && self.closed() {
+            self.late().0.clear();
+        }
+        put.map(drop)
     }
 
-    /// 들고 있던 것을 파일에 적는다 — 잠금을 쥐고 부른다. 그 사이 쉬기로 했으면(다른 창이 들었으면 상태 파일에 있다) 버린다: 쉬기 시작할 때 비운
-    /// 대기열에 뒤늦게 적으면 쉰 뒤에 올라간다.
+    /// 들고 있던 것을 파일에 적는다 — 잠금을 쥐고 부른다. 그 사이 쉬기로 했거나 비울 것이 남았으면 버린다: 쉬기 시작할 때 비운 대기열에 뒤늦게 적으면
+    /// 쉰 뒤에 올라간다.
     fn settle(&self) -> Result<(), String> {
-        let mut late = self.late();
+        let (late, since) = &mut *self.late();
         if late.is_empty() {
             return Ok(());
         }
-        let theirs = || State::load(&self.dir).rest(unix_now());
-        if let Some(why) = self.rest().or_else(theirs) {
-            self.set_rest(Some(why));
+        if unix_now().abs_diff(*since) > LATE_KEEP || self.closed() {
             late.clear();
             return Ok(());
         }
@@ -297,7 +329,7 @@ impl Queue {
             let text = self.text()?;
             replace(&self.dir, QUEUE, newest(&text, QUEUE_MAX as usize / 4 * 3))?;
         }
-        append_to(&p, &late, QUEUE_MAX)?;
+        append_to(&p, late, QUEUE_MAX)?;
         late.clear();
         Ok(())
     }
@@ -319,6 +351,10 @@ impl Queue {
         };
         self.locked(|| {
             self.settle()?;
+            // 다른 창이 모으지 않는다고 들었는데 아직 비우지 못했다.
+            if self.owes() {
+                return Ok(Vec::new());
+            }
             let text = self.text()?;
             let good: Vec<(&str, EvidenceEvent)> =
                 text.lines().filter_map(|l| Some((l, ready(l)?))).collect();
@@ -332,20 +368,43 @@ impl Queue {
         .await
     }
 
-    /// 모두 버린다 — 읽을 수 없어 옮겨 둔 것도.
-    async fn clear(&self) -> Result<(), String> {
-        self.locked(|| {
-            self.late().clear();
-            replace(&self.dir, QUEUE, "")?;
-            let bad = self.dir.join(QUEUE_BAD);
-            match fs::remove_file(&bad) {
+    /// 모두 버린다.
+    async fn clear(&self, now: i64) -> Result<(), String> {
+        self.locked(|| self.wipe(now)).await
+    }
+
+    /// 비울 것이 남았으면 버린다. 잠금을 쥐고 다시 본다 — 그 사이 다른 창이 비우고, 모은다는 답을 듣고 새로 적었으면 그것은 버리지 않는다.
+    async fn clear_owed(&self, now: i64) -> Result<(), String> {
+        if !self.owes() {
+            return Ok(());
+        }
+        let wipe = || if self.owes() { self.wipe(now) } else { Ok(()) };
+        self.locked(wipe).await
+    }
+
+    /// 읽을 수 없어 옮겨 둔 것까지 버리고, 다 버린 뒤에야 비워야 한다는 것을 지운다 — 잠금을 쥐고 부른다.
+    fn wipe(&self, now: i64) -> Result<(), String> {
+        let gone = |name: &str| {
+            let p = self.dir.join(name);
+            match fs::remove_file(&p) {
                 Err(e) if e.kind() != ErrorKind::NotFound => {
-                    Err(failed("지우지 못했습니다", &bad, &e))
+                    Err(failed("지우지 못했습니다", &p, &e))
                 }
                 _ => Ok(()),
             }
-        })
-        .await
+        };
+        self.late().0.clear();
+        replace(&self.dir, QUEUE, "")?;
+        gone(QUEUE_BAD)?;
+        let state = State::load(&self.dir);
+        if state.rest.is_some() && state.rest(now).is_none() {
+            let state = State {
+                rest: None,
+                ..state
+            };
+            state.save(&self.dir)?;
+        }
+        gone(PENDING)
     }
 
     /// 보낸 줄을 지운다 — 그 사이 앞이 잘렸을 수 있어 자리가 아니라 글자로 찾는다.
@@ -368,7 +427,7 @@ impl Drop for Queue {
             return;
         }
         for _ in 0..20 {
-            if self.late().is_empty() {
+            if self.late().0.is_empty() {
                 return;
             }
             if matches!(self.once(|| self.settle()), Ok(Some(()))) {
@@ -500,13 +559,21 @@ impl Uploader {
         }
     }
 
-    /// 들은 것을 적고, 서버가 모으지 않으면 모아 둔 것을 버린다. 이어서 보내도 되는가를 돌려준다.
-    async fn heard(&self, state: State, now: i64) -> Result<bool, String> {
+    /// 들은 것을 적고, 서버가 모으지 않으면 모아 둔 것을 버린다. 이어서 보내도 되는가를 돌려준다. 그 사이 다른 창이 모으지 않는다고 들었으면 그것을
+    /// 따른다 — 어느 답이 나중 것인지 알 수 없다.
+    async fn heard(&self, mut state: State, now: i64) -> Result<bool, String> {
+        if state.rest(now).is_none() {
+            state.rest = State::load(&self.queue.dir).rest;
+        }
         let rest = state.rest(now);
         self.queue.set_rest(rest);
+        if rest.is_some() {
+            // 적지 못해도 상태에 쉬는 날이 적히면 안다.
+            let _ = again(|| owe(&self.queue.dir)).await;
+        }
         let kept = again(|| state.save(&self.queue.dir)).await;
         if rest.is_some() {
-            self.queue.clear().await?;
+            self.queue.clear(now).await?;
         }
         kept.map(|()| rest.is_none())
     }
@@ -535,8 +602,10 @@ impl Uploader {
         let state = State::load(dir);
         self.queue.set_rest(state.rest(now));
         if state.rest(now).is_some() {
-            return self.queue.clear().await;
+            return self.queue.clear(now).await;
         }
+        // 쉬기 시작할 때 비우지 못했으면 그것부터다. 못 비우면 묻지도 보내지도 않는다.
+        self.queue.clear_owed(now).await?;
         // 물러난 동안에는 묻지 않는다.
         if !state.wait.due(now) {
             return Ok(());
@@ -571,7 +640,7 @@ impl Uploader {
         state = State::load(dir);
         if state.rest(now).is_some() {
             self.queue.set_rest(state.rest(now));
-            return self.queue.clear().await;
+            return self.queue.clear(now).await;
         }
         if !state.wait.due(now) {
             return Ok(());

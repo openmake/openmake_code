@@ -135,8 +135,10 @@ fn drop_queues(dir: &Path, keep: Option<&Path>, off: bool) {
         let name = name.to_string_lossy();
         let other = name.starts_with(SEND_DIR) && keep != Some(&p);
         if name.starts_with(OLD_SEND_DIR) || other && (off || idle(&p)) {
-            // 지우지 못한 것은 다음에 다시 본다.
-            let _ = fs::remove_dir_all(&p);
+            // 지우지 못한 것은 다음에 다시 본다. 그 전에 다시 켜면 비우고 시작하게 남긴다.
+            if fs::remove_dir_all(&p).is_err() && off && p.is_dir() {
+                let _ = upload::owe(&p);
+            }
         }
     }
 }
@@ -366,6 +368,26 @@ mod tests {
         // 없으면 만들지 않는다.
         forget_queues(&t.0.join("none"), true);
         assert!(!t.0.join("none").exists());
+    }
+
+    /// 사용자가 껐는데 지우지 못했으면, 다시 켰을 때 비우고 시작하도록 남긴다.
+    #[cfg(unix)]
+    #[test]
+    fn a_queue_that_could_not_be_dropped_is_marked() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("undropped");
+        let dir = t.0.join("evidence");
+        let left = dir.join("send-left");
+        fs::create_dir_all(&left).unwrap();
+        let mode = |m: u32| fs::set_permissions(&dir, PermissionsExt::from_mode(m)).unwrap();
+        for off in [false, true] {
+            mode(0o500);
+            drop_queues(&dir, None, off);
+            mode(0o700);
+            assert_eq!(left.join("clear.pending").exists(), off);
+        }
+        forget_queues(&t.0, true);
+        assert!(!left.exists());
     }
 
     /// 쓸 수 없어도 본작업은 모른다 — 다시 쓸 수 있게 되면 그 이벤트부터 쌓인다.

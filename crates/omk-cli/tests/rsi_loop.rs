@@ -7,6 +7,7 @@ mod support;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::agent::{asks, says};
@@ -398,12 +399,16 @@ fn a_server_that_is_off_or_old_is_passed_over_quietly() {
 fn windows_running_at_once_lose_and_repeat_nothing() {
     let w = World::new();
     for round in 1..=2 {
-        // 네 창이 모두 물은 뒤에 답한다 — 끝날 때 그 답을 기다리는 것은 1초까지다.
+        // 앞 차례에 보내던 것이 끊겼으면 1분을 물러나 있어 네 창이 묻지 않는다.
+        w.pass(LATER);
+        // 네 창이 모두 답을 들은 뒤에 모델이 답한다. 끝날 때 그 답을 기다리는 것은 1초까지고 그 뒤에는 버리므로, 물었는지만 보면 서버의 답이
+        // 늦을 때 버린 것을 잃은 것으로 센다 — 한 번은 그보다 늦춘다.
         let fake = w.fake.clone();
-        let asked: Wait = Arc::new(move || fake.asked() >= 4 * round);
+        let told: Wait = Arc::new(move || fake.told() >= 4 * round);
         w.fake.set(|s| {
-            s.wait = Some(asked);
+            s.wait = Some(told);
             s.model = (0..4).map(|_| says("답")).collect();
+            s.late = Duration::from_secs(if round == 1 { 2 } else { 0 });
         });
         let start = |_| w.pc.command(&["agent", "가"]).spawn().unwrap();
         let running: Vec<_> = (0..4).map(start).collect();
@@ -427,6 +432,39 @@ fn windows_running_at_once_lose_and_repeat_nothing() {
     assert_eq!(sent.len(), 8);
     w.server(|c| {
         assert_eq!(ids(&c.ledger), ids(sent));
+        assert_eq!(c.wrong, Vec::<String>::new());
+    });
+}
+
+/// 서버가 모으지 않는다고 답했는데 다른 창이 대기열을 쥐고 있어 비우지 못한 채 끝나도, 하루 뒤 다시 모을 때 그때 남은 것은 서버에 가지 않는다.
+#[test]
+fn what_was_left_when_collecting_stopped_never_arrives() {
+    let w = World::new();
+    w.ask(failure(), |_| true);
+    let left = w.waiting();
+    assert!(!left.is_empty());
+    let dir = upload_dir(&w.pc.home).unwrap();
+    let held = std::fs::File::options()
+        .write(true)
+        .open(dir.join("queue.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    w.server(|c| c.collecting = false);
+    w.ask(answer(), |d| {
+        read(&d.join("state.json"))["rest_until"].is_i64()
+    });
+    held.unlock().unwrap();
+    assert_eq!(w.waiting(), left);
+
+    w.server(|c| c.collecting = true);
+    w.pass(DAY + 1);
+    w.ask(answer(), emptied);
+    w.ask(answer(), emptied);
+    // 하루 뒤의 첫 질문에서 난 것만 갔다.
+    let kept = recorded(&w.pc);
+    w.server(|c| {
+        assert_eq!(c.ledger.len(), 1);
+        assert_eq!(c.ledger[0]["id"], kept[kept.len() - 2]["id"]);
         assert_eq!(c.wrong, Vec::<String>::new());
     });
 }

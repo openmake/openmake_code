@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::{
-    Ahead, BATCHES_MAX, BUSY, LIMITS, QUEUE, QUEUE_BAD, QUEUE_LOCK, QUEUE_MAX, Queue, Rest,
-    SEND_LOCK, STATE, State, Uploader, held,
+    Ahead, BATCHES_MAX, BUSY, LIMITS, PENDING, QUEUE, QUEUE_BAD, QUEUE_LOCK, QUEUE_MAX, Queue,
+    Rest, SEND_LOCK, STATE, State, Uploader, held, owe,
 };
 use crate::backoff::{DAY, HOUR, MINUTE};
 use crate::private_file::PAUSE;
@@ -684,12 +684,34 @@ fn what_was_held_back_is_dropped_once_the_rest_begins() {
         rest: Some((Rest::NotCollecting, unix_now() + HOUR)),
         ..State::default()
     };
+    // 막혀 있으면 적을 때가 아니라 난 때에 본다 — 쉬는 날이 지난 뒤에 풀리면 쉬는 동안의 것인지 알 수 없다.
     theirs.save(&q.dir).unwrap();
-    put(&q, &event(NOW, 3));
-    assert_eq!(
-        (q.rest(), numbers(&q)),
-        (Some(Rest::NotCollecting), vec![1])
-    );
+    for blocked in [true, false] {
+        q.set_rest(None);
+        let _busy = blocked.then(|| lock(q.dir.join(QUEUE_LOCK)));
+        put(&q, &event(NOW, 3));
+        assert_eq!(
+            (q.rest(), numbers(&q), q.late().0.len()),
+            (Some(Rest::NotCollecting), vec![1], 0)
+        );
+    }
+
+    // 비울 것이 남은 대기열에는 적지 않는다.
+    std::fs::remove_file(q.dir.join(STATE)).unwrap();
+    q.set_rest(None);
+    owe(&q.dir).unwrap();
+    put(&q, &event(NOW, 4));
+    assert_eq!((numbers(&q), q.late().0.len()), (vec![1], 0));
+    std::fs::remove_file(q.dir.join(PENDING)).unwrap();
+
+    // 오래 들고 있던 것은 그 사이 다른 창이 쉬고 비웠을 수 있다.
+    let busy = lock(q.dir.join(QUEUE_LOCK));
+    put(&q, &event(NOW, 5));
+    drop(busy);
+    q.late().1 -= HOUR + 1;
+    put(&q, &event(NOW, 6));
+    put(&q, &event(NOW, 7));
+    assert_eq!(numbers(&q), [1, 7]);
 }
 
 /// 끝날 때 서버의 답이 오는 중이면 조금 기다리고, 오지 않으면 그냥 끝낸다. 들고 있는 것이 없으면 기다리지 않는다. 기다릴 일만 남으면 저절로 가는
@@ -736,22 +758,189 @@ fn the_end_waits_a_little_for_the_answer() {
     close(took(false, false), 0);
 }
 
-/// 망가진 상태 파일은 없는 것과 같다.
+/// 망가진 상태 파일은 없는 것과 같다. 쉬는 날이 적혀 있으면 때가 이상해도 쉰 적이 있는 것이다 — 비우고 이어서 한다.
 #[test]
 fn a_broken_state_stops_nothing() {
-    for bad in [
-        json!({"rest_until": i64::MIN, "wait": {"next_at": i64::MAX}}),
-        json!({"rest_until": i64::MAX, "wait": {"next_at": i64::MIN}}),
-        json!({"rest_until": "x", "wait": [], "sent_at": {}}),
-        json!([1]),
+    for (bad, rested) in [
+        (
+            json!({"rest_until": i64::MIN, "wait": {"next_at": i64::MAX}}),
+            true,
+        ),
+        (
+            json!({"rest_until": i64::MAX, "wait": {"next_at": i64::MIN}}),
+            true,
+        ),
+        (json!({"rest_until": "x", "wait": [], "sent_at": {}}), false),
+        (json!([1]), false),
     ] {
         let (_t, q) = queue("state");
         put(&q, &event(NOW, 1));
         std::fs::write(q.dir.join(STATE), bad.to_string()).unwrap();
         let s = server(vec![202]);
-        run(&uploader(&q, &s), NOW);
-        assert_eq!((s.asked(), s.got()), (1, vec![vec![1]]), "{bad}");
+        let u = uploader(&q, &s);
+        run(&u, NOW);
+        assert_eq!((s.asked(), s.got().is_empty()), (1, rested), "{bad}");
+        if rested {
+            put(&q, &event(NOW, 1));
+            run(&u, NOW);
+        }
+        assert_eq!(s.got(), [[1]], "{bad}");
     }
+}
+
+/// 모으지 않는다고 들었는데 비우지 못했으면, 하루가 지나 다시 모으게 되어도 그때 남은 것은 나가지 않는다. 다 비우기 전에는 묻지도 않는다.
+#[test]
+fn what_could_not_be_cleared_never_goes_out() {
+    // 막고, 푸는 것을 돌려준다.
+    type Block = fn(&Queue) -> Box<dyn FnOnce()>;
+    let locked: Block = |q| {
+        let other = lock(q.dir.join(QUEUE_LOCK));
+        Box::new(move || drop(other))
+    };
+    // 대기열의 자리에 바꿀 수 없는 것이 있다.
+    let stuck: Block = |q| {
+        let (file, aside) = (q.dir.join(QUEUE), q.dir.join("aside"));
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        Box::new(move || {
+            std::fs::remove_dir(&file).unwrap();
+            std::fs::rename(&aside, &file).unwrap();
+        })
+    };
+    // 표시나 상태를 적지 못하는 것 — 하나만 적혀도 된다.
+    for (block, no_state, no_mark) in [
+        (locked, false, false),
+        (stuck, false, false),
+        (locked, true, false),
+        (stuck, false, true),
+    ] {
+        let (_t, q) = queue("owed");
+        for n in 0..5 {
+            put(&q, &event(NOW, n));
+        }
+        let s = answering(Answers {
+            asks: vec![told(false, true)],
+            replies: vec![taken()],
+            ..Answers::default()
+        });
+        let release = block(&q);
+        if no_state {
+            std::fs::create_dir(q.dir.join(STATE)).unwrap();
+        }
+        assert!(round(&uploader(&q, &s), NOW).is_err());
+        assert!(q.dir.join(PENDING).exists());
+        if no_mark {
+            std::fs::remove_file(q.dir.join(PENDING)).unwrap();
+        }
+        drop(q.clone());
+
+        // 다음 날, 새로 띄운 창.
+        let next = Queue::new(q.dir.clone());
+        let u = uploader(&next, &s);
+        assert!(round(&u, NOW + DAY).is_err());
+        assert_eq!((s.asked(), s.got().len()), (1, 0));
+        release();
+        let question = next.begin();
+        next.push(&event(NOW + DAY, 9)).unwrap();
+        // 상태를 끝내 적지 못하면 그것으로 끝이지만, 새로 난 것은 나간다.
+        let done = wait(u.round(&question, Began::at(NOW + DAY), || NOW + DAY));
+        assert_eq!(done.is_err(), no_state);
+        assert_eq!((s.got(), numbers(&next).len()), (vec![vec![9]], 0));
+        assert!(!next.owes());
+    }
+}
+
+/// 비우다 끝나도 같다 — 표시만 남았든, 쉬는 날만 남았든, 다 비우고 표시를 지우지 못했든.
+#[test]
+fn a_clearing_that_was_cut_off_is_finished_first() {
+    for (marked, rested, emptied) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let (_t, q) = queue("cut");
+        put(&q, &event(NOW, 1));
+        std::fs::write(q.dir.join(QUEUE_BAD), [0xff]).unwrap();
+        if marked {
+            owe(&q.dir).unwrap();
+        }
+        if rested {
+            let rest = Some((Rest::Refused, NOW));
+            let state = State {
+                rest,
+                ..State::default()
+            };
+            state.save(&q.dir).unwrap();
+        }
+        if emptied {
+            std::fs::write(q.dir.join(QUEUE), "").unwrap();
+        }
+        // 쉬는 날이 끝나기 전에는 그대로 쉬고, 끝나면 이어서 모은다.
+        let s = server(vec![]);
+        run(&uploader(&Queue::new(q.dir.clone()), &s), NOW + 1);
+        assert_eq!((s.asked(), numbers(&q).len(), q.owes()), (1, 0, false));
+        assert!(!q.dir.join(QUEUE_BAD).exists());
+    }
+}
+
+/// 지울 수 없는 것이 남아 있으면 비운 것이 아니다.
+#[test]
+fn it_is_not_cleared_until_everything_is_gone() {
+    let (_t, q) = queue("partly");
+    put(&q, &event(NOW, 1));
+    owe(&q.dir).unwrap();
+    let bad = q.dir.join(QUEUE_BAD);
+    std::fs::create_dir(&bad).unwrap();
+    let s = server(vec![]);
+    let u = uploader(&q, &s);
+    assert!(round(&u, NOW).is_err());
+    assert_eq!((s.asked(), q.owes()), (0, true));
+    std::fs::remove_dir(&bad).unwrap();
+    run(&u, NOW);
+    assert_eq!((s.asked(), q.owes()), (1, false));
+}
+
+/// 비우기를 다시 하려고 잠금을 기다리는 사이 다른 창이 비우고 새로 적었으면, 새로 적은 것은 버리지 않는다.
+#[test]
+fn clearing_again_spares_what_another_window_just_wrote() {
+    let (_t, q) = queue("spared");
+    put(&q, &event(NOW, 1));
+    owe(&q.dir).unwrap();
+    let late = Queue::new(q.dir.clone());
+    let theirs = lock(q.dir.join(QUEUE_LOCK));
+    std::thread::scope(|s| {
+        s.spawn(|| wait(late.clear_owed(NOW)));
+        std::thread::sleep(PAUSE * 5);
+        q.wipe(NOW).unwrap();
+        q.late().0.push_str("{}\n");
+        q.late().1 = unix_now();
+        q.settle().unwrap();
+        drop(theirs);
+    });
+    assert_eq!(q.text().unwrap(), "{}\n");
+}
+
+/// 올리는 도중에 다른 창이 모으지 않는다고 들었으면 거기서 멈춘다 — 그 창이 아직 비우지 못했어도, 내가 받은 답은 모은다는 것이어도.
+#[test]
+fn another_window_that_was_told_no_stops_the_upload() {
+    let (_t, q) = queue("told");
+    put(&q, &event(NOW, 1));
+    owe(&q.dir).unwrap();
+    assert!(block(q.first(NOW, BATCH_MAX)).is_empty());
+    std::fs::remove_file(q.dir.join(PENDING)).unwrap();
+    assert_eq!(block(q.first(NOW, BATCH_MAX)).len(), 1);
+
+    let rest = Some((Rest::NotCollecting, NOW + DAY));
+    let theirs = State {
+        rest,
+        ..State::default()
+    };
+    theirs.save(&q.dir).unwrap();
+    let u = uploader(&q, &Seen::default().at("http://127.0.0.1:9"));
+    assert!(!block(u.heard(State::default(), NOW)));
+    assert_eq!((q.rest(), numbers(&q).len()), (rest.map(|r| r.0), 0));
+    assert_eq!(State::load(&q.dir).rest, rest);
 }
 
 /// 읽을 수 없게 망가진 대기열은 옆으로 옮기고 새로 시작한다. 보기만 하는 쪽은 건드리지 않는다.
@@ -778,7 +967,7 @@ fn what_was_set_aside_does_not_stay() {
     put(&q, &event(NOW, 1));
     let bad = q.dir.join(QUEUE_BAD);
     std::fs::write(&bad, "x").unwrap();
-    block(q.clear());
+    block(q.clear(NOW));
     assert!(!bad.exists() && numbers(&q).is_empty());
 
     let u = uploader(&q, &server(vec![]));
