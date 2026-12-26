@@ -343,16 +343,18 @@ mod tests {
     #[test]
     fn odd_file_names_are_listed() {
         let out = "bad.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n lead.ts\n  Matched by default include pattern '**/*'\nab: error TS1.ts\n  Matched by default include pattern '**/*'\nb(1): error TS1: c.ts\n  Matched by default include pattern '**/*'\n(x,1): error TS1: d.ts\n  Matched by default include pattern '**/*'\nplain.ts\n  Matched by default include pattern '**/*'";
+        let cwd = join(&["/w", "me", "app"]);
         let want = [
-            "/w/me/app/ lead.ts",
-            "/w/me/app/ab: error TS1.ts",
-            "/w/me/app/b(1): error TS1: c.ts",
-            "/w/me/app/(x,1): error TS1: d.ts",
-            "/w/me/app/plain.ts",
-        ];
-        assert_eq!(listed(out, "/w/me/app"), want);
+            " lead.ts",
+            "ab: error TS1.ts",
+            "b(1): error TS1: c.ts",
+            "(x,1): error TS1: d.ts",
+            "plain.ts",
+        ]
+        .map(|p| super::slash(&crate::node_path::resolve(&cwd, p)));
+        assert_eq!(listed(out, &cwd), want);
         // 7.1 은 세 칸 들여 쓴다.
         let wide = out.replace("\n  ", "\n   ");
-        assert_eq!(listed(&wide, "/w/me/app"), want);
+        assert_eq!(listed(&wide, &cwd), want);
     }
 }
