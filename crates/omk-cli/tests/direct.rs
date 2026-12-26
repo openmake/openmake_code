@@ -1015,6 +1015,52 @@ fn servers_end_with_the_conversation() {
     assert!(asked[2].contains("http://127.0.0.1:43210"), "{}", asked[2]);
 }
 
+/// 전체 화면을 연 채 터미널 창이 닫혀도 끝난다 — 띄운 서버도 함께.
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_the_window_ends_the_program_and_its_servers() {
+    let (url, _server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks(
+            "server",
+            serde_json::json!({"action": "start", "name": "web", "command": "echo $$ > server-pid; exec sleep 296"}),
+        ),
+        says("STARTED"),
+    ]);
+    let pc = direct_pc(&url);
+    let mut t = pc.full_terminal(&["agent"]);
+    t.shown("\x1b[c");
+    t.keys("\x1b[?62c");
+    t.shown("build");
+    t.keys("go\r");
+    t.shown("y=");
+    t.keys("y");
+    t.shown("STARTED");
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap().trim().to_owned();
+    let pids = [read(pc.home.join("pid")), read(pc.work.join("server-pid"))];
+    let alive = |pid: &String| {
+        let mut c = std::process::Command::new("/bin/kill");
+        c.args(["-0", pid]).output().unwrap().status.success()
+    };
+    assert!(pids.iter().all(alive), "{pids:?}");
+    // 의사 터미널의 주인을 죽이면 창을 닫은 것과 같다.
+    t.kill();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while pids.iter().any(alive) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let left: Vec<&String> = pids.iter().filter(|p| alive(p)).collect();
+    for pid in &left {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-9", pid])
+            .status();
+    }
+    assert!(
+        left.is_empty(),
+        "남았다: {left:?} (프로그램, 서버 {pids:?})"
+    );
+}
+
 /// 직접 연결 하나를 기본으로 둔 PC — 모델은 `m`.
 fn direct_pc(url: &str) -> Pc {
     let pc = Pc::new();
