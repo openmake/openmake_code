@@ -14,7 +14,7 @@ use time::{Duration, OffsetDateTime};
 use crate::config::{self, Config};
 use crate::private_file::{append_to, folder_ok, private_dir, read_text};
 use crate::sessions::{day, now, stamp};
-use crate::upload::{self, Queue, Rest, Uploader, outdated};
+use crate::upload::{self, Queue, Rest, Turn, Uploader, outdated};
 use crate::{out, tty};
 
 const DIR_NAME: &str = "evidence";
@@ -134,20 +134,23 @@ fn drop_queues(dir: &Path, keep: Option<&Path>, off: bool) {
         let (p, name) = (e.path(), e.file_name());
         let name = name.to_string_lossy();
         let other = name.starts_with(SEND_DIR) && keep != Some(&p);
-        if other && off {
-            // 지금 도는 창이 더 적지 못하고, 다 지우지 못한 채 다시 켜도 남은 것이 나가지 않게 한다.
-            upload::revoke(&p);
-        }
         if name.starts_with(OLD_SEND_DIR) || other && (off || idle(&p)) {
-            // 지우지 못한 것은 다음에 다시 본다.
-            let _ = fs::remove_dir_all(&p);
+            // 지우지 못한 것은 다음에 다시 본다. 지우다 만 뒤에 허락을 없앤다 — 먼저 하면, 허락을 지우지 못해 적어 둔 것까지 지운다.
+            if fs::remove_dir_all(&p).is_err() && other && off {
+                upload::revoke(&p);
+            }
         }
     }
 }
 
 /// 올리지 않는다 — 사용자가 껐으면(`off`) 모아 둔 것을 버린다. 설정을 읽지 않아 꺼진 것이면 사용자의 뜻을 모르므로 오래된 것만 버린다. 새 폴더는
-/// 만들지 않는다.
+/// 만들지 않는다. 열려 있는 창도 번호가 없어져 더 올리지 않는다.
 pub(crate) fn forget_queues(base: &Path, off: bool) {
+    if off && let Err(why) = Turn::off(base) {
+        out::err(&format!(
+            "주의: 열려 있는 다른 창이 증거를 더 올리지 않게 하지 못했습니다 — {why}. 그 창들을 닫아 주세요."
+        ));
+    }
     drop_queues(&base.join(DIR_NAME), None, off);
 }
 
@@ -162,13 +165,18 @@ pub(crate) fn open(
     let key = config::ensure_id(&dir, KEY_FILE, "증거 열쇠", true, || {})?;
     let mask = Mask::new(key);
     let upload = match server {
-        Some(cfg) => {
-            let queue = send_dir(&dir, &mask, cfg);
-            drop_queues(&dir, Some(&queue), false);
-            let queue = Queue::new(queue);
-            let client = cfg.client_with(upload::LIMITS)?;
-            Some(Arc::new(Uploader::new(queue, client)))
-        }
+        Some(cfg) => match Turn::on(base) {
+            Ok(turn) => {
+                let queue = send_dir(&dir, &mask, cfg);
+                drop_queues(&dir, Some(&queue), false);
+                let client = cfg.client_with(upload::LIMITS)?;
+                Some(Arc::new(Uploader::new(Queue::new(queue, turn), client)))
+            }
+            Err(why) => {
+                out::err(&format!("주의: 증거를 올리지 않습니다 — {why}"));
+                None
+            }
+        },
         None => None,
     };
     let put = sink(dir, upload.as_ref().map(|u| u.queue.clone()));
@@ -199,7 +207,7 @@ pub(crate) fn look(base: &Path, server: Option<&Config>) -> Kept {
     let today = read_text(&dir, &file, DAY_MAX, false).ok().flatten();
     Kept {
         today: today.map_or(0, |t| t.lines().count()),
-        upload: server.map(|c| Queue::new(send_dir(&dir, &mask, c)).peek()),
+        upload: server.map(|c| Queue::new(send_dir(&dir, &mask, c), Turn::look(base)).peek()),
     }
 }
 

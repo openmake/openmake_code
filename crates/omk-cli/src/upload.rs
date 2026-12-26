@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 
 use crate::backoff::{Backoff, DAY};
+use crate::config;
 use crate::private_file::{
     PAUSE, again, append_to, failed, folder_ok, look, open, private_dir, read_text, replace,
 };
@@ -106,7 +108,7 @@ fn empty(p: &Path) -> Result<(), String> {
     Err(failed("지우지 못했습니다", p, &e))
 }
 
-/// 이 대기열의 것을 이제 보내지 않는다 — 허락을 없앤다. 그것마저 안 되면 끝난 쉬는 날을 적어 둔다: 다시 모으기 전에 비우게 된다.
+/// 지우지 못한 대기열의 것을 이제 보내지 않는다 — 허락을 없앤다. 그것마저 안 되면 끝난 쉬는 날을 적어 둔다: 다시 모으기 전에 비우게 된다.
 pub(crate) fn revoke(dir: &Path) {
     if folder_ok(dir).unwrap_or(false) && empty(&dir.join(PASS)).is_err() {
         let state = State {
@@ -114,6 +116,57 @@ pub(crate) fn revoke(dir: &Path) {
             ..State::default()
         };
         let _ = state.save(dir);
+    }
+}
+
+/// 올리기를 켜 둔 동안의 번호. `~/.openmake` 에 있어 증거 폴더를 지워도 남는다. 끄면 지우고, 다시 켜면 새 번호가 된다.
+const ON: &str = "evidence-on";
+
+/// 창이 뜰 때 본 번호([`ON`]). 그 뒤에 한 번이라도 껐으면 다시 켜도 같지 않으므로, 이 창은 새로 띄울 때까지 올리지 않는다. 번호를 읽지 못해도
+/// 그렇다.
+#[derive(Clone)]
+pub(crate) struct Turn {
+    base: PathBuf,
+    mine: Arc<Mutex<Option<String>>>,
+}
+
+impl Turn {
+    fn read(base: &Path) -> Option<String> {
+        let text = read_text(base, ON, 64, false).ok().flatten()?;
+        Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+    }
+
+    /// 보기만 한다.
+    pub(crate) fn look(base: &Path) -> Turn {
+        Turn {
+            base: base.to_owned(),
+            mine: Arc::new(Mutex::new(Turn::read(base))),
+        }
+    }
+
+    /// 켠 채로 창이 뜬다 — 번호가 없으면 만든다. 끌 때 지우지 못하고 비운 것도 새로 만든다.
+    pub(crate) fn on(base: &Path) -> Result<Turn, String> {
+        let p = base.join(ON);
+        if look(&p)?.is_some_and(|m| m.len() == 0) {
+            let _ = fs::remove_file(&p);
+        }
+        config::ensure_id(base, ON, "올리기 번호", true, || {})?;
+        Ok(Turn::look(base))
+    }
+
+    /// 사용자가 껐다.
+    pub(crate) fn off(base: &Path) -> Result<(), String> {
+        empty(&base.join(ON))
+    }
+
+    /// 이 창의 번호 — 그 사이 껐으면 `None`.
+    fn mine(&self) -> Option<String> {
+        let mine = held(&self.mine).clone()?;
+        (Turn::read(&self.base)? == mine).then_some(mine)
+    }
+
+    fn stop(&self) {
+        *held(&self.mine) = None;
     }
 }
 
@@ -178,6 +231,7 @@ struct Late {
 #[derive(Clone)]
 pub(crate) struct Queue {
     dir: PathBuf,
+    turn: Turn,
     /// 지금 도는 질문 — 복사한 것끼리 나눠 갖는다.
     question: Arc<Mutex<Question>>,
     /// 복사한 것끼리 나눠 갖는다.
@@ -187,8 +241,9 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    pub(crate) fn new(dir: PathBuf) -> Queue {
+    pub(crate) fn new(dir: PathBuf, turn: Turn) -> Queue {
         Queue {
+            turn,
             rest: Arc::new(Mutex::new(State::load(&dir).rest(unix_now()))),
             dir,
             question: Arc::new(Mutex::new(Arc::new(Mutex::new(Ahead::Unknown)))),
@@ -208,10 +263,16 @@ impl Queue {
         held(&self.late)
     }
 
-    /// 지금의 허락.
+    /// 이 창이 뜬 뒤에 사용자가 올리기를 껐다 — 묻지도 적지도 보내지도 않는다.
+    pub(crate) fn turned_off(&self) -> bool {
+        self.turn.mine().is_none()
+    }
+
+    /// 지금의 허락 — 올리기를 켠 번호로 시작한다. 끄기 전의 것은 지우지 못했어도 허락이 아니다.
     fn pass(&self) -> Option<String> {
-        let text = read_text(&self.dir, PASS, 64, false).ok().flatten();
-        text.filter(|t| !t.is_empty())
+        let text = read_text(&self.dir, PASS, 128, false).ok().flatten()?;
+        let mine = self.turn.mine()?;
+        text.starts_with(&mine).then_some(text)
     }
 
     /// 버릴 것이 남았는가 — 허락 없는 대기열이 있거나 쉬는 날이 적혀 있다. 쉬는 날은 끝난 뒤에도 다 버릴 때까지 적혀 있으므로, 둘 중 하나만
@@ -239,6 +300,9 @@ impl Queue {
 
     /// 잠금을 잡으면 하고, 남이 쥐고 있으면 `None`. 기다리지 않는다.
     fn once<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<Option<T>, String> {
+        if self.turned_off() {
+            return Err("올리기를 껐습니다".to_owned());
+        }
         private_dir(&self.dir)?;
         match lock(&self.dir.join(QUEUE_LOCK))? {
             Some(_held) => f().map(Some),
@@ -469,7 +533,10 @@ impl Queue {
                 return Ok(Some(pass));
             }
             self.wipe(&clock)?;
-            let pass = uuid_v4()?;
+            let Some(mine) = self.turn.mine() else {
+                return Ok(None);
+            };
+            let pass = format!("{mine}.{}", uuid_v4()?);
             replace(&self.dir, PASS, &pass)?;
             Ok(Some(pass))
         })
@@ -587,11 +654,27 @@ fn refused(e: &ApiError) -> bool {
 pub(crate) struct Uploader {
     pub(crate) queue: Queue,
     client: ApiClient,
+    /// 더 올리지 않게 된 것을 알렸다.
+    told: AtomicBool,
 }
 
 impl Uploader {
     pub(crate) fn new(queue: Queue, client: ApiClient) -> Uploader {
-        Uploader { queue, client }
+        Uploader {
+            queue,
+            client,
+            told: AtomicBool::new(false),
+        }
+    }
+
+    /// 이 창은 새로 띄울 때까지 더 올리지 않는다.
+    pub(crate) fn stop(&self) {
+        self.queue.turn.stop();
+    }
+
+    /// 올리지 않게 된 것을 아직 알리지 않았다 — 한 번만 참이다.
+    pub(crate) fn untold(&self) -> bool {
+        !self.told.swap(true, Ordering::Relaxed)
     }
 
     /// 질문을 시작한다 — 뒤에서 시계를 재고 모으는지 묻고, 앞에서 모은 것을 올린다. 올리는 도중에 프로그램이 끝나면 다음에 다시 보낸다.
@@ -697,6 +780,10 @@ impl Uploader {
         let Some((ahead, there)) = self.measure(began, &clock).await else {
             return Ok(());
         };
+        // 끄면서 지운 폴더를 다시 만들지 않는다.
+        if self.queue.turned_off() {
+            return Ok(());
+        }
         private_dir(dir)?;
         // 한 창만 올린다. 남이 올리는 중이면 기다리기 전에 묻는다 — 끝날 때는 답을 조금만 기다린다.
         let sole = || lock(&dir.join(SEND_LOCK))?.ok_or_else(|| BUSY.to_owned());

@@ -496,6 +496,22 @@ impl World {
         (child, flag)
     }
 
+    /// 사용자가 설정에서 올리기를 켜거나 끈다.
+    fn upload(&self, on: bool) {
+        let rsi = json!({"record_evidence": true, "upload_evidence": on, "inject_guidance": true});
+        configure(&self.pc, &json!({"rsi": rsi}));
+    }
+
+    /// 끈 채로 다른 창을 한 번 돌린다 — 모아 둔 것을 버린다.
+    fn runs_while_off(&self) {
+        self.fake.set(|s| {
+            s.wait = None;
+            s.model = answer().into();
+        });
+        assert_eq!(self.pc.run(&["agent", "가"]).code, Some(0));
+        assert_eq!(upload_dir(&self.pc.home), None);
+    }
+
     /// 도는 창이 실패를 겪고 끝난다.
     fn fails(&self, (child, flag): (std::process::Child, Arc<AtomicBool>)) {
         self.fake.set(|s| {
@@ -593,17 +609,106 @@ fn off_and_on_again_does_not_let_a_running_window_leak() {
             w.ask(answer(), emptied);
             assert_ne!(w.waiting(), Vec::<Value>::new());
         }
-        let set = |on: bool| {
-            let rsi =
-                json!({"record_evidence": true, "upload_evidence": on, "inject_guidance": true});
-            configure(&w.pc, &json!({"rsi": rsi}));
-        };
-        set(false);
-        w.fake.set(|s| s.model = answer().into());
-        assert_eq!(w.pc.run(&["agent", "가"]).code, Some(0));
-        assert_eq!(upload_dir(&w.pc.home), None);
+        w.upload(false);
+        w.runs_while_off();
         w.fails(running);
-        set(true);
+        w.upload(true);
         w.only_the_new_arrives();
+    }
+}
+
+/// 모으는지 묻고 답을 기다리는 사이에 껐으면, 그 뒤에 모은다고 들어도 그 질문의 것은 쌓이지도 가지도 않는다.
+#[test]
+fn turning_off_while_a_window_is_asking_keeps_its_question_here() {
+    let w = World::new();
+    let (open, up) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (o, u) = (Arc::clone(&open), Arc::clone(&up));
+    w.fake.set(|s| {
+        s.gate = Some(Arc::new(move || o.load(Ordering::SeqCst)));
+        s.wait = Some(Arc::new(move || u.load(Ordering::SeqCst)));
+    });
+    let (asked, told) = (w.fake.asked(), w.fake.told());
+    let child = w.pc.command(&["agent", "가"]).spawn().unwrap();
+    until("묻는 창", || {
+        w.fake.asked() > asked && !w.fake.prompts().is_empty()
+    });
+    w.upload(false);
+    w.runs_while_off();
+    open.store(true, Ordering::SeqCst);
+    until("답", || w.fake.told() > told);
+    w.fails((child, up));
+    assert_eq!(upload_dir(&w.pc.home), None);
+    w.upload(true);
+    w.only_the_new_arrives();
+}
+
+#[cfg(target_os = "macos")]
+const TOLD: &str = "이 창에서는 증거를 더 올리지 않습니다";
+
+/// 열려 있던 창은 끈 뒤의 질문부터 올리지 않고 그렇게 알린다. 다시 켜도 새로 띄울 때까지 그대로다. 끈 채로 다른 창을 돌렸는지와 상관없다.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_open_window_stops_once_turned_off() {
+    for other in [false, true] {
+        let w = World::new();
+        w.fake.set(|s| s.model = answer().into());
+        let mut t = w.pc.terminal(&["agent", "--no-tui"]);
+        t.answer("\n> ", "하나");
+        t.until("답");
+        until("첫 질문의 허락", || {
+            upload_dir(&w.pc.home).is_some_and(|d| d.join("pass").exists())
+        });
+        w.upload(false);
+        if other {
+            w.runs_while_off();
+            // 이 창이 묻기 전에 다시 켠다.
+            w.upload(true);
+        }
+        for _ in 0..2 {
+            w.fake.set(|s| s.model = failure().into());
+            t.answer("\n> ", "다음");
+            t.until("답");
+            w.upload(true);
+        }
+        t.answer("\n> ", "/exit");
+        let r = t.end();
+        assert_eq!((r.code, r.out.matches(TOLD).count()), (Some(0), 1));
+        assert_eq!(upload_dir(&w.pc.home), None);
+        w.only_the_new_arrives();
+    }
+}
+
+/// 설정 파일이 없어지거나 깨지면 켜 둔 것인지 알 수 없다 — 열려 있던 창은 멈추고, 파일이 돌아와도 그대로다.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_open_window_stops_when_its_settings_are_gone_or_broken() {
+    for broken in [false, true] {
+        let w = World::new();
+        w.fake.set(|s| s.model = answer().into());
+        let mut t = w.pc.terminal(&["agent", "--no-tui"]);
+        t.answer("\n> ", "하나");
+        t.until("답");
+        until("첫 질문의 허락", || {
+            upload_dir(&w.pc.home).is_some_and(|d| d.join("pass").exists())
+        });
+        let asked = w.fake.asked();
+        let settings = w.pc.home.join(".openmake/agent.json");
+        match broken {
+            true => std::fs::write(settings, "{").unwrap(),
+            false => std::fs::remove_file(settings).unwrap(),
+        }
+        for _ in 0..2 {
+            w.fake.set(|s| s.model = answer().into());
+            t.answer("\n> ", "다음");
+            t.until("답");
+            w.upload(true);
+        }
+        t.answer("\n> ", "/exit");
+        let r = t.end();
+        assert_eq!((r.code, r.out.matches(TOLD).count()), (Some(0), 1));
+        assert_eq!(w.fake.asked(), asked);
     }
 }

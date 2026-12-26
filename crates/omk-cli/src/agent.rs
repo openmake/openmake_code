@@ -494,6 +494,29 @@ impl<'a> Desk<'a> {
         Ok((Some(id), talk))
     }
 
+    /// 증거를 올리는 것 — 창이 뜬 뒤에 올리기를 껐으면 `None` 이고, 한 번 알린다. 동의를 거두는 설정이라 질문마다 다시 읽는다.
+    fn uploads(&self) -> Option<&Arc<Uploader>> {
+        let u = self.upload.as_ref()?;
+        match agent_config::load(&self.ctx.dir, &self.folder) {
+            Ok((s, _)) if s.rsi.upload => {}
+            Ok((s, _)) => {
+                evidence::forget_queues(&self.ctx.dir, s.told);
+                u.stop();
+            }
+            // 껐는지 알 수 없다.
+            Err(_) => u.stop(),
+        }
+        if !u.queue.turned_off() {
+            return Some(u);
+        }
+        if u.untold() {
+            out::err(
+                "올리기를 껐거나 설정을 읽지 못해, 이 창에서는 증거를 더 올리지 않습니다. 다시 올리려면 창을 새로 띄우세요.",
+            );
+        }
+        None
+    }
+
     /// 질문 하나 — 알릴 것은 `screen` 이 찍는다. `began` 은 사용자가 이 질문을 시작한 때다.
     pub(crate) async fn ask(
         &self,
@@ -508,7 +531,7 @@ impl<'a> Desk<'a> {
             let id = s.id.clone().or_else(|| uuid_v4().ok()).unwrap_or_default();
             e.asked(&s.opts, &id, s.talk.questions() + 1, began)
         });
-        if let Some(u) = &self.upload {
+        if let Some(u) = self.uploads() {
             u.start(began);
         }
         let _watch = match &self.advisor {
