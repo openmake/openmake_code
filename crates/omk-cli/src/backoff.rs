@@ -40,6 +40,7 @@ impl Backoff {
             ApiError::RateLimited(s) if s.is_spent() => HOUR,
             ApiError::Network
             | ApiError::Timeout
+            | ApiError::ConnectTimeout
             | ApiError::Server(_)
             | ApiError::RateLimited(_) => MINUTE,
             _ => HOUR,

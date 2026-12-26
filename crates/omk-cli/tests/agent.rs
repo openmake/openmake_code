@@ -151,7 +151,10 @@ fn a_reason_is_believed_over_the_status() {
 fn refusals_before_any_request() {
     assert_eq!(
         Pc::new().run(&["agent", "가"]),
-        failed("", "먼저 `openmake-code login` 을 실행하세요.\n")
+        failed(
+            "",
+            "연결이 없습니다. openmake-code agent setup 으로 모델 서버를 정하거나 openmake-code login 으로 로그인하세요.\n"
+        )
     );
     // 터미널이 아니면 대화형으로 들어가지 않는다.
     for args in [&["agent"][..], &["agent", "--continue"]] {

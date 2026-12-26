@@ -16,3 +16,5 @@ pub mod runtime;
 mod session;
 pub mod status;
 pub mod transport;
+
+pub use device_id::sha256_hex;

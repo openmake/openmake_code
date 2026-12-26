@@ -63,13 +63,13 @@ impl Default for Settings {
 }
 
 /// 객체 하나 — 꺼낸 키는 지운다. 남는 것이 모르는 키다.
-struct Fields {
-    at: String,
-    left: Map<String, Value>,
+pub(crate) struct Fields {
+    pub(crate) at: String,
+    pub(crate) left: Map<String, Value>,
 }
 
 impl Fields {
-    fn new(at: &str, v: Value) -> Result<Fields, String> {
+    pub(crate) fn new(at: &str, v: Value) -> Result<Fields, String> {
         match v {
             Value::Object(left) => Ok(Fields {
                 at: at.to_owned(),
@@ -80,12 +80,12 @@ impl Fields {
     }
 
     /// 안의 객체 — 없으면 빈 것.
-    fn inner(&mut self, k: &str) -> Result<Fields, String> {
+    pub(crate) fn inner(&mut self, k: &str) -> Result<Fields, String> {
         let v = self.left.remove(k).unwrap_or_else(|| json!({}));
         Fields::new(&self.name(k), v)
     }
 
-    fn name(&self, k: &str) -> String {
+    pub(crate) fn name(&self, k: &str) -> String {
         if self.at == SHOWN {
             k.to_owned()
         } else {
@@ -93,7 +93,7 @@ impl Fields {
         }
     }
 
-    fn text(&mut self, k: &str) -> Result<Option<String>, String> {
+    pub(crate) fn text(&mut self, k: &str) -> Result<Option<String>, String> {
         match self.left.remove(k) {
             None => Ok(None),
             Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s)),
@@ -101,7 +101,7 @@ impl Fields {
         }
     }
 
-    fn number(&mut self, k: &str, min: usize) -> Result<Option<usize>, String> {
+    pub(crate) fn number(&mut self, k: &str, min: usize) -> Result<Option<usize>, String> {
         let Some(v) = self.left.remove(k) else {
             return Ok(None);
         };
@@ -113,7 +113,7 @@ impl Fields {
     }
 
     /// 켜고 끄는 값 — 없으면 꺼짐.
-    fn switch(&mut self, k: &str) -> Result<bool, String> {
+    pub(crate) fn switch(&mut self, k: &str) -> Result<bool, String> {
         match self.left.remove(k) {
             None => Ok(false),
             Some(Value::Bool(b)) => Ok(b),
@@ -129,7 +129,7 @@ impl Fields {
         }
     }
 
-    fn done(self) -> Result<(), String> {
+    pub(crate) fn done(self) -> Result<(), String> {
         match self.left.keys().next() {
             None => Ok(()),
             Some(k) => Err(format!("모르는 키입니다: {:?}", self.name(k))),

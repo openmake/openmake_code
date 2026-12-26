@@ -32,5 +32,5 @@ pub use endpoints::Operation;
 pub use error::{ApiError, Reason, SERVER_MESSAGE_MAX_BYTES, ServerError};
 pub use http::RequestLimits;
 pub use openai::{OpenAiClient, OpenAiResponse};
-pub use secret::ApiKey;
+pub use secret::{ApiKey, REDACT_MIN_BYTES};
 pub use submission::CreateSubmission;

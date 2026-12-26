@@ -42,6 +42,8 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {
 pub(crate) struct Transport {
     tls: Arc<rustls::ClientConfig>,
     limits: RequestLimits,
+    /// 연결(TLS 까지)을 맺는 상한 — 없으면 요청 전체의 상한만 있다.
+    pub(crate) connect: Option<Duration>,
 }
 
 /// 연결 driver task 를 drop 때 끊는다 — future 가 취소돼도 연결이 남지 않는다.
@@ -68,7 +70,18 @@ impl Transport {
         }
         let tls =
             tls_config().map_err(|_| ApiError::InvalidInput("TLS 설정을 만들지 못했습니다"))?;
-        Ok(Transport { tls, limits })
+        Ok(Transport {
+            tls,
+            limits,
+            connect: None,
+        })
+    }
+
+    pub(crate) fn connect_within(self, max: Duration) -> Transport {
+        Transport {
+            connect: Some(max),
+            ..self
+        }
     }
 
     pub(crate) async fn send(&self, req: Outgoing<'_>) -> Result<RawResponse, ApiError> {
@@ -105,9 +118,14 @@ impl Transport {
         };
         let host = u.host().ok_or(ApiError::Network)?.to_owned();
         let port = u.port_or_known_default().ok_or(ApiError::Network)?;
-        let stream = open_stream(&host, port, tls)
-            .await
-            .map_err(|_| ApiError::Network)?;
+        let stream = open_stream(&host, port, tls);
+        let stream = match self.connect {
+            Some(max) => tokio::time::timeout(max, stream)
+                .await
+                .map_err(|_| ApiError::ConnectTimeout)?,
+            None => stream.await,
+        }
+        .map_err(|_| ApiError::Network)?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| ApiError::Network)?;

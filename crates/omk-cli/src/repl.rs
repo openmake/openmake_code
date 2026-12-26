@@ -6,7 +6,7 @@
 use omk_agent::{Access, Began, Event, compact};
 use omk_bridge_host::visible;
 
-use crate::agent::{Desk, Session, mcp_line, show_sessions, stop};
+use crate::agent::{Desk, Session, mcp_line, show_sessions};
 use crate::context::Stop;
 use crate::out;
 use crate::run::{SIGINT_EXIT, Signals};
@@ -91,7 +91,11 @@ pub(crate) fn parse(line: &str) -> Input<'_> {
 fn show_models(desk: &Desk<'_>, now: &str) {
     for m in &desk.models {
         let mark = if m.id == now { "*" } else { " " };
-        let by = if m.is_own() { "" } else { "  (외부)" };
+        let by = if desk.link.is_direct() || m.is_own() {
+            ""
+        } else {
+            "  (외부)"
+        };
         out::say(&format!("{mark} {}{by}", visible::line(&m.id)));
     }
 }
@@ -113,7 +117,8 @@ pub(crate) async fn handle(
         )),
         Input::Model(None) => show_models(desk, &s.opts.model),
         Input::Model(Some(id)) => {
-            desk.choose(&mut s.opts, Some(id), s.talk.questions() > 0)?;
+            desk.choose(&mut s.opts, Some(id), s.talk.questions() > 0)
+                .await?;
             s.talk.forget_usage();
         }
         Input::Plan | Input::Build => {
@@ -147,7 +152,7 @@ pub(crate) async fn handle(
         Input::Compact => {
             let mut show = |e: Event<'_>| screen.show(&e);
             let done = compact(&desk.client, &s.tools, &s.opts, &mut s.talk, &mut show).await;
-            if done.map_err(stop)?.is_none() {
+            if done.map_err(|e| desk.stop(e, &s.opts.model))?.is_none() {
                 out::err("줄일 것이 없습니다 — 최근 턴은 그대로 둡니다.");
             }
         }

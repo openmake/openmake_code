@@ -17,11 +17,15 @@ use ring::{digest, hmac};
 
 use crate::js_string;
 
+/// sha256 의 16진 글(소문자 64자).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let d = digest::digest(&digest::SHA256, bytes);
+    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// 루트별 파생 deviceId — 재접속해도 같은 값. 36+3+12=51 은 서버 상한 64 안이다.
 pub fn root_device_id(base: &str, root: &str) -> String {
-    let d = digest::digest(&digest::SHA256, root.as_bytes());
-    let hex: String = d.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    format!("{base}-r-{}", &hex[..12])
+    format!("{base}-r-{}", &sha256_hex(root.as_bytes())[..12])
 }
 
 /// 밖으로 내는 가린 이름 — HMAC-SHA256 16진 앞 16자. 경로처럼 짐작할 수 있는 값은 그냥 해시하면 사전 대입으로 풀린다: `key` 는 이 PC 밖으로 나가지
@@ -315,7 +319,7 @@ impl DeviceIdentity {
 
 #[cfg(test)]
 mod keyed_hash_tests {
-    use super::keyed_hash;
+    use super::{keyed_hash, sha256_hex};
 
     /// RFC 4231 의 시험 2.
     #[test]
@@ -325,6 +329,14 @@ mod keyed_hash_tests {
             "5bdcc146bf60754e"
         );
         assert_ne!(keyed_hash("a", "x"), keyed_hash("b", "x"));
+    }
+
+    #[test]
+    fn sha256_hex_of_nothing_is_the_empty_hash() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 }
 

@@ -1,0 +1,450 @@
+//! 직접 연결(`providers.json`) 배선 — 로그인만 있는 PC 의 출력은 `agent.rs` 가 그대로 본다.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::io::ErrorKind;
+use std::net::TcpListener;
+use std::path::Path;
+
+use serde_json::json;
+use support::agent::{asks, listed, says, serve};
+use support::{Pc, Run};
+
+fn write_private(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+fn providers(pc: &Pc, text: &str) {
+    write_private(&pc.home.join(".openmake/providers.json"), text);
+}
+
+fn run_env(pc: &Pc, args: &[&str], env: &[(&str, &str)]) -> Run {
+    let mut c = pc.command(args);
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let o = c.output().unwrap();
+    Run {
+        out: String::from_utf8(o.stdout).unwrap(),
+        err: String::from_utf8(o.stderr).unwrap(),
+        code: o.status.code(),
+    }
+}
+
+fn listing(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries {
+            let p = e.unwrap().path();
+            out.push(p.strip_prefix(dir).unwrap().display().to_string());
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// 가짜 서버(`serve`)는 답을 다 줄 때까지 기다린다 — 종료 코드를 먼저 보아야 실패한 실행에서 멈추지 않는다.
+
+/// 아무도 붙으면 안 되는 서버.
+fn quiet() -> (TcpListener, String) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    (l, url)
+}
+
+fn assert_untouched(l: &TcpListener) {
+    let e = l.accept().expect_err("붙으면 안 되는 서버에 붙었다");
+    assert_eq!(e.kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn direct_answers_without_a_login() {
+    let (url, server) = serve(vec![listed(&[("m", "local")]), says("직접 답")]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문", "--model", "m"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (Some(0), "직접 답\n"),
+        "{}",
+        r.err
+    );
+    let seen = server.join().unwrap();
+    assert!(r.err.contains("직접 연결 local"), "{}", r.err);
+    assert!(seen[0].starts_with("GET /v1/models "), "{seen:?}");
+    assert!(
+        seen[1].starts_with("POST /v1/chat/completions "),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn direct_talks_only_to_the_compatible_server_and_leaves_queues() {
+    // 올리기를 끈 설정은 로그인 연결에서라면 대기열을 버린다.
+    for rsi in [
+        r#"{"rsi":{"record_evidence":true,"upload_evidence":true,"inject_guidance":true}}"#,
+        r#"{"rsi":{"record_evidence":true,"upload_evidence":false}}"#,
+    ] {
+        let (openmake, openmake_url) = quiet();
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("직접 답")]);
+        let pc = Pc::logged_in(&openmake_url);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","api_key_env":"DIRECT_TEST_KEY","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        write_private(&pc.home.join(".openmake/agent.json"), rsi);
+        let evidence = pc.home.join(".openmake/evidence");
+        let waiting = evidence.join("send-0123456789ab/waiting.jsonl");
+        write_private(&waiting, "{}");
+        let before = listing(&evidence);
+
+        let r = run_env(
+            &pc,
+            &["agent", "질문", "--model", "m"],
+            &[("DIRECT_TEST_KEY", "omk_test_SYNTH_direct")],
+        );
+        assert_eq!(
+            (r.code, r.out.as_str()),
+            (Some(0), "직접 답\n"),
+            "{}",
+            r.err
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(
+            r.err
+                .matches("직접 연결에서는 증거를 기록하거나 올리지 않고")
+                .count(),
+            1,
+            "{}",
+            r.err
+        );
+        assert!(!r.err.contains("SYNTH"), "{}", r.err);
+        for asked in &seen {
+            let asked = asked.to_lowercase();
+            assert!(
+                asked.contains("authorization: bearer omk_test_synth_direct"),
+                "{asked}"
+            );
+            assert!(!asked.contains("x-api-key"), "{asked}");
+            assert!(!asked.contains("x-openmake-raw"), "{asked}");
+            // 로그인 키는 어떤 꼴로도 나가지 않는다.
+            assert!(!asked.contains(&support::KEY.to_lowercase()), "{asked}");
+        }
+        assert_untouched(&openmake);
+        assert_eq!(listing(&evidence), before);
+        assert_eq!(std::fs::read_to_string(&waiting).unwrap(), "{}");
+    }
+}
+
+#[test]
+fn provider_openmake_uses_the_login() {
+    let (openmake_url, openmake) = serve(vec![says("로그인 답")]);
+    let (direct, url) = quiet();
+    let pc = Pc::logged_in(&openmake_url);
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m"}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문", "--model", "m", "--provider", "openmake"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (Some(0), "로그인 답\n"),
+        "{}",
+        r.err
+    );
+    let seen = openmake.join().unwrap();
+    assert!(!r.err.contains("직접 연결"), "{}", r.err);
+    assert!(
+        seen[0].starts_with("POST /api/v1/chat/completions "),
+        "{seen:?}"
+    );
+    assert_untouched(&direct);
+}
+
+#[test]
+fn unknown_and_broken_providers_are_told() {
+    let pc = Pc::new();
+    providers(
+        &pc,
+        r#"{"providers":{"local":{"base_url":"http://127.0.0.1:1/v1"}}}"#,
+    );
+    let r = pc.run(&["agent", "질문", "--provider", "nope"]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("없는 제공자입니다: nope"), "{}", r.err);
+    assert!(r.err.contains("local"), "{}", r.err);
+
+    providers(&pc, r#"{"providers":{"local":{"api_key":"SECRET"}}}"#);
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    assert!(
+        r.err.contains("providers.json 을 읽지 못했습니다"),
+        "{}",
+        r.err
+    );
+    assert!(!r.err.contains("SECRET"), "{}", r.err);
+}
+
+#[test]
+fn a_missing_env_key_names_only_the_variable() {
+    let pc = Pc::new();
+    providers(
+        &pc,
+        r#"{"default":"local","providers":{"local":{"base_url":"http://127.0.0.1:1/v1","api_key_env":"DIRECT_MISSING_XYZ_123"}}}"#,
+    );
+    let mut c = pc.command(&["agent", "질문"]);
+    c.env_remove("DIRECT_MISSING_XYZ_123");
+    let o = c.output().unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err.contains("DIRECT_MISSING_XYZ_123"), "{err}");
+}
+
+#[test]
+fn a_server_without_models_still_runs_when_the_model_is_set() {
+    let (url, server) = serve(vec![
+        (
+            404,
+            "application/json",
+            r#"{"error":{"message":"no"}}"#.to_owned(),
+        ),
+        says("답"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+}
+
+#[test]
+fn a_single_listed_model_is_chosen_without_an_external_notice() {
+    let (url, server) = serve(vec![listed(&[("qwen3:30b", "library")]), says("답")]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+    server.join().unwrap();
+    assert!(r.err.contains("모델: qwen3:30b"), "{}", r.err);
+    assert!(!r.err.contains("외부"), "{}", r.err);
+}
+
+#[test]
+fn several_models_without_a_choice_are_an_error() {
+    let (url, server) = serve(vec![listed(&[("a", "x"), ("b", "x")])]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1"}}}}}}"#),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    server.join().unwrap();
+    assert!(
+        r.err
+            .contains("모델이 여럿입니다: a, b — providers.json 의 model 이나 --model 로 정하세요"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn the_context_size_comes_from_api_ps() {
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        (
+            200,
+            "application/json",
+            r#"{"models":[{"name":"m","context_length":8192}]}"#.to_owned(),
+        ),
+        says("답"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m"}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+    let seen = server.join().unwrap();
+    assert!(seen[1].starts_with("GET /api/ps "), "{seen:?}");
+    assert!(r.err.contains("컨텍스트가 작습니다(8192)"), "{}", r.err);
+    assert!(!r.err.contains("알아내지 못해"), "{}", r.err);
+}
+
+#[test]
+fn a_direct_401_points_at_providers_json() {
+    let (url, server) = serve(vec![
+        (
+            401,
+            "application/json",
+            r#"{"error":{"message":"no"}}"#.to_owned(),
+        ),
+        (
+            401,
+            "application/json",
+            r#"{"error":{"message":"no"}}"#.to_owned(),
+        ),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    server.join().unwrap();
+    assert!(
+        r.err
+            .contains("키가 받아들여지지 않았습니다 — providers.json 의 local 을 확인하세요"),
+        "{}",
+        r.err
+    );
+    assert!(!r.err.contains("login"), "{}", r.err);
+}
+
+#[test]
+fn a_remote_address_is_told_once() {
+    // `.invalid` 는 풀리지 않는 이름이다(RFC 6761) — 어디에도 붙지 않는다.
+    let pc = Pc::new();
+    providers(
+        &pc,
+        r#"{"default":"far","providers":{"far":{"base_url":"https://model.invalid/v1","model":"m","context_tokens":32768}}}"#,
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    let told = "주의: 읽은 파일 내용이 https://model.invalid/v1 로 나갑니다.";
+    assert_eq!(r.err.matches(told).count(), 1, "{}", r.err);
+}
+
+/// 키를 보지 않는 서버에 적는 짧은 값(`none`)은 흔한 글이다 — 모델이 보는 글도, 다시 쓴 파일도 그대로여야 한다.
+#[test]
+fn a_short_key_does_not_spoil_what_is_read_and_written() {
+    const CSS: &str = ".box { display: none; }\n";
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("read", json!({"path": "a.css"})),
+        asks("write", json!({"path": "a.css", "content": CSS})),
+        says("끝"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","api_key":"none","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let work = pc.home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("a.css"), CSS).unwrap();
+    let r = pc.run(&[
+        "agent",
+        "질문",
+        "--auto-edit",
+        "--dir",
+        work.to_str().unwrap(),
+    ]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    for asked in &server.join().unwrap()[1..] {
+        assert!(!asked.contains("[REDACTED]"), "{asked}");
+    }
+    assert_eq!(std::fs::read_to_string(work.join("a.css")).unwrap(), CSS);
+}
+
+/// 고르지 않은 제공자의 키와 로그인 키도 모델로 가지 않는다 — 환경 변수의 값에 줄바꿈이 붙어 있어도 같다.
+#[test]
+fn keys_of_other_connections_are_hidden_from_the_model() {
+    const STORED: &str = "omk_test_SYNTH_stored";
+    const FROM_ENV: &str = "omk_test_SYNTH_from_env";
+    let (openmake, openmake_url) = quiet();
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("read", json!({"path": "keys.txt"})),
+        says("끝"),
+    ]);
+    let pc = Pc::logged_in(&openmake_url);
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{
+                "local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}},
+                "stored":{{"base_url":"https://a.example/v1","api_key":"{STORED}"}},
+                "env":{{"base_url":"https://b.example/v1","api_key_env":"DIRECT_TEST_OTHER"}}}}}}"#
+        ),
+    );
+    let work = pc.home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let keys = format!("1 {STORED}\n2 {FROM_ENV}\n3 {}\n", support::KEY);
+    std::fs::write(work.join("keys.txt"), keys).unwrap();
+    let r = run_env(
+        &pc,
+        &["agent", "질문", "--dir", work.to_str().unwrap()],
+        &[("DIRECT_TEST_OTHER", &format!("{FROM_ENV}\n"))],
+    );
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    let last = server.join().unwrap().pop().unwrap();
+    assert_eq!(last.matches("[REDACTED]").count(), 3, "{last}");
+    assert!(!last.contains("SYNTH"), "{last}");
+    assert_untouched(&openmake);
+}
+
+/// 변수 이름 자리에 붙여 넣은 키는 화면에 나오지 않는다.
+#[test]
+fn a_key_in_the_place_of_a_variable_name_is_not_shown() {
+    for key in [
+        "gsk_madeupmadeupmadeup",
+        "hf_MadeUpMadeUpMadeUp",
+        "abcdef0123456789abcdef",
+    ] {
+        let pc = Pc::new();
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"http://127.0.0.1:1/v1","model":"m","api_key_env":"{key}"}}}}}}"#
+            ),
+        );
+        let r = pc.run(&["agent", "질문"]);
+        assert_eq!(r.code, Some(1));
+        assert!(
+            r.err.contains("환경 변수의 이름을 적는 자리입니다"),
+            "{}",
+            r.err
+        );
+        assert!(!format!("{}{}", r.out, r.err).contains(key), "{}", r.err);
+    }
+}

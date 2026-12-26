@@ -171,6 +171,8 @@ pub enum ApiError {
     Network,
     /// 요청 전체 시간 초과(결과 불명일 수 있다)
     Timeout,
+    /// 연결을 맺다가 시간 초과 — 요청은 보내지 않았다. 직접 연결에서만 난다.
+    ConnectTimeout,
     /// 응답이 계약과 다르다(JSON 아님·envelope 위반·필수 필드 누락/타입 오류)
     Decode,
     /// 응답 본문이 상한을 넘었다
@@ -233,6 +235,7 @@ impl ApiError {
             ApiError::ApiFailure(_) => "ApiFailure",
             ApiError::Network => "Network",
             ApiError::Timeout => "Timeout",
+            ApiError::ConnectTimeout => "ConnectTimeout",
             ApiError::Decode => "Decode",
             ApiError::ResponseTooLarge => "ResponseTooLarge",
         }
@@ -250,6 +253,7 @@ impl ApiError {
             ApiError::ApiFailure(_) => "서버가 실패를 응답했습니다",
             ApiError::Network => "서버에 연결하지 못했습니다",
             ApiError::Timeout => "응답 시간이 초과되었습니다",
+            ApiError::ConnectTimeout => "서버에 연결하는 시간이 초과되었습니다",
             ApiError::Decode => "응답 형식이 올바르지 않습니다",
             ApiError::ResponseTooLarge => "응답이 너무 큽니다",
         }

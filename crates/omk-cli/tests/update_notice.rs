@@ -86,6 +86,25 @@ mod terminal {
         }
     }
 
+    /// 모델 서버에 직접 붙으면 로그인이 있어도 OpenMake 서버에 묻지 않는다.
+    #[test]
+    fn a_direct_connection_does_not_ask() {
+        let s = server(json!({"macos": {"version": "999.0.0"}}));
+        let pc = Pc::logged_in(&s.url());
+        let file = pc.home.join(".openmake/providers.json");
+        std::fs::write(
+            &file,
+            r#"{"default":"local","providers":{"local":{"base_url":"http://127.0.0.1:1/v1","model":"m"}}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let r = pc.terminal_in(&["agent", "질문"], OFF, "").end();
+        assert!(r.out.contains("직접 연결"), "{}", r.out);
+        assert!(!r.out.contains(NOTICE), "{}", r.out);
+        assert!(s.all_requests().is_empty());
+    }
+
     #[test]
     fn nothing_is_said_when_off_or_not_newer() {
         let s = server(json!({"macos": {"version": "999.0.0"}}));

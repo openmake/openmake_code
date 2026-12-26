@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use omk_api::{ApiClient, ApprovalDecision, CreateSubmission, RequestLimits};
 use serde_json::{Value, json};
-use support::{Behavior, Mock, SYNTH_KEY, client, client_with, fixture, json as reply, run};
+use support::{
+    Behavior, Mock, SYNTH_KEY, client, client_with, fixture, json as reply, limits, run,
+};
 
 /// (method, target, body) — body 없음은 None.
 type Wire = (&'static str, &'static str, Option<Value>);
@@ -439,4 +441,168 @@ fn client_and_futures_are_send() {
     assert_send(c.unshare("t"));
     assert_send(c.bridge_status());
     assert_send(c.list_folders(None, None));
+}
+
+/// 머리말 이름 목록(host 제외, 차례대로).
+fn header_names(r: &support::Captured) -> Vec<&str> {
+    let mut names: Vec<&str> = r
+        .headers
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .filter(|k| *k != "host")
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn the_two_dialects_send_different_requests() {
+    use omk_api::{ApiKey, OpenAiClient};
+    run(async {
+        let m = Mock::start(vec![
+            reply(200, "{}"),
+            reply(200, "{}"),
+            reply(200, "{}"),
+            reply(200, "{}"),
+            reply(200, "{}"),
+        ])
+        .await;
+        let body = json!({"model": "m", "messages": []});
+        let openmake =
+            OpenAiClient::new(&m.base, ApiKey::new(SYNTH_KEY).unwrap(), limits(), false).unwrap();
+        assert!(!openmake.is_direct());
+        assert!(openmake.is_loopback());
+        assert_eq!(openmake.origin(), m.base);
+        openmake.models().await.unwrap();
+        openmake.chat_completions(&body).await.unwrap();
+        let direct = OpenAiClient::direct(
+            &format!("{}/v1/", m.base),
+            Some(ApiKey::new(SYNTH_KEY).unwrap()),
+            limits(),
+            false,
+        )
+        .unwrap();
+        assert!(direct.is_direct());
+        direct.models().await.unwrap();
+        direct.chat_completions(&body).await.unwrap();
+        let no_key =
+            OpenAiClient::direct(&format!("{}/v1", m.base), None, limits(), false).unwrap();
+        no_key.models().await.unwrap();
+        assert_eq!(no_key.redact(SYNTH_KEY), SYNTH_KEY);
+        assert!(direct.redact(SYNTH_KEY).contains("[REDACTED]"));
+
+        let got = m.requests();
+        let want: [(&str, &str, &[&str]); 5] = [
+            ("GET", "/api/v1/models", &["x-api-key"]),
+            (
+                "POST",
+                "/api/v1/chat/completions",
+                &[
+                    "content-length",
+                    "content-type",
+                    "x-api-key",
+                    "x-openmake-raw",
+                ],
+            ),
+            ("GET", "/v1/models", &["authorization"]),
+            (
+                "POST",
+                "/v1/chat/completions",
+                &["authorization", "content-length", "content-type"],
+            ),
+            ("GET", "/v1/models", &[]),
+        ];
+        assert_eq!(got.len(), want.len());
+        for (r, (method, target, headers)) in got.iter().zip(want) {
+            assert_eq!((r.method.as_str(), r.target.as_str()), (method, target));
+            assert_eq!(header_names(r), headers, "{target}");
+        }
+        assert_eq!(got[0].header("x-api-key"), Some(SYNTH_KEY));
+        assert_eq!(
+            got[2].header("authorization"),
+            Some(format!("Bearer {SYNTH_KEY}").as_str())
+        );
+    });
+}
+
+#[test]
+fn direct_plain_http_and_address_rules_match() {
+    use omk_api::OpenAiClient;
+    let make = |url: &str, plain_remote| {
+        OpenAiClient::direct(url, None, limits(), plain_remote).map(|_| ())
+    };
+    assert!(make("http://127.0.0.1:11434/v1", false).is_ok());
+    assert!(make("https://api.example.com/v1", false).is_ok());
+    assert!(make("http://api.example.com/v1", false).is_err());
+    assert!(make("http://api.example.com/v1", true).is_ok());
+    for bad in [
+        "https://user:pass@api.example.com/v1",
+        "https://api.example.com/v1?k=1",
+        "https://api.example.com/v1#f",
+    ] {
+        assert!(make(bad, true).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn probe_only_goes_to_the_loopback_origin() {
+    use omk_api::{ApiError, ApiKey, OpenAiClient};
+    run(async {
+        let m = Mock::start(vec![reply(200, "{}")]).await;
+        let direct = OpenAiClient::direct(
+            &format!("{}/v1", m.base),
+            Some(ApiKey::new(SYNTH_KEY).unwrap()),
+            limits(),
+            false,
+        )
+        .unwrap();
+        direct.probe(&["api", "ps"]).await.unwrap();
+        let got = m.requests();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].method.as_str(), got[0].target.as_str()),
+            ("GET", "/api/ps")
+        );
+        assert_eq!(
+            got[0].header("authorization"),
+            Some(format!("Bearer {SYNTH_KEY}").as_str())
+        );
+        for path in [&[][..], &[".."][..], &["."][..], &["a/b"][..], &["a b"][..]] {
+            assert!(direct.probe(path).await.is_err(), "{path:?}");
+        }
+        let remote =
+            OpenAiClient::direct("https://api.example.com/v1", None, limits(), false).unwrap();
+        assert!(!remote.is_loopback());
+        assert_eq!(remote.origin(), "https://api.example.com");
+        // 보내 보고 실패하는 것이 아니라 보내기 전에 거절한다.
+        assert!(matches!(
+            remote.probe(&["api", "ps"]).await,
+            Err(ApiError::InvalidInput(_))
+        ));
+        let openmake =
+            OpenAiClient::new(&m.base, ApiKey::new(SYNTH_KEY).unwrap(), limits(), false).unwrap();
+        assert!(openmake.probe(&["api", "ps"]).await.is_err());
+        assert_eq!(m.requests().len(), 1, "거절은 보내기 전에 한다");
+    });
+}
+
+#[test]
+fn redirects_are_not_followed_in_either_dialect() {
+    use omk_api::{ApiKey, OpenAiClient};
+    run(async {
+        let moved = || {
+            Behavior::Reply(
+                302,
+                Vec::new(),
+                vec![("location".to_owned(), "/elsewhere".to_owned())],
+            )
+        };
+        let m = Mock::start(vec![moved(), moved()]).await;
+        let openmake =
+            OpenAiClient::new(&m.base, ApiKey::new(SYNTH_KEY).unwrap(), limits(), false).unwrap();
+        assert!(openmake.models().await.is_err());
+        let direct = OpenAiClient::direct(&m.base, None, limits(), false).unwrap();
+        assert!(direct.models().await.is_err());
+        assert_eq!(m.requests().len(), 2, "둘째 요청이 없어야 한다");
+    });
 }

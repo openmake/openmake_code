@@ -43,6 +43,7 @@ pub struct AgentOptions {
 
 /// 진행 알림 — 글은 모두 믿지 않는 입력이다.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Event<'a> {
     Text(&'a str),
     /// 모델의 한 턴이 끝났다.

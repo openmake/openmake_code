@@ -102,7 +102,8 @@ fn thousands(n: usize) -> String {
 fn status(s: &Status, page: &mut Page<'_>, y: usize) {
     let used = format!(
         "컨텍스트 {}% ({}/{})",
-        (s.used * 100).checked_div(s.limit).unwrap_or(0),
+        // 서버가 준 수다 — 얼마든지 클 수 있다.
+        s.used.saturating_mul(100).checked_div(s.limit).unwrap_or(0),
         thousands(s.used),
         thousands(s.limit)
     );

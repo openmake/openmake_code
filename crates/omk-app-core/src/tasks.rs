@@ -39,7 +39,7 @@ impl From<ApiError> for Failure {
     fn from(e: ApiError) -> Failure {
         match e {
             ApiError::Authentication(_) | ApiError::Forbidden(_) => Failure::Auth,
-            ApiError::Network | ApiError::Timeout => Failure::Offline,
+            ApiError::Network | ApiError::Timeout | ApiError::ConnectTimeout => Failure::Offline,
             ApiError::RateLimited(_) => Failure::RateLimited,
             ApiError::ResponseTooLarge => Failure::TooLarge,
             ApiError::Decode => Failure::Decode,

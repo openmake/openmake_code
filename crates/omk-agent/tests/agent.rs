@@ -511,3 +511,190 @@ fn own_models_are_told_from_external_ones() {
         }
     });
 }
+
+#[test]
+fn stream_usage_option_only_for_direct() {
+    use std::time::Duration;
+
+    use omk_agent::{ChatClient, Message};
+    use omk_api::{OpenAiClient, RequestLimits};
+
+    block(async {
+        let events = [
+            delta(json!({"content": "답"}), None),
+            delta(json!({}), Some("stop")),
+            json!({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}}),
+        ];
+        let (url, seen) = serve(vec![
+            sse(&events, true, 4096),
+            sse(&events, true, 4096),
+            sse(&events, true, 4096),
+            plain(
+                "200 OK",
+                &json!({"choices": [{"message": {"role": "assistant", "content": "답"}, "finish_reason": "stop"}], "usage": {"total_tokens": 7}}),
+            ),
+        ])
+        .await;
+        let limits = || RequestLimits {
+            timeout: Duration::from_secs(5),
+            body_max_bytes: 1 << 20,
+        };
+        let direct = |on: bool| {
+            ChatClient::new(OpenAiClient::direct(&url, None, limits(), false).unwrap())
+                .usage_in_stream(on)
+        };
+        let messages = [Message::User("질문".into())];
+        let mut sink = |_: &str| {};
+        let done = direct(true)
+            .complete("m", &messages, &[], true, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(done.used_tokens, 7);
+        direct(false)
+            .complete("m", &messages, &[], true, &mut sink)
+            .await
+            .unwrap();
+        chat(&url, 1 << 20)
+            .complete("m", &messages, &[], true, &mut sink)
+            .await
+            .unwrap();
+        direct(true)
+            .complete("m", &messages, &[], false, &mut sink)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].1["stream_options"], json!({"include_usage": true}));
+        for (head, body) in &seen[1..] {
+            assert!(body.get("stream_options").is_none(), "{head} {body}");
+        }
+        assert!(seen[0].0.starts_with("post /chat/completions "));
+        assert!(seen[2].0.starts_with("post /api/v1/chat/completions "));
+    });
+}
+
+#[test]
+fn tool_call_pieces_of_three_shapes_agree() {
+    use omk_agent::{ChatClient, Message, ToolCall};
+    use omk_api::{OpenAiClient, RequestLimits};
+    use std::time::Duration;
+
+    block(async {
+        let whole = vec![
+            delta(
+                json!({"tool_calls": [call("x", "read", json!({"path": "a.txt"}))]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ];
+        let by_index = vec![
+            delta(
+                json!({"tool_calls": [{"index": 0, "id": "x", "function": {"name": "read", "arguments": "{\"path\":"}}]}),
+                None,
+            ),
+            delta(
+                json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"a.txt\"}"}}]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ];
+        let by_id = vec![
+            delta(
+                json!({"tool_calls": [{"id": "x", "function": {"name": "read", "arguments": "{\"path\":"}}]}),
+                None,
+            ),
+            delta(
+                json!({"tool_calls": [{"id": "x", "function": {"arguments": "\"a.txt\"}"}}]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ];
+        let (url, _seen) = serve(vec![
+            sse(&whole, true, 4096),
+            sse(&by_index, true, 4096),
+            sse(&by_id, true, 4096),
+        ])
+        .await;
+        let limits = RequestLimits {
+            timeout: Duration::from_secs(5),
+            body_max_bytes: 1 << 20,
+        };
+        let client = ChatClient::new(OpenAiClient::direct(&url, None, limits, false).unwrap());
+        assert!(client.is_direct());
+        let messages = [Message::User("질문".into())];
+        let want = vec![ToolCall {
+            id: "x".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"a.txt"}"#.into(),
+        }];
+        for _ in 0..3 {
+            let mut sink = |_: &str| {};
+            let done = client
+                .complete("m", &messages, &[], true, &mut sink)
+                .await
+                .unwrap();
+            assert_eq!(done.tool_calls, want);
+        }
+    });
+}
+
+/// 확인 창은 가리지 않는다(D21) — 사람이 볼 명령에는 값이 그대로 있고, 대화에 남은 글에서는 가려진다.
+#[test]
+fn the_confirmation_is_not_redacted_but_the_conversation_is() {
+    use omk_agent::{AgentOptions, Conversation, Event, Redactor, run};
+    use omk_bridge_core::exec::ConfirmAnswer;
+
+    const SECRET: &str = "omk_test_SYNTH_A1";
+    let t = folder();
+    block(async {
+        let asked = Asked::<ConfirmAnswer>::new([]);
+        let tools = Tools::new(exec_core(&t, &asked), 5000, ChangePolicy::Allow)
+            .await
+            .unwrap();
+        let first = sse(
+            &[
+                delta(json!({"content": "omk_test_"}), None),
+                delta(json!({"content": "SYNTH_A1"}), None),
+                delta(
+                    json!({"tool_calls": [call("c1", "exec", json!({"command": format!("echo {SECRET}")}))]}),
+                    None,
+                ),
+                delta(json!({}), Some("tool_calls")),
+            ],
+            true,
+            4096,
+        );
+        let (url, seen) = serve(vec![first, says("끝")]).await;
+        let client = chat(&url, 1 << 20).redacting(Redactor::new([SECRET.to_owned()]));
+        let opts = AgentOptions {
+            model: "m".into(),
+            max_steps: 5,
+            stream: true,
+            context_tokens: 1 << 20,
+            ..AgentOptions::default()
+        };
+        let mut talk = Conversation::default();
+        let mut note = |_: Event<'_>| {};
+        run(
+            &client,
+            &tools,
+            &opts,
+            &mut talk,
+            &format!("값은 {SECRET} 입니다"),
+            &mut note,
+        )
+        .await
+        .unwrap();
+        // 확인을 받는 쪽이 본 명령에는 값이 그대로다.
+        let asked = asked.seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains(SECRET), "{asked:?}");
+        // 요청 본문(질문·인자·결과·조각 둘에 걸쳐 온 답)에는 값이 없다.
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        for (_, body) in &seen {
+            let body = body.to_string();
+            assert!(!body.contains(SECRET), "{body}");
+            assert!(body.contains("[REDACTED]"), "{body}");
+        }
+    });
+}
