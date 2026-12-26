@@ -203,8 +203,9 @@ pub fn js_truthy(v: Option<&Value>) -> bool {
 }
 
 /// JS `toLowerCase` — 유니코드 기본 대소문자 변환(특수 규칙 포함: `İ` → `i̇`, 낱말 끝 `Σ` → `ς`). 규칙은 Rust `to_lowercase` 와
-/// 같지만 Unicode 판이 달라(Node 24.22.2 ICU 18.0, Rust std 17.0) 새 글자 41 코드 포인트(BMP 의 U+0277·U+027C·U+AB4B·U+AB4C ↔
-/// U+A7DD·U+A7E2·U+AB6C·U+AB6D 와 U+1DF40~U+1DF95 의 33개)는 다르다. 호스트는 IDNA 뒤 ASCII 라 판정 영향 없음(BROWSER.md 9).
+/// 같다. Unicode 판이 다르면 새 글자에서 갈린다: Rust std 는 1.101 부터 18.0 이라 ICU 18.0 인 Node(24.22.2)와 같고, 17.0 인
+/// Node 와는 41 코드 포인트(BMP 의 U+0277·U+027C·U+AB4B·U+AB4C ↔ U+A7DD·U+A7E2·U+AB6C·U+AB6D 와 U+1DF40~U+1DF95 의 33개)가
+/// 다르다. 호스트는 IDNA 뒤 ASCII 라 판정 영향 없음(BROWSER.md 9).
 pub fn js_to_lower(s: &str) -> String {
     s.to_lowercase()
 }

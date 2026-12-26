@@ -37,7 +37,7 @@ const UPSTREAM = {
 const LOCAL = {
   'contracts/README.md': '# contracts\n',
   'README.md': '# copy\n',
-  'rust-toolchain.toml': '[toolchain]\nchannel = "1.99.1"\n',
+  'rust-toolchain.toml': '[toolchain]\nchannel = "1.101.0"\n',
   'crates/x/src/lib.rs': 'pub fn x() {}\n',
 };
 
