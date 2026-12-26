@@ -1382,3 +1382,73 @@ fn an_mcp_setting_does_not_spoil_what_is_read_and_written() {
     turn(asks("write", json!({"path": "a.yml", "content": seen})));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), TEXT);
 }
+
+/// 이 폴더의 확장은 허락한 뒤에만 모델에 간다. 답은 기억하고, 구성이 늘면 다시 묻는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn project_extensions_need_a_yes() {
+    let skill = |pc: &Pc, name: &str, body: &str| {
+        let file = format!("{}/.agents/skills/{name}/SKILL.md", pc.work_str());
+        let text = format!("---\ndescription: MARK-{name}\n---\n{body}\n");
+        write_private(Path::new(&file), &text);
+    };
+    let pc = Pc::new();
+    skill(&pc, "ship", "처음");
+    // 한 번 돌려 (화면, 모델에 간 요청) 을 얻는다. `answer` 가 없으면 터미널이 아니다. `asked` 는 답하기 전에 보여야 하는 글.
+    let ask = |answer: Option<&str>, asked: &[&str]| {
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        let args = ["agent", "질문"];
+        let (code, said) = match answer {
+            Some(line) => {
+                let mut t = pc.terminal(&args);
+                for text in asked {
+                    t.until(text);
+                }
+                if !asked.is_empty() {
+                    t.answer("[y/N]: ", line);
+                }
+                let r = t.end();
+                (r.code, r.out)
+            }
+            None => {
+                let r = pc.run(&args);
+                (r.code, r.err)
+            }
+        };
+        assert_eq!(code, Some(0), "{said}");
+        let told = said.contains("이 폴더에 확장이 있습니다");
+        assert_eq!(told, !asked.is_empty(), "{said}");
+        (said, server.join().unwrap().pop().unwrap())
+    };
+
+    let (said, body) = ask(None, &[]);
+    assert!(said.contains("대화형에서 허락할 수 있습니다"), "{said}");
+    assert!(!body.contains("MARK-"), "{body}");
+
+    let (_, body) = ask(Some("n"), &["이 폴더에 확장이 있습니다", "ship"]);
+    assert!(!body.contains("MARK-"), "{body}");
+    let (said, body) = ask(Some(""), &[]);
+    assert!(said.contains("쓰지 않기로 했습니다"), "{said}");
+    assert!(!body.contains("MARK-"), "{body}");
+
+    // 이름이 늘었다 — 다시 묻는다.
+    skill(&pc, "test", "둘째");
+    let (_, body) = ask(
+        Some("y"),
+        &["구성이 바뀌어 다시 묻습니다", "이 폴더에 확장이 있습니다"],
+    );
+    assert!(
+        body.contains("MARK-ship") && body.contains("MARK-test"),
+        "{body}"
+    );
+    // 본문만 바뀌면 묻지 않는다.
+    skill(&pc, "ship", "바뀐 글");
+    let (_, body) = ask(None, &[]);
+    assert!(body.contains("MARK-ship"), "{body}");
+}

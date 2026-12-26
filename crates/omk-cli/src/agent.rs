@@ -18,7 +18,7 @@ use omk_agent::{
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
 use omk_bridge_conn::device_id::uuid_v4;
-use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn};
+use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn, auto_approve_from_env};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
 use omk_bridge_host::host::{Host, env_snapshot};
 use omk_bridge_host::visible;
@@ -42,7 +42,8 @@ use crate::tty::{self, Tty};
 use crate::undo_store::{self, UndoStore};
 use crate::upload::{Rest, Uploader};
 use crate::{
-    api, confirm, evidence, open_url, out, private_file, repl, text, tui, unconfined, update_notice,
+    api, confirm, evidence, open_url, out, private_file, received, repl, text, tui, unconfined,
+    update_notice,
 };
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
@@ -399,11 +400,25 @@ impl<'a> Desk<'a> {
                 (None, None, None)
             }
         };
-        let mut gathered = extensions::gather(
+        let skills_on = extra_tools(settings.tools, link.is_direct()).skill;
+        let auto = std::env::var("OMK_BRIDGE_AUTO_APPROVE").ok();
+        let confined = omk_bridge_core::sandbox::sandbox_enabled(
+            omk_bridge_host::host::platform(),
+            std::env::var("OMK_BRIDGE_SANDBOX").ok().as_deref(),
+        );
+        let (project, told) = received::allowed_project(
+            &ctx.dir,
             &ctx.home,
             &folder,
-            extra_tools(settings.tools, link.is_direct()).skill,
-        );
+            skills_on,
+            !confined && auto_approve_from_env(auto.as_deref()),
+            tty,
+        )
+        .await;
+        let mut gathered =
+            extensions::gather(&ctx.home, &folder, skills_on, project.into_iter().collect());
+        // 알림이 많으면 뒤의 것은 수만 보인다 — 이 폴더의 것을 쓰는지가 먼저다.
+        gathered.notices.splice(0..0, told);
         let mut agents = settings.subagents.clone();
         let lost = extensions::add_agents(&mut agents, &gathered.agents);
         gathered.notices.extend(
@@ -436,12 +451,12 @@ impl<'a> Desk<'a> {
         })
     }
 
-    /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
     /// 스킬 도구가 켜져 있는가 — 꺼져 있으면 스킬을 찾지 않았다.
     pub(crate) fn skills_on(&self) -> bool {
         extra_tools(self.settings.tools, self.link.is_direct()).skill
     }
 
+    /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
     pub(crate) fn short_folder(&self) -> String {
         self.short(&self.folder)
     }

@@ -1,6 +1,6 @@
 //! 허락의 기록 — 폴더·꾸러미마다 무엇을 허락했는지. 파일이 깨지면 허락이 없는 것으로 본다.
 
-#![allow(dead_code)] // P31 이 잇고 뗀다
+#![allow(dead_code)] // P33·P34 가 나머지를 잇고 뗀다
 
 use std::collections::BTreeMap;
 use std::fs::File;

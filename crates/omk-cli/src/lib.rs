@@ -33,6 +33,7 @@ mod out;
 mod pending;
 mod private_file;
 mod providers;
+mod received;
 mod register;
 mod repl;
 mod rsi;

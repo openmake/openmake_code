@@ -1,4 +1,4 @@
-//! 확장 모으기 — 사용자 스킬부터. 뒤 작업이 명령·에이전트를 여기에 더한다.
+//! 확장 모으기 — 사용자의 스킬·명령·하위 에이전트에, 허락받은 것([`crate::received`])을 잇는다.
 
 use std::path::{Path, PathBuf};
 
@@ -8,6 +8,7 @@ use omk_bridge_host::visible;
 use crate::agent_config::{inside, valid_agent_name};
 use crate::commands::{self, Custom};
 use crate::out;
+use crate::received::{PROJECT_SKILLS, Project};
 use crate::repl::COMMANDS;
 
 /// 홈 아래의 사용자 스킬 폴더 — 앞의 것이 이긴다.
@@ -46,7 +47,14 @@ fn shortened(notices: &[String]) -> Vec<String> {
 /// 쓸 확장을 모은다 — 사용자의 스킬(`~/.agents/skills`, `~/.claude/skills`)과 `~/.openmake` 의 명령·하위 에이전트.
 /// `skill` 도구가 꺼져 있으면 스킬은 찾지 않는다. 홈이 작업 폴더 안이면 사용자 것이 없다(D17) — 있는데 쓰지 않을 때만
 /// 알린다. 작업 폴더 안에 있는 스킬도 같은 까닭으로 뺀다: 모델이 고칠 수 있는 글이라 사용자가 둔 것이라고 말할 수 없다.
-pub(crate) fn gather(home: &str, folder: &str, skills_on: bool) -> Gathered {
+///
+/// `received` 는 허락받은 꾸러미와 프로젝트의 것이다. 차례대로 뒤에 잇고, 이름이 같으면 앞의 것이 이긴다.
+pub(crate) fn gather(
+    home: &str,
+    folder: &str,
+    skills_on: bool,
+    received: Vec<Project>,
+) -> Gathered {
     let home = Path::new(home);
     let mut out = Gathered::default();
     // 홈을 모르면 상대 경로가 되어 작업 폴더의 것을 사용자 것으로 읽는다.
@@ -77,7 +85,6 @@ pub(crate) fn gather(home: &str, folder: &str, skills_on: bool) -> Gathered {
         }
         mine
     });
-    let builtin = COMMANDS.map(|(name, _)| name.trim_start_matches('/'));
     // 폴더가 작업 폴더 안을 가리키는 링크여도 스킬과 같다.
     let mut mine = |dir: &Path, what: &str| {
         let mine = !inside(dir, folder);
@@ -90,7 +97,7 @@ pub(crate) fn gather(home: &str, folder: &str, skills_on: bool) -> Gathered {
     };
     let (commands_mine, agents_mine) = (mine(&command_dir, "명령"), mine(&agent_dir, "에이전트"));
     if commands_mine {
-        let (commands, told) = commands::load(&command_dir, Origin::User, &builtin);
+        let (commands, told) = load_commands(&command_dir, Origin::User);
         out.commands = commands;
         out.notices.extend(told);
     }
@@ -99,7 +106,42 @@ pub(crate) fn gather(home: &str, folder: &str, skills_on: bool) -> Gathered {
         out.agents = agents;
         out.notices.extend(told);
     }
+    for more in received {
+        out.join(more);
+    }
     out
+}
+
+impl Gathered {
+    fn join(&mut self, more: Project) {
+        for s in more.skills {
+            if self.skills.iter().any(|mine| mine.id == s.id) {
+                self.notices.push(same_name("스킬", &s.id));
+            } else {
+                self.skills.push(s);
+            }
+        }
+        for c in more.commands {
+            if self.commands.iter().any(|mine| mine.name == c.name) {
+                self.notices.push(same_name("명령", &c.name));
+            } else {
+                self.commands.push(c);
+            }
+        }
+        let lost = add_agents(&mut self.agents, &more.agents);
+        let lost = lost.iter().map(|name| same_name("에이전트", name));
+        self.notices.extend(lost);
+    }
+}
+
+fn same_name(kind: &str, name: &str) -> String {
+    format!("{kind} {name}: 같은 이름이 이미 있어 받은 것은 쓰지 않습니다")
+}
+
+/// 폴더의 명령 — 내장 명령의 이름은 쓰지 못한다.
+pub(crate) fn load_commands(dir: &Path, origin: Origin) -> (Vec<Custom>, Vec<String>) {
+    let builtin = COMMANDS.map(|(name, _)| name.trim_start_matches('/'));
+    commands::load(dir, origin, &builtin)
 }
 
 /// 파일의 에이전트를 더한다. 이름이 겹치면 `agent.json` 과 기본 종류가 이긴다 — 겹친 이름을 돌려준다.
@@ -116,7 +158,7 @@ pub(crate) fn add_agents(all: &mut Vec<Subagent>, files: &[Subagent]) -> Vec<Str
 }
 
 /// 폴더의 `*.md` 하나가 하위 에이전트 하나다. 둘째는 알릴 글.
-fn load_agents(dir: &Path) -> (Vec<Subagent>, Vec<String>) {
+pub(crate) fn load_agents(dir: &Path) -> (Vec<Subagent>, Vec<String>) {
     let (mut agents, mut notices) = (Vec::new(), Vec::new());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (agents, notices);
@@ -216,13 +258,18 @@ pub(crate) fn skill_note(command: &str, skills: &[Skill]) -> Option<String> {
     let text = slashed(command);
     let mut first: Option<(usize, usize, &str)> = None;
     for skill in skills {
-        // 실제 경로와, 홈을 `~`·`$HOME` 이나 링크로 적은 꼴.
+        // 실제 경로와, 홈을 `~`·`$HOME` 이나 링크로 적은 꼴. 프로젝트의 것은 작업 폴더에서 본 꼴.
         let real = slashed(&skill.dir.to_string_lossy());
-        let written = USER_SKILLS.map(|d| format!("/{d}/{}", skill.id));
-        let written = written.iter().filter(|_| skill.origin == Origin::User);
+        let written: Vec<String> = match skill.origin {
+            Origin::User => USER_SKILLS.map(|d| format!("/{d}/{}", skill.id)).to_vec(),
+            Origin::Project => PROJECT_SKILLS
+                .map(|d| format!("{d}/skills/{}", skill.id))
+                .to_vec(),
+            Origin::Bundle => Vec::new(),
+        };
         for (form, whole) in [(&real, true)]
             .into_iter()
-            .chain(written.map(|w| (w, false)))
+            .chain(written.iter().map(|w| (w, false)))
         {
             let Some(at) = find_folder(&text, form) else {
                 continue;
@@ -293,10 +340,20 @@ mod tests {
         make(&home.join(".claude/skills"), "claude 쪽");
         let work = t.0.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let g = gather(home.to_str().unwrap(), work.to_str().unwrap(), true);
+        let g = gather(
+            home.to_str().unwrap(),
+            work.to_str().unwrap(),
+            true,
+            Vec::new(),
+        );
         assert_eq!(g.skills.len(), 1);
         assert_eq!(g.skills[0].description, "agents 쪽");
-        let g = gather(home.to_str().unwrap(), t.0.to_str().unwrap(), true);
+        let g = gather(
+            home.to_str().unwrap(),
+            t.0.to_str().unwrap(),
+            true,
+            Vec::new(),
+        );
         assert!(g.skills.is_empty());
         assert!(!g.notices.is_empty());
     }
@@ -308,11 +365,20 @@ mod tests {
         let home = t.0.join("home");
         let root = home.join(".agents/skills");
         make(&root, "검토");
-        let g = gather(home.to_str().unwrap(), root.to_str().unwrap(), true);
+        let g = gather(
+            home.to_str().unwrap(),
+            root.to_str().unwrap(),
+            true,
+            Vec::new(),
+        );
         assert!(g.skills.is_empty());
         assert!(g.notices[0].contains("작업 폴더 안에"), "{:?}", g.notices);
         // 홈을 모르면 아무것도 읽지 않는다.
-        assert!(gather("", root.to_str().unwrap(), true).skills.is_empty());
+        assert!(
+            gather("", root.to_str().unwrap(), true, Vec::new())
+                .skills
+                .is_empty()
+        );
     }
 
     /// 명령과 에이전트의 폴더가 작업 폴더 안을 가리키면 모델이 고칠 수 있는 글이다.
@@ -337,7 +403,12 @@ mod tests {
                 let _ = std::fs::remove_file(&link);
                 std::os::unix::fs::symlink(root.join(dir), link).unwrap();
             }
-            let g = gather(home.to_str().unwrap(), work.to_str().unwrap(), true);
+            let g = gather(
+                home.to_str().unwrap(),
+                work.to_str().unwrap(),
+                true,
+                Vec::new(),
+            );
             assert_eq!((g.commands.len(), g.agents.len()), (count, count));
             assert_eq!(g.notices.len(), 2 * (1 - count), "{:?}", g.notices);
         }
@@ -351,7 +422,12 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         make(&home.join(".agents/skills"), "review");
         let found = |on| {
-            let g = gather(home.to_str().unwrap(), work.to_str().unwrap(), on);
+            let g = gather(
+                home.to_str().unwrap(),
+                work.to_str().unwrap(),
+                on,
+                Vec::new(),
+            );
             (g.skills.len(), g.notices)
         };
         assert_eq!(found(true), (1, vec![]));
@@ -404,7 +480,12 @@ mod tests {
             )
             .unwrap();
         }
-        let g = gather(home.to_str().unwrap(), work.to_str().unwrap(), false);
+        let g = gather(
+            home.to_str().unwrap(),
+            work.to_str().unwrap(),
+            false,
+            Vec::new(),
+        );
         assert_eq!(g.agents.len(), 2, "{:?}", g.notices);
         let mut all = Subagent::defaults();
         assert_eq!(add_agents(&mut all, &g.agents), ["explore"]);
@@ -413,9 +494,48 @@ mod tests {
             all.iter()
                 .all(|a| a.name != "explore" || a.description != "내 것")
         );
-        let inside = gather(home.to_str().unwrap(), t.0.to_str().unwrap(), false);
+        let inside = gather(
+            home.to_str().unwrap(),
+            t.0.to_str().unwrap(),
+            false,
+            Vec::new(),
+        );
         assert!(inside.agents.is_empty() && inside.commands.is_empty());
         assert_eq!(inside.notices.len(), 1);
+    }
+
+    #[test]
+    fn what_the_user_has_wins_over_what_was_received() {
+        let t = tmp("received");
+        let (home, work) = (t.0.join("home"), t.0.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        make(&home.join(".agents/skills"), "내 것");
+        make(&t.0.join("theirs"), "받은 것");
+        let (skills, _) = scan_skills(&[(t.0.join("theirs"), Origin::Project)]);
+        let theirs = || Project {
+            skills: skills.clone(),
+            ..Project::default()
+        };
+        let g = gather(
+            home.to_str().unwrap(),
+            work.to_str().unwrap(),
+            true,
+            vec![theirs()],
+        );
+        assert_eq!(g.skills.len(), 1);
+        assert_eq!(g.skills[0].description, "내 것");
+        assert!(g.notices[0].contains("같은 이름"), "{:?}", g.notices);
+        let none = t.0.join("none");
+        let g = gather(
+            none.to_str().unwrap(),
+            work.to_str().unwrap(),
+            true,
+            vec![theirs()],
+        );
+        assert_eq!(g.skills[0].origin, Origin::Project);
+        // 작업 폴더에서 상대 경로로 적은 것도 알린다.
+        let note = skill_note("sh ./.claude/skills/review/a.sh", &g.skills).unwrap();
+        assert!(note.contains(": ./.claude/skills/review/a.sh —"), "{note}");
     }
 
     #[test]
