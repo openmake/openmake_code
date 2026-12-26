@@ -78,8 +78,39 @@ fn slash(p: &str) -> String {
     p.replace(node_path::SEP, "/")
 }
 
-/// 출력에 든 파일 목록. 보통은 한 줄이 절대경로 하나다. 설정이 `explainFiles` 를 켰으면(4.2 부터) 대신 도는 폴더 `cwd` 기준의 경로와, 그 아래에 두 칸
-/// 들여 쓴 까닭이 온다 — 끄는 인자는 앞 판에서 오류라 붙이지 않고 읽는다.
+/// 진단 한 줄인가 — `경로(줄,칸): error TS번호: ` 꼴. 이름이 그럴듯한 파일(`b(1): error TS1: c.ts`)은 아니다.
+fn diagnostic(line: &str) -> bool {
+    ["error", "warning"].iter().any(|severity| {
+        let marker = format!("): {severity} TS");
+        let Some(at) = line.find(&marker) else {
+            return false;
+        };
+        let Some(open) = line[..at].rfind('(') else {
+            return false;
+        };
+        let Some((row, col)) = line[open + 1..at].split_once(',') else {
+            return false;
+        };
+        let number = &line[at + marker.len()..];
+        let digits = number.bytes().take_while(u8::is_ascii_digit).count();
+        !row.is_empty()
+            && row.bytes().all(|b| b.is_ascii_digit())
+            && !col.is_empty()
+            && col.bytes().all(|b| b.is_ascii_digit())
+            && digits > 0
+            && number[digits..].starts_with(':')
+    })
+}
+
+/// `explainFiles` 의 까닭 줄인가 — 두 칸(4.x~6.0)이나 세 칸(7.1) 들여 쓴다.
+fn reason(line: &str) -> bool {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    (indent == 2 || indent == 3) && !line[indent..].is_empty()
+}
+
+/// 출력에 든 파일 목록. 한 실행에 한 꼴이다: 보통은 한 줄이 절대경로 하나이고 까닭 줄이 없다. 설정이 `explainFiles` 를 켰으면(4.2 부터) 대신 도는
+/// 폴더 `cwd` 기준의 경로와, 그 아래에 들여 쓴 까닭이 온다 — 끄는 인자는 앞 판에서 오류라 붙이지 않고 읽는다. 절대경로 목록이 보이면 그 꼴로 읽으므로,
+/// 진단의 글에 줄바꿈이 있어 목록처럼 보이는 상대경로가 섞여도 들지 않는다. 설명 목록과 겹친 진단의 글은 남을 수 있다.
 fn listed(out: &str, cwd: &str) -> Vec<String> {
     let absolute = |l: &str| {
         let b = l.as_bytes();
@@ -91,15 +122,22 @@ fn listed(out: &str, cwd: &str) -> Vec<String> {
         let ends = [".ts", ".tsx", ".mts", ".cts", ".json"];
         ends.iter().chain(&JS).any(|e| l.ends_with(e))
     };
-    let mut lines = out.split('\n').map(|l| l.trim_end_matches('\r')).peekable();
+    let lines: Vec<&str> = out.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let listed_absolute = |l: &str| source(l) && absolute(l) && !diagnostic(l);
+    // 까닭이 따르는 절대경로는 설명 목록의 것이다 — Windows 에서 다른 드라이브의 파일은 그 꼴에서도 절대경로로 온다.
+    let explained = |i: usize| lines.get(i + 1).is_some_and(|n| reason(n));
+    let mut each = lines.iter().enumerate();
+    if each.any(|(i, l)| listed_absolute(l) && !explained(i)) {
+        return lines
+            .into_iter()
+            .filter(|l| listed_absolute(l))
+            .map(slash)
+            .collect();
+    }
+    // 까닭 줄이 섞여도 없는 파일이라 해가 없다.
     let mut found = Vec::new();
-    while let Some(l) = lines.next() {
-        if !source(l) || l.starts_with(char::is_whitespace) {
-            continue;
-        }
-        if absolute(l) {
-            found.push(slash(l));
-        } else if lines.peek().is_some_and(|n| n.starts_with("  ")) && !l.contains(": error TS") {
+    for (i, l) in lines.iter().enumerate() {
+        if source(l) && !diagnostic(l) && explained(i) {
             found.push(slash(&node_path::resolve(cwd, l)));
         }
     }
@@ -278,5 +316,43 @@ mod tests {
             std::fs::remove_file(&named).expect("지우기");
             assert!(list.holds(&other));
         }
+    }
+
+    /// 진단의 글에 줄바꿈이 있어도 그 안의 상대경로는 본 파일이 아니다.
+    #[test]
+    fn message_text_is_not_a_listed_file() {
+        let out = "src/a.ts(1,14): error TS2322: Type '1' is not assignable to type '`x\nt/bad.ts\n  y${string}`'.\n/w/me/app/src/a.ts";
+        assert_eq!(listed(out, "/w/me/app"), ["/w/me/app/src/a.ts"]);
+        // 다른 드라이브의 파일은 진단도 절대경로로 시작한다.
+        let other = format!("D:/x/b.ts(1,1): error TS2322: Type 'x' is not './c.ts\n{out}");
+        assert_eq!(listed(&other, "/w/me/app"), ["/w/me/app/src/a.ts"]);
+    }
+
+    /// 설명 목록에 절대경로가 섞여도(Windows 의 다른 드라이브) 나머지를 잃지 않는다.
+    #[test]
+    fn an_explained_list_may_hold_absolute_paths() {
+        let why = "\n  Matched by default include pattern '**/*'\n";
+        let out = format!("/x/lib.d.ts{why}src/a.ts{why}");
+        let cwd = join(&["/w"]);
+        let want =
+            ["/x/lib.d.ts", "src/a.ts"].map(|p| super::slash(&crate::node_path::resolve(&cwd, p)));
+        assert_eq!(listed(&out, &cwd), want);
+    }
+
+    /// `explainFiles` 에서 이름이 별난 파일도 잃지 않는다 — 진단 한 줄만 목록이 아니다.
+    #[test]
+    fn odd_file_names_are_listed() {
+        let out = "bad.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n lead.ts\n  Matched by default include pattern '**/*'\nab: error TS1.ts\n  Matched by default include pattern '**/*'\nb(1): error TS1: c.ts\n  Matched by default include pattern '**/*'\n(x,1): error TS1: d.ts\n  Matched by default include pattern '**/*'\nplain.ts\n  Matched by default include pattern '**/*'";
+        let want = [
+            "/w/me/app/ lead.ts",
+            "/w/me/app/ab: error TS1.ts",
+            "/w/me/app/b(1): error TS1: c.ts",
+            "/w/me/app/(x,1): error TS1: d.ts",
+            "/w/me/app/plain.ts",
+        ];
+        assert_eq!(listed(out, "/w/me/app"), want);
+        // 7.1 은 세 칸 들여 쓴다.
+        let wide = out.replace("\n  ", "\n   ");
+        assert_eq!(listed(&wide, "/w/me/app"), want);
     }
 }
