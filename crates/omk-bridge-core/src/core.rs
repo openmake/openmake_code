@@ -26,6 +26,7 @@ use crate::git_trust::GitGuard;
 use crate::msg::{BridgeMsg, BridgeResult, Kind, ToolOutput};
 use crate::node_error;
 use crate::pending_exec::{PendingExecs, Ticket};
+use crate::proc::LongChild;
 use crate::scope::safe_from;
 use crate::scoped_file::assert_not_moved;
 use crate::test_runner;
@@ -238,7 +239,44 @@ impl BridgeCore {
             base,
             ticket,
             on_abandoned: self.on_exec_abandoned.as_deref(),
+            long: false,
         }
+    }
+
+    /// 요청의 실행 폴더. 연결 폴더 자신이 심링크로 바뀌었으면 어느 kind 도 처리하지 않는다. `task_end`(`ends`)는 폴더를 쓰지 않는다 —
+    /// 일괄 승인 회수가 막히지 않게 지나간다.
+    async fn base(&self, folder: Option<String>, ends: bool) -> Result<String, String> {
+        let root = self.folder_root.clone();
+        if ends && folder.is_none() {
+            return Ok(root);
+        }
+        self.gate
+            .run("실행 폴더 확인", move || {
+                if !ends {
+                    assert_not_moved(&root)?;
+                }
+                fs_kinds::resolve_base(&root, folder.as_deref())
+            })
+            .await
+    }
+
+    /// 계속 도는 명령(개발 서버)을 연결 폴더에서 띄우고 기다리지 않는다. `exec` 와 같은 문(차단 → 확인 → 닫힌 채 실패 → PATH → 샌드박스)을
+    /// 지난다. 작업의 일괄 승인은 듣지 않고 매번 묻는다(자동 승인은 듣는다). 거절·차단이면 그 까닭(`exec` 의 문구 그대로). 브리지로 오가는
+    /// 메시지는 없다. 돌려준 손잡이를 버리면 끝난다.
+    pub async fn start_long(&self, command: &str) -> Result<LongChild, String> {
+        // 작업 번호를 싣지 않는다 — 있으면 그 작업의 일괄 승인이 듣는다.
+        let m = BridgeMsg {
+            kind: Some(Kind::Exec),
+            command: Some(command.to_owned()).filter(|c| !c.is_empty()),
+            ..BridgeMsg::default()
+        };
+        let ticket = self.arrive(&m);
+        let base = self.base(None, false).await?;
+        let asking = Asking {
+            long: true,
+            ..self.asking(&m, &base, &ticket)
+        };
+        exec::start_long(self.exec.as_deref(), &self.folder_root, &asking).await
     }
 
     async fn dispatch(&self, m: &BridgeMsg, ticket: &Ticket) -> Result<BridgeResult, String> {
@@ -247,22 +285,8 @@ impl BridgeCore {
         if let Some(field) = m.invalid_field {
             return Err(format!("요청 필드 형식이 올바르지 않습니다: {field}"));
         }
-        // 연결 폴더 자신이 심링크로 바뀌었으면 어느 kind 도 처리하지 않는다. task_end 는 폴더를 쓰지 않는다 — 일괄 승인 회수가 막히지
-        // 않게 지나간다.
         let ends = m.kind == Some(Kind::TaskEnd);
-        let base = if ends && m.folder.is_none() {
-            self.folder_root.clone()
-        } else {
-            let (root, folder) = (self.folder_root.clone(), m.folder.clone());
-            self.gate
-                .run("실행 폴더 확인", move || {
-                    if !ends {
-                        assert_not_moved(&root)?;
-                    }
-                    fs_kinds::resolve_base(&root, folder.as_deref())
-                })
-                .await?
-        };
+        let base = self.base(m.folder.clone(), ends).await?;
         let Some(kind) = m.kind else {
             return Err(unsupported(&m.kind_text));
         };
@@ -348,9 +372,8 @@ impl BridgeCore {
                 Ok(ok)
             }
             Kind::Exec => {
-                let (st, root) = (self.exec.as_deref(), &self.folder_root);
-                let on_abandoned = self.on_exec_abandoned.as_deref();
-                exec::run_exec(st, root, &base, m, ticket, on_abandoned).await
+                let asking = self.asking(m, &base, ticket);
+                exec::run_exec(self.exec.as_deref(), &self.folder_root, &asking).await
             }
             Kind::Worktree => {
                 let st = self.exec.as_deref();

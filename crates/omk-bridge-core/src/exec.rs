@@ -10,7 +10,7 @@
 //!
 //! 코어는 프로세스 환경을 읽지 않는다 — 호스트가 [`ExecHost`] 로 한 번 준다(D-33).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -30,7 +30,7 @@ use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_error;
 use crate::pending_exec::{Gone, Ticket};
 use crate::platform::{Platform, bulk_approval_allowed, quoted_for_cmd, shell_invocation};
-use crate::proc::{self, ProcEnd, ProcSpec, Stderr, Stdin};
+use crate::proc::{self, LongChild, LongSpec, ProcEnd, ProcSpec, Stderr, Stdin};
 use crate::request_guard::{abandoned, expired, wall_clock_ms};
 #[cfg(unix)]
 use crate::sandbox::linux_sandbox_requested;
@@ -70,6 +70,8 @@ pub struct ConfirmRequest {
     /// 허용한 것이 가두어진 채 도는가 — 거짓이면 이 사용자 권한 그대로 돌아 로그인 토큰·대화 기록·SSH 키도 읽을 수 있다. 업로드는 띄우는
     /// 것이 없어 언제나 참이다.
     pub confined: bool,
+    /// 끝나기를 기다리지 않고 계속 도는 명령인가([`crate::core::BridgeCore::start_long`]). "모두 허용"을 듣지 않고, 그렇게 답해도 이번 것만 허용한다.
+    pub long: bool,
     /// 답을 받은 코어가 실행할지 정하면 닫힌다(값은 오지 않는다). 정하기 전에 [`ExecAbandonedFn`] 을 부르므로, 이때까지 다음 질문을 미루면
     /// 실행하지 않았다는 안내가 그 질문보다 먼저 보인다. 기다리지 않아도 된다.
     pub settled: oneshot::Receiver<()>,
@@ -129,6 +131,8 @@ const UPLOAD_REJECTED: &str = "사용자가 파일 업로드를 거부했습니�
 const NO_COMMAND: &str = "실행할 명령이 없습니다";
 pub(crate) const FAIL_CLOSED: &str = "exec 샌드박스 프로파일을 준비하지 못해 실행을 거부했습니다(폴더 재연결 필요). 비격리 실행이 필요하면 OMK_BRIDGE_SANDBOX=0 으로 실행하세요.";
 const EXIT_REFUSED: i32 = 126;
+/// 계속 도는 명령의 출력에서 들고 있을 끝부분(bytes).
+const LONG_TAIL_MAX: usize = 64 * 1024;
 
 /// 이 폴더의 전용 캐시 자리 — 모으는 폴더를 만들어 푼다(샌드박스가 있는 OS 만). FS 를 보므로 관문 안에서 부른다.
 fn cache_dir(home: &str, moved: Option<&str>, root: &str) -> String {
@@ -415,6 +419,7 @@ impl ExecState {
         base: &str,
         ticket: &Ticket,
         kind: ConfirmKind,
+        long: bool,
     ) -> Gate {
         if self.host.auto_approve_all {
             return Gate::Unasked;
@@ -429,6 +434,7 @@ impl ExecState {
             base: base.to_owned(),
             kind,
             confined: self.confines(kind),
+            long,
             settled,
             gone: ticket.gone(),
         };
@@ -445,6 +451,8 @@ impl ExecState {
             {
                 Gate::Allowed(deciding)
             }
+            // 계속 도는 명령은 매번 묻는다 — 등록하지 않는다.
+            (ConfirmAnswer::All, _) if long => Gate::Allowed(deciding),
             (ConfirmAnswer::All, Some(t)) => {
                 // 기다리는 동안 취소됐으면 등록하지 않는다 — 회수(task_end·해제)가 이미 지나가, 같은 작업 번호로 재개된 작업이 묻지 않고
                 // 실행하게 된다. 취소 표시는 언제나 회수보다 먼저 서므로 집합의 자물쇠 안에서 보면 그 사이로 새지 않는다.
@@ -496,6 +504,8 @@ pub(crate) struct Asking<'a> {
     pub(crate) base: &'a str,
     pub(crate) ticket: &'a Ticket,
     pub(crate) on_abandoned: Option<&'a ExecAbandonedFn>,
+    /// 계속 도는 명령인가([`ConfirmRequest::long`]).
+    pub(crate) long: bool,
 }
 
 impl ExecState {
@@ -512,7 +522,7 @@ impl ExecState {
             .task_id
             .as_deref()
             .filter(|_| kind != ConfirmKind::Upload);
-        let answer = self.confirm(command, task_id, a.base, a.ticket, kind);
+        let answer = self.confirm(command, task_id, a.base, a.ticket, kind, a.long);
         let deciding = match answer.await {
             Gate::Refused if kind == ConfirmKind::Upload => return Some(refused(UPLOAD_REJECTED)),
             Gate::Refused => return Some(refused(REJECTED)),
@@ -570,41 +580,42 @@ impl ExecState {
     }
 }
 
-/// exec 요청 하나 — 순서: (폴더는 코어가 먼저) → 명령 유무 → 차단 → 확인 → 취소·만료 재확인 → fail-closed → PATH → 실행.
-/// 호스트가 없는 코어는 확인을 "거부"로 본다(D-37, 비대화형 fail-safe). 실행 결과는 언제나 `ok: true` 이고
-/// 종료 코드로만 성패를 알린다(띄우기 실패·시간 초과·상한 초과·신호는 1 — TS 그대로).
-pub(crate) async fn run_exec(
-    state: Option<&ExecState>,
+/// 관문을 다 지나 띄우기만 하면 되는 명령.
+struct Cleared<'a> {
+    host: &'a ExecHost,
+    file: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    verbatim: bool,
+}
+
+/// 명령을 띄우기 전의 관문 — 순서: (폴더는 코어가 먼저) → 명령 유무 → 차단 → 확인 → 취소·만료 재확인 → fail-closed → PATH → 감싸기.
+/// 호스트가 없는 코어는 확인을 "거부"로 본다(D-37, 비대화형 fail-safe). 지나지 못했으면 안쪽 `Err` 가 요청의 답이다.
+async fn clear<'a>(
+    state: Option<&'a ExecState>,
     root: &str,
-    base: &str,
-    m: &BridgeMsg,
-    ticket: &Ticket,
-    on_abandoned: Option<&ExecAbandonedFn>,
-) -> Result<BridgeResult, String> {
+    asking: &Asking<'_>,
+) -> Result<Result<Cleared<'a>, Box<BridgeResult>>, String> {
+    let no = |r| Ok(Err(Box::new(r)));
+    let base = asking.base;
     // 명령이 없으면(JS 거짓 값) 확인 창 앞에서 거절한다. 지난 뒤로는 차단·확인·실행이 같은 글자 하나를 쓴다.
-    let Some(command) = m.command.as_deref() else {
-        return Ok(refused(NO_COMMAND));
+    let Some(command) = asking.msg.command.as_deref() else {
+        return no(refused(NO_COMMAND));
     };
     if let Some(why) = match_denylist(command) {
-        return Ok(refused(format!("위험 명령으로 차단됨: {why}")));
+        return no(refused(format!("위험 명령으로 차단됨: {why}")));
     }
     let Some(st) = state else {
-        return Ok(refused(REJECTED));
-    };
-    let asking = Asking {
-        msg: m,
-        base,
-        ticket,
-        on_abandoned,
+        return no(refused(REJECTED));
     };
     // 전용 캐시는 묻기 전에 갖춘다 — 허용과 실행 사이에 기다림을 두지 않는다.
     let cache_env = st.ready_cache().await;
-    if let Some(no) = st.approve(command, ConfirmKind::Exec, &asking).await {
-        return Ok(no);
+    if let Some(answer) = st.approve(command, ConfirmKind::Exec, asking).await {
+        return no(answer);
     }
     let profile = lock(&st.profile).clone();
     if st.host.sandbox_enabled && profile.is_none() {
-        return Ok(refused(FAIL_CLOSED));
+        return no(refused(FAIL_CLOSED));
     }
     let path = st.exec_path(root).await;
     let h = &st.host;
@@ -637,16 +648,37 @@ pub(crate) async fn run_exec(
     let pairs = h.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     let mut env = build_exec_env(pairs, &path, h.platform, &[]);
     env.extend(cache_env);
-    let out = proc::run(ProcSpec {
+    Ok(Ok(Cleared {
+        host: h,
         file,
         args,
-        cwd: Some(base.to_owned()),
         env,
+        verbatim,
+    }))
+}
+
+/// exec 요청 하나 — [`clear`] 를 지나 끝까지 돌린다. 실행 결과는 언제나 `ok: true` 이고 종료 코드로만 성패를 알린다(띄우기 실패·시간 초과·
+/// 상한 초과·신호는 1 — TS 그대로).
+pub(crate) async fn run_exec(
+    state: Option<&ExecState>,
+    root: &str,
+    asking: &Asking<'_>,
+) -> Result<BridgeResult, String> {
+    let c = match clear(state, root, asking).await? {
+        Ok(c) => c,
+        Err(answer) => return Ok(*answer),
+    };
+    let h = c.host;
+    let out = proc::run(ProcSpec {
+        file: c.file,
+        args: c.args,
+        cwd: Some(asking.base.to_owned()),
+        env: c.env,
         timeout_ms: h.exec_timeout_ms,
         max_buffer: MAX_BUFFER as usize,
         stdin: Stdin::HeldOpen,
         stderr: Stderr::Capture,
-        verbatim,
+        verbatim: c.verbatim,
     })
     .await;
     let exit_code = out.end.exec_file_code();
@@ -673,4 +705,25 @@ pub(crate) async fn run_exec(
         truncated: (stop == Some(ExecStop::Overflow)).then_some(true),
         ..BridgeResult::success()
     })
+}
+
+/// 계속 도는 명령 하나 — exec 와 같은 [`clear`] 를 지나 띄우고 기다리지 않는다. 지나지 못했으면 그 까닭(exec 의 `error`).
+pub(crate) async fn start_long(
+    state: Option<&ExecState>,
+    root: &str,
+    asking: &Asking<'_>,
+) -> Result<LongChild, String> {
+    let c = match clear(state, root, asking).await? {
+        Ok(c) => c,
+        Err(answer) => return Err(answer.error.unwrap_or_default()),
+    };
+    let spec = LongSpec {
+        file: c.file,
+        args: c.args,
+        cwd: Some(asking.base.to_owned()),
+        env: c.env,
+        tail_max: LONG_TAIL_MAX,
+        verbatim: c.verbatim,
+    };
+    LongChild::start(&spec).map_err(|e| node_error::format(&e, "spawn", Some(&spec.file)))
 }

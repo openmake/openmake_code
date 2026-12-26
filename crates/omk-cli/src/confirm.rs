@@ -203,6 +203,7 @@ mod tests {
             base: "/w".into(),
             kind: ConfirmKind::Exec,
             confined: true,
+            long: false,
             settled: oneshot::channel().1,
             gone: Gone::never(),
         }
