@@ -22,13 +22,14 @@ impl Front {
         req: ConfirmRequest,
         bulk: Option<&str>,
         subagent: Option<&str>,
+        note: Option<String>,
     ) -> ConfirmAnswer {
         let wire = match self {
-            Front::Lines(tty) => return confirm::ask(tty, req, bulk, subagent).await,
+            Front::Lines(tty) => return confirm::ask(tty, req, bulk, subagent, note).await,
             Front::Full(wire) => wire,
         };
         let ask = Ask {
-            what: confirm::whole(&req, subagent),
+            what: confirm::whole(&req, subagent, note.as_deref()),
             yes: "실행",
             all: confirm::offers_all(&req, bulk).then_some("이 세션 동안 모두"),
         };

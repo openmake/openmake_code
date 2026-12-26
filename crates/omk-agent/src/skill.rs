@@ -1,7 +1,5 @@
 //! 스킬 — 폴더마다 `SKILL.md` 하나. 설명은 도구 정의에, 본문은 부를 때만 읽는다.
 
-#![allow(dead_code)] // P27b 가 잇고 뗀다
-
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 

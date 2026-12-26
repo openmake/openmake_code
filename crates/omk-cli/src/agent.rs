@@ -28,6 +28,7 @@ use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
 use crate::config::{self, Config};
 use crate::context::{self, Context, Stop, fail};
+use crate::extensions::{self, Gathered};
 use crate::front::{self, Front};
 use crate::guidance::Advisor;
 use crate::link::{self, Link, NoLink};
@@ -195,6 +196,8 @@ pub(crate) struct Desk<'a> {
     upload: Option<Arc<Uploader>>,
     /// 서버의 지침을 받도록 설정했을 때만.
     advisor: Option<Arc<Advisor>>,
+    /// 사용자 확장 — 확인 창의 닫힘도 쥔다.
+    pub(crate) gathered: Arc<Gathered>,
 }
 
 /// 세션이 마지막으로 붙은 곳(`last`)과 지금(`now`)이 다르면 알리고 묻는다 — 지금까지의 대화가 그리로 나간다.
@@ -378,11 +381,18 @@ impl<'a> Desk<'a> {
                 (None, None, None)
             }
         };
+        let gathered = extensions::gather(
+            &ctx.home,
+            &folder,
+            extra_tools(settings.tools, link.is_direct()).skill,
+        );
+        extensions::tell(&gathered.notices);
         Ok(Desk {
             servers: Arc::new(ServerLog::new(store.dir().to_owned())),
             shelf: open_url::Shelf::new(store.dir()),
             secrets,
             live: Mutex::default(),
+            gathered: Arc::new(gathered),
             store,
             last_link,
             link,
@@ -688,15 +698,20 @@ impl<'a> Desk<'a> {
         // 일괄 승인은 exec 샌드박스가 켜졌을 때만(코어도 같은 값으로 거른다).
         let sandboxed = host.sandbox_enabled;
         let bulk = sandboxed.then_some("이 세션");
-        let (t, who) = (self.front.clone(), asker.clone());
+        let (t, who, gathered) = (
+            self.front.clone(),
+            asker.clone(),
+            Arc::clone(&self.gathered),
+        );
         let ask: ConfirmFn = Box::new(move |req| {
+            let note = extensions::skill_note(&req.command, &gathered.skills);
             let (front, who) = (t.clone(), who.subagent());
             Box::pin(async move {
                 if !tty::interactive() {
                     out::err("  표준 입력이 터미널이 아니라 물을 수 없어 명령을 거절합니다.");
                     return ConfirmAnswer::No;
                 }
-                front.exec(req, bulk, who.as_deref()).await
+                front.exec(req, bulk, who.as_deref(), note).await
             })
         });
         let core = host
@@ -740,7 +755,8 @@ impl<'a> Desk<'a> {
                 .hiding(self.secrets.clone())
                 .asked_by(asker)
                 .with_mcp(Arc::clone(&self.mcp), mcp)
-                .with_extras(extra_tools(self.settings.tools, self.link.is_direct())),
+                .with_extras(extra_tools(self.settings.tools, self.link.is_direct()))
+                .with_skills(self.gathered.skills.clone()),
         );
         *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&tools));
         Ok(tools)

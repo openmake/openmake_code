@@ -1,7 +1,5 @@
 //! 확장 모으기 — 사용자 스킬부터. 뒤 작업이 명령·에이전트를 여기에 더한다.
 
-#![allow(dead_code)] // P27b·P29a 가 잇고 뗀다
-
 use std::path::Path;
 
 use omk_agent::{Origin, Skill, scan_skills};
@@ -9,6 +7,12 @@ use omk_bridge_core::realpath;
 use omk_bridge_host::visible;
 
 use crate::agent_config::inside;
+use crate::out;
+
+/// 홈 아래의 사용자 스킬 폴더 — 앞의 것이 이긴다.
+const USER_SKILLS: [&str; 2] = [".agents/skills", ".claude/skills"];
+/// 한 번에 알리는 줄 — 스킬 폴더 하나가 천 줄을 낼 수 있다.
+const TOLD_MAX: usize = 10;
 
 #[derive(Default)]
 pub(crate) struct Gathered {
@@ -17,25 +21,40 @@ pub(crate) struct Gathered {
     // P29a가 commands·agents를 더한다.
 }
 
-/// 쓸 확장을 모은다 — 지금은 사용자 스킬(`~/.agents/skills`, `~/.claude/skills`)뿐이다.
+/// 알릴 글을 찍는다 — 많으면 앞의 것과 남은 수만.
+pub(crate) fn tell(notices: &[String]) {
+    for line in shortened(notices) {
+        out::err(&format!("주의: {}", visible::line(&line)));
+    }
+}
+
+fn shortened(notices: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = notices.iter().take(TOLD_MAX).cloned().collect();
+    if let more @ 1.. = notices.len() - lines.len() {
+        lines.push(format!("확장에 관한 알림이 {more}개 더 있습니다"));
+    }
+    lines
+}
+
+/// 쓸 확장을 모은다 — 지금은 사용자 스킬(`~/.agents/skills`, `~/.claude/skills`)뿐이다. `skill` 도구가 꺼져 있으면 찾지 않는다.
 /// 홈이 작업 폴더 안이면 사용자 것이 없다(D17) — 알릴 글을 남긴다. 작업 폴더 안에 있는 스킬도 같은 까닭으로 뺀다:
 /// 모델이 고칠 수 있는 글이라 사용자가 둔 것이라고 말할 수 없다.
-pub(crate) fn gather(home: &str, folder: &str) -> Gathered {
+pub(crate) fn gather(home: &str, folder: &str, skills_on: bool) -> Gathered {
     let home = Path::new(home);
     // 홈을 모르면 상대 경로가 되어 작업 폴더의 것을 사용자 것으로 읽는다.
-    if !home.is_absolute() {
+    if !home.is_absolute() || !skills_on {
         return Gathered::default();
     }
     if inside(home, folder) {
-        return Gathered {
-            skills: Vec::new(),
-            notices: vec!["홈이 작업 폴더 안에 있어 사용자 스킬을 쓰지 않습니다".to_owned()],
-        };
+        let mut out = Gathered::default();
+        if USER_SKILLS.iter().any(|d| home.join(d).is_dir()) {
+            out.notices
+                .push("홈이 작업 폴더 안에 있어 사용자 스킬을 쓰지 않습니다".to_owned());
+        }
+        return out;
     }
-    let dirs = [".agents/skills", ".claude/skills"].map(|d| (home.join(d), Origin::User));
-    let (mut skills, notices) = scan_skills(&dirs);
-    // 알릴 글에는 규칙에 어긋난 폴더 이름이 그대로 든다.
-    let mut notices: Vec<String> = notices.iter().map(|n| visible::line(n)).collect();
+    let dirs = USER_SKILLS.map(|d| (home.join(d), Origin::User));
+    let (mut skills, mut notices) = scan_skills(&dirs);
     skills.retain(|s| {
         let mine = !inside(&s.dir, folder);
         if !mine {
@@ -140,10 +159,10 @@ mod tests {
         make(&home.join(".claude/skills"), "claude 쪽");
         let work = t.0.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let g = gather(home.to_str().unwrap(), work.to_str().unwrap());
+        let g = gather(home.to_str().unwrap(), work.to_str().unwrap(), true);
         assert_eq!(g.skills.len(), 1);
         assert_eq!(g.skills[0].description, "agents 쪽");
-        let g = gather(home.to_str().unwrap(), t.0.to_str().unwrap());
+        let g = gather(home.to_str().unwrap(), t.0.to_str().unwrap(), true);
         assert!(g.skills.is_empty());
         assert!(!g.notices.is_empty());
     }
@@ -155,23 +174,35 @@ mod tests {
         let home = t.0.join("home");
         let root = home.join(".agents/skills");
         make(&root, "검토");
-        let g = gather(home.to_str().unwrap(), root.to_str().unwrap());
+        let g = gather(home.to_str().unwrap(), root.to_str().unwrap(), true);
         assert!(g.skills.is_empty());
         assert!(g.notices[0].contains("작업 폴더 안에"), "{:?}", g.notices);
         // 홈을 모르면 아무것도 읽지 않는다.
-        assert!(gather("", root.to_str().unwrap()).skills.is_empty());
+        assert!(gather("", root.to_str().unwrap(), true).skills.is_empty());
     }
 
-    #[cfg(unix)]
+    /// `skill` 도구를 껐으면 스킬을 찾지도, 틀린 스킬을 알리지도 않는다.
     #[test]
-    fn folder_names_are_shown_not_obeyed() {
-        let t = tmp("names");
-        let home = t.0.join("home");
-        std::fs::create_dir_all(home.join(".agents/skills/a\u{1b}[2Jb")).unwrap();
-        let work = t.0.join("work");
+    fn skills_are_not_looked_for_when_the_tool_is_off() {
+        let t = tmp("off");
+        let (home, work) = (t.0.join("home"), t.0.join("work"));
         std::fs::create_dir_all(&work).unwrap();
-        let g = gather(home.to_str().unwrap(), work.to_str().unwrap());
-        assert!(g.notices[0].contains("a\\x1b[2Jb"), "{:?}", g.notices);
+        make(&home.join(".agents/skills"), "review");
+        let found = |on| {
+            let g = gather(home.to_str().unwrap(), work.to_str().unwrap(), on);
+            (g.skills.len(), g.notices)
+        };
+        assert_eq!(found(true), (1, vec![]));
+        assert_eq!(found(false), (0, vec![]));
+    }
+
+    #[test]
+    fn many_notices_become_a_few_lines() {
+        let notices: Vec<String> = (0..12).map(|i| format!("스킬 {i}")).collect();
+        assert_eq!(shortened(&notices[..10]), notices[..10]);
+        let lines = shortened(&notices);
+        assert_eq!(lines.len(), 11);
+        assert!(lines[10].contains("2개 더"));
     }
 
     #[test]

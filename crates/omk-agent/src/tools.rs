@@ -357,13 +357,22 @@ impl Tools {
         self.extras.servers.close().await;
     }
 
-    /// 모델에 알리는 도구 정의(`task` 제외).
-    pub fn definitions(&self, access: Access) -> Vec<Value> {
+    pub fn with_skills(mut self, skills: Vec<crate::skill::Skill>) -> Tools {
+        self.extras.with_skills(skills);
+        self
+    }
+
+    pub fn skills(&self) -> &[crate::skill::Skill] {
+        self.extras.skills()
+    }
+
+    /// 모델에 알리는 도구 정의(`task` 제외) — 스킬 목록의 길이는 컨텍스트 크기를 따른다.
+    pub fn definitions(&self, access: Access, context_tokens: usize) -> Vec<Value> {
         let mut all = spec::definitions(access);
         if let (Access::Full, Some(m)) = (access, &self.mcp) {
             all.extend(m.servers.definitions());
         }
-        all.extend(self.extras.definitions(access));
+        all.extend(self.extras.definitions(access, context_tokens));
         all
     }
 

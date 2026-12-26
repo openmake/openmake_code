@@ -188,7 +188,9 @@ impl<'a> Runner<'a> {
     }
 
     fn definitions(&self) -> Vec<Value> {
-        let mut defs = self.tools.definitions(self.access());
+        let mut defs = self
+            .tools
+            .definitions(self.access(), self.opts.context_tokens);
         if self.sub.is_some() {
             defs.retain(|d| {
                 !d["function"]["name"]
