@@ -17,7 +17,7 @@ use crate::conversation::{Conversation, text_tokens};
 use crate::extras::MAIN_ONLY;
 use crate::guidance::{Guidance, GuidanceSlot};
 use crate::spec::TASK;
-use crate::todo::TodoItem;
+use crate::todo::{TODO, TodoItem};
 use crate::tools::{Cause, ToolResult, Tools};
 
 /// 한 턴에 실행하는 도구 호출 수 — 넘는 것은 실행하지 않고 그렇게 알린다.
@@ -447,6 +447,10 @@ async fn turns(
                     ToolResult::failed(Cause::BadCall, "this tool is not available to sub-agents")
                 } else if call.name == TASK && !me.subagents().is_empty() {
                     me.task(talk, asked_at, call, on_event).await
+                } else if call.name == TODO && me.tools.has_extra(TODO) {
+                    // 긴 글은 잘리므로 먼저 가린다 — 잘린 키는 키로 보이지 않는다.
+                    let args = me.hide(&call.arguments);
+                    me.tools.call(me.access(), &call.name, &args).await
                 } else {
                     me.tools
                         .call(me.access(), &call.name, &call.arguments)
@@ -459,7 +463,11 @@ async fn turns(
             if let Some(change) = me.tools.take_change() {
                 on_event(Event::Changed(&change));
             }
-            if let Some(items) = me.tools.take_todos() {
+            if let Some(mut items) = me.tools.take_todos() {
+                // 세션 파일에 남고 압축 뒤의 요청에 다시 실린다 — 다른 도구 결과처럼 가린다.
+                for item in &mut items {
+                    item.text = crate::todo::fit(&me.hide(&item.text));
+                }
                 on_event(Event::Todo(&items));
                 talk.set_todos(items);
             }

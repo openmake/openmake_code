@@ -588,13 +588,24 @@ fn the_todo_list_survives_a_resume_and_a_summary() {
 #[test]
 fn a_broken_todo_line_is_skipped() {
     let line = |v: Value| json!({"type": "todo", "items": v}).to_string();
+    // 200자를 넘어 잘린 글은 `…` 까지 201자다.
+    let cut = format!("{}…", "가".repeat(200));
+    let text = [
+        header().line(),
+        line(json!([{"state": "done", "text": cut}])),
+    ]
+    .join("\n")
+        + "\n";
+    let got = load(text.as_bytes()).unwrap();
+    assert!(got.notices.is_empty(), "{:?}", got.notices);
+    assert_eq!(got.conversation.todos()[0].text, cut);
     let good = line(json!([{"state": "pending", "text": "가"}]));
     let many: Vec<Value> = (0..51)
         .map(|_| json!({"state": "done", "text": "x"}))
         .collect();
     for bad in [
         json!([{"state": "later", "text": "나"}]),
-        json!([{"state": "done", "text": "x".repeat(201)}]),
+        json!([{"state": "done", "text": "x".repeat(202)}]),
         json!(many),
         json!("글"),
     ] {

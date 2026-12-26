@@ -223,7 +223,8 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
                         _ => return None,
                     };
                     let text = f.text("text")?;
-                    if text.chars().count() > TEXT_MAX {
+                    // 잘린 글은 `…` 하나만큼 더 길다.
+                    if text.chars().count() > TEXT_MAX + 1 {
                         return None;
                     }
                     notes.leftover(f);

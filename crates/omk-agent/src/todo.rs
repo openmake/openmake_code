@@ -66,7 +66,7 @@ fn item(line: &str) -> TodoItem {
     };
     TodoItem {
         state,
-        text: cut(text.trim()),
+        text: fit(text.trim()),
     }
 }
 
@@ -84,7 +84,8 @@ fn strip_bullet(line: &str) -> &str {
     line
 }
 
-fn cut(text: &str) -> String {
+/// 항목의 글은 여기까지 — 넘으면 자르고 `…` 를 붙인다.
+pub(crate) fn fit(text: &str) -> String {
     if text.chars().count() <= TEXT_MAX {
         return text.to_owned();
     }

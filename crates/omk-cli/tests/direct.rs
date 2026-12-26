@@ -734,6 +734,62 @@ fn extra_tools_follow_the_link_and_the_settings() {
     assert!(r.err.contains("todos"), "{}", r.err);
 }
 
+/// 할 일의 글에 든 키는 세션 파일에도 남지 않는다. 길어서 잘리는 자리에 걸친 키도 같다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_key_in_a_todo_is_not_kept() {
+    const STORED: &str = "todo-test-SYNTH-0123456789";
+    let long = format!("{}{STORED}", "가".repeat(190));
+    let items = format!("[~] 키 {STORED} 를 쓴다\n[ ] {long}");
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("todo", json!({"items": items})),
+        says("끝"),
+        listed(&[("m", "local")]),
+        says("마지막 답"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768,"api_key":"{STORED}"}}}}}}"#
+        ),
+    );
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.answer("> ", "질문");
+    t.until("끝");
+    t.answer("> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+    let sessions = pc.home.join(".openmake/sessions");
+    let kept: Vec<String> = listing(&sessions)
+        .into_iter()
+        .filter(|p| p.ends_with(".jsonl"))
+        .map(|p| std::fs::read_to_string(sessions.join(p)).unwrap())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let todo = kept[0].lines().find(|l| l.contains(r#""type":"todo""#));
+    let todo = todo.expect("할 일이 남지 않았다");
+    assert!(
+        todo.contains("[REDACTED]") && !todo.contains("todo-test"),
+        "{todo}"
+    );
+    // 잘린 글이 든 목록도 다시 열린다.
+    let mut t = pc.terminal(&["agent", "--no-tui", "--continue"]);
+    t.answer("> ", "/todo");
+    t.until("[REDACTED]");
+    t.answer("> ", "이어서");
+    t.until("마지막 답");
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0));
+    assert!(
+        !r.out.contains("깨진") && !r.out.contains("todo-test"),
+        "{}",
+        r.out
+    );
+    server.join().unwrap();
+}
+
 /// 한 질문에서 바뀐 파일을 되돌리고 다시 한다. 다음 질문에는 그 사실이 실린다. `/clear` 뒤에는 되돌릴 것이 없다.
 #[cfg(target_os = "macos")]
 #[test]
