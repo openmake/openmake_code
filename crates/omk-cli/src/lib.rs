@@ -45,6 +45,7 @@ mod share;
 mod show;
 mod tasks;
 mod text;
+mod trust;
 mod tty;
 mod tui;
 mod undo;
