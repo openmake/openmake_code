@@ -502,36 +502,80 @@ mod tests {
     #[test]
     fn a_file_that_turns_into_a_script_never_picks_the_app() {
         use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        /// 파일이 생긴 뒤로 적어도 이만큼 해 본다.
+        const TRIES: u32 = 2000;
+        const LIMIT: Duration = Duration::from_secs(30);
+
+        /// 아래의 검사가 떨어져도 바꾸는 스레드를 멈춘다. 멈추지 않으면 시험이 끝나지 않는다.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
 
         let f = Folder::new("swap");
         let work = f.0.join("work");
         std::fs::write(work.join("x.command"), "SCRIPT").unwrap();
         let shelf = f.shelf();
+        let turn = |name: &str, script: bool| {
+            let new = work.join("new");
+            if script {
+                std::os::unix::fs::symlink("x.command", &new).unwrap();
+            } else {
+                std::fs::write(&new, "TEXT").unwrap();
+            }
+            std::fs::rename(&new, work.join(name)).unwrap();
+        };
+
+        // 확인한 뒤에 바뀌는 차례를 그대로 밟는다. 아래의 경합만으로는 이 순간이 드물게 맞아, 링크를 따라가도 대개 통과한다.
+        for name in ["ok.html", "ok.txt"] {
+            turn(name, false);
+            let real = work.join(name).canonicalize().unwrap();
+            turn(name, true);
+            match shelf.file(real.to_str().unwrap(), Platform::Darwin) {
+                Ok(t @ Target::Page(_)) => {
+                    let (_, args) = command(&t, Platform::Darwin, &|| SAFARI.to_owned());
+                    assert_eq!(args[..2], ["-b".to_owned(), SAFARI.to_owned()]);
+                }
+                got => assert!(name == "ok.txt" && got.is_err(), "{name}: {got:?}"),
+            }
+            std::fs::remove_file(&real).unwrap();
+        }
+
         let stop = AtomicBool::new(false);
-        let (mut pages, mut copies) = (0, 0);
         std::thread::scope(|s| {
+            let _stop = Stop(&stop);
             s.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     for name in ["ok.html", "ok.txt"] {
-                        let (at, new) = (work.join(name), work.join("new"));
-                        std::fs::write(&new, "TEXT").unwrap();
-                        std::fs::rename(&new, &at).unwrap();
-                        std::os::unix::fs::symlink("x.command", &new).unwrap();
-                        std::fs::rename(&new, &at).unwrap();
+                        turn(name, false);
+                        turn(name, true);
                     }
                 }
             });
-            for i in 0..2000 {
-                let at = work.join(if i % 2 == 0 { "ok.html" } else { "ok.txt" });
+            // 횟수만 세면 바꾸는 스레드가 늦게 뜰 때 아무것도 보지 못하고 끝난다. 둘 다 볼 때까지 한다.
+            let (mut tries, mut pages, mut copies) = (0, 0, 0);
+            let start = Instant::now();
+            while tries < TRIES || pages == 0 || copies == 0 {
+                assert!(
+                    start.elapsed() < LIMIT,
+                    "{LIMIT:?} 안에 보통 파일일 때를 만나지 못했다: 시도 {tries}, 웹 페이지 {pages}, 복사 {copies}"
+                );
+                let page = tries % 2 == 0;
+                let at = work.join(if page { "ok.html" } else { "ok.txt" });
                 // `Tools::real_file` 과 같은 일.
                 let Ok(real) = at.canonicalize() else {
                     continue;
                 };
+                tries += 1;
                 let Ok(t) = shelf.file(real.to_str().unwrap(), Platform::Darwin) else {
                     continue;
                 };
                 let (_, args) = command(&t, Platform::Darwin, &|| SAFARI.to_owned());
-                if i % 2 == 0 {
+                if page {
                     assert_eq!(args[..2], ["-b".to_owned(), SAFARI.to_owned()]);
                     pages += 1;
                 } else {
@@ -542,9 +586,7 @@ mod tests {
                     copies += 1;
                 }
             }
-            stop.store(true, Ordering::Relaxed);
         });
-        assert!(pages > 0 && copies > 0, "{pages} {copies}");
     }
 
     #[cfg(unix)]
