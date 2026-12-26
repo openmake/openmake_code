@@ -121,6 +121,12 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
         "" => format!("{e}"),
         m => format!("{e}: {}", visible::line(m)),
     };
+    if matches!(e, ApiError::ConnectTimeout) {
+        return format!(
+            "{e} — 주소와 http/https 를 확인하세요: {}",
+            visible::line(&p.base_url)
+        );
+    }
     match e.status() {
         Some(401 | 403) => format!(
             "키가 받아들여지지 않았습니다 — providers.json 의 {} 을 확인하세요",
@@ -245,7 +251,14 @@ impl<'a> Desk<'a> {
             });
         let models = match client.models().await {
             Ok(models) => models,
-            Err(_) if link.is_direct() && determined.is_some() => Vec::new(),
+            // 붙지도 못했으면 대화도 같은 까닭으로 오래 기다린다.
+            Err(e)
+                if link.is_direct()
+                    && determined.is_some()
+                    && !matches!(e, ApiError::ConnectTimeout) =>
+            {
+                Vec::new()
+            }
             Err(e) => {
                 return Err(link_reason(&link, &e, determined).into());
             }
@@ -733,7 +746,7 @@ impl<'a> Desk<'a> {
 
 /// `Redactor` 가 가리지 않는 길이의 키를 쓰면 알린다.
 fn warn_short(key: &str) {
-    if key.len() < 6 {
+    if key.len() < omk_api::REDACT_MIN_BYTES {
         out::err("이 키는 짧아 가리지 못합니다 — 화면과 기록에 그대로 남을 수 있습니다.");
     }
 }

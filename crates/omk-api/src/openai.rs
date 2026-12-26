@@ -6,6 +6,8 @@
 //! - 응답을 조각으로 받는다(SSE). 시간·크기 상한은 요청 하나 전체에 건다.
 //! - 실패 본문이 두 꼴이다 — 인증·스코프는 표준 envelope, 라우트는 OpenAI 꼴(`{error:{message,type,code?}}`).
 
+use std::time::Duration;
+
 use http_body_util::BodyExt;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
@@ -39,6 +41,12 @@ pub struct OpenAiResponse {
     left: usize,
     _driver: AbortOnDrop,
 }
+
+/// 직접 연결에서 연결(TLS 까지)을 맺는 상한 — 답을 기다리는 상한은 길어, 주소가 틀리면 그동안 말이 없다.
+const CONNECT_MAX: Duration = Duration::from_secs(15);
+
+/// `probe` 의 답은 짧은 상태 글이다.
+const PROBE_BODY_MAX: usize = 1024 * 1024;
 
 fn plain_http_allowed(u: &Url) -> bool {
     match u.host() {
@@ -89,7 +97,7 @@ impl OpenAiClient {
             base,
             key,
             direct: true,
-            transport: Transport::new(limits)?,
+            transport: Transport::new(limits)?.connect_within(CONNECT_MAX),
         })
     }
 
@@ -126,7 +134,7 @@ impl OpenAiClient {
             .map_err(|()| ApiError::InvalidInput("서버 주소가 올바르지 않습니다"))?
             .pop_if_empty()
             .extend(path);
-        self.send_url("GET", url, None).await
+        self.send_url("GET", url, None, PROBE_BODY_MAX).await
     }
 
     pub async fn models(&self) -> Result<OpenAiResponse, ApiError> {
@@ -175,7 +183,7 @@ impl OpenAiClient {
             }
             segments.extend(path);
         }
-        self.send_url(method, url, json_body).await
+        self.send_url(method, url, json_body, usize::MAX).await
     }
 
     async fn send_url(
@@ -183,6 +191,7 @@ impl OpenAiClient {
         method: &'static str,
         url: Url,
         json_body: Option<Vec<u8>>,
+        body_max: usize,
     ) -> Result<OpenAiResponse, ApiError> {
         let mut headers = Vec::new();
         if self.direct {
@@ -199,6 +208,7 @@ impl OpenAiClient {
             }
         }
         let limits = self.transport.limits();
+        let body_max = body_max.min(limits.body_max_bytes);
         let now = Instant::now();
         let deadline = now
             .checked_add(limits.timeout)
@@ -215,7 +225,7 @@ impl OpenAiClient {
         let status = res.status().as_u16();
         if !(200..300).contains(&status) {
             let wait = retry_after(res.headers());
-            let read = collect(res.into_body(), status, limits.body_max_bytes);
+            let read = collect(res.into_body(), status, body_max);
             // 상태는 이미 안다 — 본문을 다 못 받아도 상태로 알린다.
             let body = match tokio::time::timeout_at(deadline, read).await {
                 Ok(Ok(b)) => serde_json::from_slice(&b).unwrap_or(Value::Null),
@@ -234,7 +244,7 @@ impl OpenAiClient {
             event_stream,
             body: res.into_body(),
             deadline,
-            left: limits.body_max_bytes,
+            left: body_max,
             _driver: driver,
         })
     }
@@ -279,7 +289,59 @@ mod tests {
     use std::time::Duration;
 
     use super::OpenAiClient;
-    use crate::{ApiKey, RequestLimits};
+    use crate::{ApiError, ApiKey, RequestLimits};
+
+    /// 붙기는 하는데 TLS 에 답하지 않는 서버(http 포트에 https) — 답을 기다리는 상한까지 가지 않는다.
+    #[test]
+    fn a_direct_connection_gives_up_on_connecting_early() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/v1", l.local_addr().unwrap());
+        let limits = RequestLimits {
+            timeout: Duration::from_secs(600),
+            body_max_bytes: 1024,
+        };
+        let mut client = OpenAiClient::direct(&url, None, limits, false).unwrap();
+        assert_eq!(client.transport.connect, Some(super::CONNECT_MAX));
+        client.transport = client.transport.connect_within(Duration::from_millis(50));
+        let asked = async { tokio::time::timeout(Duration::from_secs(30), client.models()).await };
+        let e = run(asked).unwrap().err().unwrap();
+        assert!(matches!(e, ApiError::ConnectTimeout), "{e}");
+    }
+
+    /// 상태를 묻는 답은 요청의 상한보다 작게 받는다.
+    #[test]
+    fn a_probe_reads_only_a_short_answer() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for size in [1000, super::PROBE_BODY_MAX + 1] {
+                let (mut s, _) = l.accept().unwrap();
+                let _ = s.read(&mut [0; 4096]).unwrap();
+                let body = format!("\"{}\"", "a".repeat(size));
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+                // 다 받지 않고 끊는 것이 맞다.
+                let _ = s.write_all(format!("{head}{body}").as_bytes());
+            }
+        });
+        let limits = RequestLimits {
+            timeout: Duration::from_secs(30),
+            body_max_bytes: 16 * 1024 * 1024,
+        };
+        let client = OpenAiClient::direct(&url, None, limits, false).unwrap();
+        let ask = || run(async { client.probe(&["props"]).await?.json().await });
+        assert!(ask().is_ok());
+        assert!(matches!(ask(), Err(ApiError::ResponseTooLarge)));
+        server.join().unwrap();
+    }
+
+    fn run<T>(work: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
 
     #[test]
     fn plain_http_is_only_for_this_machine() {
