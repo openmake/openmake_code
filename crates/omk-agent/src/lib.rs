@@ -47,9 +47,6 @@ pub use mask::{Mask, model_name};
 pub use mcp::{
     McpAnswer, McpCall, McpConfirm, McpGrant, McpPolicy, McpServers, McpState, McpStatus,
 };
-pub use probe::{
-    context_from_llamacpp_props, context_from_lmstudio_models, context_from_ollama_ps,
-};
 pub use record::{Header, Loaded, load};
 pub use redact::Redactor;
 pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, usage};

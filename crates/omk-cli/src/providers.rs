@@ -119,7 +119,6 @@ impl Provider {
         }
     }
 
-    #[allow(dead_code)] // P08
     pub(crate) fn context_of(&self, model: &str) -> Option<usize> {
         self.models.get(model).copied().or(self.context_tokens)
     }

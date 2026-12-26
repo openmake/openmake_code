@@ -68,13 +68,12 @@ pub(crate) fn choose(
 }
 
 impl Link {
-    #[allow(dead_code)] // P08
     pub(crate) fn is_direct(&self) -> bool {
         matches!(self, Link::Direct(_))
     }
 
     /// 세션에 적을 것 — (제공자 이름, 주소). OpenMake는 ("openmake", 서버 주소).
-    #[allow(dead_code)] // P08
+    #[allow(dead_code)] // P09
     pub(crate) fn dest(&self) -> (String, String) {
         match self {
             Link::OpenMake(config) => (OPENMAKE.to_owned(), config.server_url.clone()),

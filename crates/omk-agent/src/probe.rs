@@ -20,7 +20,7 @@ fn bare(name: &str) -> &str {
 }
 
 /// Ollama `GET /api/ps` — 지금 올라온 모델의 실제 크기. 이름은 `:latest` 를 뗀 것끼리 견준다.
-pub fn context_from_ollama_ps(body: &Value, model: &str) -> Option<usize> {
+pub(crate) fn context_from_ollama_ps(body: &Value, model: &str) -> Option<usize> {
     body.get("models")?
         .as_array()?
         .iter()
@@ -35,13 +35,13 @@ pub fn context_from_ollama_ps(body: &Value, model: &str) -> Option<usize> {
 }
 
 /// llama.cpp `GET /props` — 서버가 연 크기.
-pub fn context_from_llamacpp_props(body: &Value) -> Option<usize> {
+pub(crate) fn context_from_llamacpp_props(body: &Value) -> Option<usize> {
     size(body.get("default_generation_settings")?.get("n_ctx"))
 }
 
 /// LM Studio `GET /api/v0/models` — 올라와 있으면 그 크기, 아니면 모델의 최대.
 /// `loaded_context_length` 가 있는데 0이거나 수가 아니면 최대값으로 넘어가지 않는다.
-pub fn context_from_lmstudio_models(body: &Value, model: &str) -> Option<usize> {
+pub(crate) fn context_from_lmstudio_models(body: &Value, model: &str) -> Option<usize> {
     let m = body
         .get("data")?
         .as_array()?

@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use omk_agent::{
@@ -110,19 +111,54 @@ pub(crate) fn reason(e: &ApiError) -> String {
     }
 }
 
-pub(crate) fn stop(e: AgentError) -> Stop {
-    Stop::Error(match e {
-        AgentError::Api(e) => reason(&e),
-        e @ AgentError::StepLimit(_) => format!("{e} — 더 돌리려면 --max-steps 를 늘리세요"),
-        e @ AgentError::SameFailure { .. } => visible::line(&e.to_string()),
-    })
+/// 모델 서버의 오류를 연결에 맞는 글로 — 로그인·스코프 안내는 OpenMake 연결에서만 한다. 직접 연결은 서버마다 `code` 가 달라 상태 코드로만
+/// 가른다.
+fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
+    let Link::Direct(p) = link else {
+        return reason(e);
+    };
+    let said = match e.server().and_then(|s| s.server_message()).unwrap_or("") {
+        "" => format!("{e}"),
+        m => format!("{e}: {}", visible::line(m)),
+    };
+    match e.status() {
+        Some(401 | 403) => format!(
+            "키가 받아들여지지 않았습니다 — providers.json 의 {} 을 확인하세요",
+            p.name
+        ),
+        Some(404) => {
+            let model = model.map_or(String::new(), |m| format!(", 모델 {}", visible::line(m)));
+            format!(
+                "주소나 모델 이름이 맞지 않습니다 — {}{model}",
+                visible::line(&p.base_url)
+            )
+        }
+        Some(400 | 413 | 422) => format!(
+            "{said} — 컨텍스트를 넘었다면 providers.json 의 context_tokens 를 서버의 실제 크기로 적으세요"
+        ),
+        _ => said,
+    }
+}
+
+/// 읽은 것이 이 PC 밖으로 나간다고 알리는 글.
+fn remote_notice(base_url: &str, going: bool) -> String {
+    let talk = if going {
+        "지금까지의 대화와 "
+    } else {
+        ""
+    };
+    format!(
+        "주의: {talk}읽은 파일 내용이 {} 로 나갑니다.",
+        visible::line(base_url)
+    )
 }
 
 /// 에이전트를 돌리는 데 드는 것 한 벌.
 pub(crate) struct Desk<'a> {
     /// 무엇으로 붙었는가.
-    #[allow(dead_code)] // P08
     pub(crate) link: Link,
+    /// 원격 목적지 알림을 이미 찍었는가.
+    told_remote: AtomicBool,
     ctx: &'a Context,
     pub(crate) tty: &'a Arc<Tty>,
     /// 허용을 묻는 자리.
@@ -199,7 +235,21 @@ impl<'a> Desk<'a> {
             }
         }
         .redacting(Redactor::new(secrets));
-        let models = client.models().await.map_err(|e| reason(&e))?;
+        let determined = args
+            .model
+            .as_deref()
+            .or(settings.model.as_deref())
+            .or(match &link {
+                Link::Direct(p) => p.model.as_deref(),
+                Link::OpenMake(_) => None,
+            });
+        let models = match client.models().await {
+            Ok(models) => models,
+            Err(_) if link.is_direct() && determined.is_some() => Vec::new(),
+            Err(e) => {
+                return Err(link_reason(&link, &e, determined).into());
+            }
+        };
         let (evidence, upload, advisor) = match &link {
             Link::OpenMake(cfg) => {
                 let (evidence, upload) = open_evidence(&ctx.dir, &folder, &settings, cfg);
@@ -226,6 +276,7 @@ impl<'a> Desk<'a> {
         Ok(Desk {
             store: Store::new(&ctx.dir, &folder)?,
             link,
+            told_remote: AtomicBool::new(false),
             ctx,
             tty,
             front,
@@ -260,14 +311,95 @@ impl<'a> Desk<'a> {
             .unwrap_or(CONTEXT_DEFAULT)
     }
 
-    /// 쓸 모델을 정하고 알린다. 외부 모델은 고르지 않는다 — 파일 내용이 밖으로 나가는 것은 사용자가 id 로 정한다. `going` 은 이미 나눈
-    /// 대화가 있는가다.
-    pub(crate) fn choose(
+    /// 직접 연결의 컨텍스트 크기 — D7의 차례. 알릴 글이 있으면 함께 돌려준다.
+    async fn direct_context(&self, model: &str) -> (usize, Option<String>) {
+        let Link::Direct(p) = &self.link else {
+            return (self.context_of(model), None);
+        };
+        let known = self
+            .args
+            .context_tokens
+            .or(self.settings.context_tokens)
+            .or_else(|| p.context_of(model))
+            .or_else(|| find_model(&self.models, model).and_then(|m| m.context_tokens));
+        let (n, notice) = match known {
+            Some(n) => (n, None),
+            None => match self.client.local_context(model).await {
+                Some(n) => (n, None),
+                None => (
+                    CONTEXT_DEFAULT,
+                    Some(
+                        "컨텍스트 크기를 알아내지 못해 32,768 로 둡니다 — providers.json 의 context_tokens 로 정할 수 있습니다."
+                            .to_owned(),
+                    ),
+                ),
+            },
+        };
+        if n < 16_000 {
+            (
+                n,
+                Some(format!(
+                    "컨텍스트가 작습니다({n}) — 긴 작업은 자주 요약됩니다."
+                )),
+            )
+        } else {
+            (n, notice)
+        }
+    }
+
+    /// 턴이 끝난 까닭 — 연결에 맞는 안내를 붙인다.
+    pub(crate) fn stop(&self, e: AgentError, model: &str) -> Stop {
+        Stop::Error(match e {
+            AgentError::Api(e) => link_reason(&self.link, &e, Some(model)),
+            e @ AgentError::StepLimit(_) => format!("{e} — 더 돌리려면 --max-steps 를 늘리세요"),
+            e @ AgentError::SameFailure { .. } => visible::line(&e.to_string()),
+        })
+    }
+
+    /// 쓸 모델을 정하고 알린다. OpenMake 연결에서는 외부 모델을 고르지 않는다 — 파일 내용이 밖으로 나가는 것은 사용자가 id로 정한다.
+    /// `going`은 이미 나눈 대화가 있는가다.
+    pub(crate) async fn choose(
         &self,
         opts: &mut AgentOptions,
         id: Option<&str>,
         going: bool,
     ) -> Result<(), String> {
+        if let Link::Direct(p) = &self.link {
+            let model = match id
+                .map(str::to_owned)
+                .or_else(|| p.model.clone())
+                .or_else(|| match self.models.as_slice() {
+                    [only] => Some(only.id.clone()),
+                    _ => None,
+                }) {
+                Some(model) => model,
+                None if self.models.is_empty() => {
+                    return Err(
+                        "모델을 알아내지 못했습니다 — providers.json 의 model 이나 --model 로 정하세요"
+                            .to_owned(),
+                    );
+                }
+                None => {
+                    let names: Vec<String> =
+                        self.models.iter().map(|m| visible::line(&m.id)).collect();
+                    return Err(format!(
+                        "모델이 여럿입니다: {} — providers.json 의 model 이나 --model 로 정하세요",
+                        names.join(", ")
+                    ));
+                }
+            };
+            if !self.client.is_local() && !self.told_remote.swap(true, Ordering::Relaxed) {
+                out::err(&remote_notice(&p.base_url, going));
+            }
+            out::err(&format!("모델: {}", visible::line(&model)));
+            let (context, notice) = self.direct_context(&model).await;
+            if let Some(notice) = notice {
+                out::err(&notice);
+            }
+            opts.context_tokens = context;
+            opts.model = model;
+            return Ok(());
+        }
         let model = match id {
             Some(id) => {
                 if let Some(p) = external_provider(&self.models, id) {
@@ -304,8 +436,14 @@ impl<'a> Desk<'a> {
         let mut subagents = self.settings.subagents.clone();
         for a in &mut subagents {
             let Some(model) = &a.model else { continue };
-            a.context_tokens = a.context_tokens.or(Some(self.context_of(model)));
-            if let Some(p) = external_provider(&self.models, model) {
+            a.context_tokens = a.context_tokens.or_else(|| match &self.link {
+                // 없으면 비워 둔다 — 주 모델과 같은 크기로 돈다.
+                Link::Direct(p) => p.context_of(model),
+                Link::OpenMake(_) => Some(self.context_of(model)),
+            });
+            if matches!(self.link, Link::OpenMake(_))
+                && let Some(p) = external_provider(&self.models, model)
+            {
                 out::err(&format!(
                     "주의: 하위 에이전트 {} 은 외부 모델입니다 — 맡긴 일과 읽은 파일 내용이 {} 로 나갑니다.",
                     a.name,
@@ -506,7 +644,7 @@ impl<'a> Desk<'a> {
         let mut opts = self.options();
         let model = self.args.model.as_deref();
         let model = model.or(self.settings.model.as_deref());
-        self.choose(&mut opts, model, talk.questions() > 0)?;
+        self.choose(&mut opts, model, talk.questions() > 0).await?;
         if self.args.auto_edit.is_none() && self.settings.auto_edit {
             out::err("설정에 따라 파일 변경을 묻지 않습니다(--ask-edit 를 주면 묻습니다).");
         }
@@ -582,7 +720,7 @@ impl<'a> Desk<'a> {
             a.end(&done);
         }
         screen.close_line();
-        let done = done.map_err(stop)?;
+        let done = done.map_err(|e| self.stop(e, &s.opts.model))?;
         if done.cut_off {
             out::err("모델의 길이 상한에 걸려 답이 잘렸습니다.");
         }

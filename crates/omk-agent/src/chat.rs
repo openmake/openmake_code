@@ -1,8 +1,13 @@
 //! chat completions 요청·응답 — 스트리밍과 비스트리밍을 같은 [`Completion`] 으로 모은다.
 
+use std::time::Duration;
+
 use omk_api::{ApiError, OpenAiClient, OpenAiResponse};
 use serde_json::{Value, json};
 
+use crate::probe::{
+    context_from_llamacpp_props, context_from_lmstudio_models, context_from_ollama_ps,
+};
 use crate::redact::Redactor;
 use crate::sse::Events;
 
@@ -124,6 +129,9 @@ const OWN: &str = "openmake";
 /// 자체 운영 모델을 가리키는 fullId 접두어 — 서버 `openai-compat.routes.ts` 의 해석과 같다.
 const OWN_PREFIX: &str = "local-llm";
 
+/// 컨텍스트 크기를 묻는 요청 하나의 상한 — 이 PC 의 서버라 곧 답한다.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// 모델 목록의 항목 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
@@ -190,6 +198,34 @@ impl ChatClient {
 
     pub fn is_direct(&self) -> bool {
         self.http.is_direct()
+    }
+
+    /// 직접 연결한 서버가 이 PC 에 있는가(루프백).
+    pub fn is_local(&self) -> bool {
+        self.http.is_direct() && self.http.is_loopback()
+    }
+
+    /// 이 PC 의 서버에 지금의 컨텍스트 크기를 묻는다. 서버 종류마다 자리가 달라 차례로 묻고 먼저 답한 것을 쓴다 — 실패한 것은 넘어간다.
+    /// 이 PC 의 서버가 아니면 아무것도 보내지 않는다.
+    pub async fn local_context(&self, model: &str) -> Option<usize> {
+        type Read = fn(&Value, &str) -> Option<usize>;
+        const ASKED: [(&[&str], Read); 3] = [
+            (&["api", "ps"], context_from_ollama_ps),
+            (&["props"], |body, _| context_from_llamacpp_props(body)),
+            (&["api", "v0", "models"], context_from_lmstudio_models),
+        ];
+        if !self.is_local() {
+            return None;
+        }
+        for (path, read) in ASKED {
+            let asked = async { self.http.probe(path).await?.json().await };
+            if let Ok(Ok(body)) = tokio::time::timeout(PROBE_TIMEOUT, asked).await
+                && let Some(n) = read(&body, model)
+            {
+                return Some(n);
+            }
+        }
+        None
     }
 
     /// 글에 든 API 키를 가린다. 목록(긴 것부터)이 먼저다 — 이 연결의 키가 다른 키의 앞부분이면, 먼저 지울 때 긴 키의 뒤가 남는다.
@@ -323,6 +359,27 @@ mod tests {
 
     use super::ChatClient;
     use crate::redact::Redactor;
+
+    #[test]
+    fn only_a_direct_loopback_server_is_local() {
+        let limits = RequestLimits {
+            timeout: Duration::from_secs(1),
+            body_max_bytes: 1024,
+        };
+        for (url, local) in [
+            ("http://127.0.0.1:11434/v1", true),
+            ("http://localhost:1234/v1", true),
+            ("http://[::1]:8080/v1", true),
+            ("https://api.example.com/v1", false),
+            ("https://localhost.example.com/v1", false),
+        ] {
+            let http = OpenAiClient::direct(url, None, limits, false).unwrap();
+            assert_eq!(ChatClient::new(http).is_local(), local, "{url}");
+        }
+        let key = ApiKey::new("omk_test_SYNTH").unwrap();
+        let openmake = OpenAiClient::new("http://127.0.0.1:1", key, limits, false).unwrap();
+        assert!(!ChatClient::new(openmake).is_local());
+    }
 
     #[test]
     fn a_key_that_starts_another_key_leaves_no_tail() {

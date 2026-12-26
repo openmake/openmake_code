@@ -75,7 +75,7 @@ fn direct_answers_without_a_login() {
     providers(
         &pc,
         &format!(
-            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m"}}}}}}"#
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
         ),
     );
     let r = pc.run(&["agent", "질문", "--model", "m"]);
@@ -107,7 +107,7 @@ fn direct_talks_only_to_the_compatible_server_and_leaves_queues() {
         providers(
             &pc,
             &format!(
-                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","api_key_env":"DIRECT_TEST_KEY","model":"m"}}}}}}"#
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","api_key_env":"DIRECT_TEST_KEY","model":"m","context_tokens":32768}}}}}}"#
             ),
         );
         write_private(&pc.home.join(".openmake/agent.json"), rsi);
@@ -217,4 +217,136 @@ fn a_missing_env_key_names_only_the_variable() {
     let err = String::from_utf8(o.stderr).unwrap();
     assert_eq!(o.status.code(), Some(1));
     assert!(err.contains("DIRECT_MISSING_XYZ_123"), "{err}");
+}
+
+#[test]
+fn a_server_without_models_still_runs_when_the_model_is_set() {
+    let (url, server) = serve(vec![
+        (
+            404,
+            "application/json",
+            r#"{"error":{"message":"no"}}"#.to_owned(),
+        ),
+        says("답"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+}
+
+#[test]
+fn a_single_listed_model_is_chosen_without_an_external_notice() {
+    let (url, server) = serve(vec![listed(&[("qwen3:30b", "library")]), says("답")]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+    server.join().unwrap();
+    assert!(r.err.contains("모델: qwen3:30b"), "{}", r.err);
+    assert!(!r.err.contains("외부"), "{}", r.err);
+}
+
+#[test]
+fn several_models_without_a_choice_are_an_error() {
+    let (url, server) = serve(vec![listed(&[("a", "x"), ("b", "x")])]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1"}}}}}}"#),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    server.join().unwrap();
+    assert!(
+        r.err
+            .contains("모델이 여럿입니다: a, b — providers.json 의 model 이나 --model 로 정하세요"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn the_context_size_comes_from_api_ps() {
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        (
+            200,
+            "application/json",
+            r#"{"models":[{"name":"m","context_length":8192}]}"#.to_owned(),
+        ),
+        says("답"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m"}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "답\n"), "{}", r.err);
+    let seen = server.join().unwrap();
+    assert!(seen[1].starts_with("GET /api/ps "), "{seen:?}");
+    assert!(r.err.contains("컨텍스트가 작습니다(8192)"), "{}", r.err);
+    assert!(!r.err.contains("알아내지 못해"), "{}", r.err);
+}
+
+#[test]
+fn a_direct_401_points_at_providers_json() {
+    let (url, server) = serve(vec![
+        (
+            401,
+            "application/json",
+            r#"{"error":{"message":"no"}}"#.to_owned(),
+        ),
+        (
+            401,
+            "application/json",
+            r#"{"error":{"message":"no"}}"#.to_owned(),
+        ),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    server.join().unwrap();
+    assert!(
+        r.err
+            .contains("키가 받아들여지지 않았습니다 — providers.json 의 local 을 확인하세요"),
+        "{}",
+        r.err
+    );
+    assert!(!r.err.contains("login"), "{}", r.err);
+}
+
+#[test]
+fn a_remote_address_is_told_once() {
+    // `.invalid` 는 풀리지 않는 이름이다(RFC 6761) — 어디에도 붙지 않는다.
+    let pc = Pc::new();
+    providers(
+        &pc,
+        r#"{"default":"far","providers":{"far":{"base_url":"https://model.invalid/v1","model":"m","context_tokens":32768}}}"#,
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    let told = "주의: 읽은 파일 내용이 https://model.invalid/v1 로 나갑니다.";
+    assert_eq!(r.err.matches(told).count(), 1, "{}", r.err);
 }
