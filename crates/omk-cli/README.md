@@ -43,7 +43,7 @@ npm rm -g @openmake/cli
 서버 주소가 `http://` 이고 이 PC(`localhost`·`127.0.0.1`·`[::1]`)가 아니면 로그인·조회·연결을 모두 거절한다(API key 가 그대로 드러난다). 믿을 수 있는
 망이면 명령마다 `--insecure-http` 를 붙이거나 `OMK_INSECURE_HTTP=1` 을 켠다.
 
-### 실험: `agent ["할 일"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]`
+### 실험: `agent ["할 일"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--provider <이름>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]`
 
 에이전트 루프가 서버가 아니라 이 PC 에서 돈다(`crates/omk-agent`). 서버는 모델 호출(`/api/v1/chat/completions`)만 맡고 작업 기록을 만들지 않는다.
 폴더 안의 파일을 읽고 고치고 셸 명령을 돌린다. 자격증명 이름의 파일과 `.openmake`·`.git` 은 지목해도 읽거나 고치지 않는다.
@@ -62,6 +62,45 @@ npm rm -g @openmake/cli
   `--insecure-http` 는 다른 명령과 같다.
 - 한 번 묻는 꼴은 답하면 0, 그 밖(`--max-steps` 번 불러도 끝나지 않음 포함)은 1. 바뀔 수 있는 명령이라 `help` 에는 "실험"으로 한 줄만 나온다.
 
+#### 서버 없이 쓰기(직접 연결)
+
+OpenMake 서버에 로그인하지 않고 OpenAI 호환 모델 서버에 바로 붙는다. 이 PC 의 llama.cpp·Ollama 도, 키가 있는 바깥 제공자도 된다.
+
+```bash
+openmake-code agent setup
+```
+
+이 PC 에서 도는 모델 서버를 찾아 보이고(루프백의 정해진 포트에만 묻는다), 주소를 직접 적을 수도 있다. 연결을 시험하고 모델과 이름을 정하면 `~/.openmake/providers.json` 에 저장한다.
+아무 연결도 없을 때 `openmake-code agent` 를 터미널에서 열면 이 설정부터 하고 대화로 잇는다. 손으로 적어도 된다(파일 권한 0600):
+
+```json
+{
+  "default": "local",
+  "providers": {
+    "local": { "base_url": "http://127.0.0.1:8080/v1", "model": "my-model", "context_tokens": 32768 },
+    "remote": { "base_url": "https://api.example.com/v1", "model": "some-model", "api_key_env": "EXAMPLE_API_KEY" }
+  }
+}
+```
+
+- 붙을 곳은 `--provider <이름>`, `providers.json` 의 `default`, 로그인한 서버의 차례로 정한다. `--provider openmake` 는 로그인한 서버다. `/provider` 로 지금 붙은 곳을 본다.
+- **키**: 환경 변수에 두고 그 **이름**을 `api_key_env` 에 적는 것을 권한다. 값(`api_key`)도 받지만 파일에 그대로 남는다. 키는 그 제공자의 주소로만 가고, 모델이 보는 글에서는 가린다.
+  6바이트보다 짧은 값은 가리지 않는다(흔한 낱말까지 바뀐다) — 그렇다고 알린다.
+- **모델과 대화 내용이 가는 곳**: 질문과 읽은 파일의 내용이 그 주소로 간다. 이 PC 밖이면 시작할 때 알린다. OpenMake 서버로는 아무것도 보내지 않는다 — 증거 기록, 서버 지침, 새 판 알림도 없다.
+- **세션 옮기기**: 세션은 어느 서버와 나눈 대화인지 적어 둔다. 다른 서버로 이으려 하면 먼저 묻는다. 터미널이 아니면 `--provider` 를 준 때만 옮긴다.
+- **컨텍스트 크기**: `--context-tokens`, `agent.json` 과 `providers.json` 의 `context_tokens`, 서버가 알려 주는 값의 차례다. 모두 없으면 32,768 로 보고 알린다. Ollama 는 모델이 올라온 뒤에만 알려 준다.
+- **다시 부르기와 비용**: 다시 부르는 것은 429 뿐이고 답이 시작되기 전에만 한다. 시간 초과나 끊긴 연결은 다시 보내지 않는다. 답의 최대 길이(`max_tokens`)는 보내지 않는다 — 서버의 기본값을 따른다.
+- 암호화 없는 `http` 는 이 PC 의 주소만 된다. 다른 PC 의 `http` 주소는 `--insecure-http` 가 있어야 한다.
+
+실제로 붙여 확인한 서버:
+
+| 서버 | 확인한 판 | 알아 둘 것 |
+|---|---|---|
+| llama.cpp (`llama-server`) | b10964 | 파일을 읽고 고치고 명령을 돌리는 데까지 확인했다. 없는 모델 이름을 적어도 올려 둔 모델이 답한다 |
+| Ollama | 0.40.26 | 연결·스트리밍·도구 호출을 확인했다. 아주 작은 모델(0.6B)은 도구를 부르지 않고 글로 적어 에이전트로 쓰기 어렵다 |
+
+다른 서버도 `GET /models` 와 스트리밍 `POST /chat/completions` 가 OpenAI 와 같으면 붙지만 확인하지 않았다.
+
 #### 대화형
 
 할 일을 주지 않으면 대화형이다(표준 입력이 터미널일 때만 — 아니면 사용법을 내고 1). 표준 출력도 터미널이면 전체 화면이고, `--no-tui`·`NO_TUI=1`·
@@ -76,6 +115,7 @@ npm rm -g @openmake/cli
 | `/clear` | 새 세션. "모두 허용"도 풀리고 지침 파일을 다시 읽는다. MCP 서버는 그대로 쓴다 |
 | `/compact` | 앞부분을 요약해 컨텍스트를 비운다 |
 | `/sessions` | 이 폴더의 세션 |
+| `/provider` | 지금 붙은 곳과 저장된 제공자 |
 | `/exit`, Ctrl+D | 끝낸다 |
 | Ctrl+C | 턴이 도는 중이면 그 턴만 멈춘다(실행 중인 명령은 자식까지). 입력을 기다릴 때는 잇달아 두 번이면 끝낸다 |
 
@@ -287,6 +327,7 @@ openmake-code agent rsi
 - `~/.openmake/config.json`(Windows `%USERPROFILE%\.openmake\config.json`) — `serverUrl`·`apiKey`, 권한 0600. Node 판에서 로그인했으면 그대로 쓴다.
 - `~/.openmake/device-id` — PC id. 폴더별 기기 id 는 `<PC id>-r-<폴더 해시>` 다.
 - `~/.openmake/agent.json`·`AGENTS.md` — 로컬 에이전트의 사용자 설정과 지침(위 "사용자 설정"·"지침 파일").
+- `~/.openmake/providers.json` — 직접 연결의 주소·모델·키(위 "서버 없이 쓰기"). 권한 0600.
 - `~/.openmake/sessions/` — 로컬 에이전트의 세션(위 "세션 저장").
 - `~/.openmake/evidence/` — 켰을 때만. 실행 결과의 신호(위 "증거 기록과 서버 지침(RSI)").
 - `~/.openmake/guidance.json` — 켰을 때만. 받아 둔 서버 지침(위와 같다). 권한 0600.
