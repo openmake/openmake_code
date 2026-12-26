@@ -499,11 +499,32 @@ fn a_session_goes_to_another_server_only_when_told_to() {
     let pc = Pc::new();
     providers(&pc, &both("a", &first, &silent));
     let file = old_session(&pc);
-    // 옛 세션은 묻지 않고, 같은 곳으로 이을 때도 조용하다.
-    for want in ["하나\n", "둘\n"] {
+    // 붙은 곳을 적지 않던 옛 세션과 그 기록이 깨진 세션은 말없이 직접 연결로 가지 않는다.
+    let old = std::fs::read_to_string(&file).unwrap();
+    for bad in [
+        "",
+        r#"{"type":"link","provider":"a"}"#,
+        r#"{"type":"link","provider":"a","dest":7}"#,
+        r#"{"type":"link","provider":"a","de"#,
+        r#"{"type":"link9","provider":"a","dest":"b"}"#,
+    ] {
+        let text = format!("{old}{bad}\n");
+        std::fs::write(&file, &text).unwrap();
         let r = pc.run(&["agent", "--continue", "뒤 질문"]);
+        assert_eq!(r.code, Some(1), "{bad} {}", r.err);
+        assert!(
+            r.err.contains(moved) && r.err.contains(&first),
+            "{bad} {}",
+            r.err
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{bad}");
+    }
+    std::fs::write(&file, &old).unwrap();
+    // 골라 주면 잇고, 그 뒤로 같은 곳이면 조용하다.
+    for (more, want) in [(&["--provider", "a"][..], "하나\n"), (&[], "둘\n")] {
+        let r = pc.run(&[&["agent", "--continue", "뒤 질문"], more].concat());
         assert_eq!((r.code, r.out.as_str()), (Some(0), want), "{}", r.err);
-        assert!(!r.err.contains(moved), "{}", r.err);
+        assert_eq!(r.err.contains(moved), !more.is_empty(), "{}", r.err);
     }
     server.join().unwrap();
     let kept = std::fs::read_to_string(&file).unwrap();
@@ -548,7 +569,7 @@ fn a_direct_session_does_not_go_to_openmake_unasked() {
         .to_string(),
     );
     let file = old_session(&pc);
-    let r = pc.run(&["agent", "--continue", "뒤 질문"]);
+    let r = pc.run(&["agent", "--continue", "뒤 질문", "--provider", "local"]);
     assert_eq!(r.code, Some(0), "{}", r.err);
     server.join().unwrap();
     let kept = std::fs::read_to_string(&file).unwrap();

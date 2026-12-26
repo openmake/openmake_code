@@ -33,7 +33,7 @@ use crate::link::{self, Link, NoLink};
 use crate::providers;
 use crate::run::interrupted;
 use crate::screen::{Progress, Screen};
-use crate::sessions::{Store, unix_now};
+use crate::sessions::{Store, linked, unix_now};
 use crate::setup;
 use crate::tty::{self, Tty};
 use crate::upload::{Rest, Uploader};
@@ -194,12 +194,21 @@ async fn agree_to_move(
     last: Option<(String, String)>,
     now: &(String, String),
 ) -> Result<(), Stop> {
-    let Some((_, old)) = last.filter(|l| l != now) else {
+    // 주소를 모르는 OpenMake 의 세션은 지금도 OpenMake 이면 같은 곳으로 본다.
+    let same = |l: &(String, String)| l == now || (l.1.is_empty() && l.0 == now.0);
+    let Some((from, old)) = last.filter(|l| !same(l)) else {
         return Ok(());
     };
+    let was = if from.is_empty() {
+        "이 세션은 마지막에 어느 서버와 나눈 대화인지 알 수 없습니다(기록이 깨졌습니다).".to_owned()
+    } else if old.is_empty() {
+        "이 세션은 OpenMake 서버와 나눈 대화입니다(다른 서버와 나눴다는 기록이 없습니다)."
+            .to_owned()
+    } else {
+        format!("이 세션은 {} 로 나눈 대화입니다.", visible::line(&old))
+    };
     let notice = format!(
-        "이 세션은 {} 로 나눈 대화입니다. 이어 가면 지금까지의 대화(읽은 파일 내용 포함)가 {} 로 나갑니다.",
-        visible::line(&old),
+        "{was} 이어 가면 지금까지의 대화(읽은 파일 내용 포함)가 {} 로 나갑니다.",
         visible::line(&now.1)
     );
     if tty::interactive() {
@@ -716,6 +725,7 @@ impl<'a> Desk<'a> {
                     .ok_or_else(|| "이 폴더에 이어 할 세션이 없습니다".to_owned())?,
             ),
         };
+        let resumed = id.is_some();
         let (id, mut talk) = match id {
             Some(id) => {
                 let (loaded, journal) = self
@@ -736,7 +746,7 @@ impl<'a> Desk<'a> {
             None if save => self.fresh()?,
             None => (None, Conversation::default()),
         };
-        self.check_link(&mut talk).await?;
+        self.check_link(&mut talk, resumed).await?;
         let mut opts = self.options();
         let model = self.args.model.as_deref();
         let model = model.or(self.settings.model.as_deref());
@@ -766,8 +776,8 @@ impl<'a> Desk<'a> {
     }
 
     /// 이어 여는 세션의 연결을 지금 연결로 바꾼다 — 묻는 일은 [`Desk::new`] 가 서버에 붙기 전에 끝냈다. 그사이에 달라졌으면 다시 묻는다.
-    async fn check_link(&self, talk: &mut Conversation) -> Result<(), Stop> {
-        let last = talk.last_link().map(|(p, d)| (p.to_owned(), d.to_owned()));
+    async fn check_link(&self, talk: &mut Conversation, resumed: bool) -> Result<(), Stop> {
+        let last = resumed.then(|| linked(talk));
         let now = self.link.dest();
         if last != self.last_link {
             agree_to_move(self.tty, self.args.provider.is_some(), last, &now).await?;

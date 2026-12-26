@@ -195,7 +195,7 @@ impl Conversation {
         }
     }
 
-    /// 마지막으로 붙은 곳 — (제공자 이름, 주소). 기록이 없으면 None.
+    /// 마지막으로 붙은 곳 — (제공자 이름, 주소). 기록이 없으면 None, 마지막 기록이 깨졌으면 둘 다 빈 글이다.
     pub fn last_link(&self) -> Option<(&str, &str)> {
         self.next_link
             .as_ref()

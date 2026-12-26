@@ -8,11 +8,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use omk_agent::{Header, Journal, Loaded, load};
+use omk_agent::{Conversation, Header, Journal, Loaded, load};
 use omk_bridge_conn::device_id::{root_device_id, uuid_v4};
 use omk_bridge_core::realpath;
 use time::OffsetDateTime;
 
+use crate::link::OPENMAKE;
 use crate::private_file::{self, IN_USE, busy, failed, folder_ok, look, private_dir, writer};
 
 const DIR_NAME: &str = "sessions";
@@ -118,6 +119,13 @@ pub(crate) fn stamp(t: OffsetDateTime) -> String {
         t.minute(),
         t.second()
     )
+}
+
+/// 저장된 대화가 마지막으로 붙은 곳(제공자, 주소). 붙은 곳을 적지 않던 판은 OpenMake 로만 이었으므로 기록이 없으면 OpenMake 이고,
+/// 주소는 모르니 비운다.
+pub(crate) fn linked(c: &Conversation) -> (String, String) {
+    let (provider, dest) = c.last_link().unwrap_or((OPENMAKE, ""));
+    (provider.to_owned(), dest.to_owned())
 }
 
 impl Store {
@@ -250,15 +258,14 @@ impl Store {
         Ok(found.into_iter().map(|(_, id)| id).collect())
     }
 
-    /// 세션이 마지막으로 붙은 곳(제공자, 주소) — 열어 이어 쓰지 않고 읽기만 한다. 읽지 못하는 세션은 [`resume`](Self::resume) 이 까닭을 말한다.
+    /// 세션이 마지막으로 붙은 곳([`linked`]) — 열어 이어 쓰지 않고 읽기만 한다. 읽지 못하는 세션은 [`resume`](Self::resume) 이 까닭을 말한다.
     pub(crate) fn last_link(&self, id: &str) -> Option<(String, String)> {
         if !valid_id(id) {
             return None;
         }
         let bytes = read(&open(&self.file(id), false).ok()?).ok()?;
         let loaded = self.check(&bytes).ok()?;
-        let (provider, dest) = loaded.conversation.last_link()?;
-        Some((provider.to_owned(), dest.to_owned()))
+        Some(linked(&loaded.conversation))
     }
 
     /// 마지막으로 쓴 세션의 id.
