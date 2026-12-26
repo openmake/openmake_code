@@ -106,6 +106,8 @@ impl Screen {
             | Event::Summarizing
             | Event::Compacted(_)
             | Event::NotSaved(_)) => note(e).unwrap_or_default(),
+            // 새 알림 — 줄 단위 화면에 보일 것은 그 알림을 더한 작업이 정한다.
+            _ => return,
         };
         out::err(&format!("{indent}{line}"));
     }
