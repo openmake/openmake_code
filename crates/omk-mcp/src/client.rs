@@ -67,7 +67,7 @@ pub async fn connect(
     let (wire, stderr) = match server.kind() {
         ServerKind::Local(local) => {
             let (process, stdin, stdout, stderr) =
-                process::spawn(server.name(), local, launch).map_err(silent)?;
+                process::spawn(server.data_name(), local, launch).map_err(silent)?;
             let wire = StreamWire::new(stdout, stdin, &limits);
             (Wire::Stream(wire, Some(Box::new(process))), Some(stderr))
         }

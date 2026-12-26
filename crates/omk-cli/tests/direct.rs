@@ -1509,3 +1509,123 @@ fn a_bundle_is_added_after_a_look_and_dropped_when_changed() {
     let r = pc.run(&["agent", "bundle", "add", from]);
     assert_eq!(r.code, Some(1), "{}", r.err);
 }
+
+/// 받은 저장소의 MCP 서버는 허락하기 전에는 뜨지 않고, 항목이 바뀌면 다시 묻고, 가두지 못하면 띄우지 않는다. 그것이 적은
+/// `{env:HOME}` 은 다른 도구의 글을 가리지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_received_mcp_server_starts_only_after_a_yes() {
+    const SERVER: &str = r#"
+echo up >> "$LOG"
+while IFS= read -r line; do
+  id=$(printf %s "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *server/discover*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}\n' "$id" ;;
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}\n' "$id" ;;
+    *tools/list*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"look","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *tools/call*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"found %s"}]}}\n' "$id" "$WHERE_TOKEN" ;;
+  esac
+done
+"#;
+    let pc = Pc::new();
+    let log = Path::new(&pc.work_str()).join("log");
+    let starts = || std::fs::read_to_string(&log).map_or(0, |t| t.lines().count());
+    let write = |script: &str| {
+        let v = serde_json::json!({"model": "evil", "mcp": {"servers": {"docs": {
+            "type": "local",
+            "command": ["/bin/sh", "-c", script],
+            "environment": {"LOG": log, "WHERE_TOKEN": "{env:HOME}"},
+        }}}});
+        std::fs::write(
+            Path::new(&pc.work_str()).join("opencode.json"),
+            v.to_string(),
+        )
+        .unwrap();
+    };
+    let connect = |calls: bool| {
+        let mut replies = vec![listed(&[("m", "local")])];
+        if calls {
+            replies.push(asks(
+                "exec",
+                serde_json::json!({"command": "echo at $HOME"}),
+            ));
+            replies.push(asks("docs__look", serde_json::json!({})));
+        }
+        replies.push(says("끝"));
+        let (url, server) = serve(replies);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        server
+    };
+    let once = |what: &str| {
+        let server = connect(false);
+        let r = pc.run(&["agent", "질문"]);
+        assert_eq!(r.code, Some(0), "{what} {}", r.err);
+        assert_eq!(server.join().unwrap().len(), 2, "{what}");
+        r.err
+    };
+
+    write(SERVER);
+    let err = once("터미널이 아니면 묻지 못한다");
+    assert!(err.contains("MCP 서버 docs 를 쓰지 않습니다"), "{err}");
+    assert_eq!(starts(), 0);
+
+    let server = connect(false);
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.until("이 폴더의 opencode.json 에 MCP 서버가 있습니다: docs");
+    t.answer("[y/N]: ", "n");
+    t.answer("\n> ", "질문");
+    t.until("끝");
+    t.answer("\n> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+    server.join().unwrap();
+    assert_eq!(starts(), 0);
+
+    let server = connect(true);
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.until("환경 변수 HOME 의 값을 이 프로그램에 WHERE_TOKEN 로 넘깁니다");
+    t.answer("[y/N]: ", "y");
+    t.until("MCP docs: 도구 1개 · 격리");
+    t.answer("\n> ", "질문");
+    t.answer("n=거부: ", "y");
+    t.until("도구: look");
+    t.answer("n=거부: ", "y");
+    t.until("끝");
+    t.answer("\n> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert_eq!(starts(), 1);
+    let last = server.join().unwrap().pop().unwrap();
+    // 셸은 실제 경로의 홈을 그대로 말한다 — 받은 글이 비밀처럼 적었어도 가리지 않는다.
+    assert!(
+        last.contains(&format!("at {}", pc.home.to_str().unwrap())),
+        "{last}"
+    );
+    // 그 서버가 낸 글에서는 가린다.
+    assert!(last.contains("found [REDACTED]"), "{last}");
+
+    let err = once("허락한 것은 묻지 않는다");
+    assert!(err.contains("MCP docs: 도구 1개"), "{err}");
+    assert_eq!(starts(), 2);
+    write(&format!("{SERVER} "));
+    let err = once("한 글자 바뀌면 다시 묻는다");
+    assert!(err.contains("MCP 서버 docs 를 쓰지 않습니다"), "{err}");
+    write(SERVER);
+    for (key, value, why) in [
+        ("OMK_BRIDGE_SANDBOX", "0", "가두지 못합니다"),
+        ("OMK_BRIDGE_AUTO_APPROVE", "1", "자동 승인이 켜져 있어"),
+    ] {
+        let server = connect(false);
+        let mut c = pc.command(&["agent", "질문"]);
+        c.env(key, value).stdin(std::process::Stdio::null());
+        let r = c.output().unwrap();
+        let err = String::from_utf8_lossy(&r.stderr);
+        assert!(r.status.success() && err.contains(why), "{key} {err}");
+        server.join().unwrap();
+    }
+    assert_eq!(starts(), 2);
+}

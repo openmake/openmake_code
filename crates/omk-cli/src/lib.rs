@@ -35,6 +35,7 @@ mod pending;
 mod private_file;
 mod providers;
 mod received;
+mod received_mcp;
 mod register;
 mod repl;
 mod rsi;

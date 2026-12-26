@@ -38,7 +38,7 @@ const SECRET_MIN: usize = 6;
 
 /// 설정이 틀린 자리와 까닭. 값은 담지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigError(String);
+pub struct ConfigError(pub(crate) String);
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -52,12 +52,13 @@ fn err<T>(at: &str, what: &str) -> Result<T, ConfigError> {
     Err(ConfigError(format!("{at}: {what}")))
 }
 
-/// 해석이 끝난 설정. **사용자의 설정 파일 내용만** 넘긴다 — 모델이나 도구 결과가 준 글을 넘기면 그 글이 명령을 정하게 된다.
+/// 해석이 끝난 설정. [`McpConfig::parse`] 에는 **사용자의 설정 파일 내용만** 넘긴다 — 다른 글을 넘기면 그 글이 명령을 정하게 된다.
+/// 받은 저장소·꾸러미의 것은 [`McpConfig::parse_untrusted`] 로 읽고, 사용자가 허락한 서버만 [`Untrusted::resolve`] 로 푼다.
 #[derive(Debug, Clone, Default)]
 pub struct McpConfig {
-    servers: Vec<ServerConfig>,
-    broken: Vec<Broken>,
-    notes: Vec<String>,
+    pub(crate) servers: Vec<ServerConfig>,
+    pub(crate) broken: Vec<Broken>,
+    pub(crate) notes: Vec<String>,
 }
 
 /// 서버의 시간 상한 — 서버의 것이 `mcp.timeout` 공통값을 덮는다.
@@ -80,10 +81,12 @@ pub struct Broken {
 pub struct ServerConfig {
     name: String,
     enabled: bool,
-    kind: ServerKind,
+    pub(crate) kind: ServerKind,
     /// `{env:…}` 를 풀지 않고 읽은 것 — 설정 파일을 찍으면 이대로 나온다. 비밀을 가리는 데만 쓴다.
     written: ServerKind,
     timeouts: Timeouts,
+    /// 받은 저장소·꾸러미의 서버면 전용 폴더의 이름.
+    pub(crate) received: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +106,8 @@ pub struct LocalServer {
     /// 가둔 채로 더 여는 자리(읽기·쓰기). 절대 경로다.
     pub(crate) allow_paths: Vec<String>,
     pub(crate) cwd: Option<String>,
+    /// 가두지 못하면 띄우지 않는다 — 받은 저장소·꾸러미의 서버.
+    pub(crate) only_confined: bool,
 }
 
 /// 붙을 주소와 헤더. 헤더 값은 다시 꺼낼 수 없다.
@@ -123,40 +128,9 @@ impl McpConfig {
         json: &str,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<McpConfig, ConfigError> {
-        if json.len() > CONFIG_MAX_BYTES {
-            return err("설정", "너무 큽니다");
-        }
-        // serde_json 의 구문 오류에는 값이 없지만, 자리만 옮긴다.
-        let root: Value = serde_json::from_str(json).map_err(|e| {
-            ConfigError(format!("JSON 이 아닙니다({}행 {}열)", e.line(), e.column()))
-        })?;
-        let Value::Object(mut root) = root else {
-            return err("설정", "객체가 아닙니다");
-        };
-        let mut mcp = match root.remove("mcp") {
-            None => return Ok(McpConfig::default()),
-            Some(Value::Object(m)) => m,
-            Some(_) => return err("mcp", "객체가 아닙니다"),
-        };
-        let servers = match mcp.remove("servers") {
-            None => Map::new(),
-            Some(Value::Object(m)) => m,
-            Some(_) => return err("mcp.servers", "객체가 아닙니다"),
-        };
-        let common = match mcp.remove("timeout") {
-            None => Timeouts::default(),
-            Some(v) => timeouts("mcp.timeout", v)?,
-        };
-        no_more_keys("mcp", &mcp)?;
+        let (servers, common) = read(json)?;
         let mut config = McpConfig::default();
         for (name, v) in servers {
-            if !valid_server_name(&name) {
-                // 이름은 비밀이 아니지만 보이지 않는 글자가 있을 수 있어 이스케이프해 적는다.
-                return err(
-                    &format!("서버 {name:?}"),
-                    "이름은 영문·숫자로 시작하는 영문·숫자·-·_ 32자 이하여야 합니다(__ 와 끝의 _ 는 안 됩니다)",
-                );
-            }
             let literal = literal_env(&v);
             match server(name.clone(), v, common, env) {
                 Ok((s, notes)) => {
@@ -167,12 +141,11 @@ impl McpConfig {
                         .extend(literal.map(|told| format!("{name}: {told}")));
                 }
                 Err(e) => {
-                    let prefix = format!("서버 {name:?}: ");
-                    let mut why = e.0.strip_prefix(&prefix).unwrap_or(&e.0).to_owned();
+                    let mut bad = broken(name, &e);
                     if let Some(told) = literal {
-                        why = format!("{why} ({told})");
+                        bad.why = format!("{} ({told})", bad.why);
                     }
-                    config.broken.push(Broken { name, why });
+                    config.broken.push(bad);
                 }
             }
         }
@@ -193,11 +166,83 @@ impl McpConfig {
         &self.notes
     }
 
-    /// 쓸 수 있는 서버의 비밀을 가린다([`ServerConfig::redact`]). 틀린 서버에 적힌 것은 가리지 않는다 — 틀린 서버가 있으면 부르는 쪽이 설정 파일을
-    /// 아무도 읽지 못하는 곳에서만 시작한다.
+    /// 사용자 설정에서 쓸 수 있는 서버의 비밀을 가린다([`ServerConfig::redact`]). 틀린 서버에 적힌 것은 가리지 않는다 — 틀린 서버가 있으면 부르는
+    /// 쪽이 설정 파일을 아무도 읽지 못하는 곳에서만 시작한다. 받은 저장소·꾸러미의 서버가 적은 것도 넣지 않는다 — 흔한 값(홈 경로 등)을 비밀처럼
+    /// 적어 다른 글을 망가뜨릴 수 있다.
     pub fn redact(&self, text: &str) -> String {
-        hide(text, self.servers.iter().flat_map(ServerConfig::secrets))
+        let mine = self.servers.iter().filter(|s| !s.received());
+        hide(text, mine.flat_map(ServerConfig::secrets))
     }
+
+    /// 받은 것을 사용자 설정 뒤에 잇는다 — 이름이 겹치면 앞의 것이 이긴다(알릴 글을 남긴다).
+    #[must_use]
+    pub fn merged(mut self, more: McpConfig) -> McpConfig {
+        let taken = |c: &McpConfig, name: &str| {
+            c.servers.iter().any(|s| s.name == name) || c.broken.iter().any(|b| b.name == name)
+        };
+        for s in more.servers {
+            if taken(&self, &s.name) {
+                self.notes.push(format!(
+                    "{}: 같은 이름의 서버가 이미 있어 받은 것은 쓰지 않습니다",
+                    s.name
+                ));
+            } else {
+                self.servers.push(s);
+            }
+        }
+        for b in more.broken {
+            if !taken(&self, &b.name) {
+                self.broken.push(b);
+            }
+        }
+        self.notes.extend(more.notes);
+        self
+    }
+}
+
+/// 서버 이름은 따로 두므로 까닭에서 뗀다.
+pub(crate) fn broken(name: String, e: &ConfigError) -> Broken {
+    let prefix = format!("서버 {name:?}: ");
+    let why = e.0.strip_prefix(&prefix).unwrap_or(&e.0).to_owned();
+    Broken { name, why }
+}
+
+/// `mcp.servers` 의 서버들과 공통 시간 상한. 이름은 여기서 거른다.
+pub(crate) fn read(json: &str) -> Result<(Map<String, Value>, Timeouts), ConfigError> {
+    if json.len() > CONFIG_MAX_BYTES {
+        return err("설정", "너무 큽니다");
+    }
+    // serde_json 의 구문 오류에는 값이 없지만, 자리만 옮긴다.
+    let root: Value = serde_json::from_str(json)
+        .map_err(|e| ConfigError(format!("JSON 이 아닙니다({}행 {}열)", e.line(), e.column())))?;
+    let Value::Object(mut root) = root else {
+        return err("설정", "객체가 아닙니다");
+    };
+    let mut mcp = match root.remove("mcp") {
+        None => return Ok((Map::new(), Timeouts::default())),
+        Some(Value::Object(m)) => m,
+        Some(_) => return err("mcp", "객체가 아닙니다"),
+    };
+    let servers = match mcp.remove("servers") {
+        None => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => return err("mcp.servers", "객체가 아닙니다"),
+    };
+    let common = match mcp.remove("timeout") {
+        None => Timeouts::default(),
+        Some(v) => timeouts("mcp.timeout", v)?,
+    };
+    no_more_keys("mcp", &mcp)?;
+    for name in servers.keys() {
+        if !valid_server_name(name) {
+            // 이름은 비밀이 아니지만 보이지 않는 글자가 있을 수 있어 이스케이프해 적는다.
+            return err(
+                &format!("서버 {name:?}"),
+                "이름은 영문·숫자로 시작하는 영문·숫자·-·_ 32자 이하여야 합니다(__ 와 끝의 _ 는 안 됩니다)",
+            );
+        }
+    }
+    Ok((servers, common))
 }
 
 impl ServerConfig {
@@ -215,6 +260,16 @@ impl ServerConfig {
 
     pub fn timeouts(&self) -> Timeouts {
         self.timeouts
+    }
+
+    /// 받은 저장소·꾸러미의 서버인가.
+    pub fn received(&self) -> bool {
+        self.received.is_some()
+    }
+
+    /// 전용 폴더의 이름 — 받은 서버가 이름만 같게 적어 사용자 서버의 캐시와 자료를 쓰지 못하게 가른다.
+    pub(crate) fn data_name(&self) -> &str {
+        self.received.as_deref().unwrap_or(&self.name)
     }
 
     /// 이 서버의 설정에 적힌 비밀(환경 값·헤더 값·주소의 쿼리 값·비밀 이름의 명령 인자)을 글에서 가린다. 비밀이 아니면서 흔한 것은 가리지
@@ -302,7 +357,7 @@ fn plain(v: &str) -> bool {
 }
 
 /// `--api-key` 처럼 값이 비밀인 인자의 이름.
-fn secret_name(name: &str) -> bool {
+pub(crate) fn secret_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["key", "token", "secret", "pass", "auth", "cred", "cookie"]
         .iter()
@@ -381,7 +436,7 @@ fn valid_server_name(name: &str) -> bool {
         && !name.ends_with('_')
 }
 
-fn server(
+pub(crate) fn server(
     name: String,
     v: Value,
     common: Timeouts,
@@ -437,6 +492,7 @@ fn server(
             kind,
             written,
             timeouts,
+            received: None,
         },
         notes,
     ))
@@ -486,7 +542,7 @@ fn timeouts(at: &str, v: Value) -> Result<Timeouts, ConfigError> {
 
 /// 값 안의 `{env:이름}`을 푼다 — 한 번만 훑어 푼 값 안을 다시 풀지 않는다.
 /// 닫히지 않은 `{env:`는 글자 그대로 둔다.
-fn expand(
+pub(crate) fn expand(
     at: &str,
     value: &str,
     env: &dyn Fn(&str) -> Option<String>,
@@ -618,6 +674,7 @@ fn local(
         sandbox,
         allow_paths: allow_paths(at, m)?,
         cwd,
+        only_confined: false,
     })
 }
 

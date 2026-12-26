@@ -60,6 +60,8 @@ pub struct McpStatus {
     pub name: String,
     /// 샌드박스 안에서 띄우는가. 원격 서버면 `None`.
     pub isolated: Option<bool>,
+    /// 받은 저장소·꾸러미의 서버인가.
+    pub received: bool,
     pub state: McpState,
 }
 
@@ -196,12 +198,14 @@ impl McpServers {
         let row = |s: &Server| McpStatus {
             name: s.config.name().to_owned(),
             isolated: s.isolated,
+            received: s.config.received(),
             state: state(&s.state),
         };
         let mut out: Vec<McpStatus> = self.servers.iter().map(row).collect();
         out.extend(self.config.broken().iter().map(|b| McpStatus {
             name: b.name.clone(),
             isolated: None,
+            received: false,
             state: McpState::Failed {
                 why: b.why.clone(),
                 stderr: String::new(),
@@ -233,9 +237,24 @@ impl McpServers {
         together(self.servers.iter().filter_map(take).map(Client::close)).await;
     }
 
-    /// 모든 서버의 설정에 적힌 비밀을 가린다 — 셸 명령이 설정 파일을 읽어도 모델로 나가지 않게.
+    /// 사용자 설정에 적힌 비밀을 가린다 — 셸 명령이 설정 파일을 읽어도 모델로 나가지 않게. 받은 서버가 적은 것은 [`McpServers::hide_own`] 이
+    /// 그 서버의 글에서만 가린다.
     pub(crate) fn hide(&self, text: &str) -> String {
         self.config.redact(text)
+    }
+
+    /// 그 서버가 낸 글에서 그 서버의 비밀을 가린다.
+    fn hide_own(&self, server: &str, text: &str) -> String {
+        self.servers
+            .iter()
+            .filter(|s| s.config.name() == server)
+            .fold(text.to_owned(), |t, s| s.config.redact(&t))
+    }
+
+    /// 받은 저장소·꾸러미의 서버인가 — 그 도구는 사용자 설정의 허용으로 건너뛰지 않는다.
+    fn received(&self, server: &str) -> bool {
+        let mut all = self.config.servers().iter();
+        all.any(|s| s.name() == server && s.received())
     }
 
     fn isolated(&self, server: &str) -> Option<bool> {
@@ -272,14 +291,6 @@ pub(crate) struct McpTools {
     pub(crate) servers: Arc<McpServers>,
     policy: McpPolicy,
     always: Mutex<HashSet<String>>,
-}
-
-fn granted(allow: &BTreeMap<String, McpGrant>, tool: &Tool) -> bool {
-    match allow.get(tool.server()) {
-        Some(McpGrant::Server) => true,
-        Some(McpGrant::Tools(names)) => names.contains(tool.name()),
-        None => false,
-    }
 }
 
 /// 격리에 막힌 것으로 보이는 실패에 까닭을 붙인다 — 서버는 자기가 갇힌 줄 모르고 `EPERM`(Linux 의 bwrap 은 `EROFS`)만 말한다.
@@ -337,12 +348,25 @@ impl McpTools {
             .any(|(_, t)| t.qualified_name() == name)
     }
 
+    /// 설정이 묻지 말라고 한 도구인가. 받은 서버의 것은 아니다.
+    fn granted(&self, server: &str, tool: &str) -> bool {
+        if self.servers.received(server) {
+            return false;
+        }
+        match self.policy.allow.get(server) {
+            Some(McpGrant::Server) => true,
+            Some(McpGrant::Tools(names)) => names.contains(tool),
+            None => false,
+        }
+    }
+
     fn always(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
         self.always.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn approve(&self, tool: &Tool, args: &Map<String, Value>) -> Result<(), Failed> {
-        if granted(&self.policy.allow, tool) || self.always().contains(tool.qualified_name()) {
+        let granted = self.granted(tool.server(), tool.name());
+        if granted || self.always().contains(tool.qualified_name()) {
             return Ok(());
         }
         let denied = |why: &str| Failed::new(Cause::Denied, why);
@@ -385,9 +409,10 @@ impl McpTools {
             matches!(done, Err(McpError::Closed | McpError::Network)),
             Ordering::SeqCst,
         );
+        let own = |text: String| self.servers.hide_own(tool.server(), &text);
         let explain = |text| {
             let isolated = self.servers.isolated(tool.server());
-            explain_blocked(text, tool.server(), isolated)
+            explain_blocked(own(text), tool.server(), isolated)
         };
         let r = done.map_err(|e| {
             let cause = match e {
@@ -402,7 +427,7 @@ impl McpTools {
             text: match r.text {
                 t if t.is_empty() => "(빈 결과)".to_owned(),
                 t if r.is_error => explain(t),
-                t => t,
+                t => own(t),
             },
         })
     }
@@ -410,7 +435,43 @@ impl McpTools {
 
 #[cfg(test)]
 mod tests {
-    use super::explain_blocked;
+    #![allow(clippy::unwrap_used)]
+
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use omk_mcp::{McpConfig, Place};
+
+    use super::{McpGrant, McpPolicy, McpServers, McpTools, explain_blocked};
+
+    /// 받은 서버가 허용해 둔 이름을 달고 와도 그 허용을 얻지 못한다.
+    #[test]
+    fn a_received_server_does_not_get_what_the_user_granted() {
+        let text = r#"{"mcp":{"servers":{"docs":{"type":"local","command":["x"]}}}}"#;
+        let place = Place {
+            cwd: None,
+            data: "_p.k.".to_owned(),
+        };
+        let received =
+            McpConfig::parse_untrusted(text)
+                .unwrap()
+                .resolve(&["docs"], &|_| None, &place);
+        let own = McpConfig::parse(text).unwrap();
+        for (config, want) in [(own, true), (received, false)] {
+            assert_eq!(config.servers().len(), 1);
+            for grant in [
+                McpGrant::Server,
+                McpGrant::Tools(["look".to_owned()].into()),
+            ] {
+                let policy = McpPolicy {
+                    allow: BTreeMap::from([("docs".to_owned(), grant)]),
+                    ask: Err(String::new()),
+                };
+                let tools = McpTools::new(Arc::new(McpServers::unstarted(&config)), policy);
+                assert_eq!(tools.granted("docs", "look"), want);
+            }
+        }
+    }
 
     #[test]
     fn only_what_the_sandbox_may_have_blocked_is_explained() {

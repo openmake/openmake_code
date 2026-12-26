@@ -1,7 +1,5 @@
 //! 허락의 기록 — 폴더·꾸러미마다 무엇을 허락했는지. 파일이 깨지면 허락이 없는 것으로 본다.
 
-#![allow(dead_code)] // P33·P34 가 나머지를 잇고 뗀다
-
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
@@ -112,6 +110,22 @@ impl Trust {
 
     pub(crate) fn bundle(&self, name: &str) -> Option<&BundleTrust> {
         self.bundles.get(name)
+    }
+
+    pub(crate) fn bundle_mcp_allowed(&self, name: &str, server: &str, digest: &str) -> bool {
+        !digest.is_empty()
+            && self
+                .bundles
+                .get(name)
+                .and_then(|b| b.mcp.get(server))
+                .is_some_and(|d| d == digest)
+    }
+
+    /// 적히지 않은 꾸러미의 서버는 적지 않는다.
+    pub(crate) fn allow_bundle_mcp(&mut self, name: &str, server: &str, digest: &str) {
+        if let Some(b) = self.bundles.get_mut(name) {
+            b.mcp.insert(server.to_owned(), digest.to_owned());
+        }
     }
 
     pub(crate) fn set_bundle(&mut self, name: &str, b: BundleTrust) {

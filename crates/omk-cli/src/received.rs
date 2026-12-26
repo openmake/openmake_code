@@ -12,6 +12,7 @@ use crate::bundle;
 use crate::commands::Custom;
 use crate::extensions::{load_agents, load_commands};
 use crate::front;
+use crate::received_mcp;
 use crate::sessions;
 use crate::trust::{self, Text, Trust};
 use crate::tty::{self, Tty};
@@ -27,6 +28,8 @@ pub(crate) struct Project {
     pub(crate) skills: Vec<Skill>,
     pub(crate) commands: Vec<Custom>,
     pub(crate) agents: Vec<Subagent>,
+    /// 꾸러미의 이름과 `mcp.json` 의 글 — 서버마다 따로 묻는다.
+    pub(crate) mcp: Option<(String, String)>,
 }
 
 impl Project {
@@ -91,6 +94,7 @@ pub(crate) fn bundle(dir: &Path) -> (Project, Vec<String>) {
         skills,
         commands,
         agents,
+        mcp: None,
     };
     (found, notices)
 }
@@ -144,9 +148,16 @@ fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<String>) {
             ));
             continue;
         }
-        let (found, told) = bundle(&dir);
-        out.push(found);
+        let (mut found, told) = bundle(&dir);
         notices.extend(told);
+        let mcp = dir.join("mcp.json");
+        if mcp.is_file() {
+            match received_mcp::bounded(&mcp) {
+                Ok(text) => found.mcp = Some((name, text)),
+                Err(why) => notices.push(format!("꾸러미 {name} 의 mcp.json: {why}")),
+            }
+        }
+        out.push(found);
     }
     (out, notices)
 }
