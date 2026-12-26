@@ -23,6 +23,7 @@ mod evidence;
 mod front;
 mod guidance;
 mod insecure_http;
+mod link;
 mod login;
 mod mcp_confirm;
 mod out;
