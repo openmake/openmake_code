@@ -67,7 +67,7 @@ pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), Strin
         }
         let value = value.trim();
         // 값 자리의 `# …` 는 주석이다 — 값은 뒤에 온다.
-        let value = if value.starts_with('#') { "" } else { value };
+        let value = without_comment(value);
         let read = match value {
             // 끝의 줄바꿈은 어차피 남기지 않아 `-` 가 붙은 것도 같은 뜻이다.
             ">" | "|" | ">-" | "|-" => {
@@ -169,6 +169,16 @@ fn blank(line: &str) -> bool {
     line.trim().is_empty()
 }
 
+/// 따옴표 없는 값의 끝에 붙은 ` # …` 는 값이 아니다.
+fn without_comment(value: &str) -> &str {
+    if value.starts_with(['\'', '"']) {
+        return value;
+    }
+    let mut marks = value.match_indices('#').map(|(i, _)| i);
+    let at = marks.find(|i| *i == 0 || value[..*i].ends_with([' ', '\t']));
+    at.map_or(value, |i| value[..i].trim_end())
+}
+
 fn single_quoted(value: &str) -> Option<String> {
     let inner = value.strip_prefix('\'')?.strip_suffix('\'')?;
     // 닫는 따옴표가 중간에 있으면 읽지 않는다(`''`는 따옴표 하나다).
@@ -252,6 +262,22 @@ mod tests {
     }
 
     /// 목록은 들여 쓰지 않아도 목록이다. 앞의 값이 남으면 뒤에 적은 것과 다른 값을 쓴다.
+    #[test]
+    fn a_comment_after_a_value_is_not_the_value() {
+        let (f, unread) = split_frontmatter(
+            "---\na: plan # 읽기만\nb: C# 과 #1\nc: 'x # y'\nd: >- # 접는다\n  한\n  줄\ne: 'x' # 뒤\nf: # 빈 값\n---\n글",
+        )
+        .unwrap();
+        let get = |k: &str| f.fields.get(k).map(String::as_str);
+        assert_eq!(get("a"), Some("plan"));
+        assert_eq!(get("b"), Some("C# 과"));
+        assert_eq!(get("c"), Some("x # y"));
+        assert_eq!(get("d"), Some("한 줄"));
+        assert_eq!(get("f"), Some(""));
+        // 따옴표 뒤의 것은 읽지 않는다 — 없는 값이 아니라 읽지 못한 값이다.
+        assert_eq!((get("e"), unread), (None, vec!["e".to_owned()]));
+    }
+
     #[test]
     fn unread_values_leave_nothing_behind() {
         let (f, skipped) = split(

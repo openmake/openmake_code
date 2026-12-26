@@ -76,10 +76,13 @@ fn load_one(
             told.push(format!("{key} 는 읽지 않습니다"));
         }
     }
-    for key in ["agent", "description"] {
-        if skipped.iter().any(|k| k == key) {
-            told.push(format!("{key} 의 꼴을 읽지 못해 건너뜁니다"));
-        }
+    if skipped.iter().any(|k| k == "description") {
+        told.push("description 의 꼴을 읽지 못해 건너뜁니다".to_owned());
+    }
+    // 읽지 못한 것을 없는 것으로 보면, 읽기만 하려던 명령이 고칠 수 있는 채로 돈다.
+    let unread_agent = || "agent 가 plan·build 가 아니라 쓰지 않습니다".to_owned();
+    if skipped.iter().any(|k| k == "agent") {
+        return Err(unread_agent());
     }
     let mode = match front.fields.get("agent").map(|v| v.trim()) {
         None => None,
@@ -90,10 +93,7 @@ fn load_one(
             told.push("사용자의 것이 아니어서 agent: build 를 읽지 않습니다".to_owned());
             None
         }
-        Some(_) => {
-            told.push("agent 가 plan·build 가 아니라 읽지 않습니다".to_owned());
-            None
-        }
+        Some(_) => return Err(unread_agent()),
     };
     let template = front.body.trim().to_owned();
     if template.is_empty() {
@@ -330,6 +330,12 @@ mod tests {
                     "odd.md",
                     "---\nagent: other\ndescription: |\n  첫\n  둘\n---\n글\n",
                 ),
+                ("upper.md", "---\nagent: Plan\n---\n글\n"),
+                ("listed.md", "---\nagent:\n  - plan\n---\n글\n"),
+                (
+                    "noted.md",
+                    "---\nagent: plan # 읽기만\ndescription: |\n  첫\n  둘\n---\n글\n",
+                ),
                 ("help.md", "도움말\n"),
                 ("git/commit.md", "커밋해\n"),
                 ("git/deep/x.md", "너무 깊다\n"),
@@ -341,11 +347,12 @@ mod tests {
             ],
         );
         let (commands, notices) = load(&t.0, Origin::Project, &["help"]);
-        assert_eq!(names(&commands), ["git:commit", "look", "odd", "review"]);
+        assert_eq!(names(&commands), ["git:commit", "look", "noted", "review"]);
         assert_eq!(commands[0].description, "커밋해");
         assert_eq!(commands[1].mode, Some(Access::ReadOnly));
         assert_eq!(commands[1].description, "둘러봐");
         assert_eq!(commands[2].description, "첫 둘");
+        assert_eq!(commands[2].mode, Some(Access::ReadOnly));
         assert_eq!(commands[3].mode, None, "프로젝트의 build 는 읽지 않는다");
         assert_eq!(commands[3].template, "검토해: $ARGUMENTS");
         for want in [
@@ -353,6 +360,8 @@ mod tests {
             "명령 review: subtask 는 읽지",
             "명령 review: 사용자의 것이 아니어서",
             "명령 odd: agent 가",
+            "명령 upper: agent 가",
+            "명령 listed: agent 가",
             "명령 help: 내장 명령",
             "명령 Bad: 이름이",
             "명령 empty: 보낼 글이",
@@ -364,7 +373,7 @@ mod tests {
                 "{want}: {notices:?}"
             );
         }
-        assert_eq!(notices.len(), 9, "{notices:?}");
+        assert_eq!(notices.len(), 11, "{notices:?}");
         let (commands, _) = load(&t.0, Origin::Bundle, &["help"]);
         assert_eq!(commands[3].mode, None);
         let (commands, _) = load(&t.0, Origin::User, &["help"]);

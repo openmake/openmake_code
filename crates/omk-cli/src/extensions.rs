@@ -78,12 +78,27 @@ pub(crate) fn gather(home: &str, folder: &str, skills_on: bool) -> Gathered {
         mine
     });
     let builtin = COMMANDS.map(|(name, _)| name.trim_start_matches('/'));
-    let (commands, told) = commands::load(&command_dir, Origin::User, &builtin);
-    out.commands = commands;
-    out.notices.extend(told);
-    let (agents, told) = load_agents(&agent_dir);
-    out.agents = agents;
-    out.notices.extend(told);
+    // 폴더가 작업 폴더 안을 가리키는 링크여도 스킬과 같다.
+    let mut mine = |dir: &Path, what: &str| {
+        let mine = !inside(dir, folder);
+        if !mine {
+            out.notices.push(format!(
+                "{what} 폴더가 작업 폴더 안에 있어 사용자의 것으로 쓰지 않습니다"
+            ));
+        }
+        mine
+    };
+    let (commands_mine, agents_mine) = (mine(&command_dir, "명령"), mine(&agent_dir, "에이전트"));
+    if commands_mine {
+        let (commands, told) = commands::load(&command_dir, Origin::User, &builtin);
+        out.commands = commands;
+        out.notices.extend(told);
+    }
+    if agents_mine {
+        let (agents, told) = load_agents(&agent_dir);
+        out.agents = agents;
+        out.notices.extend(told);
+    }
     out
 }
 
@@ -298,6 +313,34 @@ mod tests {
         assert!(g.notices[0].contains("작업 폴더 안에"), "{:?}", g.notices);
         // 홈을 모르면 아무것도 읽지 않는다.
         assert!(gather("", root.to_str().unwrap(), true).skills.is_empty());
+    }
+
+    /// 명령과 에이전트의 폴더가 작업 폴더 안을 가리키면 모델이 고칠 수 있는 글이다.
+    #[cfg(unix)]
+    #[test]
+    fn command_and_agent_folders_linked_into_the_work_folder_are_not_the_users() {
+        let t = tmp("linked");
+        let (home, work) = (t.0.join("home"), t.0.join("work"));
+        std::fs::create_dir_all(home.join(".openmake")).unwrap();
+        for (dir, text) in [
+            ("commands", "---\nagent: build\n---\n글"),
+            ("agents", "---\ndescription: x\ntools: all\n---\n글"),
+        ] {
+            for root in [&work, &t.0.join("mine")] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+                std::fs::write(root.join(dir).join("a.md"), text).unwrap();
+            }
+        }
+        for (root, count) in [(work.clone(), 0), (t.0.join("mine"), 1)] {
+            for dir in ["commands", "agents"] {
+                let link = home.join(".openmake").join(dir);
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(root.join(dir), link).unwrap();
+            }
+            let g = gather(home.to_str().unwrap(), work.to_str().unwrap(), true);
+            assert_eq!((g.commands.len(), g.agents.len()), (count, count));
+            assert_eq!(g.notices.len(), 2 * (1 - count), "{:?}", g.notices);
+        }
     }
 
     /// `skill` 도구를 껐으면 스킬을 찾지도, 틀린 스킬을 알리지도 않는다.
