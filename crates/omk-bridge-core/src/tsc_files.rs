@@ -4,6 +4,9 @@
 //! 넣었는지가 tsconfig 만으로 확실하지 않을 때만 같은 실행에 `--listFiles` 를 붙여 본 파일의 목록을 받는다(tsc 는 진단을 다 낸 뒤에 적는다 —
 //! 5.4·6.0·7.1 에서 쟀다). 확실할 때의 인자는 계약의 시험 사례가 정한 그대로다.
 
+use std::cell::OnceCell;
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::node_path;
@@ -71,8 +74,13 @@ fn shadowed(file: &str) -> bool {
     })
 }
 
-/// 출력에 든 파일 목록 — 한 줄이 절대경로 하나다.
-pub(crate) fn listed(out: &str) -> Vec<&str> {
+fn slash(p: &str) -> String {
+    p.replace(node_path::SEP, "/")
+}
+
+/// 출력에 든 파일 목록. 보통은 한 줄이 절대경로 하나다. 설정이 `explainFiles` 를 켰으면(4.2 부터) 대신 도는 폴더 `cwd` 기준의 경로와, 그 아래에 두 칸
+/// 들여 쓴 까닭이 온다 — 끄는 인자는 앞 판에서 오류라 붙이지 않고 읽는다.
+fn listed(out: &str, cwd: &str) -> Vec<String> {
     let absolute = |l: &str| {
         let b = l.as_bytes();
         let drive =
@@ -83,32 +91,60 @@ pub(crate) fn listed(out: &str) -> Vec<&str> {
         let ends = [".ts", ".tsx", ".mts", ".cts", ".json"];
         ends.iter().chain(&JS).any(|e| l.ends_with(e))
     };
-    let lines = out.split('\n').map(|l| l.trim_end_matches('\r'));
-    lines.filter(|l| absolute(l) && source(l)).collect()
+    let mut lines = out.split('\n').map(|l| l.trim_end_matches('\r')).peekable();
+    let mut found = Vec::new();
+    while let Some(l) = lines.next() {
+        if !source(l) || l.starts_with(char::is_whitespace) {
+            continue;
+        }
+        if absolute(l) {
+            found.push(slash(l));
+        } else if lines.peek().is_some_and(|n| n.starts_with("  ")) && !l.contains(": error TS") {
+            found.push(slash(&node_path::resolve(cwd, l)));
+        }
+    }
+    found
 }
 
-/// 목록에 그 파일이 있나. 글자가 같지 않으면(대소문자, 자모를 풀어 쓴 한글, 링크) 이름이 비슷한 것만 realpath 로 견준다. FS 를 보므로 관문 안에서
-/// 부른다.
-pub(crate) fn holds(list: &[&str], file: &str) -> bool {
-    let slash = |p: &str| p.replace(node_path::SEP, "/");
-    let file = slash(file);
-    if list.iter().any(|l| slash(l) == file) {
-        return true;
+/// tsc 가 본 파일들. 파일마다 다시 풀지 않게 realpath 는 한 번만, 필요할 때 구한다.
+pub(crate) struct Listed {
+    files: HashSet<String>,
+    real: OnceCell<HashSet<String>>,
+}
+
+impl Listed {
+    pub(crate) fn new(out: &str, cwd: &str) -> Listed {
+        Listed {
+            files: listed(out, cwd).into_iter().collect(),
+            real: OnceCell::new(),
+        }
     }
-    let name = |p: &str| p.rsplit('/').next().unwrap_or_default().to_owned();
-    let (mine, real) = (name(&file), crate::realpath::native(&file).ok());
-    let like = |l: &str| {
-        let n = name(&slash(l));
-        n.eq_ignore_ascii_case(&mine) || !n.is_ascii() && !mine.is_ascii()
-    };
-    let same = |l: &&str| like(l) && crate::realpath::native(l).ok() == real;
-    real.is_some() && list.iter().any(same)
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// 그 파일이 있나. 글자가 같지 않으면(대소문자, 자모를 풀어 쓴 한글, 이름이 다른 링크) realpath 로 견준다. FS 를 보므로 관문 안에서 부른다.
+    pub(crate) fn holds(&self, file: &str) -> bool {
+        if self.files.contains(&slash(file)) {
+            return true;
+        }
+        let Ok(file) = crate::realpath::native(file) else {
+            return false;
+        };
+        let real = || {
+            let all = self.files.iter();
+            all.filter_map(|f| crate::realpath::native(f).ok())
+                .collect()
+        };
+        self.real.get_or_init(real).contains(&file)
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{Seen, holds, listed, seen};
+    use super::{Listed, Seen, listed, seen};
     use crate::node_path::join;
 
     /// 비운 폴더 하나 — 시험이 끝나면 지운다.
@@ -152,6 +188,7 @@ mod tests {
             (r#"{"include":["src"]}"#, "src/a.jsx", No),
             // 넣고 빼는 규칙이 있거나, 다른 설정을 잇거나, 다 읽지 못한다.
             (r#"{"files":[],"references":[]}"#, "src/a.ts", Ask),
+            (r#"{"files":["src/b.ts"]}"#, "src/a.ts", Ask),
             (r#"{"include":["src"]}"#, "src/a.ts", Ask),
             (r#"{"exclude":["**/*.test.ts"]}"#, "a.test.ts", Ask),
             (r#"{"extends":"./base.json"}"#, "a.ts", Ask),
@@ -159,6 +196,11 @@ mod tests {
             (r#"{"compilerOptions":{"allowJs":true}}"#, "a.js", Ask),
             (r#"{"compilerOptions":{"CheckJS":true}}"#, "a.js", Ask),
             (r#"{"compilerOptions":{"outDir":"dist"}}"#, "dist/a.ts", Ask),
+            (
+                r#"{"compilerOptions":{"declarationDir":"types"}}"#,
+                "types/a.ts",
+                Ask,
+            ),
             ("{ // 설명\n}", "a.ts", Ask),
             ("", "a.js", Ask),
             // 따로 말하지 않아도 넣지 않는 자리와, 같은 이름의 `.ts` 에 가린 것.
@@ -186,13 +228,26 @@ mod tests {
             "D:\\w\\c.js",
             "/w/가.mts",
         ];
-        assert_eq!(listed(out), want);
-        assert!(listed("").is_empty());
+        let want = want.map(|p| p.replace(crate::node_path::SEP, "/"));
+        assert_eq!(listed(out, "/w"), want);
+        assert!(listed("", "/w").is_empty() && Listed::new("x", "/w").is_empty());
+    }
+
+    /// `explainFiles` 를 켠 설정의 출력 — 4.2·4.9·5.4·6.0·7.1 이 같은 꼴이다. 까닭이 따르지 않는 줄은 목록이 아니다.
+    #[test]
+    fn an_explained_list_is_read_too() {
+        let d = Dir::new("explained");
+        let out = "src/bad.ts(1,14): error TS2322: Type 'x' is not assignable to './b.ts\n  Types of property 'a' are incompatible.\n../shared/b.ts\r\n  Imported via \"../shared/b\" from file 'src/a.ts'\nsrc/가 a.ts\n  Matched by include pattern 'src' in 'tsconfig.json'\n  File is ECMAScript module\nsrc/c.ts\nsrc/d.ts";
+        let cwd = join(&[&d.0, "app"]);
+        let want = ["shared/b.ts", "app/src/가 a.ts"];
+        let want = want.map(|p| join(&[&d.0, p]).replace('\\', "/"));
+        assert_eq!(listed(out, &cwd), want);
     }
 
     /// 목록의 글자가 달라도 같은 파일이면 본 것이다 — 아니면 멀쩡한 프로젝트에 경고가 간다.
     #[test]
     fn the_same_file_is_found_however_it_is_written() {
+        let holds = |list: &[&str], f: &str| Listed::new(&list.join("\n"), "/").holds(f);
         let d = Dir::new("holds");
         let (a, other) = (d.put("src/App.ts", ""), d.put("lib/App.ts", ""));
         let slash = a.replace('\\', "/");
@@ -208,10 +263,20 @@ mod tests {
         assert_eq!(holds(&[&split], &ga), std::path::Path::new(&split).exists());
         #[cfg(unix)]
         {
+            use std::os::unix::fs::symlink;
             let link = join(&[&d.0, "link"]);
-            std::os::unix::fs::symlink(join(&[&d.0, "src"]), &link).expect("링크");
+            symlink(join(&[&d.0, "src"]), &link).expect("링크");
             assert!(holds(&[&format!("{link}/App.ts")], &a));
             assert!(holds(&[&a], &format!("{link}/App.ts")));
+            // 이름이 다른 링크로 본 것.
+            let named = join(&[&d.0, "src/l.ts"]);
+            symlink(&other, &named).expect("링크");
+            assert!(holds(&[&named], &other) && !holds(&[&named], &a));
+            // 목록은 한 번만 푼다 — 파일마다 다시 풀면 큰 프로젝트에서 몇 초가 걸린다.
+            let list = Listed::new(&named, "/");
+            assert!(!list.holds(&a));
+            std::fs::remove_file(&named).expect("지우기");
+            assert!(list.holds(&other));
         }
     }
 }

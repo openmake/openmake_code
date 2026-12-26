@@ -527,6 +527,7 @@ fn a_file_tsc_did_not_see_is_not_clean() {
     const VITE: &str = r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#;
     const TESTS: &str = r#"{"include":["src"],"exclude":["**/*.test.ts"]}"#;
     const ALLOW: &str = r#"{"compilerOptions":{"allowJs":true}}"#;
+    const EXPLAIN: &str = r#"{"compilerOptions":{"explainFiles":true},"include":["src"]}"#;
     let found = |f: &str| format!("echo '{f}(1,1): error TS2322: x'");
     // (tsconfig, 진단, 적은 뒤, 본 파일, 물은 파일) → (목록을 달라고 했나, serverKind, 진단 수, 못 본 것)
     type Case<'a> = (
@@ -538,10 +539,14 @@ fn a_file_tsc_did_not_see_is_not_clean() {
     );
     let (in_a, in_test) = (found("src/a.ts"), found("src/a.test.ts"));
     let died = format!("{in_a}\nexit 134");
+    let stuck = format!("{in_a}\nexec /usr/bin/yes ' x'");
+    let (in_b, explained) = (found("src/b.js"), "echo src/a.ts\necho '  Matched by'");
+    // 목록이 1 MiB 를 넘고, 물은 것은 그 뒤에 온다.
+    let long = "/usr/bin/yes /x/y.ts | /usr/bin/head -n 200000\necho \"$PWD/src/a.test.ts\"";
     let a: &[&str] = &["src/a.ts"];
     let pair: &[&str] = &["src/a.ts", "src/a.test.ts"];
     let with_js: &[&str] = &["src/a.ts", "src/b.js"];
-    let cases: [Case; 14] = [
+    let cases: [Case; 18] = [
         // 정상 — 말이 없어야 한다.
         (["{}", "", ""], "", a, (false, "tsc", 0), &[]),
         (
@@ -610,6 +615,17 @@ fn a_file_tsc_did_not_see_is_not_clean() {
             (false, "tsc", 0),
             &[("src/b.js", JS)],
         ),
+        // 넣지 않는 `.js` 도 진단이 나왔으면 본 것이다.
+        (["{}", &in_b, ""], "", with_js, (false, "tsc", 1), &[]),
+        // 목록 대신 까닭을 찍는 설정.
+        (
+            [EXPLAIN, explained, ""],
+            "",
+            pair,
+            (true, "tsc", 0),
+            &[("src/a.test.ts", OUT)],
+        ),
+        ([TESTS, "", long], "src/a.ts", pair, (true, "tsc", 0), &[]),
         // 다른 파일의 오류가 있으면 그것을 보내고, 이 기기에는 못 본 것도 남긴다.
         (
             [TESTS, &in_a, "exit 2"],
@@ -647,6 +663,16 @@ fn a_file_tsc_did_not_see_is_not_clean() {
                 ("src/a.test.ts", CUT),
             ],
         ),
+        (
+            [TESTS, &stuck, ""],
+            "",
+            pair,
+            (true, "tsc", 1),
+            &[
+                ("tsconfig.json", "출력이 너무 많아 끊음, 나온 것은 일부"),
+                ("src/a.test.ts", CUT),
+            ],
+        ),
     ];
     let tmp = TmpDir::new();
     let root = tmp.join("root");
@@ -670,8 +696,8 @@ fn a_file_tsc_did_not_see_is_not_clean() {
             (kind, count),
             "{config} {files:?}"
         );
-        let died = said.ends_with("exit 134");
-        assert_eq!(got.truncated, died, "{config} {files:?}");
+        let part = [&died, &stuck].contains(&&said.to_owned());
+        assert_eq!(got.truncated, part, "{config} {files:?}");
         let at: Vec<_> = got
             .unchecked
             .iter()

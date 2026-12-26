@@ -23,7 +23,7 @@ use crate::sandbox_profile::{ReadScope, reachable};
 use crate::timed_fs::FsGate;
 use crate::tool_env::{ToolEnv, exists};
 use crate::tool_gate::ToolCommand;
-use crate::tsc_files::{self, Seen};
+use crate::tsc_files::{self, Listed, Seen};
 
 const LABEL: &str = "lsp_diagnostics";
 const TS_EXT: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
@@ -203,43 +203,102 @@ fn plan(base: &str, abs_paths: &[String], platform: Platform) -> Plan {
     }
 }
 
-/// 글 속의 절대경로를 연결 폴더 기준으로 바꾼다(위의 폴더는 `../`) — 서버로 가는 글에 이 기기의 폴더 이름을 싣지 않는다. Windows 의 경로는 `\`·`/`
-/// 로도, 파이썬이 따옴표 안에 쓰는 `\\` 로도 온다.
+/// tsc 의 글에서 이 말 바로 뒤의 작은따옴표 안은 파일이나 폴더의 자리다(tsc 의 메시지 표에서 추렸다). 다른 자리의 것은 소스에 적힌 글일 수 있다 —
+/// `Property '/home/x' …`, `Cannot find module '/app/x' …`.
+const PATH_AFTER: [&str; 6] = [
+    "file",
+    "file name",
+    "'rootDir'",
+    "project",
+    "was resolved to",
+    "untyped module at",
+];
+
+/// 여는 작은따옴표의 앞(`before`)과 뒤(`after`)를 보면 그 안이 경로인가.
+fn quotes_path(before: &str, after: &str) -> bool {
+    // 선언이 없는 모듈(TS7016)은 앞말 없이 문장이 그 파일로 시작한다.
+    if before.ends_with("'. ") && after.contains("' implicitly has an 'any' type") {
+        return true;
+    }
+    // 파이썬의 OSError 는 까닭 뒤에 경로를 적는다.
+    let os_error = ["[Errno ", "[WinError "].iter().any(|e| before.contains(e));
+    if os_error && (before.ends_with(": ") || before.ends_with(" -> ")) {
+        return true;
+    }
+    let Some(before) = before.strip_suffix(' ') else {
+        return false;
+    };
+    PATH_AFTER.iter().any(|w| {
+        let at = before.len().checked_sub(w.len());
+        at.and_then(|at| before.split_at_checked(at))
+            .is_some_and(|(rest, end)| {
+                end.eq_ignore_ascii_case(w) && !rest.ends_with(char::is_alphanumeric)
+            })
+    })
+}
+
+/// 글 속의 절대경로를 연결 폴더 기준으로 바꾼다(위의 폴더는 `../`) — 서버로 가는 글에 이 기기의 폴더 이름을 싣지 않는다. 틀린 값을 보이느니 절대경로를
+/// 남긴다: 경로가 오는 자리([`quotes_path`], 타입의 `import("…")`)만 보고, 글자 타입(`"/home"`)은 그대로 둔다. 맨 위 폴더 하나(`/app`, `/home`)는
+/// 웹 주소로도 흔해 바꾸지 않는다. Windows 의 경로는 `\`·`/` 로도, 파이썬이 따옴표 안에 쓰는 `\\` 로도 온다.
 fn inside(msg: &str, base: &str, windows: bool) -> String {
     let seps: &[char] = if windows { &['\\', '/'] } else { &['/'] };
-    let word = |c: char| c.is_alphanumeric() || "_-.".contains(c);
-    let ends = |c: char| c.is_whitespace() || "'\"`)>,;:".contains(c);
     let (mut dirs, mut dir, mut up) = (Vec::new(), base.trim_end_matches(seps), String::new());
-    while let Some(at) = dir.rfind(seps) {
-        if dir.trim_matches(seps).is_empty() {
-            break;
-        }
+    while dir.split(seps).filter(|p| !p.is_empty()).count() > 1 {
         dirs.push((dir, up.clone()));
         up.push_str("../");
-        dir = &dir[..at];
+        dir = &dir[..dir.rfind(seps).unwrap_or(0)];
     }
-    let (mut out, mut rest) = (String::new(), msg);
-    while let Some(c) = rest.chars().next() {
-        let found = dirs.iter().find_map(|(dir, up)| {
-            let after = after_dir(rest, dir, windows)?;
-            (!after.starts_with(word)).then_some((after, up))
-        });
-        match found.filter(|_| !out.ends_with(word)) {
-            Some((after, up)) => {
-                rest = after.trim_start_matches(seps);
-                let here = rest.is_empty() || rest.starts_with(ends);
-                out.push_str(if !here {
-                    up
-                } else if up.is_empty() {
+    // 따옴표 `quote` 안의 글 `text` 가 그 폴더들에 들면, 바꾼 앞부분과 남은 글.
+    let relative = |text: &'_ str, quote: char| {
+        let closed = |t: &str| {
+            let after = t.strip_prefix(quote);
+            after.is_some_and(|t| !t.starts_with(char::is_alphanumeric))
+        };
+        dirs.iter().find_map(|(dir, up)| {
+            let after = after_dir(text, dir, windows)?;
+            let below = after.trim_start_matches(seps);
+            if closed(below) {
+                let here = if up.is_empty() {
                     "."
                 } else {
                     up.trim_end_matches('/')
-                });
+                };
+                return Some((here.to_owned(), text.len() - below.len()));
             }
-            None => {
-                out.push(c);
-                rest = &rest[c.len_utf8()..];
+            // 이름의 앞부분만 같은 옆 폴더(`app2`, `app 2`)가 아니다.
+            after
+                .starts_with(seps)
+                .then(|| (up.clone(), text.len() - below.len()))
+        })
+    };
+    let (mut out, mut at, mut literal) = (String::new(), 0, None);
+    while let Some(c) = msg[at..].chars().next() {
+        let before = &msg[..at];
+        out.push(c);
+        at += c.len_utf8();
+        if literal.is_some() {
+            if c == '\\' {
+                // 벗긴 글자는 따옴표여도 끝이 아니다.
+                if let Some(next) = msg[at..].chars().next() {
+                    out.push(next);
+                    at += next.len_utf8();
+                }
+            } else if literal == Some(c) {
+                literal = None;
             }
+            continue;
+        }
+        let path = match c {
+            '\'' => quotes_path(before, &msg[at..]),
+            '"' => before.ends_with("import("),
+            _ => false,
+        };
+        if let Some((to, n)) = relative(&msg[at..], c).filter(|_| path) {
+            out.push_str(&to);
+            at += n;
+        }
+        if c == '"' || c == '`' {
+            literal = Some(c);
         }
     }
     out
@@ -414,16 +473,15 @@ fn unseen(
     base: &str,
     files: &[(String, Seen)],
     found: &[Diagnostic],
-    out: &str,
+    list: &Listed,
 ) -> Vec<(String, Seen)> {
-    let list = tsc_files::listed(out);
     let saw = |(f, seen): &(String, Seen)| {
         let path = node_path::relative_slash(base, f);
         let told = || found.iter().any(|d| d.path == path);
         match seen {
             Seen::Yes => true,
             Seen::No => told(),
-            Seen::Ask => told() || tsc_files::holds(&list, f),
+            Seen::Ask => told() || list.holds(f),
         }
     };
     files.iter().filter(|f| !saw(f)).cloned().collect()
@@ -649,7 +707,8 @@ pub(crate) async fn run_jobs(
         }
         // 목록은 진단을 다 낸 뒤에 나온다 — 목록을 적다가 끊겼으면 진단은 빠진 것이 없다.
         let part = cut_short(end).is_some();
-        if ask && matches!(end, End::Cut(_)) && !tsc_files::listed(&out).is_empty() {
+        let list = Listed::new(&out, cwd);
+        if ask && matches!(end, End::Cut(_)) && !list.is_empty() {
             end = End::Code(0);
         }
         let found = parse_tsc(&out, base, cwd);
@@ -667,9 +726,9 @@ pub(crate) async fn run_jobs(
             missed("tsc", config, format!("{why}, 나온 것은 일부"), true);
         }
         let (files, said) = (project.files.clone(), found.clone());
-        let (b, text) = (base.to_owned(), out);
+        let b = base.to_owned();
         let unseen = gate
-            .run(LABEL, move || Ok(unseen(&b, &files, &said, &text)))
+            .run(LABEL, move || Ok(unseen(&b, &files, &said, &list)))
             .await?;
         for (f, seen) in &unseen {
             let why = match seen {
@@ -728,7 +787,8 @@ pub(crate) async fn run_jobs(
 
 #[cfg(test)]
 mod tests {
-    use super::{TSC_RE, first_line_number, inside, parse_tsc};
+    use super::{DIAG_MSG_MAX, TSC_RE, first_line_number, inside, message, parse_tsc};
+    use crate::node_path::SEP;
 
     /// TS `TSC_LINE.exec(줄)` — Node 24.22.2 실측 캡처(경로·줄·열·심각도·코드·메시지).
     #[test]
@@ -770,7 +830,7 @@ mod tests {
         assert_eq!((d[0].line, d[0].col), (2, 3));
     }
 
-    /// 글 속의 절대경로는 연결 폴더 기준이 된다. TS6305 와 파이썬의 글은 실측 캡처다(폴더 이름만 바꿈).
+    /// 경로가 오는 자리의 절대경로는 연결 폴더 기준이 된다. 글은 tsc 와 파이썬의 실측 캡처다(폴더 이름만 바꿈).
     #[test]
     fn paths_in_messages_are_relative() {
         let posix = [
@@ -783,49 +843,138 @@ mod tests {
                 "FileNotFoundError: [Errno 2] No such file or directory: '없음.py'",
             ),
             (
-                "at '/w/me/app' and /w/me/app/, /w/me/app",
-                "at '.' and ., .",
-            ),
-            ("'/w/me/app/[id]/(g)/+page.ts'", "'[id]/(g)/+page.ts'"),
-            // 이름의 앞부분만 같은 옆 폴더, 위의 폴더.
-            (
-                "/w/me/app2/a.ts /w/me/app-x/b.ts",
-                "../app2/a.ts ../app-x/b.ts",
+                "PermissionError: [Errno 13] Permission denied: '/w/me/app/a' -> '/w/me/b'",
+                "PermissionError: [Errno 13] Permission denied: 'a' -> '../b'",
             ),
             (
-                "'/w/me/.cache/x' '/w/me' /w/z",
-                "'../.cache/x' '..' ../../z",
-            ),
-            // 상대경로의 가운데와 다른 곳의 경로는 그대로다.
-            (
-                "src/w/me/app/a.ts /opt/w/me/app/a.ts",
-                "src/w/me/app/a.ts /opt/w/me/app/a.ts",
+                "File '/w/me/lib/x.ts' is not under 'rootDir' '/w/me/app'. 'rootDir' is expected to contain all source files.",
+                "File '../lib/x.ts' is not under 'rootDir' '.'. 'rootDir' is expected to contain all source files.",
             ),
             (
-                "Type 'string' is not assignable to type 'number'.",
-                "Type 'string' is not assignable to type 'number'.",
+                "File name '/w/me/app/A.ts' differs from already included file name '/w/me/app/a.ts' only in casing.",
+                "File name 'A.ts' differs from already included file name 'a.ts' only in casing.",
+            ),
+            (
+                "Module './b' was resolved to '/w/me/app/src/b.tsx', but '--jsx' is not set.",
+                "Module './b' was resolved to 'src/b.tsx', but '--jsx' is not set.",
+            ),
+            (
+                "File '/w/me/lib/x.ts' is not listed within the file list of project '/w/me/app/tsconfig.json'.",
+                "File '../lib/x.ts' is not listed within the file list of project 'tsconfig.json'.",
+            ),
+            (
+                "Module 'x' resolves to an untyped module at '/w/me/app/node_modules/x/i.js', which cannot be augmented.",
+                "Module 'x' resolves to an untyped module at 'node_modules/x/i.js', which cannot be augmented.",
+            ),
+            (
+                "Could not find a declaration file for module 'x'. '/w/me/app/node_modules/x/i.js' implicitly has an 'any' type.",
+                "Could not find a declaration file for module 'x'. 'node_modules/x/i.js' implicitly has an 'any' type.",
+            ),
+            (
+                r#"Type 'typeof import("/w/me/app/src/b")' is not assignable to type '(a: typeof import("/w/me/c")) => "/w/me/app/x"'."#,
+                r#"Type 'typeof import("src/b")' is not assignable to type '(a: typeof import("../c")) => "/w/me/app/x"'."#,
+            ),
+            (
+                "File '/w/me/app/[id]/(g)/+page.ts' is not a module.",
+                "File '[id]/(g)/+page.ts' is not a module.",
+            ),
+            ("File '/w/me/app/' or file '/w/me'", "File '.' or file '..'"),
+            // 이름의 앞부분만 같은 옆 폴더.
+            (
+                "file '/w/me/app2/a.ts' file '/w/me/app-x/a.ts' file '/w/me/app 2/a.ts'",
+                "file '../app2/a.ts' file '../app-x/a.ts' file '../app 2/a.ts'",
+            ),
+            (
+                "file '/w/me/app@2/a.ts' file '/w/me/app's/a.ts' file '/w/me/app, b/a.ts'",
+                "file '../app@2/a.ts' file '../app's/a.ts' file '../app, b/a.ts'",
+            ),
+            // 맨 위 폴더만 같은 것과 다른 곳의 것은 그대로다.
+            (
+                "file '/w/other/a.ts' file '/opt/w/me/app/a.ts' file 'src/w/me/app/a.ts'",
+                "file '/w/other/a.ts' file '/opt/w/me/app/a.ts' file 'src/w/me/app/a.ts'",
             ),
         ];
         for (msg, want) in posix {
             assert_eq!(inside(msg, "/w/me/app", false), want);
         }
         let windows = [
-            ("'C:/Users/me/app/lib/x.ts'", "'lib/x.ts'"),
-            (r"'c:\users\Me\app\lib\x.ts'", r"'lib\x.ts'"),
+            ("file 'C:/Users/me/app/lib/x.ts'", "file 'lib/x.ts'"),
+            (r"file 'c:\users\Me\app\lib\x.ts'", r"file 'lib\x.ts'"),
             (
-                r"directory: 'C:\\Users\\me\\app\\b.py'",
-                "directory: 'b.py'",
+                r"[Errno 2] No such file or directory: 'C:\\Users\\me\\app\\b.py'",
+                "[Errno 2] No such file or directory: 'b.py'",
             ),
-            (r"C:\Users\me\app2\a.ts", r"../app2\a.ts"),
-            (r"'C:\Users\me\app\'", "'.'"),
-            (r"D:\Users\me\app\a.ts", r"D:\Users\me\app\a.ts"),
+            (r"file 'C:\Users\me\app2\a.ts'", r"file '../app2\a.ts'"),
+            (r"file 'C:\Users\me\app 2\a.ts'", r"file '../app 2\a.ts'"),
+            (r"file 'C:\Users\me\app\'", "file '.'"),
+            (
+                r#"typeof import("C:/Users/me/app/b") | "C:\\Users\\me\\app""#,
+                r#"typeof import("b") | "C:\\Users\\me\\app""#,
+            ),
+            (
+                r"file 'D:\Users\me\app\a.ts'",
+                r"file 'D:\Users\me\app\a.ts'",
+            ),
         ];
         for (msg, want) in windows {
             assert_eq!(inside(msg, r"C:\Users\me\app", true), want);
         }
-        assert_eq!(inside(r"\\srv\s\app\a.ts", r"\\srv\s\app", true), "a.ts");
-        assert_eq!(inside("/a.ts /", "/", false), "/a.ts /");
-        assert_eq!(inside(r"C:\a.ts", r"C:\", true), r"C:\a.ts");
+        let share = r"file '\\srv\s\app\a.ts'";
+        assert_eq!(inside(share, r"\\srv\s\app", true), "file 'a.ts'");
+        assert_eq!(
+            inside(r"file 'C:\app\a.ts'", r"C:\app", true),
+            "file 'a.ts'"
+        );
+        for (msg, base, windows) in [
+            ("file '/a.ts' file '/'", "/", false),
+            (r"file 'C:\a.ts'", r"C:\", true),
+        ] {
+            assert_eq!(inside(msg, base, windows), msg);
+        }
+    }
+
+    /// 소스에 적힌 글은 폴더 이름과 같아도 그대로다 — 웹 주소를 `../..` 로 보이면 틀린 말이 된다. 글은 tsc 6.0 의 실측 캡처다.
+    #[test]
+    fn text_from_the_source_is_not_a_path() {
+        let said = [
+            r#"Type '"/home"' is not assignable to type '"/login" | "/home/settings"'."#,
+            r#"Type '"/home/me/app/a"' is not assignable to type '"/home/me/app/b"'. Did you mean '"/home/me/app/c"'?"#,
+            r#"Property '"/home/me/app/users"' is missing in type '{}' but required in type 'M'."#,
+            "Property '/home/me/app/none' does not exist on type 'M'. Did you mean '/home/me/app/users'?",
+            "Cannot find module '/home/me/app/logo.svg' or its corresponding type declarations.",
+            r#"Type '"POST /home/me/app/x"' is not assignable to type '"GET /home/me/app/x"'."#,
+            "Type 'string' is not assignable to type '`/home/me/app/${number}`'.",
+            // 글자 타입 안에 경로의 자리처럼 보이는 글이 있어도.
+            r#"Type '"no file '/home/me/app/x'"' is not assignable to type '"a\" file '/home/me/app/y'"'."#,
+            r#"Type '`import("/home/me/app/x")`' is not assignable to type 'number'."#,
+            // 말의 끝만 같은 것, 따옴표가 없는 것, 주소.
+            "profile '/home/me/app/x' at /home/me/app/x or file:///home/me/app/x",
+        ];
+        for msg in said {
+            assert_eq!(inside(msg, "/home/me/app", false), msg);
+        }
+        // 맨 위 폴더는 경로의 자리에서도 바꾸지 않는다.
+        for (msg, base) in [
+            (
+                r#"Type '"/app/users"' is not assignable to type 'R'."#,
+                "/app",
+            ),
+            ("File '/app/users' is not a module.", "/app"),
+            ("File '/private/settings' is not a module.", "/private/x"),
+        ] {
+            assert_eq!(inside(msg, base, false), msg);
+        }
+    }
+
+    /// 바꾼 뒤에 자른다 — 먼저 자르면 긴 폴더 이름이 자리를 다 쓴다.
+    #[test]
+    fn a_message_is_cut_after_its_paths_are_shortened() {
+        let base = if SEP == '\\' { r"C:\w\me" } else { "/w/me" };
+        let base = format!("{base}{SEP}{}", "d".repeat(DIAG_MSG_MAX));
+        let text = format!("File '{base}{SEP}a.ts' is not a module.");
+        assert_eq!(message(&text, &base), "File 'a.ts' is not a module.");
+        let long = "x".repeat(DIAG_MSG_MAX + 5);
+        assert_eq!(message(&long, &base).len(), DIAG_MSG_MAX);
     }
 
     #[test]
