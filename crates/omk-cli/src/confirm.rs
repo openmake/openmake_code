@@ -128,7 +128,7 @@ pub(crate) fn offers_all(req: &ConfirmRequest, bulk: Option<&str>) -> bool {
 
 pub(crate) async fn ask(
     tty: &Tty,
-    req: ConfirmRequest,
+    mut req: ConfirmRequest,
     bulk: Option<&str>,
     subagent: Option<&str>,
     note: Option<String>,
@@ -136,9 +136,19 @@ pub(crate) async fn ask(
     if !tty::interactive() {
         return ConfirmAnswer::No;
     }
-    let mut dialog = tty.dialog().await;
-    let answer = ask_on(&mut dialog, &req, bulk, subagent, note.as_deref()).await;
-    hold(dialog, req.settled);
+    // 코어는 이 물음을 따로 띄운 태스크로 돌린다 — 질문을 끊어도 남아 입력의 차례를 쥐므로, 기다리던 쪽이 사라지면 스스로 거둔다.
+    let mut settled = std::mem::replace(&mut req.settled, oneshot::channel().1);
+    let asked = async {
+        let mut dialog = tty.dialog().await;
+        let answer = ask_on(&mut dialog, &req, bulk, subagent, note.as_deref()).await;
+        (dialog, answer)
+    };
+    let (dialog, answer) = tokio::select! {
+        biased;
+        _ = &mut settled => return ConfirmAnswer::No,
+        done = asked => done,
+    };
+    hold(dialog, settled);
     answer
 }
 
