@@ -178,7 +178,7 @@ mod tests {
         assert!(leftovers(&dir).is_empty() && mine.exists());
 
         // 주인이 죽었다.
-        std::fs::copy(&mine, dir.join("servers-1.json")).unwrap();
+        private_file::write_new(&dir.join("servers-1.json"), &body, true).unwrap();
         std::fs::write(dir.join("servers-x.json"), "[]").unwrap();
         let told = leftovers(&dir);
         assert_eq!(told.len(), 1, "{told:?}");

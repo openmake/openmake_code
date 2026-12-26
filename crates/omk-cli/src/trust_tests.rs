@@ -186,6 +186,8 @@ fn tree_digest_stops_at_its_limits() {
     assert!(tree_digest(&t.0).is_ok());
     std::fs::write(t.0.join("more"), "1").unwrap();
     assert!(tree_digest(&t.0).unwrap_err().contains("너무 큽니다"));
+    // 연 채 지우면 이름이 남는 OS 가 있다.
+    drop(big);
     std::fs::remove_file(t.0.join("big")).unwrap();
     for i in 0..TREE_FILES_MAX {
         File::create(t.0.join(format!("f{i}"))).unwrap();
