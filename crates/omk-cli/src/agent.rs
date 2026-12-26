@@ -27,13 +27,14 @@ use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
 use crate::config::{self, Config};
 use crate::context::{self, Context, Stop, fail};
-use crate::front::Front;
+use crate::front::{self, Front};
 use crate::guidance::Advisor;
-use crate::link::{self, Link};
+use crate::link::{self, Link, NoLink};
 use crate::providers;
 use crate::run::interrupted;
 use crate::screen::{Progress, Screen};
-use crate::sessions::{Store, unix_now};
+use crate::sessions::{Store, linked, unix_now};
+use crate::setup;
 use crate::tty::{self, Tty};
 use crate::upload::{Rest, Uploader};
 use crate::{api, confirm, evidence, out, repl, text, tui, update_notice};
@@ -176,12 +177,53 @@ pub(crate) struct Desk<'a> {
     settings: Settings,
     pub(crate) mcp: Arc<McpServers>,
     pub(crate) store: Store,
+    /// 이을 세션이 마지막으로 붙은 곳 — 지금과 다르면 옮겨도 되는지 이미 물었다.
+    last_link: Option<(String, String)>,
     /// 설정이 켰을 때만.
     evidence: Option<Evidence>,
     /// 증거를 올리도록 설정했을 때만.
     upload: Option<Arc<Uploader>>,
     /// 서버의 지침을 받도록 설정했을 때만.
     advisor: Option<Arc<Advisor>>,
+}
+
+/// 세션이 마지막으로 붙은 곳(`last`)과 지금(`now`)이 다르면 알리고 묻는다 — 지금까지의 대화가 그리로 나간다.
+async fn agree_to_move(
+    tty: &Arc<Tty>,
+    chosen: bool,
+    last: Option<(String, String)>,
+    now: &(String, String),
+) -> Result<(), Stop> {
+    // 주소를 모르는 OpenMake 의 세션은 지금도 OpenMake 이면 같은 곳으로 본다.
+    let same = |l: &(String, String)| l == now || (l.1.is_empty() && l.0 == now.0);
+    let Some((from, old)) = last.filter(|l| !same(l)) else {
+        return Ok(());
+    };
+    let was = if from.is_empty() {
+        "이 세션은 마지막에 어느 서버와 나눈 대화인지 알 수 없습니다(기록이 깨졌습니다).".to_owned()
+    } else if old.is_empty() {
+        "이 세션은 OpenMake 서버와 나눈 대화입니다(다른 서버와 나눴다는 기록이 없습니다)."
+            .to_owned()
+    } else {
+        format!("이 세션은 {} 로 나눈 대화입니다.", visible::line(&old))
+    };
+    let notice = format!(
+        "{was} 이어 가면 지금까지의 대화(읽은 파일 내용 포함)가 {} 로 나갑니다.",
+        visible::line(&now.1)
+    );
+    if tty::interactive() {
+        return match front::early(tty, &notice, "계속").await {
+            true => Ok(()),
+            false => Err("그만두었습니다".to_owned().into()),
+        };
+    }
+    out::err(&notice);
+    if chosen {
+        return Ok(());
+    }
+    Err("다른 곳으로 이으려면 --provider 를 주세요"
+        .to_owned()
+        .into())
 }
 
 /// 이어지는 대화 하나 — "모두 허용"은 `tools` 에 있어 세션과 함께 끝나고, 재개한 세션도 물려받지 않는다.
@@ -253,6 +295,20 @@ impl<'a> Desk<'a> {
                 Link::Direct(p) => p.model.as_deref(),
                 Link::OpenMake(_) => None,
             });
+        // 다른 서버로 이을 세션이면 그 서버에 아무것도 보내기 전에 묻는다.
+        let store = Store::new(&ctx.dir, &folder)?;
+        let last_link = match &args.start {
+            Start::New => None,
+            Start::Id(id) => store.last_link(id),
+            Start::Last => store.last()?.and_then(|id| store.last_link(&id)),
+        };
+        agree_to_move(
+            tty,
+            args.provider.is_some(),
+            last_link.clone(),
+            &link.dest(),
+        )
+        .await?;
         let models = match client.models().await {
             Ok(models) => models,
             // 붙지도 못했으면 대화도 같은 까닭으로 오래 기다린다.
@@ -297,7 +353,8 @@ impl<'a> Desk<'a> {
             }
         };
         Ok(Desk {
-            store: Store::new(&ctx.dir, &folder)?,
+            store,
+            last_link,
             link,
             told_remote: AtomicBool::new(false),
             ctx,
@@ -492,6 +549,30 @@ impl<'a> Desk<'a> {
         }
     }
 
+    /// `/provider`의 글 — 키 값은 없다.
+    pub(crate) fn provider_lines(&self) -> String {
+        let mut lines = vec![match self.link.told() {
+            Some(told) => told,
+            None => format!("OpenMake 연결 — {}", visible::line(&self.link.dest().1)),
+        }];
+        match providers::load(&self.ctx.dir) {
+            Ok(Some(all)) => {
+                for p in &all.all {
+                    lines.push(format!(
+                        "{} — {} ({})",
+                        visible::line(&p.name),
+                        visible::line(&p.base_url),
+                        visible::line(&p.key_shown())
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(why) => lines.push(format!("providers.json 을 읽지 못했습니다 — {why}")),
+        }
+        lines.push("바꾸려면 끝내고 --provider <이름> 으로 다시 시작하세요.".to_owned());
+        lines.join("\n")
+    }
+
     /// 설정의 MCP 서버를 띄우고 알린다. 서버의 현재 폴더는 사용자 홈이다 — 받은 저장소에서 띄우면 그 안의 설정(`.npmrc` 등)이 서버의
     /// 명령을 바꿀 수 있다.
     async fn connect(&mut self) {
@@ -644,7 +725,8 @@ impl<'a> Desk<'a> {
                     .ok_or_else(|| "이 폴더에 이어 할 세션이 없습니다".to_owned())?,
             ),
         };
-        let (id, talk) = match id {
+        let resumed = id.is_some();
+        let (id, mut talk) = match id {
             Some(id) => {
                 let (loaded, journal) = self
                     .store
@@ -664,6 +746,7 @@ impl<'a> Desk<'a> {
             None if save => self.fresh()?,
             None => (None, Conversation::default()),
         };
+        self.check_link(&mut talk, resumed).await?;
         let mut opts = self.options();
         let model = self.args.model.as_deref();
         let model = model.or(self.settings.model.as_deref());
@@ -692,11 +775,24 @@ impl<'a> Desk<'a> {
         })
     }
 
+    /// 이어 여는 세션의 연결을 지금 연결로 바꾼다 — 묻는 일은 [`Desk::new`] 가 서버에 붙기 전에 끝냈다. 그사이에 달라졌으면 다시 묻는다.
+    async fn check_link(&self, talk: &mut Conversation, resumed: bool) -> Result<(), Stop> {
+        let last = resumed.then(|| linked(talk));
+        let now = self.link.dest();
+        if last != self.last_link {
+            agree_to_move(self.tty, self.args.provider.is_some(), last, &now).await?;
+        }
+        talk.set_link(&now.0, &now.1);
+        Ok(())
+    }
+
     /// 저장하는 빈 대화.
     pub(crate) fn fresh(&self) -> Result<(Option<String>, Conversation), String> {
         let (id, journal) = self.store.start()?;
         let mut talk = Conversation::default();
         talk.save_to(journal);
+        let (provider, dest) = self.link.dest();
+        talk.set_link(&provider, &dest);
         Ok((Some(id), talk))
     }
 
@@ -842,12 +938,26 @@ pub(crate) async fn agent(
         .and_then(Option::as_ref)
         .map(|p| p.secrets(&env))
         .unwrap_or_default();
+    secrets.extend(providers::spilled(&ctx.dir, loaded.is_err()));
     let login = config::load(&ctx.dir);
     if let Some(cfg) = &login {
         secrets.push(cfg.api_key.clone());
     }
-    let link =
-        link::choose(args.provider.as_deref(), loaded, login).map_err(|e| fail(&e.told()))?;
+    let link = match link::choose(args.provider.as_deref(), loaded, login) {
+        Ok(link) => link,
+        Err(NoLink::Nothing) if question.is_none() && tty::interactive() => {
+            match setup::open(ctx, tty, !args.no_tui, true).await? {
+                Some(p) => {
+                    if let Ok(Some(key)) = p.key(&env) {
+                        secrets.push(key);
+                    }
+                    Link::Direct(p)
+                }
+                None => return Ok(0),
+            }
+        }
+        Err(e) => return Err(fail(&e.told())),
+    };
     // 전체 화면은 준비가 끝난 뒤에 띄운다 — 준비하다 실패한 까닭은 보통 화면에 남아야 한다. 그때까지 알린 것은 모아서 화면에도 보인다.
     let full = (question.is_none() && !args.no_tui && tui::usable()).then(tui::channel);
     let front = match &full {

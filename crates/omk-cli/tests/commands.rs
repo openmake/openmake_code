@@ -108,7 +108,7 @@ fn a_mistyped_option_never_reaches_the_server() {
     let want = "\x1b[31m오류: 받지 않는 인자입니다: \"no-diff\". `openmake-code share --help` 참고.\x1b[0m\n";
     assert_eq!(r, failed("", want));
     let help = pc.run(&["help"]);
-    for line in ["agent [\"할 일\"]    (실험)", "--version "] {
+    for line in ["agent              터미널에서 말로 시킨다", "--version "] {
         let line = format!("\n  openmake-code {line}");
         assert!(help.out.contains(&line), "{line}");
     }

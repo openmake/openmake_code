@@ -10,6 +10,7 @@ use std::net::TcpListener;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+use omk_bridge_conn::sha256_hex;
 use serde_json::json;
 #[cfg(unix)]
 use support::Live;
@@ -717,4 +718,20 @@ fn the_full_screen_can_be_turned_off() {
         assert!(!r.out.contains("\x1b[?1049h"), "{:?}", r.out);
         server.join().unwrap();
     }
+}
+
+/// OpenMake 연결에서 모델에 보내는 첫 요청의 본문 — 직접 연결에만 켜는 도구가 이쪽으로 새면 글자가 달라진다.
+#[test]
+fn the_openmake_request_body_stays_the_same() {
+    let (url, server) = serve(vec![models(), says("답")]);
+    let pc = Pc::logged_in(&url);
+    let r = pc.run(&["agent", "고정한 질문", "--model", "first"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    let seen = server.join().unwrap();
+    let body = seen[1].split_once("\r\n\r\n").unwrap().1;
+    assert_eq!(
+        sha256_hex(body.replace(&pc.work_str(), "<폴더>").as_bytes()),
+        "699bd6585355d54737e25938ff5d2f1374467dbec4755e4cfbaae4160d58035c",
+        "{body}"
+    );
 }

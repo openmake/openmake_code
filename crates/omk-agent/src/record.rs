@@ -69,6 +69,10 @@ pub(crate) fn trim(before: usize) -> String {
     json!({"type": "trim", "before": before}).to_string()
 }
 
+pub(crate) fn link(provider: &str, dest: &str) -> String {
+    json!({"type": "link", "provider": provider, "dest": dest}).to_string()
+}
+
 pub(crate) fn summary(before: usize, text: &str) -> String {
     json!({"type": "summary", "before": before, "text": text}).to_string()
 }
@@ -170,6 +174,9 @@ fn calls(v: Value, notes: &mut Notes) -> Option<Vec<ToolCall>> {
         .collect()
 }
 
+/// 붙은 곳을 적은 줄의 표.
+const LINK: &[u8] = br#""type":"link""#;
+
 /// 기록 한 줄. 꼴이 다르면 `None`.
 fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
     let mut f = Fields::parse(line)?;
@@ -177,6 +184,11 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
     let done = match kind.as_str() {
         "trim" => c.restore_trim(f.number("before")?),
         "summary" => c.restore_summary(f.number("before")?, f.text("text")?),
+        "link" => {
+            let provider = f.text("provider")?;
+            let dest = f.text("dest")?;
+            !provider.is_empty() && !dest.is_empty() && c.restore_link(provider, dest)
+        }
         // 부모의 메시지 열에는 결과(`tool`)만 들어간다 — 꼴만 본다.
         "task" => {
             f.number("turn")?;
@@ -244,6 +256,10 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, String> {
     for (i, line) in lines.enumerate() {
         if !line.is_empty() && apply(line, &mut conversation, &mut notes).is_none() {
             notes.broken.push(i + 2);
+            // 그 앞에 적힌 곳은 마지막으로 붙은 곳이 아니다.
+            if line.windows(LINK.len()).any(|w| w == LINK) {
+                conversation.restore_link(String::new(), String::new());
+            }
         }
     }
     Ok(Loaded {

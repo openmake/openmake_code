@@ -6,7 +6,7 @@ use std::sync::Arc;
 use omk_agent::{Change, ChangeAnswer, McpAnswer, McpCall};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 
-use crate::tty::Tty;
+use crate::tty::{self, Terminal, Tty};
 use crate::tui::{self, Answer, Ask, Wire};
 use crate::{change_confirm, confirm, mcp_confirm};
 
@@ -71,5 +71,57 @@ impl Front {
             Answer::All => McpAnswer::Always,
             Answer::No => McpAnswer::No,
         }
+    }
+}
+
+/// 전체 화면이 뜨기 전의 물음(D22) — 어느 화면 방식이든 줄 단위로 묻는다.
+/// `what`은 보일 글(이미 visible::line을 지난 것), 끝에 `  <yes>할까요? [y/N]: `를 붙여 묻는다.
+/// 터미널이 아니면 묻지 않고 false. 입력이 끝났으면(EOF) false. `y`·`Y`·`yes`만 true.
+pub(crate) async fn early(tty: &Tty, what: &str, yes: &str) -> bool {
+    if !tty::interactive() {
+        return false;
+    }
+    let mut dialog = tty.dialog().await;
+    early_on(&mut dialog, what, yes).await
+}
+
+async fn early_on(term: &mut impl Terminal, what: &str, yes: &str) -> bool {
+    if !term.interactive() {
+        return false;
+    }
+    let Some(answer) = term.ask(&format!("{what}  {yes}할까요? [y/N]: ")).await else {
+        return false;
+    };
+    matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::early_on;
+    use crate::pending::testing::{FakeTerm, run};
+
+    #[test]
+    fn early_asks_once_and_only_yes_counts() {
+        for (inputs, want) in [
+            (&["y"][..], true),
+            (&["Y"][..], true),
+            (&["yes"][..], true),
+            (&[""][..], false),
+            (&["n"][..], false),
+            (&["ㅛ"][..], false),
+            (&[][..], false),
+        ] {
+            let mut term = FakeTerm::new(inputs);
+            assert_eq!(
+                run(early_on(&mut term, "명령을 실행합니다", "실행")),
+                want,
+                "{inputs:?}"
+            );
+            assert_eq!(term.asked, ["명령을 실행합니다  실행할까요? [y/N]: "]);
+        }
+        let mut term = FakeTerm::new(&["y"]);
+        term.tty = false;
+        assert!(!run(early_on(&mut term, "명령을 실행합니다", "실행")));
+        assert!(term.asked.is_empty(), "터미널이 아니면 묻지 않는다");
     }
 }

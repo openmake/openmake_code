@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use omk_bridge_conn::endpoints::normalize_server_address;
 use serde_json::{Map, Value, json};
@@ -13,8 +14,13 @@ use serde_json::{Map, Value, json};
 use crate::agent::CONTEXT_MIN;
 use crate::agent_config::Fields;
 use crate::private_file::{failed, look, private_dir, read_text, replace};
+use crate::upload::{self, Lock};
 
 pub(crate) const FILE: &str = "providers.json";
+/// 읽고 바꿔 쓰는 동안 쥐는 파일. `providers.json` 은 바꿔 넣을 때마다 다른 파일이 되어 그것을 잠글 수 없다.
+const LOCK_FILE: &str = "providers.lock";
+const LOCK_WAIT: Duration = Duration::from_secs(3);
+const MAX: u64 = 1 << 20;
 
 /// API 키를 어디서 얻는가.
 #[derive(Clone, PartialEq, Eq)]
@@ -76,7 +82,6 @@ impl Providers {
     }
 
     /// 같은 이름이면 바꾼다.
-    #[allow(dead_code)] // P11a
     pub(crate) fn put(&mut self, p: Provider) {
         match self.all.iter_mut().find(|old| old.name == p.name) {
             Some(old) => *old = p,
@@ -133,7 +138,7 @@ impl Provider {
     }
 }
 
-fn valid_name(n: &str) -> bool {
+pub(crate) fn valid_name(n: &str) -> bool {
     let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_';
     !n.is_empty() && n.len() <= 32 && n.bytes().all(ok)
 }
@@ -160,7 +165,7 @@ pub(crate) fn looks_like_key(n: &str) -> bool {
     (n.len() >= 20 && HEADS.iter().any(|h| n.starts_with(h))) || n.split('_').any(long_mixed)
 }
 
-fn valid_env_name(n: &str) -> bool {
+pub(crate) fn valid_env_name(n: &str) -> bool {
     let mut bytes = n.bytes();
     let first = bytes
         .next()
@@ -174,7 +179,7 @@ fn valid_env_name(n: &str) -> bool {
 }
 
 /// https, 또는 루프백 http. 그 밖의 http 는 받아 두고 붙을 때 `--insecure-http` 규칙이 가른다.
-fn valid_base_url(url: &str) -> bool {
+pub(crate) fn valid_base_url(url: &str) -> bool {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return false;
     }
@@ -340,28 +345,143 @@ fn serialize(providers: &Providers) -> String {
 
 /// 파일이 없으면 `Ok(None)`.
 pub(crate) fn load(base: &Path) -> Result<Option<Providers>, String> {
-    match read_text(base, FILE, 1 << 20, true)? {
+    match read_text(base, FILE, MAX, true)? {
         Some(text) => parse(&text).map(Some),
         None => Ok(None),
     }
 }
 
-/// 파일을 **다시 읽어**(없으면 빈 것) `change` 를 적용하고 바꿔 넣는다. 규칙에 어긋나거나
-/// 지금 파일을 읽지 못하면 쓰지 않는다 — 옛 파일이 그대로 남는다.
-#[allow(dead_code)] // P11a
-pub(crate) fn update(base: &Path, change: impl FnOnce(&mut Providers)) -> Result<(), String> {
-    let mut providers = load(base)?.unwrap_or_default();
-    change(&mut providers);
-    let text = serialize(&providers);
-    parse(&text)?;
+/// 저장한 결과.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// 읽지 못하는 파일이 있어 옮겼으면 옮긴 이름.
+    Saved(Option<String>),
+    /// 같은 이름이 이미 있고, 바꿔도 된다는 답(`agreed`)이 없었다 — 아무것도 쓰지 않았다.
+    Taken,
+}
+
+/// 제공자를 저장하고 기본으로 삼는다. 파일을 **다시 읽어** 그 위에 더하고, 읽어서 바꿔 넣을 때까지 다른 창을 기다리게 한다. 읽지 못하는
+/// 파일은 옆으로 옮기고 새로 만들지만, 권한만 문제면 그대로 두고 까닭을 돌려준다.
+pub(crate) fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<Kept, String> {
     private_dir(base)?;
-    replace(base, FILE, &text)
+    let _one = lock(base)?;
+    let mut moved = None;
+    let mut all = match load(base) {
+        Ok(all) => all.unwrap_or_default(),
+        Err(_) => {
+            if let Some(why) = only_permissions(base) {
+                return Err(why);
+            }
+            moved = Some(set_aside(base, now)?);
+            Providers::default()
+        }
+    };
+    if !agreed && all.get(&p.name).is_some() {
+        return Ok(Kept::Taken);
+    }
+    all.default = Some(p.name.clone());
+    all.put(p);
+    let text = serialize(&all);
+    parse(&text)?;
+    replace(base, FILE, &text)?;
+    Ok(Kept::Saved(moved))
+}
+
+/// 저장하는 동안 쥔다. 다른 창이 쥐고 있으면 잠깐 기다린다.
+fn lock(base: &Path) -> Result<Lock, String> {
+    let until = Instant::now() + LOCK_WAIT;
+    loop {
+        if let Some(l) = upload::lock(&base.join(LOCK_FILE))? {
+            return Ok(l);
+        }
+        if Instant::now() >= until {
+            return Err(
+                "다른 창이 providers.json 을 저장하고 있습니다. 잠시 뒤에 다시 하세요".to_owned(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 내용이 아니라 권한 때문에 읽지 않는 파일이면 고칠 방법. 멀쩡할 수 있으니 옮기지 않는다.
+#[cfg(unix)]
+pub(crate) fn only_permissions(base: &Path) -> Option<String> {
+    let path = base.join(FILE);
+    let m = look(&path).ok()??;
+    let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
+    (m.is_file() && (mode & 0o077 != 0 || mode & 0o400 == 0)).then(|| {
+        format!(
+            "providers.json 의 권한이 맞지 않아 읽지 않았습니다. `chmod 600 {}` 뒤에 다시 하세요",
+            path.display()
+        )
+    })
+}
+
+/// Windows 는 파일의 권한을 보지 않는다.
+#[cfg(not(unix))]
+pub(crate) fn only_permissions(_: &Path) -> Option<String> {
+    None
+}
+
+/// 옆으로 옮겨 둔 `providers.json.broken-*` 과, `broken` 이면 지금의 `providers.json` 에도 적힌 키 — 꼴이 깨져 있어 글에서 찾는다.
+pub(crate) fn spilled(base: &Path, broken: bool) -> Vec<String> {
+    let mut paths: Vec<_> = fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            name.to_string_lossy()
+                .starts_with(&format!("{FILE}.broken-"))
+        })
+        .map(|e| e.path())
+        .collect();
+    if broken {
+        paths.push(base.join(FILE));
+    }
+    let mut out = Vec::new();
+    for p in paths {
+        if let Ok(Some(m)) = look(&p)
+            && m.is_file()
+            && m.len() <= MAX
+            && let Ok(bytes) = fs::read(&p)
+        {
+            out.extend(keys_in(&String::from_utf8_lossy(&bytes)));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `api_key` 뒤에 적힌 값들. `api_key_env` 의 값은 이름이라, 이름일 수 없거나 키 같을 때만 넣는다.
+fn keys_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for rest in text.split("api_key").skip(1) {
+        let (named, rest) = match rest.strip_prefix("_env") {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let value = rest.trim_start_matches(|c: char| c.is_whitespace() || "\"':=".contains(c));
+        let quoted = rest[..rest.len() - value.len()].ends_with(['"', '\'']);
+        let end = value.find(|c: char| {
+            if quoted {
+                "\"'\r\n".contains(c)
+            } else {
+                c.is_whitespace() || "\"',}".contains(c)
+            }
+        });
+        let value = &value[..end.unwrap_or(value.len())];
+        if !value.is_empty() && (!named || looks_like_key(value) || !valid_env_name(value)) {
+            out.push(value.to_owned());
+        }
+    }
+    out
 }
 
 /// 읽지 못하는 파일을 `providers.json.broken-<unix 초>` 로 옮긴다 — 옮긴 이름.
 /// 링크·남의 것은 거절하고, 같은 이름이 이미 있으면 덮어쓰지 않는다.
-#[allow(dead_code)] // P11a
-pub(crate) fn set_aside(base: &Path, now: u64) -> Result<String, String> {
+fn set_aside(base: &Path, now: i64) -> Result<String, String> {
     let from = base.join(FILE);
     if look(&from)?.is_none() {
         return Err(format!("파일이 없습니다: {}", from.display()));

@@ -27,11 +27,12 @@ const HELP: &str = "명령:
   /clear        새 세션을 시작한다(\"모두 허용\"도 풀린다). 지금까지의 대화는 저장돼 있다
   /compact      대화의 앞부분을 요약해 컨텍스트를 비운다
   /sessions     이 폴더에 저장된 세션
+  /provider     지금 연결과 저장된 제공자
   /exit         끝낸다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
 /// 전체 화면의 자동완성에 보이는 명령과 짧은 설명 — `HELP` 와 같은 것이어야 한다(시험이 본다).
-pub(crate) const COMMANDS: [(&str, &str); 9] = [
+pub(crate) const COMMANDS: [(&str, &str); 10] = [
     ("/help", "명령 목록"),
     ("/model", "모델 목록을 보거나 바꾼다"),
     ("/plan", "계획 모드 — 읽기만 한다"),
@@ -40,6 +41,7 @@ pub(crate) const COMMANDS: [(&str, &str); 9] = [
     ("/clear", "새 세션을 시작한다"),
     ("/compact", "앞부분을 요약해 컨텍스트를 비운다"),
     ("/sessions", "이 폴더에 저장된 세션"),
+    ("/provider", "지금 연결과 저장된 제공자"),
     ("/exit", "끝낸다"),
 ];
 pub(crate) const STOPPED: &str = "멈췄습니다 — 이어서 말하면 지금까지의 대화에 잇습니다.";
@@ -56,6 +58,7 @@ pub(crate) enum Input<'a> {
     Clear,
     Compact,
     Sessions,
+    Provider,
     Exit,
     /// 명령처럼 생겼지만 없는 것.
     Unknown(&'a str),
@@ -83,6 +86,7 @@ pub(crate) fn parse(line: &str) -> Input<'_> {
         (Some("clear"), "") => Input::Clear,
         (Some("compact"), "") => Input::Compact,
         (Some("sessions"), "") => Input::Sessions,
+        (Some("provider"), _) => Input::Provider,
         (Some("exit"), "") => Input::Exit,
         _ => Input::Unknown(line),
     }
@@ -157,6 +161,7 @@ pub(crate) async fn handle(
             }
         }
         Input::Sessions => show_sessions(&desk.store, s.id.as_deref())?,
+        Input::Provider => out::say(&desk.provider_lines()),
         Input::Ask(q) => desk.ask(s, q, Began::at(unix_now()), screen).await?,
     }
     Ok(false)
@@ -257,6 +262,8 @@ mod tests {
             ("/clear", Input::Clear),
             ("/compact", Input::Compact),
             ("/sessions", Input::Sessions),
+            ("/provider", Input::Provider),
+            ("/provider local", Input::Provider),
             ("/exit", Input::Exit),
             ("/exit 지금", Input::Unknown("/exit 지금")),
             ("/quit", Input::Unknown("/quit")),

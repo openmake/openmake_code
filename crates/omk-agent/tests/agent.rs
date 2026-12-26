@@ -637,6 +637,77 @@ fn tool_call_pieces_of_three_shapes_agree() {
     });
 }
 
+/// 실제 서버의 조각(`fixtures/providers`) — 생각 글은 답에 섞이지 않고, 도구 호출과 사용량은 그대로 모인다.
+#[test]
+fn chunks_of_real_servers_are_read() {
+    use omk_agent::{ChatClient, Message, ToolCall};
+    use omk_api::{OpenAiClient, RequestLimits};
+    use std::time::Duration;
+
+    let called = |arguments: &str| {
+        vec![ToolCall {
+            id: "call_0".into(),
+            name: "read_file".into(),
+            arguments: arguments.into(),
+        }]
+    };
+    let cases = [
+        (
+            include_bytes!("fixtures/providers/llamacpp-text.sse").as_slice(),
+            "안녕하세요",
+            vec![],
+            "stop",
+        ),
+        (
+            include_bytes!("fixtures/providers/llamacpp-reasoning.sse"),
+            "안녕하세요",
+            vec![],
+            "stop",
+        ),
+        (
+            include_bytes!("fixtures/providers/llamacpp-tool.sse"),
+            "",
+            called(r#"{"path": "a.txt"}"#),
+            "tool_calls",
+        ),
+        (
+            include_bytes!("fixtures/providers/ollama-reasoning.sse"),
+            "안녕하세요",
+            vec![],
+            "stop",
+        ),
+        (
+            include_bytes!("fixtures/providers/ollama-tool.sse"),
+            "",
+            called(r#"{"path":"a.txt"}"#),
+            "tool_calls",
+        ),
+    ];
+    block(async {
+        for (body, text, calls, finish) in cases {
+            // 줄과 글자의 가운데에서 끊겨 온다.
+            let (url, _seen) =
+                serve(vec![reply("200 OK", "text/event-stream", body.to_vec(), 7)]).await;
+            let limits = RequestLimits {
+                timeout: Duration::from_secs(5),
+                body_max_bytes: 1 << 20,
+            };
+            let client = ChatClient::new(OpenAiClient::direct(&url, None, limits, false).unwrap());
+            let mut shown = String::new();
+            let mut sink = |t: &str| shown.push_str(t);
+            let messages = [Message::User("질문".into())];
+            let done = client
+                .complete("m", &messages, &[], true, &mut sink)
+                .await
+                .unwrap();
+            assert_eq!((shown.as_str(), done.text.as_str()), (text, text));
+            assert_eq!(done.tool_calls, calls);
+            assert_eq!(done.finish_reason.as_deref(), Some(finish));
+            assert!(done.used_tokens > 0);
+        }
+    });
+}
+
 /// 확인 창은 가리지 않는다(D21) — 사람이 볼 명령에는 값이 그대로 있고, 대화에 남은 글에서는 가려진다.
 #[test]
 fn the_confirmation_is_not_redacted_but_the_conversation_is() {

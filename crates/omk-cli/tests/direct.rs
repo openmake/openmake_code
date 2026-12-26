@@ -459,3 +459,226 @@ fn a_key_in_the_place_of_a_variable_name_is_not_shown() {
         assert!(!format!("{}{}", r.out, r.err).contains(key), "{}", r.err);
     }
 }
+
+/// 저장된 세션 — `link` 줄이 없는 옛 꼴.
+#[cfg(unix)]
+fn old_session(pc: &Pc) -> std::path::PathBuf {
+    const ID: &str = "11111111-2222-4333-8444-555555555555";
+    let device = pc.device();
+    let hash = device.rsplit('-').next().unwrap();
+    let file = pc
+        .home
+        .join(".openmake/sessions")
+        .join(hash)
+        .join(format!("{ID}.jsonl"));
+    let lines = [
+        serde_json::json!({"type": "session", "version": 1, "id": ID, "folder": pc.work_str(), "created": "2026-12-24T01:02:03Z"}),
+        serde_json::json!({"type": "user", "n": 0, "text": "앞 질문"}),
+        serde_json::json!({"type": "assistant", "n": 1, "text": "앞 답", "tool_calls": []}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    write_private(&file, &text);
+    file
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_goes_to_another_server_only_when_told_to() {
+    let moved = "이 세션은 ";
+    let both = |default: &str, a: &str, b: &str| {
+        let one = |url: &str| serde_json::json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768});
+        serde_json::json!({"default": default, "providers": {"a": one(a), "b": one(b)}}).to_string()
+    };
+    let (nobody, silent) = quiet();
+    let (first, server) = serve(vec![
+        listed(&[("m", "local")]),
+        says("하나"),
+        listed(&[("m", "local")]),
+        says("둘"),
+    ]);
+    let pc = Pc::new();
+    providers(&pc, &both("a", &first, &silent));
+    let file = old_session(&pc);
+    // 붙은 곳을 적지 않던 옛 세션과 그 기록이 깨진 세션은 말없이 직접 연결로 가지 않는다.
+    let old = std::fs::read_to_string(&file).unwrap();
+    for bad in [
+        "",
+        r#"{"type":"link","provider":"a"}"#,
+        r#"{"type":"link","provider":"a","dest":7}"#,
+        r#"{"type":"link","provider":"a","de"#,
+        r#"{"type":"link9","provider":"a","dest":"b"}"#,
+    ] {
+        let text = format!("{old}{bad}\n");
+        std::fs::write(&file, &text).unwrap();
+        let r = pc.run(&["agent", "--continue", "뒤 질문"]);
+        assert_eq!(r.code, Some(1), "{bad} {}", r.err);
+        assert!(
+            r.err.contains(moved) && r.err.contains(&first),
+            "{bad} {}",
+            r.err
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{bad}");
+    }
+    std::fs::write(&file, &old).unwrap();
+    // 골라 주면 잇고, 그 뒤로 같은 곳이면 조용하다.
+    for (more, want) in [(&["--provider", "a"][..], "하나\n"), (&[], "둘\n")] {
+        let r = pc.run(&[&["agent", "--continue", "뒤 질문"], more].concat());
+        assert_eq!((r.code, r.out.as_str()), (Some(0), want), "{}", r.err);
+        assert_eq!(r.err.contains(moved), !more.is_empty(), "{}", r.err);
+    }
+    server.join().unwrap();
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(kept.matches(r#""type":"link""#).count(), 1, "{kept}");
+
+    // 기본 제공자가 바뀌었다 — 어디로 나가는지 알리고 그만둔다.
+    providers(&pc, &both("b", &first, &silent));
+    let r = pc.run(&["agent", "--continue", "뒤 질문"]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(
+        r.err.contains(moved) && r.err.contains(&first) && r.err.contains(&silent),
+        "{}",
+        r.err
+    );
+    assert!(r.err.contains("--provider 를 주세요"), "{}", r.err);
+    assert_untouched(&nobody);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
+
+    // 골라 주면 알리고 잇는다.
+    let (second, server) = serve(vec![listed(&[("m", "local")]), says("셋")]);
+    providers(&pc, &both("a", &first, &second));
+    let r = pc.run(&["agent", "--continue", "뒤 질문", "--provider", "b"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "셋\n"), "{}", r.err);
+    assert!(r.err.contains(moved), "{}", r.err);
+    assert!(server.join().unwrap().pop().unwrap().contains("앞 답"));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains(&format!("{second}/v1")), "{text}");
+}
+
+/// 직접 연결로 나눈 대화는 로그인 연결로도 말없이 옮기지 않는다.
+#[cfg(unix)]
+#[test]
+fn a_direct_session_does_not_go_to_openmake_unasked() {
+    let moved = "이 세션은 ";
+    let (local, server) = serve(vec![listed(&[("m", "local")]), says("하나")]);
+    let (nobody, openmake) = quiet();
+    let pc = Pc::logged_in(&openmake);
+    providers(
+        &pc,
+        &serde_json::json!({"default": "local", "providers": {
+            "local": {"base_url": format!("{local}/v1"), "model": "m", "context_tokens": 32768}}})
+        .to_string(),
+    );
+    let file = old_session(&pc);
+    let r = pc.run(&["agent", "--continue", "뒤 질문", "--provider", "local"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    server.join().unwrap();
+    let kept = std::fs::read_to_string(&file).unwrap();
+
+    // 제공자 파일이 없어져 로그인 연결로 바뀌었다.
+    let stored = pc.home.join(".openmake/providers.json");
+    let aside = pc.home.join("providers.json");
+    std::fs::rename(&stored, &aside).unwrap();
+    let r = pc.run(&["agent", "--continue", "뒤 질문", "--model", "m"]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(r.err.contains(moved), "{}", r.err);
+    std::fs::rename(&aside, &stored).unwrap();
+
+    // 사람이 있으면 `--provider` 로 골라도 묻는다.
+    let args = [
+        "agent",
+        "--continue",
+        "뒤 질문",
+        "--model",
+        "m",
+        "--provider",
+        "openmake",
+    ];
+    #[cfg(target_os = "macos")]
+    {
+        let mut t = pc.terminal(&args);
+        t.shown(moved);
+        t.answer("[y/N]: ", "n");
+        let r = t.end();
+        assert_eq!(r.code, Some(1), "{}", r.out);
+    }
+    assert_untouched(&nobody);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
+
+    // 터미널이 아니면 골라 준 것으로 보고, 알리고 잇는다.
+    let (answering, server) = serve(vec![says("둘")]);
+    let file = pc.home.join(".openmake/config.json");
+    let login = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, login.replace(&openmake, &answering)).unwrap();
+    let r = pc.run(&args);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "둘\n"), "{}", r.err);
+    assert!(r.err.contains(moved), "{}", r.err);
+    server.join().unwrap();
+}
+
+#[test]
+fn setup_without_a_terminal_shows_an_example_and_leaves_no_file() {
+    let pc = Pc::new();
+    let before = listing(&pc.home);
+    let r = pc.run(&["agent", "setup"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+    assert!(r.err.contains("\"base_url\""), "{}", r.err);
+    let after = listing(&pc.home);
+    assert!(
+        !after
+            .iter()
+            .any(|f| f.contains("device-id") || f.contains("providers")),
+        "{before:?} {after:?}"
+    );
+    let r = pc.run(&["agent", "setup", "local"]);
+    assert_ne!(r.code, Some(0), "{}", r.err);
+}
+
+#[test]
+fn without_any_link_and_a_terminal_the_agent_says_how_to_start() {
+    let pc = Pc::new();
+    for args in [&["agent"][..], &["agent", "질문"]] {
+        let r = pc.run(args);
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+        assert!(r.err.contains("agent setup"), "{}", r.err);
+    }
+    assert!(!pc.home.join(".openmake/providers.json").exists());
+}
+
+/// 빈 홈에서 `agent` → 설정 → 저장 → 바로 대화.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_first_run_sets_up_and_goes_on_to_talk() {
+    // 목록은 설정이 시험하며 한 번, 시작하며 한 번 읽는다.
+    let list = || listed(&[("m1", "local")]);
+    let (url, server) = serve(vec![list(), list(), says("반갑습니다")]);
+    let pc = Pc::new();
+    let mut t = pc.terminal(&["agent", "--no-tui", "--context-tokens", "32768"]);
+    t.until("OpenMake 로그인");
+    t.answer("> ", "2");
+    t.answer("> ", &format!("{url}/v1"));
+    // 줄 단위 화면은 키 값을 받지 않는다 — 둘째가 "키 없음"이다.
+    t.until("키 없음");
+    t.answer("> ", "2");
+    t.until("m1");
+    t.answer("> ", "1");
+    t.answer("> ", "local");
+    t.until("local 을 저장했습니다");
+    t.answer("> ", "/provider");
+    t.until("바꾸려면 끝내고");
+    t.answer("> ", "안녕");
+    t.until("반갑습니다");
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(!r.out.contains("agent 로 시작하세요"), "{}", r.out);
+    assert!(
+        r.out.contains(&format!("직접 연결 local — {url}/v1")),
+        "{}",
+        r.out
+    );
+    let seen = server.join().unwrap();
+    assert!(seen[2].contains("안녕"), "{seen:?}");
+    let saved = std::fs::read_to_string(pc.home.join(".openmake/providers.json")).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["default"], "local");
+}

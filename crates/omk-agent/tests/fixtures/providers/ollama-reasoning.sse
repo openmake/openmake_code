@@ -1,0 +1,14 @@
+data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"m","system_fingerprint":"fp","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"생각"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"m","system_fingerprint":"fp","choices":[{"index":0,"delta":{"content":"","reasoning":"한다"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"m","system_fingerprint":"fp","choices":[{"index":0,"delta":{"content":"안녕"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"m","system_fingerprint":"fp","choices":[{"index":0,"delta":{"content":"하세요"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"m","system_fingerprint":"fp","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"m","system_fingerprint":"fp","choices":[],"usage":{"prompt_tokens":17,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":135,"total_tokens":152},"timings":{"prompt_n":0,"prompt_ms":0,"prompt_per_token_ms":0,"prompt_per_second":0,"predicted_n":0,"predicted_ms":0,"predicted_per_token_ms":0,"predicted_per_second":0}}
+
+data: [DONE]
+

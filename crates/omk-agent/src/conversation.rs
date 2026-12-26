@@ -45,6 +45,10 @@ pub struct Conversation {
     log: Vec<Option<Message>>,
     trimmed: usize,
     summary: Option<Summary>,
+    /// 마지막으로 기록한 연결 — (제공자 이름, 주소).
+    link: Option<(String, String)>,
+    /// 다음 질문 앞에 기록할 연결.
+    next_link: Option<(String, String)>,
     /// 서버가 준 사용량 ÷ 글자 수 어림.
     scale: f64,
     /// 하위 에이전트의 대화와 나눠 갖는다 — 한쪽이 쓰다 실패하면 양쪽 다 멈춘다.
@@ -60,6 +64,8 @@ impl Default for Conversation {
             log: Vec::new(),
             trimmed: 0,
             summary: None,
+            link: None,
+            next_link: None,
             scale: 1.0,
             journal: Arc::default(),
             save_error: None,
@@ -189,7 +195,33 @@ impl Conversation {
         }
     }
 
+    /// 마지막으로 붙은 곳 — (제공자 이름, 주소). 기록이 없으면 None, 마지막 기록이 깨졌으면 둘 다 빈 글이다.
+    pub fn last_link(&self) -> Option<(&str, &str)> {
+        self.next_link
+            .as_ref()
+            .or(self.link.as_ref())
+            .map(|(p, d)| (p.as_str(), d.as_str()))
+    }
+
+    /// 다음 질문부터 붙을 곳. 파일에는 다음 질문을 적을 때 그 앞에 한 줄로 적는다 — 마지막 것과 같으면 적지 않는다.
+    pub fn set_link(&mut self, provider: &str, dest: &str) {
+        let now = (provider.to_owned(), dest.to_owned());
+        self.next_link = (self.link.as_ref() != Some(&now)).then_some(now);
+    }
+
+    pub(crate) fn restore_link(&mut self, provider: String, dest: String) -> bool {
+        self.link = Some((provider, dest));
+        self.next_link = None;
+        true
+    }
+
     pub(crate) fn push(&mut self, m: Message) {
+        if matches!(m, Message::User(_))
+            && let Some((provider, dest)) = self.next_link.take()
+        {
+            self.save(&record::link(&provider, &dest));
+            self.link = Some((provider, dest));
+        }
         self.save(&record::message(self.log.len(), &m));
         self.log.push(Some(m));
     }
