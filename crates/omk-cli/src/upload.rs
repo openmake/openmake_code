@@ -68,7 +68,7 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// 쥔 잠금. 놓을 때 분명히 푼다 — 닫기만 하면, 명령을 띄우는 사이(fork 와 exec 사이)에 파일을 물려받은 자식이 있는 동안 풀리지 않는다.
-struct Lock(File);
+pub(crate) struct Lock(File);
 
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -77,7 +77,7 @@ impl Drop for Lock {
 }
 
 /// 잠근다 — 남이 쥐고 있으면 `None`. 기다리지 않는다.
-fn lock(p: &Path) -> Result<Option<Lock>, String> {
+pub(crate) fn lock(p: &Path) -> Result<Option<Lock>, String> {
     look(p)?;
     let mut o = OpenOptions::new();
     // Windows 는 덧붙이기로만 연 파일을 잠그지 못한다.

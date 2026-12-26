@@ -15,7 +15,7 @@ use omk_bridge_host::visible;
 use crate::context::{Context, Stop};
 use crate::out;
 use crate::providers::{
-    self, ENV_NAME_HERE, KeySource, Provider, looks_like_key, valid_base_url, valid_env_name,
+    self, ENV_NAME_HERE, Kept, KeySource, Provider, looks_like_key, valid_base_url, valid_env_name,
     valid_name,
 };
 use crate::sessions::unix_now;
@@ -132,15 +132,18 @@ impl Setup {
     }
 
     fn go(&mut self, step: Step) {
-        self.history.push(Snapshot {
-            step: self.step.clone(),
-            base_url: self.base_url.clone(),
-            key: self.key.clone(),
-            model: self.model.clone(),
-            error: self.error.clone(),
-            replace: self.replace.clone(),
-            env_missing: self.env_missing,
-        });
+        // 저절로 넘어가는 단계로는 되돌아가지 않는다 — 돌아가면 그 일(키를 보내는 시험)을 다시 하고 같은 자리로 온다.
+        if !matches!(self.step, Step::Scanning | Step::Testing) {
+            self.history.push(Snapshot {
+                step: self.step.clone(),
+                base_url: self.base_url.clone(),
+                key: self.key.clone(),
+                model: self.model.clone(),
+                error: self.error.clone(),
+                replace: self.replace.clone(),
+                env_missing: self.env_missing,
+            });
+        }
         self.step = step;
         self.error = None;
     }
@@ -149,6 +152,10 @@ impl Setup {
         if matches!(self.step, Step::Done(_) | Step::Login | Step::Quit) {
             return;
         }
+        self.undo();
+    }
+
+    fn undo(&mut self) {
         let Some(s) = self.history.pop() else {
             self.step = Step::Quit;
             return;
@@ -160,6 +167,23 @@ impl Setup {
         self.error = s.error;
         self.replace = s.replace;
         self.env_missing = s.env_missing;
+    }
+
+    /// 저장하려니 다른 창이 그 이름을 먼저 저장했다 — 이름 단계로 돌아가 바꿀지 묻는다.
+    fn taken_meanwhile(&mut self, name: String) {
+        self.undo();
+        self.error = Some("그 사이에 같은 이름이 저장되었습니다".to_owned());
+        self.taken.push(name.clone());
+        self.replace = Some(name);
+    }
+
+    /// 답하면 돌이키기 어려운 물음 — 키를 보낼지(빈 글), 있는 제공자를 바꿀지(그 이름). 화면은 이 물음이 보인 뒤에 온 답만 받는다.
+    pub(crate) fn asking(&self) -> Option<&str> {
+        match self.step {
+            Step::Confirm => Some(""),
+            Step::Name => self.replace.as_deref(),
+            _ => None,
+        }
     }
 
     pub(crate) fn choose(&mut self, index: usize) {
@@ -414,6 +438,8 @@ impl Setup {
                 if let Some(name) = &self.replace {
                     shown.lines = vec![
                         format!("{name} 을 바꿉니다"),
+                        "저장된 주소·키·모델과 손으로 적은 context_tokens·models·usage_in_stream 이 사라집니다"
+                            .to_owned(),
                         "바꾸려면 같은 이름을 한 번 더 적으세요".to_owned(),
                     ];
                 }
@@ -499,6 +525,9 @@ pub(crate) async fn begin(ctx: &Context) -> Result<Setup, Stop> {
         Ok(Some(p)) => p.all.iter().map(|p| p.name.clone()).collect(),
         Ok(None) => Vec::new(),
         Err(_) => {
+            if let Some(why) = providers::only_permissions(&ctx.dir) {
+                return Err(why.into());
+            }
             out::err("읽지 못하는 providers.json 이 있습니다 — 저장할 때 옮기고 새로 만듭니다.");
             Vec::new()
         }
@@ -536,29 +565,44 @@ async fn unconfined(ctx: &Context) -> bool {
     }
 }
 
-/// `Done(provider)`를 저장한다: `providers::update`로 `put`하고 `default`를 그 이름으로.
-pub(crate) fn save(base: &Path, p: Provider) -> Result<(), String> {
-    providers::update(base, |all| {
-        all.default = Some(p.name.clone());
-        all.put(p);
-    })
+/// 저장한 것.
+pub(crate) struct Saved {
+    pub(crate) provider: Provider,
+    /// 읽지 못하는 파일을 옮긴 이름.
+    moved: Option<String>,
 }
 
-/// 저장하고 끝의 글을 찍는다. 읽지 못하는 파일이 있으면 저장 직전에 옮긴다.
-pub(crate) fn finish(ctx: &Context, p: &Provider, continuing: bool) -> Result<(), Stop> {
-    if providers::load(&ctx.dir).is_err() {
-        let moved = providers::set_aside(&ctx.dir, unix_now())?;
+/// `Done` 에 닿은 것을 저장한다. 그 사이에 다른 창이 같은 이름을 저장했으면 저장하지 않고 이름 단계로 되돌린다 — `None`.
+pub(crate) fn save(base: &Path, setup: &mut Setup) -> Result<Option<Saved>, String> {
+    let Step::Done(p) = &setup.step else {
+        return Ok(None);
+    };
+    let provider = p.clone();
+    let agreed = setup.replace.as_deref() == Some(&provider.name);
+    match providers::keep(base, provider.clone(), agreed, unix_now())? {
+        Kept::Saved(moved) => Ok(Some(Saved { provider, moved })),
+        Kept::Taken => {
+            setup.taken_meanwhile(provider.name);
+            Ok(None)
+        }
+    }
+}
+
+/// 저장한 뒤의 글을 찍는다.
+pub(crate) fn finish(s: &Saved, continuing: bool) {
+    if let Some(moved) = &s.moved {
         out::say(&format!(
-            "읽지 못하는 providers.json 을 {moved} 으로 옮겼습니다"
+            "읽지 못하는 providers.json 을 {moved} 으로 옮겼습니다. 그 파일에 API 키가 있을 수 있으니 필요 없으면 지우세요."
         ));
     }
-    save(&ctx.dir, p.clone())?;
-    out::say(&format!("{} 을 저장했습니다.", visible::line(&p.name)));
+    out::say(&format!(
+        "{} 을 저장했습니다.",
+        visible::line(&s.provider.name)
+    ));
     if !continuing {
         out::say("openmake-code agent 로 시작하세요.");
     }
     out::say(NO_UPDATE_NOTICE);
-    Ok(())
 }
 
 /// 설정 화면 — `full` 이고 전체 화면을 쓸 수 있으면 그것을, 아니면 줄 단위로. 저장까지 한다. 그만두면 `Ok(None)`.
@@ -584,11 +628,16 @@ async fn run_lines(ctx: &Context, tty: &Tty, continuing: bool) -> Result<Option<
     }
     let mut setup = begin(ctx).await?;
     let mut dialog = tty.dialog().await;
-    let Some(p) = run_lines_on(&mut dialog, &mut setup, ctx.insecure_http).await else {
-        return Ok(None);
-    };
-    finish(ctx, &p, continuing)?;
-    Ok(Some(p))
+    while run_lines_on(&mut dialog, &mut setup, ctx.insecure_http)
+        .await
+        .is_some()
+    {
+        if let Some(saved) = save(&ctx.dir, &mut setup)? {
+            finish(&saved, continuing);
+            return Ok(Some(saved.provider));
+        }
+    }
+    Ok(None)
 }
 
 const EXAMPLE: &str = "{\n  \"version\": 1,\n  \"default\": \"local\",\n  \"providers\": {\n    \"local\": {\n      \"base_url\": \"http://127.0.0.1:11434/v1\",\n      \"model\": \"<모델 이름>\"\n    }\n  }\n}";
@@ -730,7 +779,8 @@ mod lines_tests {
 
         let dir = std::env::temp_dir().join(format!("omk-setup-lines-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        save(&dir, p).unwrap();
+        assert_eq!(p.name, "local");
+        assert!(save(&dir, &mut setup).unwrap().is_some());
         let saved = providers::load(&dir).unwrap().unwrap();
         assert_eq!(saved.default.as_deref(), Some("local"));
         #[cfg(unix)]
@@ -755,11 +805,12 @@ mod lines_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("providers.json"), "{깨짐").unwrap();
-        let ctx = Context {
-            home: dir.to_string_lossy().into_owned(),
-            dir: dir.clone(),
-            insecure_http: false,
-        };
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            dir.join("providers.json"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
         let p = Provider {
             name: "local".into(),
             base_url: "http://127.0.0.1:11434/v1".into(),
@@ -769,7 +820,10 @@ mod lines_tests {
             models: Default::default(),
             usage_in_stream: true,
         };
-        assert!(finish(&ctx, &p, false).is_ok());
+        setup.step = Step::Done(p);
+        let saved = save(&dir, &mut setup).unwrap().unwrap();
+        assert!(saved.moved.is_some());
+        finish(&saved, false);
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

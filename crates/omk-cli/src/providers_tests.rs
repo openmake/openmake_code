@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use super::{KeySource, Provider, Providers, load, looks_like_key, parse, set_aside, update};
+use super::{
+    Kept, KeySource, Provider, Providers, keep, load, looks_like_key, parse, set_aside, spilled,
+};
 
 const MARKER: &str = "omk_test_SYNTH_secret";
 
@@ -221,53 +223,106 @@ fn debug_never_shows_the_key() {
 }
 
 #[test]
-fn update_round_trips_and_keeps_the_others() {
+fn keep_round_trips_and_keeps_the_others() {
     let d = tmp("round");
+    let file = d.0.join("providers.json");
     assert_eq!(load(&d.0).unwrap(), None);
-    update(&d.0, |p| {
-        p.put(provider("a"));
-        let mut b = provider("b");
-        b.key = KeySource::Value(MARKER.to_owned());
-        b.usage_in_stream = false;
-        p.put(b);
-        p.default = Some("a".to_owned());
-    })
-    .unwrap();
+    let saved = Ok(Kept::Saved(None));
+    assert_eq!(keep(&d.0, provider("a"), false, 1), saved);
+    let mut b = provider("b");
+    b.key = KeySource::Value(MARKER.to_owned());
+    b.usage_in_stream = false;
+    assert_eq!(keep(&d.0, b.clone(), false, 1), saved);
     let first = load(&d.0).unwrap().unwrap();
-    assert_eq!(first.all.len(), 2);
+    assert_eq!((first.all.len(), first.default.as_deref()), (2, Some("b")));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(d.0.join("providers.json"))
-            .unwrap()
-            .permissions()
-            .mode();
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
-    update(&d.0, |p| {
-        let mut b = p.get("b").unwrap().clone();
-        b.model = Some("m".to_owned());
-        p.put(b);
-    })
-    .unwrap();
+    // 있는 이름은 바꿔도 된다고 한 때만 바꾼다. 규칙에 어긋나는 것은 쓰지 않는다.
+    let before = fs::read_to_string(&file).unwrap();
+    b.model = Some("m".to_owned());
+    assert_eq!(keep(&d.0, b.clone(), false, 1), Ok(Kept::Taken));
+    assert!(keep(&d.0, provider("openmake"), false, 1).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    assert_eq!(keep(&d.0, b.clone(), true, 1), saved);
     let second = load(&d.0).unwrap().unwrap();
     assert_eq!(second.get("a"), first.get("a"));
-    assert_eq!(second.get("b").unwrap().model.as_deref(), Some("m"));
+    assert_eq!(second.get("b"), Some(&b));
+    // 깨진 파일은 덮어쓰지 않고 옆에 둔다.
+    put(&file, "{");
+    let moved = "providers.json.broken-9".to_owned();
     assert_eq!(
-        second.get("b").unwrap().key,
-        KeySource::Value(MARKER.to_owned())
+        keep(&d.0, provider("c"), false, 9),
+        Ok(Kept::Saved(Some(moved.clone())))
     );
-    // 규칙에 어긋나는 변경은 쓰지 않는다.
-    let before = fs::read_to_string(d.0.join("providers.json")).unwrap();
-    assert!(update(&d.0, |p| p.put(provider("openmake"))).is_err());
-    assert_eq!(
-        fs::read_to_string(d.0.join("providers.json")).unwrap(),
-        before
+    assert_eq!(fs::read_to_string(d.0.join(moved)).unwrap(), "{");
+    assert_eq!(load(&d.0).unwrap().unwrap().all.len(), 1);
+}
+
+/// 한꺼번에 저장해도 하나도 잃지 않는다.
+#[test]
+fn saving_at_once_loses_nothing() {
+    let d = tmp("at-once");
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (d, start) = (&d, &start);
+            s.spawn(move || {
+                start.wait();
+                keep(&d.0, provider(&format!("p{i}")), false, 1).unwrap();
+            });
+        }
+    });
+    assert_eq!(load(&d.0).unwrap().unwrap().all.len(), 8);
+}
+
+/// 권한만 넓은 파일은 멀쩡할 수 있다 — 옮기지 않고 고칠 방법을 말한다.
+#[cfg(unix)]
+#[test]
+fn a_file_with_only_wrong_permissions_stays() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp("mode");
+    let file = d.0.join("providers.json");
+    keep(&d.0, provider("a"), false, 1).unwrap();
+    assert_eq!(super::only_permissions(&d.0), None);
+    for mode in [0o644, 0o000] {
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        let why = keep(&d.0, provider("b"), false, 1).unwrap_err();
+        assert!(why.contains("chmod 600"), "{why}");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load(&d.0).unwrap().unwrap().all.len(), 1);
+    }
+}
+
+/// 꼴이 깨진 파일에 적힌 키도 가릴 것에 든다.
+#[test]
+fn keys_in_broken_files_are_found() {
+    let d = tmp("spilled");
+    let names = ["one", "two", "three", "four"].map(|n| format!("{MARKER}_{n}"));
+    put(
+        &d.0.join("providers.json.broken-1"),
+        &format!(
+            r#"{{"providers":{{"a":{{"api_key": "{}","model":"m"}},"b":{{"api_key_env":"MY_KEY"}},"c":{{"api_key_env":"sk-{}"}}"#,
+            names[0], names[1]
+        ),
     );
-    // 깨진 파일은 덮어쓰지 않는다.
-    put(&d.0.join("providers.json"), "{");
-    assert!(update(&d.0, |p| p.put(provider("c"))).is_err());
-    assert_eq!(fs::read_to_string(d.0.join("providers.json")).unwrap(), "{");
+    put(
+        &d.0.join("providers.json"),
+        &format!(
+            "{{\"api_key\":\"{}\n, api_key: {}, \"api_key\":\"\"",
+            names[2], names[3]
+        ),
+    );
+    let mut want = vec![names[0].clone(), format!("sk-{}", names[1])];
+    want.sort();
+    assert_eq!(spilled(&d.0, false), want);
+    want.extend([names[2].clone(), names[3].clone()]);
+    want.sort();
+    assert_eq!(spilled(&d.0, true), want);
+    assert!(spilled(&d.0.join("nowhere"), true).is_empty());
 }
 
 #[cfg(unix)]

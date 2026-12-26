@@ -938,6 +938,7 @@ pub(crate) async fn agent(
         .and_then(Option::as_ref)
         .map(|p| p.secrets(&env))
         .unwrap_or_default();
+    secrets.extend(providers::spilled(&ctx.dir, loaded.is_err()));
     let login = config::load(&ctx.dir);
     if let Some(cfg) = &login {
         secrets.push(cfg.api_key.clone());

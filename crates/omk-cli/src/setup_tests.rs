@@ -153,6 +153,66 @@ fn back_walks_the_way_back() {
     assert_eq!(s.step(), &Step::Quit);
 }
 
+/// 저절로 넘어가는 단계로 돌아가면 그 일(키를 보내는 시험)을 다시 하고 같은 자리로 온다.
+#[test]
+fn back_skips_the_steps_that_move_on_by_themselves() {
+    let mut s = Setup::new(false, Vec::new());
+    s.choose(0);
+    s.scanned(Vec::new());
+    assert_eq!(s.step(), &Step::Address);
+    s.back();
+    assert_eq!(s.step(), &Step::Kind);
+    s.choose(0);
+    s.back();
+    assert_eq!(s.step(), &Step::Kind);
+
+    s.choose(1);
+    s.typed("https://api.example.com/v1");
+    s.choose(1);
+    s.typed("omk_test_SYNTH_secret");
+    for answer in [Ok(vec!["m1".to_owned()]), Err("거절".to_owned())] {
+        s.choose(0);
+        assert_eq!(s.step(), &Step::Testing);
+        s.tested(answer);
+        s.back();
+        assert_eq!(s.step(), &Step::Confirm);
+    }
+}
+
+#[test]
+fn a_name_taken_in_the_meantime_is_asked_about() {
+    let dir = std::env::temp_dir().join(format!("omk-setup-taken-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let filled = |url: &str| {
+        let mut s = Setup::new(false, Vec::new());
+        s.choose(1);
+        s.typed(url);
+        s.choose(2);
+        s.tested(Ok(vec!["m1".to_owned()]));
+        s.choose(0);
+        s.typed("cloud");
+        s
+    };
+    let stored = || {
+        providers::load(&dir).unwrap().unwrap().all[0]
+            .base_url
+            .clone()
+    };
+    let mut first = filled("https://one.example.com/v1");
+    let mut second = filled("https://two.example.com/v1");
+    assert!(save(&dir, &mut first).unwrap().is_some());
+    assert!(save(&dir, &mut second).unwrap().is_none());
+    assert_eq!(second.step(), &Step::Name);
+    let shown = second.shown();
+    assert!(shown.lines[0].contains("cloud 을 바꿉니다"), "{shown:?}");
+    assert!(shown.error.unwrap().contains("그 사이에"));
+    assert_eq!(stored(), "https://one.example.com/v1");
+    second.typed("cloud");
+    assert!(save(&dir, &mut second).unwrap().is_some());
+    assert_eq!(stored(), "https://two.example.com/v1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_taken_name_asks_once_more() {
     let mut s = Setup::new(false, vec!["cloud".to_owned()]);
@@ -169,6 +229,7 @@ fn a_taken_name_asks_once_more() {
     s.typed("cloud");
     assert_eq!(s.step(), &Step::Name);
     assert!(s.shown().lines[0].contains("cloud 을 바꿉니다"));
+    assert!(s.shown().lines[1].contains("키·모델"));
     s.typed("cloud");
     assert_eq!(done(&s).name, "cloud");
 }

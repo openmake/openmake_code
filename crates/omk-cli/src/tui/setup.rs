@@ -4,12 +4,14 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui_core::style::{Color, Modifier, Style};
 use ratatui_core::terminal::Frame;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::app::QUIET;
 use super::draw::Page;
 use super::input::{Cut, Input, Move};
 use super::term::Full;
@@ -18,7 +20,7 @@ use crate::context::{Context, Stop};
 use crate::out;
 use crate::providers::{Provider, looks_like_key};
 use crate::run::{SIGINT_EXIT, Signals};
-use crate::setup::{self, Found, Setup, Step};
+use crate::setup::{self, Found, Saved, Setup, Step};
 
 const MARK: &str = "> ";
 
@@ -28,6 +30,9 @@ struct Form {
     picked: usize,
     /// 화면이 낮아 설명이 다 보이지 않는다 — 그릴 때마다 정한다.
     hidden: bool,
+    /// 돌이키기 어려운 물음(`Setup::asking`)이 보인 때 — 이 뒤로 [`QUIET`] 만큼 조용해야 Enter 를 답으로 받는다. 키를 붙여 넣을 때 딸려
+    /// 온 줄바꿈이나 두 번 누른 Enter 가 답이 되지 않게.
+    asked: Option<Instant>,
 }
 
 /// 화면 뒤에서 도는 일의 끝.
@@ -45,6 +50,7 @@ impl Form {
             input: Input::default(),
             picked: 0,
             hidden: false,
+            asked: None,
         };
         f.entered();
         f
@@ -58,10 +64,26 @@ impl Form {
 
     fn change(&mut self, by: impl FnOnce(&mut Setup)) {
         let before = self.setup.step().clone();
+        let asking = self.setup.asking().map(str::to_owned);
         by(&mut self.setup);
         if *self.setup.step() != before {
             self.entered();
         }
+        if self.setup.asking() != asking.as_deref() || *self.setup.step() != before {
+            self.asked = None;
+        }
+    }
+
+    /// 물음이 보이기 전이나 보이자마자 온 Enter 인가. 버릴 때마다 다시 기다린다.
+    fn hasty(&mut self, at: Instant) -> bool {
+        if self.setup.asking().is_none() {
+            return false;
+        }
+        let hasty = self.asked.is_none_or(|q| at < q + QUIET);
+        if hasty {
+            self.asked = self.asked.map(|q| q.max(at));
+        }
+        hasty
     }
 
     fn got(&mut self, got: Got) {
@@ -72,9 +94,9 @@ impl Form {
     }
 
     /// 그만두면 `false`.
-    fn event(&mut self, e: Event) -> bool {
+    fn event(&mut self, e: Event, at: Instant) -> bool {
         match e {
-            Event::Key(k) if k.kind != KeyEventKind::Release => return self.key(k),
+            Event::Key(k) if k.kind != KeyEventKind::Release => return self.key(k, at),
             Event::Paste(s) if self.setup.shown().input.is_some() => {
                 // 한 줄짜리 칸이다 — 복사할 때 딸려 온 줄바꿈은 뗀다.
                 self.input.insert(&s.replace(['\r', '\n'], ""));
@@ -84,7 +106,7 @@ impl Form {
         true
     }
 
-    fn key(&mut self, k: KeyEvent) -> bool {
+    fn key(&mut self, k: KeyEvent, at: Instant) -> bool {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         if ctrl && matches!(k.code, KeyCode::Char('c' | 'C')) {
@@ -93,6 +115,9 @@ impl Form {
         if k.code == KeyCode::Esc {
             self.change(Setup::back);
             return *self.setup.step() != Step::Quit;
+        }
+        if k.code == KeyCode::Enter && self.hasty(at) {
+            return true;
         }
         let shown = self.setup.shown();
         if shown.input.is_none() {
@@ -156,7 +181,7 @@ impl Form {
     }
 }
 
-fn draw(form: &mut Form, frame: &mut Frame<'_>) {
+fn draw(form: &mut Form, frame: &mut Frame<'_>, now: Instant) {
     let area = frame.area();
     let mut page = Page::new(frame);
     let (wide, high) = page.size();
@@ -175,6 +200,11 @@ fn draw(form: &mut Form, frame: &mut Frame<'_>) {
     let room = rows.saturating_sub(1);
     let titled = usize::from(room > head.len());
     form.hidden = head.len() > room;
+    if form.hidden || form.setup.asking().is_none() {
+        form.asked = None;
+    } else {
+        form.asked.get_or_insert(now);
+    }
     if titled == 1 {
         let bold = Style::new().add_modifier(Modifier::BOLD);
         page.put(0, 0, &fit(&shown.title, wide), bold);
@@ -266,8 +296,8 @@ async fn finished(job: &mut Option<Job>) -> Got {
     }
 }
 
-/// 끝까지 — 저장할 것, 또는 그만두었으면 `None`. 터미널은 어떻게 나가든 돌아온다.
-async fn fill(setup: Setup, plain_remote: bool) -> Result<(Step, Vec<String>), Stop> {
+/// 끝까지 — 저장한 것, 또는 저장하지 않았으면 `None` 과 알릴 글. 터미널은 어떻게 나가든 돌아온다.
+async fn fill(setup: Setup, ctx: &Context) -> Result<(Option<Saved>, Vec<String>), Stop> {
     let mut form = Form::new(setup);
     let (mut full, mut keys) = Full::open()
         .map_err(|e| format!("전체 화면을 열지 못했습니다(NO_TUI=1 로 줄 단위): {e}"))?;
@@ -275,7 +305,7 @@ async fn fill(setup: Setup, plain_remote: bool) -> Result<(Step, Vec<String>), S
     let mut doing: Option<Job> = None;
     loop {
         full.screen
-            .draw(|f| draw(&mut form, f))
+            .draw(|f| draw(&mut form, f, Instant::now()))
             .map_err(|e| format!("화면을 그리지 못했습니다: {e}"))?;
         let before = form.setup.step().clone();
         tokio::select! {
@@ -284,8 +314,8 @@ async fn fill(setup: Setup, plain_remote: bool) -> Result<(Step, Vec<String>), S
                 form.got(got);
             }
             e = keys.recv() => match e {
-                Some((e, _)) => if !form.event(e) {
-                    return Ok((Step::Quit, Vec::new()));
+                Some((e, at)) => if !form.event(e, at) {
+                    return Ok((None, Vec::new()));
                 },
                 None => return Err(Stop::Error("터미널 입력이 끊겼습니다".to_owned())),
             },
@@ -293,15 +323,20 @@ async fn fill(setup: Setup, plain_remote: bool) -> Result<(Step, Vec<String>), S
                 if code != SIGINT_EXIT {
                     return Err(Stop::Exit(code));
                 }
-                return Ok((Step::Quit, Vec::new()));
+                return Ok((None, Vec::new()));
             }
         }
         // 단계가 바뀌면 하던 일은 버린다 — 뒤로 간 뒤에 온 답이 새 단계에 들어가지 않는다.
         if *form.setup.step() != before {
-            doing = job(&form.setup, plain_remote);
+            doing = job(&form.setup, ctx.insecure_http);
         }
-        if matches!(form.setup.step(), Step::Done(_) | Step::Login | Step::Quit) {
-            return Ok((form.setup.step().clone(), form.setup.shown().lines));
+        match form.setup.step() {
+            Step::Done(_) => match setup::save(&ctx.dir, &mut form.setup)? {
+                Some(saved) => return Ok((Some(saved), Vec::new())),
+                None => form.entered(),
+            },
+            Step::Login | Step::Quit => return Ok((None, form.setup.shown().lines)),
+            _ => {}
         }
     }
 }
@@ -309,18 +344,14 @@ async fn fill(setup: Setup, plain_remote: bool) -> Result<(Step, Vec<String>), S
 /// 전체 화면 마법사 — 저장까지 한다. 그만두면 `Ok(None)`.
 pub(crate) async fn run(ctx: &Context, continuing: bool) -> Result<Option<Provider>, Stop> {
     let setup = setup::begin(ctx).await?;
-    match fill(setup, ctx.insecure_http).await? {
-        (Step::Done(p), _) => {
-            setup::finish(ctx, &p, continuing)?;
-            Ok(Some(p))
-        }
-        (_, lines) => {
-            for l in lines {
-                out::err(&l);
-            }
-            Ok(None)
-        }
+    let (saved, lines) = fill(setup, ctx).await?;
+    for l in lines {
+        out::err(&l);
     }
+    Ok(saved.map(|s| {
+        setup::finish(&s, continuing);
+        s.provider
+    }))
 }
 
 #[cfg(test)]
@@ -334,6 +365,7 @@ mod tests {
     struct Fake {
         form: Form,
         term: Terminal<TestBackend>,
+        now: Instant,
     }
 
     impl Fake {
@@ -341,14 +373,15 @@ mod tests {
             Fake {
                 form: Form::new(Setup::new(true, vec!["old".to_owned()])),
                 term: Terminal::new(TestBackend::new(width, height)).unwrap(),
+                now: Instant::now(),
             }
         }
 
         fn screen(&mut self) -> String {
             // 시험용 화면은 넓은 글자가 덮은 칸의 옛 글자를 지우지 않는다 — 지우고 그린다.
             self.term.clear().unwrap();
-            let form = &mut self.form;
-            self.term.draw(|f| draw(form, f)).unwrap();
+            let (form, now) = (&mut self.form, self.now);
+            self.term.draw(|f| draw(form, f, now)).unwrap();
             let b = self.term.backend().buffer();
             b.content()
                 .chunks(usize::from(b.area.width).max(1))
@@ -358,11 +391,17 @@ mod tests {
                 .collect()
         }
 
-        /// 그린 뒤에 누른다 — 그만두면 `false`.
+        /// 그리고 읽을 만큼 지난 뒤에 누른다 — 그만두면 `false`.
         fn press(&mut self, code: KeyCode) -> bool {
             self.screen();
-            self.form
-                .event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+            self.now += QUIET;
+            self.at_once(code)
+        }
+
+        /// 기다리지 않고 누른다.
+        fn at_once(&mut self, code: KeyCode) -> bool {
+            let k = KeyEvent::new(code, KeyModifiers::NONE);
+            self.form.event(Event::Key(k), self.now)
         }
 
         fn write(&mut self, text: &str) {
@@ -421,7 +460,8 @@ mod tests {
         assert!(!f.press(KeyCode::Esc));
         let mut f = Fake::new(80, 20);
         let c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert!(!f.form.event(Event::Key(c)));
+        let now = f.now;
+        assert!(!f.form.event(Event::Key(c), now));
     }
 
     #[test]
@@ -431,7 +471,8 @@ mod tests {
         f.press(KeyCode::Down);
         f.press(KeyCode::Enter);
         assert_eq!(*f.step(), Step::KeyValue);
-        f.form.event(Event::Paste(format!("{secret}\r\n")));
+        let now = f.now;
+        f.form.event(Event::Paste(format!("{secret}\r\n")), now);
         let shown = f.screen();
         assert!(shown.contains(&"•".repeat(secret.len())), "{shown}");
         assert!(!shown.contains("sk-") && !shown.contains("0123"), "{shown}");
@@ -461,10 +502,59 @@ mod tests {
         f.screen();
         let mut held = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         held.kind = KeyEventKind::Repeat;
-        f.form.event(Event::Key(held));
+        f.now += QUIET;
+        let now = f.now;
+        f.form.event(Event::Key(held), now);
         assert_eq!(*f.step(), Step::Confirm);
         f.press(KeyCode::Enter);
         assert_eq!(*f.step(), Step::Testing);
+    }
+
+    /// 붙여 넣은 키에 딸려 온 줄바꿈과 두 번 누른 Enter 는 답이 아니다.
+    #[test]
+    fn an_enter_that_came_before_the_question_was_read_is_not_an_answer() {
+        let mut f = Fake::addressed(80, 20);
+        f.press(KeyCode::Down);
+        f.press(KeyCode::Enter);
+        for c in "sk-made-up-0123456789".chars() {
+            f.press(KeyCode::Char(c));
+        }
+        // 한꺼번에 온 Enter 둘 — 둘째는 확인이 그려지기 전의 것이다.
+        f.at_once(KeyCode::Enter);
+        assert_eq!(*f.step(), Step::Confirm);
+        f.at_once(KeyCode::Enter);
+        assert_eq!(*f.step(), Step::Confirm);
+        // 그려진 바로 뒤에 온 것도 버리고, 버릴 때마다 다시 기다린다.
+        f.screen();
+        for _ in 0..3 {
+            f.now += QUIET / 2;
+            f.at_once(KeyCode::Enter);
+            f.screen();
+            assert_eq!(*f.step(), Step::Confirm);
+        }
+        // 물음이 가려졌다가 다시 보이면 처음부터 기다린다.
+        f.now += QUIET;
+        f.term = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        f.screen();
+        f.term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        f.screen();
+        f.at_once(KeyCode::Enter);
+        assert_eq!(*f.step(), Step::Confirm);
+        f.press(KeyCode::Enter);
+        assert_eq!(*f.step(), Step::Testing);
+
+        // 있는 제공자를 바꾸는 물음도 같다.
+        f.form.got(Got::Tested(Ok(vec!["m1".to_owned()])));
+        f.press(KeyCode::Enter);
+        f.write("old");
+        for _ in 0..2 {
+            f.at_once(KeyCode::Enter);
+            assert_eq!(*f.step(), Step::Name);
+            f.screen();
+        }
+        assert!(f.screen().contains("사라집니다"), "{}", f.screen());
+        f.press(KeyCode::Enter);
+        assert!(matches!(f.step(), Step::Done(_)), "{:?}", f.step());
     }
 
     #[test]
