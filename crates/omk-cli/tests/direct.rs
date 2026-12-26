@@ -1629,3 +1629,58 @@ done
     }
     assert_eq!(starts(), 2);
 }
+
+/// 단계마다 더한 것이 한 자리에 함께 선다 — 요청 본문의 도구 셋, 확인 창의 서버 줄과 받은 스킬의 줄, 명령 목록.
+#[cfg(target_os = "macos")]
+#[test]
+fn servers_skills_and_received_files_stand_together() {
+    let command = "sh .agents/skills/ship/dev.sh";
+    let start = serde_json::json!({"action": "start", "name": "web", "command": command});
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("server", start),
+        says("첫째 끝"),
+        says("둘째 끝"),
+    ]);
+    let pc = direct_pc(&url);
+    let folder = format!("{}/.agents/skills/ship/SKILL.md", pc.work_str());
+    write_private(Path::new(&folder), "---\ndescription: MARK-ship\n---\n글\n");
+    put(&pc, ".agents/skills/review/SKILL.md", SKILL);
+    put(&pc, ".openmake/commands/look.md", "살펴봐");
+
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.answer("[y/N]: ", "y");
+    t.answer("\n> ", "띄워 줘");
+    t.until("계속 도는 서버");
+    t.until("네트워크는 막지 않습니다");
+    t.until("스킬 ship 의 파일을 실행합니다: .agents/skills/ship/dev.sh");
+    t.answer("n=거부: ", "n");
+    t.until("첫째 끝");
+    t.answer("\n> ", "/help");
+    for name in ["/undo", "/skills", "/todo", "/servers", "/open", "/<이름>"] {
+        t.until(name);
+    }
+    t.answer("\n> ", "/skills");
+    t.until("review");
+    t.until("ship");
+    t.answer("\n> ", "/plan");
+    t.answer("\n계획> ", "/look");
+    t.until("둘째 끝");
+    t.answer("\n계획> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+
+    let seen = server.join().unwrap();
+    let count = |body: &str, name: &str| body.matches(&format!("\"name\":\"{name}\"")).count();
+    for name in ["todo", "skill", "server"] {
+        assert_eq!(count(&seen[1], name), 1, "{name} {}", seen[1]);
+        assert!(seen[1].contains(&format!("{name} tool")), "{name}");
+    }
+    assert!(seen[1].contains("- review: ") && seen[1].contains("MARK-ship"));
+    // 계획 모드에는 서버가 없다.
+    assert!(seen[3].contains("살펴봐"));
+    assert_eq!(
+        ["todo", "skill", "server"].map(|n| count(&seen[3], n)),
+        [1, 1, 0]
+    );
+    assert!(!seen[3].contains("server tool"));
+}
