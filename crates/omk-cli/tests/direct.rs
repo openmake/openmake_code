@@ -1796,7 +1796,14 @@ fn servers_skills_and_received_files_stand_together() {
     assert_eq!(t.end().code, Some(0));
 
     let seen = server.join().unwrap();
-    let count = |body: &str, name: &str| body.matches(&format!("\"name\":\"{name}\"")).count();
+    // 도구 목록만 센다 — 앞의 대화에도 부른 도구의 이름이 있다.
+    let count = |asked: &str, name: &str| {
+        let body: serde_json::Value =
+            serde_json::from_str(&asked[asked.find('{').unwrap()..]).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        let named = tools.iter().filter(|t| t["function"]["name"] == name);
+        named.count()
+    };
     for name in ["todo", "skill", "server"] {
         assert_eq!(count(&seen[1], name), 1, "{name} {}", seen[1]);
         assert!(seen[1].contains(&format!("{name} tool")), "{name}");
