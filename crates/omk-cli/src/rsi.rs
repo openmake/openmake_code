@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use crate::context::{self, Context, Stop};
 use crate::guidance::Cache;
 use crate::sessions::stamp;
-use crate::upload::{Rest, State};
+use crate::upload::{Rest, Waiting};
 use crate::{agent_config, config, evidence, out, text};
 
 /// 보일 지침 글의 길이.
@@ -17,11 +17,15 @@ fn when(unix: Option<i64>) -> String {
     text::when(t.map(stamp).as_deref())
 }
 
-fn uploads(waiting: usize, s: State, now: i64) -> String {
-    let mut line = format!(
-        "켜짐 — 대기 {waiting}건, 마지막으로 올린 때 {}",
-        when(s.sent_at)
-    );
+fn uploads(w: &Waiting, now: i64) -> String {
+    let (count, s) = (w.count, w.state);
+    let held = match w.stuck && count > 0 {
+        false => format!("대기 {count}건"),
+        true => format!(
+            "앞서 모은 {count}건을 아직 버리지 못해 멈춤(올리지 않습니다. 다음 질문 때 다시 버립니다)"
+        ),
+    };
+    let mut line = format!("켜짐 — {held}, 마지막으로 올린 때 {}", when(s.sent_at));
     if let (Some(why), Some((_, until))) = (s.rest(now), s.rest) {
         line.push_str(&format!(
             ", {}. {} 이후 다시 확인)",
@@ -54,8 +58,8 @@ pub(crate) fn status(ctx: &Context, dir: &str) -> Result<u8, Stop> {
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let server = config::load(&ctx.dir);
     let kept = evidence::look(&ctx.dir, server.as_ref());
-    let (waiting, state) = kept.upload.unwrap_or_default();
-    let out_of_it = on.upload && state.rest(now) == Some(Rest::NotCollecting);
+    let waiting = kept.upload.unwrap_or_default();
+    let out_of_it = on.upload && waiting.state.rest(now) == Some(Rest::NotCollecting);
     out::say(&match on.record {
         false => "증거 기록: 꺼짐".to_owned(),
         true => format!(
@@ -70,7 +74,7 @@ pub(crate) fn status(ctx: &Context, dir: &str) -> Result<u8, Stop> {
     });
     out::say(&match on.upload {
         false => "증거 올리기: 꺼짐".to_owned(),
-        true => format!("증거 올리기: {}", uploads(waiting, state, now)),
+        true => format!("증거 올리기: {}", uploads(&waiting, now)),
     });
     if !on.inject {
         out::say("지침 받기: 꺼짐");

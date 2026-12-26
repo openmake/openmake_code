@@ -20,13 +20,14 @@ use std::time::Duration;
 use omk_agent::Began;
 use omk_api::rsi::{BATCH_MAX, EvidenceEvent, EvidenceReceipt, SECONDS_MAX};
 use omk_api::{ApiClient, ApiError, RequestLimits};
+use omk_bridge_conn::device_id::uuid_v4;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 
 use crate::backoff::{Backoff, DAY};
 use crate::private_file::{
-    PAUSE, again, append_to, failed, look, open, private_dir, read_text, replace,
+    PAUSE, again, append_to, failed, folder_ok, look, open, private_dir, read_text, replace,
 };
 use crate::sessions::{stamp, unix_now};
 
@@ -36,8 +37,10 @@ const QUEUE_BAD: &str = "queue.jsonl.bad";
 const QUEUE_LOCK: &str = "queue.lock";
 const SEND_LOCK: &str = "send.lock";
 const STATE: &str = "state.json";
-/// 비워야 하는데 아직 다 비우지 못했다는 표시. 있는 동안에는 묻지도 적지도 보내지도 않는다([`Queue::owes`]).
-const PENDING: &str = "clear.pending";
+/// 모아도 된다는 허락 — 서버가 모은다고 답했을 때 대기열을 비우고 만드는 번호다. 창은 받은 번호가 지금 것과 같을 때만 적고 보낸다. 모으지 않는다고
+/// 들었거나 올리기를 껐으면 이것부터 지운다: 꽉 찬 디스크에서도 되고, 나머지를 버리지 못했거나 도중에 끝났어도 남은 것이 나가지 않는다. 다시 모으게 되면 번호가
+/// 달라, 그 전부터 돌던 질문의 것은 들어오지 못한다.
+const PASS: &str = "pass";
 /// 대기열의 상한(bytes) — 넘으면 오래된 것부터 버린다.
 const QUEUE_MAX: u64 = 512 * 1024;
 /// 이보다 오래된 것은 올리지 않고 버린다(초).
@@ -46,9 +49,8 @@ const KEEP: i64 = 7 * DAY;
 const REST: i64 = DAY;
 /// 한 번에 이어서 보내는 묶음의 수.
 const BATCHES_MAX: usize = 10;
-/// 파일에 적지 못해 들고 있는 것의 상한(bytes)과 때(초) — 더 오래 들고 있었으면 그 사이 다른 창이 하루를 쉬고 비웠을 수 있다.
+/// 파일에 적지 못해 들고 있는 것의 상한(bytes).
 const LATE_MAX: usize = 64 * 1024;
-const LATE_KEEP: u64 = 60 * 60;
 const BUSY: &str = "다른 창이 쓰고 있습니다";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 끝날 때 서버의 답을 기다리는 횟수([`PAUSE`] 마다).
@@ -89,10 +91,30 @@ fn lock(p: &Path) -> Result<Option<Lock>, String> {
     }
 }
 
-/// 이 대기열을 비워야 한다고 남긴다 — 비우기 전에 적는다. 못 비우거나 비우다 끝나도 다음 질문이 안다.
-pub(crate) fn owe(dir: &Path) -> Result<(), String> {
-    private_dir(dir)?;
-    append_to(&dir.join(PENDING), "", 0)
+/// 파일을 지운다 — 지울 수 없으면 글이라도 비운다.
+fn empty(p: &Path) -> Result<(), String> {
+    let e = match fs::remove_file(p) {
+        Err(e) if e.kind() != ErrorKind::NotFound => e,
+        _ => return Ok(()),
+    };
+    if look(p)?.is_some_and(|m| m.is_file())
+        && let Ok(f) = OpenOptions::new().write(true).open(p)
+        && f.set_len(0).is_ok()
+    {
+        return Ok(());
+    }
+    Err(failed("지우지 못했습니다", p, &e))
+}
+
+/// 이 대기열의 것을 이제 보내지 않는다 — 허락을 없앤다. 그것마저 안 되면 끝난 쉬는 날을 적어 둔다: 다시 모으기 전에 비우게 된다.
+pub(crate) fn revoke(dir: &Path) {
+    if folder_ok(dir).unwrap_or(false) && empty(&dir.join(PASS)).is_err() {
+        let state = State {
+            rest: Some((Rest::Refused, 0)),
+            ..State::default()
+        };
+        let _ = state.save(dir);
+    }
 }
 
 /// 마지막으로 쓴 지 [`KEEP`] 이 지났는가.
@@ -136,13 +158,21 @@ impl Rest {
 enum Ahead {
     /// 재고 묻는 중 — 그동안 난 것.
     Asking(Vec<EvidenceEvent>),
-    /// 쟀고, 서버가 지금 모은다고 답했다.
-    Known(i64),
+    /// 쟀고, 서버가 지금 모은다고 답했다 — 그때의 허락([`PASS`]).
+    Known(i64, String),
     /// 재지 못했거나 모은다는 답을 듣지 못했다 — 고지를 보기 전이나 수집을 꺼 둔 동안에 시작한 일일 수 있으므로 올리지 않는다.
     Unknown,
 }
 
 type Question = Arc<Mutex<Ahead>>;
+
+/// 아직 파일에 적지 못한 줄들.
+#[derive(Default)]
+struct Late {
+    lines: String,
+    /// 그 줄들이 났을 때의 허락.
+    pass: String,
+}
 
 /// 보낼 것들. 여러 창이 함께 쓴다.
 #[derive(Clone)]
@@ -150,8 +180,8 @@ pub(crate) struct Queue {
     dir: PathBuf,
     /// 지금 도는 질문 — 복사한 것끼리 나눠 갖는다.
     question: Arc<Mutex<Question>>,
-    /// 아직 파일에 적지 못한 줄들과 그 첫 줄의 때(초, UNIX) — 복사한 것끼리 나눠 갖는다.
-    late: Arc<Mutex<(String, i64)>>,
+    /// 복사한 것끼리 나눠 갖는다.
+    late: Arc<Mutex<Late>>,
     /// 지금 쉬는가 — 복사한 것끼리 나눠 갖는다.
     rest: Arc<Mutex<Option<Rest>>>,
 }
@@ -174,25 +204,37 @@ impl Queue {
         *held(&self.rest) = r;
     }
 
-    fn late(&self) -> MutexGuard<'_, (String, i64)> {
+    fn late(&self) -> MutexGuard<'_, Late> {
         held(&self.late)
     }
 
-    /// 비울 것이 남았는가 — 표시가 있거나 쉬는 날이 적혀 있다. 쉬는 날은 끝난 뒤에도 비울 때까지 적혀 있으므로, 둘 중 하나만 적었어도 안다.
-    fn owes(&self) -> bool {
-        let marked = self.dir.join(PENDING).symlink_metadata();
-        !marked.is_err_and(|e| e.kind() == ErrorKind::NotFound)
-            || State::load(&self.dir).rest.is_some()
+    /// 지금의 허락.
+    fn pass(&self) -> Option<String> {
+        let text = read_text(&self.dir, PASS, 64, false).ok().flatten();
+        text.filter(|t| !t.is_empty())
     }
 
-    /// 지금 난 것을 적으면 안 되는가 — 쉬거나(다른 창이 들었으면 상태 파일에 있다) 비울 것이 남았다.
-    fn closed(&self) -> bool {
-        let theirs = || State::load(&self.dir).rest(unix_now());
-        let why = self.rest().or_else(theirs);
-        if why.is_some() {
-            self.set_rest(why);
+    /// 버릴 것이 남았는가 — 허락 없는 대기열이 있거나 쉬는 날이 적혀 있다. 쉬는 날은 끝난 뒤에도 다 버릴 때까지 적혀 있으므로, 둘 중 하나만
+    /// 되었어도 안다.
+    fn owes(&self) -> bool {
+        let there = |name: &str| {
+            let seen = self.dir.join(name).symlink_metadata();
+            !seen.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        };
+        State::load(&self.dir).rest.is_some()
+            || self.pass().is_none() && [QUEUE, QUEUE_BAD].into_iter().any(there)
+    }
+
+    /// 이 허락으로 적거나 보내면 안 되는가 — 쉬거나(다른 창이 들었으면 상태 파일에 있다) 그 허락이 없어졌다.
+    fn closed(&self, pass: &str) -> bool {
+        if self.rest().is_some() {
+            return true;
         }
-        why.is_some() || self.owes()
+        let state = State::load(&self.dir);
+        if let Some(why) = state.rest(unix_now()) {
+            self.set_rest(Some(why));
+        }
+        state.rest.is_some() || self.pass().as_deref() != Some(pass)
     }
 
     /// 잠금을 잡으면 하고, 남이 쥐고 있으면 `None`. 기다리지 않는다.
@@ -249,12 +291,13 @@ impl Queue {
     }
 
     /// 이 질문의 시계를 쟀고 서버가 지금 모은다고 답했다 — 들고 있던 것을 모은다.
-    fn admit(&self, q: &Question, ahead: i64) {
+    fn admit(&self, q: &Question, ahead: i64, pass: &str) {
         let mut q = held(q);
-        if let Ahead::Asking(waiting) = std::mem::replace(&mut *q, Ahead::Known(ahead)) {
+        let known = Ahead::Known(ahead, pass.to_owned());
+        if let Ahead::Asking(waiting) = std::mem::replace(&mut *q, known) {
             for e in &waiting {
                 // 적지 못한 것은 들고 있다가 다음에 적는다.
-                let _ = self.add(e, ahead);
+                let _ = self.add(e, ahead, pass);
             }
         }
     }
@@ -273,15 +316,15 @@ impl Queue {
         let mut question = held(&question);
         match &mut *question {
             Ahead::Asking(waiting) => waiting.push(e.clone()),
-            Ahead::Known(n) => self.add(e, *n)?,
+            Ahead::Known(n, pass) => self.add(e, *n, pass)?,
             Ahead::Unknown => {}
         }
         Ok(())
     }
 
-    /// 때를 `ahead` 초 당겨 더한다 — 쉬는 동안에는 버린다. 지금 적지 못하면 들고 있다가 다음에 함께 적는다.
-    fn add(&self, e: &EvidenceEvent, ahead: i64) -> Result<(), String> {
-        if self.rest().is_some() {
+    /// 때를 `ahead` 초 당겨 더한다 — 쉬거나 허락이 없어졌으면 버린다. 지금 적지 못하면 들고 있다가 다음에 함께 적는다.
+    fn add(&self, e: &EvidenceEvent, ahead: i64, pass: &str) -> Result<(), String> {
+        if self.closed(pass) {
             return Ok(());
         }
         let at = OffsetDateTime::parse(&e.ts, &Rfc3339).ok();
@@ -294,55 +337,61 @@ impl Queue {
         };
         let line = serde_json::to_string(&e).map_err(|e| e.to_string())? + "\n";
         {
-            let (late, since) = &mut *self.late();
-            if late.is_empty() {
-                *since = unix_now();
+            let late = &mut *self.late();
+            if late.pass != pass {
+                *late = Late {
+                    pass: pass.to_owned(),
+                    ..Late::default()
+                };
             }
-            late.push_str(&line);
-            if late.len() > LATE_MAX {
-                *late = newest(late, LATE_MAX).to_owned();
+            late.lines.push_str(&line);
+            if late.lines.len() > LATE_MAX {
+                late.lines = newest(&late.lines, LATE_MAX).to_owned();
             }
         }
-        // 막혀 있어 들고 있게 되면 쉬는 동안의 것이 아닌지 지금 본다 — 쉰 뒤에는 알 수 없다.
-        let put = self.once(|| self.settle());
-        if !matches!(put, Ok(Some(()))) && self.closed() {
-            self.late().0.clear();
-        }
-        put.map(drop)
+        self.once(|| self.settle()).map(drop)
     }
 
-    /// 들고 있던 것을 파일에 적는다 — 잠금을 쥐고 부른다. 그 사이 쉬기로 했거나 비울 것이 남았으면 버린다: 쉬기 시작할 때 비운 대기열에 뒤늦게 적으면
-    /// 쉰 뒤에 올라간다.
+    /// 들고 있던 것을 파일에 적는다 — 잠금을 쥐고 부른다. 그 사이 쉬기로 했거나 허락이 없어졌으면 버린다: 비운 대기열에 뒤늦게 적으면 쉰 뒤에
+    /// 올라간다.
     fn settle(&self) -> Result<(), String> {
-        let (late, since) = &mut *self.late();
-        if late.is_empty() {
+        let Late { lines, pass } = &mut *self.late();
+        if lines.is_empty() {
             return Ok(());
         }
-        if unix_now().abs_diff(*since) > LATE_KEEP || self.closed() {
-            late.clear();
+        if self.closed(pass) {
+            lines.clear();
             return Ok(());
         }
         let p = self.dir.join(QUEUE);
         let len = look(&p)?.map_or(0, |m| m.len());
-        if len + late.len() as u64 > QUEUE_MAX {
+        if len + lines.len() as u64 > QUEUE_MAX {
             // 넘을 때마다 통째로 다시 쓰지 않게 조금 넉넉히 비운다.
             let text = self.text()?;
             replace(&self.dir, QUEUE, newest(&text, QUEUE_MAX as usize / 4 * 3))?;
         }
-        append_to(&p, late, QUEUE_MAX)?;
-        late.clear();
+        append_to(&p, lines, QUEUE_MAX)?;
+        lines.clear();
         Ok(())
     }
 
-    /// 기다리는 수와 올리기의 상태 — 보기만 한다.
-    pub(crate) fn peek(&self) -> (usize, State) {
-        let waiting = self.read().ok().flatten();
-        let waiting = waiting.map_or(0, |t| t.lines().count());
-        (waiting, State::load(&self.dir))
+    /// 이 PC 에 있는 것 — 보기만 한다.
+    pub(crate) fn peek(&self) -> Waiting {
+        let text = self.read().ok().flatten();
+        Waiting {
+            count: text.map_or(0, |t| t.lines().count()),
+            stuck: self.owes(),
+            state: State::load(&self.dir),
+        }
     }
 
     /// 앞의 `max` 개 — 줄과 이벤트. `there` 는 서버의 지금이다. 오래된 것과 깨진 줄, 시작한 때를 알 수 없는 줄은 여기서 버린다.
-    async fn first(&self, there: i64, max: usize) -> Result<Vec<(String, EvidenceEvent)>, String> {
+    async fn first(
+        &self,
+        pass: &str,
+        there: i64,
+        max: usize,
+    ) -> Result<Vec<(String, EvidenceEvent)>, String> {
         let ready = |line: &str| {
             let e: EvidenceEvent = serde_json::from_str(line).ok()?;
             let at = OffsetDateTime::parse(&e.ts, &Rfc3339).ok()?;
@@ -351,8 +400,8 @@ impl Queue {
         };
         self.locked(|| {
             self.settle()?;
-            // 다른 창이 모으지 않는다고 들었는데 아직 비우지 못했다.
-            if self.owes() {
+            // 그 사이 다른 창이 모으지 않는다고 들었거나 사용자가 올리기를 껐다.
+            if self.closed(pass) {
                 return Ok(Vec::new());
             }
             let text = self.text()?;
@@ -368,43 +417,63 @@ impl Queue {
         .await
     }
 
-    /// 모두 버린다.
-    async fn clear(&self, now: i64) -> Result<(), String> {
-        self.locked(|| self.wipe(now)).await
-    }
-
-    /// 비울 것이 남았으면 버린다. 잠금을 쥐고 다시 본다 — 그 사이 다른 창이 비우고, 모은다는 답을 듣고 새로 적었으면 그것은 버리지 않는다.
-    async fn clear_owed(&self, now: i64) -> Result<(), String> {
+    /// 버릴 것이 남았으면 버린다. 잠금을 쥐고 다시 본다 — 그 사이 다른 창이 비우고, 모은다는 답을 듣고 새로 적었으면 그것은 버리지 않는다.
+    async fn clear(&self, clock: impl Fn() -> i64) -> Result<(), String> {
         if !self.owes() {
             return Ok(());
         }
-        let wipe = || if self.owes() { self.wipe(now) } else { Ok(()) };
+        let wipe = || {
+            if self.owes() {
+                self.wipe(&clock)
+            } else {
+                Ok(())
+            }
+        };
         self.locked(wipe).await
     }
 
-    /// 읽을 수 없어 옮겨 둔 것까지 버리고, 다 버린 뒤에야 비워야 한다는 것을 지운다 — 잠금을 쥐고 부른다.
-    fn wipe(&self, now: i64) -> Result<(), String> {
-        let gone = |name: &str| {
-            let p = self.dir.join(name);
-            match fs::remove_file(&p) {
-                Err(e) if e.kind() != ErrorKind::NotFound => {
-                    Err(failed("지우지 못했습니다", &p, &e))
-                }
-                _ => Ok(()),
-            }
-        };
-        self.late().0.clear();
-        replace(&self.dir, QUEUE, "")?;
-        gone(QUEUE_BAD)?;
+    /// 읽을 수 없어 옮겨 둔 것까지 모두 버린다. 허락이 먼저고, 하나를 버리지 못해도 나머지는 버린다. 끝난 쉬는 날은 다 버린 뒤에 지운다.
+    fn wipe(&self, clock: impl Fn() -> i64) -> Result<(), String> {
+        self.late().lines.clear();
+        let gone = [PASS, QUEUE, QUEUE_BAD].map(|name| empty(&self.dir.join(name)));
+        gone.into_iter().collect::<Result<(), _>>()?;
         let state = State::load(&self.dir);
-        if state.rest.is_some() && state.rest(now).is_none() {
+        if state.rest.is_some() && state.rest(clock()).is_none() {
             let state = State {
                 rest: None,
                 ..state
             };
             state.save(&self.dir)?;
         }
-        gone(PENDING)
+        Ok(())
+    }
+
+    /// 서버가 모은다고 답했다 — 지금의 허락을 얻는다. 없으면 모두 버리고 새로 만든다. 그 사이 다른 창이 모으지 않는다고 들었으면 `None` 이다: 어느
+    /// 답이 나중 것인지 알 수 없다.
+    async fn permit(&self, clock: impl Fn() -> i64) -> Result<Option<String>, String> {
+        // 쉬는 날을 먼저 본다 — 듣는 쪽은 그것을 적고 나서 허락을 지운다.
+        let now = || match State::load(&self.dir).rest {
+            Some(_) => None,
+            None => self.pass(),
+        };
+        if let Some(pass) = now() {
+            return Ok(Some(pass));
+        }
+        self.locked(|| {
+            let rest = State::load(&self.dir).rest(clock());
+            if rest.is_some() {
+                self.set_rest(rest);
+                return Ok(None);
+            }
+            if let Some(pass) = now() {
+                return Ok(Some(pass));
+            }
+            self.wipe(&clock)?;
+            let pass = uuid_v4()?;
+            replace(&self.dir, PASS, &pass)?;
+            Ok(Some(pass))
+        })
+        .await
     }
 
     /// 보낸 줄을 지운다 — 그 사이 앞이 잘렸을 수 있어 자리가 아니라 글자로 찾는다.
@@ -427,7 +496,7 @@ impl Drop for Queue {
             return;
         }
         for _ in 0..20 {
-            if self.late().0.is_empty() {
+            if self.late().lines.is_empty() {
                 return;
             }
             if matches!(self.once(|| self.settle()), Ok(Some(()))) {
@@ -436,6 +505,15 @@ impl Drop for Queue {
             std::thread::sleep(PAUSE);
         }
     }
+}
+
+/// 대기열을 본 것([`Queue::peek`]).
+#[derive(Default)]
+pub(crate) struct Waiting {
+    pub(crate) count: usize,
+    /// 버릴 것이 남아 있다([`Queue::owes`]).
+    pub(crate) stuck: bool,
+    pub(crate) state: State,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -485,13 +563,13 @@ impl State {
             .then_some(why)
     }
 
-    /// 보낸 답을 반영한다.
+    /// 보낸 답을 반영한다. 이미 적힌 쉬는 날은 두고 — 다 버린 뒤에 지운다([`Queue::wipe`]).
     fn after(self, sent: &Result<EvidenceReceipt, ApiError>, now: i64) -> State {
         match sent {
             Ok(r) => State {
                 wait: Backoff::default(),
                 sent_at: (r.accepted > 0).then_some(now).or(self.sent_at),
-                rest: Rest::told(r).map(|why| (why, now + REST)),
+                rest: Rest::told(r).map(|why| (why, now + REST)).or(self.rest),
             },
             Err(e) => State {
                 wait: self.wait.after(e, now),
@@ -559,23 +637,31 @@ impl Uploader {
         }
     }
 
-    /// 들은 것을 적고, 서버가 모으지 않으면 모아 둔 것을 버린다. 이어서 보내도 되는가를 돌려준다. 그 사이 다른 창이 모으지 않는다고 들었으면 그것을
-    /// 따른다 — 어느 답이 나중 것인지 알 수 없다.
-    async fn heard(&self, mut state: State, now: i64) -> Result<bool, String> {
-        if state.rest(now).is_none() {
-            state.rest = State::load(&self.queue.dir).rest;
+    /// 서버의 답을 상태에 적고, 모으지 않는다는 것이면 모아 둔 것을 버린다. 잠금 안에서 읽고 적는다 — 그 사이 다른 창이 적은 쉬는 날을 덮어쓰지 않는다.
+    async fn heard(
+        &self,
+        told: impl Fn(State) -> State,
+        clock: impl Fn() -> i64,
+    ) -> Result<(), String> {
+        let q = &self.queue;
+        let put = || told(State::load(&q.dir)).save(&q.dir);
+        let Some((why, _)) = told(State::default()).rest else {
+            return q.locked(put).await;
+        };
+        let stop = || {
+            let kept = put();
+            q.wipe(&clock).and(kept)
+        };
+        // 남이 잠금을 쥐고 있으면 그냥 먼저 한다 — 기다리는 사이 프로그램이 끝나도 들은 것이 남는다. 적고 보내는 쪽이 쉬는 날과 허락을 다시 보므로
+        // 그래도 되고, 쥔 쪽이 되돌려 놓은 것은 잠금을 잡고 다시 지운다.
+        let done = matches!(q.once(stop), Ok(Some(())));
+        let at_once = if done { Ok(()) } else { stop() };
+        // 이제부터는 이 PC 에도 쌓지 않는다. 적기 전에 알리면 더 기다릴 것이 없다고 보고 프로그램이 끝날 수 있다.
+        q.set_rest(Some(why));
+        match done {
+            true => at_once,
+            false => q.locked(stop).await.or(at_once),
         }
-        let rest = state.rest(now);
-        self.queue.set_rest(rest);
-        if rest.is_some() {
-            // 적지 못해도 상태에 쉬는 날이 적히면 안다.
-            let _ = again(|| owe(&self.queue.dir)).await;
-        }
-        let kept = again(|| state.save(&self.queue.dir)).await;
-        if rest.is_some() {
-            self.queue.clear(now).await?;
-        }
-        kept.map(|()| rest.is_none())
     }
 
     async fn round(
@@ -595,23 +681,20 @@ impl Uploader {
         began: Began,
         clock: impl Fn() -> i64,
     ) -> Result<(), String> {
-        let now = clock();
         let dir = &self.queue.dir;
         self.queue.tidy();
         // 다른 창이 들은 것도 여기서 안다.
         let state = State::load(dir);
+        let now = clock();
         self.queue.set_rest(state.rest(now));
-        if state.rest(now).is_some() {
-            return self.queue.clear(now).await;
-        }
-        // 쉬기 시작할 때 비우지 못했으면 그것부터다. 못 비우면 묻지도 보내지도 않는다.
-        self.queue.clear_owed(now).await?;
-        // 물러난 동안에는 묻지 않는다.
-        if !state.wait.due(now) {
+        // 앞에서 다 버리지 못했으면 그것부터다. 못 버리면 묻지도 보내지도 않는다.
+        self.queue.clear(&clock).await?;
+        // 쉬거나 물러난 동안에는 묻지 않는다.
+        if state.rest(now).is_some() || !state.wait.due(now) {
             return Ok(());
         }
         // 서버에 닿지 않는다.
-        let Some((ahead, there)) = self.measure(began, clock).await else {
+        let Some((ahead, there)) = self.measure(began, &clock).await else {
             return Ok(());
         };
         private_dir(dir)?;
@@ -619,50 +702,48 @@ impl Uploader {
         let sole = || lock(&dir.join(SEND_LOCK))?.ok_or_else(|| BUSY.to_owned());
         let first = sole();
         // 모아 둔 것이 없어도 묻는다 — 모으지 않으면 이 질문의 것부터 쌓지 않는다.
-        let told = self.ask().await;
-        let mut state = State::load(dir);
-        match told {
-            Ok(None) => self.queue.admit(question, ahead),
+        match self.ask().await {
+            Ok(None) => {}
             Ok(Some(why)) => {
-                state.rest = Some((why, now + REST));
-                return self.heard(state, now).await.map(drop);
+                let rest = Some((why, clock() + REST));
+                return self.heard(|s| State { rest, ..s }, &clock).await;
             }
             Err(e) => {
-                state.wait = state.wait.after(&e, now);
-                return self.heard(state, now).await.map(drop);
+                let e = Err(e);
+                return self.heard(|s| s.after(&e, now), &clock).await;
             }
         }
+        let Some(pass) = self.queue.permit(&clock).await? else {
+            return Ok(());
+        };
+        self.queue.admit(question, ahead, &pass);
         let _sole = match first {
             Ok(l) => l,
             Err(_) => again(sole).await?,
         };
-        // 그 사이 다른 창이 들었을 수 있다.
-        state = State::load(dir);
-        if state.rest(now).is_some() {
-            self.queue.set_rest(state.rest(now));
-            return self.queue.clear(now).await;
-        }
-        if !state.wait.due(now) {
+        // 그 사이 다른 창이 물러나기로 했을 수 있다.
+        if !State::load(dir).wait.due(now) {
             return Ok(());
         }
         for _ in 0..BATCHES_MAX {
-            let batch = self.queue.first(there, BATCH_MAX).await?;
+            let batch = self.queue.first(&pass, there, BATCH_MAX).await?;
             if batch.is_empty() {
                 break;
             }
             let (lines, events): (HashSet<String>, Vec<EvidenceEvent>) = batch.into_iter().unzip();
             let sent = self.client.send_evidence(VERSION, &events).await;
-            let bad = sent.as_ref().is_err_and(refused);
             // 받지 않을 줄은 지우므로 물러날 까닭이 없다.
-            if !bad {
-                state = state.after(&sent, now);
-            }
-            let go = self.heard(state, now).await;
+            let bad = sent.as_ref().is_err_and(refused);
+            let noted = match bad {
+                true => Ok(()),
+                false => self.heard(|s| s.after(&sent, now), &clock).await,
+            };
             // 적지 못했어도 보낸 것은 지운다 — 안 지우면 다음에 또 보낸다.
             if bad || sent.is_ok() {
                 self.queue.remove(&lines).await?;
             }
-            if !go? || (sent.is_err() && !bad) {
+            noted?;
+            if sent.is_err() && !bad {
                 break;
             }
         }

@@ -7,15 +7,16 @@ use std::sync::{Arc, Mutex};
 
 use omk_agent::Began;
 use omk_api::rsi::{
-    BATCH_MAX, EvidenceEvent, SECONDS_MAX, Scope, ScopeType, SignalOutcome, SignalType, Surface,
+    BATCH_MAX, EvidenceEvent, EvidenceReceipt, SECONDS_MAX, Scope, ScopeType, SignalOutcome,
+    SignalType, Surface,
 };
-use omk_api::{ApiClient, ApiKey};
+use omk_api::{ApiClient, ApiError, ApiKey};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::{
-    Ahead, BATCHES_MAX, BUSY, LIMITS, PENDING, QUEUE, QUEUE_BAD, QUEUE_LOCK, QUEUE_MAX, Queue,
-    Rest, SEND_LOCK, STATE, State, Uploader, held, owe,
+    Ahead, BATCHES_MAX, BUSY, LIMITS, PASS, QUEUE, QUEUE_BAD, QUEUE_LOCK, QUEUE_MAX, Queue, Rest,
+    SEND_LOCK, STATE, State, Uploader, held, revoke,
 };
 use crate::backoff::{DAY, HOUR, MINUTE};
 use crate::private_file::PAUSE;
@@ -65,9 +66,23 @@ fn event(at: i64, n: usize) -> EvidenceEvent {
     }
 }
 
+/// 지금의 허락 — 없으면 서버가 모은다고 답한 것처럼 만든다.
+fn pass(q: &Queue) -> String {
+    let made = || block(q.permit(|| NOW)).unwrap();
+    q.pass().unwrap_or_else(made)
+}
+
 /// 시계를 맞춰 둔 이벤트를 대기열에 바로 넣는다.
 fn put(q: &Queue, e: &EvidenceEvent) {
-    q.add(e, 0).unwrap();
+    q.add(e, 0, &pass(q)).unwrap();
+}
+
+/// 모으지 않는다는 답을 `at` 에 들었을 때의 상태.
+fn resting(at: i64) -> State {
+    State {
+        rest: Some((Rest::NotCollecting, at + DAY)),
+        ..State::default()
+    }
 }
 
 fn numbers(q: &Queue) -> Vec<u64> {
@@ -334,6 +349,7 @@ fn a_server_that_takes_nothing_is_sent_nothing_and_left_alone_for_a_day() {
         for n in 0..150 {
             put(&q, &event(NOW, n));
         }
+        let mine = pass(&q);
         let s = answering(Answers {
             asks: vec![reply.clone(), reply],
             replies: vec![taken()],
@@ -343,11 +359,12 @@ fn a_server_that_takes_nothing_is_sent_nothing_and_left_alone_for_a_day() {
         run(&u, NOW);
         assert_eq!((q.rest(), numbers(&q).len()), (Some(why), 0));
 
-        put(&other, &event(NOW, 200));
+        // 이미 돌던 창의 것은 적히지 않는다.
+        q.add(&event(NOW, 200), 0, &mine).unwrap();
         run(&theirs, NOW + DAY - 1);
         assert_eq!(other.rest(), Some(why));
         for w in [&q, &other] {
-            put(w, &event(NOW, 201));
+            w.add(&event(NOW, 201), 0, &mine).unwrap();
         }
         // 버리기 전에 이미 없다 — 쉬는 동안에는 모으지 않는다.
         assert!(numbers(&q).is_empty());
@@ -524,7 +541,7 @@ fn the_queue_is_limited_by_size_and_age() {
     let file = q.dir.join(QUEUE);
     let text = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, format!("깨진 줄\n{text}")).unwrap();
-    let batch = block(q.first(NOW, BATCH_MAX));
+    let batch = block(q.first(&pass(&q), NOW, BATCH_MAX));
     assert_eq!(batch.len(), 1);
     assert_eq!(numbers(&q), [2]);
 }
@@ -617,7 +634,7 @@ fn events_wait_for_the_clock_of_their_own_question() {
     assert!(!q.dir.exists());
     for (question, ahead) in asking.iter().zip([Some(5), None, Some(7)]) {
         if let Some(n) = ahead {
-            q.admit(question, n);
+            q.admit(question, n, &pass(&q));
         }
         q.close(question);
     }
@@ -666,52 +683,41 @@ fn only_what_the_server_agreed_to_take_is_written() {
     }
 }
 
-/// 대기열이 막혀 들고 있던 것은, 그 사이 쉬기로 했으면 적지 않는다 — 적으면 쉰 뒤에 올라간다. 다른 창이 들은 것도 적기 전에 안다.
+/// 대기열이 막혀 들고 있던 것은, 그 사이 쉬기로 했거나 허락이 없어졌으면 적지 않는다 — 적으면 쉰 뒤에 올라간다. 다른 창이 한 일도 적기 전에 안다.
 #[test]
 fn what_was_held_back_is_dropped_once_the_rest_begins() {
     let (_t, q) = queue("held");
+    let mine = pass(&q);
+    let hold = |n: usize| {
+        let _busy = lock(q.dir.join(QUEUE_LOCK));
+        q.add(&event(NOW, n), 0, &mine).unwrap();
+        q.late().lines.len()
+    };
+    let settle = || q.once(|| q.settle()).unwrap().unwrap();
     put(&q, &event(NOW, 1));
-    let busy = lock(q.dir.join(QUEUE_LOCK));
-    put(&q, &event(NOW, 2));
+    assert_ne!(hold(2), 0);
     q.set_rest(Some(Rest::Refused));
-    drop(busy);
-    q.once(|| q.settle()).unwrap().unwrap();
+    settle();
     q.set_rest(None);
-    q.once(|| q.settle()).unwrap().unwrap();
+    settle();
     assert_eq!(numbers(&q), [1]);
 
-    let theirs = State {
-        rest: Some((Rest::NotCollecting, unix_now() + HOUR)),
-        ..State::default()
-    };
-    // 막혀 있으면 적을 때가 아니라 난 때에 본다 — 쉬는 날이 지난 뒤에 풀리면 쉬는 동안의 것인지 알 수 없다.
-    theirs.save(&q.dir).unwrap();
-    for blocked in [true, false] {
-        q.set_rest(None);
-        let _busy = blocked.then(|| lock(q.dir.join(QUEUE_LOCK)));
-        put(&q, &event(NOW, 3));
-        assert_eq!(
-            (q.rest(), numbers(&q), q.late().0.len()),
-            (Some(Rest::NotCollecting), vec![1], 0)
-        );
-    }
-
-    // 비울 것이 남은 대기열에는 적지 않는다.
+    // 다른 창이 쉬기로 했으면 난 때에 안다.
+    resting(unix_now()).save(&q.dir).unwrap();
+    assert_eq!((hold(3), q.rest()), (0, Some(Rest::NotCollecting)));
     std::fs::remove_file(q.dir.join(STATE)).unwrap();
     q.set_rest(None);
-    owe(&q.dir).unwrap();
-    put(&q, &event(NOW, 4));
-    assert_eq!((numbers(&q), q.late().0.len()), (vec![1], 0));
-    std::fs::remove_file(q.dir.join(PENDING)).unwrap();
 
-    // 오래 들고 있던 것은 그 사이 다른 창이 쉬고 비웠을 수 있다.
-    let busy = lock(q.dir.join(QUEUE_LOCK));
-    put(&q, &event(NOW, 5));
-    drop(busy);
-    q.late().1 -= HOUR + 1;
-    put(&q, &event(NOW, 6));
+    // 허락이 없어졌거나 바뀌었어도 같다. 새 허락으로 난 것만 적힌다.
+    assert_ne!(hold(4), 0);
+    revoke(&q.dir);
+    hold(5);
+    assert_ne!(mine, pass(&q));
+    hold(6);
+    settle();
+    assert_eq!((numbers(&q).len(), q.late().lines.len()), (0, 0));
     put(&q, &event(NOW, 7));
-    assert_eq!(numbers(&q), [1, 7]);
+    assert_eq!(numbers(&q), [7]);
 }
 
 /// 끝날 때 서버의 답이 오는 중이면 조금 기다리고, 오지 않으면 그냥 끝낸다. 들고 있는 것이 없으면 기다리지 않는다. 기다릴 일만 남으면 저절로 가는
@@ -719,6 +725,7 @@ fn what_was_held_back_is_dropped_once_the_rest_begins() {
 #[test]
 fn the_end_waits_a_little_for_the_answer() {
     let (_t, q) = queue("finish");
+    let mine = pass(&q);
     let u = uploader(&q, &Seen::default().at("http://127.0.0.1:9"));
     let took = |held: bool, answers: bool| {
         let question = q.begin();
@@ -735,7 +742,7 @@ fn the_end_waits_a_little_for_the_answer() {
             let answer = async {
                 tokio::time::sleep(PAUSE * 5).await;
                 if answers {
-                    q.admit(&question, 0);
+                    q.admit(&question, 0, &mine);
                 }
             };
             let end = async {
@@ -788,33 +795,47 @@ fn a_broken_state_stops_nothing() {
     }
 }
 
-/// 모으지 않는다고 들었는데 비우지 못했으면, 하루가 지나 다시 모으게 되어도 그때 남은 것은 나가지 않는다. 다 비우기 전에는 묻지도 않는다.
+/// 대기열을 막고, 푸는 것을 돌려준다.
+type Block = fn(&Queue) -> Box<dyn FnOnce()>;
+
+/// 다른 창이 잠금을 쥐고 놓지 않는다.
+fn locked(q: &Queue) -> Box<dyn FnOnce()> {
+    let other = lock(q.dir.join(QUEUE_LOCK));
+    Box::new(move || drop(other))
+}
+
+/// 파일의 자리에 지울 수도 바꿀 수도 없는 것이 있다.
+fn stuck(p: PathBuf) -> Box<dyn FnOnce()> {
+    let aside = p.with_extension("aside");
+    let there = std::fs::rename(&p, &aside).is_ok();
+    std::fs::create_dir(&p).unwrap();
+    Box::new(move || {
+        std::fs::remove_dir(&p).unwrap();
+        if there {
+            std::fs::rename(&aside, &p).unwrap();
+        }
+    })
+}
+
+/// 모으지 않는다고 들은 때 무엇을 못 했든, 하루가 지나 다시 모으게 되어도 그때 있던 것은 나가지 않는다. 그 사이 이미 돌던 창에서 난 것도 같다.
 #[test]
 fn what_could_not_be_cleared_never_goes_out() {
-    // 막고, 푸는 것을 돌려준다.
-    type Block = fn(&Queue) -> Box<dyn FnOnce()>;
-    let locked: Block = |q| {
-        let other = lock(q.dir.join(QUEUE_LOCK));
-        Box::new(move || drop(other))
-    };
-    // 대기열의 자리에 바꿀 수 없는 것이 있다.
-    let stuck: Block = |q| {
-        let (file, aside) = (q.dir.join(QUEUE), q.dir.join("aside"));
-        std::fs::rename(&file, &aside).unwrap();
-        std::fs::create_dir(&file).unwrap();
+    let nothing: Block = |_| Box::new(|| {});
+    let queue_stuck: Block = |q| stuck(q.dir.join(QUEUE));
+    let state_stuck: Block = |q| stuck(q.dir.join(STATE));
+    let pass_stuck: Block = |q| stuck(q.dir.join(PASS));
+    let both: Block = |q| {
+        let (a, b) = (locked(q), stuck(q.dir.join(STATE)));
         Box::new(move || {
-            std::fs::remove_dir(&file).unwrap();
-            std::fs::rename(&aside, &file).unwrap();
+            a();
+            b();
         })
     };
-    // 표시나 상태를 적지 못하는 것 — 하나만 적혀도 된다.
-    for (block, no_state, no_mark) in [
-        (locked, false, false),
-        (stuck, false, false),
-        (locked, true, false),
-        (stuck, false, true),
-    ] {
+    let cases = [nothing, locked, queue_stuck, state_stuck, pass_stuck, both];
+    for (i, block) in cases.into_iter().enumerate() {
         let (_t, q) = queue("owed");
+        let other = Queue::new(q.dir.clone());
+        let mine = pass(&q);
         for n in 0..5 {
             put(&q, &event(NOW, n));
         }
@@ -824,36 +845,80 @@ fn what_could_not_be_cleared_never_goes_out() {
             ..Answers::default()
         });
         let release = block(&q);
-        if no_state {
-            std::fs::create_dir(q.dir.join(STATE)).unwrap();
+        let u = uploader(&q, &s);
+        let failed = round(&u, NOW).is_err();
+        // 잠금은 기다리다 그냥 하므로 잠겨 있기만 한 것은 실패가 아니다.
+        assert_eq!(failed, i > 1, "{i}");
+        other.add(&event(NOW, 6), 0, &mine).unwrap();
+        // 대기열이나 허락을 아직 버리지 못하면 다음 날도 묻지 않는다.
+        if [2, 4].contains(&i) {
+            assert!(round(&u, NOW + DAY).is_err());
+            assert_eq!(s.asked(), 1);
         }
-        assert!(round(&uploader(&q, &s), NOW).is_err());
-        assert!(q.dir.join(PENDING).exists());
-        if no_mark {
-            std::fs::remove_file(q.dir.join(PENDING)).unwrap();
-        }
-        drop(q.clone());
-
-        // 다음 날, 새로 띄운 창.
-        let next = Queue::new(q.dir.clone());
-        let u = uploader(&next, &s);
-        assert!(round(&u, NOW + DAY).is_err());
-        assert_eq!((s.asked(), s.got().len()), (1, 0));
         release();
+        other.add(&event(NOW, 7), 0, &mine).unwrap();
+        drop((q, u));
+
+        // 다음 날, 새로 띄운 창. 이미 돌던 창의 질문은 아직 돈다.
+        let next = Queue::new(other.dir.clone());
+        let u = uploader(&next, &s);
         let question = next.begin();
         next.push(&event(NOW + DAY, 9)).unwrap();
-        // 상태를 끝내 적지 못하면 그것으로 끝이지만, 새로 난 것은 나간다.
-        let done = wait(u.round(&question, Began::at(NOW + DAY), || NOW + DAY));
-        assert_eq!(done.is_err(), no_state);
-        assert_eq!((s.got(), numbers(&next).len()), (vec![vec![9]], 0));
-        assert!(!next.owes());
+        block_on_round(&u, &question, NOW + DAY);
+        other.set_rest(None);
+        other.add(&event(NOW, 8), 0, &mine).unwrap();
+        assert_eq!((s.got(), numbers(&next).len()), (vec![vec![9]], 0), "{i}");
+        assert!(!next.owes(), "{i}");
     }
 }
 
-/// 비우다 끝나도 같다 — 표시만 남았든, 쉬는 날만 남았든, 다 비우고 표시를 지우지 못했든.
+fn block_on_round(u: &Uploader, question: &super::Question, now: i64) {
+    block(u.round(question, Began::at(now), || now));
+}
+
+/// 허락을 없애지 못하면 다른 길로 남긴다 — 그 허락으로는 적히지도 나가지도 않고, 다시 모으기 전에 버린다.
+#[test]
+fn a_pass_that_cannot_be_revoked_is_still_closed() {
+    let (_t, q) = queue("unrevoked");
+    put(&q, &event(NOW, 1));
+    let mine = pass(&q);
+    let release = stuck(q.dir.join(PASS));
+    revoke(&q.dir);
+    release();
+    assert_eq!((q.pass().as_ref(), q.closed(&mine)), (Some(&mine), true));
+    let s = server(vec![]);
+    run(&uploader(&q, &s), NOW);
+    assert_eq!((s.asked(), numbers(&q).len()), (1, 0));
+    assert_ne!(q.pass(), Some(mine));
+}
+
+/// 함께 모은다고 들은 창들은 같은 허락을 갖는다 — 서로의 것을 버리지 않는다.
+#[test]
+fn windows_told_yes_together_share_one_pass() {
+    for round in 0..10 {
+        let (_t, q) = queue("shared");
+        let go = std::sync::Barrier::new(4);
+        let window = |n: usize| {
+            let q = Queue::new(q.dir.clone());
+            go.wait();
+            let pass = block(q.permit(|| NOW)).unwrap();
+            q.add(&event(NOW, n), 0, &pass).unwrap();
+            pass
+        };
+        let window = &window;
+        let all: Vec<String> = std::thread::scope(|s| {
+            let running: Vec<_> = (0..4).map(|n| s.spawn(move || window(n))).collect();
+            running.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(all.iter().all(|p| *p == all[0]), "{round} {all:?}");
+        assert_eq!(numbers(&q).len(), 4, "{round}");
+    }
+}
+
+/// 버리다 끝나도 같다 — 허락만 지웠든, 쉬는 날만 적었든, 대기열은 비웠든.
 #[test]
 fn a_clearing_that_was_cut_off_is_finished_first() {
-    for (marked, rested, emptied) in [
+    for (revoked, rested, emptied) in [
         (true, false, false),
         (false, true, false),
         (true, true, false),
@@ -862,8 +927,8 @@ fn a_clearing_that_was_cut_off_is_finished_first() {
         let (_t, q) = queue("cut");
         put(&q, &event(NOW, 1));
         std::fs::write(q.dir.join(QUEUE_BAD), [0xff]).unwrap();
-        if marked {
-            owe(&q.dir).unwrap();
+        if revoked {
+            revoke(&q.dir);
         }
         if rested {
             let rest = Some((Rest::Refused, NOW));
@@ -884,63 +949,169 @@ fn a_clearing_that_was_cut_off_is_finished_first() {
     }
 }
 
-/// 지울 수 없는 것이 남아 있으면 비운 것이 아니다.
+/// 쉬기로 하고 버리기 전에 끝났으면, 쉬는 동안의 다음 질문이 묻지 않고 버린다.
+#[test]
+fn what_was_left_when_the_rest_began_is_cleared_without_asking() {
+    let (_t, q) = queue("began");
+    put(&q, &event(NOW, 1));
+    resting(NOW).save(&q.dir).unwrap();
+    let s = server(vec![]);
+    run(&uploader(&Queue::new(q.dir.clone()), &s), NOW + 1);
+    assert_eq!((s.asked(), numbers(&q).len(), q.pass()), (0, 0, None));
+    assert_eq!(State::load(&q.dir), resting(NOW));
+}
+
+/// 지울 수 없는 것이 남아 있으면 버린 것이 아니다 — 묻지도 않는다. 하나를 지우지 못해도 나머지는 지운다.
 #[test]
 fn it_is_not_cleared_until_everything_is_gone() {
     let (_t, q) = queue("partly");
     put(&q, &event(NOW, 1));
-    owe(&q.dir).unwrap();
-    let bad = q.dir.join(QUEUE_BAD);
-    std::fs::create_dir(&bad).unwrap();
+    revoke(&q.dir);
+    let release = stuck(q.dir.join(QUEUE_BAD));
     let s = server(vec![]);
     let u = uploader(&q, &s);
     assert!(round(&u, NOW).is_err());
-    assert_eq!((s.asked(), q.owes()), (0, true));
-    std::fs::remove_dir(&bad).unwrap();
+    assert_eq!((s.asked(), numbers(&q).len(), q.owes()), (0, 0, true));
+    release();
     run(&u, NOW);
     assert_eq!((s.asked(), q.owes()), (1, false));
 }
 
-/// 비우기를 다시 하려고 잠금을 기다리는 사이 다른 창이 비우고 새로 적었으면, 새로 적은 것은 버리지 않는다.
+/// 지울 수 없는 파일은 글이라도 비운다 — 폴더를 고칠 수 없어도 된다.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_removed_is_emptied() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, q) = queue("readonly");
+    put(&q, &event(NOW, 1));
+    let mode = |m: u32| std::fs::set_permissions(&q.dir, PermissionsExt::from_mode(m)).unwrap();
+    mode(0o500);
+    q.wipe(|| NOW).unwrap();
+    mode(0o700);
+    let left = |name| std::fs::read_to_string(q.dir.join(name)).unwrap();
+    assert_eq!(
+        (left(QUEUE), left(PASS), q.pass()),
+        (String::new(), String::new(), None)
+    );
+
+    // 다른 곳을 가리키는 링크는 링크만 지운다.
+    let theirs = q.dir.join("theirs");
+    std::fs::write(&theirs, "남의 것").unwrap();
+    std::fs::remove_file(q.dir.join(PASS)).unwrap();
+    std::os::unix::fs::symlink(&theirs, q.dir.join(PASS)).unwrap();
+    assert_eq!(q.pass(), None);
+    q.wipe(|| NOW).unwrap();
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "남의 것");
+}
+
+/// 버리기를 다시 하려고 잠금을 기다리는 사이 다른 창이 버리고 새로 적었으면, 새로 적은 것은 버리지 않는다.
 #[test]
 fn clearing_again_spares_what_another_window_just_wrote() {
     let (_t, q) = queue("spared");
     put(&q, &event(NOW, 1));
-    owe(&q.dir).unwrap();
+    revoke(&q.dir);
     let late = Queue::new(q.dir.clone());
     let theirs = lock(q.dir.join(QUEUE_LOCK));
     std::thread::scope(|s| {
-        s.spawn(|| wait(late.clear_owed(NOW)));
+        s.spawn(|| wait(late.clear(|| NOW)));
         std::thread::sleep(PAUSE * 5);
-        q.wipe(NOW).unwrap();
-        q.late().0.push_str("{}\n");
-        q.late().1 = unix_now();
-        q.settle().unwrap();
+        q.wipe(|| NOW).unwrap();
+        std::fs::write(q.dir.join(PASS), "new").unwrap();
+        std::fs::write(q.dir.join(QUEUE), "{}\n").unwrap();
         drop(theirs);
     });
     assert_eq!(q.text().unwrap(), "{}\n");
 }
 
-/// 올리는 도중에 다른 창이 모으지 않는다고 들었으면 거기서 멈춘다 — 그 창이 아직 비우지 못했어도, 내가 받은 답은 모은다는 것이어도.
+/// 올리는 도중에 다른 창이 모으지 않는다고 들었거나 사용자가 올리기를 껐으면 거기서 멈춘다 — 그 창이 아직 버리지 못했어도, 내가 받은 답은 모은다는
+/// 것이어도.
 #[test]
 fn another_window_that_was_told_no_stops_the_upload() {
     let (_t, q) = queue("told");
     put(&q, &event(NOW, 1));
-    owe(&q.dir).unwrap();
-    assert!(block(q.first(NOW, BATCH_MAX)).is_empty());
-    std::fs::remove_file(q.dir.join(PENDING)).unwrap();
-    assert_eq!(block(q.first(NOW, BATCH_MAX)).len(), 1);
+    let mine = pass(&q);
+    let next = || block(q.first(&mine, NOW, BATCH_MAX)).len();
+    assert_eq!(next(), 1);
+    let at = unix_now();
+    resting(at).save(&q.dir).unwrap();
+    assert_eq!((next(), q.rest()), (0, Some(Rest::NotCollecting)));
+    // 모은다는 내 답은 그 창의 답을 이기지 못한다.
+    assert_eq!(block(q.permit(|| at)), None);
+    std::fs::remove_file(q.dir.join(STATE)).unwrap();
+    q.set_rest(None);
+    assert_eq!(next(), 1);
+    revoke(&q.dir);
+    assert_eq!(next(), 0);
+}
 
-    let rest = Some((Rest::NotCollecting, NOW + DAY));
-    let theirs = State {
-        rest,
-        ..State::default()
+/// 먼저 물은 창이 답을 기다리는 사이 1초 뒤에 시작한 창이 모으지 않는다고 들었다. 먼저 물은 창이 무슨 답을 듣든 그 쉬는 날은 남고, 이미 돌던 창에서 난
+/// 것은 적히지 않는다.
+#[test]
+fn a_window_that_asked_earlier_does_not_undo_the_rest() {
+    for reply in [told(false, true), told(true, true), (500, json!({}))] {
+        let (_t, q) = queue("earlier");
+        put(&q, &event(NOW, 1));
+        let running = Queue::new(q.dir.clone());
+        let mine = pass(&q);
+        let s = answering(Answers {
+            asks: vec![reply.clone()],
+            ..Answers::default()
+        });
+        // 시작할 때 한 번 보고, 그 뒤에는 다른 창이 이미 들었다.
+        let (seen, heard) = (std::cell::Cell::new(0), resting(NOW + 1));
+        let clock = || {
+            if seen.replace(seen.get() + 1) == 1 {
+                heard.save(&q.dir).unwrap();
+                revoke(&q.dir);
+            }
+            NOW + 2 * i64::from(seen.get() > 1)
+        };
+        let u = uploader(&q, &s);
+        block(u.round(&q.begin(), Began::at(NOW), clock));
+        let (_, until) = State::load(&q.dir).rest.unwrap();
+        assert!(until > NOW + DAY, "{reply:?}");
+        running.add(&event(NOW, 2), 0, &mine).unwrap();
+        assert_eq!(
+            (s.asked(), s.got().len(), q.pass()),
+            (1, 0, None),
+            "{reply:?}"
+        );
+        run(&u, NOW + 3);
+        assert_eq!((s.asked(), numbers(&q).len()), (1, 0), "{reply:?}");
+    }
+}
+
+/// 한 창은 오류나 받았다는 답을, 한 창은 모으지 않는다고 같은 때에 듣는다 — 앞의 창이 쉬는 날을 덮어쓰지 않는다.
+#[test]
+fn another_answer_heard_at_the_same_time_does_not_erase_the_rest() {
+    let nowhere = Seen::default().at("http://127.0.0.1:9");
+    let took = EvidenceReceipt {
+        accepted: 1,
+        dropped: 0,
+        collecting: Some(true),
     };
-    theirs.save(&q.dir).unwrap();
-    let u = uploader(&q, &Seen::default().at("http://127.0.0.1:9"));
-    assert!(!block(u.heard(State::default(), NOW)));
-    assert_eq!((q.rest(), numbers(&q).len()), (rest.map(|r| r.0), 0));
-    assert_eq!(State::load(&q.dir).rest, rest);
+    let answers = [Err(ApiError::Timeout), Ok(took)];
+    for i in 0..60_usize {
+        let sent = &answers[i % 2];
+        let (_t, a) = queue("same");
+        put(&a, &event(NOW, 1));
+        let b = Queue::new(a.dir.clone());
+        let (ua, ub) = (uploader(&a, &nowhere), uploader(&b, &nowhere));
+        let go = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                go.wait();
+                std::thread::sleep(std::time::Duration::from_micros(i as u64 * 10));
+                block(ua.heard(|s| s.after(sent, NOW), || NOW));
+            });
+            s.spawn(|| {
+                go.wait();
+                block(ub.heard(|_| resting(NOW), || NOW));
+            });
+        });
+        assert_eq!(State::load(&a.dir).rest, resting(NOW).rest, "{i}");
+        assert_eq!((a.pass(), numbers(&a).len()), (None, 0), "{i}");
+    }
 }
 
 /// 읽을 수 없게 망가진 대기열은 옆으로 옮기고 새로 시작한다. 보기만 하는 쪽은 건드리지 않는다.
@@ -951,9 +1122,9 @@ fn a_queue_that_cannot_be_read_is_set_aside() {
         let (_t, q) = queue("bad");
         put(&q, &event(NOW, 1));
         std::fs::write(q.dir.join(QUEUE), &bad).unwrap();
-        assert_eq!(q.peek().0, 0);
+        assert_eq!(q.peek().count, 0);
         assert!(!q.dir.join(QUEUE_BAD).exists());
-        assert!(block(q.first(NOW, BATCH_MAX)).is_empty());
+        assert!(block(q.first(&pass(&q), NOW, BATCH_MAX)).is_empty());
         assert_eq!(std::fs::read(q.dir.join(QUEUE_BAD)).unwrap(), bad);
         put(&q, &event(NOW, 2));
         assert_eq!(numbers(&q), [2]);
@@ -967,9 +1138,13 @@ fn what_was_set_aside_does_not_stay() {
     put(&q, &event(NOW, 1));
     let bad = q.dir.join(QUEUE_BAD);
     std::fs::write(&bad, "x").unwrap();
-    block(q.clear(NOW));
+    block(q.clear(|| NOW));
+    assert!(bad.exists());
+    revoke(&q.dir);
+    block(q.clear(|| NOW));
     assert!(!bad.exists() && numbers(&q).is_empty());
 
+    pass(&q);
     let u = uploader(&q, &server(vec![]));
     for (days, kept) in [(6, true), (8, false)] {
         let f = std::fs::File::create(&bad).unwrap();
@@ -987,7 +1162,9 @@ fn only_what_was_sent_is_removed() {
     for n in 0..4 {
         put(&q, &event(NOW, n));
     }
-    let sent = block(q.first(NOW, BATCH_MAX)).into_iter().map(|(l, _)| l);
+    let sent = block(q.first(&pass(&q), NOW, BATCH_MAX))
+        .into_iter()
+        .map(|(l, _)| l);
     let sent = sent.take(3).collect();
     let text = q.text().unwrap();
     let (_, rest) = text.split_once('\n').unwrap();
@@ -1083,7 +1260,7 @@ fn a_busy_queue_is_not_waited_for_and_nothing_is_lost() {
         put(&q, &event(NOW, n));
     };
     hold(23);
-    assert_eq!(block(q.first(NOW, BATCH_MAX)).len(), 23);
+    assert_eq!(block(q.first(&pass(&q), NOW, BATCH_MAX)).len(), 23);
     hold(24);
     assert_eq!(numbers(&q).len(), 23);
     let look = Queue::new(q.dir.clone());
@@ -1103,8 +1280,8 @@ fn a_blocked_file_is_tried_again() {
     let (file, aside) = (q.dir.join(QUEUE), q.dir.join("aside"));
     std::fs::rename(&file, &aside).unwrap();
     std::fs::create_dir(&file).unwrap();
-    assert!(q.add(&event(NOW, 1), 0).is_err());
-    assert!(q.add(&event(NOW, 2), 0).is_err());
+    assert!(q.add(&event(NOW, 1), 0, &pass(&q)).is_err());
+    assert!(q.add(&event(NOW, 2), 0, &pass(&q)).is_err());
     std::fs::remove_dir(&file).unwrap();
     std::fs::rename(&aside, &file).unwrap();
     put(&q, &event(NOW, 3));
@@ -1134,7 +1311,7 @@ fn a_reader_that_does_not_share_only_delays_it() {
     let mut o = std::fs::OpenOptions::new();
     o.read(true).share_mode(FILE_SHARE_READ);
     let reader = o.open(q.dir.join(QUEUE)).unwrap();
-    assert!(q.add(&event(NOW, 2), 0).is_err());
+    assert!(q.add(&event(NOW, 2), 0, &pass(&q)).is_err());
     drop(reader);
     put(&q, &event(NOW, 3));
     assert_eq!(numbers(&q), [1, 2, 3]);

@@ -50,6 +50,8 @@ pub struct State {
     /// 모델 목록의 답을 이만큼 늦춘다 — 질문을 돌리기 전의 준비가 길어진다.
     pub slow_start: Duration,
     pub wait: Option<Wait>,
+    /// 모으는지 묻는 것에는 이것이 참일 때까지 답하지 않는다.
+    pub gate: Option<Wait>,
     seen: Vec<Seen>,
     /// 모으는지 물은 것에 답을 다 보낸 수.
     told: usize,
@@ -88,7 +90,7 @@ fn request(s: &mut TcpStream) -> Option<Seen> {
     }
 }
 
-fn until(what: &str, f: impl Fn() -> bool) {
+pub fn until(what: &str, f: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !f() {
         assert!(Instant::now() < end, "시간 초과: {what}");
@@ -147,6 +149,10 @@ impl Fake {
         } else if line.contains("/api/rsi/") {
             let late = self.state.lock().unwrap().late;
             std::thread::sleep(late);
+            let gate = self.state.lock().unwrap().gate.clone();
+            if let Some(open) = gate.filter(|_| line == COLLECTION) {
+                until("모으는지 묻는 것의 답", || open());
+            }
             let mut s = self.state.lock().unwrap();
             if let Some(c) = &mut s.contract {
                 let Some(reply) = c.answer(&q) else { return };

@@ -134,16 +134,18 @@ fn drop_queues(dir: &Path, keep: Option<&Path>, off: bool) {
         let (p, name) = (e.path(), e.file_name());
         let name = name.to_string_lossy();
         let other = name.starts_with(SEND_DIR) && keep != Some(&p);
+        if other && off {
+            // 지금 도는 창이 더 적지 못하고, 다 지우지 못한 채 다시 켜도 남은 것이 나가지 않게 한다.
+            upload::revoke(&p);
+        }
         if name.starts_with(OLD_SEND_DIR) || other && (off || idle(&p)) {
-            // 지우지 못한 것은 다음에 다시 본다. 그 전에 다시 켜면 비우고 시작하게 남긴다.
-            if fs::remove_dir_all(&p).is_err() && off && p.is_dir() {
-                let _ = upload::owe(&p);
-            }
+            // 지우지 못한 것은 다음에 다시 본다.
+            let _ = fs::remove_dir_all(&p);
         }
     }
 }
 
-/// 올리지 않는다 — 사용자가 껐으면(`off`) 모아 둔 것을 버린다. 설정을 읽지 않아 꺼진 것이면 사용자의 뜻을 모르므로 오래된 것만 버린다. 아무것도
+/// 올리지 않는다 — 사용자가 껐으면(`off`) 모아 둔 것을 버린다. 설정을 읽지 않아 꺼진 것이면 사용자의 뜻을 모르므로 오래된 것만 버린다. 새 폴더는
 /// 만들지 않는다.
 pub(crate) fn forget_queues(base: &Path, off: bool) {
     drop_queues(&base.join(DIR_NAME), None, off);
@@ -184,7 +186,7 @@ pub(crate) struct Kept {
     /// 오늘 쌓은 수.
     pub(crate) today: usize,
     /// 올리기를 기다리는 수와 상태.
-    pub(crate) upload: Option<(usize, upload::State)>,
+    pub(crate) upload: Option<upload::Waiting>,
 }
 
 pub(crate) fn look(base: &Path, server: Option<&Config>) -> Kept {
@@ -370,21 +372,28 @@ mod tests {
         assert!(!t.0.join("none").exists());
     }
 
-    /// 사용자가 껐는데 지우지 못했으면, 다시 켰을 때 비우고 시작하도록 남긴다.
+    /// 사용자가 껐는데 대기열을 지우지 못했어도 허락은 없앤다 — 다시 켰을 때 버리고 시작한다.
     #[cfg(unix)]
     #[test]
-    fn a_queue_that_could_not_be_dropped_is_marked() {
+    fn a_queue_that_could_not_be_dropped_is_closed() {
         use std::os::unix::fs::PermissionsExt;
         let t = tmp("undropped");
         let dir = t.0.join("evidence");
         let left = dir.join("send-left");
         fs::create_dir_all(&left).unwrap();
-        let mode = |m: u32| fs::set_permissions(&dir, PermissionsExt::from_mode(m)).unwrap();
-        for off in [false, true] {
+        for name in ["queue.jsonl", "pass"] {
+            fs::write(left.join(name), "x").unwrap();
+        }
+        let mode = |m: u32| fs::set_permissions(&left, PermissionsExt::from_mode(m)).unwrap();
+        let read = |name| fs::read_to_string(left.join(name)).unwrap();
+        for (off, pass) in [(false, "x"), (true, "")] {
             mode(0o500);
             drop_queues(&dir, None, off);
             mode(0o700);
-            assert_eq!(left.join("clear.pending").exists(), off);
+            assert_eq!(
+                (read("queue.jsonl").as_str(), read("pass").as_str()),
+                ("x", pass)
+            );
         }
         forget_queues(&t.0, true);
         assert!(!left.exists());
