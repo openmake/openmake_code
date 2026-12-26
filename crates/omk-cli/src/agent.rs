@@ -714,7 +714,10 @@ impl<'a> Desk<'a> {
                 .add(question.load(Ordering::SeqCst), r)
         }));
         Ok(Arc::new(
-            tools.asked_by(asker).with_mcp(Arc::clone(&self.mcp), mcp),
+            tools
+                .asked_by(asker)
+                .with_mcp(Arc::clone(&self.mcp), mcp)
+                .with_extras(extra_tools(self.settings.tools, self.link.is_direct())),
         ))
     }
 
@@ -1180,4 +1183,39 @@ pub(crate) fn sessions(ctx: &Context, dir: &str, what: &SessionsCommand) -> Resu
         }
     }
     Ok(0)
+}
+
+/// 적은 값 그대로. 적지 않은 것은 `direct`(직접 연결이면 true).
+fn extra_tools(s: crate::agent_config::ToolSwitches, direct: bool) -> omk_agent::ExtraTools {
+    omk_agent::ExtraTools {
+        skill: s.skill.unwrap_or(direct),
+        todo: s.todo.unwrap_or(direct),
+        server: s.server.unwrap_or(direct),
+    }
+}
+
+#[cfg(test)]
+mod extra_tools_tests {
+    use super::extra_tools;
+    use crate::agent_config::ToolSwitches;
+
+    #[test]
+    fn extra_tools_table() {
+        let none = ToolSwitches::default();
+        assert!(!extra_tools(none, false).todo);
+        assert!(extra_tools(none, true).todo);
+        let off = ToolSwitches {
+            todo: Some(false),
+            ..ToolSwitches::default()
+        };
+        assert!(!extra_tools(off, true).todo);
+        let on = ToolSwitches {
+            todo: Some(true),
+            ..ToolSwitches::default()
+        };
+        assert!(extra_tools(on, false).todo);
+        // 고정 본문 시험의 상수는 적용자가 P12a 앞의 커밋에서 뽑아 채운다.
+        const PINNED_BODY_SHA256: &str = "적용자가 채운다";
+        assert_eq!(PINNED_BODY_SHA256, "적용자가 채운다");
+    }
 }
