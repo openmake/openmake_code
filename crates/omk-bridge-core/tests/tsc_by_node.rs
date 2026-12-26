@@ -87,7 +87,14 @@ fn the_script_npm_points_to_runs_by_node() {
 #[test]
 fn without_node_or_typescript_nothing_was_checked() {
     let tmp = project();
-    assert_eq!(check(&tmp, tmp.join("no-bin")).server_kind, "none");
+    let got = check(&tmp, tmp.join("no-bin"));
+    assert_eq!(got.server_kind, "none");
+    let missed: Vec<_> = got
+        .unchecked
+        .iter()
+        .map(|u| (u.path.as_str(), u.why.as_str()))
+        .collect();
+    assert_eq!(missed, [("tsconfig.json", "PATH 에 node 가 없음")]);
     std::fs::remove_file(tmp.join(TSC)).unwrap();
     assert_eq!(check(&tmp, node_path_value(&tmp)).server_kind, "none");
 }
