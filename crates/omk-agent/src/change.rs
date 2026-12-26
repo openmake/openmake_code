@@ -55,6 +55,7 @@ pub(crate) struct Changes {
     policy: ChangePolicy,
     all: AtomicBool,
     log: Mutex<Option<ChangeLog>>,
+    last: Mutex<Option<Change>>,
 }
 
 impl Changes {
@@ -63,6 +64,7 @@ impl Changes {
             policy,
             all: AtomicBool::new(false),
             log: Mutex::new(None),
+            last: Mutex::new(None),
         }
     }
 
@@ -144,6 +146,15 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 impl Tools {
+    /// 방금 끝난 호출이 바꾼 것 — 한 번 꺼내면 비운다. 도구는 한 번에 하나씩 돈다.
+    pub(crate) fn take_change(&self) -> Option<Change> {
+        self.changes
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
     /// 파일을 바꿀 때마다 `log`에 넘긴다 — 코어에 쓴 뒤, 성공했을 때만.
     pub fn log_changes(self, log: ChangeLog) -> Tools {
         *self
@@ -247,13 +258,12 @@ impl Tools {
                 (ChangeKind::Edit(lines), done)
             }
         };
-        self.changes
-            .approve(Change {
-                path: spot.rel.clone(),
-                real: spot.real.clone(),
-                what,
-            })
-            .await?;
+        let change = Change {
+            path: spot.rel.clone(),
+            real: spot.real.clone(),
+            what,
+        };
+        self.changes.approve(change.clone()).await?;
         // 묻는 동안 파일이 바뀌었으면 본 것과 다른 것을 쓰게 된다.
         let now = self.file(&spot.rel).await?;
         if now != spot
@@ -268,6 +278,11 @@ impl Tools {
             None => json!({"kind": "delete", "path": spot.rel}),
         };
         self.send(&req).await?;
+        *self
+            .changes
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(change);
         let mut note = "";
         {
             let mut log = self

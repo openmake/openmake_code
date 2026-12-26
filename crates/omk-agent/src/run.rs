@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::again;
 use crate::agents::{self, Access, Subagent};
+use crate::change::Change;
 use crate::chat::{ChatClient, Message, ToolCall};
 use crate::compact::{self, Compacted};
 use crate::conversation::{Conversation, text_tokens};
@@ -49,6 +50,8 @@ pub enum Event<'a> {
     /// 모델의 한 턴이 끝났다.
     TurnEnd,
     ToolStart(&'a ToolCall),
+    /// 방금 호출이 파일을 바꿨다 — `ToolEnd` 바로 앞.
+    Changed(&'a Change),
     ToolEnd(&'a ToolCall, &'a ToolResult),
     /// 서버가 너무 잦다고 해 이만큼(초) 기다렸다가 다시 부른다.
     Waiting(u64),
@@ -405,6 +408,8 @@ async fn turns(
         talk.measured(base, done.used_tokens);
         on_event(Event::Used(talk.tokens(base)));
         for (i, call) in done.tool_calls.iter().enumerate() {
+            // 앞 호출의 것이 다음 호출의 것으로 새지 않게 비운다.
+            let _ = me.tools.take_change();
             on_event(Event::ToolStart(call));
             let mut same = 0;
             let result = if cut_off {
@@ -429,6 +434,9 @@ async fn turns(
                 same = failures.note(call, r.ok);
                 r
             };
+            if let Some(change) = me.tools.take_change() {
+                on_event(Event::Changed(&change));
+            }
             on_event(Event::ToolEnd(call, &result));
             talk.push(Message::Tool {
                 call_id: call.id.clone(),
