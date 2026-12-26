@@ -262,6 +262,13 @@ impl Session {
     pub(crate) fn store(&self) -> MutexGuard<'_, UndoStore> {
         self.undo.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    pub(crate) fn set_access(&mut self, access: Access) {
+        if std::mem::replace(&mut self.opts.access, access) != access {
+            // 도구 정의와 시스템 프롬프트가 달라졌다.
+            self.talk.forget_usage();
+        }
+    }
 }
 
 impl<'a> Desk<'a> {
@@ -381,10 +388,16 @@ impl<'a> Desk<'a> {
                 (None, None, None)
             }
         };
-        let gathered = extensions::gather(
+        let mut gathered = extensions::gather(
             &ctx.home,
             &folder,
             extra_tools(settings.tools, link.is_direct()).skill,
+        );
+        let mut agents = settings.subagents.clone();
+        let lost = extensions::add_agents(&mut agents, &gathered.agents);
+        gathered.notices.extend(
+            lost.iter()
+                .map(|n| format!("에이전트 {n}: 같은 이름이 이미 있어 파일의 것은 쓰지 않습니다")),
         );
         extensions::tell(&gathered.notices);
         Ok(Desk {
@@ -413,6 +426,11 @@ impl<'a> Desk<'a> {
     }
 
     /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
+    /// 스킬 도구가 켜져 있는가 — 꺼져 있으면 스킬을 찾지 않았다.
+    pub(crate) fn skills_on(&self) -> bool {
+        extra_tools(self.settings.tools, self.link.is_direct()).skill
+    }
+
     pub(crate) fn short_folder(&self) -> String {
         self.short(&self.folder)
     }
@@ -554,6 +572,7 @@ impl<'a> Desk<'a> {
     /// 모델 말고 나머지 — 하위 에이전트가 외부 모델을 쓰면 알린다.
     fn options(&self) -> AgentOptions {
         let mut subagents = self.settings.subagents.clone();
+        extensions::add_agents(&mut subagents, &self.gathered.agents);
         for a in &mut subagents {
             let Some(model) = &a.model else { continue };
             a.context_tokens = a.context_tokens.or_else(|| match &self.link {

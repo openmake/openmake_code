@@ -33,14 +33,16 @@ const HELP: &str = "명령:
   /undo         마지막 질문에서 바뀐 파일을 되돌린다(셸 명령이 바꾼 것은 못 한다)
   /redo         되돌린 것을 다시 한다
   /diff [all]   마지막 질문에서(all: 이 세션에서) 바뀐 파일의 차이
+  /skills       설치된 스킬
   /todo         모델이 적은 할 일
   /servers      모델이 띄운 서버. /servers stop <이름> 은 끝낸다
   /open [주소|파일]  띄운 서버의 주소나, 이 PC 의 주소·폴더 안 파일을 연다
   /exit         끝낸다
+  그 밖에 ~/.openmake/commands/<이름>.md 의 명령을 /<이름> 으로 부른다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
 /// 전체 화면의 자동완성에 보이는 명령과 짧은 설명 — `HELP` 와 같은 것이어야 한다(시험이 본다).
-pub(crate) const COMMANDS: [(&str, &str); 16] = [
+pub(crate) const COMMANDS: [(&str, &str); 17] = [
     ("/help", "명령 목록"),
     ("/model", "모델 목록을 보거나 바꾼다"),
     ("/plan", "계획 모드 — 읽기만 한다"),
@@ -54,6 +56,7 @@ pub(crate) const COMMANDS: [(&str, &str); 16] = [
     ("/redo", "되돌린 것을 다시 한다"),
     ("/diff", "바뀐 파일의 차이"),
     ("/todo", "모델이 적은 할 일"),
+    ("/skills", "설치된 스킬"),
     ("/servers", "띄운 서버. /servers stop <이름> 은 끝낸다"),
     ("/open", "띄운 서버의 주소를 연다. /open <주소나 파일>"),
     ("/exit", "끝낸다"),
@@ -73,6 +76,7 @@ pub(crate) enum Input<'a> {
     Compact,
     Sessions,
     Provider,
+    Skills,
     Undo,
     Redo,
     Diff(bool),
@@ -108,6 +112,7 @@ pub(crate) fn parse(line: &str) -> Input<'_> {
         (Some("compact"), "") => Input::Compact,
         (Some("sessions"), "") => Input::Sessions,
         (Some("provider"), _) => Input::Provider,
+        (Some("skills"), "") => Input::Skills,
         (Some("undo"), "") => Input::Undo,
         (Some("redo"), "") => Input::Redo,
         (Some("diff"), "") => Input::Diff(false),
@@ -160,6 +165,27 @@ fn show_models(desk: &Desk<'_>, now: &str) {
     }
 }
 
+/// 이 질문만 다른 범위로 돌린다. Ctrl+C 는 질문을 도중에 버리므로 되돌리는 일은 `Drop` 이 한다 — 계획 모드가 풀린 채로 남지 않는다.
+struct Scoped<'a> {
+    s: &'a mut Session,
+    before: Access,
+}
+
+impl<'a> Scoped<'a> {
+    fn enter(s: &'a mut Session, mode: Option<Access>) -> Scoped<'a> {
+        let before = s.opts.access;
+        let scoped = Scoped { s, before };
+        scoped.s.set_access(mode.unwrap_or(before));
+        scoped
+    }
+}
+
+impl Drop for Scoped<'_> {
+    fn drop(&mut self) {
+        self.s.set_access(self.before);
+    }
+}
+
 /// 한 줄을 처리한다. 끝낼 것이면 `true`.
 pub(crate) async fn handle(
     desk: &Desk<'_>,
@@ -197,10 +223,52 @@ pub(crate) async fn handle(
         Input::Empty => {}
         Input::Exit => return Ok(true),
         Input::Help => out::say(HELP),
-        Input::Unknown(w) => out::err(&format!(
-            "모르는 명령입니다: {} — /help 로 볼 수 있습니다",
-            visible::line(w)
-        )),
+        Input::Skills => {
+            if !desk.skills_on() {
+                out::say("스킬 도구가 꺼져 있습니다 — agent.json 의 tools.skill 로 켭니다");
+            } else if desk.gathered.skills.is_empty() {
+                out::say("스킬이 없습니다 — ~/.agents/skills 나 ~/.claude/skills 에 둡니다");
+            }
+            for skill in &desk.gathered.skills {
+                let origin = match skill.origin {
+                    omk_agent::Origin::User => "사용자",
+                    omk_agent::Origin::Bundle => "꾸러미",
+                    omk_agent::Origin::Project => "프로젝트",
+                };
+                out::say(&format!(
+                    "{} ({origin}) — {}",
+                    visible::line(&skill.id),
+                    visible::line(&skill.description)
+                ));
+            }
+        }
+        Input::Unknown(w) => {
+            let (word, rest) = w
+                .split_once(char::is_whitespace)
+                .map_or((w, ""), |(a, b)| (a, b.trim_start()));
+            let name = word.strip_prefix('/').unwrap_or(word);
+            match desk.gathered.commands.iter().find(|c| c.name == name) {
+                Some(command) => {
+                    if crate::commands::has_shell(&command.template) {
+                        out::err("이 명령의 !`…` 는 실행하지 않고 글자 그대로 둡니다");
+                    }
+                    let question = crate::commands::expand(&command.template, rest);
+                    out::say(&visible::line(&question));
+                    let scoped = Scoped::enter(s, command.mode);
+                    if scoped.s.opts.access == Access::Full && scoped.before == Access::ReadOnly {
+                        out::err(
+                            "이 명령은 계획 모드 밖에서 돕니다 — 이 질문만 고치고 실행할 수 있습니다.",
+                        );
+                    }
+                    desk.ask(scoped.s, &question, Began::at(unix_now()), screen)
+                        .await?;
+                }
+                None => out::err(&format!(
+                    "모르는 명령입니다: {} — /help 로 볼 수 있습니다",
+                    visible::line(w)
+                )),
+            }
+        }
         Input::Model(None) => show_models(desk, &s.opts.model),
         Input::Model(Some(id)) => {
             desk.choose(&mut s.opts, Some(id), s.talk.questions() > 0)
@@ -209,9 +277,7 @@ pub(crate) async fn handle(
         }
         Input::Plan | Input::Build => {
             let plan = parse(line) == Input::Plan;
-            s.opts.access = if plan { Access::ReadOnly } else { Access::Full };
-            // 도구 정의와 시스템 프롬프트가 달라졌다.
-            s.talk.forget_usage();
+            s.set_access(if plan { Access::ReadOnly } else { Access::Full });
             out::err(if plan {
                 PLANNING
             } else {

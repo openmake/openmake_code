@@ -1,16 +1,22 @@
 //! 확장 모으기 — 사용자 스킬부터. 뒤 작업이 명령·에이전트를 여기에 더한다.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use omk_agent::{Origin, Skill, scan_skills};
-use omk_bridge_core::realpath;
+use omk_agent::{Access, Origin, Skill, Subagent, scan_skills, split_frontmatter};
 use omk_bridge_host::visible;
 
-use crate::agent_config::inside;
+use crate::agent_config::{inside, valid_agent_name};
+use crate::commands::{self, Custom};
 use crate::out;
+use crate::repl::COMMANDS;
 
 /// 홈 아래의 사용자 스킬 폴더 — 앞의 것이 이긴다.
 const USER_SKILLS: [&str; 2] = [".agents/skills", ".claude/skills"];
+const USER_COMMANDS: &str = ".openmake/commands";
+const USER_AGENTS: &str = ".openmake/agents";
+/// 폴더 하나에서 보는 에이전트 파일의 수와 설명의 길이(글자) — 설명은 요청마다 나간다.
+const AGENTS_MAX: usize = 100;
+const AGENT_DESCRIPTION_MAX: usize = 500;
 /// 한 번에 알리는 줄 — 스킬 폴더 하나가 천 줄을 낼 수 있다.
 const TOLD_MAX: usize = 10;
 
@@ -18,7 +24,8 @@ const TOLD_MAX: usize = 10;
 pub(crate) struct Gathered {
     pub(crate) skills: Vec<Skill>,
     pub(crate) notices: Vec<String>,
-    // P29a가 commands·agents를 더한다.
+    pub(crate) commands: Vec<Custom>,
+    pub(crate) agents: Vec<Subagent>,
 }
 
 /// 알릴 글을 찍는다 — 많으면 앞의 것과 남은 수만.
@@ -36,46 +43,153 @@ fn shortened(notices: &[String]) -> Vec<String> {
     lines
 }
 
-/// 쓸 확장을 모은다 — 지금은 사용자 스킬(`~/.agents/skills`, `~/.claude/skills`)뿐이다. `skill` 도구가 꺼져 있으면 찾지 않는다.
-/// 홈이 작업 폴더 안이면 사용자 것이 없다(D17) — 알릴 글을 남긴다. 작업 폴더 안에 있는 스킬도 같은 까닭으로 뺀다:
-/// 모델이 고칠 수 있는 글이라 사용자가 둔 것이라고 말할 수 없다.
+/// 쓸 확장을 모은다 — 사용자의 스킬(`~/.agents/skills`, `~/.claude/skills`)과 `~/.openmake` 의 명령·하위 에이전트.
+/// `skill` 도구가 꺼져 있으면 스킬은 찾지 않는다. 홈이 작업 폴더 안이면 사용자 것이 없다(D17) — 있는데 쓰지 않을 때만
+/// 알린다. 작업 폴더 안에 있는 스킬도 같은 까닭으로 뺀다: 모델이 고칠 수 있는 글이라 사용자가 둔 것이라고 말할 수 없다.
 pub(crate) fn gather(home: &str, folder: &str, skills_on: bool) -> Gathered {
     let home = Path::new(home);
+    let mut out = Gathered::default();
     // 홈을 모르면 상대 경로가 되어 작업 폴더의 것을 사용자 것으로 읽는다.
-    if !home.is_absolute() || !skills_on {
-        return Gathered::default();
+    if !home.is_absolute() {
+        return out;
     }
+    let skill_dirs = USER_SKILLS.iter().filter(|_| skills_on);
+    let skill_dirs: Vec<_> = skill_dirs.map(|d| (home.join(d), Origin::User)).collect();
+    let (command_dir, agent_dir) = (home.join(USER_COMMANDS), home.join(USER_AGENTS));
     if inside(home, folder) {
-        let mut out = Gathered::default();
-        if USER_SKILLS.iter().any(|d| home.join(d).is_dir()) {
-            out.notices
-                .push("홈이 작업 폴더 안에 있어 사용자 스킬을 쓰지 않습니다".to_owned());
+        let mut all = skill_dirs.iter().map(|(d, _)| d);
+        if all.any(|d| d.is_dir()) || command_dir.is_dir() || agent_dir.is_dir() {
+            out.notices.push(
+                "홈이 작업 폴더 안에 있어 사용자 확장(스킬·명령·하위 에이전트)을 쓰지 않습니다"
+                    .to_owned(),
+            );
         }
         return out;
     }
-    let dirs = USER_SKILLS.map(|d| (home.join(d), Origin::User));
-    let (mut skills, mut notices) = scan_skills(&dirs);
-    skills.retain(|s| {
+    (out.skills, out.notices) = scan_skills(&skill_dirs);
+    out.skills.retain(|s| {
         let mine = !inside(&s.dir, folder);
         if !mine {
-            notices.push(format!(
+            out.notices.push(format!(
                 "스킬 {}: 작업 폴더 안에 있어 사용자 스킬로 쓰지 않습니다",
                 s.id
             ));
         }
         mine
     });
-    Gathered { skills, notices }
+    let builtin = COMMANDS.map(|(name, _)| name.trim_start_matches('/'));
+    let (commands, told) = commands::load(&command_dir, Origin::User, &builtin);
+    out.commands = commands;
+    out.notices.extend(told);
+    let (agents, told) = load_agents(&agent_dir);
+    out.agents = agents;
+    out.notices.extend(told);
+    out
+}
+
+/// 파일의 에이전트를 더한다. 이름이 겹치면 `agent.json` 과 기본 종류가 이긴다 — 겹친 이름을 돌려준다.
+pub(crate) fn add_agents(all: &mut Vec<Subagent>, files: &[Subagent]) -> Vec<String> {
+    let mut lost = Vec::new();
+    for a in files {
+        if all.iter().any(|b| b.name == a.name) {
+            lost.push(a.name.clone());
+        } else {
+            all.push(a.clone());
+        }
+    }
+    lost
+}
+
+/// 폴더의 `*.md` 하나가 하위 에이전트 하나다. 둘째는 알릴 글.
+fn load_agents(dir: &Path) -> (Vec<Subagent>, Vec<String>) {
+    let (mut agents, mut notices) = (Vec::new(), Vec::new());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (agents, notices);
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            Some((name.strip_suffix(".md")?.to_owned(), e.path()))
+        })
+        .collect();
+    files.sort();
+    if files.len() > AGENTS_MAX {
+        notices.push(format!("에이전트가 {AGENTS_MAX}개를 넘어 앞의 것만 봅니다"));
+        files.truncate(AGENTS_MAX);
+    }
+    for (name, path) in files {
+        match commands::read_text(&path).and_then(|text| agent_from(&name, &text)) {
+            Ok((agent, unread)) => {
+                if !unread.is_empty() {
+                    notices.push(format!(
+                        "에이전트 {name}: {} 는 읽지 않습니다",
+                        unread.join(", ")
+                    ));
+                }
+                agents.push(agent);
+            }
+            Err(why) => notices.push(format!("에이전트 {name}: {why}")),
+        }
+    }
+    (agents, notices)
+}
+
+/// 에이전트 파일 하나 → `Subagent` 와 읽지 않은 키. 틀리면 까닭.
+fn agent_from(name: &str, text: &str) -> Result<(Subagent, Vec<String>), String> {
+    const KEYS: [&str; 4] = ["description", "tools", "model", "steps"];
+    if !valid_agent_name(name) {
+        return Err("이름이 규칙에 어긋나 쓰지 않습니다".to_owned());
+    }
+    let (front, mut unread) = split_frontmatter(text)?;
+    // 적었는데 읽지 못한 값을 없는 것으로 보면 뜻이 달라진다.
+    if let Some(k) = unread.iter().find(|k| KEYS.contains(&k.as_str())) {
+        return Err(format!("{k} 의 꼴을 읽지 못합니다"));
+    }
+    let others = front.fields.keys().filter(|k| !KEYS.contains(&k.as_str()));
+    unread.extend(others.cloned());
+    let field = |k: &str| front.fields.get(k).map(|v| v.trim());
+    let description = commands::one_line(field("description").unwrap_or_default());
+    if description.is_empty() {
+        return Err("description 이 없습니다".to_owned());
+    }
+    let access = match field("tools") {
+        None | Some("read_only") => Access::ReadOnly,
+        Some("all") => Access::Full,
+        Some(_) => return Err("tools 는 read_only 나 all 이어야 합니다".to_owned()),
+    };
+    let prompt = front.body.trim();
+    if prompt.is_empty() {
+        return Err("본문이 비어 있습니다".to_owned());
+    }
+    // 단계 상한의 기본값은 `agent.json` 의 새 에이전트처럼 `general` 과 같다.
+    let [_, general] = Subagent::defaults()
+        .try_into()
+        .map_err(|_| "기본 에이전트가 없습니다")?;
+    let max_steps = match field("steps") {
+        None => general.max_steps,
+        Some(v) => v
+            .parse()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("steps 는 1 이상의 정수여야 합니다")?,
+    };
+    let agent = Subagent {
+        name: name.to_owned(),
+        description: description.chars().take(AGENT_DESCRIPTION_MAX).collect(),
+        prompt: prompt.to_owned(),
+        access,
+        model: field("model").filter(|m| !m.is_empty()).map(str::to_owned),
+        max_steps,
+        ..general
+    };
+    Ok((agent, unread))
 }
 
 /// 명령 글에 어느 스킬의 폴더 경로가 들어 있으면 확인 창에 더할 줄. 여럿이면 명령에서 처음 나온 것.
-/// 알림이지 경계가 아니다 — `cd` 로 옮기거나 링크를 거치면 지나간다.
+/// 알림이지 경계가 아니다 — `cd` 로 옮기면 지나간다.
 pub(crate) fn skill_note(command: &str, skills: &[Skill]) -> Option<String> {
-    let home = std::env::home_dir().and_then(|h| realpath::native(h).ok());
-    note_from(command, skills, home.as_deref())
-}
-
-fn note_from(command: &str, skills: &[Skill], home: Option<&str>) -> Option<String> {
+    let ends = |c: char| c.is_whitespace() || "\"'`;|&<>()=".contains(c);
     // Windows 의 명령은 `/` 로도 적는다. 바이트 자리는 그대로다.
     let slashed = |t: &str| {
         if cfg!(windows) {
@@ -87,24 +201,31 @@ fn note_from(command: &str, skills: &[Skill], home: Option<&str>) -> Option<Stri
     let text = slashed(command);
     let mut first: Option<(usize, usize, &str)> = None;
     for skill in skills {
-        let dir = skill.dir.to_string_lossy();
-        let short = home
-            .and_then(|h| skill.dir.strip_prefix(h).ok())
-            .map(|rest| format!("~/{}", rest.to_string_lossy()));
-        for form in [Some(dir.as_ref()), short.as_deref()].into_iter().flatten() {
-            if let Some(at) = find_folder(&text, &slashed(form))
-                && first.is_none_or(|(was, ..)| at < was)
-            {
-                first = Some((at, form.len(), &skill.id));
+        // 실제 경로와, 홈을 `~`·`$HOME` 이나 링크로 적은 꼴.
+        let real = slashed(&skill.dir.to_string_lossy());
+        let written = USER_SKILLS.map(|d| format!("/{d}/{}", skill.id));
+        let written = written.iter().filter(|_| skill.origin == Origin::User);
+        for (form, whole) in [(&real, true)]
+            .into_iter()
+            .chain(written.map(|w| (w, false)))
+        {
+            let Some(at) = find_folder(&text, form) else {
+                continue;
+            };
+            let from = if whole {
+                at
+            } else {
+                let word = text[..at].char_indices().rfind(|(_, c)| ends(*c));
+                word.map_or(0, |(i, c)| i + c.len_utf8())
+            };
+            if first.is_none_or(|(was, ..)| from < was) {
+                first = Some((from, at + form.len(), &skill.id));
             }
         }
     }
-    let (at, len, id) = first?;
-    let rest = &command[at + len..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || "\"'`;|&<>()".contains(c))
-        .unwrap_or(rest.len());
-    let path = visible::line(&command[at..at + len + end]);
+    let (from, folder_end, id) = first?;
+    let rest = &command[folder_end..];
+    let path = &command[from..folder_end + rest.find(ends).unwrap_or(rest.len())];
     Some(format!(
         "스킬 {id} 의 파일을 실행합니다: {path} — 샌드박스는 네트워크를 막지 않습니다"
     ))
@@ -123,8 +244,6 @@ fn find_folder(text: &str, folder: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use std::path::PathBuf;
-
     use super::*;
 
     struct Tmp(PathBuf);
@@ -197,6 +316,66 @@ mod tests {
     }
 
     #[test]
+    fn agent_from_table() {
+        let (a, unread) = agent_from(
+            "check",
+            "---\ndescription: 본다\ntools: all\nmodel: m\nsteps: 7\nmode: x\n---\n꼼꼼히\n",
+        )
+        .unwrap();
+        assert_eq!((a.name.as_str(), a.description.as_str()), ("check", "본다"));
+        assert_eq!(
+            (a.prompt.as_str(), a.model.as_deref()),
+            ("꼼꼼히", Some("m"))
+        );
+        assert_eq!((a.access, a.max_steps), (Access::Full, 7));
+        assert_eq!(unread, ["mode"]);
+        let (a, _) = agent_from("check", "---\ndescription: 본다\n---\n글").unwrap();
+        assert_eq!((a.access, a.model), (Access::ReadOnly, None));
+        for (name, text) in [
+            ("Bad Name", "---\ndescription: x\n---\n글"),
+            ("a", "글만"),
+            ("a", "---\ndescription:\n---\n글"),
+            ("a", "---\ndescription: x\n---\n \n"),
+            ("a", "---\ndescription: x\ntools: write\n---\n글"),
+            // 목록으로 적은 값은 읽지 못한다 — 없는 것으로 보지 않는다.
+            ("a", "---\ndescription: x\ntools:\n  - read\n---\n글"),
+            ("a", "---\ndescription: x\nsteps: 0\n---\n글"),
+            ("a", "---\ndescription: x\nsteps: many\n---\n글"),
+        ] {
+            assert!(agent_from(name, text).is_err(), "{name} {text}");
+        }
+    }
+
+    #[test]
+    fn files_add_agents_but_do_not_replace_them() {
+        let t = tmp("agents");
+        let home = t.0.join("home");
+        let work = t.0.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let dir = home.join(USER_AGENTS);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["explore", "check"] {
+            std::fs::write(
+                dir.join(format!("{name}.md")),
+                "---\ndescription: 내 것\n---\n글\n",
+            )
+            .unwrap();
+        }
+        let g = gather(home.to_str().unwrap(), work.to_str().unwrap(), false);
+        assert_eq!(g.agents.len(), 2, "{:?}", g.notices);
+        let mut all = Subagent::defaults();
+        assert_eq!(add_agents(&mut all, &g.agents), ["explore"]);
+        assert_eq!(all.len(), 3);
+        assert!(
+            all.iter()
+                .all(|a| a.name != "explore" || a.description != "내 것")
+        );
+        let inside = gather(home.to_str().unwrap(), t.0.to_str().unwrap(), false);
+        assert!(inside.agents.is_empty() && inside.commands.is_empty());
+        assert_eq!(inside.notices.len(), 1);
+    }
+
+    #[test]
     fn many_notices_become_a_few_lines() {
         let notices: Vec<String> = (0..12).map(|i| format!("스킬 {i}")).collect();
         assert_eq!(shortened(&notices[..10]), notices[..10]);
@@ -216,7 +395,7 @@ mod tests {
             hidden: false,
         };
         let skills = [skill("review"), skill("review-2")];
-        let note = |command: &str| note_from(command, &skills, Some("/home/me"));
+        let note = |command: &str| skill_note(command, &skills);
         for (command, id, path) in [
             (
                 "python /home/me/.agents/skills/review/run.py --fast",
@@ -237,6 +416,12 @@ mod tests {
                 "sh ~/.agents/skills/review-2/b.sh && sh ~/.agents/skills/review/a.sh",
                 "review-2",
                 "~/.agents/skills/review-2/b.sh",
+            ),
+            // 모델이 아는 것은 링크를 풀기 전의 자리일 수 있다.
+            (
+                "P=\"$HOME/.claude/skills/review/a.sh\"; sh $P",
+                "review",
+                "$HOME/.claude/skills/review/a.sh",
             ),
             (
                 "ls ~/.agents/skills/review",

@@ -8,6 +8,7 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use serde_json::json;
+
 use support::agent::{asks, listed, says, serve};
 use support::{Pc, Run};
 
@@ -1012,4 +1013,165 @@ fn servers_end_with_the_conversation() {
     assert_eq!(records(), 0);
     let asked = server.join().unwrap();
     assert!(asked[2].contains("http://127.0.0.1:43210"), "{}", asked[2]);
+}
+
+/// 직접 연결 하나를 기본으로 둔 PC — 모델은 `m`.
+fn direct_pc(url: &str) -> Pc {
+    let pc = Pc::new();
+    let link =
+        serde_json::json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768});
+    let all = serde_json::json!({"default": "l", "providers": {"l": link}});
+    providers(&pc, &all.to_string());
+    pc
+}
+
+fn put(pc: &Pc, path: &str, text: &str) {
+    let file = pc.home.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+const SKILL: &str = "---\ndescription: 검토할 때 읽는다\n---\n꼼꼼히 볼 것\n";
+
+#[test]
+fn a_skill_is_offered_and_read() {
+    let list = || listed(&[("m", "local")]);
+    let (url, server) = serve(vec![
+        list(),
+        asks("skill", serde_json::json!({"id": "review"})),
+        says("봤습니다"),
+    ]);
+    let pc = direct_pc(&url);
+    put(&pc, ".agents/skills/review/SKILL.md", SKILL);
+    let r = pc.run(&["agent", "검토해 줘"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (Some(0), "봤습니다\n"),
+        "{}",
+        r.err
+    );
+    let seen = server.join().unwrap();
+    assert!(
+        seen[1].contains("- review: 검토할 때 읽는다"),
+        "{}",
+        seen[1]
+    );
+    assert!(!seen[1].contains("꼼꼼히 볼 것"));
+    assert!(seen[2].contains("꼼꼼히 볼 것"), "{}", seen[2]);
+
+    // 스킬이 없거나, 도구를 껐거나, 홈이 작업 폴더 안이면 정의가 없다.
+    let offered = |body: &str| body.contains("\"name\":\"skill\"");
+    for (skill, off, inside) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let (url, server) = serve(vec![list(), says("답")]);
+        let pc = direct_pc(&url);
+        if skill {
+            put(&pc, ".agents/skills/review/SKILL.md", SKILL);
+        }
+        if off {
+            write_private(
+                &pc.home.join(".openmake/agent.json"),
+                r#"{"tools":{"skill":false}}"#,
+            );
+        }
+        let home = pc.home.to_string_lossy().into_owned();
+        let mut args = vec!["agent", "질문"];
+        if inside {
+            args.extend(["--dir", &home]);
+        }
+        let r = pc.run(&args);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        assert_eq!(r.err.contains("사용자 확장"), inside, "{}", r.err);
+        assert!(
+            !offered(&server.join().unwrap()[1]),
+            "{skill} {off} {inside}"
+        );
+    }
+}
+
+/// 스킬의 파일을 실행하는 명령이면 확인 창이 그렇다고 말한다.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_dialog_says_a_command_runs_a_file_of_a_skill() {
+    let command = "sh ~/.agents/skills/review/a.sh";
+    let call = asks("exec", serde_json::json!({"command": command}));
+    let (url, server) = serve(vec![listed(&[("m", "local")]), call, says("끝")]);
+    let pc = direct_pc(&url);
+    put(&pc, ".agents/skills/review/SKILL.md", SKILL);
+    let mut t = pc.terminal(&["agent", "--no-tui", "돌려 줘"]);
+    t.until("스킬 review 의 파일을 실행합니다: ~/.agents/skills/review/a.sh");
+    t.answer("n=거부: ", "n");
+    assert_eq!(t.end().code, Some(0));
+    server.join().unwrap();
+}
+
+#[test]
+fn an_agent_file_joins_the_task_tool() {
+    let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+    let pc = direct_pc(&url);
+    put(
+        &pc,
+        ".openmake/agents/checker.md",
+        "---\ndescription: 따로 본다\n---\n꼼꼼히\n",
+    );
+    put(
+        &pc,
+        ".openmake/agents/explore.md",
+        "---\ndescription: 바꿔치기\n---\n글\n",
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(r.err.contains("에이전트 explore: 같은 이름"), "{}", r.err);
+    let body = server.join().unwrap().remove(1);
+    assert!(
+        body.contains("checker") && body.contains("따로 본다"),
+        "{body}"
+    );
+    assert!(!body.contains("바꿔치기"), "{body}");
+}
+
+/// 명령이 정한 범위는 그 질문에만 — 오류로 끝나도 돌아온다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_custom_command_changes_the_scope_for_one_question() {
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        says("하나"),
+        says("둘"),
+        (
+            400,
+            "application/json",
+            r#"{"error":{"message":"no"}}"#.to_owned(),
+        ),
+        says("셋"),
+    ]);
+    let pc = direct_pc(&url);
+    put(
+        &pc,
+        ".openmake/commands/look.md",
+        "---\ndescription: 읽기만\nagent: plan\n---\n$1 을 살펴봐\n",
+    );
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.answer("> ", "/look 대문");
+    t.until("하나");
+    t.answer("> ", "그냥 질문");
+    t.until("둘");
+    t.answer("> ", "/look 뒷문");
+    t.until("오류");
+    t.answer("> ", "끝 질문");
+    t.until("셋");
+    t.answer("> ", "/skills");
+    t.until("스킬이 없습니다");
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    let seen = server.join().unwrap();
+    let can_edit = |b: &str| b.contains("\"name\":\"edit\"");
+    assert!(seen[1].contains("대문 을 살펴봐") && !can_edit(&seen[1]));
+    assert!(can_edit(&seen[2]));
+    assert!(seen[3].contains("뒷문 을 살펴봐") && !can_edit(&seen[3]));
+    assert!(can_edit(&seen[4]));
 }

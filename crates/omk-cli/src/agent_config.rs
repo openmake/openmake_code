@@ -185,7 +185,7 @@ fn grants(f: Fields, mcp: &McpConfig) -> Result<BTreeMap<String, McpGrant>, Stri
     Ok(out)
 }
 
-fn valid_agent_name(n: &str) -> bool {
+pub(crate) fn valid_agent_name(n: &str) -> bool {
     let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_';
     !n.is_empty() && n.len() <= AGENT_NAME_MAX && n.bytes().all(ok)
 }

@@ -10,7 +10,7 @@ const ITEMS_MAX: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Item {
     pub(crate) show: String,
-    pub(crate) help: &'static str,
+    pub(crate) help: std::borrow::Cow<'static, str>,
     /// 입력에 넣을 글.
     pub(crate) insert: String,
 }
@@ -43,16 +43,28 @@ pub(crate) fn wanted(before: &str, at_end: bool) -> Option<Wanted<'_>> {
     (!path.starts_with('/')).then_some(Wanted::File { at, folder, name })
 }
 
-pub(crate) fn commands(typed: &str) -> Vec<Item> {
-    COMMANDS
+pub(crate) fn commands(typed: &str, custom: &[(String, String)]) -> Vec<Item> {
+    let mut out: Vec<Item> = COMMANDS
         .iter()
         .filter(|(n, _)| n.starts_with(typed))
         .map(|(n, help)| Item {
             show: (*n).to_owned(),
-            help,
+            help: (*help).into(),
             insert: (*n).to_owned(),
         })
-        .collect()
+        .collect();
+    out.extend(
+        custom
+            .iter()
+            .map(|(name, description)| (format!("/{name}"), description))
+            .filter(|(n, _)| n.starts_with(typed))
+            .map(|(n, description)| Item {
+                show: n.clone(),
+                help: visible::line(description).into(),
+                insert: n,
+            }),
+    );
+    out
 }
 
 /// `names`(하위 폴더는 `/` 로 끝난다)에서 `name` 으로 시작하는 것. 폴더를 고르면 `@` 를 남겨 그 안을 이어 찾고, 파일을 고르면 경로만 남긴다.
@@ -76,7 +88,7 @@ pub(crate) fn files(names: &[String], folder: &str, name: &str) -> Vec<Item> {
             };
             Item {
                 show: n.clone(),
-                help: "",
+                help: "".into(),
                 insert: if path.ends_with('/') {
                     format!("@{path}")
                 } else if path.contains(char::is_whitespace) {
@@ -119,8 +131,8 @@ mod tests {
         let show = |v: Vec<super::Item>| -> Vec<(String, String)> {
             v.into_iter().map(|i| (i.show, i.insert)).collect()
         };
-        assert_eq!(commands("/mo").len(), 1);
-        assert!(commands("/없음").is_empty());
+        assert_eq!(commands("/mo", &[]).len(), 1);
+        assert!(commands("/없음", &[]).is_empty());
         let names: Vec<String> = ["src/", "Sub dir.txt", ".github/", "s\x1b[2K", "a"]
             .map(str::to_owned)
             .into();
@@ -134,5 +146,9 @@ mod tests {
         assert_eq!(show(files(&names, "x", "a")), [("a".into(), "x/a ".into())]);
         assert_eq!(files(&names, "", "").len(), 3);
         assert_eq!(files(&names, "", ".").len(), 1);
+        let custom = vec![("review".to_owned(), "검토한다".to_owned())];
+        let offered = commands("/re", &custom);
+        assert_eq!(offered.len(), 2);
+        assert_eq!(offered[1].show, "/review");
     }
 }

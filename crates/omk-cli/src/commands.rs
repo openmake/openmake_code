@@ -1,7 +1,5 @@
 //! 사용자 명령 — 폴더의 `*.md`가 `/이름` 명령이 된다. 템플릿의 자리 표시만 채운다.
 
-#![allow(dead_code)] // P29b 가 잇고 뗀다
-
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -119,7 +117,7 @@ fn load_one(
     Ok((command, told))
 }
 
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let spaced: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -128,7 +126,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// 일반 파일만 — 링크는 따라가지 않고, FIFO·장치는 열지 않는다(멈출 수 있다). 읽는 동안에도 상한을 센다.
-fn read_text(path: &Path) -> Result<String, String> {
+pub(crate) fn read_text(path: &Path) -> Result<String, String> {
     let unreadable = |_| "읽지 못해 쓰지 않습니다".to_owned();
     let meta = std::fs::symlink_metadata(path).map_err(unreadable)?;
     if meta.file_type().is_symlink() {

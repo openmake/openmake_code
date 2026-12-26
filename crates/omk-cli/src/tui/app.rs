@@ -91,6 +91,8 @@ pub(crate) struct App {
     /// 마지막으로 그린 대화 창과 확인 창의 높이 — 스크롤의 단위.
     pub(crate) talk_height: usize,
     pub(crate) ask_height: usize,
+    /// 사용자 명령의 이름과 설명 — 자동완성이 쓴다.
+    pub(crate) custom_commands: Vec<(String, String)>,
 }
 
 impl App {
@@ -110,6 +112,7 @@ impl App {
             leaving: false,
             talk_height: 0,
             ask_height: 0,
+            custom_commands: Vec::new(),
         }
     }
 
@@ -401,7 +404,7 @@ impl App {
                 self.listed = None;
                 return Act::None;
             }
-            Some(Wanted::Command(typed)) => (complete::commands(typed), 0),
+            Some(Wanted::Command(typed)) => (complete::commands(typed, &self.custom_commands), 0),
             Some(Wanted::File { at, folder, name }) => match &self.listed {
                 Some((f, names)) if f == folder => {
                     let names = names.as_deref().unwrap_or_default();

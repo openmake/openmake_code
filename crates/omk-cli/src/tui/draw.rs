@@ -208,7 +208,7 @@ fn popup(app: &App, page: &mut Page<'_>, bottom: usize) -> usize {
         };
         let y = top + i - from;
         page.put(0, y, &format!("{mark}{}", plain(&item.show)), style);
-        page.put(names + 4, y, item.help, dim());
+        page.put(names + 4, y, &item.help, dim());
     }
     top
 }

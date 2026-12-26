@@ -380,6 +380,12 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
     for l in kept {
         ui.app.talk.say(&l, 0);
     }
+    ui.app.custom_commands = desk
+        .gathered
+        .commands
+        .iter()
+        .map(|c| (c.name.clone(), c.description.clone()))
+        .collect();
     show_past(&mut ui.app, s.talk.history());
     out::err(repl::WELCOME);
     if s.opts.access == Access::ReadOnly {
