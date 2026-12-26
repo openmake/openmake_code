@@ -297,7 +297,10 @@ impl Tools {
 
     /// 켜서 쓰는 도구(todo 등)를 낸다.
     pub fn with_extras(mut self, on: ExtraTools) -> Tools {
-        self.extras = Extras::new(on);
+        // 먼저 건 `on_server` 를 잃지 않는다.
+        let mut extras = Extras::new(on);
+        extras.servers = self.extras.servers;
+        self.extras = extras;
         self
     }
 
@@ -315,6 +318,13 @@ impl Tools {
         self.extras.take_todos()
     }
 
+    /// 서버를 띄우고 끝낼 때마다 불린다 — 우리가 강제로 죽었을 때 남은 것을 알리려고 부르는 쪽이 적어 둔다.
+    pub fn on_server(self, hook: crate::server::ServerHook) -> Tools {
+        let _ = self.extras.servers.hook.set(hook);
+        self
+    }
+
+    /// `server` 도구로 띄운 것들의 지금 상태.
     pub async fn servers(&self) -> Vec<crate::server::ServerStatus> {
         self.extras.servers.status().await
     }

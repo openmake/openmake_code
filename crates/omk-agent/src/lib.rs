@@ -55,7 +55,7 @@ pub use mcp::{
 pub use record::{Header, Loaded, load};
 pub use redact::Redactor;
 pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, usage};
-pub use server::ServerStatus;
+pub use server::{ServerEvent, ServerHook, ServerStatus};
 pub use server_url::{FoundUrl, find_urls, is_exposed};
 pub use todo::{TodoItem, TodoState};
 pub use tools::{Cause, ToolResult, Tools};

@@ -957,3 +957,59 @@ fn a_question_is_undone_and_redone_as_a_whole() {
         "{last}"
     );
 }
+
+/// 띄운 서버는 끝낼 때 함께 끝나고, 기록도 남지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn servers_end_with_the_conversation() {
+    let command = "echo 'Local: http://127.0.0.1:43210/'; exec sleep 297";
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks(
+            "server",
+            serde_json::json!({"action": "start", "name": "web", "command": command}),
+        ),
+        says("띄웠습니다"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let records = || {
+        listing(&pc.home.join(".openmake/sessions"))
+            .into_iter()
+            .filter(|f| f.contains("servers-"))
+            .count()
+    };
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.answer("> ", "띄워 줘");
+    t.until("계속 도는 서버");
+    t.answer("n=거부: ", "y");
+    t.until("띄웠습니다");
+    assert_eq!(records(), 1);
+    t.answer("> ", "/servers");
+    t.until("도는 중 pid ");
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    let pid = r.out.split("도는 중 pid ").nth(1).unwrap();
+    assert!(
+        pid.lines()
+            .next()
+            .unwrap()
+            .contains("  http://127.0.0.1:43210/"),
+        "{pid}"
+    );
+    let pid: String = pid.chars().take_while(char::is_ascii_digit).collect();
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid])
+        .output()
+        .unwrap();
+    assert!(!alive.status.success(), "{pid}");
+    assert_eq!(records(), 0);
+    let asked = server.join().unwrap();
+    assert!(asked[2].contains("http://127.0.0.1:43210"), "{}", asked[2]);
+}

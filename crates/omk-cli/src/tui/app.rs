@@ -37,6 +37,8 @@ pub(crate) struct Status {
     pub(crate) used: usize,
     pub(crate) limit: usize,
     pub(crate) session: Option<String>,
+    /// 도는 서버 — 없으면 줄을 두지 않는다.
+    pub(crate) servers: String,
 }
 
 pub(crate) struct Asking {

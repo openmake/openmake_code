@@ -77,6 +77,14 @@ pub(crate) fn draw(app: &mut App, frame: &mut Frame<'_>, now: Instant) {
     }
     let bottom = page.height - 1;
     status(&app.status, &mut page, bottom);
+    // 화면이 낮으면 물음과 입력이 먼저다.
+    let bottom = if app.status.servers.is_empty() || bottom < 8 {
+        bottom
+    } else {
+        let line = fit(&app.status.servers, page.width);
+        page.put(0, bottom - 1, &line, dim());
+        bottom - 1
+    };
     if app.asking().is_some() {
         let top = ask(app, &mut page, bottom, now);
         talk(app, &mut page, top);

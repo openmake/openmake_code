@@ -174,7 +174,8 @@ pub(crate) fn shown_call(c: &ToolCall) -> String {
         // 무엇이 핵심인지 모르는 도구다.
         Ok(v) if v.is_object() && is_mcp(c) => c.arguments.clone(),
         Ok(v) if v.is_object() => [
-            "command", "op", "pattern", "glob", "path", "offset", "agent", "prompt",
+            "action", "name", "command", "op", "pattern", "glob", "path", "offset", "agent",
+            "prompt",
         ]
         .iter()
         .filter_map(|k| match &v[*k] {
@@ -198,7 +199,9 @@ pub(crate) fn tool_line(c: &ToolCall, r: &ToolResult) -> String {
         "\x1b[31m✗\x1b[0m"
     };
     // 읽은 내용은 찍지 않는다. 명령은 첫 줄이 종료 코드다.
-    let told = !r.ok || c.name == "exec" || CHANGES.contains(&c.name.as_str());
+    let told = !r.ok
+        || ["exec", "server"].contains(&c.name.as_str())
+        || CHANGES.contains(&c.name.as_str());
     let more = if told {
         format!(" — {}", first_line(&r.text))
     } else {

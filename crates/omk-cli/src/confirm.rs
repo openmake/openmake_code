@@ -14,8 +14,9 @@ use crate::tty::{self, Dialog, Terminal, Tty};
 pub(crate) const PREVIEW_CHARS: usize = 800;
 
 /// 확인 창 제목 — 코어가 알려 주는 종류로만 정한다(본문은 서버가 정할 수 있는 글이다).
-fn title(kind: ConfirmKind) -> &'static str {
+fn title(kind: ConfirmKind, long: bool) -> &'static str {
     match kind {
+        ConfirmKind::Exec if long => "에이전트가 계속 도는 서버를 띄우려 합니다",
         ConfirmKind::Exec => "에이전트가 셸 명령을 실행하려 합니다",
         ConfirmKind::Tool => "에이전트가 개발 도구를 실행하려 합니다",
         ConfirmKind::Upload => "에이전트가 이 PC 의 파일을 웹사이트에 올리려 합니다",
@@ -89,9 +90,12 @@ fn head(req: &ConfirmRequest, subagent: Option<&str>) -> String {
     let mut out = format!(
         "\x1b[33m⚠ {}{}\x1b[0m (폴더: {})",
         from(subagent),
-        title(req.kind),
+        title(req.kind, req.long),
         visible::line(&req.base)
     );
+    if req.long {
+        out.push_str("\n  끝낼 때까지 돌며 포트를 엽니다. 네트워크는 막지 않습니다.");
+    }
     if !req.confined {
         let opted_out = std::env::var("OMK_BRIDGE_SANDBOX").is_ok_and(|v| v == "0");
         out.push('\n');
@@ -115,7 +119,7 @@ pub(crate) fn whole(req: &ConfirmRequest, subagent: Option<&str>) -> String {
 
 /// 일괄 승인을 내놓아도 되는가 — [`choices`] 와 같은 판정이다.
 pub(crate) fn offers_all(req: &ConfirmRequest, bulk: Option<&str>) -> bool {
-    choices(req.task_id.as_deref(), false, bulk).1
+    choices(req.task_id.as_deref(), false, bulk.filter(|_| !req.long)).1
 }
 
 pub(crate) async fn ask(
@@ -167,7 +171,7 @@ async fn ask_on(
         command(&req.command, lines, label)
     };
     term.say(&format!("\n{}\n  {shown}", head(req, subagent)));
-    let (line, allow_all) = choices(req.task_id.as_deref(), cut, bulk);
+    let (line, allow_all) = choices(req.task_id.as_deref(), cut, bulk.filter(|_| !req.long));
     loop {
         // 입력이 끝났으면 답할 사람이 없다 — 거부.
         let Some(a) = term.ask(&format!("  {line}: ")).await else {
@@ -190,7 +194,7 @@ mod tests {
 
     use tokio::sync::oneshot;
 
-    use super::{answer, ask_on, choices, command, hold, unconfined_notice, whole};
+    use super::{answer, ask_on, choices, command, hold, offers_all, unconfined_notice, whole};
     use crate::pending::testing::{FakeTerm, run};
     use crate::tty::Tty;
     use omk_bridge_core::pending_exec::Gone;
@@ -250,6 +254,25 @@ mod tests {
         for a in ["a", "", "n", "ㅛ", "yy"] {
             assert!(matches!(answer(a, false), ConfirmAnswer::No), "{a}");
         }
+    }
+
+    /// 계속 도는 서버는 다르게 묻고, "모두" 를 내놓지 않는다.
+    #[test]
+    fn a_long_command_is_told_apart_and_never_bulk() {
+        let long = ConfirmRequest {
+            long: true,
+            ..req("npm run dev", Some("t"))
+        };
+        let said = whole(&long, None);
+        assert!(said.contains("계속 도는 서버") && said.contains("네트워크는 막지 않습니다"));
+        assert!(!offers_all(&long, Some("이 세션")));
+        let short = req("npm run dev", Some("t"));
+        assert!(offers_all(&short, Some("이 세션")));
+        assert!(!whole(&short, None).contains("계속 도는"));
+        let mut t = FakeTerm::new(&["a"]);
+        let got = run(ask_on(&mut t, &long, Some("이 세션"), None));
+        assert!(matches!(got, ConfirmAnswer::No));
+        assert!(!t.asked[0].contains("a="), "{}", t.asked[0]);
     }
 
     #[test]

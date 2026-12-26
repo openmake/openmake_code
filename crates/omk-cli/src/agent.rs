@@ -4,6 +4,7 @@
 //! 답은 표준 출력, 고른 모델과 도구 진행은 표준 오류로 낸다. 모델이 준 글은 모두 보이는 꼴(`visible`)로 찍는다. 코어는 서버에 연결할 때와
 //! 같은 값(`omk-bridge-host` 의 `Host`)으로 만들고 브라우저만 뺀다.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,6 +34,7 @@ use crate::link::{self, Link, NoLink};
 use crate::providers;
 use crate::run::interrupted;
 use crate::screen::{Progress, Screen};
+use crate::server_log::{self, ServerLog};
 use crate::sessions::{Store, linked, unix_now};
 use crate::setup;
 use crate::tty::{self, Tty};
@@ -180,6 +182,9 @@ pub(crate) struct Desk<'a> {
     pub(crate) store: Store,
     /// 이을 세션이 마지막으로 붙은 곳 — 지금과 다르면 옮겨도 되는지 이미 물었다.
     last_link: Option<(String, String)>,
+    /// 지금 쓰는 도구 — 띄운 서버를 끝낼 때 찾는다.
+    live: Mutex<Option<Arc<Tools>>>,
+    servers: Arc<ServerLog>,
     /// 설정이 켰을 때만.
     evidence: Option<Evidence>,
     /// 증거를 올리도록 설정했을 때만.
@@ -242,6 +247,8 @@ pub(crate) struct Session {
     pub(crate) undone_note: Option<String>,
     /// 셸 명령 안내를 이미 했는가.
     pub(crate) undo_told: bool,
+    /// 같은 망에 열렸다고 이미 알린 서버의 pid.
+    exposed_told: BTreeSet<u32>,
 }
 
 impl Session {
@@ -367,6 +374,8 @@ impl<'a> Desk<'a> {
             }
         };
         Ok(Desk {
+            servers: Arc::new(ServerLog::new(store.dir().to_owned())),
+            live: Mutex::default(),
             store,
             last_link,
             link,
@@ -665,6 +674,8 @@ impl<'a> Desk<'a> {
         undo: Arc<Mutex<UndoStore>>,
         question: Arc<AtomicUsize>,
     ) -> Result<Arc<Tools>, Stop> {
+        // `/clear` — 옛 도구가 띄운 서버는 새 세션이 끝낼 수 없다.
+        self.close_servers().await;
         let host = self.host()?;
         let asker = Asker::default();
         // 일괄 승인은 exec 샌드박스가 켜졌을 때만(코어도 같은 값으로 거른다).
@@ -713,12 +724,40 @@ impl<'a> Desk<'a> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .add(question.load(Ordering::SeqCst), r);
         }));
-        Ok(Arc::new(
+        let log = Arc::clone(&self.servers);
+        let tools = Arc::new(
             tools
+                .on_server(Arc::new(move |e| log.see(e)))
                 .asked_by(asker)
                 .with_mcp(Arc::clone(&self.mcp), mcp)
                 .with_extras(extra_tools(self.settings.tools, self.link.is_direct())),
-        ))
+        );
+        *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&tools));
+        Ok(tools)
+    }
+
+    /// 띄운 서버를 모두 끝낸다.
+    async fn close_servers(&self) {
+        let live = self
+            .live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(tools) = live {
+            tools.close_servers().await;
+        }
+    }
+
+    /// 같은 망에 열린 서버를 서버마다 한 번 알린다.
+    async fn tell_exposed(tools: &Tools, told: &mut BTreeSet<u32>) {
+        for server in tools.servers().await {
+            if server.exposed && server.pid.is_some_and(|pid| told.insert(pid)) {
+                out::err(&format!(
+                    "주의: 서버 {} 는 같은 망의 다른 기기에서도 보일 수 있습니다.",
+                    visible::line(&server.name)
+                ));
+            }
+        }
     }
 
     /// 지침 파일을 읽어 시스템 프롬프트에 붙일 글로 만든다. 쓰지 못하는 것은 알리고 넘어간다.
@@ -785,6 +824,9 @@ impl<'a> Desk<'a> {
             self.connect().await;
         }
         undo_store::sweep(self.store.dir());
+        for told in server_log::leftovers(self.store.dir()) {
+            out::err(&told);
+        }
         let (undo, question) = self.undo_of(id.as_deref());
         let tools = self.tools(Arc::clone(&undo), Arc::clone(&question)).await?;
         opts.instructions = self.guide(&tools).await;
@@ -804,6 +846,7 @@ impl<'a> Desk<'a> {
             question,
             undone_note: None,
             undo_told: false,
+            exposed_told: BTreeSet::new(),
         })
     }
 
@@ -918,6 +961,7 @@ impl<'a> Desk<'a> {
         if let Some(notice) = s.store().take_notice() {
             out::err(&notice);
         }
+        Self::tell_exposed(&s.tools, &mut s.exposed_told).await;
         let done = done.map_err(|e| self.stop(e, &s.opts.model))?;
         if done.cut_off {
             out::err("모델의 길이 상한에 걸려 답이 잘렸습니다.");
@@ -1051,7 +1095,7 @@ pub(crate) async fn agent(
             u.finish().await;
         }
     };
-    tokio::join!(desk.mcp.close(), sent);
+    tokio::join!(desk.mcp.close(), desk.close_servers(), sent);
     done
 }
 

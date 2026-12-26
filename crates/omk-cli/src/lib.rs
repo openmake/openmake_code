@@ -36,6 +36,7 @@ mod repl;
 mod rsi;
 mod run;
 mod screen;
+mod server_log;
 mod sessions;
 mod setup;
 mod share;

@@ -153,9 +153,30 @@ pub(crate) fn shown(s: &ServerStatus) -> String {
 }
 
 /// `stop` 이 정리할 틈으로 주는 시간.
-const STOP_GRACE: Duration = Duration::from_secs(3);
+const STOP_GRACE: Duration = Duration::from_secs(2);
 /// 기억할 주소의 수.
 const URLS_MAX: usize = 8;
+
+/// 띄우거나 끝낸 서버 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerEvent {
+    Up { pid: u32, command: String },
+    Down { pid: u32 },
+}
+
+pub type ServerHook = std::sync::Arc<dyn Fn(ServerEvent) + Send + Sync>;
+
+/// 뜬 동안의 표시 — 어떤 길로 버려지든 끝났다고 알린다.
+struct Mark {
+    pid: u32,
+    hook: ServerHook,
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        (self.hook)(ServerEvent::Down { pid: self.pid });
+    }
+}
 
 struct Running {
     name: String,
@@ -164,11 +185,24 @@ struct Running {
     /// 한 번 본 주소 — 출력이 길어지면 끝부분만 남아 처음에 찍은 주소가 밀려난다.
     urls: Vec<FoundUrl>,
     exposed: bool,
+    /// `child` 뒤에 버려진다 — 끝낸 다음에 알린다.
+    _mark: Option<Mark>,
 }
 
 impl Running {
-    fn new(name: String, command: String, child: LongChild) -> Running {
+    fn new(name: String, command: String, child: LongChild, hook: Option<&ServerHook>) -> Running {
+        let mark = child.pid().zip(hook).map(|(pid, hook)| {
+            hook(ServerEvent::Up {
+                pid,
+                command: command.clone(),
+            });
+            Mark {
+                pid,
+                hook: ServerHook::clone(hook),
+            }
+        });
         Running {
+            _mark: mark,
             name,
             command,
             child,
@@ -207,7 +241,10 @@ impl Running {
 
 /// 띄운 서버들 — 자물쇠를 쥔 채 확인이나 출력을 기다리지 않는다(화면이 상태를 물으면 멈춘다).
 #[derive(Default)]
-pub(crate) struct Servers(tokio::sync::Mutex<Vec<Running>>);
+pub(crate) struct Servers {
+    list: tokio::sync::Mutex<Vec<Running>>,
+    pub(crate) hook: std::sync::OnceLock<ServerHook>,
+}
 
 fn done(text: String) -> ToolResult {
     ToolResult {
@@ -256,7 +293,7 @@ impl Servers {
                 }))
             }
             Action::Logs { name, lines } => {
-                let mut list = self.0.lock().await;
+                let mut list = self.list.lock().await;
                 let Some(at) = list.iter().position(|r| r.name == name) else {
                     return Err(unknown(&list, &name).into());
                 };
@@ -281,9 +318,9 @@ impl Servers {
         name: String,
         command: String,
     ) -> Result<ToolResult, Failed> {
-        room(&mut self.0.lock().await, &name)?;
+        room(&mut self.list.lock().await, &name)?;
         let child = core.start_long(&command).await?;
-        let mut new = Running::new(name, command, child);
+        let mut new = Running::new(name, command, child, self.hook.get());
         // 목록에는 기다린 뒤에 넣는다 — 턴이 취소돼 이 미래가 버려지면 띄운 것도 함께 끝난다.
         let deadline = tokio::time::Instant::now() + START_WAIT;
         let status = loop {
@@ -307,7 +344,7 @@ impl Servers {
             tokio::time::sleep(START_STEP).await;
         };
         let text = format!("{}\n{}", shown(&status), new.output(LINES_DEFAULT));
-        let mut list = self.0.lock().await;
+        let mut list = self.list.lock().await;
         // 기다리는 동안 다른 것이 떴을 수 있다.
         if let Err(why) = room(&mut list, &new.name) {
             drop(list);
@@ -331,13 +368,13 @@ impl Servers {
     }
 
     pub(crate) async fn status(&self) -> Vec<ServerStatus> {
-        let mut list = self.0.lock().await;
+        let mut list = self.list.lock().await;
         list.iter_mut().map(Running::status).collect()
     }
 
     pub(crate) async fn stop(&self, name: &str) -> Result<(), String> {
         let mut found = {
-            let mut list = self.0.lock().await;
+            let mut list = self.list.lock().await;
             let Some(at) = list.iter().position(|r| r.name == name) else {
                 return Err(unknown(&list, name));
             };
@@ -349,7 +386,7 @@ impl Servers {
 
     /// 모두 한꺼번에 끝낸다.
     pub(crate) async fn close(&self) {
-        let all = std::mem::take(&mut *self.0.lock().await);
+        let all = std::mem::take(&mut *self.list.lock().await);
         let mut ending = tokio::task::JoinSet::new();
         for mut r in all {
             ending.spawn(async move { r.child.stop(STOP_GRACE).await });

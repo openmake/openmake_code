@@ -154,6 +154,18 @@ fn an_absurd_usage_is_drawn() {
     assert!(f.screen().last().unwrap().contains("컨텍스트 "));
 }
 
+/// 도는 서버는 상태 줄 위에 한 줄로 보이고, 낮은 화면에서는 입력에 자리를 내준다.
+#[test]
+fn running_servers_take_a_line_above_the_status() {
+    let line = "서버: web http://localhost:5173";
+    let mut f = Fake::new(60, 12);
+    f.app.status.servers = line.to_owned();
+    assert_eq!(f.screen()[10], line);
+    let mut f = Fake::new(60, 8);
+    f.app.status.servers = line.to_owned();
+    assert!(!f.screen().contains(&line.to_owned()));
+}
+
 /// 도는 동안 친 글은 남고, 보내지는 않는다.
 #[test]
 fn text_typed_during_a_turn_waits() {

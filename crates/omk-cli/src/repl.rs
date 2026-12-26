@@ -14,7 +14,7 @@ use crate::run::{SIGINT_EXIT, Signals};
 use crate::screen::{Progress, Screen, todo_lines};
 use crate::sessions::unix_now;
 use crate::tty::Terminal;
-use crate::{out, undo};
+use crate::{out, text, undo};
 
 const PROMPT: &str = "\n> ";
 const PLAN_PROMPT: &str = "\n계획> ";
@@ -34,11 +34,12 @@ const HELP: &str = "명령:
   /redo         되돌린 것을 다시 한다
   /diff [all]   마지막 질문에서(all: 이 세션에서) 바뀐 파일의 차이
   /todo         모델이 적은 할 일
+  /servers      모델이 띄운 서버. /servers stop <이름> 은 끝낸다
   /exit         끝낸다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
 /// 전체 화면의 자동완성에 보이는 명령과 짧은 설명 — `HELP` 와 같은 것이어야 한다(시험이 본다).
-pub(crate) const COMMANDS: [(&str, &str); 14] = [
+pub(crate) const COMMANDS: [(&str, &str); 15] = [
     ("/help", "명령 목록"),
     ("/model", "모델 목록을 보거나 바꾼다"),
     ("/plan", "계획 모드 — 읽기만 한다"),
@@ -52,6 +53,7 @@ pub(crate) const COMMANDS: [(&str, &str); 14] = [
     ("/redo", "되돌린 것을 다시 한다"),
     ("/diff", "바뀐 파일의 차이"),
     ("/todo", "모델이 적은 할 일"),
+    ("/servers", "띄운 서버. /servers stop <이름> 은 끝낸다"),
     ("/exit", "끝낸다"),
 ];
 pub(crate) const STOPPED: &str = "멈췄습니다 — 이어서 말하면 지금까지의 대화에 잇습니다.";
@@ -73,6 +75,8 @@ pub(crate) enum Input<'a> {
     Redo,
     Diff(bool),
     Todo,
+    Servers,
+    StopServer(&'a str),
     Exit,
     /// 명령처럼 생겼지만 없는 것.
     Unknown(&'a str),
@@ -106,9 +110,38 @@ pub(crate) fn parse(line: &str) -> Input<'_> {
         (Some("diff"), "") => Input::Diff(false),
         (Some("diff"), "all") => Input::Diff(true),
         (Some("todo"), "") => Input::Todo,
+        (Some("servers"), "") => Input::Servers,
+        (Some("servers"), rest) => match rest.split_once(char::is_whitespace) {
+            Some(("stop", name)) if !name.trim().is_empty() => Input::StopServer(name.trim()),
+            _ => Input::Unknown(line),
+        },
         (Some("exit"), "") => Input::Exit,
         _ => Input::Unknown(line),
     }
+}
+
+/// 서버 하나 — 이름, 상태, 주소, 명령. 이름과 명령은 모델이 정한 글이다.
+fn server_line(s: &omk_agent::ServerStatus) -> String {
+    let state = match (s.exited, s.pid) {
+        (Some(code), _) => format!("끝남({code})"),
+        (None, Some(pid)) => format!("도는 중 pid {pid}"),
+        (None, None) => "도는 중".to_owned(),
+    };
+    let urls: Vec<String> = s.urls.iter().map(|u| visible::line(&u.url)).collect();
+    let urls = match urls.is_empty() {
+        true => "주소를 찾지 못함".to_owned(),
+        false => urls.join(" "),
+    };
+    let wide = if s.exposed {
+        " (같은 망에서도 보임)"
+    } else {
+        ""
+    };
+    format!(
+        "{}  {state}  {urls}{wide}  {}",
+        visible::line(&s.name),
+        visible::line(&text::head16(&text::one_line(&s.command), 80))
+    )
 }
 
 fn show_models(desk: &Desk<'_>, now: &str) {
@@ -192,6 +225,19 @@ pub(crate) async fn handle(
                 out::say(&line);
             }
         }
+        Input::Servers => {
+            let all = s.tools.servers().await;
+            if all.is_empty() {
+                out::say("띄운 서버가 없습니다.");
+            }
+            for server in &all {
+                out::say(&server_line(server));
+            }
+        }
+        Input::StopServer(name) => match s.tools.stop_server(name).await {
+            Ok(()) => out::say(&format!("서버 {} 를 끝냈습니다.", visible::line(name))),
+            Err(why) => out::err(&visible::line(&why)),
+        },
         Input::Diff(all) => {
             for line in undo::diff(s, all).await {
                 out::say(&line);
@@ -314,6 +360,10 @@ mod tests {
             ("/diff all", Input::Diff(true)),
             ("/diff x", Input::Unknown("/diff x")),
             ("/todo", Input::Todo),
+            ("/servers", Input::Servers),
+            ("/servers stop web", Input::StopServer("web")),
+            ("/servers stop", Input::Unknown("/servers stop")),
+            ("/servers web", Input::Unknown("/servers web")),
             ("/exit", Input::Exit),
             ("/exit 지금", Input::Unknown("/exit 지금")),
             ("/quit", Input::Unknown("/quit")),
