@@ -1,14 +1,160 @@
-//! 열어도 되는 것인지 — 이 PC의 주소만 OS의 여는 명령에 넘긴다. 셸을 거치지 않는다.
+//! 열어도 되는 것인지 — 이 PC의 주소와 보는 파일만 OS의 여는 명령에 넘긴다. 셸을 거치지 않는다.
+//!
+//! 작업 폴더의 파일은 띄워 둔 프로그램이 언제든 바꿀 수 있다. 검사한 뒤 스크립트를 가리키는 링크로 바뀌면 OS 는 그 스크립트를 여는 앱을 고른다
+//! — 그래서 폴더 안의 이름을 넘겨 앱을 고르게 두지 않는다. 웹 페이지는 앱(브라우저)을 정해 넘기고, 나머지는 복사한 것을 연다.
 
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use omk_bridge_core::platform::Platform;
+use serde_json::Value;
+
+use crate::private_file;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
     Url(String),
-    /// 절대 경로.
-    File(String),
+    /// 브라우저로만 여는 웹 페이지 — 폴더 안의 절대 경로. 곁의 파일이 있어야 해서 복사하지 않는다.
+    Page(String),
+    /// [`Shelf`] 에 복사한 것의 절대 경로.
+    Copy(String),
+}
+
+/// 여는 것이 실행이 되지 않는 종류 — 앱이나 스크립트를 열면 실행된다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Page,
+    /// 복사한 것에 붙일 확장자.
+    Copy(&'static str),
+}
+
+fn kind(path: &str) -> Option<Kind> {
+    let ext = path.rsplit_once('.').map_or("", |(_, k)| k);
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "html" | "htm" | "svg" => Kind::Page,
+        "png" => Kind::Copy("png"),
+        "jpg" | "jpeg" => Kind::Copy("jpg"),
+        "gif" => Kind::Copy("gif"),
+        "webp" => Kind::Copy("webp"),
+        "pdf" => Kind::Copy("pdf"),
+        "txt" => Kind::Copy("txt"),
+        "md" => Kind::Copy("md"),
+        _ => return None,
+    })
+}
+
+/// 열 수 있는 종류인가.
+pub(crate) fn shows(path: &str) -> bool {
+    kind(path).is_some()
+}
+
+pub(crate) const NOT_SHOWN: &str = "열 수 없는 종류입니다";
+
+/// 복사할 파일의 상한.
+const COPY_MAX: u64 = 64 * 1024 * 1024;
+/// 복사한 것의 이름에 남길 글자 수.
+const STEM_MAX: usize = 40;
+/// 강제로 죽은 실행이 남긴 것을 지울 때까지.
+const LEFT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// 복사한 것을 두는 폴더(`open-<우리 pid>`) — 세션 파일 곁이라 나만 읽고, 가둔 명령은 닿지 못한다. 버릴 때 지운다.
+pub(crate) struct Shelf {
+    dir: PathBuf,
+    used: AtomicU32,
+}
+
+impl Shelf {
+    pub(crate) fn new(sessions: &Path) -> Shelf {
+        Shelf {
+            dir: sessions.join(format!("open-{}", std::process::id())),
+            used: AtomicU32::new(0),
+        }
+    }
+
+    /// 작업 폴더 안의 파일(실제 경로) 하나를 열 것으로 만든다.
+    pub(crate) fn file(&self, real: &str, platform: Platform) -> Result<Target, String> {
+        match kind(real) {
+            None => Err(NOT_SHOWN.to_owned()),
+            Some(Kind::Page) if platform == Platform::Darwin => Ok(Target::Page(real.to_owned())),
+            // 브라우저를 정해 넘길 길이 없다 — `xdg-open` 과 Windows 의 셸은 링크를 따라가 앱을 고를 수 있다.
+            Some(Kind::Page) => Err(format!(
+                "이 OS 에서는 웹 페이지 파일을 대신 열지 않습니다 — 브라우저에서 직접 여세요: {real}"
+            )),
+            Some(Kind::Copy(ext)) => self.copy(Path::new(real), ext),
+        }
+    }
+
+    fn copy(&self, real: &Path, ext: &str) -> Result<Target, String> {
+        let failed = |e: std::io::Error| private_file::failed("복사하지 못했습니다", real, &e);
+        let from = private_file::open(real, false, COPY_MAX)?
+            .ok_or_else(|| format!("파일이 없습니다: {}", real.display()))?;
+        let n = self.used.fetch_add(1, Ordering::Relaxed);
+        if n == 0 {
+            // 같은 pid 를 쓰던 지난 실행의 것.
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+        for d in self
+            .dir
+            .ancestors()
+            .take(3)
+            .collect::<Vec<_>>()
+            .iter()
+            .rev()
+        {
+            private_file::private_dir(d)?;
+        }
+        let stem: String = real
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .take(STEM_MAX)
+            .collect();
+        let to = self.dir.join(format!("{}-{stem}.{ext}", n + 1));
+        let mut o = std::fs::File::options();
+        o.write(true).create_new(true);
+        // 복사본을 고치고 원래 파일을 고친 줄 알지 않게 읽기만 되게 한다.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o400);
+        let mut f = o.open(&to).map_err(failed)?;
+        // 재는 사이에 자랐을 수 있다.
+        let copied = std::io::copy(&mut from.take(COPY_MAX + 1), &mut f).map_err(failed)?;
+        if copied > COPY_MAX {
+            let _ = std::fs::remove_file(&to);
+            return Err(format!("파일이 너무 큽니다: {}", real.display()));
+        }
+        Ok(Target::Copy(to.to_string_lossy().into_owned()))
+    }
+}
+
+impl Drop for Shelf {
+    fn drop(&mut self) {
+        if self.used.load(Ordering::Relaxed) > 0 {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// 강제로 죽은 실행이 남긴 폴더를 하루 뒤에 지운다.
+pub(crate) fn sweep(sessions: &Path) {
+    for e in std::fs::read_dir(sessions).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ours = name
+            .strip_prefix("open-")
+            .is_some_and(|n| n.parse::<u32>().is_ok());
+        let old = std::fs::symlink_metadata(e.path()).is_ok_and(|m| {
+            m.is_dir()
+                && m.modified()
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > LEFT_FOR))
+        });
+        if ours && old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 const URL_MAX: usize = 2048;
@@ -79,11 +225,55 @@ fn is_loopback_v4(host: &str) -> bool {
         })
 }
 
+/// 설정을 읽지 못했을 때의 브라우저.
+const SAFARI: &str = "com.apple.Safari";
+
+/// 이 사용자가 `https` 를 여는 앱의 번들 id — LaunchServices 의 설정을 읽기만 한다.
+fn browser() -> String {
+    let read = || {
+        let at = PathBuf::from(std::env::var_os("HOME")?).join(
+            "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist",
+        );
+        let out = Command::new("/usr/bin/plutil")
+            .args(["-extract", "LSHandlers", "json", "-o", "-"])
+            .arg(at)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        https_app(&serde_json::from_slice(&out.stdout).ok()?)
+    };
+    read().unwrap_or_else(|| SAFARI.to_owned())
+}
+
+/// `LSHandlers` 에서 `https` 의 앱을 고른다 — 번들 id 의 꼴이 아니면 없는 것으로 본다.
+fn https_app(handlers: &Value) -> Option<String> {
+    let https = |h: &&Value| {
+        h["LSHandlerURLScheme"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    };
+    let id = handlers.as_array()?.iter().find(https)?["LSHandlerRoleAll"].as_str()?;
+    let fits = id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.contains('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    fits.then(|| id.to_owned())
+}
+
 /// OS의 여는 명령 — (실행 파일, 인자). **셸을 거치지 않는다.**
-pub(crate) fn command(t: &Target, platform: Platform) -> (String, Vec<String>) {
+fn command(t: &Target, platform: Platform, browser: &dyn Fn() -> String) -> (String, Vec<String>) {
     let arg = match t {
         Target::Url(u) => u.clone(),
-        Target::File(p) => p.clone(),
+        // macOS 에서만 만든다([`Shelf::file`]).
+        Target::Page(p) => {
+            return (
+                "/usr/bin/open".to_owned(),
+                vec!["-b".to_owned(), browser(), p.clone()],
+            );
+        }
+        Target::Copy(p) => p.clone(),
     };
     match platform {
         Platform::Darwin => ("/usr/bin/open".to_owned(), vec![arg]),
@@ -96,17 +286,21 @@ pub(crate) fn command(t: &Target, platform: Platform) -> (String, Vec<String>) {
     }
 }
 
-/// 띄우고 기다리지 않는다. 표준 입출력은 닫는다.
-/// 좀비로 남지 않게, 기다리는 일은 따로 띄운 스레드가 맡는다.
-pub(crate) fn open(t: &Target) -> Result<(), String> {
-    let platform = if cfg!(target_os = "macos") {
+/// 지금 도는 OS.
+pub(crate) fn here() -> Platform {
+    if cfg!(target_os = "macos") {
         Platform::Darwin
     } else if cfg!(target_os = "windows") {
         Platform::Win32
     } else {
         Platform::Linux
-    };
-    let (file, args) = command(t, platform);
+    }
+}
+
+/// 띄우고 기다리지 않는다. 표준 입출력은 닫는다.
+/// 좀비로 남지 않게, 기다리는 일은 따로 띄운 스레드가 맡는다.
+pub(crate) fn open(t: &Target) -> Result<(), String> {
+    let (file, args) = command(t, here(), &browser);
     let mut child = Command::new(&file)
         .args(&args)
         .stdin(Stdio::null())
@@ -163,6 +357,16 @@ mod tests {
 
     #[test]
     fn the_command_of_each_os() {
+        let safari = || SAFARI.to_owned();
+        let command = |t: &Target, p| super::command(t, p, &safari);
+        let page = Target::Page("/w/a.html".to_owned());
+        assert_eq!(
+            command(&page, Platform::Darwin),
+            (
+                "/usr/bin/open".to_owned(),
+                vec!["-b".to_owned(), SAFARI.to_owned(), "/w/a.html".to_owned()]
+            )
+        );
         let t = Target::Url("http://localhost:3000/".to_owned());
         assert_eq!(
             command(&t, Platform::Darwin),
@@ -182,5 +386,156 @@ mod tests {
                 ]
             )
         );
+    }
+
+    #[test]
+    fn the_browser_is_read_and_must_look_like_one() {
+        let of = |id: &str| {
+            https_app(&serde_json::json!([
+                {"LSHandlerURLScheme": "mailto", "LSHandlerRoleAll": "com.example.mail"},
+                {"LSHandlerContentType": "public.html"},
+                {"LSHandlerURLScheme": "HTTPS", "LSHandlerRoleAll": id},
+            ]))
+        };
+        assert_eq!(
+            of("com.example.web-1").as_deref(),
+            Some("com.example.web-1")
+        );
+        for bad in ["", "-", "-a.b", "nodots", "a.b c", "a.b/../c", "가.나"] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
+        assert_eq!(https_app(&serde_json::json!({})), None);
+    }
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(tag: &str) -> Folder {
+            let at = std::env::temp_dir().join(format!("omk-open-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&at);
+            std::fs::create_dir_all(at.join("work")).unwrap();
+            Folder(at.canonicalize().unwrap())
+        }
+
+        fn shelf(&self) -> Shelf {
+            Shelf::new(&self.0.join("sessions").join("one"))
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_file_is_copied_with_our_own_extension_and_removed_at_the_end() {
+        let f = Folder::new("copy");
+        let real = f.0.join("work").join("내 사진;$(x).JPEG");
+        std::fs::write(&real, b"jpg").unwrap();
+        let shelf = f.shelf();
+        let real = real.to_str().unwrap();
+        for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
+            let Target::Copy(to) = shelf.file(real, platform).unwrap() else {
+                panic!("복사하지 않았다");
+            };
+            let to = PathBuf::from(to);
+            assert!(to.starts_with(f.0.join("sessions")));
+            let name = to.file_name().unwrap().to_str().unwrap();
+            assert!(name.ends_with("-내_사진___x_.jpg"), "{name}");
+            assert_eq!(std::fs::read(&to).unwrap(), b"jpg");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&to).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o400);
+            }
+        }
+        // 웹 페이지는 브라우저를 정할 수 있는 곳에서만 연다.
+        let page = f.0.join("work").join("a.HTML");
+        let page = page.to_str().unwrap();
+        assert_eq!(
+            shelf.file(page, Platform::Darwin),
+            Ok(Target::Page(page.to_owned()))
+        );
+        for other in [Platform::Linux, Platform::Win32] {
+            assert!(shelf.file(page, other).unwrap_err().ends_with(page));
+        }
+        assert_eq!(
+            shelf.file("/w/run.command", Platform::Darwin),
+            Err(NOT_SHOWN.to_owned())
+        );
+        let dir = shelf.dir.clone();
+        assert!(dir.exists());
+        drop(shelf);
+        assert!(!dir.exists());
+    }
+
+    /// 검사하고 여는 사이에 스크립트를 가리키는 링크로 바뀌어도 여는 앱은 바뀌지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_turns_into_a_script_never_picks_the_app() {
+        use std::sync::atomic::AtomicBool;
+
+        let f = Folder::new("swap");
+        let work = f.0.join("work");
+        std::fs::write(work.join("x.command"), "SCRIPT").unwrap();
+        let shelf = f.shelf();
+        let stop = AtomicBool::new(false);
+        let (mut pages, mut copies) = (0, 0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    for name in ["ok.html", "ok.txt"] {
+                        let (at, new) = (work.join(name), work.join("new"));
+                        std::fs::write(&new, "TEXT").unwrap();
+                        std::fs::rename(&new, &at).unwrap();
+                        std::os::unix::fs::symlink("x.command", &new).unwrap();
+                        std::fs::rename(&new, &at).unwrap();
+                    }
+                }
+            });
+            for i in 0..2000 {
+                let at = work.join(if i % 2 == 0 { "ok.html" } else { "ok.txt" });
+                // `Tools::real_file` 과 같은 일.
+                let Ok(real) = at.canonicalize() else {
+                    continue;
+                };
+                let Ok(t) = shelf.file(real.to_str().unwrap(), Platform::Darwin) else {
+                    continue;
+                };
+                let (_, args) = command(&t, Platform::Darwin, &|| SAFARI.to_owned());
+                if i % 2 == 0 {
+                    assert_eq!(args[..2], ["-b".to_owned(), SAFARI.to_owned()]);
+                    pages += 1;
+                } else {
+                    let to = Path::new(&args[0]);
+                    assert!(to.starts_with(&shelf.dir) && args[0].ends_with(".txt"));
+                    assert!(std::fs::symlink_metadata(to).unwrap().is_file());
+                    assert_eq!(std::fs::read(to).unwrap(), b"TEXT");
+                    copies += 1;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(pages > 0 && copies > 0, "{pages} {copies}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_old_folders_of_ours_are_swept() {
+        let f = Folder::new("sweep");
+        let old = std::time::SystemTime::now() - LEFT_FOR - Duration::from_secs(60);
+        for name in ["open-1", "open-2", "open-x"] {
+            let at = f.0.join(name);
+            std::fs::create_dir(&at).unwrap();
+            if name != "open-2" {
+                std::fs::File::open(&at).unwrap().set_modified(old).unwrap();
+            }
+        }
+        sweep(&f.0);
+        let left = |n: &str| f.0.join(n).exists();
+        assert!(!left("open-1"));
+        assert!(left("open-2") && left("open-x"));
     }
 }

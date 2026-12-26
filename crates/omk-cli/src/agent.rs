@@ -40,7 +40,7 @@ use crate::setup;
 use crate::tty::{self, Tty};
 use crate::undo_store::{self, UndoStore};
 use crate::upload::{Rest, Uploader};
-use crate::{api, confirm, evidence, out, repl, text, tui, update_notice};
+use crate::{api, confirm, evidence, open_url, out, repl, text, tui, update_notice};
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -185,6 +185,8 @@ pub(crate) struct Desk<'a> {
     /// 지금 쓰는 도구 — 띄운 서버를 끝낼 때 찾는다.
     live: Mutex<Option<Arc<Tools>>>,
     servers: Arc<ServerLog>,
+    /// `/open` 이 복사한 것.
+    pub(crate) shelf: open_url::Shelf,
     /// 도구가 결과를 자르기 전에 가릴 값.
     secrets: Redactor,
     /// 설정이 켰을 때만.
@@ -378,6 +380,7 @@ impl<'a> Desk<'a> {
         };
         Ok(Desk {
             servers: Arc::new(ServerLog::new(store.dir().to_owned())),
+            shelf: open_url::Shelf::new(store.dir()),
             secrets,
             live: Mutex::default(),
             store,
@@ -829,6 +832,7 @@ impl<'a> Desk<'a> {
             self.connect().await;
         }
         undo_store::sweep(self.store.dir());
+        open_url::sweep(self.store.dir());
         for told in server_log::leftovers(self.store.dir()) {
             out::err(&told);
         }

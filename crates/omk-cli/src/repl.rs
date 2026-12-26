@@ -170,18 +170,27 @@ pub(crate) async fn handle(
     match parse(line) {
         Input::Open(arg) => {
             let servers = s.tools.servers().await;
-            let what = match wish(arg, &servers) {
-                Wish::Url(url) => open_url::url(&url),
-                Wish::File(name) => match s.tools.real_file(&name).await {
-                    // 이름은 그림인데 스크립트를 가리키는 링크가 있을 수 있다.
-                    Ok(path) if shows(&path) => Ok(open_url::Target::File(path)),
-                    Ok(_) => Err(NOT_SHOWN.to_owned()),
-                    Err(why) => Err(why),
-                },
-                Wish::Refused(why) => Err(why.to_owned()),
+            let (name, what) = match wish(arg, &servers) {
+                Wish::Url(url) => {
+                    let what = open_url::url(&url);
+                    (url, what)
+                }
+                Wish::File(name) => {
+                    // 이름은 그림인데 스크립트를 가리키는 링크가 있을 수 있어 실제 경로로 가른다.
+                    let real = s.tools.real_file(&name).await;
+                    let what = real.and_then(|p| desk.shelf.file(&p, open_url::here()));
+                    (name, what)
+                }
+                Wish::Refused(why) => (String::new(), Err(why.to_owned())),
             };
-            match what.and_then(|t| open_url::open(&t)) {
-                Ok(()) => out::say("열었습니다."),
+            match what.and_then(|t| open_url::open(&t).map(|()| t)) {
+                Ok(t) => {
+                    let copied = match t {
+                        open_url::Target::Copy(_) => " (읽기만 되는 복사본)",
+                        _ => "",
+                    };
+                    out::say(&format!("열었습니다: {}{copied}", visible::line(&name)));
+                }
                 Err(why) => out::err(&visible::line(&why)),
             }
         }
@@ -407,17 +416,6 @@ enum Wish {
     Refused(&'static str),
 }
 
-const NOT_SHOWN: &str = "열 수 없는 종류입니다";
-
-/// 여는 것이 실행이 되지 않는 종류인가 — 앱이나 스크립트를 열면 실행된다.
-fn shows(path: &str) -> bool {
-    const KINDS: [&str; 11] = [
-        "html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp", "pdf", "txt", "md",
-    ];
-    let kind = path.rsplit_once('.').map_or("", |(_, k)| k);
-    KINDS.contains(&kind.to_ascii_lowercase().as_str())
-}
-
 /// 인자가 없으면 도는 서버의 첫 이 PC 주소다.
 fn wish(arg: &str, servers: &[omk_agent::ServerStatus]) -> Wish {
     let arg = arg.trim();
@@ -444,9 +442,9 @@ fn wish(arg: &str, servers: &[omk_agent::ServerStatus]) -> Wish {
     {
         return Wish::Refused(open_url::NOT_HERE);
     }
-    match shows(arg) {
+    match open_url::shows(arg) {
         true => Wish::File(arg.to_owned()),
-        false => Wish::Refused(NOT_SHOWN),
+        false => Wish::Refused(open_url::NOT_SHOWN),
     }
 }
 
@@ -454,7 +452,8 @@ fn wish(arg: &str, servers: &[omk_agent::ServerStatus]) -> Wish {
 mod open_tests {
     use omk_agent::{FoundUrl, ServerStatus};
 
-    use super::{NOT_SHOWN, Wish, wish};
+    use super::{Wish, wish};
+    use crate::open_url::NOT_SHOWN;
 
     fn server(url: &str, loopback: bool, exited: Option<i32>) -> ServerStatus {
         ServerStatus {
