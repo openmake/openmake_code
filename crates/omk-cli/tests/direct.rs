@@ -1693,6 +1693,74 @@ fn a_bundle_is_added_after_a_look_and_dropped_when_changed() {
     assert_eq!(r.code, Some(1), "{}", r.err);
 }
 
+/// 허락을 거두는 길 — `trust.json` 에서 폴더의 항목을 지우면 다음에 열 때 글과 MCP 서버를 모두 다시 묻는다. 열려 있던 대화는 그대로다.
+#[cfg(target_os = "macos")]
+#[test]
+fn removing_a_folder_from_the_trust_record_asks_again() {
+    let list = || listed(&[("m", "local")]);
+    let (url, server) = serve(vec![
+        list(),
+        says("첫 답"),
+        says("둘째 답"),
+        list(),
+        says("셋째 답"),
+    ]);
+    let pc = Pc::new();
+    let link = json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768});
+    providers(
+        &pc,
+        &json!({"default": "l", "providers": {"l": link}}).to_string(),
+    );
+    let put = |file: &str, text: &str| {
+        write_private(&Path::new(&pc.work_str()).join(file), text);
+    };
+    put(
+        ".agents/skills/ship/SKILL.md",
+        "---\ndescription: MARK-ship\n---\n본문은 창에 없다\n",
+    );
+    put(
+        "opencode.json",
+        r#"{"mcp":{"servers":{"docs":{"type":"local","command":["/usr/bin/true"]}}}}"#,
+    );
+    let record = pc.home.join(".openmake/trust.json");
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.until("ship");
+    t.answer("[y/N]: ", "y");
+    t.until("/usr/bin/true");
+    t.answer("[y/N]: ", "y");
+    t.answer("\n> ", "하나");
+    t.until("첫 답");
+
+    let mut all: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    let folders = all["folders"].as_object_mut().unwrap();
+    let (key, entry) = folders.iter().next().unwrap();
+    assert_eq!((folders.len(), &entry["path"]), (1, &json!(pc.work_str())));
+    let key = key.clone();
+    folders.remove(&key);
+    write_private(&record, &all.to_string());
+
+    t.answer("\n> ", "둘");
+    t.until("둘째 답");
+    t.answer("\n> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(!r.out.contains("본문은 창에 없다"), "{}", r.out);
+
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.until("ship");
+    t.answer("[y/N]: ", "n");
+    t.until("/usr/bin/true");
+    t.answer("[y/N]: ", "n");
+    t.answer("\n> ", "셋");
+    t.until("셋째 답");
+    t.answer("\n> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+    let seen = server.join().unwrap();
+    let told = [1, 2, 4].map(|i: usize| seen[i].contains("MARK-ship"));
+    assert_eq!(told, [true, true, false], "{}", seen[4]);
+}
+
 /// 받은 저장소의 MCP 서버는 허락하기 전에는 뜨지 않고, 항목이 바뀌면 다시 묻고, 가두지 못하면 띄우지 않는다. 그것이 적은
 /// `{env:HOME}` 은 다른 도구의 글을 가리지 않는다.
 #[cfg(target_os = "macos")]
