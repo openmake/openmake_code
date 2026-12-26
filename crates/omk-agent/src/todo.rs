@@ -35,8 +35,8 @@ pub(crate) fn definition() -> Value {
 }
 
 /// `{"items": "[ ] a\n[~] b\n[x] c"}` — 표시가 없는 줄은 Pending, 빈 줄은 버린다.
-/// 상한을 넘으면 거절하지 않고 자른다(알리는 것은 [`shown`] 몫이다).
-pub(crate) fn parse(arguments: &str) -> Result<Vec<TodoItem>, String> {
+/// 상한을 넘으면 거절하지 않고 자른다. 둘째는 잘랐는가다.
+pub(crate) fn parse(arguments: &str) -> Result<(Vec<TodoItem>, bool), String> {
     let given: Value = serde_json::from_str(arguments)
         .map_err(|_| not_run("인자가 온전한 JSON 객체가 아닙니다"))?;
     let Some(items) = given.get("items").and_then(Value::as_str) else {
@@ -49,11 +49,11 @@ pub(crate) fn parse(arguments: &str) -> Result<Vec<TodoItem>, String> {
             continue;
         }
         if out.len() >= ITEMS_MAX {
-            break;
+            return Ok((out, true));
         }
         out.push(item(line));
     }
-    Ok(out)
+    Ok((out, false))
 }
 
 fn item(line: &str) -> TodoItem {
@@ -93,6 +93,9 @@ fn cut(text: &str) -> String {
     out
 }
 
+/// 자른 목록 뒤에 붙일 글.
+pub(crate) const CUT: &str = "\n(only the first 50 items were kept)";
+
 /// 모델에 돌려줄 글 — 받아들인 목록과 수.
 pub(crate) fn shown(items: &[TodoItem]) -> String {
     if items.is_empty() {
@@ -107,9 +110,6 @@ pub(crate) fn shown(items: &[TodoItem]) -> String {
         };
         out.push_str(&format!("\n{mark} {}", item.text));
     }
-    if items.len() >= ITEMS_MAX {
-        out.push_str("\n(only the first 50 items were kept)");
-    }
     out
 }
 
@@ -119,7 +119,7 @@ mod tests {
     use super::*;
 
     fn parsed(items: &str) -> Vec<TodoItem> {
-        parse(&json!({"items": items}).to_string()).unwrap()
+        parse(&json!({"items": items}).to_string()).unwrap().0
     }
 
     #[test]
@@ -159,9 +159,13 @@ mod tests {
             .map(|i| format!("[ ] {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let items = parsed(&many);
-        assert_eq!(items.len(), ITEMS_MAX);
-        assert!(shown(&items).contains("(only the first 50 items were kept)"));
+        let of = |text: &str| parse(&json!({ "items": text }).to_string()).unwrap();
+        let (items, cut) = of(&many);
+        assert_eq!((items.len(), cut), (ITEMS_MAX, true));
+        // 딱 상한이면 자른 것이 없다 — 뒤의 빈 줄도 항목이 아니다.
+        let (whole, _) = many.rsplit_once('\n').unwrap();
+        let (items, cut) = of(&format!("{whole}\n\n"));
+        assert_eq!((items.len(), cut), (ITEMS_MAX, false));
         let long = "가".repeat(201);
         let items = parsed(&format!("[ ] {long}"));
         assert_eq!(items[0].text.chars().count(), TEXT_MAX + 1);

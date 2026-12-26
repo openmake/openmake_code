@@ -726,3 +726,68 @@ fn extra_tools_follow_the_link_and_the_settings() {
     assert_eq!(r.code, Some(1));
     assert!(r.err.contains("todos"), "{}", r.err);
 }
+
+/// 한 질문에서 바뀐 파일을 되돌리고 다시 한다. 다음 질문에는 그 사실이 실린다. `/clear` 뒤에는 되돌릴 것이 없다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_question_is_undone_and_redone_as_a_whole() {
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("read", serde_json::json!({"path": "a.txt"})),
+        asks(
+            "write",
+            serde_json::json!({"path": "a.txt", "content": "둘\n"}),
+        ),
+        asks(
+            "write",
+            serde_json::json!({"path": "new.txt", "content": "새 것\n"}),
+        ),
+        says("고쳤습니다"),
+        says("알겠습니다"),
+    ]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let old = Path::new(&pc.work_str()).join("a.txt");
+    let new = Path::new(&pc.work_str()).join("new.txt");
+    std::fs::write(&old, "하나\n").unwrap();
+    let mut t = pc.terminal(&["agent", "--no-tui", "--auto-edit"]);
+    t.answer("> ", "고쳐 줘");
+    t.until("고쳤습니다");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "둘\n");
+    t.answer("> ", "/undo");
+    t.until("new.txt");
+    t.answer("> ", "/provider");
+    t.until("바꾸려면 끝내고");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "하나\n");
+    assert!(!new.exists());
+    t.answer("> ", "/redo");
+    t.until("new.txt");
+    t.answer("> ", "/provider");
+    t.until("바꾸려면 끝내고");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "둘\n");
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "새 것\n");
+    // 남이 고친 파일은 건드리지 않는다.
+    std::fs::write(&old, "사람이 고침\n").unwrap();
+    t.answer("> ", "/undo");
+    t.until("그 뒤에 바뀌어 건드리지 않았습니다");
+    t.answer("> ", "그다음");
+    t.until("알겠습니다");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "사람이 고침\n");
+    assert!(!new.exists());
+    t.answer("> ", "/clear");
+    t.answer("> ", "/redo");
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(!new.exists(), "새 세션이 옛 세션의 것을 다시 했다");
+    let last = server.join().unwrap().pop().unwrap();
+    assert!(
+        last.contains("[The user undid the file changes of the previous request: new.txt]"),
+        "{last}"
+    );
+}

@@ -14,7 +14,7 @@ use crate::run::{SIGINT_EXIT, Signals};
 use crate::screen::{Progress, Screen, todo_lines};
 use crate::sessions::unix_now;
 use crate::tty::Terminal;
-use crate::{out, text, undo};
+use crate::{out, undo};
 
 const PROMPT: &str = "\n> ";
 const PLAN_PROMPT: &str = "\n계획> ";

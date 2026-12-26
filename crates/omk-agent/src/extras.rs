@@ -60,8 +60,11 @@ impl Extras {
         if !self.has(name) {
             return Err(Failed::new(Cause::BadCall, not_run("unknown tool")));
         }
-        let items = todo::parse(arguments).map_err(|e| Failed::new(Cause::BadCall, e))?;
-        let text = todo::shown(&items);
+        let (items, cut) = todo::parse(arguments).map_err(|e| Failed::new(Cause::BadCall, e))?;
+        let mut text = todo::shown(&items);
+        if cut {
+            text.push_str(todo::CUT);
+        }
         *self
             .new_todos
             .lock()
