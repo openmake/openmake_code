@@ -734,6 +734,109 @@ fn extra_tools_follow_the_link_and_the_settings() {
     assert!(r.err.contains("todos"), "{}", r.err);
 }
 
+#[cfg(target_os = "macos")]
+fn local(pc: &Pc, url: &str) {
+    providers(
+        pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+}
+
+/// 한 질문의 두 변경 사이에 다른 손이 고친 파일은 되돌리지 않는다 — 고친 파일도, 새로 만들어 통째로 지울 파일도. 그 글이 있는 자리를
+/// 알린다. 하나도 못 되돌린 질문은 한 번 더 치면 지나간다.
+#[cfg(target_os = "macos")]
+#[test]
+fn undo_keeps_what_someone_else_wrote_in_the_middle_of_a_question() {
+    let write =
+        |path: &str, content: &str| asks("write", json!({"path": path, "content": content}));
+    let shell = "printf '사람 a\\n' >> a.txt; printf '사람 new\\n' >> new.txt";
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        write("first.txt", "하나\n"),
+        says("첫 답"),
+        asks("read", json!({"path": "a.txt"})),
+        write("a.txt", "둘\n"),
+        write("new.txt", "새 것\n"),
+        asks("exec", json!({"command": shell})),
+        write("a.txt", "둘\n사람 a\n셋\n"),
+        write("new.txt", "새 것\n사람 new\n더\n"),
+        says("둘째 답"),
+    ]);
+    let pc = Pc::new();
+    local(&pc, &url);
+    let at = |name: &str| Path::new(&pc.work_str()).join(name);
+    let read = |name: &str| std::fs::read_to_string(at(name)).unwrap();
+    std::fs::write(at("a.txt"), "하나\n").unwrap();
+    let mut t = pc.terminal(&["agent", "--no-tui", "--auto-edit"]);
+    t.answer("> ", "첫 질문");
+    t.until("첫 답");
+    t.answer("> ", "둘째 질문");
+    t.answer("n=거부: ", "y");
+    t.until("둘째 답");
+    t.answer("> ", "/undo");
+    t.until("a.txt — 사이에 다른 변경이 있어 건드리지 않았습니다");
+    t.until("사이에 바뀐 내용: ");
+    t.until("new.txt — 사이에 다른 변경이 있어 건드리지 않았습니다");
+    t.until("한 번 더 치세요");
+    assert_eq!(read("a.txt"), "둘\n사람 a\n셋\n");
+    assert_eq!(read("new.txt"), "새 것\n사람 new\n더\n");
+    assert!(at("first.txt").exists());
+    t.answer("> ", "/undo");
+    t.until("first.txt — 새로 만든 파일이라 지웠습니다");
+    assert!(!at("first.txt").exists());
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    server.join().unwrap();
+    // 알려 준 자리에 그 글이 있다.
+    let blobs = listing(&pc.home.join(".openmake/sessions"));
+    assert!(blobs.iter().any(|p| {
+        p.contains("/blobs/")
+            && std::fs::read_to_string(pc.home.join(".openmake/sessions").join(p)).unwrap()
+                == "둘\n사람 a\n"
+    }));
+}
+
+/// 글이 아닌 파일만 지운 질문 뒤의 `/undo` 는 그 앞 질문을 되돌리지 않는다. 지운 `0600` 파일은 `0600` 으로 돌아온다.
+#[cfg(target_os = "macos")]
+#[test]
+fn undo_stops_at_what_it_cannot_bring_back_and_keeps_files_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("delete", json!({"path": "mine.txt"})),
+        says("첫 답"),
+        asks("delete", json!({"path": "img.png"})),
+        says("둘째 답"),
+    ]);
+    let pc = Pc::new();
+    local(&pc, &url);
+    let at = |name: &str| Path::new(&pc.work_str()).join(name);
+    write_private(&at("mine.txt"), "나만\n");
+    std::fs::write(at("img.png"), b"\x89PNG\0\xff").unwrap();
+    let mut t = pc.terminal(&["agent", "--no-tui", "--auto-edit"]);
+    t.answer("> ", "첫 질문");
+    t.until("첫 답");
+    t.answer("> ", "둘째 질문");
+    t.until("/undo 로 되돌릴 수 없습니다: img.png");
+    t.answer("> ", "/undo");
+    t.until("img.png — 되돌릴 자료가 없어 건드리지 않았습니다");
+    t.until("한 번 더 치세요");
+    assert!(!at("mine.txt").exists());
+    t.answer("> ", "/undo");
+    t.until("되돌렸습니다: mine.txt");
+    t.answer("> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+    server.join().unwrap();
+    let mode = std::fs::metadata(at("mine.txt"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
 /// 할 일의 글에 든 키는 세션 파일에도 남지 않는다. 길어서 잘리는 자리에 걸친 키도 같다.
 #[cfg(target_os = "macos")]
 #[test]

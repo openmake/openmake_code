@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use omk_agent::ChangeRecord;
 use omk_bridge_conn::sha256_hex;
+use omk_bridge_host::visible;
 use serde_json::{Value, json};
 
 use crate::private_file::{append_to, folder_ok, look, private_dir, write_new};
@@ -19,42 +20,60 @@ pub(crate) struct Entry {
     /// 내용 조각의 sha256(16진). 없던 파일이면 None.
     pub(crate) before: Option<String>,
     pub(crate) after: Option<String>,
+    /// 바꾸기 전 파일의 권한.
+    pub(crate) mode: Option<u32>,
+    /// 바뀌었지만 내용을 담지 못했다 — 되돌릴 수 없다.
+    pub(crate) lost: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 되돌린(다시 한) 경로 — `None` 이면 그 질문의 모두.
+type Paths = Option<Vec<String>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
-    Change(usize),
-    Undone(usize),
-    Redone(usize),
+    Change,
+    Undone(usize, Paths),
+    Redone(usize, Paths),
 }
 
+#[derive(Default)]
 pub(crate) struct UndoStore {
     /// `<id>.undo` 폴더. 저장하지 않는 대화면 None.
     dir: Option<PathBuf>,
     entries: Vec<Entry>,
     events: Vec<Event>,
     dropped: BTreeSet<usize>,
+    /// 하나도 못 해 지나간 질문 — (되돌리기, 다시 하기). 다음에는 그 너머로 간다.
+    passed: [BTreeSet<usize>; 2],
+    /// 되돌리거나 다시 하며 지운 파일의 그때 권한.
+    modes: BTreeMap<(usize, String), u32>,
     /// 저장하지 않는 대화의 조각.
     memory: BTreeMap<String, String>,
     /// 조각 크기 — 상한 계산용.
     sizes: BTreeMap<String, u64>,
-    notice: Option<String>,
+    notices: Vec<String>,
 }
 
 impl UndoStore {
-    /// `<세션 폴더>/<id>.undo/`를 연다. 폴더가 없으면 만들지 않는다 — 첫 add 때 만든다.
-    pub(crate) fn open(dir: &Path, id: &str) -> Result<UndoStore, String> {
+    /// `<세션 폴더>/<id>.undo/`를 연다. 폴더가 없으면 만들지 않는다 — 첫 add 때 만든다. 읽지 못해도 대화는 열려야 한다: 알리고, 이 창에서
+    /// 바꾼 것만 되돌린다.
+    pub(crate) fn open(dir: &Path, id: &str) -> UndoStore {
         let root = dir.join(format!("{id}.undo"));
+        UndoStore::read(&root).unwrap_or_else(|why| UndoStore {
+            notices: vec![format!(
+                "되돌리기 자료를 읽지 못해 이 창에서 바꾼 것만 되돌립니다 — {why}. 앞의 것을 버리려면 이 폴더를 지우세요: {}",
+                root.display()
+            )],
+            ..UndoStore::default()
+        })
+    }
+
+    fn read(root: &Path) -> Result<UndoStore, String> {
         let mut store = UndoStore {
-            dir: Some(root.clone()),
-            entries: Vec::new(),
-            events: Vec::new(),
-            dropped: BTreeSet::new(),
-            memory: BTreeMap::new(),
-            sizes: BTreeMap::new(),
-            notice: None,
+            dir: Some(root.to_owned()),
+            ..UndoStore::default()
         };
-        if !folder_ok(&root)? {
+        if !folder_ok(root)? {
             return Ok(store);
         }
         let index = root.join("index.jsonl");
@@ -64,16 +83,18 @@ impl UndoStore {
         if !meta.is_file() {
             return Err(format!("파일이 아닙니다: {}", index.display()));
         }
-        let text = std::fs::read_to_string(&index)
-            .map_err(|e| format!("되돌리기 목록을 읽지 못했습니다: {e}"))?;
+        // 쓰다 꺼지면 글자 가운데서 끊긴다 — 줄마다 따로 본다.
+        let bytes =
+            std::fs::read(&index).map_err(|e| format!("되돌리기 목록을 읽지 못했습니다: {e}"))?;
         let mut broken = 0;
-        for line in text.lines() {
-            if !line.is_empty() && !store.apply(line) {
+        for line in bytes.split(|b| *b == b'\n') {
+            let ok = std::str::from_utf8(line).is_ok_and(|l| l.is_empty() || store.apply(l));
+            if !ok {
                 broken += 1;
             }
         }
         if broken > 0 {
-            store.notice = Some(format!(
+            store.notices.push(format!(
                 "되돌리기 목록의 깨진 줄 {broken}개를 건너뛰었습니다"
             ));
         }
@@ -89,15 +110,7 @@ impl UndoStore {
 
     /// 저장하지 않는 대화용.
     pub(crate) fn in_memory() -> UndoStore {
-        UndoStore {
-            dir: None,
-            entries: Vec::new(),
-            events: Vec::new(),
-            dropped: BTreeSet::new(),
-            memory: BTreeMap::new(),
-            sizes: BTreeMap::new(),
-            notice: None,
-        }
+        UndoStore::default()
     }
 
     fn apply(&mut self, line: &str) -> bool {
@@ -127,16 +140,40 @@ impl UndoStore {
                     path: path.to_owned(),
                     before,
                     after,
+                    mode: v.get("mode").and_then(mode),
+                    lost: v.get("lost") == Some(&Value::Bool(true)),
                 });
-                self.events.push(Event::Change(question));
+                self.events.push(Event::Change);
                 true
             }
-            Some("undone") => {
-                self.events.push(Event::Undone(question));
-                true
-            }
-            Some("redone") => {
-                self.events.push(Event::Redone(question));
+            Some(kind @ ("undone" | "redone")) => {
+                let paths = match v.get("paths") {
+                    None => None,
+                    Some(Value::Array(a)) => {
+                        let paths: Option<Vec<String>> =
+                            a.iter().map(|p| p.as_str().map(str::to_owned)).collect();
+                        let Some(paths) = paths else {
+                            return false;
+                        };
+                        Some(paths)
+                    }
+                    Some(_) => return false,
+                };
+                for (path, m) in v
+                    .get("modes")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(m) = mode(m) {
+                        self.modes.insert((question, path.clone()), m);
+                    }
+                }
+                self.events.push(if kind == "undone" {
+                    Event::Undone(question, paths)
+                } else {
+                    Event::Redone(question, paths)
+                });
                 true
             }
             Some("dropped") => {
@@ -147,30 +184,69 @@ impl UndoStore {
         }
     }
 
-    pub(crate) fn add(&mut self, question: usize, r: &ChangeRecord) -> Result<(), String> {
-        for content in [&r.before, &r.after].into_iter().flatten() {
-            if content.len() as u64 > FILE_MAX {
-                return Err("파일이 너무 커서 되돌리기 자료를 남기지 못했습니다".to_owned());
-            }
-        }
-        let before = self.put(r.before.as_deref())?;
-        let after = self.put(r.after.as_deref())?;
-        let entry = Entry {
+    /// 바뀐 것을 남긴다. 내용을 담지 못해도 바뀐 것은 적는다 — 적지 않으면 `/undo` 가 엉뚱한 앞 질문을 되돌린다.
+    pub(crate) fn add(&mut self, question: usize, r: &ChangeRecord) {
+        let kept = if r.lost {
+            Err("글이 아닌 파일이거나 링크입니다".to_owned())
+        } else {
+            self.keep(r)
+        };
+        let (before, after, why) = match kept {
+            Ok((before, after)) => (before, after, None),
+            Err(why) => (None, None, Some(why)),
+        };
+        let mut entry = Entry {
             question,
             path: r.path.clone(),
             before,
             after,
+            mode: r.mode,
+            lost: why.is_some(),
         };
-        self.append(&json!({
+        let mut line = json!({
             "type": "change",
             "question": question,
             "path": entry.path,
             "before": entry.before,
             "after": entry.after,
-        }))?;
+        });
+        if let Some(mode) = entry.mode {
+            line["mode"] = json!(mode);
+        }
+        if entry.lost {
+            line["lost"] = json!(true);
+        }
+        let why = match self.append(&line) {
+            Ok(()) => why,
+            Err(e) => {
+                entry.lost = true;
+                why.or(Some(e))
+            }
+        };
+        if let Some(why) = why {
+            self.notices.push(format!(
+                "되돌리기 자료를 남기지 못해 /undo 로 되돌릴 수 없습니다: {} — {why}",
+                visible::line(&r.path)
+            ));
+        }
         self.entries.push(entry);
-        self.events.push(Event::Change(question));
-        self.enforce(question)
+        self.events.push(Event::Change);
+        self.passed = Default::default();
+        if let Err(why) = self.enforce(question) {
+            self.notices.push(why);
+        }
+    }
+
+    fn keep(&mut self, r: &ChangeRecord) -> Result<(Option<String>, Option<String>), String> {
+        for content in [&r.before, &r.after].into_iter().flatten() {
+            if content.len() as u64 > FILE_MAX {
+                return Err("파일이 너무 큽니다".to_owned());
+            }
+        }
+        Ok((
+            self.put(r.before.as_deref())?,
+            self.put(r.after.as_deref())?,
+        ))
     }
 
     fn put(&mut self, content: Option<&str>) -> Result<Option<String>, String> {
@@ -248,7 +324,7 @@ impl UndoStore {
             };
             self.append(&json!({"type": "dropped", "question": earliest}))?;
             self.dropped.insert(earliest);
-            self.notice = Some(format!(
+            self.notices.push(format!(
                 "되돌리기 자료가 상한을 넘어 질문 {earliest}의 것을 버렸습니다"
             ));
             self.sweep_blobs();
@@ -311,25 +387,55 @@ impl UndoStore {
         Ok(text)
     }
 
+    /// 조각이 있는 자리 — 사용자가 직접 열어 볼 수 있게 알린다. 저장하지 않는 대화면 `None`.
+    pub(crate) fn blob_path(&self, sha: &str) -> Option<PathBuf> {
+        let path = self.dir.as_ref()?.join("blobs").join(sha);
+        (valid_sha(sha) && path.is_file()).then_some(path)
+    }
+
     /// 가장 큰 질문 번호(없으면 0).
     pub(crate) fn last_question(&self) -> usize {
         self.entries.iter().map(|e| e.question).max().unwrap_or(0)
     }
 
-    fn undone(&self) -> BTreeSet<usize> {
-        let mut undone = BTreeSet::new();
+    /// 질문마다 되돌려 둔 경로.
+    fn undone(&self) -> BTreeMap<usize, BTreeSet<&str>> {
+        let mut undone: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
         for event in &self.events {
-            match event {
-                Event::Undone(q) => {
-                    undone.insert(*q);
+            let (q, paths, add) = match event {
+                Event::Undone(q, paths) => (*q, paths, true),
+                Event::Redone(q, paths) => (*q, paths, false),
+                Event::Change => continue,
+            };
+            let named: Vec<&str> = match paths {
+                Some(paths) => paths.iter().map(String::as_str).collect(),
+                None => self.paths(q).collect(),
+            };
+            let set = undone.entry(q).or_default();
+            for path in named {
+                if add {
+                    set.insert(path);
+                } else {
+                    set.remove(path);
                 }
-                Event::Redone(q) => {
-                    undone.remove(q);
-                }
-                Event::Change(_) => {}
             }
         }
         undone
+    }
+
+    fn paths(&self, question: usize) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .filter(move |e| e.question == question)
+            .map(|e| e.path.as_str())
+    }
+
+    /// 그 질문에서 아직 되돌리지 않은(`redo` 면 되돌려 둔) 것.
+    pub(crate) fn left(&self, question: usize, redo: bool) -> Vec<Entry> {
+        let undone = self.undone().remove(&question).unwrap_or_default();
+        let mut left = self.of(question);
+        left.retain(|e| undone.contains(e.path.as_str()) == redo);
+        left
     }
 
     /// `/undo`가 되돌릴 질문.
@@ -337,8 +443,13 @@ impl UndoStore {
         let undone = self.undone();
         self.entries
             .iter()
+            .filter(|e| {
+                !undone
+                    .get(&e.question)
+                    .is_some_and(|paths| paths.contains(e.path.as_str()))
+            })
             .map(|e| e.question)
-            .filter(|q| !self.dropped.contains(q) && !undone.contains(q))
+            .filter(|q| !self.dropped.contains(q) && !self.passed[0].contains(q))
             .max()
     }
 
@@ -347,32 +458,80 @@ impl UndoStore {
         let last_change = self
             .events
             .iter()
-            .rposition(|e| matches!(e, Event::Change(_)))?;
+            .rposition(|e| matches!(e, Event::Change))?;
         let undone = self.undone();
         self.events[last_change + 1..]
             .iter()
             .filter_map(|e| match e {
-                Event::Undone(q) if undone.contains(q) && !self.dropped.contains(q) => Some(*q),
+                Event::Undone(q, _) => Some(*q),
                 _ => None,
             })
+            .filter(|q| undone.get(q).is_some_and(|paths| !paths.is_empty()))
+            .filter(|q| !self.dropped.contains(q) && !self.passed[1].contains(q))
             .min()
     }
 
-    pub(crate) fn mark(&mut self, question: usize, undone: bool) -> Result<(), String> {
+    /// 그 질문의 `paths` 를 되돌렸다(다시 했다). `modes` 는 그러면서 지운 파일의 권한이다.
+    pub(crate) fn mark(
+        &mut self,
+        question: usize,
+        undone: bool,
+        paths: Vec<String>,
+        modes: BTreeMap<String, u32>,
+    ) -> Result<(), String> {
         let kind = if undone { "undone" } else { "redone" };
-        self.append(&json!({"type": kind, "question": question}))?;
+        let mut line = json!({"type": kind, "question": question, "paths": paths});
+        if !modes.is_empty() {
+            line["modes"] = json!(modes);
+        }
+        for (path, mode) in modes {
+            self.modes.insert((question, path), mode);
+        }
+        // 적지 못해도 이 창에서는 되돌린 것이다.
         self.events.push(if undone {
-            Event::Undone(question)
+            Event::Undone(question, Some(paths))
         } else {
-            Event::Redone(question)
+            Event::Redone(question, Some(paths))
         });
-        Ok(())
+        self.append(&line)
     }
 
-    /// 상한을 넘겨 버린 것이 있으면 한 번 알릴 글.
-    pub(crate) fn take_notice(&mut self) -> Option<String> {
-        self.notice.take()
+    /// 되돌리거나 다시 하며 그 파일을 지울 때의 권한.
+    pub(crate) fn mode(&self, question: usize, path: &str) -> Option<u32> {
+        self.modes.get(&(question, path.to_owned())).copied()
     }
+
+    /// 하나도 못 한 질문을 지나간다 — 더 갈 곳이 있는가를 돌려준다. 없으면 처음부터 다시 본다.
+    pub(crate) fn pass(&mut self, question: usize, redo: bool) -> bool {
+        self.passed[usize::from(redo)].insert(question);
+        let more = if redo {
+            self.next_redo()
+        } else {
+            self.next_undo()
+        };
+        if more.is_none() {
+            self.passed[usize::from(redo)].clear();
+        }
+        more.is_some()
+    }
+
+    /// 알릴 글 — 한 번 꺼내면 비운다.
+    pub(crate) fn take_notice(&mut self) -> Option<String> {
+        const SHOWN: usize = 5;
+        let mut lines = std::mem::take(&mut self.notices);
+        let more = lines.len().saturating_sub(SHOWN);
+        lines.truncate(SHOWN);
+        if more > 0 {
+            lines.push(format!("… 그 밖에 {more}개"));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+fn mode(v: &Value) -> Option<u32> {
+    v.as_u64()
+        .and_then(|m| u32::try_from(m).ok())
+        .filter(|m| *m <= 0o777)
 }
 
 fn ends_with_newline(p: &Path) -> bool {

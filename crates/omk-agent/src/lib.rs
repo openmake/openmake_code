@@ -57,4 +57,4 @@ pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, 
 pub use server_url::{FoundUrl, find_urls, is_exposed};
 pub use todo::{TodoItem, TodoState};
 pub use tools::{Cause, ToolResult, Tools};
-pub use undo::{ChangeLog, ChangeRecord};
+pub use undo::{ChangeLog, ChangeRecord, Restored};

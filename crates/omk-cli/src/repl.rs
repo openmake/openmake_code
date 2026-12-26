@@ -167,7 +167,7 @@ pub(crate) async fn handle(
         Input::Clear => {
             // 새 id와 새 저장소를 먼저 만들고 도구를 만든다 — 변경이 새 세션의 저장소에 간다.
             let (id, talk) = desk.fresh()?;
-            let (kept, question) = desk.undo_of(id.as_deref())?;
+            let (kept, question) = desk.undo_of(id.as_deref());
             let tools = desk.tools(Arc::clone(&kept), Arc::clone(&question)).await?;
             s.opts.instructions = desk.guide(&tools).await;
             (s.id, s.talk, s.tools) = (id, talk, tools);
@@ -178,7 +178,7 @@ pub(crate) async fn handle(
         what @ (Input::Undo | Input::Redo) => {
             if !s.undo_told {
                 s.undo_told = true;
-                out::err("셸 명령이 바꾼 것과 파일의 실행 권한은 되돌리지 못합니다.");
+                out::err("셸 명령이 바꾼 것은 되돌리지 못합니다.");
             }
             for line in undo::run(s, what == Input::Redo).await {
                 out::say(&line);

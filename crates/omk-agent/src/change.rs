@@ -1,6 +1,7 @@
 //! 파일 변경(`write`·`edit`·`delete`) — 무엇이 바뀌는지 만들어 묻고, 물은 그대로일 때만 코어에 넘긴다.
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -9,7 +10,7 @@ use crate::diff::{DiffLine, diff, stat};
 use crate::paths::{Spot, locate_file};
 use crate::spec::{DELETE, EDIT, text};
 use crate::tools::{Cause, Failed, Tools};
-use crate::undo::{ChangeLog, ChangeRecord};
+use crate::undo::{ChangeLog, ChangeRecord, Restored};
 use serde_json::{Map, Value, json};
 
 /// 사용자에게 보일 변경 하나. 글은 모두 믿지 않는 입력이다 — 찍는 쪽이 보이는 꼴로 바꾼다.
@@ -145,6 +146,48 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// 그 이름에 있는 것.
+struct OnDisk {
+    link: bool,
+    mode: Option<u32>,
+}
+
+fn on_disk_entry(p: &Path) -> Option<OnDisk> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    let link = m.file_type().is_symlink();
+    #[cfg(unix)]
+    let mode = Some(std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777);
+    #[cfg(not(unix))]
+    let mode = None;
+    Some(OnDisk {
+        link,
+        mode: mode.filter(|_| !link),
+    })
+}
+
+/// 보통 파일의 권한을 바꾼다. 연 것이 본 그 파일일 때만 — 링크를 따라가 다른 파일을 바꾸지 않는다.
+#[cfg(unix)]
+fn set_mode(p: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let failed = |e: std::io::Error| format!("권한을 맞추지 못했습니다: {e}");
+    let seen = std::fs::symlink_metadata(p).map_err(failed)?;
+    if !seen.is_file() {
+        return Err("권한을 맞추지 못했습니다: 보통 파일이 아닙니다".to_owned());
+    }
+    let f = std::fs::File::open(p).map_err(failed)?;
+    let opened = f.metadata().map_err(failed)?;
+    if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+        return Err("권한을 맞추지 못했습니다: 그 사이 파일이 바뀌었습니다".to_owned());
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+        .map_err(failed)
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: u32) -> Result<(), String> {
+    Ok(())
+}
+
 impl Tools {
     /// 방금 끝난 호출이 바꾼 것 — 한 번 꺼내면 비운다. 도구는 한 번에 하나씩 돈다.
     pub(crate) fn take_change(&self) -> Option<Change> {
@@ -191,22 +234,69 @@ impl Tools {
         self.content(&spot).await
     }
 
-    /// 묻지 않고 그 내용으로 되돌린다(None이면 지운다). 사용자가 친 명령(/undo·/redo)만 부른다.
-    /// `ChangePolicy`를 보지 않고 `log`에도 넘기지 않는다.
-    pub async fn restore(&self, path: &str, content: Option<&str>) -> Result<(), String> {
+    /// 지금 파일의 권한(유닉스의 아홉 비트) — 없거나 링크면 `None`.
+    pub async fn mode(&self, path: &str) -> Option<u32> {
+        let spot = self.file(path).await.ok()?;
+        self.entry(&spot.rel).await.and_then(|e| e.mode)
+    }
+
+    async fn entry(&self, rel: &str) -> Option<OnDisk> {
+        let rel = rel.to_owned();
+        self.on_disk(move |root| Ok(on_disk_entry(&Path::new(root).join(rel))))
+            .await
+            .ok()?
+    }
+
+    /// 묻지 않고 그 모양으로 되돌린다. 사용자가 친 명령(/undo·/redo)만 부른다. `ChangePolicy`를 보지 않고 `log`에도 넘기지 않는다.
+    /// `still` 은 지금 내용이 기대한 것인가 — 쓰기 직전에 다시 읽어 묻고, 아니면 건드리지 않는다.
+    pub async fn restore(
+        &self,
+        path: &str,
+        to: Restored<'_>,
+        still: impl Fn(Option<&str>) -> bool,
+    ) -> Result<(), String> {
         // 쓰기 직전에 경로 검사를 다시 지난다 — 링크가 끼어들면 거절한다.
         let spot = self.file(path).await?;
-        if content.is_none() && spot.len.is_none() {
+        let now = self.content(&spot).await?;
+        if !still(now.as_deref()) {
+            return Err("되돌리는 사이에 바뀌었습니다".to_owned());
+        }
+        // 권한을 못 맞추면 내용 없이 만든 것을 치운다.
+        let delete = json!({"kind": "delete", "path": spot.rel});
+        let write = |text: &str| json!({"kind": "write", "path": spot.rel, "contentB64": base64(text.as_bytes())});
+        let Some(new) = to.content else {
+            if now.is_some() {
+                self.send(&delete).await?;
+            }
+            return Ok(());
+        };
+        if cfg!(unix) && (now.is_none() || to.remade) {
+            // 내용이 들어가기 전에 권한부터 맞춘다 — 나만 읽던 파일이 잠깐도 남에게 열리지 않게.
+            if now.is_none() {
+                self.send(&write("")).await?;
+            }
+            let mode = to.mode.unwrap_or(0o600);
+            // 주인이 쓰지 못하는 권한은 다 쓴 뒤에 맞춘다.
+            if let Err(why) = self.set_mode(&spot.rel, mode | 0o600).await {
+                if now.is_none() {
+                    let _ = self.send(&delete).await;
+                }
+                return Err(why);
+            }
+            self.send(&write(new)).await?;
+            if mode & 0o600 != 0o600 {
+                self.set_mode(&spot.rel, mode).await?;
+            }
             return Ok(());
         }
-        let req = match content {
-            Some(new) => {
-                json!({"kind": "write", "path": spot.rel, "contentB64": base64(new.as_bytes())})
-            }
-            None => json!({"kind": "delete", "path": spot.rel}),
-        };
-        self.send(&req).await?;
+        self.send(&write(new)).await?;
         Ok(())
+    }
+
+    async fn set_mode(&self, rel: &str, mode: u32) -> Result<(), String> {
+        let rel = rel.to_owned();
+        self.on_disk(move |root| set_mode(&Path::new(root).join(rel), mode))
+            .await
     }
 
     /// 한 일을 한 줄로 돌려준다.
@@ -220,13 +310,13 @@ impl Tools {
         }
         let spot = self.file(text(args, "path")).await?;
         let missing = || Failed::new(Cause::NoFile, format!("파일이 없습니다: {}", spot.rel));
-        let mut before_missing = false;
+        let mut lost = false;
         let (before, after) = if name == DELETE {
             // 글이 아닌 파일은 지우되, 되돌릴 앞 내용은 없다.
             let before = match self.content(&spot).await {
                 Ok(before) => before,
                 Err(_) => {
-                    before_missing = true;
+                    lost = true;
                     None
                 }
             };
@@ -271,6 +361,16 @@ impl Tools {
         {
             return Err("확인하는 동안 파일이 바뀌어 그만두었습니다 — 다시 읽고 하세요".into());
         }
+        let logged = self
+            .changes
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        let entry = match logged {
+            true => self.entry(&spot.rel).await,
+            false => None,
+        };
         let req = match &after {
             Some(new) => {
                 json!({"kind": "write", "path": spot.rel, "contentB64": base64(new.as_bytes())})
@@ -283,25 +383,24 @@ impl Tools {
             .last
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(change);
-        let mut note = "";
+        if let Some(log) = self
+            .changes
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
         {
-            let mut log = self
-                .changes
-                .log
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(log) = log.as_mut() {
-                let record = ChangeRecord {
-                    path: spot.rel.clone(),
-                    before,
-                    after,
-                };
-                if before_missing || log(&record).is_err() {
-                    note = " (되돌리기 자료를 남기지 못했습니다)";
-                }
-            }
+            // 지운 것이 링크면 내용으로는 되살릴 수 없다.
+            let link = after.is_none() && entry.as_ref().is_some_and(|e| e.link);
+            log(&ChangeRecord {
+                path: spot.rel.clone(),
+                before,
+                after,
+                mode: entry.and_then(|e| e.mode),
+                lost: lost || link,
+            });
         }
-        Ok(format!("{done}: {}{note}", spot.rel))
+        Ok(format!("{done}: {}", spot.rel))
     }
 }
 

@@ -417,7 +417,6 @@ fn changes_are_logged_after_they_succeed() {
     block(async {
         let tools = tools(&t).await.log_changes(Box::new(move |r| {
             sink.lock().unwrap().push(r.clone());
-            Ok(())
         }));
         let call =
             async |name: &str, args: Value| tools.call(Access::Full, name, &args.to_string()).await;
@@ -454,7 +453,7 @@ fn changes_are_logged_after_they_succeed() {
 }
 
 #[test]
-fn a_refused_change_is_not_logged_and_a_failed_log_is_told() {
+fn a_refused_change_is_not_logged() {
     let t = folder();
     let a = Asked::new([ChangeAnswer::No]);
     block(async {
@@ -470,25 +469,46 @@ fn a_refused_change_is_not_logged_and_a_failed_log_is_told() {
             .await;
         assert!(!r.ok, "{r:?}");
     });
+}
+
+/// 되돌릴 자료를 못 담아도 도구 결과는 그대로다 — 되돌리기가 없던 때와 모델에 가는 글이 같아야 한다.
+#[test]
+fn a_change_that_cannot_be_kept_is_logged_but_not_told_to_the_model() {
+    use std::sync::{Arc, Mutex};
+
+    use omk_agent::ChangeRecord;
+    let t = folder();
+    let make = || {
+        std::fs::write(t.0.join("w/img.png"), b"\x89PNG\0\xff").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("img.png", t.0.join("w/link.png")).unwrap();
+    };
+    let names: &[&str] = if cfg!(unix) {
+        &["link.png", "img.png"]
+    } else {
+        &["img.png"]
+    };
+    let records: Arc<Mutex<Vec<ChangeRecord>>> = Arc::default();
+    let sink = Arc::clone(&records);
     block(async {
-        let tools = tools(&t)
+        let plain = tools(&t).await;
+        let logged = tools(&t)
             .await
-            .log_changes(Box::new(|_| Err("꽉 찼다".to_owned())));
-        let r = tools
-            .call(
-                Access::Full,
-                "write",
-                &json!({"path": "새.txt", "content": "가"}).to_string(),
-            )
-            .await;
-        assert!(r.ok, "{r:?}");
-        assert!(
-            r.text.ends_with("(되돌리기 자료를 남기지 못했습니다)"),
-            "{}",
-            r.text
-        );
-        assert_eq!(text(&t, "새.txt"), "가");
+            .log_changes(Box::new(move |r| sink.lock().unwrap().push(r.clone())));
+        for tools in [&plain, &logged] {
+            make();
+            for name in names {
+                let r = tools
+                    .call(Access::Full, "delete", &json!({"path": name}).to_string())
+                    .await;
+                assert!(r.ok, "{r:?}");
+                assert_eq!(r.text, format!("지웠습니다: {name}"));
+            }
+        }
     });
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), names.len());
+    assert!(records.iter().all(|r| r.lost), "{records:?}");
 }
 
 #[test]
@@ -498,14 +518,17 @@ fn restore_writes_and_deletes_without_asking() {
         // 묻는 정책이어도 사용자가 시킨 되돌리기는 묻지 않는다.
         let a = Asked::new([]);
         let tools = asked_tools(&t, &a).await;
-        tools.restore("새.txt", Some("가\n")).await.unwrap();
+        tools
+            .restore("새.txt", to(Some("가\n")), |_| true)
+            .await
+            .unwrap();
         assert_eq!(text(&t, "새.txt"), "가\n");
         assert_eq!(tools.text("새.txt").await.unwrap().as_deref(), Some("가\n"));
-        tools.restore("새.txt", None).await.unwrap();
+        tools.restore("새.txt", to(None), |_| true).await.unwrap();
         assert!(!t.0.join("w/새.txt").exists());
         assert_eq!(tools.text("새.txt").await.unwrap(), None);
         // 없는 파일을 None으로 되돌리면 Ok다.
-        tools.restore("새.txt", None).await.unwrap();
+        tools.restore("새.txt", to(None), |_| true).await.unwrap();
         assert_eq!(a.count(), 0);
     });
 }
@@ -518,12 +541,20 @@ fn restore_refuses_the_same_paths_as_the_tools() {
     block(async {
         let tools = tools(&t).await;
         for p in ["../밖.txt", ".env", ".git/config", ".openmake/config.json"] {
-            assert!(tools.restore(p, Some("x")).await.is_err(), "{p}");
+            assert!(
+                tools.restore(p, to(Some("x")), |_| true).await.is_err(),
+                "{p}"
+            );
             assert!(tools.text(p).await.is_err(), "{p}");
         }
         #[cfg(unix)]
         {
-            assert!(tools.restore("link", Some("x")).await.is_err());
+            assert!(
+                tools
+                    .restore("link", to(Some("x")), |_| true)
+                    .await
+                    .is_err()
+            );
             assert!(tools.text("link").await.is_err());
         }
     });
@@ -531,4 +562,73 @@ fn restore_refuses_the_same_paths_as_the_tools() {
         std::fs::read_to_string(t.0.join("밖.txt")).unwrap(),
         "OUTSIDE"
     );
+}
+
+fn to(content: Option<&str>) -> omk_agent::Restored<'_> {
+    omk_agent::Restored {
+        content,
+        mode: None,
+        remade: false,
+    }
+}
+
+/// 계획을 세운 뒤 쓰기 직전까지 바뀐 파일은 덮지도 지우지도 않는다.
+#[test]
+fn restore_looks_again_right_before_writing() {
+    let t = folder();
+    std::fs::write(t.0.join("w/a.txt"), "사람이 방금 고침").unwrap();
+    block(async {
+        let tools = tools(&t).await;
+        for content in [Some("앞"), None] {
+            let r = tools
+                .restore("a.txt", to(content), |now| now == Some("에이전트가 쓴 것"))
+                .await;
+            assert!(r.unwrap_err().contains("바뀌었습니다"));
+            assert_eq!(text(&t, "a.txt"), "사람이 방금 고침");
+        }
+    });
+}
+
+/// 지운 파일을 되살릴 때 권한이 넓어지지 않는다.
+#[cfg(unix)]
+#[test]
+fn a_restored_file_is_not_opened_to_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = folder();
+    let p = t.0.join("w/a.txt");
+    let mode = || std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    block(async {
+        let tools = tools(&t).await;
+        for (known, want) in [
+            (Some(0o600), 0o600),
+            (Some(0o644), 0o644),
+            (Some(0o755), 0o755),
+            (Some(0o400), 0o400),
+            (None, 0o600),
+        ] {
+            let _ = std::fs::remove_file(&p);
+            let shape = omk_agent::Restored {
+                mode: known,
+                ..to(Some("비밀\n"))
+            };
+            tools
+                .restore("a.txt", shape, |now| now.is_none())
+                .await
+                .unwrap();
+            assert_eq!((mode(), text(&t, "a.txt").as_str()), (want, "비밀\n"));
+        }
+        // 있던 파일의 권한은 그대로 두고, 지웠다 다시 만든 것만 앞의 것으로 한다.
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, "x").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for (remade, want) in [(false, 0o644), (true, 0o600)] {
+            let shape = omk_agent::Restored {
+                mode: Some(0o600),
+                remade,
+                ..to(Some("y"))
+            };
+            tools.restore("a.txt", shape, |_| true).await.unwrap();
+            assert_eq!(mode(), want);
+        }
+    });
 }

@@ -711,7 +711,7 @@ impl<'a> Desk<'a> {
         let tools = tools.log_changes(Box::new(move |r| {
             undo.lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .add(question.load(Ordering::SeqCst), r)
+                .add(question.load(Ordering::SeqCst), r);
         }));
         Ok(Arc::new(
             tools
@@ -785,7 +785,7 @@ impl<'a> Desk<'a> {
             self.connect().await;
         }
         undo_store::sweep(self.store.dir());
-        let (undo, question) = self.undo_of(id.as_deref())?;
+        let (undo, question) = self.undo_of(id.as_deref());
         let tools = self.tools(Arc::clone(&undo), Arc::clone(&question)).await?;
         opts.instructions = self.guide(&tools).await;
         let fixed = overhead(&self.client, &tools, &opts);
@@ -819,22 +819,19 @@ impl<'a> Desk<'a> {
     }
 
     /// 그 세션의 되돌리기 저장소와 질문 번호 — 저장하지 않는 대화면 메모리에만 둔다.
-    pub(crate) fn undo_of(
-        &self,
-        id: Option<&str>,
-    ) -> Result<(Arc<Mutex<UndoStore>>, Arc<AtomicUsize>), String> {
+    pub(crate) fn undo_of(&self, id: Option<&str>) -> (Arc<Mutex<UndoStore>>, Arc<AtomicUsize>) {
         let mut store = match id {
-            Some(id) => UndoStore::open(self.store.dir(), id)?,
+            Some(id) => UndoStore::open(self.store.dir(), id),
             None => UndoStore::in_memory(),
         };
         if let Some(notice) = store.take_notice() {
             out::err(&notice);
         }
         let question = store.last_question();
-        Ok((
+        (
             Arc::new(Mutex::new(store)),
             Arc::new(AtomicUsize::new(question)),
-        ))
+        )
     }
 
     /// 저장하는 빈 대화.
