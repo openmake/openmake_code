@@ -75,6 +75,14 @@ async fn summarize(
     if text.is_empty() || text_tokens(&text) >= tokens_of(&old) {
         return Ok(false);
     }
+    let text = if talk.todos().is_empty() {
+        text
+    } else {
+        format!(
+            "{text}\n\nCurrent todo list:\n{}",
+            crate::todo::shown(talk.todos())
+        )
+    };
     talk.summarize(at, text);
     Ok(true)
 }
