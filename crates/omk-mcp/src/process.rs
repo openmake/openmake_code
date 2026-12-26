@@ -227,7 +227,7 @@ pub(crate) fn spawn(
                 .to_str()
                 .ok_or(McpError::Spawn(io::ErrorKind::InvalidInput))?;
             let confined = sandbox
-                .confine(name, &server.allow_paths, cwd)
+                .confine(name, &server.allow_paths, cwd, server.only_confined)
                 .map_err(McpError::Sandbox)?;
             env.extend(confined.env);
             env.extend(server.environment.clone());
