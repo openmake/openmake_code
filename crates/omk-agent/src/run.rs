@@ -14,6 +14,7 @@ use crate::change::Change;
 use crate::chat::{ChatClient, Message, ToolCall};
 use crate::compact::{self, Compacted};
 use crate::conversation::{Conversation, text_tokens};
+use crate::extras::MAIN_ONLY;
 use crate::guidance::{Guidance, GuidanceSlot};
 use crate::spec::TASK;
 use crate::tools::{Cause, ToolResult, Tools};
@@ -185,6 +186,13 @@ impl<'a> Runner<'a> {
 
     fn definitions(&self) -> Vec<Value> {
         let mut defs = self.tools.definitions(self.access());
+        if self.sub.is_some() {
+            defs.retain(|d| {
+                !d["function"]["name"]
+                    .as_str()
+                    .is_some_and(|n| MAIN_ONLY.contains(&n))
+            });
+        }
         defs.extend(agents::task_definition(self.subagents()));
         defs
     }
@@ -203,7 +211,12 @@ impl<'a> Runner<'a> {
     }
 
     fn system(&self, guidance: Option<&Guidance>) -> String {
-        self.hide(&agents::system(self.opts, self.sub, guidance))
+        self.hide(&agents::system(
+            self.opts,
+            self.sub,
+            guidance,
+            &self.tools.extra_prompt(self.access(), self.sub.is_none()),
+        ))
     }
 
     /// `task` 하나(`turn` 은 맡긴 `assistant` 의 기록 번호) — 실패도 부모에게 돌려줄 글이다. 부모의 모델 호출이 아니라서 부모를 멈추지 않는다.
@@ -423,7 +436,12 @@ async fn turns(
                     format!("한 번에 {CALLS_PER_TURN_MAX}개까지만 실행합니다 — 다시 요청하세요"),
                 )
             } else {
-                let mut r = if call.name == TASK && !me.subagents().is_empty() {
+                let mut r = if me.sub.is_some()
+                    && MAIN_ONLY.contains(&call.name.as_str())
+                    && me.tools.has_extra(&call.name)
+                {
+                    ToolResult::failed(Cause::BadCall, "this tool is not available to sub-agents")
+                } else if call.name == TASK && !me.subagents().is_empty() {
                     me.task(talk, asked_at, call, on_event).await
                 } else {
                     me.tools

@@ -122,6 +122,7 @@ pub(crate) fn system(
     opts: &AgentOptions,
     sub: Option<&Subagent>,
     guidance: Option<&Guidance>,
+    extra: &str,
 ) -> String {
     let access = sub.map_or(opts.access, |s| s.access);
     let mut text = match (sub, access) {
@@ -130,6 +131,10 @@ pub(crate) fn system(
         (Some(_), Access::ReadOnly) => EXPLORE_PROMPT,
     }
     .to_owned();
+    if !extra.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(extra);
+    }
     if let Some(s) = sub {
         text.push_str(SUBAGENT_NOTE);
         if !s.prompt.is_empty() {
