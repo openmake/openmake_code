@@ -12,7 +12,7 @@ const PREVIEW_LINES: usize = 40;
 const PREVIEW_CHARS: usize = 4000;
 
 /// 화면의 한 줄 — 색, 앞의 표, 내용(원문).
-struct Row {
+pub(crate) struct Row {
     color: &'static str,
     mark: String,
     text: String,
@@ -29,7 +29,7 @@ impl Row {
     }
 }
 
-fn rows(what: &ChangeKind) -> Vec<Row> {
+pub(crate) fn rows(what: &ChangeKind) -> Vec<Row> {
     let row = |color, mark: &str, text: &str| Row {
         color,
         mark: mark.to_owned(),
@@ -59,7 +59,7 @@ fn whole(rows: &[Row]) -> String {
 }
 
 /// 앞부분과, 잘렸는지.
-fn preview(rows: &[Row]) -> (String, bool) {
+pub(crate) fn preview(rows: &[Row]) -> (String, bool) {
     let mut left = PREVIEW_CHARS;
     let mut lines = Vec::new();
     let mut cut = rows.len() > PREVIEW_LINES;

@@ -15,7 +15,7 @@ pub enum DiffLine {
 }
 
 /// `\n` 으로 나눈 줄을 견준다 — 끝의 줄바꿈이 생기거나 없어진 것도 빈 줄의 차이로 나온다.
-pub(crate) fn diff(old: &str, new: &str) -> Vec<DiffLine> {
+pub fn diff(old: &str, new: &str) -> Vec<DiffLine> {
     let a: Vec<&str> = old.split('\n').collect();
     let b: Vec<&str> = new.split('\n').collect();
     let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();

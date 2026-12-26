@@ -41,7 +41,7 @@ pub use change::{Change, ChangeAnswer, ChangeConfirm, ChangeKind, ChangePolicy};
 pub use chat::{ChatClient, Completion, Message, Model, ToolCall, external_provider, find_model};
 pub use compact::Compacted;
 pub use conversation::{Conversation, Journal};
-pub use diff::DiffLine;
+pub use diff::{DiffLine, diff as line_diff};
 pub use evidence::{Asked, Began, Clock, Evidence, EvidenceSink};
 pub use guidance::{GUIDANCE_ITEM_MAX_BYTES, Guidance, GuidanceSlot};
 pub use guide::{GUIDE_MAX_BYTES, Guide, instructions};
