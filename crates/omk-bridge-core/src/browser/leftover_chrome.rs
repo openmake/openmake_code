@@ -106,13 +106,19 @@ pub(crate) async fn end(profile_dir: &str) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use std::os::unix::fs::symlink;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     const PORT: &str = "--remote-debugging-port=0";
     /// Chrome 대신 도는 것 — 인자를 명령줄에 둔 채 기다린다.
     const WAIT: [&str; 4] = ["/bin/sh", "-c", "while :; do sleep 1; done", "sh"];
+
+    /// 이 시험들의 자식은 스스로 끝나지 않는다 — 나란히 도는 시험의 파이프를 물려받으면 그 시험이 끝나지 않는다.
+    fn spawned(cmd: &mut Command) -> Child {
+        let _held = crate::proc::spawn_lock();
+        cmd.spawn().unwrap()
+    }
 
     /// 이름에 빈칸과 한글이 있는 프로필.
     struct Lab {
@@ -130,12 +136,14 @@ mod tests {
         }
         /// 띄운 셸이 먼저 끝나 고아가 된 프로세스.
         fn orphan(&mut self, args: &[String]) -> i32 {
-            let out = Command::new("/bin/sh")
-                .args(["-c", r#""$@" >/dev/null 2>&1 & echo $!"#, "sh"])
-                .args(WAIT)
-                .args(args)
-                .output()
-                .unwrap();
+            let out = spawned(
+                Command::new("/bin/sh")
+                    .args(["-c", r#""$@" >/dev/null 2>&1 & echo $!"#, "sh"])
+                    .args(WAIT)
+                    .args(args)
+                    .stdout(Stdio::piped()),
+            );
+            let out = out.wait_with_output().unwrap();
             let pid = String::from_utf8(out.stdout).unwrap();
             let pid = pid.trim().parse().unwrap();
             self.pid = Some(pid);
@@ -219,12 +227,12 @@ mod tests {
     #[test]
     fn a_chrome_whose_host_is_alive_is_left_alone() {
         let lab = Lab::new();
-        let mut child = Command::new(WAIT[0])
-            .args(&WAIT[1..])
-            .args(lab.args())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = spawned(
+            Command::new(WAIT[0])
+                .args(&WAIT[1..])
+                .args(lab.args())
+                .stdout(Stdio::null()),
+        );
         lab.lock(i32::try_from(child.id()).unwrap(), None);
         let ended = end(&lab.profile);
         let running = child.try_wait().unwrap().is_none();
@@ -237,7 +245,7 @@ mod tests {
     fn no_lock_or_a_finished_process_does_nothing() {
         let lab = Lab::new();
         assert!(!end(&lab.profile));
-        let mut done = Command::new("/usr/bin/true").spawn().unwrap();
+        let mut done = spawned(&mut Command::new("/usr/bin/true"));
         done.wait().unwrap();
         lab.lock(i32::try_from(done.id()).unwrap(), None);
         assert!(!end(&lab.profile));

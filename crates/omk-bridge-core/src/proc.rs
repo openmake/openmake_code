@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -172,12 +172,18 @@ impl ProcEnd {
 /// "파이프 만들기 → 띄우기" 구간을 프로세스 전체에서 하나씩 지나게 한다. macOS 에는 `pipe2` 가 없어 표준 라이브러리가
 /// `pipe()` 뒤에 따로 `FD_CLOEXEC` 를 건다 — 그 사이 다른 스레드가 띄운 자식이 이 파이프의 쓰는 쪽을 물려받으면 짧은
 /// 명령이 끝나도 파이프가 그 자식이 끝날 때까지 닫히지 않는다(설계 2026-11-15 D-5, `tests/exec_spawn_race.rs`).
-/// 이 크레이트에서 자식을 띄우는 모든 자리(`run`·`kill_group`·Chrome)가 이것을 거친다. `spawn()` 호출 동안만 쥔다.
+/// 이 크레이트에서 자식을 띄우는 모든 자리(`run`·`kill_group`·Chrome)와 MCP 서버(`omk-mcp`)가 이것을 거친다 — 잠금이 둘이면 서로를 막지
+/// 못한다. `spawn()` 호출 동안만 쥔다.
 /// 알려진 범위: `spawn` 이 막히면(막힌 볼륨의 cwd 등) 그동안 다른 띄우기도 모두 기다린다.
 /// 소켓(`socket()` 뒤 `FD_CLOEXEC`)의 같은 창과 호스트(헬퍼·FFI) 기동 때 `hostname`(`omk-bridge-host`)은 다루지 않는다 —
 /// `hostname` 은 이 잠금·[`SpawnHook`] 밖이라 앱 안에서는 앱의 비-CLOEXEC fd 를 잠깐 물려받지만, 시스템 바이너리(절대경로,
 /// 환경 없음)가 곧 끝나므로 위험을 무시한다.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// 자식을 직접 띄우는 자리가 `spawn()` 동안 쥔다 — 까닭은 `SPAWN_LOCK` 에.
+pub fn spawn_lock() -> MutexGuard<'static, ()> {
+    SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// 띄우기 직전 `std::process::Command` 를 고치는 훅(PR-3.2 D-241(r3)) — 앱 프로세스 안에서 띄울 때 앱이 연 비-CLOEXEC
 /// fd 가 자식(샌드박스 명령·Chrome)에 넘어가지 않게 `omk-app-core` 가 단다. 비-CLOEXEC fd 는 프로세스 전체의 성질이라 전역 하나다.
@@ -192,7 +198,7 @@ pub fn set_spawn_hook(hook: SpawnHook) -> bool {
 }
 
 pub(crate) fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
-    let _held = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let _held = spawn_lock();
     // 호출부가 환경·stdio·그룹을 다 정한 뒤 — 훅이 그 위에 덧댄다.
     if let Some(hook) = SPAWN_HOOK.get() {
         hook(cmd.as_std_mut());
@@ -499,7 +505,7 @@ impl Drop for GroupOnDrop {
         if let Some(id) = self.0 {
             let mut cmd = kill_command(id);
             let child = {
-                let _held = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                let _held = spawn_lock();
                 if let Some(hook) = SPAWN_HOOK.get() {
                     hook(&mut cmd);
                 }
@@ -611,7 +617,7 @@ mod tests {
 
     use super::cut_at_char_boundary;
     #[cfg(unix)]
-    use super::{ProcEnd, ProcSpec, Stderr, Stdin, run, set_spawn_hook, spawn};
+    use super::{ProcEnd, ProcSpec, Stderr, Stdin, run, set_spawn_hook, spawn, spawn_lock};
 
     #[cfg(unix)]
     const HOOK_CHILD: &str = "OMK_SPAWN_HOOK_CHILD";
@@ -623,15 +629,19 @@ mod tests {
     #[test]
     fn spawn_hook_applies() {
         if std::env::var_os(HOOK_CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "proc::tests::spawn_hook_applies",
-                    "--test-threads=1",
-                ])
-                .env(HOOK_CHILD, "1")
-                .output()
-                .unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "proc::tests::spawn_hook_applies",
+                "--test-threads=1",
+            ])
+            .env(HOOK_CHILD, "1")
+            .stdout(std::process::Stdio::piped());
+            // 나란히 도는 시험의 자식이 이 파이프를 물려받지 않게.
+            let held = spawn_lock();
+            let child = cmd.spawn();
+            drop(held);
+            let out = child.unwrap().wait_with_output().unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             assert!(out.status.success() && text.contains("1 passed"), "{text}");
             return;
