@@ -46,7 +46,7 @@ impl Source {
     fn allowed(&self, t: &Trust, folder: &str, s: &UntrustedServer) -> bool {
         let digest = trust::digest(s.raw());
         match self {
-            Source::Project => t.mcp_allowed(&trust::folder_key(folder), s.name(), &digest),
+            Source::Project => t.mcp_allowed(folder, s.name(), &digest),
             Source::Bundle(name) => t.bundle_mcp_allowed(name, s.name(), &digest),
         }
     }
@@ -54,7 +54,7 @@ impl Source {
     fn allow(&self, base: &Path, folder: &str, s: &UntrustedServer) -> Result<(), String> {
         let digest = trust::digest(s.raw());
         trust::update(base, |t| match self {
-            Source::Project => t.allow_mcp(&trust::folder_key(folder), folder, s.name(), &digest),
+            Source::Project => t.allow_mcp(folder, s.name(), &digest),
             Source::Bundle(name) => t.allow_bundle_mcp(name, s.name(), &digest),
         })
     }
@@ -86,7 +86,7 @@ impl Received {
     }
 }
 
-/// 받은 것을 읽는다. 자동 승인이 켜져 있거나 홈이 작업 폴더 안이면 읽지 않고 있다는 것만 알린다.
+/// 받은 것을 읽는다. 자동 승인이 켜져 있거나 홈이나 `~/.openmake` 가 작업 폴더 안이면 읽지 않고 있다는 것만 알린다.
 pub(crate) fn read(
     folder: &str,
     bundles: &[(String, String)],
@@ -111,7 +111,7 @@ pub(crate) fn read(
     }
     let why = match (auto, home_inside) {
         (true, _) => "자동 승인이 켜져 있어",
-        (_, true) => "홈이 작업 폴더 안에 있어",
+        (_, true) => "홈이나 ~/.openmake 가 작업 폴더 안에 있어",
         _ => return out,
     };
     if !out.found.is_empty() {

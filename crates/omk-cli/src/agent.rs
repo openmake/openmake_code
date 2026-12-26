@@ -669,7 +669,7 @@ impl<'a> Desk<'a> {
     /// 명령을 바꿀 수 있다.
     async fn connect(&mut self) {
         let auto = std::env::var("OMK_BRIDGE_AUTO_APPROVE").ok();
-        let home_inside = agent_config::inside(std::path::Path::new(&self.ctx.home), &self.folder);
+        let home_inside = crate::trust::within(&self.ctx.dir, &self.ctx.home, &self.folder);
         let received = received_mcp::read(
             &self.folder,
             &self.bundle_mcp,

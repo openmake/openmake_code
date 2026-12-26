@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use omk_bridge_conn::device_id::sha256_hex;
 use serde_json::{Value, json};
 
+use crate::agent_config::inside;
 use crate::private_file;
 
 pub(crate) const FILE: &str = "trust.json";
@@ -45,6 +46,12 @@ pub(crate) struct Trust {
     bundles: BTreeMap<String, BundleTrust>,
 }
 
+/// 홈이나 `~/.openmake` 가 작업 폴더 안(또는 같음)인가. 그러면 모델의 명령이 `trust.json` 을 고칠 수 있어, 폴더가 스스로를
+/// 믿게 하지 못하게 읽지도 쓰지도 않는다.
+pub(crate) fn within(base: &Path, home: &str, folder: &str) -> bool {
+    inside(Path::new(home), folder) || inside(base, folder)
+}
+
 /// 없으면 빈 것. 읽지 못하면 Err(까닭).
 pub(crate) fn load(base: &Path) -> Result<Trust, String> {
     match private_file::read_text(base, FILE, FILE_MAX, true)? {
@@ -70,41 +77,56 @@ pub(crate) fn folder_key(real_path: &str) -> String {
 }
 
 impl Trust {
+    /// 그 폴더의 기록 — 키는 경로 해시의 앞부분이라, 적힌 경로까지 같아야 그 폴더의 것이다.
+    fn folder(&self, path: &str) -> Option<&FolderTrust> {
+        let found = self.folders.get(&folder_key(path))?;
+        (found.path == path).then_some(found)
+    }
+
+    /// 고칠 기록 — 다른 폴더의 것이 그 자리에 있으면 비우고 시작한다(남의 허락을 물려받지 않는다).
+    fn folder_mut(&mut self, path: &str) -> &mut FolderTrust {
+        let found = self.folders.entry(folder_key(path)).or_default();
+        if found.path != path {
+            *found = FolderTrust {
+                path: path.to_owned(),
+                ..FolderTrust::default()
+            };
+        }
+        found
+    }
+
     /// 글 확장의 답 — 적힌 `perms`가 다르면 None(다시 묻는다). 빈 값은 허락이 아니다.
-    pub(crate) fn text(&self, key: &str, perms: &str) -> Option<Text> {
+    pub(crate) fn text(&self, path: &str, perms: &str) -> Option<Text> {
         if perms.is_empty() {
             return None;
         }
-        let folder = self.folders.get(key)?;
+        let folder = self.folder(path)?;
         (folder.perms.as_deref() == Some(perms))
             .then_some(folder.text)
             .flatten()
     }
 
-    pub(crate) fn asked_before(&self, key: &str) -> bool {
-        self.folders.get(key).is_some_and(|f| f.text.is_some())
+    pub(crate) fn asked_before(&self, path: &str) -> bool {
+        self.folder(path).is_some_and(|f| f.text.is_some())
     }
 
-    pub(crate) fn set_text(&mut self, key: &str, path: &str, t: Text, perms: &str, now: &str) {
-        let folder = self.folders.entry(key.to_owned()).or_default();
-        folder.path = path.to_owned();
+    pub(crate) fn set_text(&mut self, path: &str, t: Text, perms: &str, now: &str) {
+        let folder = self.folder_mut(path);
         folder.text = Some(t);
         folder.perms = Some(perms.to_owned());
         folder.decided = now.to_owned();
     }
 
-    pub(crate) fn mcp_allowed(&self, key: &str, server: &str, digest: &str) -> bool {
+    pub(crate) fn mcp_allowed(&self, path: &str, server: &str, digest: &str) -> bool {
         !digest.is_empty()
             && self
-                .folders
-                .get(key)
+                .folder(path)
                 .and_then(|f| f.mcp.get(server))
                 .is_some_and(|d| d == digest)
     }
 
-    pub(crate) fn allow_mcp(&mut self, key: &str, path: &str, server: &str, digest: &str) {
-        let folder = self.folders.entry(key.to_owned()).or_default();
-        folder.path = path.to_owned();
+    pub(crate) fn allow_mcp(&mut self, path: &str, server: &str, digest: &str) {
+        let folder = self.folder_mut(path);
         folder.mcp.insert(server.to_owned(), digest.to_owned());
     }
 
@@ -157,11 +179,12 @@ fn canonical(v: &Value) -> String {
     }
 }
 
-/// 권한 목록의 sha256 — 줄을 정렬해 `\n`으로 이은 글.
+/// 권한 목록의 sha256 — 항목을 정렬해 `<바이트 수>:<항목>`으로 이은 글. 줄바꿈이 든 항목 하나가 항목 둘로 읽히지 않는다.
 pub(crate) fn perms_digest(lines: &[String]) -> String {
     let mut lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     lines.sort_unstable();
-    sha256_hex(lines.join("\n").as_bytes())
+    let text: String = lines.iter().map(|l| format!("{}:{l}", l.len())).collect();
+    sha256_hex(text.as_bytes())
 }
 
 /// 폴더의 모든 파일 — `<상대 경로>\0<내용의 sha256>\n`을 경로순으로 이은 글의 sha256.

@@ -1453,6 +1453,49 @@ fn project_extensions_need_a_yes() {
     assert!(body.contains("MARK-ship"), "{body}");
 }
 
+/// 모델이 `trust.json` 을 고칠 수 있는 폴더에서는 묻지 않고, 그 파일을 읽지도 쓰지도 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_that_holds_the_trust_record_is_never_trusted() {
+    // `~/.openmake` 에서는 앱이 돌지 않는다. 그 전에도 묻거나 적지 않는다.
+    for (place, code) in [("", 0), (".openmake", 1)] {
+        let mut pc = Pc::new();
+        pc.work = pc.home.join(place);
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        let put = |name: &str, text: &str| write_private(&pc.work.join(name), text);
+        put(
+            ".agents/skills/ship/SKILL.md",
+            "---\ndescription: MARK-ship\n---\n글\n",
+        );
+        put(
+            "opencode.json",
+            r#"{"mcp":{"servers":{"docs":{"type":"local","command":["/usr/bin/true"]}}}}"#,
+        );
+        // 읽으면 "JSON 이 아니다" 고 알린다.
+        let record = pc.home.join(".openmake/trust.json");
+        write_private(&record, "{");
+
+        let r = pc.terminal(&["agent", "질문"]).end();
+        assert_eq!(r.code, Some(code), "{place} {}", r.out);
+        assert!(!r.out.contains("[y/N]"), "{place} {}", r.out);
+        assert!(!r.out.contains("trust.json"), "{place} {}", r.out);
+        for what in ["이 폴더의 확장을", "이 폴더의 opencode.json 의 MCP 서버를"] {
+            let told = format!("~/.openmake 가 작업 폴더 안에 있어 {what} 쓰지 않습니다");
+            assert!(r.out.contains(&told), "{place} {}", r.out);
+        }
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "{");
+        if code == 0 {
+            assert!(!server.join().unwrap()[1].contains("MARK-"), "{place}");
+        }
+    }
+}
+
 /// 꾸러미는 내용을 보고 더하고, 더한 뒤에 파일이 바뀌면 쓰지 않는다.
 #[cfg(target_os = "macos")]
 #[test]

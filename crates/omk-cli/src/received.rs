@@ -99,7 +99,7 @@ pub(crate) fn bundle(dir: &Path) -> (Project, Vec<String>) {
     (found, notices)
 }
 
-/// 쓸 꾸러미들 — 꾸러미 이름순. 꾸러미 자리나 홈이 작업 폴더 안이면 모델이 고칠 수 있는 글이라 쓰지 않는다.
+/// 쓸 꾸러미들 — 꾸러미 이름순. 꾸러미 자리나 홈·`~/.openmake` 가 작업 폴더 안이면 모델이 고칠 수 있는 글이라 쓰지 않는다.
 pub(crate) fn allowed_bundles(
     base: &Path,
     home: &str,
@@ -107,7 +107,7 @@ pub(crate) fn allowed_bundles(
     skills_on: bool,
 ) -> (Vec<Project>, Vec<String>) {
     let store = bundle::store(home, std::env::var("LOCALAPPDATA").ok().as_deref());
-    if !store.is_dir() || inside(Path::new(home), folder) || inside(&store, folder) {
+    if !store.is_dir() || trust::within(base, home, folder) || inside(&store, folder) {
         return (Vec::new(), Vec::new());
     }
     match trust::load(base) {
@@ -257,16 +257,15 @@ pub(crate) async fn allowed_project(
     tty: &Tty,
 ) -> (Option<Project>, Vec<String>) {
     let (found, mut notices) = project(folder, skills_on);
-    let home_inside = inside(Path::new(home), folder);
-    let key = trust::folder_key(folder);
+    let home_inside = trust::within(base, home, folder);
     let perms = trust::perms_digest(&perms(&found));
     let mut answer = None;
     let mut before = false;
     if !found.is_empty() && !home_inside && !unconfined_auto {
         match trust::load(base) {
             Ok(t) => {
-                answer = t.text(&key, &perms);
-                before = t.asked_before(&key);
+                answer = t.text(folder, &perms);
+                before = t.asked_before(folder);
             }
             Err(why) => {
                 return (
@@ -292,7 +291,7 @@ pub(crate) async fn allowed_project(
         }
         ProjectUse::NoTerminal => "이 폴더의 확장을 쓰지 않습니다(대화형에서 허락할 수 있습니다)",
         ProjectUse::Blocked if home_inside => {
-            "홈이 작업 폴더 안에 있어 이 폴더의 확장을 쓰지 않습니다"
+            "홈이나 ~/.openmake 가 작업 폴더 안에 있어 이 폴더의 확장을 쓰지 않습니다"
         }
         ProjectUse::Blocked => {
             "자동 승인이 켜져 있고 명령을 가둔다고 미리 알 수 없는 PC 라 이 폴더의 확장을 쓰지 않습니다"
@@ -310,7 +309,7 @@ pub(crate) async fn allowed_project(
             let yes = front::early(tty, &what, "사용").await;
             let text = if yes { Text::Allow } else { Text::Deny };
             let saved = trust::update(base, |t| {
-                t.set_text(&key, folder, text, &perms, &sessions::now());
+                t.set_text(folder, text, &perms, &sessions::now());
             });
             match saved {
                 Ok(()) if yes => return (Some(found), notices),
