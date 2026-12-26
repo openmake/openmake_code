@@ -1453,6 +1453,40 @@ fn project_extensions_need_a_yes() {
     assert!(body.contains("MARK-ship"), "{body}");
 }
 
+/// 전체 화면의 자동완성에 사용자의 명령과 허락한 폴더의 명령이 차례로 보이고, 고르면 그 명령이 간다.
+#[cfg(target_os = "macos")]
+#[test]
+fn own_and_received_commands_are_offered_on_the_full_screen() {
+    let (url, server) = serve(vec![listed(&[("m", "local")]), says("DONE")]);
+    let pc = direct_pc(&url);
+    put(
+        &pc,
+        ".openmake/commands/look.md",
+        "---\ndescription: 77@@77\n---\nTEMPLATE-MINE\n",
+    );
+    write_private(
+        &pc.work.join(".opencode/commands/lost.md"),
+        "---\ndescription: 88##88\n---\nTEMPLATE-GIVEN\n",
+    );
+    let mut t = pc.full_terminal(&["agent"]);
+    t.answer("[y/N]: ", "y");
+    t.shown("\x1b[c");
+    t.keys("\x1b[?62c");
+    t.shown("\x1b[?1049h");
+    t.shown("build");
+    t.keys("/lo");
+    t.shown("77@@77");
+    t.shown("88##88");
+    // 아래 것(받은 명령)을 고르고 보낸다.
+    t.keys("\x1b[B\r\r");
+    t.shown("DONE");
+    t.keys("\x03\x03");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{:?}", r.out);
+    let seen = server.join().unwrap();
+    assert!(seen[1].contains("TEMPLATE-GIVEN"), "{}", seen[1]);
+}
+
 /// 모델이 `trust.json` 을 고칠 수 있는 폴더에서는 묻지 않고, 그 파일을 읽지도 쓰지도 않는다.
 #[cfg(target_os = "macos")]
 #[test]
