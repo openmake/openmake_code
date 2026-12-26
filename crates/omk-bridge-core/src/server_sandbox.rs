@@ -353,7 +353,8 @@ mod tests {
         let connect = format!("/usr/bin/nc -w 1 -U {sock}");
         let read = format!("cat {}", l.at("home/.netrc"));
         let got = [false, true].map(|r| (run(r, &connect), run(r, &read)));
-        let named = run(true, "/usr/bin/dscacheutil -q host -a name localhost");
+        // 이름을 풀 때 쓰는 소켓은 열려 있어야 한다.
+        let named = run(true, "/usr/bin/nc -w 1 -U /private/var/run/mDNSResponder");
         let _ = fs::remove_file(&sock);
         assert!(outside.is_ok());
         assert_eq!(got, [(true, true), (false, false)]);

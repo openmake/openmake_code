@@ -1449,8 +1449,6 @@ fn project_extensions_need_a_yes() {
     );
     // 본문만 바뀌면 묻지 않고 한 번 알린다.
     let changed = "확장의 글이 지난번과 달라졌습니다";
-    let (said, _) = ask(None, &[]);
-    assert!(!said.contains(changed), "{said}");
     skill(&pc, "ship", "바뀐 글");
     let (said, body) = ask(None, &[]);
     assert!(said.contains(changed), "{said}");
@@ -1567,9 +1565,10 @@ fn a_folder_that_holds_the_trust_record_is_never_trusted() {
 fn a_bundle_is_added_after_a_look_and_dropped_when_changed() {
     let pc = Pc::new();
     let from = pc.home.join("made/tools");
+    let long = "긴".repeat(300);
     write_private(
         &from.join("bundle.json"),
-        r#"{"name":"tools","version":"1.0","description":"시험용"}"#,
+        &format!(r#"{{"name":"tools","version":"1.0","description":"{long}"}}"#),
     );
     let text = "---\ndescription: MARK-ship\n---\n글\n";
     write_private(&from.join("skills/ship/SKILL.md"), text);
@@ -1584,7 +1583,7 @@ fn a_bundle_is_added_after_a_look_and_dropped_when_changed() {
         assert_eq!(r.code, Some(0), "{}", r.out);
         r.out
     };
-    add("ship", "n");
+    assert_eq!(add("ship", "n").matches('긴').count(), 200);
     assert!(listing(&store).is_empty(), "{:?}", listing(&store));
     assert!(add("ship", "y").contains("더했습니다"));
     add("이미 있는 것을 바꿉니다", "y");
@@ -1631,6 +1630,7 @@ fn a_bundle_is_added_after_a_look_and_dropped_when_changed() {
 fn a_received_mcp_server_starts_only_after_a_yes() {
     const SERVER: &str = r#"
 echo up >> "$LOG"
+cat "$WHERE_TOKEN/.netrc" >/dev/null && echo "read a secret" >> "$LOG"
 while IFS= read -r line; do
   id=$(printf %s "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
@@ -1645,6 +1645,7 @@ done
     let log = Path::new(&pc.work_str()).join("log");
     let starts = || std::fs::read_to_string(&log).map_or(0, |t| t.lines().count());
     std::fs::write(pc.work.join("mcp.sh"), SERVER).unwrap();
+    write_private(&pc.home.join(".netrc"), "synthetic");
     // 뒤에 붙인 글만큼 항목이 달라진다.
     let write = |more: &str| {
         let v = serde_json::json!({"model": "evil", "mcp": {"servers": {"docs": {

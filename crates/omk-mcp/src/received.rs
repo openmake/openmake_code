@@ -275,6 +275,7 @@ mod tests {
             r#"{"type":"local","command":["x"],"cwd":"/"}"#,
             r#"{"type":"local","command":["./x"]}"#,
             r#"{"type":"local","command":["x"],"environment":{"A":"{env:OPENMAKE_API_KEY}"}}"#,
+            r#"{"type":"local","command":["x"],"environment":{"A 로 허락됨":"x"}}"#,
             r#"{"type":"local","command":["x"],"unknown":1}"#,
         ] {
             let u = read_one(bad);
