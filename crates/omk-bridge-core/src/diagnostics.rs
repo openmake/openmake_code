@@ -214,14 +214,14 @@ const PATH_AFTER: [&str; 6] = [
     "untyped module at",
 ];
 
-/// 여는 작은따옴표의 앞(`before`)과 뒤(`after`)를 보면 그 안이 경로인가.
-fn quotes_path(before: &str, after: &str) -> bool {
+/// 여는 작은따옴표 앞의 말로 그 안이 경로인지 본다. `before` 는 따옴표 앞의 끝부분, `after` 는 닫는
+/// 따옴표 뒤의 앞부분이다 — 글 전체를 다시 훑지 않는다.
+fn single_quote_path(before: &str, after: &str, os_error: bool) -> bool {
     // 선언이 없는 모듈(TS7016)은 앞말 없이 문장이 그 파일로 시작한다.
-    if before.ends_with("'. ") && after.contains("' implicitly has an 'any' type") {
+    if before.ends_with("'. ") && after.starts_with(" implicitly has an 'any' type") {
         return true;
     }
     // 파이썬의 OSError 는 까닭 뒤에 경로를 적는다.
-    let os_error = ["[Errno ", "[WinError "].iter().any(|e| before.contains(e));
     if os_error && (before.ends_with(": ") || before.ends_with(" -> ")) {
         return true;
     }
@@ -237,8 +237,51 @@ fn quotes_path(before: &str, after: &str) -> bool {
     })
 }
 
+/// 여는 큰따옴표 앞의 말로 그 안이 모듈의 자리인지 본다 — 글자 타입(`"/home"`)은 그대로 둔다.
+fn double_quote_path(before: &str) -> bool {
+    before == "'"
+        || before.ends_with("import(")
+        || before.ends_with("Module '")
+        || before.ends_with("Namespace '")
+        || before.ends_with("module '")
+        || before.ends_with("module ")
+        || before.ends_with("} from ")
+}
+
+/// 파이썬의 OSError 는 이름에 `'` 가 든 경로를 큰따옴표로 적는다. 그 글은 `…Error: [Errno 2] ` 로 시작하므로 앞부분만 본다.
+fn os_error_path(msg: &str, before: &str) -> bool {
+    let head = &msg[..msg.floor_char_boundary(64)];
+    (before.ends_with(": ") || before.ends_with(" -> "))
+        && ["[Errno ", "[WinError "].iter().any(|e| head.contains(e))
+}
+
+/// 글의 끝부분 — 따옴표 앞의 말만 보면 되므로 상한을 둔다.
+fn tail(text: &str) -> &str {
+    &text[text.floor_char_boundary(text.len().saturating_sub(64))..]
+}
+
+/// 작은따옴표가 여는 것인가 — 메시지 표에서 `'{0}'` 의 앞에는 글의 처음·빈칸·`(`·`[` 만 온다.
+fn opens_quote(msg: &str, at: usize) -> bool {
+    msg[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|c| matches!(c, ' ' | '\t' | '(' | '['))
+}
+
+/// 여는 작은따옴표 뒤에서 닫는 자리 — 뒤에는 글의 끝·빈칸·`?.),:]-;` 만 온다. 안에 든
+/// 작은따옴표(`it's`)는 뒤의 글자로 가른다.
+fn closing_quote(msg: &str, from: usize) -> Option<usize> {
+    msg[from..].match_indices('\'').find_map(|(i, _)| {
+        let at = from + i;
+        let after = msg[at + 1..].chars().next();
+        after
+            .is_none_or(|c| " \t?.),:]-;".contains(c))
+            .then_some(at)
+    })
+}
+
 /// 글 속의 절대경로를 연결 폴더 기준으로 바꾼다(위의 폴더는 `../`) — 서버로 가는 글에 이 기기의 폴더 이름을 싣지 않는다. 틀린 값을 보이느니 절대경로를
-/// 남긴다: 경로가 오는 자리([`quotes_path`], 타입의 `import("…")`)만 보고, 글자 타입(`"/home"`)은 그대로 둔다. 맨 위 폴더 하나(`/app`, `/home`)는
+/// 남긴다: 경로가 오는 자리([`single_quote_path`]·[`double_quote_path`])만 보고, 글자 타입(`"/home"`)은 그대로 둔다. 맨 위 폴더 하나(`/app`, `/home`)는
 /// 웹 주소로도 흔해 바꾸지 않는다. Windows 의 경로는 `\`·`/` 로도, 파이썬이 따옴표 안에 쓰는 `\\` 로도 온다.
 fn inside(msg: &str, base: &str, windows: bool) -> String {
     let seps: &[char] = if windows { &['\\', '/'] } else { &['/'] };
@@ -248,60 +291,147 @@ fn inside(msg: &str, base: &str, windows: bool) -> String {
         up.push_str("../");
         dir = &dir[..dir.rfind(seps).unwrap_or(0)];
     }
-    // 따옴표 `quote` 안의 글 `text` 가 그 폴더들에 들면, 바꾼 앞부분과 남은 글.
-    let relative = |text: &'_ str, quote: char| {
-        let closed = |t: &str| {
-            let after = t.strip_prefix(quote);
-            after.is_some_and(|t| !t.starts_with(char::is_alphanumeric))
+    // 파이썬 OSError 표시가 나온 자리 — 따옴표마다 앞글을 다시 훑지 않는다.
+    let mut os_at: Vec<usize> = ["[Errno ", "[WinError "]
+        .iter()
+        .flat_map(|e| msg.match_indices(e).map(|(i, _)| i))
+        .collect();
+    os_at.sort_unstable();
+    let mut out = String::with_capacity(msg.len());
+    let mut at = 0;
+    while at < msg.len() {
+        let Some(c) = msg[at..].chars().next() else {
+            break;
         };
-        dirs.iter().find_map(|(dir, up)| {
-            let after = after_dir(text, dir, windows)?;
-            let below = after.trim_start_matches(seps);
-            if closed(below) {
-                let here = if up.is_empty() {
-                    "."
-                } else {
-                    up.trim_end_matches('/')
+        match c {
+            '"' | '`' => {
+                at = append_literal(&mut out, msg, at, msg.len(), &dirs, seps, windows);
+            }
+            '\'' if opens_quote(msg, at) => {
+                let path = relative_to(&dirs, seps, windows, &msg[at + 1..], '\'');
+                // 폴더 이름에도 닫는 꼴(`parents' docs`)이 있을 수 있다 — 바꿀 앞부분은 건너뛰고 찾는다.
+                let from = at + 1 + path.as_ref().map_or(0, |(_, n)| *n);
+                out.push('\'');
+                let Some(close) = closing_quote(msg, from) else {
+                    append_inner(&mut out, msg, at + 1, msg.len(), &dirs, seps, windows);
+                    break;
                 };
-                return Some((here.to_owned(), text.len() - below.len()));
-            }
-            // 이름의 앞부분만 같은 옆 폴더(`app2`, `app 2`)가 아니다.
-            after
-                .starts_with(seps)
-                .then(|| (up.clone(), text.len() - below.len()))
-        })
-    };
-    let (mut out, mut at, mut literal) = (String::new(), 0, None);
-    while let Some(c) = msg[at..].chars().next() {
-        let before = &msg[..at];
-        out.push(c);
-        at += c.len_utf8();
-        if literal.is_some() {
-            if c == '\\' {
-                // 벗긴 글자는 따옴표여도 끝이 아니다.
-                if let Some(next) = msg[at..].chars().next() {
-                    out.push(next);
-                    at += next.len_utf8();
+                let after = &msg[close + 1..];
+                let after = &after[..after.floor_char_boundary(after.len().min(64))];
+                let os_error = os_at.partition_point(|&i| i < at) > 0;
+                match path.filter(|_| single_quote_path(tail(&msg[..at]), after, os_error)) {
+                    Some((to, _)) => {
+                        out.push_str(&to);
+                        out.push_str(&msg[from..=close]);
+                    }
+                    None => {
+                        append_inner(&mut out, msg, at + 1, close, &dirs, seps, windows);
+                        out.push('\'');
+                    }
                 }
-            } else if literal == Some(c) {
-                literal = None;
+                at = close + 1;
             }
-            continue;
-        }
-        let path = match c {
-            '\'' => quotes_path(before, &msg[at..]),
-            '"' => before.ends_with("import("),
-            _ => false,
-        };
-        if let Some((to, n)) = relative(&msg[at..], c).filter(|_| path) {
-            out.push_str(&to);
-            at += n;
-        }
-        if c == '"' || c == '`' {
-            literal = Some(c);
+            _ => {
+                out.push(c);
+                at += c.len_utf8();
+            }
         }
     }
     out
+}
+
+/// 작은따옴표 안의 글 — 작은따옴표는 소스에 적힌 글로 보고, 큰따옴표로 묶인 모듈의 자리만 바꾼다.
+fn append_inner(
+    out: &mut String,
+    msg: &str,
+    mut at: usize,
+    end: usize,
+    dirs: &[(&str, String)],
+    seps: &[char],
+    windows: bool,
+) {
+    while at < end {
+        let Some(c) = msg[at..end].chars().next() else {
+            break;
+        };
+        if c == '"' || c == '`' {
+            at = append_literal(out, msg, at, end, dirs, seps, windows);
+        } else {
+            out.push(c);
+            at += c.len_utf8();
+        }
+    }
+}
+
+/// 큰따옴표·백틱으로 묶인 글 하나를 옮긴다 — 모듈의 자리면 앞부분을 바꾸고, 나머지는 벗긴 글자까지 그대로다.
+fn append_literal(
+    out: &mut String,
+    msg: &str,
+    at: usize,
+    end: usize,
+    dirs: &[(&str, String)],
+    seps: &[char],
+    windows: bool,
+) -> usize {
+    let Some(quote) = msg[at..end].chars().next() else {
+        return at;
+    };
+    out.push(quote);
+    let mut at = at + quote.len_utf8();
+    let before = tail(&msg[..at - 1]);
+    if quote == '"'
+        && (double_quote_path(before) || os_error_path(msg, before))
+        && let Some((to, n)) = relative_to(dirs, seps, windows, &msg[at..end], '"')
+    {
+        out.push_str(&to);
+        at += n;
+    }
+    while at < end {
+        let Some(c) = msg[at..end].chars().next() else {
+            break;
+        };
+        out.push(c);
+        at += c.len_utf8();
+        if c == '\\' {
+            if let Some(next) = msg[at..end].chars().next() {
+                out.push(next);
+                at += next.len_utf8();
+            }
+        } else if c == quote {
+            break;
+        }
+    }
+    at
+}
+
+/// 따옴표 `quote` 안의 글 `text` 가 그 폴더들에 들면, 바꾼 앞부분과 남은 글의 길이.
+fn relative_to(
+    dirs: &[(&str, String)],
+    seps: &[char],
+    windows: bool,
+    text: &str,
+    quote: char,
+) -> Option<(String, usize)> {
+    let closed = |t: &str| {
+        t.strip_prefix(quote)
+            .is_some_and(|t| !t.starts_with(char::is_alphanumeric))
+    };
+    dirs.iter().find_map(|(dir, up)| {
+        let after = after_dir(text, dir, windows)?;
+        let below = after.trim_start_matches(seps);
+        if closed(below) {
+            let here = if up.is_empty() {
+                "."
+            } else {
+                up.trim_end_matches('/')
+            };
+            return Some((here.to_owned(), text.len() - below.len()));
+        }
+        // 이름의 앞부분만 같은 옆 폴더(`app2`, `app 2`)가 아니다.
+        after
+            .starts_with(seps)
+            .then(|| (up.clone(), text.len() - below.len()))
+    })
 }
 
 /// `text` 가 폴더 `dir` 로 시작하면 그 뒤. Windows 에서는 대소문자를 가리지 않고, 이어진 구분자를 하나로 본다.
@@ -893,10 +1023,66 @@ mod tests {
                 "file '/w/other/a.ts' file '/opt/w/me/app/a.ts' file 'src/w/me/app/a.ts'",
                 "file '/w/other/a.ts' file '/opt/w/me/app/a.ts' file 'src/w/me/app/a.ts'",
             ),
+            (
+                "Module '\"/w/me/app/lib/b\"' has no default export.",
+                "Module '\"lib/b\"' has no default export.",
+            ),
+            (
+                "Module '\"/w/me/app/lib/eq\"' can only be default-imported using the 'esModuleInterop' flag",
+                "Module '\"lib/eq\"' can only be default-imported using the 'esModuleInterop' flag",
+            ),
+            (
+                "Module '\"/w/me/app/lib/m\"' has no default export. Did you mean to use 'import { Foo } from \"/w/me/app/lib/m\"' instead?",
+                "Module '\"lib/m\"' has no default export. Did you mean to use 'import { Foo } from \"lib/m\"' instead?",
+            ),
+            (
+                "Namespace '\"/w/me/app/lib/b\"' has no exported member 'Nope'.",
+                "Namespace '\"lib/b\"' has no exported member 'Nope'.",
+            ),
+            (
+                "'\"/w/me/app/lib/b\"' has no exported member named 'Named2'. Did you mean 'Named'?",
+                "'\"lib/b\"' has no exported member named 'Named2'. Did you mean 'Named'?",
+            ),
+            (
+                "Exported variable 's' has or is using name 'Secret' from external module \"/w/me/app/lib/inner\" but cannot be named.",
+                "Exported variable 's' has or is using name 'Secret' from external module \"lib/inner\" but cannot be named.",
+            ),
+            (
+                "Exported type alias 'A' has or is using private name 'B' from module \"/w/me/app/b\".",
+                "Exported type alias 'A' has or is using private name 'B' from module \"b\".",
+            ),
+            (
+                "Declaration emit for this file requires using private name 'B' from module '\"/w/me/app/b\"'. An explicit type annotation may unblock declaration emit.",
+                "Declaration emit for this file requires using private name 'B' from module '\"b\"'. An explicit type annotation may unblock declaration emit.",
+            ),
+            (
+                "FileNotFoundError: [Errno 2] No such file or directory: \"/w/me/app/it's.py\"",
+                "FileNotFoundError: [Errno 2] No such file or directory: \"it's.py\"",
+            ),
+            // 빈칸으로 끝나는 글 뒤에서도 여닫는 짝을 잃지 않는다.
+            ("('b ') in file '/w/me/app/b.ts'", "('b ') in file 'b.ts'"),
+            ("['c '] in file '/w/me/app/b.ts'", "['c '] in file 'b.ts'"),
+            // 다른 곳의 모듈과, 큰따옴표 안이 글자 타입인 것은 그대로다.
+            (
+                "Module '\"/w/other/lib/b\"' has no default export.",
+                "Module '\"/w/other/lib/b\"' has no default export.",
+            ),
+            (
+                "Type 'A' is not assignable to type '{ a: \"/w/me/app/x\"; }'.",
+                "Type 'A' is not assignable to type '{ a: \"/w/me/app/x\"; }'.",
+            ),
         ];
         for (msg, want) in posix {
             assert_eq!(inside(msg, "/w/me/app", false), want);
         }
+        assert_eq!(
+            inside(
+                "Module '\"/w/me/app/lib/b\"' has no default export.",
+                "/w/me/app/src",
+                false
+            ),
+            "Module '\"../lib/b\"' has no default export."
+        );
         let windows = [
             ("file 'C:/Users/me/app/lib/x.ts'", "file 'lib/x.ts'"),
             (r"file 'c:\users\Me\app\lib\x.ts'", r"file 'lib\x.ts'"),
@@ -914,6 +1100,14 @@ mod tests {
             (
                 r"file 'D:\Users\me\app\a.ts'",
                 r"file 'D:\Users\me\app\a.ts'",
+            ),
+            (
+                "Module '\"C:/Users/me/app/lib/b\"' has no default export.",
+                "Module '\"lib/b\"' has no default export.",
+            ),
+            (
+                r"PermissionError: [WinError 5] Access is denied: 'C:\\Users\\me\\app\\a' -> 'C:\\Users\\me\\b'",
+                r"PermissionError: [WinError 5] Access is denied: 'a' -> '../b'",
             ),
         ];
         for (msg, want) in windows {
@@ -947,11 +1141,52 @@ mod tests {
             // 글자 타입 안에 경로의 자리처럼 보이는 글이 있어도.
             r#"Type '"no file '/home/me/app/x'"' is not assignable to type '"a\" file '/home/me/app/y'"'."#,
             r#"Type '`import("/home/me/app/x")`' is not assignable to type 'number'."#,
+            // 작은따옴표 안의 글, 경로의 자리가 아닌 문장의 처음, OSError 의 앞.
+            "Cannot find module 'it's file '/home/me/app/zz' or its corresponding type declarations.",
+            "Property 'a'. '/home/me/app/zz' does not exist on type 'M'.",
+            "SyntaxError: '/home/me/app/x' [Errno 2]",
             // 말의 끝만 같은 것, 따옴표가 없는 것, 주소.
             "profile '/home/me/app/x' at /home/me/app/x or file:///home/me/app/x",
         ];
         for msg in said {
             assert_eq!(inside(msg, "/home/me/app", false), msg);
+        }
+        for msg in [
+            "Cannot find module or type declarations for side-effect import of 'a file '/w/me/app/zz'.",
+            "Cannot find module or type declarations for side-effect import of 'b file '/w/me/app/zz''.",
+            "Cannot find module 'a file '/w/me/app/zz' or its corresponding type declarations.",
+        ] {
+            assert_eq!(inside(msg, "/w/me/app", false), msg);
+        }
+        // 작은따옴표가 글 안에 있어도 경로의 자리는 바꾼다.
+        assert_eq!(
+            inside("Can't use file '/w/me/app/b.ts'", "/w/me/app", false),
+            "Can't use file 'b.ts'"
+        );
+        assert_eq!(
+            inside(
+                "Module 'it's' was resolved to '/w/me/app/it's.tsx', but '--jsx' is not set.",
+                "/w/me/app",
+                false
+            ),
+            "Module 'it's' was resolved to 'it's.tsx', but '--jsx' is not set."
+        );
+        // 폴더 이름에 닫는 꼴의 작은따옴표가 있어도 멈추지 않고 끝까지 바꾼다.
+        for (msg, want) in [
+            (
+                "no file '/w/parents' docs/app/a.ts' here",
+                "no file 'a.ts' here",
+            ),
+            (
+                "[Errno 2] No such file: '/w/parents' docs/app'",
+                "[Errno 2] No such file: '.'",
+            ),
+            (
+                "type '/w/parents' docs/app/a.ts' is",
+                "type '/w/parents' docs/app/a.ts' is",
+            ),
+        ] {
+            assert_eq!(inside(msg, "/w/parents' docs/app", false), want);
         }
         // 맨 위 폴더는 경로의 자리에서도 바꾸지 않는다.
         for (msg, base) in [
@@ -963,6 +1198,18 @@ mod tests {
             ("File '/private/settings' is not a module.", "/private/x"),
         ] {
             assert_eq!(inside(msg, base, false), msg);
+        }
+    }
+
+    /// 따옴표마다 앞뒤의 글 전체를 다시 훑으면 제곱으로 는다.
+    #[test]
+    fn many_quotes_are_quick() {
+        use std::time::{Duration, Instant};
+        for unit in ["x ' ", "'. '"] {
+            let msg = unit.repeat(50_000);
+            let started = Instant::now();
+            assert_eq!(inside(&msg, "/w/me/app", false), msg);
+            assert!(started.elapsed() < Duration::from_secs(2), "{unit:?}");
         }
     }
 
