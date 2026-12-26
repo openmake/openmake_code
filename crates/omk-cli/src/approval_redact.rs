@@ -185,9 +185,10 @@ fn token_at(b: &[u8], i: usize) -> Option<Range<usize>> {
     let bearer = after("bearer");
     let end = bearer.or_else(|| b[i..].starts_with(b"Basic").then_some(i + 5))?;
     let at = skip(b, end, b" ");
-    let word = run(b, at);
+    // 빈칸이 없으면 읽지 않는다 — `bearer-bearer-…` 에서 자리마다 끝까지 읽게 된다.
+    let word = (at > end).then(|| run(b, at))?;
     let path = bearer.is_some() && b[word.clone()].contains(&b'/');
-    (at > end && !path && token_like(b, &word)).then_some(word)
+    (!path && token_like(b, &word)).then_some(word)
 }
 
 /// 헤더 이름 뒤의 값 — `Authorization: x`, `"Authorization": "x"`, `authorization=x`.
@@ -201,17 +202,23 @@ fn skip(b: &[u8], from: usize, any: &[u8]) -> usize {
     from + b[from..].iter().take_while(|c| any.contains(c)).count()
 }
 
-/// 토큰에 쓰는 글자가 이어진 만큼. 셸이 읽는 기호(`$`·`` ` ``·`;`·`|`·`(`)와 따옴표는 들지 않는다.
+/// 토큰에 쓰는 글자가 이어진 만큼. 셸이 읽는 기호(`$`·`` ` ``·`;`·`|`·`(`)와 따옴표는 들지 않는다. `=` 는 토큰의 끝에만 오므로 거기서 끊는다 —
+/// `api-key=api-key=…` 에서 자리마다 끝까지 다시 읽지 않는다.
 fn run(b: &[u8], from: usize) -> Range<usize> {
-    let token = |c: &&u8| c.is_ascii_alphanumeric() || b"._~+/=-".contains(c);
-    from..from + b[from..].iter().take_while(token).count()
+    let word = b[from..].iter().take_while(|c| in_token(c)).count();
+    let pad = b[from + word..].iter().take_while(|c| **c == b'=').count();
+    from..from + word + pad
+}
+
+fn in_token(c: &u8) -> bool {
+    c.is_ascii_alphanumeric() || b"._~+/-".contains(c)
 }
 
 /// 토큰이 아니라 명령이 건드리는 대상으로 읽힐 수 있는가 — 경로·옵션, `이름=값`(토큰의 `=` 는 끝에만 온다), 호스트. 토큰과 겹치는 꼴은 보이는 쪽을
 /// 택한다. 비밀이 화면에 남는 것보다 어디로 보내는지 모르고 승인하는 것이 나쁘다.
 fn target_like(b: &[u8], at: &Range<usize>) -> bool {
     let word = &b[at.clone()];
-    let sets = word.iter().skip_while(|c| **c != b'=').any(|c| *c != b'=');
+    let sets = word.ends_with(b"=") && b.get(at.end).is_some_and(in_token);
     let port = b.get(at.end) == Some(&b':') && b.get(at.end + 1).is_some_and(u8::is_ascii_digit);
     matches!(word.first(), Some(b'/' | b'.' | b'~' | b'-'))
         || word.contains(&b'/') && word.contains(&b'.')
@@ -252,6 +259,10 @@ fn token_like(b: &[u8], at: &Range<usize>) -> bool {
     let long = word.len() >= 12 && mixed || word.len() >= 20 && plain;
     !target_like(b, at) && (long || word.len() >= 6 && any(u8::is_ascii_digit))
 }
+
+#[cfg(test)]
+#[path = "approval_fuzz_tests.rs"]
+mod fuzz_tests;
 
 #[cfg(test)]
 mod tests {
