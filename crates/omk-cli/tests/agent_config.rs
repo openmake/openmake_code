@@ -194,6 +194,57 @@ fn a_wrong_settings_file_stops_before_anything_is_sent() {
     assert!(r.err.contains("chmod 600"), "{}", r.err);
 }
 
+/// 틀린 MCP 서버는 까닭과 함께 보이고 나머지는 뜬다. 설정의 현재 폴더·시간을 쓰고, 틀린 서버에 적힌 비밀도 모델로 나가지 않는다.
+#[test]
+fn a_broken_mcp_server_is_shown_and_the_others_run() {
+    let (url, server) = serve(vec![asks("good__look", json!({})), says("끝"), says("끝")]);
+    let pc = Pc::logged_in(&url);
+    let work = pc.work.canonicalize().unwrap();
+    let mut good = local(&pc, SERVER);
+    good["cwd"] = json!(work);
+    good["codemode"] = json!(true);
+    good["timeout"] = json!({"execution": 36_000_000});
+    let bad = json!({"type": "local", "command": ["x"], "env": {"A": "env-s3cret"}});
+    let mut slow = local(&pc, "sleep 300");
+    slow["timeout"] = json!({"startup": 300});
+    let allow = json!({"mcp": {"good": {"look": "allow"}, "bad": "allow"}});
+    configure(
+        &pc,
+        &json!({"model": "m", "permissions": allow, "mcp": {"servers": {"bad": bad, "good": good, "slow": slow}}}),
+    );
+    let start = Instant::now();
+    let r = pc.run(&["agent", "가 env-s3cret"]);
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "startup 을 쓰지 않았다"
+    );
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "끝\n"), "{}", r.err);
+    for want in [
+        "MCP good: codemode 는 쓰지 않습니다\n",
+        "MCP good: execution 을 1시간 으로 줄였습니다\n",
+        "MCP good: 도구 2개",
+        "MCP slow: 쓰지 못합니다",
+        "MCP bad: 쓰지 못합니다 — 모르는 키 \"env\"",
+    ] {
+        assert!(r.err.contains(want), "{want}: {}", r.err);
+    }
+
+    let only = json!({"model": "m", "permissions": {"mcp": {"bad": "allow"}}, "mcp": {"servers": {"bad": bad}}});
+    configure(&pc, &only);
+    let r = pc.run(&["agent", "나 env-s3cret"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(r.err.contains("MCP bad: 쓰지 못합니다"), "{}", r.err);
+    assert!(!r.err.contains("띄우는 중"), "{}", r.err);
+
+    let seen = server.join().unwrap();
+    let there = format!("found [REDACTED] in {}", work.display());
+    assert!(seen[1].contains(&there), "{}", seen[1]);
+    assert!(seen[0].contains("가 [REDACTED]") && seen[2].contains("나 [REDACTED]"));
+    for s in seen.iter().chain([&r.err]) {
+        assert!(!s.contains("s3cret"), "{s}");
+    }
+}
+
 /// Ctrl+C 로 끝나도 MCP 서버가 남지 않는다 — 붙은 뒤에도, 붙는 중에도.
 #[test]
 fn an_interrupt_ends_the_mcp_servers() {

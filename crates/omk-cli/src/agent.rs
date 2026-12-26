@@ -20,7 +20,7 @@ use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
 use omk_bridge_host::host::{Host, env_snapshot};
 use omk_bridge_host::visible;
-use omk_mcp::{Isolation, LaunchContext, ServerKind};
+use omk_mcp::{Isolation, LaunchContext, Limits, ServerKind};
 
 use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
@@ -289,9 +289,31 @@ impl<'a> Desk<'a> {
     /// 설정의 MCP 서버를 띄우고 알린다. 서버의 현재 폴더는 사용자 홈이다 — 받은 저장소에서 띄우면 그 안의 설정(`.npmrc` 등)이 서버의
     /// 명령을 바꿀 수 있다.
     async fn connect(&mut self) {
-        if self.settings.mcp.servers().is_empty() {
+        let mcp = &self.settings.mcp;
+        if mcp.servers().is_empty() && mcp.broken().is_empty() && mcp.notes().is_empty() {
             return;
         }
+        for note in mcp.notes() {
+            out::err(&format!("MCP {}", visible::line(note)));
+        }
+        for s in mcp.servers() {
+            for note in Limits::default().with(s.timeouts()).1 {
+                out::err(&visible::line(&format!("MCP {}: {note}", s.name())));
+            }
+        }
+        self.mcp = Arc::new(McpServers::unstarted(mcp));
+        if !mcp.servers().is_empty() {
+            self.start_servers().await;
+        }
+        for s in self.mcp.status() {
+            if s.state != McpState::Off {
+                out::err(&mcp_line(&s));
+            }
+        }
+        self.check_grants();
+    }
+
+    async fn start_servers(&mut self) {
         out::err("MCP 서버를 띄우는 중…");
         let launch = match LaunchContext::from_process(self.ctx.home.clone().into()) {
             Ok(l) => l.with_isolation(self.isolation().await),
@@ -306,11 +328,10 @@ impl<'a> Desk<'a> {
             }
         }
         self.mcp = Arc::new(McpServers::start(&self.settings.mcp, &launch).await);
-        for s in self.mcp.status() {
-            if s.state != McpState::Off {
-                out::err(&mcp_line(&s));
-            }
-        }
+    }
+
+    /// 설정이 허용한 도구 이름의 오타를 알린다.
+    fn check_grants(&self) {
         for (server, grant) in &self.settings.mcp_allow {
             let McpGrant::Tools(names) = grant else {
                 continue;
