@@ -4,11 +4,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use omk_bridge_core::server_sandbox::DATA_DIR;
 use omk_bridge_host::visible;
 use serde_json::Value;
 
 use crate::commands::{one_line, read_text};
 use crate::context::{Context, Stop};
+use crate::received_mcp::bundle_data;
 use crate::trust::{self, BundleTrust};
 use crate::tty::{self, Tty};
 use crate::window::{self, Window};
@@ -292,7 +294,9 @@ async fn offer(
 pub(crate) fn remove(ctx: &Context, name: &str) -> Result<u8, Stop> {
     let place = store(&ctx.home, std::env::var("LOCALAPPDATA").ok().as_deref());
     if remove_from(&ctx.dir, &place, name)? {
-        out::say(&format!("꾸러미 {name} 의 허락과 복사본을 지웠습니다"));
+        out::say(&format!(
+            "꾸러미 {name} 의 허락과 복사본, MCP 서버가 쓰던 폴더를 지웠습니다"
+        ));
         out::say(trust_cmd::OPEN_TALKS);
         return Ok(0);
     }
@@ -311,20 +315,42 @@ fn remove_from(base: &Path, place: &Path, name: &str) -> Result<bool, String> {
             t.forget_bundle(name);
         })?;
     }
-    let target = place.join(name);
-    let Ok(found) = std::fs::symlink_metadata(&target) else {
-        return Ok(recorded);
+    let mut found = recorded;
+    for target in std::iter::once(place.join(name)).chain(server_data(base, name)) {
+        found |= delete(&target).map_err(|_| {
+            let at = visible::line(&target.to_string_lossy());
+            format!(
+                "허락은 지웠지만 파일을 다 지우지 못했습니다. 이 폴더를 지우고 다시 하세요: {at}"
+            )
+        })?;
+    }
+    Ok(found)
+}
+
+/// 이 꾸러미의 MCP 서버가 쓰던 전용 폴더들. 그 자리가 링크이면 따라가지 않는다.
+fn server_data(base: &Path, name: &str) -> Vec<PathBuf> {
+    let all = base.join(DATA_DIR);
+    if !std::fs::symlink_metadata(&all).is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
+    let head = bundle_data(name);
+    let entries = std::fs::read_dir(all).into_iter().flatten().flatten();
+    entries
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&head))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// 있으면 지운다. 링크는 링크만 지운다 — Windows 에서 폴더를 가리키는 링크는 폴더로 지운다.
+fn delete(target: &Path) -> std::io::Result<bool> {
+    let Ok(found) = std::fs::symlink_metadata(target) else {
+        return Ok(false);
     };
-    let removed = if found.is_dir() {
-        std::fs::remove_dir_all(&target)
+    if found.is_dir() {
+        std::fs::remove_dir_all(target)?;
     } else {
-        // 링크만 지운다 — Windows 에서 폴더를 가리키는 링크는 폴더로 지운다.
-        std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir(&target))
-    };
-    removed.map_err(|_| {
-        let at = visible::line(&target.to_string_lossy());
-        format!("허락은 지웠지만 복사본을 다 지우지 못했습니다. 이 폴더를 지우세요: {at}")
-    })?;
+        std::fs::remove_file(target).or_else(|_| std::fs::remove_dir(target))?;
+    }
     Ok(true)
 }
 
@@ -492,6 +518,61 @@ mod tests {
         let names: Vec<_> = left.bundles().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["other"]);
         assert!(left.bundle_mcp_allowed("other", "docs", "d"));
+    }
+
+    /// MCP 서버의 전용 폴더도 지운다. 이름이 비슷한 꾸러미, 내 서버, 받은 폴더의 것은 둔다.
+    #[test]
+    fn the_folders_of_its_servers_go_too() {
+        let (t, place) = added("data");
+        let base = t.0.join("base");
+        let data = base.join(DATA_DIR);
+        let kept = [
+            "kit",
+            "docs",
+            "_b.kit-2.docs",
+            "_b.other.docs",
+            "_p.kit.docs",
+        ];
+        for dir in kept.iter().chain(&["_b.kit.docs", "_b.kit.+web"]) {
+            std::fs::create_dir_all(data.join(dir)).unwrap();
+            std::fs::write(data.join(dir).join("f"), "x").unwrap();
+        }
+        assert_eq!(remove_from(&base, &place, "kit"), Ok(true));
+        let mut left: Vec<_> = std::fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut want = kept.to_vec();
+        want.sort();
+        assert_eq!(left, want);
+        // 앞서 지운 꾸러미가 남긴 것만 있어도 지운다.
+        std::fs::create_dir(data.join("_b.old.docs")).unwrap();
+        assert_eq!(remove_from(&base, &place, "old"), Ok(true));
+        assert_eq!(remove_from(&base, &place, "old"), Ok(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_among_the_server_folders_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        let (t, place) = added("data-link");
+        let base = t.0.join("base");
+        let (data, x) = (base.join(DATA_DIR), t.0.join("home/x"));
+        std::fs::create_dir_all(data.join("_b.kit.docs")).unwrap();
+        symlink(&x, data.join("_b.kit.docs/in")).unwrap();
+        symlink(&x, data.join("_b.kit.web")).unwrap();
+        symlink(t.0.join("nowhere"), data.join("_b.kit.gone")).unwrap();
+        assert_eq!(remove_from(&base, &place, "kit"), Ok(true));
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        assert!(x.join("c").is_file());
+
+        // 전용 폴더를 두는 자리가 링크이면 그 너머를 지우지 않는다.
+        std::fs::remove_dir(&data).unwrap();
+        std::fs::create_dir(x.join("_b.other.docs")).unwrap();
+        symlink(&x, &data).unwrap();
+        assert_eq!(remove_from(&base, &place, "other"), Ok(true));
+        assert!(x.join("_b.other.docs").is_dir());
     }
 
     /// 기록을 지우지 못하면 파일도 두고, 파일을 지우지 못해도 기록은 지워져 있다. 링크는 링크만 지운다.

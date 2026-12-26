@@ -23,7 +23,7 @@ use crate::sandbox_profile::{build_server_profile, within};
 use crate::timed_fs::FsGate;
 
 /// 전용 폴더들을 두는 자리(`~/.openmake` 아래).
-const DATA_DIR: &str = "mcp";
+pub const DATA_DIR: &str = "mcp";
 /// 도구 캐시 말고 실행 파일까지 두는 자리 — exec 는 사용자가 깔아 둔 것을 쓰지만, 서버는 스스로 받은 것을 돌린다. (환경변수, 전용 폴더 안의 이름).
 const TOOL_DIRS: [(&str, &str); 2] = [("PIPX_HOME", "pipx"), ("UV_TOOL_DIR", "uv-tools")];
 

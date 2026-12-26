@@ -417,7 +417,7 @@ $ARGUMENTS 를 검토하고 위험한 곳부터 적어 줘.
 - **허락 보고 거두기**: 묻지 않고 바로 거둔다. 다음에 열 때 다시 묻고, 이미 열린 대화는 끝날 때까지 허락한 대로 쓴다.
   - `openmake-code agent trust` — 허락하고 거절한 것을 본다.
   - `openmake-code agent trust forget <폴더>` — 그 폴더의 글과 MCP 서버의 답을 모두 지운다. 없어진 폴더는 `agent trust` 에 보이는 경로를 준다.
-  - `openmake-code agent bundle remove <이름>` — 꾸러미의 허락과 복사본을 지운다.
+  - `openmake-code agent bundle remove <이름>` — 꾸러미의 허락과 복사본, 그 MCP 서버가 쓰던 폴더(`~/.openmake/mcp/_b.<이름>.…`)를 지운다.
 
 #### 계획 모드와 하위 에이전트
 

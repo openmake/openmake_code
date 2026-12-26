@@ -21,6 +21,11 @@ pub(crate) enum Source {
     Bundle(String),
 }
 
+/// 꾸러미 서버의 전용 폴더 이름의 앞머리. 꾸러미와 서버의 이름에 `.` 이 없어 다른 꾸러미의 것과 겹치지 않는다.
+pub(crate) fn bundle_data(name: &str) -> String {
+    format!("_b.{name}.")
+}
+
 impl Source {
     fn told(&self) -> String {
         match self {
@@ -38,7 +43,7 @@ impl Source {
             },
             Source::Bundle(name) => Place {
                 cwd: None,
-                data: format!("_b.{name}."),
+                data: bundle_data(name),
             },
         }
     }
