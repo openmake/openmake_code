@@ -686,13 +686,15 @@ fn the_first_run_sets_up_and_goes_on_to_talk() {
 /// `{env:…}` 로 쓴 MCP 설정에는 비밀이 없다 — 모델이 본 글을 그대로 써도 사용자의 파일이 같다.
 #[test]
 fn an_mcp_setting_does_not_spoil_what_is_read_and_written() {
-    const TEXT: &str = "services:\n  db:\n    image: postgres:16-alpine\n    user: admin:postgres\n// switch (x) { default: token= session= }\nMAX_TOKENS=200000\n";
+    const TEXT: &str = "services:\n  db:\n    image: postgres:16-alpine\n    user: admin:postgres\n// switch (x) { default: token= session= }\nMAX_TOKENS=200000\n<input type=\"password\" name=\"password\">\n";
     let pc = Pc::new();
     write_private(
         &pc.home.join(".openmake/agent.json"),
         r#"{"mcp":{"servers":{
           "pg":{"type":"local","command":["x"],"disabled":true,"environment":{
-            "A":"postgres://postgres:{env:HOME}@h/app","B":"redis://default:{env:HOME}@h","C":"mongodb://admin:{env:HOME}@h","MAX_TOKENS":"200000"}},
+            "A":"postgres://postgres:{env:HOME}@h/app","B":"redis://default:{env:HOME}@h","C":"mongodb://admin:{env:HOME}@h"}},
+          "dev":{"type":"local","disabled":true,"command":["npx","-y","pg","postgresql://postgres:password@localhost:5432/mydb"]},
+          "wrong":{"type":"local","command":"npx","args":["-y","--dsn=postgres://user:password@localhost"],"env":{"MAX_TOKENS":"200000","PASSWORD":"password"}},
           "web":{"type":"remote","url":"https://example.com/mcp","disabled":true,"headers":{
             "Authorization":"Token token={env:HOME}","Cookie":"session={env:HOME}"}}}}}"#,
     );
