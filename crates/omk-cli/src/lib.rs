@@ -48,9 +48,9 @@ mod text;
 mod trust;
 mod tty;
 mod tui;
+mod unconfined;
 mod undo;
 mod undo_store;
-mod unconfined;
 mod update_notice;
 mod upload;
 

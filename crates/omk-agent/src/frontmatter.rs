@@ -69,18 +69,19 @@ pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), Strin
         // 값 자리의 `# …` 는 주석이다 — 값은 뒤에 온다.
         let value = if value.starts_with('#') { "" } else { value };
         let read = match value {
-            ">" | "|" => {
+            // 끝의 줄바꿈은 어차피 남기지 않아 `-` 가 붙은 것도 같은 뜻이다.
+            ">" | "|" | ">-" | "|-" => {
                 let (block, next) = block_lines(&lines, i);
                 i = next;
-                Some(if value == ">" {
+                Some(if value.starts_with('>') {
                     let filled: Vec<String> = block.into_iter().filter(|l| !l.is_empty()).collect();
                     filled.join(" ")
                 } else {
                     block.join("\n")
                 })
             }
-            // 여러 줄 글의 변형은 읽지 않고 건너뛴다.
-            ">-" | "|-" | ">+" | "|+" => None,
+            // 끝의 줄바꿈까지 뜻이 있는 꼴은 읽지 않고 건너뛴다.
+            ">+" | "|+" => None,
             // 들여 쓰지 않은 목록도 이 키의 값이다.
             "" if list_item(&lines, i) => None,
             "" => Some(String::new()),
@@ -241,9 +242,12 @@ mod tests {
 
     #[test]
     fn block_variants_and_continuations_are_skipped() {
-        let (f, skipped) = split("---\na: >-\n  여러 줄\nb: 보통 값\n  이어짐\nc: 값\n---\n");
+        let (f, skipped) = split(
+            "---\na: >+\n  여러 줄\nb: 보통 값\n  이어짐\nc: 값\nd: >-\n  첫\n  둘\ne: |-\n  첫\n  둘\n---\n",
+        );
         assert!(!f.fields.contains_key("a") && !f.fields.contains_key("b"));
         assert_eq!(f.fields["c"], "값");
+        assert_eq!((&*f.fields["d"], &*f.fields["e"]), ("첫 둘", "첫\n둘"));
         assert_eq!(skipped, ["a", "b"]);
     }
 

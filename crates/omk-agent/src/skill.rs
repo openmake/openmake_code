@@ -380,7 +380,7 @@ mod tests {
         let t = tmp("why");
         std::fs::create_dir_all(t.0.join("empty")).unwrap();
         make(&t.0, "blank", "", "");
-        make(&t.0, "folded", ">-\n  여러 줄", "");
+        make(&t.0, "folded", ">+\n  여러 줄", "");
         make(
             &t.0,
             "big",

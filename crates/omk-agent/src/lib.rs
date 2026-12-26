@@ -60,7 +60,7 @@ pub use redact::Redactor;
 pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, usage};
 pub use server::{ServerEvent, ServerHook, ServerStatus};
 pub use server_url::{FoundUrl, find_urls, is_exposed};
-pub use todo::{TodoItem, TodoState};
 pub use skill::{Origin, Skill, scan_skills};
+pub use todo::{TodoItem, TodoState};
 pub use tools::{Cause, ToolResult, Tools};
 pub use undo::{ChangeLog, ChangeRecord, Restored};
