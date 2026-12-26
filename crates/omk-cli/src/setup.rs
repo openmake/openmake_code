@@ -552,17 +552,7 @@ async fn unconfined(ctx: &Context) -> bool {
             else {
                 return true;
             };
-            // 아직 없을 수 있는 `~/.openmake` 대신 홈을 준다 — bwrap 이 도는지만 본다.
-            let found = ServerSandbox::detect(
-                &folder,
-                &env,
-                Platform::Linux,
-                &ctx.home,
-                &ctx.home,
-                FS_TIMEOUT_MS,
-            )
-            .await;
-            !matches!(found, Ok(Some(_)))
+            !ServerSandbox::works_here(&folder, &env, &ctx.home, FS_TIMEOUT_MS).await
         }
         other => !sandbox_enabled(other, asked),
     }

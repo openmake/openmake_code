@@ -93,6 +93,44 @@ impl ServerSandbox {
         base: &str,
         fs_timeout_ms: u64,
     ) -> Result<Option<ServerSandbox>, String> {
+        let found = Self::prepare(root, env, platform, home, base, fs_timeout_ms).await?;
+        #[cfg(unix)]
+        if platform == Platform::Linux {
+            return match found {
+                Some(found) => found.with_bwrap().await,
+                None => Ok(None),
+            };
+        }
+        Ok(found)
+    }
+
+    /// 이 Linux PC 에서 bwrap 으로 가둘 수 있는지만 본다. `~/.openmake` 가 아직 없어도 되고, 아무것도 만들지 않는다.
+    pub async fn works_here(
+        root: &str,
+        env: &[(String, String)],
+        home: &str,
+        fs_timeout_ms: u64,
+    ) -> bool {
+        let found = Self::prepare(root, env, Platform::Linux, home, home, fs_timeout_ms).await;
+        #[cfg(unix)]
+        if let Ok(Some(found)) = found {
+            // 전용 폴더 자리에는 어차피 붙이는 연결 폴더를 둔다.
+            let spec = found.linux_spec(found.root.clone());
+            return linux_sandbox::find_for_servers(&spec).await.is_some();
+        }
+        #[cfg(not(unix))]
+        drop(found);
+        false
+    }
+
+    async fn prepare(
+        root: &str,
+        env: &[(String, String)],
+        platform: Platform,
+        home: &str,
+        base: &str,
+        fs_timeout_ms: u64,
+    ) -> Result<Option<ServerSandbox>, String> {
         let linux = platform == Platform::Linux;
         #[cfg(unix)]
         if linux && !crate::sandbox::linux_sandbox_requested(platform, env) {
@@ -119,12 +157,7 @@ impl ServerSandbox {
                 bwrap: None,
             })
         };
-        let found = gate.run("샌드박스 준비", build).await?;
-        #[cfg(unix)]
-        if linux {
-            return found.with_bwrap().await;
-        }
-        Ok(Some(found))
+        gate.run("샌드박스 준비", build).await.map(Some)
     }
 
     /// bwrap 을 실제로 한 번 띄워 본다 — 서버마다 쓰는 인자 그대로, 전용 폴더 자리에는 그 위 폴더를 둔다.
@@ -318,6 +351,20 @@ mod tests {
             let e = one(&p).unwrap_err();
             assert!(e.contains(why) && e.contains(&p), "{p}: {e}");
         }
+    }
+
+    /// 설정 화면은 `~/.openmake` 를 만들기 전에 묻는다 — 홈에 폴더를 남기지 않는다.
+    #[test]
+    fn asking_whether_it_works_makes_nothing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let l = Lab::new("ask");
+        let home = l.at("work/new-home");
+        fs::create_dir(&home).unwrap();
+        rt.block_on(ServerSandbox::works_here(&l.at("work"), &[], &home, 5_000));
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
     }
 
     /// 갇힌 서버가 전용 폴더를 비켜 놓고 링크를 두면 다음에는 띄우지 않는다.

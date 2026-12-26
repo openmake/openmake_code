@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omk_bridge_core::platform::Platform;
 use omk_bridge_core::proc::spawn_lock;
@@ -305,7 +305,28 @@ fn start(cmd: &mut Command) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
-/// 띄우고 기다리지 않는다. 표준 입출력은 닫는다.
+/// 화면이 없는 서버나 WSL 에는 `xdg-open` 이 없을 수 있다.
+fn not_started(e: &std::io::Error, platform: Platform) -> &'static str {
+    if platform == Platform::Linux && e.kind() == std::io::ErrorKind::NotFound {
+        "여는 프로그램(xdg-open)이 없습니다"
+    } else {
+        "여는 명령을 띄우지 못했습니다"
+    }
+}
+
+/// 곧바로 실패로 끝났는가. `xdg-open` 은 열 프로그램이 없으면 바로 0 이 아닌 값으로 끝난다. 계속 돌면 연 것으로 본다.
+fn failed_soon(child: &mut Child) -> bool {
+    let until = Instant::now() + Duration::from_millis(700);
+    loop {
+        match child.try_wait() {
+            Ok(Some(end)) => return !end.success(),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            _ => return false,
+        }
+    }
+}
+
+/// 띄우고 끝까지 기다리지 않는다. 표준 입출력은 닫는다.
 /// 좀비로 남지 않게, 기다리는 일은 따로 띄운 스레드가 맡는다.
 pub(crate) fn open(t: &Target) -> Result<(), String> {
     let (file, args) = command(t, here(), &browser);
@@ -315,7 +336,10 @@ pub(crate) fn open(t: &Target) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = start(&mut opening).map_err(|_| "여는 명령을 띄우지 못했습니다".to_owned())?;
+    let mut child = start(&mut opening).map_err(|e| not_started(&e, here()).to_owned())?;
+    if here() == Platform::Linux && failed_soon(&mut child) {
+        return Err("xdg-open 이 열지 못했습니다(여는 앱이 없을 수 있습니다)".to_owned());
+    }
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -412,6 +436,31 @@ mod tests {
                 ]
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_opener_that_fails_at_once_is_noticed() {
+        for (script, failed) in [("exit 3", true), ("exit 0", false), ("sleep 5", false)] {
+            let mut child = start(Command::new("/bin/sh").args(["-c", script])).unwrap();
+            assert_eq!(failed_soon(&mut child), failed, "{script}");
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_missing_opener_is_named_on_linux() {
+        use std::io::{Error, ErrorKind};
+        let why = |kind, platform| not_started(&Error::from(kind), platform);
+        assert!(why(ErrorKind::NotFound, Platform::Linux).contains("xdg-open"));
+        for (kind, platform) in [
+            (ErrorKind::PermissionDenied, Platform::Linux),
+            (ErrorKind::NotFound, Platform::Darwin),
+            (ErrorKind::NotFound, Platform::Win32),
+        ] {
+            assert!(!why(kind, platform).contains("xdg-open"));
+        }
     }
 
     #[test]

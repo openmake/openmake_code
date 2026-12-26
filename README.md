@@ -100,6 +100,7 @@ mkdir -p ~/.local/bin && install -m 755 "openmake-code-$V-linux-x64" ~/.local/bi
 hash -r; which -a openmake-code
 ```
 
+`which` 가 아무것도 내지 않으면 `~/.local/bin` 이 PATH 에 없는 것이다 — Ubuntu·Debian 은 그 폴더가 생긴 뒤 다시 로그인하면 들어간다. 그래도 없으면 `~/.bashrc` 에 `export PATH="$HOME/.local/bin:$PATH"` 를 넣고 새 터미널을 연다.
 정적으로 링크한 파일 하나라 배포판을 가리지 않는다. 대신 서버 이름은 `/etc/hosts` 와 DNS 로만 찾는다 — `.local`(mDNS) 이름이나, AAAA 물음을 거절하는
 DNS 에만 있는 이름은 찾지 못한다. 그때는 `/etc/hosts` 에 적거나 [소스에서 빌드](#소스에서-빌드)한다. 명령을 가두는 데는 배포판의 `bubblewrap` 을 쓴다.
 

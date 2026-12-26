@@ -210,7 +210,11 @@ pub(crate) async fn handle(
                 }
                 Wish::Refused(why) => (String::new(), Err(why.to_owned())),
             };
-            match what.and_then(|t| open_url::open(&t).map(|()| t)) {
+            let open = |t| match open_url::open(&t) {
+                Ok(()) => Ok(t),
+                Err(why) => Err(format!("{why} — 직접 여세요: {name}")),
+            };
+            match what.and_then(open) {
                 Ok(t) => {
                     let copied = match t {
                         open_url::Target::Copy(_) => " (읽기만 되는 복사본)",

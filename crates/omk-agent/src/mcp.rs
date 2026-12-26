@@ -58,7 +58,7 @@ pub struct McpPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpStatus {
     pub name: String,
-    /// 샌드박스 안에서 띄우는가. 원격 서버면 `None`.
+    /// 샌드박스 안에서 띄우는가. 원격 서버이거나 프로그램을 띄우지도 못했으면 `None`.
     pub isolated: Option<bool>,
     /// 받은 저장소·꾸러미의 서버인가.
     pub received: bool,
@@ -130,9 +130,10 @@ async fn together<T>(jobs: impl Iterator<Item = impl Future<Output = T>>) -> Vec
     jobs.into_iter().filter_map(|(_, done)| done).collect()
 }
 
-async fn open(config: &ServerConfig, launch: &LaunchContext) -> State {
+/// 상태와, 프로그램을 띄워 보기는 했는가.
+async fn open(config: &ServerConfig, launch: &LaunchContext) -> (State, bool) {
     if !config.enabled() {
-        return State::Off;
+        return (State::Off, true);
     }
     let failed = |why: String, stderr| State::Failed {
         why: config.redact(&why),
@@ -140,9 +141,12 @@ async fn open(config: &ServerConfig, launch: &LaunchContext) -> State {
     };
     let client = match connect(config, launch, Limits::default().with(config.timeouts()).0).await {
         Ok(c) => c,
-        Err(e) => return failed(e.error.to_string(), e.stderr),
+        Err(e) => {
+            let ran = !matches!(e.error, McpError::Spawn(_));
+            return (failed(e.error.to_string(), e.stderr), ran);
+        }
     };
-    match client.list_tools().await {
+    let state = match client.list_tools().await {
         Ok(list) => State::Up(Up {
             client: Mutex::new(Some(Arc::new(client))),
             tools: list.tools,
@@ -157,16 +161,20 @@ async fn open(config: &ServerConfig, launch: &LaunchContext) -> State {
             client.close().await;
             failed(format!("도구 목록을 읽지 못했습니다: {e}"), String::new())
         }
-    }
+    };
+    (state, true)
 }
 
 impl McpServers {
     /// 설정의 서버를 함께 띄운다. 실패한 서버는 상태로만 남고 나머지로 계속한다. 도중에 버리면 띄운 자식도 끝난다.
     pub async fn start(config: &McpConfig, launch: &LaunchContext) -> McpServers {
-        let one = async |c: &ServerConfig| Server {
-            config: c.clone(),
-            isolated: launch.isolates(c),
-            state: open(c, launch).await,
+        let one = async |c: &ServerConfig| {
+            let (state, ran) = open(c, launch).await;
+            Server {
+                config: c.clone(),
+                isolated: launch.isolates(c).filter(|_| ran),
+                state,
+            }
         };
         McpServers {
             servers: together(config.servers().iter().map(one)).await,
