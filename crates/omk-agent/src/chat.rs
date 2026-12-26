@@ -161,11 +161,26 @@ pub fn external_provider(models: &[Model], id: &str) -> Option<String> {
 
 pub struct ChatClient {
     http: OpenAiClient,
+    usage_in_stream: bool,
 }
 
 impl ChatClient {
     pub fn new(http: OpenAiClient) -> ChatClient {
-        ChatClient { http }
+        ChatClient {
+            http,
+            usage_in_stream: true,
+        }
+    }
+
+    /// 직접 연결의 스트림에서 사용량을 달라고 할지 — 부르지 않으면 켜진 것이다.
+    /// OpenMake 방언에서는 켜도 본문에 아무것도 더하지 않는다.
+    pub fn usage_in_stream(mut self, on: bool) -> ChatClient {
+        self.usage_in_stream = on;
+        self
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.http.is_direct()
     }
 
     /// 글에 든 API 키를 가린다.
@@ -203,6 +218,9 @@ impl ChatClient {
     ) -> Result<Completion, ApiError> {
         let messages: Vec<Value> = messages.iter().map(Message::to_json).collect();
         let mut body = json!({"model": model, "messages": messages, "stream": stream});
+        if stream && self.usage_in_stream && self.http.is_direct() {
+            body["stream_options"] = json!({"include_usage": true});
+        }
         if !tools.is_empty() {
             body["tools"] = tools.into();
             body["tool_choice"] = "auto".into();

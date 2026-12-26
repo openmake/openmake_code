@@ -511,3 +511,128 @@ fn own_models_are_told_from_external_ones() {
         }
     });
 }
+
+#[test]
+fn stream_usage_option_only_for_direct() {
+    use std::time::Duration;
+
+    use omk_agent::{ChatClient, Message};
+    use omk_api::{OpenAiClient, RequestLimits};
+
+    block(async {
+        let events = [
+            delta(json!({"content": "답"}), None),
+            delta(json!({}), Some("stop")),
+            json!({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}}),
+        ];
+        let (url, seen) = serve(vec![
+            sse(&events, true, 4096),
+            sse(&events, true, 4096),
+            sse(&events, true, 4096),
+            plain(
+                "200 OK",
+                &json!({"choices": [{"message": {"role": "assistant", "content": "답"}, "finish_reason": "stop"}], "usage": {"total_tokens": 7}}),
+            ),
+        ])
+        .await;
+        let limits = || RequestLimits {
+            timeout: Duration::from_secs(5),
+            body_max_bytes: 1 << 20,
+        };
+        let direct = |on: bool| {
+            ChatClient::new(OpenAiClient::direct(&url, None, limits(), false).unwrap())
+                .usage_in_stream(on)
+        };
+        let messages = [Message::User("질문".into())];
+        let mut sink = |_: &str| {};
+        let done = direct(true)
+            .complete("m", &messages, &[], true, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(done.used_tokens, 7);
+        direct(false)
+            .complete("m", &messages, &[], true, &mut sink)
+            .await
+            .unwrap();
+        chat(&url, 1 << 20)
+            .complete("m", &messages, &[], true, &mut sink)
+            .await
+            .unwrap();
+        direct(true)
+            .complete("m", &messages, &[], false, &mut sink)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].1["stream_options"], json!({"include_usage": true}));
+        for (head, body) in &seen[1..] {
+            assert!(body.get("stream_options").is_none(), "{head} {body}");
+        }
+        assert!(seen[0].0.starts_with("post /chat/completions "));
+        assert!(seen[2].0.starts_with("post /api/v1/chat/completions "));
+    });
+}
+
+#[test]
+fn tool_call_pieces_of_three_shapes_agree() {
+    use omk_agent::{ChatClient, Message, ToolCall};
+    use omk_api::{OpenAiClient, RequestLimits};
+    use std::time::Duration;
+
+    block(async {
+        let whole = vec![
+            delta(
+                json!({"tool_calls": [call("x", "read", json!({"path": "a.txt"}))]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ];
+        let by_index = vec![
+            delta(
+                json!({"tool_calls": [{"index": 0, "id": "x", "function": {"name": "read", "arguments": "{\"path\":"}}]}),
+                None,
+            ),
+            delta(
+                json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"a.txt\"}"}}]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ];
+        let by_id = vec![
+            delta(
+                json!({"tool_calls": [{"id": "x", "function": {"name": "read", "arguments": "{\"path\":"}}]}),
+                None,
+            ),
+            delta(
+                json!({"tool_calls": [{"id": "x", "function": {"arguments": "\"a.txt\"}"}}]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ];
+        let (url, _seen) = serve(vec![
+            sse(&whole, true, 4096),
+            sse(&by_index, true, 4096),
+            sse(&by_id, true, 4096),
+        ])
+        .await;
+        let limits = RequestLimits {
+            timeout: Duration::from_secs(5),
+            body_max_bytes: 1 << 20,
+        };
+        let client = ChatClient::new(OpenAiClient::direct(&url, None, limits, false).unwrap());
+        assert!(client.is_direct());
+        let messages = [Message::User("질문".into())];
+        let want = vec![ToolCall {
+            id: "x".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"a.txt"}"#.into(),
+        }];
+        for _ in 0..3 {
+            let mut sink = |_: &str| {};
+            let done = client
+                .complete("m", &messages, &[], true, &mut sink)
+                .await
+                .unwrap();
+            assert_eq!(done.tool_calls, want);
+        }
+    });
+}
