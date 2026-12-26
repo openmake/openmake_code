@@ -12,7 +12,7 @@ use crate::context::{Context, Stop};
 use crate::trust::{self, BundleTrust};
 use crate::tty::{self, Tty};
 use crate::window::{self, Window};
-use crate::{front, out, received};
+use crate::{front, out, received, trust_cmd};
 
 const FILES_MAX: usize = 2_000;
 const BYTES_MAX: u64 = 64 << 20;
@@ -48,6 +48,12 @@ pub(crate) fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     manifest(&text).map_err(|why| format!("bundle.json: {why}"))
 }
 
+/// 꾸러미의 이름 — 폴더 이름이 된다. `..` 나 `/` 가 들 수 없다.
+fn name_ok(name: &str) -> bool {
+    let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
+    !name.is_empty() && name.len() <= 32 && name.bytes().all(ok)
+}
+
 fn manifest(text: &str) -> Result<Manifest, String> {
     let Ok(Value::Object(all)) = serde_json::from_str(text) else {
         return Err("JSON 객체가 아닙니다".to_owned());
@@ -62,9 +68,7 @@ fn manifest(text: &str) -> Result<Manifest, String> {
         Some(_) => Err(format!("{k} 은 글이어야 합니다")),
     };
     let (name, version) = (text("name")?, text("version")?.trim());
-    let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
-    // 폴더 이름이 된다 — `..` 나 `/` 가 들 수 없다.
-    if name.is_empty() || name.len() > 32 || !name.bytes().all(ok) {
+    if !name_ok(name) {
         return Err("name 은 영문 소문자·숫자·-·_ 32자 이하여야 합니다".to_owned());
     }
     if version.is_empty() || version.chars().count() > 64 {
@@ -284,6 +288,46 @@ async fn offer(
     Ok(true)
 }
 
+/// `agent bundle remove <이름>` — 끝 코드.
+pub(crate) fn remove(ctx: &Context, name: &str) -> Result<u8, Stop> {
+    let place = store(&ctx.home, std::env::var("LOCALAPPDATA").ok().as_deref());
+    if remove_from(&ctx.dir, &place, name)? {
+        out::say(&format!("꾸러미 {name} 의 허락과 복사본을 지웠습니다"));
+        out::say(trust_cmd::OPEN_TALKS);
+        return Ok(0);
+    }
+    out::err("그 이름의 꾸러미가 없습니다");
+    Ok(1)
+}
+
+/// 기록을 먼저 지운다 — 중간에 끊겨도 허락은 남지 않는다. 지운 것이 있으면 참.
+fn remove_from(base: &Path, place: &Path, name: &str) -> Result<bool, String> {
+    if !name_ok(name) {
+        return Err("꾸러미 이름은 영문 소문자·숫자·-·_ 32자 이하입니다".to_owned());
+    }
+    let recorded = trust::load(base)?.forget_bundle(name);
+    if recorded {
+        trust::update(base, |t| {
+            t.forget_bundle(name);
+        })?;
+    }
+    let target = place.join(name);
+    let Ok(found) = std::fs::symlink_metadata(&target) else {
+        return Ok(recorded);
+    };
+    let removed = if found.is_dir() {
+        std::fs::remove_dir_all(&target)
+    } else {
+        // 링크만 지운다 — Windows 에서 폴더를 가리키는 링크는 폴더로 지운다.
+        std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir(&target))
+    };
+    removed.map_err(|_| {
+        let at = visible::line(&target.to_string_lossy());
+        format!("허락은 지웠지만 복사본을 다 지우지 못했습니다. 이 폴더를 지우세요: {at}")
+    })?;
+    Ok(true)
+}
+
 /// 꾸러미의 `mcp.json` 에 적힌 서버의 수 — 읽지 못하면 더하지 않는다.
 fn mcp_servers(dir: &Path) -> Result<usize, String> {
     let file = dir.join("mcp.json");
@@ -398,6 +442,86 @@ mod tests {
         assert!(c.folder(&from, &to, 0).unwrap_err().contains("너무 큽"));
         let mut c = Copy::default();
         assert!(c.folder(&from, &to, DEPTH_MAX + 1).is_err());
+    }
+
+    /// 더한 꾸러미의 자리와 기록. 자리 밖에도 파일을 둔다.
+    fn added(tag: &str) -> (Tmp, PathBuf) {
+        let t = tmp(tag);
+        let place = t.0.join("home/bundles");
+        for (dir, file) in [
+            ("home/bundles/kit", "a"),
+            ("home/bundles/other", "b"),
+            ("home/x", "c"),
+        ] {
+            std::fs::create_dir_all(t.0.join(dir)).unwrap();
+            std::fs::write(t.0.join(dir).join(file), "x").unwrap();
+        }
+        trust::update(&t.0.join("base"), |t| {
+            for name in ["kit", "other", "gone"] {
+                t.set_bundle(name, BundleTrust::default());
+                t.allow_bundle_mcp(name, "docs", "d");
+            }
+        })
+        .unwrap();
+        (t, place)
+    }
+
+    #[test]
+    fn only_the_named_bundle_is_removed() {
+        let (t, place) = added("remove");
+        let base = t.0.join("base");
+        let file = || std::fs::read_to_string(base.join(trust::FILE)).unwrap();
+        let before = file();
+        for bad in [
+            "", ".", "..", "../x", "a/b", "A", "kit/", "/", "kit\\a", "..\\x",
+        ] {
+            assert!(remove_from(&base, &place, bad).is_err(), "{bad}");
+        }
+        assert_eq!(remove_from(&base, &place, "none"), Ok(false));
+        assert_eq!(file(), before);
+        assert!(place.join("kit/a").is_file() && t.0.join("home/x/c").is_file());
+
+        assert_eq!(remove_from(&base, &place, "kit"), Ok(true));
+        // 기록만 남은 것, 폴더만 남은 것.
+        assert_eq!(remove_from(&base, &place, "gone"), Ok(true));
+        std::fs::create_dir(place.join("bare")).unwrap();
+        assert_eq!(remove_from(&base, &place, "bare"), Ok(true));
+        assert!(!place.join("kit").exists() && !place.join("bare").exists());
+        assert!(place.join("other/b").is_file() && t.0.join("home/x/c").is_file());
+        let left = trust::load(&base).unwrap();
+        let names: Vec<_> = left.bundles().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["other"]);
+        assert!(left.bundle_mcp_allowed("other", "docs", "d"));
+    }
+
+    /// 기록을 지우지 못하면 파일도 두고, 파일을 지우지 못해도 기록은 지워져 있다. 링크는 링크만 지운다.
+    #[cfg(unix)]
+    #[test]
+    fn the_record_goes_first_and_links_are_not_followed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (t, place) = added("order");
+        let base = t.0.join("base");
+        symlink(t.0.join("home/x"), place.join("gone")).unwrap();
+        assert_eq!(remove_from(&base, &place, "gone"), Ok(true));
+        assert!(std::fs::symlink_metadata(place.join("gone")).is_err());
+        assert!(t.0.join("home/x/c").is_file());
+
+        let mode = |m| std::fs::set_permissions(&place, PermissionsExt::from_mode(m)).unwrap();
+        mode(0o500);
+        let why = remove_from(&base, &place, "kit");
+        mode(0o700);
+        // root 는 권한에 막히지 않는다.
+        if let Err(why) = why {
+            assert!(why.contains("허락은 지웠지만"), "{why}");
+            assert!(place.join("kit").exists());
+        }
+        assert!(!trust::load(&base).unwrap().forget_bundle("kit"));
+
+        let file = base.join(trust::FILE);
+        std::fs::write(&file, "{").unwrap();
+        assert!(remove_from(&base, &place, "other").is_err());
+        assert!(place.join("other/b").is_file());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
     }
 
     #[cfg(unix)]

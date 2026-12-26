@@ -1688,15 +1688,22 @@ fn a_bundle_is_added_after_a_look_and_dropped_when_changed() {
     );
     assert!(!body.contains("MARK-ship"), "{body}");
 
+    for (code, said) in [(0, "지웠습니다"), (1, "그 이름의 꾸러미가 없습니다")] {
+        let r = pc.run(&["agent", "bundle", "remove", "tools"]);
+        assert_eq!(r.code, Some(code), "{}{}", r.out, r.err);
+        assert!((r.out + &r.err).contains(said));
+    }
+    assert!(listing(&store).is_empty(), "{:?}", listing(&store));
+
     // 터미널이 아니면 묻지 못하니 더하지 않는다.
     let r = pc.run(&["agent", "bundle", "add", from]);
     assert_eq!(r.code, Some(1), "{}", r.err);
 }
 
-/// 허락을 거두는 길 — `trust.json` 에서 폴더의 항목을 지우면 다음에 열 때 글과 MCP 서버를 모두 다시 묻는다. 열려 있던 대화는 그대로다.
+/// `agent trust forget` — 다음에 열 때 글과 MCP 서버를 모두 다시 묻는다. 열려 있던 대화는 그대로다.
 #[cfg(target_os = "macos")]
 #[test]
-fn removing_a_folder_from_the_trust_record_asks_again() {
+fn a_forgotten_folder_is_asked_about_again() {
     let list = || listed(&[("m", "local")]);
     let (url, server) = serve(vec![
         list(),
@@ -1722,7 +1729,6 @@ fn removing_a_folder_from_the_trust_record_asks_again() {
         "opencode.json",
         r#"{"mcp":{"servers":{"docs":{"type":"local","command":["/usr/bin/true"]}}}}"#,
     );
-    let record = pc.home.join(".openmake/trust.json");
     let mut t = pc.terminal(&["agent", "--no-tui"]);
     t.until("ship");
     t.answer("[y/N]: ", "y");
@@ -1731,14 +1737,28 @@ fn removing_a_folder_from_the_trust_record_asks_again() {
     t.answer("\n> ", "하나");
     t.until("첫 답");
 
-    let mut all: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
-    let folders = all["folders"].as_object_mut().unwrap();
-    let (key, entry) = folders.iter().next().unwrap();
-    assert_eq!((folders.len(), &entry["path"]), (1, &json!(pc.work_str())));
-    let key = key.clone();
-    folders.remove(&key);
-    write_private(&record, &all.to_string());
+    let shown = pc.run(&["agent", "trust"]);
+    assert_eq!(shown.code, Some(0), "{}", shown.err);
+    for line in [
+        &format!("폴더 {}", pc.work_str()),
+        "  허락한 MCP 서버: docs",
+    ] {
+        assert!(shown.out.lines().any(|l| l == line), "{line} {}", shown.out);
+    }
+    // 현재 폴더로 줘도 허락할 때와 같은 폴더다.
+    for (code, said) in [
+        (0, "허락을 거뒀습니다"),
+        (1, "이 폴더에 허락한 것이 없습니다"),
+    ] {
+        let r = pc.run(&["agent", "trust", "forget", "."]);
+        assert_eq!(r.code, Some(code), "{}{}", r.out, r.err);
+        assert!((r.out + &r.err).contains(said));
+    }
+    assert!(
+        pc.run(&["agent", "trust"])
+            .out
+            .contains("허락한 것이 없습니다")
+    );
 
     t.answer("\n> ", "둘");
     t.until("둘째 답");

@@ -49,6 +49,7 @@ mod show;
 mod tasks;
 mod text;
 mod trust;
+mod trust_cmd;
 mod tty;
 mod tui;
 mod unconfined;
@@ -162,6 +163,9 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
             opts,
         } => agent::agent(&ctx, &tty, question.as_deref(), &dir, opts).await,
         Command::BundleAdd { from } => bundle::add(&ctx, &tty, &from).await,
+        Command::BundleRemove { name } => bundle::remove(&ctx, &name),
+        Command::Trust => trust_cmd::list(&ctx),
+        Command::TrustForget { folder } => trust_cmd::forget(&ctx, &folder),
         Command::AgentSetup => setup::open(&ctx, &tty, true, false).await.map(|_| 0),
         Command::AgentSessions { dir, what } => agent::sessions(&ctx, &dir, &what),
         Command::AgentRsi { dir } => rsi::status(&ctx, &dir),

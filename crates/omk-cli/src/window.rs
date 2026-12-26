@@ -61,6 +61,17 @@ pub(crate) fn notice(text: &str) -> String {
     folded(text, size().0)
 }
 
+/// 받은 이름이 섞인 표준 출력의 한 줄 — [`notice`] 와 같다. 앞의 들여쓰기는 우리 것이다.
+pub(crate) fn listed(text: &str) -> String {
+    let body = text.trim_start_matches(' ');
+    let shown = if std::io::stdout().is_terminal() {
+        folded(body, size().0)
+    } else {
+        visible::received(body)
+    };
+    format!("{}{shown}", &text[..text.len() - body.len()])
+}
+
 fn folded(text: &str, cols: usize) -> String {
     // 전체 화면은 여백만큼 좁다.
     let room = cols.saturating_sub(2 * MARK.chars().map(cells).sum::<usize>());
@@ -132,6 +143,17 @@ mod tests {
         assert_eq!(folded("주의: 짧다", 80), "주의: 짧다");
         // 폭 안에서 빈칸으로 말을 떼어 놓지도 못한다.
         assert_eq!(folded("주의: a  b", 80), "주의: a␣␣b");
+    }
+
+    /// 목록의 이름도 줄을 만들거나 화면을 지우지 못한다. 우리의 들여쓰기는 남는다.
+    #[test]
+    fn a_listed_name_stays_on_its_line() {
+        let all = listed("  서버: a\nb\u{1b}[2J  c");
+        assert!(
+            all.starts_with("  서버: a") && all.ends_with("␣␣c"),
+            "{all}"
+        );
+        assert!(!all.contains(['\n', '\u{1b}']), "{all:?}");
     }
 
     /// 빈칸으로 줄 끝까지 채워도, 넓은 글자를 섞어도 다음 줄이 표시 없이 시작하지 않는다.

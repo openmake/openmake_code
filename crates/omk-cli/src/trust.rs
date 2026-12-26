@@ -188,6 +188,23 @@ impl Trust {
         }
     }
 
+    pub(crate) fn folders(&self) -> impl Iterator<Item = &FolderTrust> {
+        self.folders.values()
+    }
+
+    pub(crate) fn bundles(&self) -> impl Iterator<Item = (&String, &BundleTrust)> {
+        self.bundles.iter()
+    }
+
+    /// 그 폴더의 답을 모두 지운다. 지웠으면 참.
+    pub(crate) fn forget_folder(&mut self, path: &str) -> bool {
+        self.folder(path).is_some() && self.folders.remove(&folder_key(path)).is_some()
+    }
+
+    pub(crate) fn forget_bundle(&mut self, name: &str) -> bool {
+        self.bundles.remove(name).is_some()
+    }
+
     pub(crate) fn set_bundle(&mut self, name: &str, b: BundleTrust) {
         self.bundles.insert(name.to_owned(), b);
     }
