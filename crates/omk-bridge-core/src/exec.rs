@@ -132,7 +132,7 @@ const NO_COMMAND: &str = "실행할 명령이 없습니다";
 pub(crate) const FAIL_CLOSED: &str = "exec 샌드박스 프로파일을 준비하지 못해 실행을 거부했습니다(폴더 재연결 필요). 비격리 실행이 필요하면 OMK_BRIDGE_SANDBOX=0 으로 실행하세요.";
 const EXIT_REFUSED: i32 = 126;
 /// 계속 도는 명령의 출력에서 들고 있을 끝부분(bytes).
-const LONG_TAIL_MAX: usize = 64 * 1024;
+const LONG_TAIL_MAX: usize = 256 * 1024;
 
 /// 이 폴더의 전용 캐시 자리 — 모으는 폴더를 만들어 푼다(샌드박스가 있는 OS 만). FS 를 보므로 관문 안에서 부른다.
 fn cache_dir(home: &str, moved: Option<&str>, root: &str) -> String {

@@ -255,15 +255,19 @@ fn the_end_of_the_output_is_kept() {
         assert!(child.exited().is_none() || child.tail().contains("late"));
 
         let many = sh(
-            "i=0; while [ $i -lt 9000 ]; do echo 가나다라-$i; i=$((i+1)); done; echo last",
-            "(for /l %i in (1,1,9000) do @echo abcdefgh-%i)& echo last",
+            "i=0; while [ $i -lt 20000 ]; do echo 가나다라-$i; i=$((i+1)); done; echo last",
+            "(for /l %i in (1,1,20000) do @echo abcdefgh-%i)& echo last",
         );
         let mut child = c.start_long(many).await.unwrap();
         assert_eq!(ended(&mut child).await, 0);
         let tail = child.tail();
         assert!(tail.trim_end().ends_with("last"), "{}", tail.len());
         assert!(!tail.contains("-1\n") && !tail.contains("-1\r"));
-        assert!((60_000..=64 * 1024).contains(&tail.len()), "{}", tail.len());
+        assert!(
+            (250_000..=256 * 1024).contains(&tail.len()),
+            "{}",
+            tail.len()
+        );
         assert!(!tail.contains('\u{fffd}'), "반쪽 글자가 남았다");
     });
 }

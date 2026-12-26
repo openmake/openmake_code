@@ -1,18 +1,20 @@
-//! `server` 도구의 알맹이 — 인자를 읽고 상태를 모델에 돌려줄 글로 만든다. I/O는 부르는 쪽 몫이다.
-
-#![allow(dead_code)] // P20b 가 잇고 뗀다
+//! `server` 도구 — 계속 도는 프로그램(개발 서버)을 띄우고, 출력을 보고, 끝낸다. 띄우는 관문은 `exec` 와 같다
+//! ([`BridgeCore::start_long`]).
 
 use std::time::Duration;
 
+use omk_bridge_core::core::BridgeCore;
+use omk_bridge_core::proc::LongChild;
 use serde_json::{Value, json};
 
-use crate::server_url::FoundUrl;
+use crate::server_url::{FoundUrl, find_urls, is_exposed};
 use crate::spec::not_run;
+use crate::tools::{Failed, RESULT_MAX_BYTES, ToolResult, cut_middle};
 
 pub(crate) const SERVER: &str = "server";
 pub(crate) const SERVERS_MAX: usize = 4;
-pub(crate) const TAIL_MAX: usize = 256 * 1024;
 pub(crate) const START_WAIT: Duration = Duration::from_secs(10);
+const START_STEP: Duration = Duration::from_millis(100);
 pub(crate) const LINES_DEFAULT: usize = 80;
 pub(crate) const LINES_MAX: usize = 400;
 
@@ -148,6 +150,212 @@ pub(crate) fn shown(s: &ServerStatus) -> String {
         out.push_str("\n  Also reachable from other devices on the same network.");
     }
     out
+}
+
+/// `stop` 이 정리할 틈으로 주는 시간.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+/// 기억할 주소의 수.
+const URLS_MAX: usize = 8;
+
+struct Running {
+    name: String,
+    command: String,
+    child: LongChild,
+    /// 한 번 본 주소 — 출력이 길어지면 끝부분만 남아 처음에 찍은 주소가 밀려난다.
+    urls: Vec<FoundUrl>,
+    exposed: bool,
+}
+
+impl Running {
+    fn new(name: String, command: String, child: LongChild) -> Running {
+        Running {
+            name,
+            command,
+            child,
+            urls: Vec::new(),
+            exposed: false,
+        }
+    }
+
+    fn status(&mut self) -> ServerStatus {
+        let exited = self.child.exited();
+        let tail = self.child.tail();
+        for u in find_urls(&tail) {
+            if self.urls.len() < URLS_MAX && !self.urls.contains(&u) {
+                self.urls.push(u);
+            }
+        }
+        self.exposed |= is_exposed(&tail);
+        ServerStatus {
+            name: self.name.clone(),
+            command: self.command.clone(),
+            pid: self.child.pid(),
+            urls: self.urls.clone(),
+            exposed: self.exposed,
+            exited,
+        }
+    }
+
+    fn runs(&mut self) -> bool {
+        self.child.exited().is_none()
+    }
+
+    fn output(&self, lines: usize) -> String {
+        cut_middle(last_lines(&self.child.tail(), lines), RESULT_MAX_BYTES)
+    }
+}
+
+/// 띄운 서버들 — 자물쇠를 쥔 채 확인이나 출력을 기다리지 않는다(화면이 상태를 물으면 멈춘다).
+#[derive(Default)]
+pub(crate) struct Servers(tokio::sync::Mutex<Vec<Running>>);
+
+fn done(text: String) -> ToolResult {
+    ToolResult {
+        ok: true,
+        text,
+        cause: None,
+    }
+}
+
+fn unknown(list: &[Running], name: &str) -> String {
+    let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
+    if names.is_empty() {
+        format!("no server named {name}; there are no servers")
+    } else {
+        format!("no server named {name}; servers: {}", names.join(", "))
+    }
+}
+
+/// `name` 을 새로 띄울 자리가 있는가.
+fn room(list: &mut [Running], name: &str) -> Result<(), String> {
+    if list.iter_mut().any(|r| r.name == name && r.runs()) {
+        return Err(format!(
+            "a server named {name} is already running; stop it first"
+        ));
+    }
+    if list
+        .iter_mut()
+        .filter_map(|r| r.runs().then_some(()))
+        .count()
+        >= SERVERS_MAX
+    {
+        return Err(format!("at most {SERVERS_MAX} servers; stop one first"));
+    }
+    Ok(())
+}
+
+impl Servers {
+    pub(crate) async fn call(&self, core: &BridgeCore, a: Action) -> Result<ToolResult, Failed> {
+        match a {
+            Action::List => {
+                let all: Vec<String> = self.status().await.iter().map(shown).collect();
+                Ok(done(if all.is_empty() {
+                    "no servers".to_owned()
+                } else {
+                    all.join("\n")
+                }))
+            }
+            Action::Logs { name, lines } => {
+                let mut list = self.0.lock().await;
+                let Some(at) = list.iter().position(|r| r.name == name) else {
+                    return Err(unknown(&list, &name).into());
+                };
+                let exited = list[at].child.exited();
+                let mut text = list[at].output(lines);
+                if let Some(code) = exited {
+                    text.push_str(&format!("\n(exited with code {code})"));
+                }
+                Ok(done(text))
+            }
+            Action::Stop { name } => {
+                self.stop(&name).await?;
+                Ok(done(format!("stopped {name}")))
+            }
+            Action::Start { name, command } => self.start(core, name, command).await,
+        }
+    }
+
+    async fn start(
+        &self,
+        core: &BridgeCore,
+        name: String,
+        command: String,
+    ) -> Result<ToolResult, Failed> {
+        room(&mut self.0.lock().await, &name)?;
+        let child = core.start_long(&command).await?;
+        let mut new = Running::new(name, command, child);
+        // 목록에는 기다린 뒤에 넣는다 — 턴이 취소돼 이 미래가 버려지면 띄운 것도 함께 끝난다.
+        let deadline = tokio::time::Instant::now() + START_WAIT;
+        let status = loop {
+            let s = new.status();
+            if let Some(code) = s.exited {
+                // `&` 로 뒤에 돌리면 셸이 바로 끝난다.
+                let hint = if code == 0 {
+                    " (the command must stay in the foreground; do not use &)"
+                } else {
+                    ""
+                };
+                return Err(format!(
+                    "the server exited with code {code}{hint}\n{}",
+                    new.output(LINES_DEFAULT)
+                )
+                .into());
+            }
+            if s.urls.iter().any(|u| u.loopback) || tokio::time::Instant::now() >= deadline {
+                break s;
+            }
+            tokio::time::sleep(START_STEP).await;
+        };
+        let text = format!("{}\n{}", shown(&status), new.output(LINES_DEFAULT));
+        let mut list = self.0.lock().await;
+        // 기다리는 동안 다른 것이 떴을 수 있다.
+        if let Err(why) = room(&mut list, &new.name) {
+            drop(list);
+            new.child.stop(STOP_GRACE).await;
+            return Err(why.into());
+        }
+        list.retain(|r| r.name != new.name);
+        // 끝난 것이 쌓이지 않게 오래된 것부터 치운다.
+        let mut over = list
+            .iter_mut()
+            .filter_map(|r| (!r.runs()).then_some(()))
+            .count()
+            .saturating_sub(SERVERS_MAX);
+        list.retain_mut(|r| {
+            let drop_it = over > 0 && !r.runs();
+            over -= usize::from(drop_it);
+            !drop_it
+        });
+        list.push(new);
+        Ok(done(text))
+    }
+
+    pub(crate) async fn status(&self) -> Vec<ServerStatus> {
+        let mut list = self.0.lock().await;
+        list.iter_mut().map(Running::status).collect()
+    }
+
+    pub(crate) async fn stop(&self, name: &str) -> Result<(), String> {
+        let mut found = {
+            let mut list = self.0.lock().await;
+            let Some(at) = list.iter().position(|r| r.name == name) else {
+                return Err(unknown(&list, name));
+            };
+            list.remove(at)
+        };
+        found.child.stop(STOP_GRACE).await;
+        Ok(())
+    }
+
+    /// 모두 한꺼번에 끝낸다.
+    pub(crate) async fn close(&self) {
+        let all = std::mem::take(&mut *self.0.lock().await);
+        let mut ending = tokio::task::JoinSet::new();
+        for mut r in all {
+            ending.spawn(async move { r.child.stop(STOP_GRACE).await });
+        }
+        while ending.join_next().await.is_some() {}
+    }
 }
 
 #[cfg(test)]

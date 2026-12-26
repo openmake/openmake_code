@@ -6,6 +6,7 @@ use omk_bridge_core::core::BridgeCore;
 use serde_json::Value;
 
 use crate::agents::Access;
+use crate::server::{self, Servers};
 use crate::spec::not_run;
 use crate::todo::{self, TodoItem};
 use crate::tools::{Cause, Failed, ToolResult};
@@ -26,6 +27,7 @@ const PROMPT: &str = include_str!("extras.md");
 pub(crate) struct Extras {
     on: ExtraTools,
     new_todos: Mutex<Option<Vec<TodoItem>>>,
+    pub(crate) servers: Servers,
 }
 
 impl Extras {
@@ -33,32 +35,43 @@ impl Extras {
         Extras {
             on,
             new_todos: Mutex::new(None),
+            servers: Servers::default(),
         }
     }
 
-    pub(crate) fn definitions(&self, _access: Access) -> Vec<Value> {
-        // todo는 계획 모드(ReadOnly)에서도 낸다.
+    pub(crate) fn definitions(&self, access: Access) -> Vec<Value> {
+        // todo는 계획 모드(ReadOnly)에서도 낸다. server는 계획 모드에 내지 않는다.
+        let mut out = Vec::new();
         if self.on.todo {
-            vec![todo::definition()]
-        } else {
-            Vec::new()
+            out.push(todo::definition());
         }
+        if self.on.server && access != Access::ReadOnly {
+            out.push(server::definition());
+        }
+        out
     }
 
-    /// 켜진 도구의 이름인가. skill·server는 아직 정의도 호출도 없어 거짓이다.
+    /// 켜진 도구의 이름인가. skill은 아직 정의도 호출도 없어 거짓이다.
     pub(crate) fn has(&self, name: &str) -> bool {
-        self.on.todo && name == todo::TODO
+        (self.on.todo && name == todo::TODO) || (self.on.server && name == server::SERVER)
     }
 
     pub(crate) async fn call(
         &self,
-        _core: &BridgeCore,
-        _access: Access,
+        core: &BridgeCore,
+        access: Access,
         name: &str,
         arguments: &str,
     ) -> Result<ToolResult, Failed> {
         if !self.has(name) {
             return Err(Failed::new(Cause::BadCall, not_run("unknown tool")));
+        }
+        if name == server::SERVER {
+            if access == Access::ReadOnly {
+                return Err(Failed::new(Cause::BadCall, not_run("unknown tool")));
+            }
+            let action = server::parse(arguments).map_err(|e| Failed::new(Cause::BadCall, e))?;
+            return self.servers.call(core, action).await;
         }
         let (items, cut) = todo::parse(arguments).map_err(|e| Failed::new(Cause::BadCall, e))?;
         let mut text = todo::shown(&items);
@@ -85,12 +98,13 @@ impl Extras {
     }
 
     /// 기본 지시문 뒤에 붙일 글 — 켜진 것이 없으면 빈 글.
-    pub(crate) fn prompt(&self, _access: Access, main: bool) -> String {
+    pub(crate) fn prompt(&self, access: Access, main: bool) -> String {
         let mut parts = Vec::new();
         for (name, on) in [
             ("todo", self.on.todo),
             ("skill", self.on.skill),
-            ("server", self.on.server),
+            // 계획 모드에는 도구가 없으니 말도 하지 않는다.
+            ("server", self.on.server && access != Access::ReadOnly),
         ] {
             if !on || (!main && MAIN_ONLY.contains(&name)) {
                 continue;
@@ -136,8 +150,11 @@ mod tests {
         });
         assert!(on.prompt(Access::Full, true).contains("todo tool"));
         assert_eq!(on.prompt(Access::Full, false), "");
+        assert!(on.prompt(Access::Full, true).contains("server tool"));
+        assert!(!on.prompt(Access::ReadOnly, true).contains("server tool"));
         assert!(on.has("todo"));
-        assert!(!on.has("skill") && !on.has("server"));
+        assert!(!on.has("skill") && on.has("server"));
         assert_eq!(on.definitions(Access::ReadOnly).len(), 1);
+        assert_eq!(on.definitions(Access::Full).len(), 2);
     }
 }

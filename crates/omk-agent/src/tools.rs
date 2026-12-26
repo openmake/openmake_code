@@ -315,6 +315,19 @@ impl Tools {
         self.extras.take_todos()
     }
 
+    pub async fn servers(&self) -> Vec<crate::server::ServerStatus> {
+        self.extras.servers.status().await
+    }
+
+    pub async fn stop_server(&self, name: &str) -> Result<(), String> {
+        self.extras.servers.stop(name).await
+    }
+
+    /// 끝낼 때 — 모두 끝낸다.
+    pub async fn close_servers(&self) {
+        self.extras.servers.close().await;
+    }
+
     /// 모델에 알리는 도구 정의(`task` 제외).
     pub fn definitions(&self, access: Access) -> Vec<Value> {
         let mut all = spec::definitions(access);
