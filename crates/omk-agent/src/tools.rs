@@ -13,12 +13,14 @@ use serde_json::{Map, Value, json};
 
 use crate::agents::{Access, Asker};
 use crate::change::{ChangePolicy, Changes};
+use crate::extras::{ExtraTools, Extras};
 use crate::mcp::{McpPolicy, McpServers, McpTools};
 use crate::paths::{locate, locate_file, private_root};
 use crate::read::window;
 use crate::spec::{
     self, CODE_NAV, DELETE, DIAGNOSTICS, EDIT, EXEC, LIST, READ, TEST_DETECT, WRITE, text,
 };
+use crate::todo::TodoItem;
 
 /// 모델에 돌려주는 결과 하나의 상한(bytes). 명령 출력은 표준 출력·오류가 반씩 쓴다.
 pub(crate) const RESULT_MAX_BYTES: usize = 64 * 1024;
@@ -116,6 +118,7 @@ pub struct Tools {
     pub(crate) changes: Changes,
     pub(crate) asker: Asker,
     mcp: Option<McpTools>,
+    extras: Extras,
 }
 
 /// 앞부분만 남긴다.
@@ -276,6 +279,7 @@ impl Tools {
             changes: Changes::new(changes),
             asker: Asker::default(),
             mcp: None,
+            extras: Extras::default(),
         })
     }
 
@@ -291,12 +295,33 @@ impl Tools {
         self
     }
 
+    /// 켜서 쓰는 도구(todo 등)를 낸다.
+    pub fn with_extras(mut self, on: ExtraTools) -> Tools {
+        self.extras = Extras::new(on);
+        self
+    }
+
+    /// 켜 둔 도구의 이름인가 — 끈 도구는 모르는 도구와 똑같이 거절된다.
+    pub(crate) fn has_extra(&self, name: &str) -> bool {
+        self.extras.has(name)
+    }
+
+    pub(crate) fn extra_prompt(&self, access: Access, main: bool) -> String {
+        self.extras.prompt(access, main)
+    }
+
+    /// 방금 끝난 호출이 목록을 바꿨으면 그 목록 — 한 번 꺼내면 비운다.
+    pub(crate) fn take_todos(&self) -> Option<Vec<TodoItem>> {
+        self.extras.take_todos()
+    }
+
     /// 모델에 알리는 도구 정의(`task` 제외).
     pub fn definitions(&self, access: Access) -> Vec<Value> {
         let mut all = spec::definitions(access);
         if let (Access::Full, Some(m)) = (access, &self.mcp) {
             all.extend(m.servers.definitions());
         }
+        all.extend(self.extras.definitions(access));
         all
     }
 
@@ -313,6 +338,9 @@ impl Tools {
         let mcp = self.mcp.as_ref();
         let r = match mcp.filter(|m| access == Access::Full && m.has(name)) {
             Some(m) => m.call(name, arguments).await,
+            None if self.extras.has(name) => {
+                self.extras.call(&self.core, access, name, arguments).await
+            }
             None => match spec::parse(access, name, arguments) {
                 Ok((name, args)) => self.dispatch(name, &args).await,
                 Err(e) => Err(Failed::new(Cause::BadCall, e)),

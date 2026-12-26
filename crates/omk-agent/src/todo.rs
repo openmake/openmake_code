@@ -1,7 +1,5 @@
 //! `todo` 도구의 알맹이 — 목록을 읽고 모델에 돌려줄 글을 만든다. 화면 표시는 부르는 쪽 몫이다.
 
-#![allow(dead_code)] // P16a 가 잇고 뗀다
-
 use serde_json::{Value, json};
 
 use crate::spec::not_run;
