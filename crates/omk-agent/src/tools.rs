@@ -303,7 +303,7 @@ impl Tools {
     /// MCP 설정의 비밀을 가린다.
     pub(crate) fn hide(&self, text: String) -> String {
         match &self.mcp {
-            Some(m) => m.servers.hide(text),
+            Some(m) => m.servers.hide(&text),
             None => text,
         }
     }
