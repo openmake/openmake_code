@@ -252,10 +252,15 @@ fn multi_root_and_disconnect_all() {
     h.wait_ev("disconnected r1", |e| {
         e["ev"] == "disconnected" && e["folder"] == r1.as_str()
     });
+    // `status closed` 는 연결 태스크가 따로 낸다 — `disconnected` 보다 앞설 수도 있어 차례는 보지 않고 둘 다 오는지만 본다.
+    h.wait_ev("closed r1", status_of(&r1, "closed"));
     let evs = h.events();
+    let first = evs[before..].iter().find(|e| {
+        !(e["ev"] == "status" && (e["folder"] == r1.as_str() || e["folder"] == r2.as_str()))
+    });
     assert_eq!(
-        evs[before],
-        json!({"ev": "disconnected", "folder": r1}),
+        first,
+        Some(&json!({"ev": "disconnected", "folder": r1})),
         "없는 루트는 이벤트가 없다"
     );
     server.until("r1 소켓 닫힘", |s| !s.has_sock(&d1));
@@ -291,6 +296,7 @@ fn multi_root_and_disconnect_all() {
     );
     // 해제한 연결은 닫기 절차를 마치고 `status closed`(폴더 있음)를 늦게 알린다(§12-4)
     h.wait_ev("closed r2", status_of(&r2, "closed"));
+    h.wait_n("두 번째 closed r1", 2, status_of(&r1, "closed"));
 }
 
 /// 이미 지워진 폴더도 준 글자로 해제한다(realpath 실패 → 준 글자, `helper.mjs:140~143`).
