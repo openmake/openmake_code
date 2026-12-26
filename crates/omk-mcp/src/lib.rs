@@ -22,7 +22,9 @@ mod stream;
 mod tool;
 
 pub use client::{Client, connect};
-pub use config::{ConfigError, LocalServer, McpConfig, RemoteServer, ServerConfig, ServerKind};
+pub use config::{
+    Broken, ConfigError, LocalServer, McpConfig, RemoteServer, ServerConfig, ServerKind, Timeouts,
+};
 pub use error::{ConnectError, McpError};
 pub use limits::Limits;
 pub use process::{Isolation, LaunchContext};

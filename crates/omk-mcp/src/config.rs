@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 
 use hyper::header::{HeaderName, HeaderValue};
 use serde_json::{Map, Value};
@@ -54,6 +55,34 @@ fn err<T>(at: &str, what: &str) -> Result<T, ConfigError> {
 #[derive(Debug, Clone, Default)]
 pub struct McpConfig {
     servers: Vec<ServerConfig>,
+    broken: Vec<Broken>,
+    notes: Vec<String>,
+    spilled: Spilled,
+}
+
+/// 틀린 서버의 설정에 적힌 비밀 — 띄우지 않아도 설정 파일에는 있다. 찍지 않는다.
+#[derive(Clone, Default)]
+struct Spilled(Vec<String>);
+
+impl fmt::Debug for Spilled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}개", self.0.len())
+    }
+}
+
+/// 서버의 시간 상한 — 서버의 것이 `mcp.timeout` 공통값을 덮는다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Timeouts {
+    pub startup: Option<Duration>,
+    pub catalog: Option<Duration>,
+    pub execution: Option<Duration>,
+}
+
+/// 설정이 틀려 쓰지 못하는 서버 — 이름과 까닭(값은 없다).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Broken {
+    pub name: String,
+    pub why: String,
 }
 
 /// 서버 하나 — [`McpConfig::parse`] 만 만든다.
@@ -62,6 +91,7 @@ pub struct ServerConfig {
     name: String,
     enabled: bool,
     kind: ServerKind,
+    timeouts: Timeouts,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +110,7 @@ pub struct LocalServer {
     pub(crate) sandbox: bool,
     /// 가둔 채로 더 여는 자리(읽기·쓰기). 절대 경로다.
     pub(crate) allow_paths: Vec<String>,
+    pub(crate) cwd: Option<String>,
 }
 
 /// 붙을 주소와 헤더. 헤더 값은 다시 꺼낼 수 없다.
@@ -90,8 +121,16 @@ pub struct RemoteServer {
 }
 
 impl McpConfig {
-    /// `mcp` 가 없으면 빈 설정이다. 하나라도 틀리면 전체를 거절한다.
+    /// `mcp` 가 없으면 빈 설정이다. 서버 하나가 틀리면 그 서버만 [`McpConfig::broken`] 에 든다.
     pub fn parse(json: &str) -> Result<McpConfig, ConfigError> {
+        McpConfig::parse_with(json, &|name| std::env::var(name).ok())
+    }
+
+    /// [`McpConfig::parse`] 와 같다 — `{env:이름}` 을 `env` 로 푼다.
+    pub fn parse_with(
+        json: &str,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<McpConfig, ConfigError> {
         if json.len() > CONFIG_MAX_BYTES {
             return err("설정", "너무 큽니다");
         }
@@ -112,16 +151,60 @@ impl McpConfig {
             Some(Value::Object(m)) => m,
             Some(_) => return err("mcp.servers", "객체가 아닙니다"),
         };
+        let common = match mcp.remove("timeout") {
+            None => Timeouts::default(),
+            Some(v) => timeouts("mcp.timeout", v)?,
+        };
         no_more_keys("mcp", &mcp)?;
-        let servers = servers
-            .into_iter()
-            .map(|(name, v)| server(name, v))
-            .collect::<Result<_, _>>()?;
-        Ok(McpConfig { servers })
+        let mut config = McpConfig::default();
+        for (name, v) in servers {
+            if !valid_server_name(&name) {
+                // 이름은 비밀이 아니지만 보이지 않는 글자가 있을 수 있어 이스케이프해 적는다.
+                return err(
+                    &format!("서버 {name:?}"),
+                    "이름은 영문·숫자로 시작하는 영문·숫자·-·_ 32자 이하여야 합니다(__ 와 끝의 _ 는 안 됩니다)",
+                );
+            }
+            let mut secrets = Vec::new();
+            spill("", &v, env, &mut secrets);
+            match server(name.clone(), v, common, env) {
+                Ok((s, notes)) => {
+                    config.servers.push(s);
+                    config.notes.extend(notes);
+                }
+                Err(e) => {
+                    let prefix = format!("서버 {name:?}: ");
+                    let why = e.0.strip_prefix(&prefix).unwrap_or(&e.0).to_owned();
+                    config.broken.push(Broken { name, why });
+                    config.spilled.0.extend(secrets);
+                }
+            }
+        }
+        Ok(config)
     }
 
     pub fn servers(&self) -> &[ServerConfig] {
         &self.servers
+    }
+
+    /// 틀린 서버들 — `servers()`에는 들지 않는다.
+    pub fn broken(&self) -> &[Broken] {
+        &self.broken
+    }
+
+    /// 알릴 것(읽고 쓰지 않는 키 등) — "<서버>: <글>".
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// 모든 서버의 비밀을 가린다([`ServerConfig::redact`]) — 틀린 서버의 것도.
+    pub fn redact(&self, text: &str) -> String {
+        let good = self.servers.iter().flat_map(ServerConfig::secrets);
+        hide(
+            text,
+            good.chain(self.spilled.0.iter().map(String::as_str))
+                .collect(),
+        )
     }
 }
 
@@ -138,15 +221,14 @@ impl ServerConfig {
         &self.kind
     }
 
+    pub fn timeouts(&self) -> Timeouts {
+        self.timeouts
+    }
+
     /// 이 서버의 설정에 적힌 비밀(환경 값·헤더 값·주소의 쿼리 값·비밀 이름의 명령 인자)을 글에서 가린다. 비밀이 아니면서 흔한 것은 가리지
     /// 않는다 — 짧은 값([`SECRET_MIN`] 미만)과, 이름이 비밀 같지 않은 경로·낱말([`plain`]). 글자 그대로만 찾는다 — 인코딩해 찍은 값은 가리지 못한다.
     pub fn redact(&self, text: &str) -> String {
-        let mut values = self.secrets();
-        // 긴 것부터 — 짧은 값이 긴 값의 일부면 나머지가 남는다.
-        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
-        values
-            .iter()
-            .fold(text.to_owned(), |t, v| t.replace(v, REDACTED))
+        hide(text, self.secrets())
     }
 
     fn secrets(&self) -> Vec<&str> {
@@ -158,24 +240,10 @@ impl ServerConfig {
                     env.filter(|(k, v)| secret_name(k) || !plain(v))
                         .map(|(_, v)| v.as_str()),
                 );
-                let mut named = false;
-                for a in &l.command {
-                    match a.split_once('=') {
-                        Some((k, v)) if secret_name(k) => out.push(v),
-                        _ if named => out.push(a),
-                        _ => {}
-                    }
-                    named = a.starts_with('-') && !a.contains('=') && secret_name(a);
-                }
+                out.extend(argument_secrets(l.command.iter().map(String::as_str)));
             }
             ServerKind::Remote(r) => {
-                let query = r.url.query().unwrap_or("").split('&');
-                let query = query.filter_map(|p| p.split_once('='));
-                out.extend(
-                    query
-                        .filter(|(k, v)| secret_name(k) || !plain(v))
-                        .map(|(_, v)| v),
-                );
+                out.extend(query_secrets(&r.url));
                 for (k, v) in &r.headers {
                     let Ok(v) = v.to_str() else { continue };
                     if !secret_name(k.as_str()) && plain(v) {
@@ -190,6 +258,66 @@ impl ServerConfig {
         out.retain(|v| v.len() >= SECRET_MIN);
         out
     }
+}
+
+/// `values` 를 `text` 에서 가린다.
+fn hide(text: &str, mut values: Vec<&str>) -> String {
+    // 긴 것부터 — 짧은 값이 긴 값의 일부면 나머지가 남는다.
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    values
+        .iter()
+        .fold(text.to_owned(), |t, v| t.replace(v, REDACTED))
+}
+
+/// 이름이 비밀 같은 인자의 값.
+fn argument_secrets<'a>(args: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let (mut out, mut named) = (Vec::new(), false);
+    for a in args {
+        match a.split_once('=') {
+            Some((k, v)) if secret_name(k) => out.push(v),
+            _ if named => out.push(a),
+            _ => {}
+        }
+        named = a.starts_with('-') && !a.contains('=') && secret_name(a);
+    }
+    out
+}
+
+fn query_secrets(url: &Url) -> impl Iterator<Item = &str> {
+    let query = url.query().unwrap_or("").split('&');
+    query
+        .filter_map(|p| p.split_once('='))
+        .filter(|(k, v)| secret_name(k) || !plain(v))
+        .map(|(_, v)| v)
+}
+
+/// 틀린 서버의 설정에서 비밀로 보이는 글을 모은다. 꼴이 틀렸을 수 있어(`environment` 를 `env` 로 적은 것 등) 자리를 가리지 않고 이름과 값으로 본다.
+fn spill(key: &str, v: &Value, env: &dyn Fn(&str) -> Option<String>, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => m.iter().for_each(|(k, v)| spill(k, v, env, out)),
+        Value::Array(items) if key == "command" => {
+            let args = argument_secrets(items.iter().filter_map(Value::as_str));
+            out.extend(args.into_iter().map(str::to_owned));
+        }
+        Value::Array(items) => items.iter().for_each(|v| spill(key, v, env, out)),
+        Value::String(s) if key == "url" => match Url::parse(s) {
+            Ok(url) => {
+                out.extend(query_secrets(&url).map(str::to_owned));
+                out.extend(url.password().map(str::to_owned));
+                out.push(url.username().to_owned());
+            }
+            Err(_) => out.push(s.clone()),
+        },
+        Value::String(s) => {
+            let s = expand("", s, env).unwrap_or_else(|_| s.clone());
+            if secret_name(key) || !plain(&s) {
+                out.extend(s.split_once(' ').map(|(_, token)| token.to_owned()));
+                out.push(s);
+            }
+        }
+        _ => {}
+    }
+    out.retain(|v| v.len() >= SECRET_MIN);
 }
 
 /// 경로나 낱말 하나(`/Users/…`, `C:\\…`, `production`) — 가리면 결과의 멀쩡한 글까지 망가진다.
@@ -212,6 +340,10 @@ impl LocalServer {
     pub fn command(&self) -> &[String] {
         &self.command
     }
+
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref()
+    }
 }
 
 impl RemoteServer {
@@ -230,6 +362,7 @@ impl fmt::Debug for LocalServer {
             .field("environment", &self.environment.keys())
             .field("sandbox", &self.sandbox)
             .field("allow_paths", &self.allow_paths)
+            .field("cwd", &self.cwd)
             .finish()
     }
 }
@@ -256,34 +389,137 @@ fn valid_server_name(name: &str) -> bool {
         && !name.ends_with('_')
 }
 
-fn server(name: String, v: Value) -> Result<ServerConfig, ConfigError> {
-    if !valid_server_name(&name) {
-        // 이름은 비밀이 아니지만 보이지 않는 글자가 있을 수 있어 이스케이프해 적는다.
-        return err(
-            &format!("서버 {name:?}"),
-            "이름은 영문·숫자로 시작하는 영문·숫자·-·_ 32자 이하여야 합니다(__ 와 끝의 _ 는 안 됩니다)",
-        );
-    }
+fn server(
+    name: String,
+    v: Value,
+    common: Timeouts,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(ServerConfig, Vec<String>), ConfigError> {
     let at = format!("서버 {name:?}");
     let Value::Object(mut m) = v else {
         return err(&at, "객체가 아닙니다");
     };
-    let enabled = match m.remove("enabled") {
-        None => true,
-        Some(Value::Bool(b)) => b,
-        Some(_) => return err(&at, "enabled 는 true·false 여야 합니다"),
+    let enabled = m.remove("enabled");
+    let disabled = m.remove("disabled");
+    if enabled.is_some() && disabled.is_some() {
+        return err(&at, "enabled 와 disabled 를 함께 쓸 수 없습니다");
+    }
+    let enabled = match (enabled, disabled) {
+        (Some(Value::Bool(b)), None) => b,
+        (Some(_), _) => return err(&at, "enabled 는 true·false 여야 합니다"),
+        (None, Some(Value::Bool(b))) => !b,
+        (None, Some(_)) => return err(&at, "disabled 는 true·false 여야 합니다"),
+        (None, None) => true,
+    };
+    match m.remove("oauth") {
+        None | Some(Value::Bool(false)) => {}
+        Some(_) => {
+            return err(
+                &at,
+                "OAuth 는 지원하지 않습니다 — headers 에 토큰을 적으세요",
+            );
+        }
+    }
+    let mut notes = Vec::new();
+    for key in ["codemode", "pool", "protocol"] {
+        if m.remove(key).is_some() {
+            notes.push(format!("{name}: {key} 는 쓰지 않습니다"));
+        }
+    }
+    let own = match m.remove("timeout") {
+        None => Timeouts::default(),
+        Some(v) => timeouts(&at, v)?,
+    };
+    let timeouts = Timeouts {
+        startup: own.startup.or(common.startup),
+        catalog: own.catalog.or(common.catalog),
+        execution: own.execution.or(common.execution),
     };
     let kind = match m.remove("type").as_ref().and_then(Value::as_str) {
-        Some("local") => ServerKind::Local(local(&at, &mut m)?),
-        Some("remote") => ServerKind::Remote(remote(&at, &mut m)?),
+        Some("local") => ServerKind::Local(local(&at, &mut m, env)?),
+        Some("remote") => ServerKind::Remote(remote(&at, &mut m, env)?),
         _ => return err(&at, "type 은 \"local\" 또는 \"remote\" 여야 합니다"),
     };
     no_more_keys(&at, &m)?;
-    Ok(ServerConfig {
-        name,
-        enabled,
-        kind,
-    })
+    Ok((
+        ServerConfig {
+            name,
+            enabled,
+            kind,
+            timeouts,
+        },
+        notes,
+    ))
+}
+
+/// `{startup, catalog, execution}` — 양의 정수(ms)만.
+fn timeouts(at: &str, v: Value) -> Result<Timeouts, ConfigError> {
+    let Value::Object(m) = v else {
+        return err(at, "timeout 은 객체여야 합니다");
+    };
+    let mut out = Timeouts::default();
+    for (k, v) in m {
+        let slot = match k.as_str() {
+            "startup" => &mut out.startup,
+            "catalog" => &mut out.catalog,
+            "execution" => &mut out.execution,
+            _ => return err(at, &format!("timeout 의 모르는 키 {k:?}")),
+        };
+        match v.as_u64().filter(|n| *n > 0) {
+            Some(ms) => *slot = Some(Duration::from_millis(ms)),
+            None => return err(at, &format!("timeout.{k} 는 양의 정수(ms)여야 합니다")),
+        }
+    }
+    Ok(out)
+}
+
+/// 값 안의 `{env:이름}`을 푼다 — 한 번만 훑어 푼 값 안을 다시 풀지 않는다.
+/// 닫히지 않은 `{env:`는 글자 그대로 둔다.
+fn expand(
+    at: &str,
+    value: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, ConfigError> {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    loop {
+        let Some(at_brace) = rest.find('{') else {
+            out.push_str(rest);
+            return Ok(out);
+        };
+        let tail = &rest[at_brace..];
+        if tail.starts_with("{file:") {
+            return err(at, "{file:…} 은 지원하지 않습니다");
+        }
+        let Some(inner) = tail.strip_prefix("{env:") else {
+            out.push_str(&rest[..=at_brace]);
+            rest = &rest[at_brace + 1..];
+            continue;
+        };
+        let Some(close) = inner.find('}') else {
+            out.push_str(rest);
+            return Ok(out);
+        };
+        let name = &inner[..close];
+        let valid = name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid {
+            return err(at, "환경 변수 이름이 올바르지 않습니다");
+        }
+        let upper = name.to_ascii_uppercase();
+        if RESERVED_ENV_PREFIXES.iter().any(|p| upper.starts_with(p)) {
+            return err(at, &format!("환경 변수 {name} 은 넘길 수 없습니다"));
+        }
+        let Some(resolved) = env(name) else {
+            return err(at, &format!("환경 변수 {name} 이 없습니다"));
+        };
+        out.push_str(&rest[..at_brace]);
+        out.push_str(&resolved);
+        rest = &inner[close + 1..];
+    }
 }
 
 fn no_more_keys(at: &str, m: &Map<String, Value>) -> Result<(), ConfigError> {
@@ -297,6 +533,7 @@ fn string_map(
     at: &str,
     key: &str,
     m: &mut Map<String, Value>,
+    env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<(String, String)>, ConfigError> {
     let entries = match m.remove(key) {
         None => return Ok(Vec::new()),
@@ -306,13 +543,17 @@ fn string_map(
     entries
         .into_iter()
         .map(|(k, v)| match v {
-            Value::String(s) => Ok((k, s)),
+            Value::String(s) => Ok((k, expand(at, &s, env)?)),
             _ => err(at, &format!("{key} 의 {k:?} 는 문자열이어야 합니다")),
         })
         .collect()
 }
 
-fn local(at: &str, m: &mut Map<String, Value>) -> Result<LocalServer, ConfigError> {
+fn local(
+    at: &str,
+    m: &mut Map<String, Value>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<LocalServer, ConfigError> {
     const SHAPE: &str = "command 는 비지 않은 문자열 배열이어야 합니다";
     let Some(Value::Array(items)) = m.remove("command") else {
         return err(at, SHAPE);
@@ -335,7 +576,7 @@ fn local(at: &str, m: &mut Map<String, Value>) -> Result<LocalServer, ConfigErro
         );
     }
     let mut environment = BTreeMap::new();
-    for (k, v) in string_map(at, "environment", m)? {
+    for (k, v) in string_map(at, "environment", m, env)? {
         if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
             return err(at, &format!("environment 의 {k:?} 를 쓸 수 없습니다"));
         }
@@ -353,11 +594,17 @@ fn local(at: &str, m: &mut Map<String, Value>) -> Result<LocalServer, ConfigErro
         Some(Value::Bool(b)) => b,
         Some(_) => return err(at, "sandbox 는 true·false 여야 합니다"),
     };
+    let cwd = match m.remove("cwd") {
+        None => None,
+        Some(Value::String(s)) if Path::new(&s).is_absolute() && !s.contains('\0') => Some(s),
+        Some(_) => return err(at, "cwd 는 절대 경로의 문자열이어야 합니다"),
+    };
     Ok(LocalServer {
         command,
         environment,
         sandbox,
         allow_paths: allow_paths(at, m)?,
+        cwd,
     })
 }
 
@@ -386,7 +633,11 @@ pub(crate) fn is_loopback(url: &Url) -> bool {
     }
 }
 
-fn remote(at: &str, m: &mut Map<String, Value>) -> Result<RemoteServer, ConfigError> {
+fn remote(
+    at: &str,
+    m: &mut Map<String, Value>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<RemoteServer, ConfigError> {
     let Some(Value::String(raw)) = m.remove("url") else {
         return err(at, "url 은 문자열이어야 합니다");
     };
@@ -410,7 +661,7 @@ fn remote(at: &str, m: &mut Map<String, Value>) -> Result<RemoteServer, ConfigEr
         return err(at, "url 에 # 부분을 넣지 않습니다");
     }
     let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
-    for (k, v) in string_map(at, "headers", m)? {
+    for (k, v) in string_map(at, "headers", m, env)? {
         let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
             return err(at, &format!("headers 의 {k:?} 는 헤더 이름이 아닙니다"));
         };
@@ -471,6 +722,9 @@ mod tests {
     fn a_local_server_is_confined_unless_it_says_otherwise() {
         let of = |more: &str| -> Result<LocalServer, ConfigError> {
             let c = one(&format!(r#"{{"type":"local","command":["x"]{more}}}"#))?;
+            if let Some(b) = c.broken().first() {
+                return Err(ConfigError(b.why.clone()));
+            }
             let ServerKind::Local(l) = c.servers()[0].kind().clone() else {
                 panic!("local")
             };
@@ -492,7 +746,7 @@ mod tests {
             assert!(of(bad).is_err(), "{bad}");
         }
         let remote = r#"{"type":"remote","url":"https://example.com/","sandbox":false}"#;
-        assert!(one(remote).is_err());
+        assert_eq!(one(remote).unwrap().broken()[0].name, "s");
     }
 
     #[test]
@@ -573,7 +827,8 @@ mod tests {
             r#"{"type":"stdio","command":["a"]}"#,
             r#"{"command":["a"]}"#,
         ] {
-            assert!(one(bad).is_err(), "{bad}");
+            let c = one(bad).unwrap();
+            assert!(c.servers().is_empty() && c.broken()[0].name == "s", "{bad}");
         }
     }
 
@@ -585,10 +840,8 @@ mod tests {
             "http://127.0.0.1:1",
             "http://[::1]:1/",
         ] {
-            assert!(
-                one(&format!(r#"{{"type":"remote","url":"{ok}"}}"#)).is_ok(),
-                "{ok}"
-            );
+            let c = one(&format!(r#"{{"type":"remote","url":"{ok}"}}"#)).unwrap();
+            assert_eq!(c.servers().len(), 1, "{ok}");
         }
         for bad in [
             "http://example.com/mcp",
@@ -602,10 +855,8 @@ mod tests {
             "https://example.com/#x",
             "nonsense",
         ] {
-            assert!(
-                one(&format!(r#"{{"type":"remote","url":"{bad}"}}"#)).is_err(),
-                "{bad}"
-            );
+            let c = one(&format!(r#"{{"type":"remote","url":"{bad}"}}"#)).unwrap();
+            assert!(c.servers().is_empty() && c.broken().len() == 1, "{bad}");
         }
     }
 
@@ -620,11 +871,209 @@ mod tests {
             r#"{"X-A":"SECRET","x-a":"SECRET"}"#,
             r#"{"X-A":["SECRET"]}"#,
         ] {
-            let e = one(&format!(
+            let c = one(&format!(
                 r#"{{"type":"remote","url":"https://example.com","headers":{h}}}"#
             ))
-            .unwrap_err();
-            assert!(!format!("{e} {e:?}").contains("SECRET"), "{e}");
+            .unwrap();
+            let why = &c.broken()[0].why;
+            assert!(!why.contains("SECRET"), "{why}");
         }
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    #[test]
+    fn the_opencode_shape_is_read() {
+        let c = McpConfig::parse_with(
+            r#"{"mcp": {"timeout": {"startup": 30000},
+           "servers": {
+             "docs":  {"type": "remote", "url": "https://mcp.example.com/",
+                       "headers": {"Authorization": "Bearer {env:DOCS_TOKEN}"}, "oauth": false},
+             "files": {"type": "local", "command": ["my-mcp-server", "--stdio"],
+                       "environment": {"MY_TOKEN": "{env:MY_TOKEN}"}, "disabled": false,
+                       "timeout": {"execution": 300000}, "codemode": true},
+             "old":   {"type": "local", "command": ["x"], "enabled": true, "disabled": true}}}}"#,
+            &env_of(&[("DOCS_TOKEN", "docsecret"), ("MY_TOKEN", "mysecret")]),
+        )
+        .unwrap();
+        let names: Vec<&str> = c.servers().iter().map(ServerConfig::name).collect();
+        assert_eq!(names, ["docs", "files"]);
+        assert_eq!(
+            c.broken(),
+            [Broken {
+                name: "old".into(),
+                why: "enabled 와 disabled 를 함께 쓸 수 없습니다".into(),
+            }]
+        );
+        assert_eq!(c.notes(), ["files: codemode 는 쓰지 않습니다"]);
+        assert_eq!(
+            c.servers()[0].timeouts().startup,
+            Some(Duration::from_millis(30000))
+        );
+        assert_eq!(
+            c.servers()[1].timeouts().execution,
+            Some(Duration::from_millis(300000))
+        );
+        assert_eq!(
+            c.servers()[1].timeouts().startup,
+            Some(Duration::from_millis(30000))
+        );
+        assert!(c.servers()[1].enabled());
+        let d = format!("{c:?}");
+        assert!(!d.contains("secret"), "{d}");
+    }
+
+    #[test]
+    fn each_new_key_is_handled() {
+        let with = |server: &str, env: &[(&str, &str)]| {
+            McpConfig::parse_with(
+                &format!(r#"{{"mcp":{{"servers":{{"s":{server}}}}}}}"#),
+                &env_of(env),
+            )
+            .unwrap()
+        };
+        // disabled
+        let c = with(r#"{"type":"local","command":["x"],"disabled":true}"#, &[]);
+        assert!(!c.servers()[0].enabled());
+        let c = with(r#"{"type":"local","command":["x"],"disabled":"no"}"#, &[]);
+        assert_eq!(c.broken()[0].name, "s");
+        // {env:} 여럿, 닫히지 않은 것, 없는 변수, 우리 이름, {file:}
+        let c = with(
+            r#"{"type":"local","command":["x"],"environment":{"A_TOKEN":"{env:A}-{env:B}","PLAIN":"{env:OPEN"}}"#,
+            &[("A", "asecret"), ("B", "bsecret")],
+        );
+        assert_eq!(c.servers()[0].redact("asecret-bsecret"), "[REDACTED]");
+        let c = with(
+            r#"{"type":"local","command":["x"],"environment":{"A":"{env:NOPE}"}}"#,
+            &[],
+        );
+        assert_eq!(c.broken()[0].why, "환경 변수 NOPE 이 없습니다");
+        let c = with(
+            r#"{"type":"local","command":["x"],"environment":{"A":"{env:omk_api_key}"}}"#,
+            &[("omk_api_key", "secret")],
+        );
+        assert_eq!(
+            c.broken()[0].why,
+            "환경 변수 omk_api_key 은 넘길 수 없습니다"
+        );
+        assert!(!c.broken()[0].why.contains("secret"));
+        let c = with(
+            r#"{"type":"local","command":["x"],"environment":{"A":"{file:/tmp/x}"}}"#,
+            &[],
+        );
+        assert_eq!(c.broken()[0].why, "{file:…} 은 지원하지 않습니다");
+        // cwd
+        let abs = if cfg!(windows) { "C:/work" } else { "/work" };
+        let c = with(
+            &format!(r#"{{"type":"local","command":["x"],"cwd":"{abs}"}}"#),
+            &[],
+        );
+        let ServerKind::Local(l) = c.servers()[0].kind() else {
+            panic!("local")
+        };
+        assert_eq!(l.cwd(), Some(abs));
+        for bad in [
+            r#"{"type":"local","command":["x"],"cwd":"work"}"#,
+            r#"{"type":"local","command":["x"],"cwd":7}"#,
+            r#"{"type":"remote","url":"https://example.com","cwd":"/work"}"#,
+        ] {
+            assert_eq!(with(bad, &[]).broken()[0].name, "s", "{bad}");
+        }
+        // timeout
+        for bad in [
+            r#"{"type":"local","command":["x"],"timeout":{"startup":0}}"#,
+            r#"{"type":"local","command":["x"],"timeout":{"startup":-1}}"#,
+            r#"{"type":"local","command":["x"],"timeout":{"startup":"1"}}"#,
+            r#"{"type":"local","command":["x"],"timeout":{"other":1}}"#,
+            r#"{"type":"local","command":["x"],"timeout":5}"#,
+        ] {
+            assert_eq!(with(bad, &[]).broken()[0].name, "s", "{bad}");
+        }
+        // oauth
+        for bad in [
+            r#"{"type":"remote","url":"https://example.com","oauth":true}"#,
+            r#"{"type":"remote","url":"https://example.com","oauth":{}}"#,
+        ] {
+            assert_eq!(
+                with(bad, &[]).broken()[0].why,
+                "OAuth 는 지원하지 않습니다 — headers 에 토큰을 적으세요",
+                "{bad}"
+            );
+        }
+        // 쓰지 않는 키는 notes 로
+        let c = with(
+            r#"{"type":"local","command":["x"],"pool":{},"protocol":"x"}"#,
+            &[],
+        );
+        assert_eq!(c.servers().len(), 1);
+        assert_eq!(
+            c.notes(),
+            ["s: pool 는 쓰지 않습니다", "s: protocol 는 쓰지 않습니다"]
+        );
+    }
+
+    #[test]
+    fn resolved_values_follow_the_same_redaction_rules() {
+        let c = McpConfig::parse_with(
+            r#"{"mcp":{"servers":{"s":{"type":"local","command":["x"],
+              "environment":{"MY_TOKEN":"{env:MY_TOKEN}","HOME_DIR":"{env:HOME}"}}}}}"#,
+            &env_of(&[("MY_TOKEN", "mysecret"), ("HOME", "/home/work")]),
+        )
+        .unwrap();
+        assert_eq!(
+            c.servers()[0].redact("mysecret /home/work"),
+            "[REDACTED] /home/work"
+        );
+    }
+
+    #[test]
+    fn one_broken_server_keeps_the_others() {
+        let c = McpConfig::parse(
+            r#"{"mcp":{"servers":{
+              "good":{"type":"local","command":["x"]},
+              "bad":{"type":"local","command":["x"],"nope":1}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.servers().len(), 1);
+        assert_eq!(c.servers()[0].name(), "good");
+        assert_eq!(c.broken()[0].name, "bad");
+        assert!(c.broken()[0].why.contains("nope"), "{}", c.broken()[0].why);
+        // 공통 timeout 이 틀리면 전체 오류다.
+        assert!(McpConfig::parse(r#"{"mcp":{"timeout":{"startup":0},"servers":{}}}"#).is_err());
+        assert!(McpConfig::parse(r#"{"mcp":{"timeout":{},"other":{}}}"#).is_err());
+    }
+
+    /// 틀린 서버의 비밀도 가린다 — 셸 명령이 설정 파일을 읽을 수 있다. 자리 이름이 틀린 것, 푼 값, 주소에 적은 비밀번호도.
+    #[test]
+    fn a_broken_server_does_not_spill_its_secrets() {
+        let c = McpConfig::parse_with(
+            r#"{"mcp":{"servers":{
+              "a":{"type":"local","command":["x","--api-key","arg-s3cret"],
+                   "env":{"A":"env-s3cret","DIR":"/work/dir","MY_KEY":"{env:MY_KEY}"}},
+              "b":{"type":"remote","url":"https://user:url-s3cret@example.com/mcp?k=query-s3cret"},
+              "c":{"type":"remote","url":"https://example.com","nope":1,
+                   "headers":{"Authorization":"Bearer head-s3cret"}},
+              "good":{"type":"local","command":["x"],"environment":{"T_KEY":"good-s3cret"}}}}}"#,
+            &env_of(&[("MY_KEY", "resolved-s3cret")]),
+        )
+        .unwrap();
+        assert_eq!(c.broken().len(), 3);
+        let text =
+            "arg-s3cret env-s3cret resolved-s3cret url-s3cret query-s3cret head-s3cret good-s3cret";
+        assert_eq!(c.redact(text), ["[REDACTED]"; 7].join(" "));
+        let kept = "/work/dir local remote https://example.com/mcp";
+        assert_eq!(c.redact(kept), kept);
+        assert!(!format!("{c:?}").contains("s3cret"), "{c:?}");
     }
 }

@@ -110,10 +110,6 @@ fn mistakes_name_the_place_and_never_the_value() {
             r#"{"permissions":{"mcp":{"x":"allow"}}}"#,
             "permissions.mcp.x",
         ),
-        (
-            r#"{"mcp":{"servers":{"s":{"type":"local","command":["a"],"env":{"A":"SECRET"}}}}}"#,
-            "\"env\"",
-        ),
         (r#"{"agents":{"Bad Name":{}}}"#, "agents.Bad Name"),
         (r#"{"agents":{"x":{"description":"d"}}}"#, "agents.x:"),
         (
@@ -207,4 +203,19 @@ fn the_users_guide_is_read_but_not_through_a_link() {
         std::os::unix::fs::symlink(w.join("x"), base.join("AGENTS.md")).unwrap();
         assert!(user_guide(&base, folder).is_err());
     }
+}
+
+#[test]
+fn a_broken_mcp_server_is_not_a_whole_error() {
+    let s =
+        parse(r#"{"mcp":{"servers":{"s":{"type":"local","command":["a"],"env":{"A":"SECRET"}}}}}"#)
+            .unwrap();
+    assert!(s.mcp.servers().is_empty());
+    assert_eq!(s.mcp.broken()[0].name, "s");
+    assert!(
+        s.mcp.broken()[0].why.contains("\"env\""),
+        "{}",
+        s.mcp.broken()[0].why
+    );
+    assert!(!s.mcp.broken()[0].why.contains("SECRET"));
 }
