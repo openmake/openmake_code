@@ -12,7 +12,7 @@ use crate::bridge::CliBridge;
 use crate::config::Config;
 use crate::context::{self, Context, Stop, fail};
 use crate::register::Outcome;
-use crate::text::{head16, percent, short_id};
+use crate::text::{head16, percent};
 use crate::tty::{self, Tty};
 use crate::{api, out, pending};
 
@@ -81,8 +81,7 @@ pub(crate) async fn goal(
                 " (입력한 목표는 무시)"
             };
             out::say(&format!(
-                "\x1b[2m--resume: {which} 작업 {} 을 {how}{ignored}\x1b[0m",
-                short_id(&id)
+                "\x1b[2m--resume: {which} 작업 {id} 을 {how}{ignored}\x1b[0m"
             ));
             return resume(ctx, tty, &id, dir, yes).await;
         }

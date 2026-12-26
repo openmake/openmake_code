@@ -452,7 +452,7 @@ fn tasks_lists_this_folder() {
     s.on(&list_line(&pc), 200, tasks);
     let (work, device) = (pc.work_str(), &pc.device()[..8]);
     let first = format!(
-        "  01234567…  failed     42%  -  omk-task/01234567 · 폴더 sub \x1b[32m[resume 가능]\x1b[0m\n             줄 바꿈 {}\n  t2         running     7%  -  omk-task/t2 \x1b[36m[진행 중]\x1b[0m\n",
+        "  0123456789abcdef failed     42%  -  omk-task/01234567 · 폴더 sub \x1b[32m[resume 가능]\x1b[0m\n             줄 바꿈 {}\n  t2         running     7%  -  omk-task/t2 \x1b[36m[진행 중]\x1b[0m\n",
         "가".repeat(55)
     );
     let last = "  t4         cancelled   0%  -  omk-task/t4\n             합성 목표\n";
@@ -468,6 +468,27 @@ fn tasks_lists_this_folder() {
             "이 폴더({work}, 디바이스 {device}…)의 로컬 작업 4건:\n{first}  t3         completed 100%  -  omk-task/t3\n             합성 목표\n{last}"
         ))
     );
+}
+
+/// 목록에서 옮겨 적은 ID 로 그 작업을 찾는다 — 서버는 전체 ID 로만 찾는다. `show` 의 머리와 `--resume` 의 안내도 같은 ID 다.
+#[test]
+fn a_listed_id_opens_the_task() {
+    const ID: &str = "3f2b8c1e-7a4d-4e09-9b56-0c1d2e3f4a5b";
+    let (s, pc) = pc();
+    let one = || task(ID, "failed", json!({"resumable": true}));
+    s.on(&list_line(&pc), 200, json!({"total": 1, "tasks": [one()]}));
+    s.on(&format!("GET /api/agent-tasks/{ID}"), 200, detail(one()));
+    let none = json!({"total": 0, "steps": []});
+    s.on(&format!("GET /api/agent-tasks/{ID}/steps"), 200, none);
+    let listed = pc.run(&["tasks"]).out;
+    let id = listed.lines().nth(1).unwrap().split_whitespace().next();
+    assert_eq!(id, Some(ID), "{listed}");
+    let shown = pc.run(&["show", id.unwrap()]);
+    assert_eq!(shown.code, Some(0), "{}", shown.err);
+    assert!(shown.out.contains(ID), "{}", shown.out);
+    let resumed = pc.run(&["--resume"]).out;
+    let hint = format!("--resume: 재개 가능한 작업 {ID} 을 이어합니다");
+    assert!(resumed.contains(&hint), "{resumed}");
 }
 
 #[test]
@@ -593,7 +614,7 @@ fn show_summary_steps_and_diff() {
         ]}),
     );
     let head = format!(
-        "\x1b[1m01234567…\x1b[0m  \x1b[32mcompleted\x1b[0m 100%  -\n목표: {}… (201자)\n폴더: sub\n브랜치: omk-task/01234567\n\x1b[2m스텝 8개 · 도구 호출 1회 · 재시도 1회 · diff 2건\x1b[0m\n\n\x1b[1m결과\x1b[0m\n끝\n둘째 줄\n\n\x1b[2m(이전 시도 사유: 옛 사유)\x1b[0m\n",
+        "\x1b[1m0123456789abcdef\x1b[0m  \x1b[32mcompleted\x1b[0m 100%  -\n목표: {}… (201자)\n폴더: sub\n브랜치: omk-task/01234567\n\x1b[2m스텝 8개 · 도구 호출 1회 · 재시도 1회 · diff 2건\x1b[0m\n\n\x1b[1m결과\x1b[0m\n끝\n둘째 줄\n\n\x1b[2m(이전 시도 사유: 옛 사유)\x1b[0m\n",
         "나".repeat(200)
     );
     let steps = format!(
