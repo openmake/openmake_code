@@ -34,6 +34,14 @@ impl Source {
         }
     }
 
+    /// 거절한 답을 바꾸는 법.
+    fn ask_again(&self) -> &'static str {
+        match self {
+            Source::Project => "openmake-code agent trust forget <폴더> 를 치고 다시 여세요",
+            Source::Bundle(_) => "openmake-code agent bundle add <폴더> 로 다시 더하세요",
+        }
+    }
+
     /// 서버 이름에 없는 `.` 과 `_` 로 갈라, 사용자 서버나 다른 폴더의 전용 폴더와 겹치지 않는다.
     fn place(&self, folder: &str) -> Place {
         match self {
@@ -230,9 +238,10 @@ pub(crate) async fn allowed(
                     "받은 로컬 서버는 가둬서만 띄우는데 이 PC 에서는 가두지 못합니다",
                 )),
                 Use::Ask | Use::NoTerminal if source.refused(&known, folder, s) => {
-                    notices.push(not_used(
-                        "쓰지 않기로 했습니다(바꾸려면 ~/.openmake/trust.json 의 refused 에서 지우세요)",
-                    ));
+                    notices.push(not_used(&format!(
+                        "쓰지 않기로 했습니다(바꾸려면 {})",
+                        source.ask_again()
+                    )));
                 }
                 Use::NoTerminal => {
                     notices.push(not_used("대화형에서 허락할 수 있습니다"));

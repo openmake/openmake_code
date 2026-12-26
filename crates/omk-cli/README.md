@@ -416,8 +416,10 @@ $ARGUMENTS 를 검토하고 위험한 곳부터 적어 줘.
 - 홈이나 `~/.openmake` 가 작업 폴더 안에 있거나(이때는 `trust.json` 도 읽거나 쓰지 않는다) 자동 승인(`OMK_BRIDGE_AUTO_APPROVE=1`)이면, 가둘 수 있는 PC 여도 받은 글과 받은 MCP 서버를 쓰지 않는다. 앞의 것은 모델이 허락을 고칠 수 있어서고, 뒤의 것은 받은 글이 시킨 명령이 묻지 않고 돌기 때문이다.
 - **허락 보고 거두기**: 묻지 않고 바로 거둔다. 다음에 열 때 다시 묻고, 이미 열린 대화는 끝날 때까지 허락한 대로 쓴다.
   - `openmake-code agent trust` — 허락하고 거절한 것을 본다.
-  - `openmake-code agent trust forget <폴더>` — 그 폴더의 글과 MCP 서버의 답을 모두 지운다. 없어진 폴더는 `agent trust` 에 보이는 경로를 준다.
+  - `openmake-code agent trust forget <폴더>` — 그 폴더의 글과 MCP 서버의 답을 모두 지운다. 대소문자만 다르게 적은 것처럼 같은 폴더의 기록이 여럿이면 함께 지운다. 빈칸이 든 폴더는 따옴표로 묶는다. 없어진 폴더는 `agent trust` 에 보이는 경로를 준다.
   - `openmake-code agent bundle remove <이름>` — 꾸러미의 허락과 복사본, 그 MCP 서버가 쓰던 폴더(`~/.openmake/mcp/_b.<이름>.…`)를 지운다.
+  - 거두거나 글이 바뀌기 전에 나눈 대화를 `--continue`·`--resume` 으로 이으면, 그 대화에 남은 옛 글은 모델에 다시 간다. 새로 시작하거나 `agent sessions --delete` 로 지운다.
+  - `trust` 나 `bundle` 로 시작하는 질문은 통째로 따옴표로 묶는다. 묶지 않으면 모델에 보내지 않고 사용법을 보인다.
 
 #### 계획 모드와 하위 에이전트
 
