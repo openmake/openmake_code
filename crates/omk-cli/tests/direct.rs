@@ -1343,15 +1343,21 @@ fn a_custom_command_changes_the_scope_for_one_question() {
 fn an_mcp_setting_does_not_spoil_what_is_read_and_written() {
     const TEXT: &str = "services:\n  db:\n    image: postgres:16-alpine\n    user: admin:postgres\n// switch (x) { default: token= session= }\nMAX_TOKENS=200000\n<input type=\"password\" name=\"password\">\n";
     let pc = Pc::new();
+    let mut servers = json!({
+        "pg": {"type": "local", "command": ["x"], "disabled": true, "environment": {
+            "A": "postgres://postgres:{env:HOME}@h/app", "B": "redis://default:{env:HOME}@h", "C": "mongodb://admin:{env:HOME}@h"}},
+        "dev": {"type": "local", "disabled": true, "command": ["npx", "-y", "pg", "postgresql://postgres:password@localhost:5432/mydb"]},
+        "web": {"type": "remote", "url": "https://example.com/mcp", "disabled": true, "headers": {
+            "Authorization": "Token token={env:HOME}", "Cookie": "session={env:HOME}"}},
+    });
+    // 틀린 서버가 있으면 macOS 에서만 시작한다.
+    if cfg!(target_os = "macos") {
+        servers["wrong"] = json!({"type": "local", "command": "npx", "args": ["-y", "--dsn=postgres://user:password@localhost"],
+            "env": {"MAX_TOKENS": "200000", "PASSWORD": "password"}});
+    }
     write_private(
         &pc.home.join(".openmake/agent.json"),
-        r#"{"mcp":{"servers":{
-          "pg":{"type":"local","command":["x"],"disabled":true,"environment":{
-            "A":"postgres://postgres:{env:HOME}@h/app","B":"redis://default:{env:HOME}@h","C":"mongodb://admin:{env:HOME}@h"}},
-          "dev":{"type":"local","disabled":true,"command":["npx","-y","pg","postgresql://postgres:password@localhost:5432/mydb"]},
-          "wrong":{"type":"local","command":"npx","args":["-y","--dsn=postgres://user:password@localhost"],"env":{"MAX_TOKENS":"200000","PASSWORD":"password"}},
-          "web":{"type":"remote","url":"https://example.com/mcp","disabled":true,"headers":{
-            "Authorization":"Token token={env:HOME}","Cookie":"session={env:HOME}"}}}}}"#,
+        &json!({"mcp": {"servers": servers}}).to_string(),
     );
     let file = Path::new(&pc.work_str()).join("a.yml");
     std::fs::write(&file, TEXT).unwrap();
