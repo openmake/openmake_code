@@ -446,3 +446,79 @@ fn damage_is_told_and_the_rest_is_kept() {
         assert!(e.contains(why), "{e}");
     }
 }
+
+#[test]
+fn the_link_line_is_written_before_the_next_question() {
+    let t = folder();
+    block(async {
+        let (url, _) = serve(vec![says("하나"), says("둘"), says("셋")]).await;
+        let tools = tools(&t).await;
+        let (mut talk, lines) = saved();
+        talk.set_link("openmake", "https://example.test");
+        // 질문이 없으면 파일에 적지 않는다.
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        ask(&url, &tools, 32_000, &mut talk, "첫 질문")
+            .await
+            .0
+            .unwrap();
+        talk.set_link("openmake", "https://example.test");
+        ask(&url, &tools, 32_000, &mut talk, "둘째 질문")
+            .await
+            .0
+            .unwrap();
+        talk.set_link("local", "http://127.0.0.1:11434/v1");
+        ask(&url, &tools, 32_000, &mut talk, "셋째 질문")
+            .await
+            .0
+            .unwrap();
+        let text = file(&lines);
+        let links: Vec<&str> = text.lines().filter(|l| l.contains("\"link\"")).collect();
+        assert_eq!(links.len(), 2, "{text}");
+        // link 줄은 그 질문 줄 바로 앞이다.
+        let all: Vec<&str> = text.lines().collect();
+        let at = all.iter().position(|l| l.contains("셋째 질문")).unwrap();
+        assert!(all[at - 1].contains("\"local\""), "{text}");
+        let loaded = load(text.as_bytes()).unwrap();
+        assert_eq!(
+            loaded.conversation.last_link(),
+            Some(("local", "http://127.0.0.1:11434/v1"))
+        );
+        assert_eq!(loaded.conversation.questions(), 3);
+    });
+}
+
+#[test]
+fn an_old_session_without_a_link_line_loads_the_same() {
+    let h = header().line();
+    let user = json!({"type": "user", "n": 0, "text": "가"}).to_string();
+    let plain = load(format!("{h}\n{user}\n").as_bytes()).unwrap();
+    assert_eq!(plain.conversation.last_link(), None);
+    // 모르는 종류로 건너뛰는 옛 판 흉내 — 대화는 같다.
+    let with_link = load(
+        format!(
+            "{h}\n{}\n{user}\n",
+            json!({"type": "link", "provider": "local", "dest": "http://127.0.0.1:1/v1"})
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        with_link.conversation.messages(),
+        plain.conversation.messages()
+    );
+    // 글이 아닌 provider·dest 는 깨진 줄이다.
+    let broken = load(
+        format!(
+            "{h}\n{}\n{user}\n",
+            json!({"type": "link", "provider": 7, "dest": "x"})
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(broken.conversation.last_link(), None);
+    assert!(
+        broken.notices.join("\n").contains("깨진 줄"),
+        "{:?}",
+        broken.notices
+    );
+}

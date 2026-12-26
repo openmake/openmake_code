@@ -27,7 +27,7 @@ use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
 use crate::config::{self, Config};
 use crate::context::{self, Context, Stop, fail};
-use crate::front::Front;
+use crate::front::{self, Front};
 use crate::guidance::Advisor;
 use crate::link::{self, Link};
 use crate::providers;
@@ -176,12 +176,44 @@ pub(crate) struct Desk<'a> {
     settings: Settings,
     pub(crate) mcp: Arc<McpServers>,
     pub(crate) store: Store,
+    /// 이을 세션이 마지막으로 붙은 곳 — 지금과 다르면 옮겨도 되는지 이미 물었다.
+    last_link: Option<(String, String)>,
     /// 설정이 켰을 때만.
     evidence: Option<Evidence>,
     /// 증거를 올리도록 설정했을 때만.
     upload: Option<Arc<Uploader>>,
     /// 서버의 지침을 받도록 설정했을 때만.
     advisor: Option<Arc<Advisor>>,
+}
+
+/// 세션이 마지막으로 붙은 곳(`last`)과 지금(`now`)이 다르면 알리고 묻는다 — 지금까지의 대화가 그리로 나간다.
+async fn agree_to_move(
+    tty: &Arc<Tty>,
+    chosen: bool,
+    last: Option<(String, String)>,
+    now: &(String, String),
+) -> Result<(), Stop> {
+    let Some((_, old)) = last.filter(|l| l != now) else {
+        return Ok(());
+    };
+    let notice = format!(
+        "이 세션은 {} 로 나눈 대화입니다. 이어 가면 지금까지의 대화(읽은 파일 내용 포함)가 {} 로 나갑니다.",
+        visible::line(&old),
+        visible::line(&now.1)
+    );
+    if tty::interactive() {
+        return match front::early(tty, &notice, "계속").await {
+            true => Ok(()),
+            false => Err("그만두었습니다".to_owned().into()),
+        };
+    }
+    out::err(&notice);
+    if chosen {
+        return Ok(());
+    }
+    Err("다른 곳으로 이으려면 --provider 를 주세요"
+        .to_owned()
+        .into())
 }
 
 /// 이어지는 대화 하나 — "모두 허용"은 `tools` 에 있어 세션과 함께 끝나고, 재개한 세션도 물려받지 않는다.
@@ -253,6 +285,20 @@ impl<'a> Desk<'a> {
                 Link::Direct(p) => p.model.as_deref(),
                 Link::OpenMake(_) => None,
             });
+        // 다른 서버로 이을 세션이면 그 서버에 아무것도 보내기 전에 묻는다.
+        let store = Store::new(&ctx.dir, &folder)?;
+        let last_link = match &args.start {
+            Start::New => None,
+            Start::Id(id) => store.last_link(id),
+            Start::Last => store.last()?.and_then(|id| store.last_link(&id)),
+        };
+        agree_to_move(
+            tty,
+            args.provider.is_some(),
+            last_link.clone(),
+            &link.dest(),
+        )
+        .await?;
         let models = match client.models().await {
             Ok(models) => models,
             // 붙지도 못했으면 대화도 같은 까닭으로 오래 기다린다.
@@ -297,7 +343,8 @@ impl<'a> Desk<'a> {
             }
         };
         Ok(Desk {
-            store: Store::new(&ctx.dir, &folder)?,
+            store,
+            last_link,
             link,
             told_remote: AtomicBool::new(false),
             ctx,
@@ -644,7 +691,7 @@ impl<'a> Desk<'a> {
                     .ok_or_else(|| "이 폴더에 이어 할 세션이 없습니다".to_owned())?,
             ),
         };
-        let (id, talk) = match id {
+        let (id, mut talk) = match id {
             Some(id) => {
                 let (loaded, journal) = self
                     .store
@@ -664,6 +711,7 @@ impl<'a> Desk<'a> {
             None if save => self.fresh()?,
             None => (None, Conversation::default()),
         };
+        self.check_link(&mut talk).await?;
         let mut opts = self.options();
         let model = self.args.model.as_deref();
         let model = model.or(self.settings.model.as_deref());
@@ -692,11 +740,24 @@ impl<'a> Desk<'a> {
         })
     }
 
+    /// 이어 여는 세션의 연결을 지금 연결로 바꾼다 — 묻는 일은 [`Desk::new`] 가 서버에 붙기 전에 끝냈다. 그사이에 달라졌으면 다시 묻는다.
+    async fn check_link(&self, talk: &mut Conversation) -> Result<(), Stop> {
+        let last = talk.last_link().map(|(p, d)| (p.to_owned(), d.to_owned()));
+        let now = self.link.dest();
+        if last != self.last_link {
+            agree_to_move(self.tty, self.args.provider.is_some(), last, &now).await?;
+        }
+        talk.set_link(&now.0, &now.1);
+        Ok(())
+    }
+
     /// 저장하는 빈 대화.
     pub(crate) fn fresh(&self) -> Result<(Option<String>, Conversation), String> {
         let (id, journal) = self.store.start()?;
         let mut talk = Conversation::default();
         talk.save_to(journal);
+        let (provider, dest) = self.link.dest();
+        talk.set_link(&provider, &dest);
         Ok((Some(id), talk))
     }
 

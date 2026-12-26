@@ -250,6 +250,17 @@ impl Store {
         Ok(found.into_iter().map(|(_, id)| id).collect())
     }
 
+    /// 세션이 마지막으로 붙은 곳(제공자, 주소) — 열어 이어 쓰지 않고 읽기만 한다. 읽지 못하는 세션은 [`resume`](Self::resume) 이 까닭을 말한다.
+    pub(crate) fn last_link(&self, id: &str) -> Option<(String, String)> {
+        if !valid_id(id) {
+            return None;
+        }
+        let bytes = read(&open(&self.file(id), false).ok()?).ok()?;
+        let loaded = self.check(&bytes).ok()?;
+        let (provider, dest) = loaded.conversation.last_link()?;
+        Some((provider.to_owned(), dest.to_owned()))
+    }
+
     /// 마지막으로 쓴 세션의 id.
     pub(crate) fn last(&self) -> Result<Option<String>, String> {
         Ok(self.ids()?.into_iter().next())

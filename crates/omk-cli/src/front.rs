@@ -77,7 +77,6 @@ impl Front {
 /// 전체 화면이 뜨기 전의 물음(D22) — 어느 화면 방식이든 줄 단위로 묻는다.
 /// `what`은 보일 글(이미 visible::line을 지난 것), 끝에 `  <yes>할까요? [y/N]: `를 붙여 묻는다.
 /// 터미널이 아니면 묻지 않고 false. 입력이 끝났으면(EOF) false. `y`·`Y`·`yes`만 true.
-#[allow(dead_code)] // P09 가 잇고 뗀다
 pub(crate) async fn early(tty: &Tty, what: &str, yes: &str) -> bool {
     if !tty::interactive() {
         return false;
@@ -86,7 +85,6 @@ pub(crate) async fn early(tty: &Tty, what: &str, yes: &str) -> bool {
     early_on(&mut dialog, what, yes).await
 }
 
-#[allow(dead_code)] // P09 가 잇고 뗀다
 async fn early_on(term: &mut impl Terminal, what: &str, yes: &str) -> bool {
     if !term.interactive() {
         return false;

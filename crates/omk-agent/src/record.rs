@@ -69,6 +69,10 @@ pub(crate) fn trim(before: usize) -> String {
     json!({"type": "trim", "before": before}).to_string()
 }
 
+pub(crate) fn link(provider: &str, dest: &str) -> String {
+    json!({"type": "link", "provider": provider, "dest": dest}).to_string()
+}
+
 pub(crate) fn summary(before: usize, text: &str) -> String {
     json!({"type": "summary", "before": before, "text": text}).to_string()
 }
@@ -177,6 +181,11 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
     let done = match kind.as_str() {
         "trim" => c.restore_trim(f.number("before")?),
         "summary" => c.restore_summary(f.number("before")?, f.text("text")?),
+        "link" => {
+            let provider = f.text("provider")?;
+            let dest = f.text("dest")?;
+            c.restore_link(provider, dest)
+        }
         // 부모의 메시지 열에는 결과(`tool`)만 들어간다 — 꼴만 본다.
         "task" => {
             f.number("turn")?;
