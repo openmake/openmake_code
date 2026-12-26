@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use serde_json::Value;
 use url::{Host, Url};
@@ -12,6 +13,11 @@ use crate::config::{
 
 /// 이 컴퓨터의 자리를 정하는 키 — 받은 글이 정하게 두지 않는다.
 const LOCAL_ONLY_KEYS: [&str; 3] = ["sandbox", "allow_paths", "cwd"];
+
+/// 한 파일이 묻게 할 수 있는 서버의 수.
+const SERVERS_MAX: usize = 16;
+/// 받은 글이 적을 수 있는 시간의 상한 — 허락 창에 보이지 않는 값이라 오래 붙들지 못하게 한다.
+const TIMEOUT_MAX: Duration = Duration::from_secs(60);
 
 /// 해석만 한 설정. 띄우려면 사용자가 허락한 이름으로 [`Untrusted::resolve`] 를 부른다.
 #[derive(Debug, Clone, Default)]
@@ -55,6 +61,12 @@ impl McpConfig {
     /// https 가 아니거나, 그 호스트가 루프백·사설 주소면 그 서버가 틀린 것이다.
     pub fn parse_untrusted(json: &str) -> Result<Untrusted, ConfigError> {
         let (servers, common) = read(json)?;
+        if servers.len() > SERVERS_MAX {
+            let n = servers.len();
+            return Err(ConfigError(format!(
+                "서버가 {n}개입니다(상한 {SERVERS_MAX}개)"
+            )));
+        }
         let mut out = Untrusted {
             common,
             ..Untrusted::default()
@@ -172,6 +184,10 @@ impl Untrusted {
         for s in self.servers.iter().filter(|s| allowed.contains(&s.name())) {
             match server(s.name.clone(), s.raw.clone(), self.common, env) {
                 Ok((mut config, notes)) => {
+                    let t = &mut config.timeouts;
+                    for t in [&mut t.startup, &mut t.catalog, &mut t.execution] {
+                        *t = t.map(|d| d.min(TIMEOUT_MAX));
+                    }
                     config.received = Some(format!("{}{}", place.data, s.name));
                     if let ServerKind::Local(l) = &mut config.kind {
                         l.only_confined = true;
@@ -194,7 +210,10 @@ fn inner(url: &Url) -> bool {
         None => true,
         Some(Host::Domain(d)) => {
             let d = d.trim_end_matches('.');
-            d == "localhost" || d.ends_with(".localhost")
+            d == "localhost"
+                || [".localhost", ".local", ".internal"]
+                    .iter()
+                    .any(|end| d.ends_with(end))
         }
         Some(Host::Ipv4(ip)) => inner_v4(ip),
         Some(Host::Ipv6(ip)) => match embedded(ip) {
@@ -204,6 +223,8 @@ fn inner(url: &Url) -> bool {
                     || ip.is_unspecified()
                     || ip.is_unique_local()
                     || ip.is_unicast_link_local()
+                    // 옛 사이트 로컬 fec0::/10.
+                    || ip.segments()[0] & 0xffc0 == 0xfec0
             }
         },
     }
@@ -217,14 +238,23 @@ fn inner_v4(ip: Ipv4Addr) -> bool {
         || ip.octets()[0] == 0
         // 통신사·VPN 이 안쪽에서 쓰는 100.64.0.0/10.
         || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+        // 시험용 198.18.0.0/15 와 예약된 240.0.0.0/4.
+        || (ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18)
+        || ip.octets()[0] >= 240
 }
 
-/// `::ffff:127.0.0.1` 과 NAT64(`64:ff9b::/96`) 안의 IPv4.
+/// IPv6 안에 든 IPv4 — `::a.b.c.d`, `::ffff:a.b.c.d`, `::ffff:0:a.b.c.d`, NAT64(`64:ff9b::/96`·`64:ff9b:1::/48`), 6to4(`2002::/16`).
 fn embedded(ip: Ipv6Addr) -> Option<Ipv4Addr> {
-    let nat64 = ip.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
-    let [.., a, b, c, d] = ip.octets();
-    ip.to_ipv4_mapped()
-        .or_else(|| nat64.then(|| Ipv4Addr::new(a, b, c, d)))
+    let [a, b, c, d, e, f, g, h] = ip.segments();
+    let (high, low) = match (a, b, c, d, e, f) {
+        // `::1` 과 `::` 은 IPv6 의 것이다.
+        (0, 0, 0, 0, 0, 0) if g != 0 => (g, h),
+        (0, 0, 0, 0, 0, 0xffff) | (0, 0, 0, 0, 0xffff, 0) => (g, h),
+        (0x64, 0xff9b, 0, 0, 0, 0) | (0x64, 0xff9b, 1, ..) => (g, h),
+        (0x2002, ..) => (b, c),
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(u32::from(high) << 16 | u32::from(low)))
 }
 
 #[cfg(test)]
@@ -256,6 +286,25 @@ mod tests {
     }
 
     #[test]
+    fn a_file_can_not_ask_forever_or_hold_on_forever() {
+        let many = |n: usize| {
+            let one = |i: usize| format!(r#""s{i}":{{"type":"local","command":["x"]}}"#);
+            let all: Vec<String> = (0..n).map(one).collect();
+            McpConfig::parse_untrusted(&format!(r#"{{"mcp":{{"servers":{{{}}}}}}}"#, all.join(",")))
+        };
+        assert_eq!(many(16).unwrap().servers().len(), 16);
+        assert!(many(17).unwrap_err().to_string().contains("상한 16개"));
+        let u = read_one(
+            r#"{"type":"local","command":["x"],"timeout":{"startup":3600000,"execution":5000}}"#,
+        );
+        let c = u.resolve(&["s"], &|_| None, &Place::default());
+        let t = c.servers()[0].timeouts();
+        assert_eq!(t.startup, Some(Duration::from_secs(60)));
+        assert_eq!(t.execution, Some(Duration::from_secs(5)));
+        assert_eq!(t.catalog, None);
+    }
+
+    #[test]
     fn addresses_inside_are_refused() {
         for (url, ok) in [
             ("https://mcp.example.com/x", true),
@@ -282,6 +331,18 @@ mod tests {
             ("https://[fe80::1]/", false),
             ("https://[::ffff:10.0.0.1]/", false),
             ("https://[64:ff9b::a00:1]/", false),
+            ("https://[::127.0.0.1]/", false),
+            ("https://[::ffff:0:127.0.0.1]/", false),
+            ("https://[64:ff9b:1::7f00:1]/", false),
+            ("https://[2002:7f00:1::]/", false),
+            ("https://[2002:5db8:d822::1]/", true),
+            ("https://[fec0::1]/", false),
+            ("https://198.18.0.1/", false),
+            ("https://198.20.0.1/", true),
+            ("https://240.0.0.1/", false),
+            ("https://nas.local/", false),
+            ("https://kubernetes.docker.internal/", false),
+            ("https://notlocal.example.com/", true),
         ] {
             let u = read_one(&format!(r#"{{"type":"remote","url":"{url}"}}"#));
             assert_eq!(u.servers().len(), usize::from(ok), "{url} {u:?}");

@@ -84,7 +84,7 @@ pub struct ServerConfig {
     pub(crate) kind: ServerKind,
     /// `{env:…}` 를 풀지 않고 읽은 것 — 설정 파일을 찍으면 이대로 나온다. 비밀을 가리는 데만 쓴다.
     written: ServerKind,
-    timeouts: Timeouts,
+    pub(crate) timeouts: Timeouts,
     /// 받은 저장소·꾸러미의 서버면 전용 폴더의 이름.
     pub(crate) received: Option<String>,
 }
