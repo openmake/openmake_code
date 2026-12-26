@@ -43,6 +43,9 @@ impl fmt::Display for McpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             McpError::Disabled => f.write_str("설정에서 꺼 둔 MCP 서버입니다"),
+            McpError::Spawn(io::ErrorKind::NotFound) => f.write_str(
+                "MCP 서버의 프로그램을 찾지 못했습니다 — 설정의 command 와 PATH 를 확인하세요",
+            ),
             McpError::Spawn(k) => write!(f, "MCP 서버를 실행하지 못했습니다: {k}"),
             McpError::Cwd(p) => write!(f, "현재 폴더로 쓸 수 없습니다: {p}"),
             McpError::Sandbox(why) => {
