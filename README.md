@@ -136,7 +136,7 @@ openmake-code help
 
 판은 `openmake-code --version` 으로 본다(0.10.0 부터). **0.9.0 까지는 `--version` 같은 모르는 첫 인자도 "목표"가 되어 작업을 만든다** — 도움말은 `help` 로 본다.
 모든 명령과 옵션, 실험 기능인 로컬 에이전트(`openmake-code agent`)는 [crates/omk-cli/README.md](crates/omk-cli/README.md).
-로컬 에이전트는 OpenMake 서버 없이 이 PC 의 모델 서버(llama.cpp, Ollama)나 OpenAI 호환 제공자에 바로 붙여 쓸 수도 있다 — `openmake-code agent setup`.
+로컬 에이전트는 OpenMake 서버 없이 이 PC 의 모델 서버(llama.cpp, Ollama)나 OpenAI 호환 제공자에 바로 붙여 쓸 수도 있다(0.11.0 부터) — `openmake-code agent setup`.
 
 ### 알아 둘 것
 
