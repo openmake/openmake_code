@@ -27,12 +27,28 @@ use crate::out;
 
 /// 읽는 스레드가 끝내라는 말을 확인하는 간격.
 const POLL: Duration = Duration::from_millis(100);
+/// 끝낼 때 읽는 스레드를 기다리는 시간. 터미널이 사라지면 crossterm 은 읽기 오류를 넘기고 되풀이해 돌아오지 않는다.
+const READER_GRACE: Duration = Duration::from_secs(1);
+/// 켤 때 터미널의 답을 기다리는 시간. crossterm 은 2초만 묻지만 그 사이 터미널이 사라지면 역시 돌아오지 않는다.
+const ANSWER_GRACE: Duration = Duration::from_secs(4);
 
 /// 터미널 모드를 바꿔 두었다.
 static CHANGED: AtomicBool = AtomicBool::new(false);
 static KEYS_CHANGED: AtomicBool = AtomicBool::new(false);
 
 type Hook = Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>;
+
+/// `t` 가 `wait` 안에 끝나면 그 값. 끝나지 않으면 두고 간다 — 프로세스가 끝날 때 함께 끝난다.
+fn join_within<T>(t: JoinHandle<T>, wait: Duration) -> Option<T> {
+    let end = Instant::now() + wait;
+    while !t.is_finished() {
+        if Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t.join().ok()
+}
 
 /// 터미널을 처음대로 — 여러 번 불러도 한 번만 한다. 하나가 실패해도 나머지를 한다.
 fn restore() {
@@ -89,7 +105,9 @@ impl Full {
         CHANGED.store(true, Ordering::SeqCst);
         enable_raw_mode()?;
         // 읽는 스레드를 띄우기 전에 묻는다 — 답을 그 스레드가 가져가면 안 된다.
-        let keys = supports_keyboard_enhancement().unwrap_or(false);
+        let asked = std::thread::spawn(|| supports_keyboard_enhancement().unwrap_or(false));
+        let keys = join_within(asked, ANSWER_GRACE)
+            .ok_or_else(|| std::io::Error::other("터미널이 답하지 않습니다"))?;
         // `Terminal::clear` 는 커서 자리를 터미널에 묻는다 — 답하지 않는 터미널에서는 2초를 기다리고 실패한다.
         let clear = Clear(ClearType::All);
         execute!(stdout(), EnterAlternateScreen, clear, EnableBracketedPaste)?;
@@ -125,7 +143,7 @@ impl Drop for Full {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(r) = self.reader.take() {
-            let _ = r.join();
+            join_within(r, READER_GRACE);
         }
         restore();
         // 패닉하는 중에는 훅을 바꿀 수 없다.
