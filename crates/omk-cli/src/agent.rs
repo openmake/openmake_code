@@ -6,8 +6,8 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use omk_agent::{
@@ -36,6 +36,7 @@ use crate::screen::{Progress, Screen};
 use crate::sessions::{Store, linked, unix_now};
 use crate::setup;
 use crate::tty::{self, Tty};
+use crate::undo_store::{self, UndoStore};
 use crate::upload::{Rest, Uploader};
 use crate::{api, confirm, evidence, out, repl, text, tui, update_notice};
 
@@ -234,6 +235,19 @@ pub(crate) struct Session {
     /// 전체 화면은 턴이 도는 동안에도 파일 이름을 여기서 찾는다.
     pub(crate) tools: Arc<Tools>,
     pub(crate) opts: AgentOptions,
+    pub(crate) undo: Arc<Mutex<UndoStore>>,
+    /// 지금 질문의 번호 — 변경 기록의 닫힘이 읽는다.
+    pub(crate) question: Arc<AtomicUsize>,
+    /// 다음 질문 앞에 붙일 줄.
+    pub(crate) undone_note: Option<String>,
+    /// 셸 명령 안내를 이미 했는가.
+    pub(crate) undo_told: bool,
+}
+
+impl Session {
+    pub(crate) fn store(&self) -> MutexGuard<'_, UndoStore> {
+        self.undo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl<'a> Desk<'a> {
@@ -646,7 +660,11 @@ impl<'a> Desk<'a> {
     }
 
     /// 도구 한 벌 — "모두 허용"의 상태는 여기 있어 새로 만들면 풀린다.
-    pub(crate) async fn tools(&self) -> Result<Arc<Tools>, Stop> {
+    pub(crate) async fn tools(
+        &self,
+        undo: Arc<Mutex<UndoStore>>,
+        question: Arc<AtomicUsize>,
+    ) -> Result<Arc<Tools>, Stop> {
         let host = self.host()?;
         let asker = Asker::default();
         // 일괄 승인은 exec 샌드박스가 켜졌을 때만(코어도 같은 값으로 거른다).
@@ -690,6 +708,11 @@ impl<'a> Desk<'a> {
         };
         let fs_ms = fs_timeout_from_env(std::env::var("OMK_BRIDGE_FS_TIMEOUT_MS").ok().as_deref());
         let tools = Tools::new(core, fs_ms, changes).await?;
+        let tools = tools.log_changes(Box::new(move |r| {
+            undo.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .add(question.load(Ordering::SeqCst), r)
+        }));
         Ok(Arc::new(
             tools.asked_by(asker).with_mcp(Arc::clone(&self.mcp), mcp),
         ))
@@ -758,7 +781,9 @@ impl<'a> Desk<'a> {
         if save || !self.args.plan {
             self.connect().await;
         }
-        let tools = self.tools().await?;
+        undo_store::sweep(self.store.dir());
+        let (undo, question) = self.undo_of(id.as_deref())?;
+        let tools = self.tools(Arc::clone(&undo), Arc::clone(&question)).await?;
         opts.instructions = self.guide(&tools).await;
         let fixed = overhead(&self.client, &tools, &opts);
         if fixed > opts.context_tokens / 2 {
@@ -772,6 +797,10 @@ impl<'a> Desk<'a> {
             talk,
             tools,
             opts,
+            undo,
+            question,
+            undone_note: None,
+            undo_told: false,
         })
     }
 
@@ -784,6 +813,25 @@ impl<'a> Desk<'a> {
         }
         talk.set_link(&now.0, &now.1);
         Ok(())
+    }
+
+    /// 그 세션의 되돌리기 저장소와 질문 번호 — 저장하지 않는 대화면 메모리에만 둔다.
+    pub(crate) fn undo_of(
+        &self,
+        id: Option<&str>,
+    ) -> Result<(Arc<Mutex<UndoStore>>, Arc<AtomicUsize>), String> {
+        let mut store = match id {
+            Some(id) => UndoStore::open(self.store.dir(), id)?,
+            None => UndoStore::in_memory(),
+        };
+        if let Some(notice) = store.take_notice() {
+            out::err(&notice);
+        }
+        let question = store.last_question();
+        Ok((
+            Arc::new(Mutex::new(store)),
+            Arc::new(AtomicUsize::new(question)),
+        ))
     }
 
     /// 저장하는 빈 대화.
@@ -840,12 +888,17 @@ impl<'a> Desk<'a> {
             Some(a) => Some(a.ready(s.opts.access.agent_id(), &s.opts.model).await),
             None => None,
         };
+        s.question.fetch_add(1, Ordering::SeqCst);
+        let sent = match s.undone_note.take() {
+            Some(note) => format!("{note}\n{question}"),
+            None => question.to_owned(),
+        };
         let done = run(
             &self.client,
             &s.tools,
             &s.opts,
             &mut s.talk,
-            question,
+            &sent,
             &mut |e| {
                 if let (Event::Guided(g), Some(a)) = (&e, &self.advisor) {
                     screen.close_line();
@@ -862,6 +915,9 @@ impl<'a> Desk<'a> {
             a.end(&done);
         }
         screen.close_line();
+        if let Some(notice) = s.store().take_notice() {
+            out::err(&notice);
+        }
         let done = done.map_err(|e| self.stop(e, &s.opts.model))?;
         if done.cut_off {
             out::err("모델의 길이 상한에 걸려 답이 잘렸습니다.");

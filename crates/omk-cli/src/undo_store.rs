@@ -1,7 +1,5 @@
 //! 되돌리기 저장소 — 세션마다 `<id>.undo/`에 내용 조각과 목록을 둔다. 조각을 먼저 쓰고 줄을 덧붙인다.
 
-#![allow(dead_code)] // P14b 가 잇고 뗀다
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -210,6 +208,12 @@ impl UndoStore {
         let text = format!("{line}\n");
         // append_to는 상한을 넘으면 말없이 Ok다 — 크기를 직접 본다.
         let len = look(&index)?.map_or(0, |m| m.len());
+        // 쓰다 꺼져 마지막 줄이 줄바꿈 없이 끊겼으면 먼저 줄을 바꾼다.
+        let text = if len > 0 && !ends_with_newline(&index) {
+            format!("\n{text}")
+        } else {
+            text
+        };
         if len + text.len() as u64 > TOTAL_MAX {
             return Err("되돌리기 목록이 너무 큽니다".to_owned());
         }
@@ -369,6 +373,18 @@ impl UndoStore {
     pub(crate) fn take_notice(&mut self) -> Option<String> {
         self.notice.take()
     }
+}
+
+fn ends_with_newline(p: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(p) else {
+        return true;
+    };
+    if f.seek(SeekFrom::End(-1)).is_err() {
+        return true;
+    }
+    let mut byte = [0_u8; 1];
+    f.read_exact(&mut byte).is_ok() && byte[0] == b'\n'
 }
 
 fn valid_sha(s: &str) -> bool {

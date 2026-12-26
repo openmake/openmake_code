@@ -1,9 +1,11 @@
-//! 되돌리기 계획 — 순수 함수. 디스크를 읽고 쓰는 일은 부르는 쪽 몫이다.
-
-#![allow(dead_code)] // P14b·P14c 가 잇고 뗀다
+//! 되돌리기 — 계획은 순수 함수이고, 실행은 도구의 경로 검사를 그대로 지난다.
 
 use std::collections::BTreeMap;
 
+use omk_bridge_conn::sha256_hex;
+use omk_bridge_host::visible;
+
+use crate::agent::Session;
 use crate::undo_store::Entry;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub(crate) const CHANGED_SINCE: &str = "그 뒤에 바뀌어 건드리지 않았
 pub(crate) const UNREADABLE: &str = "읽지 못해 건드리지 않았습니다";
 
 /// 파일별로 (경로, 처음 앞 내용, 마지막 뒤 내용) — 경로의 첫 등장 차례.
+#[allow(dead_code)] // P14c
 pub(crate) fn span(entries: &[Entry]) -> Vec<(String, Option<String>, Option<String>)> {
     let mut out: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     for e in entries {
@@ -73,6 +76,96 @@ pub(crate) fn note(paths: &[String], redo: bool) -> String {
         "[The user {what} the file changes of the previous request: {}]",
         paths.join(", ")
     )
+}
+
+/// 계획을 세우고 실행한다 — 한 일을 줄마다 돌려준다(화면에 찍을 글). 묻지 않는다.
+pub(crate) async fn run(session: &mut Session, redo: bool) -> Vec<String> {
+    let (question, entries) = {
+        let store = session.store();
+        let q = if redo {
+            store.next_redo()
+        } else {
+            store.next_undo()
+        };
+        match q {
+            Some(q) => (q, store.of(q)),
+            None => {
+                return vec![if redo {
+                    "다시 할 것이 없습니다".to_owned()
+                } else {
+                    "되돌릴 것이 없습니다".to_owned()
+                }];
+            }
+        }
+    };
+    let mut now = BTreeMap::new();
+    for (path, _, _) in span(&entries) {
+        if let Ok(content) = session.tools.text(&path).await {
+            now.insert(path, content.map(|c| sha256_hex(c.as_bytes())));
+        }
+    }
+    let mut lines = Vec::new();
+    let mut done_paths = Vec::new();
+    let mut failed = false;
+    for step in plan(&entries, &now, redo) {
+        match step {
+            Step::Skip { path, why } => {
+                failed = true;
+                lines.push(format!(
+                    "건드리지 않았습니다: {} — {why}",
+                    visible::line(&path)
+                ));
+            }
+            Step::Put { path, sha } => {
+                let content = match &sha {
+                    None => Ok(None),
+                    Some(sha) => session.store().blob(sha).map(Some),
+                };
+                let result = match content {
+                    Ok(content) => session.tools.restore(&path, content.as_deref()).await,
+                    Err(why) => Err(why),
+                };
+                match result {
+                    Ok(()) => {
+                        lines.push(format!(
+                            "{}: {}",
+                            if redo {
+                                "다시 했습니다"
+                            } else {
+                                "되돌렸습니다"
+                            },
+                            visible::line(&path)
+                        ));
+                        done_paths.push(path);
+                    }
+                    Err(why) => {
+                        failed = true;
+                        lines.push(format!(
+                            "건드리지 않았습니다: {} — {}",
+                            visible::line(&path),
+                            visible::line(&why)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if !done_paths.is_empty() || !failed {
+        let marked = session.store().mark(question, !redo);
+        if let Err(why) = marked {
+            lines.push(format!("기록하지 못했습니다 — {}", visible::line(&why)));
+        }
+    }
+    if !done_paths.is_empty() {
+        let shown: Vec<String> = done_paths.iter().map(|p| visible::line(p)).collect();
+        // 되돌리기를 거듭했으면 앞의 알림도 남긴다.
+        let line = note(&shown, redo);
+        session.undone_note = Some(match session.undone_note.take() {
+            Some(before) => format!("{before}\n{line}"),
+            None => line,
+        });
+    }
+    lines
 }
 
 #[cfg(test)]

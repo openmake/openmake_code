@@ -3,16 +3,18 @@
 //! Ctrl+C 는 도는 턴만 멈춘다. 입력을 기다리는 중에는 두 번 잇달아 눌러야 끝난다. 입력은 확인 창과 같은 터미널 차례(`tty`)를 쓰므로, 턴이
 //! 도는 동안 친 글은 다음 질문이 되지 않는다.
 
+use std::sync::Arc;
+
 use omk_agent::{Access, Began, Event, compact};
 use omk_bridge_host::visible;
 
 use crate::agent::{Desk, Session, mcp_line, show_sessions};
 use crate::context::Stop;
-use crate::out;
 use crate::run::{SIGINT_EXIT, Signals};
 use crate::screen::{Progress, Screen};
 use crate::sessions::unix_now;
 use crate::tty::Terminal;
+use crate::{out, undo};
 
 const PROMPT: &str = "\n> ";
 const PLAN_PROMPT: &str = "\n계획> ";
@@ -28,11 +30,13 @@ const HELP: &str = "명령:
   /compact      대화의 앞부분을 요약해 컨텍스트를 비운다
   /sessions     이 폴더에 저장된 세션
   /provider     지금 연결과 저장된 제공자
+  /undo         마지막 질문에서 바뀐 파일을 되돌린다(셸 명령이 바꾼 것은 못 한다)
+  /redo         되돌린 것을 다시 한다
   /exit         끝낸다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
 /// 전체 화면의 자동완성에 보이는 명령과 짧은 설명 — `HELP` 와 같은 것이어야 한다(시험이 본다).
-pub(crate) const COMMANDS: [(&str, &str); 10] = [
+pub(crate) const COMMANDS: [(&str, &str); 12] = [
     ("/help", "명령 목록"),
     ("/model", "모델 목록을 보거나 바꾼다"),
     ("/plan", "계획 모드 — 읽기만 한다"),
@@ -42,6 +46,8 @@ pub(crate) const COMMANDS: [(&str, &str); 10] = [
     ("/compact", "앞부분을 요약해 컨텍스트를 비운다"),
     ("/sessions", "이 폴더에 저장된 세션"),
     ("/provider", "지금 연결과 저장된 제공자"),
+    ("/undo", "마지막 질문에서 바뀐 파일을 되돌린다"),
+    ("/redo", "되돌린 것을 다시 한다"),
     ("/exit", "끝낸다"),
 ];
 pub(crate) const STOPPED: &str = "멈췄습니다 — 이어서 말하면 지금까지의 대화에 잇습니다.";
@@ -59,6 +65,8 @@ pub(crate) enum Input<'a> {
     Compact,
     Sessions,
     Provider,
+    Undo,
+    Redo,
     Exit,
     /// 명령처럼 생겼지만 없는 것.
     Unknown(&'a str),
@@ -87,6 +95,8 @@ pub(crate) fn parse(line: &str) -> Input<'_> {
         (Some("compact"), "") => Input::Compact,
         (Some("sessions"), "") => Input::Sessions,
         (Some("provider"), _) => Input::Provider,
+        (Some("undo"), "") => Input::Undo,
+        (Some("redo"), "") => Input::Redo,
         (Some("exit"), "") => Input::Exit,
         _ => Input::Unknown(line),
     }
@@ -146,12 +156,24 @@ pub(crate) async fn handle(
             }
         }
         Input::Clear => {
-            // "모두 허용"은 세션의 것이다 — 도구를 새로 만들어 함께 버린다.
-            let tools = desk.tools().await?;
+            // 새 id와 새 저장소를 먼저 만들고 도구를 만든다 — 변경이 새 세션의 저장소에 간다.
             let (id, talk) = desk.fresh()?;
+            let (kept, question) = desk.undo_of(id.as_deref())?;
+            let tools = desk.tools(Arc::clone(&kept), Arc::clone(&question)).await?;
             s.opts.instructions = desk.guide(&tools).await;
             (s.id, s.talk, s.tools) = (id, talk, tools);
+            (s.undo, s.question) = (kept, question);
+            s.undone_note = None;
             out::err("새 세션을 시작합니다.");
+        }
+        what @ (Input::Undo | Input::Redo) => {
+            if !s.undo_told {
+                s.undo_told = true;
+                out::err("셸 명령이 바꾼 것과 파일의 실행 권한은 되돌리지 못합니다.");
+            }
+            for line in undo::run(s, what == Input::Redo).await {
+                out::say(&line);
+            }
         }
         Input::Compact => {
             let mut show = |e: Event<'_>| screen.show(&e);
@@ -264,6 +286,8 @@ mod tests {
             ("/sessions", Input::Sessions),
             ("/provider", Input::Provider),
             ("/provider local", Input::Provider),
+            ("/undo", Input::Undo),
+            ("/redo", Input::Redo),
             ("/exit", Input::Exit),
             ("/exit 지금", Input::Unknown("/exit 지금")),
             ("/quit", Input::Unknown("/quit")),
