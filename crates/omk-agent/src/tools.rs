@@ -436,6 +436,20 @@ impl Tools {
         Ok(done(text))
     }
 
+    /// 작업 폴더 안에 있는 보통 파일의 실제 경로 — 다른 도구와 같은 경로 검사를 지난다. 사용자가 여는 데 쓴다.
+    pub async fn real_file(&self, path: &str) -> Result<String, String> {
+        let at = path.to_owned();
+        self.on_disk(move |root| {
+            let spot = locate(root, Some(&at))?;
+            let real = std::path::Path::new(root).join(spot.real.unwrap_or(spot.rel));
+            match std::fs::metadata(&real) {
+                Ok(m) if m.is_file() => Ok(real.to_string_lossy().into_owned()),
+                _ => Err(format!("파일이 없습니다: {at}")),
+            }
+        })
+        .await
+    }
+
     /// 폴더 하나의 이름(하위 폴더는 `/` 로 끝난다) — 모델이 아니라 사용자의 입력 자동완성에 쓴다. `list` 와 같은 길로 읽고, 도구가 거절할
     /// 자리(자격증명·`.git`·폴더 밖을 가리키는 링크)는 뺀다. `folder` 가 비면 작업 폴더다.
     pub async fn entries(&self, folder: &str) -> Result<Vec<String>, String> {

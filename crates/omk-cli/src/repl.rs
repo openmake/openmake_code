@@ -14,7 +14,7 @@ use crate::run::{SIGINT_EXIT, Signals};
 use crate::screen::{Progress, Screen, todo_lines};
 use crate::sessions::unix_now;
 use crate::tty::Terminal;
-use crate::{out, text, undo};
+use crate::{open_url, out, text, undo};
 
 const PROMPT: &str = "\n> ";
 const PLAN_PROMPT: &str = "\n계획> ";
@@ -35,11 +35,12 @@ const HELP: &str = "명령:
   /diff [all]   마지막 질문에서(all: 이 세션에서) 바뀐 파일의 차이
   /todo         모델이 적은 할 일
   /servers      모델이 띄운 서버. /servers stop <이름> 은 끝낸다
+  /open [주소|파일]  띄운 서버의 주소나, 이 PC 의 주소·폴더 안 파일을 연다
   /exit         끝낸다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
 /// 전체 화면의 자동완성에 보이는 명령과 짧은 설명 — `HELP` 와 같은 것이어야 한다(시험이 본다).
-pub(crate) const COMMANDS: [(&str, &str); 15] = [
+pub(crate) const COMMANDS: [(&str, &str); 16] = [
     ("/help", "명령 목록"),
     ("/model", "모델 목록을 보거나 바꾼다"),
     ("/plan", "계획 모드 — 읽기만 한다"),
@@ -54,6 +55,7 @@ pub(crate) const COMMANDS: [(&str, &str); 15] = [
     ("/diff", "바뀐 파일의 차이"),
     ("/todo", "모델이 적은 할 일"),
     ("/servers", "띄운 서버. /servers stop <이름> 은 끝낸다"),
+    ("/open", "띄운 서버의 주소를 연다. /open <주소나 파일>"),
     ("/exit", "끝낸다"),
 ];
 pub(crate) const STOPPED: &str = "멈췄습니다 — 이어서 말하면 지금까지의 대화에 잇습니다.";
@@ -77,6 +79,7 @@ pub(crate) enum Input<'a> {
     Todo,
     Servers,
     StopServer(&'a str),
+    Open(&'a str),
     Exit,
     /// 명령처럼 생겼지만 없는 것.
     Unknown(&'a str),
@@ -115,6 +118,7 @@ pub(crate) fn parse(line: &str) -> Input<'_> {
             Some(("stop", name)) if !name.trim().is_empty() => Input::StopServer(name.trim()),
             _ => Input::Unknown(line),
         },
+        (Some("open"), rest) => Input::Open(rest),
         (Some("exit"), "") => Input::Exit,
         _ => Input::Unknown(line),
     }
@@ -164,6 +168,23 @@ pub(crate) async fn handle(
     screen: &mut dyn Progress,
 ) -> Result<bool, Stop> {
     match parse(line) {
+        Input::Open(arg) => {
+            let servers = s.tools.servers().await;
+            let what = match wish(arg, &servers) {
+                Wish::Url(url) => open_url::url(&url),
+                Wish::File(name) => match s.tools.real_file(&name).await {
+                    // 이름은 그림인데 스크립트를 가리키는 링크가 있을 수 있다.
+                    Ok(path) if shows(&path) => Ok(open_url::Target::File(path)),
+                    Ok(_) => Err(NOT_SHOWN.to_owned()),
+                    Err(why) => Err(why),
+                },
+                Wish::Refused(why) => Err(why.to_owned()),
+            };
+            match what.and_then(|t| open_url::open(&t)) {
+                Ok(()) => out::say("열었습니다."),
+                Err(why) => out::err(&visible::line(&why)),
+            }
+        }
         Input::Empty => {}
         Input::Exit => return Ok(true),
         Input::Help => out::say(HELP),
@@ -364,6 +385,8 @@ mod tests {
             ("/servers stop web", Input::StopServer("web")),
             ("/servers stop", Input::Unknown("/servers stop")),
             ("/servers web", Input::Unknown("/servers web")),
+            ("/open", Input::Open("")),
+            ("/open a b.html", Input::Open("a b.html")),
             ("/exit", Input::Exit),
             ("/exit 지금", Input::Unknown("/exit 지금")),
             ("/quit", Input::Unknown("/quit")),
@@ -372,6 +395,106 @@ mod tests {
             ("고쳐 /exit", Input::Ask("고쳐 /exit")),
         ] {
             assert_eq!(parse(line), want, "{line}");
+        }
+    }
+}
+
+/// 무엇을 열지 — 주소 / 파일 이름 / 거절 글.
+#[derive(Debug, PartialEq, Eq)]
+enum Wish {
+    Url(String),
+    File(String),
+    Refused(&'static str),
+}
+
+const NOT_SHOWN: &str = "열 수 없는 종류입니다";
+
+/// 여는 것이 실행이 되지 않는 종류인가 — 앱이나 스크립트를 열면 실행된다.
+fn shows(path: &str) -> bool {
+    const KINDS: [&str; 11] = [
+        "html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp", "pdf", "txt", "md",
+    ];
+    let kind = path.rsplit_once('.').map_or("", |(_, k)| k);
+    KINDS.contains(&kind.to_ascii_lowercase().as_str())
+}
+
+/// 인자가 없으면 도는 서버의 첫 이 PC 주소다.
+fn wish(arg: &str, servers: &[omk_agent::ServerStatus]) -> Wish {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        let first = servers
+            .iter()
+            .filter(|s| s.exited.is_none())
+            .flat_map(|s| s.urls.iter())
+            .find(|u| u.loopback);
+        return first.map_or(Wish::Refused("열 주소가 없습니다"), |u| {
+            Wish::Url(u.url.clone())
+        });
+    }
+    let lower = arg.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Wish::Url(arg.to_owned());
+    }
+    // `file:`·`javascript:` 따위. 한 글자는 Windows 의 드라이브다.
+    let scheme = arg.split_once(':').map_or("", |(s, _)| s);
+    if scheme.len() > 1
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        return Wish::Refused("열 수 없는 주소입니다");
+    }
+    match shows(arg) {
+        true => Wish::File(arg.to_owned()),
+        false => Wish::Refused(NOT_SHOWN),
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use omk_agent::{FoundUrl, ServerStatus};
+
+    use super::{NOT_SHOWN, Wish, wish};
+
+    fn server(url: &str, loopback: bool, exited: Option<i32>) -> ServerStatus {
+        ServerStatus {
+            name: "web".into(),
+            command: "x".into(),
+            pid: Some(1),
+            urls: vec![FoundUrl {
+                url: url.into(),
+                loopback,
+            }],
+            exposed: false,
+            exited,
+        }
+    }
+
+    #[test]
+    fn only_addresses_and_things_to_look_at_are_opened() {
+        let none = Wish::Refused("열 주소가 없습니다");
+        assert_eq!(wish("", &[]), none);
+        let all = [
+            server("http://localhost:1/", true, Some(0)),
+            server("http://192.0.2.1:2/", false, None),
+        ];
+        assert_eq!(wish(" ", &all), none);
+        let up = server("http://localhost:3/", true, None);
+        assert_eq!(wish("", &[up]), Wish::Url("http://localhost:3/".into()));
+        // 다른 호스트는 `open_url::url` 이 거절한다.
+        let far = "http://example.com/";
+        assert_eq!(wish(far, &[]), Wish::Url(far.into()));
+        assert!(crate::open_url::url(far).is_err());
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "x-app:go.html"] {
+            assert_eq!(
+                wish(bad, &[]),
+                Wish::Refused("열 수 없는 주소입니다"),
+                "{bad}"
+            );
+        }
+        assert_eq!(wish("a b.HTML", &[]), Wish::File("a b.HTML".into()));
+        for bad in ["run.sh", "Makefile", "a.command", "b.html.app"] {
+            assert_eq!(wish(bad, &[]), Wish::Refused(NOT_SHOWN), "{bad}");
         }
     }
 }

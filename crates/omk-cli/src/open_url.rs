@@ -1,7 +1,5 @@
 //! 열어도 되는 것인지 — 이 PC의 주소만 OS의 여는 명령에 넘긴다. 셸을 거치지 않는다.
 
-#![allow(dead_code)] // P22b 가 잇고 뗀다
-
 use std::process::{Command, Stdio};
 
 use omk_bridge_core::platform::Platform;

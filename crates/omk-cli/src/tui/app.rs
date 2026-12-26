@@ -270,6 +270,12 @@ impl App {
                 return self.insert("\n");
             }
             KeyCode::Char('j') if ctrl => return self.insert("\n"),
+            KeyCode::Char('b') if ctrl => {
+                // 치던 글은 남는다. 도는 동안에는 명령을 받지 않는다.
+                if self.running.is_none() {
+                    return Act::Submit("/open".to_owned());
+                }
+            }
             KeyCode::Char('o') if ctrl => self.talk.unfold(),
             KeyCode::Enter => return self.submit(),
             KeyCode::Char('d') if ctrl => {
@@ -446,6 +452,7 @@ const KEYS: &str = "키:
   Shift+Enter          줄바꿈(구별하지 못하는 터미널에서는 Alt+Enter 나 Ctrl+J)
   위/아래              줄을 옮기고, 끝에서는 보낸 글의 기록
   PageUp/PageDown      대화를 넘겨 본다
+  Ctrl+B               띄운 서버의 주소를 연다(/open)
   Ctrl+O               묻지 않고 바꾼 파일의 비교를 펼치고 접는다
   /                    명령 자동완성
   @                    폴더 안 파일 이름 자동완성
