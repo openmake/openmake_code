@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, Unchecked};
 
 /// code_nav 결과 — TS `BridgeCodeNav`. `skipped` 는 0 이면 키가 없다.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +54,8 @@ impl CodeNavResult {
 pub enum ToolOutput {
     Diagnostics {
         diagnostics: Vec<Diagnostic>,
+        /// 확인하지 못한 것 — 서버에는 목록이 빌 때만 경고로 보낸다(`diagnostics::for_server`).
+        unchecked: Vec<Unchecked>,
         /// `none`·`tsc`·`py_compile`·`tsc+py_compile`.
         server_kind: &'static str,
     },

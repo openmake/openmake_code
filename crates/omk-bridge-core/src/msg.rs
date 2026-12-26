@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::browser::run::BrowserSpec;
 use crate::constants::{BROWSER_KIND, DIAG_MAX_TOTAL};
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics;
 pub use crate::tool_output::{CodeNavResult, ToolOutput};
 
 /// 요청 종류 — TS `BRIDGE_KINDS` + `BROWSER_KIND`. 종류를 더하면 `as_str` 의 `match` 가 컴파일을 막는다.
@@ -254,7 +254,7 @@ pub struct BridgeResult {
     pub content: Option<String>,
     pub entries: Option<Vec<String>>,
     pub error: Option<String>,
-    /// folders·lsp_diagnostics: 상한에서 잘랐다. exec: 출력 상한으로 자식을 끊었다(종료 코드 1 은 명령의 코드가 아니다).
+    /// folders·lsp_diagnostics: 상한에서 잘랐다(진단은 도구가 내다가 끊긴 것도). exec: 출력 상한으로 자식을 끊었다(종료 코드 1 은 명령의 코드가 아니다).
     pub truncated: Option<bool>,
     /// exec — 시간 제한으로 직접 자식을 끊었다(`"timedOut"`). 아니면 키가 없다.
     pub timed_out: Option<bool>,
@@ -340,9 +340,10 @@ impl BridgeResult {
             None => {}
             Some(ToolOutput::Diagnostics {
                 diagnostics,
+                unchecked,
                 server_kind,
             }) => {
-                let list = diagnostics.iter().map(Diagnostic::to_json).collect();
+                let list = diagnostics::for_server(diagnostics, unchecked, server_kind);
                 o.insert("diagnostics".to_owned(), Value::Array(list));
                 o.insert("serverKind".to_owned(), Value::from(*server_kind));
             }
@@ -558,6 +559,7 @@ mod tests {
         let r = BridgeResult {
             tool: Some(Box::new(ToolOutput::Diagnostics {
                 diagnostics: Vec::new(),
+                unchecked: Vec::new(),
                 server_kind: "none",
             })),
             truncated: Some(false),

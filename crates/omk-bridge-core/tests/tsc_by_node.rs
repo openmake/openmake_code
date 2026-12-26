@@ -39,7 +39,8 @@ fn node_path_value(tmp: &TmpDir) -> String {
     #[cfg(unix)]
     {
         std::fs::create_dir_all(tmp.join("bin")).unwrap();
-        let fake = "#!/bin/sh\n[ -f \"$1\" ] || exit 1\nshift\necho \"a.ts(1,2): error TS2322: $1 $2 $3 $4\"\nexit 2\n";
+        // 스크립트가 0 이나 1 로 끝나는 것이면 그대로 끝난다. PATH 에 다른 도구가 없어 셸만으로 읽는다.
+        let fake = "#!/bin/sh\n[ -f \"$1\" ] || exit 1\nwhile read -r l; do\n  case $l in 'process.exit(1)'*) exit 1;; 'process.exit(0)'*) exit 0;; esac\ndone < \"$1\"\nshift\necho \"a.ts(1,2): error TS2322: $1 $2 $3 $4\"\nexit 2\n";
         support::write_exec(tmp.join("bin/node.exe"), fake);
         tmp.join("bin")
     }
@@ -51,8 +52,12 @@ fn node_path_value(tmp: &TmpDir) -> String {
 }
 
 fn check(tmp: &TmpDir, exec_path: String) -> Collected {
+    check_files(tmp, exec_path, &["a.ts"])
+}
+
+fn check_files(tmp: &TmpDir, exec_path: String, files: &[&str]) -> Collected {
     let root = node_path::normalize(&tmp.join("root"));
-    let file = node_path::join(&[&root, "a.ts"]);
+    let files: Vec<String> = files.iter().map(|f| node_path::join(&[&root, f])).collect();
     let system = std::env::var("SystemRoot").unwrap_or_default();
     let tool = ToolEnv {
         env: vec![("SystemRoot".to_owned(), system)],
@@ -61,7 +66,7 @@ fn check(tmp: &TmpDir, exec_path: String) -> Collected {
         sandbox: ToolSandbox::Off,
     };
     let gate = FsGate::new(15_000);
-    let got = runtime().block_on(diagnostics::collect(&root, &[file], &tool, 60_000, &gate));
+    let got = runtime().block_on(diagnostics::collect(&root, &files, &tool, 60_000, &gate));
     got.unwrap()
 }
 
@@ -85,4 +90,23 @@ fn without_node_or_typescript_nothing_was_checked() {
     assert_eq!(check(&tmp, tmp.join("no-bin")).server_kind, "none");
     std::fs::remove_file(tmp.join(TSC)).unwrap();
     assert_eq!(check(&tmp, node_path_value(&tmp)).server_kind, "none");
+}
+
+/// 두 프로젝트 가운데 하나만 확인했으면 0건이어도 깨끗한 것이 아니다.
+#[test]
+fn one_of_two_projects_is_not_clean() {
+    let tmp = TmpDir::new();
+    for (p, js) in [("p1", "process.exit(1);\n"), ("p2", "process.exit(0);\n")] {
+        put(&tmp, &format!("root/{p}/tsconfig.json"), "{}");
+        put(&tmp, &format!("root/{p}/a.ts"), "");
+        put(
+            &tmp,
+            &format!("root/{p}/node_modules/typescript/bin/tsc"),
+            js,
+        );
+    }
+    let got = check_files(&tmp, node_path_value(&tmp), &["p1/a.ts", "p2/a.ts"]);
+    assert_eq!((got.server_kind, got.diagnostics.len()), ("tsc", 0));
+    let missed: Vec<_> = got.unchecked.iter().map(|u| u.path.as_str()).collect();
+    assert_eq!(missed, ["p1/tsconfig.json"], "{got:?}");
 }

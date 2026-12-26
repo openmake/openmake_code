@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use omk_bridge_core::core::BridgeCore;
+use omk_bridge_core::diagnostics::Unchecked;
 use omk_bridge_core::exec::REJECTED;
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
 use serde_json::{Map, Value, json};
@@ -177,28 +178,54 @@ fn nav_text(r: &CodeNavResult) -> String {
     lines.join("\n")
 }
 
+/// 확인하지 못한 것 — 많으면 앞의 열 개와 나머지의 수.
+fn unchecked_lines(unchecked: &[Unchecked]) -> Vec<String> {
+    const SHOWN: usize = 10;
+    let line = |u: &Unchecked| format!("확인 못 함 — {} ({}): {}", u.path, u.tool, u.why);
+    let mut lines: Vec<String> = unchecked.iter().take(SHOWN).map(line).collect();
+    if unchecked.len() > SHOWN {
+        lines.push(format!("확인 못 함 — 외 {}곳", unchecked.len() - SHOWN));
+    }
+    lines
+}
+
 fn tool_text(t: &ToolOutput, truncated: bool) -> String {
     match t {
         ToolOutput::CodeNav(n) => nav_text(n),
         ToolOutput::Diagnostics {
             server_kind: "none",
+            unchecked,
             ..
-        } => "진단하지 못했습니다(오류가 없다는 뜻이 아닙니다) — tsconfig 와 node_modules 의 typescript 가 있는 TS·JS, 또는 .py 파일만 됩니다. 도구가 끝나지 못했거나 tsconfig 가 잘못됐을 때도 이렇게 나옵니다".to_owned(),
+        } => {
+            let first = "진단하지 못했습니다(오류가 없다는 뜻이 아닙니다) — tsconfig 와 node_modules 의 typescript 가 있는 TS·JS, 또는 .py 파일만 됩니다. 도구가 끝나지 못했거나 tsconfig 가 잘못됐을 때도 이렇게 나옵니다";
+            let mut lines = vec![first.to_owned()];
+            lines.extend(unchecked_lines(unchecked));
+            lines.join("\n")
+        }
         ToolOutput::Diagnostics {
             diagnostics,
+            unchecked,
             server_kind,
         } => {
             let mut lines: Vec<String> = diagnostics
                 .iter()
                 .map(|d| {
                     let code = d.code.as_deref().map_or(String::new(), |c| format!(" {c}"));
-                    format!("{}:{}:{} {}{code}: {}", d.path, d.line, d.col, d.severity, d.message)
+                    format!(
+                        "{}:{}:{} {}{code}: {}",
+                        d.path, d.line, d.col, d.severity, d.message
+                    )
                 })
                 .collect();
             if truncated {
-                lines.insert(0, "(상한에 걸려 일부만 나옴)".to_owned());
+                lines.insert(0, "(일부만 나옴 — 더 있을 수 있습니다)".to_owned());
             }
-            lines.insert(0, format!("{server_kind}: {}건", diagnostics.len()));
+            let partly = match unchecked.is_empty() {
+                true => "",
+                false => " — 일부는 확인하지 못했습니다(아래, 오류가 없다는 뜻이 아닙니다)",
+            };
+            lines.insert(0, format!("{server_kind}: {}건{partly}", diagnostics.len()));
+            lines.extend(unchecked_lines(unchecked));
             lines.join("\n")
         }
         ToolOutput::TestRunner("none") => "테스트 러너를 찾지 못했습니다".to_owned(),
@@ -410,7 +437,44 @@ impl Tools {
 
 #[cfg(test)]
 mod tests {
-    use super::cut_middle;
+    use omk_bridge_core::diagnostics::Unchecked;
+    use omk_bridge_core::msg::ToolOutput;
+
+    use super::{cut_middle, tool_text};
+
+    /// 0건이어도 확인하지 못한 것이 있으면 첫 줄에서 알 수 있다.
+    #[test]
+    fn a_partial_check_does_not_read_as_clean() {
+        let said = |server_kind, missed: usize, truncated| {
+            let one = |i| Unchecked {
+                tool: "tsc",
+                path: format!("p{i}/tsconfig.json"),
+                why: "시간 안에 끝나지 않음".to_owned(),
+                ran: false,
+            };
+            let t = ToolOutput::Diagnostics {
+                diagnostics: Vec::new(),
+                unchecked: (0..missed).map(one).collect(),
+                server_kind,
+            };
+            tool_text(&t, truncated)
+        };
+        assert_eq!(said("tsc", 0, false), "tsc: 0건");
+        let partly = said("py_compile", 1, false);
+        let lines: Vec<&str> = partly.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "py_compile: 0건 — 일부는 확인하지 못했습니다(아래, 오류가 없다는 뜻이 아닙니다)",
+                "확인 못 함 — p0/tsconfig.json (tsc): 시간 안에 끝나지 않음",
+            ]
+        );
+        assert!(said("tsc", 0, true).contains("더 있을 수 있습니다"));
+        let none = said("none", 12, false);
+        assert!(none.starts_with("진단하지 못했습니다"), "{none}");
+        assert!(none.contains("p9/") && !none.contains("p10/"), "{none}");
+        assert!(none.ends_with("외 2곳"), "{none}");
+    }
 
     #[test]
     fn long_output_keeps_both_ends() {

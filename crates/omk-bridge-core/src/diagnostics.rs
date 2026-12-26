@@ -27,6 +27,7 @@ use crate::tool_gate::ToolCommand;
 const LABEL: &str = "lsp_diagnostics";
 const TS_EXT: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 const PY_EXT: &str = ".py";
+const OUT_OF_REACH: &str = "설정이나 의존이 샌드박스가 읽지 못하는 곳에 있음";
 
 /// `path/to/a.ts(12,5): error TS2322: msg` — TS `TSC_LINE.source` 와 같은 글자. 게으른 수량자·역추적에 기대는 패턴이라
 /// 손으로 옮기지 않고 regress 로 컴파일한다(D-69).
@@ -59,11 +60,61 @@ impl Diagnostic {
     }
 }
 
+/// 확인하지 못한 프로젝트나 파일 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unchecked {
+    /// `tsc`·`py_compile`.
+    pub tool: &'static str,
+    /// 연결 폴더 기준 — tsconfig 이거나, 돌릴 도구가 없는 파일.
+    pub path: String,
+    pub why: String,
+    /// 도구가 돈 것으로는 센다(`serverKind` 에 든다) — 계약의 시험 사례가 그렇게 정한다.
+    pub ran: bool,
+}
+
+/// 서버로 보내는 진단 목록. 확인하지 못한 것이 있는데 목록이 비면 서버와 모델이 "오류 없음" 으로 읽으므로(계약: 빈 배열 = 도구가 돌았고 문제가
+/// 없었다), 도구마다 경고 한 줄로 그 자리를 알린다. 진단이 하나라도 있으면 계약의 시험 사례대로 그것만 보낸다.
+pub(crate) fn for_server(
+    found: &[Diagnostic],
+    unchecked: &[Unchecked],
+    server_kind: &str,
+) -> Vec<Value> {
+    let mut list: Vec<Value> = found.iter().map(Diagnostic::to_json).collect();
+    if !list.is_empty() || server_kind == "none" {
+        return list;
+    }
+    for tool in ["tsc", "py_compile"] {
+        let missed = || unchecked.iter().filter(|u| u.tool == tool && !u.ran);
+        let Some(u) = missed().next() else { continue };
+        let more = match missed().count() {
+            1 => String::new(),
+            n => format!(", 외 {}곳", n - 1),
+        };
+        let note = Diagnostic {
+            path: u.path.clone(),
+            line: 1,
+            col: 1,
+            severity: "warning",
+            code: None,
+            message: format!(
+                "확인하지 못했다({}{more}) — 오류가 없다는 뜻이 아니다",
+                u.why
+            ),
+            source: u.tool,
+        };
+        list.push(note.to_json());
+    }
+    list
+}
+
 /// `collectDiagnostics` 의 결과.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collected {
     pub diagnostics: Vec<Diagnostic>,
+    /// 상한에서 잘랐거나, 도구가 진단을 내다가 끊겼다.
     pub truncated: bool,
+    /// 확인하지 못한 것 — `diagnostics` 가 비어도 이것이 있으면 "오류 없음" 이 아니다.
+    pub unchecked: Vec<Unchecked>,
     /// 처음 나온 순서의 중복 없는 `+` 이음 — tsc 가 언제나 앞이라 넷 중 하나다.
     pub server_kind: &'static str,
 }
@@ -84,10 +135,11 @@ fn find_upward(file: &str, base: &str, rel: &str) -> Option<String> {
     }
 }
 
-/// 실행 계획 — (tsconfig, tsc) 를 처음 본 순서로(같은 tsconfig 는 한 번), 그리고 .py 파일들.
+/// 실행 계획 — (tsconfig, tsc) 를 처음 본 순서로(같은 tsconfig 는 한 번), 그리고 .py 파일들. `no_tool` 은 tsconfig 나 tsc 를 찾지 못한 TS·JS 파일이다.
 struct Plan {
     projects: Vec<(String, String)>,
     py: Vec<String>,
+    no_tool: Vec<String>,
 }
 
 /// 프로젝트의 tsc. npm 이 Windows 에 두는 `.bin/tsc` 는 sh 스크립트라 띄울 수 없고 `tsc.cmd` 는 셸을 거쳐야 한다 — 그것들이 부르는 JS 를 node 로
@@ -109,16 +161,19 @@ fn plan(base: &str, abs_paths: &[String], platform: Platform) -> Plan {
         .filter(|p| p.as_str() != base && p.starts_with(&under))
         .collect();
     let mut projects: Vec<(String, String)> = Vec::new();
+    let mut no_tool = Vec::new();
     for f in abs_paths.iter().copied() {
         if !TS_EXT.contains(&node_path::extname(f).as_str()) {
             continue;
         }
         let cfg = find_upward(f, base, "tsconfig.json");
         let tsc = find_upward(f, base, tsc_file(platform));
-        if let (Some(cfg), Some(tsc)) = (cfg, tsc)
-            && !projects.iter().any(|(c, _)| *c == cfg)
-        {
-            projects.push((cfg, tsc));
+        match (cfg, tsc) {
+            (Some(cfg), Some(tsc)) if !projects.iter().any(|(c, _)| *c == cfg) => {
+                projects.push((cfg, tsc));
+            }
+            (Some(_), Some(_)) => {}
+            _ => no_tool.push(f.clone()),
         }
     }
     let py = abs_paths
@@ -126,7 +181,11 @@ fn plan(base: &str, abs_paths: &[String], platform: Platform) -> Plan {
         .filter(|f| node_path::extname(f) == PY_EXT)
         .cloned()
         .collect();
-    Plan { projects, py }
+    Plan {
+        projects,
+        py,
+        no_tool,
+    }
 }
 
 /// tsc 출력 해석 — 줄마다 `trim` 후 형식이 맞는 줄만. 경로는 `relative(base, resolve(cwd, m[1]))`(base 밖이면 `../` 그대로).
@@ -221,33 +280,61 @@ fn cap(all: Vec<Diagnostic>) -> (Vec<Diagnostic>, bool) {
     (kept, truncated)
 }
 
-/// 끝난 이유와 무관하게 `stdout + "\n" + stderr`(띄우지 못하면 빈 출력)와 스스로 끝났을 때의 종료 코드. sandbox-exec 자체 실패는
-/// 거절(`ToolEnv::run`).
+/// 도구가 끝난 꼴.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// 스스로 끝났을 때의 종료 코드.
+    Code(i32),
+    /// 끝나지 못했다 — 그 까닭.
+    Cut(&'static str),
+}
+
+/// 끝난 이유와 무관하게 `stdout + "\n" + stderr`(띄우지 못하면 빈 출력)와 끝난 꼴. sandbox-exec 자체 실패는 거절(`ToolEnv::run`).
 async fn run_tool(
     tool: &ToolEnv,
     c: &ToolCommand,
     cwd: &str,
     ms: u64,
-) -> Result<(String, Option<i32>), String> {
+) -> Result<(String, End), String> {
     let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
     let out = tool.run(&c.file, &args, cwd, ms).await?;
-    let code = match out.end {
-        ProcEnd::Exited(n) => Some(n),
-        _ => None,
+    let end = match out.end {
+        ProcEnd::Exited(n) => End::Code(n),
+        ProcEnd::TimedOut { .. } => End::Cut("시간 안에 끝나지 않음"),
+        ProcEnd::Overflow => End::Cut("출력이 너무 많아 끊음"),
+        ProcEnd::SpawnFailed(_) => End::Cut("띄우지 못함"),
+        ProcEnd::Signaled => End::Cut("중간에 죽음"),
     };
-    Ok((format!("{}\n{}", out.stdout, out.stderr), code))
+    Ok((format!("{}\n{}", out.stdout, out.stderr), end))
 }
 
 /// 진단을 하나도 내지 않은 tsc 가 실은 검사하지 못했나 — "오류 없음" 으로 읽히면 안 된다. 띄우지 못함·시간 초과·신호, tsc 가 검사를 마치고 내는
 /// 코드(0, 오류가 있으면 2)가 아닌 것(node 없음 127, 깨진 설치 1), 그리고 자리가 없는 오류(`error TS18003: …`)다 — 설정이 잘못되면 tsc 는
-/// 그것만 말하고 타입은 보지 않는다. 실제 tsc 의 번호는 네 자리부터다.
-fn tsc_unchecked(out: &str, code: Option<i32>) -> bool {
+/// 그것만 말하고 타입은 보지 않는다. 실제 tsc 의 번호는 네 자리부터다. 검사하지 못했으면 그 까닭.
+fn tsc_unchecked(out: &str, end: End) -> Option<String> {
     let placeless = |l: &str| {
-        let number = js_trim(l).strip_prefix("error TS");
-        let number = number.and_then(|r| r.split_once(':')).map(|(n, _)| n);
-        number.is_some_and(|n| n.len() >= 4 && n.bytes().all(|b| b.is_ascii_digit()))
+        let (number, _) = js_trim(l).strip_prefix("error TS")?.split_once(':')?;
+        let real = number.len() >= 4 && number.bytes().all(|b| b.is_ascii_digit());
+        // 글에는 절대경로가 들 수 있어 번호만 싣는다 — 서버로도 간다.
+        real.then(|| format!("설정 오류 TS{number}"))
     };
-    !matches!(code, Some(0 | 2)) || out.split('\n').any(placeless)
+    match end {
+        End::Cut(why) => Some(why.to_owned()),
+        End::Code(0 | 2) => out.split('\n').find_map(placeless),
+        End::Code(n) => Some(failed(n)),
+    }
+}
+
+/// 진단을 내던 tsc 가 끝까지 돌지 못했으면 그 까닭. tsc 가 스스로 내는 코드는 4 까지다 — 메모리가 모자라 죽으면 Windows 에서는 신호 대신 큰 코드로 끝난다.
+fn cut_short(end: End) -> Option<String> {
+    match end {
+        End::Cut(why) => Some(why.to_owned()),
+        End::Code(n) => (!(0..=4).contains(&n)).then(|| failed(n)),
+    }
+}
+
+fn failed(code: i32) -> String {
+    format!("끝까지 돌지 못함, 종료 코드 {code}")
 }
 
 /// py_compile 이 그 파일을 검사하지 못했나(설계 D-21·§9 L1·A1) — 어떤 줄이 `PY_FATAL_MARKER` 로 시작하거나(인터프리터가 못 뜸),
@@ -313,7 +400,8 @@ pub async fn collect(
 
 /// [`collect`] + 도구 프로파일 읽기 범위(`reach` — 샌드박스가 켜졌을 때 코어가 준다, 설계 D-22). 있으면 닿지 않는 의존이 보이는
 /// tsconfig 묶음은 tsc 를 띄우지 않고, 출력에 `TSC_CONFIG_UNREADABLE` 이 있는 묶음의 진단은 버린다. 검사하지 못한 도구는
-/// `serverKind` 에서 뺀다(§9 N1 — py_compile 은 모든 파일이, tsc 는 모든 묶음이 "검사 못 함"일 때).
+/// `serverKind` 에서 뺀다(§9 N1 — py_compile 은 모든 파일이, tsc 는 모든 묶음이 "검사 못 함"일 때). 일부만 못 했으면 `serverKind` 로는 알 수 없어
+/// [`Collected::unchecked`] 에 적는다.
 pub async fn collect_with(
     base: &str,
     abs_paths: &[String],
@@ -333,6 +421,8 @@ pub(crate) struct Jobs {
     tsc: Vec<(String, Option<ToolCommand>)>,
     /// (.py 파일, python3) — python3 가 PATH 에 없으면 띄우지 않고 "검사 못 함"이다.
     py: Vec<(String, Option<ToolCommand>)>,
+    /// 돌릴 도구를 찾지 못한 TS·JS 파일 — "검사 못 함"이다.
+    no_tool: Vec<String>,
 }
 
 impl Jobs {
@@ -393,7 +483,11 @@ pub(crate) async fn jobs(
             (f, c)
         })
         .collect();
-    Ok(Jobs { tsc, py })
+    Ok(Jobs {
+        tsc,
+        py,
+        no_tool: plan.no_tool,
+    })
 }
 
 /// [`jobs`] 가 정한 자식을 그대로 띄워 진단을 모은다. 샌드박스가 꺼졌으면 부르는 쪽이 먼저 확인을 받는다.
@@ -407,35 +501,73 @@ pub(crate) async fn run_jobs(
 ) -> Result<Collected, String> {
     let mut all = Vec::new();
     let mut tsc_ran = 0usize;
+    let mut cut = false;
+    let mut unchecked = Vec::new();
+    let mut missed = |tool, path: &str, why: String, ran| {
+        let path = node_path::relative_slash(base, path);
+        unchecked.push(Unchecked {
+            tool,
+            path,
+            why,
+            ran,
+        });
+    };
     for (cwd, tsc) in &jobs.tsc {
-        let Some(tsc) = tsc else { continue };
+        let config = node_path::join(&[cwd, "tsconfig.json"]);
+        let Some(tsc) = tsc else {
+            missed("tsc", &config, "PATH 에 node 가 없음".to_owned(), false);
+            continue;
+        };
         if let Some(scope) = reach {
             let (t, s) = (tsc.file.clone(), scope.clone());
             if gate
                 .run(LABEL, move || Ok(unreachable_link(&t, &s)))
                 .await?
             {
+                missed("tsc", &config, OUT_OF_REACH.to_owned(), false);
                 continue;
             }
         }
-        let (out, code) = run_tool(tool, tsc, cwd, timeout_ms).await?;
+        let (out, end) = run_tool(tool, tsc, cwd, timeout_ms).await?;
         if reach.is_some() && out.contains(TSC_CONFIG_UNREADABLE) {
+            missed("tsc", &config, OUT_OF_REACH.to_owned(), false);
             continue;
         }
         let found = parse_tsc(&out, base, cwd);
-        if found.is_empty() && tsc_unchecked(&out, code) {
-            continue;
+        if found.is_empty() {
+            if let Some(why) = tsc_unchecked(&out, end) {
+                missed("tsc", &config, why, false);
+                continue;
+            }
+            if end == End::Code(2) {
+                let why = "오류가 있다며 끝났지만(종료 코드 2) 읽을 수 있는 줄이 없음";
+                missed("tsc", &config, why.to_owned(), true);
+            }
+        } else if let Some(why) = cut_short(end) {
+            cut = true;
+            missed("tsc", &config, format!("{why}, 나온 것은 일부"), true);
         }
         all.extend(found);
         tsc_ran += 1;
     }
+    for f in &jobs.no_tool {
+        let why = "가까운 tsconfig.json 이나 node_modules 의 typescript 가 없음";
+        missed("tsc", f, why.to_owned(), false);
+    }
     let mut py_checked = 0usize;
     for (f, python) in &jobs.py {
-        let (out, code) = match python {
-            Some(py) => run_tool(tool, py, base, timeout_ms).await?,
-            None => ("\n".to_owned(), None),
+        let Some(python) = python else {
+            let why = "PATH 에 python3 가 없음";
+            missed("py_compile", f, why.to_owned(), false);
+            continue;
         };
-        if py_unchecked(&out, code == Some(0)) {
+        let (out, end) = run_tool(tool, python, base, timeout_ms).await?;
+        if py_unchecked(&out, end == End::Code(0)) {
+            let why = match end {
+                End::Cut(why) => why.to_owned(),
+                End::Code(n) => failed(n),
+            };
+            missed("py_compile", f, why, false);
             continue;
         }
         py_checked += 1;
@@ -452,7 +584,8 @@ pub(crate) async fn run_jobs(
     };
     Ok(Collected {
         diagnostics,
-        truncated,
+        truncated: truncated || cut,
+        unchecked,
         server_kind,
     })
 }

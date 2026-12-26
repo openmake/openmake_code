@@ -15,7 +15,7 @@ use omk_bridge_core::constants::{BRIDGE_KINDS, CODE_NAV_EXCLUDED_FILES, EXEC_TIM
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions, ToolTimeouts};
 use omk_bridge_core::diagnostics;
 use omk_bridge_core::exec::{ConfirmAnswer, ExecHost};
-use omk_bridge_core::msg::{BridgeMsg, CodeNavResult};
+use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
 use omk_bridge_core::platform::Platform;
 use omk_bridge_core::timed_fs::FsGate;
 use omk_bridge_core::tool_env::{ToolEnv, ToolSandbox};
@@ -311,7 +311,7 @@ fn missing_profile_is_refused_before_looking_for_python() {
 fn slow_or_noisy_tsc_is_cut_and_parsed() {
     let tmp = TmpDir::new();
     let root = tmp.join("root");
-    for p in ["p1", "p2", "p3"] {
+    for p in ["p1", "p2", "p3", "p4"] {
         write(&format!("{root}/{p}/tsconfig.json"), "{}");
         write(&format!("{root}/{p}/a.ts"), "");
     }
@@ -327,7 +327,11 @@ fn slow_or_noisy_tsc_is_cut_and_parsed() {
         &format!("{root}/p3/node_modules/.bin/tsc"),
         "echo 'a.ts(3,1): error TS3: next'",
     );
-    let paths: Vec<String> = ["p1", "p2", "p3"]
+    script(
+        &format!("{root}/p4/node_modules/.bin/tsc"),
+        "echo 'a.ts(4,1): error TS4: crashed'\nexit 134",
+    );
+    let paths: Vec<String> = ["p1", "p2", "p3", "p4"]
         .iter()
         .map(|p| format!("{root}/{p}/a.ts"))
         .collect();
@@ -343,8 +347,171 @@ fn slow_or_noisy_tsc_is_cut_and_parsed() {
         .unwrap();
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     let msgs: Vec<&str> = got.diagnostics.iter().map(|d| d.message.as_str()).collect();
-    assert_eq!(msgs, ["slow", "noisy", "next"], "{got:?}");
+    assert_eq!(msgs, ["slow", "noisy", "next", "crashed"], "{got:?}");
     assert_eq!(got.server_kind, "tsc");
+    // 끊기기 전에 나온 것은 전부가 아니다.
+    assert!(got.truncated);
+    let cut: Vec<(&str, &str)> = got
+        .unchecked
+        .iter()
+        .map(|u| (u.path.as_str(), u.why.as_str()))
+        .collect();
+    assert_eq!(
+        cut,
+        [
+            ("p1/tsconfig.json", "시간 안에 끝나지 않음, 나온 것은 일부"),
+            ("p2/tsconfig.json", "출력이 너무 많아 끊음, 나온 것은 일부"),
+            (
+                "p4/tsconfig.json",
+                "끝까지 돌지 못함, 종료 코드 134, 나온 것은 일부"
+            ),
+        ]
+    );
+}
+
+/// 일부만 확인했으면 서버로 가는 목록이 비지 않는다 — 계약에서 빈 목록은 "도구가 돌았고 문제가 없었다" 이다.
+#[test]
+fn a_partial_check_is_not_clean() {
+    const FOUND: &str = "echo 'a.ts(1,1): error TS2322: x'\nexit 2";
+    const CONFIG: &str =
+        "echo \"error TS18003: No inputs were found in config file '$PWD'.\"\nexit 2";
+    const BAD_PY: &str = "case $4 in */b.py) exit 1;; esac";
+    // (p1 의 tsc, p2 의 tsc, python3, 파일들) → (serverKind, 서버로 가는 목록, 확인하지 못한 자리)
+    type Case<'a> = (
+        [&'a str; 3],
+        &'a [&'a str],
+        &'a str,
+        &'a [&'a str],
+        &'a [&'a str],
+    );
+    let both: &[&str] = &["p1/a.ts", "p2/a.ts"];
+    let cases: [Case; 9] = [
+        // 모두 깨끗하다.
+        (
+            ["", "", ""],
+            &["p1/a.ts", "p2/a.ts", "a.py"],
+            "tsc+py_compile",
+            &[],
+            &[],
+        ),
+        // tsc 는 확인하지 못했는데 같은 요청의 .py 가 통과한다.
+        (
+            ["kill -9 $$", "", ""],
+            &["p1/a.ts", "a.py"],
+            "py_compile",
+            &[
+                "p1/tsconfig.json warning tsc 확인하지 못했다(중간에 죽음) — 오류가 없다는 뜻이 아니다",
+            ],
+            &["p1/tsconfig.json"],
+        ),
+        // 두 tsconfig 가운데 하나만 끝났다.
+        (
+            ["exit 1", "", ""],
+            both,
+            "tsc",
+            &[
+                "p1/tsconfig.json warning tsc 확인하지 못했다(끝까지 돌지 못함, 종료 코드 1) — 오류가 없다는 뜻이 아니다",
+            ],
+            &["p1/tsconfig.json"],
+        ),
+        // 설정 오류의 글에는 절대경로가 있다 — 번호만 보낸다.
+        (
+            ["", CONFIG, ""],
+            both,
+            "tsc",
+            &[
+                "p2/tsconfig.json warning tsc 확인하지 못했다(설정 오류 TS18003) — 오류가 없다는 뜻이 아니다",
+            ],
+            &["p2/tsconfig.json"],
+        ),
+        // tsconfig 가 없는 파일은 아무도 보지 않는다.
+        (
+            ["", "", ""],
+            &["x.ts", "y.ts", "a.py"],
+            "py_compile",
+            &[
+                "x.ts warning tsc 확인하지 못했다(가까운 tsconfig.json 이나 node_modules 의 typescript 가 없음, 외 1곳) — 오류가 없다는 뜻이 아니다",
+            ],
+            &["x.ts", "y.ts"],
+        ),
+        // .py 하나와 tsc 하나 — 도구마다 한 줄이다.
+        (
+            ["exit 1", "", BAD_PY],
+            &["p1/a.ts", "p2/a.ts", "a.py", "b.py"],
+            "tsc+py_compile",
+            &[
+                "p1/tsconfig.json warning tsc 확인하지 못했다(끝까지 돌지 못함, 종료 코드 1) — 오류가 없다는 뜻이 아니다",
+                "b.py warning py_compile 확인하지 못했다(끝까지 돌지 못함, 종료 코드 1) — 오류가 없다는 뜻이 아니다",
+            ],
+            &["p1/tsconfig.json", "b.py"],
+        ),
+        // 진단이 하나라도 있으면 그것만 간다(계약의 `tsc-config-unreadable-one-of-two`).
+        (
+            ["exit 1", FOUND, ""],
+            both,
+            "tsc",
+            &["p2/a.ts error tsc x"],
+            &["p1/tsconfig.json"],
+        ),
+        // 종료 코드 2 인데 읽힌 줄이 없다 — 서버로는 계약의 `tsc-noise` 그대로 가고, 이 기기에서만 안다.
+        (
+            ["echo noise; exit 2", "", ""],
+            both,
+            "tsc",
+            &[],
+            &["p1/tsconfig.json"],
+        ),
+        // 아무것도 확인하지 못했다.
+        (
+            ["exit 1", "exit 1", ""],
+            both,
+            "none",
+            &[],
+            &["p1/tsconfig.json", "p2/tsconfig.json"],
+        ),
+    ];
+    let tmp = TmpDir::new();
+    let root = tmp.join("root");
+    for p in ["p1", "p2"] {
+        write(&format!("{root}/{p}/tsconfig.json"), "{}");
+    }
+    for ([p1, p2, py], files, kind, sent, missed) in cases {
+        script(&format!("{root}/p1/node_modules/.bin/tsc"), p1);
+        script(&format!("{root}/p2/node_modules/.bin/tsc"), p2);
+        script(&tmp.join("bin/python3"), py);
+        let paths: Vec<String> = files.iter().map(|f| format!("{root}/{f}")).collect();
+        let mut env = direct_env(&tmp);
+        env.exec_path = format!("{}:{}", tmp.join("bin"), env.exec_path);
+        let gate = FsGate::new(15_000);
+        let got = diagnostics::collect(&root, &paths, &env, 10_000, &gate);
+        let got = runtime().block_on(got).unwrap();
+        let at: Vec<&str> = got.unchecked.iter().map(|u| u.path.as_str()).collect();
+        assert_eq!(at, missed, "{files:?}");
+        let r = BridgeResult {
+            tool: Some(Box::new(ToolOutput::Diagnostics {
+                diagnostics: got.diagnostics,
+                unchecked: got.unchecked,
+                server_kind: got.server_kind,
+            })),
+            truncated: Some(got.truncated),
+            ..BridgeResult::success()
+        };
+        let v = r.to_json();
+        assert_eq!(v["serverKind"], kind, "{files:?}");
+        assert_eq!(v["truncated"], false, "{files:?}");
+        let text = |d: &serde_json::Value| {
+            let of = |k: &str| d[k].as_str().unwrap_or_default().to_owned();
+            [of("path"), of("severity"), of("source"), of("message")].join(" ")
+        };
+        let list: Vec<String> = v["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(text)
+            .collect();
+        assert_eq!(list, sent, "{files:?}");
+        assert!(!v.to_string().contains(&root), "{v}");
+    }
 }
 
 /// 검사를 마치지 못한 tsc 의 빈 결과는 "오류 없음"(`tsc`, 0건)이 아니라 검사하지 못한 것(`none`)이다. 글과 코드는 tsc 6.0.3 에서 쟀다.

@@ -409,6 +409,7 @@ impl BridgeCore {
                 Ok(BridgeResult {
                     tool: Some(Box::new(ToolOutput::Diagnostics {
                         diagnostics: r.diagnostics,
+                        unchecked: r.unchecked,
                         server_kind: r.server_kind,
                     })),
                     truncated: Some(r.truncated),
