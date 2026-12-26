@@ -632,3 +632,96 @@ fn a_restored_file_is_not_opened_to_others() {
         }
     });
 }
+
+/// 되살리는 파일은 다 쓴 뒤에야 그 이름으로 보인다 — 도중에 끊겨도 빈 파일이 남지 않는다. 그 사이 다른 것이 생기면 덮지 않는다.
+#[test]
+fn a_restored_file_appears_whole() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let t = folder();
+    let w = t.0.join("w");
+    let p = w.join("sub/a.txt");
+    let names = || -> Vec<String> {
+        let all = std::fs::read_dir(w.join("sub")).unwrap();
+        all.map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let big = "가나다라\n".repeat(60_000);
+    block(async {
+        let tools = tools(&t).await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done, at) = (Arc::clone(&stop), p.clone());
+        let watch = std::thread::spawn(move || {
+            let mut sizes = std::collections::BTreeSet::new();
+            while !done.load(Ordering::Relaxed) {
+                if let Ok(m) = std::fs::metadata(&at) {
+                    sizes.insert(m.len());
+                }
+            }
+            sizes
+        });
+        for _ in 0..20 {
+            let _ = std::fs::remove_file(&p);
+            tools
+                .restore("sub/a.txt", to(Some(&big)), |now| now.is_none())
+                .await
+                .unwrap();
+            // 보는 쪽이 한 번은 보게 한다.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let seen = watch.join().unwrap();
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [big.len() as u64]);
+        assert_eq!(names(), ["a.txt"]);
+
+        // 견준 바로 뒤에 다른 프로그램이 같은 이름을 만들었다.
+        std::fs::remove_file(&p).unwrap();
+        let r = tools
+            .restore("sub/a.txt", to(Some("앞")), |now| {
+                std::fs::write(&p, "남의 글").unwrap();
+                now.is_none()
+            })
+            .await;
+        assert!(r.unwrap_err().contains("바뀌었습니다"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "남의 글");
+        assert_eq!(names(), ["a.txt"], "임시 파일이 남았다");
+    });
+}
+
+/// 폴더 안의 링크나 대소문자가 다른 이름으로 고쳐도 한 파일로 적힌다.
+#[cfg(unix)]
+#[test]
+fn one_file_under_two_names_is_recorded_as_one() {
+    use std::sync::{Arc, Mutex};
+    let t = folder();
+    let w = t.0.join("w");
+    std::fs::write(w.join("one.txt"), "1").unwrap();
+    std::os::unix::fs::symlink("one.txt", w.join("link.txt")).unwrap();
+    let mut names = vec!["one.txt", "link.txt"];
+    // 대소문자를 가리지 않는 디스크에서만.
+    if w.join("ONE.TXT").exists() {
+        names.push("ONE.TXT");
+    }
+    let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    block(async {
+        let log = Arc::clone(&seen);
+        let tools = tools(&t).await.log_changes(Box::new(move |r| {
+            log.lock().unwrap().push((r.path.clone(), r.lost));
+        }));
+        for name in &names {
+            let args = json!({"path": name, "content": format!("{name} 로 고침")});
+            let r = tools
+                .call(omk_agent::Access::Full, "write", &args.to_string())
+                .await;
+            assert!(r.ok, "{}", r.text);
+        }
+        // 링크를 지운 것은 링크의 일이다.
+        let r = tools
+            .call(omk_agent::Access::Full, "delete", r#"{"path":"link.txt"}"#)
+            .await;
+        assert!(r.ok, "{}", r.text);
+    });
+    let mut want = vec![("one.txt".to_owned(), false); names.len()];
+    want.push(("link.txt".to_owned(), true));
+    assert_eq!(*seen.lock().unwrap(), want);
+}

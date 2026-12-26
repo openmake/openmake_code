@@ -188,6 +188,18 @@ fn set_mode(_: &Path, _: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// 곁의 임시 파일 `temp` 를 `path` 로 옮긴다. 둘은 같은 폴더라, 그 사이 폴더가 링크로 바뀌면 임시 파일을 찾지 못해 멈춘다.
+fn put(root: &str, temp: &str, path: &str) -> Result<(), String> {
+    let spot = locate_file(root, path)?;
+    let to = Path::new(root).join(&spot.rel);
+    if on_disk_entry(&to).is_some() {
+        return Err(CHANGED_MEANWHILE.to_owned());
+    }
+    std::fs::rename(Path::new(root).join(temp), to).map_err(|e| format!("되살리지 못했습니다: {e}"))
+}
+
+const CHANGED_MEANWHILE: &str = "되돌리는 사이에 바뀌었습니다";
+
 impl Tools {
     /// 방금 끝난 호출이 바꾼 것 — 한 번 꺼내면 비운다. 도구는 한 번에 하나씩 돈다.
     pub(crate) fn take_change(&self) -> Option<Change> {
@@ -259,37 +271,61 @@ impl Tools {
         let spot = self.file(path).await?;
         let now = self.content(&spot).await?;
         if !still(now.as_deref()) {
-            return Err("되돌리는 사이에 바뀌었습니다".to_owned());
+            return Err(CHANGED_MEANWHILE.to_owned());
         }
-        // 권한을 못 맞추면 내용 없이 만든 것을 치운다.
-        let delete = json!({"kind": "delete", "path": spot.rel});
-        let write = |text: &str| json!({"kind": "write", "path": spot.rel, "contentB64": base64(text.as_bytes())});
         let Some(new) = to.content else {
             if now.is_some() {
-                self.send(&delete).await?;
+                self.send(&json!({"kind": "delete", "path": spot.rel}))
+                    .await?;
             }
             return Ok(());
         };
-        if cfg!(unix) && (now.is_none() || to.remade) {
-            // 내용이 들어가기 전에 권한부터 맞춘다 — 나만 읽던 파일이 잠깐도 남에게 열리지 않게.
-            if now.is_none() {
-                self.send(&write("")).await?;
-            }
-            let mode = to.mode.unwrap_or(0o600);
-            // 주인이 쓰지 못하는 권한은 다 쓴 뒤에 맞춘다.
-            if let Err(why) = self.set_mode(&spot.rel, mode | 0o600).await {
-                if now.is_none() {
-                    let _ = self.send(&delete).await;
-                }
-                return Err(why);
-            }
-            self.send(&write(new)).await?;
-            if mode & 0o600 != 0o600 {
-                self.set_mode(&spot.rel, mode).await?;
-            }
-            return Ok(());
+        let mode = to.mode.unwrap_or(0o600);
+        if now.is_some() {
+            return match to.remade {
+                true => self.fill(&spot.rel, new, mode).await,
+                false => self.write(&spot.rel, new).await,
+            };
         }
-        self.send(&write(new)).await?;
+        // 없는 파일은 곁에 다 쓴 뒤 이름을 바꾼다 — 도중에 끊겨도 반쯤 쓴 것이 그 이름에 남아 다음 되돌리기를 막지 않는다.
+        let at = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        let name = format!(".omk-undo-{}-{}.tmp", std::process::id(), at.as_nanos());
+        let temp = match spot.rel.rsplit_once('/') {
+            Some((folder, _)) => format!("{folder}/{name}"),
+            None => name,
+        };
+        // 이미 있으면 우리 것이 아니다 — 쓰지도 지우지도 않는다.
+        if self.file(&temp).await?.len.is_some() {
+            return Err(CHANGED_MEANWHILE.to_owned());
+        }
+        let done = async {
+            self.write(&temp, "").await?;
+            self.fill(&temp, new, mode).await?;
+            let (from, to) = (temp.clone(), spot.rel.clone());
+            self.on_disk(move |root| put(root, &from, &to)).await
+        }
+        .await;
+        if done.is_err() {
+            let _ = self.send(&json!({"kind": "delete", "path": temp})).await;
+        }
+        done
+    }
+
+    async fn write(&self, rel: &str, text: &str) -> Result<(), String> {
+        let text = base64(text.as_bytes());
+        self.send(&json!({"kind": "write", "path": rel, "contentB64": text}))
+            .await?;
+        Ok(())
+    }
+
+    /// 있는 파일의 권한을 맞추고 내용을 쓴다 — 내용이 들어가기 전에 권한부터다. 나만 읽던 파일이 잠깐도 남에게 열리지 않게.
+    async fn fill(&self, rel: &str, text: &str, mode: u32) -> Result<(), String> {
+        // 주인이 쓰지 못하는 권한은 다 쓴 뒤에 맞춘다.
+        self.set_mode(rel, mode | 0o600).await?;
+        self.write(rel, text).await?;
+        if mode & 0o600 != 0o600 {
+            self.set_mode(rel, mode).await?;
+        }
         Ok(())
     }
 
@@ -392,8 +428,10 @@ impl Tools {
         {
             // 지운 것이 링크면 내용으로는 되살릴 수 없다.
             let link = after.is_none() && entry.as_ref().is_some_and(|e| e.link);
+            // 같은 파일을 다른 이름(대소문자, 폴더 안의 링크)으로 고쳐도 한 파일로 적는다.
+            let real = spot.real.clone().filter(|_| !link);
             log(&ChangeRecord {
-                path: spot.rel.clone(),
+                path: real.unwrap_or_else(|| spot.rel.clone()),
                 before,
                 after,
                 mode: entry.and_then(|e| e.mode),

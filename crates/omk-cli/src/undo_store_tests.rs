@@ -213,6 +213,21 @@ fn what_could_not_be_undone_stays_and_can_be_passed() {
     }
 }
 
+/// 더 앞의 질문을 되돌린 뒤에도 지나간 질문에 다시 닿는다 — 그 사이 막던 까닭을 치웠을 수 있다.
+#[test]
+fn a_passed_question_is_reached_again() {
+    let t = tmp("again");
+    let mut store = UndoStore::open(&t.0, ID);
+    store.add(1, &record("a", None, Some("1")));
+    store.add(2, &record("b", None, Some("2")));
+    assert_eq!(store.next(false), Some(2));
+    assert!(store.pass(2, false));
+    assert_eq!(store.next(false), Some(1));
+    let a = vec!["a".to_owned()];
+    store.mark(1, true, a, BTreeMap::new()).unwrap();
+    assert_eq!(store.next(false), Some(2));
+}
+
 /// 되돌릴 수 없는 변경도 마지막 질문이다 — 그 앞 질문으로 넘어가지 않는다.
 #[test]
 fn a_question_with_only_lost_changes_is_the_last_one() {

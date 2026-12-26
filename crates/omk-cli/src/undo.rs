@@ -145,13 +145,8 @@ fn sha(content: Option<&str>) -> Option<String> {
 /// 계획을 세우고 실행한다 — 한 일을 줄마다 돌려준다(화면에 찍을 글). 묻지 않는다.
 pub(crate) async fn run(session: &mut Session, redo: bool) -> Vec<String> {
     let (question, entries) = {
-        let store = session.store();
-        let q = if redo {
-            store.next_redo()
-        } else {
-            store.next_undo()
-        };
-        match q {
+        let mut store = session.store();
+        match store.next(redo) {
             Some(q) => (q, store.left(q, redo)),
             None => {
                 return vec![if redo {

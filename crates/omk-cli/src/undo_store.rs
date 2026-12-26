@@ -501,6 +501,18 @@ impl UndoStore {
         self.modes.get(&(question, path.to_owned())).copied()
     }
 
+    /// `/undo`(`/redo`)가 이번에 볼 질문 — 없으면 지나간 것을 처음부터 다시 본다. 그 사이 막던 까닭이 없어졌을 수 있다.
+    pub(crate) fn next(&mut self, redo: bool) -> Option<usize> {
+        let look = |s: &Self| match redo {
+            true => s.next_redo(),
+            false => s.next_undo(),
+        };
+        look(self).or_else(|| {
+            self.passed[usize::from(redo)].clear();
+            look(self)
+        })
+    }
+
     /// 하나도 못 한 질문을 지나간다 — 더 갈 곳이 있는가를 돌려준다. 없으면 처음부터 다시 본다.
     pub(crate) fn pass(&mut self, question: usize, redo: bool) -> bool {
         self.passed[usize::from(redo)].insert(question);
