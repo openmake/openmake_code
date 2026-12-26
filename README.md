@@ -24,11 +24,13 @@
 
 ### 앱 — macOS
 
+최신 판을 받아 체크섬을 맞춰 보고 연다. `V` 는 최신 판 번호이고, `shasum` 줄에서 `OK` 가 나와야 한다.
+
 ```bash
-V=$(curl -fsS -o /dev/null -w '%{redirect_url}' https://github.com/openmake/openmake_code/releases/latest | sed 's|.*/v||')   # 최신 판 번호
+V=$(curl -fsS -o /dev/null -w '%{redirect_url}' https://github.com/openmake/openmake_code/releases/latest | sed 's|.*/v||')
 url="https://github.com/openmake/openmake_code/releases/download/v$V"
 curl -fLO "$url/OpenMake-Code-$V-arm64.dmg"
-curl -fsSL "$url/SHA256SUMS" | grep "OpenMake-Code-$V-arm64.dmg" | shasum -a 256 -c    # "OK" 가 나와야 한다
+curl -fsSL "$url/SHA256SUMS" | grep "OpenMake-Code-$V-arm64.dmg" | shasum -a 256 -c
 open "OpenMake-Code-$V-arm64.dmg"
 ```
 
@@ -55,15 +57,15 @@ open "OpenMake-Code-$V-arm64.dmg"
 
 실행 파일 하나를 받아 PATH 에 둔다. Node 판(`@openmake/cli`)을 쓰고 있었으면 먼저 지운다 — [crates/omk-cli/README.md](crates/omk-cli/README.md) "설치".
 
-macOS(Apple Silicon):
+macOS(Apple Silicon) — `shasum` 줄에서 `OK` 가, 마지막 줄에서 `~/.local/bin/openmake-code` 하나만 나와야 한다:
 
 ```bash
-V=$(curl -fsS -o /dev/null -w '%{redirect_url}' https://github.com/openmake/openmake_code/releases/latest | sed 's|.*/v||')   # 최신 판 번호
+V=$(curl -fsS -o /dev/null -w '%{redirect_url}' https://github.com/openmake/openmake_code/releases/latest | sed 's|.*/v||')
 url="https://github.com/openmake/openmake_code/releases/download/v$V"
 curl -fLO "$url/openmake-code-$V-macos-arm64"
-curl -fsSL "$url/SHA256SUMS" | grep "openmake-code-$V-macos-arm64" | shasum -a 256 -c   # "OK" 가 나와야 한다
+curl -fsSL "$url/SHA256SUMS" | grep "openmake-code-$V-macos-arm64" | shasum -a 256 -c
 mkdir -p ~/.local/bin && install -m 755 "openmake-code-$V-macos-arm64" ~/.local/bin/openmake-code
-hash -r; which -a openmake-code      # ~/.local/bin/openmake-code 하나만 나와야 한다
+hash -r; which -a openmake-code
 ```
 
 `which` 가 아무것도 내지 않으면 `~/.local/bin` 이 PATH 에 없는 것이다 — `~/.zshrc` 에 `export PATH="$HOME/.local/bin:$PATH"` 를 넣는다.
@@ -82,15 +84,15 @@ curl.exe -fL -o "$dir\openmake-code.exe" "$url/openmake-code-$V-windows-x64.exe"
 
 새 터미널에서 `where.exe openmake-code` 로 하나만 나오는지 본다.
 
-Linux(x64):
+Linux(x64) — `sha256sum` 줄에서 `OK`(또는 `성공`)가, 마지막 줄에서 `~/.local/bin/openmake-code` 하나만 나와야 한다:
 
 ```bash
-V=$(curl -fsS -o /dev/null -w '%{redirect_url}' https://github.com/openmake/openmake_code/releases/latest | sed 's|.*/v||')   # 최신 판 번호
+V=$(curl -fsS -o /dev/null -w '%{redirect_url}' https://github.com/openmake/openmake_code/releases/latest | sed 's|.*/v||')
 url="https://github.com/openmake/openmake_code/releases/download/v$V"
 curl -fLO "$url/openmake-code-$V-linux-x64"
-curl -fsSL "$url/SHA256SUMS" | grep "openmake-code-$V-linux-x64" | sha256sum -c   # "OK"(또는 "성공") 가 나와야 한다
+curl -fsSL "$url/SHA256SUMS" | grep "openmake-code-$V-linux-x64" | sha256sum -c
 mkdir -p ~/.local/bin && install -m 755 "openmake-code-$V-linux-x64" ~/.local/bin/openmake-code
-hash -r; which -a openmake-code      # ~/.local/bin/openmake-code 하나만 나와야 한다
+hash -r; which -a openmake-code
 ```
 
 정적으로 링크한 파일 하나라 배포판을 가리지 않는다. 대신 서버 이름은 `/etc/hosts` 와 DNS 로만 찾는다 — `.local`(mDNS) 이름이나, AAAA 물음을 거절하는
@@ -98,11 +100,11 @@ DNS 에만 있는 이름은 찾지 못한다. 그때는 `/etc/hosts` 에 적거�
 
 ### 소스에서 빌드
 
-Rust 는 `rust-toolchain.toml` 의 판을 쓴다(`rustup` 이 알아서 받는다).
+Rust 는 `rust-toolchain.toml` 의 판을 쓴다(`rustup` 이 알아서 받는다). 실행 파일은 `target/release/openmake-code` 에 생긴다.
 
 ```bash
 git clone https://github.com/openmake/openmake_code.git && cd openmake_code
-cargo build --release --locked -p omk-cli      # → target/release/openmake-code
+cargo build --release --locked -p omk-cli
 ```
 
 CI 는 macOS·Windows·Linux 에서 시험하지만 앱과 그 릴리스 파일은 macOS·Windows 에만 있다. 앱 묶음(.dmg·설치 파일)은 [crates/omk-app/README.md](crates/omk-app/README.md) "빌드".
@@ -120,12 +122,17 @@ CI 는 macOS·Windows·Linux 에서 시험하지만 앱과 그 릴리스 파일�
 ### 터미널 CLI
 
 ```bash
-openmake-code login                      # 서버 URL 과 API key 를 묻고 ~/.openmake/config.json 에 저장한다
-openmake-code status                     # 서버·기기 상태
-openmake-code connect ~/work/my-project  # 폴더를 상주 연결한다(웹에서 작업을 시작할 수 있게 된다). Ctrl+C 로 끝낸다
-openmake-code "테스트가 깨지는 원인을 찾아 고쳐줘" --dir ~/work/my-project   # 작업을 만들어 끝까지 따라간다
+openmake-code login
+openmake-code status
+openmake-code connect ~/work/my-project
+openmake-code "테스트가 깨지는 원인을 찾아 고쳐줘" --dir ~/work/my-project
 openmake-code help
 ```
+
+- `login` — 서버 URL 과 API key 를 묻고 `~/.openmake/config.json` 에 저장한다.
+- `status` — 서버·기기 상태를 보인다.
+- `connect <폴더>` — 폴더를 상주 연결한다(웹에서 작업을 시작할 수 있게 된다). Ctrl+C 로 끝낸다.
+- `"<할 일>" --dir <폴더>` — 작업을 만들어 끝까지 따라간다.
 
 판은 `openmake-code --version` 으로 본다(0.10.0 부터). **0.9.0 까지는 `--version` 같은 모르는 첫 인자도 "목표"가 되어 작업을 만든다** — 도움말은 `help` 로 본다.
 모든 명령과 옵션, 실험 기능인 로컬 에이전트(`openmake-code agent`)는 [crates/omk-cli/README.md](crates/omk-cli/README.md).
@@ -189,11 +196,12 @@ Cargo workspace 다. 서버·웹·TS 구현(적합성 기준)은 [openmake_llm](
 ### 검사
 
 CI(`.github/workflows/ci.yml`, macOS·Windows·Linux)와 같은 순서다. 툴체인은 `rust-toolchain.toml` 로 고정한다.
+`CI=true` 는 실제 Chrome 을 띄우는 시험을 건너뛰게 한다. 마지막 줄에는 `cargo-deny` 가 필요하다(CI 는 버전을 고정해 깐다).
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
-CI=true cargo test --locked            # CI=true: 실제 Chrome 을 띄우는 시험을 건너뛴다
+CI=true cargo test --locked
 cargo test --locked --manifest-path vendor/regress/Cargo.toml --features utf16
 node --test tools/
 (cd tools/helper-harness && npm ci --ignore-scripts)
@@ -201,7 +209,7 @@ cargo build --locked -p omk-helper
 node tools/helper-harness/harness.cjs --helper target/debug/omk-helper
 cargo build --locked -p omk-app --features smoke
 node tools/app-smoke/smoke.cjs target/debug/omk-app
-cargo deny check advisories licenses   # cargo-deny 필요(CI 는 버전 고정 설치)
+cargo deny check advisories licenses
 ```
 
 macOS 러너를 배정받지 못해 취소된 실행은 `.github/workflows/ci-rerun.yml` 이 3차 시도까지 자동으로 다시 건다(조건은 `tools/ci-rerun.mjs` 머리말).
