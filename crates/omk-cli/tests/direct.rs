@@ -96,11 +96,17 @@ fn direct_answers_without_a_login() {
 }
 
 #[test]
-fn direct_talks_only_to_the_compatible_server_and_leaves_queues() {
-    // 올리기를 끈 설정은 로그인 연결에서라면 대기열을 버린다.
-    for rsi in [
-        r#"{"rsi":{"record_evidence":true,"upload_evidence":true,"inject_guidance":true}}"#,
-        r#"{"rsi":{"record_evidence":true,"upload_evidence":false}}"#,
+fn direct_talks_only_to_the_compatible_server_and_keeps_queues_unless_off() {
+    // 올리기를 껐으면 직접 연결에서도 버린다 — 남겨 두면 다시 켰을 때 끄기 전의 것이 나간다.
+    for (rsi, kept) in [
+        (
+            r#"{"rsi":{"record_evidence":true,"upload_evidence":true,"inject_guidance":true}}"#,
+            true,
+        ),
+        (
+            r#"{"rsi":{"record_evidence":true,"upload_evidence":false}}"#,
+            false,
+        ),
     ] {
         let (openmake, openmake_url) = quiet();
         let (url, server) = serve(vec![listed(&[("m", "local")]), says("직접 답")]);
@@ -150,8 +156,13 @@ fn direct_talks_only_to_the_compatible_server_and_leaves_queues() {
             assert!(!asked.contains(&support::KEY.to_lowercase()), "{asked}");
         }
         assert_untouched(&openmake);
-        assert_eq!(listing(&evidence), before);
-        assert_eq!(std::fs::read_to_string(&waiting).unwrap(), "{}");
+        assert_eq!(r.err.contains("대기열은 그대로입니다"), kept, "{}", r.err);
+        if kept {
+            assert_eq!(listing(&evidence), before);
+            assert_eq!(std::fs::read_to_string(&waiting).unwrap(), "{}");
+        } else {
+            assert_eq!(listing(&evidence), Vec::<String>::new());
+        }
     }
 }
 

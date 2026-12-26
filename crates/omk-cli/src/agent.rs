@@ -283,9 +283,15 @@ impl<'a> Desk<'a> {
             }
             Link::Direct(_) => {
                 if settings.rsi.record || settings.rsi.upload || settings.rsi.inject {
-                    out::err(
-                        "직접 연결에서는 증거를 기록하거나 올리지 않고 서버 지침을 받지 않습니다(설정과 대기열은 그대로입니다).",
-                    );
+                    // 올리기를 껐으면 위에서 대기열을 비웠다.
+                    let kept = if settings.rsi.upload {
+                        "설정과 대기열은"
+                    } else {
+                        "설정은"
+                    };
+                    out::err(&format!(
+                        "직접 연결에서는 증거를 기록하거나 올리지 않고 서버 지침을 받지 않습니다({kept} 그대로입니다)."
+                    ));
                 }
                 (None, None, None)
             }
