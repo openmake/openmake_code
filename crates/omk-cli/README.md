@@ -12,8 +12,10 @@
 **Node 판을 먼저 지운다.** 명령 이름이 같아 둘 다 있으면 PATH 에서 앞선 쪽이 돈다.
 
 ```bash
-npm rm -g @openmake/cli      # npm link 로 깐 경우. alias 로 쓰고 있었으면 셸 설정에서 그 줄을 지운다
+npm rm -g @openmake/cli
 ```
+
+`npm link` 로 깐 경우다. alias 로 쓰고 있었으면 셸 설정에서 그 줄을 지운다.
 
 실행 파일에 든 외부 소프트웨어의 라이선스 글은 같은 릴리스의 `THIRD_PARTY_LICENSES-<OS>.txt` 에 있다.
 
@@ -112,13 +114,15 @@ npm rm -g @openmake/cli      # npm link 로 깐 경우. alias 로 쓰고 있었�
 **읽은 파일의 내용과 명령의 출력이 그대로 들어간다.** API 키와 MCP 설정의 비밀만 `[REDACTED]` 로 가린다 — 다른 비밀은 가리지 않는다. 저절로 지워지지 않는다.
 
 ```bash
-openmake-code agent --continue               # 이 폴더에서 마지막으로 쓴 세션을 잇는다. 할 일을 함께 주면 한 번만 묻는다
+openmake-code agent --continue
 openmake-code agent --resume <세션 id>
-openmake-code agent sessions                 # id, 시작 시각, 턴 수, 첫 질문
+openmake-code agent sessions
 openmake-code agent sessions --delete <세션 id>
-openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 폴더의 것은 ~/.openmake/sessions 를 지운다
+openmake-code agent sessions --delete-all
 ```
 
+- `--continue` 는 이 폴더에서 마지막으로 쓴 세션을 잇는다. 할 일을 함께 주면 한 번만 묻는다.
+- `sessions` 는 id, 시작 시각, 턴 수, 첫 질문을 보인다. `--delete-all` 은 이 폴더의 것을 모두 지운다 — 모든 폴더의 것은 `~/.openmake/sessions` 를 지운다.
 - 한 번 묻는 꼴은 `--continue`·`--resume` 을 주었을 때만 저장한다.
 - 폴더는 0700, 파일은 0600 이다. 길목에 심볼릭 링크나 남의 것이 있으면 쓰지 않고 알린 뒤 저장 없이 계속한다. Windows 는 권한과 소유자를 보지 않는다.
 - 이어 한 세션은 "모두 허용"을 물려받지 않는다. 다른 폴더의 세션과 다른 창에서 쓰는 중인 세션은 열지 않는다(목록에는 보인다).
@@ -183,8 +187,10 @@ openmake-code agent sessions --delete-all    # 이 폴더의 것 모두. 모든 
 { "rsi": { "record_evidence": true, "upload_evidence": true, "inject_guidance": true } }
 ```
 
+무엇이 켜졌는지, 쌓은 수, 마지막으로 올리고 받은 때, 주입 중인 지침은 이렇게 본다(다른 폴더의 것은 `--dir <폴더>`).
+
 ```bash
-openmake-code agent rsi [--dir .]            # 무엇이 켜졌는지, 쌓은 수, 마지막으로 올리고 받은 때, 주입 중인 지침
+openmake-code agent rsi
 ```
 
 **끄기** — `false` 로 바꾸거나 `rsi` 를 통째로 지운다. 올리기만 멈추려면 `upload_evidence` 를, 이 PC 의 기록까지 멈추려면 `upload_evidence` 와 `record_evidence` 를 둘 다 끈다

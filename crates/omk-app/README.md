@@ -24,9 +24,11 @@
 
 ## 빌드
 
+첫 줄은 실행 파일만, 둘째 줄은 묶음(`.app`·`.dmg` / NSIS)을 만든다.
+
 ```bash
-cargo build -p omk-app                                  # 실행 파일만
-cd crates/omk-app && npm ci && npx tauri build          # 묶음(.app·.dmg / NSIS)
+cargo build -p omk-app
+cd crates/omk-app && npm ci && npx tauri build
 ```
 
 배포용 묶음은 외부 크레이트의 라이선스 글도 담는다: 루트에서 `node tools/licenses.mjs make` 를 돌린 뒤 `npx tauri build --config tauri.release.conf.json`. 평소의 빌드가
@@ -48,8 +50,10 @@ macOS 알림은 `.app` 묶음에서만 뜬다. 서명은 ad-hoc 이다. 판은 �
 ```bash
 (cd tools/helper-harness && npm ci --ignore-scripts)
 cargo build -p omk-app --features smoke
-node tools/app-smoke/smoke.cjs target/debug/omk-app [--shots <폴더>]
+node tools/app-smoke/smoke.cjs target/debug/omk-app
 ```
+
+끝에 `--shots <폴더>` 를 붙이면 화면을 그 폴더에 찍어 둔다.
 
 깔린 앱이 스스로 바뀌는 길은 `tools/app-smoke/update.cjs` 가 Windows CI 에서 진짜 설치 프로그램으로 돈다: 판을 0.0.1 로 낮추고 임시 공개 키를 넣은
 옛 판을 깔아, 이번 판을 받게 한다. 파일이 서명과 다르면 버리는 것과, 바뀐 앱이 다시 켜져 같은 서버를 쓰는 것까지 본다. 릴리스 키는 쓰지 않는다.
