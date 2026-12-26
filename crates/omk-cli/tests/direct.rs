@@ -682,3 +682,40 @@ fn the_first_run_sets_up_and_goes_on_to_talk() {
     let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(saved["default"], "local");
 }
+
+/// `{env:…}` 로 쓴 MCP 설정에는 비밀이 없다 — 모델이 본 글을 그대로 써도 사용자의 파일이 같다.
+#[test]
+fn an_mcp_setting_does_not_spoil_what_is_read_and_written() {
+    const TEXT: &str = "services:\n  db:\n    image: postgres:16-alpine\n    user: admin:postgres\n// switch (x) { default: token= session= }\nMAX_TOKENS=200000\n";
+    let pc = Pc::new();
+    write_private(
+        &pc.home.join(".openmake/agent.json"),
+        r#"{"mcp":{"servers":{
+          "pg":{"type":"local","command":["x"],"disabled":true,"environment":{
+            "A":"postgres://postgres:{env:HOME}@h/app","B":"redis://default:{env:HOME}@h","C":"mongodb://admin:{env:HOME}@h","MAX_TOKENS":"200000"}},
+          "web":{"type":"remote","url":"https://example.com/mcp","disabled":true,"headers":{
+            "Authorization":"Token token={env:HOME}","Cookie":"session={env:HOME}"}}}}}"#,
+    );
+    let file = Path::new(&pc.work_str()).join("a.yml");
+    std::fs::write(&file, TEXT).unwrap();
+    let turn = |call| {
+        let (url, server) = serve(vec![listed(&[("m", "local")]), call, says("끝")]);
+        let link = json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768});
+        providers(
+            &pc,
+            &json!({"default": "l", "providers": {"l": link}}).to_string(),
+        );
+        let r = pc.run(&["agent", "질문", "--auto-edit"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        let last = server.join().unwrap().pop().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&last[last.find('{').unwrap()..]).unwrap();
+        let said = body["messages"].as_array().unwrap().last().unwrap();
+        said["content"].as_str().unwrap().to_owned()
+    };
+    let seen = turn(asks("read", json!({"path": "a.yml"})));
+    assert!(seen.contains("postgres"), "{seen}");
+    std::fs::remove_file(&file).unwrap();
+    turn(asks("write", json!({"path": "a.yml", "content": seen})));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), TEXT);
+}

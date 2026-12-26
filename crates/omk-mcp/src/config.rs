@@ -34,6 +34,19 @@ const RESERVED_ENV_PREFIXES: &[&str] = &["OMK_", "OPENMAKE_"];
 const REDACTED: &str = "[REDACTED]";
 /// 가리는 값의 최소 길이(bytes).
 const SECRET_MIN: usize = 6;
+/// 알려진 키의 머리말.
+const KEY_HEADS: [&str; 10] = [
+    "sk_",
+    "gsk_",
+    "hf_",
+    "ghp_",
+    "gho_",
+    "github_pat_",
+    "glpat_",
+    "xai_",
+    "nvapi_",
+    "r8_",
+];
 
 /// 설정이 틀린 자리와 까닭. 값은 담지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,7 +265,7 @@ impl ServerConfig {
             ServerKind::Local(l) => {
                 let env = l.environment.iter();
                 out.extend(
-                    env.filter(|(k, v)| secret_name(k) || !plain(v))
+                    env.filter(|(k, v)| secret_value(k, v))
                         .map(|(_, v)| v.as_str()),
                 );
                 out.extend(argument_secrets(l.command.iter().map(String::as_str)));
@@ -261,7 +274,7 @@ impl ServerConfig {
                 out.extend(query_secrets(&r.url));
                 for (k, v) in &r.headers {
                     let Ok(v) = v.to_str() else { continue };
-                    if !secret_name(k.as_str()) && plain(v) {
+                    if !secret_value(k.as_str(), v) {
                         continue;
                     }
                     out.push(v);
@@ -270,7 +283,7 @@ impl ServerConfig {
                 }
             }
         }
-        out.retain(|v| v.len() >= SECRET_MIN);
+        out.retain(|v| v.len() >= SECRET_MIN && !only_variables(v));
         out
     }
 }
@@ -284,7 +297,8 @@ fn hide(text: &str, mut values: Vec<&str>) -> String {
         .fold(text.to_owned(), |t, v| t.replace(v, REDACTED))
 }
 
-/// 이름이 비밀 같은 인자의 값과, `--header "Authorization: Bearer …"` 처럼 인자로 준 헤더의 값.
+/// 이름이 비밀 같은 인자의 값, `--header "Authorization: Bearer …"` 처럼 인자로 준 헤더의 값, 이름과 상관없이 키의 꼴인 값과 주소에 적은
+/// 비밀번호.
 fn argument_secrets<'a>(args: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     let (mut out, mut named, mut header) = (Vec::new(), false, false);
     for a in args {
@@ -299,10 +313,21 @@ fn argument_secrets<'a>(args: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
             out.extend(v.split_once(' ').map(|(_, token)| token));
         }
         match a.split_once('=') {
-            Some((k, v)) if secret_name(k) => out.push(v),
+            // 주소 안의 `=` 앞은 이름이 아니다.
+            Some((k, v)) if secret_name(k) && !k.contains("://") => out.push(v),
             _ if named => out.push(a),
             _ => {}
         }
+        let value = a.split_once('=').map_or(a, |(_, v)| v);
+        out.extend(Some(value).filter(|v| key_shaped(v)));
+        let (password, query) = address_parts(a);
+        out.extend(password);
+        out.extend(
+            query
+                .into_iter()
+                .filter(|(k, _)| secret_name(k))
+                .map(|(_, v)| v),
+        );
         named = a.starts_with('-') && !a.contains('=') && secret_name(a);
         header = matches!(a, "--header" | "-H");
     }
@@ -313,7 +338,7 @@ fn query_secrets(url: &Url) -> impl Iterator<Item = &str> {
     let query = url.query().unwrap_or("").split('&');
     query
         .filter_map(|p| p.split_once('='))
-        .filter(|(k, v)| secret_name(k) || !plain(v))
+        .filter(|(k, v)| secret_value(k, v))
         .map(|(_, v)| v)
 }
 
@@ -366,20 +391,27 @@ impl Spill<'_> {
                     }
                     self.add(address_secrets(s));
                     if let Ok(url) = parsed {
-                        self.add(query_secrets(&url).chain(url.password()));
+                        let password = url.password().filter(|p| *p != url.username());
+                        self.add(query_secrets(&url).chain(password));
                     }
                     return;
                 }
                 if matches!(key, "command" | "args") {
                     self.add(argument_secrets(s.split_whitespace()));
+                    return;
                 }
                 let s = expand("", s, self.env).unwrap_or_else(|_| s.clone());
-                if secret_name(key) || !plain(&s) {
+                // 환경 변수와 헤더가 아닌 자리의 글(`"transport": "streamable-http"`)은 이름이나 꼴이 비밀일 때만 본다.
+                let given = matches!(parent, "environment" | "env" | "headers");
+                if (given || secret_name(key)) && secret_value(key, &s) {
                     self.add(s.split_once(' ').map(|(_, token)| token));
                     self.add([s.as_str()]);
+                } else if !given {
+                    self.add(argument_secrets(s.split_whitespace()));
                 }
             }
-            Value::Number(n) if secret_name(key) => {
+            // 짧은 수와 세는 수(`MAX_TOKENS`)는 다른 글에도 흔하다.
+            Value::Number(n) if secret_name(key) && !counts(key) && n.to_string().len() >= 10 => {
                 self.add([n.to_string().as_str()]);
                 // 큰 수는 읽으면서 자릿수를 잃는다 — 파일에 적힌 글을 찾는다.
                 if let Some(n) = n.as_f64().filter(|_| !n.is_i64() && !n.is_u64()) {
@@ -414,42 +446,69 @@ impl Spill<'_> {
         if secret_name(key) && !s.contains("://") {
             parts.push(s);
         }
+        // 조각은 변수 옆에 적힌 비밀일 때만 — `session=` 이나 낱말 하나를 가리면 멀쩡한 글이 망가진다. 적힌 글 전체는 위에서 가렸다.
         for part in parts {
             self.add([part]);
             for literal in split_env(part).0 {
-                self.add([token(literal).as_str()]);
+                let literal = token(literal);
+                let literal = without_last_name(&literal);
+                if !plain(literal.trim_matches(|c: char| !c.is_alphanumeric())) {
+                    self.add([literal]);
+                }
             }
         }
     }
 
     fn add<'v>(&mut self, values: impl IntoIterator<Item = &'v str>) {
-        let long = values.into_iter().filter(|v| v.len() >= SECRET_MIN);
+        let long = values.into_iter();
+        let long = long.filter(|v| v.len() >= SECRET_MIN && !only_variables(v));
         self.out.extend(long.map(str::to_owned));
     }
 }
 
-/// 주소에 적힌 그대로의 계정 정보와, `?`·`#` 뒤의 비밀 — [`Url`] 은 글자를 바꿔 담아 파일의 글과 다를 수 있다.
+/// 주소에 적힌 그대로의 비밀번호와, `?`·`#` 뒤의 비밀 — [`Url`] 은 글자를 바꿔 담아 파일의 글과 다를 수 있다.
 fn address_secrets(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+    let (password, query) = address_parts(s);
+    let query = query.into_iter().filter(|(k, v)| secret_value(k, v));
+    password.into_iter().chain(query.map(|(_, v)| v)).collect()
+}
+
+/// 주소의 비밀번호 자리와 `?`·`#` 뒤의 이름·값. 계정 이름은 비밀이 아니고 흔한 낱말(`postgres`, `default`)이라, 키의 꼴일 때와 비밀번호로
+/// 쓴 것이 다를 때만 비밀번호로 친다.
+fn address_parts(s: &str) -> (Option<&str>, Vec<(&str, &str)>) {
     let Some((_, rest)) = s.split_once("://") else {
-        return out;
+        return (None, Vec::new());
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    if let Some((account, _)) = rest[..end].rsplit_once('@') {
-        out.push(account);
-        out.extend(account.split_once(':').map(|(_, password)| password));
+    let account = rest[..end].rsplit_once('@').map(|(account, _)| account);
+    let password = account.and_then(|a| match a.split_once(':') {
+        Some((name, password)) => Some(password).filter(|p| *p != name),
+        None => Some(a).filter(|a| key_shaped(a)),
+    });
+    let query = rest.split_once(['?', '#']).map_or("", |(_, q)| q);
+    let pairs = query.split(['&', '?', '#']);
+    (password, pairs.filter_map(|p| p.split_once('=')).collect())
+}
+
+/// 끝에 붙은 `이름=`(그 뒤가 변수다)을 뗀 글.
+fn without_last_name(s: &str) -> &str {
+    let at = s.rfind([' ', ';', ',', '&']).map_or(0, |i| i + 1);
+    let name = s[at..].strip_suffix('=').unwrap_or("");
+    let word = |b: u8| b.is_ascii_alphanumeric() || b"_-".contains(&b);
+    if !name.is_empty() && name.bytes().all(word) && !looks_like_key(name) {
+        s[..at].trim_end()
+    } else {
+        s
     }
-    if let Some((_, query)) = rest.split_once(['?', '#']) {
-        let pairs = query
-            .split(['&', '?', '#'])
-            .filter_map(|p| p.split_once('='));
-        out.extend(
-            pairs
-                .filter(|(k, v)| secret_name(k) || !plain(v))
-                .map(|(_, v)| v),
-        );
-    }
-    out
+}
+
+/// `{env:이름}`·`${이름}` 뿐인 글(앞에 `Bearer ` 가 있어도) — 적힌 비밀이 없다. `$이름` 은 `$` 로 시작하는 비밀번호와 가를 수 없어 아니다.
+fn only_variables(v: &str) -> bool {
+    let v = v.split_once(' ').map_or(v, |(_, token)| token).trim();
+    let shell = v.strip_prefix("${").and_then(|n| n.strip_suffix('}'));
+    let shell = shell.is_some_and(valid_env);
+    let (literals, names) = split_env(v);
+    shell || !names.is_empty() && literals.concat().is_empty() && names.iter().all(|n| valid_env(n))
 }
 
 /// `{env:…}` 를 뺀 글 조각들과, 그 안의 이름들.
@@ -475,20 +534,32 @@ fn valid_env(name: &str) -> bool {
 
 /// 변수 이름의 글자만으로 된 키인가 — 알려진 머리말이 붙었거나, `_` 로 나눈 한 토막이 길고 숫자가 섞였다.
 pub fn looks_like_key(n: &str) -> bool {
-    const HEADS: [&str; 10] = [
-        "sk_",
-        "gsk_",
-        "hf_",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "glpat_",
-        "xai_",
-        "nvapi_",
-        "r8_",
-    ];
     let long_mixed = |part: &str| part.len() >= 16 && part.bytes().any(|b| b.is_ascii_digit());
-    (n.len() >= 20 && HEADS.iter().any(|h| n.starts_with(h))) || n.split('_').any(long_mixed)
+    (n.len() >= 20 && KEY_HEADS.iter().any(|h| n.starts_with(h))) || n.split('_').any(long_mixed)
+}
+
+/// 이름이 없어도 키로 볼 글 — 알려진 머리말(`sk-` 처럼 `-` 로 잇는 것도)이 붙었거나, 글자와 숫자만 길게 섞였다. 패키지 이름·판·경로는 아니다.
+fn key_shaped(v: &str) -> bool {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let head = v.len() >= 20 && v.bytes().all(|b| word(b) || b == b'-') && {
+        let v = v.replace('-', "_");
+        KEY_HEADS.iter().any(|h| v.starts_with(h))
+    };
+    head || v.bytes().all(word) && looks_like_key(v)
+}
+
+/// 이름이 비밀 같거나, 흔한 글이 아닌 값. 세는 수와 짧은 수는 흔하다.
+fn secret_value(name: &str, v: &str) -> bool {
+    if v.bytes().all(|b| b.is_ascii_digit()) && (counts(name) || !secret_name(name) && v.len() < 10)
+    {
+        return false;
+    }
+    secret_name(name) || !plain(v)
+}
+
+/// `MAX_TOKENS` 처럼 토큰을 세는 이름.
+fn counts(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with("tokens")
 }
 
 /// 경로나 낱말 하나(`/Users/…`, `C:\\…`, `production`) — 가리면 결과의 멀쩡한 글까지 망가진다.
@@ -1341,6 +1412,71 @@ mod tests {
         let kept = "Bearer {env:DB_HOST} https://api.example.com/ postgres://";
         assert_eq!(c.redact(kept), kept);
         assert!(!format!("{c:?}").contains("s3cret"), "{c:?}");
+    }
+
+    /// 어떤 설정이 있어도 그대로여야 하는 글 — 모델이 읽고 그대로 적으므로, 가리면 사용자의 파일이 망가진다. **가리는 규칙을 넓힐 때는 이
+    /// 목록도 늘린다.**
+    const COMMON: &str = "\
+switch (x) { default: return; case 1: token= session= sid_2026= }
+default: postgres: admin: postgres admin app root {env:PW} {env:TOK} ${AUTH_TOKEN} $AUTH_TOKEN
+image: postgres:16-alpine
+postgres://localhost:5432/app redis://localhost https://example.com/mcp
+Authorization: Bearer Basic Token Cookie password secret
+retries: 200000 timeout: 120000 port: 80808080
+npx -y @modelcontextprotocol/server-postgres@1.0.0 mcp-server-2026-latest --verbose
+streamable-http stdio src/app.config.ts read_file_v2 application/json require
+MAX_TOKENS API_KEY access_token";
+
+    /// 멀쩡한 서버든 틀린 서버든, 비밀이 없는 설정은 흔한 글을 건드리지 않는다.
+    #[test]
+    fn common_text_stays_as_it_is() {
+        let env = env_of(&[
+            ("PW", "resolved-s3cret"),
+            ("TOK", "resolved-t0ken"),
+            ("DB_HOST", "db.example.com"),
+        ]);
+        for server in [
+            r#""type":"local","command":["x"],"environment":{"U":"redis://default:{env:PW}@h/0"}"#,
+            r#""type":"local","command":["x"],"environment":{"U":"postgres://postgres:{env:PW}@h/app"}"#,
+            r#""type":"local","command":["x"],"environment":{"U":"postgres://postgres@{env:DB_HOST}/app"}"#,
+            r#""type":"local","command":["x"],"environment":{"U":"mongodb://admin:{env:PW}@h"}"#,
+            r#""type":"local","command":["x"],"environment":{"U_TOKEN":"token={env:TOK}","MAX_TOKENS":"200000","TIMEOUT":"120000"}"#,
+            r#""type":"local","command":["npx","-y","@modelcontextprotocol/server-postgres@1.0.0","mcp-server-2026-latest","postgresql://postgres:{env:PW}@h/app","postgres://postgres:postgres@h/app","--header","Authorization: Bearer ${AUTH_TOKEN}"]"#,
+            r#""type":"remote","url":"https://example.com/mcp","headers":{"Authorization":"Token token={env:TOK}"}"#,
+            r#""type":"remote","url":"https://example.com/mcp","headers":{"Cookie":"session={env:TOK}","X-Auth":"sid_2026={env:TOK}","X-Key":"${AUTH_TOKEN}"}"#,
+            r#""command":"npx","transport":"streamable-http","tools":["read_file_v2"],"args":["-y","@modelcontextprotocol/server-postgres@1.0.0","postgresql://postgres:{env:PW}@h/app","${AUTH_TOKEN}"],"env":{"MAX_TOKENS":200000,"U":"postgres://postgres:{env:PW}@h/app"}"#,
+        ] {
+            for extra in ["", r#","nope":1"#] {
+                let json = format!(r#"{{"mcp":{{"servers":{{"s":{{{server}{extra}}}}}}}}}"#);
+                let c = McpConfig::parse_with(&json, &env).unwrap();
+                assert_eq!(c.redact(COMMON), COMMON, "{json}");
+            }
+        }
+    }
+
+    /// 인자에 적은 것은 이름이 없어도 꼴로 안다 — 멀쩡한 서버의 `command` 와 틀린 서버의 `args` 가 같다.
+    #[test]
+    fn secrets_in_arguments_are_known_by_their_shape() {
+        let key = "ghp_0123456789abcdefABCDEF0123456789abcd";
+        let list = format!(
+            r#"["npx","-y","postgresql://app:pass;s3cret=@host/db?sslmode=require","--pat","{key}","--k=sk-proj-0123456789abcdef","https://h/#access_token=frag-s3cret"]"#
+        );
+        for server in [
+            format!(r#""type":"local","command":{list}"#),
+            format!(r#""command":"npx","args":{list}"#),
+        ] {
+            let json = format!(r#"{{"mcp":{{"servers":{{"s":{{{server}}}}}}}}}"#);
+            let c = McpConfig::parse(&json).unwrap();
+            let shown = c.redact(&json);
+            for secret in ["s3cret", key, "sk-proj"] {
+                assert!(!shown.contains(secret), "{shown}");
+            }
+            assert!(
+                shown.contains("postgresql://app:[REDACTED]@host/db?sslmode=require"),
+                "{shown}"
+            );
+            assert_eq!(c.redact(COMMON), COMMON);
+        }
     }
 
     #[test]
