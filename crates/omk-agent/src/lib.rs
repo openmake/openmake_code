@@ -34,6 +34,7 @@ mod spec;
 mod sse;
 mod todo;
 mod tools;
+mod undo;
 
 pub use agents::{Access, Asker, Subagent};
 pub use change::{Change, ChangeAnswer, ChangeConfirm, ChangeKind, ChangePolicy};
@@ -54,3 +55,4 @@ pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, 
 pub use server_url::{FoundUrl, find_urls, is_exposed};
 pub use todo::{TodoItem, TodoState};
 pub use tools::{Cause, ToolResult, Tools};
+pub use undo::{ChangeLog, ChangeRecord};

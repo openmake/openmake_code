@@ -404,3 +404,89 @@ fn diagnostics_follow_the_core() {
     });
     assert_eq!(a.count(), 2);
 }
+
+#[test]
+fn changes_are_logged_after_they_succeed() {
+    use std::sync::{Arc, Mutex};
+
+    use omk_agent::ChangeRecord;
+    let t = folder();
+    std::fs::write(t.0.join("w/crlf.txt"), "a\r\nb\r\n").unwrap();
+    let records: Arc<Mutex<Vec<ChangeRecord>>> = Arc::default();
+    let sink = Arc::clone(&records);
+    block(async {
+        let tools = tools(&t).await.log_changes(Box::new(move |r| {
+            sink.lock().unwrap().push(r.clone());
+            Ok(())
+        }));
+        let call =
+            async |name: &str, args: Value| tools.call(Access::Full, name, &args.to_string()).await;
+        assert!(
+            call("write", json!({"path": "새.txt", "content": "가\n"}))
+                .await
+                .ok
+        );
+        assert!(
+            call("edit", json!({"path": "crlf.txt", "old": "a", "new": "x"}))
+                .await
+                .ok
+        );
+        assert!(call("delete", json!({"path": "새.txt"})).await.ok);
+        // 이미 같은 내용과 실패한 변경은 기록이 없다.
+        assert!(
+            call(
+                "write",
+                json!({"path": "crlf.txt", "content": "x\r\nb\r\n"})
+            )
+            .await
+            .ok
+        );
+        assert!(!call("delete", json!({"path": "없음.txt"})).await.ok);
+    });
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), 3, "{records:?}");
+    assert_eq!(records[0].before, None);
+    assert_eq!(records[0].after.as_deref(), Some("가\n"));
+    assert_eq!(records[1].before.as_deref(), Some("a\r\nb\r\n"));
+    assert_eq!(records[1].after.as_deref(), Some("x\r\nb\r\n"));
+    assert_eq!(records[2].before.as_deref(), Some("가\n"));
+    assert_eq!(records[2].after, None);
+}
+
+#[test]
+fn a_refused_change_is_not_logged_and_a_failed_log_is_told() {
+    let t = folder();
+    let a = Asked::new([ChangeAnswer::No]);
+    block(async {
+        let tools = asked_tools(&t, &a)
+            .await
+            .log_changes(Box::new(|_| panic!("거절된 변경은 기록하지 않는다")));
+        let r = tools
+            .call(
+                Access::Full,
+                "write",
+                &json!({"path": "새.txt", "content": "가"}).to_string(),
+            )
+            .await;
+        assert!(!r.ok, "{r:?}");
+    });
+    block(async {
+        let tools = tools(&t)
+            .await
+            .log_changes(Box::new(|_| Err("꽉 찼다".to_owned())));
+        let r = tools
+            .call(
+                Access::Full,
+                "write",
+                &json!({"path": "새.txt", "content": "가"}).to_string(),
+            )
+            .await;
+        assert!(r.ok, "{r:?}");
+        assert!(
+            r.text.ends_with("(되돌리기 자료를 남기지 못했습니다)"),
+            "{}",
+            r.text
+        );
+        assert_eq!(text(&t, "새.txt"), "가");
+    });
+}

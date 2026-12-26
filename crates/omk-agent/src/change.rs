@@ -3,11 +3,13 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::diff::{DiffLine, diff, stat};
 use crate::paths::{Spot, locate_file};
 use crate::spec::{DELETE, EDIT, text};
 use crate::tools::{Cause, Failed, Tools};
+use crate::undo::{ChangeLog, ChangeRecord};
 use serde_json::{Map, Value, json};
 
 /// 사용자에게 보일 변경 하나. 글은 모두 믿지 않는 입력이다 — 찍는 쪽이 보이는 꼴로 바꾼다.
@@ -52,6 +54,7 @@ pub enum ChangePolicy {
 pub(crate) struct Changes {
     policy: ChangePolicy,
     all: AtomicBool,
+    log: Mutex<Option<ChangeLog>>,
 }
 
 impl Changes {
@@ -59,6 +62,7 @@ impl Changes {
         Changes {
             policy,
             all: AtomicBool::new(false),
+            log: Mutex::new(None),
         }
     }
 
@@ -140,6 +144,16 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 impl Tools {
+    /// 파일을 바꿀 때마다 `log`에 넘긴다 — 코어에 쓴 뒤, 성공했을 때만.
+    pub fn log_changes(self, log: ChangeLog) -> Tools {
+        *self
+            .changes
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(log);
+        self
+    }
+
     async fn file(&self, path: &str) -> Result<Spot, String> {
         let path = path.to_owned();
         self.on_disk(move |root| locate_file(root, &path)).await
@@ -171,8 +185,17 @@ impl Tools {
         }
         let spot = self.file(text(args, "path")).await?;
         let missing = || Failed::new(Cause::NoFile, format!("파일이 없습니다: {}", spot.rel));
+        let mut before_missing = false;
         let (before, after) = if name == DELETE {
-            (None, None)
+            // 글이 아닌 파일은 지우되, 되돌릴 앞 내용은 없다.
+            let before = match self.content(&spot).await {
+                Ok(before) => before,
+                Err(_) => {
+                    before_missing = true;
+                    None
+                }
+            };
+            (before, None)
         } else {
             let before = self.content(&spot).await?;
             let after = match &before {
@@ -209,7 +232,9 @@ impl Tools {
             .await?;
         // 묻는 동안 파일이 바뀌었으면 본 것과 다른 것을 쓰게 된다.
         let now = self.file(&spot.rel).await?;
-        if now != spot || (after.is_some() && self.content(&now).await? != before) {
+        if now != spot
+            || ((after.is_some() || before.is_some()) && self.content(&now).await? != before)
+        {
             return Err("확인하는 동안 파일이 바뀌어 그만두었습니다 — 다시 읽고 하세요".into());
         }
         let req = match &after {
@@ -219,7 +244,25 @@ impl Tools {
             None => json!({"kind": "delete", "path": spot.rel}),
         };
         self.send(&req).await?;
-        Ok(format!("{done}: {}", spot.rel))
+        let mut note = "";
+        {
+            let mut log = self
+                .changes
+                .log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(log) = log.as_mut() {
+                let record = ChangeRecord {
+                    path: spot.rel.clone(),
+                    before,
+                    after,
+                };
+                if before_missing || log(&record).is_err() {
+                    note = " (되돌리기 자료를 남기지 못했습니다)";
+                }
+            }
+        }
+        Ok(format!("{done}: {}{note}", spot.rel))
     }
 }
 
