@@ -25,7 +25,6 @@ pub(crate) const CHANGED_SINCE: &str = "그 뒤에 바뀌어 건드리지 않았
 pub(crate) const UNREADABLE: &str = "읽지 못해 건드리지 않았습니다";
 
 /// 파일별로 (경로, 처음 앞 내용, 마지막 뒤 내용) — 경로의 첫 등장 차례.
-#[allow(dead_code)] // P14c
 pub(crate) fn span(entries: &[Entry]) -> Vec<(String, Option<String>, Option<String>)> {
     let mut out: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     for e in entries {
@@ -164,6 +163,70 @@ pub(crate) async fn run(session: &mut Session, redo: bool) -> Vec<String> {
             Some(before) => format!("{before}\n{line}"),
             None => line,
         });
+    }
+    lines
+}
+
+/// `all`이면 세션 전체, 아니면 마지막으로 변경이 있던 질문. 찍을 줄들.
+pub(crate) async fn diff(session: &Session, all: bool) -> Vec<String> {
+    let entries = {
+        let store = session.store();
+        if all {
+            store.all().to_vec()
+        } else {
+            store.of(store.last_question())
+        }
+    };
+    let mut lines = Vec::new();
+    for (path, before, _after) in span(&entries) {
+        let old = match &before {
+            None => None,
+            Some(sha) => {
+                let blob = session.store().blob(sha);
+                match blob {
+                    Ok(content) => Some(content),
+                    Err(_) => {
+                        lines.push(format!("── {} (자료가 없습니다)", visible::line(&path)));
+                        continue;
+                    }
+                }
+            }
+        };
+        let now = match session.tools.text(&path).await {
+            Ok(content) => content,
+            Err(why) => {
+                lines.push(format!(
+                    "── {} (읽지 못했습니다: {})",
+                    visible::line(&path),
+                    visible::line(&why)
+                ));
+                continue;
+            }
+        };
+        if old == now {
+            continue;
+        }
+        let diff_lines = omk_agent::line_diff(&old.unwrap_or_default(), &now.unwrap_or_default());
+        let added = diff_lines
+            .iter()
+            .filter(|l| matches!(l, omk_agent::DiffLine::Added(_)))
+            .count();
+        let removed = diff_lines
+            .iter()
+            .filter(|l| matches!(l, omk_agent::DiffLine::Removed(_)))
+            .count();
+        lines.push(format!("── {} (+{added} -{removed})", visible::line(&path)));
+        let rows = crate::change_confirm::rows(&omk_agent::ChangeKind::Edit(diff_lines));
+        let (shown, cut) = crate::change_confirm::preview(&rows);
+        if !shown.is_empty() {
+            lines.push(shown);
+        }
+        if cut {
+            lines.push("  ⋯".to_owned());
+        }
+    }
+    if lines.is_empty() {
+        lines.push("바뀐 파일이 없습니다".to_owned());
     }
     lines
 }

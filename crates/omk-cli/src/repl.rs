@@ -32,11 +32,12 @@ const HELP: &str = "명령:
   /provider     지금 연결과 저장된 제공자
   /undo         마지막 질문에서 바뀐 파일을 되돌린다(셸 명령이 바꾼 것은 못 한다)
   /redo         되돌린 것을 다시 한다
+  /diff [all]   마지막 질문에서(all: 이 세션에서) 바뀐 파일의 차이
   /exit         끝낸다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
 /// 전체 화면의 자동완성에 보이는 명령과 짧은 설명 — `HELP` 와 같은 것이어야 한다(시험이 본다).
-pub(crate) const COMMANDS: [(&str, &str); 12] = [
+pub(crate) const COMMANDS: [(&str, &str); 13] = [
     ("/help", "명령 목록"),
     ("/model", "모델 목록을 보거나 바꾼다"),
     ("/plan", "계획 모드 — 읽기만 한다"),
@@ -48,6 +49,7 @@ pub(crate) const COMMANDS: [(&str, &str); 12] = [
     ("/provider", "지금 연결과 저장된 제공자"),
     ("/undo", "마지막 질문에서 바뀐 파일을 되돌린다"),
     ("/redo", "되돌린 것을 다시 한다"),
+    ("/diff", "바뀐 파일의 차이"),
     ("/exit", "끝낸다"),
 ];
 pub(crate) const STOPPED: &str = "멈췄습니다 — 이어서 말하면 지금까지의 대화에 잇습니다.";
@@ -67,6 +69,7 @@ pub(crate) enum Input<'a> {
     Provider,
     Undo,
     Redo,
+    Diff(bool),
     Exit,
     /// 명령처럼 생겼지만 없는 것.
     Unknown(&'a str),
@@ -97,6 +100,8 @@ pub(crate) fn parse(line: &str) -> Input<'_> {
         (Some("provider"), _) => Input::Provider,
         (Some("undo"), "") => Input::Undo,
         (Some("redo"), "") => Input::Redo,
+        (Some("diff"), "") => Input::Diff(false),
+        (Some("diff"), "all") => Input::Diff(true),
         (Some("exit"), "") => Input::Exit,
         _ => Input::Unknown(line),
     }
@@ -172,6 +177,11 @@ pub(crate) async fn handle(
                 out::err("셸 명령이 바꾼 것과 파일의 실행 권한은 되돌리지 못합니다.");
             }
             for line in undo::run(s, what == Input::Redo).await {
+                out::say(&line);
+            }
+        }
+        Input::Diff(all) => {
+            for line in undo::diff(s, all).await {
                 out::say(&line);
             }
         }
@@ -288,6 +298,9 @@ mod tests {
             ("/provider local", Input::Provider),
             ("/undo", Input::Undo),
             ("/redo", Input::Redo),
+            ("/diff", Input::Diff(false)),
+            ("/diff all", Input::Diff(true)),
+            ("/diff x", Input::Unknown("/diff x")),
             ("/exit", Input::Exit),
             ("/exit 지금", Input::Unknown("/exit 지금")),
             ("/quit", Input::Unknown("/quit")),
