@@ -29,11 +29,12 @@ use crate::config::{self, Config};
 use crate::context::{self, Context, Stop, fail};
 use crate::front::{self, Front};
 use crate::guidance::Advisor;
-use crate::link::{self, Link};
+use crate::link::{self, Link, NoLink};
 use crate::providers;
 use crate::run::interrupted;
 use crate::screen::{Progress, Screen};
 use crate::sessions::{Store, unix_now};
+use crate::setup;
 use crate::tty::{self, Tty};
 use crate::upload::{Rest, Uploader};
 use crate::{api, confirm, evidence, out, repl, text, tui, update_notice};
@@ -539,6 +540,30 @@ impl<'a> Desk<'a> {
         }
     }
 
+    /// `/provider`의 글 — 키 값은 없다.
+    pub(crate) fn provider_lines(&self) -> String {
+        let mut lines = vec![match self.link.told() {
+            Some(told) => told,
+            None => format!("OpenMake 연결 — {}", visible::line(&self.link.dest().1)),
+        }];
+        match providers::load(&self.ctx.dir) {
+            Ok(Some(all)) => {
+                for p in &all.all {
+                    lines.push(format!(
+                        "{} — {} ({})",
+                        visible::line(&p.name),
+                        visible::line(&p.base_url),
+                        visible::line(&p.key_shown())
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(why) => lines.push(format!("providers.json 을 읽지 못했습니다 — {why}")),
+        }
+        lines.push("바꾸려면 끝내고 --provider <이름> 으로 다시 시작하세요.".to_owned());
+        lines.join("\n")
+    }
+
     /// 설정의 MCP 서버를 띄우고 알린다. 서버의 현재 폴더는 사용자 홈이다 — 받은 저장소에서 띄우면 그 안의 설정(`.npmrc` 등)이 서버의
     /// 명령을 바꿀 수 있다.
     async fn connect(&mut self) {
@@ -907,8 +932,21 @@ pub(crate) async fn agent(
     if let Some(cfg) = &login {
         secrets.push(cfg.api_key.clone());
     }
-    let link =
-        link::choose(args.provider.as_deref(), loaded, login).map_err(|e| fail(&e.told()))?;
+    let link = match link::choose(args.provider.as_deref(), loaded, login) {
+        Ok(link) => link,
+        Err(NoLink::Nothing) if question.is_none() && tty::interactive() => {
+            match setup::open(ctx, tty, !args.no_tui, true).await? {
+                Some(p) => {
+                    if let Ok(Some(key)) = p.key(&env) {
+                        secrets.push(key);
+                    }
+                    Link::Direct(p)
+                }
+                None => return Ok(0),
+            }
+        }
+        Err(e) => return Err(fail(&e.told())),
+    };
     // 전체 화면은 준비가 끝난 뒤에 띄운다 — 준비하다 실패한 까닭은 보통 화면에 남아야 한다. 그때까지 알린 것은 모아서 화면에도 보인다.
     let full = (question.is_none() && !args.no_tui && tui::usable()).then(tui::channel);
     let front = match &full {

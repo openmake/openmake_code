@@ -611,3 +611,53 @@ fn setup_without_a_terminal_shows_an_example_and_leaves_no_file() {
     let r = pc.run(&["agent", "setup", "local"]);
     assert_ne!(r.code, Some(0), "{}", r.err);
 }
+
+#[test]
+fn without_any_link_and_a_terminal_the_agent_says_how_to_start() {
+    let pc = Pc::new();
+    for args in [&["agent"][..], &["agent", "질문"]] {
+        let r = pc.run(args);
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+        assert!(r.err.contains("agent setup"), "{}", r.err);
+    }
+    assert!(!pc.home.join(".openmake/providers.json").exists());
+}
+
+/// 빈 홈에서 `agent` → 설정 → 저장 → 바로 대화.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_first_run_sets_up_and_goes_on_to_talk() {
+    // 목록은 설정이 시험하며 한 번, 시작하며 한 번 읽는다.
+    let list = || listed(&[("m1", "local")]);
+    let (url, server) = serve(vec![list(), list(), says("반갑습니다")]);
+    let pc = Pc::new();
+    let mut t = pc.terminal(&["agent", "--no-tui", "--context-tokens", "32768"]);
+    t.until("OpenMake 로그인");
+    t.answer("> ", "2");
+    t.answer("> ", &format!("{url}/v1"));
+    // 줄 단위 화면은 키 값을 받지 않는다 — 둘째가 "키 없음"이다.
+    t.until("키 없음");
+    t.answer("> ", "2");
+    t.until("m1");
+    t.answer("> ", "1");
+    t.answer("> ", "local");
+    t.until("local 을 저장했습니다");
+    t.answer("> ", "/provider");
+    t.until("바꾸려면 끝내고");
+    t.answer("> ", "안녕");
+    t.until("반갑습니다");
+    t.answer("> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(!r.out.contains("agent 로 시작하세요"), "{}", r.out);
+    assert!(
+        r.out.contains(&format!("직접 연결 local — {url}/v1")),
+        "{}",
+        r.out
+    );
+    let seen = server.join().unwrap();
+    assert!(seen[2].contains("안녕"), "{seen:?}");
+    let saved = std::fs::read_to_string(pc.home.join(".openmake/providers.json")).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["default"], "local");
+}

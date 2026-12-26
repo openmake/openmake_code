@@ -199,7 +199,8 @@ fn draw(form: &mut Form, frame: &mut Frame<'_>) {
         for (y, l) in lines.iter().skip(from).take(space).enumerate() {
             page.put(left, top + y, l, Style::new());
         }
-        cursor = Some((left + col, top + row - from));
+        // 입력 칸이 놓일 줄이 없으면 커서도 없다.
+        cursor = (space > 0).then(|| (left + col, top + row - from));
     } else {
         let from = (form.picked + 1).saturating_sub(space);
         for (i, c) in shown.choices.iter().enumerate().skip(from).take(space) {
@@ -306,11 +307,11 @@ async fn fill(setup: Setup, plain_remote: bool) -> Result<(Step, Vec<String>), S
 }
 
 /// 전체 화면 마법사 — 저장까지 한다. 그만두면 `Ok(None)`.
-pub(crate) async fn run(ctx: &Context) -> Result<Option<Provider>, Stop> {
+pub(crate) async fn run(ctx: &Context, continuing: bool) -> Result<Option<Provider>, Stop> {
     let setup = setup::begin(ctx).await?;
     match fill(setup, ctx.insecure_http).await? {
         (Step::Done(p), _) => {
-            setup::finish(ctx, &p)?;
+            setup::finish(ctx, &p, continuing)?;
             Ok(Some(p))
         }
         (_, lines) => {
@@ -344,6 +345,8 @@ mod tests {
         }
 
         fn screen(&mut self) -> String {
+            // 시험용 화면은 넓은 글자가 덮은 칸의 옛 글자를 지우지 않는다 — 지우고 그린다.
+            self.term.clear().unwrap();
             let form = &mut self.form;
             self.term.draw(|f| draw(form, f)).unwrap();
             let b = self.term.backend().buffer();
@@ -447,7 +450,7 @@ mod tests {
     fn a_key_is_not_sent_while_its_destination_is_hidden() {
         let mut f = Fake::addressed(80, 20);
         f.press(KeyCode::Enter);
-        f.write("OMK_TEST_NO_SUCH_KEY");
+        f.write("MADE_UP_NO_SUCH_KEY");
         assert_eq!(*f.step(), Step::Confirm);
         assert!(f.screen().contains("지금은이변수가없습니다"));
         f.term = Terminal::new(TestBackend::new(20, 3)).unwrap();

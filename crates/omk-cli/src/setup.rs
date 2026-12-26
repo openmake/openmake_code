@@ -545,7 +545,7 @@ pub(crate) fn save(base: &Path, p: Provider) -> Result<(), String> {
 }
 
 /// 저장하고 끝의 글을 찍는다. 읽지 못하는 파일이 있으면 저장 직전에 옮긴다.
-pub(crate) fn finish(ctx: &Context, p: &Provider) -> Result<(), Stop> {
+pub(crate) fn finish(ctx: &Context, p: &Provider, continuing: bool) -> Result<(), Stop> {
     if providers::load(&ctx.dir).is_err() {
         let moved = providers::set_aside(&ctx.dir, unix_now())?;
         out::say(&format!(
@@ -554,21 +554,29 @@ pub(crate) fn finish(ctx: &Context, p: &Provider) -> Result<(), Stop> {
     }
     save(&ctx.dir, p.clone())?;
     out::say(&format!("{} 을 저장했습니다.", visible::line(&p.name)));
-    out::say("openmake-code agent 로 시작하세요.");
+    if !continuing {
+        out::say("openmake-code agent 로 시작하세요.");
+    }
     out::say(NO_UPDATE_NOTICE);
     Ok(())
 }
 
-/// 설정 화면 — 전체 화면을 쓸 수 있으면 그것을, 아니면 줄 단위로. 저장까지 한다. 그만두면 `Ok(None)`.
-pub(crate) async fn open(ctx: &Context, tty: &Tty) -> Result<Option<Provider>, Stop> {
-    if crate::tui::usable() {
-        return crate::tui::setup::run(ctx).await;
+/// 설정 화면 — `full` 이고 전체 화면을 쓸 수 있으면 그것을, 아니면 줄 단위로. 저장까지 한다. 그만두면 `Ok(None)`.
+/// `continuing`: 끝나고 바로 대화로 이어진다.
+pub(crate) async fn open(
+    ctx: &Context,
+    tty: &Tty,
+    full: bool,
+    continuing: bool,
+) -> Result<Option<Provider>, Stop> {
+    if full && crate::tui::usable() {
+        return crate::tui::setup::run(ctx, continuing).await;
     }
-    run_lines(ctx, tty).await
+    run_lines(ctx, tty, continuing).await
 }
 
 /// 줄 단위 마법사 — 저장까지 한다. 그만두면 `Ok(None)`.
-async fn run_lines(ctx: &Context, tty: &Tty) -> Result<Option<Provider>, Stop> {
+async fn run_lines(ctx: &Context, tty: &Tty, continuing: bool) -> Result<Option<Provider>, Stop> {
     if !tty::interactive() {
         out::err("터미널에서 실행하세요. providers.json 을 직접 적어도 됩니다:");
         out::err(EXAMPLE);
@@ -579,7 +587,7 @@ async fn run_lines(ctx: &Context, tty: &Tty) -> Result<Option<Provider>, Stop> {
     let Some(p) = run_lines_on(&mut dialog, &mut setup, ctx.insecure_http).await else {
         return Ok(None);
     };
-    finish(ctx, &p)?;
+    finish(ctx, &p, continuing)?;
     Ok(Some(p))
 }
 
@@ -761,7 +769,7 @@ mod lines_tests {
             models: Default::default(),
             usage_in_stream: true,
         };
-        assert!(finish(&ctx, &p).is_ok());
+        assert!(finish(&ctx, &p, false).is_ok());
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
