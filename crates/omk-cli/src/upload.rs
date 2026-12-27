@@ -36,6 +36,10 @@ use crate::sessions::{stamp, unix_now};
 const QUEUE: &str = "queue.jsonl";
 /// 읽을 수 없게 된 대기열을 옮겨 두는 이름 — 하나만, [`KEEP`] 까지 남긴다.
 const QUEUE_BAD: &str = "queue.jsonl.bad";
+/// 끝나는 창이 대기열에 적지 못하고 남긴 줄들 — `late.<번호>`, 첫 줄은 그때의 허락. 다음에 잠금을 쥔 창이 거둔다([`Queue::gather`]).
+const LEFT: &str = "late.";
+/// 그 파일의 상한 — 잠금을 쥔 창이 멈춰 있어도 끝없이 쌓이지 않는다.
+const LEFT_MAX: usize = 16;
 const QUEUE_LOCK: &str = "queue.lock";
 const SEND_LOCK: &str = "send.lock";
 const STATE: &str = "state.json";
@@ -283,7 +287,8 @@ impl Queue {
             !seen.is_err_and(|e| e.kind() == ErrorKind::NotFound)
         };
         State::load(&self.dir).rest.is_some()
-            || self.pass().is_none() && [QUEUE, QUEUE_BAD].into_iter().any(there)
+            || self.pass().is_none()
+                && ([QUEUE, QUEUE_BAD].into_iter().any(there) || !self.left().is_empty())
     }
 
     /// 이 허락으로 적거나 보내면 안 되는가 — 쉬거나(다른 창이 들었으면 상태 파일에 있다) 그 허락이 없어졌다.
@@ -419,12 +424,56 @@ impl Queue {
     /// 들고 있던 것을 파일에 적는다 — 잠금을 쥐고 부른다. 그 사이 쉬기로 했거나 허락이 없어졌으면 버린다: 비운 대기열에 뒤늦게 적으면 쉰 뒤에
     /// 올라간다.
     fn settle(&self) -> Result<(), String> {
+        self.gather()?;
         let Late { lines, pass } = &mut *self.late();
-        if lines.is_empty() {
-            return Ok(());
+        self.put_down(lines, pass)?;
+        lines.clear();
+        Ok(())
+    }
+
+    /// 다른 창이 남기고 간 파일([`LEFT`])의 이름들.
+    fn left(&self) -> Vec<String> {
+        let all = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        all.filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with(LEFT))
+            .collect()
+    }
+
+    /// 남기고 간 것을 대기열로 옮긴다. 읽지 못하는 것은 버린다. 잠금을 쥔 채로.
+    fn gather(&self) -> Result<(), String> {
+        for name in self.left() {
+            let text = read_text(&self.dir, &name, LATE_MAX as u64 + 256, false);
+            if let Some((pass, lines)) = text
+                .ok()
+                .flatten()
+                .as_deref()
+                .and_then(|t| t.split_once('\n'))
+            {
+                self.put_down(lines, pass)?;
+            }
+            empty(&self.dir.join(&name))?;
         }
-        if self.closed(pass) {
-            lines.clear();
+        Ok(())
+    }
+
+    /// 끝날 때까지 잠금을 못 잡았다 — 이 창만의 파일에 남긴다. 그 사이 허락이 없어졌으면 버린다.
+    fn leave(&self) {
+        let Late { lines, pass } = &*self.late();
+        if self.turned_off() || self.closed(pass) || self.left().len() >= LEFT_MAX {
+            return;
+        }
+        if let Ok(id) = uuid_v4() {
+            let _ = replace(
+                &self.dir,
+                &format!("{LEFT}{id}"),
+                &format!("{pass}\n{lines}"),
+            );
+        }
+    }
+
+    /// 줄들을 대기열 끝에 적는다 — 그것이 났을 때의 허락이 이제 없으면 적지 않는다. 잠금을 쥔 채로.
+    fn put_down(&self, lines: &str, pass: &str) -> Result<(), String> {
+        if lines.is_empty() || self.closed(pass) {
             return Ok(());
         }
         let p = self.dir.join(QUEUE);
@@ -434,9 +483,7 @@ impl Queue {
             let text = self.text()?;
             replace(&self.dir, QUEUE, newest(&text, QUEUE_MAX as usize / 4 * 3))?;
         }
-        append_to(&p, lines, QUEUE_MAX)?;
-        lines.clear();
-        Ok(())
+        append_to(&p, lines, QUEUE_MAX)
     }
 
     /// 이 PC 에 있는 것 — 보기만 한다.
@@ -499,7 +546,10 @@ impl Queue {
     /// 읽을 수 없어 옮겨 둔 것까지 모두 버린다. 허락이 먼저고, 하나를 버리지 못해도 나머지는 버린다. 끝난 쉬는 날은 다 버린 뒤에 지운다.
     fn wipe(&self, clock: impl Fn() -> i64) -> Result<(), String> {
         self.late().lines.clear();
-        let gone = [PASS, QUEUE, QUEUE_BAD].map(|name| empty(&self.dir.join(name)));
+        let mut names = self.left();
+        names.extend([PASS, QUEUE, QUEUE_BAD].map(str::to_owned));
+        // 하나를 못 지워도 나머지는 지운다.
+        let gone: Vec<_> = names.iter().map(|n| empty(&self.dir.join(n))).collect();
         gone.into_iter().collect::<Result<(), _>>()?;
         let state = State::load(&self.dir);
         if state.rest.is_some() && state.rest(clock()).is_none() {
@@ -541,6 +591,8 @@ impl Queue {
             Ok(Some(pass))
         })
         .await
+        // 잠금을 못 잡았어도, 쥔 창이 그 사이 적은 허락이 있으면 그것을 쓴다.
+        .or_else(|why| now().map(Some).ok_or(why))
     }
 
     /// 보낸 줄을 지운다 — 그 사이 앞이 잘렸을 수 있어 자리가 아니라 글자로 찾는다.
@@ -555,7 +607,7 @@ impl Queue {
     }
 }
 
-/// 프로그램이 끝난다 — 들고 있던 것이 있을 때만 적어 보고, 막혀 있으면 조금 기다린다.
+/// 프로그램이 끝난다 — 들고 있던 것이 있을 때만 적어 보고, 막혀 있으면 조금 기다리다 따로 남긴다.
 impl Drop for Queue {
     fn drop(&mut self) {
         // 복사한 것이 남았으면 그쪽이 적는다.
@@ -571,6 +623,7 @@ impl Drop for Queue {
             }
             std::thread::sleep(PAUSE);
         }
+        self.leave();
     }
 }
 

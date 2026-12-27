@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::{
-    Ahead, BATCHES_MAX, BUSY, LIMITS, ON, PASS, QUEUE, QUEUE_BAD, QUEUE_LOCK, QUEUE_MAX, Queue,
-    Rest, SEND_LOCK, STATE, State, Turn, Uploader, held, revoke,
+    Ahead, BATCHES_MAX, BUSY, LEFT_MAX, LIMITS, ON, PASS, QUEUE, QUEUE_BAD, QUEUE_LOCK, QUEUE_MAX,
+    Queue, Rest, SEND_LOCK, STATE, State, Turn, Uploader, held, revoke,
 };
 use crate::backoff::{DAY, HOUR, MINUTE};
 use crate::private_file::PAUSE;
@@ -248,6 +248,16 @@ fn wait<T>(f: impl Future<Output = T>) -> T {
 
 fn block<T>(f: impl Future<Output = Result<T, String>>) -> T {
     wait(f).unwrap()
+}
+
+/// 여러 스레드가 한 잠금을 다툴 때 — 쥔 쪽이 오래 멈춰 못 잡았으면, 다음 질문이 하듯 새로 한다. 멈춘 PC 에서도 결과가 같다.
+fn unless_busy<T, F: Future<Output = Result<T, String>>>(mut f: impl FnMut() -> F) -> T {
+    loop {
+        match wait(f()) {
+            Err(why) if why == BUSY => {}
+            done => return done.unwrap(),
+        }
+    }
 }
 
 /// 다른 창이 쥔 잠금.
@@ -906,7 +916,7 @@ fn windows_told_yes_together_share_one_pass() {
         let window = |n: usize| {
             let q = beside(&q);
             go.wait();
-            let pass = block(q.permit(|| NOW)).unwrap();
+            let pass = unless_busy(|| q.permit(|| NOW)).unwrap();
             q.add(&event(NOW, n), 0, &pass).unwrap();
             pass
         };
@@ -1084,14 +1094,15 @@ fn clearing_again_spares_what_another_window_just_wrote() {
     revoke(&q.dir);
     let late = beside(&q);
     let theirs = lock(q.dir.join(QUEUE_LOCK));
-    std::thread::scope(|s| {
-        s.spawn(|| wait(late.clear(|| NOW)));
-        std::thread::sleep(PAUSE * 5);
+    // 한 스레드에서 차례로 돈다 — 기다리기 시작한 뒤에 다른 창이 버리고 새로 적는다.
+    let other = async {
         q.wipe(|| NOW).unwrap();
         std::fs::write(q.dir.join(PASS), format!("{}.new", q.turn.mine().unwrap())).unwrap();
         std::fs::write(q.dir.join(QUEUE), "{}\n").unwrap();
         drop(theirs);
-    });
+    };
+    let (cleared, ()) = wait(async { tokio::join!(biased; late.clear(|| NOW), other) });
+    cleared.unwrap();
     assert_eq!(q.text().unwrap(), "{}\n");
 }
 
@@ -1174,7 +1185,7 @@ fn another_answer_heard_at_the_same_time_does_not_erase_the_rest() {
             s.spawn(|| {
                 go.wait();
                 std::thread::sleep(std::time::Duration::from_micros(i as u64 * 10));
-                block(ua.heard(|s| s.after(sent, NOW), || NOW));
+                unless_busy(|| ua.heard(|s| s.after(sent, NOW), || NOW));
             });
             s.spawn(|| {
                 go.wait();
@@ -1287,12 +1298,16 @@ fn only_one_window_sends_at_a_time() {
     q.push(&event(NOW, 2)).unwrap();
     assert_eq!(numbers(&q), [1, 2]);
 
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(PAUSE * 3);
+    // 한 스레드에서 번갈아 돈다 — 이번 물음이 간 뒤에 놓으므로, 처음에는 못 잡고 기다렸다가 잡는다.
+    let release = async {
+        while s.asked() < 2 {
+            tokio::time::sleep(PAUSE).await;
+        }
         drop(other);
-    });
-    run(&u, NOW);
-    release.join().unwrap();
+    };
+    let question = u.queue.begin();
+    let sent = u.round(&question, Began::at(NOW), || NOW);
+    wait(async { tokio::join!(sent, release).0 }).unwrap();
     assert_eq!(s.got(), [[1, 2]]);
 }
 
@@ -1316,28 +1331,102 @@ fn a_busy_queue_is_not_waited_for_and_nothing_is_lost() {
     put(&q, &event(NOW, 1));
     let other = lock(q.dir.join(QUEUE_LOCK));
     let began = std::time::Instant::now();
-    for n in 2..22 {
+    for n in 2..92 {
         put(&q, &event(NOW, n));
     }
-    // 하나에 200ms 씩 기다렸다면 4초다.
-    assert!(began.elapsed().as_secs() < 2, "{:?}", began.elapsed());
+    // 하나에 200ms 씩 기다렸다면 18초다.
+    assert!(began.elapsed().as_secs() < 15, "{:?}", began.elapsed());
     assert_eq!(numbers(&q), [1]);
     drop(other);
-    put(&q, &event(NOW, 22));
-    assert_eq!(numbers(&q), (1..=22).collect::<Vec<_>>());
+    put(&q, &event(NOW, 92));
+    assert_eq!(numbers(&q), (1..=92).collect::<Vec<_>>());
 
     // 더 올 것이 없으면 올릴 때, 그것도 없으면 끝날 때 적는다.
     let hold = |n: usize| {
         let _other = lock(q.dir.join(QUEUE_LOCK));
         put(&q, &event(NOW, n));
     };
-    hold(23);
-    assert_eq!(block(q.first(&pass(&q), NOW, BATCH_MAX)).len(), 23);
-    hold(24);
-    assert_eq!(numbers(&q).len(), 23);
+    hold(93);
+    assert_eq!(block(q.first(&pass(&q), NOW, BATCH_MAX)).len(), 93);
+    hold(94);
+    assert_eq!(numbers(&q).len(), 93);
     let look = beside(&q);
     drop(q);
-    assert_eq!(numbers(&look).len(), 24);
+    assert_eq!(numbers(&look).len(), 94);
+}
+
+/// 끝날 때까지 다른 창이 대기열을 쥐고 있어도 잃지 않는다 — 남긴 것을 다음에 잠금을 쥔 창이 거둔다.
+#[test]
+fn what_a_closing_window_could_not_write_is_left_for_the_next() {
+    let (_t, q) = queue("left");
+    put(&q, &event(NOW, 1));
+    let files = |q: &Queue| q.left().len();
+    let close = |n: usize| {
+        let window = beside(&q);
+        let _other = lock(q.dir.join(QUEUE_LOCK));
+        put(&window, &event(NOW, n));
+        drop(window);
+        assert_eq!(numbers(&q).last(), Some(&(n as u64 - 1)));
+    };
+    close(2);
+    assert_eq!(files(&q), 1);
+    // 읽지 못하는 것이 섞여도 나머지를 거둔다.
+    std::fs::write(q.dir.join("late.bad"), [0xff, b'\n', 0xff]).unwrap();
+    assert_eq!(block(q.first(&pass(&q), NOW, BATCH_MAX)).len(), 2);
+    assert_eq!((numbers(&q), files(&q)), (vec![1, 2], 0));
+
+    // 쥔 창이 멈춰 있어도 끝없이 쌓이지 않는다.
+    for n in 0..LEFT_MAX {
+        std::fs::write(q.dir.join(format!("late.{n}")), "").unwrap();
+    }
+    close(3);
+    assert_eq!(files(&q), LEFT_MAX);
+}
+
+/// 남긴 것도 대기열의 것과 같이 버린다 — 모으지 않는다고 듣거나, 허락이 바뀌거나, 사용자가 끄면 서버에 가지 않는다.
+#[test]
+fn what_was_left_is_thrown_away_with_the_queue() {
+    let (t, q) = queue("left-gone");
+    put(&q, &event(NOW, 1));
+    let old = pass(&q);
+    let leave = |pass: &str| {
+        let line = serde_json::to_string(&event(NOW, 2)).unwrap();
+        std::fs::write(q.dir.join("late.a"), format!("{pass}\n{line}\n")).unwrap();
+    };
+    leave(&old);
+    q.wipe(|| NOW).unwrap();
+    assert!(q.left().is_empty());
+
+    // 지운 뒤에 늦게 남겼다 — 허락이 없는 동안은 버릴 것으로 보고, 새 허락이 생겨도 옛 것은 옮기지 않는다.
+    leave(&old);
+    assert!(q.owes());
+    let new = block(q.permit(|| NOW)).unwrap();
+    assert_ne!(new, old);
+    assert!(q.left().is_empty());
+    leave(&old);
+    assert_eq!(block(q.first(&new, NOW, BATCH_MAX)).len(), 0);
+    assert!(q.left().is_empty());
+
+    // 끈 뒤에 끝나는 창은 남기지 않는다.
+    let window = beside(&q);
+    let other = lock(q.dir.join(QUEUE_LOCK));
+    window.add(&event(NOW, 3), 0, &new).unwrap();
+    Turn::off(&t.0).unwrap();
+    drop(window);
+    drop(other);
+    assert!(q.left().is_empty());
+}
+
+/// 허락을 적은 창이 잠금을 쥔 채 멈춰 있어도, 함께 물은 창은 그 허락으로 모은다.
+#[test]
+fn a_pass_already_written_is_used_while_the_queue_is_held() {
+    let (_t, q) = queue("held-pass");
+    std::fs::create_dir_all(&q.dir).unwrap();
+    let _other = lock(q.dir.join(QUEUE_LOCK));
+    let theirs = format!("{}.x", q.turn.mine().unwrap());
+    let write = async { std::fs::write(q.dir.join(PASS), &theirs).unwrap() };
+    let (got, ()) = wait(async { tokio::join!(biased; q.permit(|| NOW), write) });
+    assert_eq!(got.unwrap(), Some(theirs.clone()));
 }
 
 /// 파일을 바꾸지 못해도(Windows 에서 읽는 쪽이 열고 있을 때처럼) 모으기는 이어진다.
