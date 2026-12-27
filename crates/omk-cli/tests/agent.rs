@@ -369,7 +369,7 @@ fn a_terminal_asks_before_changes_and_commands() {
     // 이 세션 동안 모두 — 새 파일은 묻지 않는다.
     t.until("새로 만들었습니다(1 bytes): b.txt");
     t.until("⚠ 에이전트가 셸 명령을 실행하려 합니다");
-    t.until("touch no\\x1b[2K");
+    t.until("touch no\x1b[7m\\x1b\x1b[27m[2K");
     t.answer(files, "n");
     t.until("touch yes");
     t.answer("a=이 세션 동안 모두 / n=거부: ", "a");

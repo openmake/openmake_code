@@ -561,7 +561,7 @@ fn terminal_confirm_shows_what_runs() {
     cli.until("ls -la");
     assert_eq!(
         cli.seen.last().unwrap(),
-        "  echo bad\\x1b[2K\\rls -la",
+        "  echo bad\x1b[7m\\x1b\x1b[27m[2K\x1b[7m\\r\x1b[27mls -la",
         "{:?}",
         cli.seen
     );
@@ -572,7 +572,7 @@ fn terminal_confirm_shows_what_runs() {
     cli.until("printf");
     assert_eq!(
         cli.seen.last().unwrap(),
-        "  printf %s 'a\\u{202e}b\\u{202c}'"
+        "  printf %s 'a\x1b[7m\\u{202e}\x1b[27mb\x1b[7m\\u{202c}\x1b[27m'"
     );
     cli.answer("n=거부: ", "y");
     let r = s.result("e2");

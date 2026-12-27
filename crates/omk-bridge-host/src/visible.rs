@@ -64,26 +64,79 @@ fn blank(c: char) -> bool {
         )
 }
 
-const INVERSE: &str = "\x1b[7m";
-const PLAIN: &str = "\x1b[27m";
+/// 바꿔 적은 것을 원문과 가르는 꼴.
+struct Marks {
+    on: &'static str,
+    off: &'static str,
+    /// 앞 글자와 합쳐 그려지는 글자의 수를 줄 끝에 적는 꼴.
+    joined: fn(usize) -> String,
+    /// 줄 가운데의 이어진 빈칸도 보이나.
+    gaps: bool,
+}
+
+/// 터미널 — 반전으로 칠한다. 결과에 색 표시가 든다.
+const INVERSE: Marks = Marks {
+    on: "\x1b[7m",
+    off: "\x1b[27m",
+    joined: |n| format!("‹풀어 쓴 글자 {n}개›"),
+    gaps: false,
+};
+
+/// 색을 쓸 수 없는 창(상주 앱) — 괄호로 묶는다. 원문의 같은 괄호는 풀어 적는다.
+const BRACKETS: Marks = Marks {
+    on: "⟦",
+    off: "⟧",
+    joined: |n| format!("◌×{n}"),
+    gaps: true,
+};
+
+/// 들여쓰기로 보는 앞 빈칸의 수 — 넘으면 글을 다음 줄로 밀어 새 줄처럼 보이게 할 수 있다.
+const INDENT_MAX: usize = 24;
 
 /// 파일에 쓸 글 한 줄 — 다른 글이면 다르게 보인다. [`line`] 만으로는 진짜 탭과 글자로 적은 `\t` 가 같고, 줄 끝의 빈칸과 빈칸처럼 보이는 글자는
 /// 보이지 않는다. 바꿔 적은 것은 반전으로 칠한다: 반전된 `\t` 는 탭이고, 그냥 `\t` 는 글자 둘이다. 결과에는 색 표시가 든다.
 pub fn exact(s: &str) -> String {
-    let body = s.trim_end_matches(' ');
+    spelled(s, &INVERSE)
+}
+
+/// 실행할 글 한 줄 — [`exact`] 에 더해 줄 가운데의 이어진 빈칸도 보인다. 빈칸을 채워 뒤의 글을 새 줄이나 안내처럼 보이게 하지 못한다.
+pub fn command(s: &str) -> String {
+    let marks = Marks {
+        gaps: true,
+        ..INVERSE
+    };
+    spelled(s, &marks)
+}
+
+/// [`command`] 와 같지만 색을 쓸 수 없는 창에 — `⟦\t⟧` 는 탭이고 그냥 `\t` 는 글자 둘이다.
+pub fn command_plain(s: &str) -> String {
+    spelled(s, &BRACKETS)
+}
+
+fn spelled(s: &str, m: &Marks) -> String {
+    let body = s.trim_end_matches(' ').len();
+    let lead = s.len() - s.trim_start_matches(' ').len();
+    let bytes = s.as_bytes();
+    let spaced = |i: usize| {
+        let near = bytes.get(i + 1) == Some(&b' ') || i > 0 && bytes[i - 1] == b' ';
+        i >= body || m.gaps && if i < lead { lead > INDENT_MAX } else { near }
+    };
     let mut out = String::with_capacity(s.len());
-    let mut inverse = false;
+    let mut marked = false;
+    let mut turn = |out: &mut String, on: bool| {
+        if on != marked {
+            out.push_str(if on { m.on } else { m.off });
+            marked = on;
+        }
+    };
     let mut joined = 0;
     for (i, c) in s.char_indices() {
-        let end = i >= body.len();
-        let marked = end || hidden(c) || blank(c);
-        if marked != inverse {
-            out.push_str(if marked { INVERSE } else { PLAIN });
-            inverse = marked;
-        }
-        if end {
+        let space = c == ' ' && spaced(i);
+        let escaped = !hidden(c) && (blank(c) || m.on.starts_with(c) || m.off.starts_with(c));
+        turn(&mut out, space || escaped || hidden(c));
+        if space {
             out.push('␣');
-        } else if !hidden(c) && blank(c) {
+        } else if escaped {
             out.extend(c.escape_unicode());
         } else {
             push(&mut out, c);
@@ -91,15 +144,10 @@ pub fn exact(s: &str) -> String {
         joined += usize::from(joins(c));
     }
     if joined > 0 {
-        if !inverse {
-            out.push_str(INVERSE);
-        }
-        out.push_str(&format!("‹풀어 쓴 글자 {joined}개›"));
-        inverse = true;
+        turn(&mut out, true);
+        out.push_str(&(m.joined)(joined));
     }
-    if inverse {
-        out.push_str(PLAIN);
-    }
+    turn(&mut out, false);
     out
 }
 
@@ -120,19 +168,20 @@ pub fn question(s: &str) -> String {
 }
 
 /// 여러 줄 명령의 줄마다 번호를 붙인 글(줄 앞 두 칸). 번호의 폭은 명령 전체의 줄 수 `lines` 에 맞춘다 — `shown` 은 앞부분만일 수 있다.
-pub fn numbered(shown: &str, lines: usize) -> String {
+/// `show` 는 한 줄을 보이는 꼴([`command`]·[`command_plain`])이다.
+pub fn numbered(shown: &str, lines: usize, show: fn(&str) -> String) -> String {
     let width = lines.to_string().len();
     shown
         .split('\n')
         .enumerate()
-        .map(|(i, l)| format!("  {:>width$} │ {}", i + 1, line(l)))
+        .map(|(i, l)| format!("  {:>width$} │ {}", i + 1, show(l)))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{exact, hidden, line, numbered, question, received, text};
+    use super::{command, command_plain, exact, hidden, line, numbered, question, received, text};
 
     #[test]
     fn blanks_of_received_text_are_shown() {
@@ -165,6 +214,37 @@ mod tests {
         ] {
             assert_eq!(exact(raw), shown, "{raw:?}");
         }
+    }
+
+    /// 빈칸을 채워 뒤의 글을 새 줄처럼 밀지 못한다. 들여쓰기는 그대로다.
+    #[test]
+    fn a_command_shows_its_gaps() {
+        let far = " ".repeat(25);
+        for (raw, shown, plain) in [
+            ("a b", "a b", "a b"),
+            ("a  b", "a\x1b[7m␣␣\x1b[27mb", "a⟦␣␣⟧b"),
+            ("    a\t", "    a\x1b[7m\\t\x1b[27m", "    a⟦\\t⟧"),
+            ("a\\t ", "a\\t\x1b[7m␣\x1b[27m", "a\\t⟦␣⟧"),
+            (
+                "e\u{301}",
+                "e\u{301}\x1b[7m‹풀어 쓴 글자 1개›\x1b[27m",
+                "e\u{301}⟦◌×1⟧",
+            ),
+            ("⟦␣⟧", "⟦␣⟧", "⟦\\u{27e6}⟧␣⟦\\u{27e7}⟧"),
+            ("", "", ""),
+        ] {
+            assert_eq!(command(raw), shown, "{raw:?}");
+            assert_eq!(command_plain(raw), plain, "{raw:?}");
+        }
+        assert_eq!(
+            command_plain(&format!("{far}a")),
+            format!("⟦{}⟧a", "␣".repeat(25))
+        );
+        assert_eq!(
+            command(&far[1..]),
+            format!("\x1b[7m{}\x1b[27m", "␣".repeat(24))
+        );
+        assert_eq!(exact("a  b"), "a  b");
     }
 
     #[test]
@@ -206,9 +286,12 @@ mod tests {
 
     #[test]
     fn lines_of_a_command_are_numbered_and_of_a_question_marked() {
-        assert_eq!(numbered("rm a\n\nls", 3), "  1 │ rm a\n  2 │ \n  3 │ ls");
+        assert_eq!(
+            numbered("rm a\n\nls", 3, line),
+            "  1 │ rm a\n  2 │ \n  3 │ ls"
+        );
         // 앞부분만 보일 때도 번호는 전체 줄 수에 폭을 맞춘다. 줄 안의 숨은 글자도 보인다.
-        assert_eq!(numbered("a\r", 12), "   1 │ a\\r");
+        assert_eq!(numbered("a\r", 12, line), "   1 │ a\\r");
         // 안내 줄을 흉내 내도 앞에 표가 붙는다.
         assert_eq!(
             question("지울까요?\n  y=승인 / n=거부: "),

@@ -388,9 +388,9 @@ fn command_view(c: &Confirm, s: &Strings) -> CommandView {
     }
     CommandView {
         text: if lines > 1 {
-            visible::numbered(&c.command, lines)
+            visible::numbered(&c.command, lines, visible::command_plain)
         } else {
-            visible::line(&c.command)
+            visible::command_plain(&c.command)
         },
         notes,
         folder: s.text(&Text::with(key!("confirm.folder"), visible::line(&c.base))),
@@ -548,11 +548,27 @@ mod tests {
         let long = format!("echo \u{1b}[2K\r{}\nls <b>\u{202e}", "가".repeat(900));
         d.push(Kind::Confirm(confirm(1, &long, None, true)));
         let c = d.view(&ko(), Instant::now()).unwrap().command.unwrap();
-        assert!(c.text.starts_with("  1 │ echo \\x1b[2K\\r가"), "{}", c.text);
-        assert!(c.text.ends_with("\n  2 │ ls <b>\\u{202e}"), "{}", c.text);
+        assert!(
+            c.text.starts_with("  1 │ echo ⟦\\x1b⟧[2K⟦\\r⟧가"),
+            "{}",
+            c.text
+        );
+        assert!(c.text.ends_with("\n  2 │ ls <b>⟦\\u{202e}⟧"), "{}", c.text);
         assert_eq!(c.notes.len(), 2);
         assert_eq!(c.notes[0], "여러 줄 명령 (2줄)");
         assert!(!c.text.contains(['\u{1b}', '\r', '\u{202e}']));
+    }
+
+    /// 한 줄 명령도 진짜 탭과 글자로 적은 `\t` 가 다르게 보인다.
+    #[test]
+    fn a_tab_is_told_apart_from_its_spelling() {
+        let shown = |command: &str| {
+            let mut d = Dialogs::default();
+            d.push(Kind::Confirm(confirm(1, command, None, true)));
+            d.view(&ko(), Instant::now()).unwrap().command.unwrap().text
+        };
+        assert_eq!(shown("echo a\tb"), "echo a⟦\\t⟧b");
+        assert_eq!(shown("echo a\\tb"), "echo a\\tb");
     }
 
     #[test]

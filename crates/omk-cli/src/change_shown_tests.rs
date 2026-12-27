@@ -86,7 +86,7 @@ fn applied(before: Option<&str>, window: &str) -> Option<String> {
     (at == old.len()).then(|| out.join("\n"))
 }
 
-struct Folder(PathBuf);
+pub(crate) struct Folder(pub(crate) PathBuf);
 
 impl Drop for Folder {
     fn drop(&mut self) {
@@ -95,10 +95,10 @@ impl Drop for Folder {
 }
 
 /// 씨앗이 같으면 같은 수열(xorshift).
-struct Dice(u64);
+pub(crate) struct Dice(pub(crate) u64);
 
 impl Dice {
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -106,7 +106,7 @@ impl Dice {
     }
 
     /// 눈으로 헷갈리는 토막을 이어 붙인 글.
-    fn text(&mut self, most: usize) -> String {
+    pub(crate) fn text(&mut self, most: usize) -> String {
         const PARTS: [&str; 34] = [
             "\n",
             "\n",

@@ -47,6 +47,8 @@ mod server_log;
 mod sessions;
 mod setup;
 mod share;
+#[cfg(test)]
+mod shell_shown_tests;
 mod show;
 mod tasks;
 mod text;
