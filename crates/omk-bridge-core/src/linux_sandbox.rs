@@ -174,7 +174,8 @@ fn mounted(args: &[String]) -> Vec<(&String, bool)> {
 /// `table`([`SOCKETS`])에 적힌 소켓 파일 가운데 `args` 로 가둔 안에서 보이는 것을 덮는다. 붙으면 `Connection refused` 다.
 ///
 /// 줄이는 것이지 막는 것이 아니다. 남는 것: 추상 소켓, 띄운 뒤에 생긴 것, 다른 네트워크 네임스페이스(컨테이너)가 연 것, `root` 가 아닌 곳에서
-/// 상대 경로로 연 것, 연 뒤에 이름을 바꾸거나 하드링크한 것. 홈을 뒤지지 않는 까닭은 느려서다 — 이 목록은 홈의 크기와 상관없다.
+/// 상대 경로나 `/proc/self/fd` 로 연 것, 이름에 줄바꿈이나 UTF-8 이 아닌 글자가 있는 것, 연 뒤에 이름을 바꾸거나 하드링크한 것. 홈을 뒤지지 않는
+/// 까닭은 느려서다 — 이 목록은 홈의 크기와 상관없다.
 ///
 /// `data`(그 서버의 전용 폴더)의 것은 두고 본다 — 다른 창에서 도는 같은 서버가 연 것이다. 덮으면 정해진 이름을 지우고 다시 여는 도구가 둘째
 /// 창에서 뜨지 못한다(`tsx` 의 `$TMPDIR/tsx-<uid>/<pid>.pipe` — 안의 pid 는 창마다 같다).
@@ -553,7 +554,8 @@ mod tests {
         fs::create_dir_all(format!("{raw}/.ssh")).unwrap();
         let home = crate::realpath::native(&raw).unwrap();
         let at = |rel: &str| format!("{home}/{rel}");
-        let made = ["x", "repo/a b/y", "repo/z", ".ssh/c"].map(|p| UnixListener::bind(at(p)));
+        let made = ["x", "x (deleted)", "repo/a b/y", "repo/z", ".ssh/c"]
+            .map(|p| UnixListener::bind(at(p)));
         std::os::unix::fs::symlink(&home, at("link")).unwrap();
         fs::write(at("file"), "").unwrap();
         let line =
@@ -564,6 +566,8 @@ mod tests {
             line(" @abstract"),
             line(&format!(" {}", at("x"))),
             line(&format!(" {}", at("link/x"))),
+            // 커널이 붙인 글이 아니라 이름이다 — 지운 소켓에도 붙이지 않는다.
+            line(&format!(" {}", at("x (deleted)"))),
             line(&format!(" {}", at("repo/a b/y"))),
             line(" z"),
             line(&format!(" {}", at(".ssh/c"))),
@@ -584,8 +588,11 @@ mod tests {
             let one = |p: &&str| super::owned(&["--ro-bind", "/dev/null", &at(p)]);
             list.iter().flat_map(one).collect()
         };
-        assert_eq!(got, covered(&["x", "repo/a b/y", "repo/z"]));
-        assert_eq!(all, covered(&["x", "repo/a b/y", "repo/z", ".ssh/c"]));
+        assert_eq!(got, covered(&["x", "x (deleted)", "repo/a b/y", "repo/z"]));
+        assert_eq!(
+            all,
+            covered(&["x", "x (deleted)", "repo/a b/y", "repo/z", ".ssh/c"])
+        );
         assert_eq!(own, got);
     }
 
