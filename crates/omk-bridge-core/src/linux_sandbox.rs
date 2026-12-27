@@ -690,6 +690,7 @@ mod tests {
     use super::{LinuxSandboxSpec, Record, Seen, bwrap_args, confines};
     use crate::git_trust::GitPaths;
     use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const FILES: [&str; 7] = [
         ".ssh/id_ed25519",
@@ -707,8 +708,12 @@ mod tests {
 
     struct Lab(LinuxSandboxSpec);
     impl Lab {
+        /// `tag` 가 같아도 폴더는 따로다 — 함께 도는 시험이 끝나며 남의 것을 지우지 않게.
         fn new(tag: &str) -> Lab {
-            let raw = std::env::temp_dir().join(format!("omk-bwrap-{tag}-{}", std::process::id()));
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = format!("omk-bwrap-{tag}-{}-{n}", std::process::id());
+            let raw = std::env::temp_dir().join(name);
             for f in FILES {
                 fs::create_dir_all(raw.join(f).parent().unwrap()).unwrap();
                 fs::write(raw.join(f), "body").unwrap();
