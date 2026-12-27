@@ -20,7 +20,8 @@ use crate::window::Window;
 /// 작업 폴더에서 `skills` 를 찾는 자리 — 앞의 것이 이긴다.
 pub(crate) const PROJECT_SKILLS: [&str; 3] = [".agents", ".claude", ".opencode"];
 /// 받은 글이 시키는 일을 묻는지 — 허락 창의 말.
-pub(crate) const ASKS: &str = "명령 실행과 파일 변경은 그대로 묻습니다.";
+pub(crate) const ASKS: &str =
+    "명령 실행은 그대로 묻습니다. 파일 변경도 --auto-edit 이 아니면 묻습니다.";
 pub(crate) const ASKS_COMMANDS: &str = "명령 실행은 그대로 묻습니다. 파일 변경은 묻지 않고 합니다.";
 pub(crate) const TOO_MANY: &str = "들어 있는 것이 많아 한 화면에 다 보일 수 없어 묻지 않고 쓰지 않습니다(터미널을 키우면 물을 수 있습니다)";
 const CHANGED: &str = "이 폴더의 확장의 글이 지난번과 달라졌습니다 — 모델에 가는 지시가 바뀐 것입니다. 이름과 권한은 그대로라 다시 묻지 않고 씁니다(그만 쓰려면 openmake-code agent trust forget <폴더> 를 치고 다시 여세요)";
@@ -242,7 +243,7 @@ pub(crate) fn describe(w: &mut Window, p: &Project, asks: &str) {
     let agents = p.agents.iter().map(|a| {
         let access = match a.access {
             Access::ReadOnly => "읽기만, ",
-            Access::Full => "",
+            Access::Full => "모든 도구, ",
         };
         let model = a.model.as_ref().map(|m| format!(", 모델 {}", plain(m)));
         format!(
@@ -508,6 +509,11 @@ mod tests {
             "---\ndescription: d\ntools: all\n---\n글",
         );
         assert_eq!(lines()[0], "agent look tools=all steps=30 model=-");
+        let mut w = Window::sized((80, 24));
+        describe(&mut w, &project(t.0.to_str().unwrap(), true).0, ASKS);
+        let shown = w.text().unwrap();
+        assert!(shown.contains("  │ look(모든 도구, 단계 30)"), "{shown}");
+        assert!(shown.contains("--auto-edit"), "{shown}");
         put(
             ".opencode/agents/look.md",
             "---\ndescription: d\nmodel: other\nsteps: 4000\n---\n글",
