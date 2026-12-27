@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use omk_agent::Restored;
+use omk_agent::{FILES_MOVED, Restored};
 use omk_bridge_conn::sha256_hex;
 use omk_bridge_host::visible;
 
@@ -134,7 +134,7 @@ pub(crate) fn plan(
 pub(crate) fn note(paths: &[String], redo: bool) -> String {
     let what = if redo { "redid" } else { "undid" };
     format!(
-        "[The user {what} the file changes of the previous request: {}]",
+        "{FILES_MOVED}{what} the file changes of the previous request: {}]",
         paths.join(", ")
     )
 }

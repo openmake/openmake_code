@@ -1454,7 +1454,16 @@ fn known_secrets(
 fn hiding(ctx: &Context, folder: &str, secrets: Vec<String>) -> impl Fn(&str) -> String {
     let secrets = Redactor::new(secrets);
     let settings = match agent_config::load(&ctx.dir, folder) {
-        Ok((s, _)) => s,
+        Ok((s, _)) => {
+            let broken: Vec<&str> = s.mcp.broken().iter().map(|b| b.name.as_str()).collect();
+            if !broken.is_empty() {
+                out::err(&format!(
+                    "주의: 설정이 틀린 MCP 서버({})에 적힌 비밀은 가리지 못합니다 — ~/.openmake/agent.json 에서 고치거나 빼세요",
+                    visible::line(&broken.join(", "))
+                ));
+            }
+            s
+        }
         Err(e) => {
             out::err(&format!(
                 "주의: 설정을 읽지 못해 거기 적힌 비밀은 가리지 못합니다. {}",

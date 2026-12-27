@@ -493,6 +493,22 @@ fn sessions_are_found_by_words() {
         assert!(r.out.starts_with("찾은 대화가 없습니다"), "{}", r.out);
         assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
     }
+    // 틀린 서버에 적힌 것은 가리지 못한다 — 말없이 보이지 않는다.
+    let kept = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, kept.replace("false", "\"no\"")).unwrap();
+    for args in [
+        &["agent", "sessions"][..],
+        &["agent", "sessions", "--find", "열쇠"],
+    ] {
+        let r = pc.run(args);
+        assert_eq!(r.code, Some(0));
+        assert!(
+            r.err.contains("MCP 서버(x)에 적힌 비밀은 가리지 못합니다"),
+            "{}",
+            r.err
+        );
+    }
+    std::fs::write(&config, kept).unwrap();
     let r = find("  ");
     assert_eq!(r.code, Some(1));
     assert!(r.err.contains("찾을 말이 없습니다"), "{}", r.err);

@@ -21,6 +21,8 @@ const UNANSWERED: &str =
     "(중단되어 결과가 없음 — 실행됐는지 알 수 없으니 필요하면 상태를 확인할 것)";
 /// 세션 파일에서 잃은 질문의 자리 — `assistant` 가 잇달거나 맨 앞에 오면 받지 않는 모델이 있다.
 const LOST_QUESTION: &str = "(세션 파일이 깨져 이 자리의 질문을 잃었음)";
+/// `/undo`·`/redo` 를 알리려고 질문 앞에 붙이는 줄의 첫머리.
+pub const FILES_MOVED: &str = "[The user ";
 /// 메시지 하나의 껍데기(역할·구분자) 어림.
 const MESSAGE_TOKENS: usize = 4;
 /// 어림을 이보다 낮추지 않는다 — openmake_llm 은 모델이 사용량을 주지 않으면 낱말 수로 세어 코드·한글을 크게 낮춰 잡는다.
@@ -132,6 +134,16 @@ fn answer_open(open: &mut Vec<String>, out: &mut Vec<Message>) {
     }));
 }
 
+/// 질문 앞에 이 프로그램이 붙인 알림을 뗀다.
+fn without_notes(mut text: &str) -> &str {
+    while let Some((line, rest)) = text.split_once('\n')
+        && (line == server::SERVERS_GONE || line.starts_with(FILES_MOVED) && line.ends_with(']'))
+    {
+        text = rest;
+    }
+    text
+}
+
 impl Conversation {
     /// 이제부터 더하는 기록을 `journal` 로도 보낸다. 한 번 실패하면 그 뒤로는 보내지 않는다 — 반쯤 쓴 줄 뒤에 잇지 않게.
     pub fn save_to(&mut self, journal: Journal) {
@@ -189,7 +201,7 @@ impl Conversation {
             .map(|(_, t)| t)
     }
 
-    /// 사용자가 친 글과 모델의 답 — 시간 순서. 받은 명령의 글은 사용자가 친 줄로 바꾸고, 도구의 결과와 요약은 없다.
+    /// 사용자가 친 글과 모델의 답 — 시간 순서. 받은 명령의 글은 사용자가 친 줄로 바꾸고, 도구의 결과와 요약, 질문 앞에 붙인 알림은 없다.
     pub fn said(&self) -> impl Iterator<Item = (Speaker, &str)> {
         self.log.iter().enumerate().filter_map(|(n, m)| {
             let (who, text) = match m.as_ref()? {
@@ -201,7 +213,11 @@ impl Conversation {
                 Some(from) => from.typed.as_ref()?,
                 None => text,
             };
-            (!text.trim().is_empty()).then_some((who, text.as_str()))
+            let text = match who {
+                Speaker::User => without_notes(text),
+                Speaker::Model => text,
+            };
+            (!text.trim().is_empty()).then_some((who, text))
         })
     }
 
@@ -809,6 +825,27 @@ mod tests {
         assert!(again.restore_summary(3, "요약 글".into(), BTreeSet::new()));
         again.withdraw(|_| false);
         assert_eq!(again.said().collect::<Vec<_>>(), want);
+    }
+
+    #[test]
+    fn notes_put_before_a_question_are_not_what_the_user_said() {
+        let gone = crate::server::SERVERS_GONE;
+        let undone = "[The user undid the file changes of the previous request: a.rs]";
+        let mut c = Conversation::default();
+        for (n, q) in [
+            format!("{gone}\n{undone}\n고쳐줘\n{undone}"),
+            format!("{undone}\n/look 가"),
+            "[The user 표]\n[메모]\n글".to_owned(),
+            "[The user 표\n글".to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            c.restore(n, user(&q));
+        }
+        let said: Vec<_> = c.said().map(|(_, t)| t).collect();
+        let want = format!("고쳐줘\n{undone}");
+        assert_eq!(said, [&want, "/look 가", "[메모]\n글", "[The user 표\n글"]);
     }
 
     fn reopened(lines: &Mutex<Vec<String>>) -> Conversation {
