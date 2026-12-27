@@ -531,6 +531,69 @@ fn git_hooks_and_config_are_read_only_and_commits_work() {
     assert_eq!(planted(), (false, true, true));
 }
 
+/// 갇힌 명령이 `.git` 안의 이름을 링크로 바꿔도 가려 둔 것이 읽히지 않고, 다시 연결해도 갇힌다.
+#[test]
+fn a_link_left_in_the_git_folder_opens_nothing() {
+    let tmp = format!("/tmp/omk-git-link-{}", std::process::id());
+    std::fs::write(&tmp, "body").unwrap();
+    let tmp = tmp.as_str();
+    for (name, to, file) in [
+        ("config.worktree", "../../private.txt", ""),
+        ("config.worktree", "~/Documents/private.txt", ""),
+        ("config.worktree", "~/Documents/repo/.git/HEAD", ""),
+        ("config.worktree", "~/.ssh/id_ed25519", ""),
+        ("config.worktree", tmp, ""),
+        ("commondir", "../../../.openmake/online/llm/.env", ""),
+        ("hooks", "../..", "/private.txt"),
+        ("hooks", "~/.openmake/online", "/llm/.env"),
+        ("worktrees", "../..", "/private.txt"),
+        ("worktrees", "~/.openmake/online", "/llm/.env"),
+    ] {
+        let home = Home::new();
+        let Some((confined, _)) = pair(&home, &home.root()) else {
+            return;
+        };
+        let what = format!("{name} -> {to}");
+        let to = to.replace('~', &home.0);
+        let link = home.at(&format!("Documents/repo/.git/{name}"));
+        let _ = std::fs::remove_dir_all(&link);
+        assert_eq!(
+            confined.stdout(&format!("ln -s '{to}' .git/{name} && echo ran")),
+            "ran\n"
+        );
+        let real = std::fs::read_to_string(format!("{link}{file}")).unwrap();
+        // 대조 — 이 PC 에서는 읽힌다.
+        assert!(!real.is_empty(), "{what}");
+        let again = Bridge::new(&home, &home.root(), false, EXEC_TIMEOUT_MS);
+        assert!(works(&again), "{what}");
+        for b in [&confined, &again] {
+            let text = b.stdout(&format!("cat '.git/{name}{file}'; echo; echo ran"));
+            assert!(text.ends_with("\nran\n"), "{what} {text}");
+            assert!(!text.contains("body"), "{what} {text}");
+        }
+    }
+    std::fs::remove_file(tmp).unwrap();
+}
+
+/// 훅 폴더가 저장소 안의 다른 폴더로 가는 링크면 그 폴더가 읽기 전용이다.
+#[test]
+fn linked_hooks_inside_the_folder_are_read_only() {
+    for to in ["../githooks", "~/Documents/repo/githooks"] {
+        let home = Home::new();
+        let hooks = home.at("Documents/repo/.git/hooks");
+        std::fs::remove_dir_all(&hooks).unwrap();
+        std::fs::create_dir_all(home.at("Documents/repo/githooks")).unwrap();
+        std::os::unix::fs::symlink(to.replace('~', &home.0), &hooks).unwrap();
+        let Some((confined, free)) = pair(&home, &home.root()) else {
+            return;
+        };
+        let plant = "echo x > githooks/pre-push && printf ok";
+        assert_eq!(confined.stdout(plant), "", "{to}");
+        assert_eq!(confined.stdout("echo x > other && printf ok"), "ok", "{to}");
+        assert_eq!(free.stdout(plant), "ok", "{to}");
+    }
+}
+
 /// `/tmp` 는 명령 사이에 남되 이 PC 의 `/tmp` 가 아니다 — 거기 있는 소켓에 닿지 못한다.
 #[test]
 fn tmp_is_its_own_and_lasts() {
