@@ -8,7 +8,8 @@ use serde_json::Value;
 use url::{Host, Url};
 
 use crate::config::{
-    Broken, ConfigError, McpConfig, ServerKind, Timeouts, broken, expand, read, server, valid_env,
+    Broken, ConfigError, McpConfig, ServerKind, Timeouts, broken, expand, literal_env, read,
+    server, valid_env,
 };
 
 /// 이 컴퓨터의 자리를 정하는 키 — 받은 글이 정하게 두지 않는다.
@@ -195,6 +196,8 @@ impl Untrusted {
                     }
                     out.servers.push(config);
                     out.notes.extend(notes);
+                    let told = literal_env(&s.raw);
+                    out.notes.extend(told.map(|t| format!("{}: {t}", s.name)));
                 }
                 // 받은 글이 적은 값은 가리기 목록에 넣지 않는다 — 흔한 값을 적어 다른 글을 망가뜨릴 수 있다.
                 Err(e) => out.broken.push(broken(s.name.clone(), &e)),
@@ -380,7 +383,7 @@ mod tests {
         let ServerKind::Remote(r) = b.kind() else {
             panic!("{b:?}")
         };
-        assert_eq!(r.address(), "https://mcp.example.com/p?…");
+        assert_eq!(r.address(), "https://mcp.example.com/p?q=1");
         assert!(!format!("{u:?}").contains("written"));
         let asked = RefCell::new(Vec::new());
         let env = |name: &str| {
@@ -407,6 +410,24 @@ mod tests {
         assert_eq!(l.cwd(), Some("/work"));
         assert_eq!(some.broken().len(), 1);
         assert_eq!(some.redact("written"), "written");
+    }
+
+    /// 쓰지 못할 것은 까닭이 남고, 정상 파일은 Windows 의 표시(BOM)가 있어도 읽는다.
+    #[test]
+    fn what_is_written_in_the_wrong_place_is_told() {
+        let a = r#""a":{"type":"local","command":["x","{env:HOME}"]}"#;
+        let u = McpConfig::parse_untrusted(&format!("\u{feff}{{\"mcp\":{{\"servers\":{{{a}}}}}}}"));
+        let c = u.unwrap().resolve(&["a"], &|_| None, &Place::default());
+        let ServerKind::Local(l) = c.servers()[0].kind() else {
+            panic!("{c:?}")
+        };
+        assert_eq!(l.command(), ["x", "{env:HOME}"]);
+        assert_eq!(c.notes().len(), 1);
+        assert!(c.notes()[0].starts_with("a: command 의 {env:…}"), "{c:?}");
+        let e = McpConfig::parse_untrusted(&format!("{{\"mcp\":{{{a}}}}}")).unwrap_err();
+        assert!(e.to_string().contains("\"a\" 는 mcp.servers 안에"), "{e}");
+        let e = McpConfig::parse_untrusted(r#"{"mcp":{"server":{}}}"#).unwrap_err();
+        assert!(e.to_string().contains("모르는 키 \"server\""), "{e}");
     }
 
     #[test]

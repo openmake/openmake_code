@@ -179,7 +179,7 @@ pub(crate) fn load_agents(dir: &Path) -> (Vec<Subagent>, Vec<String>) {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            Some((name.strip_suffix(".md")?.to_owned(), e.path()))
+            Some((commands::md_name(&name)?.to_owned(), e.path()))
         })
         .collect();
     files.sort();

@@ -58,8 +58,13 @@ fn name_ok(name: &str) -> bool {
     !name.is_empty() && name.len() <= 32 && name.bytes().all(ok)
 }
 
+/// Windows 의 편집기가 붙이는 표시(BOM)를 뗀다.
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 fn manifest(text: &str) -> Result<Manifest, String> {
-    let Ok(Value::Object(all)) = serde_json::from_str(text) else {
+    let Ok(Value::Object(all)) = serde_json::from_str(without_bom(text)) else {
         return Err("JSON 객체가 아닙니다".to_owned());
     };
     let known = ["name", "version", "description"];
@@ -365,7 +370,8 @@ fn mcp_servers(dir: &Path) -> Result<(usize, Vec<String>), String> {
         return Ok((0, Vec::new()));
     }
     let text = read_text(&file).map_err(|why| format!("mcp.json: {why}"))?;
-    let v: Value = serde_json::from_str(&text).map_err(|_| "mcp.json: JSON 이 아닙니다")?;
+    let v: Value =
+        serde_json::from_str(without_bom(&text)).map_err(|_| "mcp.json: JSON 이 아닙니다")?;
     let unused = |why: &str| format!("mcp.json 의 MCP 서버를 쓰지 않습니다 — {why}");
     if v.is_object() && v.get("mcp").is_none() {
         let why = r#"맨 바깥에 mcp 가 없습니다. {"mcp": {"servers": {…}}} 꼴로 적습니다"#;
@@ -430,6 +436,7 @@ mod tests {
         let docs = r#""docs":{"type":"local","command":["x"]}"#;
         let good = format!(r#"{{"mcp":{{"servers":{{{docs}}}}}}}"#);
         assert_eq!(read(&good), Ok((1, Vec::new())));
+        assert_eq!(read(&format!("\u{feff}{good}")), Ok((1, Vec::new())));
         assert_eq!(read(r#"{"mcp":{"servers":{}}}"#), Ok((0, Vec::new())));
         for (text, servers, why) in [
             (
@@ -478,6 +485,7 @@ mod tests {
             (m.name.as_str(), m.version.as_str(), m.description.as_str()),
             ("ok", "1.0", "d")
         );
+        assert!(manifest("\u{feff}{\"name\":\"ok\",\"version\":\"1\"}").is_ok());
         for bad in [
             r#"{"name":"../x","version":"1"}"#,
             r#"{"name":"..","version":"1"}"#,

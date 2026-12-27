@@ -319,7 +319,7 @@ fn described(mut w: Window, source: &Source, s: &UntrustedServer, folder: &str) 
                 w.given(&vars);
             }
             w.say("붙을 주소");
-            w.given(&r.address());
+            w.given(r.address());
         }
         _ => return None,
     }
@@ -396,13 +396,12 @@ mod tests {
         )
         .unwrap();
         for line in [
-            "  │ https://mcp.example.com/@other/p?…",
+            "  │ https://mcp.example.com/@other/p?key=SYNTH",
             r#"  │ X-Token="mine {env:DOCS}""#,
             "  │ DOCS",
         ] {
             assert!(all.lines().any(|l| l == line), "{line} {all}");
         }
-        assert!(!all.contains("SYNTH"), "{all}");
     }
 
     /// 값 하나로 창을 꾸미거나, 짧은 값을 많이 적어 명령을 밀어낼 수 없다.

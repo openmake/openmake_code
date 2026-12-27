@@ -214,6 +214,7 @@ pub(crate) fn read(json: &str) -> Result<(Map<String, Value>, Timeouts), ConfigE
     if json.len() > CONFIG_MAX_BYTES {
         return err("설정", "너무 큽니다");
     }
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     // serde_json 의 구문 오류에는 값이 없지만, 자리만 옮긴다.
     let root: Value = serde_json::from_str(json)
         .map_err(|e| ConfigError(format!("JSON 이 아닙니다({}행 {}열)", e.line(), e.column())))?;
@@ -234,6 +235,14 @@ pub(crate) fn read(json: &str) -> Result<(Map<String, Value>, Timeouts), ConfigE
         None => Timeouts::default(),
         Some(v) => timeouts("mcp.timeout", v)?,
     };
+    if let Some((k, _)) = mcp.iter().find(|(_, v)| v.get("type").is_some()) {
+        return err(
+            "mcp",
+            &format!(
+                "서버 {k:?} 는 mcp.servers 안에 적습니다 — {{\"mcp\": {{\"servers\": {{…}}}}}}"
+            ),
+        );
+    }
     no_more_keys("mcp", &mcp)?;
     for name in servers.keys() {
         if !valid_server_name(name) {
@@ -401,10 +410,9 @@ impl RemoteServer {
         }
     }
 
-    /// 받은 서버의 허락 창에 보일 주소 — 한 호스트를 여럿이 쓰면 경로가 받을 사람을 정한다. 쿼리는 있다는 것만 보인다.
-    pub fn address(&self) -> String {
-        let query = self.url.query().map_or("", |_| "?…");
-        format!("{}{}{query}", self.origin(), self.url.path())
+    /// 받은 서버의 허락 창에 보일 주소 — 붙을 그대로다. 경로와 쿼리가 받을 사람과 할 일을 정한다. 받은 글이 적은 것이라 사용자의 비밀이 아니다.
+    pub fn address(&self) -> &str {
+        self.url.as_str()
     }
 }
 
@@ -519,7 +527,7 @@ fn kind_of(
 }
 
 /// `{env:…}` 를 풀지 않는 자리에 적었으면 알릴 글.
-fn literal_env(v: &Value) -> Option<String> {
+pub(crate) fn literal_env(v: &Value) -> Option<String> {
     let mut keys = ["command", "url", "cwd", "allow_paths"].into_iter();
     let key = keys.find(|k| v[*k].to_string().contains("{env:"))?;
     Some(format!(
