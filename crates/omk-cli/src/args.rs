@@ -5,6 +5,7 @@
 use omk_bridge_conn::js_string;
 
 use crate::agent::{AgentArgs, CONTEXT_MIN, SessionsCommand, Start};
+use crate::browser_owner::is_uuid;
 use crate::share::ShareOptions;
 
 pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
@@ -545,6 +546,26 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
     }
 }
 
+/// `--dir w status` 처럼 옵션 뒤에 온 명령이면 그 사용법 — 할 일로 서버에 보내지 않는다. 명령 이름으로 시작하는 할 일
+/// (`--yes show 화면을 고쳐`)은 막지 않는다: 이름 뒤가 비었거나 옵션이거나 작업 id 하나일 때만 명령이다.
+fn late_command(words: &[&str]) -> Option<&'static str> {
+    let (name, after) = words.split_first()?;
+    let alone = |after: &[&str]| after.first().is_none_or(|w| like_option(w));
+    let (usage, takes_task) = match *name {
+        "connect" | "help" | "login" | "status" | "tasks" => (HELP, false),
+        "show" => (SHOW_USAGE, true),
+        "share" => (SHARE_USAGE, true),
+        "resume" => (RESUME_USAGE, true),
+        "agent" => (AGENT_USAGE, false),
+        _ => return None,
+    };
+    let more = after.split_first().is_some_and(|(next, rest)| {
+        let command = *name == "agent" && AgentCommand::named(next).is_some();
+        (command || takes_task && is_uuid(next)) && alone(rest)
+    });
+    (alone(after) || more).then_some(usage)
+}
+
 /// 명령이 아니면 목표다 — 아는 옵션과 그 값을 뺀 나머지가 목표 글이다.
 fn parse_goal(argv: &[String], literal: &[String]) -> Command {
     let (mut words, mut dir, mut yes, mut resume) = (Vec::new(), ".", false, false);
@@ -565,7 +586,12 @@ fn parse_goal(argv: &[String], literal: &[String]) -> Command {
             w => words.push(w),
         }
     }
+    // `-- status` 는 할 일이다.
+    let named = !words.is_empty();
     words.extend(literal.iter().map(String::as_str));
+    if let Some(usage) = late_command(&words).filter(|_| named) {
+        return Command::Usage(usage);
+    }
     Command::Goal {
         goal: js_string::trim(&words.join(" ")).to_owned(),
         dir: dir.to_owned(),
@@ -1244,6 +1270,65 @@ mod tests {
         assert_eq!(p(&["agent", "bundle", "remove", "a"]), remove("a"));
         assert_eq!(p(&["agent", "bundle", "remove", "--", "-a"]), remove("-a"));
         assert!(HELP.contains("agent setup"));
+    }
+
+    /// 옵션 뒤에 온 명령이 할 일로 서버에 가지 않는다. 명령 이름으로 시작하는 할 일은 그대로 간다.
+    #[test]
+    fn a_late_command_never_turns_into_a_goal() {
+        const ID: &str = "11111111-2222-4333-8444-555555555555";
+        let before: [(&[&str], bool, bool); 4] = [
+            (&["--dir", "w"], false, false),
+            (&["--yes", "--dir", "w"], true, false),
+            (&["-y", "--dir", "w"], true, false),
+            (&["--resume", "--dir", "w"], false, true),
+        ];
+        // 도움말에 있는 명령은 모두.
+        let listed: Vec<&str> = HELP
+            .lines()
+            .filter_map(|l| l.strip_prefix("  openmake-code ")?.split(' ').next())
+            .filter(|w| w.starts_with(|c: char| c.is_ascii_lowercase()))
+            .collect();
+        assert_eq!(listed.len(), 8, "{listed:?}");
+        for (options, yes, resume) in before {
+            for name in &listed {
+                for after in [&[][..], &["--help"], &["--steps"]] {
+                    let a = [options, &[*name], after].concat();
+                    assert!(matches!(p(&a), Command::Usage(_)), "{a:?} {:?}", p(&a));
+                }
+            }
+            for (command, usage) in [
+                (&["help"][..], HELP),
+                (&["tasks", "--all"], HELP),
+                (&["show", ID], SHOW_USAGE),
+                (&["show", ID, "--diff"], SHOW_USAGE),
+                (&["share", ID, "--no-diff"], SHARE_USAGE),
+                (&["resume", ID], RESUME_USAGE),
+                (&["agent", "setup"], AGENT_USAGE),
+                (&["agent", "sessions", "--delete-all"], AGENT_USAGE),
+            ] {
+                let a = [options, command].concat();
+                assert_eq!(p(&a), Command::Usage(usage), "{a:?}");
+            }
+            for text in [
+                &["status", "화면을", "고쳐줘"][..],
+                &["show", "logs"],
+                &["show", ID, "의", "결과를", "고쳐줘"],
+                &["resume", "work"],
+                &["share", "버튼"],
+                &["connect", "the", "db"],
+                &["status", ID],
+                &["login", "페이지"],
+                &["agent", "고치기"],
+                &["agent", "trust", "모델을", "고쳐"],
+                &["status 확인"],
+                &["고쳐줘", "status"],
+            ] {
+                let a = [options, text].concat();
+                assert_eq!(p(&a), goal(&text.join(" "), "w", yes, resume), "{a:?}");
+            }
+            let a = [options, &["--", "status"]].concat();
+            assert_eq!(p(&a), goal("status", "w", yes, resume));
+        }
     }
 
     /// 다른 옵션 뒤에 온 명령의 이름이 모델에 가지 않는다. 그 낱말로 시작하는 질문은 그대로 간다.
