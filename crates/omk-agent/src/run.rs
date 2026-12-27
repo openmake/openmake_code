@@ -1,5 +1,6 @@
 //! 에이전트 루프.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -11,7 +12,7 @@ use serde_json::Value;
 use crate::again;
 use crate::agents::{self, Access, Subagent};
 use crate::change::Change;
-use crate::chat::{ChatClient, Message, ToolCall};
+use crate::chat::{ChatClient, Message, ToolCall, is_object};
 use crate::compact::{self, Compacted};
 use crate::conversation::{Conversation, text_tokens};
 use crate::extras::MAIN_ONLY;
@@ -116,9 +117,8 @@ impl std::error::Error for AgentError {}
 
 /// 대화에 남길 호출 — 깨진 인자를 되돌려 보내면 서버가 요청 전체를 거절할 수 있다.
 fn sendable(call: &ToolCall) -> ToolCall {
-    let whole = serde_json::from_str::<Value>(&call.arguments).is_ok_and(|v| v.is_object());
     ToolCall {
-        arguments: if whole {
+        arguments: if is_object(&call.arguments) {
             call.arguments.clone()
         } else {
             "{}".to_owned()
@@ -405,9 +405,14 @@ async fn turns(
         if turn == opts.max_steps {
             break;
         }
+        // 결과는 `id` 로 짝을 찾는다 — 비었거나 겹치면 새로 준다.
+        let mut ids = HashSet::new();
         for (i, c) in done.tool_calls.iter_mut().enumerate() {
-            if c.id.is_empty() {
+            if c.id.is_empty() || ids.contains(&c.id) {
                 c.id = format!("call_{}_{i}", talk.len());
+            }
+            while !ids.insert(c.id.clone()) {
+                c.id.push('_');
             }
         }
         let cut_off = done.finish_reason.as_deref() == Some("length");

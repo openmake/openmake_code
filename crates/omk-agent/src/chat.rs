@@ -72,8 +72,8 @@ pub struct Completion {
     pub used_tokens: u64,
 }
 
-/// 모으는 중인 턴. 도구 호출은 `index`(있으면)로, 없으면 `id` 로 같은 호출의 조각을 찾는다 — openmake_llm 은 `index` 없이 전부를
-/// 한 조각에 싣는다.
+/// 모으는 중인 턴. 서버마다 조각의 꼴이 다르다 — openmake_llm 은 `index` 없이 전부를 한 조각에 싣고, 여러 부르기에 같은 `index` 를 주거나
+/// 조각마다 새 `id` 를 주는 서버도 있다.
 #[derive(Default)]
 struct Building {
     done: Completion,
@@ -81,29 +81,69 @@ struct Building {
 }
 
 impl Building {
-    /// `delta`(스트리밍) 또는 `message`(비스트리밍)를 더한다. 새 글을 돌려준다.
-    fn add<'v>(&mut self, part: &'v Value) -> &'v str {
-        for call in part["tool_calls"].as_array().into_iter().flatten() {
-            self.add_call(call);
+    /// 스트림의 `delta` 를 더한다. 새 글을 돌려준다.
+    fn add<'v>(&mut self, delta: &'v Value) -> &'v str {
+        // 한 조각에 이름이 있는 것이 여럿이면 서로 다른 부르기다.
+        let before = self.done.tool_calls.len();
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            if !self.sent_again(call, before) {
+                let at = self.place(call, before);
+                self.add_call(call, at);
+            }
         }
+        self.add_text(delta)
+    }
+
+    /// 스트림이 아닌 답의 `message` — 항목마다 다른 부르기다.
+    fn whole<'v>(&mut self, message: &'v Value) -> &'v str {
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            self.add_call(call, None);
+        }
+        self.add_text(message)
+    }
+
+    fn add_text<'v>(&mut self, part: &'v Value) -> &'v str {
         let text = part["content"].as_str().unwrap_or("");
         self.done.text.push_str(text);
         text
     }
 
-    fn add_call(&mut self, call: &Value) {
-        let calls = &mut self.done.tool_calls;
-        let index = call["index"].as_u64();
-        let id = call["id"].as_str().unwrap_or("");
-        let at = if index.is_some() {
-            self.indexes.iter().position(|i| *i == index)
-        } else if id.is_empty() {
-            calls.len().checked_sub(1)
-        } else {
-            calls.iter().position(|c| c.id == id)
+    /// 앞 조각에서 다 온 부르기를 그대로 다시 보낸 것인가 — 두 번 돌리지 않는다.
+    fn sent_again(&self, call: &Value, before: usize) -> bool {
+        let id = call["id"].as_str().filter(|id| !id.is_empty());
+        let (name, whole) = parts(call);
+        let same = |c: &ToolCall| {
+            Some(c.id.as_str()) == id && c.name == name && c.arguments == whole && is_object(whole)
         };
+        self.done.tool_calls[..before].iter().any(same)
+    }
+
+    /// 이 조각이 이어지는 부르기의 자리, 새 부르기면 `None`. 둘을 하나로 합치면 앞의 이름에 뒤의 인자가 붙어 틀린 도구가 돈다.
+    fn place(&self, call: &Value, before: usize) -> Option<usize> {
+        let calls = &self.done.tool_calls;
+        let id = call["id"].as_str().unwrap_or("");
+        let index = call["index"].as_u64();
+        let at = if index.is_some() {
+            self.indexes.iter().rposition(|i| *i == index)?
+        } else {
+            let same = calls.iter().rposition(|c| !id.is_empty() && c.id == id);
+            same.or(calls.len().checked_sub(1))?
+        };
+        let (name, more) = parts(call);
+        let slot = &calls[at];
+        let new = !name.is_empty()
+            && !slot.name.is_empty()
+            && (at >= before
+                || name != slot.name
+                || (!id.is_empty() && !slot.id.is_empty() && id != slot.id)
+                || (!more.is_empty() && is_object(&slot.arguments)));
+        (!new).then_some(at)
+    }
+
+    fn add_call(&mut self, call: &Value, at: Option<usize>) {
+        let calls = &mut self.done.tool_calls;
         let at = at.unwrap_or_else(|| {
-            self.indexes.push(index);
+            self.indexes.push(call["index"].as_u64());
             calls.push(ToolCall {
                 id: String::new(),
                 name: String::new(),
@@ -113,15 +153,26 @@ impl Building {
         });
         let slot = &mut calls[at];
         if slot.id.is_empty() {
-            slot.id.push_str(id);
+            slot.id.push_str(call["id"].as_str().unwrap_or(""));
         }
-        let f = &call["function"];
+        let (name, more) = parts(call);
         if slot.name.is_empty() {
-            slot.name.push_str(f["name"].as_str().unwrap_or(""));
+            slot.name.push_str(name);
         }
-        slot.arguments
-            .push_str(f["arguments"].as_str().unwrap_or(""));
+        slot.arguments.push_str(more);
     }
+}
+
+/// 조각의 이름과 인자.
+fn parts(call: &Value) -> (&str, &str) {
+    let f = &call["function"];
+    let text = |k: &str| f[k].as_str().unwrap_or("");
+    (text("name"), text("arguments"))
+}
+
+/// 온전한 JSON 객체인가.
+pub(crate) fn is_object(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|v| v.is_object())
 }
 
 /// 서버가 자체 운영 모델에 적는 `owned_by`. 외부 provider 의 모델에는 provider id(`openrouter` 등)가 온다.
@@ -280,7 +331,7 @@ impl ChatClient {
             if !choice["message"].is_object() {
                 return Err(ApiError::Decode);
             }
-            let text = b.add(&choice["message"]);
+            let text = b.whole(&choice["message"]);
             if !text.is_empty() {
                 on_text(text);
             }
