@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::chat::{Message, ToolCall};
 use crate::conversation::Conversation;
+use crate::received::Received;
 use crate::todo::{ITEMS_MAX, TEXT_MAX, TodoItem, TodoState};
 
 /// 형식의 판 — 옛 판이 잘못 읽을 변경이면 올린다.
@@ -48,8 +49,9 @@ pub struct Loaded {
     pub notices: Vec<String>,
 }
 
-pub(crate) fn message(n: usize, m: &Message) -> String {
-    let v = match m {
+/// `from` 은 받은 글이 온 곳이다. 옛 판은 이 칸을 쓰지 않는다고 알리고 줄은 그대로 읽는다.
+pub(crate) fn message(n: usize, m: &Message, from: Option<&Received>) -> String {
+    let mut v = match m {
         // 시스템 프롬프트는 기록하지 않는다 — 언제나 이 판의 것을 쓴다.
         Message::System(t) | Message::User(t) => json!({"type": "user", "n": n, "text": t}),
         Message::Assistant { text, tool_calls } => {
@@ -63,6 +65,9 @@ pub(crate) fn message(n: usize, m: &Message) -> String {
             json!({"type": "tool", "n": n, "call_id": call_id, "content": content})
         }
     };
+    if let Some(from) = from {
+        v["origin"] = from.json();
+    }
     v.to_string()
 }
 
@@ -91,8 +96,13 @@ pub(crate) fn todo(items: &[TodoItem]) -> String {
     json!({"type": "todo", "items": items}).to_string()
 }
 
-pub(crate) fn summary(before: usize, text: &str) -> String {
-    json!({"type": "summary", "before": before, "text": text}).to_string()
+/// `without` 은 이 요약을 만들 때 빼 둔 기록이다. 없으면 적지 않는다.
+pub(crate) fn summary(before: usize, text: &str, without: &BTreeSet<usize>) -> String {
+    let mut v = json!({"type": "summary", "before": before, "text": text});
+    if !without.is_empty() {
+        v["without"] = json!(without);
+    }
+    v.to_string()
 }
 
 /// 하위 에이전트의 기록 — `entry` 는 그 대화의 기록 한 줄(위의 꼴)이다. 부모의 대화에는 들어가지 않는다.
@@ -201,7 +211,12 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
     let kind = f.text("type")?;
     let done = match kind.as_str() {
         "trim" => c.restore_trim(f.number("before")?),
-        "summary" => c.restore_summary(f.number("before")?, f.text("text")?),
+        "summary" => {
+            // 읽지 못하면 빼지 않은 요약으로 본다.
+            let without = f.0.remove("without").map(serde_json::from_value);
+            let without = without.and_then(Result::ok).unwrap_or_default();
+            c.restore_summary(f.number("before")?, f.text("text")?, without)
+        }
         "todo" => {
             let Value::Array(list) = f.0.remove("items")? else {
                 return None;
@@ -262,6 +277,9 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
             };
             notes.lost += lost;
             c.restore(n, m);
+            if let Some(from) = f.0.remove("origin") {
+                c.restore_received(n, Received::parse(&from));
+            }
             true
         }
         _ => {

@@ -1781,6 +1781,111 @@ fn a_forgotten_folder_is_asked_about_again() {
     assert_eq!(told, [true, true, false], "{}", seen[4]);
 }
 
+/// 허락을 거두거나 꾸러미를 지운 뒤 이어 연 대화에서는 받은 글이 모델에 가지 않는다. 내 것과 사용자가 친 말은 남고, 다시 허락하면 돌아온다.
+#[cfg(target_os = "macos")]
+#[test]
+fn received_text_leaves_a_reopened_talk_once_forgotten() {
+    let list = || listed(&[("m", "local")]);
+    let read = |id: &str| asks("skill", json!({"id": id}));
+    let (url, server) = serve(vec![
+        list(),
+        read("ship"),
+        says("하나 끝"),
+        read("pack"),
+        says("둘 끝"),
+        read("mine"),
+        asks("write", json!({"path": "made.txt", "content": "글\n"})),
+        says("셋 끝"),
+        says("넷 끝"),
+        list(),
+        says("이어서"),
+        list(),
+        says("거둔 뒤"),
+        list(),
+        says("다시 허락"),
+    ]);
+    let pc = direct_pc(&url);
+    let skill = |body: &str| format!("---\ndescription: d\n---\n{body}\n");
+    put(&pc, ".agents/skills/mine/SKILL.md", &skill("MARK-mine"));
+    put(
+        &pc,
+        "made/kit/bundle.json",
+        r#"{"name":"kit","version":"1","description":"d"}"#,
+    );
+    put(&pc, "made/kit/skills/pack/SKILL.md", &skill("MARK-pack"));
+    let work = pc.work_str();
+    let work = Path::new(&work);
+    write_private(
+        &work.join(".agents/skills/ship/SKILL.md"),
+        &skill("MARK-ship"),
+    );
+    write_private(
+        &work.join(".opencode/commands/look.md"),
+        "MARK-look $ARGUMENTS\n",
+    );
+    let kit = pc.home.join("made/kit");
+    let add = || {
+        let mut t = pc.terminal(&["agent", "bundle", "add", kit.to_str().unwrap()]);
+        t.answer("[y/N]: ", "y");
+        assert_eq!(t.end().code, Some(0));
+    };
+    add();
+
+    let mut t = pc.terminal(&["agent", "--no-tui", "--auto-edit"]);
+    t.answer("[y/N]: ", "y");
+    for (typed, said) in [
+        ("하나", "하나 끝"),
+        ("둘", "둘 끝"),
+        ("셋", "셋 끝"),
+        ("/undo", "made.txt"),
+        ("/look 여기부터", "넷 끝"),
+    ] {
+        t.answer("\n> ", typed);
+        t.until(said);
+    }
+    t.answer("\n> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+
+    let go_on = || {
+        let r = pc.run(&["agent", "--continue", "그다음"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        r.err
+    };
+    let told = "받은 글 3개를 빼고";
+    assert!(!go_on().contains("받은 글"));
+    for args in [&["trust", "forget", "."][..], &["bundle", "remove", "kit"]] {
+        let r = pc.run(&[&["agent"], args].concat());
+        assert_eq!(r.code, Some(0), "{}", r.err);
+    }
+    let err = go_on();
+    assert!(err.contains(told), "{err}");
+    // 이름만 같은 다른 꾸러미를 더해도 옛 꾸러미의 글은 돌아오지 않는다.
+    put(&pc, "made/kit/skills/pack/SKILL.md", &skill("새 글"));
+    add();
+    let mut t = pc.terminal(&["agent", "--no-tui", "--continue"]);
+    t.answer("[y/N]: ", "y");
+    t.until("받은 글 1개를 빼고");
+    t.answer("\n> ", "끝으로");
+    t.until("다시 허락");
+    t.answer("\n> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+
+    let seen = server.join().unwrap();
+    for (i, want) in [
+        (10, [true, true, true, true]),
+        (12, [false, false, true, false]),
+        (14, [true, false, true, true]),
+    ] {
+        let has = ["MARK-ship", "MARK-pack", "MARK-mine", "MARK-look"].map(|m| seen[i].contains(m));
+        assert_eq!(has, want, "{i} {}", seen[i]);
+        assert!(!seen[i].contains("origin"), "{}", seen[i]);
+    }
+    // 사용자가 친 말과, 그 앞에 붙은 되돌렸다는 말은 남는다.
+    for kept in ["/look 여기부터", "The user undid the file changes"] {
+        assert!(seen[12].contains(kept), "{kept} {}", seen[12]);
+    }
+}
+
 /// 받은 저장소의 MCP 서버는 허락하기 전에는 뜨지 않고, 항목이 바뀌면 다시 묻고, 가두지 못하면 띄우지 않는다. 그것이 적은
 /// `{env:HOME}` 은 다른 도구의 글을 가리지 않는다.
 #[cfg(target_os = "macos")]

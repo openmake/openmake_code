@@ -28,6 +28,7 @@ mod mcp;
 mod paths;
 mod probe;
 mod read;
+mod received;
 mod record;
 mod redact;
 mod run;
@@ -55,6 +56,7 @@ pub use mask::{Mask, model_name};
 pub use mcp::{
     McpAnswer, McpCall, McpConfirm, McpGrant, McpPolicy, McpServers, McpState, McpStatus,
 };
+pub use received::{Place, Received, Withdrawn};
 pub use record::{Header, Loaded, load};
 pub use redact::Redactor;
 pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, usage};

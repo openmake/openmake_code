@@ -115,6 +115,12 @@ impl Trust {
         self.folder(path).is_some_and(|f| f.text.is_some())
     }
 
+    /// 마지막 답이 허락인가 — 지금 있는 확장의 권한과 견주지 않는다.
+    pub(crate) fn allowed(&self, path: &str) -> bool {
+        self.folder(path)
+            .is_some_and(|f| f.text == Some(Text::Allow))
+    }
+
     pub(crate) fn set_text(&mut self, path: &str, t: Text, perms: &str, now: &str) {
         let folder = self.folder_mut(path);
         folder.text = Some(t);

@@ -105,18 +105,19 @@ impl Screen {
         }
     }
 
-    fn progress(&self, e: &Event<'_>, indent: &str) {
-        let line = match e {
+    /// 이 알림에 찍을 줄. 찍지 않을 것은 `None`.
+    fn line(&self, e: &Event<'_>) -> Option<String> {
+        Some(match e {
             Event::Text(_)
             | Event::TurnEnd
             | Event::Task(..)
             | Event::Used(_)
             // `guidance` 의 `tell` 이 알린다 — 질문마다 되풀이하지 않는다.
-            | Event::Guided(_) => return,
+            | Event::Guided(_) => return None,
             // 오래 걸릴 수 있는 것만 시작을 알린다.
             Event::ToolStart(c) if self.live => {
                 if !["exec", "diagnostics", "task"].contains(&c.name.as_str()) && !is_mcp(c) {
-                    return;
+                    return None;
                 }
                 format!("\x1b[2m· {}\x1b[0m", shown_call(c))
             }
@@ -130,15 +131,21 @@ impl Screen {
             Event::ToolEnd(c, r) if CHANGES.contains(&c.name.as_str()) => {
                 format!("  {}", first_line(&r.text))
             }
-            Event::ToolEnd(..) => return,
+            Event::ToolEnd(..) => return None,
             e @ (Event::Waiting(_)
+            | Event::Todo(_)
             | Event::Summarizing
             | Event::Compacted(_)
-            | Event::NotSaved(_)) => note(e).unwrap_or_default(),
+            | Event::NotSaved(_)) => return note(e),
             // 새 알림 — 줄 단위 화면에 보일 것은 그 알림을 더한 작업이 정한다.
-            _ => return,
-        };
-        out::err(&format!("{indent}{line}"));
+            _ => return None,
+        })
+    }
+
+    fn progress(&self, e: &Event<'_>, indent: &str) {
+        if let Some(line) = self.line(e) {
+            out::err(&format!("{indent}{line}"));
+        }
     }
 }
 
@@ -208,4 +215,28 @@ pub(crate) fn tool_line(c: &ToolCall, r: &ToolResult) -> String {
         String::new()
     };
     format!("{mark} {}{more}", shown_call(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_mode_shows_the_todo_line() {
+        let item = |text: &str, state| TodoItem {
+            text: text.to_owned(),
+            state,
+        };
+        let items = [
+            item("읽기", TodoState::Done),
+            item("고치\u{1b}[2J기", TodoState::Doing),
+        ];
+        for screen in [Screen::live(), Screen::default()] {
+            assert_eq!(
+                screen.line(&Event::Todo(&items)).as_deref(),
+                Some("할 일 1/2 — ▶ 고치\\x1b[2J기")
+            );
+            assert_eq!(screen.line(&Event::Todo(&[])), None);
+        }
+    }
 }

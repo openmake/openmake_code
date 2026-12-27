@@ -4,10 +4,12 @@
 //! 기록을 다시 읽으면 같은 메시지 열이 나온다. 도구 호출과 결과의 짝도 만들 때 맞춘다 — 도중에 멈춘 턴이나 깨진 기록에서도 짝 없는
 //! `tool` 메시지나 답 없는 호출을 보내지 않는다.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::agents::BUILD_PROMPT;
 use crate::chat::{Message, ToolCall};
+use crate::received::{Place, Received, Withdrawn};
 use crate::record;
 use crate::server;
 
@@ -30,6 +32,8 @@ pub(crate) struct Summary {
     /// 이 자리 앞의 기록을 요약이 대신한다.
     pub(crate) before: usize,
     pub(crate) text: String,
+    /// 요약을 만들 때 이미 빼 둔 받은 글의 기록 번호.
+    pub(crate) without: BTreeSet<usize>,
 }
 
 /// 하위 에이전트의 대화가 어디에 딸린 것인가.
@@ -57,6 +61,12 @@ pub struct Conversation {
     journal: Arc<Mutex<Option<Journal>>>,
     save_error: Option<String>,
     parent: Option<Parent>,
+    /// 받은 글이 든 기록의 번호.
+    received: BTreeMap<usize, Received>,
+    /// 다음 질문이 받은 명령의 글이면 그 온 곳.
+    next_received: Option<Received>,
+    /// 그 가운데 이 창에서 뺀 것.
+    withdrawn: BTreeSet<usize>,
 }
 
 impl Default for Conversation {
@@ -73,6 +83,9 @@ impl Default for Conversation {
             journal: Arc::default(),
             save_error: None,
             parent: None,
+            received: BTreeMap::new(),
+            next_received: None,
+            withdrawn: BTreeSet::new(),
         }
     }
 }
@@ -270,15 +283,75 @@ impl Conversation {
         true
     }
 
+    /// 다음 질문이 받은 명령에서 나온 글인가 — 질문마다 정한다.
+    pub fn set_received(&mut self, from: Option<Received>) {
+        self.next_received = from;
+    }
+
+    /// 질문 앞에 붙는 알림(파일을 되돌렸다는 말 따위) — 받은 글이 아니므로 빼도 남긴다.
+    pub fn keep_note(&mut self, note: &str) {
+        if let Some(typed) = self.next_received.as_mut().and_then(|r| r.typed.as_mut()) {
+            typed.insert_str(0, &format!("{note}\n"));
+        }
+    }
+
+    /// 질문을 더한다. 사용자가 친 명령 줄도 질문처럼 `hide` 로 가린다.
+    pub(crate) fn push_question(&mut self, question: &str, hide: impl Fn(&str) -> String) {
+        let from = self.next_received.take().map(|r| Received {
+            typed: r.typed.map(|t| hide(&t)),
+            ..r
+        });
+        self.push_from(Message::User(hide(question)), from);
+    }
+
     pub(crate) fn push(&mut self, m: Message) {
+        self.push_from(m, None);
+    }
+
+    /// `from` 은 받은 글이 온 곳이다 — 세션 파일에만 적고 모델에는 보내지 않는다.
+    pub(crate) fn push_from(&mut self, m: Message, from: Option<Received>) {
         if matches!(m, Message::User(_))
             && let Some((provider, dest)) = self.next_link.take()
         {
             self.save(&record::link(&provider, &dest));
             self.link = Some((provider, dest));
         }
-        self.save(&record::message(self.log.len(), &m));
+        self.save(&record::message(self.log.len(), &m, from.as_ref()));
+        if let Some(from) = from {
+            self.received.insert(self.log.len(), from);
+        }
         self.log.push(Some(m));
+    }
+
+    /// 읽은 기록 `n` 이 받은 글이다.
+    pub(crate) fn restore_received(&mut self, n: usize, from: Received) {
+        self.received.insert(n, from);
+    }
+
+    /// 이어 연 대화에서, 지금 쓰지 않는(`uses` 가 거짓인) 곳의 받은 글을 뺀다. 세션 파일은 그대로다.
+    /// 기록의 수와 차례, 호출과 결과의 짝은 바뀌지 않는다.
+    /// 그 글이 섞였을 수 있는 요약은 버린다 — 앞의 기록이 남아 있어 그것으로 되돌아간다.
+    pub fn withdraw(&mut self, uses: impl Fn(&Place) -> bool) -> Withdrawn {
+        let mut out = Withdrawn::default();
+        for (&n, from) in self.received.iter().filter(|(_, r)| !uses(&r.place)) {
+            match self.log.get_mut(n) {
+                Some(Some(Message::User(t) | Message::Tool { content: t, .. })) => {
+                    *t = from.withdrawn();
+                }
+                _ => continue,
+            }
+            self.withdrawn.insert(n);
+            out.count += 1;
+        }
+        let mixed = |s: &Summary| {
+            let mut before = self.withdrawn.range(..s.before);
+            before.any(|n| !s.without.contains(n))
+        };
+        out.summary = self.summary.as_ref().is_some_and(mixed);
+        if out.summary {
+            self.summary = None;
+        }
+        out
     }
 
     /// 세션 파일에서 읽은 기록 — `n` 앞의 빈 자리는 잃은 것이다.
@@ -296,10 +369,19 @@ impl Conversation {
         ok
     }
 
-    pub(crate) fn restore_summary(&mut self, before: usize, text: String) -> bool {
+    pub(crate) fn restore_summary(
+        &mut self,
+        before: usize,
+        text: String,
+        without: BTreeSet<usize>,
+    ) -> bool {
         let ok = before <= self.log.len();
         if ok {
-            self.summary = Some(Summary { before, text });
+            self.summary = Some(Summary {
+                before,
+                text,
+                without,
+            });
         }
         ok
     }
@@ -451,8 +533,13 @@ impl Conversation {
     }
 
     pub(crate) fn summarize(&mut self, before: usize, text: String) {
-        self.save(&record::summary(before, &text));
-        self.summary = Some(Summary { before, text });
+        let without: BTreeSet<usize> = self.withdrawn.range(..before).copied().collect();
+        self.save(&record::summary(before, &text, &without));
+        self.summary = Some(Summary {
+            before,
+            text,
+            without,
+        });
     }
 }
 
@@ -460,7 +547,11 @@ impl Conversation {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::{Conversation, OMITTED, UNANSWERED, text_tokens};
+    use super::{Place, Received, Withdrawn, record};
     use crate::chat::{Message, ToolCall};
+    use std::sync::{Arc, Mutex};
+
+    use crate::received::WITHDRAWN;
 
     fn user(t: &str) -> Message {
         Message::User(t.into())
@@ -611,5 +702,124 @@ mod tests {
         assert_eq!(c.take_save_error().as_deref(), Some("디스크"));
         assert_eq!(c.take_save_error(), None);
         assert_eq!(c.questions(), 2);
+    }
+
+    fn kit() -> Place {
+        Place::Bundle {
+            name: "kit".into(),
+            digest: "d1".into(),
+        }
+    }
+
+    fn from(place: Place, typed: Option<&str>) -> Option<Received> {
+        let typed = typed.map(str::to_owned);
+        Some(Received { place, typed })
+    }
+
+    /// 받은 글 셋과 내 글 하나가 든 대화와, 그 세션 파일.
+    fn with_received() -> (Conversation, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(vec![
+            r#"{"type":"session","version":1,"id":"i","folder":"/w","created":"t"}"#.to_owned(),
+        ]));
+        let to = Arc::clone(&lines);
+        let mut c = Conversation::default();
+        c.save_to(Box::new(move |l| {
+            to.lock().unwrap().push(l.to_owned());
+            Ok(())
+        }));
+        c.set_received(from(Place::Folder("/w".into()), Some("/look KEY")));
+        c.keep_note("[되돌림]");
+        c.push_question("폴더 명령 KEY", |t| t.replace("KEY", "가림"));
+        c.push(turn("", &["a", "b", "c"]));
+        c.push_from(
+            result("a", &"폴더 스킬 ".repeat(50)),
+            from(Place::Folder("/w".into()), None),
+        );
+        c.push_from(result("b", "꾸러미 스킬"), from(kit(), None));
+        c.push(result("c", "내 스킬"));
+        c.push(turn("답", &[]));
+        c.push_question("내 질문", str::to_owned);
+        (c, lines)
+    }
+
+    fn reopened(lines: &Mutex<Vec<String>>) -> Conversation {
+        let text = lines.lock().unwrap().join("\n");
+        let back = record::load(text.as_bytes()).unwrap();
+        assert_eq!(back.notices, [""; 0]);
+        back.conversation
+    }
+
+    #[test]
+    fn received_text_is_withdrawn_without_breaking_the_talk() {
+        let (c, lines) = with_received();
+        let mut back = reopened(&lines);
+        assert_eq!(sent(&back), sent(&c));
+        assert_eq!(back.withdraw(|_| true), Withdrawn::default());
+        assert_eq!(sent(&back), sent(&c));
+
+        let before = lines.lock().unwrap().clone();
+        let gone = back.withdraw(|p| *p == kit());
+        assert_eq!((gone.count, gone.summary), (2, false));
+        let mut want = sent(&c);
+        want[0] = user(&format!("[되돌림]\n/look 가림\n{WITHDRAWN}"));
+        want[2] = result("a", WITHDRAWN);
+        assert_eq!(sent(&back), want);
+        // 파일은 그대로라, 다시 허락하면 돌아온다.
+        assert_eq!(*lines.lock().unwrap(), before);
+        assert_eq!(sent(&reopened(&lines)), sent(&c));
+    }
+
+    /// 읽지 못한 온 곳은 허락한 곳이 아니다. 표시가 없는 옛 줄은 그대로다.
+    #[test]
+    fn an_origin_that_cannot_be_read_is_not_trusted() {
+        for (origin, count) in [
+            (r#","origin":{"kind":"later","path":"/w"}"#, 1),
+            (r#","origin":{"kind":"folder"}"#, 1),
+            (r#","origin":{"kind":"bundle","name":"kit"}"#, 1),
+            (r#","origin":7"#, 1),
+            ("", 0),
+        ] {
+            let (_, lines) = with_received();
+            lines.lock().unwrap().truncate(1);
+            let line = format!(r#"{{"type":"user","n":0,"text":"글"{origin}}}"#);
+            lines.lock().unwrap().push(line);
+            let mut back = reopened(&lines);
+            let gone = back.withdraw(|p| *p != Place::Unknown);
+            assert_eq!(gone.count, count, "{origin}");
+            assert_eq!(sent(&back) == [user("글")], count == 0, "{origin}");
+        }
+    }
+
+    /// 받은 글이 섞인 요약은 버리고 앞의 기록으로 되돌아간다. 뺀 뒤에 만든 요약은 다시 버리지 않는다.
+    #[test]
+    fn a_summary_with_withdrawn_text_gives_way_to_the_record() {
+        let folder = |p: &Place| *p == Place::Folder("/w".into());
+        let (mut c, lines) = with_received();
+        c.summarize(1, "폴더만 섞임".into());
+        let mut back = reopened(&lines);
+        assert!(!back.withdraw(folder).summary);
+        assert_eq!(back.summarized(), 1);
+
+        c.summarize(6, "모두 섞임".into());
+        let mut back = reopened(&lines);
+        let text = |c: &Conversation| format!("{:?}", sent(c));
+        assert!(text(&back).contains("모두 섞임"));
+        let gone = back.withdraw(folder);
+        assert_eq!((gone.count, gone.summary), (1, true));
+        let now = text(&back);
+        assert!(!now.contains("섞임") && !now.contains("꾸러미 스킬"));
+        assert!(now.contains("폴더 스킬") && now.contains("내 스킬"));
+
+        let to = Arc::clone(&lines);
+        back.save_to(Box::new(move |l| {
+            to.lock().unwrap().push(l.to_owned());
+            Ok(())
+        }));
+        back.summarize(6, "꾸러미는 뺌".into());
+        let mut again = reopened(&lines);
+        assert!(!again.withdraw(folder).summary);
+        assert!(text(&again).contains("꾸러미는 뺌"));
+        // 그 뒤에 폴더도 거두면 그 요약도 버린다.
+        assert!(reopened(&lines).withdraw(|_| false).summary);
     }
 }

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use omk_agent::{Access, Origin, Skill, Subagent, scan_skills};
+use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills};
 
 use crate::agent_config::inside;
 use crate::bundle;
@@ -20,7 +20,8 @@ use crate::window::Window;
 /// 작업 폴더에서 `skills` 를 찾는 자리 — 앞의 것이 이긴다.
 pub(crate) const PROJECT_SKILLS: [&str; 3] = [".agents", ".claude", ".opencode"];
 /// 받은 글이 시키는 일을 묻는지 — 허락 창의 말.
-pub(crate) const ASKS: &str = "명령 실행과 파일 변경은 그대로 묻습니다.";
+pub(crate) const ASKS: &str =
+    "명령 실행은 그대로 묻습니다. 파일 변경도 --auto-edit 이 아니면 묻습니다.";
 pub(crate) const ASKS_COMMANDS: &str = "명령 실행은 그대로 묻습니다. 파일 변경은 묻지 않고 합니다.";
 pub(crate) const TOO_MANY: &str = "들어 있는 것이 많아 한 화면에 다 보일 수 없어 묻지 않고 쓰지 않습니다(터미널을 키우면 물을 수 있습니다)";
 const CHANGED: &str = "이 폴더의 확장의 글이 지난번과 달라졌습니다 — 모델에 가는 지시가 바뀐 것입니다. 이름과 권한은 그대로라 다시 묻지 않고 씁니다(그만 쓰려면 openmake-code agent trust forget <폴더> 를 치고 다시 여세요)";
@@ -37,11 +38,29 @@ pub(crate) struct Project {
     pub(crate) agents: Vec<Subagent>,
     /// 꾸러미의 이름과 `mcp.json` 의 글 — 서버마다 따로 묻는다.
     pub(crate) mcp: Option<(String, String)>,
-    /// 꾸러미의 이름.
+    /// 꾸러미의 이름과, 허락할 때의 해시.
     pub(crate) name: String,
+    pub(crate) digest: String,
 }
 
 impl Project {
+    /// 글마다 온 곳을 적는다 — 대화에 들어가면 세션 파일에도 남는다.
+    fn from(&mut self, place: &Place) {
+        for s in &mut self.skills {
+            s.place = Some(place.clone());
+        }
+        for c in &mut self.commands {
+            c.place = Some(place.clone());
+        }
+    }
+
+    fn bundle_place(&self) -> Place {
+        Place::Bundle {
+            name: self.name.clone(),
+            digest: self.digest.clone(),
+        }
+    }
+
     fn without_text(&mut self) {
         self.skills.clear();
         self.commands.clear();
@@ -92,6 +111,7 @@ pub(crate) fn project(folder: &str, skills_on: bool) -> (Project, Vec<String>) {
     for a in &mut out.agents {
         a.prompt.insert_str(0, PROJECT_AGENT_HEAD);
     }
+    out.from(&Place::Folder(folder.to_owned()));
     (out, notices)
 }
 
@@ -112,6 +132,31 @@ pub(crate) fn bundle(dir: &Path) -> (Project, Vec<String>) {
         ..Project::default()
     };
     (found, notices)
+}
+
+/// 받은 글을 지금 써도 되는 곳. 자동 승인이면 없다 — 새로 읽는 것과 대화에 남은 것을 똑같이 본다.
+/// 폴더에 확장이 더는 없으면 전에 한 답을 따른다.
+pub(crate) fn places(
+    base: &Path,
+    home: &str,
+    folder: &str,
+    (skills_on, auto): (bool, bool),
+    project_used: bool,
+    bundles: &[Project],
+) -> Vec<Place> {
+    if auto {
+        return Vec::new();
+    }
+    let still = || {
+        !trust::within(base, home, folder)
+            && project(folder, skills_on).0.is_empty()
+            && trust::load(base).is_ok_and(|t| t.allowed(folder))
+    };
+    let mut out: Vec<Place> = bundles.iter().map(Project::bundle_place).collect();
+    if project_used || still() {
+        out.push(Place::Folder(folder.to_owned()));
+    }
+    out
 }
 
 /// 쓸 꾸러미들 — 꾸러미 이름순. 꾸러미 자리나 홈·`~/.openmake` 가 작업 폴더 안이면 모델이 고칠 수 있는 글이라 쓰지 않는다.
@@ -180,7 +225,11 @@ fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<String>) {
                 Err(why) => notices.push(format!("꾸러미 {name} 의 mcp.json: {why}")),
             }
         }
+        found.digest = trust
+            .bundle(&name)
+            .map_or(String::new(), |b| b.digest.clone());
         found.name = name;
+        found.from(&found.bundle_place());
         out.push(found);
     }
     (out, notices)
@@ -242,7 +291,7 @@ pub(crate) fn describe(w: &mut Window, p: &Project, asks: &str) {
     let agents = p.agents.iter().map(|a| {
         let access = match a.access {
             Access::ReadOnly => "읽기만, ",
-            Access::Full => "",
+            Access::Full => "모든 도구, ",
         };
         let model = a.model.as_ref().map(|m| format!(", 모델 {}", plain(m)));
         format!(
@@ -508,6 +557,11 @@ mod tests {
             "---\ndescription: d\ntools: all\n---\n글",
         );
         assert_eq!(lines()[0], "agent look tools=all steps=30 model=-");
+        let mut w = Window::sized((80, 24));
+        describe(&mut w, &project(t.0.to_str().unwrap(), true).0, ASKS);
+        let shown = w.text().unwrap();
+        assert!(shown.contains("  │ look(모든 도구, 단계 30)"), "{shown}");
+        assert!(shown.contains("--auto-edit"), "{shown}");
         put(
             ".opencode/agents/look.md",
             "---\ndescription: d\nmodel: other\nsteps: 4000\n---\n글",
@@ -532,5 +586,39 @@ mod tests {
             "m___b____________y/N_:"
         );
         assert_eq!(plain(&"m".repeat(90)), format!("{}…", "m".repeat(64)));
+    }
+
+    /// 이어 연 대화에 남은 글을 써도 되는 곳 — 새로 읽는 것과 같은 규칙이다.
+    #[test]
+    fn places_follow_the_answer_and_automatic_approval() {
+        let t = tmp("places");
+        let (base, home) = (t.0.join("home/.openmake"), t.0.join("home"));
+        let work = t.0.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let work = work.to_str().unwrap();
+        let kit = [Project {
+            name: "kit".to_owned(),
+            ..Project::default()
+        }];
+        let of = |auto: bool, used: bool| {
+            let home = home.to_str().unwrap();
+            places(&base, home, work, (true, auto), used, &kit)
+        };
+        let bundle = kit[0].bundle_place();
+        let both = vec![bundle.clone(), Place::Folder(work.to_owned())];
+        assert_eq!(of(false, true), both);
+        assert!(of(true, true).is_empty());
+        // 답이 없거나 거절했으면 폴더는 들지 않는다. 확장이 사라졌으면 전의 허락을 따른다.
+        assert_eq!(of(false, false), vec![bundle.clone()]);
+        for (answer, want) in [(Text::Deny, vec![bundle.clone()]), (Text::Allow, both)] {
+            trust::update(&base, |t| t.set_text(work, answer, "p", "now")).unwrap();
+            assert_eq!(of(false, false), want);
+        }
+        // 확장이 있는데 쓰지 않기로 됐으면(권한이 바뀌어 다시 물어야 하는 때) 전의 허락은 듣지 않는다.
+        let dir = Path::new(work).join(".agents/skills/ship");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "---\ndescription: d\n---\nx").unwrap();
+        assert_eq!(of(false, false), [bundle]);
     }
 }

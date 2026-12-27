@@ -368,7 +368,7 @@ async fn turns(
     if let Some(g) = &guidance {
         on_event(Event::Guided(g));
     }
-    talk.push(Message::User(me.hide(question)));
+    talk.push_question(question, |t| me.hide(t));
     let mut failures = Failures::default();
     for turn in 1..=opts.max_steps {
         // 도는 동안에도 서버가 끄거나 바꿀 수 있다.
@@ -474,10 +474,12 @@ async fn turns(
                 talk.set_todos(items);
             }
             on_event(Event::ToolEnd(call, &result));
-            talk.push(Message::Tool {
+            let from = me.tools.received(call).filter(|_| result.ok);
+            let m = Message::Tool {
                 call_id: call.id.clone(),
                 content: result.text,
-            });
+            };
+            talk.push_from(m, from);
             if same >= SAME_FAILURES_MAX {
                 return Err(AgentError::SameFailure {
                     tool: call.name.clone(),
