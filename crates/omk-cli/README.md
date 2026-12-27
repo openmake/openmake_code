@@ -457,7 +457,7 @@ $ARGUMENTS 를 검토하고 위험한 곳부터 적어 줘.
 - 지워도 서버의 API key 는 살아 있다. 못 쓰게 하려면 웹의 "API 액세스"나 그 제공자의 화면에서 없앤다.
 - `providers.json` 을 읽지 못해 설정을 새로 하면 앞의 것은 `~/.openmake/broken/` 안에 `providers.json.broken-…` 으로 남는다. 그 안에 키가 있을 수 있으니 확인하고 지운다.
   0.14.0 까지는 `providers.json` 옆에 남겼다. 그런 파일이 있으면 `agent` 가 시작할 때 같은 폴더로 옮기고 알린다.
-- **`~/.openmake` 를 연결 폴더나 작업 폴더로 주지 않는다.** 샌드박스는 연결한 폴더를 읽게 연다. 이 폴더 자신을 연결해도 이름을 아는 비밀(`config.json`·`providers.json`·`agent.json`·`trust.json`·
+- **`~/.openmake` 를 연결 폴더나 작업 폴더로 주지 않는다.** 샌드박스는 연결한 폴더를 읽게 연다. 이 폴더나 그 안쪽을 연결해도 이름을 아는 비밀(`config.json`·`providers.json`·`agent.json`·`trust.json`·
   `sessions`·`evidence`·`broken`, 브라우저 프로필)은 닫혀 있지만, 직접 만든 백업처럼 이름을 모르는 것은 에이전트의 명령이 읽을 수 있다. 샌드박스가 없는 PC 에서는 모두 읽힌다.
   홈 폴더를 연결한 때는 이름을 모르는 것도 닫혀 있다. 로컬 에이전트(`agent`)는 이 폴더 안에서 시작하지 않는다.
 

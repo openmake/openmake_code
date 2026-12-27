@@ -253,6 +253,51 @@ fn connecting_the_own_folder_does_not_open_the_listed_secrets() {
     );
 }
 
+/// 비밀 폴더 자신이나 그 안쪽을 직접 연결해도 닫혀 있다 — 명령은 빈 읽기 전용 폴더에서 돈다. 비밀이 아닌 안쪽은 연결한 대로 쓴다.
+#[test]
+fn connecting_inside_a_secret_folder_does_not_open_it() {
+    let home = Home::new();
+    let put = |f: String| {
+        std::fs::create_dir_all(std::path::Path::new(&f).parent().unwrap()).unwrap();
+        std::fs::write(f, "body").unwrap();
+    };
+    for (folder, open) in [
+        (".openmake/sessions/a", false),
+        (".openmake/evidence/a", false),
+        (".openmake/evidence/a/b", false),
+        (".openmake/broken", false),
+        (".openmake/broken/a", false),
+        (".openmake/exec-cache/a", true),
+        (".openmake/online/llm", true),
+        (".openmake/worktrees/a", true),
+    ] {
+        let at = |f: &str| home.at(&format!("{folder}/{f}"));
+        put(at("x"));
+        let beside = format!("{folder}-beside/x");
+        put(home.at(&beside));
+        let Some((confined, free)) = pair(&home, &home.at(folder)) else {
+            return;
+        };
+        // 덮인 폴더에서는 스크립트를 둘 수 없어 명령을 그대로 준다.
+        let run = |b: &Bridge, command: &str| {
+            let r = b.exec(command);
+            (r["exitCode"].clone(), r["stdout"].clone(), r)
+        };
+        let (code, text, r) = run(&free, "cat x");
+        assert_eq!((code, text), (json!(0), json!("body")), "{folder} {r}");
+        let (code, text, r) = run(&confined, "cat x; echo made > new; echo ran");
+        let want = if open { "bodyran\n" } else { "ran\n" };
+        assert_eq!((code, text), (json!(0), json!(want)), "{folder} {r}");
+        assert_eq!(std::path::Path::new(&at("new")).exists(), open, "{folder}");
+        let (_, text, r) = run(&confined, &format!("cat {}", home.at(&beside)));
+        assert_eq!(
+            text == json!("body"),
+            folder.contains("worktrees"),
+            "{folder} {r}"
+        );
+    }
+}
+
 #[test]
 fn writes_stay_in_the_folder_and_its_cache() {
     let home = Home::new();

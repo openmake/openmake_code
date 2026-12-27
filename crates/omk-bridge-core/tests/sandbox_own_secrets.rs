@@ -93,8 +93,13 @@ fn kernel_denies_own_secrets() {
         if !tool {
             assert_eq!(readable(&format!("{home}/project")), OPEN);
         }
-        // `~/.openmake` 나 그 안의 비밀 폴더를 직접 연결해도 목록의 것은 닫혀 있다. 이름을 모르는 것은 연결한 폴더라 열린다.
-        for (root, unlisted) in [("", &UNLISTED[..]), ("/evidence", &[]), ("/broken", &[])] {
+        // `~/.openmake` 나 그 안의 비밀 폴더, 그 안쪽을 직접 연결해도 목록의 것은 닫혀 있다. 이름을 모르는 것은 연결한 폴더라 열린다.
+        for (root, unlisted) in [
+            ("", &UNLISTED[..]),
+            ("/evidence", &[]),
+            ("/broken", &[]),
+            ("/sessions/0a1b2c", &[]),
+        ] {
             let seen = readable(&format!("{home}/.openmake{root}"));
             let own: Vec<_> = seen.iter().filter(|p| OWN.contains(p)).collect();
             assert!(own.is_empty(), "tool={tool} {root} {own:?}");
