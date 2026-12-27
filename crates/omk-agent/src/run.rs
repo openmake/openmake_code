@@ -79,6 +79,8 @@ pub struct Outcome {
     pub turns: usize,
     /// 모델의 길이 상한에 걸려 답이 잘렸다.
     pub cut_off: bool,
+    /// 답이 비었으면 그 까닭 — 모르면 `None`.
+    pub why_empty: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -115,9 +117,20 @@ impl fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
-/// 대화에 남길 호출 — 깨진 인자를 되돌려 보내면 서버가 요청 전체를 거절할 수 있다.
+/// 요청에 적을 수 있는 도구 이름의 길이.
+const NAME_MAX: usize = 64;
+
+/// 대화에 남길 호출 — 깨진 인자나 이름에 쓸 수 없는 글자를 되돌려 보내면 서버가 요청 전체를 거절할 수 있다.
 fn sendable(call: &ToolCall) -> ToolCall {
+    let known = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let name = call.name.chars().take(NAME_MAX);
+    let name: String = name.map(|c| if known(c) { c } else { '_' }).collect();
     ToolCall {
+        name: if name.is_empty() {
+            "unknown".to_owned()
+        } else {
+            name
+        },
         arguments: if is_object(&call.arguments) {
             call.arguments.clone()
         } else {
@@ -260,7 +273,7 @@ impl<'a> Runner<'a> {
                 };
                 return ToolResult::done(format!("{}{cut}", o.answer));
             }
-            Ok(_) => "빈 답을 돌려주었습니다".to_owned(),
+            Ok(o) => o.why_empty.unwrap_or("빈 답을 돌려주었습니다").to_owned(),
             Err(e) => e.to_string(),
         };
         let last = sub_talk
@@ -396,6 +409,7 @@ async fn turns(
             talk.measured(base, done.used_tokens);
             on_event(Event::Used(talk.tokens(base)));
             return Ok(Outcome {
+                why_empty: done.why_empty().filter(|_| done.text.trim().is_empty()),
                 answer: done.text,
                 turns: turn,
                 cut_off: done.finish_reason.as_deref() == Some("length"),
@@ -408,7 +422,7 @@ async fn turns(
         // 결과는 `id` 로 짝을 찾는다 — 비었거나 겹치면 새로 준다.
         let mut ids = HashSet::new();
         for (i, c) in done.tool_calls.iter_mut().enumerate() {
-            if c.id.is_empty() || ids.contains(&c.id) {
+            if c.id.is_empty() {
                 c.id = format!("call_{}_{i}", talk.len());
             }
             while !ids.insert(c.id.clone()) {

@@ -162,8 +162,13 @@ impl OpenAiClient {
     }
 
     fn server_error(&self, status: u16, retry_after: Option<u64>, body: &Value) -> ServerError {
-        let text = |k: &str| body["error"][k].as_str().map(|s| self.redact(s));
-        ServerError::new(status, text("code"), text("message")).because(&body["error"], retry_after)
+        let error = &body["error"];
+        // 까닭의 자리가 서버마다 다르다 — `error.message`, 글 하나인 `error`, 맨 바깥의 `message`·`detail`.
+        let said = [&error["message"], error, &body["message"], &body["detail"]];
+        let said = said.into_iter().find_map(Value::as_str);
+        let shown = |s: Option<&str>| s.map(|s| self.redact(s));
+        ServerError::new(status, shown(error["code"].as_str()), shown(said))
+            .because(error, retry_after)
     }
 
     async fn send(

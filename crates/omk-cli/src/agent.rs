@@ -1097,7 +1097,8 @@ impl<'a> Desk<'a> {
             out::err("모델의 길이 상한에 걸려 답이 잘렸습니다.");
         }
         if done.answer.trim().is_empty() {
-            return Err("모델이 빈 답을 돌려주었습니다".to_owned().into());
+            let why = done.why_empty.unwrap_or("모델이 빈 답을 돌려주었습니다");
+            return Err(why.to_owned().into());
         }
         Ok(())
     }
