@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use omk_bridge_core::closed::Closed;
 use omk_bridge_core::core::BridgeCore;
 use omk_bridge_core::diagnostics::Unchecked;
 use omk_bridge_core::exec::REJECTED;
@@ -153,7 +154,7 @@ pub(crate) fn cut_middle(text: &str, max: usize) -> String {
 }
 
 fn skipped_text(n: usize) -> String {
-    format!("(자격증명 파일 {n}개 건너뜀)")
+    format!("(자격증명 항목 {n}개 건너뜀)")
 }
 
 fn nav_text(r: &CodeNavResult) -> String {
@@ -284,10 +285,15 @@ impl Tools {
         check_timeout_ms: u64,
         changes: ChangePolicy,
     ) -> Result<Tools, String> {
+        let refused = || "자격증명이 있을 수 있는 폴더에서는 실행하지 않습니다".to_owned();
         if private_root(core.folder_root()) {
-            return Err("자격증명이 있을 수 있는 폴더에서는 실행하지 않습니다".to_owned());
+            return Err(refused());
         }
         core.prepare().await;
+        // 이름으로는 드러나지 않는 자리(자격증명 폴더가 링크로 가리키는 곳)는 준비한 뒤에 안다. 명령을 거절하는 글이 있으면 할 일이 적혀 있다.
+        if core.closed().await?.covers_root(core.folder_root()) {
+            return Err(core.blocked().unwrap_or_else(refused));
+        }
         Ok(Tools {
             core,
             check_timeout: Duration::from_millis(check_timeout_ms),
@@ -302,6 +308,11 @@ impl Tools {
     /// Linux 에서 셸 명령을 bwrap 으로 가두는가 — 도구를 만들 때 띄워 보고 안다.
     pub fn uses_bwrap(&self) -> bool {
         self.core.uses_bwrap()
+    }
+
+    /// 셸 명령을 거절하는 까닭이나 다 지키지 못하는 것.
+    pub fn notice(&self) -> Option<String> {
+        self.core.notice()
     }
 
     /// 확인 창이 누가 묻는지 알 수 있게 — 확인을 만드는 쪽과 같은 것을 준다.
@@ -440,7 +451,9 @@ impl Tools {
             EXEC => json!({"kind": "exec", "command": text(args, "command"), "taskId": SESSION}),
             READ | DIAGNOSTICS => {
                 let p = path.unwrap_or_default();
-                let spot = self.on_disk(move |root| locate_file(root, &p)).await?;
+                let spot = self
+                    .on_disk(move |root, closed| locate_file(root, &p, closed))
+                    .await?;
                 if name == READ {
                     json!({"kind": "read", "path": spot.rel})
                 } else if spot.len.is_none() {
@@ -452,7 +465,7 @@ impl Tools {
             }
             LIST | TEST_DETECT | CODE_NAV => {
                 let mut req = args.clone();
-                self.on_disk(move |root| locate(root, path.as_deref()))
+                self.on_disk(move |root, closed| locate(root, path.as_deref(), closed))
                     .await?;
                 let kind = if name == TEST_DETECT {
                     req.insert("taskId".to_owned(), SESSION.into());
@@ -489,8 +502,8 @@ impl Tools {
     /// 작업 폴더 안에 있는 보통 파일의 실제 경로 — 다른 도구와 같은 경로 검사를 지난다. 사용자가 여는 데 쓴다.
     pub async fn real_file(&self, path: &str) -> Result<String, String> {
         let at = path.to_owned();
-        self.on_disk(move |root| {
-            let spot = locate(root, Some(&at))?;
+        self.on_disk(move |root, closed| {
+            let spot = locate(root, Some(&at), closed)?;
             let real = std::path::Path::new(root).join(spot.real.unwrap_or(spot.rel));
             match std::fs::metadata(&real) {
                 Ok(m) if m.is_file() => Ok(real.to_string_lossy().into_owned()),
@@ -504,22 +517,25 @@ impl Tools {
     /// 자리(자격증명·`.git`·폴더 밖을 가리키는 링크)는 뺀다. `folder` 가 비면 작업 폴더다.
     pub async fn entries(&self, folder: &str) -> Result<Vec<String>, String> {
         let at = folder.to_owned();
-        self.on_disk(move |root| locate(root, Some(&at).filter(|p| !p.is_empty()).map(|p| &**p)))
-            .await?;
+        self.on_disk(move |root, closed| {
+            let at = Some(&*at).filter(|p| !p.is_empty());
+            locate(root, at, closed)
+        })
+        .await?;
         let mut req = json!({"kind": LIST});
         if !folder.is_empty() {
             req["path"] = folder.into();
         }
         let names = self.send(&req).await?.entries.unwrap_or_default();
         let at = folder.to_owned();
-        self.on_disk(move |root| {
+        self.on_disk(move |root, closed| {
             let open = |n: &String| {
                 let path = if at.is_empty() {
                     n.clone()
                 } else {
                     format!("{at}/{n}")
                 };
-                locate(root, Some(&path)).is_ok()
+                locate(root, Some(&path), closed).is_ok()
             };
             Ok(names.into_iter().filter(open).collect())
         })
@@ -539,10 +555,11 @@ impl Tools {
     /// 경로 검사를 시간 제한 안에서 돌린다 — 끊긴 볼륨에서 멈추지 않게.
     pub(crate) async fn on_disk<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+        f: impl FnOnce(&str, &Closed) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         let root = self.core.folder_root().to_owned();
-        let job = tokio::task::spawn_blocking(move || f(&root));
+        let closed = self.core.closed().await?;
+        let job = tokio::task::spawn_blocking(move || f(&root, &closed));
         match tokio::time::timeout(self.check_timeout, job).await {
             Ok(Ok(r)) => r,
             _ => Err("경로를 확인하지 못했습니다(시간 초과)".to_owned()),

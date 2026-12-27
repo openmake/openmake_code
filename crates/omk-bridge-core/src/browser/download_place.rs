@@ -13,6 +13,7 @@
 use std::io;
 
 use super::constants::{BROWSER_DOWNLOAD_FALLBACK_NAME, BROWSER_DOWNLOAD_NAME_TRIES};
+use crate::closed::Closed;
 use crate::file_id::{FileId, Seen, fstat, lstat};
 use crate::fs_kinds::unlink;
 use crate::git_trust::{GitGuard, assert_git_path_allowed};
@@ -130,11 +131,13 @@ fn move_exclusive(
 fn place_with(
     base: &str,
     guard: &GitGuard,
+    closed: &Closed,
     suggested: &str,
     staged: &str,
     link: &dyn Fn(&str, &str) -> io::Result<()>,
 ) -> Result<String, PlaceError> {
     let name = download_name(suggested);
+    let real = scope::realpath(base).map_err(PlaceError::Failed)?;
     let st = lstat(staged)
         .map_err(|e| PlaceError::Failed(node_error::format(&e, "lstat", Some(staged))))?;
     if !st.meta.file_type().is_file() || st.links != 1 {
@@ -144,7 +147,11 @@ fn place_with(
     for n in 0..BROWSER_DOWNLOAD_NAME_TRIES {
         let rel = candidate(name, n);
         let abs = scope::safe_from(base, Some(&rel))
-            .and_then(|abs| assert_git_path_allowed(guard, &abs, Some(&rel), false).map(|()| abs))
+            .and_then(|abs| {
+                assert_git_path_allowed(guard, &abs, Some(&rel), false)?;
+                closed.check(&node_path::join(&[&real, &rel]), Some(&rel))?;
+                Ok(abs)
+            })
             .map_err(PlaceError::Rejected)?;
         if move_exclusive(staged, &abs, id, link).map_err(PlaceError::Failed)? {
             return Ok(rel);
@@ -159,10 +166,11 @@ fn place_with(
 pub fn place_download(
     base: &str,
     guard: &GitGuard,
+    closed: &Closed,
     suggested: &str,
     staged: &str,
 ) -> Result<String, PlaceError> {
-    let out = place_with(base, guard, suggested, staged, &|a, b| {
+    let out = place_with(base, guard, closed, suggested, staged, &|a, b| {
         std::fs::hard_link(a, b)
     });
     // 심링크는 링크만 지우고 폴더는 남긴다.
@@ -249,7 +257,14 @@ mod tests {
         };
         std::fs::write(&staged, "copied").unwrap();
         assert_eq!(
-            place_with(&root, &guard, "report.txt", &staged, &exdev),
+            place_with(
+                &root,
+                &guard,
+                &crate::closed::NONE,
+                "report.txt",
+                &staged,
+                &exdev
+            ),
             Ok("report.txt".to_owned())
         );
         assert_eq!(calls.get(), 1);
@@ -259,7 +274,14 @@ mod tests {
         );
         std::fs::write(&staged, "second").unwrap();
         assert_eq!(
-            place_with(&root, &guard, "report.txt", &staged, &exdev),
+            place_with(
+                &root,
+                &guard,
+                &crate::closed::NONE,
+                "report.txt",
+                &staged,
+                &exdev
+            ),
             Ok("report (1).txt".to_owned())
         );
         assert_eq!(
@@ -284,18 +306,28 @@ mod tests {
         std::fs::write(&staged, "x").unwrap();
         let mut copied = vec![];
         for (n, name) in [(EXDEV, "a"), (EPERM, "b"), (ENOTSUP, "c")] {
-            let r = place_with(&root, &guard, name, &staged, &move |_: &str, _: &str| {
-                Err(errno(n))
-            });
+            let r = place_with(
+                &root,
+                &guard,
+                &crate::closed::NONE,
+                name,
+                &staged,
+                &move |_: &str, _: &str| Err(errno(n)),
+            );
             copied.push(r);
         }
         assert_eq!(
             copied,
             [Ok("a".to_owned()), Ok("b".to_owned()), Ok("c".to_owned())]
         );
-        let eacces = place_with(&root, &guard, "d", &staged, &|_: &str, _: &str| {
-            Err(errno(EACCES))
-        });
+        let eacces = place_with(
+            &root,
+            &guard,
+            &crate::closed::NONE,
+            "d",
+            &staged,
+            &|_: &str, _: &str| Err(errno(EACCES)),
+        );
         assert_eq!(
             eacces,
             Err(PlaceError::Failed(format!(
@@ -323,7 +355,7 @@ mod tests {
         for target in [secret.clone(), at("..", "outside/s"), link] {
             symlink(&target, &staged);
             assert_eq!(
-                place_download(&root, &guard, "got.txt", &staged),
+                place_download(&root, &guard, &crate::closed::NONE, "got.txt", &staged),
                 Err(PlaceError::Failed(NOT_PLAIN.to_owned())),
                 "{target}"
             );
@@ -345,7 +377,7 @@ mod tests {
         for target in [at(&t.0, "outside-none"), staged.clone()] {
             symlink(&target, &staged);
             assert_eq!(
-                place_download(&root, &guard, "got.txt", &staged),
+                place_download(&root, &guard, &crate::closed::NONE, "got.txt", &staged),
                 Err(PlaceError::Failed(NOT_PLAIN.to_owned()))
             );
             assert!(std::fs::symlink_metadata(&staged).is_err());
@@ -366,12 +398,18 @@ mod tests {
         let outside = at(&t.0, "outside");
         std::fs::create_dir_all(&outside).unwrap();
         symlink(&outside, &staged);
-        assert_eq!(place_download(&root, &guard, "got.txt", &staged), not_plain);
+        assert_eq!(
+            place_download(&root, &guard, &crate::closed::NONE, "got.txt", &staged),
+            not_plain
+        );
         assert!(std::fs::symlink_metadata(&staged).is_err());
         assert!(std::fs::symlink_metadata(&outside).unwrap().is_dir());
         std::fs::create_dir(&staged).unwrap();
         std::fs::write(at(&root, "got.txt"), "old").unwrap();
-        assert_eq!(place_download(&root, &guard, "got.txt", &staged), not_plain);
+        assert_eq!(
+            place_download(&root, &guard, &crate::closed::NONE, "got.txt", &staged),
+            not_plain
+        );
         assert!(std::fs::symlink_metadata(&staged).unwrap().is_dir());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     }
@@ -389,7 +427,7 @@ mod tests {
         std::fs::write(&victim, "keep").unwrap();
         std::fs::hard_link(&victim, &staged).unwrap();
         assert_eq!(
-            place_download(&root, &guard, "got.txt", &staged),
+            place_download(&root, &guard, &crate::closed::NONE, "got.txt", &staged),
             Err(PlaceError::Failed(NOT_PLAIN.to_owned()))
         );
         assert!(std::fs::symlink_metadata(&staged).is_err());
@@ -411,7 +449,14 @@ mod tests {
         std::fs::write(&staged, "mine").unwrap();
         let other = |_: &str, dest: &str| std::fs::hard_link(&victim, dest);
         assert_eq!(
-            place_with(&root, &guard, "report.txt", &staged, &other),
+            place_with(
+                &root,
+                &guard,
+                &crate::closed::NONE,
+                "report.txt",
+                &staged,
+                &other
+            ),
             Err(PlaceError::Failed(NOT_PLAIN.to_owned()))
         );
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
@@ -435,7 +480,14 @@ mod tests {
             Err(errno(EXDEV))
         };
         assert_eq!(
-            place_with(&root, &guard, "report.txt", &staged, &swap),
+            place_with(
+                &root,
+                &guard,
+                &crate::closed::NONE,
+                "report.txt",
+                &staged,
+                &swap
+            ),
             Err(PlaceError::Failed(NOT_PLAIN.to_owned()))
         );
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);

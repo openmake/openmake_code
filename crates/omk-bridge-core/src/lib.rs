@@ -6,6 +6,7 @@
 pub mod base64_lenient;
 // 로컬 브라우저 — 판정·파일 경계(PR-1.6a). CDP·실행은 PR-1.6b.
 pub mod browser;
+pub mod closed;
 pub mod constants;
 pub mod core;
 pub mod denylist;

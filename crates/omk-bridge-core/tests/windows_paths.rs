@@ -15,6 +15,7 @@ use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use omk_bridge_core::closed::Closed;
 use omk_bridge_core::fs_kinds;
 use omk_bridge_core::git_trust::GitGuard;
 use omk_bridge_core::proc::{ProcEnd, ProcSpec, Stderr, Stdin, run};
@@ -229,7 +230,7 @@ fn delete(t: &Tmp, rel: &str) -> Result<(), String> {
         root: root.clone(),
         dirs: vec![],
     };
-    fs_kinds::delete(&root, &root, Some(rel), &git)
+    fs_kinds::delete(&root, &root, Some(rel), &git, &Closed::default())
 }
 
 fn is_gone(p: &str) -> bool {

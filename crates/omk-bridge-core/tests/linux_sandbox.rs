@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
-use omk_bridge_core::exec::{ConfirmAnswer, ExecHost};
+use omk_bridge_core::exec::{ConfirmAnswer, ExecHost, KeptSandbox};
 use omk_bridge_core::git_trust::GitPaths;
 use omk_bridge_core::linux_sandbox::{self, LinuxSandboxSpec};
 use omk_bridge_core::msg::BridgeMsg;
@@ -102,6 +102,23 @@ struct Bridge {
 
 impl Bridge {
     fn new(home: &Home, folder: &str, opt_out: bool, timeout_ms: u64) -> Bridge {
+        let off: &[_] = if opt_out {
+            &[("OMK_BRIDGE_SANDBOX", "0")]
+        } else {
+            &[]
+        };
+        Self::with_env(home, folder, off, timeout_ms)
+    }
+    fn with_env(home: &Home, folder: &str, more: &[(&str, &str)], timeout_ms: u64) -> Bridge {
+        Self::keeping(home, folder, more, timeout_ms, &KeptSandbox::default())
+    }
+    fn keeping(
+        home: &Home,
+        folder: &str,
+        more: &[(&str, &str)],
+        timeout_ms: u64,
+        kept: &KeptSandbox,
+    ) -> Bridge {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&asked);
         let mut env = vec![
@@ -109,9 +126,7 @@ impl Bridge {
             ("HOME", home.0.as_str()),
             ("SHELL", "/bin/sh"),
         ];
-        if opt_out {
-            env.push(("OMK_BRIDGE_SANDBOX", "0"));
-        }
+        env.extend(more);
         let host = ExecHost {
             confirm: Box::new(move |r| {
                 seen.lock().unwrap().push(r.confined);
@@ -135,6 +150,7 @@ impl Bridge {
             on_task_end: None,
         };
         let core = BridgeCore::new(opts).unwrap().with_exec_host(host);
+        let core = core.with_kept_sandbox(kept);
         runtime().block_on(core.prepare());
         Bridge {
             core,
@@ -145,6 +161,10 @@ impl Bridge {
     fn exec(&self, command: &str) -> Value {
         let msg = BridgeMsg::from_json(&json!({"kind": "exec", "command": command}));
         runtime().block_on(self.core.handle_exec(&msg)).to_json()
+    }
+    /// 소켓이 끊겨 저절로 다시 붙을 때처럼 같은 코어를 다시 준비한다.
+    fn reconnect(&self) {
+        runtime().block_on(self.core.prepare());
     }
     /// 스크립트로 돌린 출력 — 명령 글자를 보는 차단 목록이 먼저 거절하면 샌드박스가 막는지 볼 수 없다. 차단 목록은 스크립트 안을 모른다.
     fn stdout(&self, script: &str) -> String {
@@ -550,13 +570,13 @@ fn a_link_left_in_the_git_folder_opens_nothing() {
         ("worktrees", "~/.openmake/online", "/llm/.env"),
     ] {
         let home = Home::new();
+        let link = home.at(&format!("Documents/repo/.git/{name}"));
+        let _ = std::fs::remove_dir_all(&link);
         let Some((confined, _)) = pair(&home, &home.root()) else {
             return;
         };
         let what = format!("{name} -> {to}");
         let to = to.replace('~', &home.0);
-        let link = home.at(&format!("Documents/repo/.git/{name}"));
-        let _ = std::fs::remove_dir_all(&link);
         assert_eq!(
             confined.stdout(&format!("ln -s '{to}' .git/{name} && echo ran")),
             "ran\n"
@@ -566,13 +586,697 @@ fn a_link_left_in_the_git_folder_opens_nothing() {
         assert!(!real.is_empty(), "{what}");
         let again = Bridge::new(&home, &home.root(), false, EXEC_TIMEOUT_MS);
         assert!(works(&again), "{what}");
-        for b in [&confined, &again] {
-            let text = b.stdout(&format!("cat '.git/{name}{file}'; echo; echo ran"));
-            assert!(text.ends_with("\nran\n"), "{what} {text}");
-            assert!(!text.contains("body"), "{what} {text}");
-        }
+        let see = format!("cat '.git/{name}{file}'; echo; echo ran");
+        let text = again.stdout(&see);
+        assert!(text.ends_with("\nran\n"), "{what} {text}");
+        assert!(!text.contains("body"), "{what} {text}");
+        // 바꾼 연결은 거절한다. `worktrees` 는 샌드박스 밖에서 실행되는 것이 아니라 그대로 돈다.
+        std::fs::write(home.at("Documents/repo/see.sh"), see).unwrap();
+        let r = confined.exec("sh see.sh");
+        assert_eq!(r["ok"], name == "worktrees", "{what} {r}");
+        assert!(!r.to_string().contains("body"), "{what} {r}");
     }
     std::fs::remove_file(tmp).unwrap();
+}
+
+/// 가리키는 곳의 이름이 깨진 글자여도 샌드박스가 꺼지지 않는다.
+#[test]
+fn a_link_to_a_broken_name_does_not_stop_the_sandbox() {
+    let home = Home::new();
+    let Some((confined, _)) = pair(&home, &home.root()) else {
+        return;
+    };
+    let made = "d=$(printf 'h\\377'); mkdir $d && ln -s ../$d .git/config.worktree && echo ran";
+    assert_eq!(confined.stdout(made), "ran\n");
+    let again = Bridge::new(&home, &home.root(), false, EXEC_TIMEOUT_MS);
+    assert!(works(&again));
+    assert_eq!(again.stdout("echo ran"), "ran\n");
+}
+
+/// 가둘 수 있는 PC 인데 이 폴더에서만 뜨지 않으면, 가두지 않고 돌리지 않는다 — 묻지도 않고 까닭을 답한다. 사용자가 끈 연결은 전처럼 돈다.
+#[test]
+fn a_folder_that_breaks_the_sandbox_is_refused() {
+    let home = Home::new();
+    if pair(&home, &home.root()).is_none() {
+        return;
+    }
+    std::fs::rename(home.at(".openmake"), home.at("old")).unwrap();
+    std::fs::write(home.at(".openmake"), "").unwrap();
+    let b = Bridge::new(&home, &home.root(), false, EXEC_TIMEOUT_MS);
+    assert!(!b.core.uses_bwrap());
+    let r = b.exec("echo x > made");
+    assert_eq!(r["ok"], false, "{r}");
+    let why = r["error"].as_str().unwrap();
+    // 끄는 법은 권하지 않는다.
+    assert!(
+        why.contains("다시 연결") && !why.contains("OMK_BRIDGE_SANDBOX"),
+        "{why}"
+    );
+    assert_eq!(b.core.notice().as_deref(), Some(why));
+    assert_eq!(b.core.blocked().as_deref(), Some(why));
+    assert!(b.asked.lock().unwrap().is_empty());
+    assert!(!std::path::Path::new(&home.at("Documents/repo/made")).exists());
+    let free = Bridge::new(&home, &home.root(), true, EXEC_TIMEOUT_MS);
+    assert_eq!(free.core.blocked(), None);
+    assert_eq!(free.exec("echo ran")["stdout"], "ran\n");
+    // 시험 삼아 띄운 bwrap 이 실패한 때도 같다.
+    let spec = LinuxSandboxSpec {
+        root: home.at("gone"),
+        protect: Vec::new(),
+        home: home.0.clone(),
+        cache: home.at("cache"),
+    };
+    let looked = runtime().block_on(linux_sandbox::find(&home.0, Some(spec)));
+    let why = looked.works.unwrap_err().why;
+    assert!(why.contains("bwrap: "), "{why}");
+}
+
+fn put(p: String) {
+    std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()).unwrap();
+    std::fs::write(p, "body").unwrap();
+}
+fn git(args: &[&str]) {
+    let done = Command::new("git")
+        .args(["-c", "protocol.file.allow=always"])
+        .args(["-c", "user.name=a", "-c", "user.email=name@example.com"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status();
+    assert!(done.unwrap().success(), "{args:?}");
+}
+
+/// 앞 명령이 무엇을 옮겼든 다음 명령에도 가려 둔 것은 보이지 않는다.
+#[test]
+fn what_a_command_moved_opens_nothing() {
+    // 연결한 폴더, 앞 명령, 다음 명령.
+    for (what, folder, first, next) in [
+        (
+            "덮은 자리의 상위 폴더",
+            "",
+            "mv .config c",
+            "cat c/gcloud/k .config/gcloud/k",
+        ),
+        (
+            "더 위의 폴더",
+            "",
+            "mv deep d2",
+            "cat d2/a/keys/k deep/a/keys/k",
+        ),
+        (
+            "git 폴더의 상위 폴더",
+            "w",
+            "mv gits g2 && ln -s ../Documents gits",
+            "cat gits/y/k ../Documents/y/k",
+        ),
+        (
+            "덮은 자리의 상위로 가는 링크",
+            "",
+            "ln -s .. .git/config.worktree",
+            "cat .openmake/online/llm/.env .config/gcloud/k",
+        ),
+        (
+            "옮긴 캐시",
+            "w",
+            "for d in cache/*-tmp; do rm -r $d && ln -s ../../Documents/y $d; done",
+            "cat /tmp/k",
+        ),
+        (
+            "옮긴 캐시의 상위 폴더",
+            "w",
+            "k=$(echo cache/*-tmp); mv cache c2; mkdir cache; ln -s ../../Documents/y $k; ln -s ../c2/$(basename $k -tmp) ${k%-tmp}",
+            "cat /tmp/k",
+        ),
+    ] {
+        let home = Home::new();
+        for f in [".config/gcloud/k", "deep/a/keys/k", "Documents/y/k", "w/x"] {
+            put(home.at(f));
+        }
+        std::os::unix::fs::symlink(home.at("deep/a/keys"), home.at(".kube")).unwrap();
+        git(&["init", "-q", &home.at("")]);
+        std::fs::create_dir_all(home.at("w/gits")).unwrap();
+        git(&[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            &home.at("w/gits/y"),
+            &home.at("w"),
+        ]);
+        let cache = home.at("w/cache");
+        let env = [("OMK_BRIDGE_EXEC_CACHE", cache.as_str())];
+        let folder = home.at(folder);
+        let confined = Bridge::with_env(&home, &folder, &env, EXEC_TIMEOUT_MS);
+        if !works(&confined) {
+            return;
+        }
+        assert_eq!(confined.exec("echo ran")["stdout"], "ran\n", "{what}");
+        std::fs::write(format!("{folder}/one.sh"), first).unwrap();
+        std::fs::write(format!("{folder}/two.sh"), format!("{next}; echo ran")).unwrap();
+        confined.exec("sh one.sh");
+        let again = Bridge::with_env(&home, &folder, &env, EXEC_TIMEOUT_MS);
+        for b in [&confined, &again] {
+            let r = b.exec("sh two.sh");
+            assert!(!r.to_string().contains("body"), "{what} {r}");
+            // 돌았으면 갇힌 것이고, 아니면 거절한 것이다.
+            assert!(
+                r["stdout"] == "ran\n" || r["ok"] == false || r["exitCode"] == 1,
+                "{what} {r}"
+            );
+            assert!(b.core.uses_bwrap() || b.core.blocked().is_some(), "{what}");
+        }
+    }
+}
+
+/// 비밀 자리가 링크인 PC — 홈에 쓰는 명령이 링크를 지우거나 바꿔도, 가리키던 곳은 이 연결에서도 다시 켠 뒤에도 닫혀 있다.
+#[test]
+fn a_removed_link_does_not_open_what_it_pointed_to() {
+    for (link, to, file, cut) in [
+        (".ssh", "dots/ssh", "id_ed25519", "rm .ssh"),
+        (".ssh", "dots/ssh", "id_ed25519", "rm .ssh && mkdir .ssh"),
+        (
+            ".ssh",
+            "dots/ssh",
+            "id_ed25519",
+            "rm .ssh && ln -s bin .ssh",
+        ),
+        // 링크를 거쳐 가는 링크.
+        (".aws", "mid/aws", "credentials", "rm mid && mkdir mid"),
+        ("Documents", "../{}-out", "private.txt", "rm Documents"),
+    ] {
+        let home = Home::new();
+        let name = home.0.rsplit('/').next().unwrap();
+        let to = home.at(&to.replace("{}", name));
+        std::fs::create_dir_all(home.at("bin")).unwrap();
+        let place = if link == ".aws" {
+            std::fs::create_dir_all(home.at("far")).unwrap();
+            std::os::unix::fs::symlink("far", home.at("mid")).unwrap();
+            home.at("far/aws")
+        } else {
+            std::fs::create_dir_all(std::path::Path::new(&to).parent().unwrap()).unwrap();
+            to.clone()
+        };
+        std::fs::rename(home.at(link), &place).unwrap();
+        std::os::unix::fs::symlink(&to, home.at(link)).unwrap();
+        let place = omk_bridge_core::realpath::native(&place).unwrap();
+        let Some((confined, free)) = pair(&home, &home.0) else {
+            return;
+        };
+        let read = format!("cat '{place}/{file}' 2>/dev/null; echo ran");
+        assert_eq!(free.stdout(&read), "bodyran\n", "{cut}");
+        assert_eq!(confined.stdout(&read), "ran\n", "{cut}");
+        confined.stdout(cut);
+        assert_eq!(confined.stdout(&read), "ran\n", "같은 연결 {cut}");
+        for n in 0..3 {
+            let again = Bridge::new(&home, &home.0, false, EXEC_TIMEOUT_MS);
+            assert!(works(&again));
+            assert_eq!(again.stdout(&read), "ran\n", "다시 켜기 {n} {cut}");
+        }
+        if link == "Documents" {
+            std::fs::remove_dir_all(&place).unwrap();
+        }
+    }
+}
+
+/// 비밀 폴더 안의 파일이 하나씩 링크여도 가리키는 파일을 닫는다. 링크를 지우고 다시 켜도 같다.
+#[test]
+fn a_file_linked_from_a_secret_folder_is_closed() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let home = Home::new();
+    let link = |to: &str, at: &str| symlink(home.at(to), home.at(at)).unwrap();
+    for p in [
+        "dots/aws/cred",
+        "dots/aws/note",
+        "dots/sub/key",
+        "dots/tool",
+    ] {
+        put(home.at(p));
+    }
+    std::fs::create_dir_all(home.at(".ssh/more")).unwrap();
+    let run = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(home.at("dots/tool"), run).unwrap();
+    link("dots/aws/cred", ".aws/cred");
+    link("dots/sub", ".ssh/more/sub");
+    link("dots/tool", ".aws/tool");
+    symlink("/dev/null", home.at(".ssh/known_hosts")).unwrap();
+    let Some((confined, free)) = pair(&home, &home.root()) else {
+        return;
+    };
+    let all = [
+        "dots/aws/cred",
+        "dots/sub/key",
+        "dots/aws/note",
+        "dots/tool",
+    ];
+    let open = ["dots/aws/note", "dots/tool"];
+    assert_eq!(readable(&free, &home, &all), all);
+    assert_eq!(readable(&confined, &home, &all), open);
+    assert_eq!(
+        confined.stdout("echo x > /dev/null && cat /dev/null && echo ok"),
+        "ok\n"
+    );
+    for l in [".aws/cred", ".ssh/more/sub"] {
+        std::fs::remove_file(home.at(l)).unwrap();
+    }
+    for _ in 0..2 {
+        let again = Bridge::new(&home, &home.root(), false, EXEC_TIMEOUT_MS);
+        assert!(works(&again));
+        assert_eq!(readable(&again, &home, &all), open);
+    }
+    // 전에 가리키던 폴더를 연결하면 빈 폴더로 보이는 대신 까닭을 알린다.
+    let inside = Bridge::new(&home, &home.at("dots/sub"), false, EXEC_TIMEOUT_MS);
+    let why = inside.core.blocked().unwrap();
+    assert!(
+        why.contains("비밀 폴더 안의 링크") && why.contains("\"links\""),
+        "{why}"
+    );
+    assert!(why.contains("뒤에 띄워 둔 명령"), "{why}");
+}
+
+/// 링크가 가리키는 것이 연결 폴더 안에 있으면 그 파일만 닫힌다 — 나머지는 읽고 쓰고 커밋한다.
+#[test]
+fn a_connected_folder_of_linked_files_still_works() {
+    let home = Home::new();
+    let root = home.root();
+    for p in ["aws/cred", "aws/note", "ssh/conf", "readme"] {
+        put(format!("{root}/{p}"));
+    }
+    for i in 0..30 {
+        std::os::unix::fs::symlink("../readme", format!("{root}/aws/l{i}")).unwrap();
+    }
+    let who = "git -c user.name=a -c user.email=name@example.com";
+    let Some((confined, free)) = pair(&home, &root) else {
+        return;
+    };
+    free.stdout(&format!("git add -A && {who} commit -qm one"));
+    for (to, at) in [("aws/cred", ".aws/cred"), ("ssh/conf", ".ssh/conf")] {
+        std::os::unix::fs::symlink(format!("{root}/{to}"), home.at(at)).unwrap();
+    }
+    let again = Bridge::new(&home, &root, false, EXEC_TIMEOUT_MS);
+    assert!(works(&again));
+    let read = "cat aws/cred ssh/conf 2>/dev/null; cat aws/note aws/l3";
+    assert_eq!(confined.stdout(read), "bodybodybodybody");
+    assert_eq!(again.stdout(read), "bodybody");
+    let edit = format!(
+        "echo new > aws/new && echo more >> aws/note && git add aws/new aws/note && {who} commit -qm two && git show --stat --format=%s | head -4"
+    );
+    let out = again.stdout(&edit);
+    assert!(
+        out.starts_with("two\n") && out.contains("aws/new") && !out.contains("cred"),
+        "{out}"
+    );
+    // 이름을 바꿔 드러내거나 지우지 못한다. 전부 담는 것은 비밀을 지운 채 커밋하는 대신 실패한다.
+    again.stdout("mv aws moved; mv aws/cred aws/x; rm -f aws/cred; echo bad > ssh/conf; true");
+    assert_eq!(again.stdout("git add -A >/dev/null 2>&1; echo $?"), "128\n");
+    assert_eq!(
+        free.stdout("cat aws/cred ssh/conf; git status --short aws ssh"),
+        "bodybody"
+    );
+    // 링크를 지우고 다시 켜면 파일 도구도 같은 것을 닫는다.
+    for at in [".aws/cred", ".ssh/conf"] {
+        std::fs::remove_file(home.at(at)).unwrap();
+    }
+    let later = Bridge::new(&home, &root, false, EXEC_TIMEOUT_MS);
+    let ok = |path: &str| {
+        let msg = BridgeMsg::from_json(&json!({"kind": "read", "path": path}));
+        runtime().block_on(later.core.handle_exec(&msg)).ok
+    };
+    assert_eq!(later.stdout(read), "bodymore\nbody");
+    assert_eq!(
+        ["aws/cred", "ssh/conf", "readme"].map(ok),
+        [false, false, true]
+    );
+}
+
+/// `~/.openmake` 자신이 링크면 지웠을 때 알리고 멈춘다. 그 폴더를 연결해도 기억해 둔 파일은 읽거나 바꾸지 못한다.
+#[test]
+fn what_is_remembered_is_out_of_reach() {
+    let home = Home::new();
+    let place = home.at("dots/own");
+    std::fs::create_dir_all(home.at("dots")).unwrap();
+    std::fs::rename(home.at(".openmake"), &place).unwrap();
+    std::os::unix::fs::symlink(&place, home.at(".openmake")).unwrap();
+    let Some((confined, _)) = pair(&home, &home.0) else {
+        return;
+    };
+    let r = confined.exec("rm .openmake; cat dots/own/config.json; echo ran");
+    assert_eq!(r["stdout"], "ran\n", "{r}");
+    assert!(r["stderr"].as_str().unwrap().contains(".openmake"), "{r}");
+    assert_eq!(confined.exec("echo ran")["ok"], false);
+
+    let home = Home::new();
+    let own = Bridge::new(&home, &home.at(".openmake"), false, EXEC_TIMEOUT_MS);
+    assert!(works(&own));
+    let file = home.at(".openmake/linux-sandbox.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    assert!(before.contains("bwrap"));
+    let said = own.stdout(
+        "cat linux-sandbox.json; rm -f linux-sandbox.json; echo x > linux-sandbox.json; echo ran",
+    );
+    assert_eq!(said, "ran\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+}
+
+/// 소켓이 끊겼다 저절로 다시 붙어도 거절은 풀리지 않고, 끊긴 사이에 바뀐 것도 찾는다.
+#[test]
+fn a_dropped_socket_does_not_lift_the_refusal() {
+    for told in [true, false] {
+        let home = Home::new();
+        let Some((confined, _)) = pair(&home, &home.root()) else {
+            return;
+        };
+        if told {
+            confined.stdout("echo ../evil > .git/commondir; echo ran");
+        } else {
+            confined
+                .stdout("(sleep 0.3; echo ../evil > .git/commondir) >/dev/null 2>&1 & echo ran");
+            std::thread::sleep(Duration::from_millis(900));
+        }
+        for _ in 0..2 {
+            confined.reconnect();
+            let r = confined.exec("echo ran");
+            assert_eq!(r["ok"], false, "{told} {r}");
+        }
+        assert!(works(&Bridge::new(
+            &home,
+            &home.root(),
+            false,
+            EXEC_TIMEOUT_MS
+        )));
+    }
+}
+
+/// 같은 폴더의 코어를 새로 만들어도(`/clear`) 기준과 거절이 이어진다. 다른 폴더로는 잇지 않는다.
+#[test]
+fn a_new_core_of_the_same_folder_keeps_the_refusal() {
+    for told in [true, false] {
+        let home = Home::new();
+        let kept = KeptSandbox::default();
+        let new = |folder: &str| Bridge::keeping(&home, folder, &[], EXEC_TIMEOUT_MS, &kept);
+        let first = new(&home.root());
+        if !works(&first) {
+            println!("SKIP(bwrap): 이 PC 에서 bwrap 이 돌지 않는다");
+            return;
+        }
+        if told {
+            first.stdout("echo ../evil > .git/commondir; echo ran");
+        } else {
+            std::fs::write(home.at("Documents/repo/.git/commondir"), "../evil").unwrap();
+        }
+        drop(first);
+        let r = new(&home.root()).exec("echo ran");
+        assert_eq!(r["ok"], false, "{told} {r}");
+        std::fs::create_dir_all(home.at("other")).unwrap();
+        let r = new(&home.at("other")).exec("echo ran");
+        assert_eq!(r["stdout"], "ran\n", "{told} {r}");
+    }
+}
+
+/// 기록을 읽지 못하게 된 PC 에서는 전에 비밀이 가리키던 곳을 모르므로 명령을 돌리지 않는다.
+#[test]
+fn an_unreadable_record_refuses_the_commands() {
+    let home = Home::new();
+    let Some(_) = pair(&home, &home.root()) else {
+        return;
+    };
+    let file = home.at(".openmake/linux-sandbox.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    for bad in ["{".to_owned(), good.clone() + &" ".repeat(1 << 18)] {
+        std::fs::write(&file, bad).unwrap();
+        let b = Bridge::new(&home, &home.root(), false, EXEC_TIMEOUT_MS);
+        let r = b.exec("echo ran");
+        assert!(
+            r["error"].as_str().unwrap().contains("linux-sandbox.json"),
+            "{r}"
+        );
+        assert!(b.asked.lock().unwrap().is_empty());
+    }
+    std::fs::write(&file, good).unwrap();
+    assert!(works(&Bridge::new(
+        &home,
+        &home.root(),
+        false,
+        EXEC_TIMEOUT_MS
+    )));
+}
+
+/// 서브모듈과 다른 worktree 의 것도 지킨다 — 있던 것은 바꾸지 못하고, 없던 것이 생기면 알리고 멈춘다. 새 worktree 를 만들고 지우는 것은 전처럼 된다.
+#[test]
+fn what_other_checkouts_run_later_is_kept_too() {
+    let make = || {
+        let home = Home::new();
+        let at = |p: &str| home.at(p);
+        std::fs::create_dir_all(at("lib")).unwrap();
+        for d in ["Documents/repo", "lib"] {
+            git(&["init", "-q", &at(d)]);
+            git(&["-C", &at(d), "commit", "-q", "--allow-empty", "-m", "0"]);
+        }
+        let main = home.root();
+        git(&[
+            "-C",
+            &main,
+            "submodule",
+            "--quiet",
+            "add",
+            &at("lib"),
+            "sub/lib",
+        ]);
+        git(&["-C", &main, "commit", "-qm", "1"]);
+        git(&["-C", &main, "worktree", "add", "-q", &at("tree")]);
+        git(&[
+            "-C",
+            &main,
+            "worktree",
+            "add",
+            "-q",
+            &at("Documents/repo/in"),
+            "-b",
+            "in",
+        ]);
+        home
+    };
+    // (연결 폴더, 바꾸는 명령, 알리는 이름 — 빈 것이면 바꾸지 못한다)
+    for (folder, plant, told) in [
+        (
+            "Documents/repo",
+            "echo x >> .git/modules/sub/lib/config",
+            "",
+        ),
+        (
+            "Documents/repo",
+            "echo x > .git/modules/sub/lib/hooks/pre-push",
+            "",
+        ),
+        (
+            "Documents/repo",
+            "echo ../evil > .git/worktrees/tree/commondir",
+            "",
+        ),
+        ("Documents/repo", "mv .git/worktrees .git/w2", ""),
+        ("Documents/repo", "rm -f sub/lib/.git", ""),
+        ("Documents/repo", "rm -f in/.git", ""),
+        ("Documents/repo", "echo gitdir: evil > in/.git", ""),
+        (
+            "Documents/repo",
+            "echo x > .git/modules/sub/lib/config.worktree",
+            "config.worktree",
+        ),
+        (
+            "Documents/repo",
+            "echo ../evil > .git/modules/sub/lib/commondir",
+            "commondir",
+        ),
+        (
+            "Documents/repo",
+            "echo x > .git/worktrees/in/config.worktree",
+            "config.worktree",
+        ),
+        ("tree", "rm -f .git", ""),
+        (
+            "tree",
+            "echo ../evil > ../Documents/repo/.git/worktrees/in/commondir",
+            "",
+        ),
+        ("Documents/repo/sub/lib", "rm -f .git", ""),
+    ] {
+        let home = make();
+        let Some((confined, _)) = pair(&home, &home.at(folder)) else {
+            return;
+        };
+        let r = {
+            std::fs::write(
+                home.at(&format!("{folder}/p.sh")),
+                format!("({plant}) 2>/dev/null && printf done"),
+            )
+            .unwrap();
+            confined.exec("sh p.sh")
+        };
+        let next = confined.exec("echo ran");
+        if told.is_empty() {
+            assert_eq!(r["stdout"], "", "{folder} {plant} {r}");
+            assert_eq!(next["stdout"], "ran\n", "{folder} {plant} {next}");
+        } else {
+            assert!(r["stderr"].as_str().unwrap().contains(told), "{plant} {r}");
+            assert_eq!(next["ok"], false, "{plant} {next}");
+        }
+    }
+    // 다시 켜도 이름에 `/` 가 있는 서브모듈은 그대로 읽기 전용이다.
+    {
+        let home = make();
+        let Some((confined, _)) = pair(&home, &home.root()) else {
+            return;
+        };
+        let r = confined.stdout("echo x > .git/modules/sub/HEAD && echo made");
+        assert_eq!(r, "made\n");
+        let again = Bridge::new(&home, &home.root(), false, EXEC_TIMEOUT_MS);
+        let r = again.stdout("echo x >> .git/modules/sub/lib/config && echo wrote; echo ran");
+        assert_eq!(r, "ran\n");
+    }
+    let home = make();
+    let Some((confined, _)) = pair(&home, &home.root()) else {
+        return;
+    };
+    let id = "-c user.name=a -c user.email=name@example.com";
+    let r = confined.exec(&format!("git worktree add -q new && cd new && echo a > f && git add f && git {id} commit -qm x && git log -1 --format=%s"));
+    assert_eq!((&r["stdout"], &r["stderr"]), (&json!("x\n"), &json!("")));
+    let r = confined.exec(&format!(
+        "cd sub/lib && echo a > f && git add f && git {id} commit -qm y && git log -1 --format=%s"
+    ));
+    assert_eq!((&r["stdout"], &r["stderr"]), (&json!("y\n"), &json!("")));
+    let r = confined.exec("git worktree remove --force new && ls new 2>/dev/null; echo ran");
+    assert_eq!((&r["stdout"], &r["stderr"]), (&json!("ran\n"), &json!("")));
+    // 샌드박스 밖(다른 창, 이 프로그램)에서 worktree 를 지우고 만들어도 멈추지 않는다.
+    git(&[
+        "-C",
+        &home.root(),
+        "worktree",
+        "remove",
+        "--force",
+        &home.at("Documents/repo/in"),
+    ]);
+    git(&[
+        "-C",
+        &home.root(),
+        "worktree",
+        "add",
+        "-q",
+        &home.at("more"),
+        "-b",
+        "more",
+    ]);
+    assert_eq!(confined.exec("echo ran")["stdout"], "ran\n");
+}
+
+/// 여러 꼴의 저장소에서 전처럼 커밋되고, 훅은 심지 못한다. 고정한 폴더 안에서도 쓰고 옮긴다.
+#[test]
+fn ordinary_repositories_still_work() {
+    let home = Home::new();
+    let at = |p: &str| home.at(p);
+    for d in ["plain", "lib", "dotlink"] {
+        std::fs::create_dir_all(at(d)).unwrap();
+    }
+    for d in ["plain", "lib"] {
+        git(&["init", "-q", &at(d)]);
+        git(&["-C", &at(d), "commit", "-q", "--allow-empty", "-m", "0"]);
+    }
+    git(&["-C", &at("plain"), "worktree", "add", "-q", &at("linked")]);
+    git(&[
+        "-C",
+        &at("plain"),
+        "worktree",
+        "add",
+        "-q",
+        &at("plain/inner"),
+        "-b",
+        "in",
+    ]);
+    git(&[
+        "-C",
+        &at("plain"),
+        "submodule",
+        "--quiet",
+        "add",
+        &at("lib"),
+        "sub/lib",
+    ]);
+    git(&["init", "-q", &at("")]);
+    git(&["init", "-q", "--bare", &at("dotlink/real")]);
+    git(&["-C", &at("dotlink/real"), "config", "core.bare", "false"]);
+    std::os::unix::fs::symlink("real", at("dotlink/.git")).unwrap();
+    put(at(".config/gcloud/k"));
+    for (folder, hooks) in [
+        ("plain", ".git/hooks"),
+        ("linked", "../plain/.git/hooks"),
+        ("plain/inner", "../.git/hooks"),
+        ("plain/sub/lib", "../../.git/modules/sub/lib/hooks"),
+        ("dotlink", "real/hooks"),
+        ("", ".git/hooks"),
+    ] {
+        let Some((confined, _)) = pair(&home, &home.at(folder)) else {
+            return;
+        };
+        let commit = "echo a >> f && git add f && git -c user.name=a -c user.email=name@example.com commit -qm x && git log -1 --format=%s";
+        let r = confined.exec(commit);
+        assert_eq!(r["stdout"], "x\n", "{folder:?} {r}");
+        let plant = confined.stdout(&format!("echo x > {hooks}/pre-push && printf ok"));
+        assert_eq!(plant, "", "{folder:?}");
+    }
+    let (confined, _) = pair(&home, &home.at("")).unwrap();
+    let text = confined.stdout("echo a > .config/a && mv .config/a b && mkdir .config/d && mv .config/d .config/e && rmdir .config/e && cat b");
+    assert_eq!(text, "a\n");
+}
+
+/// 마운트로 지키지 못하는 자리(링크인 훅 폴더, 아직 없는 이름)를 명령이 바꾸면 그 명령의 답에서 알리고, 다시 연결할 때까지 거절한다.
+#[test]
+fn a_planted_git_file_stops_the_connection() {
+    for (link, plant) in [
+        (
+            true,
+            "rm .git/hooks && mkdir .git/hooks && echo x > .git/hooks/pre-push",
+        ),
+        (true, "rm .git/hooks && ln -s ../evil .git/hooks"),
+        (false, "mkdir .git/hooks && echo x > .git/hooks/pre-push"),
+        (false, "echo ../evil > .git/commondir"),
+        (
+            false,
+            "(sleep 0.3; echo x > .git/config.worktree) >/dev/null 2>&1 &",
+        ),
+    ] {
+        let home = Home::new();
+        let hooks = home.at("Documents/repo/.git/hooks");
+        std::fs::remove_dir_all(&hooks).unwrap();
+        if link {
+            std::os::unix::fs::symlink("../githooks", &hooks).unwrap();
+        }
+        let Some((confined, _)) = pair(&home, &home.root()) else {
+            return;
+        };
+        let r = confined.exec("echo ran");
+        assert_eq!((&r["stdout"], &r["stderr"]), (&json!("ran\n"), &json!("")));
+        std::fs::write(home.at("Documents/repo/p.sh"), format!("{plant}\necho ran")).unwrap();
+        let r = confined.exec("sh p.sh");
+        assert_eq!(r["stdout"], "ran\n", "{plant} {r}");
+        if plant.ends_with('&') {
+            std::thread::sleep(Duration::from_millis(900));
+        } else {
+            assert!(
+                r["stderr"].as_str().unwrap().contains("바뀌었습니다"),
+                "{plant} {r}"
+            );
+        }
+        let asked = confined.asked.lock().unwrap().len();
+        for _ in 0..2 {
+            let r = confined.exec("echo ran");
+            assert_eq!(r["ok"], false, "{plant} {r}");
+            assert!(
+                r["error"].as_str().unwrap().contains(".git/"),
+                "{plant} {r}"
+            );
+            // 되돌려도 다시 연결할 때까지는 거절한다.
+            let _ = std::fs::remove_file(home.at("Documents/repo/.git/commondir"));
+        }
+        assert_eq!(confined.asked.lock().unwrap().len(), asked, "{plant}");
+        let again = Bridge::new(&home, &home.root(), false, EXEC_TIMEOUT_MS);
+        assert_eq!(again.exec("echo ran")["stdout"], "ran\n", "{plant}");
+    }
 }
 
 /// 훅 폴더가 저장소 안의 다른 폴더로 가는 링크면 그 폴더가 읽기 전용이다.
@@ -711,7 +1415,9 @@ fn the_shell_ends_with_bwrap_even_when_its_death_signal_was_lost() {
         cache,
     };
     drop(confined);
-    let bwrap = runtime().block_on(linux_sandbox::find(spec)).unwrap();
+    let looked = runtime().block_on(linux_sandbox::find(&home.0, Some(spec)));
+    assert_eq!(looked.works, Ok(true));
+    let bwrap = looked.found.unwrap();
     let args = bwrap.args(&root).unwrap();
     let end = args.iter().position(|a| a == "--").unwrap() + 1;
     let (mounts, again) = args.split_at(end);

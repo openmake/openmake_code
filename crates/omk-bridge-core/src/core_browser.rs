@@ -15,6 +15,7 @@ use crate::browser::result::Json;
 use crate::browser::run::{BrowserRunOptions, ResolveUploadFiles, SaveFile};
 use crate::browser::upload_files::resolve_upload_files;
 use crate::browser::upload_staging::{Stage, copy_uploads};
+use crate::closed::Closed;
 use crate::constants::UPLOAD_FILES_CHANGED_ERROR;
 use crate::exec::{Asking, ExecAbandonedFn, ExecState};
 use crate::msg::{BridgeMsg, BridgeResult};
@@ -84,6 +85,7 @@ impl BridgeCore {
         &self,
         m: &BridgeMsg,
         base: String,
+        closed: Closed,
         ticket: &Ticket,
     ) -> Result<BridgeResult, String> {
         let Some(browser) = &self.browser else {
@@ -91,10 +93,11 @@ impl BridgeCore {
         };
         let opts = BrowserRunOptions {
             task_id: m.task_id.clone(),
-            save_file: self.save_file(&base),
-            place_download: Some(self.place_download(&base)),
+            save_file: self.save_file(&base, &closed),
+            place_download: Some(self.place_download(&base, &closed)),
             resolve_upload_files: Some(self.resolve_upload(
                 &base,
+                &closed,
                 browser.upload_max_file_bytes(),
                 m,
                 ticket,
@@ -113,17 +116,18 @@ impl BridgeCore {
     }
 
     /// 스크린샷 저장 — 폴더 안 심링크로 `.git/config` 를 가리켜 두면 덮어쓰므로 write 와 같은 git 가드를 지난다(리뷰 F7).
-    fn save_file(&self, base: &str) -> SaveFile {
+    fn save_file(&self, base: &str, closed: &Closed) -> SaveFile {
         let (gate, git, base) = (self.gate.clone(), self.git_guard(), base.to_owned());
-        let root = self.folder_root.clone();
+        let (root, closed) = (self.folder_root.clone(), closed.clone());
         Arc::new(move |name: String, data: Vec<u8>| {
             let (gate, git) = (gate.clone(), git.clone());
-            let (root, base) = (root.clone(), base.clone());
+            let (root, base, closed) = (root.clone(), base.clone(), closed.clone());
             Box::pin(async move {
                 gate.run("screenshot", move || {
                     let scope = FileScope {
                         root: &root,
                         base: &base,
+                        closed: &closed,
                     };
                     write_scoped(scope, Some(&name), &data, &git, false)
                 })
@@ -133,14 +137,16 @@ impl BridgeCore {
     }
 
     /// 다운로드도 같은 가드 — Chrome 은 폴더 밖 대기 폴더에 guid 이름으로 받고, 완료 뒤 이 함수가 이름을 판정해 옮긴다(덮어쓰지 않는다).
-    fn place_download(&self, base: &str) -> PlaceDownload {
+    fn place_download(&self, base: &str, closed: &Closed) -> PlaceDownload {
         let (gate, git, base) = (self.gate.clone(), self.git_guard(), base.to_owned());
+        let closed = closed.clone();
         Arc::new(move |name: String, staged: String| {
             let (gate, git, base) = (gate.clone(), git.clone(), base.clone());
+            let closed = closed.clone();
             Box::pin(async move {
                 let placed = gate
                     .run("download", move || {
-                        Ok(place_download(&base, &git, &name, &staged))
+                        Ok(place_download(&base, &git, &closed, &name, &staged))
                     })
                     .await;
                 placed.unwrap_or_else(|e| Err(PlaceError::Failed(e)))
@@ -152,6 +158,7 @@ impl BridgeCore {
     fn resolve_upload(
         &self,
         base: &str,
+        closed: &Closed,
         max_bytes: u64,
         m: &BridgeMsg,
         ticket: &Ticket,
@@ -163,6 +170,7 @@ impl BridgeCore {
             msg: m.clone(),
             ticket: ticket.clone(),
             base: base.to_owned(),
+            closed: closed.clone(),
             max_bytes,
         });
         Arc::new(move |files, host, stage| {
@@ -180,13 +188,15 @@ struct UploadAsk {
     msg: BridgeMsg,
     ticket: Ticket,
     base: String,
+    closed: Closed,
     max_bytes: u64,
 }
 
 impl UploadAsk {
     async fn resolve(&self, files: &Value) -> Result<Vec<String>, String> {
         let (base, files, max) = (self.base.clone(), files.clone(), self.max_bytes);
-        let job = move || resolve_upload_files(&base, Some(&files), max);
+        let closed = self.closed.clone();
+        let job = move || resolve_upload_files(&base, Some(&files), max, &closed);
         self.gate.run("uploadFile", job).await
     }
 

@@ -1,15 +1,18 @@
 //! exec 샌드박스 준비 — TS `sandbox.ts`(`buildSandboxProfile`)와 `constants.ts` `SANDBOX_ENABLED`. git 디렉터리 탐지는 `git_trust`.
 //! 프로파일 텍스트는 `sandbox_profile::build_sandbox_profile` 이 만든다(TS 와 바이트 단위로 같다).
 
-use crate::constants::{LINK_HOP_MAX, PATH_PROBE_ENV_EXTRA_POSIX, TOOL_HOME_READ_SUBPATHS};
+use crate::constants::{
+    LINK_HOP_MAX, OWN_DIR, PATH_PROBE_ENV_EXTRA_POSIX, SECRET_LINK_SCAN_DEPTH,
+    SECRET_LINK_SCAN_MAX, SECRET_SUBPATHS, TOOL_HOME_READ_SUBPATHS, TOOL_SECRET_SUBPATHS,
+};
 use crate::exec_path::env_get;
 use crate::git_trust::GitPaths;
 // macOS(`sandbox-exec`) 전용이라 빌드 OS 와 상관없이 POSIX 경로다.
 use crate::node_path::posix as node_path;
 use crate::platform::Platform;
 use crate::sandbox_profile::{
-    ReadScope, ToolRead, build_sandbox_profile, build_sandbox_profile_with, link_followable,
-    tool_read_scope,
+    ReadScope, SecretLinks, ToolRead, build_sandbox_profile, build_sandbox_profile_with,
+    link_followable, tool_read_scope, within,
 };
 
 /// macOS 에서만, `OMK_BRIDGE_SANDBOX` 가 정확히 `"0"` 일 때만 끈다. 코어는 환경을 읽지 않는다 — 호스트가 이것으로 채운다.
@@ -161,6 +164,109 @@ fn tool_read(
         top: inputs.top.clone(),
         extra,
         literals: inputs.git_config.iter().filter_map(|p| real(p)).collect(),
+        links: secret_links(home),
+    }
+}
+
+/// 실행 권한이 있는 보통 파일인가.
+#[cfg(unix)]
+fn is_program(p: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_program(_: &str) -> bool {
+    false
+}
+
+/// 링크를 이만큼 따라간다 — 넘으면(고리) 가리키는 곳이 없다.
+const LINK_HOPS_MAX: usize = 32;
+
+/// `p` 가 가리키는 곳 — 있으면 푼 경로, 없으면 있는 데까지 풀고 나머지는 링크에 적힌 대로 잇는다. 나중에 생길 자리도 닫으려는 것이다.
+fn aim(p: &str, hops: usize) -> Option<String> {
+    // 파일 도구도 쓰므로 이 OS 의 경로 규칙이다.
+    use crate::node_path;
+    if let Some(r) = real(p) {
+        return Some(r);
+    }
+    let hops = hops.checked_sub(1)?;
+    let up = node_path::dirname(p);
+    if up == p {
+        return None;
+    }
+    let up = aim(&up, hops)?;
+    let at = node_path::join(&[&up, &node_path::basename(p)]);
+    match std::fs::read_link(&at) {
+        Ok(to) => aim(&node_path::resolve(&up, to.to_str()?), hops),
+        Err(_) => Some(at),
+    }
+}
+
+/// 닫는 자리의 링크 `p` 가 가리키는 곳. `/dev` 자신과 그 아래는 뺀다 — 비우려고 `/dev/null` 로 잇는 설정(`~/.ssh/known_hosts`)이 흔하고, 닫으면
+/// 그것을 쓰는 명령이 모두 실패한다.
+fn led(p: &str) -> Option<String> {
+    aim(p, LINK_HOPS_MAX).filter(|t| !within(t, "/dev"))
+}
+
+/// 비밀 폴더(`dirs` — 푼 경로) **안의** 링크가 가리키는 곳 — 얕은 것부터, 정한 단계와 개수까지만 본다. 실행 파일은 뺀다: docker 의
+/// 플러그인처럼 폴더 안에 도구로 가는 링크를 두는 것이 있고, 닫으면 그 도구가 돌지 않는다.
+fn links_inside(mut dirs: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut left = SECRET_LINK_SCAN_MAX;
+    for _ in 0..SECRET_LINK_SCAN_DEPTH {
+        let mut next = Vec::new();
+        for dir in &dirs {
+            // 폴더가 아니거나 읽지 못하면 건너뛴다. 넘칠 때 같은 것이 남게 이름순으로 본다(TS 의 `readdir` 과 같다).
+            let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            let mut entries: Vec<_> = entries.collect();
+            entries.sort_by_cached_key(std::fs::DirEntry::file_name);
+            for e in entries {
+                if left == 0 {
+                    return out;
+                }
+                left -= 1;
+                let (Ok(kind), Ok(name)) = (e.file_type(), e.file_name().into_string()) else {
+                    continue;
+                };
+                let p = node_path::join(&[dir, &name]);
+                if kind.is_dir() {
+                    next.push(p);
+                } else if kind.is_symlink() {
+                    out.extend(led(&p).filter(|t| !is_program(t)));
+                }
+            }
+        }
+        dirs = next;
+    }
+    out
+}
+
+/// 닫는 자리의 링크가 가리키는 곳 — 중간 폴더가 링크인 것(`~/.config` 등)과 비밀 폴더 안의 링크도 담는다. 홈 자신이나 그 위를 가리키면
+/// 버린다: 막으면 아무 명령도 돌지 못한다. `~/.openmake` 의 비밀은 이 프로그램이 쓰는 폴더라 안을 훑지 않는다. `home` 은 푼 경로다.
+pub(crate) fn secret_links(home: &str) -> SecretLinks {
+    let target = |d: &str| {
+        let p = node_path::join(&[home, d]);
+        led(&p).filter(|t| *t != p && !within(home, t))
+    };
+    let targets =
+        |list: &[&str]| -> Vec<String> { list.iter().filter_map(|d| target(d)).collect() };
+    let mut secrets = targets(SECRET_SUBPATHS);
+    let places: Vec<String> = SECRET_SUBPATHS
+        .iter()
+        .filter(|d| !within(d, OWN_DIR))
+        .filter_map(|d| real(&node_path::join(&[home, d])))
+        .filter(|p| !within(home, p))
+        .collect();
+    for t in links_inside(places.clone()) {
+        if !within(home, &t) && !places.iter().chain(&secrets).any(|s| within(&t, s)) {
+            secrets.push(t);
+        }
+    }
+    SecretLinks {
+        own: target(OWN_DIR),
+        secrets,
+        tool_secrets: targets(TOOL_SECRET_SUBPATHS),
     }
 }
 

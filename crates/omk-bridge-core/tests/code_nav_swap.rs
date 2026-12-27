@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use omk_bridge_core::closed::Closed;
 use omk_bridge_core::code_nav::run;
 use omk_bridge_core::msg::{BridgeMsg, CodeNavResult};
 use serde_json::json;
@@ -61,7 +62,7 @@ impl Lab {
 
 fn matches(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<Vec<String>, String> {
     let m = BridgeMsg::from_json(&json!({"kind": "code_nav", "op": "grep", "pattern": "needle"}));
-    match run(base, start, &m, expired)? {
+    match run(base, start, &m, &Closed::default(), expired)? {
         CodeNavResult::Grep { matches, .. } => Ok(matches),
         CodeNavResult::Files { .. } => panic!("grep 이 아니다"),
     }
@@ -69,7 +70,7 @@ fn matches(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<Vec<St
 
 fn files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Vec<(String, usize)> {
     let m = BridgeMsg::from_json(&json!({"kind": "code_nav", "op": "files"}));
-    match run(base, start, &m, expired).unwrap() {
+    match run(base, start, &m, &Closed::default(), expired).unwrap() {
         CodeNavResult::Files { files, .. } => files,
         CodeNavResult::Grep { .. } => panic!("files 가 아니다"),
     }

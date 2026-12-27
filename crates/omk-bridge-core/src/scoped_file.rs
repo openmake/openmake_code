@@ -13,6 +13,7 @@
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 
+use crate::closed::Closed;
 use crate::code_nav::is_read_restricted;
 use crate::constants::{FOLDER_MOVED_ERROR, SECRET_READ_DENIED_PREFIX};
 use crate::file_id::{Seen, fstat, lstat};
@@ -44,11 +45,12 @@ enum Step {
 }
 type Hook<'a> = &'a dyn Fn(Step);
 
-/// 연결 폴더(`root`, 연결할 때 푼 실경로)와 그 안의 실행 폴더(`base`).
+/// 연결 폴더(`root`, 연결할 때 푼 실경로)와 그 안의 실행 폴더(`base`), 그 안에서도 다루지 않는 자리.
 #[derive(Clone, Copy)]
 pub(crate) struct FileScope<'a> {
     pub(crate) root: &'a str,
     pub(crate) base: &'a str,
+    pub(crate) closed: &'a Closed,
 }
 
 fn changed(rel: Option<&str>) -> String {
@@ -76,7 +78,7 @@ pub(crate) fn assert_not_moved(root: &str) -> Result<(), String> {
 }
 
 /// 스코프 안으로 푼 실경로 — 있는 것은 realpath, 없는 것은 부모의 realpath + 이름(부모도 없으면 `abs` 그대로 — 여는 쪽이 `ENOENT` 를 낸다).
-/// 실행 폴더를 푼 값이 연결할 때의 폴더 안이어야 한다.
+/// 실행 폴더를 푼 값이 연결할 때의 폴더 안이어야 하고, 푼 자리가 닫힌 곳이면 거절한다.
 fn real_in_scope(scope: FileScope<'_>, abs: &str, rel: Option<&str>) -> Result<String, String> {
     let real = if std::fs::symlink_metadata(abs).is_ok() {
         realpath(abs)?
@@ -90,6 +92,7 @@ fn real_in_scope(scope: FileScope<'_>, abs: &str, rel: Option<&str>) -> Result<S
     if !within(&real, &base) {
         return Err(format!("심링크 스코프 탈출 거부: {}", rel_text(rel)));
     }
+    scope.closed.check(&real, rel)?;
     Ok(real)
 }
 
@@ -193,6 +196,8 @@ fn mkdir_with(scope: FileScope<'_>, rel: &str, hook: Hook<'_>) -> Result<(), Str
     if missing.is_empty() {
         return Ok(());
     }
+    let real = missing.iter().fold(have.clone(), |p, n| join(&[&p, n]));
+    scope.closed.check(&real, Some(rel))?;
     descend(&have, &missing, hook)
         .map(drop)
         .map_err(|e| e.text(|| changed(Some(rel))))
@@ -225,6 +230,7 @@ fn write_with(
     }
     let (have, missing) = split_missing(scope, &abs, rel)?;
     let real = missing.iter().fold(have.clone(), |p, n| join(&[&p, n]));
+    scope.closed.check(&real, rel)?;
     if real != abs {
         assert_git_path_allowed(git, &real, rel, false)?;
     }
@@ -303,13 +309,22 @@ fn delete_with(
     let (parent, name) = (real_in_scope(scope, &parent, rel)?, basename(&abs));
     let target = join(&[&parent, &name]);
     no_nul(&target)?;
-    match std::fs::symlink_metadata(&target) {
-        Ok(_) => {}
+    let link = match std::fs::symlink_metadata(&target) {
+        Ok(m) => m.is_symlink(),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(node_error::format(&e, "lstat", Some(&target))),
-    }
-    if let Some(git) = git.filter(|_| target != abs) {
-        assert_git_path_allowed(git, &target, rel, true)?;
+    };
+    // 링크는 링크만 지우므로 그 이름을, 그 밖의 것은 디스크의 실제 표기를 본다.
+    let real = if link {
+        target.clone()
+    } else {
+        realpath(&target)?
+    };
+    scope.closed.check_delete(&real, rel)?;
+    for p in [&target, &real] {
+        if let Some(git) = git.filter(|_| *p != abs) {
+            assert_git_path_allowed(git, p, rel, true)?;
+        }
     }
     hook(Step::Found);
     let remove = || {
@@ -403,6 +418,7 @@ mod tests {
             FileScope {
                 root: &self.root,
                 base: &self.root,
+                closed: &crate::closed::NONE,
             }
         }
         /// `out` 아래의 모든 경로 — 폴더 밖이 그대로인지 본다.
@@ -756,6 +772,7 @@ pub(crate) mod windows_tests {
             FileScope {
                 root: &self.root,
                 base: &self.root,
+                closed: &crate::closed::NONE,
             }
         }
     }

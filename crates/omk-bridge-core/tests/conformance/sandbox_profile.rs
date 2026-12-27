@@ -1,7 +1,7 @@
 //! suite `sandbox-profile` — 프로파일 전체 텍스트(TS 러너와 바이트 단위로 같다).
 
 use omk_bridge_core::git_trust::GitPaths;
-use omk_bridge_core::sandbox_profile::{ToolRead, build_sandbox_profile_with};
+use omk_bridge_core::sandbox_profile::{SecretLinks, ToolRead, build_sandbox_profile_with};
 use serde_json::Value;
 
 use super::{each_case, load};
@@ -42,11 +42,17 @@ fn sandbox_profile() {
             None => git.clone().into_iter().collect(),
             Some(list) => list.iter().filter_map(paths).collect(),
         };
-        // top·extra·literals 는 생략 가능한 입력(설계 2026-11-16 §8 L6).
+        // top·extra·literals·links 는 생략 가능한 입력(설계 2026-11-16 §8 L6).
+        let links = &i["links"];
         let read = ToolRead {
             top: i["top"].as_str().map(home),
             extra: list(&i["extra"]),
             literals: list(&i["literals"]),
+            links: SecretLinks {
+                own: links["own"].as_str().map(home),
+                secrets: list(&links["secrets"]),
+                tool_secrets: list(&links["toolSecrets"]),
+            },
         };
         let git = git.as_ref();
         let got =

@@ -14,18 +14,24 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, OnceLock};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::oneshot;
 
-use crate::constants::{EXEC_CACHE_DIR_ENV, ExecStop, MAX_BUFFER, SANDBOX_BIN, exec_stop_notice};
+use crate::closed::Closed;
+use crate::constants::{
+    CLOSED_UNKNOWN_ERROR, EXEC_CACHE_DIR_ENV, ExecStop, MAX_BUFFER, SANDBOX_BIN, exec_stop_notice,
+};
 use crate::denylist::match_denylist;
 use crate::exec_cache;
 use crate::exec_env::build_exec_env;
 use crate::exec_path::{env_get, resolve_exec_path, unsandboxed_exec_path};
 use crate::git_trust::{GitPaths, detect_git_top, git_config_reads, protected_git_dirs};
 #[cfg(unix)]
-use crate::linux_sandbox::{self, Bwrap, LinuxSandboxSpec};
+use crate::linux_sandbox::{self, Bwrap, LinuxSandboxSpec, Looked};
 use crate::msg::{BridgeMsg, BridgeResult};
 use crate::node_error;
 use crate::pending_exec::{Gone, Ticket};
@@ -171,12 +177,54 @@ pub(crate) struct ExecState {
     /// 금지 줄·파일 kind 가드를 걸 git 디렉터리 — 믿는 git 과 연결 폴더의 `.git`(디렉터리, 또는 폴더 안을 가리키는 gitfile·
     /// 심링크의 대상)(리뷰 F2·N2).
     protect: Mutex<Vec<GitPaths>>,
+    /// 파일 도구가 다루지 않는 자리 — 연결할 때 정한다. 정하지 못했으면 까닭이고, 파일을 다루지 않는다.
+    closed: Mutex<Option<Result<Closed, String>>>,
+    /// 준비가 시간을 넘겼다 — 다음 명령이나 파일 요청 앞에서 준비를 다시 한다.
+    late: AtomicBool,
+    kept: KeptSandbox,
+    /// 다시 살피는 것은 한 번에 하나다.
+    again: tokio::sync::Mutex<()>,
+}
+
+/// Linux 의 샌드박스로 정한 것 — 소켓이 끊겨 저절로 다시 붙거나 같은 폴더의 코어를 새로 만들어도(`/clear`) 기준과 거절을
+/// 잇는다.
+#[derive(Clone, Default)]
+pub struct KeptSandbox {
+    #[cfg(unix)]
+    of: Arc<Kept>,
+}
+
+#[cfg(unix)]
+struct Kept {
+    /// 처음 쓴 코어의 연결 폴더.
+    root: OnceLock<String>,
     /// 이 연결의 전용 도구 캐시 — 가두지 못하는 PC 면 없다.
-    #[cfg(unix)]
     cache: Mutex<Option<Cache>>,
-    /// 이 PC 에서 쓸 수 있는 bwrap(Linux) — 연결할 때 안다.
-    #[cfg(unix)]
-    bwrap: Mutex<Option<Bwrap>>,
+    /// 이 PC 에서 쓸 수 있는 bwrap — 연결할 때 안다. 가둘 수 있는 PC 인데 뜨지 않으면 까닭이고, 명령을 거절한다.
+    bwrap: Mutex<Result<Option<Bwrap>, String>>,
+    /// `bwrap` 이 정해졌다. 가두지 못하는 PC 는 정하지 않고 연결할 때마다 본다.
+    settled: AtomicBool,
+    /// 시간이 모자라 알지 못했다 — 다음 명령 앞에서 다시 본다.
+    late: AtomicBool,
+    /// 그때 이미 본 것. 다시 볼 때 이것을 기준으로 쓴다.
+    first: Mutex<Option<Bwrap>>,
+    /// 명령을 돌린 적이 있다 — 그 뒤의 늦음은 정한 것으로 친다.
+    ran: AtomicBool,
+}
+
+#[cfg(unix)]
+impl Default for Kept {
+    fn default() -> Kept {
+        Kept {
+            root: OnceLock::new(),
+            cache: Mutex::new(None),
+            bwrap: Mutex::new(Ok(None)),
+            settled: AtomicBool::new(false),
+            late: AtomicBool::new(false),
+            first: Mutex::new(None),
+            ran: AtomicBool::new(false),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -198,11 +246,43 @@ impl ExecState {
             tool_scope: Mutex::new(None),
             git: Mutex::new(None),
             protect: Mutex::new(Vec::new()),
-            #[cfg(unix)]
-            cache: Mutex::new(None),
-            #[cfg(unix)]
-            bwrap: Mutex::new(None),
+            closed: Mutex::new(None),
+            late: AtomicBool::new(false),
+            kept: KeptSandbox::default(),
+            again: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// 앞 코어가 정한 것을 잇는다. 연결 폴더가 다르면 잇지 않는다.
+    pub(crate) fn keep(&mut self, kept: KeptSandbox, root: &str) {
+        #[cfg(unix)]
+        if kept.of.root.get_or_init(|| root.to_owned()) != root {
+            return;
+        }
+        let _ = root;
+        self.kept = kept;
+    }
+
+    /// 시간이 모자라 알지 못한 것이 있으면 다시 본다 — 명령마다 앞에서 부른다. 누가 보고 있으면 기다렸다가 그 결과를 쓴다.
+    pub(crate) async fn look_again(&self, root: &str, gate: &FsGate) {
+        if !self.unsure() {
+            return;
+        }
+        let Ok(_one) = self.again.try_lock() else {
+            drop(self.again.lock().await);
+            return;
+        };
+        if self.unsure() {
+            self.prepare(root, gate).await;
+        }
+    }
+
+    fn unsure(&self) -> bool {
+        #[cfg(unix)]
+        if self.kept.of.late.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.late.load(Ordering::SeqCst)
     }
 
     fn changed(&self) {
@@ -263,44 +343,65 @@ impl ExecState {
         let (at, real_home) = (root.clone(), h.home.clone());
         let build = move || {
             let protect = protected_git_dirs(git.as_ref(), &root);
+            let closed = Closed::find(&home, &root);
             let cache = wanted.then(|| cache_dir(&home, moved.as_deref(), &root));
             let built = cache.as_deref().filter(|_| sandbox).and_then(|cache| {
                 sandbox_profiles(&root, git.as_ref(), &protect, &home, &inputs, cache)
             });
-            Ok((protect, built, cache))
+            Ok((protect, built, cache, closed))
         };
-        let (protect, built, cache) =
-            gate.run("샌드박스 준비", build)
-                .await
-                .unwrap_or((Vec::new(), None, None));
+        let built = gate.run("샌드박스 준비", build).await;
+        let unprepared = built.is_err();
+        let (protect, built, cache, closed) =
+            built.unwrap_or_else(|e| (Vec::new(), None, None, Err(e)));
         #[cfg(unix)]
-        {
-            let bwrap = match cache.clone().filter(|_| !sandbox) {
-                Some(cache) => {
+        if !self.kept.of.settled.load(Ordering::SeqCst) {
+            let kept = &self.kept.of;
+            let first = lock(&kept.first).take();
+            let looked = match first {
+                _ if sandbox || !wanted => Looked {
+                    found: None,
+                    works: Ok(false),
+                },
+                Some(first) => first.again().await,
+                None => {
                     let home = crate::realpath::native(&real_home).unwrap_or(real_home);
-                    let protect = protect.clone();
-                    let root = at;
-                    linux_sandbox::find(LinuxSandboxSpec {
-                        root,
-                        protect,
-                        home,
+                    let spec = cache.clone().map(|cache| LinuxSandboxSpec {
+                        root: at,
+                        protect: protect.clone(),
+                        home: home.clone(),
                         cache,
-                    })
-                    .await
+                    });
+                    linux_sandbox::find(&home, spec).await
                 }
-                None => None,
             };
-            *lock(&self.cache) = cache
-                .filter(|_| sandbox || bwrap.is_some())
-                .map(|dir| Cache { dir, pruned: false });
-            *lock(&self.bwrap) = bwrap;
+            let late =
+                matches!(&looked.works, Err(r) if r.late) && !kept.ran.load(Ordering::SeqCst);
+            let settled = !late && !matches!(looked.works, Ok(false));
+            let bwrap = match looked.works {
+                Ok(works) => Ok(looked.found.filter(|_| works)),
+                Err(r) => {
+                    *lock(&kept.first) = looked.found.filter(|_| late);
+                    Err(r.why)
+                }
+            };
+            *lock(&kept.cache) = match &bwrap {
+                Ok(Some(b)) => Some(b.cache().to_owned()),
+                _ => cache.filter(|_| sandbox),
+            }
+            .map(|dir| Cache { dir, pruned: false });
+            *lock(&kept.bwrap) = bwrap;
+            kept.late.store(late, Ordering::SeqCst);
+            kept.settled.store(settled, Ordering::SeqCst);
         }
         #[cfg(not(unix))]
         let _ = cache;
         *lock(&self.protect) = protect;
+        *lock(&self.closed) = Some(closed);
         *lock(&self.profile) = built.as_ref().map(|b| b.exec.clone());
         *lock(&self.tool_profile) = built.as_ref().map(|b| b.tool.clone());
         *lock(&self.tool_scope) = built.map(|b| b.scope);
+        self.late.store(unprepared, Ordering::SeqCst);
     }
 
     /// 연결 때 믿기로 한 git 디렉터리.
@@ -316,6 +417,24 @@ impl ExecState {
     /// 금지 줄·파일 kind 가드를 거는 git 디렉터리들(믿는 git 과 연결 폴더의 `.git` 쪽).
     pub(crate) fn protect_paths(&self) -> Vec<GitPaths> {
         lock(&self.protect).clone()
+    }
+
+    /// 파일 도구가 다루지 않는 자리 — 준비 전이면 지금 보고 정한다. 정하지 못했으면 명령처럼 거절한다. 준비가 늦었으면 git 가드까지 갖추도록 준비를
+    /// 다시 한다.
+    pub(crate) async fn closed(&self, root: &str, gate: &FsGate) -> Result<Closed, String> {
+        if self.late.load(Ordering::SeqCst) {
+            self.look_again(root, gate).await;
+        }
+        let ready = lock(&self.closed).clone();
+        let found = match ready {
+            Some(r) => r,
+            None => {
+                let (home, root) = (self.host.home.clone(), root.to_owned());
+                gate.run("닫힌 자리 확인", move || Closed::find(&home, &root))
+                    .await
+            }
+        };
+        found.map_err(|e| format!("{CLOSED_UNKNOWN_ERROR}{e}"))
     }
 
     /// 도구 프로파일의 읽기 범위 — 샌드박스가 켜지고 프로파일이 있을 때만(진단이 닿지 않는 의존을 거른다, 설계 D-22).
@@ -341,10 +460,36 @@ impl ExecState {
             return true;
         }
         #[cfg(unix)]
-        let bwrap = lock(&self.bwrap).is_some();
+        let bwrap = matches!(*lock(&self.kept.of.bwrap), Ok(Some(_)));
         #[cfg(not(unix))]
         let bwrap = false;
         kind == ConfirmKind::Exec && bwrap
+    }
+
+    /// 명령을 거절하는 까닭 — 가둘 수 있는 PC 인데 이 폴더에서만 샌드박스가 뜨지 않거나, 지킬 git 자리가 연결한 뒤 바뀌었다.
+    pub(crate) fn blocked(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            let mut bwrap = lock(&self.kept.of.bwrap);
+            // 한 번 바뀌었으면 되돌아와도 다시 연결할 때까지 거절한다.
+            if let Some(why) = bwrap.as_ref().ok().and_then(|b| b.as_ref()?.changed()) {
+                *bwrap = Err(why);
+            }
+            bwrap.as_ref().err().cloned()
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
+    /// 사용자에게 알릴 것 — 명령을 거절하고 있으면 그 까닭, 다 지키지 못하는 것이 있으면 그 글. 새로 살피지는 않는다.
+    pub(crate) fn notice(&self) -> Option<String> {
+        #[cfg(unix)]
+        return match &*lock(&self.kept.of.bwrap) {
+            Err(why) => Some(why.clone()),
+            Ok(b) => b.as_ref()?.notice().map(str::to_owned),
+        };
+        #[cfg(not(unix))]
+        None
     }
 
     /// 이 PC 에서 exec 를 bwrap 으로 가두는가(Linux, 연결 뒤에 안다).
@@ -356,7 +501,7 @@ impl ExecState {
     /// 그 캐시를 쓰는 도구만 실패한다.
     #[cfg(unix)]
     async fn ready_cache(&self) -> Vec<(String, String)> {
-        let Some((dir, prune)) = lock(&self.cache).as_mut().map(|c| {
+        let Some((dir, prune)) = lock(&self.kept.of.cache).as_mut().map(|c| {
             let first = !std::mem::replace(&mut c.pruned, true);
             (c.dir.clone(), first)
         }) else {
@@ -391,12 +536,13 @@ impl ExecState {
         file: String,
         args: Vec<String>,
     ) -> Result<(String, Vec<String>), String> {
-        let Some(b) = lock(&self.bwrap).clone() else {
+        let Some(b) = lock(&self.kept.of.bwrap).clone()? else {
             return Ok((file, args));
         };
-        let mut all = b
-            .args(base)
-            .map_err(|e| node_error::format(&e, "mkdir", None))?;
+        let mut all = b.args(base).map_err(|e| match e.raw_os_error() {
+            Some(_) => node_error::format(&e, "mkdir", None),
+            None => e.to_string(),
+        })?;
         all.push(file);
         all.extend(args);
         Ok((b.bin, all))
@@ -608,6 +754,9 @@ async fn clear<'a>(
     let Some(st) = state else {
         return no(refused(REJECTED));
     };
+    if let Some(why) = st.blocked() {
+        return no(refused(why));
+    }
     // 전용 캐시는 묻기 전에 갖춘다 — 허용과 실행 사이에 기다림을 두지 않는다.
     let cache_env = st.ready_cache().await;
     if let Some(answer) = st.approve(command, ConfirmKind::Exec, asking).await {
@@ -648,6 +797,8 @@ async fn clear<'a>(
     let pairs = h.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     let mut env = build_exec_env(pairs, &path, h.platform, &[]);
     env.extend(cache_env);
+    #[cfg(unix)]
+    st.kept.of.ran.store(true, Ordering::SeqCst);
     Ok(Ok(Cleared {
         host: h,
         file,
@@ -697,6 +848,14 @@ pub(crate) async fn run_exec(
         }
         stderr.push_str(&exec_stop_notice(kind, h.exec_timeout_ms));
     }
+    // 이 명령이 바꿨으면 바로 알린다 — 다음 명령이 없을 수도 있다.
+    if let Some(why) = state.and_then(ExecState::blocked) {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&why);
+        stderr.push('\n');
+    }
     Ok(BridgeResult {
         stdout: Some(out.stdout),
         stderr: Some(stderr),
@@ -730,4 +889,97 @@ pub(crate) async fn start_long(
         verbatim: c.verbatim,
     };
     LongChild::start(&spec).map_err(|e| node_error::format(&e, "spawn", Some(&spec.file)))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod late_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::atomic::Ordering;
+
+    use super::{ConfirmAnswer, ExecHost, ExecState, lock};
+    use crate::constants::FS_MAX_CONCURRENT;
+    use crate::platform::Platform;
+    use crate::timed_fs::FsGate;
+
+    fn state(home: &str) -> ExecState {
+        ExecState::new(ExecHost {
+            confirm: Box::new(|_| Box::pin(async { ConfirmAnswer::No })),
+            env: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            home: home.to_owned(),
+            platform: Platform::Linux,
+            sandbox_enabled: false,
+            sandbox_profile_dir: format!("{home}/prof"),
+            auto_approve_all: false,
+            on_auto_approve_change: None,
+            exec_timeout_ms: 15_000,
+        })
+    }
+
+    /// 준비가 한 번 늦은 것으로 계속 거절하지 않는다. 다만 먼저 본 것이 기준이고, 명령을 돌린 뒤의 늦음은 다시 보지 않는다.
+    #[test]
+    fn a_late_look_is_taken_again_only_before_any_command() {
+        let base = std::env::temp_dir().join(format!("omk-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("w/.git/objects")).unwrap();
+        std::fs::create_dir_all(base.join("w/.git/refs")).unwrap();
+        std::fs::write(base.join("w/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let home = crate::realpath::native(&base).unwrap();
+        let root = format!("{home}/w");
+        let (none, enough) = (FsGate::new(50), FsGate::new(15_000));
+        // 실패해도 쥔 것이 먼저 풀리게 실행기를 채널보다 앞에 둔다.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Arc::new(std::sync::Mutex::new(wait));
+        rt.block_on(async {
+            // 자리를 모두 쥐어 `none` 으로는 아무것도 시간 안에 끝나지 않는다.
+            let hold = (0..FS_MAX_CONCURRENT).map(|_| {
+                let wait = std::sync::Arc::clone(&wait);
+                none.run("쥐기", move || {
+                    let _ = wait.lock().map(|w| w.recv());
+                    Ok(())
+                })
+            });
+            for held in hold {
+                assert!(held.await.is_err());
+            }
+            let st = state(&home);
+            st.prepare(&root, &none).await;
+            let Some(why) = st.blocked() else {
+                let on = std::env::var("OMK_TEST_BWRAP").is_ok_and(|v| v == "on");
+                assert!(!on, "OMK_TEST_BWRAP=on 인데 거절하지 않는다");
+                println!("SKIP(bwrap): 이 PC 에서 bwrap 이 돌지 않는다");
+                return;
+            };
+            assert!(why.contains("시간 안에"), "{why}");
+            st.look_again(&root, &none).await;
+            assert!(st.blocked().is_some());
+            st.look_again(&root, &enough).await;
+            assert_eq!(st.blocked(), None);
+            assert!(st.uses_bwrap());
+
+            // 이미 본 것이 있으면 그것이 기준이다 — 그 사이 생긴 것을 알린다.
+            let kept = &st.kept.of;
+            let seen = lock(&kept.bwrap).clone().unwrap();
+            *lock(&kept.first) = seen;
+            *lock(&kept.bwrap) = Err("늦음".to_owned());
+            kept.settled.store(false, Ordering::SeqCst);
+            kept.late.store(true, Ordering::SeqCst);
+            std::fs::write(format!("{root}/.git/commondir"), "../evil").unwrap();
+            st.look_again(&root, &enough).await;
+            assert!(st.blocked().unwrap().contains("commondir"));
+
+            let st = state(&home);
+            st.kept.of.ran.store(true, Ordering::SeqCst);
+            st.prepare(&root, &none).await;
+            st.look_again(&root, &enough).await;
+            st.prepare(&root, &enough).await;
+            assert!(st.blocked().unwrap().contains("시간 안에"));
+        });
+        drop(done);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

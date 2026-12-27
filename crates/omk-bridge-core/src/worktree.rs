@@ -19,6 +19,7 @@
 use std::io::Write;
 use std::sync::LazyLock;
 
+use crate::closed;
 use crate::constants::{
     GIT_CHILD_ENV, GIT_CONFIG_EXPOSED_ERROR, GIT_DIR_MISMATCH_ERROR, GIT_FIXED_ARGS,
     GITFILE_MAX_BYTES, MAX_BUFFER, TASK_ID_RE, WORKTREE_BRANCH_PREFIX, WORKTREE_DIR,
@@ -517,6 +518,7 @@ async fn cleanup_failed_add(
             let scope = FileScope {
                 root: &root,
                 base: &base,
+                closed: &closed::NONE,
             };
             delete_scoped(scope, Some(&rel), None)
         })
@@ -567,6 +569,7 @@ async fn add(
             let scope = FileScope {
                 root: &root,
                 base: &base,
+                closed: &closed::NONE,
             };
             let _ = mkdir_scoped(scope, &rel);
         }

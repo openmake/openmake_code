@@ -6,6 +6,7 @@
 
 use std::fs;
 
+use crate::closed::Closed;
 use crate::code_nav::is_read_restricted;
 use crate::constants::{FOLDERS_MAX_ENTRIES, LIST_ALL_MAX};
 use crate::git_trust::GitGuard;
@@ -66,8 +67,8 @@ pub fn resolve_base(root: &str, folder: Option<&str>) -> Result<String, String> 
 }
 
 /// 파일 내용 — [`crate::scoped_file::read_scoped`]. `root` 는 연결할 때 푼 폴더, `base` 는 그 안의 실행 폴더다.
-pub fn read(root: &str, base: &str, path: Option<&str>) -> Result<String, String> {
-    scoped_file::read_scoped(FileScope { root, base }, path)
+pub fn read(root: &str, base: &str, path: Option<&str>, closed: &Closed) -> Result<String, String> {
+    scoped_file::read_scoped(FileScope { root, base, closed }, path)
 }
 
 /// 중간 폴더를 만들고 덮어쓴다([`crate::scoped_file::write_scoped`]). `content_b64` 가 없으면 빈 파일이다.
@@ -78,12 +79,27 @@ pub fn write(
     path: Option<&str>,
     content_b64: Option<&str>,
     git: &GitGuard,
+    closed: &Closed,
 ) -> Result<(), String> {
     let bytes = base64_lenient::decode(content_b64.unwrap_or(""));
-    scoped_file::write_scoped(FileScope { root, base }, path, &bytes, git, true)
+    scoped_file::write_scoped(FileScope { root, base, closed }, path, &bytes, git, true)
 }
 
-/// 나열 결과 — 자격증명 이름은 code_nav 처럼 `entries` 에서 빼고 `skipped` 에 센다.
+/// 푼 경로 — 닫힌 자리면 거절한다. 풀지 못하면 받은 경로 그대로다(읽을 때의 오류로 드러난다).
+fn open_dir(abs: &str, rel: Option<&str>, closed: &Closed) -> Result<String, String> {
+    let real = crate::realpath::native(abs).unwrap_or_else(|_| abs.to_owned());
+    closed.check(&real, rel)?;
+    Ok(real)
+}
+
+/// 진단·시험 찾기가 볼 경로 — 폴더 안이고 닫힌 자리가 아니어야 한다. 심링크는 풀지 않은 채 돌려준다.
+pub(crate) fn open_from(base: &str, rel: Option<&str>, closed: &Closed) -> Result<String, String> {
+    let abs = safe_from(base, rel)?;
+    open_dir(&abs, rel, closed)?;
+    Ok(abs)
+}
+
+/// 나열 결과 — 자격증명 이름과 닫힌 자리는 code_nav 처럼 `entries` 에서 빼고 `skipped` 에 센다.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Listing {
     pub entries: Vec<String>,
@@ -91,12 +107,13 @@ pub struct Listing {
 }
 
 /// 폴더 항목 — 폴더는 `/` 접미사(모델이 폴더를 파일로 알고 read 하다 실패하지 않게). 폴더 심링크는 접미사가 없다.
-pub fn list(base: &str, path: Option<&str>) -> Result<Listing, String> {
+pub fn list(base: &str, path: Option<&str>, closed: &Closed) -> Result<Listing, String> {
     let abs = safe_from(base, path)?;
     no_nul(&abs)?;
+    let real = open_dir(&abs, path, closed)?;
     let mut out = Listing::default();
-    for e in read_dir_sorted(&abs)? {
-        if is_read_restricted(&e.name) {
+    for e in read_dir_sorted(&real)? {
+        if is_read_restricted(&e.name) || closed.has(&node_path::join(&[&real, &e.name])) {
             out.skipped += 1;
         } else if e.is_dir {
             out.entries.push(format!("{}/", e.name));
@@ -109,9 +126,11 @@ pub fn list(base: &str, path: Option<&str>) -> Result<Listing, String> {
 
 /// base 아래 파일 전부(base 기준 상대경로), 깊이 우선. 심링크는 나열하지 않는다.
 /// `LIST_ALL_MAX` 에서 조용히 끊긴다(잘렸다는 표시가 없다 — TS 그대로). 재귀 대신 명시적 스택을 쓴다.
-pub fn list_all(base: &str) -> Result<Listing, String> {
+pub fn list_all(base: &str, closed: &Closed) -> Result<Listing, String> {
+    let real = open_dir(base, None, closed)?;
     let mut out = Listing::default();
-    let mut stack = vec![(base.to_owned(), read_dir_sorted(base)?.into_iter())];
+    let base = real.as_str();
+    let mut stack = vec![(real.clone(), read_dir_sorted(base)?.into_iter())];
     while let Some((dir, entries)) = stack.last_mut() {
         let Some(e) = entries.next() else {
             stack.pop();
@@ -120,11 +139,11 @@ pub fn list_all(base: &str) -> Result<Listing, String> {
         if e.is_symlink {
             continue;
         }
-        if is_read_restricted(&e.name) {
+        let p = node_path::join(&[dir.as_str(), &e.name]);
+        if is_read_restricted(&e.name) || closed.has(&p) {
             out.skipped += 1;
             continue;
         }
-        let p = node_path::join(&[dir.as_str(), &e.name]);
         if e.is_dir {
             let children = read_dir_sorted(&p)?.into_iter();
             stack.push((p, children));
@@ -153,19 +172,31 @@ pub(crate) fn unlink(path: &str) -> std::io::Result<()> {
 
 /// 파일·폴더(재귀) 삭제 — [`crate::scoped_file::delete_scoped`]. 없는 경로는 성공이다. 심링크는 링크만 지운다 — 밖을 가리키는 링크는
 /// 스코프 검사가 대상을 보므로 지울 수 없다(TS 그대로).
-pub fn delete(root: &str, base: &str, path: Option<&str>, git: &GitGuard) -> Result<(), String> {
-    scoped_file::delete_scoped(FileScope { root, base }, path, Some(git))
+pub fn delete(
+    root: &str,
+    base: &str,
+    path: Option<&str>,
+    git: &GitGuard,
+    closed: &Closed,
+) -> Result<(), String> {
+    scoped_file::delete_scoped(FileScope { root, base, closed }, path, Some(git))
 }
 
 /// 하위 폴더 열거(폴더 선택). `path` 는 **연결 루트 기준**이고 결과도 루트 기준 상대경로다.
-/// 숨김·심링크·파일은 빼고, `FOLDERS_MAX_ENTRIES` 를 넘는 폴더가 있으면 `truncated`.
-pub fn folders(root: &str, path: Option<&str>) -> Result<(Vec<String>, bool), String> {
+/// 숨김·심링크·파일·닫힌 자리는 빼고, `FOLDERS_MAX_ENTRIES` 를 넘는 폴더가 있으면 `truncated`.
+pub fn folders(
+    root: &str,
+    path: Option<&str>,
+    closed: &Closed,
+) -> Result<(Vec<String>, bool), String> {
     let dir_abs = safe_from(root, path)?;
     no_nul(&dir_abs)?;
+    let real = open_dir(&dir_abs, path, closed)?;
     let mut entries = Vec::new();
     let mut truncated = false;
-    for e in read_dir_sorted(&dir_abs)? {
-        if !e.is_dir || e.name.starts_with('.') {
+    for e in read_dir_sorted(&real)? {
+        let shut = || closed.has(&node_path::join(&[&real, &e.name]));
+        if !e.is_dir || e.name.starts_with('.') || shut() {
             continue;
         }
         if entries.len() >= FOLDERS_MAX_ENTRIES {
@@ -186,6 +217,7 @@ mod tests {
     #[cfg(unix)]
     use super::write;
     use super::{folders, list, list_all};
+    use crate::closed::NONE;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -212,16 +244,32 @@ mod tests {
             std::fs::write(format!("{}/{f}", t.0), b"").unwrap();
         }
         assert_eq!(
-            list(&t.0, None).unwrap().entries,
+            list(&t.0, None, &NONE).unwrap().entries,
             ["B.txt", "a/", "b/", "c.txt"]
         );
         // listAll 은 OS 구분자다 — TS `core.ts` 의 walk 가 `path.relative` 를 그대로 낸다(Windows 는 `a\0`). `/` 로 바꾸는 것은
         // folders·code_nav 뿐이다.
         let sep = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
         assert_eq!(
-            list_all(&t.0).unwrap().entries,
+            list_all(&t.0, &NONE).unwrap().entries,
             ["B.txt", "a/0", "a/c/1", "a/z/2", "b/9", "c.txt"].map(sep)
         );
+    }
+
+    /// 판정한 실제 경로를 읽는다 — 읽지 못한 오류에 적히는 경로로 본다.
+    #[cfg(unix)]
+    #[test]
+    fn lists_read_the_judged_path() {
+        let t = tmp("judged");
+        std::fs::write(format!("{}/f", t.0), b"").unwrap();
+        std::os::unix::fs::symlink("f", format!("{}/l", t.0)).unwrap();
+        let real = format!("'{}/f'", t.0);
+        for e in [
+            list(&t.0, Some("l"), &NONE).unwrap_err(),
+            folders(&t.0, Some("l"), &NONE).unwrap_err(),
+        ] {
+            assert!(e.contains(&real), "{e}");
+        }
     }
 
     /// 상한을 넘으면 이름순으로 앞의 것만 남는다(TS 와 같은 항목).
@@ -231,7 +279,7 @@ mod tests {
         for i in 0..201 {
             std::fs::create_dir(format!("{}/d{i:03}", t.0)).unwrap();
         }
-        let (entries, truncated) = folders(&t.0, None).unwrap();
+        let (entries, truncated) = folders(&t.0, None, &NONE).unwrap();
         assert!(truncated);
         assert_eq!(entries.first().map(String::as_str), Some("d000"));
         assert_eq!(entries.last().map(String::as_str), Some("d199"));
@@ -239,7 +287,7 @@ mod tests {
         for i in 0..1001 {
             std::fs::write(format!("{}/f{i:04}", t2.0), b"").unwrap();
         }
-        let all = list_all(&t2.0).unwrap().entries;
+        let all = list_all(&t2.0, &NONE).unwrap().entries;
         assert_eq!(
             (all.len(), all.last().map(String::as_str)),
             (1000, Some("f0999"))
@@ -261,7 +309,7 @@ mod tests {
             dirs: Vec::new(),
         };
         let try_write = |rel: &str| {
-            write(&t.0, &t.0, Some(rel), None, &guard).map_err(|e| e.replace(&t.0, "<T>"))
+            write(&t.0, &t.0, Some(rel), None, &guard, &NONE).map_err(|e| e.replace(&t.0, "<T>"))
         };
         let got = [
             "ro/a/b/x.txt",

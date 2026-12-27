@@ -1,6 +1,7 @@
 //! suite `browser-download-place` — `place_download(root, {root, dirs: []}, name, staged)` 결과와 호출 뒤 `{{TMP}}` 전체.
 
 use omk_bridge_core::browser::download_place::{PlaceError, place_download};
+use omk_bridge_core::closed::Closed;
 use omk_bridge_core::git_trust::GitGuard;
 use serde_json::{Value, json};
 
@@ -59,12 +60,17 @@ fn download_place_suite() {
             root: root.clone(),
             dirs: vec![],
         };
-        let got: Value =
-            match place_download(&root, &guard, c["input"]["name"].as_str().unwrap(), &staged) {
-                Ok(saved) => json!({"savedAs": saved}),
-                Err(PlaceError::Rejected(e)) => json!({"rejected": e}),
-                Err(PlaceError::Failed(e)) => json!({"failed": e}),
-            };
+        let got: Value = match place_download(
+            &root,
+            &guard,
+            &Closed::default(),
+            c["input"]["name"].as_str().unwrap(),
+            &staged,
+        ) {
+            Ok(saved) => json!({"savedAs": saved}),
+            Err(PlaceError::Rejected(e)) => json!({"rejected": e}),
+            Err(PlaceError::Failed(e)) => json!({"failed": e}),
+        };
         let want = os_error(fill(&c["expect"], &tmp));
         if got != want {
             failed.push(format!("{ctx}: 기대 {want} 실제 {got}"));

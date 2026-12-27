@@ -6,6 +6,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use omk_bridge_core::closed::Closed;
+
 use crate::diff::{DiffLine, diff, stat};
 use crate::paths::{FILE_MAX_BYTES, Spot, locate_file};
 use crate::spec::{DELETE, EDIT, text};
@@ -220,8 +222,8 @@ fn set_mode(_: &Path, _: u32) -> Result<(), String> {
 }
 
 /// 곁의 임시 파일 `temp` 를 `path` 로 옮긴다. 둘은 같은 폴더라, 그 사이 폴더가 링크로 바뀌면 임시 파일을 찾지 못해 멈춘다.
-fn put(root: &str, temp: &str, path: &str) -> Result<(), String> {
-    let spot = locate_file(root, path)?;
+fn put(root: &str, temp: &str, path: &str, closed: &Closed) -> Result<(), String> {
+    let spot = locate_file(root, path, closed)?;
     let to = Path::new(root).join(&spot.rel);
     if on_disk_entry(&to).is_some() {
         return Err(CHANGED_MEANWHILE.to_owned());
@@ -253,7 +255,8 @@ impl Tools {
 
     async fn file(&self, path: &str) -> Result<Spot, String> {
         let path = path.to_owned();
-        self.on_disk(move |root| locate_file(root, &path)).await
+        self.on_disk(move |root, closed| locate_file(root, &path, closed))
+            .await
     }
 
     /// 있는 파일의 내용. 글이 아니면 거절한다 — 깨진 바이트가 바뀐 채 다시 쓰인다.
@@ -285,7 +288,7 @@ impl Tools {
 
     async fn entry(&self, rel: &str) -> Option<OnDisk> {
         let rel = rel.to_owned();
-        self.on_disk(move |root| Ok(on_disk_entry(&Path::new(root).join(rel))))
+        self.on_disk(move |root, _| Ok(on_disk_entry(&Path::new(root).join(rel))))
             .await
             .ok()?
     }
@@ -333,7 +336,8 @@ impl Tools {
             self.write(&temp, "").await?;
             self.fill(&temp, new, mode).await?;
             let (from, to) = (temp.clone(), spot.rel.clone());
-            self.on_disk(move |root| put(root, &from, &to)).await
+            self.on_disk(move |root, closed| put(root, &from, &to, closed))
+                .await
         }
         .await;
         if done.is_err() {
@@ -362,7 +366,7 @@ impl Tools {
 
     async fn set_mode(&self, rel: &str, mode: u32) -> Result<(), String> {
         let rel = rel.to_owned();
-        self.on_disk(move |root| set_mode(&Path::new(root).join(rel), mode))
+        self.on_disk(move |root, _| set_mode(&Path::new(root).join(rel), mode))
             .await
     }
 

@@ -2,9 +2,12 @@
 // Windows 에서는 일부 사례 묶음을 돌리지 않아 그쪽만 쓰는 도우미가 남는다.
 #![cfg_attr(windows, allow(unused_imports, dead_code))]
 
+use omk_bridge_core::closed::Closed;
 use omk_bridge_core::git_trust::parse_git_config_reads;
 use omk_bridge_core::sandbox::mise_env_dirs;
-use omk_bridge_core::sandbox_profile::{ReadScope, link_followable, reachable, read_guard};
+use omk_bridge_core::sandbox_profile::{
+    ReadScope, SecretLinks, link_followable, reachable, read_guard,
+};
 use serde_json::Value;
 
 use super::{each_case, load};
@@ -17,7 +20,9 @@ pub fn constants(values: &serde_json::Map<String, Value>) -> Vec<&'static str> {
         ("HOME_PRIVACY_SUBPATHS", c::HOME_PRIVACY_SUBPATHS),
         ("TOOL_ANCESTOR_READ_NAMES", c::TOOL_ANCESTOR_READ_NAMES),
     ];
-    let numbers: [(&'static str, usize); 5] = [
+    let numbers: [(&'static str, usize); 7] = [
+        ("SECRET_LINK_SCAN_DEPTH", c::SECRET_LINK_SCAN_DEPTH),
+        ("SECRET_LINK_SCAN_MAX", c::SECRET_LINK_SCAN_MAX),
         ("TOOL_ANCESTOR_MAX", c::TOOL_ANCESTOR_MAX),
         ("LINK_HOP_MAX", c::LINK_HOP_MAX),
         ("TOOL_READ_EXTRA_MAX", c::TOOL_READ_EXTRA_MAX),
@@ -122,8 +127,38 @@ fn reach() {
             home: s["home"].as_str().unwrap().to_owned(),
             allow: strs(&s["allow"]),
             literals: strs(&s["literals"]),
+            closed: s.get("closed").map(strs).unwrap_or_default(),
         };
         let got = reachable(&scope, i["path"].as_str().unwrap());
         assert_eq!(Value::Bool(got), *e, "{ctx}");
+    });
+}
+
+// Windows 의 경로 규칙은 Windows 에서만 돌아 사례를 따로 둔다.
+#[test]
+fn closed() {
+    let doc = load("home-read");
+    let key = if cfg!(windows) {
+        "closedWin32"
+    } else {
+        "closed"
+    };
+    each_case(&doc, "home-read", key, |ctx, i, e| {
+        let text = |k: &str| i[k].as_str().unwrap();
+        let list = |k: &str| i["links"].get(k).map(strs).unwrap_or_default();
+        let links = SecretLinks {
+            own: i["links"]["own"].as_str().map(str::to_owned),
+            secrets: list("secrets"),
+            tool_secrets: list("toolSecrets"),
+        };
+        let closed = Closed::new(text("home"), text("root"), &links);
+        let got = if closed.has(text("path")) {
+            "closed"
+        } else if closed.is_under(text("path")) {
+            "holds"
+        } else {
+            "open"
+        };
+        assert_eq!(got, e, "{ctx}");
     });
 }

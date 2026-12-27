@@ -14,12 +14,13 @@ use std::fs::DirBuilder;
 use crate::constants::SANDBOX_BIN;
 use crate::git_trust::{GitPaths, detect_git_top, protected_git_dirs};
 #[cfg(unix)]
-use crate::linux_sandbox::{self, LinuxSandboxSpec};
+use crate::linux_sandbox::{self, LinuxSandboxSpec, Record, Seen};
 // 샌드박스가 있는 OS(macOS·Linux)에서만 쓰므로 빌드 OS 와 상관없이 POSIX 경로다.
 use crate::node_path::posix as node_path;
 use crate::platform::Platform;
 use crate::realpath;
-use crate::sandbox_profile::{build_server_profile, within};
+use crate::sandbox::secret_links;
+use crate::sandbox_profile::{SecretLinks, ToolRead, build_server_profile, within};
 use crate::timed_fs::FsGate;
 
 /// 전용 폴더들을 두는 자리(`~/.openmake` 아래).
@@ -33,13 +34,17 @@ pub struct ServerSandbox {
     root: String,
     git: Option<GitPaths>,
     protect: Vec<GitPaths>,
-    top: Option<String>,
+    /// 다시 여는 작업 트리 최상위와, 닫는 자리의 링크가 가리키는 곳. macOS 만 쓴다.
+    read: Box<ToolRead>,
     home: String,
     /// `~/.openmake`.
     base: String,
     /// Linux 에서 이 PC 에서 도는 bwrap — 없으면 macOS 의 `sandbox-exec` 다.
     #[cfg(unix)]
     bwrap: Option<String>,
+    /// 연결할 때 본 git 자리.
+    #[cfg(unix)]
+    seen: Box<Seen>,
 }
 
 /// 서버 하나를 띄우는 방법 — `bin` 에 `args`, 서버 실행 파일의 절대 경로와 그 인자를 차례로 주고, `env` 를 바탕 환경에 더한다.
@@ -116,7 +121,16 @@ impl ServerSandbox {
         if let Ok(Some(found)) = found {
             // 전용 폴더 자리에는 어차피 붙이는 연결 폴더를 둔다.
             let spec = found.linux_spec(found.root.clone());
-            return linux_sandbox::find_for_servers(&spec).await.is_some();
+            let Some(bin) = linux_sandbox::installed() else {
+                return false;
+            };
+            // 까닭이 있어 거절하는 PC 는 가두는 PC 다.
+            let Ok(mut record) = Record::load(&spec.home) else {
+                return true;
+            };
+            let seen = Seen::see(&spec, &mut record);
+            let works = linux_sandbox::confines_servers(&bin, &spec, &seen, &mut record).await;
+            return works != Ok(false);
         }
         #[cfg(not(unix))]
         drop(found);
@@ -146,15 +160,26 @@ impl ServerSandbox {
             let real = |p: &str| {
                 realpath::native(p).map_err(|e| format!("{p} 를 풀지 못했습니다({})", e.kind()))
             };
+            let home = real(&home)?;
             Ok(ServerSandbox {
                 protect: protected_git_dirs(git.as_ref(), &root),
                 git,
-                top,
-                home: real(&home)?,
+                read: Box::new(ToolRead {
+                    top,
+                    links: if linux {
+                        SecretLinks::default()
+                    } else {
+                        secret_links(&home)
+                    },
+                    ..ToolRead::default()
+                }),
+                home,
                 base: real(&base)?,
                 root,
                 #[cfg(unix)]
                 bwrap: None,
+                #[cfg(unix)]
+                seen: Box::default(),
             })
         };
         gate.run("샌드박스 준비", build).await.map(Some)
@@ -173,10 +198,18 @@ impl ServerSandbox {
         } else {
             self.root.clone()
         };
-        self.bwrap = linux_sandbox::find_for_servers(&self.linux_spec(data)).await;
-        if self.bwrap.is_none() {
+        let spec = self.linux_spec(data);
+        let Some(bin) = linux_sandbox::installed() else {
+            return Ok(None);
+        };
+        let mut record = Record::load(&spec.home)?;
+        *self.seen = Seen::see(&spec, &mut record);
+        let works = linux_sandbox::confines_servers(&bin, &spec, &self.seen, &mut record).await;
+        record.save();
+        if !works? {
             return Ok(None);
         }
+        self.bwrap = Some(bin);
         made.map(|()| Some(self))
     }
 
@@ -270,7 +303,7 @@ impl ServerSandbox {
             let spec = self.linux_spec(data.to_owned());
             return (
                 bwrap.clone(),
-                linux_sandbox::server_args(&spec, &allowed, cwd, received),
+                linux_sandbox::server_args(&spec, &self.seen, &allowed, cwd, received),
             );
         }
         let _ = cwd;
@@ -281,7 +314,7 @@ impl ServerSandbox {
             self.git.as_ref(),
             &self.protect,
             &self.home,
-            self.top.as_deref(),
+            &self.read,
             &open,
             received,
         );
@@ -318,11 +351,16 @@ mod tests {
                 root: self.at("work"),
                 git: None,
                 protect: Vec::new(),
-                top: None,
+                read: Box::new(ToolRead {
+                    links: secret_links(&self.at("home")),
+                    ..ToolRead::default()
+                }),
                 home: self.at("home"),
                 base: self.at("home/.openmake"),
                 #[cfg(unix)]
                 bwrap: None,
+                #[cfg(unix)]
+                seen: Box::default(),
             }
         }
     }

@@ -72,6 +72,7 @@ fn diagnostics_direct() {
                 home: r["home"].as_str().unwrap().to_owned(),
                 allow: l("allow"),
                 literals: l("literals"),
+                ..ReadScope::default()
             }
         });
         let got = rt.block_on(diagnostics::collect_with(
