@@ -364,7 +364,7 @@ openmake-code agent rsi
 
 | 무엇 | 자리 | 꼴 |
 |---|---|---|
-| 스킬 | `~/.agents/skills/<id>/SKILL.md`, `~/.claude/skills/<id>/SKILL.md` | 머리에 `description`. 모델이 필요할 때 본문과 그 폴더의 파일을 읽는다 |
+| 스킬 | `~/.agents/skills/<id>/SKILL.md`, `~/.claude/skills/<id>/SKILL.md` | 머리에 `description`. 모델이 필요할 때 본문과 그 폴더의 파일을 읽는다. `disable-model-invocation: true` 면 모델에 알리지 않는다(적은 꼴을 읽지 못해도 그렇다) |
 | 명령 | `~/.openmake/commands/<이름>.md` | 본문이 질문의 틀이다. `$ARGUMENTS`·`$1`…`$9` 를 채운다. 머리에 `description`, `agent`(`plan` 또는 `build`) |
 | 하위 에이전트 | `~/.openmake/agents/<이름>.md` | 본문이 지시문이다. 머리에 `description`(필수), `tools`(`read_only` 또는 `all`, 없으면 `read_only`), `model`, `steps` |
 

@@ -8,20 +8,39 @@ pub const FRONTMATTER_MAX: usize = 64 * 1024;
 pub struct Frontmatter {
     pub fields: BTreeMap<String, String>,
     pub body: String,
-    /// `---` 사이의 원문 — [`Frontmatter::unread`] 가 본다.
-    head: String,
+    /// `---` 사이의 줄마다 적으려 한 키([`meant_key`]) — [`Frontmatter::unread`] 가 본다.
+    meant: Vec<String>,
 }
 
 impl Frontmatter {
-    /// `key` 를 적으려 한 줄이 있는데 읽지 못했는가 — 대문자(`Agent: plan`), 앞의 빈칸, 전각 쌍점. 없는 것으로 보면 뜻이 달라지는 키에 쓴다.
+    /// `key` 를 적으려 한 줄이 있는데 읽지 못했는가 — 대문자(`Agent: plan`), 앞의 빈칸, 전각 쌍점, 따옴표(`"agent": plan`), 모르는 꼴의 값.
+    /// 없는 것으로 보면 뜻이 달라지는 키에 쓴다.
     pub fn unread(&self, key: &str) -> bool {
-        let meant = |l: &str| {
-            let l = l.trim().to_lowercase();
-            let rest = l.strip_prefix(key).map(str::trim_start);
-            rest.is_some_and(|r| r.starts_with([':', '：']))
-        };
-        !self.fields.contains_key(key) && self.head.lines().any(meant)
+        !self.fields.contains_key(key) && self.meant.iter().any(|k| k == key)
     }
+}
+
+/// 줄에 적으려 한 키 — 소문자로, 글자·숫자와 `-` 만 남긴다(`_` 는 `-` 로 본다). 주석이면 없다.
+fn meant_key(line: &str) -> Option<String> {
+    let line = line.trim();
+    let (key, _) = line.split_once([':', '：'])?;
+    let key = key.replace('_', "-").to_lowercase();
+    let kept = key.chars().filter(|c| c.is_alphanumeric() || *c == '-');
+    (!line.starts_with('#')).then(|| kept.collect())
+}
+
+/// 빈 줄 뒤의 `---` 는 가로줄일 수 있다 — 그 뒤의 첫 글이 `키: 값` 꼴일 때만 머리말이다.
+fn starts_with_a_key(rest: &str) -> bool {
+    let line = rest
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'));
+    let parts = line.and_then(|l| l.split_once([':', '：']));
+    parts.is_some_and(|(key, value)| {
+        let named =
+            meant_key(line.unwrap_or_default()).is_some_and(|k| !k.is_empty() && k.is_ascii());
+        named && !key.trim().contains(char::is_whitespace) && !value.starts_with("//")
+    })
 }
 
 /// 첫 줄이(빈 줄은 건너뛴다) `---`면 다음 `---`까지를 `키: 값`으로 읽는다. 없으면 fields가 비고 body가 전문이다.
@@ -34,13 +53,14 @@ pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), Strin
     }
     let Some(rest) = first_line(start)
         .filter(|(line, _)| *line == "---")
+        .filter(|(_, rest)| start.len() == text.len() || starts_with_a_key(rest))
         .map(|(_, r)| r)
     else {
         return Ok((
             Frontmatter {
                 fields: BTreeMap::new(),
                 body: text.to_owned(),
-                head: String::new(),
+                meant: Vec::new(),
             },
             Vec::new(),
         ));
@@ -67,10 +87,12 @@ pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), Strin
     let lines: Vec<&str> = head.lines().collect();
     let mut fields = BTreeMap::new();
     let mut skipped: Vec<String> = Vec::new();
+    let mut meant = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         i += 1;
+        meant.extend(meant_key(line));
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
@@ -111,6 +133,7 @@ pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), Strin
         };
         // 들여 쓴 줄이 남아 있으면 이 키의 값이 이어지는 것이다 — 한 줄만 읽으면 뜻이 달라진다.
         let (rest, next) = block_lines(&lines, i);
+        meant.extend(lines[i..next].iter().filter_map(|l| meant_key(l)));
         i = next;
         let read = read.filter(|_| rest.is_empty());
         // 같은 키가 두 번이면 뒤의 것 — 뒤의 것을 읽지 못했으면 앞의 값도 쓰지 않는다.
@@ -131,7 +154,7 @@ pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), Strin
         Frontmatter {
             fields,
             body: body.to_owned(),
-            head: head.to_owned(),
+            meant,
         },
         skipped,
     ))
@@ -332,6 +355,20 @@ mod tests {
         }
         let (f, _) = split("\n \r\n---\na: b\n---\n본문");
         assert_eq!((f.fields["a"].as_str(), f.body.as_str()), ("b", "본문"));
+        // 빈 줄 뒤의 가로줄은 본문이다.
+        for text in [
+            "\n---\n글을 봐 줘\n---\n더\n",
+            "\n---\n글을 봐 줘\n",
+            "\n---\n---\n글\n",
+            "\n---\nhttps://example.com 을 봐 줘\n---\n",
+            "\n---\n주의: 고치지 마\n---\n",
+            "\n---\nsee this: x\n---\n",
+        ] {
+            let (f, _) = split(text);
+            assert_eq!((f.fields.len(), f.body.as_str()), (0, text));
+        }
+        let (f, _) = split("\n---\n# 적은 것\n\n\"agent\": plan\n---\n본문");
+        assert!(f.unread("agent") && f.body == "본문");
         let (f, _) = split("\u{feff}---\r\na: b\r\n---\r\n본문\r\n");
         assert_eq!(f.fields["a"], "b");
         assert_eq!(f.body, "본문\r\n");
@@ -345,6 +382,10 @@ mod tests {
             "\tagent: plan",
             "agent：plan",
             "AGENT : plan",
+            "\"agent\": plan",
+            "'agent': plan",
+            "\u{200b}agent: plan",
+            "agent: [plan]",
         ] {
             for head in ["", "description: d\n"] {
                 let (f, _) = split(&format!("---\n{head}{line}\n---\n본문\n"));
@@ -357,6 +398,9 @@ mod tests {
             "description: agent: x",
             "# agent: x",
             "a: b",
+            // 여러 줄로 적은 값의 글이다.
+            "description: |\n  Agent: x",
+            "description: >-\n  글\n  agent: x",
         ] {
             let (f, _) = split(&format!("---\n{head}\n---\nagent: 본문\n"));
             assert!(!f.unread("agent"), "{head}");
