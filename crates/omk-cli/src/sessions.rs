@@ -478,11 +478,13 @@ mod tests {
         let empty = "00000000-0000-4000-8000-000000000000";
         fs::write(s.file(empty), "").unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(9);
-        let f = fs::File::options()
+        // 연 것을 쥐고 있으면 Windows 는 아래의 지우기를 막는다.
+        fs::File::options()
             .append(true)
             .open(s.file(empty))
+            .unwrap()
+            .set_modified(later)
             .unwrap();
-        f.set_modified(later).unwrap();
         assert_eq!(s.last().unwrap(), Some(id));
         // 목록에는 보여 지울 수 있다.
         assert_eq!(s.list().unwrap().len(), 2);
