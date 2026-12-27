@@ -391,7 +391,8 @@ impl Tools {
         self
     }
 
-    fn clean(&self, text: &str) -> String {
+    /// 이 대화가 아는 비밀을 모두 가린다.
+    pub fn clean(&self, text: &str) -> String {
         self.hide(self.secrets.hide(text))
     }
 

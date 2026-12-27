@@ -38,6 +38,13 @@ pub(crate) struct Summary {
     pub(crate) without: BTreeSet<usize>,
 }
 
+/// 누가 한 말인가.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Speaker {
+    User,
+    Model,
+}
+
 /// 하위 에이전트의 대화가 어디에 딸린 것인가.
 struct Parent {
     /// 맡긴 턴의 기록 번호.
@@ -177,9 +184,24 @@ impl Conversation {
     }
 
     pub fn first_question(&self) -> Option<&str> {
-        self.log.iter().find_map(|m| match m {
-            Some(Message::User(t)) => Some(t.as_str()),
-            _ => None,
+        self.said()
+            .find(|(who, _)| *who == Speaker::User)
+            .map(|(_, t)| t)
+    }
+
+    /// 사용자가 친 글과 모델의 답 — 시간 순서. 받은 명령의 글은 사용자가 친 줄로 바꾸고, 도구의 결과와 요약은 없다.
+    pub fn said(&self) -> impl Iterator<Item = (Speaker, &str)> {
+        self.log.iter().enumerate().filter_map(|(n, m)| {
+            let (who, text) = match m.as_ref()? {
+                Message::User(t) => (Speaker::User, t),
+                Message::Assistant { text, .. } => (Speaker::Model, text),
+                Message::System(_) | Message::Tool { .. } => return None,
+            };
+            let text = match self.received.get(&n) {
+                Some(from) => from.typed.as_ref()?,
+                None => text,
+            };
+            (!text.trim().is_empty()).then_some((who, text.as_str()))
         })
     }
 
@@ -575,9 +597,10 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{Conversation, OMITTED, UNANSWERED, text_tokens};
+    use super::{Conversation, OMITTED, Speaker, UNANSWERED, text_tokens};
     use super::{Place, Received, Withdrawn, record};
     use crate::chat::{Message, ToolCall};
+    use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
 
     use crate::received::WITHDRAWN;
@@ -769,6 +792,23 @@ mod tests {
         c.push(turn("답", &[]));
         c.push_question("내 질문", str::to_owned);
         (c, lines)
+    }
+
+    #[test]
+    fn said_is_only_what_the_user_typed_and_the_model_answered() {
+        let (c, lines) = with_received();
+        let want = [
+            (Speaker::User, "[되돌림]\n/look 가림"),
+            (Speaker::Model, "답"),
+            (Speaker::User, "내 질문"),
+        ];
+        assert_eq!(c.said().collect::<Vec<_>>(), want);
+        let mut again = reopened(&lines);
+        assert_eq!(again.said().collect::<Vec<_>>(), want);
+        assert_eq!(again.first_question(), Some("[되돌림]\n/look 가림"));
+        assert!(again.restore_summary(3, "요약 글".into(), BTreeSet::new()));
+        again.withdraw(|_| false);
+        assert_eq!(again.said().collect::<Vec<_>>(), want);
     }
 
     fn reopened(lines: &Mutex<Vec<String>>) -> Conversation {

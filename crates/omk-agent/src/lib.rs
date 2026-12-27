@@ -47,7 +47,7 @@ pub use agents::{Access, Asker, Subagent};
 pub use change::{Change, ChangeAnswer, ChangeConfirm, ChangeKind, ChangePolicy};
 pub use chat::{ChatClient, Completion, Message, Model, ToolCall, external_provider, find_model};
 pub use compact::Compacted;
-pub use conversation::{Conversation, Journal};
+pub use conversation::{Conversation, Journal, Speaker};
 pub use diff::{DiffLine, diff as line_diff};
 pub use evidence::{Asked, Began, Clock, Evidence, EvidenceSink};
 pub use extras::ExtraTools;

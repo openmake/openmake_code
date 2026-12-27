@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use omk_agent::{Access, Began, Event, Received, compact};
 use omk_bridge_host::visible;
 
-use crate::agent::{Desk, Session, mcp_line, show_sessions};
+use crate::agent::{Desk, Session, find_sessions, mcp_line, show_sessions};
 use crate::context::Stop;
 use crate::run::{SIGINT_EXIT, Signals};
 use crate::screen::{Progress, Screen, todo_lines};
@@ -29,7 +29,7 @@ const HELP: &str = "명령:
   /mcp          MCP 서버의 상태와 도구 수
   /clear        새 세션을 시작한다(\"모두 허용\"도 풀린다). 지금까지의 대화는 저장돼 있다
   /compact      대화의 앞부분을 요약해 컨텍스트를 비운다
-  /sessions     이 폴더에 저장된 세션
+  /sessions [말]  이 폴더에 저장된 세션. 말을 적으면 질문과 답에서 찾는다
   /provider     지금 연결과 저장된 제공자
   /undo         마지막 질문에서 바뀐 파일을 되돌린다(셸 명령이 바꾼 것은 못 한다)
   /redo         되돌린 것을 다시 한다
@@ -51,7 +51,10 @@ pub(crate) const COMMANDS: [(&str, &str); 17] = [
     ("/mcp", "MCP 서버의 상태"),
     ("/clear", "새 세션을 시작한다"),
     ("/compact", "앞부분을 요약해 컨텍스트를 비운다"),
-    ("/sessions", "이 폴더에 저장된 세션"),
+    (
+        "/sessions",
+        "이 폴더에 저장된 세션. /sessions <말> 은 찾는다",
+    ),
     ("/provider", "지금 연결과 저장된 제공자"),
     ("/undo", "마지막 질문에서 바뀐 파일을 되돌린다"),
     ("/redo", "되돌린 것을 다시 한다"),
@@ -76,6 +79,7 @@ pub(crate) enum Input<'a> {
     Clear,
     Compact,
     Sessions,
+    FindSessions(&'a str),
     Provider,
     Skills,
     Undo,
@@ -112,6 +116,7 @@ pub(crate) fn parse(line: &str) -> Input<'_> {
         (Some("clear"), "") => Input::Clear,
         (Some("compact"), "") => Input::Compact,
         (Some("sessions"), "") => Input::Sessions,
+        (Some("sessions"), words) => Input::FindSessions(words),
         (Some("provider"), _) => Input::Provider,
         (Some("skills"), "") => Input::Skills,
         (Some("undo"), "") => Input::Undo,
@@ -358,7 +363,17 @@ pub(crate) async fn handle(
                 out::err("줄일 것이 없습니다 — 최근 턴은 그대로 둡니다.");
             }
         }
-        Input::Sessions => show_sessions(&desk.store, s.id.as_deref())?,
+        Input::Sessions => {
+            show_sessions(&desk.store, s.id.as_deref(), &|t| s.tools.clean(t))?;
+        }
+        Input::FindSessions(words) => {
+            let hide = |t: &str| s.tools.clean(t);
+            if let Some(id) = find_sessions(&desk.store, words, s.id.as_deref(), &hide)? {
+                out::say(&format!(
+                    "이어 열려면 이 폴더에서: openmake-code agent --resume {id}"
+                ));
+            }
+        }
         Input::Provider => out::say(&desk.provider_lines()),
         Input::Ask(q) => desk.ask(s, q, Began::at(unix_now()), screen).await?,
     }
@@ -472,6 +487,7 @@ mod tests {
             ("/clear", Input::Clear),
             ("/compact", Input::Compact),
             ("/sessions", Input::Sessions),
+            ("/sessions  로그인 오류", Input::FindSessions("로그인 오류")),
             ("/provider", Input::Provider),
             ("/provider local", Input::Provider),
             ("/undo", Input::Undo),

@@ -460,6 +460,94 @@ fn sessions_are_listed_continued_and_deleted() {
     assert_eq!(r.out, "이 폴더의 세션 1개를 지웠습니다.\n");
 }
 
+/// 찾기 — 로그인하지 않아도 되고 아무 데도 보내지 않는다. 나중에 안 키도 가린다.
+#[cfg(unix)]
+#[test]
+fn sessions_are_found_by_words() {
+    let pc = Pc::logged_in("http://127.0.0.1:9");
+    let config = pc.home.join(".openmake/agent.json");
+    std::fs::write(
+        &config,
+        r#"{"mcp":{"servers":{"x":{"type":"local","command":["true"],"environment":{"API_TOKEN":"mcp-secret-SYNTH"},"enabled":false}}}}"#,
+    )
+    .unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    std::fs::set_permissions(&config, mode).unwrap();
+    let file = store_session(&pc, SESSION);
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    let more = [
+        json!({"type": "tool", "n": 2, "call_id": "a", "content": "도구결과"}),
+        json!({"type": "assistant", "n": 3, "text": format!("열쇠 {KEY} mcp-secret-SYNTH"), "tool_calls": []}),
+    ];
+    text.extend(more.iter().map(|l| format!("{l}\n")));
+    std::fs::write(&file, text).unwrap();
+
+    let row = format!("{SESSION}  12/24 10:02  1턴  앞 질문\\x1b[2K 둘째 줄\n");
+    let find = |words: &str| pc.run(&["agent", "sessions", "--find", words]);
+    let want = format!("{row}      답: 열쇠 [REDACTED] [REDACTED]\n");
+    assert_eq!(find("열쇠"), support::ok(want));
+    let want = format!("{row}      질문: 앞 질문\\x1b[2K 둘째 줄\n");
+    assert_eq!(find("둘째 앞질문"), support::ok(want));
+    for words in ["도구결과", KEY, "mcp-secret-SYNTH"] {
+        let r = find(words);
+        assert!(r.out.starts_with("찾은 대화가 없습니다"), "{}", r.out);
+        assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
+    }
+    let r = find("  ");
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("찾을 말이 없습니다"), "{}", r.err);
+
+    // 고르는 것은 터미널에서만 — 파이프로는 지금까지처럼 사용법이다.
+    for args in [
+        &["agent", "--resume"][..],
+        &["agent", "--resume", "--plan", "가"],
+    ] {
+        let r = pc.run(args);
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""));
+        assert!(
+            r.err.starts_with("사용법: openmake-code agent"),
+            "{}",
+            r.err
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_is_picked_in_a_terminal_and_found_inside_a_talk() {
+    let (url, server) = serve(vec![models(), says("뒤 답")]);
+    let pc = Pc::logged_in(&url);
+    let file = store_session(&pc, SESSION);
+    // 빈 줄이면 서버에 붙지 않고 끝난다.
+    let mut t = pc.terminal(&["agent", "--no-tui", "--resume"]);
+    t.until("번호를 넣으면");
+    t.answer("> ", "");
+    assert_eq!(t.end().code, Some(0));
+
+    let mut t = pc.terminal(&["agent", "--no-tui", "--resume"]);
+    t.until("앞 질문");
+    t.answer("> ", "앞답");
+    t.until("답: 앞 답");
+    t.answer("> ", "1");
+    t.until("을 이어 합니다(질문 1개)");
+    t.answer("> ", "뒤 질문");
+    t.until("뒤 답");
+    t.answer("> ", "/sessions 뒤 질문");
+    t.until("(지금)");
+    t.until("질문: 뒤 질문");
+    t.answer("> ", "/sessions 없는말");
+    t.until("찾은 대화가 없습니다");
+    let other = "99999999-2222-4333-8444-555555555555";
+    store_session(&pc, other);
+    t.answer("> ", "/sessions 앞답");
+    t.until(&format!("openmake-code agent --resume {other}"));
+    t.answer("> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+    let sent = server.join().unwrap().pop().unwrap();
+    assert!(sent.contains("앞 답") && sent.contains("뒤 질문"));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("뒤 질문"));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_session_of_another_folder_or_a_newer_format_is_refused() {

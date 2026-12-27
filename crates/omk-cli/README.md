@@ -43,7 +43,7 @@ npm rm -g @openmake/cli
 서버 주소가 `http://` 이고 이 PC(`localhost`·`127.0.0.1`·`[::1]`)가 아니면 로그인·조회·연결을 모두 거절한다(API key 가 그대로 드러난다). 믿을 수 있는
 망이면 명령마다 `--insecure-http` 를 붙이거나 `OMK_INSECURE_HTTP=1` 을 켠다.
 
-### 실험: `agent ["할 일"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--provider <이름>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]`
+### 실험: `agent ["할 일"] [--continue | --resume [세션 id]] [--dir .] [--model <id>] [--provider <이름>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]`
 
 에이전트 루프가 서버가 아니라 이 PC 에서 돈다(`crates/omk-agent`). 서버는 모델 호출(`/api/v1/chat/completions`)만 맡고 작업 기록을 만들지 않는다.
 폴더 안의 파일을 읽고 고치고 셸 명령을 돌린다. 자격증명 이름의 파일과 `.openmake`·`.git` 은 지목해도 읽거나 고치지 않는다.
@@ -121,7 +121,7 @@ openmake-code agent setup
 | `/mcp` | MCP 서버의 상태와 도구 수 |
 | `/clear` | 새 세션. "모두 허용"도 풀리고 지침 파일을 다시 읽는다. MCP 서버는 그대로 쓴다 |
 | `/compact` | 앞부분을 요약해 컨텍스트를 비운다 |
-| `/sessions` | 이 폴더의 세션 |
+| `/sessions [말]` | 이 폴더의 세션. 말을 적으면 질문과 답에서 찾고, 이어 여는 명령을 보인다(아래 "세션 저장") |
 | `/provider` | 지금 붙은 곳과 저장된 제공자 |
 | `/diff [all]` | 마지막 질문에서(`all`: 이 세션에서) 바뀐 파일의 차이 |
 | `/undo`, `/redo` | 마지막 질문에서 바뀐 파일을 되돌린다, 다시 한다 |
@@ -202,8 +202,10 @@ openmake-code agent setup
 
 ```bash
 openmake-code agent --continue
+openmake-code agent --resume
 openmake-code agent --resume <세션 id>
 openmake-code agent sessions
+openmake-code agent sessions --find "로그인 오류"
 openmake-code agent sessions --delete <세션 id>
 openmake-code agent sessions --delete-all
 ```
@@ -211,6 +213,12 @@ openmake-code agent sessions --delete-all
 - `--continue` 는 이 폴더에서 마지막으로 쓴 세션을 잇는다. 할 일을 함께 주면 한 번만 묻는다.
 - `sessions` 는 id, 시작 시각, 턴 수, 첫 질문을 보인다. `--delete-all` 은 이 폴더의 것을 모두 지운다 — 모든 폴더의 것은 `~/.openmake/sessions` 를 지운다.
 - 한 번 묻는 꼴은 `--continue`·`--resume` 을 주었을 때만 저장한다.
+- `--resume` 에 id 를 적지 않으면 최근 대화 20개를 번호로 보인다. 번호를 넣으면 잇고, 다른 말을 넣으면 그 말로 찾아 다시 보이고, 빈 줄이면 그만둔다. 보인 번호와 같은 숫자를 찾으려면 따옴표로 감싼다(`"3"`). 터미널에서만 된다.
+- `sessions --find <말>` 은 이 폴더의 대화에서 찾아 최근에 쓴 것부터 20개를 보인다. 이 PC 안에서만 찾고 아무것도 보내지 않는다.
+  - **내가 친 글과 모델의 답에서만 찾는다.** 읽은 파일, 명령의 출력, 받은 스킬·명령의 글, 요약, 하위 에이전트의 대화는 찾지 않는다. 파일 이름은 질문이나 답에 나왔을 때만 찾아진다.
+  - 띄어 쓴 말은 대화에 모두 있어야 한다. 낱말의 일부만 맞아도 되고(`로그인` 은 `로그인을` 을 찾는다), 대소문자와 빈칸은 달라도 된다(`띄어쓰기` 는 `띄어 쓰기` 를 찾는다). 따옴표로 감싼 글은 차례와 빈칸까지 맞아야 한다. 셸이 따옴표를 벗기므로 `--find '"로그인 오류"'` 처럼 적고, `/sessions` 와 `--resume` 의 물음에는 따옴표만 적는다.
+  - 지금 아는 비밀(로그인·제공자의 키, `agent.json` 의 MCP 비밀)은 가리고 찾으므로, 그 값으로는 찾아지지 않는다.
+  - 읽지 못하는 세션은 건너뛰고 몇 개인지 알린다. 다른 창에서 쓰는 중인 대화도 찾는다.
 - 폴더는 0700, 파일은 0600 이다. 길목에 심볼릭 링크나 남의 것이 있으면 쓰지 않고 알린 뒤 저장 없이 계속한다. Windows 는 권한과 소유자를 보지 않는다.
 - 이어 한 세션은 "모두 허용"을 물려받지 않는다. 다른 폴더의 세션과 다른 창에서 쓰는 중인 세션은 열지 않는다(목록에는 보인다).
 - 깨진 줄이나 모르는 내용은 건너뛰고 알린다. 질문을 잃어 모델의 답이 잇달거나 맨 앞에 오면 그 자리에 잃었다는 표시를 보내고, 부른 기록을 잃은 도구 결과는 보내지 않는다. 더 새로운 판이 쓴 파일은 열지 않는다.

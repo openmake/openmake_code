@@ -31,6 +31,32 @@ pub(crate) fn one_line(s: &str) -> String {
     out
 }
 
+/// 풀어 쓴 한글(NFD)을 완성형으로 모은다. 다른 글자는 그대로다.
+pub(crate) fn compose(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last = None;
+    for c in s.chars() {
+        let whole = last.and_then(|l| join_jamo(l, c));
+        if whole.is_some() {
+            out.pop();
+        }
+        let c = whole.unwrap_or(c);
+        out.push(c);
+        last = Some(c);
+    }
+    out
+}
+
+/// 첫소리에 가운뎃소리를, 받침 없는 글자에 받침을 붙인다.
+fn join_jamo(a: char, b: char) -> Option<char> {
+    let (a, b) = (u32::from(a), u32::from(b));
+    char::from_u32(match (a, b) {
+        (0x1100..=0x1112, 0x1161..=0x1175) => 0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28,
+        (0xAC00..=0xD7A3, 0x11A8..=0x11C2) if (a - 0xAC00) % 28 == 0 => a + b - 0x11A7,
+        _ => return None,
+    })
+}
+
 /// `s.padEnd(n)`.
 pub(crate) fn pad_end(s: &str, n: usize) -> String {
     format!("{s}{}", " ".repeat(n.saturating_sub(len16(s))))
@@ -64,7 +90,7 @@ pub(crate) fn when(iso: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{head16, len16, one_line, pad_end, pad_start, percent, when};
+    use super::{compose, head16, len16, one_line, pad_end, pad_start, percent, when};
 
     #[test]
     fn lengths_are_utf16_units() {
@@ -83,6 +109,16 @@ mod tests {
             one_line(" a\r\n\tb\u{00A0}\u{3000}c \u{0085}"),
             " a b c \u{0085}"
         );
+    }
+
+    #[test]
+    fn decomposed_hangul_is_composed() {
+        let apart = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af} \u{1100}\u{1161}";
+        assert_eq!(compose(apart), "한글 가");
+        // 완성형과 섞인 것, 이미 받침이 있는 것, 짝이 없는 것.
+        assert_eq!(compose("하\u{11ab}"), "한");
+        assert_eq!(compose("한\u{11ab}\u{1161}x"), "한\u{11ab}\u{1161}x");
+        assert_eq!(compose("e\u{301} ㅎㅏㄴ"), "e\u{301} ㅎㅏㄴ");
     }
 
     #[test]
