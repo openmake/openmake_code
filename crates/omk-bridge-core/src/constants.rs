@@ -140,7 +140,8 @@ pub const SETPRIV_PATHS: &[&str] = &[
 ];
 /// 읽기를 막는 비밀 경로 — 연결 폴더 재허용 줄보다 뒤라 이 안을 연결해도 막힌다. `.openmake/…` 는 브리지(CLI·앱)·로컬 에이전트 자신의
 /// 자격이다(API 키가 든 설정, 로그인 쿠키가 든 브라우저 프로필과 그 다운로드 대기·업로드 사본 폴더, MCP 서버 토큰·헤더가 든 `agent.json`,
-/// 대화 기록 `sessions`). `.openmake` 의 나머지는 [`OWN_READ_SUBPATHS`] 가 닫는다(TS 같음).
+/// 대화 기록 `sessions`, 모델 서버 키 `providers.json`, 폴더·꾸러미 허락 기록 `trust.json`, 식별자를 해시하는 열쇠가 든 기록 폴더 `evidence`,
+/// 깨진 설정을 옮겨 두는 폴더 `broken`). `.openmake` 의 나머지는 [`OWN_READ_SUBPATHS`] 가 닫는다(TS 같음).
 pub const SECRET_SUBPATHS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -155,6 +156,10 @@ pub const SECRET_SUBPATHS: &[&str] = &[
     ".openmake/browser-profile-uploads",
     ".openmake/agent.json",
     ".openmake/sessions",
+    ".openmake/providers.json",
+    ".openmake/trust.json",
+    ".openmake/evidence",
+    ".openmake/broken",
 ];
 /// 도구 프로파일에서만 더 막는 자격 파일 — 확인 없이 뜨는 자식(폴더의 tsc 등)은 이 파일이 필요 없다(설계 D-7).
 /// exec 프로파일에는 넣지 않는다 — 승인된 `npm install`·`gh` 가 쓴다. 목록이라 빠지는 이름이 생긴다(닫는 길은 허용 목록, PR-C).

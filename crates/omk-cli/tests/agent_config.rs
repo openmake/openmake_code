@@ -573,6 +573,51 @@ fn evidence_is_kept_without_any_text_when_told() {
     }
 }
 
+/// 명령은 기록·허락·깨진 설정을 읽지도 쓰지도 못하지만, 프로그램 자신은 샌드박스 밖이라 같은 실행의 증거와 세션을 쓴다.
+#[cfg(target_os = "macos")]
+#[test]
+fn commands_cannot_touch_the_records_the_program_writes() {
+    // `exit 3` 은 도구 실패로 기록된다.
+    let command = r#"o="$HOME/.openmake"
+for f in "$o"/evidence/key "$o"/evidence/*.jsonl "$o"/sessions/*/* "$o"/trust.json "$o"/broken/x; do cat "$f" >> got; done
+echo x > "$o/evidence/planted"; echo x > "$o/broken/planted"; touch ran; exit 3"#;
+    let ask = || asks("exec", json!({"command": command}));
+    let (url, server) = serve(vec![ask(), says("답"), ask(), says("답")]);
+    let pc = Pc::logged_in(&url);
+    configure(&pc, &json!({"rsi": {"record_evidence": true}}));
+    let own = pc.home.join(".openmake");
+    std::fs::create_dir(own.join("broken")).unwrap();
+    std::fs::write(own.join("broken/x"), "body").unwrap();
+    std::fs::write(own.join("trust.json"), "{}").unwrap();
+    // 두 번째 명령 때는 첫 명령 뒤에 쓴 열쇠·기록·세션이 있다.
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    for _ in 0..2 {
+        t.answer("\n> ", "가");
+        t.answer("n=거부: ", "y");
+        t.until("답");
+    }
+    t.answer("\n> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(pc.work.join("ran").exists());
+    assert_eq!(std::fs::read_to_string(pc.work.join("got")).unwrap(), "");
+    assert!(!own.join("evidence/planted").exists() && !own.join("broken/planted").exists());
+    assert!(own.join("evidence/key").metadata().unwrap().len() > 0);
+    let all = evidence(&pc);
+    let failed = all.iter().filter(|v| {
+        let kind = v["signal_type"].as_str().unwrap();
+        kind.starts_with("tool_")
+    });
+    assert_eq!(failed.count(), 2, "{all:?}");
+    server.join().unwrap();
+    let kept: String = std::fs::read_dir(own.join("sessions"))
+        .unwrap()
+        .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(kept.matches("; exit 3").count(), 2, "{kept}");
+}
+
 /// Ctrl+C 로 끝나는 프로세스도 중단을 남긴다.
 #[test]
 fn an_interrupt_is_kept_as_evidence() {

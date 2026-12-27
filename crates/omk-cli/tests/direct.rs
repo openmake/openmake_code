@@ -256,6 +256,49 @@ fn unknown_and_broken_providers_are_told() {
     assert!(!r.err.contains("SECRET"), "{}", r.err);
 }
 
+/// 옛 판이 옆에 남긴 깨진 설정은 처음 만났을 때 `broken/` 으로 옮기고 한 번만 알린다. 키는 찍지 않는다.
+#[test]
+fn a_broken_file_left_by_an_older_version_is_moved_once() {
+    let pc = Pc::new();
+    let old = pc.home.join(".openmake/providers.json.broken-1");
+    write_private(&old, r#"{"api_key":"SECRET-left""#);
+    let r = pc.run(&["agent", "sessions"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(
+        r.err.contains("~/.openmake/broken 폴더로 옮겼습니다"),
+        "{}",
+        r.err
+    );
+    assert!(!format!("{}{}", r.out, r.err).contains("SECRET"));
+    assert!(!old.exists());
+    let new = pc.home.join(".openmake/broken/providers.json.broken-1");
+    assert!(
+        std::fs::read_to_string(new)
+            .unwrap()
+            .contains("SECRET-left")
+    );
+    let r = pc.run(&["agent", "sessions"]);
+    assert_eq!((r.code, r.err.as_str()), (Some(0), ""));
+}
+
+/// 옮기지 못하면 까닭을 말하고 그대로 둔다 — 하던 일은 한다.
+#[test]
+fn a_broken_file_that_cannot_be_moved_is_told() {
+    let pc = Pc::new();
+    let old = pc.home.join(".openmake/providers.json.broken-1");
+    write_private(&old, r#"{"api_key":"SECRET-left""#);
+    write_private(&pc.home.join(".openmake/broken"), "x");
+    let r = pc.run(&["agent", "sessions"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(
+        r.err.contains("옮기지 못했습니다") && r.err.contains("폴더가 아닙니다"),
+        "{}",
+        r.err
+    );
+    assert!(!format!("{}{}", r.out, r.err).contains("SECRET"));
+    assert!(old.exists());
+}
+
 #[test]
 fn a_missing_env_key_names_only_the_variable() {
     let pc = Pc::new();

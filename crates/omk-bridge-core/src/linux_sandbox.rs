@@ -58,6 +58,8 @@ const SCRATCH: [&str; 4] = ["/run", "/var/run", "/tmp", "/var/tmp"];
 const SOCKETS: &str = "/proc/net/unix";
 /// 이름을 풀 때 쓰는 소켓이 있는 곳 — 덮지 않는다(macOS 의 mDNSResponder 와 같다).
 const RESOLVER_DIR: &str = "/run/systemd/resolve";
+/// 빈 것으로 덮는 마운트.
+const HIDDEN: &str = "--tmpfs";
 /// git 디렉터리 안에서 나중에 샌드박스 밖의 git 이 읽고 실행하는 것 — macOS 의 git 금지 줄과 같다.
 const GIT_RUNS_LATER: [&str; 4] = ["hooks", "config", "config.worktree", "commondir"];
 
@@ -107,14 +109,13 @@ fn run_dirs() -> Vec<String> {
 }
 
 /// `~/.openmake` 는 비우고 도구 자리만 읽기로, worktree 는 홈을 연결했을 때만 쓰기로 되돌린다(프로파일의 `own_read_lines` 와 같은 정책).
-fn own_dir(home: &str, root: &str) -> Vec<String> {
-    let own = join(&[home, OWN_DIR]);
-    if !exists(&own) {
-        return Vec::new();
+fn own_dir(own: &str, root: &str) -> Vec<String> {
+    let mut out = hide(own);
+    if out.is_empty() {
+        return out;
     }
-    let mut out = hide(&own);
     for d in OWN_READ_SUBPATHS {
-        let p = join(&[&own, d]);
+        let p = join(&[own, d]);
         if exists(&p) {
             let how = if within(&p, root) {
                 "--bind"
@@ -129,7 +130,11 @@ fn own_dir(home: &str, root: &str) -> Vec<String> {
 
 /// git 디렉터리 자신은 그 자리에 고정하고(마운트 지점은 이름을 못 바꾼다), 훅·config 처럼 나중에 샌드박스 밖에서 실행되는 것은 읽기 전용으로
 /// 덮는다. 고정은 얕은 것부터 모두 끝낸 뒤 덮는다 — 서브모듈의 git 디렉터리는 상위 레포의 것 안에 있어, 나중에 고정하면 먼저 덮은 것이 벗겨진다.
-fn git_protect(list: &[GitPaths]) -> Vec<String> {
+///
+/// 저장소 안은 명령이 쓰는 곳이라 이 이름들이 링크로 바뀌어 있을 수 있다. 링크의 자리에 붙이면 가려 둔 파일이 그리로 읽히고, 절대 경로 링크면
+/// bwrap 이 뜨지 못한다. 그래서 가리키는 곳이 `out` 에서 쓰기로 열려 있을 때만 그곳을 읽기 전용으로 덮는다(`/tmp` 는
+/// 붙인 것이 이 PC 의 `/tmp` 가 아니라 뺀다).
+fn git_protect(out: &mut Vec<String>, list: &[GitPaths]) {
     let common = |p: &GitPaths| {
         if p.common_dir.is_empty() {
             p.git_dir.clone()
@@ -146,29 +151,49 @@ fn git_protect(list: &[GitPaths]) -> Vec<String> {
         .collect();
     let mut pins = dirs.clone();
     let worktrees = list.iter().map(|p| join(&[&common(p), "worktrees"]));
-    pins.extend(worktrees.filter(|d| is_dir(d)));
+    pins.extend(worktrees.filter(|d| is_dir(d) && real(d).as_ref() == Some(d)));
     pins.sort_by_key(String::len);
-    let mut out: Vec<String> = pins.iter().flat_map(|d| bind(d)).collect();
+    out.extend(pins.iter().flat_map(|d| bind(d)));
     for d in &dirs {
         for n in GIT_RUNS_LATER {
-            out.extend(read_only(&join(&[d, n])));
+            let p = join(&[d, n]);
+            if let Some(t) = real(&p)
+                && (t == p
+                    || mounted(out)
+                        .iter()
+                        .rfind(|(q, _)| within(&t, q))
+                        .is_some_and(|(q, how)| *how == "--bind" && !SCRATCH.contains(&q.as_str())))
+            {
+                out.extend(owned(&["--ro-bind", &t, &t]));
+            }
         }
     }
-    out
 }
 
-/// 인자가 붙이는 자리를 차례대로 — 비운 것이면 참.
-fn mounted(args: &[String]) -> Vec<(&String, bool)> {
+/// 인자가 붙이는 자리와 그 방법을 차례대로.
+fn mounted(args: &[String]) -> Vec<(&String, &str)> {
     let mut mounts = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--tmpfs" => mounts.extend(it.next().map(|p| (p, true))),
-            "--bind" | "--ro-bind" => mounts.extend(it.nth(1).map(|p| (p, false))),
+            "--tmpfs" => mounts.extend(it.next().map(|p| (p, a.as_str()))),
+            "--bind" | "--ro-bind" => mounts.extend(it.nth(1).map(|p| (p, a.as_str()))),
             _ => {}
         }
     }
     mounts
+}
+
+/// `p`(푼 경로)가 이미 빈 것 아래에 있고, 그 뒤로 `p` 안에 다시 연 것(연결 폴더·git 디렉터리)도 없는가.
+fn is_shut(args: &[String], p: &str) -> bool {
+    let mounts = mounted(args);
+    let over = mounts.iter().rposition(|(q, _)| within(p, q));
+    over.is_some_and(|i| {
+        mounts[i].1 == HIDDEN
+            && !mounts[i + 1..]
+                .iter()
+                .any(|(q, how)| *how != HIDDEN && within(q, p))
+    })
 }
 
 /// `table`([`SOCKETS`])에 적힌 소켓 파일 가운데 `args` 로 가둔 안에서 보이는 것을 덮는다. 붙으면 `Connection refused` 다.
@@ -195,7 +220,7 @@ fn cover_sockets(args: &[String], table: &str, root: &str, data: &str) -> Vec<St
     found
         .filter(|p| {
             let last = mounts.iter().rev().find(|(d, _)| within(p, d));
-            !last.is_some_and(|(_, hidden)| *hidden)
+            !last.is_some_and(|(_, how)| *how == HIDDEN)
                 && !within(p, RESOLVER_DIR)
                 && !within(p, data)
                 && seen.insert(p.clone())
@@ -208,8 +233,8 @@ fn cover_sockets(args: &[String], table: &str, root: &str, data: &str) -> Vec<St
 /// 실패해야 한다. 안에 마운트 지점을 다 만든 뒤라야 하므로 맨 끝에 붙인다. 뒤에서 그 자리를 통째로 다시 연 것은 건너뛴다.
 fn lock_hidden(args: &[String]) -> Vec<String> {
     let mounts = mounted(args);
-    let locked = mounts.iter().enumerate().filter(|(i, (p, hidden))| {
-        *hidden
+    let locked = mounts.iter().enumerate().filter(|(i, (p, how))| {
+        *how == HIDDEN
             && !SCRATCH.contains(&p.as_str())
             && !mounts[i + 1..].iter().any(|(q, _)| within(p, q))
     });
@@ -276,10 +301,12 @@ fn all_args(
     sockets: &str,
 ) -> Vec<String> {
     let (root, home) = (spec.root.as_str(), spec.home.as_str());
+    // `root` 와 캐시는 푼 경로라 이것도 푼다. 링크인 채 그 안의 자리를 붙이면 bwrap 이 뜨지 못한다.
     let own = join(&[home, OWN_DIR]);
+    let own = real(&own).unwrap_or(own);
     // 설치본을 연결했다 — 그 폴더는 열려야 하니 `.openmake` 를 먼저 덮는다.
     let in_own = within(root, &own);
-    let closed = own_dir(home, root);
+    let closed = own_dir(&own, root);
     let mut out = owned(&FIXED);
     out.extend_from_slice(more);
     out.extend(run_dirs());
@@ -297,12 +324,15 @@ fn all_args(
         out.extend(closed);
     }
     out.extend(bind(&spec.cache));
-    out.extend(git_protect(&spec.protect));
-    // `.openmake` 안의 비밀은 위에서 함께 덮인다 — 그 안을 연결했을 때만 다시 덮는다.
-    for s in secrets {
-        let s = join(&[home, s]);
-        if !within(&s, &own) || (in_own && within(&s, root)) {
+    git_protect(&mut out, &spec.protect);
+    for s in secrets.iter().filter_map(|s| real(&join(&[home, s]))) {
+        if !is_shut(&out, &s) {
             out.extend(hide(&s));
+        }
+        // 비밀의 안쪽을 연결했다 — 연결한 자리를 빈 폴더로 둔다. 비밀을 덮기만 하면 작업 폴더가 사라져 bwrap 이 뜨지 못하고, 가두지 못하는
+        // PC 로 보아 명령이 갇히지 않은 채 돈다.
+        if s != root && within(root, &s) {
+            out.extend(hide(root));
         }
     }
     out.extend(cover_sockets(&out, sockets, root, &spec.cache));

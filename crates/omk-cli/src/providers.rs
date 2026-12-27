@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::io::{ErrorKind, Read as _};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use omk_bridge_conn::endpoints::normalize_server_address;
@@ -14,12 +15,14 @@ use serde_json::{Map, Value, json};
 use crate::agent::CONTEXT_MIN;
 use crate::agent_config::Fields;
 use crate::json_help;
-use crate::private_file::{failed, look, private_dir, read_text, replace};
+use crate::private_file::{self, failed, folder_ok, look, private_dir, read_text, replace};
 use crate::upload::{self, Lock};
 
 pub(crate) const FILE: &str = "providers.json";
 /// 읽고 바꿔 쓰는 동안 쥐는 파일. `providers.json` 은 바꿔 넣을 때마다 다른 파일이 되어 그것을 잠글 수 없다.
 const LOCK_FILE: &str = "providers.lock";
+/// 읽지 못하는 설정을 옮겨 두는 폴더. 키가 든 채 이름이 매번 달라, 이름으로 막는 비밀 목록에는 이 폴더를 넣는다.
+const BROKEN: &str = "broken";
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 const MAX: u64 = 1 << 20;
 
@@ -392,18 +395,18 @@ pub(crate) enum Kept {
 }
 
 /// 제공자를 저장하고 기본으로 삼는다. 파일을 **다시 읽어** 그 위에 더하고, 읽어서 바꿔 넣을 때까지 다른 창을 기다리게 한다. 읽지 못하는
-/// 파일은 옆으로 옮기고 새로 만들지만, 권한만 문제면 그대로 두고 까닭을 돌려준다.
+/// 파일은 `broken/` 으로 옮기고 새로 만들지만, 권한만 문제면 그대로 두고 까닭을 돌려준다.
 pub(crate) fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<Kept, String> {
     private_dir(base)?;
     let _one = lock(base)?;
-    let mut moved = None;
+    let mut broken = false;
     let mut all = match load(base) {
         Ok(all) => all.unwrap_or_default(),
         Err(_) => {
             if let Some(why) = only_permissions(base) {
                 return Err(why);
             }
-            moved = Some(set_aside(base, now)?);
+            broken = true;
             Providers::default()
         }
     };
@@ -414,8 +417,36 @@ pub(crate) fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<K
     all.put(p);
     let text = serialize(&all);
     parse(&text)?;
-    replace(base, FILE, &text)?;
-    Ok(Kept::Saved(moved))
+    let write = || replace(base, FILE, &text);
+    if broken {
+        return aside_then(base, now, write).map(|moved| Kept::Saved(Some(moved)));
+    }
+    write()?;
+    Ok(Kept::Saved(None))
+}
+
+/// 읽지 못하는 파일을 옮기고 `write` 로 새로 쓴다 — 옮긴 이름. 쓰지 못하면(디스크가 찼을 때 등) 제자리에 돌려놓는다. 잠금을 쥐고 부른다.
+fn aside_then(
+    base: &Path,
+    now: i64,
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    let moved = set_aside(base, now)?;
+    let Err(why) = write() else {
+        return Ok(moved);
+    };
+    let at = base.join(FILE);
+    if free(&at) && fs::rename(base.join(&moved), &at).is_ok() {
+        return Err(why);
+    }
+    Err(format!(
+        "{why} — 앞의 파일은 ~/.openmake/{moved} 에 있습니다"
+    ))
+}
+
+/// 그 이름이 비어 있나 — 링크여도 있는 것이다.
+fn free(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 /// 저장하는 동안 쥔다. 다른 창이 쥐고 있으면 잠깐 기다린다.
@@ -454,31 +485,68 @@ pub(crate) fn only_permissions(_: &Path) -> Option<String> {
     None
 }
 
-/// 옆으로 옮겨 둔 `providers.json.broken-*` 과, `broken` 이면 지금의 `providers.json` 에도 적힌 키 — 꼴이 깨져 있어 글에서 찾는다.
-pub(crate) fn spilled(base: &Path, broken: bool) -> Vec<String> {
-    let mut paths: Vec<_> = fs::read_dir(base)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let name = e.file_name();
-            name.to_string_lossy()
-                .starts_with(&format!("{FILE}.broken-"))
-        })
-        .map(|e| e.path())
-        .collect();
-    if broken {
-        paths.push(base.join(FILE));
+/// 옛 판(0.14.0 까지)이 옆에 둔 `providers.json.broken-*`.
+fn left_beside(base: &Path) -> Vec<PathBuf> {
+    let mut all = files_in(base);
+    let old = format!("{FILE}.broken-");
+    all.retain(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(&old))
+    });
+    all
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let found = fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut all: Vec<_> = found.map(|e| e.path()).collect();
+    all.sort();
+    all
+}
+
+/// 옛 판이 옆에 둔 것을 `broken/` 으로 옮긴다 — 옮긴 수와, 옮기지 못한 것이 있으면 까닭. 다른 창이 저장하는 중이면 다음에 한다.
+pub(crate) fn gather(base: &Path) -> (usize, Option<String>) {
+    if left_beside(base).is_empty() {
+        return (0, None);
     }
-    let mut out = Vec::new();
-    for p in paths {
-        if let Ok(Some(m)) = look(&p)
-            && m.is_file()
-            && m.len() <= MAX
-            && let Ok(bytes) = fs::read(&p)
-        {
-            out.extend(keys_in(&String::from_utf8_lossy(&bytes)));
+    let _one = match upload::lock(&base.join(LOCK_FILE)) {
+        Ok(Some(l)) => l,
+        Ok(None) => return (0, None),
+        Err(e) => return (0, Some(e)),
+    };
+    let (mut moved, mut why) = (0, None);
+    // 잠그기 전에 다른 창이 옮겼을 수 있어 다시 본다.
+    for p in left_beside(base) {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        match move_to_broken(base, &p, &name) {
+            Ok(_) => moved += 1,
+            Err(e) => why = Some(e),
         }
+    }
+    (moved, why)
+}
+
+/// 옮겨 둔 것과, `broken` 이면 지금의 `providers.json` 에도 적힌 키 — 꼴이 깨져 있어 글에서 찾는다.
+pub(crate) fn spilled(base: &Path, broken: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut read = |paths: Vec<PathBuf>| {
+        for p in paths {
+            // 아주 큰 파일은 앞부분만 본다.
+            let mut bytes = Vec::new();
+            if let Ok(Some(f)) = private_file::open(&p, false, u64::MAX)
+                && f.take(MAX).read_to_end(&mut bytes).is_ok()
+            {
+                out.extend(keys_in(&String::from_utf8_lossy(&bytes)));
+            }
+        }
+    };
+    // 폴더를 나중에 본다 — 그 사이 다른 창이 옮긴 것도 거기서 만난다.
+    read(left_beside(base));
+    if broken {
+        read(vec![base.join(FILE)]);
+    }
+    let dir = base.join(BROKEN);
+    if folder_ok(&dir) == Ok(true) {
+        read(files_in(&dir));
     }
     out.sort();
     out.dedup();
@@ -510,20 +578,51 @@ fn keys_in(text: &str) -> Vec<String> {
     out
 }
 
-/// 읽지 못하는 파일을 `providers.json.broken-<unix 초>` 로 옮긴다 — 옮긴 이름.
-/// 링크·남의 것은 거절하고, 같은 이름이 이미 있으면 덮어쓰지 않는다.
+/// 읽지 못하는 파일을 `broken/providers.json.broken-<unix 초>` 로 옮긴다 — `base` 에서 본 이름. 잠금을 쥐고 부른다.
 fn set_aside(base: &Path, now: i64) -> Result<String, String> {
-    let from = base.join(FILE);
-    if look(&from)?.is_none() {
+    move_to_broken(base, &base.join(FILE), &format!("{FILE}.broken-{now}"))
+}
+
+/// 같은 이름이 있을 때 `-2` 부터 붙여 보는 끝.
+const SAME_NAMES: u32 = 99;
+
+/// `from` 을 나만 보는 `broken/` 안으로 옮긴다. 링크·남의 것은 거절하고, 같은 이름이 있으면 덮어쓰지 않고 번호를 붙인다. 잠금을 쥐고 부른다.
+fn move_to_broken(base: &Path, from: &Path, name: &str) -> Result<String, String> {
+    let Some(seen) = look(from)? else {
         return Err(format!("파일이 없습니다: {}", from.display()));
+    };
+    let dir = base.join(BROKEN);
+    private_dir(&dir)?;
+    let mut names = (1..=SAME_NAMES).map(|n| match n {
+        1 => name.to_owned(),
+        n => format!("{name}-{n}"),
+    });
+    let Some(name) = names.find(|n| free(&dir.join(n))) else {
+        return Err(format!("이미 있습니다: {}", dir.join(name).display()));
+    };
+    if seen.is_file() {
+        only_for_me(from)?;
     }
-    let name = format!("{FILE}.broken-{now}");
-    let to = base.join(&name);
-    if look(&to)?.is_some() {
-        return Err(format!("이미 있습니다: {}", to.display()));
+    fs::rename(from, dir.join(&name)).map_err(|e| failed("파일을 옮기지 못했습니다", from, &e))?;
+    Ok(format!("{BROKEN}/{name}"))
+}
+
+/// 나만 읽고 쓰게 한다 — 연 파일의 권한을 바꾸므로 링크를 따라가지 않는다.
+#[cfg(unix)]
+fn only_for_me(p: &Path) -> Result<(), String> {
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    match private_file::open(p, false, u64::MAX)? {
+        Some(f) => f
+            .set_permissions(private)
+            .map_err(|e| failed("권한을 바꾸지 못했습니다", p, &e)),
+        None => Err(format!("파일이 없습니다: {}", p.display())),
     }
-    fs::rename(&from, &to).map_err(|e| failed("파일을 옮기지 못했습니다", &from, &e))?;
-    Ok(name)
+}
+
+/// Windows 는 파일의 권한을 보지 않는다.
+#[cfg(not(unix))]
+fn only_for_me(_: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]

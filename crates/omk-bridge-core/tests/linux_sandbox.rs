@@ -28,12 +28,16 @@ use support::runtime;
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-const SECRETS: [&str; 8] = [
+const SECRETS: [&str; 12] = [
     ".ssh/id_ed25519",
     ".aws/credentials",
     ".openmake/config.json",
     ".openmake/sessions/s.jsonl",
     ".openmake/agent.json",
+    ".openmake/providers.json",
+    ".openmake/trust.json",
+    ".openmake/evidence/key",
+    ".openmake/broken/providers.json.broken-1",
     ".openmake/online/llm/.env",
     ".openmake/some-new-secret",
     "Documents/private.txt",
@@ -219,7 +223,7 @@ fn secrets_cannot_be_read_and_tools_can() {
     assert_eq!(readable(&free, &home, &SECRETS), SECRETS);
     assert_eq!(readable(&confined, &home, &SECRETS), [""; 0]);
     assert_eq!(readable(&confined, &home, &OPEN), OPEN);
-    assert_eq!(*confined.asked.lock().unwrap(), [true; 11]);
+    assert_eq!(*confined.asked.lock().unwrap(), [true; 15]);
 }
 
 /// 홈을 연결하면 문서 폴더는 연결한 것이다 — 비밀 자리는 그래도 닫는다.
@@ -233,6 +237,235 @@ fn connecting_the_home_does_not_open_the_secrets() {
         readable(&confined, &home, &SECRETS),
         ["Documents/private.txt"]
     );
+}
+
+/// `~/.openmake` 를 직접 연결해도 목록의 비밀은 닫혀 있다. 이름을 모르는 것은 연결한 폴더라 열린다.
+#[test]
+fn connecting_the_own_folder_does_not_open_the_listed_secrets() {
+    let home = Home::new();
+    let Some((confined, free)) = pair(&home, &home.at(".openmake")) else {
+        return;
+    };
+    assert_eq!(readable(&free, &home, &SECRETS), SECRETS);
+    assert_eq!(
+        readable(&confined, &home, &SECRETS),
+        [".openmake/online/llm/.env", ".openmake/some-new-secret"]
+    );
+}
+
+/// 비밀 폴더 자신이나 그 안쪽을 직접 연결해도 가두고 닫는다 — 명령은 빈 읽기 전용 폴더에서 돈다. 비밀이 아닌 안쪽은 연결한 대로 쓴다.
+#[test]
+fn connecting_inside_a_secret_folder_does_not_open_it() {
+    let home = Home::new();
+    let put = |f: String| {
+        std::fs::create_dir_all(std::path::Path::new(&f).parent().unwrap()).unwrap();
+        std::fs::write(f, "body").unwrap();
+    };
+    // `beside` 는 옆 폴더도 읽히는가.
+    for (folder, open, beside) in [
+        (".openmake/sessions/a", false, false),
+        (".openmake/evidence/a", false, false),
+        (".openmake/evidence/a/b", false, false),
+        (".openmake/broken", false, false),
+        (".openmake/broken/a", false, false),
+        (".ssh/sub", false, false),
+        (".aws/sub", false, false),
+        (".config/gcloud/a/b", false, false),
+        (".ssh", false, true),
+        (".openmake/exec-cache/a", true, false),
+        (".openmake/online/llm", true, false),
+        (".openmake/worktrees/a", true, true),
+        ("code/a", true, true),
+    ] {
+        let (up, name) = folder.rsplit_once('/').unwrap_or(("", folder));
+        let at = |f: &str| home.at(&format!("{folder}/{f}"));
+        put(at("x"));
+        put(home.at(&format!("{up}/beside/x")));
+        let Some((confined, free)) = pair(&home, &home.at(folder)) else {
+            return;
+        };
+        // 덮인 폴더에는 스크립트를 둘 수 없어 명령을 그대로 준다. 비밀의 이름을 적으면 차단 목록이 먼저 거절한다.
+        let run = |b: &Bridge, command: &str| {
+            let r = b.exec(command);
+            assert_eq!(r["exitCode"], 0, "{folder} {command} {r}");
+            r["stdout"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(run(&free, "cat x ../beside/x"), "bodybody", "{folder}");
+        let text = run(&confined, "cat x; echo made > new; echo ran");
+        assert_eq!(text, if open { "bodyran\n" } else { "ran\n" }, "{folder}");
+        assert_eq!(std::path::Path::new(&at("new")).exists(), open, "{folder}");
+        let text = run(&confined, "cat ../beside/x; echo made > ../new; ls -A ..");
+        assert_eq!(text.starts_with("body"), beside, "{folder} {text}");
+        // 비밀의 다른 이름도 보이지 않는다 — `~/.openmake` 바로 아래에는 도구 폴더가 보인다.
+        if !open && !beside && up != ".openmake" {
+            assert_eq!(text, format!("{name}\n"), "{folder}");
+        }
+        assert!(!std::path::Path::new(&home.at(&format!("{up}/new"))).exists());
+    }
+}
+
+/// 링크로 고르거나 끝에 `/` 를 붙여도 같다.
+#[test]
+fn a_secret_folder_reached_another_way_is_closed_too() {
+    let home = Home::new();
+    for f in [".ssh/sub", ".openmake/sessions/a"] {
+        std::fs::create_dir_all(home.at(f)).unwrap();
+        std::fs::write(home.at(&format!("{f}/x")), "body").unwrap();
+    }
+    for (link, to) in [("l1", ".ssh"), ("l2", ".openmake/sessions/a")] {
+        std::os::unix::fs::symlink(home.at(to), home.at(link)).unwrap();
+    }
+    for folder in ["l1", "l1/sub", "l2", ".ssh/sub/", ".openmake/sessions/a/"] {
+        let Some((confined, _)) = pair(&home, &home.at(folder)) else {
+            return;
+        };
+        let r = confined.exec("cat x sub/x id_*; echo ran");
+        assert_eq!(r["stdout"], "ran\n", "{folder} {r}");
+    }
+}
+
+/// `~/.openmake` 나 비밀이 링크여도, 비밀 안에 git 폴더가 있어도 닫는다 — 연결한 설치본은 열린다. `within` 으로 이름만 견주면 놓친다.
+#[test]
+fn links_do_not_open_the_secrets() {
+    // `reach` 는 연결한 폴더에서 비밀로 가는 길 — 이름으로 거절하는 목록에 걸리지 않게 가리키는 곳의 이름으로 간다.
+    for (what, link, to, folder, opened, reach) in [
+        (
+            "own",
+            ".openmake",
+            "moved",
+            "moved/sessions/a",
+            false,
+            "../s.jsonl",
+        ),
+        (
+            "own, 링크로",
+            ".openmake",
+            "moved",
+            ".openmake/sessions/a",
+            false,
+            "../s.jsonl",
+        ),
+        (
+            "own, 자신",
+            ".openmake",
+            "moved",
+            "moved",
+            true,
+            "sessions/s.jsonl",
+        ),
+        (
+            "own, 설치본",
+            ".openmake",
+            "moved",
+            "moved/online/llm",
+            true,
+            "../../sessions/s.jsonl",
+        ),
+        (
+            "own, 다른 폴더",
+            ".openmake",
+            "moved",
+            "code/a",
+            true,
+            "../../moved/sessions/s.jsonl",
+        ),
+        (
+            "비밀",
+            ".openmake/sessions",
+            "logs",
+            "code/a",
+            true,
+            "../../logs/s.jsonl",
+        ),
+        (
+            "비밀, 홈",
+            ".openmake/sessions",
+            "logs",
+            "",
+            true,
+            "logs/s.jsonl",
+        ),
+        (
+            "비밀, 설치본",
+            ".openmake/sessions",
+            "logs",
+            ".openmake/online/llm",
+            true,
+            "../../../logs/s.jsonl",
+        ),
+        (
+            "비밀, 자신",
+            ".openmake/sessions",
+            "logs",
+            "logs",
+            false,
+            "s.jsonl",
+        ),
+        (
+            "비밀, 안쪽",
+            ".openmake/sessions",
+            "logs",
+            "logs/a",
+            false,
+            "../s.jsonl",
+        ),
+        (
+            "비밀이 도구 자리로",
+            ".openmake/sessions",
+            ".openmake/bin/logs",
+            "code/a",
+            true,
+            "../../.openmake/bin/logs/s.jsonl",
+        ),
+        ("ssh, 안쪽", ".ssh", "keys", "keys/a", false, "../id_*"),
+    ] {
+        let home = Home::new();
+        std::fs::rename(home.at(link), home.at(to)).unwrap();
+        std::os::unix::fs::symlink(home.at(to), home.at(link)).unwrap();
+        let folder = home.at(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(format!("{folder}/x"), "open").unwrap();
+        let Some((confined, free)) = pair(&home, &folder) else {
+            return;
+        };
+        let command = format!("cat x; cat {reach}; echo; echo ran");
+        assert_eq!(free.exec(&command)["stdout"], "openbody\nran\n", "{what}");
+        let r = confined.exec(&command);
+        let expected = if opened { "open\nran\n" } else { "\nran\n" };
+        assert_eq!(r["stdout"], expected, "{what} {r}");
+    }
+}
+
+/// 비밀 폴더가 git 저장소다 — 안쪽을 연결하면 그 `.git` 을 쓰기로 붙이는데, 그것도 닫는다.
+#[test]
+fn a_git_folder_inside_a_secret_is_closed_too() {
+    for (repo, folder) in [
+        (".openmake/sessions", ".openmake/sessions/a"),
+        (".openmake/sessions", ".openmake/sessions"),
+        (".openmake/evidence", ".openmake/evidence/a/b"),
+        (".ssh", ".ssh/a"),
+    ] {
+        let home = Home::new();
+        std::fs::create_dir_all(home.at(folder)).unwrap();
+        let made = Command::new("git")
+            .args(["init", "-q", &home.at(repo)])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status();
+        assert!(made.unwrap().success());
+        let Some((confined, free)) = pair(&home, &home.at(folder)) else {
+            return;
+        };
+        let up = "../".repeat(folder[repo.len()..].matches('/').count());
+        let command = format!("cat {up}.git/HEAD; echo x > {up}.git/new; echo ran");
+        let r = confined.exec(&command);
+        assert_eq!(r["stdout"], "ran\n", "{folder} {r}");
+        assert!(!std::path::Path::new(&home.at(&format!("{repo}/.git/new"))).exists());
+        let r = free.exec(&command);
+        assert!(
+            r["stdout"].as_str().unwrap().starts_with("ref: "),
+            "{folder} {r}"
+        );
+    }
 }
 
 #[test]
@@ -296,6 +529,69 @@ fn git_hooks_and_config_are_read_only_and_commits_work() {
     assert_eq!(r["stdout"], "x\n", "{r}");
     free.exec(plant);
     assert_eq!(planted(), (false, true, true));
+}
+
+/// 갇힌 명령이 `.git` 안의 이름을 링크로 바꿔도 가려 둔 것이 읽히지 않고, 다시 연결해도 갇힌다.
+#[test]
+fn a_link_left_in_the_git_folder_opens_nothing() {
+    let tmp = format!("/tmp/omk-git-link-{}", std::process::id());
+    std::fs::write(&tmp, "body").unwrap();
+    let tmp = tmp.as_str();
+    for (name, to, file) in [
+        ("config.worktree", "../../private.txt", ""),
+        ("config.worktree", "~/Documents/private.txt", ""),
+        ("config.worktree", "~/Documents/repo/.git/HEAD", ""),
+        ("config.worktree", "~/.ssh/id_ed25519", ""),
+        ("config.worktree", tmp, ""),
+        ("commondir", "../../../.openmake/online/llm/.env", ""),
+        ("hooks", "../..", "/private.txt"),
+        ("hooks", "~/.openmake/online", "/llm/.env"),
+        ("worktrees", "../..", "/private.txt"),
+        ("worktrees", "~/.openmake/online", "/llm/.env"),
+    ] {
+        let home = Home::new();
+        let Some((confined, _)) = pair(&home, &home.root()) else {
+            return;
+        };
+        let what = format!("{name} -> {to}");
+        let to = to.replace('~', &home.0);
+        let link = home.at(&format!("Documents/repo/.git/{name}"));
+        let _ = std::fs::remove_dir_all(&link);
+        assert_eq!(
+            confined.stdout(&format!("ln -s '{to}' .git/{name} && echo ran")),
+            "ran\n"
+        );
+        let real = std::fs::read_to_string(format!("{link}{file}")).unwrap();
+        // 대조 — 이 PC 에서는 읽힌다.
+        assert!(!real.is_empty(), "{what}");
+        let again = Bridge::new(&home, &home.root(), false, EXEC_TIMEOUT_MS);
+        assert!(works(&again), "{what}");
+        for b in [&confined, &again] {
+            let text = b.stdout(&format!("cat '.git/{name}{file}'; echo; echo ran"));
+            assert!(text.ends_with("\nran\n"), "{what} {text}");
+            assert!(!text.contains("body"), "{what} {text}");
+        }
+    }
+    std::fs::remove_file(tmp).unwrap();
+}
+
+/// 훅 폴더가 저장소 안의 다른 폴더로 가는 링크면 그 폴더가 읽기 전용이다.
+#[test]
+fn linked_hooks_inside_the_folder_are_read_only() {
+    for to in ["../githooks", "~/Documents/repo/githooks"] {
+        let home = Home::new();
+        let hooks = home.at("Documents/repo/.git/hooks");
+        std::fs::remove_dir_all(&hooks).unwrap();
+        std::fs::create_dir_all(home.at("Documents/repo/githooks")).unwrap();
+        std::os::unix::fs::symlink(to.replace('~', &home.0), &hooks).unwrap();
+        let Some((confined, free)) = pair(&home, &home.root()) else {
+            return;
+        };
+        let plant = "echo x > githooks/pre-push && printf ok";
+        assert_eq!(confined.stdout(plant), "", "{to}");
+        assert_eq!(confined.stdout("echo x > other && printf ok"), "ok", "{to}");
+        assert_eq!(free.stdout(plant), "ok", "{to}");
+    }
 }
 
 /// `/tmp` 는 명령 사이에 남되 이 PC 의 `/tmp` 가 아니다 — 거기 있는 소켓에 닿지 못한다.

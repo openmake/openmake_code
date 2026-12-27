@@ -455,15 +455,18 @@ $ARGUMENTS 를 검토하고 위험한 곳부터 적어 줘.
 | `AGENTS.md` | 로컬 에이전트에게 늘 붙이는 지침(위 "지침 파일") | 손 | 보지 않는다. 비밀을 적지 않는다 | 지침 없이 돈다 |
 
 - 지워도 서버의 API key 는 살아 있다. 못 쓰게 하려면 웹의 "API 액세스"나 그 제공자의 화면에서 없앤다.
-- `providers.json` 을 읽지 못해 설정을 새로 하면 앞의 것은 `providers.json.broken-…` 으로 남는다. 그 안에 키가 있을 수 있으니 확인하고 지운다.
-- **`~/.openmake` 를 연결 폴더나 작업 폴더로 주지 않는다.** 샌드박스는 연결한 폴더를 읽게 여는데, 이 폴더 자신을 연결하면 `config.json`·`agent.json`·`sessions` 는 닫혀 있어도
-  `providers.json` 은 열린다 — 적어 둔 키를 에이전트의 명령이 읽을 수 있다. 홈 폴더를 연결한 때는 닫혀 있다.
+- `providers.json` 을 읽지 못해 설정을 새로 하면 앞의 것은 `~/.openmake/broken/` 안에 `providers.json.broken-…` 으로 남는다. 그 안에 키가 있을 수 있으니 확인하고 지운다.
+  0.14.0 까지는 `providers.json` 옆에 남겼다. 그런 파일이 있으면 `agent` 가 시작할 때 같은 폴더로 옮기고 알린다.
+- **`~/.openmake` 를 연결 폴더나 작업 폴더로 주지 않는다.** 샌드박스는 연결한 폴더를 읽게 연다. 이 폴더나 그 안쪽을 연결해도 이름을 아는 비밀(`config.json`·`providers.json`·`agent.json`·`trust.json`·
+  `sessions`·`evidence`·`broken`, 브라우저 프로필)은 닫혀 있지만, 직접 만든 백업처럼 이름을 모르는 것은 에이전트의 명령이 읽을 수 있다. 샌드박스가 없는 PC 에서는 모두 읽힌다.
+  홈 폴더를 연결한 때는 이름을 모르는 것도 닫혀 있다. 로컬 에이전트(`agent`)는 이 폴더 안에서 시작하지 않는다.
 
 프로그램이 만들어 쓰는 것:
 
 - `~/.openmake/device-id` — PC id. 폴더별 기기 id 는 `<PC id>-r-<폴더 해시>` 다.
 - `~/.openmake/trust.json` — 받은 폴더와 꾸러미에 무엇을 허락했는지(위 "받은 폴더의 확장과 꾸러미"). 권한 0600.
 - `~/.openmake/sessions/` — 로컬 에이전트의 세션(위 "세션 저장").
+- `~/.openmake/broken/` — 읽지 못해 옮겨 둔 `providers.json`. 폴더 0700, 파일 0600. 저절로 지우지 않는다.
 - `~/.openmake/evidence/` — 켰을 때만. 실행 결과의 신호(위 "증거 기록과 서버 지침(RSI)").
 - `~/.openmake/guidance.json` — 켰을 때만. 받아 둔 서버 지침(위와 같다). 권한 0600.
 - `~/.openmake/browser-owner.lock`·`browser-profile` — `OMK_BRIDGE_BROWSER=1` 일 때만. Windows 에서는 켜도 브라우저를 쓰지 않는다([omk-bridge-core](../omk-bridge-core/README.md) "로컬 브라우저"). 한 PC 의 브라우저 주인은 CLI 하나다(Node 판과 같은 잠금).
