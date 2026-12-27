@@ -226,6 +226,92 @@ fn a_file_that_changed_while_asking_is_left_alone() {
     });
 }
 
+/// 묻는 동안 같은 내용의 다른 파일을 가리키는 링크가 되면 쓰지 않는다 — 보인 이름과 다른 파일이 바뀐다.
+#[test]
+#[cfg(unix)]
+fn a_file_that_became_a_link_while_asking_is_left_alone() {
+    let t = folder();
+    let (file, other) = (t.0.join("w/a.txt"), t.0.join("w/other.txt"));
+    std::fs::copy(&file, &other).unwrap();
+    block(async {
+        let policy = ChangePolicy::Ask(Box::new(move |_| {
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink("other.txt", &file).unwrap();
+            Box::pin(async { ChangeAnswer::Yes })
+        }));
+        let tools = Tools::new(core(&t), 5000, policy).await.unwrap();
+        let args = json!({"path": "a.txt", "content": "2"}).to_string();
+        let r = tools.call(Access::Full, "write", &args).await;
+        assert!(!r.ok && r.text.contains("파일이 바뀌어"), "{r:?}");
+        assert_eq!(text(&t, "other.txt"), "판 1.2.3\n");
+    });
+}
+
+/// 쓰고 나면 다시 읽지 못할 글은 쓰지 않는다 — 다음 고침도 되돌리기도 막힌다.
+#[test]
+fn what_could_not_be_read_back_is_not_written() {
+    let t = folder();
+    let big = "a".repeat(200_000);
+    std::fs::write(t.0.join("w/big.txt"), &big).unwrap();
+    block(async {
+        let a = Asked::new([ChangeAnswer::All]);
+        let tools = asked_tools(&t, &a).await;
+        for (name, args, why) in [
+            ("write", json!({"path": "a.txt", "content": "a\0"}), "NUL"),
+            (
+                "write",
+                json!({"path": "새.txt", "content": "\u{fffd}"}),
+                "U+FFFD",
+            ),
+            (
+                "edit",
+                json!({"path": "a.txt", "old": "1", "new": "\0"}),
+                "NUL",
+            ),
+            (
+                "edit",
+                json!({"path": "big.txt", "old": "a", "new": "b".repeat(50), "replace_all": true}),
+                "10000000 bytes",
+            ),
+        ] {
+            let r = tools.call(Access::Full, name, &args.to_string()).await;
+            assert!(!r.ok && r.text.contains(why), "{r:?}");
+        }
+        assert_eq!(a.count(), 0, "묻기 전에 그만둔다");
+        assert_eq!(text(&t, "a.txt"), "판 1.2.3\n");
+        assert_eq!(text(&t, "big.txt"), big);
+        assert!(!t.0.join("w/새.txt").exists());
+    });
+}
+
+/// 링크를 지우면 링크만 지우고, 묻는 것도 그렇게 말한다.
+#[test]
+#[cfg(unix)]
+fn removing_a_link_keeps_its_file_and_says_so() {
+    let t = folder();
+    std::os::unix::fs::symlink("a.txt", t.0.join("w/l")).unwrap();
+    block(async {
+        let a = Asked::new([ChangeAnswer::Yes, ChangeAnswer::Yes]);
+        let tools = asked_tools(&t, &a).await;
+        let del = async |p: &str| {
+            let args = json!({"path": p}).to_string();
+            tools.call(Access::Full, "delete", &args).await
+        };
+        let r = del("l").await;
+        assert_eq!((r.ok, r.text.as_str()), (true, "지웠습니다: l"));
+        let asked = a.seen.lock().unwrap().concat();
+        assert!(
+            asked.contains("Unlink") && asked.contains("a.txt"),
+            "{asked}"
+        );
+        assert!(t.0.join("w/l").symlink_metadata().is_err());
+        assert_eq!(text(&t, "a.txt"), "판 1.2.3\n");
+        assert!(del("a.txt").await.ok);
+        let asked = a.seen.lock().unwrap().concat();
+        assert!(asked.contains("Delete(10)"), "{asked}");
+    });
+}
+
 /// 서버는 길이 상한에 잘린 인자를 `{}` 로 바꿔 준다 — 빈 파일을 쓰거나 엉뚱한 것을 지우지 않는다.
 #[test]
 fn incomplete_calls_do_not_run() {

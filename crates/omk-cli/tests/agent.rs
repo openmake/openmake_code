@@ -361,7 +361,7 @@ fn a_terminal_asks_before_changes_and_commands() {
     let mut t = pc.terminal(&["agent", "가", "--model", "m"]);
     let files = "n=거부: ";
     t.until("- 값 7");
-    t.until("+ 값 8\\x1b[2K");
+    t.until("+ 값 8\x1b[7m\\x1b\x1b[27m[2K");
     t.answer(files, "n");
     t.until("사용자가 파일 변경을 거절했습니다");
     t.until("+ 값 9");

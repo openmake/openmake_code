@@ -20,7 +20,7 @@ pub(crate) struct Row {
 
 impl Row {
     fn show(&self, text: &str) -> String {
-        let body = format!("  {}{}", self.mark, visible::line(text));
+        let body = format!("  {}{}", self.mark, visible::exact(text));
         if self.color.is_empty() {
             body
         } else {
@@ -49,7 +49,7 @@ pub(crate) fn rows(what: &ChangeKind) -> Vec<Row> {
                 DiffLine::Skipped(n) => row("\x1b[2m", &format!("⋯ 같은 줄 {n}개"), ""),
             })
             .collect(),
-        ChangeKind::Delete(_) => Vec::new(),
+        ChangeKind::Delete(_) | ChangeKind::Unlink => Vec::new(),
     }
 }
 
@@ -108,15 +108,19 @@ fn title(c: &Change, subagent: Option<&str>) -> String {
         ),
         ChangeKind::Edit(_) => "파일을 고치려 합니다\x1b[0m".to_owned(),
         ChangeKind::Delete(n) => format!("파일을 지우려 합니다\x1b[0m ({n} bytes)"),
+        ChangeKind::Unlink => "링크를 지우려 합니다\x1b[0m (링크만)".to_owned(),
     };
     let real = match &c.real {
-        Some(r) => format!(" (실제 파일: {})", visible::line(r)),
+        Some(r) if c.what == ChangeKind::Unlink => {
+            format!(" (지우지 않는 파일: {})", visible::exact(r))
+        }
+        Some(r) => format!(" (실제 파일: {})", visible::exact(r)),
         None => String::new(),
     };
     format!(
         "\x1b[33m⚠ {}에이전트가 {what}: {}{real}",
         from(subagent),
-        visible::line(&c.path)
+        visible::exact(&c.path)
     )
 }
 
@@ -232,9 +236,20 @@ mod tests {
         assert_eq!(
             t.said,
             [
-                "\n\x1b[33m⚠ 에이전트가 파일을 고치려 합니다\x1b[0m: x\\n  y\\x1b[8m (실제 파일: z\\r)",
-                "\x1b[2m  ⋯ 같은 줄 4개\x1b[0m\n    같다\n\x1b[31m  - a\\r\x1b[0m\n\x1b[32m  + b\\x1b[2K\\u{202e}\x1b[0m",
+                "\n\x1b[33m⚠ 에이전트가 파일을 고치려 합니다\x1b[0m: x\x1b[7m\\n\x1b[27m  y\x1b[7m\\x1b\x1b[27m[8m (실제 파일: z\x1b[7m\\r\x1b[27m)",
+                "\x1b[2m  ⋯ 같은 줄 4개\x1b[0m\n    같다\n\x1b[31m  - a\x1b[7m\\r\x1b[27m\x1b[0m\n\x1b[32m  + b\x1b[7m\\x1b\x1b[27m[2K\x1b[7m\\u{202e}\x1b[27m\x1b[0m",
             ]
+        );
+    }
+
+    /// 링크를 지울 때 가리키는 파일이 지워지는 것처럼 보이지 않는다.
+    #[test]
+    fn removing_a_link_says_what_stays() {
+        let mut c = change("l", ChangeKind::Unlink);
+        c.real = Some("a.txt ".into());
+        assert_eq!(
+            super::described(&c, None),
+            "\x1b[33m⚠ 에이전트가 링크를 지우려 합니다\x1b[0m (링크만): l (지우지 않는 파일: a.txt\x1b[7m␣\x1b[27m)"
         );
     }
 

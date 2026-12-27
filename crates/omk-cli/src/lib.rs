@@ -17,6 +17,8 @@ mod bridge;
 mod browser_owner;
 mod bundle;
 mod change_confirm;
+#[cfg(test)]
+mod change_shown_tests;
 mod commands;
 mod config;
 mod confirm;

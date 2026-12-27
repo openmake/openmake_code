@@ -64,6 +64,51 @@ fn blank(c: char) -> bool {
         )
 }
 
+const INVERSE: &str = "\x1b[7m";
+const PLAIN: &str = "\x1b[27m";
+
+/// 파일에 쓸 글 한 줄 — 다른 글이면 다르게 보인다. [`line`] 만으로는 진짜 탭과 글자로 적은 `\t` 가 같고, 줄 끝의 빈칸과 빈칸처럼 보이는 글자는
+/// 보이지 않는다. 바꿔 적은 것은 반전으로 칠한다: 반전된 `\t` 는 탭이고, 그냥 `\t` 는 글자 둘이다. 결과에는 색 표시가 든다.
+pub fn exact(s: &str) -> String {
+    let body = s.trim_end_matches(' ');
+    let mut out = String::with_capacity(s.len());
+    let mut inverse = false;
+    let mut joined = 0;
+    for (i, c) in s.char_indices() {
+        let end = i >= body.len();
+        let marked = end || hidden(c) || blank(c);
+        if marked != inverse {
+            out.push_str(if marked { INVERSE } else { PLAIN });
+            inverse = marked;
+        }
+        if end {
+            out.push('␣');
+        } else if !hidden(c) && blank(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            push(&mut out, c);
+        }
+        joined += usize::from(joins(c));
+    }
+    if joined > 0 {
+        if !inverse {
+            out.push_str(INVERSE);
+        }
+        out.push_str(&format!("‹풀어 쓴 글자 {joined}개›"));
+        inverse = true;
+    }
+    if inverse {
+        out.push_str(PLAIN);
+    }
+    out
+}
+
+/// 앞 글자와 합쳐 그려져, 한 글자로 적은 것과 같아 보이는 글자 — 결합 부호, 한글의 가운뎃소리·끝소리, 가나의 탁점.
+fn joins(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{1161}'..='\u{11ff}' | '\u{3099}' | '\u{309a}')
+        && !blank(c)
+}
+
 /// 줄바꿈이 뜻을 갖는 긴 글(게시 미리보기) — 줄바꿈만 그대로 둔다.
 pub fn text(s: &str) -> String {
     s.split('\n').map(line).collect::<Vec<_>>().join("\n")
@@ -87,7 +132,7 @@ pub fn numbered(shown: &str, lines: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{hidden, line, numbered, question, received, text};
+    use super::{exact, hidden, line, numbered, question, received, text};
 
     #[test]
     fn blanks_of_received_text_are_shown() {
@@ -98,6 +143,28 @@ mod tests {
             assert_eq!(received(&c.to_string()), c.escape_unicode().to_string());
         }
         assert_eq!(received("한글 — é ✓"), "한글 — é ✓");
+    }
+
+    /// 눈으로 같아 보이던 것들이 서로 다르게 보인다.
+    #[test]
+    fn exact_text_tells_look_alikes_apart() {
+        for (raw, shown) in [
+            ("a\tb", "a\x1b[7m\\t\x1b[27mb"),
+            ("a\\tb", "a\\tb"),
+            ("a b  ", "a b\x1b[7m␣␣\x1b[27m"),
+            ("  a␣", "  a␣"),
+            ("\t ", "\x1b[7m\\t␣\x1b[27m"),
+            ("a\u{a0}b", "a\x1b[7m\\u{a0}\x1b[27mb"),
+            ("\x1b[27m", "\x1b[7m\\x1b\x1b[27m[27m"),
+            ("각", "각"),
+            (
+                "\u{1100}\u{1161}\u{11a8}",
+                "\u{1100}\u{1161}\u{11a8}\x1b[7m‹풀어 쓴 글자 2개›\x1b[27m",
+            ),
+            ("e\u{301} ", "e\u{301}\x1b[7m␣‹풀어 쓴 글자 1개›\x1b[27m"),
+        ] {
+            assert_eq!(exact(raw), shown, "{raw:?}");
+        }
     }
 
     #[test]

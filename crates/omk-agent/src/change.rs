@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::diff::{DiffLine, diff, stat};
-use crate::paths::{Spot, locate_file};
+use crate::paths::{FILE_MAX_BYTES, Spot, locate_file};
 use crate::spec::{DELETE, EDIT, text};
 use crate::tools::{Cause, Failed, Tools};
 use crate::undo::{ChangeLog, ChangeRecord, Restored};
@@ -30,6 +30,8 @@ pub enum ChangeKind {
     Edit(Vec<DiffLine>),
     /// 지울 파일의 크기(bytes).
     Delete(u64),
+    /// 링크를 지운다 — 가리키는 파일은 그대로다.
+    Unlink,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,9 +127,38 @@ fn edited(content: &str, args: &Map<String, Value>) -> Result<String, Failed> {
             );
             Err(Failed::new(Cause::EditAmbiguous, text))
         }
-        _ => Ok(content.replace(old, new)),
+        _ => {
+            let n = content.matches(old).count();
+            let len = (content.len() - n * old.len()).saturating_add(n.saturating_mul(new.len()));
+            fits(len)?;
+            Ok(content.replace(old, new))
+        }
     }
 }
+
+fn fits(len: usize) -> Result<(), String> {
+    if len as u64 > FILE_MAX_BYTES {
+        return Err(format!(
+            "쓴 뒤의 파일이 너무 큽니다({len} bytes, 상한 {FILE_MAX_BYTES}) — 쓰지 않았습니다"
+        ));
+    }
+    Ok(())
+}
+
+/// 쓰고 나면 다시 읽지 못할 글은 쓰지 않는다 — 다음 고침도 되돌리기도 할 수 없게 된다([`Tools::text`] 가 거절하는 것과 같다).
+fn readable(after: &str) -> Result<(), String> {
+    fits(after.len())?;
+    if after.contains(UNREADABLE) {
+        return Err(
+            "쓸 글에 깨진 글자(U+FFFD)나 NUL 이 있어 쓰지 않았습니다 — 그 글자를 빼거나 이스케이프로 적으세요"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// 글이 아닌 파일로 보는 글자.
+const UNREADABLE: [char; 2] = ['\u{fffd}', '\0'];
 
 fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -234,7 +265,7 @@ impl Tools {
             .send(&json!({"kind": "read", "path": spot.rel}))
             .await?;
         let content = r.content.unwrap_or_default();
-        if content.contains(['\u{fffd}', '\0']) {
+        if content.contains(UNREADABLE) {
             return Err("UTF-8 글 파일이 아니라 고치지 않습니다".to_owned());
         }
         Ok(Some(content))
@@ -364,9 +395,14 @@ impl Tools {
                 Some(content) => edited(content, args)?,
                 None => return Err(missing()),
             };
+            readable(&after)?;
             (before, Some(after))
         };
+        let link = name == DELETE && self.entry(&spot.rel).await.is_some_and(|e| e.link);
         let (what, done) = match (&before, &after) {
+            (_, None) if link && spot.len.is_some() => {
+                (ChangeKind::Unlink, "지웠습니다".to_owned())
+            }
             (_, None) => {
                 let len = spot.len.ok_or_else(missing)?;
                 (ChangeKind::Delete(len), "지웠습니다".to_owned())
@@ -444,13 +480,26 @@ impl Tools {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64, places};
+    use super::{base64, edited, places};
 
     #[test]
     fn overlapping_places_are_counted() {
         assert_eq!(places("aaa", "aa"), 2);
         assert_eq!(places("가나가나", "가나"), 2);
         assert_eq!(places("가", "나"), 0);
+    }
+
+    /// 넘칠 글을 만들어 보고 나서 거절하지 않는다 — 만드는 동안 메모리를 다 쓴다.
+    #[test]
+    fn a_change_that_grows_too_big_is_refused_before_it_is_made() {
+        let args = [
+            ("old", "a".into()),
+            ("new", "b".repeat(50).into()),
+            ("replace_all", true.into()),
+        ];
+        let args = &args.map(|(k, v)| (k.to_owned(), v)).into_iter().collect();
+        assert!(edited(&"a".repeat(200_000), args).is_err());
+        assert!(edited(&"a".repeat(1_000), args).is_ok_and(|s| s.len() == 50_000));
     }
 
     #[test]

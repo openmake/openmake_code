@@ -36,6 +36,8 @@ fn sgr(codes: &str, now: Style) -> Option<Style> {
             "0" => Style::new(),
             "1" => style.add_modifier(Modifier::BOLD),
             "2" => style.add_modifier(Modifier::DIM),
+            "7" => style.add_modifier(Modifier::REVERSED),
+            "27" => style.remove_modifier(Modifier::REVERSED),
             "31" => style.fg(Color::Red),
             "32" => style.fg(Color::Green),
             "33" => style.fg(Color::Yellow),
@@ -219,6 +221,18 @@ mod tests {
         );
         // 색은 줄을 넘어 이어진다.
         assert_eq!(shape(&got[2]), [(Some(Color::Red), "라".into())]);
+        // 반전은 색을 지우지 않고 켜졌다 꺼진다.
+        let got = styled("\x1b[31m가\x1b[7m\\t\x1b[27m나\x1b[0m");
+        let reversed: Vec<bool> = got[0]
+            .iter()
+            .map(|s| {
+                s.style
+                    .add_modifier
+                    .contains(ratatui_core::style::Modifier::REVERSED)
+            })
+            .collect();
+        assert_eq!(reversed, [false, true, false]);
+        assert!(got[0].iter().all(|s| s.style.fg == Some(Color::Red)));
         for (raw, seen) in [
             ("a\x1b[2Kb", "a\\x1b[2Kb"),
             ("a\x1b[8mb\x1b[0m", "a\\x1b[8mb"),
