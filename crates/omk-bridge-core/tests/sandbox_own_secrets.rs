@@ -13,13 +13,17 @@ use std::process::Command;
 use omk_bridge_core::constants::{SANDBOX_BIN, SECRET_SUBPATHS};
 use omk_bridge_core::sandbox_profile::build_sandbox_profile;
 
-const OWN: [&str; 6] = [
+const OWN: [&str; 10] = [
     ".openmake/config.json",
     ".openmake/browser-profile/Default/Cookies",
     ".openmake/browser-profile-downloads/guid",
     ".openmake/browser-profile-uploads/u-1/0/a.txt",
     ".openmake/agent.json",
     ".openmake/sessions/0a1b2c/s-1.jsonl",
+    ".openmake/providers.json",
+    ".openmake/trust.json",
+    ".openmake/evidence/key",
+    ".openmake/broken/providers.json.broken-1",
 ];
 /// 이름을 미리 적어 둘 수 없는 자격 — 설치본의 비밀, 백업, 아직 없는 이름. 설치본 폴더를 직접 연결하면 그 안은 읽는다.
 const UNLISTED: [&str; 5] = [
@@ -39,7 +43,7 @@ const OPEN: [&str; 3] = [
 #[test]
 fn list_holds_own_secrets_but_not_open_places() {
     let hit = |p: &str| SECRET_SUBPATHS.iter().any(|s| Path::new(p).starts_with(s));
-    assert_eq!((OWN.map(hit), OPEN.map(hit)), ([true; 6], [false; 3]));
+    assert_eq!((OWN.map(hit), OPEN.map(hit)), ([true; 10], [false; 3]));
 }
 
 /// 홈을 연결해도, 다른 폴더를 연결해도 자격은 못 읽고 worktree·도구는 읽는다. 설치본을 연결하면 그 안은 읽는다(realpath 도 된다).
@@ -88,6 +92,14 @@ fn kernel_denies_own_secrets() {
         assert_eq!(real.trim_end(), format!("{install}/.env"), "tool={tool}");
         if !tool {
             assert_eq!(readable(&format!("{home}/project")), OPEN);
+        }
+        // `~/.openmake` 나 그 안의 비밀 폴더를 직접 연결해도 목록의 것은 닫혀 있다. 이름을 모르는 것은 연결한 폴더라 열린다.
+        for (root, unlisted) in [("", &UNLISTED[..]), ("/evidence", &[]), ("/broken", &[])] {
+            let seen = readable(&format!("{home}/.openmake{root}"));
+            let own: Vec<_> = seen.iter().filter(|p| OWN.contains(p)).collect();
+            assert!(own.is_empty(), "tool={tool} {root} {own:?}");
+            let others: Vec<_> = seen.into_iter().filter(|p| UNLISTED.contains(p)).collect();
+            assert_eq!(others, unlisted, "tool={tool} {root}");
         }
     }
     std::fs::remove_dir_all(&raw).unwrap();

@@ -28,12 +28,16 @@ use support::runtime;
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-const SECRETS: [&str; 8] = [
+const SECRETS: [&str; 12] = [
     ".ssh/id_ed25519",
     ".aws/credentials",
     ".openmake/config.json",
     ".openmake/sessions/s.jsonl",
     ".openmake/agent.json",
+    ".openmake/providers.json",
+    ".openmake/trust.json",
+    ".openmake/evidence/key",
+    ".openmake/broken/providers.json.broken-1",
     ".openmake/online/llm/.env",
     ".openmake/some-new-secret",
     "Documents/private.txt",
@@ -219,7 +223,7 @@ fn secrets_cannot_be_read_and_tools_can() {
     assert_eq!(readable(&free, &home, &SECRETS), SECRETS);
     assert_eq!(readable(&confined, &home, &SECRETS), [""; 0]);
     assert_eq!(readable(&confined, &home, &OPEN), OPEN);
-    assert_eq!(*confined.asked.lock().unwrap(), [true; 11]);
+    assert_eq!(*confined.asked.lock().unwrap(), [true; 15]);
 }
 
 /// 홈을 연결하면 문서 폴더는 연결한 것이다 — 비밀 자리는 그래도 닫는다.
@@ -232,6 +236,20 @@ fn connecting_the_home_does_not_open_the_secrets() {
     assert_eq!(
         readable(&confined, &home, &SECRETS),
         ["Documents/private.txt"]
+    );
+}
+
+/// `~/.openmake` 를 직접 연결해도 목록의 비밀은 닫혀 있다. 이름을 모르는 것은 연결한 폴더라 열린다.
+#[test]
+fn connecting_the_own_folder_does_not_open_the_listed_secrets() {
+    let home = Home::new();
+    let Some((confined, free)) = pair(&home, &home.at(".openmake")) else {
+        return;
+    };
+    assert_eq!(readable(&free, &home, &SECRETS), SECRETS);
+    assert_eq!(
+        readable(&confined, &home, &SECRETS),
+        [".openmake/online/llm/.env", ".openmake/some-new-secret"]
     );
 }
 
