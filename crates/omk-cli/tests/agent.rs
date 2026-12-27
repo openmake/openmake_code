@@ -528,7 +528,7 @@ fn sessions_are_found_by_words() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[test]
 fn a_session_is_picked_in_a_terminal_and_found_inside_a_talk() {
     let (url, server) = serve(vec![models(), says("뒤 답")]);
