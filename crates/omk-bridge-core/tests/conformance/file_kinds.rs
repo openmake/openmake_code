@@ -50,6 +50,18 @@ fn want_of(r: &Value, tmp: &str, ctx: &str) -> Value {
     }
 }
 
+/// `Received` 뒤의 글은 Node 가 128자에서 자른다 — 임시 폴더가 길면 기대하는 글도 잘린다.
+fn cut_received(mut want: Value) -> Value {
+    let error = want["error"].as_str().unwrap_or_default();
+    if let Some((head, value)) = error.split_once(" Received ")
+        && value.chars().count() > 128
+    {
+        let kept: String = value.chars().take(128).collect();
+        want["error"] = json!(format!("{head} Received {kept}..."));
+    }
+    want
+}
+
 fn check_after(tmp: &TmpDir, after: &Value, ctx: &str) {
     for a in after.as_array().unwrap() {
         if let Some(p) = a["absent"].as_str() {
@@ -101,7 +113,7 @@ fn file_kinds_cases() {
         .unwrap();
         for (n, r) in c["requests"].as_array().unwrap().iter().enumerate() {
             let ctx = format!("{ctx}/requests/{n}");
-            let want = want_of(r, &tmp.path, &ctx);
+            let want = cut_received(want_of(r, &tmp.path, &ctx));
             let msg = BridgeMsg::from_json(&fill_tmp(&r["msg"], &tmp.path));
             let mut got = rt.block_on(core.handle_exec(&msg)).to_json();
             match r["compare"].as_str() {

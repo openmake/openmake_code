@@ -86,6 +86,12 @@ fn load_one(
     if skipped.iter().any(|k| k == "agent") {
         return Err(unread_agent());
     }
+    if front.unread("agent") {
+        return Err(
+            "agent 를 적은 줄을 읽지 못해 쓰지 않습니다 — 줄 맨 앞에 소문자로 agent: 라고 적습니다"
+                .to_owned(),
+        );
+    }
     let mode = match front.fields.get("agent").map(|v| v.trim()) {
         None => None,
         Some("plan") => Some(Access::ReadOnly),
@@ -148,6 +154,12 @@ pub(crate) fn read_text(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "UTF-8 글이 아니라 쓰지 않습니다".to_owned())
 }
 
+/// `x.md` 의 이름 `x`. 대문자가 섞인 확장자(`x.MD`)는 이름 그대로다 — 점이 있어 규칙에 어긋난다고 알리게 된다.
+pub(crate) fn md_name(file: &str) -> Option<&str> {
+    let odd = || file.to_ascii_lowercase().ends_with(".md").then_some(file);
+    file.strip_suffix(".md").or_else(odd)
+}
+
 /// 명령 파일과 하위 폴더 한 겹. 링크인 폴더는 이름만 올린다 — 읽을 때 링크라고 알린다.
 fn collect(dir: &Path, group: Option<&str>, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -161,10 +173,7 @@ fn collect(dir: &Path, group: Option<&str>, out: &mut Vec<(String, PathBuf)>) {
         let linked_folder = kind.as_ref().is_ok_and(|k| k.is_symlink()) && path.is_dir();
         if group.is_none() && kind.is_ok_and(|k| k.is_dir()) {
             collect(&path, Some(&file_name), out);
-        } else if let Some(stem) = file_name
-            .strip_suffix(".md")
-            .or(linked_folder.then_some(&file_name))
-        {
+        } else if let Some(stem) = md_name(&file_name).or(linked_folder.then_some(&file_name)) {
             let name = match group {
                 Some(g) => format!("{g}:{stem}"),
                 None => stem.to_owned(),
@@ -334,6 +343,8 @@ mod tests {
                     "---\nagent: other\ndescription: |\n  첫\n  둘\n---\n글\n",
                 ),
                 ("upper.md", "---\nagent: Plan\n---\n글\n"),
+                ("upperkey.md", "---\nAgent: plan\n---\n글\n"),
+                ("shifted.md", "---\ndescription: d\n agent: plan\n---\n글\n"),
                 ("listed.md", "---\nagent:\n  - plan\n---\n글\n"),
                 (
                     "noted.md",
@@ -343,6 +354,8 @@ mod tests {
                 ("git/commit.md", "커밋해\n"),
                 ("git/deep/x.md", "너무 깊다\n"),
                 ("Bad.md", "글\n"),
+                ("caps.MD", "글\n"),
+                ("notes.txt", "글\n"),
                 ("empty.md", "---\ndescription: x\n---\n\n"),
                 ("open.md", "---\na: b\n"),
                 ("big.md", &"x".repeat(FILE_MAX as usize + 1)),
@@ -364,9 +377,12 @@ mod tests {
             "명령 review: 사용자의 것이 아니어서",
             "명령 odd: agent 가",
             "명령 upper: agent 가",
+            "명령 upperkey: agent 를 적은",
+            "명령 shifted: agent 를 적은",
             "명령 listed: agent 가",
             "명령 help: 내장 명령",
             "명령 Bad: 이름이",
+            "명령 caps.MD: 이름이",
             "명령 empty: 보낼 글이",
             "명령 open: 프론트매터를",
             "명령 big: 파일이 너무 커서",
@@ -376,7 +392,7 @@ mod tests {
                 "{want}: {notices:?}"
             );
         }
-        assert_eq!(notices.len(), 11, "{notices:?}");
+        assert_eq!(notices.len(), 14, "{notices:?}");
         let (commands, _) = load(&t.0, Origin::Bundle, &["help"]);
         assert_eq!(commands[3].mode, None);
         let (commands, _) = load(&t.0, Origin::User, &["help"]);

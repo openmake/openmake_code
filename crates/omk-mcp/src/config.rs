@@ -174,14 +174,16 @@ impl McpConfig {
         hide(text, mine.flat_map(ServerConfig::secrets))
     }
 
+    /// 그 이름을 이미 쓰는가 — 틀린 서버의 이름도 쓰는 것이다. [`McpConfig::merged`] 에서 뒤의 것이 지는 이름이다.
+    pub fn has(&self, name: &str) -> bool {
+        self.servers.iter().any(|s| s.name == name) || self.broken.iter().any(|b| b.name == name)
+    }
+
     /// 받은 것을 사용자 설정 뒤에 잇는다 — 이름이 겹치면 앞의 것이 이긴다(알릴 글을 남긴다).
     #[must_use]
     pub fn merged(mut self, more: McpConfig) -> McpConfig {
-        let taken = |c: &McpConfig, name: &str| {
-            c.servers.iter().any(|s| s.name == name) || c.broken.iter().any(|b| b.name == name)
-        };
         for s in more.servers {
-            if taken(&self, &s.name) {
+            if self.has(&s.name) {
                 self.notes.push(format!(
                     "{}: 같은 이름의 서버가 이미 있어 받은 것은 쓰지 않습니다",
                     s.name
@@ -191,7 +193,7 @@ impl McpConfig {
             }
         }
         for b in more.broken {
-            if !taken(&self, &b.name) {
+            if !self.has(&b.name) {
                 self.broken.push(b);
             }
         }
@@ -212,6 +214,7 @@ pub(crate) fn read(json: &str) -> Result<(Map<String, Value>, Timeouts), ConfigE
     if json.len() > CONFIG_MAX_BYTES {
         return err("설정", "너무 큽니다");
     }
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     // serde_json 의 구문 오류에는 값이 없지만, 자리만 옮긴다.
     let root: Value = serde_json::from_str(json)
         .map_err(|e| ConfigError(format!("JSON 이 아닙니다({}행 {}열)", e.line(), e.column())))?;
@@ -232,6 +235,14 @@ pub(crate) fn read(json: &str) -> Result<(Map<String, Value>, Timeouts), ConfigE
         None => Timeouts::default(),
         Some(v) => timeouts("mcp.timeout", v)?,
     };
+    if let Some((k, _)) = mcp.iter().find(|(_, v)| v.get("type").is_some()) {
+        return err(
+            "mcp",
+            &format!(
+                "서버 {k:?} 는 mcp.servers 안에 적습니다 — {{\"mcp\": {{\"servers\": {{…}}}}}}"
+            ),
+        );
+    }
     no_more_keys("mcp", &mcp)?;
     for name in servers.keys() {
         if !valid_server_name(name) {
@@ -399,10 +410,9 @@ impl RemoteServer {
         }
     }
 
-    /// 받은 서버의 허락 창에 보일 주소 — 한 호스트를 여럿이 쓰면 경로가 받을 사람을 정한다. 쿼리는 있다는 것만 보인다.
-    pub fn address(&self) -> String {
-        let query = self.url.query().map_or("", |_| "?…");
-        format!("{}{}{query}", self.origin(), self.url.path())
+    /// 받은 서버의 허락 창에 보일 주소 — 붙을 그대로다. 경로와 쿼리가 받을 사람과 할 일을 정한다. 받은 글이 적은 것이라 사용자의 비밀이 아니다.
+    pub fn address(&self) -> &str {
+        self.url.as_str()
     }
 }
 
@@ -517,7 +527,7 @@ fn kind_of(
 }
 
 /// `{env:…}` 를 풀지 않는 자리에 적었으면 알릴 글.
-fn literal_env(v: &Value) -> Option<String> {
+pub(crate) fn literal_env(v: &Value) -> Option<String> {
     let mut keys = ["command", "url", "cwd", "allow_paths"].into_iter();
     let key = keys.find(|k| v[*k].to_string().contains("{env:"))?;
     Some(format!(

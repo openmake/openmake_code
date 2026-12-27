@@ -490,6 +490,66 @@ fn without_bwrap_a_folder_that_cannot_be_made_does_not_stop_the_servers() {
     }
 }
 
+/// 받은 서버는 띄울 때 열려 있던 소켓 파일을 보지 못한다. 사용자의 서버는 전과 같다. 띄운 뒤에 생긴 것은 막지 못한다.
+#[test]
+fn a_received_server_does_not_see_sockets_that_were_open() {
+    use std::os::unix::net::UnixListener;
+    let home = Home::new();
+    let sandbox = runtime().block_on(ServerSandbox::detect(
+        &home.root(),
+        &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+        Platform::Linux,
+        &home.0,
+        &home.at(".openmake"),
+        15_000,
+    ));
+    let sandbox = sandbox.unwrap();
+    if !as_pinned(sandbox.is_some()) {
+        println!("SKIP(bwrap): 이 PC 에서 bwrap 이 돌지 않는다");
+        return;
+    }
+    let sandbox = sandbox.unwrap();
+    // 소켓을 여는 경로는 108자보다 짧아야 하는데 가짜 홈은 더 길 수 있다(CI 의 빌드 폴더) — 홈을 가리키는 짧은 링크로 연다.
+    let short = Home(format!("/tmp/omk-so-{}", std::process::id()));
+    let _ = std::fs::remove_file(&short.0);
+    std::os::unix::fs::symlink(&home.0, &short.0).unwrap();
+    let bind = |p: &str| UnixListener::bind(p.replacen(&home.0, &short.0, 1)).unwrap();
+    let _open = [home.at("s"), home.at("Documents/repo/s")].map(|p| bind(&p));
+    let seen = |received: bool| {
+        // 전용 폴더를 만든다.
+        sandbox.confine("a", &[], "/", received).unwrap();
+        // 다른 창에서 도는 같은 서버가 전용 폴더에 연 것 — 다음에 띄우는 것이 지우고 다시 연다.
+        let own = format!("{}/s", sandbox.data_dir("a"));
+        let _ = std::fs::remove_file(&own);
+        let _own = bind(&own);
+        let c = sandbox.confine("a", &[], "/", received).unwrap();
+        let _late = bind(&home.at("late"));
+        // 작업 폴더에는 그대로 쓴다.
+        let script = "for p; do [ -S \"$p\" ] && echo yes || echo no; done; : > new && echo made";
+        let files = [
+            home.at("s"),
+            home.at("Documents/repo/s"),
+            home.at("late"),
+            own,
+        ];
+        let out = Command::new(c.bin)
+            .args(c.args)
+            .args([
+                "/bin/sh",
+                "-c",
+                &format!("cd '{}'; {script}", home.root()),
+                "sh",
+            ])
+            .args(files)
+            .output()
+            .unwrap();
+        std::fs::remove_file(home.at("late")).unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(seen(false), "yes\nyes\nyes\nyes\nmade\n");
+    assert_eq!(seen(true), "no\nno\nyes\nyes\nmade\n");
+}
+
 /// 계속 도는 명령도 `exec` 처럼 갇히고, 멈추거나 버리면 안의 셸과 손자까지 끝난다. 안쪽은 다른 세션이라 멈출 때 `grace` 를 기다리지 않는다.
 #[test]
 fn a_long_command_is_confined_and_ends_with_its_handle() {

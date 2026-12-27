@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use omk_bridge_core::realpath;
 use serde_json::{Value, json};
 
-use crate::frontmatter::split_frontmatter;
+use crate::frontmatter::{Frontmatter, split_frontmatter};
 use crate::paths::private_path;
 use crate::received::Place;
 
@@ -151,11 +151,16 @@ fn load_one(id: &str, dir: &Path, origin: Origin) -> Result<Skill, String> {
         place: None,
         name: front.fields.get("name").map(|n| one_line(n)),
         description,
-        hidden: front
-            .fields
-            .get("disable-model-invocation")
-            .is_some_and(|v| v.trim() == "true"),
+        hidden: hidden(&front),
     })
+}
+
+/// 모델에게 알리지 않으려 한 스킬인가 — 적었는데 읽지 못했거나 모르는 값이면 그렇게 본다. 없는 것으로 보면 모델이 스스로 부른다.
+fn hidden(front: &Frontmatter) -> bool {
+    const KEY: &str = "disable-model-invocation";
+    let off = ["", "false", "no", "off", "0"];
+    let on = |v: &String| !off.contains(&v.trim().to_ascii_lowercase().as_str());
+    front.unread(KEY) || front.fields.get(KEY).is_some_and(on)
 }
 
 /// 폴더 안의 파일 — 링크를 푼 실제 경로. 폴더 밖이거나 자격증명 자리면 `None` 이다(받은 이름과 푼 이름을 둘 다 본다).
@@ -367,6 +372,33 @@ mod tests {
                 .unwrap()
                 .contains("본문 secret")
         );
+    }
+
+    /// 숨기려 한 것이 적은 꼴 때문에 목록에 오르지 않는다.
+    #[test]
+    fn a_skill_meant_to_be_hidden_is_hidden() {
+        let t = tmp("hidden");
+        for (line, hidden) in [
+            ("disable-model-invocation: true", true),
+            ("disable-model-invocation: True", true),
+            ("disable-model-invocation: \"true\"", true),
+            ("disable-model-invocation: yes", true),
+            ("disable-model-invocation: [true]", true),
+            ("Disable-Model-Invocation: true", true),
+            ("disable_model_invocation: true", true),
+            ("disable-model-invocation：true", true),
+            ("\"disable-model-invocation\": true", true),
+            ("name: x\n disable-model-invocation: true", true),
+            ("disable-model-invocation: false", false),
+            ("disable-model-invocation: False # 켠다", false),
+            ("disable-model-invocation:", false),
+            ("# disable-model-invocation: true", false),
+            ("name: x", false),
+        ] {
+            make(&t.0, "s", "d", &format!("{line}\n"));
+            let (skills, _) = scan_skills(&[(t.0.clone(), Origin::User)]);
+            assert_eq!(skills[0].hidden, hidden, "{line}");
+        }
     }
 
     /// 설명이 넘치면 id 만, 그래도 넘치면 앞의 것만 낸다.

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use omk_bridge_core::server_sandbox::DATA_DIR;
 use omk_bridge_host::visible;
+use omk_mcp::McpConfig;
 use serde_json::Value;
 
 use crate::commands::{one_line, read_text};
@@ -57,8 +58,13 @@ fn name_ok(name: &str) -> bool {
     !name.is_empty() && name.len() <= 32 && name.bytes().all(ok)
 }
 
+/// Windows 의 편집기가 붙이는 표시(BOM)를 뗀다.
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 fn manifest(text: &str) -> Result<Manifest, String> {
-    let Ok(Value::Object(all)) = serde_json::from_str(text) else {
+    let Ok(Value::Object(all)) = serde_json::from_str(without_bom(text)) else {
         return Err("JSON 객체가 아닙니다".to_owned());
     };
     let known = ["name", "version", "description"];
@@ -240,7 +246,9 @@ async fn offer(
         return Err("복사하는 동안 꾸러미가 바뀌었습니다".to_owned());
     }
     let digest = trust::tree_digest(incoming)?;
-    let (found, notices) = received::bundle(incoming);
+    let (found, mut notices) = received::bundle(incoming);
+    let (servers, unused) = mcp_servers(incoming)?;
+    notices.extend(unused);
     crate::extensions::tell(&notices);
     let mut w = Window::new();
     w.say(&format!(
@@ -249,7 +257,7 @@ async fn offer(
     w.given(&now.version);
     w.given(&short(&now.description));
     received::describe(&mut w, &found, received::ASKS);
-    if let servers @ 1.. = mcp_servers(incoming)? {
+    if servers > 0 {
         w.say(&format!(
             "MCP 서버 {servers}개는 대화를 시작할 때 서버마다 따로 묻습니다"
         ));
@@ -355,15 +363,28 @@ fn delete(target: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// 꾸러미의 `mcp.json` 에 적힌 서버의 수 — 읽지 못하면 더하지 않는다.
-fn mcp_servers(dir: &Path) -> Result<usize, String> {
+/// 꾸러미의 `mcp.json` 에 적힌, 대화를 시작할 때 물을 서버의 수와 쓰지 못할 것의 까닭 — 읽지 못하면 더하지 않는다.
+fn mcp_servers(dir: &Path) -> Result<(usize, Vec<String>), String> {
     let file = dir.join("mcp.json");
     if !file.exists() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let text = read_text(&file).map_err(|why| format!("mcp.json: {why}"))?;
-    let v: Value = serde_json::from_str(&text).map_err(|_| "mcp.json: JSON 이 아닙니다")?;
-    Ok(v["mcp"]["servers"].as_object().map_or(0, |s| s.len()))
+    let v: Value =
+        serde_json::from_str(without_bom(&text)).map_err(|_| "mcp.json: JSON 이 아닙니다")?;
+    let unused = |why: &str| format!("mcp.json 의 MCP 서버를 쓰지 않습니다 — {why}");
+    if v.is_object() && v.get("mcp").is_none() {
+        let why = r#"맨 바깥에 mcp 가 없습니다. {"mcp": {"servers": {…}}} 꼴로 적습니다"#;
+        return Ok((0, vec![unused(why)]));
+    }
+    Ok(match McpConfig::parse_untrusted(&text) {
+        Ok(u) => {
+            let broken = u.broken().iter();
+            let told = broken.map(|b| format!("mcp.json 의 MCP 서버 {}: {}", b.name, b.why));
+            (u.servers().len(), told.collect())
+        }
+        Err(e) => (0, vec![unused(&e.to_string())]),
+    })
 }
 
 #[cfg(test)]
@@ -405,6 +426,46 @@ mod tests {
     }
 
     #[test]
+    fn servers_that_will_not_be_used_are_told() {
+        let t = tmp("mcp");
+        assert_eq!(mcp_servers(&t.0), Ok((0, Vec::new())));
+        let read = |text: &str| {
+            std::fs::write(t.0.join("mcp.json"), text).unwrap();
+            mcp_servers(&t.0)
+        };
+        let docs = r#""docs":{"type":"local","command":["x"]}"#;
+        let good = format!(r#"{{"mcp":{{"servers":{{{docs}}}}}}}"#);
+        assert_eq!(read(&good), Ok((1, Vec::new())));
+        assert_eq!(read(&format!("\u{feff}{good}")), Ok((1, Vec::new())));
+        assert_eq!(read(r#"{"mcp":{"servers":{}}}"#), Ok((0, Vec::new())));
+        for (text, servers, why) in [
+            (
+                format!(r#"{{"servers":{{{docs}}}}}"#),
+                0,
+                "맨 바깥에 mcp 가 없습니다",
+            ),
+            (
+                format!(r#"{{"mcpServers":{{{docs}}}}}"#),
+                0,
+                "맨 바깥에 mcp 가 없습니다",
+            ),
+            ("{}".to_owned(), 0, "맨 바깥에 mcp 가 없습니다"),
+            (format!(r#"{{"mcp":{{{docs}}}}}"#), 0, "docs"),
+            ("[]".to_owned(), 0, "객체가 아닙니다"),
+            (
+                format!(r#"{{"mcp":{{"servers":{{{docs},"bad":{{"type":"local"}}}}}}}}"#),
+                1,
+                "MCP 서버 bad: ",
+            ),
+        ] {
+            let (n, told) = read(&text).unwrap();
+            assert_eq!((n, told.len()), (servers, 1), "{text} {told:?}");
+            assert!(told[0].contains(why), "{text} {told:?}");
+        }
+        assert!(read("{").is_err());
+    }
+
+    #[test]
     fn empty_folders_are_counted_too() {
         let t = tmp("many");
         let from = t.0.join("from/skills");
@@ -424,6 +485,7 @@ mod tests {
             (m.name.as_str(), m.version.as_str(), m.description.as_str()),
             ("ok", "1.0", "d")
         );
+        assert!(manifest("\u{feff}{\"name\":\"ok\",\"version\":\"1\"}").is_ok());
         for bad in [
             r#"{"name":"../x","version":"1"}"#,
             r#"{"name":"..","version":"1"}"#,

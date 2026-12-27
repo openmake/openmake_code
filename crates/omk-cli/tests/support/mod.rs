@@ -27,6 +27,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 pub const KEY: &str = "omk_live_SYNTHETIC_TEST_KEY";
 const WAIT: Duration = Duration::from_secs(30);
+const LIVE_MAX: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct Req {
@@ -544,6 +545,22 @@ pub struct Live {
     child: Child,
     lines: BufReader<std::process::ChildStdout>,
     pub seen: Vec<String>,
+    /// 버려지면 [`limit`] 의 실이 끝난다.
+    _limit: std::sync::mpsc::Sender<()>,
+}
+
+/// 멈춘 CLI 를 끝낸다 — 기다리는 글이 나오지 않거나 뜻밖의 것을 물으면 시험이 멈추지 않고 본 것을 보이며 떨어지게.
+fn limit(pid: u32) -> std::sync::mpsc::Sender<()> {
+    use std::sync::mpsc;
+    let (alive, over) = mpsc::channel();
+    std::thread::spawn(move || {
+        if over.recv_timeout(LIVE_MAX) == Err(mpsc::RecvTimeoutError::Timeout) && cfg!(unix) {
+            let _ = Command::new("/bin/kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+    });
+    alive
 }
 
 impl Live {
@@ -551,6 +568,7 @@ impl Live {
         let mut child = c.spawn().unwrap();
         Live {
             lines: BufReader::new(child.stdout.take().unwrap()),
+            _limit: limit(child.id()),
             child,
             seen: Vec::new(),
         }

@@ -194,7 +194,11 @@ fn tree_digest_rules() {
         std::os::unix::fs::symlink(&t.0, linked.0.join("bundle")).unwrap();
         assert!(tree_digest(&linked.0.join("bundle")).is_err());
         std::fs::remove_file(t.0.join("link")).unwrap();
-        let _socket = std::os::unix::net::UnixListener::bind(t.0.join("s")).unwrap();
+        // 소켓을 여는 경로는 108자(macOS 104자)보다 짧아야 하는데 임시 폴더는 더 길 수 있다 — 짧은 링크로 연다.
+        let short = Tmp(format!("/tmp/omk-trust-{}", std::process::id()).into());
+        let _ = std::fs::remove_file(&short.0);
+        std::os::unix::fs::symlink(&t.0, &short.0).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(short.0.join("s")).unwrap();
         assert!(tree_digest(&t.0).is_err());
     }
 }
