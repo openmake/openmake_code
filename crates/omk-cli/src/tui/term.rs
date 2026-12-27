@@ -13,13 +13,15 @@ use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
 };
+use crossterm::style::Colored;
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
     enable_raw_mode, supports_keyboard_enhancement,
 };
 use crossterm::{execute, queue};
 use omk_bridge_host::visible;
-use ratatui_core::terminal::Terminal;
+use ratatui_core::style::Color;
+use ratatui_core::terminal::{Frame, Terminal};
 use ratatui_crossterm::CrosstermBackend;
 use tokio::sync::mpsc;
 
@@ -67,15 +69,37 @@ fn restore() {
 
 /// 전체 화면 — 버리면 터미널이 돌아온다.
 pub(crate) struct Full {
-    pub(crate) screen: Terminal<CrosstermBackend<Stdout>>,
+    screen: Terminal<CrosstermBackend<Stdout>>,
     before: Hook,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
 
+/// 한 번 그린다. 색을 끄면(`NO_COLOR`) 여기서 뺀다 — crossterm 은 색이 바뀔 자리에 `ESC[;m` 을 보내, 같은 칸에 막 켠 반전까지 끈다. 확인 창에서
+/// 진짜 탭과 글자 `\t` 를 가르는 것이 반전이다.
+fn paint<W: Write>(
+    screen: &mut Terminal<CrosstermBackend<W>>,
+    colors: bool,
+    view: impl FnOnce(&mut Frame<'_>),
+) -> std::io::Result<()> {
+    screen.draw(|f| {
+        view(f);
+        if !colors {
+            for cell in &mut f.buffer_mut().content {
+                (cell.fg, cell.bg) = (Color::Reset, Color::Reset);
+            }
+        }
+    })?;
+    Ok(())
+}
+
 pub(crate) type Keys = mpsc::UnboundedReceiver<(Event, Instant)>;
 
 impl Full {
+    pub(crate) fn draw(&mut self, view: impl FnOnce(&mut Frame<'_>)) -> std::io::Result<()> {
+        paint(&mut self.screen, !Colored::ansi_color_disabled(), view)
+    }
+
     pub(crate) fn open() -> std::io::Result<(Full, Keys)> {
         let screen = Terminal::new(CrosstermBackend::new(stdout()))?;
         let before: Hook = take_hook().into();
@@ -164,8 +188,40 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
-    use super::{CHANGED, Full};
+    use ratatui_core::layout::Rect;
+    use ratatui_core::style::Style;
+    use ratatui_core::terminal::{Terminal, TerminalOptions, Viewport};
+    use ratatui_crossterm::CrosstermBackend;
+
+    use super::{CHANGED, Full, paint};
     use crate::out;
+
+    /// 색을 끄면 색에 관한 것은 하나도 보내지 않고 반전은 보낸다.
+    #[test]
+    fn without_colors_only_the_marks_are_sent() {
+        for colors in [true, false] {
+            let viewport = Viewport::Fixed(Rect::new(0, 0, 4, 2));
+            let mut sent = Vec::new();
+            let mut screen = Terminal::with_options(
+                CrosstermBackend::new(&mut sent),
+                TerminalOptions { viewport },
+            )
+            .unwrap();
+            paint(&mut screen, colors, |f| {
+                f.buffer_mut().set_string(0, 0, "가", Style::new().green());
+                f.buffer_mut()
+                    .set_string(0, 1, "\\t", Style::new().reversed());
+            })
+            .unwrap();
+            drop(screen);
+            let sent = String::from_utf8(sent).unwrap();
+            let (drawn, _) = sent.rsplit_once("\\t").unwrap();
+            assert!(drawn.contains("\x1b[7m"), "{sent:?}");
+            let painted =
+                drawn.contains("38;5") || drawn.contains("39;49") || drawn.contains("\x1b[;m");
+            assert_eq!(painted, colors, "{sent:?}");
+        }
+    }
 
     /// 아래 시험이 의사 터미널 안에서 부른다.
     #[test]

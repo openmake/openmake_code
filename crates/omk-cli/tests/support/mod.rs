@@ -470,6 +470,11 @@ impl Pc {
     /// 80×24 터미널에서 — 끝난 뒤 터미널 모드가 처음과 같으면 `TTY-SAME` 을 찍는다. 실행 파일의 pid 는 홈의 `pid` 에 있다.
     #[cfg(target_os = "macos")]
     pub fn full_terminal(&self, args: &[&str]) -> Live {
+        self.full_terminal_in(args, "TERM", "xterm-256color")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn full_terminal_in(&self, args: &[&str], key: &str, value: &str) -> Live {
         const RUN: &str = r#"stty rows 24 cols 80; b=$(stty -g)
 /bin/sh -c 'echo $$ > "$HOME/pid"; exec "$0" "$@"' "$0" "$@"; c=$?
 [ "$b" = "$(stty -g)" ] && echo TTY-SAME; exit $c"#;
@@ -477,7 +482,7 @@ impl Pc {
         c.args(["-q", "/dev/null", "/bin/sh", "-c", RUN, BIN])
             .args(args);
         let mut c = self.dress(c);
-        c.stdin(Stdio::piped());
+        c.env(key, value).stdin(Stdio::piped());
         Live::spawn(c)
     }
 
@@ -587,9 +592,9 @@ impl Live {
         }
     }
 
-    /// 줄바꿈 없이 끝나는 글(질문·친 글자의 메아리)이 나올 때까지 읽는다.
+    /// 줄바꿈 없이 끝나는 글(질문·친 글자의 메아리)이 나올 때까지 읽는다. 읽은 것을 돌려준다.
     #[cfg(target_os = "macos")]
-    pub fn shown(&mut self, text: &str) {
+    pub fn shown(&mut self, text: &str) -> String {
         let mut got = Vec::new();
         while !got.ends_with(text.as_bytes()) {
             let mut b = [0];
@@ -597,6 +602,7 @@ impl Live {
             assert!(n > 0, "'{text}' 전에 끝났다: {:?}", self.seen);
             got.push(b[0]);
         }
+        String::from_utf8_lossy(&got).into_owned()
     }
 
     /// 터미널에서 글자를 친다.

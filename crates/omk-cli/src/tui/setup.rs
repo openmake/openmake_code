@@ -304,8 +304,7 @@ async fn fill(setup: Setup, ctx: &Context) -> Result<(Option<Saved>, Vec<String>
     let mut signals = Signals::new();
     let mut doing: Option<Job> = None;
     loop {
-        full.screen
-            .draw(|f| draw(&mut form, f, Instant::now()))
+        full.draw(|f| draw(&mut form, f, Instant::now()))
             .map_err(|e| format!("화면을 그리지 못했습니다: {e}"))?;
         let before = form.setup.step().clone();
         tokio::select! {

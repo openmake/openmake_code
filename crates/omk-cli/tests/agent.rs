@@ -636,7 +636,11 @@ fn a_linked_sessions_folder_is_not_written() {
 /// 전체 화면을 켠다 — 터미널의 종류를 묻는 물음에 답하고 상태 줄이 보일 때까지 기다린다.
 #[cfg(target_os = "macos")]
 fn open_full(pc: &Pc, args: &[&str]) -> Live {
-    let mut t = pc.full_terminal(args);
+    opened(pc.full_terminal(args))
+}
+
+#[cfg(target_os = "macos")]
+fn opened(mut t: Live) -> Live {
     t.shown("\x1b[c");
     t.keys("\x1b[?62c");
     t.shown("\x1b[?1049h");
@@ -754,6 +758,30 @@ fn a_signal_gives_the_terminal_back() {
     let r = t.end();
     assert_eq!(r.code, Some(143), "{:?}", r.out);
     restored(&r);
+    server.join().unwrap();
+}
+
+/// 색을 꺼도(`NO_COLOR`) 진짜 탭의 반전은 남는다 — 색을 바꾸는 자리에서 모두 끄는 `ESC[;m` 을 보내지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn marks_stay_on_the_full_screen_without_colors() {
+    let (url, server) = serve(vec![
+        asks("edit", json!({"path": "t.go", "old": "\tb", "new": "\\tb"})),
+        says("DONE"),
+    ]);
+    let pc = Pc::logged_in(&url);
+    std::fs::write(pc.work.join("t.go"), "a\n\tb\n\tc\n").unwrap();
+    let mut t = opened(pc.full_terminal_in(&["agent"], "NO_COLOR", "1"));
+    t.keys("go\r");
+    t.shown("t.go");
+    let window = t.shown("y=");
+    assert!(window.contains("\x1b[7m\\"), "{window:?}");
+    assert!(!window.contains("\x1b[;m"), "{window:?}");
+    t.keys("n");
+    t.shown("DONE");
+    t.keys("\x03\x03");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{:?}", r.out);
     server.join().unwrap();
 }
 
