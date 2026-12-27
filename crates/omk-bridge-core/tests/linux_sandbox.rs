@@ -509,16 +509,21 @@ fn a_received_server_does_not_see_sockets_that_were_open() {
         return;
     }
     let sandbox = sandbox.unwrap();
-    let _open = [home.at("s"), home.at("Documents/repo/s")].map(|p| UnixListener::bind(p).unwrap());
+    // 소켓을 여는 경로는 108자보다 짧아야 하는데 가짜 홈은 더 길 수 있다(CI 의 빌드 폴더) — 홈을 가리키는 짧은 링크로 연다.
+    let short = Home(format!("/tmp/omk-so-{}", std::process::id()));
+    let _ = std::fs::remove_file(&short.0);
+    std::os::unix::fs::symlink(&home.0, &short.0).unwrap();
+    let bind = |p: &str| UnixListener::bind(p.replacen(&home.0, &short.0, 1)).unwrap();
+    let _open = [home.at("s"), home.at("Documents/repo/s")].map(|p| bind(&p));
     let seen = |received: bool| {
         // 전용 폴더를 만든다.
         sandbox.confine("a", &[], "/", received).unwrap();
         // 다른 창에서 도는 같은 서버가 전용 폴더에 연 것 — 다음에 띄우는 것이 지우고 다시 연다.
         let own = format!("{}/s", sandbox.data_dir("a"));
         let _ = std::fs::remove_file(&own);
-        let _own = UnixListener::bind(&own).unwrap();
+        let _own = bind(&own);
         let c = sandbox.confine("a", &[], "/", received).unwrap();
-        let _late = UnixListener::bind(home.at("late")).unwrap();
+        let _late = bind(&home.at("late"));
         // 작업 폴더에는 그대로 쓴다.
         let script = "for p; do [ -S \"$p\" ] && echo yes || echo no; done; : > new && echo made";
         let files = [
