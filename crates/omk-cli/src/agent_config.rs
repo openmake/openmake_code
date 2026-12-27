@@ -12,6 +12,7 @@ use omk_mcp::McpConfig;
 use serde_json::{Map, Value, json};
 
 use crate::agent::CONTEXT_MIN;
+use crate::json_help;
 use crate::private_file::read_text;
 
 pub(crate) const FILE: &str = "agent.json";
@@ -75,6 +76,8 @@ impl Default for Settings {
 pub(crate) struct Fields {
     pub(crate) at: String,
     pub(crate) left: Map<String, Value>,
+    /// 꺼내 본 키 — 쓸 수 있는 것이다.
+    known: Vec<String>,
 }
 
 impl Fields {
@@ -83,14 +86,20 @@ impl Fields {
             Value::Object(left) => Ok(Fields {
                 at: at.to_owned(),
                 left,
+                known: Vec::new(),
             }),
             _ => Err(format!("{at}: 객체가 아닙니다")),
         }
     }
 
+    pub(crate) fn take(&mut self, k: &str) -> Option<Value> {
+        self.known.push(k.to_owned());
+        self.left.remove(k)
+    }
+
     /// 안의 객체 — 없으면 빈 것.
     pub(crate) fn inner(&mut self, k: &str) -> Result<Fields, String> {
-        let v = self.left.remove(k).unwrap_or_else(|| json!({}));
+        let v = self.take(k).unwrap_or_else(|| json!({}));
         Fields::new(&self.name(k), v)
     }
 
@@ -103,7 +112,7 @@ impl Fields {
     }
 
     pub(crate) fn text(&mut self, k: &str) -> Result<Option<String>, String> {
-        match self.left.remove(k) {
+        match self.take(k) {
             None => Ok(None),
             Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s)),
             Some(_) => Err(format!("{}: 비지 않은 글이어야 합니다", self.name(k))),
@@ -111,14 +120,15 @@ impl Fields {
     }
 
     pub(crate) fn number(&mut self, k: &str, min: usize) -> Result<Option<usize>, String> {
-        let Some(v) = self.left.remove(k) else {
+        let Some(v) = self.take(k) else {
             return Ok(None);
         };
+        let bare = unquoted(&v);
         v.as_u64()
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n >= min)
             .map(Some)
-            .ok_or_else(|| format!("{}: {min} 이상의 정수여야 합니다", self.name(k)))
+            .ok_or_else(|| format!("{}: {min} 이상의 정수여야 합니다{bare}", self.name(k)))
     }
 
     /// 켜고 끄는 값 — 없으면 꺼짐.
@@ -128,26 +138,66 @@ impl Fields {
 
     /// 적지 않았으면 `None`.
     pub(crate) fn maybe_switch(&mut self, k: &str) -> Result<Option<bool>, String> {
-        match self.left.remove(k) {
+        match self.take(k) {
             None => Ok(None),
             Some(Value::Bool(b)) => Ok(Some(b)),
-            Some(_) => Err(format!("{}: true 또는 false 여야 합니다", self.name(k))),
+            Some(v) => Err(format!(
+                "{}: true 또는 false 여야 합니다{}",
+                self.name(k),
+                unquoted(&v)
+            )),
         }
     }
 
     /// 정해진 낱말 중 하나.
     fn word<T: Copy>(&mut self, k: &str, words: [(&str, T); 2]) -> Result<Option<T>, String> {
-        match self.left.remove(k) {
+        match self.take(k) {
             None => Ok(None),
             Some(v) => word(&self.name(k), &v, words).map(Some),
+        }
+    }
+
+    /// 모르는 키 대신 적을 것.
+    fn instead(&self, k: &str) -> String {
+        let plain = |s: &str| -> String {
+            let letters = s.chars().filter(char::is_ascii_alphanumeric);
+            letters.map(|c| c.to_ascii_lowercase()).collect()
+        };
+        let k = plain(k);
+        if self.at == SHOWN && k == "providers" {
+            return "모델 서버는 ~/.openmake/providers.json 에 적습니다".to_owned();
+        }
+        if self.at == SHOWN && k == "mcpservers" {
+            return r#"MCP 서버는 "mcp": {"servers": {"이름": {"type": "local", "command": ["명령", "인자"]}}} 로 적습니다"#.to_owned();
+        }
+        let near = |known: &&String| {
+            let known = plain(known);
+            k.len() >= 4 && (known.starts_with(&k) || k.starts_with(&known))
+        };
+        match self.known.iter().find(near) {
+            Some(known) => format!("{known:?} 로 적으세요"),
+            None => format!("쓸 수 있는 것: {}", self.known.join(", ")),
         }
     }
 
     pub(crate) fn done(self) -> Result<(), String> {
         match self.left.keys().next() {
             None => Ok(()),
-            Some(k) => Err(format!("모르는 키입니다: {:?}", self.name(k))),
+            Some(k) => Err(format!(
+                "모르는 키입니다: {:?} — {}",
+                self.name(k),
+                self.instead(k)
+            )),
         }
+    }
+}
+
+/// 숫자나 true 를 글로 적었을 때.
+fn unquoted(v: &Value) -> &'static str {
+    if v.is_string() {
+        "(따옴표 없이)"
+    } else {
+        ""
     }
 }
 
@@ -270,10 +320,8 @@ fn tool_switches(mut f: Fields) -> Result<ToolSwitches, String> {
 }
 
 fn parse(text: &str) -> Result<Settings, String> {
-    let v: Value = serde_json::from_str(text)
-        .map_err(|e| format!("JSON 이 아닙니다({}행 {}열)", e.line(), e.column()))?;
-    let mut f = Fields::new(SHOWN, v)?;
-    let mcp = match f.left.remove("mcp") {
+    let mut f = Fields::new(SHOWN, json_help::read(text)?)?;
+    let mcp = match f.take("mcp") {
         Some(m) => McpConfig::parse(&json!({"mcp": m}).to_string()).map_err(|e| e.to_string())?,
         None => McpConfig::default(),
     };

@@ -28,6 +28,7 @@ mod extensions;
 mod front;
 mod guidance;
 mod insecure_http;
+mod json_help;
 mod link;
 mod login;
 mod mcp_confirm;

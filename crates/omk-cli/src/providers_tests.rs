@@ -356,3 +356,47 @@ fn set_aside_moves_the_broken_file() {
     assert!(set_aside(&d.0, 123).is_err());
     assert!(d.0.join("providers.json").exists());
 }
+
+/// 틀린 까닭과 고치는 법이 나온다. 적은 값은 나오지 않는다.
+#[test]
+fn a_mistake_says_how_to_fix_it() {
+    let at = |fields: &str| {
+        let text = format!(r#"{{"providers":{{"x":{{{fields}}}}}}}"#);
+        parse(&text).unwrap_err()
+    };
+    for (fields, told) in [
+        (r#""base_url":"SECRET.example""#, "http:// 나 https:// 로"),
+        (
+            r#""base_url":"http://localhost:1/v1/chat/completions/""#,
+            "/chat/completions 를 빼세요",
+        ),
+        (r#""base_url":"http://a b/SECRET""#, "빈칸"),
+        (
+            r#""base_url":"http://localhost:1/v1","api_key":"API_KEY=SECRET""#,
+            "`이름=` 을 빼고",
+        ),
+        (
+            r#""base_url":"http://localhost:1/v1","api_key":"SECRET 값""#,
+            "키 값만",
+        ),
+        (
+            r#""base_url":"http://localhost:1/v1","api_key_env":"API_KEY ""#,
+            "빈칸을 지우세요",
+        ),
+        (
+            r#""base_url":"http://localhost:1/v1","api_key_env":"API-KEY""#,
+            "영문·숫자·_",
+        ),
+    ] {
+        let e = at(fields);
+        assert!(e.contains(told), "{fields}: {e}");
+        assert!(!e.contains("SECRET"), "{e}");
+    }
+    // `=` 로 끝나거나 가운데에 있는 키는 키다.
+    for key in ["ABCDEF==", "abc=def", "sk-A=1"] {
+        let text = format!(
+            r#"{{"providers":{{"x":{{"base_url":"http://localhost:1/v1","api_key":"{key}"}}}}}}"#
+        );
+        assert!(parse(&text).is_ok(), "{key}");
+    }
+}

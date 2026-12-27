@@ -235,7 +235,11 @@ pub(crate) fn read(json: &str) -> Result<(Map<String, Value>, Timeouts), ConfigE
         None => Timeouts::default(),
         Some(v) => timeouts("mcp.timeout", v)?,
     };
-    if let Some((k, _)) = mcp.iter().find(|(_, v)| v.get("type").is_some()) {
+    if let Some((k, _)) = mcp.iter().find(|(_, v)| {
+        ["type", "command", "url"]
+            .iter()
+            .any(|k| v.get(k).is_some())
+    }) {
         return err(
             "mcp",
             &format!(

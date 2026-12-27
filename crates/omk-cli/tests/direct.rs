@@ -294,6 +294,26 @@ fn a_server_without_models_still_runs_when_the_model_is_set() {
     assert_eq!(seen.len(), 2, "{seen:?}");
 }
 
+/// 주소 끝의 `/v1` 을 빠뜨리면 그것부터 의심하게 한다.
+#[test]
+fn an_address_without_v1_is_told() {
+    for (tail, told) in [("", true), ("/v1", false)] {
+        let lost = || (404, "text/plain", "404 page not found".to_owned());
+        let (url, server) = serve(vec![lost(), lost()]);
+        let pc = Pc::new();
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}{tail}","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        let r = pc.run(&["agent", "질문"]);
+        assert_eq!(r.code, Some(1), "{}", r.err);
+        assert_eq!(r.err.contains("보통 /v1 로 끝납니다"), told, "{}", r.err);
+        server.join().unwrap();
+    }
+}
+
 #[test]
 fn a_single_listed_model_is_chosen_without_an_external_notice() {
     let (url, server) = serve(vec![listed(&[("qwen3:30b", "library")]), says("답")]);

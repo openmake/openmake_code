@@ -119,6 +119,12 @@ pub(crate) fn reason(e: &ApiError) -> String {
     }
 }
 
+/// 이 PC 의 주소인데 포트가 없는가 — 모델 서버는 거의 80 이 아닌 포트를 쓴다.
+fn without_port(url: &str) -> bool {
+    let host = url.split("://").nth(1).and_then(|r| r.split('/').next());
+    host.is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]")
+}
+
 /// 모델 서버의 오류를 연결에 맞는 글로 — 로그인·스코프 안내는 OpenMake 연결에서만 한다. 직접 연결은 서버마다 `code` 가 달라 상태 코드로만
 /// 가른다.
 fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
@@ -136,8 +142,12 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
         );
     }
     if matches!(e, ApiError::Network) {
+        let port = match without_port(&p.base_url) {
+            true => " (포트가 없습니다. 예: http://127.0.0.1:11434/v1)",
+            false => "",
+        };
         return format!(
-            "{e} — 모델 서버가 켜져 있는지 확인하세요: {}",
+            "{e} — 모델 서버가 켜져 있는지 확인하세요: {}{port}",
             visible::line(&p.base_url)
         );
     }
@@ -148,8 +158,12 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
         ),
         Some(404) => {
             let model = model.map_or(String::new(), |m| format!(", 모델 {}", visible::line(m)));
+            let v1 = match p.base_url.contains("/v1") {
+                true => "",
+                false => ". 주소는 보통 /v1 로 끝납니다",
+            };
             format!(
-                "주소나 모델 이름이 맞지 않습니다 — {}{model}",
+                "주소나 모델 이름이 맞지 않습니다 — {}{model}{v1}",
                 visible::line(&p.base_url)
             )
         }
@@ -1460,5 +1474,30 @@ mod extra_tools_tests {
             ..ToolSwitches::default()
         };
         assert!(extra_tools(on, false).todo);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_port;
+
+    #[test]
+    fn a_local_address_without_a_port_is_noticed() {
+        for url in [
+            "http://localhost",
+            "http://LOCALHOST/v1",
+            "http://127.0.0.1/v1",
+            "http://[::1]/",
+        ] {
+            assert!(without_port(url), "{url}");
+        }
+        for url in [
+            "http://localhost:1/v1",
+            "http://[::1]:1",
+            "https://a.example/v1",
+            "http://localhost.example",
+        ] {
+            assert!(!without_port(url), "{url}");
+        }
     }
 }

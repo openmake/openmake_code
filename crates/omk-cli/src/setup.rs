@@ -15,7 +15,7 @@ use omk_bridge_host::visible;
 use crate::context::{Context, Stop};
 use crate::out;
 use crate::providers::{
-    self, ENV_NAME_HERE, Kept, KeySource, Provider, looks_like_key, valid_base_url, valid_env_name,
+    self, ENV_NAME_HERE, Kept, KeySource, Provider, bad_base_url, looks_like_key, valid_env_name,
     valid_name,
 };
 use crate::sessions::unix_now;
@@ -231,11 +231,11 @@ impl Setup {
         let text = text.trim();
         match self.step {
             Step::Address => {
-                if valid_base_url(text) {
+                if let Some(why) = bad_base_url(text) {
+                    self.error = Some(why.to_owned());
+                } else {
                     self.base_url = Some(text.to_owned());
                     self.go(Step::KeyHow);
-                } else {
-                    self.error = Some("쓸 수 없는 주소입니다".to_owned());
                 }
             }
             Step::KeyEnv => {
