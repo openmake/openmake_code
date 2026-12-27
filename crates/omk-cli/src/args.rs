@@ -36,13 +36,15 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
                                    나갑니다. OMK_INSECURE_HTTP=1 과 같음)";
 
 /// 실험 명령이라 도움말(`HELP`)에는 한 줄만 싣는다.
-pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--provider <이름>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
+pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume [세션 id]] [--dir .] [--model <id>] [--provider <이름>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
         openmake-code agent setup
         openmake-code agent bundle add <폴더> | bundle remove <이름>
         openmake-code agent trust [forget <폴더>]
-        openmake-code agent sessions [--delete <세션 id> | --delete-all] [--dir .]
+        openmake-code agent sessions [--find <말> | --delete <세션 id> | --delete-all] [--dir .]
         openmake-code agent rsi [--dir .]
         (질문이 없으면 대화형 — 표준 입력이 터미널일 때만)
+  --resume            id 를 적지 않으면 최근 대화를 번호로 보이고 고르게 한다(터미널에서만)
+  --find <말>         이 폴더의 대화에서 질문과 답을 찾는다. 띄어 쓴 말은 모두 있어야 하고, 빈칸까지 맞추려면 '\"말 그대로\"' 처럼 따옴표째 적는다
   --provider <이름>   providers.json 의 제공자로 붙는다(openmake = 로그인한 서버)";
 /// 거두려던 것이 모델에 보내는 질문이 되지 않게, 모르는 꼴은 모두 이것을 보인다.
 const TRUST_USAGE: &str = "사용법: openmake-code agent trust [forget <폴더>]
@@ -397,13 +399,22 @@ fn parse_sessions(argv: &[String]) -> Command {
                 what = SessionsCommand::Delete(v.clone());
                 it.next();
             }
+            ("--find", Some(v)) if first => {
+                what = SessionsCommand::Find(v.clone());
+                it.next();
+            }
             ("--delete-all", _) if first => what = SessionsCommand::DeleteAll,
             ("--dir", None) => return Command::NoDir(AGENT_USAGE),
-            ("--delete" | "--delete-all", _) => return Command::Usage(AGENT_USAGE),
+            ("--find" | "--delete" | "--delete-all", _) => return Command::Usage(AGENT_USAGE),
             (a, _) if asks_help(a) => return Command::Help(AGENT_USAGE),
             (a, _) if like_option(a) => {
-                let known = ["dir", "delete", "delete-all"];
+                let known = ["dir", "find", "delete", "delete-all"];
                 return unknown(a, "agent --help", &known, false);
+            }
+            // 따옴표 없이 띄어 쓴 말.
+            (a, _) if let SessionsCommand::Find(words) = &mut what => {
+                words.push(' ');
+                words.push_str(a);
             }
             _ => return Command::Usage(AGENT_USAGE),
         }
@@ -546,9 +557,12 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
                 _ => return Command::Usage(AGENT_USAGE),
             },
             "--continue" if opts.start == Start::New => opts.start = Start::Last,
-            "--resume" if opts.start == Start::New => match it.next() {
-                Some(v) if !v.starts_with("--") => opts.start = Start::Id(v.clone()),
-                _ => return Command::Usage(AGENT_USAGE),
+            "--resume" if opts.start == Start::New => match it.as_slice().first() {
+                Some(v) if !v.starts_with("--") => {
+                    opts.start = Start::Id(v.clone());
+                    it.next();
+                }
+                _ => opts.start = Start::Pick,
             },
             "--continue" | "--resume" => return Command::Usage(AGENT_USAGE),
             w if words.is_empty() && blank(w) => {}
@@ -760,6 +774,8 @@ mod tests {
         ));
         for (a, start) in [
             (&["agent", "--continue"][..], Start::Last),
+            (&["agent", "--resume"], Start::Pick),
+            (&["agent", "--resume", "--plan"], Start::Pick),
             (
                 &["agent", "--resume", "x", "--context-tokens", "4096"],
                 Start::Id("x".into()),
@@ -772,13 +788,14 @@ mod tests {
         }
         for a in [
             &["agent", "가", "--model"][..],
-            &["agent", "--resume"],
             &["agent", "--resume", "--continue"],
             &["agent", "--continue", "--resume", "x"],
             &["agent", "--context-tokens", "100"],
             &["agent", "sessions", "정리해"],
             &["agent", "sessions", "--delete"],
             &["agent", "sessions", "--delete", "x", "--delete-all"],
+            &["agent", "sessions", "--find"],
+            &["agent", "sessions", "--find", "x", "--delete-all"],
             &["agent", "가", "--max-steps"],
             &["agent", "가", "--max-steps", "0"],
             &["agent", "가", "--max-steps", "많이"],
@@ -833,6 +850,16 @@ mod tests {
             what,
         };
         assert_eq!(p(&["agent", "sessions"]), want(".", SessionsCommand::List));
+        for (a, words) in [
+            (&["--find", "로그인 오류"][..], "로그인 오류"),
+            (&["--find", "로그인", "오류"], "로그인 오류"),
+            (&["--find", "--find"], "--find"),
+            (&["--find", ""], ""),
+        ] {
+            let a = [&["agent", "sessions", "--dir", "w"], a].concat();
+            let find = SessionsCommand::Find(words.into());
+            assert_eq!(p(&a), want("w", find), "{a:?}");
+        }
         assert_eq!(
             p(&["agent", "sessions", "--dir", "w", "--delete", "x"]),
             want("w", SessionsCommand::Delete("x".into()))
@@ -970,7 +997,7 @@ mod tests {
             (&["agent", "rsi"], "--dir --insecure-http --help", false),
             (
                 &["agent", "sessions"],
-                "--dir --delete --delete-all --insecure-http --help",
+                "--dir --find --delete --delete-all --insecure-http --help",
                 false,
             ),
         ] {

@@ -29,6 +29,7 @@ use crate::args::AGENT_USAGE;
 use crate::config::{self, Config};
 use crate::context::{self, Context, Stop, fail};
 use crate::extensions::{self, Gathered};
+use crate::find::{self, Hide, Query};
 use crate::front::{self, Front};
 use crate::guidance::Advisor;
 use crate::link::{self, Link, NoLink};
@@ -55,8 +56,6 @@ const MAX_STEPS: usize = 50;
 const CONTEXT_DEFAULT: usize = 32_768;
 /// 시스템 프롬프트와 도구 정의만으로 2천 토큰쯤 쓴다.
 pub(crate) const CONTEXT_MIN: usize = 4096;
-/// 세션 목록에 보이는 첫 질문의 길이(UTF-16 단위).
-const QUESTION_SHOWN: usize = 60;
 const NOT_A_TERMINAL: &str = "표준 입력이 터미널이 아니라 물을 수 없어 파일 변경을 거절했습니다(--auto-edit 를 주면 묻지 않고 고칩니다)";
 const NO_ONE_TO_ASK_MCP: &str = "표준 입력이 터미널이 아니라 물을 수 없어 MCP 도구를 거절했습니다(설정의 permissions.mcp 에서 allow 로 둔 것만 부릅니다)";
 /// `/mcp` 와 시작 알림에 보이는 서버 글의 길이(UTF-16 단위).
@@ -69,12 +68,15 @@ pub(crate) enum Start {
     New,
     /// 이 폴더에서 마지막으로 쓴 세션.
     Last,
+    /// 터미널에서 고른다. 연결하기 전에 `Id` 가 된다([`agent`]).
+    Pick,
     Id(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SessionsCommand {
     List,
+    Find(String),
     Delete(String),
     /// 이 폴더의 세션 모두.
     DeleteAll,
@@ -362,7 +364,7 @@ impl<'a> Desk<'a> {
         // 다른 서버로 이을 세션이면 그 서버에 아무것도 보내기 전에 묻는다.
         let store = Store::new(&ctx.dir, &folder)?;
         let last_link = match &args.start {
-            Start::New => None,
+            Start::New | Start::Pick => None,
             Start::Id(id) => store.last_link(id),
             Start::Last => store.last()?.and_then(|id| store.last_link(&id)),
         };
@@ -918,7 +920,7 @@ impl<'a> Desk<'a> {
     /// 새로 시작하거나 저장한 것을 잇는다. `save` 는 새 대화를 저장할지다.
     async fn begin(&mut self, save: bool) -> Result<Session, Stop> {
         let id = match &self.args.start {
-            Start::New => None,
+            Start::New | Start::Pick => None,
             Start::Id(id) => Some(id.clone()),
             Start::Last => Some(
                 self.store
@@ -1204,27 +1206,17 @@ pub(crate) async fn agent(
     tty: &Arc<Tty>,
     question: Option<&str>,
     dir: &str,
-    args: AgentArgs,
+    mut args: AgentArgs,
 ) -> Result<u8, Stop> {
     // 한 번 묻는 꼴은 여기서 시작한다 — 연결하고 MCP 서버를 띄우는 동안도 이 질문이 도는 시간이다.
-    let began = Began::at(unix_now());
-    if question.is_none() && !tty::interactive() {
+    let mut began = Began::at(unix_now());
+    if (question.is_none() || args.start == Start::Pick) && !tty::interactive() {
         return Err(fail(AGENT_USAGE));
     }
     let env = |name: &str| std::env::var(name).ok();
     let loaded = providers::load(&ctx.dir);
-    // 고르지 않은 제공자의 키도 가린다 — 명령의 출력에 섞여 모델로 갈 수 있다.
-    let mut secrets: Vec<String> = loaded
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .map(|p| p.secrets(&env))
-        .unwrap_or_default();
-    secrets.extend(providers::spilled(&ctx.dir, loaded.is_err()));
     let login = config::load(&ctx.dir);
-    if let Some(cfg) = &login {
-        secrets.push(cfg.api_key.clone());
-    }
+    let mut secrets = known_secrets(ctx, &loaded, login.as_ref());
     let link = match link::choose(args.provider.as_deref(), loaded, login) {
         Ok(link) => link,
         Err(NoLink::Nothing) if question.is_none() && tty::interactive() => {
@@ -1240,6 +1232,14 @@ pub(crate) async fn agent(
         }
         Err(e) => return Err(fail(&e.told())),
     };
+    if args.start == Start::Pick {
+        match stoppable(pick_session(ctx, tty, dir, secrets.clone())).await? {
+            Some(id) => args.start = Start::Id(id),
+            None => return Ok(0),
+        }
+        // 고르는 동안은 질문이 도는 시간이 아니다.
+        began = Began::at(unix_now());
+    }
     // 전체 화면은 준비가 끝난 뒤에 띄운다 — 준비하다 실패한 까닭은 보통 화면에 남아야 한다. 그때까지 알린 것은 모아서 화면에도 보인다.
     let full = (question.is_none() && !args.no_tui && tui::usable()).then(tui::channel);
     let front = match &full {
@@ -1400,39 +1400,94 @@ fn withdrawn(gone: &Withdrawn) -> Vec<String> {
 }
 
 /// 이 폴더의 세션 목록을 찍는다. `now` 는 지금 세션이다.
-pub(crate) fn show_sessions(store: &Store, now: Option<&str>) -> Result<(), String> {
-    let rows = store.list()?;
-    if rows.is_empty() {
-        out::say("이 폴더에 저장된 세션이 없습니다.");
-    }
-    for r in rows {
+pub(crate) fn show_sessions(
+    store: &Store,
+    now: Option<&str>,
+    hide: Hide<'_>,
+) -> Result<(), String> {
+    let mut none = true;
+    for r in store.rows()? {
+        none = false;
         let mark = if now == Some(r.id.as_str()) {
             " (지금)"
         } else {
             ""
         };
-        out::say(&match &r.loaded {
-            Ok(l) => format!(
-                "{}  {}  {}턴  {}{mark}",
-                r.id,
-                text::when(Some(&l.header.created)),
-                l.conversation.questions(),
-                visible::line(&text::head16(
-                    &text::one_line(l.conversation.first_question().unwrap_or("")),
-                    QUESTION_SHOWN
-                )),
-            ),
-            Err(e) => format!("{}  읽지 못함: {}{mark}", r.id, visible::line(e)),
-        });
+        out::say(&format!("{}{mark}", find::row(&r, hide)));
+    }
+    if none {
+        out::say("이 폴더에 저장된 세션이 없습니다.");
     }
     Ok(())
+}
+
+/// 이 폴더의 세션에서 찾아 찍는다. 이어 열 수 있는 가장 최근 것의 id 를 돌려준다.
+pub(crate) fn find_sessions(
+    store: &Store,
+    words: &str,
+    now: Option<&str>,
+    hide: Hide<'_>,
+) -> Result<Option<String>, String> {
+    let query = Query::parse(words).ok_or(find::NO_WORDS)?;
+    let hits = find::search(store, Some(&query), hide)?;
+    for line in hits.lines(false, now) {
+        out::say(&line);
+    }
+    Ok(hits.other(now).map(str::to_owned))
+}
+
+/// 이 PC 가 아는 비밀 — 로그인 키와 모든 제공자의 키. 고르지 않은 제공자의 키도 명령의 출력에 섞일 수 있다.
+fn known_secrets(
+    ctx: &Context,
+    loaded: &Result<Option<providers::Providers>, String>,
+    login: Option<&Config>,
+) -> Vec<String> {
+    let env = |name: &str| std::env::var(name).ok();
+    let listed = loaded.as_ref().ok().and_then(Option::as_ref);
+    let mut secrets = listed.map(|p| p.secrets(&env)).unwrap_or_default();
+    secrets.extend(providers::spilled(&ctx.dir, loaded.is_err()));
+    secrets.extend(login.map(|cfg| cfg.api_key.clone()));
+    secrets
+}
+
+/// 대화를 열지 않고 저장된 것을 보일 때 가리는 것 — 아는 비밀과 MCP 설정의 비밀.
+fn hiding(ctx: &Context, folder: &str, secrets: Vec<String>) -> impl Fn(&str) -> String {
+    let secrets = Redactor::new(secrets);
+    let settings = match agent_config::load(&ctx.dir, folder) {
+        Ok((s, _)) => {
+            let broken: Vec<&str> = s.mcp.broken().iter().map(|b| b.name.as_str()).collect();
+            if !broken.is_empty() {
+                out::err(&format!(
+                    "주의: 설정이 틀린 MCP 서버({})에 적힌 비밀은 가리지 못합니다 — ~/.openmake/agent.json 에서 고치거나 빼세요",
+                    visible::line(&broken.join(", "))
+                ));
+            }
+            s
+        }
+        Err(e) => {
+            out::err(&format!(
+                "주의: 설정을 읽지 못해 거기 적힌 비밀은 가리지 못합니다. {}",
+                visible::line(&e)
+            ));
+            Settings::default()
+        }
+    };
+    move |t| settings.mcp.redact(&secrets.hide(t))
 }
 
 /// `agent sessions` — 로그인하지 않아도 된다.
 pub(crate) fn sessions(ctx: &Context, dir: &str, what: &SessionsCommand) -> Result<u8, Stop> {
     let store = Store::new(&ctx.dir, &context::resolve(dir)?)?;
+    let hide = || {
+        let login = config::load(&ctx.dir);
+        let secrets = known_secrets(ctx, &providers::load(&ctx.dir), login.as_ref());
+        hiding(ctx, store.folder(), secrets)
+    };
     match what {
-        SessionsCommand::List => show_sessions(&store, None)?,
+        SessionsCommand::List => show_sessions(&store, None, &hide())?,
+        SessionsCommand::Find(words) => {
+            find_sessions(&store, words, None, &hide())?;
+        }
         SessionsCommand::Delete(id) => {
             store.delete(id)?;
             out::say("지웠습니다.");
@@ -1447,6 +1502,18 @@ pub(crate) fn sessions(ctx: &Context, dir: &str, what: &SessionsCommand) -> Resu
         }
     }
     Ok(0)
+}
+
+/// 이어 할 세션을 터미널에서 고른다. 그만두면 `None`.
+async fn pick_session(
+    ctx: &Context,
+    tty: &Tty,
+    dir: &str,
+    secrets: Vec<String>,
+) -> Result<Option<String>, Stop> {
+    let store = Store::new(&ctx.dir, &context::resolve(dir)?)?;
+    let hide = hiding(ctx, store.folder(), secrets);
+    Ok(find::pick(&mut tty.dialog().await, &store, &hide).await?)
 }
 
 /// 적은 값 그대로. 적지 않은 것은 `direct`(직접 연결이면 true).

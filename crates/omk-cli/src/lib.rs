@@ -25,6 +25,7 @@ mod confirm;
 mod context;
 mod evidence;
 mod extensions;
+mod find;
 mod front;
 mod guidance;
 mod insecure_http;

@@ -142,6 +142,11 @@ impl Store {
         })
     }
 
+    /// 심링크를 푼 작업 폴더.
+    pub(crate) fn folder(&self) -> &str {
+        &self.folder
+    }
+
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
@@ -208,7 +213,7 @@ impl Store {
     pub(crate) fn resume(&self, id: &str) -> Result<(Loaded, Journal), String> {
         if !valid_id(id) {
             return Err(
-                "세션 id 의 꼴이 아닙니다 — `openmake-code agent sessions` 로 보세요".to_owned(),
+                "세션 id 의 꼴이 아닙니다 — id 없이 `openmake-code agent --resume` 을 쓰면 골라 엽니다".to_owned(),
             );
         }
         let path = self.file(id);
@@ -284,14 +289,15 @@ impl Store {
         Ok(self.ids()?.into_iter().find(|id| !empty(id)))
     }
 
-    pub(crate) fn list(&self) -> Result<Vec<Row>, String> {
+    /// 최근에 쓴 것부터 하나씩 읽는다 — 모두 쥐면 큰 세션이 많을 때 메모리를 많이 쓴다.
+    pub(crate) fn rows(&self) -> Result<impl Iterator<Item = Row>, String> {
         let row = |id: String| Row {
             loaded: open(&self.file(&id), false)
                 .and_then(|f| read(&f))
                 .and_then(|b| self.check(&b)),
             id,
         };
-        Ok(self.ids()?.into_iter().map(row).collect())
+        Ok(self.ids()?.into_iter().map(row))
     }
 
     /// 깨진 세션도 지운다. 쓰는 중인 것은 지우지 않는다.
@@ -412,7 +418,7 @@ mod tests {
         let (id, mut j) = s.start().unwrap();
         j(USER).unwrap();
         let question = |s: &Store| {
-            let rows = s.list().unwrap();
+            let rows: Vec<_> = s.rows().unwrap().collect();
             assert_eq!(rows.len(), 1);
             let l = rows.into_iter().next().unwrap().loaded.unwrap();
             l.conversation.first_question().map(str::to_owned)
@@ -443,7 +449,7 @@ mod tests {
             .open(s.file(&id))
             .unwrap();
         old.lock().unwrap();
-        let rows = s.list().unwrap();
+        let rows: Vec<_> = s.rows().unwrap().collect();
         assert!(why(rows.into_iter().next().unwrap().loaded).contains("다른 창"));
         assert!(why(s.resume(&id)).contains("다른 창"));
         assert!(why(s.delete(&id)).contains("다른 창"));
@@ -487,7 +493,7 @@ mod tests {
             .unwrap();
         assert_eq!(s.last().unwrap(), Some(id));
         // 목록에는 보여 지울 수 있다.
-        assert_eq!(s.list().unwrap().len(), 2);
+        assert_eq!(s.rows().unwrap().count(), 2);
         s.delete(empty).unwrap();
     }
 
@@ -497,14 +503,7 @@ mod tests {
         let s = store(&t, "a");
         let (x, y) = (written(&s), written(&s));
         fs::write(s.file(&y), "깨짐").unwrap();
-        assert_eq!(
-            s.list()
-                .unwrap()
-                .iter()
-                .filter(|r| r.loaded.is_err())
-                .count(),
-            1
-        );
+        assert_eq!(s.rows().unwrap().filter(|r| r.loaded.is_err()).count(), 1);
         s.delete(&x).unwrap();
         assert!(s.delete(&x).is_err());
         assert_eq!(s.delete_all().unwrap().0, 1);
@@ -548,7 +547,7 @@ mod tests {
             let before = fs::read_dir(&moved).unwrap().count();
             let (_, mut j) = s.start().unwrap();
             assert!(why(j(USER)).contains("심볼릭 링크"), "{}", dir.display());
-            assert!(s.list().is_err() && s.last().is_err());
+            assert!(s.rows().is_err() && s.last().is_err());
             assert_eq!(fs::read_dir(&moved).unwrap().count(), before);
             fs::remove_file(&dir).unwrap();
             fs::rename(&moved, &dir).unwrap();
