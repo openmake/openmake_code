@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use omk_agent::{Access, Origin, split_frontmatter};
+use omk_agent::{Access, Origin, Place, split_frontmatter};
 use omk_bridge_host::visible;
 
 pub(crate) const FILE_MAX: u64 = 64 * 1024;
@@ -19,6 +19,8 @@ pub(crate) struct Custom {
     pub(crate) mode: Option<Access>,
     pub(crate) template: String,
     pub(crate) origin: Origin,
+    /// 받은 것이면 온 곳.
+    pub(crate) place: Option<Place>,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -113,6 +115,7 @@ fn load_one(
         mode,
         template,
         origin,
+        place: None,
     };
     Ok((command, told))
 }

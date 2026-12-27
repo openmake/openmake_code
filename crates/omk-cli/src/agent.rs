@@ -14,7 +14,7 @@ use std::time::Duration;
 use omk_agent::{
     Access, AgentError, AgentOptions, Asker, Began, ChangePolicy, ChatClient, Conversation, Event,
     Evidence, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Redactor, Tools,
-    external_provider, find_model, instructions, overhead, run,
+    Withdrawn, external_provider, find_model, instructions, overhead, run,
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
 use omk_bridge_conn::device_id::uuid_v4;
@@ -417,9 +417,18 @@ impl<'a> Desk<'a> {
         .await;
         let (mut bundles, bundles_told) =
             received::allowed_bundles(&ctx.dir, &ctx.home, &folder, skills_on, auto);
+        let places = received::places(
+            &ctx.dir,
+            &ctx.home,
+            &folder,
+            (skills_on, auto),
+            project.is_some(),
+            &bundles,
+        );
         let bundle_mcp = bundles.iter_mut().filter_map(|b| b.mcp.take()).collect();
         let received = bundles.into_iter().chain(project).collect();
         let mut gathered = extensions::gather(&ctx.home, &folder, skills_on, received);
+        gathered.places = places;
         gathered.notices.extend(bundles_told);
         // 알림이 많으면 뒤의 것은 수만 보인다 — 이 폴더의 것을 쓰는지가 먼저다.
         gathered.notices.splice(0..0, told);
@@ -912,6 +921,10 @@ impl<'a> Desk<'a> {
                     "세션 {id} 을 이어 합니다(질문 {}개).",
                     talk.questions()
                 ));
+                let gone = talk.withdraw(|p| self.gathered.places.contains(p));
+                for line in withdrawn(&gone) {
+                    out::err(&line);
+                }
                 (Some(id), talk)
             }
             None if save => self.fresh()?,
@@ -1337,6 +1350,24 @@ async fn stoppable<T>(work: impl Future<Output = Result<T, Stop>>) -> Result<T, 
             Err(Stop::Exit(code))
         }
     }
+}
+
+/// 이어 연 대화에서 받은 글을 뺐다고 알릴 글.
+fn withdrawn(gone: &Withdrawn) -> Vec<String> {
+    if gone.count == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![format!(
+        "지금 쓰지 않는 폴더나 꾸러미에서 받은 글 {}개를 빼고 이어 갑니다. 모델이 그 글을 보고 쓴 답은 남아 있습니다.",
+        gone.count
+    )];
+    if gone.summary {
+        out.push(
+            "앞의 요약에도 그 글이 섞였을 수 있어 요약 대신 원래 기록을 보냅니다. 길면 다시 요약합니다."
+                .to_owned(),
+        );
+    }
+    out
 }
 
 /// 이 폴더의 세션 목록을 찍는다. `now` 는 지금 세션이다.

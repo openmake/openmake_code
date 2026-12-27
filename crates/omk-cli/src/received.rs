@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use omk_agent::{Access, Origin, Skill, Subagent, scan_skills};
+use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills};
 
 use crate::agent_config::inside;
 use crate::bundle;
@@ -42,6 +42,16 @@ pub(crate) struct Project {
 }
 
 impl Project {
+    /// 글마다 온 곳을 적는다 — 대화에 들어가면 세션 파일에도 남는다.
+    fn from(&mut self, place: &Place) {
+        for s in &mut self.skills {
+            s.place = Some(place.clone());
+        }
+        for c in &mut self.commands {
+            c.place = Some(place.clone());
+        }
+    }
+
     fn without_text(&mut self) {
         self.skills.clear();
         self.commands.clear();
@@ -92,6 +102,7 @@ pub(crate) fn project(folder: &str, skills_on: bool) -> (Project, Vec<String>) {
     for a in &mut out.agents {
         a.prompt.insert_str(0, PROJECT_AGENT_HEAD);
     }
+    out.from(&Place::Folder(folder.to_owned()));
     (out, notices)
 }
 
@@ -112,6 +123,34 @@ pub(crate) fn bundle(dir: &Path) -> (Project, Vec<String>) {
         ..Project::default()
     };
     (found, notices)
+}
+
+/// 받은 글을 지금 써도 되는 곳. 자동 승인이면 없다 — 새로 읽는 것과 대화에 남은 것을 똑같이 본다.
+/// 폴더에 확장이 더는 없으면 전에 한 답을 따른다.
+pub(crate) fn places(
+    base: &Path,
+    home: &str,
+    folder: &str,
+    (skills_on, auto): (bool, bool),
+    project_used: bool,
+    bundles: &[Project],
+) -> Vec<Place> {
+    if auto {
+        return Vec::new();
+    }
+    let still = || {
+        !trust::within(base, home, folder)
+            && project(folder, skills_on).0.is_empty()
+            && trust::load(base).is_ok_and(|t| t.allowed(folder))
+    };
+    let mut out: Vec<Place> = bundles
+        .iter()
+        .map(|b| Place::Bundle(b.name.clone()))
+        .collect();
+    if project_used || still() {
+        out.push(Place::Folder(folder.to_owned()));
+    }
+    out
 }
 
 /// 쓸 꾸러미들 — 꾸러미 이름순. 꾸러미 자리나 홈·`~/.openmake` 가 작업 폴더 안이면 모델이 고칠 수 있는 글이라 쓰지 않는다.
@@ -180,6 +219,7 @@ fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<String>) {
                 Err(why) => notices.push(format!("꾸러미 {name} 의 mcp.json: {why}")),
             }
         }
+        found.from(&Place::Bundle(name.clone()));
         found.name = name;
         out.push(found);
     }
@@ -532,5 +572,39 @@ mod tests {
             "m___b____________y/N_:"
         );
         assert_eq!(plain(&"m".repeat(90)), format!("{}…", "m".repeat(64)));
+    }
+
+    /// 이어 연 대화에 남은 글을 써도 되는 곳 — 새로 읽는 것과 같은 규칙이다.
+    #[test]
+    fn places_follow_the_answer_and_automatic_approval() {
+        let t = tmp("places");
+        let (base, home) = (t.0.join("home/.openmake"), t.0.join("home"));
+        let work = t.0.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let work = work.to_str().unwrap();
+        let kit = [Project {
+            name: "kit".to_owned(),
+            ..Project::default()
+        }];
+        let of = |auto: bool, used: bool| {
+            let home = home.to_str().unwrap();
+            places(&base, home, work, (true, auto), used, &kit)
+        };
+        let bundle = Place::Bundle("kit".to_owned());
+        let both = vec![bundle.clone(), Place::Folder(work.to_owned())];
+        assert_eq!(of(false, true), both);
+        assert!(of(true, true).is_empty());
+        // 답이 없거나 거절했으면 폴더는 들지 않는다. 확장이 사라졌으면 전의 허락을 따른다.
+        assert_eq!(of(false, false), vec![bundle.clone()]);
+        for (answer, want) in [(Text::Deny, vec![bundle.clone()]), (Text::Allow, both)] {
+            trust::update(&base, |t| t.set_text(work, answer, "p", "now")).unwrap();
+            assert_eq!(of(false, false), want);
+        }
+        // 확장이 있는데 쓰지 않기로 됐으면(권한이 바뀌어 다시 물어야 하는 때) 전의 허락은 듣지 않는다.
+        let dir = Path::new(work).join(".agents/skills/ship");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "---\ndescription: d\n---\nx").unwrap();
+        assert_eq!(of(false, false), [bundle]);
     }
 }

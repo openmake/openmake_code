@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use omk_agent::{Access, Origin, Skill, Subagent, scan_skills, split_frontmatter};
+use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills, split_frontmatter};
 
 use crate::agent_config::{inside, valid_agent_name};
 use crate::commands::{self, Custom};
@@ -28,6 +28,8 @@ pub(crate) struct Gathered {
     pub(crate) notices: Vec<String>,
     pub(crate) commands: Vec<Custom>,
     pub(crate) agents: Vec<Subagent>,
+    /// 받은 글을 지금 써도 되는 곳 — 이어 연 대화에서 여기 없는 곳의 글은 뺀다.
+    pub(crate) places: Vec<Place>,
 }
 
 /// 알릴 글을 찍는다 — 많으면 앞의 것과 남은 수만.
@@ -570,6 +572,7 @@ mod tests {
             id: id.into(),
             dir: PathBuf::from(format!("/home/me/.agents/skills/{id}")),
             origin: Origin::User,
+            place: None,
             name: None,
             description: "x".into(),
             hidden: false,

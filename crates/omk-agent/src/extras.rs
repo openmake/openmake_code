@@ -6,6 +6,7 @@ use omk_bridge_core::core::BridgeCore;
 use serde_json::Value;
 
 use crate::agents::Access;
+use crate::received::Place;
 use crate::server::{self, Servers};
 use crate::skill::{self, Skill};
 use crate::spec::not_run;
@@ -48,6 +49,14 @@ impl Extras {
 
     pub(crate) fn skills(&self) -> &[Skill] {
         &self.skills
+    }
+
+    pub(crate) fn skill_place(&self, name: &str, arguments: &str) -> Option<Place> {
+        let (id, ..) = skill_call(arguments)
+            .ok()
+            .filter(|_| name == skill::SKILL)?;
+        let found = self.skills.iter().find(|s| s.id == id)?;
+        found.place.clone()
     }
 
     pub(crate) fn definitions(&self, access: Access, context_tokens: usize) -> Vec<Value> {

@@ -13,10 +13,12 @@ use serde_json::{Map, Value, json};
 
 use crate::agents::{Access, Asker};
 use crate::change::{ChangePolicy, Changes};
+use crate::chat::ToolCall;
 use crate::extras::{ExtraTools, Extras};
 use crate::mcp::{McpPolicy, McpServers, McpTools};
 use crate::paths::{locate, locate_file, private_root};
 use crate::read::window;
+use crate::received::Received;
 use crate::redact::Redactor;
 use crate::spec::{
     self, CODE_NAV, DELETE, DIAGNOSTICS, EDIT, EXEC, LIST, READ, TEST_DETECT, WRITE, text,
@@ -364,6 +366,12 @@ impl Tools {
 
     pub fn skills(&self) -> &[crate::skill::Skill] {
         self.extras.skills()
+    }
+
+    /// 이 호출이 받은 스킬을 읽는 것이면 그 온 곳.
+    pub(crate) fn received(&self, call: &ToolCall) -> Option<Received> {
+        let place = self.extras.skill_place(&call.name, &call.arguments)?;
+        Some(Received { place, typed: None })
     }
 
     /// 모델에 알리는 도구 정의(`task` 제외) — 스킬 목록의 길이는 컨텍스트 크기를 따른다.

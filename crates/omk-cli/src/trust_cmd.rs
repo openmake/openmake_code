@@ -8,7 +8,7 @@ use crate::trust::{self, Text, Trust};
 use crate::{out, window};
 
 /// 거둔 뒤에 알릴 것.
-pub(crate) const OPEN_TALKS: &str = "지금 열려 있는 대화는 끝날 때까지 그대로 씁니다. 전의 대화를 --continue 로 이으면 그 안에 남은 글은 모델에 다시 갑니다 — 새로 시작하거나 agent sessions --delete 로 지우세요";
+pub(crate) const OPEN_TALKS: &str = "지금 열려 있는 대화는 끝날 때까지 그대로 씁니다. 전의 대화를 --continue 로 이으면 받은 글은 빼고 보냅니다. 모델이 그 글을 보고 쓴 답은 남으니, 그것까지 지우려면 agent sessions --delete 를 쓰세요";
 
 /// `agent trust` — 끝 코드.
 pub(crate) fn list(ctx: &Context) -> Result<u8, Stop> {

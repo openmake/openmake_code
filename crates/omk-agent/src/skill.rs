@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::frontmatter::split_frontmatter;
 use crate::paths::private_path;
+use crate::received::Place;
 
 pub(crate) const SKILL: &str = "skill";
 pub(crate) const DESCRIPTION_SHOWN: usize = 200;
@@ -45,6 +46,8 @@ pub struct Skill {
     pub id: String,
     pub dir: PathBuf,
     pub origin: Origin,
+    /// 받은 것이면 온 곳.
+    pub place: Option<Place>,
     pub name: Option<String>,
     pub description: String,
     pub hidden: bool,
@@ -145,6 +148,7 @@ fn load_one(id: &str, dir: &Path, origin: Origin) -> Result<Skill, String> {
         id: id.to_owned(),
         dir: real_dir,
         origin,
+        place: None,
         name: front.fields.get("name").map(|n| one_line(n)),
         description,
         hidden: front

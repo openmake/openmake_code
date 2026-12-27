@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use omk_agent::{Access, Began, Event, compact};
+use omk_agent::{Access, Began, Event, Received, compact};
 use omk_bridge_host::visible;
 
 use crate::agent::{Desk, Session, mcp_line, show_sessions};
@@ -194,6 +194,8 @@ pub(crate) async fn handle(
     line: &str,
     screen: &mut dyn Progress,
 ) -> Result<bool, Stop> {
+    // 앞의 질문이 보내기 전에 멈췄으면 그 표시가 남아 있다.
+    s.talk.set_received(None);
     match parse(line) {
         Input::Open(arg) => {
             let servers = s.tools.servers().await;
@@ -259,6 +261,11 @@ pub(crate) async fn handle(
                     }
                     let question = crate::commands::expand(&command.template, rest);
                     out::say(&visible::line(&question));
+                    let from = command.place.clone().map(|place| Received {
+                        place,
+                        typed: Some(w.to_owned()),
+                    });
+                    s.talk.set_received(from);
                     let scoped = Scoped::enter(s, command.mode);
                     if scoped.s.opts.access == Access::Full && scoped.before == Access::ReadOnly {
                         out::err(
