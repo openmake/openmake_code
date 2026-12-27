@@ -458,6 +458,17 @@ impl AgentCommand {
         })
     }
 
+    /// 앞뒤에 빈칸이 있거나 대문자로 적은 이름(`"trust "`, `Trust forget w`). 대문자는 `Trust 모델이 뭐야` 같은 질문의 첫 낱말일 수 있어, 혼자이거나
+    /// 뒤가 옵션이거나 그 명령의 말일 때만이다.
+    fn loosely_named(word: &str, after: Option<&str>) -> Option<Self> {
+        let word = js_string::trim(word);
+        let used = |w: &str| like_option(w) || matches!(w, "forget" | "add" | "remove");
+        Self::named(word).or_else(|| {
+            let lower = Self::named(&word.to_ascii_lowercase())?;
+            after.is_none_or(used).then_some(lower)
+        })
+    }
+
     /// `agent --plan sessions` 처럼 다른 옵션 뒤에 왔을 때 명령으로 볼 것이면 그 사용법. `after` 는 바로 뒤의 낱말이다.
     /// 허락을 다루는 둘은 언제나 명령이다. 나머지는 혼자이거나 옵션이 붙었을 때만이다 — 그 밖에는 질문의 첫 낱말일 수 있다.
     fn late(self, after: Option<&str>) -> Option<&'static str> {
@@ -553,9 +564,12 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
         return Command::Help(AGENT_USAGE);
     }
     // `agent --plan trust forget w` — 옵션 뒤에 와도 명령의 이름이다.
-    let named = words.first().and_then(|w| AgentCommand::named(w));
+    let named = !words.is_empty();
     words.extend(literal.iter().map(String::as_str));
-    if let Some(usage) = named.and_then(|c| c.late(words.get(1).copied())) {
+    let after = words.get(1).copied();
+    let named = words.first().filter(|_| named);
+    let named = named.and_then(|w| AgentCommand::loosely_named(w, after));
+    if let Some(usage) = named.and_then(|c| c.late(after)) {
         return Command::Usage(usage);
     }
     let question = js_string::trim(&words.join(" ")).to_owned();
@@ -568,11 +582,12 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
 
 /// `--dir w status` 처럼 옵션 뒤에 온 명령이면 그 사용법 — 할 일로 서버에 보내지 않는다. 명령 이름으로 시작하는 할 일
 /// (`--yes show 화면을 고쳐`)은 막지 않는다: 이름 뒤가 비었거나 옵션이거나 작업 id 하나일 때, `connect` 는
-/// 모두 폴더로 볼 수밖에 없을 때만 명령이다.
+/// 모두 폴더로 볼 수밖에 없을 때만 명령이다. 이름의 대소문자와 앞뒤 빈칸은 가리지 않는다.
 fn late_command(words: &[&str]) -> Option<&'static str> {
     let (name, after) = words.split_first()?;
+    let name = js_string::trim(name).to_ascii_lowercase();
     let alone = |after: &[&str]| after.first().is_none_or(|w| like_option(w));
-    let (usage, takes_task) = match *name {
+    let (usage, takes_task) = match name.as_str() {
         "connect" | "help" | "login" | "status" | "tasks" => (HELP, false),
         "show" => (SHOW_USAGE, true),
         "share" => (SHARE_USAGE, true),
@@ -581,10 +596,10 @@ fn late_command(words: &[&str]) -> Option<&'static str> {
         _ => return None,
     };
     let more = after.split_first().is_some_and(|(next, rest)| {
-        let command = *name == "agent" && AgentCommand::named(next).is_some();
+        let command = name == "agent" && AgentCommand::named(next).is_some();
         (command || takes_task && is_uuid(next)) && alone(rest)
     });
-    let folders = *name == "connect" && after.iter().all(|w| surely_path(w));
+    let folders = name == "connect" && after.iter().all(|w| surely_path(w));
     (alone(after) || more || folders).then_some(usage)
 }
 
@@ -874,6 +889,9 @@ mod tests {
                 assert_eq!(p(a), Command::Help(text), "{a:?}");
             }
         }
+        // 옵션이 앞에 없어도 같다.
+        assert_eq!(p(&["STATUS"]), Command::Usage(HELP));
+        assert_eq!(p(&["agent", "trust "]), Command::Usage(TRUST_USAGE));
         // 할 일의 글에 든 것은 도움말을 찾는 것이 아니다.
         assert_eq!(p(&["가", "--help"]), goal("가 --help", ".", false, false));
         let q = p(&["agent", "가", "--help"]);
@@ -1333,6 +1351,9 @@ mod tests {
                 (&["connect", "./a", "../b", "/c", "~/d", "C:\\e"], HELP),
                 (&["", "status"], HELP),
                 (&[" ", "show", ID], SHOW_USAGE),
+                (&["STATUS"], HELP),
+                (&[" status "], HELP),
+                (&["Resume", ID], RESUME_USAGE),
                 (&["agent", "setup"], AGENT_USAGE),
                 (&["agent", "sessions", "--delete-all"], AGENT_USAGE),
             ] {
@@ -1350,6 +1371,7 @@ mod tests {
                 &["connect", "...", "/a"],
                 &["connect", ".env"],
                 &["show", "./a"],
+                &["Status", "화면을", "고쳐줘"],
                 &["connect", "a:b"],
                 &["connect", "~버튼"],
                 &["status", ID],
@@ -1391,6 +1413,9 @@ mod tests {
                 &["bundle"],
                 &["", "setup"],
                 &[" ", "", "sessions", "--delete-all"],
+                &["Setup"],
+                &["sessions "],
+                &["Bundle", "add", "a"],
             ] {
                 let a = [&["agent"], options, command].concat();
                 assert_eq!(p(&a), Command::Usage(AGENT_USAGE), "{a:?}");
@@ -1399,6 +1424,10 @@ mod tests {
                 &["trust"][..],
                 &["trust", "forget", "a"],
                 &["", "trust", "forget", "a"],
+                &["TRUST"],
+                &[" trust"],
+                &["trust ", "forget", "a"],
+                &["Trust", "forget", "a"],
             ] {
                 let a = [&["agent"], options, command].concat();
                 assert_eq!(p(&a), Command::Usage(TRUST_USAGE), "{a:?}");
@@ -1411,6 +1440,8 @@ mod tests {
                 &["고쳐줘", "setup"],
                 &["고쳐줘", "", "setup"],
                 &["help", "me"],
+                &["Trust", "모델이", "뭐야"],
+                &["Trust 가 뭐야"],
                 &["--", "help"],
                 &["help", "--", "me"],
                 &["--", "setup"],
@@ -1420,7 +1451,7 @@ mod tests {
                 let want = want.replacen("-- ", "", 1);
                 let got = p(&a);
                 assert!(
-                    matches!(&got, Command::Agent { question: Some(q), .. } if q == &want),
+                    matches!(&got, Command::Agent { question: Some(q), .. } if *q == want),
                     "{a:?} {got:?}"
                 );
             }
@@ -1474,7 +1505,7 @@ mod tests {
         ] {
             let got = p(a);
             assert!(
-                matches!(&got, Command::Agent { question: Some(q), .. } if q == &want),
+                matches!(&got, Command::Agent { question: Some(q), .. } if *q == want),
                 "{got:?}"
             );
         }
