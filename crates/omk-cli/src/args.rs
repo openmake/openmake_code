@@ -170,6 +170,22 @@ fn like_option(a: &str) -> bool {
     a.starts_with(DASHES) && !a.contains(char::is_whitespace)
 }
 
+/// 빈 글 — 값이 없는 셸 변수(`"$X"`)가 남긴 자리다. 글의 맨 앞에서는 없는 것으로 본다: 그 뒤의 명령 이름이나 옵션이 글이 되지 않게.
+fn blank(a: &str) -> bool {
+    js_string::trim(a).is_empty()
+}
+
+/// 폴더로 볼 수밖에 없는 낱말 — `.`, `./a`, `../a`, `/a`, `~/a`, `C:\a`.
+fn surely_path(a: &str) -> bool {
+    let root = |r: &str| r.is_empty() || r.starts_with(['/', '\\']);
+    let drive = a.split_once(':').filter(|(d, _)| d.len() == 1);
+    a.starts_with('/')
+        || ["..", ".", "~"]
+            .iter()
+            .any(|p| a.strip_prefix(p).is_some_and(root))
+        || drive.is_some_and(|(_, r)| root(r))
+}
+
 /// 폴더 이름일 수 없는 옵션 — `--무엇`, `-v`, `—yes`. `—` 나 `-5` 라는 폴더는 있을 수 있다.
 fn surely_option(a: &str) -> bool {
     let short = |r: &str| r.starts_with(|c: char| c == '-' || c.is_ascii_alphabetic());
@@ -442,6 +458,17 @@ impl AgentCommand {
         })
     }
 
+    /// 앞뒤에 빈칸이 있거나 대문자로 적은 이름(`"trust "`, `Trust forget w`). 대문자는 `Trust 모델이 뭐야` 같은 질문의 첫 낱말일 수 있어, 혼자이거나
+    /// 뒤가 옵션이거나 그 명령의 말일 때만이다.
+    fn loosely_named(word: &str, after: Option<&str>) -> Option<Self> {
+        let word = js_string::trim(word);
+        let used = |w: &str| like_option(w) || matches!(w, "forget" | "add" | "remove");
+        Self::named(word).or_else(|| {
+            let lower = Self::named(&word.to_ascii_lowercase())?;
+            after.is_none_or(used).then_some(lower)
+        })
+    }
+
     /// `agent --plan sessions` 처럼 다른 옵션 뒤에 왔을 때 명령으로 볼 것이면 그 사용법. `after` 는 바로 뒤의 낱말이다.
     /// 허락을 다루는 둘은 언제나 명령이다. 나머지는 혼자이거나 옵션이 붙었을 때만이다 — 그 밖에는 질문의 첫 낱말일 수 있다.
     fn late(self, after: Option<&str>) -> Option<&'static str> {
@@ -524,6 +551,7 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
                 _ => return Command::Usage(AGENT_USAGE),
             },
             "--continue" | "--resume" => return Command::Usage(AGENT_USAGE),
+            w if words.is_empty() && blank(w) => {}
             // 질문으로 여겨 모델에 보내지 않는다.
             w if words.is_empty() && asks_help(w) => return Command::Help(AGENT_USAGE),
             w if (words.is_empty() && like_option(w)) || mistyped(w, AGENT_OPTIONS) => {
@@ -532,10 +560,16 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
             w => words.push(w),
         }
     }
+    if words == ["help"] && literal.is_empty() {
+        return Command::Help(AGENT_USAGE);
+    }
     // `agent --plan trust forget w` — 옵션 뒤에 와도 명령의 이름이다.
-    let named = words.first().and_then(|w| AgentCommand::named(w));
+    let named = !words.is_empty();
     words.extend(literal.iter().map(String::as_str));
-    if let Some(usage) = named.and_then(|c| c.late(words.get(1).copied())) {
+    let after = words.get(1).copied();
+    let named = words.first().filter(|_| named);
+    let named = named.and_then(|w| AgentCommand::loosely_named(w, after));
+    if let Some(usage) = named.and_then(|c| c.late(after)) {
         return Command::Usage(usage);
     }
     let question = js_string::trim(&words.join(" ")).to_owned();
@@ -547,11 +581,13 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
 }
 
 /// `--dir w status` 처럼 옵션 뒤에 온 명령이면 그 사용법 — 할 일로 서버에 보내지 않는다. 명령 이름으로 시작하는 할 일
-/// (`--yes show 화면을 고쳐`)은 막지 않는다: 이름 뒤가 비었거나 옵션이거나 작업 id 하나일 때만 명령이다.
+/// (`--yes show 화면을 고쳐`)은 막지 않는다: 이름 뒤가 비었거나 옵션이거나 작업 id 하나일 때, `connect` 는
+/// 모두 폴더로 볼 수밖에 없을 때만 명령이다. 이름의 대소문자와 앞뒤 빈칸은 가리지 않는다.
 fn late_command(words: &[&str]) -> Option<&'static str> {
     let (name, after) = words.split_first()?;
+    let name = js_string::trim(name).to_ascii_lowercase();
     let alone = |after: &[&str]| after.first().is_none_or(|w| like_option(w));
-    let (usage, takes_task) = match *name {
+    let (usage, takes_task) = match name.as_str() {
         "connect" | "help" | "login" | "status" | "tasks" => (HELP, false),
         "show" => (SHOW_USAGE, true),
         "share" => (SHARE_USAGE, true),
@@ -560,10 +596,11 @@ fn late_command(words: &[&str]) -> Option<&'static str> {
         _ => return None,
     };
     let more = after.split_first().is_some_and(|(next, rest)| {
-        let command = *name == "agent" && AgentCommand::named(next).is_some();
+        let command = name == "agent" && AgentCommand::named(next).is_some();
         (command || takes_task && is_uuid(next)) && alone(rest)
     });
-    (alone(after) || more).then_some(usage)
+    let folders = name == "connect" && after.iter().all(|w| surely_path(w));
+    (alone(after) || more || folders).then_some(usage)
 }
 
 /// 명령이 아니면 목표다 — 아는 옵션과 그 값을 뺀 나머지가 목표 글이다.
@@ -578,6 +615,7 @@ fn parse_goal(argv: &[String], literal: &[String]) -> Command {
             },
             "--yes" | "-y" => yes = true,
             "--resume" => resume = true,
+            w if words.is_empty() && blank(w) => {}
             w if words.is_empty() && asks_help(w) => return Command::Help(HELP),
             "--version" | "-V" if words.is_empty() => return Command::Version,
             w if (words.is_empty() && like_option(w)) || mistyped(w, GOAL_OPTIONS) => {
@@ -841,6 +879,9 @@ mod tests {
                     &["agent", "--plan", "-h"],
                     &["agent", "sessions", "--help"],
                     &["agent", "rsi", "--help"],
+                    &["agent", "help"],
+                    &["agent", "--plan", "help"],
+                    &["agent", "", "--help"],
                 ],
             ),
         ] {
@@ -848,6 +889,9 @@ mod tests {
                 assert_eq!(p(a), Command::Help(text), "{a:?}");
             }
         }
+        // 옵션이 앞에 없어도 같다.
+        assert_eq!(p(&["STATUS"]), Command::Usage(HELP));
+        assert_eq!(p(&["agent", "trust "]), Command::Usage(TRUST_USAGE));
         // 할 일의 글에 든 것은 도움말을 찾는 것이 아니다.
         assert_eq!(p(&["가", "--help"]), goal("가 --help", ".", false, false));
         let q = p(&["agent", "가", "--help"]);
@@ -1303,6 +1347,13 @@ mod tests {
                 (&["show", ID, "--diff"], SHOW_USAGE),
                 (&["share", ID, "--no-diff"], SHARE_USAGE),
                 (&["resume", ID], RESUME_USAGE),
+                (&["connect", "."], HELP),
+                (&["connect", "./a", "../b", "/c", "~/d", "C:\\e"], HELP),
+                (&["", "status"], HELP),
+                (&[" ", "show", ID], SHOW_USAGE),
+                (&["STATUS"], HELP),
+                (&[" status "], HELP),
+                (&["Resume", ID], RESUME_USAGE),
                 (&["agent", "setup"], AGENT_USAGE),
                 (&["agent", "sessions", "--delete-all"], AGENT_USAGE),
             ] {
@@ -1316,6 +1367,13 @@ mod tests {
                 &["resume", "work"],
                 &["share", "버튼"],
                 &["connect", "the", "db"],
+                &["connect", "/api", "를", "고쳐"],
+                &["connect", "...", "/a"],
+                &["connect", ".env"],
+                &["show", "./a"],
+                &["Status", "화면을", "고쳐줘"],
+                &["connect", "a:b"],
+                &["connect", "~버튼"],
                 &["status", ID],
                 &["login", "페이지"],
                 &["agent", "고치기"],
@@ -1353,11 +1411,24 @@ mod tests {
                 &["rsi", "--dir", "w"],
                 &["bundle", "add", "a"],
                 &["bundle"],
+                &["", "setup"],
+                &[" ", "", "sessions", "--delete-all"],
+                &["Setup"],
+                &["sessions "],
+                &["Bundle", "add", "a"],
             ] {
                 let a = [&["agent"], options, command].concat();
                 assert_eq!(p(&a), Command::Usage(AGENT_USAGE), "{a:?}");
             }
-            for command in [&["trust"][..], &["trust", "forget", "a"]] {
+            for command in [
+                &["trust"][..],
+                &["trust", "forget", "a"],
+                &["", "trust", "forget", "a"],
+                &["TRUST"],
+                &[" trust"],
+                &["trust ", "forget", "a"],
+                &["Trust", "forget", "a"],
+            ] {
                 let a = [&["agent"], options, command].concat();
                 assert_eq!(p(&a), Command::Usage(TRUST_USAGE), "{a:?}");
             }
@@ -1367,14 +1438,20 @@ mod tests {
                 &["sessions", "표를", "고쳐줘"],
                 &["rsi", "가"],
                 &["고쳐줘", "setup"],
+                &["고쳐줘", "", "setup"],
+                &["help", "me"],
+                &["Trust", "모델이", "뭐야"],
+                &["Trust 가 뭐야"],
+                &["--", "help"],
+                &["help", "--", "me"],
                 &["--", "setup"],
             ] {
                 let a = [&["agent"], options, question].concat();
                 let want = question.join(" ");
-                let want = want.trim_start_matches("-- ");
+                let want = want.replacen("-- ", "", 1);
                 let got = p(&a);
                 assert!(
-                    matches!(&got, Command::Agent { question: Some(q), .. } if q == want),
+                    matches!(&got, Command::Agent { question: Some(q), .. } if *q == want),
                     "{a:?} {got:?}"
                 );
             }
@@ -1428,7 +1505,7 @@ mod tests {
         ] {
             let got = p(a);
             assert!(
-                matches!(&got, Command::Agent { question: Some(q), .. } if q == want),
+                matches!(&got, Command::Agent { question: Some(q), .. } if *q == want),
                 "{got:?}"
             );
         }
