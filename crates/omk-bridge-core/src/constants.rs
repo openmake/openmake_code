@@ -115,6 +115,8 @@ pub const CACHE_SUBPATHS: &[&str] = &[
 pub const OUTSIDE_AGENT_DENY: &str = "(deny lsopen appleevent-send user-preference-write)";
 /// CLI·데스크톱 앱·설치본이 함께 쓰는 폴더(홈 기준) — 프로파일은 이 폴더의 읽기를 닫고 아래 자리만 연다.
 pub const OWN_DIR: &str = ".openmake";
+/// [`OWN_DIR`] 안에서 Linux 샌드박스가 가릴 자리를 적어 두는 파일 — [`OWN_DIR`] 을 직접 연결해도 명령과 파일 도구가 다루지 않는다.
+pub const LINUX_SANDBOX_RECORD: &str = "linux-sandbox.json";
 /// `.openmake` 에서 읽기를 여는 자리 — omk·node 같은 도구, 홈을 연결했을 때 작업이 도는 worktree. 나머지는 새로 생기는 이름까지 닫힌다:
 /// 설치본의 `.env`(`<환경>/llm/.env`)·게이트웨이 키·DB 백업·다른 폴더의 전용 캐시. 설치본에서 일하려면 그 폴더를 연결한다(연결 폴더는 다시
 /// 열린다).
@@ -161,6 +163,9 @@ pub const SECRET_SUBPATHS: &[&str] = &[
     ".openmake/evidence",
     ".openmake/broken",
 ];
+/// 연결할 때 비밀 폴더 안에서 링크를 찾는 깊이와, 모두 합쳐 보는 항목 수.
+pub const SECRET_LINK_SCAN_DEPTH: usize = 2;
+pub const SECRET_LINK_SCAN_MAX: usize = 500;
 /// 도구 프로파일에서만 더 막는 자격 파일 — 확인 없이 뜨는 자식(폴더의 tsc 등)은 이 파일이 필요 없다(설계 D-7).
 /// exec 프로파일에는 넣지 않는다 — 승인된 `npm install`·`gh` 가 쓴다. 목록이라 빠지는 이름이 생긴다(닫는 길은 허용 목록, PR-C).
 pub const TOOL_SECRET_SUBPATHS: &[&str] = &[
@@ -453,6 +458,13 @@ pub const UPLOAD_FILES_CHANGED_ERROR: &str =
 /// read 가 자격증명 파일을 거절하는 문구 머리 — 모델이 읽는다(TS 와 같은 글자).
 pub const SECRET_READ_DENIED_PREFIX: &str =
     "자격증명 파일로 보여 읽지 않습니다(내용이 필요하면 사용자에게 물어보세요): ";
+/// 파일 도구가 닫힌 자리(`closed`)를 거절하는 문구의 앞부분 — 뒤에 요청 경로가 온다.
+pub const CLOSED_PLACE_ERROR: &str = "자격증명이 있을 수 있는 자리라 다루지 않습니다: ";
+/// 닫힌 자리가 든 폴더를 통째로 지우려 할 때.
+pub const HOLDS_CLOSED_ERROR: &str = "자격증명이 들어 있을 수 있어 폴더째 지우지 않습니다: ";
+/// 닫힌 자리를 정하지 못해 파일을 다루지 않을 때 — 뒤에 까닭을 붙인다.
+pub const CLOSED_UNKNOWN_ERROR: &str =
+    "연결 폴더를 준비하지 못해 파일을 다루지 않습니다. 다시 연결하세요: ";
 /// worktree diff 에서 자격증명 파일의 본문 자리에 넣는 줄(`worktree_diff`).
 pub const DIFF_SECRET_OMITTED_LINE: &str = "# 내용 생략 — 자격증명 파일";
 /// 자격증명 패턴(`.env.*`)에 걸리지만 값이 비어 있는 본보기 파일 — read·list·diff 는 그대로 통과시킨다(소문자로 비교). code_nav 는

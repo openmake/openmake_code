@@ -48,10 +48,11 @@ open "OpenMake-Code-$V-arm64.dmg"
 ### 앱 — Windows
 
 [릴리스](https://github.com/openmake/openmake_code/releases/latest)의 파일 목록에서 `OpenMake-Companion-Setup-<판>.exe` 하나를 받는다(`<판>` 은 그 릴리스의 번호다. 파일 이름만 옛 이름이고, 깔리는 앱은 `OpenMake Code` 다).
-**실행하기 전에** 받은 파일이 맞는지 PowerShell 로 본다 — 같은 릴리스의 `SHA256SUMS` 에 적힌 값과 같아야 한다.
+**실행하기 전에** 받은 파일이 맞는지 PowerShell 로 본다 — 같은 릴리스의 `SHA256SUMS` 에 적힌 값과 같아야 한다. 대문자·소문자가 다르게 보여도 같은 값이다.
 
 ```powershell
 (Get-FileHash .\OpenMake-Companion-Setup-<판>.exe).Hash
+curl.exe -fsSL "https://github.com/openmake/openmake_code/releases/download/v<판>/SHA256SUMS" | Select-String "OpenMake-Companion-Setup-<판>.exe"
 ```
 
 서명이 없어 Windows 가 막을 수 있다. 값이 같을 때만 **추가 정보** → **실행**을 누른다. 다르면 지우고 다시 받는다.
@@ -102,7 +103,27 @@ hash -r; which -a openmake-code
 
 `which` 가 아무것도 내지 않으면 `~/.local/bin` 이 PATH 에 없는 것이다 — Ubuntu·Debian 은 그 폴더가 생긴 뒤 다시 로그인하면 들어간다. 그래도 없으면 `~/.bashrc` 에 `export PATH="$HOME/.local/bin:$PATH"` 를 넣고 새 터미널을 연다.
 정적으로 링크한 파일 하나라 배포판을 가리지 않는다. 대신 서버 이름은 `/etc/hosts` 와 DNS 로만 찾는다 — `.local`(mDNS) 이름이나, AAAA 물음을 거절하는
-DNS 에만 있는 이름은 찾지 못한다. 그때는 `/etc/hosts` 에 적거나 [소스에서 빌드](#소스에서-빌드)한다. 명령을 가두는 데는 배포판의 `bubblewrap` 을 쓴다.
+DNS 에만 있는 이름은 찾지 못한다. 그때는 `/etc/hosts` 에 적거나 [소스에서 빌드](#소스에서-빌드)한다. 명령을 가두는 데는 배포판의 `bubblewrap` 을 쓴다. 없으면 허용한 명령이 가두지 않은 채 돈다.
+
+Ubuntu·Debian:
+
+```bash
+sudo apt install bubblewrap
+```
+
+Fedora:
+
+```bash
+sudo dnf install bubblewrap
+```
+
+Ubuntu 24.04 에서 깔았는데도 "격리 없이 실행됩니다" 가 나오면 한 번 한다.
+
+```bash
+sudo apt install bubblewrap apparmor-profiles
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
 
 ### 소스에서 빌드
 

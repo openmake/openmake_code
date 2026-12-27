@@ -67,7 +67,7 @@ fn files_are_written_listed_and_deleted() {
         assert_eq!((r.ok, r.text.as_str()), (true, "것.txt"));
         let all = call("list", json!({})).await.text;
         assert!(all.contains("src/\n새/"), "{all}");
-        assert!(all.starts_with("(자격증명 파일 1개 건너뜀)\n"), "{all}");
+        assert!(all.starts_with("(자격증명 항목 1개 건너뜀)\n"), "{all}");
         // 글이 아닌 파일은 깨뜨리지 않는다. 폴더는 지우지 않는다.
         for (name, args) in [
             ("write", json!({"path": "bin", "content": "x"})),

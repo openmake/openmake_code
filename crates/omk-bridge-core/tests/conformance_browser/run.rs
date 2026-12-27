@@ -8,6 +8,7 @@ use omk_bridge_core::browser::constants::BROWSER_UPLOAD_MAX_FILE_BYTES;
 use omk_bridge_core::browser::local_browser::LocalBrowser;
 use omk_bridge_core::browser::run::{BrowserRunOptions, BrowserSpec};
 use omk_bridge_core::browser::upload_files::resolve_upload_files;
+use omk_bridge_core::closed::Closed;
 use serde_json::{Value, json};
 
 use super::{cases, groups, load};
@@ -149,8 +150,12 @@ fn options(o: &Value, root: &str, saved: Arc<Mutex<Vec<Value>>>) -> BrowserRunOp
         resolve_upload_files: (o.get("upload") == Some(&Value::Bool(true))).then(
             || -> omk_bridge_core::browser::run::ResolveUploadFiles {
                 Arc::new(move |files, _, _| {
-                    let r =
-                        resolve_upload_files(&base, Some(&files), BROWSER_UPLOAD_MAX_FILE_BYTES);
+                    let r = resolve_upload_files(
+                        &base,
+                        Some(&files),
+                        BROWSER_UPLOAD_MAX_FILE_BYTES,
+                        &Closed::default(),
+                    );
                     Box::pin(async move { r })
                 })
             },

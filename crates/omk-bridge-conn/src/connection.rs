@@ -161,6 +161,7 @@ impl BridgeConnection {
             attempt: 0,
             phase: Phase::Idle,
             results_tx,
+            told: None,
         };
         tokio::spawn(actor.run(rx, results_rx));
         BridgeConnection { cmd: tx }
@@ -209,6 +210,8 @@ struct Actor {
     attempt: u32,
     phase: Phase,
     results_tx: mpsc::UnboundedSender<Done>,
+    /// 이번 연결에서 알린 것.
+    told: Option<String>,
 }
 
 async fn phase_event(phase: &mut Phase) -> PhaseEvent {
@@ -272,6 +275,7 @@ impl Actor {
                 }
                 Ev::Done((req_id, ms, r)) => {
                     self.send(&frames::result_envelope(req_id.as_ref(), ms, &r));
+                    self.caution();
                 }
                 Ev::Phase(PhaseEvent::Opened(Some(ws))) => self.opened(*ws),
                 Ev::Phase(PhaseEvent::Opened(None)) => self.on_close(ABNORMAL_CLOSE, ""),
@@ -291,6 +295,17 @@ impl Actor {
                 code,
                 arg: arg.map(str::to_owned),
             });
+        }
+    }
+
+    /// 명령이 거절되고 있으면 이 기기의 사용자에게도 까닭을 한 번 알린다 — 응답은 서버로만 간다.
+    fn caution(&mut self) {
+        let now = self.opts.core.notice();
+        if now != self.told && matches!(self.phase, Phase::Open(_)) {
+            if let Some(why) = &now {
+                self.status(format!("주의: {why}"), StatusCode::Caution, Some(why));
+            }
+            self.told = now;
         }
     }
 
@@ -410,6 +425,8 @@ impl Actor {
                 if core.capabilities().contains(&BROWSER_KIND) {
                     self.send(&frames::browser_control(core.browser_user_control()));
                 }
+                self.told = None;
+                self.caution();
             }
             ServerFrame::Error(m) => {
                 self.status(format!("서버 오류: {m}"), StatusCode::ServerError, Some(&m));

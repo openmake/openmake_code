@@ -2,6 +2,7 @@
 
 use omk_bridge_core::browser::constants::BROWSER_UPLOAD_MAX_FILE_BYTES;
 use omk_bridge_core::browser::upload_files::resolve_upload_files;
+use omk_bridge_core::closed::Closed;
 use serde_json::{Value, json};
 
 use super::{cases, groups, load};
@@ -31,11 +32,15 @@ fn upload_files_suite() {
         apply_fs_setup(&tmp, &c["setup"]);
         let i = &c["input"];
         let base = fill_str(i["base"].as_str().unwrap(), &tmp);
-        let got: Value =
-            match resolve_upload_files(&base, Some(&i["files"]), BROWSER_UPLOAD_MAX_FILE_BYTES) {
-                Ok(paths) => json!({"paths": paths}),
-                Err(e) => json!({"error": e}),
-            };
+        let got: Value = match resolve_upload_files(
+            &base,
+            Some(&i["files"]),
+            BROWSER_UPLOAD_MAX_FILE_BYTES,
+            &Closed::default(),
+        ) {
+            Ok(paths) => json!({"paths": paths}),
+            Err(e) => json!({"error": e}),
+        };
         let want = os_escape(fill(&c["expect"], &tmp));
         if got != want {
             failed.push(format!("{ctx}: 기대 {want} 실제 {got}"));

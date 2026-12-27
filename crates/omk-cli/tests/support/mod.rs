@@ -457,6 +457,17 @@ impl Pc {
         self.terminal_in(args, "TERM", "xterm-256color")
     }
 
+    /// Linux 의 `script`(util-linux)는 명령을 글자 하나로 받는다.
+    #[cfg(target_os = "linux")]
+    pub fn terminal(&self, args: &[&str]) -> Live {
+        let mut c = Command::new("script");
+        c.args(["-q", "-e", "-c", &format!("'{BIN}' {}", args.join(" "))]);
+        c.arg("/dev/null");
+        let mut c = self.dress(c);
+        c.env("TERM", "xterm-256color").stdin(Stdio::piped());
+        Live::spawn(c)
+    }
+
     /// 환경 변수 하나를 바꿔서.
     #[cfg(target_os = "macos")]
     pub fn terminal_in(&self, args: &[&str], key: &str, value: &str) -> Live {
@@ -593,7 +604,7 @@ impl Live {
     }
 
     /// 줄바꿈 없이 끝나는 글(질문·친 글자의 메아리)이 나올 때까지 읽는다. 읽은 것을 돌려준다.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn shown(&mut self, text: &str) -> String {
         let mut got = Vec::new();
         while !got.ends_with(text.as_bytes()) {
@@ -606,7 +617,7 @@ impl Live {
     }
 
     /// 터미널에서 글자를 친다.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn keys(&mut self, text: &str) {
         let stdin = self.child.stdin.as_mut().unwrap();
         stdin.write_all(text.as_bytes()).unwrap();
@@ -614,7 +625,7 @@ impl Live {
     }
 
     /// `question` 이 뜬 뒤에 한 줄을 친다 — 그 전에 친 글은 답이 아니다.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn answer(&mut self, question: &str, line: &str) {
         self.shown(question);
         self.keys(&format!("{line}\n"));

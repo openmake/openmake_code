@@ -55,6 +55,49 @@ pub struct ToolRead {
     pub extra: Vec<String>,
     /// git 설정이 가리키는 파일(literal).
     pub literals: Vec<String>,
+    /// 닫는 자리가 링크일 때 가리키는 곳(두 프로파일) — 커널은 링크를 다 푼 경로로 견주므로 링크 이름과 함께 적는다.
+    pub links: SecretLinks,
+}
+
+/// 닫는 자리가 가리키는 곳 — 링크가 아닌 것은 싣지 않는다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretLinks {
+    /// `~/.openmake`.
+    pub own: Option<String>,
+    /// [`SECRET_SUBPATHS`].
+    pub secrets: Vec<String>,
+    /// [`TOOL_SECRET_SUBPATHS`].
+    pub tool_secrets: Vec<String>,
+}
+
+impl SecretLinks {
+    fn own_at(&self, home: &str) -> String {
+        self.own
+            .clone()
+            .unwrap_or_else(|| node_path::join(&[home, OWN_DIR]))
+    }
+}
+
+/// 홈의 닫는 자리들과 그 링크가 가리키는 곳을 한 묶음으로.
+fn shut(home: &str, list: &[&str], links: &[String]) -> Vec<String> {
+    let mut all: Vec<String> = list.iter().map(|d| node_path::join(&[home, d])).collect();
+    all.extend(links.iter().cloned());
+    all
+}
+
+/// 쓸 수 있는 폴더(`roots`) 안에서 닫힌 자리까지 가는 폴더(그 폴더 자신은 뺀다) — 앞의 자리부터, 자리마다 가까운 것부터, 겹치는 것은 한 번.
+fn steps_inside(roots: &[&str], closed: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for root in roots {
+        for p in closed {
+            let mut d = node_path::dirname(&literal_path(p));
+            while within(&d, root) && !within(root, &d) {
+                out.push(d.clone());
+                d = node_path::dirname(&d);
+            }
+        }
+    }
+    dedupe(out.into_iter())
 }
 
 /// 도구 프로파일이 홈에서 읽기를 여는 범위 — 프로파일을 만들 때 쓴 값 그대로(설계 D-22·§9 N2).
@@ -64,6 +107,8 @@ pub struct ReadScope {
     /// subpath 들(허용 목록·조상 이름·추가·root·git dir·common dir·top).
     pub allow: Vec<String>,
     pub literals: Vec<String>,
+    /// 닫는 자리의 링크가 가리키는 곳 — 홈 밖이어도 닿지 않는다.
+    pub closed: Vec<String>,
 }
 
 pub(crate) fn within(p: &str, dir: &str) -> bool {
@@ -115,7 +160,11 @@ pub fn link_followable(home: &str, root: &str, git_dirs: &[String], p: &str) -> 
 }
 
 /// 도구 프로파일 읽기 범위 안인가(설계 D-22·§9 N2) — 홈 밖은 닿는다. 홈 안은 허용 subpath·literal 안이어야 하고 비밀 목록 밖이어야 한다.
+/// `closed` 안은 홈 밖이어도 닿지 않는다.
 pub fn reachable(scope: &ReadScope, p: &str) -> bool {
+    if scope.closed.iter().any(|c| within(p, c)) {
+        return false;
+    }
     let home = scope.home.as_str();
     if !within(p, home) {
         return true;
@@ -191,7 +240,8 @@ fn reopen(root: &str, git: Option<&GitPaths>, home: &str, top: Option<&str>) -> 
     out
 }
 
-fn common_of(g: &GitPaths) -> &str {
+/// 함께 쓰는 git 디렉터리 — 따로 없으면 git 디렉터리다.
+pub(crate) fn common_of(g: &GitPaths) -> &str {
     if g.common_dir.is_empty() {
         g.git_dir.as_str()
     } else {
@@ -221,27 +271,33 @@ pub fn tool_read_scope(
     let git = git.filter(|g| !g.git_dir.is_empty());
     let (mut allow, literals) = tool_allow(root, home, read);
     allow.extend(reopen(root, git, home, read.top.as_deref()));
+    let links = &read.links;
     ReadScope {
         home: home.to_owned(),
         allow,
         literals,
+        closed: [links.secrets.as_slice(), &links.tool_secrets].concat(),
     }
 }
 
 /// `~/.openmake` 의 읽기를 닫는 줄 — 여는 자리([`OWN_READ_SUBPATHS`]·`open`)를 뺀 나머지. 그 자리들까지 가는 폴더는 메타데이터만 연다
-/// (`realpath` 가 길목마다 lstat 한다). 연결 폴더 재허용 줄의 **뒤**에 두어 홈을 연결해도 닫힌 채다. 연결 폴더가 이 안이면(설치본을 연결) 앞에
-/// 두어 그 폴더는 열린다.
-fn own_read_lines(home: &str, root: &str, open: &[String]) -> [String; 2] {
-    let own = node_path::join(&[home, OWN_DIR]);
+/// (`realpath` 가 길목마다 lstat 한다). 연결 폴더 재허용 줄의 **뒤**에 두어 홈을 연결해도 닫힌 채고, 쓰기도 함께 닫는다. 연결 폴더가 이 안이면
+/// (설치본을 연결) 앞에 두어 그 폴더는 열리고, 쓰기는 첫 쓰기 금지 줄이 이미 닫아 둔 채다. `own` 은 `~/.openmake`, 링크면 가리키는 곳이다.
+fn own_read_lines(own: &str, root: &str, open: &[String]) -> [String; 2] {
+    let write = if within(root, own) {
+        ""
+    } else {
+        " file-write*"
+    };
     let mut kept: Vec<String> = OWN_READ_SUBPATHS
         .iter()
-        .map(|d| node_path::join(&[&own, d]))
+        .map(|d| node_path::join(&[own, d]))
         .collect();
     kept.extend(open.iter().cloned());
-    let mut steps = vec![own.clone()];
+    let mut steps = vec![own.to_owned()];
     for p in std::iter::once(root).chain(open.iter().map(String::as_str)) {
         let mut d = node_path::dirname(p);
-        while within(&d, &own) && d != own {
+        while within(&d, own) && d != own {
             steps.push(d.clone());
             d = node_path::dirname(&d);
         }
@@ -253,8 +309,8 @@ fn own_read_lines(home: &str, root: &str, open: &[String]) -> [String; 2] {
         .join(" ");
     [
         format!(
-            "(deny file-read* (require-all (subpath {}) (require-not (require-any {}))))",
-            sbq(&own),
+            "(deny file-read*{write} (require-all (subpath {}) (require-not (require-any {}))))",
+            sbq(own),
             subs(&kept)
         ),
         format!("(allow file-read-metadata {steps})"),
@@ -287,6 +343,8 @@ pub fn build_sandbox_profile(
 /// `cache`: 이 폴더의 전용 캐시(`exec_cache`) — exec 만 쓴다. 홈의 캐시에는 쓰기를 하나도 열지 않는다.
 /// `file-write-unlink` 금지: 연결 폴더·전용 캐시 **자신**의 이름을 바꾸거나 지우지 못하게 한다. 비켜 놓고 그 이름의 심링크를 두면 샌드박스
 /// 밖의 코어가 심링크 너머를 폴더로 알았다. 구체 연산이라 순서와 무관하게 묶음 허용을 이긴다 — 폴더 안의 것은 막지 않는다.
+/// 비밀 자리는 읽기와 함께 쓰기도 닫고, 연결 폴더 안에서 그 자리(와 지키는 git 디렉터리)까지 가는 폴더도 같은 줄에 두어 이름을
+/// 지킨다. 그 폴더들 안에 만들고 쓰는 것은 막지 않는다.
 #[allow(clippy::too_many_arguments)]
 pub fn build_sandbox_profile_with(
     root: &str,
@@ -307,27 +365,24 @@ pub fn build_sandbox_profile_with(
 }
 
 /// 상주 서버용 프로파일(`server_sandbox`) — exec 프로파일에서 전용 캐시 대신 `open` 의 읽기·쓰기를 연다. 자격 파일은 `open` 안이어도
-/// 읽지도 쓰지도 못한다. `received` 는 남이 준 서버다 — 도구의 자격 파일도 읽지 못하고, 유닉스 소켓으로 밖에서 도는 tmux·docker 에게 시키지
-/// 못한다.
+/// 읽지도 쓰지도 못한다. `received` 는 남이 준 서버다 — 도구의 자격 파일도 그렇고, 유닉스 소켓으로 밖에서 도는 tmux·docker 에게 시키지
+/// 못한다. `read` 는 `top` 과 `links` 만 쓴다.
 pub(crate) fn build_server_profile(
     root: &str,
     git: Option<&GitPaths>,
     protect: &[GitPaths],
     home: &str,
-    top: Option<&str>,
+    read: &ToolRead,
     open: &[String],
     received: bool,
 ) -> String {
-    let read = ToolRead {
-        top: top.map(str::to_owned),
-        ..ToolRead::default()
-    };
-    let mut out = profile(root, git, protect, home, &read, Mode::Server(open));
+    let mode = Mode::Server(open, received);
+    let mut out = profile(root, git, protect, home, read, mode);
     if received {
         // 이름 풀이는 mDNSResponder 의 소켓을 쓴다.
         out.push_str(&format!(
-            "(deny file-read* {})\n(deny network-outbound (remote unix-socket))\n(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n",
-            sb_sub(home, TOOL_SECRET_SUBPATHS)
+            "(deny file-read* file-write* {})\n(deny network-outbound (remote unix-socket))\n(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n",
+            subs(&shut(home, TOOL_SECRET_SUBPATHS, &read.links.tool_secrets))
         ));
     }
     out
@@ -338,7 +393,8 @@ pub(crate) fn build_server_profile(
 enum Mode<'a> {
     Exec(&'a [String]),
     Tool(&'a [String]),
-    Server(&'a [String]),
+    /// 둘째는 남이 준 서버인가 — 도구의 자격 파일까지 닫는다.
+    Server(&'a [String], bool),
 }
 
 fn profile(
@@ -349,8 +405,9 @@ fn profile(
     read: &ToolRead,
     mode: Mode<'_>,
 ) -> String {
-    let (Mode::Exec(open) | Mode::Tool(open) | Mode::Server(open)) = mode;
+    let (Mode::Exec(open) | Mode::Tool(open) | Mode::Server(open, _)) = mode;
     let tool = matches!(mode, Mode::Tool(_));
+    let server = matches!(mode, Mode::Server(..));
     let git = git.filter(|g| !g.git_dir.is_empty());
     let common = git.map(common_of);
     let separate = git
@@ -381,6 +438,25 @@ fn profile(
             pinned.push_str(&format!(" (literal {})", sbq(p)));
         }
     }
+    let own_at = read.links.own_at(home);
+    let secret = shut(home, SECRET_SUBPATHS, &read.links.secrets);
+    let tool_secret = shut(home, TOOL_SECRET_SUBPATHS, &read.links.tool_secrets);
+    let mut closed = secret.clone();
+    if tool || matches!(mode, Mode::Server(_, true)) {
+        closed.extend(tool_secret.iter().cloned());
+    }
+    closed.push(own_at.clone());
+    for p in protect.iter().filter(|p| !p.git_dir.is_empty()) {
+        closed.extend([common_of(p).to_owned(), p.git_dir.clone()]);
+    }
+    // 서버는 `allow_paths` 의 폴더에도 쓴다.
+    let more = if server { open } else { &[] };
+    let roots: Vec<&str> = std::iter::once(root)
+        .chain(more.iter().map(String::as_str))
+        .collect();
+    for d in steps_inside(&roots, &closed) {
+        pinned.push_str(&format!(" (literal {})", sbq(&d)));
+    }
     lines.push(format!("(deny file-write-unlink {pinned})"));
     let privacy = sb_sub(home, HOME_PRIVACY_SUBPATHS);
     lines.push(format!("(deny file-read* {privacy})"));
@@ -399,35 +475,24 @@ fn profile(
         lines.push(format!("(allow file-read* {items})"));
     }
     let mut again = reopen(root, git, home, read.top.as_deref());
-    if matches!(mode, Mode::Server(_)) {
+    if server {
         again.extend(open.iter().cloned());
     }
     let again = format!("(allow file-read* {})", subs(&again));
-    let own = own_read_lines(home, root, open);
-    if within(root, &node_path::join(&[home, OWN_DIR])) {
+    let own = own_read_lines(&own_at, root, open);
+    if within(root, &own_at) {
         lines.extend(own);
         lines.push(again);
     } else {
         lines.push(again);
         lines.extend(own);
     }
-    lines.push(format!(
-        "(deny file-read* {})",
-        sb_sub(home, SECRET_SUBPATHS)
-    ));
-    if matches!(mode, Mode::Server(_)) {
-        lines.push(format!(
-            "(deny file-write* {})",
-            sb_sub(home, SECRET_SUBPATHS)
-        ));
-    }
+    let secret = subs(&secret);
+    lines.push(format!("(deny file-read* file-write* {secret})"));
     if tool {
-        let tool_secret = sb_sub(home, TOOL_SECRET_SUBPATHS);
-        lines.push(format!("(deny file-read* {tool_secret})"));
-        lines.push(format!(
-            "(deny file-read-metadata {} {tool_secret})",
-            sb_sub(home, SECRET_SUBPATHS)
-        ));
+        let tool_secret = subs(&tool_secret);
+        lines.push(format!("(deny file-read* file-write* {tool_secret})"));
+        lines.push(format!("(deny file-read-metadata {secret} {tool_secret})"));
         lines.push("(deny network*)".to_owned());
     }
     lines.extend(protect.iter().filter_map(git_deny_line));
@@ -444,11 +509,7 @@ fn git_deny_line(p: &GitPaths) -> Option<String> {
     if p.git_dir.is_empty() {
         return None;
     }
-    let c = if p.common_dir.is_empty() {
-        p.git_dir.as_str()
-    } else {
-        p.common_dir.as_str()
-    };
+    let c = common_of(p);
     let lit = |x: &str| format!(" (literal {})", sbq(x));
     let mut items = lit(&node_path::join(&[c, "config"]));
     items.push_str(&lit(&literal_path(c)));

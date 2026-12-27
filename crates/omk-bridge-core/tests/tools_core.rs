@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use omk_bridge_core::closed::Closed;
 use omk_bridge_core::code_nav;
 use omk_bridge_core::constants::{
     BRIDGE_KINDS, CODE_NAV_EXCLUDED_FILES, EXEC_TIMEOUT_MS, TSC_CONFIG_UNREADABLE,
@@ -97,7 +98,14 @@ fn budget_is_checked_per_line_and_between_files() {
     write(&tmp.join("a.txt"), &"hit\n".repeat(10));
     // 호출 순서: 훑기 1 → 파일 맨 위 2 → 줄마다 3, 4, 5 → 6 번째(4번째 줄 앞)에서 지난다.
     let (_, expired) = expires_at(6);
-    let got = code_nav::run(&tmp.path, &tmp.path, &grep_msg("hit"), &expired).unwrap();
+    let got = code_nav::run(
+        &tmp.path,
+        &tmp.path,
+        &grep_msg("hit"),
+        &Closed::default(),
+        &expired,
+    )
+    .unwrap();
     let want = (1..=3).map(|i| format!("a.txt:{i}:hit")).collect();
     assert_eq!(
         got,
@@ -113,7 +121,14 @@ fn budget_is_checked_per_line_and_between_files() {
     write(&tmp.join("b.txt"), "hit");
     // 훑기 1 → a 맨 위 2 → a 의 한 줄 3 → b 맨 위 4 에서 지난다(파일 사이).
     let (calls, expired) = expires_at(4);
-    let got = code_nav::run(&tmp.path, &tmp.path, &grep_msg("hit"), &expired).unwrap();
+    let got = code_nav::run(
+        &tmp.path,
+        &tmp.path,
+        &grep_msg("hit"),
+        &Closed::default(),
+        &expired,
+    )
+    .unwrap();
     assert_eq!(
         got,
         CodeNavResult::Grep {
@@ -765,7 +780,7 @@ fn what_was_skipped_is_recorded() {
     let scope = ReadScope {
         home: tmp.path.clone(),
         allow: vec![root.clone()],
-        literals: vec![],
+        ..ReadScope::default()
     };
     let env = ToolEnv {
         exec_path: tmp.join("no-bin"),

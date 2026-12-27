@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use omk_bridge_core::closed::Closed;
 use omk_bridge_core::code_nav::{is_secret_file, walk_files};
 use omk_bridge_core::constants::{
     CODE_NAV_EXCLUDED_DIRS, CODE_NAV_EXCLUDED_FILES, code_nav_budget_ms,
@@ -440,7 +441,7 @@ fn code_nav_walk() {
         let base = tmp.join("root");
         let start = node_path::join(&[&base, c["input"]["start"].as_str().unwrap()]);
         let past = c["input"]["deadline"] == "past";
-        let got = walk_files(&base, &start, &|| past).unwrap();
+        let got = walk_files(&base, &start, &Closed::default(), &|| past).unwrap();
         let got = json!({"files": got.files, "truncated": got.truncated, "skipped": got.skipped});
         assert_eq!(got, c["expect"], "{ctx}");
     }

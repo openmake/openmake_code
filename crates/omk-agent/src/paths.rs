@@ -2,6 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use omk_bridge_core::closed::Closed;
 use omk_bridge_core::code_nav::is_secret_file;
 use omk_bridge_core::constants::SECRET_SUBPATHS;
 use omk_bridge_core::realpath;
@@ -77,8 +78,8 @@ fn resolved(abs: &str) -> Option<PathBuf> {
     })
 }
 
-/// 받은 이름과 심링크를 푼 이름을 둘 다 본다. 폴더도 된다.
-pub(crate) fn locate(root: &str, path: Option<&str>) -> Result<Spot, String> {
+/// 받은 이름과 심링크를 푼 이름을 둘 다 보고, 푼 자리가 닫힌 곳(`closed`)이면 이름이 무엇이든 거절한다. 폴더도 된다.
+pub(crate) fn locate(root: &str, path: Option<&str>, closed: &Closed) -> Result<Spot, String> {
     let abs = safe_from(root, path)?;
     let inside = |p: &Path| {
         let rel = p.strip_prefix(root).ok()?;
@@ -91,7 +92,8 @@ pub(crate) fn locate(root: &str, path: Option<&str>) -> Result<Spot, String> {
                 s.into_owned()
             }
         };
-        (!private_path(rel)).then(shown)
+        let shut = p.to_str().is_none_or(|p| closed.has(p));
+        (!shut && !private_path(rel)).then(shown)
     };
     let rel = inside(Path::new(&abs)).ok_or(PRIVATE)?;
     let real = resolved(&abs).and_then(|r| inside(&r)).ok_or(PRIVATE)?;
@@ -104,8 +106,8 @@ pub(crate) fn locate(root: &str, path: Option<&str>) -> Result<Spot, String> {
 }
 
 /// 파일 하나 — 있으면 다룰 수 있는 크기의 일반 파일이어야 한다. 없는 것은 `len` 으로 알린다.
-pub(crate) fn locate_file(root: &str, path: &str) -> Result<Spot, String> {
-    let spot = locate(root, Some(path))?;
+pub(crate) fn locate_file(root: &str, path: &str, closed: &Closed) -> Result<Spot, String> {
+    let spot = locate(root, Some(path), closed)?;
     let Ok(m) = std::fs::metadata(Path::new(root).join(&spot.rel)) else {
         return Ok(spot);
     };

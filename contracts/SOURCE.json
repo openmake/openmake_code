@@ -1,7 +1,7 @@
 {
   "repo": "openmake/openmake_llm",
-  "commit": "19b2b52d3fadb6cbe0dbe5fde4eec073db93db4f",
-  "syncedAt": "2026-12-27T15:54:41Z",
+  "commit": "6fbcfac271df8985a2e7f5356a34c8cb5e9bb95e",
+  "syncedAt": "2026-12-27T20:28:38Z",
   "paths": {
     "packages/local-bridge-core/conformance/": "contracts/conformance/",
     "packages/api-contracts/openapi.v1.json": "contracts/openapi.v1.json",

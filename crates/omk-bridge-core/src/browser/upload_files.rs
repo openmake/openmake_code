@@ -8,6 +8,7 @@
 use serde_json::Value;
 
 use super::constants::BROWSER_UPLOAD_MAX_FILES;
+use crate::closed::Closed;
 use crate::js_text::js_trim;
 use crate::node_error;
 use crate::node_path;
@@ -32,7 +33,12 @@ fn realpath(p: &str) -> Result<String, std::io::Error> {
     crate::realpath::native(p)
 }
 
-fn resolve_one(base_real: &str, rel: &Value, max_file_bytes: u64) -> Result<String, String> {
+fn resolve_one(
+    base_real: &str,
+    rel: &Value,
+    max_file_bytes: u64,
+    closed: &Closed,
+) -> Result<String, String> {
     let Some(rel) = rel.as_str().filter(|s| !js_trim(s).is_empty()) else {
         return Err("업로드할 파일 이름이 비어 있습니다".to_owned());
     };
@@ -59,6 +65,7 @@ fn resolve_one(base_real: &str, rel: &Value, max_file_bytes: u64) -> Result<Stri
     if is_hidden(segments(&inside)) {
         return Err(format!("숨김 파일은 올릴 수 없습니다: {rel}"));
     }
+    closed.check(&real, Some(rel))?;
     let st = std::fs::metadata(&real).map_err(|e| node_error::format(&e, "stat", Some(&real)))?;
     if !st.is_file() {
         return Err(format!("파일이 아닙니다: {rel}"));
@@ -78,6 +85,7 @@ pub fn resolve_upload_files(
     base_abs: &str,
     files: Option<&Value>,
     max_file_bytes: u64,
+    closed: &Closed,
 ) -> Result<Vec<String>, String> {
     let Some(list) = files.and_then(Value::as_array).filter(|a| !a.is_empty()) else {
         return Err("uploadFile 액션에는 files(폴더 기준 상대 경로 배열)가 필요합니다".to_owned());
@@ -91,6 +99,6 @@ pub fn resolve_upload_files(
     let base_real =
         realpath(base_abs).map_err(|e| node_error::format(&e, "realpath", Some(base_abs)))?;
     list.iter()
-        .map(|rel| resolve_one(&base_real, rel, max_file_bytes))
+        .map(|rel| resolve_one(&base_real, rel, max_file_bytes, closed))
         .collect()
 }

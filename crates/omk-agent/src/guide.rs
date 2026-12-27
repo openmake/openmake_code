@@ -50,7 +50,7 @@ impl Tools {
         for name in NAMES {
             let fail = |e: String| format!("{name} 를 쓰지 않습니다: {e}");
             let spot = self
-                .on_disk(move |root| locate_file(root, name))
+                .on_disk(move |root, closed| locate_file(root, name, closed))
                 .await
                 .map_err(fail)?;
             if spot.len.is_none() {

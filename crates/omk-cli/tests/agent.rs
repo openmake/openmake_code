@@ -590,7 +590,7 @@ fn a_session_of_another_folder_or_a_newer_format_is_refused() {
     server.join().unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const PROMPT: &str = "> ";
 
 /// 실제 터미널에서 여러 턴 — 명령, 모델 바꾸기, 새 세션, 저장, 이어 하기.
@@ -660,6 +660,37 @@ fn a_conversation_goes_on_in_a_terminal() {
     assert!(seen[3].contains("\"model\":\"hasa:x\"") && seen[1].contains("\"model\":\"m\""));
     assert!(seen[5].contains("셋째 질문") && !seen[5].contains("첫 질문"));
     assert!(seen[7].contains("셋째 답") && seen[7].contains("이어서"));
+}
+
+/// `/clear` 로 새 세션을 열어도 명령을 거절하던 것은 이어진다(bwrap 이 도는 Linux 에서만 본다).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_session_does_not_lift_a_refusal() {
+    if std::env::var("OMK_TEST_BWRAP").as_deref() != Ok("on") {
+        println!("SKIP(bwrap): 이 PC 에서 bwrap 이 도는지 모른다");
+        return;
+    }
+    let (url, server) = serve(vec![
+        asks("exec", json!({"command": "echo x > .git/commondir"})),
+        says("첫 답"),
+    ]);
+    let pc = Pc::logged_in(&url);
+    std::fs::create_dir_all(pc.work.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(pc.work.join(".git/refs")).unwrap();
+    std::fs::write(pc.work.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.answer(PROMPT, "해 줘");
+    t.answer("n=거부: ", "y");
+    t.until("첫 답");
+    t.answer(PROMPT, "/clear");
+    let said = t.shown("새 세션을 시작합니다.");
+    assert!(
+        said.contains(".git/commondir 가 연결한 뒤에 바뀌었습니다"),
+        "{said}"
+    );
+    t.answer(PROMPT, "/exit");
+    assert_eq!(t.end().code, Some(0));
+    server.join().unwrap();
 }
 
 /// Ctrl+C 는 도는 명령만 끝내고, 대화는 이어진다. "모두 허용"은 `/clear` 뒤로 넘어가지 않는다.

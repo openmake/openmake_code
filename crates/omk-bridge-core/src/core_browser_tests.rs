@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use crate::browser::download_place::PlaceError;
+use crate::closed::Closed;
 use crate::core::{BridgeCore, BridgeCoreOptions};
 use crate::exec::{ConfirmAnswer, ConfirmKind, ExecHost};
 use crate::msg::BridgeMsg;
@@ -96,7 +98,8 @@ impl Lab {
         }
         let m = BridgeMsg::from_json(&m);
         let ticket = self.core.arrive(&m);
-        let resolve = self.core.resolve_upload(&self.root, MAX, &m, &ticket);
+        let closed = self.core.closed().await.unwrap();
+        let resolve = (self.core).resolve_upload(&self.root, &closed, MAX, &m, &ticket);
         let (stage, root) = (self.stage.clone(), self.root.clone());
         let stage = Arc::new(move || {
             before_open(&root);
@@ -184,7 +187,9 @@ fn cancelled_while_asking_is_not_uploaded() {
     let l = Lab::new(|_, _| ConfirmAnswer::Yes);
     let m = BridgeMsg::from_json(&json!({"kind": "browser", "taskId": "t-1", "actions": []}));
     let ticket = l.core.arrive(&m);
-    let resolve = l.core.resolve_upload(&l.root, MAX, &m, &ticket);
+    let resolve = l
+        .core
+        .resolve_upload(&l.root, &Closed::default(), MAX, &m, &ticket);
     l.core.cancel_pending_execs();
     let stage = Arc::new(|| -> Result<String, String> { panic!("사본을 뜨지 않는다") });
     let got = block_on(resolve(json!(["c.txt"]), None, stage));
@@ -251,4 +256,43 @@ fn grown_over_the_limit_before_open_is_not_uploaded() {
     };
     let got = block_on(l.upload_with(json!(["c.txt"]), json!({}), grow)).unwrap_err();
     assert!(got.contains("너무 큽니다"), "{got}");
+}
+
+/// 업로드·다운로드·화면 저장도 파일 도구와 같은 닫힌 자리를 본다.
+#[cfg(unix)]
+#[test]
+fn browser_files_keep_out_of_closed_places() {
+    let l = Lab::new(|_, _| ConfirmAnswer::Yes);
+    let put = |f: &str| std::fs::write(l.at(f), "x").unwrap();
+    std::fs::create_dir_all(l.at("keys")).unwrap();
+    put("keys/plain");
+    // 홈(= 연결 폴더)의 비밀 폴더가 폴더 안의 `keys` 를 가리킨다.
+    std::os::unix::fs::symlink("keys", l.at(".ssh")).unwrap();
+    let staged = || {
+        std::fs::write(format!("{}/guid", l.stage), "got").unwrap();
+        format!("{}/guid", l.stage)
+    };
+    block_on(async {
+        let closed = l.core.closed().await.unwrap();
+        let e = l.upload(json!(["keys/plain"]), json!({})).await;
+        assert!(e.unwrap_err().contains("자격증명"));
+        assert_eq!(l.kinds(), []);
+
+        let save = l.core.save_file(&l.root, &closed);
+        let e = save("keys/plain".into(), b"y".to_vec()).await;
+        assert!(e.unwrap_err().contains("자격증명"));
+        assert_eq!(std::fs::read(l.at("keys/plain")).unwrap(), b"x");
+        assert!(save("shot.png".into(), b"y".to_vec()).await.is_ok());
+
+        for (base, name) in [("keys", "new"), (".ssh", "new"), ("", ".npmrc")] {
+            let base = l.at(base);
+            let place = (l.core).place_download(base.trim_end_matches('/'), &closed);
+            let r = place(name.into(), staged()).await;
+            assert!(matches!(r, Err(PlaceError::Rejected(_))), "{base} {r:?}");
+            assert!(!std::path::Path::new(&l.stage).join("guid").exists());
+        }
+        assert!(!std::path::Path::new(&l.at("keys/new")).exists());
+        let place = l.core.place_download(&l.root, &closed);
+        assert_eq!(place("ok.txt".into(), staged()).await, Ok("ok.txt".into()));
+    });
 }

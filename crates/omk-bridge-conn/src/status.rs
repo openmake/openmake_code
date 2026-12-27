@@ -14,6 +14,8 @@ pub enum StatusCode {
     AuthError,
     /// 같은 기기 id 로 다른 프로세스가 이미 연결돼 있어 거절됨(2026-11-19).
     DeviceConflict,
+    /// 연결은 되어 있으나 명령을 거절하고 있거나 다 지키지 못하는 것이 있다.
+    Caution,
     /// 인증 사유로 닫힘 — 사유 이름이 그대로 코드다.
     Auth(AuthCloseReason),
 }
@@ -29,6 +31,7 @@ impl StatusCode {
             StatusCode::Idle => "idle",
             StatusCode::AuthError => "auth_error",
             StatusCode::DeviceConflict => DEVICE_CONFLICT_REASON,
+            StatusCode::Caution => "caution",
             StatusCode::Auth(r) => r.as_str(),
         }
     }

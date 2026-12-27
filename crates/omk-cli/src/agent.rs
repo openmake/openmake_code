@@ -18,7 +18,7 @@ use omk_agent::{
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
 use omk_bridge_conn::device_id::uuid_v4;
-use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn, auto_approve_from_env};
+use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn, KeptSandbox, auto_approve_from_env};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
 use omk_bridge_host::host::{Host, env_snapshot};
 use omk_bridge_host::visible;
@@ -200,6 +200,8 @@ pub(crate) struct Desk<'a> {
     /// 허용을 묻는 자리.
     front: Front,
     folder: String,
+    /// 이 폴더의 샌드박스로 정한 것 — `/clear` 뒤에도 잇는다.
+    sandbox: KeptSandbox,
     pub(crate) client: ChatClient,
     pub(crate) models: Vec<Model>,
     args: AgentArgs,
@@ -470,6 +472,7 @@ impl<'a> Desk<'a> {
             tty,
             front,
             folder,
+            sandbox: KeptSandbox::default(),
             client,
             models,
             args,
@@ -828,6 +831,7 @@ impl<'a> Desk<'a> {
         });
         let core = host
             .build_core(&self.folder, ask, Box::new(|| {}), Box::new(|_, _| {}))?
+            .with_kept_sandbox(&self.sandbox)
             .on_exec_abandoned(Box::new(confirm::abandoned));
         let changes = if self.args.auto_edit.unwrap_or(self.settings.auto_edit) {
             ChangePolicy::Allow
@@ -854,7 +858,10 @@ impl<'a> Desk<'a> {
         };
         let fs_ms = fs_timeout_from_env(std::env::var("OMK_BRIDGE_FS_TIMEOUT_MS").ok().as_deref());
         let tools = Tools::new(core, fs_ms, changes).await?;
-        unconfined::tell_once(sandboxed || tools.uses_bwrap(), &self.link);
+        match tools.notice() {
+            Some(why) => out::err(&format!("주의: {}", visible::line(&why))),
+            None => unconfined::tell_once(sandboxed || tools.uses_bwrap(), &self.link),
+        }
         let tools = tools.log_changes(Box::new(move |r| {
             undo.lock()
                 .unwrap_or_else(PoisonError::into_inner)

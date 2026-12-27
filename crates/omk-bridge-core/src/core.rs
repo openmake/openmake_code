@@ -14,14 +14,16 @@ use std::time::{Duration, Instant};
 
 use crate::browser::constants::BROWSER_UPLOAD_CAPABILITY;
 use crate::browser::local_browser::LocalBrowser;
+use crate::closed::Closed;
 use crate::code_nav;
 use crate::constants::{
     BRIDGE_KINDS, BROWSER_KIND, CODE_NAV_MAX_CONCURRENT, CODE_NAV_TIMEOUT_MS, DIAG_TIMEOUT_MS,
     WORKTREE_KEEP_IGNORED_CAPABILITY, code_nav_budget_ms,
 };
 use crate::diagnostics;
-use crate::exec::{self, Asking, ExecAbandonedFn, ExecHost, ExecState};
+use crate::exec::{self, Asking, ExecAbandonedFn, ExecHost, ExecState, KeptSandbox};
 use crate::fs_kinds;
+use crate::fs_kinds::open_from;
 use crate::git_trust::GitGuard;
 use crate::msg::{BridgeMsg, BridgeResult, Kind, ToolOutput};
 use crate::node_error;
@@ -133,6 +135,20 @@ impl BridgeCore {
         self
     }
 
+    /// 같은 폴더의 앞 코어가 정한 샌드박스를 잇는다 — `with_exec_host` 다음에 부른다. 코어마다 같은 값을 준다.
+    pub fn with_kept_sandbox(mut self, kept: &KeptSandbox) -> BridgeCore {
+        if let Some(e) = self.exec.as_mut().and_then(Arc::get_mut) {
+            e.keep(kept.clone(), &self.folder_root);
+        }
+        self
+    }
+
+    async fn look_again(&self) {
+        if let Some(e) = &self.exec {
+            e.look_again(&self.folder_root, &self.gate).await;
+        }
+    }
+
     /// 허용한 명령이 만료·취소로 실행되지 않았을 때의 알림을 얹는다. 없으면 알리지 않는다.
     pub fn on_exec_abandoned(mut self, f: ExecAbandonedFn) -> BridgeCore {
         self.on_exec_abandoned = Some(Arc::new(f));
@@ -184,6 +200,14 @@ impl BridgeCore {
         }
     }
 
+    /// 파일 도구가 다루지 않는 자리 — 연결할 때 이 PC 의 홈을 보고 정한다. 정하지 못했으면 까닭이다. 실행 호스트가 없으면 홈을 몰라 비어 있다.
+    pub async fn closed(&self) -> Result<Closed, String> {
+        match self.exec.as_deref() {
+            Some(e) => e.closed(&self.folder_root, &self.gate).await,
+            None => Ok(Closed::default()),
+        }
+    }
+
     /// 연결 때 만든 exec 프로파일 텍스트 — 샌드박스 꺼짐·준비 전·만들지 못함이면 `None`. 프로파일은 파일로 쓰지 않으므로
     /// (리뷰 F1) 호스트·테스트가 준비 여부와 경계를 이것으로 본다.
     pub fn sandbox_profile(&self) -> Option<String> {
@@ -193,6 +217,16 @@ impl BridgeCore {
     /// 이 PC 에서 exec 를 bubblewrap 으로 가두는가(Linux, 연결 뒤에 안다).
     pub fn uses_bwrap(&self) -> bool {
         self.exec.as_deref().is_some_and(ExecState::uses_bwrap)
+    }
+
+    /// 가둘 수 있는 PC 인데 이 폴더에서만 샌드박스가 뜨지 않아 명령을 거절하는 까닭(Linux, 연결 뒤에 안다).
+    pub fn blocked(&self) -> Option<String> {
+        self.exec.as_deref().and_then(ExecState::blocked)
+    }
+
+    /// 명령을 거절하는 까닭이나 다 지키지 못하는 것 — 연결부와 화면이 사용자에게 보인다.
+    pub fn notice(&self) -> Option<String> {
+        self.exec.as_deref().and_then(ExecState::notice)
     }
 
     pub fn folder_root(&self) -> &str {
@@ -276,6 +310,7 @@ impl BridgeCore {
             long: true,
             ..self.asking(&m, &base, &ticket)
         };
+        self.look_again().await;
         exec::start_long(self.exec.as_deref(), &self.folder_root, &asking).await
     }
 
@@ -292,12 +327,17 @@ impl BridgeCore {
         };
         let (path, root) = (m.path.clone(), self.folder_root.clone());
         let ok = BridgeResult::success();
+        // 파일을 보지 않는 것과 스스로 거절하는 것은 닫힌 자리를 묻지 않는다.
+        let closed = match kind {
+            Kind::TaskEnd | Kind::Exec | Kind::Worktree => Closed::default(),
+            _ => self.closed().await?,
+        };
         match kind {
             Kind::Read => {
                 let content = self
                     .gate
                     .run("read", move || {
-                        fs_kinds::read(&root, &base, path.as_deref())
+                        fs_kinds::read(&root, &base, path.as_deref(), &closed)
                     })
                     .await?;
                 Ok(BridgeResult {
@@ -310,7 +350,8 @@ impl BridgeCore {
                 let git = self.git_guard();
                 self.gate
                     .run("write", move || {
-                        fs_kinds::write(&root, &base, path.as_deref(), b64.as_deref(), &git)
+                        let b64 = b64.as_deref();
+                        fs_kinds::write(&root, &base, path.as_deref(), b64, &git, &closed)
                     })
                     .await?;
                 Ok(ok)
@@ -318,7 +359,9 @@ impl BridgeCore {
             Kind::List => {
                 let found = self
                     .gate
-                    .run("list", move || fs_kinds::list(&base, path.as_deref()))
+                    .run("list", move || {
+                        fs_kinds::list(&base, path.as_deref(), &closed)
+                    })
                     .await?;
                 Ok(BridgeResult {
                     entries: Some(found.entries),
@@ -329,7 +372,7 @@ impl BridgeCore {
             Kind::ListAll => {
                 let found = self
                     .gate
-                    .run("listAll", move || fs_kinds::list_all(&base))
+                    .run("listAll", move || fs_kinds::list_all(&base, &closed))
                     .await?;
                 Ok(BridgeResult {
                     entries: Some(found.entries),
@@ -341,7 +384,7 @@ impl BridgeCore {
                 let git = self.git_guard();
                 self.gate
                     .run("delete", move || {
-                        fs_kinds::delete(&root, &base, path.as_deref(), &git)
+                        fs_kinds::delete(&root, &base, path.as_deref(), &git, &closed)
                     })
                     .await?;
                 Ok(ok)
@@ -350,7 +393,9 @@ impl BridgeCore {
                 // folder 는 위에서 검증만 하고, 열거는 연결 루트 기준이다(TS 그대로).
                 let (entries, truncated) = self
                     .gate
-                    .run("folders", move || fs_kinds::folders(&root, path.as_deref()))
+                    .run("folders", move || {
+                        fs_kinds::folders(&root, path.as_deref(), &closed)
+                    })
                     .await?;
                 Ok(BridgeResult {
                     entries: Some(entries),
@@ -372,6 +417,7 @@ impl BridgeCore {
                 Ok(ok)
             }
             Kind::Exec => {
+                self.look_again().await;
                 let asking = self.asking(m, &base, ticket);
                 exec::run_exec(self.exec.as_deref(), &self.folder_root, &asking).await
             }
@@ -389,7 +435,7 @@ impl BridgeCore {
                     .run("code_nav", move || {
                         let start = safe_from(&base, req.path.as_deref())?;
                         let expired = || deadline.is_some_and(|d| Instant::now() >= d);
-                        code_nav::run(&base, &start, &req, &expired)
+                        code_nav::run(&base, &start, &req, &closed, &expired)
                     })
                     .await?;
                 Ok(BridgeResult {
@@ -407,7 +453,7 @@ impl BridgeCore {
                     .gate
                     .run("lsp_diagnostics", move || {
                         rels.iter()
-                            .map(|r| safe_from(&b, r.as_deref()))
+                            .map(|r| open_from(&b, r.as_deref(), &closed))
                             .collect::<Result<Vec<_>, _>>()
                     })
                     .await?;
@@ -446,7 +492,9 @@ impl BridgeCore {
                 let b = base.clone();
                 let dir = self
                     .gate
-                    .run("test_runner", move || safe_from(&b, path.as_deref()))
+                    .run("test_runner", move || {
+                        open_from(&b, path.as_deref(), &closed)
+                    })
                     .await?;
                 // npm 으로 끝날 탐지에서도 exec PATH 를 먼저 계산한다(TS 그대로 — 첫 요청이면 로그인 셸이 돈다).
                 let tool = st.tool_env(&self.folder_root).await;
@@ -468,7 +516,7 @@ impl BridgeCore {
                     ..ok
                 })
             }
-            Kind::Browser => self.handle_browser(m, base, ticket).await,
+            Kind::Browser => self.handle_browser(m, base, closed, ticket).await,
         }
     }
 }

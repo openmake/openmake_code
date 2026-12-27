@@ -75,7 +75,7 @@ fn one_round_of_tool_calls() {
     );
     assert_eq!(
         m[4]["content"],
-        "(자격증명 파일 1개 건너뜀)\nsrc/b.rs:1:fn main() {}"
+        "(자격증명 항목 1개 건너뜀)\nsrc/b.rs:1:fn main() {}"
     );
     let files = m[5]["content"].as_str().unwrap();
     assert!(

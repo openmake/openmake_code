@@ -11,6 +11,7 @@ use std::fs;
 use std::io::Read;
 use std::sync::LazyLock;
 
+use crate::closed::Closed;
 use crate::constants::{
     CODE_NAV_EXCLUDED_DIRS, CODE_NAV_EXCLUDED_FILES, CODE_NAV_LINE_MAX_CHARS,
     CODE_NAV_MAX_FILE_BYTES, CODE_NAV_MAX_FILES, CODE_NAV_MAX_MATCHES, CODE_NAV_MAX_PER_FILE,
@@ -65,12 +66,23 @@ fn looks_binary(buf: &[u8]) -> bool {
 /// base 아래 파일을 나열한다. TS 반복문 모양 그대로 — 스택에 넣고 뒤에서 꺼낸다, 상한 검사 두 자리, 폴더 읽기 실패는
 /// 빈 폴더, 심링크·제외 이름·민감 이름(1건으로 셈)·그 밖의 종류 건너뛰기. 폴더 한 개의 항목은 이름 바이트순이다
 /// (TS 는 OS 가 주는 순서 — 상한·예산에 걸렸을 때 남는 집합은 다를 수 있다, D-67). `start` 가 파일이면 그 파일 하나.
-pub fn walk_files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<Walk, String> {
-    walk(base, start, expired).map(|(walk, _)| walk)
+/// 닫힌 자리(`closed`)도 민감 이름처럼 건너뛰고 센다.
+pub fn walk_files(
+    base: &str,
+    start: &str,
+    closed: &Closed,
+    expired: &dyn Fn() -> bool,
+) -> Result<Walk, String> {
+    walk(base, start, closed, expired).map(|(walk, _)| walk)
 }
 
 /// [`walk_files`] 와 훑기 시작 때 푼 시작 경로의 실경로 — 파일은 이 아래로만 연다. 없는 경로면 빈 문자열.
-fn walk(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<(Walk, String), String> {
+fn walk(
+    base: &str,
+    start: &str,
+    closed: &Closed,
+    expired: &dyn Fn() -> bool,
+) -> Result<(Walk, String), String> {
     let mut walk = Walk {
         files: Vec::new(),
         truncated: false,
@@ -92,7 +104,7 @@ fn walk(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<(Walk, St
     let real_name = node_path::basename(&start_real);
     let linked = real_name != node_path::basename(start)
         || fs::symlink_metadata(start).is_ok_and(|m| m.file_type().is_symlink());
-    if linked && is_secret_file(&real_name) {
+    if (linked && is_secret_file(&real_name)) || closed.has(&start_real) {
         walk.skipped = 1;
         return Ok((walk, start_real));
     }
@@ -115,11 +127,11 @@ fn walk(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<(Walk, St
             if e.is_symlink || CODE_NAV_EXCLUDED_DIRS.contains(&e.name.as_str()) {
                 continue;
             }
-            if is_secret_file(&e.name) {
+            let abs = node_path::join(&[&dir, &e.name]);
+            if is_secret_file(&e.name) || closed.has(&abs) {
                 walk.skipped += 1;
                 continue;
             }
-            let abs = node_path::join(&[&dir, &e.name]);
             if e.is_dir {
                 stack.push(abs);
             } else if e.is_file {
@@ -185,6 +197,7 @@ fn grep(
     base: &str,
     start: &str,
     m: &BridgeMsg,
+    closed: &Closed,
     expired: &dyn Fn() -> bool,
 ) -> Result<CodeNavResult, String> {
     let src = m.pattern.as_str();
@@ -199,7 +212,7 @@ fn grep(
     let re = js_regex::compile(src, m.ignore_case)?;
     let glob = m.glob.as_deref().map(Glob::parse);
     let cap = cap_of(m.max_results);
-    let (walked, start_real) = walk(base, start, expired)?;
+    let (walked, start_real) = walk(base, start, closed, expired)?;
     let mut matches: Vec<String> = Vec::new();
     let mut truncated = walked.truncated;
     let mut units: Vec<u16> = Vec::new();
@@ -264,8 +277,13 @@ fn grep(
 }
 
 /// 줄 수 — 빈 파일 0, 끝 개행은 줄을 늘리지 않는다. 크기 초과·읽기 실패·바이너리도 0(빈 파일과 구분되지 않는다 — TS 그대로).
-fn files(base: &str, start: &str, expired: &dyn Fn() -> bool) -> Result<CodeNavResult, String> {
-    let (walked, start_real) = walk(base, start, expired)?;
+fn files(
+    base: &str,
+    start: &str,
+    closed: &Closed,
+    expired: &dyn Fn() -> bool,
+) -> Result<CodeNavResult, String> {
+    let (walked, start_real) = walk(base, start, closed, expired)?;
     let mut out = Vec::new();
     let mut truncated = walked.truncated;
     let mut places = Places::default();
@@ -295,11 +313,12 @@ pub fn run(
     base: &str,
     start: &str,
     m: &BridgeMsg,
+    closed: &Closed,
     expired: &dyn Fn() -> bool,
 ) -> Result<CodeNavResult, String> {
     match m.op.as_deref() {
-        Some("grep") => grep(base, start, m, expired),
-        Some("files") => files(base, start, expired),
+        Some("grep") => grep(base, start, m, closed, expired),
+        Some("files") => files(base, start, closed, expired),
         _ => Err(format!("지원하지 않는 code_nav op: {}", m.op_text)),
     }
 }
