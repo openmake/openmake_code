@@ -5,11 +5,11 @@
 //!
 //! 전체를 읽기 전용으로 두고 연결 폴더·git 디렉터리·전용 캐시만 쓰기로 다시 붙인다. 비밀 자리는 빈 것으로 덮는다. 다른 프로세스를 거쳐 나가는
 //! 길도 닫는다: `/run`(docker·systemd·D-Bus 소켓)과 `/tmp`(tmux·ssh-agent·X11 소켓)는 비우고, 사용자 네임스페이스를 나눠 다른 프로세스의
-//! `/proc/<pid>/root` 를 못 쓰게 한다. 네트워크는 macOS 와 같이 연다. 남는 것: 추상 유닉스 소켓(X11 등), 홈 안에 소켓을 두는 데몬, `.git` 에
-//! 아직 없는 `config.worktree`·`commondir`.
+//! `/proc/<pid>/root` 를 못 쓰게 한다. 네트워크는 macOS 와 같이 연다. 남는 것: 추상 유닉스 소켓(X11 등), 홈 안에 소켓을 두는 데몬(받은
+//! 서버에는 띄울 때 있던 것을 덮는다 — [`cover_sockets`]), `.git` 에 아직 없는 `config.worktree`·`commondir`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 
 use crate::constants::{
     BWRAP_PATHS, BWRAP_PROBE_TIMEOUT_MS, EXEC_CACHE_SHARED_TMP_SUFFIX, HOME_PRIVACY_SUBPATHS,
@@ -54,6 +54,10 @@ const FIXED: [&str; 9] = [
 ];
 /// 비우되 쓸 수 있게 두는 자리 — 원래 임시인 곳이다.
 const SCRATCH: [&str; 4] = ["/run", "/var/run", "/tmp", "/var/tmp"];
+/// 커널이 적어 주는, 열려 있는 유닉스 소켓의 목록.
+const SOCKETS: &str = "/proc/net/unix";
+/// 이름을 풀 때 쓰는 소켓이 있는 곳 — 덮지 않는다(macOS 의 mDNSResponder 와 같다).
+const RESOLVER_DIR: &str = "/run/systemd/resolve";
 /// git 디렉터리 안에서 나중에 샌드박스 밖의 git 이 읽고 실행하는 것 — macOS 의 git 금지 줄과 같다.
 const GIT_RUNS_LATER: [&str; 4] = ["hooks", "config", "config.worktree", "commondir"];
 
@@ -153,9 +157,8 @@ fn git_protect(list: &[GitPaths]) -> Vec<String> {
     out
 }
 
-/// 덮은 폴더를 읽기 전용으로 잠근다. 빈 tmpfs 는 쓸 수 있어, 거기 쓴 명령은 성공했다고 답하는데 파일은 명령이 끝날 때 사라진다 — macOS 처럼
-/// 실패해야 한다. 안에 마운트 지점을 다 만든 뒤라야 하므로 맨 끝에 붙인다. 뒤에서 그 자리를 통째로 다시 연 것은 건너뛴다.
-fn lock_hidden(args: &[String]) -> Vec<String> {
+/// 인자가 붙이는 자리를 차례대로 — 비운 것이면 참.
+fn mounted(args: &[String]) -> Vec<(&String, bool)> {
     let mut mounts = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -165,6 +168,41 @@ fn lock_hidden(args: &[String]) -> Vec<String> {
             _ => {}
         }
     }
+    mounts
+}
+
+/// `table`([`SOCKETS`])에 적힌 소켓 파일 가운데 `args` 로 가둔 안에서 보이는 것을 덮는다. 붙으면 `Connection refused` 다.
+///
+/// 줄이는 것이지 막는 것이 아니다. 남는 것: 추상 소켓, 띄운 뒤에 생긴 것, 다른 네트워크 네임스페이스(컨테이너)가 연 것, `root` 가 아닌 곳에서
+/// 상대 경로로 연 것. 홈을 뒤지지 않는 까닭은 느려서다 — 이 목록은 홈의 크기와 상관없다.
+fn cover_sockets(args: &[String], table: &str, root: &str) -> Vec<String> {
+    let mounts = mounted(args);
+    let mut seen = HashSet::new();
+    let found = table.lines().filter_map(|l| {
+        // `Num RefCount Protocol Flags Type St Inode Path` — 경로에는 빈칸이 있을 수 있다.
+        let path = (0..7).try_fold(l, |l, _| Some(l.trim_start().split_once(' ')?.1))?;
+        let path = if path.starts_with('/') {
+            real(path)
+        } else {
+            real(&join(&[root, path]))
+        };
+        path.filter(|p| std::fs::metadata(p).is_ok_and(|m| m.file_type().is_socket()))
+    });
+    found
+        .filter(|p| {
+            let last = mounts.iter().rev().find(|(d, _)| within(p, d));
+            !last.is_some_and(|(_, hidden)| *hidden)
+                && !within(p, RESOLVER_DIR)
+                && seen.insert(p.clone())
+        })
+        .flat_map(|p| hide(&p))
+        .collect()
+}
+
+/// 덮은 폴더를 읽기 전용으로 잠근다. 빈 tmpfs 는 쓸 수 있어, 거기 쓴 명령은 성공했다고 답하는데 파일은 명령이 끝날 때 사라진다 — macOS 처럼
+/// 실패해야 한다. 안에 마운트 지점을 다 만든 뒤라야 하므로 맨 끝에 붙인다. 뒤에서 그 자리를 통째로 다시 연 것은 건너뛴다.
+fn lock_hidden(args: &[String]) -> Vec<String> {
+    let mounts = mounted(args);
     let locked = mounts.iter().enumerate().filter(|(i, (p, hidden))| {
         *hidden
             && !SCRATCH.contains(&p.as_str())
@@ -192,7 +230,7 @@ fn make_private(p: &str) -> std::io::Result<()> {
 /// 띄울 파일 앞에 붙이는 bwrap 인자(`--` 까지) — 뒤에 붙인 마운트가 앞의 것을 덮는다.
 pub fn bwrap_args(spec: &LinuxSandboxSpec, cwd: &str) -> std::io::Result<Vec<String>> {
     let tmp = owned(&["--bind", &shared_tmp(&spec.cache)?, "/tmp"]);
-    Ok(all_args(&[], spec, &tmp, &[], cwd, SECRET_SUBPATHS))
+    Ok(all_args(&[], spec, &tmp, &[], cwd, SECRET_SUBPATHS, ""))
 }
 
 /// 상주 서버(MCP)를 띄울 때의 인자 — 정책은 exec 와 같고 세 가지가 다르다. `spec.cache` 는 그 서버의 전용 폴더다.
@@ -202,7 +240,7 @@ pub fn bwrap_args(spec: &LinuxSandboxSpec, cwd: &str) -> std::io::Result<Vec<Str
 ///   않는다. 나누면 bwrap 이 끝날 때 커널이 안의 것을 모두 끝낸다 — 부모 종료 신호를 다시 거는 앞말([`die_with_bwrap`])도 필요 없다: 그 신호를
 ///   받는 것은 exec 를 거치지 않는 bwrap 자신(안의 1번)이라 지워지지 않는다.
 /// - `/tmp` 는 서버마다 빈 것이고 서버가 끝나면 사라진다. 도구들의 임시 폴더(`TMPDIR`)는 전용 폴더 안이라 남는다.
-/// - `received` 는 남이 준 서버다 — 도구의 자격 파일도 덮는다.
+/// - `received` 는 남이 준 서버다 — 도구의 자격 파일도, 지금 열려 있는 소켓 파일도 덮는다.
 pub(crate) fn server_args(
     spec: &LinuxSandboxSpec,
     open: &[String],
@@ -213,7 +251,14 @@ pub(crate) fn server_args(
     let more = if received { TOOL_SECRET_SUBPATHS } else { &[] };
     let secrets = [SECRET_SUBPATHS, more].concat();
     let tmp = owned(&["--tmpfs", "/tmp"]);
-    all_args(&own_pids, spec, &tmp, open, cwd, &secrets)
+    // 읽지 못하면 덮지 않는다 — 가둔 것은 그대로다.
+    let table = if received {
+        std::fs::read(SOCKETS).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let table = String::from_utf8_lossy(&table);
+    all_args(&own_pids, spec, &tmp, open, cwd, &secrets, &table)
 }
 
 fn all_args(
@@ -223,6 +268,7 @@ fn all_args(
     open: &[String],
     cwd: &str,
     secrets: &[&str],
+    sockets: &str,
 ) -> Vec<String> {
     let (root, home) = (spec.root.as_str(), spec.home.as_str());
     let own = join(&[home, OWN_DIR]);
@@ -254,6 +300,7 @@ fn all_args(
             out.extend(hide(&s));
         }
     }
+    out.extend(cover_sockets(&out, sockets, root));
     let locked = lock_hidden(&out);
     out.extend(locked);
     out.extend(owned(&["--chdir", cwd, "--"]));
@@ -490,6 +537,49 @@ mod tests {
             at(&[".openmake", ".ssh", ".aws"])
         );
         assert_eq!(locked(&l.0.home), at(&[".openmake", ".ssh", ".aws"]));
+    }
+
+    /// 안에서 보이는 소켓 파일만 한 번씩 덮는다. 이미 가린 폴더의 것을 덮으면 그 이름이 안에 드러난다.
+    #[test]
+    fn sockets_that_can_be_seen_are_covered() {
+        use std::os::unix::net::UnixListener;
+        // 소켓 경로는 짧아야 한다(macOS 104 자).
+        let raw = format!("/tmp/omk-so-{}", std::process::id());
+        fs::create_dir_all(format!("{raw}/repo/a b")).unwrap();
+        fs::create_dir_all(format!("{raw}/.ssh")).unwrap();
+        let home = crate::realpath::native(&raw).unwrap();
+        let at = |rel: &str| format!("{home}/{rel}");
+        let made = ["x", "repo/a b/y", "repo/z", ".ssh/c"].map(|p| UnixListener::bind(at(p)));
+        std::os::unix::fs::symlink(&home, at("link")).unwrap();
+        fs::write(at("file"), "").unwrap();
+        let line =
+            |p: &str| format!("0000000000000000: 00000002 00000000 00010000 0001 01  4321{p}\n");
+        let table: String = [
+            "Num       RefCount Protocol Flags    Type St Inode Path\n".to_owned(),
+            line(""),
+            line(" @abstract"),
+            line(&format!(" {}", at("x"))),
+            line(&format!(" {}", at("link/x"))),
+            line(&format!(" {}", at("repo/a b/y"))),
+            line(" z"),
+            line(&format!(" {}", at(".ssh/c"))),
+            line(&format!(" {}", at("file"))),
+            line(&format!(" {}", at("gone"))),
+        ]
+        .concat();
+        let args = super::owned(&["--ro-bind", "/", "/", "--tmpfs", &at(".ssh")]);
+        let got = super::cover_sockets(&args, &table, &at("repo"));
+        // 가린 뒤에 다시 연 것은 보인다.
+        let opened = [args, super::bind(&home)].concat();
+        let all = super::cover_sockets(&opened, &table, &at("repo"));
+        let _ = fs::remove_dir_all(&home);
+        assert!(made.iter().all(Result::is_ok));
+        let covered = |list: &[&str]| -> Vec<String> {
+            let one = |p: &&str| super::owned(&["--ro-bind", "/dev/null", &at(p)]);
+            list.iter().flat_map(one).collect()
+        };
+        assert_eq!(got, covered(&["x", "repo/a b/y", "repo/z"]));
+        assert_eq!(all, covered(&["x", "repo/a b/y", "repo/z", ".ssh/c"]));
     }
 
     /// 상주 서버 — 더 연 폴더는 개인 폴더를 덮은 뒤에 열리고, 그 안의 자격 자리는 그래도 덮인다. 안의 것은 bwrap 과 함께 끝난다.
