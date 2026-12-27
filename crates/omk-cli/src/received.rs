@@ -37,8 +37,9 @@ pub(crate) struct Project {
     pub(crate) agents: Vec<Subagent>,
     /// 꾸러미의 이름과 `mcp.json` 의 글 — 서버마다 따로 묻는다.
     pub(crate) mcp: Option<(String, String)>,
-    /// 꾸러미의 이름.
+    /// 꾸러미의 이름과, 허락할 때의 해시.
     pub(crate) name: String,
+    pub(crate) digest: String,
 }
 
 impl Project {
@@ -49,6 +50,13 @@ impl Project {
         }
         for c in &mut self.commands {
             c.place = Some(place.clone());
+        }
+    }
+
+    fn bundle_place(&self) -> Place {
+        Place::Bundle {
+            name: self.name.clone(),
+            digest: self.digest.clone(),
         }
     }
 
@@ -143,10 +151,7 @@ pub(crate) fn places(
             && project(folder, skills_on).0.is_empty()
             && trust::load(base).is_ok_and(|t| t.allowed(folder))
     };
-    let mut out: Vec<Place> = bundles
-        .iter()
-        .map(|b| Place::Bundle(b.name.clone()))
-        .collect();
+    let mut out: Vec<Place> = bundles.iter().map(Project::bundle_place).collect();
     if project_used || still() {
         out.push(Place::Folder(folder.to_owned()));
     }
@@ -219,8 +224,11 @@ fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<String>) {
                 Err(why) => notices.push(format!("꾸러미 {name} 의 mcp.json: {why}")),
             }
         }
-        found.from(&Place::Bundle(name.clone()));
+        found.digest = trust
+            .bundle(&name)
+            .map_or(String::new(), |b| b.digest.clone());
         found.name = name;
+        found.from(&found.bundle_place());
         out.push(found);
     }
     (out, notices)
@@ -591,7 +599,7 @@ mod tests {
             let home = home.to_str().unwrap();
             places(&base, home, work, (true, auto), used, &kit)
         };
-        let bundle = Place::Bundle("kit".to_owned());
+        let bundle = kit[0].bundle_place();
         let both = vec![bundle.clone(), Place::Folder(work.to_owned())];
         assert_eq!(of(false, true), both);
         assert!(of(true, true).is_empty());

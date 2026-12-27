@@ -1053,7 +1053,10 @@ impl<'a> Desk<'a> {
         };
         s.question.fetch_add(1, Ordering::SeqCst);
         let sent = match s.undone_note.take() {
-            Some(note) => format!("{note}\n{question}"),
+            Some(note) => {
+                s.talk.keep_note(&note);
+                format!("{note}\n{question}")
+            }
             None => question.to_owned(),
         };
         let done = run(
@@ -1363,7 +1366,7 @@ fn withdrawn(gone: &Withdrawn) -> Vec<String> {
     )];
     if gone.summary {
         out.push(
-            "앞의 요약에도 그 글이 섞였을 수 있어 요약 대신 원래 기록을 보냅니다. 길면 다시 요약합니다."
+            "앞의 요약에도 그 글이 섞였을 수 있어 요약 대신 원래 기록을 보냅니다. 길면 다시 요약하며, 아주 긴 대화는 가운데가 빠질 수 있습니다."
                 .to_owned(),
         );
     }

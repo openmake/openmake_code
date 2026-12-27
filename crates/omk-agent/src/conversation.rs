@@ -288,6 +288,13 @@ impl Conversation {
         self.next_received = from;
     }
 
+    /// 질문 앞에 붙는 알림(파일을 되돌렸다는 말 따위) — 받은 글이 아니므로 빼도 남긴다.
+    pub fn keep_note(&mut self, note: &str) {
+        if let Some(typed) = self.next_received.as_mut().and_then(|r| r.typed.as_mut()) {
+            typed.insert_str(0, &format!("{note}\n"));
+        }
+    }
+
     /// 질문을 더한다. 사용자가 친 명령 줄도 질문처럼 `hide` 로 가린다.
     pub(crate) fn push_question(&mut self, question: &str, hide: impl Fn(&str) -> String) {
         let from = self.next_received.take().map(|r| Received {
@@ -697,6 +704,13 @@ mod tests {
         assert_eq!(c.questions(), 2);
     }
 
+    fn kit() -> Place {
+        Place::Bundle {
+            name: "kit".into(),
+            digest: "d1".into(),
+        }
+    }
+
     fn from(place: Place, typed: Option<&str>) -> Option<Received> {
         let typed = typed.map(str::to_owned);
         Some(Received { place, typed })
@@ -714,16 +728,14 @@ mod tests {
             Ok(())
         }));
         c.set_received(from(Place::Folder("/w".into()), Some("/look KEY")));
+        c.keep_note("[되돌림]");
         c.push_question("폴더 명령 KEY", |t| t.replace("KEY", "가림"));
         c.push(turn("", &["a", "b", "c"]));
         c.push_from(
             result("a", &"폴더 스킬 ".repeat(50)),
             from(Place::Folder("/w".into()), None),
         );
-        c.push_from(
-            result("b", "꾸러미 스킬"),
-            from(Place::Bundle("kit".into()), None),
-        );
+        c.push_from(result("b", "꾸러미 스킬"), from(kit(), None));
         c.push(result("c", "내 스킬"));
         c.push(turn("답", &[]));
         c.push_question("내 질문", str::to_owned);
@@ -746,10 +758,10 @@ mod tests {
         assert_eq!(sent(&back), sent(&c));
 
         let before = lines.lock().unwrap().clone();
-        let gone = back.withdraw(|p| *p == Place::Bundle("kit".into()));
+        let gone = back.withdraw(|p| *p == kit());
         assert_eq!((gone.count, gone.summary), (2, false));
         let mut want = sent(&c);
-        want[0] = user(&format!("/look 가림\n{WITHDRAWN}"));
+        want[0] = user(&format!("[되돌림]\n/look 가림\n{WITHDRAWN}"));
         want[2] = result("a", WITHDRAWN);
         assert_eq!(sent(&back), want);
         // 파일은 그대로라, 다시 허락하면 돌아온다.
@@ -763,6 +775,7 @@ mod tests {
         for (origin, count) in [
             (r#","origin":{"kind":"later","path":"/w"}"#, 1),
             (r#","origin":{"kind":"folder"}"#, 1),
+            (r#","origin":{"kind":"bundle","name":"kit"}"#, 1),
             (r#","origin":7"#, 1),
             ("", 0),
         ] {

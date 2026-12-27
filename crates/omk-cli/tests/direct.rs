@@ -1794,6 +1794,7 @@ fn received_text_leaves_a_reopened_talk_once_forgotten() {
         read("pack"),
         says("둘 끝"),
         read("mine"),
+        asks("write", json!({"path": "made.txt", "content": "글\n"})),
         says("셋 끝"),
         says("넷 끝"),
         list(),
@@ -1823,16 +1824,20 @@ fn received_text_leaves_a_reopened_talk_once_forgotten() {
         "MARK-look $ARGUMENTS\n",
     );
     let kit = pc.home.join("made/kit");
-    let mut t = pc.terminal(&["agent", "bundle", "add", kit.to_str().unwrap()]);
-    t.answer("[y/N]: ", "y");
-    assert_eq!(t.end().code, Some(0));
+    let add = || {
+        let mut t = pc.terminal(&["agent", "bundle", "add", kit.to_str().unwrap()]);
+        t.answer("[y/N]: ", "y");
+        assert_eq!(t.end().code, Some(0));
+    };
+    add();
 
-    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    let mut t = pc.terminal(&["agent", "--no-tui", "--auto-edit"]);
     t.answer("[y/N]: ", "y");
     for (typed, said) in [
         ("하나", "하나 끝"),
         ("둘", "둘 끝"),
         ("셋", "셋 끝"),
+        ("/undo", "made.txt"),
         ("/look 여기부터", "넷 끝"),
     ] {
         t.answer("\n> ", typed);
@@ -1854,6 +1859,9 @@ fn received_text_leaves_a_reopened_talk_once_forgotten() {
     }
     let err = go_on();
     assert!(err.contains(told), "{err}");
+    // 이름만 같은 다른 꾸러미를 더해도 옛 꾸러미의 글은 돌아오지 않는다.
+    put(&pc, "made/kit/skills/pack/SKILL.md", &skill("새 글"));
+    add();
     let mut t = pc.terminal(&["agent", "--no-tui", "--continue"]);
     t.answer("[y/N]: ", "y");
     t.until("받은 글 1개를 빼고");
@@ -1864,15 +1872,18 @@ fn received_text_leaves_a_reopened_talk_once_forgotten() {
 
     let seen = server.join().unwrap();
     for (i, want) in [
-        (9, [true, true, true, true]),
-        (11, [false, false, true, false]),
-        (13, [true, false, true, true]),
+        (10, [true, true, true, true]),
+        (12, [false, false, true, false]),
+        (14, [true, false, true, true]),
     ] {
         let has = ["MARK-ship", "MARK-pack", "MARK-mine", "MARK-look"].map(|m| seen[i].contains(m));
         assert_eq!(has, want, "{i} {}", seen[i]);
         assert!(!seen[i].contains("origin"), "{}", seen[i]);
     }
-    assert!(seen[11].contains("/look 여기부터"), "{}", seen[11]);
+    // 사용자가 친 말과, 그 앞에 붙은 되돌렸다는 말은 남는다.
+    for kept in ["/look 여기부터", "The user undid the file changes"] {
+        assert!(seen[12].contains(kept), "{kept} {}", seen[12]);
+    }
 }
 
 /// 받은 저장소의 MCP 서버는 허락하기 전에는 뜨지 않고, 항목이 바뀌면 다시 묻고, 가두지 못하면 띄우지 않는다. 그것이 적은

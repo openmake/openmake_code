@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 pub enum Place {
     /// 허락을 적을 때의 실제 경로.
     Folder(String),
-    /// 꾸러미의 이름.
-    Bundle(String),
+    /// 꾸러미의 이름과, 허락할 때의 해시 — 이름만 같은 다른 꾸러미와 가른다.
+    Bundle { name: String, digest: String },
     /// 적혀 있으나 읽지 못한 곳 — 허락한 곳으로 보지 않는다.
     Unknown,
 }
@@ -17,7 +17,7 @@ pub enum Place {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     pub place: Place,
-    /// 사용자가 친 명령 줄. 글을 빼도 이것은 남긴다. 스킬이면 없다.
+    /// 사용자가 친 명령 줄(앞에 붙은 알림까지). 글을 빼도 이것은 남긴다. 스킬이면 없다.
     pub typed: Option<String>,
 }
 
@@ -25,7 +25,9 @@ impl Received {
     pub(crate) fn json(&self) -> Value {
         let mut v = match &self.place {
             Place::Folder(path) => json!({"kind": "folder", "path": path}),
-            Place::Bundle(name) => json!({"kind": "bundle", "name": name}),
+            Place::Bundle { name, digest } => {
+                json!({"kind": "bundle", "name": name, "digest": digest})
+            }
             Place::Unknown => json!({"kind": "unknown"}),
         };
         if let Some(typed) = &self.typed {
@@ -38,7 +40,9 @@ impl Received {
         let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
         let place = match text("kind").as_deref() {
             Some("folder") => text("path").map(Place::Folder),
-            Some("bundle") => text("name").map(Place::Bundle),
+            Some("bundle") => text("name")
+                .zip(text("digest"))
+                .map(|(name, digest)| Place::Bundle { name, digest }),
             _ => None,
         };
         Received {
