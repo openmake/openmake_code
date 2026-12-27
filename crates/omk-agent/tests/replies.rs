@@ -160,6 +160,26 @@ fn pieces_of_one_call_stay_together() {
         let want = ("read".to_owned(), A.to_owned(), "판 1.2.3\n".to_owned());
         assert_eq!(got, [want], "{n}");
     }
+    // 빈칸만 더 오거나, 반만 온 뒤 새 `id` 로 이어지거나, 빈칸과 열쇠의 차례만 바꿔 다시 보낸다.
+    let again = r#"{ "content": "새 글", "path": "n.txt" }"#;
+    let write = Some("write");
+    for (n, pieces) in [
+        [one(zero, x, read, A), one(zero, x, read, "\n")],
+        [one(zero, x, read, head), one(zero, Some("z"), read, tail)],
+        [one(zero, x, write, NEW), one(zero, x, write, again)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let got = ran(streamed(&pieces.map(|p| vec![p])));
+        assert!(
+            got.len() == 1 && !got[0].2.starts_with("실행하지 않았습니다"),
+            "{n} {got:?}"
+        );
+    }
+    // 자리가 다르면 `id` 가 같아도 일부러 두 번 부른 것이다.
+    let twice = [one(zero, x, read, A), one(Some(1), x, read, A)];
+    assert_eq!(ran(streamed(&twice.map(|p| vec![p]))).len(), 2);
     // 번갈아 오는 두 부르기 — `index` 가 겹치지 않으면 섞이지 않는다.
     let (b1, b2) = B.split_at(9);
     let got = ran(streamed(&[

@@ -143,10 +143,18 @@ impl Building {
     fn sent_again(&self, call: &Value, before: usize) -> bool {
         let id = call["id"].as_str().filter(|id| !id.is_empty());
         let (name, whole) = parts(call);
-        let same = |c: &ToolCall| {
-            Some(c.id.as_str()) == id && c.name == name && c.arguments == whole && is_object(&whole)
+        let index = call["index"].as_u64();
+        let whole = object(&whole);
+        // 자리(`index`)가 다르면 일부러 두 번 부른 것이다. 빈칸이나 열쇠의 차례만 다른 것은 같은 것이다.
+        let same = |(c, at): (&ToolCall, &Option<u64>)| {
+            Some(c.id.as_str()) == id
+                && c.name == name
+                && (index.is_none() || at.is_none() || *at == index)
+                && whole.is_some()
+                && object(&c.arguments) == whole
         };
-        self.done.tool_calls[..before].iter().any(same)
+        let calls = self.done.tool_calls[..before].iter();
+        calls.zip(&self.indexes).any(same)
     }
 
     /// 이 조각이 이어지는 부르기의 자리, 새 부르기면 `None`. 둘을 하나로 합치면 앞의 이름에 뒤의 인자가 붙어 틀린 도구가 돈다.
@@ -162,12 +170,14 @@ impl Building {
         };
         let (name, more) = parts(call);
         let slot = &calls[at];
+        // 반만 온 인자는 이어질 것이 남았다 — 조각마다 `id` 를 새로 짓는 서버가 있다.
+        let half = !slot.arguments.trim().is_empty() && !is_object(&slot.arguments);
         let new = !name.is_empty()
             && !slot.name.is_empty()
             && (at >= before
                 || name != slot.name
-                || (!id.is_empty() && !slot.id.is_empty() && id != slot.id)
-                || (!more.is_empty() && is_object(&slot.arguments)));
+                || (!half && !id.is_empty() && !slot.id.is_empty() && id != slot.id)
+                || (!more.trim().is_empty() && is_object(&slot.arguments)));
         (!new).then_some(at)
     }
 
@@ -216,7 +226,12 @@ fn written(content: &Value) -> String {
 
 /// 온전한 JSON 객체인가.
 pub(crate) fn is_object(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|v| v.is_object())
+    object(text).is_some()
+}
+
+/// 온전한 JSON 객체면 그 값.
+fn object(text: &str) -> Option<Value> {
+    serde_json::from_str(text).ok().filter(Value::is_object)
 }
 
 /// 서버가 자체 운영 모델에 적는 `owned_by`. 외부 provider 의 모델에는 provider id(`openrouter` 등)가 온다.
