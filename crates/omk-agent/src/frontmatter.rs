@@ -8,13 +8,31 @@ pub const FRONTMATTER_MAX: usize = 64 * 1024;
 pub struct Frontmatter {
     pub fields: BTreeMap<String, String>,
     pub body: String,
+    /// `---` 사이의 원문 — [`Frontmatter::unread`] 가 본다.
+    head: String,
 }
 
-/// 첫 줄이 `---`면 다음 `---`까지를 `키: 값`으로 읽는다. 없으면 fields가 비고 body가 전문이다.
+impl Frontmatter {
+    /// `key` 를 적으려 한 줄이 있는데 읽지 못했는가 — 대문자(`Agent: plan`), 앞의 빈칸, 전각 쌍점. 없는 것으로 보면 뜻이 달라지는 키에 쓴다.
+    pub fn unread(&self, key: &str) -> bool {
+        let meant = |l: &str| {
+            let l = l.trim().to_lowercase();
+            let rest = l.strip_prefix(key).map(str::trim_start);
+            rest.is_some_and(|r| r.starts_with([':', '：']))
+        };
+        !self.fields.contains_key(key) && self.head.lines().any(meant)
+    }
+}
+
+/// 첫 줄이(빈 줄은 건너뛴다) `---`면 다음 `---`까지를 `키: 값`으로 읽는다. 없으면 fields가 비고 body가 전문이다.
 /// 둘째는 읽지 못해 건너뛴 키의 이름(값은 없다).
 pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some(rest) = first_line(text)
+    let mut start = text;
+    while let Some(("", rest)) = first_line(start).filter(|_| !start.is_empty()) {
+        start = rest;
+    }
+    let Some(rest) = first_line(start)
         .filter(|(line, _)| *line == "---")
         .map(|(_, r)| r)
     else {
@@ -22,6 +40,7 @@ pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), Strin
             Frontmatter {
                 fields: BTreeMap::new(),
                 body: text.to_owned(),
+                head: String::new(),
             },
             Vec::new(),
         ));
@@ -112,6 +131,7 @@ pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), Strin
         Frontmatter {
             fields,
             body: body.to_owned(),
+            head: head.to_owned(),
         },
         skipped,
     ))
@@ -306,8 +326,41 @@ mod tests {
         assert!(split_frontmatter("---\na: b\n").is_err());
         let big = format!("---\na: {}\n---\n", "x".repeat(FRONTMATTER_MAX));
         assert!(split_frontmatter(&big).is_err());
+        for text in ["", "\n", "\n \n본문"] {
+            let (f, _) = split(text);
+            assert_eq!((f.fields.len(), f.body.as_str()), (0, text));
+        }
+        let (f, _) = split("\n \r\n---\na: b\n---\n본문");
+        assert_eq!((f.fields["a"].as_str(), f.body.as_str()), ("b", "본문"));
         let (f, _) = split("\u{feff}---\r\na: b\r\n---\r\n본문\r\n");
         assert_eq!(f.fields["a"], "b");
         assert_eq!(f.body, "본문\r\n");
+    }
+
+    #[test]
+    fn a_key_that_was_meant_but_not_read_is_known() {
+        for line in [
+            "Agent: plan",
+            " agent: plan",
+            "\tagent: plan",
+            "agent：plan",
+            "AGENT : plan",
+        ] {
+            for head in ["", "description: d\n"] {
+                let (f, _) = split(&format!("---\n{head}{line}\n---\n본문\n"));
+                assert!(f.unread("agent"), "{head}{line}");
+            }
+        }
+        for head in [
+            "agent: plan",
+            "agents: x",
+            "description: agent: x",
+            "# agent: x",
+            "a: b",
+        ] {
+            let (f, _) = split(&format!("---\n{head}\n---\nagent: 본문\n"));
+            assert!(!f.unread("agent"), "{head}");
+        }
+        assert!(!split("Agent: x\n").0.unread("agent"));
     }
 }
