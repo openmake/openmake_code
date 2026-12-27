@@ -174,14 +174,16 @@ impl McpConfig {
         hide(text, mine.flat_map(ServerConfig::secrets))
     }
 
+    /// 그 이름을 이미 쓰는가 — 틀린 서버의 이름도 쓰는 것이다. [`McpConfig::merged`] 에서 뒤의 것이 지는 이름이다.
+    pub fn has(&self, name: &str) -> bool {
+        self.servers.iter().any(|s| s.name == name) || self.broken.iter().any(|b| b.name == name)
+    }
+
     /// 받은 것을 사용자 설정 뒤에 잇는다 — 이름이 겹치면 앞의 것이 이긴다(알릴 글을 남긴다).
     #[must_use]
     pub fn merged(mut self, more: McpConfig) -> McpConfig {
-        let taken = |c: &McpConfig, name: &str| {
-            c.servers.iter().any(|s| s.name == name) || c.broken.iter().any(|b| b.name == name)
-        };
         for s in more.servers {
-            if taken(&self, &s.name) {
+            if self.has(&s.name) {
                 self.notes.push(format!(
                     "{}: 같은 이름의 서버가 이미 있어 받은 것은 쓰지 않습니다",
                     s.name
@@ -191,7 +193,7 @@ impl McpConfig {
             }
         }
         for b in more.broken {
-            if !taken(&self, &b.name) {
+            if !self.has(&b.name) {
                 self.broken.push(b);
             }
         }

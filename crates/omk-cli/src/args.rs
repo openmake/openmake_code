@@ -5,6 +5,7 @@
 use omk_bridge_conn::js_string;
 
 use crate::agent::{AgentArgs, CONTEXT_MIN, SessionsCommand, Start};
+use crate::browser_owner::is_uuid;
 use crate::share::ShareOptions;
 
 pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
@@ -419,6 +420,40 @@ fn parse_trust(argv: &[String], literal: &[String]) -> Command {
     }
 }
 
+/// `agent` 의 하위 명령 — 이름은 여기서만 읽는다. 더하면 옵션 뒤에 온 것도 함께 막힌다([`AgentCommand::late`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentCommand {
+    Bundle,
+    Rsi,
+    Sessions,
+    Setup,
+    Trust,
+}
+
+impl AgentCommand {
+    fn named(word: &str) -> Option<Self> {
+        Some(match word {
+            "bundle" => Self::Bundle,
+            "rsi" => Self::Rsi,
+            "sessions" => Self::Sessions,
+            "setup" => Self::Setup,
+            "trust" => Self::Trust,
+            _ => return None,
+        })
+    }
+
+    /// `agent --plan sessions` 처럼 다른 옵션 뒤에 왔을 때 명령으로 볼 것이면 그 사용법. `after` 는 바로 뒤의 낱말이다.
+    /// 허락을 다루는 둘은 언제나 명령이다. 나머지는 혼자이거나 옵션이 붙었을 때만이다 — 그 밖에는 질문의 첫 낱말일 수 있다.
+    fn late(self, after: Option<&str>) -> Option<&'static str> {
+        let alone = after.is_none_or(like_option);
+        match self {
+            Self::Trust => Some(TRUST_USAGE),
+            Self::Bundle => Some(AGENT_USAGE),
+            Self::Rsi | Self::Sessions | Self::Setup => alone.then_some(AGENT_USAGE),
+        }
+    }
+}
+
 /// `agent` 뒤의 인자 — 아는 옵션과 그 값을 뺀 나머지가 질문이다.
 fn parse_agent(argv: &[String], literal: &[String]) -> Command {
     // `agent --dir w rsi` 도 `agent rsi --dir w` 다.
@@ -428,13 +463,13 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
         0
     };
     let without = |i: usize| [&argv[..i], &argv[i + 1..]].concat();
-    match argv.get(at).map(String::as_str) {
+    match argv.get(at).and_then(|a| AgentCommand::named(a)) {
         // 언제나 명령이다 — 뒤에 낱말이 더 있으면 사용법 오류다.
-        Some("setup") if literal.is_empty() && argv.len() == at + 1 => {
+        Some(AgentCommand::Setup) if literal.is_empty() && argv.len() == at + 1 => {
             return Command::AgentSetup;
         }
-        Some("setup") => return Command::Usage(AGENT_USAGE),
-        Some("bundle") => {
+        Some(AgentCommand::Setup) => return Command::Usage(AGENT_USAGE),
+        Some(AgentCommand::Bundle) => {
             let value = |v: &String| v.clone();
             return match (&argv[at + 1..], literal) {
                 ([what, v], []) if !like_option(v) => bundle(what, value(v)),
@@ -442,14 +477,18 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
                 _ => Command::Usage(AGENT_USAGE),
             };
         }
-        Some("sessions") if literal.is_empty() => return parse_sessions(&without(at)),
-        Some("sessions") => return Command::Usage(AGENT_USAGE),
-        Some("trust") => return parse_trust(&argv[at + 1..], literal),
+        Some(AgentCommand::Sessions) if literal.is_empty() => {
+            return parse_sessions(&without(at));
+        }
+        Some(AgentCommand::Sessions) => return Command::Usage(AGENT_USAGE),
+        Some(AgentCommand::Trust) => return parse_trust(&argv[at + 1..], literal),
         // 뒤에 다른 말이 붙으면 질문이다. 옵션이 붙으면 명령이다 — 잘못 친 옵션을 모델에 보내지 않는다.
-        Some("rsi") if literal.is_empty() && argv.get(at + 1).is_none_or(|a| like_option(a)) => {
+        Some(AgentCommand::Rsi)
+            if literal.is_empty() && argv.get(at + 1).is_none_or(|a| like_option(a)) =>
+        {
             return parse_rsi(&without(at));
         }
-        _ => {}
+        Some(AgentCommand::Rsi) | None => {}
     }
     let (mut words, mut dir, mut opts) = (Vec::new(), ".".to_owned(), AgentArgs::default());
     let mut it = argv.iter();
@@ -494,18 +533,37 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
         }
     }
     // `agent --plan trust forget w` — 옵션 뒤에 와도 명령의 이름이다.
-    match words.first() {
-        Some(&"trust") => return Command::Usage(TRUST_USAGE),
-        Some(&"bundle") => return Command::Usage(AGENT_USAGE),
-        _ => {}
-    }
+    let named = words.first().and_then(|w| AgentCommand::named(w));
     words.extend(literal.iter().map(String::as_str));
+    if let Some(usage) = named.and_then(|c| c.late(words.get(1).copied())) {
+        return Command::Usage(usage);
+    }
     let question = js_string::trim(&words.join(" ")).to_owned();
     Command::Agent {
         question: Some(question).filter(|q| !q.is_empty()),
         dir,
         opts,
     }
+}
+
+/// `--dir w status` 처럼 옵션 뒤에 온 명령이면 그 사용법 — 할 일로 서버에 보내지 않는다. 명령 이름으로 시작하는 할 일
+/// (`--yes show 화면을 고쳐`)은 막지 않는다: 이름 뒤가 비었거나 옵션이거나 작업 id 하나일 때만 명령이다.
+fn late_command(words: &[&str]) -> Option<&'static str> {
+    let (name, after) = words.split_first()?;
+    let alone = |after: &[&str]| after.first().is_none_or(|w| like_option(w));
+    let (usage, takes_task) = match *name {
+        "connect" | "help" | "login" | "status" | "tasks" => (HELP, false),
+        "show" => (SHOW_USAGE, true),
+        "share" => (SHARE_USAGE, true),
+        "resume" => (RESUME_USAGE, true),
+        "agent" => (AGENT_USAGE, false),
+        _ => return None,
+    };
+    let more = after.split_first().is_some_and(|(next, rest)| {
+        let command = *name == "agent" && AgentCommand::named(next).is_some();
+        (command || takes_task && is_uuid(next)) && alone(rest)
+    });
+    (alone(after) || more).then_some(usage)
 }
 
 /// 명령이 아니면 목표다 — 아는 옵션과 그 값을 뺀 나머지가 목표 글이다.
@@ -528,7 +586,12 @@ fn parse_goal(argv: &[String], literal: &[String]) -> Command {
             w => words.push(w),
         }
     }
+    // `-- status` 는 할 일이다.
+    let named = !words.is_empty();
     words.extend(literal.iter().map(String::as_str));
+    if let Some(usage) = late_command(&words).filter(|_| named) {
+        return Command::Usage(usage);
+    }
     Command::Goal {
         goal: js_string::trim(&words.join(" ")).to_owned(),
         dir: dir.to_owned(),
@@ -1207,6 +1270,115 @@ mod tests {
         assert_eq!(p(&["agent", "bundle", "remove", "a"]), remove("a"));
         assert_eq!(p(&["agent", "bundle", "remove", "--", "-a"]), remove("-a"));
         assert!(HELP.contains("agent setup"));
+    }
+
+    /// 옵션 뒤에 온 명령이 할 일로 서버에 가지 않는다. 명령 이름으로 시작하는 할 일은 그대로 간다.
+    #[test]
+    fn a_late_command_never_turns_into_a_goal() {
+        const ID: &str = "11111111-2222-4333-8444-555555555555";
+        let before: [(&[&str], bool, bool); 4] = [
+            (&["--dir", "w"], false, false),
+            (&["--yes", "--dir", "w"], true, false),
+            (&["-y", "--dir", "w"], true, false),
+            (&["--resume", "--dir", "w"], false, true),
+        ];
+        // 도움말에 있는 명령은 모두.
+        let listed: Vec<&str> = HELP
+            .lines()
+            .filter_map(|l| l.strip_prefix("  openmake-code ")?.split(' ').next())
+            .filter(|w| w.starts_with(|c: char| c.is_ascii_lowercase()))
+            .collect();
+        assert_eq!(listed.len(), 8, "{listed:?}");
+        for (options, yes, resume) in before {
+            for name in &listed {
+                for after in [&[][..], &["--help"], &["--steps"]] {
+                    let a = [options, &[*name], after].concat();
+                    assert!(matches!(p(&a), Command::Usage(_)), "{a:?} {:?}", p(&a));
+                }
+            }
+            for (command, usage) in [
+                (&["help"][..], HELP),
+                (&["tasks", "--all"], HELP),
+                (&["show", ID], SHOW_USAGE),
+                (&["show", ID, "--diff"], SHOW_USAGE),
+                (&["share", ID, "--no-diff"], SHARE_USAGE),
+                (&["resume", ID], RESUME_USAGE),
+                (&["agent", "setup"], AGENT_USAGE),
+                (&["agent", "sessions", "--delete-all"], AGENT_USAGE),
+            ] {
+                let a = [options, command].concat();
+                assert_eq!(p(&a), Command::Usage(usage), "{a:?}");
+            }
+            for text in [
+                &["status", "화면을", "고쳐줘"][..],
+                &["show", "logs"],
+                &["show", ID, "의", "결과를", "고쳐줘"],
+                &["resume", "work"],
+                &["share", "버튼"],
+                &["connect", "the", "db"],
+                &["status", ID],
+                &["login", "페이지"],
+                &["agent", "고치기"],
+                &["agent", "trust", "모델을", "고쳐"],
+                &["status 확인"],
+                &["고쳐줘", "status"],
+            ] {
+                let a = [options, text].concat();
+                assert_eq!(p(&a), goal(&text.join(" "), "w", yes, resume), "{a:?}");
+            }
+            let a = [options, &["--", "status"]].concat();
+            assert_eq!(p(&a), goal("status", "w", yes, resume));
+        }
+    }
+
+    /// 다른 옵션 뒤에 온 명령의 이름이 모델에 가지 않는다. 그 낱말로 시작하는 질문은 그대로 간다.
+    #[test]
+    fn a_late_agent_command_never_turns_into_a_question() {
+        let before: [&[&str]; 5] = [
+            &["--provider", "l"],
+            &["--plan"],
+            &["--dir", "w", "--no-tui"],
+            &["--model", "m", "--dir", "w"],
+            &["--continue"],
+        ];
+        for options in before {
+            for command in [
+                &["setup"][..],
+                &["setup", "--help"],
+                &["sessions"],
+                &["sessions", "--delete", "x"],
+                &["sessions", "--delete-all"],
+                &["sessions", "--dir", "w"],
+                &["rsi"],
+                &["rsi", "--dir", "w"],
+                &["bundle", "add", "a"],
+                &["bundle"],
+            ] {
+                let a = [&["agent"], options, command].concat();
+                assert_eq!(p(&a), Command::Usage(AGENT_USAGE), "{a:?}");
+            }
+            for command in [&["trust"][..], &["trust", "forget", "a"]] {
+                let a = [&["agent"], options, command].concat();
+                assert_eq!(p(&a), Command::Usage(TRUST_USAGE), "{a:?}");
+            }
+            for question in [
+                &["setup", "해줘"][..],
+                &["setup 이 뭐야"],
+                &["sessions", "표를", "고쳐줘"],
+                &["rsi", "가"],
+                &["고쳐줘", "setup"],
+                &["--", "setup"],
+            ] {
+                let a = [&["agent"], options, question].concat();
+                let want = question.join(" ");
+                let want = want.trim_start_matches("-- ");
+                let got = p(&a);
+                assert!(
+                    matches!(&got, Command::Agent { question: Some(q), .. } if q == want),
+                    "{a:?} {got:?}"
+                );
+            }
+        }
     }
 
     /// 거두려던 말이 모델에 가지 않는다. 한 덩이로 묶은 말과 `--` 뒤의 말만 질문이다.

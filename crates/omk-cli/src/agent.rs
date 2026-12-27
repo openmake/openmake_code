@@ -685,8 +685,15 @@ impl<'a> Desk<'a> {
         );
         let isolation = self.isolation(received.has_local()).await;
         let confined = matches!(isolation, Isolation::On(_));
-        let (more, told) =
-            received_mcp::allowed(received, &self.ctx.dir, &self.folder, confined, self.tty).await;
+        let (more, told) = received_mcp::allowed(
+            received,
+            &self.settings.mcp,
+            &self.ctx.dir,
+            &self.folder,
+            confined,
+            self.tty,
+        )
+        .await;
         for t in told {
             out::err(&window::notice(&format!("주의: {t}")));
         }
