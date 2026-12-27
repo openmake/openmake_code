@@ -17,6 +17,8 @@ mod bridge;
 mod browser_owner;
 mod bundle;
 mod change_confirm;
+#[cfg(test)]
+mod change_shown_tests;
 mod commands;
 mod config;
 mod confirm;
@@ -26,6 +28,7 @@ mod extensions;
 mod front;
 mod guidance;
 mod insecure_http;
+mod json_help;
 mod link;
 mod login;
 mod mcp_confirm;
@@ -45,6 +48,8 @@ mod server_log;
 mod sessions;
 mod setup;
 mod share;
+#[cfg(test)]
+mod shell_shown_tests;
 mod show;
 mod tasks;
 mod text;

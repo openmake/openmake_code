@@ -70,10 +70,26 @@ pub struct Completion {
     pub finish_reason: Option<String>,
     /// 서버가 센 토큰 수(보낸 것 + 답) — 주지 않았으면 0.
     pub used_tokens: u64,
+    /// 답 말고 생각 글이 왔다(`reasoning_content`·`reasoning`).
+    pub thought: bool,
 }
 
-/// 모으는 중인 턴. 도구 호출은 `index`(있으면)로, 없으면 `id` 로 같은 호출의 조각을 찾는다 — openmake_llm 은 `index` 없이 전부를
-/// 한 조각에 싣는다.
+impl Completion {
+    /// 답도 부르기도 없으면 그 까닭 — 모르면 `None`.
+    pub fn why_empty(&self) -> Option<&'static str> {
+        match self.finish_reason.as_deref() {
+            Some("content_filter") => Some("서버가 답을 걸러 냈습니다(content_filter)"),
+            Some("function_call") => {
+                Some("서버가 옛 꼴(function_call)로 도구를 불러 쓰지 못합니다")
+            }
+            _ if self.thought => Some("모델이 생각만 보내고 답은 보내지 않았습니다"),
+            _ => None,
+        }
+    }
+}
+
+/// 모으는 중인 턴. 서버마다 조각의 꼴이 다르다 — openmake_llm 은 `index` 없이 전부를 한 조각에 싣고, 여러 부르기에 같은 `index` 를 주거나
+/// 조각마다 새 `id` 를 주는 서버도 있다.
 #[derive(Default)]
 struct Building {
     done: Completion,
@@ -81,29 +97,94 @@ struct Building {
 }
 
 impl Building {
-    /// `delta`(스트리밍) 또는 `message`(비스트리밍)를 더한다. 새 글을 돌려준다.
-    fn add<'v>(&mut self, part: &'v Value) -> &'v str {
-        for call in part["tool_calls"].as_array().into_iter().flatten() {
-            self.add_call(call);
+    /// 스트림의 `delta` 를 더한다. 새 글을 돌려준다.
+    fn add(&mut self, delta: &Value) -> String {
+        // 한 조각에 이름이 있는 것이 여럿이면 서로 다른 부르기다.
+        let before = self.done.tool_calls.len();
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            if !self.sent_again(call, before) {
+                let at = self.place(call, before);
+                self.add_call(call, at);
+            }
         }
-        let text = part["content"].as_str().unwrap_or("");
-        self.done.text.push_str(text);
+        self.add_text(delta)
+    }
+
+    /// 스트림이 아닌 답의 `message` — 항목마다 다른 부르기다.
+    fn whole(&mut self, message: &Value) -> String {
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            self.add_call(call, None);
+        }
+        self.add_text(message)
+    }
+
+    fn add_text(&mut self, part: &Value) -> String {
+        let mut text = written(&part["content"]);
+        // 거절하는 글을 따로 주는 서버가 있다.
+        text.push_str(part["refusal"].as_str().unwrap_or(""));
+        self.done.text.push_str(&text);
+        let thoughts = ["reasoning_content", "reasoning"];
+        let thought = |k: &&str| !part[*k].as_str().unwrap_or("").is_empty();
+        self.done.thought |= thoughts.iter().any(thought);
         text
     }
 
-    fn add_call(&mut self, call: &Value) {
-        let calls = &mut self.done.tool_calls;
+    /// 다 온 것 — 인자를 비워 보내는 서버가 있다. 인자가 없는 도구를 부른 것이다(필요한 인자가 있으면 돌지 않는다).
+    fn done(mut self) -> Completion {
+        for c in &mut self.done.tool_calls {
+            if c.arguments.trim().is_empty() {
+                c.arguments = "{}".to_owned();
+            }
+        }
+        self.done
+    }
+
+    /// 앞 조각에서 다 온 부르기를 그대로 다시 보낸 것인가 — 두 번 돌리지 않는다.
+    fn sent_again(&self, call: &Value, before: usize) -> bool {
+        let id = call["id"].as_str().filter(|id| !id.is_empty());
+        let (name, whole) = parts(call);
         let index = call["index"].as_u64();
-        let id = call["id"].as_str().unwrap_or("");
-        let at = if index.is_some() {
-            self.indexes.iter().position(|i| *i == index)
-        } else if id.is_empty() {
-            calls.len().checked_sub(1)
-        } else {
-            calls.iter().position(|c| c.id == id)
+        let whole = object(&whole);
+        // 자리(`index`)가 다르면 일부러 두 번 부른 것이다. 빈칸이나 열쇠의 차례만 다른 것은 같은 것이다.
+        let same = |(c, at): (&ToolCall, &Option<u64>)| {
+            Some(c.id.as_str()) == id
+                && c.name == name
+                && (index.is_none() || at.is_none() || *at == index)
+                && whole.is_some()
+                && object(&c.arguments) == whole
         };
+        let calls = self.done.tool_calls[..before].iter();
+        calls.zip(&self.indexes).any(same)
+    }
+
+    /// 이 조각이 이어지는 부르기의 자리, 새 부르기면 `None`. 둘을 하나로 합치면 앞의 이름에 뒤의 인자가 붙어 틀린 도구가 돈다.
+    fn place(&self, call: &Value, before: usize) -> Option<usize> {
+        let calls = &self.done.tool_calls;
+        let id = call["id"].as_str().unwrap_or("");
+        let index = call["index"].as_u64();
+        let at = if index.is_some() {
+            self.indexes.iter().rposition(|i| *i == index)?
+        } else {
+            let same = calls.iter().rposition(|c| !id.is_empty() && c.id == id);
+            same.or(calls.len().checked_sub(1))?
+        };
+        let (name, more) = parts(call);
+        let slot = &calls[at];
+        // 반만 온 인자는 이어질 것이 남았다 — 조각마다 `id` 를 새로 짓는 서버가 있다.
+        let half = !slot.arguments.trim().is_empty() && !is_object(&slot.arguments);
+        let new = !name.is_empty()
+            && !slot.name.is_empty()
+            && (at >= before
+                || name != slot.name
+                || (!half && !id.is_empty() && !slot.id.is_empty() && id != slot.id)
+                || (!more.trim().is_empty() && is_object(&slot.arguments)));
+        (!new).then_some(at)
+    }
+
+    fn add_call(&mut self, call: &Value, at: Option<usize>) {
+        let calls = &mut self.done.tool_calls;
         let at = at.unwrap_or_else(|| {
-            self.indexes.push(index);
+            self.indexes.push(call["index"].as_u64());
             calls.push(ToolCall {
                 id: String::new(),
                 name: String::new(),
@@ -113,15 +194,44 @@ impl Building {
         });
         let slot = &mut calls[at];
         if slot.id.is_empty() {
-            slot.id.push_str(id);
+            slot.id.push_str(call["id"].as_str().unwrap_or(""));
         }
-        let f = &call["function"];
+        let (name, more) = parts(call);
         if slot.name.is_empty() {
-            slot.name.push_str(f["name"].as_str().unwrap_or(""));
+            slot.name.push_str(name);
         }
-        slot.arguments
-            .push_str(f["arguments"].as_str().unwrap_or(""));
+        slot.arguments.push_str(&more);
     }
+}
+
+/// 조각의 이름과 인자. 인자를 글이 아니라 JSON 그대로 주는 서버가 있다.
+fn parts(call: &Value) -> (&str, String) {
+    let f = &call["function"];
+    let arguments = match &f["arguments"] {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    };
+    (f["name"].as_str().unwrap_or("").trim(), arguments)
+}
+
+/// `content` 의 글 — 조각의 목록(`[{"type":"text","text":…}]`)이면 글만 잇는다.
+fn written(content: &Value) -> String {
+    let parts = content.as_array().into_iter().flatten();
+    let texts = parts.filter_map(|p| p["text"].as_str());
+    content
+        .as_str()
+        .map_or_else(|| texts.collect(), str::to_owned)
+}
+
+/// 온전한 JSON 객체인가.
+pub(crate) fn is_object(text: &str) -> bool {
+    object(text).is_some()
+}
+
+/// 온전한 JSON 객체면 그 값.
+fn object(text: &str) -> Option<Value> {
+    serde_json::from_str(text).ok().filter(Value::is_object)
 }
 
 /// 서버가 자체 운영 모델에 적는 `owned_by`. 외부 provider 의 모델에는 provider id(`openrouter` 등)가 온다.
@@ -280,22 +390,27 @@ impl ChatClient {
             if !choice["message"].is_object() {
                 return Err(ApiError::Decode);
             }
-            let text = b.add(&choice["message"]);
+            let text = b.whole(&choice["message"]);
             if !text.is_empty() {
-                on_text(text);
+                on_text(&text);
             }
             b.done.finish_reason = choice["finish_reason"].as_str().map(str::to_owned);
             b.done.used_tokens = used(&v).unwrap_or(0);
-            Ok(b.done)
+            Ok(b.done())
         }
     }
 
-    /// `error` 가 있으면 오류, 선택지가 없으면(사용량만 실은 조각) `None`.
+    /// 오류를 실었으면 오류, 선택지가 없으면(사용량만 실은 조각) `None`.
     fn choice<'v>(&self, v: &'v Value) -> Result<Option<&'v Value>, ApiError> {
-        if v.get("error").is_some_and(|e| !e.is_null()) {
+        let choice = v["choices"].get(0);
+        // 직접 연결한 서버는 까닭을 `error` 밖에 적기도 한다.
+        let said = || ["message", "detail"].iter().any(|k| v[*k].is_string());
+        if v.get("error").is_some_and(|e| !e.is_null())
+            || (choice.is_none() && self.http.is_direct() && said())
+        {
             return Err(self.http.failure(v));
         }
-        Ok(v["choices"].get(0))
+        Ok(choice)
     }
 
     async fn read_stream(
@@ -303,33 +418,103 @@ impl ChatClient {
         mut res: OpenAiResponse,
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Completion, ApiError> {
-        let mut events = Events::default();
-        let mut b = Building::default();
-        while let Some(chunk) = res.chunk().await? {
-            for data in events.push(&chunk) {
-                if data == b"[DONE]" {
-                    return finished(b);
-                }
-                let v: Value = serde_json::from_slice(&data).map_err(|_| ApiError::Decode)?;
-                let choice = self.choice(&v)?;
-                if let Some(n) = used(&v) {
-                    b.done.used_tokens = n;
-                }
-                let Some(choice) = choice else {
-                    continue;
-                };
-                let text = b.add(&choice["delta"]);
-                if !text.is_empty() {
-                    on_text(text);
-                }
-                if let Some(f) = choice["finish_reason"].as_str() {
-                    b.done.finish_reason = Some(f.to_owned());
-                }
+        let mut reading = Reading::default();
+        loop {
+            let chunk = res.chunk().await.map_err(|e| match e {
+                ApiError::Network => ApiError::Cut,
+                e => e,
+            })?;
+            let Some(chunk) = chunk else { break };
+            if self.read_chunk(&mut reading, &chunk, on_text)? {
+                return self.finished(reading.b, true);
             }
         }
-        finished(b)
+        self.read_end(reading, on_text)
+    }
+
+    /// 조각 하나 — `[DONE]` 까지 왔으면 참.
+    fn read_chunk(
+        &self,
+        r: &mut Reading,
+        chunk: &[u8],
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<bool, ApiError> {
+        for data in r.events.push(chunk) {
+            if self.read_event(&data, &mut r.b, on_text)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn read_end(
+        &self,
+        mut r: Reading,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<Completion, ApiError> {
+        // 끊겨서 반만 온 이벤트면 읽지 못한다 — 끝났다는 표시가 없는 것으로 본다.
+        let rest = r
+            .events
+            .rest()
+            .filter(|d| d == DONE || serde_json::from_slice::<Value>(d).is_ok());
+        let done = match rest {
+            Some(data) => self.read_event(&data, &mut r.b, on_text)?,
+            None => false,
+        };
+        self.finished(r.b, done)
+    }
+
+    /// 이벤트 하나를 더한다. `[DONE]` 이면 참.
+    fn read_event(
+        &self,
+        data: &[u8],
+        b: &mut Building,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<bool, ApiError> {
+        if data == DONE {
+            return Ok(true);
+        }
+        let v: Value = serde_json::from_slice(data).map_err(|_| ApiError::Decode)?;
+        let choice = self.choice(&v)?;
+        if let Some(n) = used(&v) {
+            b.done.used_tokens = n;
+        }
+        let Some(choice) = choice else {
+            return Ok(false);
+        };
+        let text = b.add(&choice["delta"]);
+        if !text.is_empty() {
+            on_text(&text);
+        }
+        if let Some(f) = choice["finish_reason"].as_str() {
+            b.done.finish_reason = Some(f.to_owned());
+        }
+        Ok(false)
+    }
+
+    /// `finish_reason` 없이 끝난 스트림은 도중에 끊긴 것이다 — 반쪽 답이나 반쪽 도구 인자를 온전한 것으로 넘기지 않는다. 직접 연결한 서버에는
+    /// 그것을 주지 않는 것이 있어, `[DONE]`(`done`)까지 왔고 온 것이 온전하면 받는다.
+    fn finished(&self, b: Building, done: bool) -> Result<Completion, ApiError> {
+        let calls = &b.done.tool_calls;
+        let whole = (!b.done.text.is_empty() || !calls.is_empty())
+            && calls.iter().all(|c| is_object(&c.arguments));
+        if b.done.finish_reason.is_some() || (done && whole && self.http.is_direct()) {
+            Ok(b.done())
+        } else {
+            Err(ApiError::Cut)
+        }
     }
 }
+
+/// 읽는 중인 스트림.
+#[derive(Default)]
+struct Reading {
+    events: Events,
+    b: Building,
+}
+
+/// 스트림의 끝을 알리는 글.
+const DONE: &[u8] = b"[DONE]";
 
 /// `usage` 의 합계 — 없으면 `None`.
 fn used(v: &Value) -> Option<u64> {
@@ -342,14 +527,6 @@ fn used(v: &Value) -> Option<u64> {
     u["total_tokens"].as_u64().or_else(sum)
 }
 
-/// `finish_reason` 없이 끝난 스트림은 도중에 끊긴 것이다 — 반쪽 답이나 반쪽 도구 인자를 온전한 것으로 넘기지 않는다.
-fn finished(b: Building) -> Result<Completion, ApiError> {
-    if b.done.finish_reason.is_none() {
-        return Err(ApiError::Network);
-    }
-    Ok(b.done)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -357,7 +534,9 @@ mod tests {
 
     use omk_api::{ApiKey, OpenAiClient, RequestLimits};
 
-    use super::ChatClient;
+    use serde_json::{Value, json};
+
+    use super::{ChatClient, Completion, Reading};
     use crate::redact::Redactor;
 
     #[test]
@@ -401,5 +580,121 @@ mod tests {
             client.redact(&format!("{longer} {key}")),
             "[REDACTED] [REDACTED]"
         );
+    }
+
+    /// 씨앗이 고정된 난수(xorshift).
+    struct Rand(u64);
+    impl Rand {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 >> 33).unwrap() % n
+        }
+        /// 글을 글자 사이의 아무 데서나 자른다.
+        fn cut<'t>(&mut self, mut text: &'t str) -> Vec<&'t str> {
+            let mut out = Vec::new();
+            while !text.is_empty() {
+                let n = 1 + self.below(12);
+                let at = text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+                let (head, tail) = text.split_at(at);
+                out.push(head);
+                text = tail;
+            }
+            out
+        }
+    }
+
+    /// 바이트를 아무 데서나 잘라 넣는다. 알린 글이 답의 글과 같은지도 본다.
+    fn read(client: &ChatClient, body: &[u8], rand: &mut Rand) -> Completion {
+        let (mut r, mut said, mut left) = (Reading::default(), String::new(), body);
+        let mut done = false;
+        while !left.is_empty() && !done {
+            let (chunk, rest) = left.split_at((1 + rand.below(40)).min(left.len()));
+            left = rest;
+            done = client
+                .read_chunk(&mut r, chunk, &mut |t| said.push_str(t))
+                .unwrap();
+        }
+        let c = if done {
+            client.finished(r.b, true).unwrap()
+        } else {
+            client.read_end(r, &mut |t| said.push_str(t)).unwrap()
+        };
+        assert_eq!(c.text, said);
+        c
+    }
+
+    /// 같은 답을 바이트로도, 글과 인자의 조각으로도 어떻게 잘라도 결과가 같다.
+    #[test]
+    fn any_split_gives_the_same_answer() {
+        let limits = RequestLimits {
+            timeout: Duration::from_secs(1),
+            body_max_bytes: 1024,
+        };
+        let http = OpenAiClient::direct("http://127.0.0.1:1/v1", None, limits, false).unwrap();
+        let client = ChatClient::new(http);
+        let text = "봅니다 😀 — `a\\n`\r\n\n data: [DONE] \"끝\"";
+        let args = [
+            json!({"path": "가/나.txt", "content": "한 줄\n\"둘\" {} 😀\u{2028}"}).to_string(),
+            json!({}).to_string(),
+            json!({"command": "echo '}{'; ls"}).to_string(),
+        ];
+        let mut rand = Rand(0x1227_2026);
+        let mut want: Option<Completion> = None;
+        for round in 0..400 {
+            let (indexed, newline) = (round % 2 == 0, ["\n", "\r\n"][round / 2 % 2]);
+            let mut deltas: Vec<Value> = rand
+                .cut(text)
+                .into_iter()
+                .map(|t| json!({"content": t}))
+                .collect();
+            // 부르기마다의 조각 — `index` 가 있으면 여러 부르기의 것이 섞여 온다.
+            let mut calls: Vec<Vec<Value>> = Vec::new();
+            for (i, a) in args.iter().enumerate() {
+                let mut pieces = vec![
+                    json!({"id": format!("c{i}"), "function": {"name": format!("t{i}"), "arguments": ""}}),
+                ];
+                for p in rand.cut(a) {
+                    pieces.push(json!({"function": {"arguments": p}}));
+                }
+                if indexed {
+                    pieces.iter_mut().for_each(|p| p["index"] = i.into());
+                }
+                pieces.reverse();
+                calls.push(pieces);
+            }
+            // 부르기는 차례로 시작한다.
+            let mut open = 0;
+            while calls.iter().any(|c| !c.is_empty()) {
+                let next = calls.iter().position(|c| !c.is_empty()).unwrap();
+                let at = match rand.below(3) {
+                    0 if indexed && open < calls.len() => open,
+                    1 if indexed && open > 0 => rand.below(open),
+                    _ => next,
+                };
+                open = open.max(at + 1);
+                if let Some(p) = calls[at].pop() {
+                    deltas.push(json!({"tool_calls": [p]}));
+                }
+            }
+            let mut body = String::new();
+            for d in &deltas {
+                let v = json!({"choices": [{"index": 0, "delta": d, "finish_reason": null}]});
+                body.push_str(&format!("data: {v}{newline}{newline}"));
+            }
+            let end = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"total_tokens": 9}});
+            body.push_str(&format!("data: {end}{newline}{newline}"));
+            if rand.below(2) == 0 {
+                body.push_str(&format!("data: [DONE]{newline}{newline}"));
+            }
+            let got = read(&client, body.as_bytes(), &mut rand);
+            let first = want.get_or_insert_with(|| got.clone());
+            assert_eq!(&got, first, "{round}: {body}");
+        }
+        let c = want.unwrap();
+        assert_eq!((c.text.as_str(), c.used_tokens), (text, 9));
+        let got: Vec<_> = c.tool_calls.iter().map(|c| c.arguments.clone()).collect();
+        assert_eq!(got, args);
     }
 }

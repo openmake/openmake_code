@@ -32,7 +32,7 @@ fn described(c: &McpCall, shown: &str, subagent: Option<&str>) -> String {
         from(subagent),
         visible::line(&c.server),
         visible::line(&c.tool),
-        visible::numbered(shown, c.arguments.split('\n').count())
+        visible::numbered(shown, c.arguments.split('\n').count(), visible::command)
     )
 }
 
@@ -66,7 +66,10 @@ async fn ask_on(term: &mut impl Terminal, c: &McpCall, subagent: Option<&str>) -
         };
         return match a.to_lowercase().as_str() {
             "v" if cut => {
-                term.say(&format!("\n{}\n", visible::numbered(&c.arguments, lines)));
+                term.say(&format!(
+                    "\n{}\n",
+                    visible::numbered(&c.arguments, lines, visible::command)
+                ));
                 continue;
             }
             "y" | "yes" => McpAnswer::Yes,
@@ -111,7 +114,7 @@ mod tests {
             assert_eq!(
                 t.said,
                 [
-                    "\n\x1b[33m⚠ [하위 에이전트가 요청: general] 에이전트가 MCP 도구를 부르려 합니다\x1b[0m\n  서버: files\n  도구: rm\n  인자:\n  1 │ {\n  2 │   \"p\": \"a\\u{202e}\\x1b[2K\"\n  3 │ }"
+                    "\n\x1b[33m⚠ [하위 에이전트가 요청: general] 에이전트가 MCP 도구를 부르려 합니다\x1b[0m\n  서버: files\n  도구: rm\n  인자:\n  1 │ {\n  2 │   \"p\": \"a\x1b[7m\\u{202e}\\x1b\x1b[27m[2K\"\n  3 │ }"
                 ]
             );
         }

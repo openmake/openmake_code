@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::agent::CONTEXT_MIN;
 use crate::agent_config::Fields;
+use crate::json_help;
 use crate::private_file::{failed, look, private_dir, read_text, replace};
 use crate::upload::{self, Lock};
 
@@ -178,11 +179,35 @@ pub(crate) fn valid_env_name(n: &str) -> bool {
         && !upper.starts_with("OPENMAKE_")
 }
 
-/// https, 또는 루프백 http. 그 밖의 http 는 받아 두고 붙을 때 `--insecure-http` 규칙이 가른다.
-pub(crate) fn valid_base_url(url: &str) -> bool {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return false;
+/// 키 값이 아닌 것을 적었으면 그 까닭 — 키는 적지 않는다.
+fn bad_key(key: &str) -> Option<&'static str> {
+    let env = |n: &str| {
+        n.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    };
+    if key
+        .split_once('=')
+        .is_some_and(|(n, v)| valid_env_name(n) && env(n) && !v.trim_matches('=').is_empty())
+    {
+        return Some("`이름=` 을 빼고 키 값만 적으세요");
     }
+    (!key.bytes().all(|b| b.is_ascii_graphic()))
+        .then_some("키에 빈칸이나 영문이 아닌 글자가 있습니다 — 키 값만 적으세요")
+}
+
+/// 쓸 수 없는 주소면 그 까닭. 주소는 적지 않는다.
+pub(crate) fn bad_base_url(url: &str) -> Option<&'static str> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Some("http:// 나 https:// 로 시작해야 합니다");
+    }
+    if url.trim_end_matches('/').ends_with("/chat/completions") {
+        return Some("끝의 /chat/completions 를 빼세요 — 알아서 붙입니다");
+    }
+    (!valid_base_url(url)).then_some("쓸 수 없는 주소입니다 — 빈칸·?·#·@ 없이 적으세요")
+}
+
+/// https, 또는 루프백 http. 그 밖의 http 는 받아 두고 붙을 때 `--insecure-http` 규칙이 가른다.
+fn valid_base_url(url: &str) -> bool {
     if url
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
@@ -204,11 +229,14 @@ fn provider(name: String, v: Value) -> Result<Provider, String> {
     let base_url = f
         .text("base_url")?
         .ok_or_else(|| format!("{at}.base_url: 있어야 합니다"))?;
-    if !valid_base_url(&base_url) {
+    if let Some(why) = bad_base_url(&base_url) {
         // 주소는 적지 않는다 — 잘못 붙여 넣은 키나 비밀번호가 있을 수 있다.
-        return Err(format!("{at}.base_url: 쓸 수 없는 주소입니다"));
+        return Err(format!("{at}.base_url: {why}"));
     }
     let api_key = f.text("api_key")?;
+    if let Some(why) = api_key.as_deref().and_then(bad_key) {
+        return Err(format!("{at}.api_key: {why}"));
+    }
     let api_key_env = f.text("api_key_env")?;
     let key = match (api_key, api_key_env) {
         (Some(_), Some(_)) => {
@@ -223,7 +251,12 @@ fn provider(name: String, v: Value) -> Result<Provider, String> {
                 return Err(format!("{at}.api_key_env: {ENV_NAME_HERE}"));
             }
             if !valid_env_name(&name) {
-                return Err(format!("{at}.api_key_env: 쓸 수 없는 환경 변수 이름입니다"));
+                let why = if valid_env_name(name.trim()) {
+                    "이름 앞뒤의 빈칸을 지우세요"
+                } else {
+                    "쓸 수 없는 환경 변수 이름입니다 — 영문·숫자·_ 로 적고, OMK_ 나 OPENMAKE_ 로 시작할 수 없습니다"
+                };
+                return Err(format!("{at}.api_key_env: {why}"));
             }
             KeySource::Env(name)
         }
@@ -244,7 +277,7 @@ fn provider(name: String, v: Value) -> Result<Provider, String> {
         m.done()?;
         models.insert(id, size);
     }
-    let usage_in_stream = match f.left.remove("usage_in_stream") {
+    let usage_in_stream = match f.take("usage_in_stream") {
         None => true,
         Some(Value::Bool(b)) => b,
         Some(_) => {
@@ -264,9 +297,7 @@ fn provider(name: String, v: Value) -> Result<Provider, String> {
 }
 
 pub(crate) fn parse(text: &str) -> Result<Providers, String> {
-    let v: Value = serde_json::from_str(text)
-        .map_err(|e| format!("JSON 이 아닙니다({}행 {}열)", e.line(), e.column()))?;
-    let mut f = Fields::new(FILE, v)?;
+    let mut f = Fields::new(FILE, json_help::read(text)?)?;
     if let Some(version) = f.left.remove("version") {
         match version.as_u64() {
             Some(1) => {}

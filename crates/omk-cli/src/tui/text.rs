@@ -36,6 +36,8 @@ fn sgr(codes: &str, now: Style) -> Option<Style> {
             "0" => Style::new(),
             "1" => style.add_modifier(Modifier::BOLD),
             "2" => style.add_modifier(Modifier::DIM),
+            "7" => style.add_modifier(Modifier::REVERSED),
+            "27" => style.remove_modifier(Modifier::REVERSED),
             "31" => style.fg(Color::Red),
             "32" => style.fg(Color::Green),
             "33" => style.fg(Color::Yellow),
@@ -57,7 +59,7 @@ pub(crate) fn styled(s: &str) -> Vec<Spans> {
             if !text.is_empty() {
                 spans.push(Span {
                     style,
-                    text: visible::line(text),
+                    text: visible::drawn(text),
                 });
             }
         };
@@ -207,6 +209,16 @@ mod tests {
         wrap(&line, width, mark).iter().map(|r| text(r)).collect()
     }
 
+    /// 확인 창이 그대로 둔 이모지를 화면이 다시 풀지 않고, 칸도 한 글자로 센다.
+    #[test]
+    fn a_joined_picture_stays_one() {
+        let family = "👨\u{200d}👩\u{200d}👧";
+        let got = styled(&format!("\x1b[32m| {family} | ⚠\u{fe0f} |\x1b[0m"));
+        assert_eq!(text(&got[0]), format!("| {family} | ⚠\u{fe0f} |"));
+        assert_eq!((width(family), width("⚠\u{fe0f}")), (2, 2));
+        assert_eq!(text(&styled("a\u{200d}b")[0]), "a\\u{200d}b");
+    }
+
     #[test]
     fn only_known_colors_are_obeyed_and_the_rest_is_shown() {
         let got = styled("\x1b[33m⚠ 가\x1b[0m 나\n\x1b[31m- 다\n라\x1b[0m");
@@ -219,6 +231,18 @@ mod tests {
         );
         // 색은 줄을 넘어 이어진다.
         assert_eq!(shape(&got[2]), [(Some(Color::Red), "라".into())]);
+        // 반전은 색을 지우지 않고 켜졌다 꺼진다.
+        let got = styled("\x1b[31m가\x1b[7m\\t\x1b[27m나\x1b[0m");
+        let reversed: Vec<bool> = got[0]
+            .iter()
+            .map(|s| {
+                s.style
+                    .add_modifier
+                    .contains(ratatui_core::style::Modifier::REVERSED)
+            })
+            .collect();
+        assert_eq!(reversed, [false, true, false]);
+        assert!(got[0].iter().all(|s| s.style.fg == Some(Color::Red)));
         for (raw, seen) in [
             ("a\x1b[2Kb", "a\\x1b[2Kb"),
             ("a\x1b[8mb\x1b[0m", "a\\x1b[8mb"),

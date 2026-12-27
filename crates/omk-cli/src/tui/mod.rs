@@ -194,7 +194,7 @@ impl Ui {
     fn draw(&mut self) -> std::io::Result<()> {
         let now = Instant::now();
         let app = &mut self.app;
-        self.full.screen.draw(|f| draw::draw(app, f, now))?;
+        self.full.draw(|f| draw::draw(app, f, now))?;
         let now = Instant::now();
         self.app.drawn(now);
         self.drawn = Some(now);

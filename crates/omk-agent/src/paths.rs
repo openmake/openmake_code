@@ -8,7 +8,7 @@ use omk_bridge_core::realpath;
 use omk_bridge_core::scope::safe_from;
 
 /// 읽고 고치는 파일의 상한(bytes) — 코어의 read 는 크기를 보지 않고 다 읽는다.
-const FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// 자격증명 목록 밖에서 더 막는 폴더 — CLI 의 API 키와 git 원격의 토큰이 있다. code_nav 의 훑기도 이 둘을 뺀다.
 const PRIVATE_DIRS: [&str; 2] = [".openmake", ".git"];
 const PRIVATE: &str = "자격증명이 있을 수 있는 경로라 다루지 않습니다";

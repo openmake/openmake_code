@@ -129,6 +129,26 @@ fn mistakes_name_the_place_and_never_the_value() {
             r#"{"rsi":{"upload_evidence":true}}"#,
             "rsi.upload_evidence:",
         ),
+        // 고치는 법.
+        (r#"{"models":"SECRET"}"#, "\"model\" 로 적으세요"),
+        (r#"{"Model":"SECRET"}"#, "\"model\" 로 적으세요"),
+        (r#"{"context":8192}"#, "\"context_tokens\" 로 적으세요"),
+        (
+            r#"{"context_tokens":"8192"}"#,
+            "정수여야 합니다(따옴표 없이)",
+        ),
+        (r#"{"tools":{"todo":"yes"}}"#, "여야 합니다(따옴표 없이)"),
+        (
+            r#"{"tools":{"shell":true}}"#,
+            "쓸 수 있는 것: skill, todo, server",
+        ),
+        (r#"{"providers":{}}"#, "~/.openmake/providers.json 에"),
+        (r#"{"mcpServers":{}}"#, "\"mcp\": {\"servers\""),
+        (
+            r#"{"mcp":{"a":{"command":["SECRET"]}}}"#,
+            "mcp.servers 안에",
+        ),
+        (r#"{"model":"a","model":"SECRET"}"#, "두 번 있습니다"),
     ] {
         let e = parse(text).unwrap_err();
         assert!(e.contains(place), "{text}: {e}");

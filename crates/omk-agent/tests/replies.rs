@@ -1,0 +1,383 @@
+//! 모델 서버의 답을 읽기 — 서버마다 조금씩 다른 꼴과 깨진 꼴.
+#![allow(clippy::unwrap_used)]
+mod support;
+
+use std::time::Duration;
+
+use omk_agent::{AgentError, AgentOptions, ChatClient, Conversation, Outcome, run};
+use omk_api::{OpenAiClient, RequestLimits};
+use serde_json::{Value, json};
+use support::*;
+
+const A: &str = r#"{"path":"a.txt"}"#;
+const B: &str = r#"{"path":"src/b.rs"}"#;
+const NEW: &str = r#"{"path":"n.txt","content":"새 글"}"#;
+
+/// 부르기 하나 — `index` 와 `id` 는 있는 것만.
+fn one(index: Option<u64>, id: Option<&str>, name: Option<&str>, arguments: &str) -> Value {
+    let mut c = json!({"type": "function", "function": {"arguments": arguments}});
+    if let Some(i) = index {
+        c["index"] = i.into();
+    }
+    if let Some(id) = id {
+        c["id"] = id.into();
+    }
+    if let Some(name) = name {
+        c["function"]["name"] = name.into();
+    }
+    c
+}
+
+/// 조각마다 부르기의 목록을 실은 스트림.
+fn streamed(pieces: &[Vec<Value>]) -> Reply {
+    let mut events: Vec<Value> = pieces
+        .iter()
+        .map(|p| delta(json!({"tool_calls": p}), None))
+        .collect();
+    events.push(delta(json!({}), Some("tool_calls")));
+    sse(&events, true, 4096)
+}
+
+/// 답 하나로 돌린 뒤 모델에 돌려준 부르기(이름, 인자)와 결과. `id` 가 비거나 겹치지 않고 짝이 맞는지도 본다.
+fn ran(first: Reply) -> Vec<(String, String, String)> {
+    let (r, _, seen) = go(vec![first, says("끝")], 5, true);
+    assert_eq!(r.unwrap().answer, "끝");
+    let m = seen[1].1["messages"].as_array().unwrap();
+    let calls = m[2]["tool_calls"].as_array().unwrap();
+    let results = &m[3..];
+    assert_eq!(calls.len(), results.len(), "{m:?}");
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    let mut ids: Vec<String> = calls.iter().map(|c| text(&c["id"])).collect();
+    let back: Vec<String> = results.iter().map(|r| text(&r["tool_call_id"])).collect();
+    assert_eq!(ids, back);
+    ids.sort_unstable();
+    ids.dedup();
+    assert!(ids.len() == calls.len() && ids.iter().all(|i| !i.is_empty()));
+    let f = |c: &Value, k: &str| text(&c["function"][k]);
+    let all = calls.iter().zip(results);
+    all.map(|(c, r)| (f(c, "name"), f(c, "arguments"), text(&r["content"])))
+        .collect()
+}
+
+/// 두 부르기를 하나로 합치지 않는다 — 앞의 이름에 뒤의 인자가 붙으면 틀린 도구가 돈다.
+#[test]
+fn two_calls_are_never_joined() {
+    let (x, y) = (Some("x"), Some("y"));
+    let (read, write) = (Some("read"), Some("write"));
+    let zero = Some(0);
+    let whole = |a: Value, b: Value| {
+        plain(
+            "200 OK",
+            &json!({"choices": [{"message": {"content": "", "tool_calls": [a, b]}, "finish_reason": "tool_calls"}]}),
+        )
+    };
+    // 앞의 인자가 비었거나 온전하다.
+    for (first, why) in [("", "실행하지 않았습니다"), (A, "판 1.2.3")] {
+        let last = |i, id| one(i, id, write, NEW);
+        for (n, reply) in [
+            streamed(&[vec![one(zero, x, read, first)], vec![last(zero, y)]]),
+            streamed(&[vec![one(zero, x, read, first), last(zero, y)]]),
+            streamed(&[vec![one(zero, None, read, first)], vec![last(zero, None)]]),
+            streamed(&[vec![one(None, None, read, first)], vec![last(None, None)]]),
+            streamed(&[vec![one(None, None, read, first), last(None, None)]]),
+            streamed(&[vec![one(None, x, read, first)], vec![last(None, x)]]),
+            streamed(&[vec![one(zero, x, read, first)], vec![last(Some(1), x)]]),
+            whole(one(None, None, read, first), last(None, None)),
+            whole(one(None, x, read, first), last(None, x)),
+            whole(one(zero, x, read, first), last(zero, x)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let got = ran(reply);
+            assert_eq!(got.len(), 2, "{n} {first:?} {got:?}");
+            assert!(
+                got[0].0 == "read" && got[0].2.starts_with(why),
+                "{n} {got:?}"
+            );
+            assert_eq!(
+                (got[1].0.as_str(), got[1].1.as_str()),
+                ("write", NEW),
+                "{n}"
+            );
+        }
+    }
+    // 이름이 같은 둘.
+    for (i, a, b) in [
+        (zero, x, y),
+        (zero, None, None),
+        (None, None, None),
+        (None, x, x),
+    ] {
+        let got = ran(streamed(&[
+            vec![one(i, a, read, A)],
+            vec![one(i, b, read, B)],
+        ]));
+        let texts: Vec<_> = got.iter().map(|g| g.2.as_str()).collect();
+        assert_eq!(texts, ["판 1.2.3\n", "fn main() {}\n"], "{i:?} {a:?} {b:?}");
+    }
+    // 이름이 같고 앞의 인자가 비었다 — 앞의 것이 뒤의 인자로 돌지 않는다.
+    for (n, reply) in [
+        streamed(&[vec![one(zero, x, read, "")], vec![one(zero, y, read, B)]]),
+        streamed(&[vec![one(None, None, read, ""), one(None, None, read, B)]]),
+        whole(one(None, None, read, ""), one(None, None, read, B)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let got = ran(reply);
+        assert_eq!(got.len(), 2, "{n} {got:?}");
+        assert!(got[0].2.starts_with("실행하지 않았습니다"), "{n} {got:?}");
+        assert_eq!(got[1].2, "fn main() {}\n", "{n}");
+    }
+}
+
+/// 한 부르기의 조각은 나누지 않는다.
+#[test]
+fn pieces_of_one_call_stay_together() {
+    let (head, tail) = A.split_at(9);
+    let (x, read, zero) = (Some("x"), Some("read"), Some(0));
+    for (n, pieces) in [
+        [one(zero, x, read, head), one(zero, None, None, tail)],
+        [one(None, None, read, head), one(None, None, None, tail)],
+        [one(None, x, read, head), one(None, x, None, tail)],
+        // 조각마다 이름을 다시 적거나 새 `id` 를 준다.
+        [one(zero, x, read, head), one(zero, x, read, tail)],
+        [one(None, None, read, head), one(None, None, read, tail)],
+        [one(zero, x, read, head), one(zero, Some("z"), None, tail)],
+        [one(None, x, read, head), one(None, Some("z"), None, tail)],
+        // 이름만 먼저 온다.
+        [one(zero, x, read, ""), one(zero, x, read, A)],
+        // 다 보낸 뒤 이름만 다시 보내거나 통째로 다시 보낸다.
+        [one(zero, x, read, A), one(zero, x, read, "")],
+        [one(zero, x, read, A), one(zero, x, read, A)],
+        [one(None, x, read, A), one(Some(1), x, read, A)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let got = ran(streamed(&pieces.map(|p| vec![p])));
+        let want = ("read".to_owned(), A.to_owned(), "판 1.2.3\n".to_owned());
+        assert_eq!(got, [want], "{n}");
+    }
+    // 빈칸만 더 오거나, 반만 온 뒤 새 `id` 로 이어지거나, 빈칸과 열쇠의 차례만 바꿔 다시 보낸다.
+    let again = r#"{ "content": "새 글", "path": "n.txt" }"#;
+    let write = Some("write");
+    for (n, pieces) in [
+        [one(zero, x, read, A), one(zero, x, read, "\n")],
+        [one(zero, x, read, head), one(zero, Some("z"), read, tail)],
+        [one(zero, x, write, NEW), one(zero, x, write, again)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let got = ran(streamed(&pieces.map(|p| vec![p])));
+        assert!(
+            got.len() == 1 && !got[0].2.starts_with("실행하지 않았습니다"),
+            "{n} {got:?}"
+        );
+    }
+    // 자리가 다르면 `id` 가 같아도 일부러 두 번 부른 것이다.
+    let twice = [one(zero, x, read, A), one(Some(1), x, read, A)];
+    assert_eq!(ran(streamed(&twice.map(|p| vec![p]))).len(), 2);
+    // 번갈아 오는 두 부르기 — `index` 가 겹치지 않으면 섞이지 않는다.
+    let (b1, b2) = B.split_at(9);
+    let got = ran(streamed(&[
+        vec![one(zero, x, read, head)],
+        vec![one(Some(1), Some("y"), read, b1)],
+        vec![one(zero, None, None, tail), one(Some(1), None, None, b2)],
+    ]));
+    let args: Vec<_> = got.iter().map(|g| g.1.as_str()).collect();
+    assert_eq!(args, [A, B]);
+}
+
+/// 직접 연결한 서버로 돌린다 — 결과, 서버가 받은 요청의 본문, 작업 폴더의 `n.txt`.
+fn direct(replies: Vec<Reply>) -> (Result<Outcome, AgentError>, Vec<Value>, Option<String>) {
+    let t = folder();
+    let (r, seen) = block(async {
+        let (url, seen) = serve(replies).await;
+        let limits = RequestLimits {
+            timeout: Duration::from_secs(5),
+            body_max_bytes: 1 << 20,
+        };
+        let http = OpenAiClient::direct(&format!("{url}/v1"), None, limits, false).unwrap();
+        let opts = AgentOptions {
+            model: "m".into(),
+            max_steps: 5,
+            stream: true,
+            context_tokens: 1 << 20,
+            ..AgentOptions::default()
+        };
+        let (tools, mut talk) = (tools(&t).await, Conversation::default());
+        let client = ChatClient::new(http);
+        let r = run(&client, &tools, &opts, &mut talk, "질문", &mut |_| {}).await;
+        let seen = seen.lock().unwrap().iter().map(|s| s.1.clone()).collect();
+        (r, seen)
+    });
+    (r, seen, std::fs::read_to_string(t.0.join("w/n.txt")).ok())
+}
+
+fn stream(body: String) -> Reply {
+    reply("200 OK", "text/event-stream", body.into_bytes(), 4096)
+}
+
+/// 글 하나를 실은 이벤트.
+fn event(d: Value, finish: Option<&str>) -> String {
+    format!("data: {}\n\n", delta(d, finish))
+}
+
+const DONE: &str = "data: [DONE]\n\n";
+
+/// 인자를 글이 아니라 JSON 그대로 주는 서버와, 인자가 없는 도구에 빈 글을 주는 서버.
+#[test]
+fn arguments_that_are_not_text_are_read() {
+    let new = json!({"path": "n.txt", "content": "새 글"});
+    for args in [new.clone(), new.to_string().into()] {
+        let call =
+            json!({"index": 0, "id": "x", "function": {"name": " write ", "arguments": args}});
+        let (r, seen, made) = direct(vec![streamed(&[vec![call]]), says("끝")]);
+        assert_eq!(r.unwrap().answer, "끝");
+        assert_eq!(made.as_deref(), Some("새 글"));
+        let sent = &seen[1]["messages"][2]["tool_calls"][0]["function"];
+        assert_eq!(sent["name"], "write");
+        let sent: Value = serde_json::from_str(sent["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(sent, new);
+    }
+    for args in [json!(""), json!(null), json!({})] {
+        let call = |name: &str| json!({"id": name, "function": {"name": name, "arguments": args}});
+        let got = ran(streamed(&[vec![call("list"), call("read")]]));
+        assert!(got[0].2.contains("a.txt"), "{got:?}");
+        assert!(got[1].2.contains("필수 인자가 없습니다: path"), "{got:?}");
+        assert!(got.iter().all(|g| g.1 == "{}"), "{got:?}");
+    }
+}
+
+/// 다음 요청이 거절되지 않게 — 이름에 쓸 수 없는 글자와 깨진 인자는 돌려보내지 않는다.
+#[test]
+fn a_broken_call_is_sent_back_in_a_shape_servers_take() {
+    let long = "a".repeat(90);
+    for (name, args, sent) in [
+        (None, A, "unknown"),
+        (Some(""), A, "unknown"),
+        (Some("functions.read"), A, "functions_read"),
+        (Some("읽기 x"), "[1]", "___x"),
+        (Some(&long), "{\"path\":\"a", &long[..64]),
+    ] {
+        let got = ran(streamed(&[vec![one(Some(0), Some("x"), name, args)]]));
+        assert_eq!(got[0].0, sent);
+        assert_eq!(got[0].1, if args == A { A } else { "{}" });
+        assert!(got[0].2.contains("쓸 수 없는 도구"), "{got:?}");
+    }
+}
+
+/// 글을 조각의 목록으로 주거나 거절하는 글을 따로 주는 서버. 끝의 표시가 조금 다른 서버.
+#[test]
+fn text_is_not_lost() {
+    let parts = json!([{"type": "thinking", "thinking": [{"type": "text", "text": "속"}]}, {"type": "text", "text": "답"}, {"text": "이다"}]);
+    let whole = |m: Value| {
+        let choice = json!({"message": m, "finish_reason": "stop"});
+        plain("200 OK", &json!({"choices": [choice]}))
+    };
+    let stop = event(json!({}), Some("stop"));
+    let said = event(json!({"content": "답이다"}), None);
+    for (n, reply) in [
+        whole(json!({"content": parts})),
+        stream(event(json!({"content": parts}), Some("stop"))),
+        whole(json!({"content": null, "refusal": "답이다"})),
+        stream(event(json!({"refusal": "답이다"}), Some("stop"))),
+        // 마지막 빈 줄이 없음, BOM, `[DONE]` 이 없음.
+        stream(format!("{said}{}", stop.trim_end())),
+        stream(format!("\u{feff}{said}{stop}{DONE}")),
+        stream(format!("{said}{stop}")),
+        // `finish_reason` 을 주지 않음 — `[DONE]` 뒤의 빈 줄까지 없기도 하다.
+        stream(format!("{said}{DONE}")),
+        stream(format!("{said}data: [DONE]\n")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (r, _, _) = direct(vec![reply]);
+        let r = r.unwrap_or_else(|e| panic!("{n}: {e}"));
+        assert_eq!((r.answer.as_str(), r.why_empty), ("답이다", None), "{n}");
+    }
+}
+
+/// 다 오지 않은 답을 온전한 것으로 넘기지 않는다.
+#[test]
+fn an_answer_that_did_not_end_is_an_error() {
+    let said = event(json!({"content": "반"}), None);
+    let half = &A[..9];
+    let call = |args: &str| {
+        event(
+            json!({"tool_calls": [one(Some(0), None, Some("list"), args)]}),
+            None,
+        )
+    };
+    for body in [
+        said.clone(),
+        format!("{said}data: {{\"choices\":[{{\"del"),
+        DONE.to_owned(),
+        format!("data: {{\"choices\":[],\"usage\":{{\"total_tokens\":3}}}}\n\n{DONE}"),
+        format!("{}{DONE}", event(json!({}), None)),
+        format!("{}{DONE}", call(half)),
+        // 인자가 오기 전에 끝난 것일 수 있다.
+        format!("{}{DONE}", call("")),
+    ] {
+        let (r, seen, _) = direct(vec![stream(body.clone()), says("끝")]);
+        assert_eq!(format!("{:?}", r.unwrap_err()), "Api(Cut)", "{body}");
+        assert_eq!(seen.len(), 1);
+    }
+    // OpenMake 는 늘 까닭을 적으므로, 없으면 다 온 것이 아니다.
+    let unfinished = sse(&[delta(json!({"content": "반"}), None)], true, 4096);
+    let (r, _, _) = go(vec![unfinished], 5, true);
+    assert_eq!(format!("{:?}", r.unwrap_err()), "Api(Cut)");
+    // 온전한 부르기면 돈다.
+    let (r, seen, _) = direct(vec![stream(format!("{}{DONE}", call("{}"))), says("끝")]);
+    assert_eq!((r.unwrap().answer.as_str(), seen.len()), ("끝", 2));
+}
+
+/// 빈 답이면 까닭을 안다.
+#[test]
+fn an_empty_answer_says_why() {
+    for (d, finish, why) in [
+        (json!({"reasoning_content": "생각"}), "stop", Some("생각만")),
+        (json!({"reasoning": "생각"}), "length", Some("생각만")),
+        (json!({}), "content_filter", Some("걸러")),
+        (json!({}), "function_call", Some("function_call")),
+        (json!({"content": " \n"}), "stop", None),
+        (json!({"content": "답", "reasoning": "생각"}), "stop", None),
+    ] {
+        let (r, _, _) = direct(vec![stream(event(d.clone(), Some(finish)))]);
+        let r = r.unwrap();
+        assert_eq!(r.why_empty.is_some(), why.is_some(), "{d}");
+        assert!(r.why_empty.unwrap_or("").contains(why.unwrap_or("")), "{d}");
+        assert_eq!(r.cut_off, finish == "length");
+    }
+}
+
+/// 오류의 까닭을 어디에 적었든 사용자가 본다.
+#[test]
+fn the_reason_of_an_error_is_kept() {
+    let why = "model is loading";
+    for body in [
+        json!({"error": {"message": why, "code": 503}}),
+        json!({"error": why}),
+        json!({"object": "error", "message": why, "code": 40303}),
+        json!({"detail": why}),
+    ] {
+        let half = event(json!({"content": "반"}), None);
+        for (status, reply) in [
+            (400, plain("400 Bad Request", &body)),
+            (503, plain("503 Service Unavailable", &body)),
+            (200, plain("200 OK", &body)),
+            (200, stream(format!("{half}event: error\ndata: {body}\n\n"))),
+        ] {
+            let (r, _, _) = direct(vec![reply]);
+            let Err(AgentError::Api(e)) = r else {
+                panic!("{body}")
+            };
+            let said = e.server().and_then(|s| s.server_message());
+            assert_eq!((e.status(), said), (Some(status), Some(why)), "{body}");
+        }
+    }
+}

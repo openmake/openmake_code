@@ -169,6 +169,8 @@ pub enum ApiError {
     ApiFailure(ServerError),
     /// 접속·TLS·전송 실패(결과 불명일 수 있다)
     Network,
+    /// 답을 받기 시작한 뒤 끝나기 전에 끊겼다
+    Cut,
     /// 요청 전체 시간 초과(결과 불명일 수 있다)
     Timeout,
     /// 연결을 맺다가 시간 초과 — 요청은 보내지 않았다. 직접 연결에서만 난다.
@@ -234,6 +236,7 @@ impl ApiError {
             ApiError::Server(_) => "Server",
             ApiError::ApiFailure(_) => "ApiFailure",
             ApiError::Network => "Network",
+            ApiError::Cut => "Cut",
             ApiError::Timeout => "Timeout",
             ApiError::ConnectTimeout => "ConnectTimeout",
             ApiError::Decode => "Decode",
@@ -252,6 +255,7 @@ impl ApiError {
             ApiError::Server(_) => "서버 오류입니다",
             ApiError::ApiFailure(_) => "서버가 실패를 응답했습니다",
             ApiError::Network => "서버에 연결하지 못했습니다",
+            ApiError::Cut => "답이 다 오기 전에 끊겼습니다",
             ApiError::Timeout => "응답 시간이 초과되었습니다",
             ApiError::ConnectTimeout => "서버에 연결하는 시간이 초과되었습니다",
             ApiError::Decode => "응답 형식이 올바르지 않습니다",

@@ -96,7 +96,7 @@ pub(crate) fn todo(items: &[TodoItem]) -> String {
     json!({"type": "todo", "items": items}).to_string()
 }
 
-/// `without` 은 이 요약을 만들 때 빼 둔 기록이다. 없으면 적지 않는다.
+/// `without` 은 이 요약을 만들 때 빼 두었거나 잃은 기록이다. 없으면 적지 않는다.
 pub(crate) fn summary(before: usize, text: &str, without: &BTreeSet<usize>) -> String {
     let mut v = json!({"type": "summary", "before": before, "text": text});
     if !without.is_empty() {
@@ -138,6 +138,7 @@ struct Notes {
     fields: BTreeSet<String>,
     kinds: BTreeSet<String>,
     lost: usize,
+    strays: usize,
 }
 
 impl Notes {
@@ -167,6 +168,12 @@ impl Notes {
         }
         if self.lost > 0 {
             out.push(format!("대화 기록 {}개가 빠져 있습니다", self.lost));
+        }
+        if self.strays > 0 {
+            out.push(format!(
+                "부른 기록이 없는 도구 결과 {}개는 모델에 보내지 않습니다",
+                self.strays
+            ));
         }
         let list = |s: BTreeSet<String>| s.into_iter().collect::<Vec<_>>().join(", ");
         if !self.kinds.is_empty() {
@@ -330,6 +337,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, String> {
             }
         }
     }
+    notes.strays = conversation.strays();
     Ok(Loaded {
         header,
         conversation,

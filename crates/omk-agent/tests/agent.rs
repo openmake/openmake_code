@@ -31,7 +31,8 @@ fn one_round_of_tool_calls() {
         Outcome {
             answer: "1.2.3 입니다".into(),
             turns: 2,
-            cut_off: false
+            cut_off: false,
+            why_empty: None,
         }
     );
     let (head, first) = &seen[0];
@@ -145,7 +146,7 @@ fn a_cut_stream_is_an_error() {
     let half = [delta(json!({"content": "반쪽"}), None)];
     for done in [false, true] {
         let (r, _, _) = go(vec![sse(&half, done, 4096)], 5, true);
-        assert_eq!(format!("{:?}", r.unwrap_err()), "Api(Network)");
+        assert_eq!(format!("{:?}", r.unwrap_err()), "Api(Cut)");
     }
 }
 

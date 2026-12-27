@@ -119,6 +119,12 @@ pub(crate) fn reason(e: &ApiError) -> String {
     }
 }
 
+/// 이 PC 의 주소인데 포트가 없는가 — 모델 서버는 거의 80 이 아닌 포트를 쓴다.
+fn without_port(url: &str) -> bool {
+    let host = url.split("://").nth(1).and_then(|r| r.split('/').next());
+    host.is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]")
+}
+
 /// 모델 서버의 오류를 연결에 맞는 글로 — 로그인·스코프 안내는 OpenMake 연결에서만 한다. 직접 연결은 서버마다 `code` 가 달라 상태 코드로만
 /// 가른다.
 fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
@@ -136,8 +142,12 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
         );
     }
     if matches!(e, ApiError::Network) {
+        let port = match without_port(&p.base_url) {
+            true => " (포트가 없습니다. 예: http://127.0.0.1:11434/v1)",
+            false => "",
+        };
         return format!(
-            "{e} — 모델 서버가 켜져 있는지 확인하세요: {}",
+            "{e} — 모델 서버가 켜져 있는지 확인하세요: {}{port}",
             visible::line(&p.base_url)
         );
     }
@@ -148,8 +158,12 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
         ),
         Some(404) => {
             let model = model.map_or(String::new(), |m| format!(", 모델 {}", visible::line(m)));
+            let v1 = match p.base_url.contains("/v1") {
+                true => "",
+                false => ". 주소는 보통 /v1 로 끝납니다",
+            };
             format!(
-                "주소나 모델 이름이 맞지 않습니다 — {}{model}",
+                "주소나 모델 이름이 맞지 않습니다 — {}{model}{v1}",
                 visible::line(&p.base_url)
             )
         }
@@ -1097,7 +1111,8 @@ impl<'a> Desk<'a> {
             out::err("모델의 길이 상한에 걸려 답이 잘렸습니다.");
         }
         if done.answer.trim().is_empty() {
-            return Err("모델이 빈 답을 돌려주었습니다".to_owned().into());
+            let why = done.why_empty.unwrap_or("모델이 빈 답을 돌려주었습니다");
+            return Err(why.to_owned().into());
         }
         Ok(())
     }
@@ -1364,18 +1379,22 @@ async fn stoppable<T>(work: impl Future<Output = Result<T, Stop>>) -> Result<T, 
 
 /// 이어 연 대화에서 받은 글을 뺐다고 알릴 글.
 fn withdrawn(gone: &Withdrawn) -> Vec<String> {
-    if gone.count == 0 {
-        return Vec::new();
+    let mut out = Vec::new();
+    if gone.count > 0 {
+        out.push(format!(
+            "지금 쓰지 않는 폴더나 꾸러미에서 받은 글 {}개를 빼고 이어 갑니다. 모델이 그 글을 보고 쓴 답은 남아 있습니다.",
+            gone.count
+        ));
     }
-    let mut out = vec![format!(
-        "지금 쓰지 않는 폴더나 꾸러미에서 받은 글 {}개를 빼고 이어 갑니다. 모델이 그 글을 보고 쓴 답은 남아 있습니다.",
-        gone.count
-    )];
     if gone.summary {
-        out.push(
-            "앞의 요약에도 그 글이 섞였을 수 있어 요약 대신 원래 기록을 보냅니다. 길면 다시 요약하며, 아주 긴 대화는 가운데가 빠질 수 있습니다."
-                .to_owned(),
-        );
+        let what = if gone.count > 0 {
+            "앞의 요약에도 그 글이"
+        } else {
+            "잃은 기록이 받은 글이었을 수 있고 앞의 요약에 그 글이"
+        };
+        out.push(format!(
+            "{what} 섞였을 수 있어 요약 대신 원래 기록을 보냅니다. 길면 다시 요약하며, 아주 긴 대화는 가운데가 빠질 수 있습니다."
+        ));
     }
     out
 }
@@ -1441,8 +1460,16 @@ fn extra_tools(s: crate::agent_config::ToolSwitches, direct: bool) -> omk_agent:
 
 #[cfg(test)]
 mod extra_tools_tests {
-    use super::extra_tools;
+    use super::{Withdrawn, extra_tools, withdrawn};
     use crate::agent_config::ToolSwitches;
+
+    #[test]
+    fn a_dropped_summary_is_told_even_when_no_text_was_taken_out() {
+        let told = |count, summary| withdrawn(&Withdrawn { count, summary }).join("\n");
+        assert_eq!(told(0, false), "");
+        assert!(told(0, true).contains("잃은 기록") && told(0, true).contains("요약 대신"));
+        assert!(told(2, true).contains("2개") && told(2, true).contains("요약 대신"));
+    }
 
     #[test]
     fn extra_tools_table() {
@@ -1459,5 +1486,30 @@ mod extra_tools_tests {
             ..ToolSwitches::default()
         };
         assert!(extra_tools(on, false).todo);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_port;
+
+    #[test]
+    fn a_local_address_without_a_port_is_noticed() {
+        for url in [
+            "http://localhost",
+            "http://LOCALHOST/v1",
+            "http://127.0.0.1/v1",
+            "http://[::1]/",
+        ] {
+            assert!(without_port(url), "{url}");
+        }
+        for url in [
+            "http://localhost:1/v1",
+            "http://[::1]:1",
+            "https://a.example/v1",
+            "http://localhost.example",
+        ] {
+            assert!(!without_port(url), "{url}");
+        }
     }
 }

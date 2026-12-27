@@ -6,6 +6,7 @@ pub(crate) struct Events {
     line: Vec<u8>,
     data: Vec<u8>,
     has_data: bool,
+    started: bool,
 }
 
 impl Events {
@@ -22,7 +23,15 @@ impl Events {
         out
     }
 
+    /// 스트림이 끝났다 — 마지막 이벤트 뒤의 빈 줄을 빼먹는 서버가 있어 남은 것을 준다. 도중에 끊긴 것일 수 있다.
+    pub(crate) fn rest(&mut self) -> Option<Vec<u8>> {
+        self.push(b"\n\n").pop()
+    }
+
     fn end_line(&mut self, line: &[u8], out: &mut Vec<Vec<u8>>) {
+        let first = !std::mem::replace(&mut self.started, true);
+        let bom = line.strip_prefix(b"\xef\xbb\xbf").filter(|_| first);
+        let line = bom.unwrap_or(line);
         if line.is_empty() {
             if std::mem::take(&mut self.has_data) {
                 out.push(std::mem::take(&mut self.data));
@@ -40,6 +49,7 @@ impl Events {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::Events;
 
     #[test]
@@ -60,5 +70,16 @@ mod tests {
     fn an_unfinished_event_is_not_reported() {
         let mut e = Events::default();
         assert!(e.push(b"data: {\"a\":1}\n").is_empty());
+        assert_eq!(e.rest().unwrap(), b"{\"a\":1}");
+        assert_eq!(e.rest(), None);
+        assert!(e.push(b"data: [DONE]").is_empty());
+        assert_eq!(e.rest().unwrap(), b"[DONE]");
+    }
+
+    #[test]
+    fn a_mark_before_the_first_line_is_skipped() {
+        let mut e = Events::default();
+        assert_eq!(e.push("\u{feff}data: 1\n\n".as_bytes()), [b"1"]);
+        assert!(e.push("\u{feff}data: 1\n\n".as_bytes()).is_empty());
     }
 }

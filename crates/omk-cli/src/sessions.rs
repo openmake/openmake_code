@@ -180,7 +180,12 @@ impl Store {
             folder: self.folder.clone(),
             created: now(),
         };
-        append(&mut f, &format!("{}\n", head.line()))?;
+        // 머리가 없는 파일은 열리지 않아, 남기면 `--continue` 가 그 앞의 세션까지 가지 못한다.
+        if let Err(e) = append(&mut f, &format!("{}\n", head.line())) {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
         Ok(f)
     }
 
@@ -274,7 +279,9 @@ impl Store {
 
     /// 마지막으로 쓴 세션의 id.
     pub(crate) fn last(&self) -> Result<Option<String>, String> {
-        Ok(self.ids()?.into_iter().next())
+        // 만들자마자 죽어 빈 파일은 세션이 아니다.
+        let empty = |id: &String| fs::metadata(self.file(id)).is_ok_and(|m| m.len() == 0);
+        Ok(self.ids()?.into_iter().find(|id| !empty(id)))
     }
 
     pub(crate) fn list(&self) -> Result<Vec<Row>, String> {
@@ -461,6 +468,27 @@ mod tests {
             (loaded.conversation.questions(), loaded.notices.len()),
             (3, 1)
         );
+    }
+
+    #[test]
+    fn an_empty_file_does_not_hide_the_last_session() {
+        let t = tmp("empty");
+        let s = store(&t, "a");
+        let id = written(&s);
+        let empty = "00000000-0000-4000-8000-000000000000";
+        fs::write(s.file(empty), "").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(9);
+        // 연 것을 쥐고 있으면 Windows 는 아래의 지우기를 막는다.
+        fs::File::options()
+            .append(true)
+            .open(s.file(empty))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(s.last().unwrap(), Some(id));
+        // 목록에는 보여 지울 수 있다.
+        assert_eq!(s.list().unwrap().len(), 2);
+        s.delete(empty).unwrap();
     }
 
     #[test]

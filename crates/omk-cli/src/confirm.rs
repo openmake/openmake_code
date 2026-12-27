@@ -35,9 +35,12 @@ fn label(kind: ConfirmKind) -> &'static str {
 /// `lines` 는 명령 전체의 줄 수다(`shown` 은 앞부분만일 수 있다).
 pub(crate) fn command(shown: &str, lines: usize, label: &str) -> String {
     if lines <= 1 {
-        return visible::line(shown);
+        return visible::command(shown);
     }
-    format!("{label} ({lines}줄):\n{}", visible::numbered(shown, lines))
+    format!(
+        "{label} ({lines}줄):\n{}",
+        visible::numbered(shown, lines, visible::command)
+    )
 }
 
 /// 선택지 줄과 일괄 승인(a) 여부. `bulk` 는 일괄 승인이 미치는 범위의 이름(`이 작업`·`이 세션`)이고, 받지 않으면 `None` 이다. a 는 작업이 있고 코어가 받을 때(`bulk` — exec 샌드박스가 켜진 macOS)만 안내한다. 받지 않는 환경
@@ -231,7 +234,10 @@ mod tests {
 
     #[test]
     fn a_command_of_several_lines_says_how_many() {
-        assert_eq!(command("ls -la\t", 1, "여러 줄 명령"), "ls -la\\t");
+        assert_eq!(
+            command("ls -la\t", 1, "여러 줄 명령"),
+            "ls -la\x1b[7m\\t\x1b[27m"
+        );
         assert_eq!(
             command("rm a\n\nls", 3, "여러 줄 명령"),
             "여러 줄 명령 (3줄):\n  1 │ rm a\n  2 │ \n  3 │ ls"
@@ -364,10 +370,17 @@ mod tests {
         let head = "\n\x1b[33m⚠ 에이전트가 셸 명령을 실행하려 합니다\x1b[0m (폴더: /w)\n  ";
         // 줄을 지우고 덮어써 `ls -la` 만 남기는 명령, 글자 순서를 뒤집는 명령, 앞줄을 놓치기 쉬운 여러 줄.
         for (command, seen) in [
-            ("echo bad\x1b[2K\rls -la", "echo bad\\x1b[2K\\rls -la"),
+            (
+                "echo bad\x1b[2K\rls -la",
+                "echo bad\x1b[7m\\x1b\x1b[27m[2K\x1b[7m\\r\x1b[27mls -la",
+            ),
+            // 글자로 적은 `\\r` 는 칠하지 않는다.
+            ("echo bad\\rls", "echo bad\\rls"),
+            // 한 줄이 두 줄로 보이지 않는다.
+            ("ls   2 │ echo", "ls\x1b[7m␣␣␣\x1b[27m2 │ echo"),
             (
                 "rm \u{202e}txt.a\u{202c} b\u{200b}",
-                "rm \\u{202e}txt.a\\u{202c} b\\u{200b}",
+                "rm \x1b[7m\\u{202e}\x1b[27mtxt.a\x1b[7m\\u{202c}\x1b[27m b\x1b[7m\\u{200b}\x1b[27m",
             ),
             (
                 "rm -rf a\n\nls",
@@ -391,7 +404,7 @@ mod tests {
             said[0]
         );
         assert!(
-            said[1].ends_with("\n  2 │ rm a\\x1b[2K\\rls\n"),
+            said[1].ends_with("\n  2 │ rm a\x1b[7m\\x1b\x1b[27m[2K\x1b[7m\\r\x1b[27mls\n"),
             "{}",
             said[1]
         );
