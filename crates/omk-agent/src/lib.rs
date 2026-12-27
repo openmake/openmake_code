@@ -30,6 +30,8 @@ mod probe;
 mod read;
 mod received;
 mod record;
+#[cfg(test)]
+mod record_tests;
 mod redact;
 mod run;
 mod server;

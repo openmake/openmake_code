@@ -19,6 +19,8 @@ pub(crate) const OMITTED: &str = "(결과 생략 — 필요하면 다시 읽을 
 const SHORT_RESULT: usize = 200;
 const UNANSWERED: &str =
     "(중단되어 결과가 없음 — 실행됐는지 알 수 없으니 필요하면 상태를 확인할 것)";
+/// 세션 파일에서 잃은 질문의 자리 — `assistant` 가 잇달거나 맨 앞에 오면 받지 않는 모델이 있다.
+const LOST_QUESTION: &str = "(세션 파일이 깨져 이 자리의 질문을 잃었음)";
 /// 메시지 하나의 껍데기(역할·구분자) 어림.
 const MESSAGE_TOKENS: usize = 4;
 /// 어림을 이보다 낮추지 않는다 — openmake_llm 은 모델이 사용량을 주지 않으면 낱말 수로 세어 코드·한글을 크게 낮춰 잡는다.
@@ -32,7 +34,7 @@ pub(crate) struct Summary {
     /// 이 자리 앞의 기록을 요약이 대신한다.
     pub(crate) before: usize,
     pub(crate) text: String,
-    /// 요약을 만들 때 이미 빼 둔 받은 글의 기록 번호.
+    /// 요약을 만들 때 이미 없던 기록의 번호 — 빼 둔 받은 글과 잃은 기록.
     pub(crate) without: BTreeSet<usize>,
 }
 
@@ -328,6 +330,32 @@ impl Conversation {
         self.received.insert(n, from);
     }
 
+    /// `before` 앞에서 지금 모델에 보내지 않는 자리 — 뺀 받은 글과, 받은 글이었는지 알 수 없는 잃은 기록.
+    fn unseen(&self, before: usize) -> BTreeSet<usize> {
+        let lost = self.log.iter().take(before).enumerate();
+        let lost = lost.filter_map(|(n, m)| m.is_none().then_some(n));
+        lost.chain(self.withdrawn.range(..before).copied())
+            .collect()
+    }
+
+    /// 부른 턴이 없어 모델에 보내지 않는 도구 결과의 수.
+    pub(crate) fn strays(&self) -> usize {
+        let (mut open, mut strays) = (Vec::new(), 0);
+        for m in self.history() {
+            match m {
+                Message::Tool { call_id, .. } => match open.iter().position(|id| *id == call_id) {
+                    Some(at) => drop(open.remove(at)),
+                    None => strays += 1,
+                },
+                Message::Assistant { tool_calls, .. } => {
+                    open = tool_calls.iter().map(|c| &c.id).collect();
+                }
+                _ => open.clear(),
+            }
+        }
+        strays
+    }
+
     /// 이어 연 대화에서, 지금 쓰지 않는(`uses` 가 거짓인) 곳의 받은 글을 뺀다. 세션 파일은 그대로다.
     /// 기록의 수와 차례, 호출과 결과의 짝은 바뀌지 않는다.
     /// 그 글이 섞였을 수 있는 요약은 버린다 — 앞의 기록이 남아 있어 그것으로 되돌아간다.
@@ -343,10 +371,7 @@ impl Conversation {
             self.withdrawn.insert(n);
             out.count += 1;
         }
-        let mixed = |s: &Summary| {
-            let mut before = self.withdrawn.range(..s.before);
-            before.any(|n| !s.without.contains(n))
-        };
+        let mixed = |s: &Summary| !self.unseen(s.before).is_subset(&s.without);
         out.summary = self.summary.as_ref().is_some_and(mixed);
         if out.summary {
             self.summary = None;
@@ -441,6 +466,10 @@ impl Conversation {
                     last.push_str("\n\n");
                     last.push_str(t);
                 }
+                (Message::Assistant { .. }, None | Some(Message::Assistant { .. })) => {
+                    out.push(Message::User(LOST_QUESTION.to_owned()));
+                    out.push(m.clone());
+                }
                 _ => out.push(m.clone()),
             }
             if let Message::Assistant { tool_calls, .. } = m {
@@ -533,7 +562,7 @@ impl Conversation {
     }
 
     pub(crate) fn summarize(&mut self, before: usize, text: String) {
-        let without: BTreeSet<usize> = self.withdrawn.range(..before).copied().collect();
+        let without = self.unseen(before);
         self.save(&record::summary(before, &text, &without));
         self.summary = Some(Summary {
             before,

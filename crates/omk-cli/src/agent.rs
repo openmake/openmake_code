@@ -1379,18 +1379,22 @@ async fn stoppable<T>(work: impl Future<Output = Result<T, Stop>>) -> Result<T, 
 
 /// 이어 연 대화에서 받은 글을 뺐다고 알릴 글.
 fn withdrawn(gone: &Withdrawn) -> Vec<String> {
-    if gone.count == 0 {
-        return Vec::new();
+    let mut out = Vec::new();
+    if gone.count > 0 {
+        out.push(format!(
+            "지금 쓰지 않는 폴더나 꾸러미에서 받은 글 {}개를 빼고 이어 갑니다. 모델이 그 글을 보고 쓴 답은 남아 있습니다.",
+            gone.count
+        ));
     }
-    let mut out = vec![format!(
-        "지금 쓰지 않는 폴더나 꾸러미에서 받은 글 {}개를 빼고 이어 갑니다. 모델이 그 글을 보고 쓴 답은 남아 있습니다.",
-        gone.count
-    )];
     if gone.summary {
-        out.push(
-            "앞의 요약에도 그 글이 섞였을 수 있어 요약 대신 원래 기록을 보냅니다. 길면 다시 요약하며, 아주 긴 대화는 가운데가 빠질 수 있습니다."
-                .to_owned(),
-        );
+        let what = if gone.count > 0 {
+            "앞의 요약에도 그 글이"
+        } else {
+            "잃은 기록이 받은 글이었을 수 있고 앞의 요약에 그 글이"
+        };
+        out.push(format!(
+            "{what} 섞였을 수 있어 요약 대신 원래 기록을 보냅니다. 길면 다시 요약하며, 아주 긴 대화는 가운데가 빠질 수 있습니다."
+        ));
     }
     out
 }
@@ -1456,8 +1460,16 @@ fn extra_tools(s: crate::agent_config::ToolSwitches, direct: bool) -> omk_agent:
 
 #[cfg(test)]
 mod extra_tools_tests {
-    use super::extra_tools;
+    use super::{Withdrawn, extra_tools, withdrawn};
     use crate::agent_config::ToolSwitches;
+
+    #[test]
+    fn a_dropped_summary_is_told_even_when_no_text_was_taken_out() {
+        let told = |count, summary| withdrawn(&Withdrawn { count, summary }).join("\n");
+        assert_eq!(told(0, false), "");
+        assert!(told(0, true).contains("잃은 기록") && told(0, true).contains("요약 대신"));
+        assert!(told(2, true).contains("2개") && told(2, true).contains("요약 대신"));
+    }
 
     #[test]
     fn extra_tools_table() {

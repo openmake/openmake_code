@@ -1,0 +1,279 @@
+//! 망가진 세션 파일을 읽어도 지켜야 하는 것 — 씨앗을 정한 임의의 대화와 임의의 망가뜨림으로.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::{Arc, Mutex};
+
+use crate::chat::{Message, ToolCall};
+use crate::conversation::Conversation;
+use crate::received::{Place, Received, Withdrawn};
+use crate::record::{Loaded, load};
+
+const HEAD: &str = r#"{"type":"session","version":1,"id":"i","folder":"/w","created":"t"}"#;
+/// 받은 글에만 있는 말.
+const MARK: &str = "받은표식";
+
+struct Pick(u64);
+
+impl Pick {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % n.max(1) as u64).unwrap()
+    }
+}
+
+fn received(typed: bool) -> Option<Received> {
+    Some(Received {
+        place: Place::Folder("/gone".into()),
+        typed: typed.then(|| "/x".into()),
+    })
+}
+
+/// 지금 코드가 쓰는 그대로의 세션 파일(머리 다음 줄부터).
+fn written(p: &mut Pick) -> Vec<Vec<u8>> {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let to = Arc::clone(&lines);
+    let mut c = Conversation::default();
+    c.save_to(Box::new(move |l| {
+        to.lock().unwrap().push(l.as_bytes().to_vec());
+        Ok(())
+    }));
+    c.set_link("l", "http://127.0.0.1/v1");
+    let mut mixed = false;
+    for q in 0..1 + p.below(4) {
+        let command = p.below(3) == 0;
+        mixed |= command;
+        c.set_received(if command { received(true) } else { None });
+        let text = if command {
+            MARK
+        } else {
+            "질문 \",\\\"origin\\\":"
+        };
+        c.push_question(&format!("{text} {q}"), str::to_owned);
+        for turn in 0..p.below(3) {
+            // 같은 id 를 다시 쓰는 서버도 있다.
+            let ids: Vec<String> = (0..1 + p.below(3)).map(|i| format!("c{i}")).collect();
+            c.push(Message::Assistant {
+                text: String::new(),
+                tool_calls: ids
+                    .iter()
+                    .map(|id| ToolCall {
+                        id: id.clone(),
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    })
+                    .collect(),
+            });
+            for id in ids {
+                let skill = p.below(4) == 0;
+                mixed |= skill;
+                let content = format!("{} {turn}", if skill { MARK } else { "결과" }.repeat(40));
+                let from = if skill { received(false) } else { None };
+                c.push_from(
+                    Message::Tool {
+                        call_id: id,
+                        content,
+                    },
+                    from,
+                );
+            }
+        }
+        c.push(Message::Assistant {
+            text: format!("답 {q}"),
+            tool_calls: Vec::new(),
+        });
+        match p.below(4) {
+            0 => drop(c.trim(c.len())),
+            // 앞의 받은 글을 모두 본 요약.
+            1 => c.summarize(c.len(), format!("요약 {}", if mixed { MARK } else { "" })),
+            _ => {}
+        }
+    }
+    drop(c);
+    Arc::into_inner(lines).unwrap().into_inner().unwrap()
+}
+
+/// 줄 하나를 망가뜨린다.
+fn damage(p: &mut Pick, lines: &mut Vec<Vec<u8>>) {
+    let at = p.below(lines.len());
+    match p.below(6) {
+        0 => {
+            let mid = p.below(lines[at].len());
+            lines[at].insert(mid, 0xff);
+        }
+        1 => {
+            let last = lines.last_mut().unwrap();
+            let cut = p.below(last.len());
+            last.truncate(cut);
+        }
+        2 if lines.len() > 1 => drop(lines.remove(at)),
+        3 => {
+            let twice = lines[at].clone();
+            lines.insert(at, twice);
+        }
+        4 if at + 1 < lines.len() => {
+            let next = lines.remove(at + 1);
+            lines[at].extend(next);
+        }
+        _ => lines.insert(at, vec![0; 64]),
+    }
+}
+
+fn file(lines: &[Vec<u8>]) -> Vec<u8> {
+    let mut all = HEAD.as_bytes().to_vec();
+    for l in lines {
+        all.push(b'\n');
+        all.extend(l);
+    }
+    all.push(b'\n');
+    all
+}
+
+fn shown(lines: &[Vec<u8>]) -> String {
+    String::from_utf8_lossy(&file(lines)).into_owned()
+}
+
+/// 역할의 차례와 부르기·결과의 짝을 엄하게 보는 서버라면 거절할 까닭.
+fn refused(messages: &[Message]) -> Option<String> {
+    let mut open: Vec<&str> = Vec::new();
+    let mut before = "system";
+    for (i, m) in messages.iter().enumerate().skip(1) {
+        let role = match m {
+            Message::System(_) => "system",
+            Message::User(_) => "user",
+            Message::Assistant { .. } => "assistant",
+            Message::Tool { .. } => "tool",
+        };
+        if let Message::Tool { call_id, .. } = m {
+            let Some(at) = open.iter().position(|id| id == call_id) else {
+                return Some(format!("{i}: 짝 없는 결과"));
+            };
+            open.remove(at);
+        } else if !open.is_empty() {
+            return Some(format!("{i}: 답 없는 부르기"));
+        } else if role == before || (role == "assistant" && before == "system") {
+            return Some(format!("{i}: {before} 다음에 {role}"));
+        }
+        if let Message::Assistant { tool_calls, .. } = m {
+            open = tool_calls.iter().map(|c| c.id.as_str()).collect();
+        }
+        before = role;
+    }
+    (!open.is_empty()).then(|| "끝: 답 없는 부르기".to_owned())
+}
+
+fn has_mark(c: &Conversation) -> bool {
+    format!("{:?}", c.messages()).contains(MARK)
+}
+
+#[test]
+fn a_damaged_file_never_breaks_the_request_or_brings_back_withdrawn_text() {
+    let mut p = Pick(0x5eed_0b5e_55ed_1227);
+    let (mut told, mut dropped) = (0, 0);
+    for round in 0..4000 {
+        let mut lines = written(&mut p);
+        let whole = load(&file(&lines)).unwrap();
+        assert_eq!(whole.notices, [""; 0], "{round}");
+        assert_eq!(refused(&whole.conversation.messages()), None, "{round}");
+        let kept = whole.conversation.history().count();
+
+        for _ in 0..1 + p.below(2) {
+            damage(&mut p, &mut lines);
+        }
+        let Loaded {
+            conversation: mut c,
+            notices,
+            ..
+        } = load(&file(&lines)).unwrap();
+        // 말없이 사라지지 않는다.
+        if c.history().count() < kept {
+            // 맨 끝의 줄이 통째로 없어진 것은 알 길이 없다.
+            let full = lines.last().is_some_and(|l| l.is_empty());
+            let tail = c.history().count() == c.len();
+            assert!(
+                !notices.is_empty() || full || tail,
+                "{round}\n{}",
+                shown(&lines)
+            );
+            told += 1;
+        }
+        assert_eq!(refused(&c.messages()), None, "{round}\n{}", shown(&lines));
+        dropped += usize::from(c.withdraw(|_| false).summary);
+        assert!(!has_mark(&c), "{round}\n{}", shown(&lines));
+        assert_eq!(refused(&c.messages()), None, "{round}\n{}", shown(&lines));
+
+        // 이어 쓴 것도 다시 열면 같다.
+        let more = Arc::new(Mutex::new(Vec::new()));
+        let to = Arc::clone(&more);
+        c.save_to(Box::new(move |l| {
+            to.lock().unwrap().push(l.as_bytes().to_vec());
+            Ok(())
+        }));
+        c.push_question("이어서", str::to_owned);
+        let summed = p.below(2) == 0;
+        if summed {
+            c.summarize(c.len() - 1, "새 요약".into());
+        }
+        lines.extend(more.lock().unwrap().iter().cloned());
+        let mut again = load(&file(&lines)).unwrap().conversation;
+        // 잃은 것을 모른 채 만든 새 요약은 다시 버리지 않는다.
+        let gone = again.withdraw(|_| false);
+        assert!(!(summed && gone.summary), "{round}\n{}", shown(&lines));
+        assert_eq!(again.messages(), c.messages(), "{round}\n{}", shown(&lines));
+    }
+    assert!(told > 500 && dropped > 500, "{told} {dropped}");
+}
+
+fn opened(lines: &[&str]) -> Loaded {
+    let lines: Vec<Vec<u8>> = lines.iter().map(|l| l.as_bytes().to_vec()).collect();
+    load(&file(&lines)).unwrap()
+}
+
+const Q0: &str = r#"{"type":"user","n":0,"text":"하나"}"#;
+const A1: &str = r#"{"type":"assistant","n":1,"text":"답","tool_calls":[]}"#;
+
+/// 잃은 줄이 받은 글이었는지는 알 수 없다 — 지금 모두 허락했어도 그것까지 본 요약은 쓰지 않는다.
+#[test]
+fn a_summary_that_saw_a_lost_line_is_dropped() {
+    let last = r#"{"type":"assistant","n":2,"text":"답2","tool_calls":[]}"#;
+    let gone = |broken: &str, summary: &str| {
+        let mut c = opened(&[Q0, broken, last, summary]).conversation;
+        c.withdraw(|_| true)
+    };
+    let dropped = Withdrawn {
+        count: 0,
+        summary: true,
+    };
+    let kept = Withdrawn::default();
+    let half = r#"{"n":1,"origin":{"kind":"folder","path":"/w"},"te"#;
+    let saw = r#"{"type":"summary","before":3,"text":"요약"}"#;
+    let knew = r#"{"type":"summary","before":3,"text":"요약","without":[1]}"#;
+    let front = r#"{"type":"summary","before":1,"text":"요약"}"#;
+    assert_eq!(gone(half, saw), dropped);
+    assert_eq!(gone(half, knew), kept);
+    assert_eq!(gone(half, front), kept);
+    assert_eq!(gone(A1, saw), kept);
+    // 쓰다 끊긴 줄의 자리를 다음 기록이 다시 썼으면 잃은 것이 아니다.
+    let mut c = opened(&[Q0, half, A1, last, saw]).conversation;
+    assert_eq!(c.withdraw(|_| true), kept);
+}
+
+#[test]
+fn a_result_nobody_asked_for_is_told() {
+    let stray = r#"{"type":"tool","n":2,"call_id":"z","content":"결과"}"#;
+    let got = opened(&[Q0, A1, stray]);
+    assert_eq!(got.notices.len(), 1);
+    assert!(
+        got.notices[0].contains("도구 결과 1개"),
+        "{:?}",
+        got.notices
+    );
+    assert_eq!(got.conversation.messages().len(), 3);
+    // 다음 질문 뒤에 온 결과도 짝이 없다.
+    let asked = r#"{"type":"assistant","n":1,"text":"","tool_calls":[{"id":"z","name":"read","arguments":"{}"}]}"#;
+    let next = r#"{"type":"user","n":2,"text":"둘"}"#;
+    assert!(opened(&[Q0, asked, stray]).notices.is_empty());
+    let late = stray.replace(":2,", ":3,");
+    assert_eq!(opened(&[Q0, asked, next, &late]).notices, got.notices);
+}
