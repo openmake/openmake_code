@@ -324,6 +324,150 @@ fn a_secret_folder_reached_another_way_is_closed_too() {
     }
 }
 
+/// `~/.openmake` 나 비밀이 링크여도, 비밀 안에 git 폴더가 있어도 닫는다 — 연결한 설치본은 열린다. `within` 으로 이름만 견주면 놓친다.
+#[test]
+fn links_do_not_open_the_secrets() {
+    // `reach` 는 연결한 폴더에서 비밀로 가는 길 — 이름으로 거절하는 목록에 걸리지 않게 가리키는 곳의 이름으로 간다.
+    for (what, link, to, folder, opened, reach) in [
+        (
+            "own",
+            ".openmake",
+            "moved",
+            "moved/sessions/a",
+            false,
+            "../s.jsonl",
+        ),
+        (
+            "own, 링크로",
+            ".openmake",
+            "moved",
+            ".openmake/sessions/a",
+            false,
+            "../s.jsonl",
+        ),
+        (
+            "own, 자신",
+            ".openmake",
+            "moved",
+            "moved",
+            true,
+            "sessions/s.jsonl",
+        ),
+        (
+            "own, 설치본",
+            ".openmake",
+            "moved",
+            "moved/online/llm",
+            true,
+            "../../sessions/s.jsonl",
+        ),
+        (
+            "own, 다른 폴더",
+            ".openmake",
+            "moved",
+            "code/a",
+            true,
+            "../../moved/sessions/s.jsonl",
+        ),
+        (
+            "비밀",
+            ".openmake/sessions",
+            "logs",
+            "code/a",
+            true,
+            "../../logs/s.jsonl",
+        ),
+        (
+            "비밀, 홈",
+            ".openmake/sessions",
+            "logs",
+            "",
+            true,
+            "logs/s.jsonl",
+        ),
+        (
+            "비밀, 설치본",
+            ".openmake/sessions",
+            "logs",
+            ".openmake/online/llm",
+            true,
+            "../../../logs/s.jsonl",
+        ),
+        (
+            "비밀, 자신",
+            ".openmake/sessions",
+            "logs",
+            "logs",
+            false,
+            "s.jsonl",
+        ),
+        (
+            "비밀, 안쪽",
+            ".openmake/sessions",
+            "logs",
+            "logs/a",
+            false,
+            "../s.jsonl",
+        ),
+        (
+            "비밀이 도구 자리로",
+            ".openmake/sessions",
+            ".openmake/bin/logs",
+            "code/a",
+            true,
+            "../../.openmake/bin/logs/s.jsonl",
+        ),
+        ("ssh, 안쪽", ".ssh", "keys", "keys/a", false, "../id_*"),
+    ] {
+        let home = Home::new();
+        std::fs::rename(home.at(link), home.at(to)).unwrap();
+        std::os::unix::fs::symlink(home.at(to), home.at(link)).unwrap();
+        let folder = home.at(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(format!("{folder}/x"), "open").unwrap();
+        let Some((confined, free)) = pair(&home, &folder) else {
+            return;
+        };
+        let command = format!("cat x; cat {reach}; echo; echo ran");
+        assert_eq!(free.exec(&command)["stdout"], "openbody\nran\n", "{what}");
+        let r = confined.exec(&command);
+        let expected = if opened { "open\nran\n" } else { "\nran\n" };
+        assert_eq!(r["stdout"], expected, "{what} {r}");
+    }
+}
+
+/// 비밀 폴더가 git 저장소다 — 안쪽을 연결하면 그 `.git` 을 쓰기로 붙이는데, 그것도 닫는다.
+#[test]
+fn a_git_folder_inside_a_secret_is_closed_too() {
+    for (repo, folder) in [
+        (".openmake/sessions", ".openmake/sessions/a"),
+        (".openmake/sessions", ".openmake/sessions"),
+        (".openmake/evidence", ".openmake/evidence/a/b"),
+        (".ssh", ".ssh/a"),
+    ] {
+        let home = Home::new();
+        std::fs::create_dir_all(home.at(folder)).unwrap();
+        let made = Command::new("git")
+            .args(["init", "-q", &home.at(repo)])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status();
+        assert!(made.unwrap().success());
+        let Some((confined, free)) = pair(&home, &home.at(folder)) else {
+            return;
+        };
+        let up = "../".repeat(folder[repo.len()..].matches('/').count());
+        let command = format!("cat {up}.git/HEAD; echo x > {up}.git/new; echo ran");
+        let r = confined.exec(&command);
+        assert_eq!(r["stdout"], "ran\n", "{folder} {r}");
+        assert!(!std::path::Path::new(&home.at(&format!("{repo}/.git/new"))).exists());
+        let r = free.exec(&command);
+        assert!(
+            r["stdout"].as_str().unwrap().starts_with("ref: "),
+            "{folder} {r}"
+        );
+    }
+}
+
 #[test]
 fn writes_stay_in_the_folder_and_its_cache() {
     let home = Home::new();

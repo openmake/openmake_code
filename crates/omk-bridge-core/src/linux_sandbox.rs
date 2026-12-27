@@ -107,14 +107,13 @@ fn run_dirs() -> Vec<String> {
 }
 
 /// `~/.openmake` 는 비우고 도구 자리만 읽기로, worktree 는 홈을 연결했을 때만 쓰기로 되돌린다(프로파일의 `own_read_lines` 와 같은 정책).
-fn own_dir(home: &str, root: &str) -> Vec<String> {
-    let own = join(&[home, OWN_DIR]);
-    if !exists(&own) {
-        return Vec::new();
+fn own_dir(own: &str, root: &str) -> Vec<String> {
+    let mut out = hide(own);
+    if out.is_empty() {
+        return out;
     }
-    let mut out = hide(&own);
     for d in OWN_READ_SUBPATHS {
-        let p = join(&[&own, d]);
+        let p = join(&[own, d]);
         if exists(&p) {
             let how = if within(&p, root) {
                 "--bind"
@@ -169,6 +168,18 @@ fn mounted(args: &[String]) -> Vec<(&String, bool)> {
         }
     }
     mounts
+}
+
+/// `p`(푼 경로)가 이미 빈 것 아래에 있고, 그 뒤로 `p` 안에 다시 연 것(연결 폴더·git 디렉터리)도 없는가.
+fn is_shut(args: &[String], p: &str) -> bool {
+    let mounts = mounted(args);
+    let over = mounts.iter().rposition(|(q, _)| within(p, q));
+    over.is_some_and(|i| {
+        mounts[i].1
+            && !mounts[i + 1..]
+                .iter()
+                .any(|(q, hidden)| !hidden && within(q, p))
+    })
 }
 
 /// `table`([`SOCKETS`])에 적힌 소켓 파일 가운데 `args` 로 가둔 안에서 보이는 것을 덮는다. 붙으면 `Connection refused` 다.
@@ -276,10 +287,12 @@ fn all_args(
     sockets: &str,
 ) -> Vec<String> {
     let (root, home) = (spec.root.as_str(), spec.home.as_str());
+    // `root` 와 캐시는 푼 경로라 이것도 푼다. 링크인 채 그 안의 자리를 붙이면 bwrap 이 뜨지 못한다.
     let own = join(&[home, OWN_DIR]);
+    let own = real(&own).unwrap_or(own);
     // 설치본을 연결했다 — 그 폴더는 열려야 하니 `.openmake` 를 먼저 덮는다.
     let in_own = within(root, &own);
-    let closed = own_dir(home, root);
+    let closed = own_dir(&own, root);
     let mut out = owned(&FIXED);
     out.extend_from_slice(more);
     out.extend(run_dirs());
@@ -298,15 +311,13 @@ fn all_args(
     }
     out.extend(bind(&spec.cache));
     out.extend(git_protect(&spec.protect));
-    // `.openmake` 안의 비밀은 위에서 함께 덮인다 — 그 안을 연결했을 때만 다시 덮는다.
-    for s in secrets {
-        let s = join(&[home, s]);
-        if !within(&s, &own) || (in_own && within(&s, root)) {
+    for s in secrets.iter().filter_map(|s| real(&join(&[home, s]))) {
+        if !is_shut(&out, &s) {
             out.extend(hide(&s));
         }
         // 비밀의 안쪽을 연결했다 — 연결한 자리를 빈 폴더로 둔다. 비밀을 덮기만 하면 작업 폴더가 사라져 bwrap 이 뜨지 못하고, 가두지 못하는
         // PC 로 보아 명령이 갇히지 않은 채 돈다.
-        if real(&s).is_some_and(|s| s != root && within(root, &s)) {
+        if s != root && within(root, &s) {
             out.extend(hide(root));
         }
     }
