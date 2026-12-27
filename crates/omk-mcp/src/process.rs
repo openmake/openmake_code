@@ -111,7 +111,7 @@ impl LaunchContext {
     pub fn new_data_dir(&self, server: &ServerConfig) -> Option<String> {
         match (&self.isolation, server.kind()) {
             (Isolation::On(s), ServerKind::Local(l)) if l.sandbox => {
-                Some(s.data_dir(server.name())).filter(|d| !Path::new(d).exists())
+                Some(s.data_dir(server.data_name())).filter(|d| !Path::new(d).exists())
             }
             _ => None,
         }
@@ -227,7 +227,7 @@ pub(crate) fn spawn(
                 .to_str()
                 .ok_or(McpError::Spawn(io::ErrorKind::InvalidInput))?;
             let confined = sandbox
-                .confine(name, &server.allow_paths, cwd)
+                .confine(name, &server.allow_paths, cwd, server.only_confined)
                 .map_err(McpError::Sandbox)?;
             env.extend(confined.env);
             env.extend(server.environment.clone());
@@ -238,6 +238,11 @@ pub(crate) fn spawn(
             cmd
         }
         Isolation::Broken(why) if server.sandbox => return Err(McpError::Sandbox(why.clone())),
+        _ if server.only_confined => {
+            return Err(McpError::Sandbox(
+                "가두지 못하는 곳에서는 띄우지 않습니다".to_owned(),
+            ));
+        }
         _ => {
             env.extend(server.environment.clone());
             Command::new(program)

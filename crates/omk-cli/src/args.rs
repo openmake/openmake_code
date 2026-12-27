@@ -37,10 +37,16 @@ pub(crate) const HELP: &str = "OpenMake Code — 로컬 코딩 에이전트 CLI
 /// 실험 명령이라 도움말(`HELP`)에는 한 줄만 싣는다.
 pub(crate) const AGENT_USAGE: &str = "사용법: openmake-code agent [\"질문\"] [--continue | --resume <세션 id>] [--dir .] [--model <id>] [--provider <이름>] [--plan] [--auto-edit | --ask-edit] [--max-steps <n>] [--context-tokens <n>] [--no-tui]
         openmake-code agent setup
+        openmake-code agent bundle add <폴더> | bundle remove <이름>
+        openmake-code agent trust [forget <폴더>]
         openmake-code agent sessions [--delete <세션 id> | --delete-all] [--dir .]
         openmake-code agent rsi [--dir .]
         (질문이 없으면 대화형 — 표준 입력이 터미널일 때만)
   --provider <이름>   providers.json 의 제공자로 붙는다(openmake = 로그인한 서버)";
+/// 거두려던 것이 모델에 보내는 질문이 되지 않게, 모르는 꼴은 모두 이것을 보인다.
+const TRUST_USAGE: &str = "사용법: openmake-code agent trust [forget <폴더>]
+  빈칸이 든 폴더는 따옴표로 묶으세요: openmake-code agent trust forget \"./내 프로젝트\"
+  trust 로 시작하는 질문은 통째로 묶으세요: openmake-code agent \"trust 가 무엇인지 알려 줘\"";
 const SHOW_USAGE: &str = "사용법: openmake-code show <taskId> [--steps] [--diff]";
 const SHARE_USAGE: &str = "사용법: openmake-code share <taskId> [--link] [--no-steps] [--no-diff] [--no-artifacts] [--preview] [--republish] [--open] [--off] [--yes]";
 const RESUME_USAGE: &str = "사용법: openmake-code resume <taskId> [--dir .] [--yes]";
@@ -95,6 +101,18 @@ pub(crate) enum Command {
     },
     /// 모델 서버 설정 마법사.
     AgentSetup,
+    /// 확장 꾸러미를 더한다.
+    BundleAdd {
+        from: String,
+    },
+    BundleRemove {
+        name: String,
+    },
+    /// 받은 것에 준 허락을 보인다.
+    Trust,
+    TrustForget {
+        folder: String,
+    },
     /// 자기개선(RSI)의 상태.
     AgentRsi {
         dir: String,
@@ -376,6 +394,31 @@ fn parse_sessions(argv: &[String]) -> Command {
     Command::AgentSessions { dir, what }
 }
 
+fn bundle(what: &str, value: String) -> Command {
+    match what {
+        "add" => Command::BundleAdd { from: value },
+        "remove" => Command::BundleRemove { name: value },
+        _ => Command::Usage(AGENT_USAGE),
+    }
+}
+
+/// `agent trust` 뒤의 인자 — 모르는 낱말은 질문으로 보지 않고 사용법을 낸다.
+fn parse_trust(argv: &[String], literal: &[String]) -> Command {
+    let option = |a: &String| match a {
+        a if asks_help(a) => Command::Help(AGENT_USAGE),
+        a => unknown(a, "agent --help", &[], false),
+    };
+    match (argv, literal) {
+        ([], []) => Command::Trust,
+        ([a, ..], _) if like_option(a) => option(a),
+        ([forget, a, ..], _) if forget == "forget" && like_option(a) => option(a),
+        ([forget, v], []) | ([forget], [v]) if forget == "forget" => {
+            Command::TrustForget { folder: v.clone() }
+        }
+        _ => Command::Usage(TRUST_USAGE),
+    }
+}
+
 /// `agent` 뒤의 인자 — 아는 옵션과 그 값을 뺀 나머지가 질문이다.
 fn parse_agent(argv: &[String], literal: &[String]) -> Command {
     // `agent --dir w rsi` 도 `agent rsi --dir w` 다.
@@ -391,8 +434,17 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
             return Command::AgentSetup;
         }
         Some("setup") => return Command::Usage(AGENT_USAGE),
+        Some("bundle") => {
+            let value = |v: &String| v.clone();
+            return match (&argv[at + 1..], literal) {
+                ([what, v], []) if !like_option(v) => bundle(what, value(v)),
+                ([what], [v]) => bundle(what, value(v)),
+                _ => Command::Usage(AGENT_USAGE),
+            };
+        }
         Some("sessions") if literal.is_empty() => return parse_sessions(&without(at)),
         Some("sessions") => return Command::Usage(AGENT_USAGE),
+        Some("trust") => return parse_trust(&argv[at + 1..], literal),
         // 뒤에 다른 말이 붙으면 질문이다. 옵션이 붙으면 명령이다 — 잘못 친 옵션을 모델에 보내지 않는다.
         Some("rsi") if literal.is_empty() && argv.get(at + 1).is_none_or(|a| like_option(a)) => {
             return parse_rsi(&without(at));
@@ -440,6 +492,12 @@ fn parse_agent(argv: &[String], literal: &[String]) -> Command {
             }
             w => words.push(w),
         }
+    }
+    // `agent --plan trust forget w` — 옵션 뒤에 와도 명령의 이름이다.
+    match words.first() {
+        Some(&"trust") => return Command::Usage(TRUST_USAGE),
+        Some(&"bundle") => return Command::Usage(AGENT_USAGE),
+        _ => {}
     }
     words.extend(literal.iter().map(String::as_str));
     let question = js_string::trim(&words.join(" ")).to_owned();
@@ -505,7 +563,7 @@ pub(crate) fn parse(argv: &[String]) -> Command {
 mod tests {
     use super::{
         AGENT_USAGE, AgentArgs, Command, HELP, RESUME_USAGE, SHARE_USAGE, SHOW_USAGE,
-        SessionsCommand, Start, parse,
+        SessionsCommand, Start, TRUST_USAGE, parse,
     };
 
     fn p(a: &[&str]) -> Command {
@@ -1130,6 +1188,77 @@ mod tests {
     fn agent_setup_is_always_a_command() {
         assert_eq!(p(&["agent", "setup"]), Command::AgentSetup);
         assert_eq!(p(&["agent", "setup", "해줘"]), Command::Usage(AGENT_USAGE));
+        let add = |from: &str| Command::BundleAdd {
+            from: from.to_owned(),
+        };
+        assert_eq!(p(&["agent", "bundle", "add", "./b"]), add("./b"));
+        for bad in [
+            &["agent", "bundle"][..],
+            &["agent", "bundle", "add"],
+            &["agent", "bundle", "add", "a", "b"],
+            &["agent", "bundle", "add", "--dir"],
+            &["agent", "bundle", "remove"],
+            &["agent", "bundle", "drop", "a"],
+            &["agent", "bundle", "add", "a", "--", "b"],
+        ] {
+            assert_eq!(p(bad), Command::Usage(AGENT_USAGE), "{bad:?}");
+        }
+        let remove = |name: &str| Command::BundleRemove { name: name.into() };
+        assert_eq!(p(&["agent", "bundle", "remove", "a"]), remove("a"));
+        assert_eq!(p(&["agent", "bundle", "remove", "--", "-a"]), remove("-a"));
         assert!(HELP.contains("agent setup"));
+    }
+
+    /// 거두려던 말이 모델에 가지 않는다. 한 덩이로 묶은 말과 `--` 뒤의 말만 질문이다.
+    #[test]
+    fn trust_never_turns_into_a_question() {
+        let forget = |folder: &str| Command::TrustForget {
+            folder: folder.into(),
+        };
+        for a in [&["agent", "trust"][..], &["agent", "--dir", "w", "trust"]] {
+            assert_eq!(p(a), Command::Trust, "{a:?}");
+        }
+        assert_eq!(p(&["agent", "trust", "forget", "./b"]), forget("./b"));
+        assert_eq!(p(&["agent", "trust", "forget", "--", "-b"]), forget("-b"));
+        for a in [
+            &["agent", "trust", "forget"][..],
+            &["agent", "trust", "forget", "a", "b"],
+            &["agent", "trust", "forget", "a", "--dir", "w"],
+            &["agent", "trust", "forget", "a", "--", "b"],
+            &["agent", "trust", "list"],
+            &["agent", "trust", "this", "code"],
+            &["agent", "trust", "--", "me"],
+            &["agent", "--dir", "w", "trust", "forget", "a", "b"],
+            &["agent", "--plan", "trust", "forget", "a"],
+            &["agent", "--no-tui", "trust"],
+        ] {
+            assert_eq!(p(a), Command::Usage(TRUST_USAGE), "{a:?}");
+        }
+        let late = p(&["agent", "--no-tui", "bundle", "remove", "a"]);
+        assert_eq!(late, Command::Usage(AGENT_USAGE));
+        for a in [
+            &["agent", "trust", "--help"][..],
+            &["agent", "trust", "forget", "--help"],
+        ] {
+            assert_eq!(p(a), Command::Help(AGENT_USAGE), "{a:?}");
+        }
+        for a in [
+            &["agent", "trust", "--al"][..],
+            &["agent", "trust", "forget", "--al"],
+            &["agent", "trust", "forget", "--al", "b"],
+        ] {
+            assert!(matches!(p(a), Command::Unknown { .. }), "{a:?}");
+        }
+        for (a, want) in [
+            (&["agent", "trust forget a b"][..], "trust forget a b"),
+            (&["agent", "--plan", "bundle 이 뭐야"], "bundle 이 뭐야"),
+            (&["agent", "--", "trust", "me"], "trust me"),
+        ] {
+            let got = p(a);
+            assert!(
+                matches!(&got, Command::Agent { question: Some(q), .. } if q == want),
+                "{got:?}"
+            );
+        }
     }
 }

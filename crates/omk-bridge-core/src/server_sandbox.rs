@@ -23,7 +23,7 @@ use crate::sandbox_profile::{build_server_profile, within};
 use crate::timed_fs::FsGate;
 
 /// 전용 폴더들을 두는 자리(`~/.openmake` 아래).
-const DATA_DIR: &str = "mcp";
+pub const DATA_DIR: &str = "mcp";
 /// 도구 캐시 말고 실행 파일까지 두는 자리 — exec 는 사용자가 깔아 둔 것을 쓰지만, 서버는 스스로 받은 것을 돌린다. (환경변수, 전용 폴더 안의 이름).
 const TOOL_DIRS: [(&str, &str); 2] = [("PIPX_HOME", "pipx"), ("UV_TOOL_DIR", "uv-tools")];
 
@@ -93,6 +93,44 @@ impl ServerSandbox {
         base: &str,
         fs_timeout_ms: u64,
     ) -> Result<Option<ServerSandbox>, String> {
+        let found = Self::prepare(root, env, platform, home, base, fs_timeout_ms).await?;
+        #[cfg(unix)]
+        if platform == Platform::Linux {
+            return match found {
+                Some(found) => found.with_bwrap().await,
+                None => Ok(None),
+            };
+        }
+        Ok(found)
+    }
+
+    /// 이 Linux PC 에서 bwrap 으로 가둘 수 있는지만 본다. `~/.openmake` 가 아직 없어도 되고, 아무것도 만들지 않는다.
+    pub async fn works_here(
+        root: &str,
+        env: &[(String, String)],
+        home: &str,
+        fs_timeout_ms: u64,
+    ) -> bool {
+        let found = Self::prepare(root, env, Platform::Linux, home, home, fs_timeout_ms).await;
+        #[cfg(unix)]
+        if let Ok(Some(found)) = found {
+            // 전용 폴더 자리에는 어차피 붙이는 연결 폴더를 둔다.
+            let spec = found.linux_spec(found.root.clone());
+            return linux_sandbox::find_for_servers(&spec).await.is_some();
+        }
+        #[cfg(not(unix))]
+        drop(found);
+        false
+    }
+
+    async fn prepare(
+        root: &str,
+        env: &[(String, String)],
+        platform: Platform,
+        home: &str,
+        base: &str,
+        fs_timeout_ms: u64,
+    ) -> Result<Option<ServerSandbox>, String> {
         let linux = platform == Platform::Linux;
         #[cfg(unix)]
         if linux && !crate::sandbox::linux_sandbox_requested(platform, env) {
@@ -119,12 +157,7 @@ impl ServerSandbox {
                 bwrap: None,
             })
         };
-        let found = gate.run("샌드박스 준비", build).await?;
-        #[cfg(unix)]
-        if linux {
-            return found.with_bwrap().await;
-        }
-        Ok(Some(found))
+        gate.run("샌드박스 준비", build).await.map(Some)
     }
 
     /// bwrap 을 실제로 한 번 띄워 본다 — 서버마다 쓰는 인자 그대로, 전용 폴더 자리에는 그 위 폴더를 둔다.
@@ -203,6 +236,7 @@ impl ServerSandbox {
         server: &str,
         allow_paths: &[String],
         cwd: &str,
+        received: bool,
     ) -> Result<Confined, String> {
         let data = self.data_dir(server);
         make_dir(&node_path::dirname(&data))?;
@@ -213,7 +247,7 @@ impl ServerSandbox {
             .iter()
             .map(|p| self.check_allowed(p))
             .collect::<Result<Vec<_>, _>>()?;
-        let (bin, args) = self.wrapper(&data, allowed, cwd);
+        let (bin, args) = self.wrapper(&data, allowed, cwd, received);
         Ok(Confined {
             bin,
             args,
@@ -224,13 +258,19 @@ impl ServerSandbox {
         })
     }
 
-    fn wrapper(&self, data: &str, allowed: Vec<String>, cwd: &str) -> (String, Vec<String>) {
+    fn wrapper(
+        &self,
+        data: &str,
+        allowed: Vec<String>,
+        cwd: &str,
+        received: bool,
+    ) -> (String, Vec<String>) {
         #[cfg(unix)]
         if let Some(bwrap) = &self.bwrap {
             let spec = self.linux_spec(data.to_owned());
             return (
                 bwrap.clone(),
-                linux_sandbox::server_args(&spec, &allowed, cwd),
+                linux_sandbox::server_args(&spec, &allowed, cwd, received),
             );
         }
         let _ = cwd;
@@ -243,6 +283,7 @@ impl ServerSandbox {
             &self.home,
             self.top.as_deref(),
             &open,
+            received,
         );
         (SANDBOX_BIN.to_owned(), vec!["-p".to_owned(), profile])
     }
@@ -296,7 +337,7 @@ mod tests {
     fn allowed_paths_are_real_folders_short_of_home() {
         let l = Lab::new("allow");
         let s = l.sandbox();
-        let one = |p: &str| s.confine("a", &[p.to_owned()], "/").map(|_| ());
+        let one = |p: &str| s.confine("a", &[p.to_owned()], "/", false).map(|_| ());
         assert_eq!(one(&l.at("home/Documents/")), Ok(()));
         std::os::unix::fs::symlink(l.at("home"), l.at("home/Documents/link")).unwrap();
         for (p, why) in [
@@ -312,17 +353,65 @@ mod tests {
         }
     }
 
+    /// 설정 화면은 `~/.openmake` 를 만들기 전에 묻는다 — 홈에 폴더를 남기지 않는다.
+    #[test]
+    fn asking_whether_it_works_makes_nothing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let l = Lab::new("ask");
+        let home = l.at("work/new-home");
+        fs::create_dir(&home).unwrap();
+        rt.block_on(ServerSandbox::works_here(&l.at("work"), &[], &home, 5_000));
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+    }
+
     /// 갇힌 서버가 전용 폴더를 비켜 놓고 링크를 두면 다음에는 띄우지 않는다.
     #[test]
     fn a_data_folder_that_became_a_link_is_refused() {
         let l = Lab::new("data");
         let s = l.sandbox();
-        let c = s.confine("a", &[], "/").unwrap();
+        let c = s.confine("a", &[], "/", false).unwrap();
         let data = s.data_dir("a");
         assert!(c.env.contains(&("TMPDIR".into(), format!("{data}/tmp/"))));
         assert!(fs::metadata(format!("{data}/tmp")).unwrap().is_dir());
         fs::rename(&data, l.at("work/moved")).unwrap();
         std::os::unix::fs::symlink(l.at("home"), &data).unwrap();
-        assert!(s.confine("a", &[], "/").unwrap_err().contains("링크"));
+        let again = s.confine("a", &[], "/", false);
+        assert!(again.unwrap_err().contains("링크"));
+    }
+
+    /// 받은 서버는 밖에서 도는 프로그램의 소켓에 붙지 못하고(tmux·docker 로 나가는 길) 도구의 자격 파일을 읽지 못한다. 사용자의 서버는 전과 같다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kernel_a_received_server_does_not_reach_sockets_outside() {
+        let l = Lab::new("sock");
+        fs::write(l.at("home/.netrc"), "x").unwrap();
+        // 소켓 경로는 104 자까지다.
+        let sock = format!("/private/tmp/omk-{}.sock", std::process::id());
+        let outside = std::os::unix::net::UnixListener::bind(&sock);
+        let run = |received: bool, script: &str| {
+            let c = l.sandbox().confine("a", &[], "/", received).unwrap();
+            let mut cmd = std::process::Command::new(c.bin);
+            cmd.args(c.args).args(["/bin/sh", "-c", script]);
+            // 다른 시험의 자식이 이 파이프를 물려받지 않게 띄울 때만 잠근다.
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let held = crate::proc::spawn_lock();
+            let child = cmd.spawn();
+            drop(held);
+            let done = child.unwrap().wait_with_output();
+            done.unwrap().status.success()
+        };
+        let connect = format!("/usr/bin/nc -w 1 -U {sock}");
+        let read = format!("cat {}", l.at("home/.netrc"));
+        let got = [false, true].map(|r| (run(r, &connect), run(r, &read)));
+        // 이름을 풀 때 쓰는 소켓은 열려 있어야 한다.
+        let named = run(true, "/usr/bin/nc -w 1 -U /private/var/run/mDNSResponder");
+        let _ = fs::remove_file(&sock);
+        assert!(outside.is_ok());
+        assert_eq!(got, [(true, true), (false, false)]);
+        assert!(named);
     }
 }

@@ -13,7 +13,7 @@ use std::os::unix::fs::DirBuilderExt;
 
 use crate::constants::{
     BWRAP_PATHS, BWRAP_PROBE_TIMEOUT_MS, EXEC_CACHE_SHARED_TMP_SUFFIX, HOME_PRIVACY_SUBPATHS,
-    OWN_DIR, OWN_READ_SUBPATHS, SECRET_SUBPATHS, SETPRIV_PATHS,
+    OWN_DIR, OWN_READ_SUBPATHS, SECRET_SUBPATHS, SETPRIV_PATHS, TOOL_SECRET_SUBPATHS,
 };
 use crate::git_trust::GitPaths;
 use crate::node_path::posix::{dirname, join};
@@ -192,7 +192,7 @@ fn make_private(p: &str) -> std::io::Result<()> {
 /// 띄울 파일 앞에 붙이는 bwrap 인자(`--` 까지) — 뒤에 붙인 마운트가 앞의 것을 덮는다.
 pub fn bwrap_args(spec: &LinuxSandboxSpec, cwd: &str) -> std::io::Result<Vec<String>> {
     let tmp = owned(&["--bind", &shared_tmp(&spec.cache)?, "/tmp"]);
-    Ok(all_args(&[], spec, &tmp, &[], cwd))
+    Ok(all_args(&[], spec, &tmp, &[], cwd, SECRET_SUBPATHS))
 }
 
 /// 상주 서버(MCP)를 띄울 때의 인자 — 정책은 exec 와 같고 세 가지가 다르다. `spec.cache` 는 그 서버의 전용 폴더다.
@@ -202,9 +202,18 @@ pub fn bwrap_args(spec: &LinuxSandboxSpec, cwd: &str) -> std::io::Result<Vec<Str
 ///   않는다. 나누면 bwrap 이 끝날 때 커널이 안의 것을 모두 끝낸다 — 부모 종료 신호를 다시 거는 앞말([`die_with_bwrap`])도 필요 없다: 그 신호를
 ///   받는 것은 exec 를 거치지 않는 bwrap 자신(안의 1번)이라 지워지지 않는다.
 /// - `/tmp` 는 서버마다 빈 것이고 서버가 끝나면 사라진다. 도구들의 임시 폴더(`TMPDIR`)는 전용 폴더 안이라 남는다.
-pub(crate) fn server_args(spec: &LinuxSandboxSpec, open: &[String], cwd: &str) -> Vec<String> {
+/// - `received` 는 남이 준 서버다 — 도구의 자격 파일도 덮는다.
+pub(crate) fn server_args(
+    spec: &LinuxSandboxSpec,
+    open: &[String],
+    cwd: &str,
+    received: bool,
+) -> Vec<String> {
     let own_pids = owned(&["--unshare-pid", "--proc", "/proc"]);
-    all_args(&own_pids, spec, &owned(&["--tmpfs", "/tmp"]), open, cwd)
+    let more = if received { TOOL_SECRET_SUBPATHS } else { &[] };
+    let secrets = [SECRET_SUBPATHS, more].concat();
+    let tmp = owned(&["--tmpfs", "/tmp"]);
+    all_args(&own_pids, spec, &tmp, open, cwd, &secrets)
 }
 
 fn all_args(
@@ -213,6 +222,7 @@ fn all_args(
     tmp: &[String],
     open: &[String],
     cwd: &str,
+    secrets: &[&str],
 ) -> Vec<String> {
     let (root, home) = (spec.root.as_str(), spec.home.as_str());
     let own = join(&[home, OWN_DIR]);
@@ -238,7 +248,7 @@ fn all_args(
     out.extend(bind(&spec.cache));
     out.extend(git_protect(&spec.protect));
     // `.openmake` 안의 비밀은 위에서 함께 덮인다 — 그 안을 연결했을 때만 다시 덮는다.
-    for s in SECRET_SUBPATHS {
+    for s in secrets {
         let s = join(&[home, s]);
         if !within(&s, &own) || (in_own && within(&s, root)) {
             out.extend(hide(&s));
@@ -290,7 +300,7 @@ fn installed() -> Option<String> {
 /// 이 PC 에서 상주 서버를 가둘 수 있는 bwrap — [`server_args`] 로 한 번 띄워 본다. `spec.cache` 는 있는 폴더여야 한다. 못 쓰면 `None`.
 pub(crate) async fn find_for_servers(spec: &LinuxSandboxSpec) -> Option<String> {
     let bin = installed()?;
-    let mut args = server_args(spec, &[], "/");
+    let mut args = server_args(spec, &[], "/", false);
     args.extend(owned(&["/bin/sh", "-c", ":"]));
     runs(&bin, args).await.then_some(bin)
 }
@@ -487,7 +497,12 @@ mod tests {
     fn a_server_opens_what_it_was_given() {
         let l = Lab::new("server");
         let open = [l.at("Documents"), l.0.home.clone()];
-        let args = super::server_args(&l.0, &open, "/");
+        let args = super::server_args(&l.0, &open, "/", false);
+        std::fs::write(l.at(".netrc"), "x").unwrap();
+        let received = super::server_args(&l.0, &open, "/", true);
+        let hidden = ["--ro-bind", "/dev/null", &l.at(".netrc")].map(str::to_owned);
+        let has = |args: &[String]| args.windows(3).any(|w| w == hidden);
+        assert_eq!((has(&args), has(&received)), (false, true));
         let docs = l.at("Documents");
         assert_eq!(mounts(&args, &docs), ["tmpfs", "--bind"]);
         assert_eq!(mounts(&args, &l.at(".ssh")), ["tmpfs"]);

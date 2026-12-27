@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omk_bridge_core::platform::Platform;
 use omk_bridge_core::proc::spawn_lock;
@@ -305,7 +305,28 @@ fn start(cmd: &mut Command) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
-/// 띄우고 기다리지 않는다. 표준 입출력은 닫는다.
+/// 화면이 없는 서버나 WSL 에는 `xdg-open` 이 없을 수 있다.
+fn not_started(e: &std::io::Error, platform: Platform) -> &'static str {
+    if platform == Platform::Linux && e.kind() == std::io::ErrorKind::NotFound {
+        "여는 프로그램(xdg-open)이 없습니다"
+    } else {
+        "여는 명령을 띄우지 못했습니다"
+    }
+}
+
+/// 곧바로 실패로 끝났는가. `xdg-open` 은 열 프로그램이 없으면 바로 0 이 아닌 값으로 끝난다. 계속 돌면 연 것으로 본다.
+fn failed_soon(child: &mut Child) -> bool {
+    let until = Instant::now() + Duration::from_millis(700);
+    loop {
+        match child.try_wait() {
+            Ok(Some(end)) => return !end.success(),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            _ => return false,
+        }
+    }
+}
+
+/// 띄우고 끝까지 기다리지 않는다. 표준 입출력은 닫는다.
 /// 좀비로 남지 않게, 기다리는 일은 따로 띄운 스레드가 맡는다.
 pub(crate) fn open(t: &Target) -> Result<(), String> {
     let (file, args) = command(t, here(), &browser);
@@ -315,7 +336,10 @@ pub(crate) fn open(t: &Target) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = start(&mut opening).map_err(|_| "여는 명령을 띄우지 못했습니다".to_owned())?;
+    let mut child = start(&mut opening).map_err(|e| not_started(&e, here()).to_owned())?;
+    if here() == Platform::Linux && failed_soon(&mut child) {
+        return Err("xdg-open 이 열지 못했습니다(여는 앱이 없을 수 있습니다)".to_owned());
+    }
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -414,6 +438,31 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_opener_that_fails_at_once_is_noticed() {
+        for (script, failed) in [("exit 3", true), ("exit 0", false), ("sleep 5", false)] {
+            let mut child = start(Command::new("/bin/sh").args(["-c", script])).unwrap();
+            assert_eq!(failed_soon(&mut child), failed, "{script}");
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_missing_opener_is_named_on_linux() {
+        use std::io::{Error, ErrorKind};
+        let why = |kind, platform| not_started(&Error::from(kind), platform);
+        assert!(why(ErrorKind::NotFound, Platform::Linux).contains("xdg-open"));
+        for (kind, platform) in [
+            (ErrorKind::PermissionDenied, Platform::Linux),
+            (ErrorKind::NotFound, Platform::Darwin),
+            (ErrorKind::NotFound, Platform::Win32),
+        ] {
+            assert!(!why(kind, platform).contains("xdg-open"));
+        }
+    }
+
     #[test]
     fn the_browser_is_read_and_must_look_like_one() {
         let of = |id: &str| {
@@ -502,36 +551,80 @@ mod tests {
     #[test]
     fn a_file_that_turns_into_a_script_never_picks_the_app() {
         use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        /// 파일이 생긴 뒤로 적어도 이만큼 해 본다.
+        const TRIES: u32 = 2000;
+        const LIMIT: Duration = Duration::from_secs(30);
+
+        /// 아래의 검사가 떨어져도 바꾸는 스레드를 멈춘다. 멈추지 않으면 시험이 끝나지 않는다.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
 
         let f = Folder::new("swap");
         let work = f.0.join("work");
         std::fs::write(work.join("x.command"), "SCRIPT").unwrap();
         let shelf = f.shelf();
+        let turn = |name: &str, script: bool| {
+            let new = work.join("new");
+            if script {
+                std::os::unix::fs::symlink("x.command", &new).unwrap();
+            } else {
+                std::fs::write(&new, "TEXT").unwrap();
+            }
+            std::fs::rename(&new, work.join(name)).unwrap();
+        };
+
+        // 확인한 뒤에 바뀌는 차례를 그대로 밟는다. 아래의 경합만으로는 이 순간이 드물게 맞아, 링크를 따라가도 대개 통과한다.
+        for name in ["ok.html", "ok.txt"] {
+            turn(name, false);
+            let real = work.join(name).canonicalize().unwrap();
+            turn(name, true);
+            match shelf.file(real.to_str().unwrap(), Platform::Darwin) {
+                Ok(t @ Target::Page(_)) => {
+                    let (_, args) = command(&t, Platform::Darwin, &|| SAFARI.to_owned());
+                    assert_eq!(args[..2], ["-b".to_owned(), SAFARI.to_owned()]);
+                }
+                got => assert!(name == "ok.txt" && got.is_err(), "{name}: {got:?}"),
+            }
+            std::fs::remove_file(&real).unwrap();
+        }
+
         let stop = AtomicBool::new(false);
-        let (mut pages, mut copies) = (0, 0);
         std::thread::scope(|s| {
+            let _stop = Stop(&stop);
             s.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     for name in ["ok.html", "ok.txt"] {
-                        let (at, new) = (work.join(name), work.join("new"));
-                        std::fs::write(&new, "TEXT").unwrap();
-                        std::fs::rename(&new, &at).unwrap();
-                        std::os::unix::fs::symlink("x.command", &new).unwrap();
-                        std::fs::rename(&new, &at).unwrap();
+                        turn(name, false);
+                        turn(name, true);
                     }
                 }
             });
-            for i in 0..2000 {
-                let at = work.join(if i % 2 == 0 { "ok.html" } else { "ok.txt" });
+            // 횟수만 세면 바꾸는 스레드가 늦게 뜰 때 아무것도 보지 못하고 끝난다. 둘 다 볼 때까지 한다.
+            let (mut tries, mut pages, mut copies) = (0, 0, 0);
+            let start = Instant::now();
+            while tries < TRIES || pages == 0 || copies == 0 {
+                assert!(
+                    start.elapsed() < LIMIT,
+                    "{LIMIT:?} 안에 보통 파일일 때를 만나지 못했다: 시도 {tries}, 웹 페이지 {pages}, 복사 {copies}"
+                );
+                let page = tries % 2 == 0;
+                let at = work.join(if page { "ok.html" } else { "ok.txt" });
                 // `Tools::real_file` 과 같은 일.
                 let Ok(real) = at.canonicalize() else {
                     continue;
                 };
+                tries += 1;
                 let Ok(t) = shelf.file(real.to_str().unwrap(), Platform::Darwin) else {
                     continue;
                 };
                 let (_, args) = command(&t, Platform::Darwin, &|| SAFARI.to_owned());
-                if i % 2 == 0 {
+                if page {
                     assert_eq!(args[..2], ["-b".to_owned(), SAFARI.to_owned()]);
                     pages += 1;
                 } else {
@@ -542,9 +635,7 @@ mod tests {
                     copies += 1;
                 }
             }
-            stop.store(true, Ordering::Relaxed);
         });
-        assert!(pages > 0 && copies > 0, "{pages} {copies}");
     }
 
     #[cfg(unix)]

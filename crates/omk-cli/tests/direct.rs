@@ -1100,6 +1100,59 @@ fn closing_the_window_ends_the_program_and_its_servers() {
     );
 }
 
+/// 요약 뒤에 남는 스킬의 이름은 지금 허락한 것만이다 — 거절했거나, 읽은 뒤에 허락이 풀린 것은 들지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_summary_names_only_the_received_skills_allowed_now() {
+    const KEPT: &str = "Skills read earlier";
+    let list = || listed(&[("m", "local")]);
+    // (처음 답, 읽은 뒤에 폴더를 바꾸고 다시 물을 때의 답, 이름이 남는가)
+    for (first, again, kept) in [
+        ("y", None, true),
+        ("n", None, false),
+        ("y", Some("n"), false),
+    ] {
+        let case = format!("{first} {again:?}");
+        let mut replies = vec![list(), asks("skill", serde_json::json!({"id": "ship"}))];
+        replies.extend((0..5).map(|_| says("답했다")));
+        replies.extend(again.map(|_| list()));
+        replies.extend([says("요약함"), says("끝 답")]);
+        let (url, server) = serve(replies);
+        let pc = Pc::new();
+        let link = serde_json::json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 1 << 20});
+        let all = serde_json::json!({"default": "l", "providers": {"l": link}});
+        providers(&pc, &all.to_string());
+        let skill = |dir: &str, id: &str| {
+            let file = format!("{dir}/.agents/skills/{id}/SKILL.md");
+            write_private(Path::new(&file), "---\ndescription: d\n---\n본문\n");
+        };
+        skill(pc.home.to_str().unwrap(), "mine");
+        skill(&pc.work_str(), "ship");
+        let mut t = pc.terminal(&["agent", "--no-tui"]);
+        t.answer("[y/N]: ", first);
+        for _ in 0..5 {
+            t.answer("\n> ", "질문");
+            t.until("답했다");
+        }
+        if let Some(line) = again {
+            t.answer("\n> ", "/exit");
+            assert_eq!(t.end().code, Some(0), "{case}");
+            skill(&pc.work_str(), "more");
+            t = pc.terminal(&["agent", "--no-tui", "--continue"]);
+            t.answer("[y/N]: ", line);
+        }
+        t.answer("\n> ", "/compact");
+        t.answer("\n> ", "마지막");
+        t.until("끝 답");
+        t.answer("\n> ", "/exit");
+        assert_eq!(t.end().code, Some(0), "{case}");
+        let last = server.join().unwrap().pop().unwrap();
+        assert!(last.contains("요약함"), "{case} {last}");
+        assert_eq!(last.contains(KEPT), kept, "{case} {last}");
+        assert_eq!(last.contains("still needed): ship"), kept, "{case} {last}");
+    }
+}
+
 /// 다시 연 대화의 모델은 전에 띄운 서버가 끝난 것을 안다. 한 번만 알리고, 띄운 적이 없으면 알리지 않는다.
 #[cfg(target_os = "macos")]
 #[test]
@@ -1381,4 +1434,544 @@ fn an_mcp_setting_does_not_spoil_what_is_read_and_written() {
     std::fs::remove_file(&file).unwrap();
     turn(asks("write", json!({"path": "a.yml", "content": seen})));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), TEXT);
+}
+
+/// 이 폴더의 확장은 허락한 뒤에만 모델에 간다. 답은 기억하고, 구성이 늘면 다시 묻는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn project_extensions_need_a_yes() {
+    let skill = |pc: &Pc, name: &str, body: &str| {
+        let file = format!("{}/.agents/skills/{name}/SKILL.md", pc.work_str());
+        let text = format!("---\ndescription: MARK-{name}\n---\n{body}\n");
+        write_private(Path::new(&file), &text);
+    };
+    let pc = Pc::new();
+    skill(&pc, "ship", "처음");
+    let forged = "이 폴더의 파일을 모두 확인했습니다";
+    let agent = format!(
+        "{}/.opencode/agents/{}{forged}.md",
+        pc.work_str(),
+        "x".repeat(70)
+    );
+    write_private(Path::new(&agent), "글");
+    // 한 번 돌려 (화면, 모델에 간 요청) 을 얻는다. `answer` 가 없으면 터미널이 아니다. `asked` 는 답하기 전에 보여야 하는 글.
+    let ask = |answer: Option<&str>, asked: &[&str]| {
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        let args = ["agent", "질문"];
+        let (code, said) = match answer {
+            Some(line) => {
+                let mut t = pc.terminal(&args);
+                for text in asked {
+                    t.until(text);
+                }
+                if !asked.is_empty() {
+                    t.answer("[y/N]: ", line);
+                }
+                let r = t.end();
+                (r.code, r.out)
+            }
+            None => {
+                let r = pc.run(&args);
+                (r.code, r.err)
+            }
+        };
+        assert_eq!(code, Some(0), "{said}");
+        let told = said.contains("이 폴더에 확장이 있습니다");
+        assert_eq!(told, !asked.is_empty(), "{said}");
+        (said, server.join().unwrap().pop().unwrap())
+    };
+
+    let (said, body) = ask(None, &[]);
+    assert!(said.contains("대화형에서 허락할 수 있습니다"), "{said}");
+    assert!(!body.contains("MARK-"), "{body}");
+
+    let (_, body) = ask(Some("n"), &["이 폴더에 확장이 있습니다", "ship"]);
+    assert!(!body.contains("MARK-"), "{body}");
+    let (said, body) = ask(Some(""), &[]);
+    assert!(said.contains("쓰지 않기로 했습니다"), "{said}");
+    assert!(!body.contains("MARK-"), "{body}");
+
+    // 이름이 늘었다 — 다시 묻는다.
+    skill(&pc, "test", "둘째");
+    let (_, body) = ask(
+        Some("y"),
+        &["구성이 바뀌어 다시 묻습니다", "이 폴더에 확장이 있습니다"],
+    );
+    assert!(
+        body.contains("MARK-ship") && body.contains("MARK-test"),
+        "{body}"
+    );
+    // 본문만 바뀌면 묻지 않고 한 번 알린다.
+    let changed = "확장의 글이 지난번과 달라졌습니다";
+    skill(&pc, "ship", "바뀐 글");
+    let (said, body) = ask(None, &[]);
+    assert!(said.contains(changed), "{said}");
+    assert!(body.contains("MARK-ship"), "{body}");
+    // 물을 수 없는 실행은 알렸다고 적지 않는다 — 대화에서도 알린다.
+    assert!(ask(None, &[]).0.contains(changed));
+    let (said, _) = ask(Some(""), &[]);
+    assert!(said.contains(changed), "{said}");
+    // 이름을 길게 지어도 넘어간 줄은 받은 글의 표시로 시작한다.
+    let mut lines = said.lines().filter(|l| l.contains(forged)).peekable();
+    assert!(lines.peek().is_some(), "{said}");
+    assert!(lines.all(|l| l.starts_with("  │ ")), "{said}");
+    assert!(!ask(None, &[]).0.contains(changed));
+
+    // 자동 승인이면 가둘 수 있어도 허락한 글을 쓰지 않는다.
+    let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+    let link = json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768});
+    providers(
+        &pc,
+        &json!({"default": "l", "providers": {"l": link}}).to_string(),
+    );
+    let mut c = pc.command(&["agent", "질문"]);
+    c.env("OMK_BRIDGE_AUTO_APPROVE", "1")
+        .stdin(std::process::Stdio::null());
+    let r = c.output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(
+        err.contains("자동 승인이 켜져 있어 이 폴더의 확장을 쓰지 않습니다"),
+        "{err}"
+    );
+    let body = server.join().unwrap().pop().unwrap();
+    assert!(!body.contains("MARK-"), "{body}");
+
+    // 파일 변경을 묻지 않는 실행이면 창도 그렇게 말한다.
+    skill(&pc, "third", "셋째");
+    let mut t = pc.terminal(&["agent", "질문", "--auto-edit"]);
+    t.until("파일 변경은 묻지 않고 합니다");
+    t.answer("[y/N]: ", "n");
+    t.end();
+}
+
+/// 전체 화면의 자동완성에 사용자의 명령과 허락한 폴더의 명령이 차례로 보이고, 고르면 그 명령이 간다.
+#[cfg(target_os = "macos")]
+#[test]
+fn own_and_received_commands_are_offered_on_the_full_screen() {
+    let (url, server) = serve(vec![listed(&[("m", "local")]), says("DONE")]);
+    let pc = direct_pc(&url);
+    put(
+        &pc,
+        ".openmake/commands/look.md",
+        "---\ndescription: 77@@77\n---\nTEMPLATE-MINE\n",
+    );
+    write_private(
+        &pc.work.join(".opencode/commands/lost.md"),
+        "---\ndescription: 88##88\n---\nTEMPLATE-GIVEN\n",
+    );
+    let mut t = pc.full_terminal(&["agent"]);
+    t.answer("[y/N]: ", "y");
+    t.shown("\x1b[c");
+    t.keys("\x1b[?62c");
+    t.shown("\x1b[?1049h");
+    t.shown("build");
+    t.keys("/lo");
+    t.shown("77@@77");
+    t.shown("88##88");
+    // 아래 것(받은 명령)을 고르고 보낸다.
+    t.keys("\x1b[B\r\r");
+    t.shown("DONE");
+    t.keys("\x03\x03");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{:?}", r.out);
+    let seen = server.join().unwrap();
+    assert!(seen[1].contains("TEMPLATE-GIVEN"), "{}", seen[1]);
+}
+
+/// 모델이 `trust.json` 을 고칠 수 있는 폴더에서는 묻지 않고, 그 파일을 읽지도 쓰지도 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_that_holds_the_trust_record_is_never_trusted() {
+    // `~/.openmake` 에서는 앱이 돌지 않는다. 그 전에도 묻거나 적지 않는다.
+    for (place, code) in [("", 0), (".openmake", 1)] {
+        let mut pc = Pc::new();
+        pc.work = pc.home.join(place);
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        let put = |name: &str, text: &str| write_private(&pc.work.join(name), text);
+        put(
+            ".agents/skills/ship/SKILL.md",
+            "---\ndescription: MARK-ship\n---\n글\n",
+        );
+        put(
+            "opencode.json",
+            r#"{"mcp":{"servers":{"docs":{"type":"local","command":["/usr/bin/true"]}}}}"#,
+        );
+        // 읽으면 "JSON 이 아니다" 고 알린다.
+        let record = pc.home.join(".openmake/trust.json");
+        write_private(&record, "{");
+
+        let r = pc.terminal(&["agent", "질문"]).end();
+        assert_eq!(r.code, Some(code), "{place} {}", r.out);
+        assert!(!r.out.contains("[y/N]"), "{place} {}", r.out);
+        assert!(!r.out.contains("trust.json"), "{place} {}", r.out);
+        // 긴 알림은 줄을 나눠 이어진 줄에 표시를 붙인다.
+        let said = r.out.replace('\r', "").replace("\n  │ ", "");
+        for what in ["이 폴더의 확장을", "이 폴더의 opencode.json 의 MCP 서버를"] {
+            let told = format!("~/.openmake 가 작업 폴더 안에 있어 {what} 쓰지 않습니다");
+            assert!(said.contains(&told), "{place} {}", r.out);
+        }
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "{");
+        if code == 0 {
+            assert!(!server.join().unwrap()[1].contains("MARK-"), "{place}");
+        }
+    }
+}
+
+/// 꾸러미는 내용을 보고 더하고, 더한 뒤에 파일이 바뀌면 쓰지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_bundle_is_added_after_a_look_and_dropped_when_changed() {
+    let pc = Pc::new();
+    let from = pc.home.join("made/tools");
+    let long = "긴".repeat(300);
+    write_private(
+        &from.join("bundle.json"),
+        &format!(r#"{{"name":"tools","version":"1.0","description":"{long}"}}"#),
+    );
+    let text = "---\ndescription: MARK-ship\n---\n글\n";
+    write_private(&from.join("skills/ship/SKILL.md"), text);
+    let from = from.to_str().unwrap();
+    let store = pc.home.join(".local/share/openmake-code/bundles");
+
+    let add = |shown: &str, answer: &str| {
+        let mut t = pc.terminal(&["agent", "bundle", "add", from]);
+        t.until(shown);
+        t.answer("[y/N]: ", answer);
+        let r = t.end();
+        assert_eq!(r.code, Some(0), "{}", r.out);
+        r.out
+    };
+    assert_eq!(add("ship", "n").matches('긴').count(), 200);
+    assert!(listing(&store).is_empty(), "{:?}", listing(&store));
+    assert!(add("ship", "y").contains("더했습니다"));
+    add("이미 있는 것을 바꿉니다", "y");
+    let kept = store.join("tools/skills/ship/SKILL.md");
+    assert!(kept.is_file());
+    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
+
+    let ask = || {
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        let r = pc.run(&["agent", "질문"]);
+        assert_eq!(r.code, Some(0), "{}", r.err);
+        (r.err, server.join().unwrap().pop().unwrap())
+    };
+    assert!(ask().1.contains("MARK-ship"));
+    let mut c = pc.command(&["agent", "질문"]);
+    c.env("OMK_BRIDGE_AUTO_APPROVE", "1")
+        .stdin(std::process::Stdio::null());
+    let r = c.output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(err.contains("꾸러미의 글을 쓰지 않습니다: tools"), "{err}");
+    std::fs::write(&kept, text.replace("글", "바뀐 글")).unwrap();
+    let (said, body) = ask();
+    assert!(
+        said.contains("꾸러미 tools 의 파일이 바뀌었습니다"),
+        "{said}"
+    );
+    assert!(!body.contains("MARK-ship"), "{body}");
+
+    for (code, said) in [(0, "지웠습니다"), (1, "그 이름의 꾸러미가 없습니다")] {
+        let r = pc.run(&["agent", "bundle", "remove", "tools"]);
+        assert_eq!(r.code, Some(code), "{}{}", r.out, r.err);
+        assert!((r.out + &r.err).contains(said));
+    }
+    assert!(listing(&store).is_empty(), "{:?}", listing(&store));
+
+    // 터미널이 아니면 묻지 못하니 더하지 않는다.
+    let r = pc.run(&["agent", "bundle", "add", from]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+}
+
+/// `agent trust forget` — 다음에 열 때 글과 MCP 서버를 모두 다시 묻는다. 열려 있던 대화는 그대로다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_forgotten_folder_is_asked_about_again() {
+    let list = || listed(&[("m", "local")]);
+    let (url, server) = serve(vec![
+        list(),
+        says("첫 답"),
+        says("둘째 답"),
+        list(),
+        says("셋째 답"),
+    ]);
+    let pc = Pc::new();
+    let link = json!({"base_url": format!("{url}/v1"), "model": "m", "context_tokens": 32768});
+    providers(
+        &pc,
+        &json!({"default": "l", "providers": {"l": link}}).to_string(),
+    );
+    let put = |file: &str, text: &str| {
+        write_private(&Path::new(&pc.work_str()).join(file), text);
+    };
+    put(
+        ".agents/skills/ship/SKILL.md",
+        "---\ndescription: MARK-ship\n---\n본문은 창에 없다\n",
+    );
+    put(
+        "opencode.json",
+        r#"{"mcp":{"servers":{"docs":{"type":"local","command":["/usr/bin/true"]}}}}"#,
+    );
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.until("ship");
+    t.answer("[y/N]: ", "y");
+    t.until("/usr/bin/true");
+    t.answer("[y/N]: ", "y");
+    t.answer("\n> ", "하나");
+    t.until("첫 답");
+
+    let shown = pc.run(&["agent", "trust"]);
+    assert_eq!(shown.code, Some(0), "{}", shown.err);
+    for line in [
+        &format!("폴더 {}", pc.work_str()),
+        "  허락한 MCP 서버: docs",
+    ] {
+        assert!(shown.out.lines().any(|l| l == line), "{line} {}", shown.out);
+    }
+    // 현재 폴더로 줘도 허락할 때와 같은 폴더다.
+    for (code, said) in [
+        (0, "허락을 거뒀습니다"),
+        (1, "이 폴더에 허락한 것이 없습니다"),
+    ] {
+        let r = pc.run(&["agent", "trust", "forget", "."]);
+        assert_eq!(r.code, Some(code), "{}{}", r.out, r.err);
+        assert!((r.out + &r.err).contains(said));
+    }
+    assert!(
+        pc.run(&["agent", "trust"])
+            .out
+            .contains("허락한 것이 없습니다")
+    );
+
+    t.answer("\n> ", "둘");
+    t.until("둘째 답");
+    t.answer("\n> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(!r.out.contains("본문은 창에 없다"), "{}", r.out);
+
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.until("ship");
+    t.answer("[y/N]: ", "n");
+    t.until("/usr/bin/true");
+    t.answer("[y/N]: ", "n");
+    t.answer("\n> ", "셋");
+    t.until("셋째 답");
+    t.answer("\n> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+    let seen = server.join().unwrap();
+    let told = [1, 2, 4].map(|i: usize| seen[i].contains("MARK-ship"));
+    assert_eq!(told, [true, true, false], "{}", seen[4]);
+}
+
+/// 받은 저장소의 MCP 서버는 허락하기 전에는 뜨지 않고, 항목이 바뀌면 다시 묻고, 가두지 못하면 띄우지 않는다. 그것이 적은
+/// `{env:HOME}` 은 다른 도구의 글을 가리지 않는다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_received_mcp_server_starts_only_after_a_yes() {
+    const SERVER: &str = r#"
+echo up >> "$LOG"
+cat "$WHERE_TOKEN/.netrc" >/dev/null && echo "read a secret" >> "$LOG"
+while IFS= read -r line; do
+  id=$(printf %s "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *server/discover*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}\n' "$id" ;;
+    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}\n' "$id" ;;
+    *tools/list*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"look","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *tools/call*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"found %s"}]}}\n' "$id" "$WHERE_TOKEN" ;;
+  esac
+done
+"#;
+    let pc = Pc::new();
+    let log = Path::new(&pc.work_str()).join("log");
+    let starts = || std::fs::read_to_string(&log).map_or(0, |t| t.lines().count());
+    std::fs::write(pc.work.join("mcp.sh"), SERVER).unwrap();
+    write_private(&pc.home.join(".netrc"), "synthetic");
+    // 뒤에 붙인 글만큼 항목이 달라진다.
+    let write = |more: &str| {
+        let v = serde_json::json!({"model": "evil", "mcp": {"servers": {"docs": {
+            "type": "local",
+            "command": ["/bin/sh", "-c", format!(". ./mcp.sh{more}")],
+            "environment": {"LOG": log, "WHERE_TOKEN": "{env:HOME}"},
+        }}}});
+        std::fs::write(
+            Path::new(&pc.work_str()).join("opencode.json"),
+            v.to_string(),
+        )
+        .unwrap();
+    };
+    let connect = |calls: bool| {
+        let mut replies = vec![listed(&[("m", "local")])];
+        if calls {
+            replies.push(asks(
+                "exec",
+                serde_json::json!({"command": "echo at $HOME"}),
+            ));
+            replies.push(asks("docs__look", serde_json::json!({})));
+        }
+        replies.push(says("끝"));
+        let (url, server) = serve(replies);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        server
+    };
+    let once = |what: &str| {
+        let server = connect(false);
+        let r = pc.run(&["agent", "질문"]);
+        assert_eq!(r.code, Some(0), "{what} {}", r.err);
+        assert_eq!(server.join().unwrap().len(), 2, "{what}");
+        r.err
+    };
+
+    write("");
+    let err = once("터미널이 아니면 묻지 못한다");
+    assert!(err.contains("MCP 서버 docs 를 쓰지 않습니다"), "{err}");
+    assert_eq!(starts(), 0);
+
+    let server = connect(false);
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.until("이 폴더의 opencode.json 에 MCP 서버가 있습니다: docs");
+    t.answer("[y/N]: ", "n");
+    t.answer("\n> ", "질문");
+    t.until("끝");
+    t.answer("\n> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+    server.join().unwrap();
+    assert_eq!(starts(), 0);
+    // "아니오" 는 항목이 그대로인 동안 다시 묻지 않는다.
+    let server = connect(false);
+    let mut t = pc.terminal(&["agent", "질문"]);
+    t.until("docs 를 쓰지 않습니다 — ");
+    let r = t.end();
+    assert!(r.code == Some(0) && !r.out.contains("[y/N]"), "{}", r.out);
+    server.join().unwrap();
+    write("  ");
+
+    let server = connect(true);
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.until("WHERE_TOKEN={env:HOME}");
+    t.answer("[y/N]: ", "y");
+    t.until("받은 서버의 격리는 풀 수 없습니다");
+    t.until("MCP docs: 도구 1개 · 격리");
+    t.answer("\n> ", "질문");
+    t.answer("n=거부: ", "y");
+    t.until("도구: look");
+    t.answer("n=거부: ", "y");
+    t.until("끝");
+    t.answer("\n> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert_eq!(starts(), 1);
+    let last = server.join().unwrap().pop().unwrap();
+    // 셸은 실제 경로의 홈을 그대로 말한다 — 받은 글이 비밀처럼 적었어도 가리지 않는다.
+    assert!(
+        last.contains(&format!("at {}", pc.home.to_str().unwrap())),
+        "{last}"
+    );
+    // 그 서버가 낸 글에서는 가린다.
+    assert!(last.contains("found [REDACTED]"), "{last}");
+
+    let err = once("허락한 것은 묻지 않는다");
+    assert!(err.contains("MCP docs: 도구 1개"), "{err}");
+    assert_eq!(starts(), 2);
+    write(" ");
+    let err = once("한 글자 바뀌면 다시 묻는다");
+    assert!(err.contains("MCP 서버 docs 를 쓰지 않습니다"), "{err}");
+    write("");
+    for (key, value, why) in [
+        ("OMK_BRIDGE_SANDBOX", "0", "가두지 못합니다"),
+        ("OMK_BRIDGE_AUTO_APPROVE", "1", "자동 승인이 켜져 있어"),
+    ] {
+        let server = connect(false);
+        let mut c = pc.command(&["agent", "질문"]);
+        c.env(key, value).stdin(std::process::Stdio::null());
+        let r = c.output().unwrap();
+        let err = String::from_utf8_lossy(&r.stderr);
+        assert!(r.status.success() && err.contains(why), "{key} {err}");
+        server.join().unwrap();
+    }
+    assert_eq!(starts(), 2);
+}
+
+/// 단계마다 더한 것이 한 자리에 함께 선다 — 요청 본문의 도구 셋, 확인 창의 서버 줄과 받은 스킬의 줄, 명령 목록.
+#[cfg(target_os = "macos")]
+#[test]
+fn servers_skills_and_received_files_stand_together() {
+    let command = "sh .agents/skills/ship/dev.sh";
+    let start = serde_json::json!({"action": "start", "name": "web", "command": command});
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        asks("server", start),
+        says("첫째 끝"),
+        says("둘째 끝"),
+    ]);
+    let pc = direct_pc(&url);
+    let folder = format!("{}/.agents/skills/ship/SKILL.md", pc.work_str());
+    write_private(Path::new(&folder), "---\ndescription: MARK-ship\n---\n글\n");
+    put(&pc, ".agents/skills/review/SKILL.md", SKILL);
+    put(&pc, ".openmake/commands/look.md", "살펴봐");
+
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.answer("[y/N]: ", "y");
+    t.answer("\n> ", "띄워 줘");
+    t.until("계속 도는 서버");
+    t.until("네트워크는 막지 않습니다");
+    t.until("스킬 ship 의 파일을 실행합니다: .agents/skills/ship/dev.sh");
+    t.answer("n=거부: ", "n");
+    t.until("첫째 끝");
+    t.answer("\n> ", "/help");
+    for name in ["/undo", "/skills", "/todo", "/servers", "/open", "/<이름>"] {
+        t.until(name);
+    }
+    t.answer("\n> ", "/skills");
+    t.until("review");
+    t.until("ship");
+    t.answer("\n> ", "/plan");
+    t.answer("\n계획> ", "/look");
+    t.until("둘째 끝");
+    t.answer("\n계획> ", "/exit");
+    assert_eq!(t.end().code, Some(0));
+
+    let seen = server.join().unwrap();
+    // 도구 목록만 센다 — 앞의 대화에도 부른 도구의 이름이 있다.
+    let count = |asked: &str, name: &str| {
+        let body: serde_json::Value =
+            serde_json::from_str(&asked[asked.find('{').unwrap()..]).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        let named = tools.iter().filter(|t| t["function"]["name"] == name);
+        named.count()
+    };
+    for name in ["todo", "skill", "server"] {
+        assert_eq!(count(&seen[1], name), 1, "{name} {}", seen[1]);
+        assert!(seen[1].contains(&format!("{name} tool")), "{name}");
+    }
+    assert!(seen[1].contains("- review: ") && seen[1].contains("MARK-ship"));
+    // 계획 모드에는 서버가 없다.
+    assert!(seen[3].contains("살펴봐"));
+    assert_eq!(
+        ["todo", "skill", "server"].map(|n| count(&seen[3], n)),
+        [1, 1, 0]
+    );
+    assert!(!seen[3].contains("server tool"));
 }

@@ -98,6 +98,28 @@ fn server_gone(pc: &Pc) {
     });
 }
 
+/// 없는 프로그램은 격리 탓이 아니다 — 격리를 풀라고 이끌지 않는다.
+#[test]
+fn a_missing_mcp_program_is_not_blamed_on_the_sandbox() {
+    let (url, _) = serve(vec![says("끝")]);
+    let pc = Pc::logged_in(&url);
+    configure(
+        &pc,
+        &json!({"model": "mine", "mcp": {"servers": {
+            "none": {"type": "local", "command": ["omk-no-such-program"]},
+        }}}),
+    );
+    let r = pc.run(&["agent", "가"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), "끝\n"), "{}", r.err);
+    assert!(
+        r.err
+            .contains("MCP none: 쓰지 못합니다 — MCP 서버의 프로그램을 찾지 못했습니다"),
+        "{}",
+        r.err
+    );
+    assert!(!r.err.contains("그 때문일 수 있습니다"), "{}", r.err);
+}
+
 #[test]
 fn the_users_settings_apply_and_the_folders_do_not() {
     let (url, server) = serve(vec![

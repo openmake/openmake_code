@@ -307,7 +307,8 @@ pub fn build_sandbox_profile_with(
 }
 
 /// 상주 서버용 프로파일(`server_sandbox`) — exec 프로파일에서 전용 캐시 대신 `open` 의 읽기·쓰기를 연다. 자격 파일은 `open` 안이어도
-/// 읽지도 쓰지도 못한다.
+/// 읽지도 쓰지도 못한다. `received` 는 남이 준 서버다 — 도구의 자격 파일도 읽지 못하고, 유닉스 소켓으로 밖에서 도는 tmux·docker 에게 시키지
+/// 못한다.
 pub(crate) fn build_server_profile(
     root: &str,
     git: Option<&GitPaths>,
@@ -315,12 +316,21 @@ pub(crate) fn build_server_profile(
     home: &str,
     top: Option<&str>,
     open: &[String],
+    received: bool,
 ) -> String {
     let read = ToolRead {
         top: top.map(str::to_owned),
         ..ToolRead::default()
     };
-    profile(root, git, protect, home, &read, Mode::Server(open))
+    let mut out = profile(root, git, protect, home, &read, Mode::Server(open));
+    if received {
+        // 이름 풀이는 mDNSResponder 의 소켓을 쓴다.
+        out.push_str(&format!(
+            "(deny file-read* {})\n(deny network-outbound (remote unix-socket))\n(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n",
+            sb_sub(home, TOOL_SECRET_SUBPATHS)
+        ));
+    }
+    out
 }
 
 /// 값은 연결 폴더 말고 더 여는 자리 — exec·도구는 전용 캐시 하나.

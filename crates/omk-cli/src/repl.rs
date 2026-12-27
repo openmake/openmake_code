@@ -39,7 +39,7 @@ const HELP: &str = "명령:
   /servers      모델이 띄운 서버. /servers stop <이름> 은 끝낸다
   /open [주소|파일]  띄운 서버의 주소나, 이 PC 의 주소·폴더 안 파일을 연다
   /exit         끝낸다
-  그 밖에 ~/.openmake/commands/<이름>.md 의 명령을 /<이름> 으로 부른다
+  그 밖에 ~/.openmake/commands/<이름>.md 와, 허락한 폴더·꾸러미의 명령을 /<이름> 으로 부른다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
 /// 전체 화면의 자동완성에 보이는 명령과 짧은 설명 — `HELP` 와 같은 것이어야 한다(시험이 본다).
@@ -210,7 +210,11 @@ pub(crate) async fn handle(
                 }
                 Wish::Refused(why) => (String::new(), Err(why.to_owned())),
             };
-            match what.and_then(|t| open_url::open(&t).map(|()| t)) {
+            let open = |t| match open_url::open(&t) {
+                Ok(()) => Ok(t),
+                Err(why) => Err(format!("{why} — 직접 여세요: {name}")),
+            };
+            match what.and_then(open) {
                 Ok(t) => {
                     let copied = match t {
                         open_url::Target::Copy(_) => " (읽기만 되는 복사본)",

@@ -34,6 +34,36 @@ pub fn line(s: &str) -> String {
     out
 }
 
+/// 받은 저장소·꾸러미가 적은 글 한 줄 — [`line`] 에 더해 이어진 빈칸(`␣`)과 빈칸처럼 보이는 글자도 보인다. 빈칸을 채워 다음 줄을 우리가 한
+/// 말처럼 시작하거나, 뒤의 글을 멀리 밀지 못한다.
+pub fn received(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut spaced = false;
+    while let Some(c) = chars.next() {
+        let space = c == ' ';
+        if space && (spaced || chars.peek() == Some(&' ')) {
+            out.push('␣');
+        } else if !hidden(c) && (c == '␣' || blank(c)) {
+            out.extend(c.escape_unicode());
+        } else {
+            push(&mut out, c);
+        }
+        spaced = space;
+    }
+    out
+}
+
+/// 보통 빈칸(U+0020) 말고 빈칸처럼 보이거나 폭이 없는 글자.
+fn blank(c: char) -> bool {
+    (c != ' ' && c.is_whitespace())
+        || matches!(c,
+            '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}'
+            | '\u{1d159}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0080}'..='\u{e0fff}'
+        )
+}
+
 /// 줄바꿈이 뜻을 갖는 긴 글(게시 미리보기) — 줄바꿈만 그대로 둔다.
 pub fn text(s: &str) -> String {
     s.split('\n').map(line).collect::<Vec<_>>().join("\n")
@@ -57,7 +87,18 @@ pub fn numbered(shown: &str, lines: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{hidden, line, numbered, question, text};
+    use super::{hidden, line, numbered, question, received, text};
+
+    #[test]
+    fn blanks_of_received_text_are_shown() {
+        assert_eq!(received("a b  c   \u{1b}\n"), "a b␣␣c␣␣␣\\x1b\\n");
+        assert_eq!(received(" a "), " a ");
+        for c in "\u{3164}\u{2800}\u{115f}\u{1160}\u{ffa0}\u{a0}\u{3000}\u{2003}\u{fe0f}␣".chars()
+        {
+            assert_eq!(received(&c.to_string()), c.escape_unicode().to_string());
+        }
+        assert_eq!(received("한글 — é ✓"), "한글 — é ✓");
+    }
 
     #[test]
     fn every_hidden_character_becomes_visible() {

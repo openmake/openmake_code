@@ -18,7 +18,7 @@ use omk_agent::{
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
 use omk_bridge_conn::device_id::uuid_v4;
-use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn};
+use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn, auto_approve_from_env};
 use omk_bridge_core::timed_fs::fs_timeout_from_env;
 use omk_bridge_host::host::{Host, env_snapshot};
 use omk_bridge_host::visible;
@@ -42,7 +42,8 @@ use crate::tty::{self, Tty};
 use crate::undo_store::{self, UndoStore};
 use crate::upload::{Rest, Uploader};
 use crate::{
-    api, confirm, evidence, open_url, out, private_file, repl, text, tui, unconfined, update_notice,
+    api, confirm, evidence, open_url, out, private_file, received, received_mcp, repl, text, tui,
+    unconfined, update_notice, window,
 };
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
@@ -206,6 +207,8 @@ pub(crate) struct Desk<'a> {
     advisor: Option<Arc<Advisor>>,
     /// 사용자 확장 — 확인 창의 닫힘도 쥔다.
     pub(crate) gathered: Arc<Gathered>,
+    /// 허락된 꾸러미의 `mcp.json` — 서버마다 따로 묻는다.
+    bundle_mcp: Vec<(String, String)>,
 }
 
 /// 세션이 마지막으로 붙은 곳(`last`)과 지금(`now`)이 다르면 알리고 묻는다 — 지금까지의 대화가 그리로 나간다.
@@ -399,11 +402,27 @@ impl<'a> Desk<'a> {
                 (None, None, None)
             }
         };
-        let mut gathered = extensions::gather(
+        let skills_on = extra_tools(settings.tools, link.is_direct()).skill;
+        let auto = std::env::var("OMK_BRIDGE_AUTO_APPROVE").ok();
+        let auto = auto_approve_from_env(auto.as_deref());
+        let auto_edit = args.auto_edit.unwrap_or(settings.auto_edit);
+        let (project, told) = received::allowed_project(
+            &ctx.dir,
             &ctx.home,
             &folder,
-            extra_tools(settings.tools, link.is_direct()).skill,
-        );
+            skills_on,
+            (auto, auto_edit),
+            tty,
+        )
+        .await;
+        let (mut bundles, bundles_told) =
+            received::allowed_bundles(&ctx.dir, &ctx.home, &folder, skills_on, auto);
+        let bundle_mcp = bundles.iter_mut().filter_map(|b| b.mcp.take()).collect();
+        let received = bundles.into_iter().chain(project).collect();
+        let mut gathered = extensions::gather(&ctx.home, &folder, skills_on, received);
+        gathered.notices.extend(bundles_told);
+        // 알림이 많으면 뒤의 것은 수만 보인다 — 이 폴더의 것을 쓰는지가 먼저다.
+        gathered.notices.splice(0..0, told);
         let mut agents = settings.subagents.clone();
         let lost = extensions::add_agents(&mut agents, &gathered.agents);
         gathered.notices.extend(
@@ -417,6 +436,7 @@ impl<'a> Desk<'a> {
             secrets,
             live: Mutex::default(),
             gathered: Arc::new(gathered),
+            bundle_mcp,
             store,
             last_link,
             link,
@@ -436,12 +456,12 @@ impl<'a> Desk<'a> {
         })
     }
 
-    /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
     /// 스킬 도구가 켜져 있는가 — 꺼져 있으면 스킬을 찾지 않았다.
     pub(crate) fn skills_on(&self) -> bool {
         extra_tools(self.settings.tools, self.link.is_direct()).skill
     }
 
+    /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
     pub(crate) fn short_folder(&self) -> String {
         self.short(&self.folder)
     }
@@ -646,12 +666,28 @@ impl<'a> Desk<'a> {
     /// 설정의 MCP 서버를 띄우고 알린다. 서버의 현재 폴더는 사용자 홈이다 — 받은 저장소에서 띄우면 그 안의 설정(`.npmrc` 등)이 서버의
     /// 명령을 바꿀 수 있다.
     async fn connect(&mut self) {
+        let auto = std::env::var("OMK_BRIDGE_AUTO_APPROVE").ok();
+        let home_inside = crate::trust::within(&self.ctx.dir, &self.ctx.home, &self.folder);
+        let received = received_mcp::read(
+            &self.folder,
+            &self.bundle_mcp,
+            auto_approve_from_env(auto.as_deref()),
+            home_inside,
+        );
+        let isolation = self.isolation(received.has_local()).await;
+        let confined = matches!(isolation, Isolation::On(_));
+        let (more, told) =
+            received_mcp::allowed(received, &self.ctx.dir, &self.folder, confined, self.tty).await;
+        for t in told {
+            out::err(&window::notice(&format!("주의: {t}")));
+        }
+        self.settings.mcp = std::mem::take(&mut self.settings.mcp).merged(more);
         let mcp = &self.settings.mcp;
         if mcp.servers().is_empty() && mcp.broken().is_empty() && mcp.notes().is_empty() {
             return;
         }
         for note in mcp.notes() {
-            out::err(&format!("MCP {}", visible::line(note)));
+            out::err(&window::notice(&format!("MCP {note}")));
         }
         for s in mcp.servers() {
             for note in Limits::default().with(s.timeouts()).1 {
@@ -660,7 +696,7 @@ impl<'a> Desk<'a> {
         }
         self.mcp = Arc::new(McpServers::unstarted(mcp));
         if !mcp.servers().is_empty() {
-            self.start_servers().await;
+            self.start_servers(isolation).await;
         }
         for s in self.mcp.status() {
             if s.state != McpState::Off {
@@ -670,10 +706,10 @@ impl<'a> Desk<'a> {
         self.check_grants();
     }
 
-    async fn start_servers(&mut self) {
+    async fn start_servers(&mut self, isolation: Isolation) {
         out::err("MCP 서버를 띄우는 중…");
         let launch = match LaunchContext::from_process(self.ctx.home.clone().into()) {
-            Ok(l) => l.with_isolation(self.isolation().await),
+            Ok(l) => l.with_isolation(isolation),
             Err(e) => {
                 out::err(&format!("주의: MCP 서버를 쓰지 않습니다 — {e}"));
                 return;
@@ -681,7 +717,7 @@ impl<'a> Desk<'a> {
         };
         for s in self.settings.mcp.servers().iter().filter(|s| s.enabled()) {
             if let Some(dir) = launch.new_data_dir(s) {
-                out::err(&first_isolated(s.name(), &self.short(&dir)));
+                out::err(&first_isolated(s.name(), &self.short(&dir), s.received()));
             }
         }
         self.mcp = Arc::new(McpServers::start(&self.settings.mcp, &launch).await);
@@ -704,12 +740,13 @@ impl<'a> Desk<'a> {
         }
     }
 
-    /// MCP 서버를 가둘 방법 — 띄울 로컬 서버가 있을 때만 알아본다.
-    async fn isolation(&self) -> Isolation {
+    /// MCP 서버를 가둘 방법 — 띄울 로컬 서버가 있을 때만 알아본다. `more` 는 받은 것 가운데 있는가.
+    async fn isolation(&self, more: bool) -> Isolation {
         let servers = self.settings.mcp.servers().iter();
-        if !servers
-            .filter(|s| s.enabled())
-            .any(|s| matches!(s.kind(), ServerKind::Local(_)))
+        if !more
+            && !servers
+                .filter(|s| s.enabled())
+                .any(|s| matches!(s.kind(), ServerKind::Local(_)))
         {
             return Isolation::Off;
         }
@@ -1207,16 +1244,28 @@ pub(crate) async fn agent(
 }
 
 /// 처음 가두는 서버에 한 번 — 종전에는 가두지 않았으므로 무엇이 달라지는지와 푸는 법을 알린다.
-fn first_isolated(name: &str, dir: &str) -> String {
+fn first_isolated(name: &str, dir: &str, received: bool) -> String {
+    let how = if received {
+        how_to_open_received(name)
+    } else {
+        how_to_open(name)
+    };
     format!(
         "MCP {name}: 처음으로 격리해서 띄웁니다 — 작업 폴더와 {dir} 에만 쓰고, 문서·데스크톱·사진 같은 개인 폴더와 자격 파일은 읽지 못합니다. 패키지는 한 번 다시 받고, 서버가 홈의 다른 곳에 두던 자료는 이어지지 않습니다.\n  {}",
-        how_to_open(name)
+        how
     )
 }
 
 fn how_to_open(name: &str) -> String {
     format!(
         "더 열려면 ~/.openmake/agent.json 의 mcp.servers.{name} 에 \"allow_paths\": [\"/절대/경로\"] 를, 격리를 풀려면 \"sandbox\": false 를 적습니다."
+    )
+}
+
+/// 받은 서버는 사용자가 제 설정에 옮겨 적어야 더 열 수 있다.
+fn how_to_open_received(name: &str) -> String {
+    format!(
+        "받은 서버의 격리는 풀 수 없습니다. 믿는 서버면 ~/.openmake/agent.json 의 mcp.servers.{name} 에 직접 적으세요."
     )
 }
 
@@ -1227,9 +1276,12 @@ pub(crate) fn mcp_line(s: &McpStatus) -> String {
         McpState::Off => format!("MCP {}: 꺼짐(설정)", s.name),
         McpState::Failed { why, stderr } => {
             let mut out = format!(
-                "\x1b[33mMCP {}: 쓰지 못합니다 — {}\x1b[0m",
-                s.name,
-                short(why)
+                "\x1b[33m{}\x1b[0m",
+                window::notice(&format!(
+                    "MCP {}: 쓰지 못합니다 — {}",
+                    s.name,
+                    text::head16(why, MCP_SHOWN)
+                ))
             );
             for l in stderr.lines() {
                 out.push_str(&format!("\n  │ {}", visible::line(l)));
@@ -1237,7 +1289,11 @@ pub(crate) fn mcp_line(s: &McpStatus) -> String {
             if s.isolated == Some(true) {
                 out.push_str(&format!(
                     "\n  격리해서 띄웠습니다 — 그 때문일 수 있습니다. {}",
-                    how_to_open(&s.name)
+                    if s.received {
+                        how_to_open_received(&s.name)
+                    } else {
+                        how_to_open(&s.name)
+                    }
                 ));
             }
             out

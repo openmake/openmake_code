@@ -16,6 +16,7 @@ mod http;
 mod limits;
 mod process;
 mod protocol;
+mod received;
 mod rpc;
 mod sse;
 mod stream;
@@ -28,4 +29,5 @@ pub use config::{
 pub use error::{ConnectError, McpError};
 pub use limits::Limits;
 pub use process::{Isolation, LaunchContext};
+pub use received::{Place, Untrusted, UntrustedServer};
 pub use tool::{CallResult, RejectedTool, Tool, ToolList, UntrustedAnnotations};

@@ -15,6 +15,7 @@ mod ask_human;
 mod backoff;
 mod bridge;
 mod browser_owner;
+mod bundle;
 mod change_confirm;
 mod commands;
 mod config;
@@ -33,6 +34,8 @@ mod out;
 mod pending;
 mod private_file;
 mod providers;
+mod received;
+mod received_mcp;
 mod register;
 mod repl;
 mod rsi;
@@ -46,6 +49,7 @@ mod show;
 mod tasks;
 mod text;
 mod trust;
+mod trust_cmd;
 mod tty;
 mod tui;
 mod unconfined;
@@ -53,6 +57,7 @@ mod undo;
 mod undo_store;
 mod update_notice;
 mod upload;
+mod window;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -157,6 +162,10 @@ async fn dispatch(cmd: Command, insecure_http: bool) -> Result<u8, Stop> {
             dir,
             opts,
         } => agent::agent(&ctx, &tty, question.as_deref(), &dir, opts).await,
+        Command::BundleAdd { from } => bundle::add(&ctx, &tty, &from).await,
+        Command::BundleRemove { name } => bundle::remove(&ctx, &name),
+        Command::Trust => trust_cmd::list(&ctx),
+        Command::TrustForget { folder } => trust_cmd::forget(&ctx, &folder),
         Command::AgentSetup => setup::open(&ctx, &tty, true, false).await.map(|_| 0),
         Command::AgentSessions { dir, what } => agent::sessions(&ctx, &dir, &what),
         Command::AgentRsi { dir } => rsi::status(&ctx, &dir),

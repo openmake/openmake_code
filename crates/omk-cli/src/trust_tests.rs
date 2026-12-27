@@ -18,25 +18,18 @@ fn tmp(tag: &str) -> Tmp {
 #[test]
 fn saved_trust_is_read_back() {
     let t = tmp("save");
-    let key = folder_key("/work/app");
     update(&t.0, |trust| {
-        trust.set_text(
-            &key,
-            "/work/app",
-            Text::Allow,
-            "perms1",
-            "2026-12-27T00:00:00Z",
-        );
-        trust.allow_mcp(&key, "/work/app", "docs", "digest1");
+        trust.set_text("/work/app", Text::Allow, "perms1", "2026-12-27T00:00:00Z");
+        trust.allow_mcp("/work/app", "docs", "digest1");
     })
     .unwrap();
     let trust = load(&t.0).unwrap();
-    assert_eq!(trust.text(&key, "perms1"), Some(Text::Allow));
-    assert_eq!(trust.text(&key, "perms2"), None);
-    assert!(trust.asked_before(&key));
-    assert!(trust.mcp_allowed(&key, "docs", "digest1"));
-    assert!(!trust.mcp_allowed(&key, "docs", "digest2"));
-    assert!(!trust.mcp_allowed(&key, "docs", ""));
+    assert_eq!(trust.text("/work/app", "perms1"), Some(Text::Allow));
+    assert_eq!(trust.text("/work/app", "perms2"), None);
+    assert!(trust.asked_before("/work/app"));
+    assert!(trust.mcp_allowed("/work/app", "docs", "digest1"));
+    assert!(!trust.mcp_allowed("/work/app", "docs", "digest2"));
+    assert!(!trust.mcp_allowed("/work/app", "docs", ""));
 }
 
 #[test]
@@ -51,27 +44,39 @@ fn digest_ignores_key_order() {
 #[test]
 fn each_update_keeps_what_others_wrote() {
     let t = tmp("two");
-    let set = |key: &'static str, answer| {
-        update(&t.0, move |trust| {
-            trust.set_text(key, "/w", answer, "p", "now")
-        })
-        .unwrap();
+    let set = |path: &'static str, answer| {
+        update(&t.0, move |trust| trust.set_text(path, answer, "p", "now")).unwrap();
     };
-    set("a", Text::Allow);
-    set("b", Text::Deny);
+    set("/a", Text::Allow);
+    set("/b", Text::Deny);
     update(&t.0, |trust| {
         let b = BundleTrust {
             version: "1.2.0".into(),
             digest: "d".into(),
             mcp: BTreeMap::from([("docs".to_owned(), "m".to_owned())]),
+            ..BundleTrust::default()
         };
         trust.set_bundle("kit", b);
     })
     .unwrap();
     let trust = load(&t.0).unwrap();
-    assert_eq!(trust.text("a", "p"), Some(Text::Allow));
-    assert_eq!(trust.text("b", "p"), Some(Text::Deny));
+    assert_eq!(trust.text("/a", "p"), Some(Text::Allow));
+    assert_eq!(trust.text("/b", "p"), Some(Text::Deny));
     assert_eq!(trust.bundle("kit").unwrap().mcp["docs"], "m");
+    // "아니오" 는 그 항목 그대로인 동안만이고, 앞의 허락을 지운다.
+    update(&t.0, |t| {
+        t.set_body("/a", "b1");
+        t.allow_mcp("/a", "s", "d1");
+        t.refuse_mcp("/a", "s", "d2");
+        t.refuse_bundle_mcp("kit", "docs", "m2");
+    })
+    .unwrap();
+    let trust = load(&t.0).unwrap();
+    assert_eq!(trust.body("/a"), Some("b1"));
+    assert!(trust.mcp_refused("/a", "s", "d2") && !trust.mcp_refused("/a", "s", "d3"));
+    assert!(!trust.mcp_allowed("/a", "s", "d1") && !trust.mcp_refused("/b", "s", "d2"));
+    assert!(trust.bundle_mcp_refused("kit", "docs", "m2"));
+    assert!(!trust.bundle_mcp_allowed("kit", "docs", "m"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -108,27 +113,16 @@ fn a_broken_record_is_an_error_and_stays() {
         std::fs::write(&path, text).unwrap();
         let e = load(&t.0).unwrap_err();
         assert!(e.contains(why), "{text}: {e}");
-        assert!(
-            update(&t.0, |trust| trust.set_text(
-                "a",
-                "/w",
-                Text::Allow,
-                "p",
-                "now"
-            ))
-            .is_err()
-        );
+        assert!(update(&t.0, |trust| trust.set_text("/w", Text::Allow, "p", "now")).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
     // 무엇에 답했는지 적히지 않은 허락은 허락이 아니다.
-    std::fs::write(
-        &path,
-        r#"{"version": 1, "folders": {"a": {"text": "allow"}}}"#,
-    )
-    .unwrap();
+    let kept =
+        json!({"version": 1, "folders": {folder_key("/w"): {"path": "/w", "text": "allow"}}});
+    std::fs::write(&path, kept.to_string()).unwrap();
     let trust = load(&t.0).unwrap();
-    assert_eq!((trust.text("a", ""), trust.text("a", "p")), (None, None));
-    assert!(trust.asked_before("a"));
+    assert_eq!((trust.text("/w", ""), trust.text("/w", "p")), (None, None));
+    assert!(trust.asked_before("/w"));
 }
 
 /// 세션 폴더와 같은 셈이다.
@@ -144,6 +138,33 @@ fn the_folder_key_is_the_session_folder() {
         perms_digest(&["b".into(), "a".into()]),
         perms_digest(&["a".into(), "b".into()])
     );
+    // 줄바꿈이나 길이처럼 보이는 글이 든 항목이 다른 목록과 섞이지 않는다.
+    for one in ["a\nb", "a1:b"] {
+        assert_ne!(
+            perms_digest(&[one.into()]),
+            perms_digest(&["a".into(), "b".into()])
+        );
+    }
+}
+
+/// 키가 같아도 적힌 경로가 다르면 남의 허락이다 — 쓰지 않고, 새로 적을 때 물려받지도 않는다.
+#[test]
+fn a_record_of_another_folder_is_not_used() {
+    let t = tmp("path");
+    let record =
+        json!({"path": "/work/other", "text": "allow", "perms": "p", "mcp": {"docs": "d"}});
+    let all = json!({"version": 1, "folders": {folder_key("/work/app"): record}});
+    let path = t.0.join(FILE);
+    update(&t.0, |_| {}).unwrap();
+    std::fs::write(&path, all.to_string()).unwrap();
+    let mut trust = load(&t.0).unwrap();
+    assert_eq!(trust.text("/work/app", "p"), None);
+    assert!(!trust.asked_before("/work/app"));
+    assert!(!trust.mcp_allowed("/work/app", "docs", "d"));
+    trust.allow_mcp("/work/app", "web", "e");
+    assert!(trust.mcp_allowed("/work/app", "web", "e"));
+    assert!(!trust.mcp_allowed("/work/app", "docs", "d"));
+    assert_eq!(trust.text("/work/app", "p"), None);
 }
 
 #[test]

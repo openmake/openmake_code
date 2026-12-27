@@ -1098,6 +1098,9 @@ done
                     _ => McpError::Closed,
                 };
                 assert_eq!(e.error, want);
+                if s.name() == "none" {
+                    assert!(e.error.to_string().contains("command 와 PATH"));
+                }
                 assert_eq!(e.stderr, "");
             }
         });
