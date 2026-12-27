@@ -253,7 +253,7 @@ fn connecting_the_own_folder_does_not_open_the_listed_secrets() {
     );
 }
 
-/// 비밀 폴더 자신이나 그 안쪽을 직접 연결해도 닫혀 있다 — 명령은 빈 읽기 전용 폴더에서 돈다. 비밀이 아닌 안쪽은 연결한 대로 쓴다.
+/// 비밀 폴더 자신이나 그 안쪽을 직접 연결해도 가두고 닫는다 — 명령은 빈 읽기 전용 폴더에서 돈다. 비밀이 아닌 안쪽은 연결한 대로 쓴다.
 #[test]
 fn connecting_inside_a_secret_folder_does_not_open_it() {
     let home = Home::new();
@@ -261,40 +261,66 @@ fn connecting_inside_a_secret_folder_does_not_open_it() {
         std::fs::create_dir_all(std::path::Path::new(&f).parent().unwrap()).unwrap();
         std::fs::write(f, "body").unwrap();
     };
-    for (folder, open) in [
-        (".openmake/sessions/a", false),
-        (".openmake/evidence/a", false),
-        (".openmake/evidence/a/b", false),
-        (".openmake/broken", false),
-        (".openmake/broken/a", false),
-        (".openmake/exec-cache/a", true),
-        (".openmake/online/llm", true),
-        (".openmake/worktrees/a", true),
+    // `beside` 는 옆 폴더도 읽히는가.
+    for (folder, open, beside) in [
+        (".openmake/sessions/a", false, false),
+        (".openmake/evidence/a", false, false),
+        (".openmake/evidence/a/b", false, false),
+        (".openmake/broken", false, false),
+        (".openmake/broken/a", false, false),
+        (".ssh/sub", false, false),
+        (".aws/sub", false, false),
+        (".config/gcloud/a/b", false, false),
+        (".ssh", false, true),
+        (".openmake/exec-cache/a", true, false),
+        (".openmake/online/llm", true, false),
+        (".openmake/worktrees/a", true, true),
+        ("code/a", true, true),
     ] {
+        let (up, name) = folder.rsplit_once('/').unwrap_or(("", folder));
         let at = |f: &str| home.at(&format!("{folder}/{f}"));
         put(at("x"));
-        let beside = format!("{folder}-beside/x");
-        put(home.at(&beside));
+        put(home.at(&format!("{up}/beside/x")));
         let Some((confined, free)) = pair(&home, &home.at(folder)) else {
             return;
         };
-        // 덮인 폴더에서는 스크립트를 둘 수 없어 명령을 그대로 준다.
+        // 덮인 폴더에는 스크립트를 둘 수 없어 명령을 그대로 준다. 비밀의 이름을 적으면 차단 목록이 먼저 거절한다.
         let run = |b: &Bridge, command: &str| {
             let r = b.exec(command);
-            (r["exitCode"].clone(), r["stdout"].clone(), r)
+            assert_eq!(r["exitCode"], 0, "{folder} {command} {r}");
+            r["stdout"].as_str().unwrap().to_owned()
         };
-        let (code, text, r) = run(&free, "cat x");
-        assert_eq!((code, text), (json!(0), json!("body")), "{folder} {r}");
-        let (code, text, r) = run(&confined, "cat x; echo made > new; echo ran");
-        let want = if open { "bodyran\n" } else { "ran\n" };
-        assert_eq!((code, text), (json!(0), json!(want)), "{folder} {r}");
+        assert_eq!(run(&free, "cat x ../beside/x"), "bodybody", "{folder}");
+        let text = run(&confined, "cat x; echo made > new; echo ran");
+        assert_eq!(text, if open { "bodyran\n" } else { "ran\n" }, "{folder}");
         assert_eq!(std::path::Path::new(&at("new")).exists(), open, "{folder}");
-        let (_, text, r) = run(&confined, &format!("cat {}", home.at(&beside)));
-        assert_eq!(
-            text == json!("body"),
-            folder.contains("worktrees"),
-            "{folder} {r}"
-        );
+        let text = run(&confined, "cat ../beside/x; echo made > ../new; ls -A ..");
+        assert_eq!(text.starts_with("body"), beside, "{folder} {text}");
+        // 비밀의 다른 이름도 보이지 않는다 — `~/.openmake` 바로 아래에는 도구 폴더가 보인다.
+        if !open && !beside && up != ".openmake" {
+            assert_eq!(text, format!("{name}\n"), "{folder}");
+        }
+        assert!(!std::path::Path::new(&home.at(&format!("{up}/new"))).exists());
+    }
+}
+
+/// 링크로 고르거나 끝에 `/` 를 붙여도 같다.
+#[test]
+fn a_secret_folder_reached_another_way_is_closed_too() {
+    let home = Home::new();
+    for f in [".ssh/sub", ".openmake/sessions/a"] {
+        std::fs::create_dir_all(home.at(f)).unwrap();
+        std::fs::write(home.at(&format!("{f}/x")), "body").unwrap();
+    }
+    for (link, to) in [("l1", ".ssh"), ("l2", ".openmake/sessions/a")] {
+        std::os::unix::fs::symlink(home.at(to), home.at(link)).unwrap();
+    }
+    for folder in ["l1", "l1/sub", "l2", ".ssh/sub/", ".openmake/sessions/a/"] {
+        let Some((confined, _)) = pair(&home, &home.at(folder)) else {
+            return;
+        };
+        let r = confined.exec("cat x sub/x id_*; echo ran");
+        assert_eq!(r["stdout"], "ran\n", "{folder} {r}");
     }
 }
 

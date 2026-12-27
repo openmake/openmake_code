@@ -303,9 +303,10 @@ fn all_args(
         let s = join(&[home, s]);
         if !within(&s, &own) || (in_own && within(&s, root)) {
             out.extend(hide(&s));
-        } else if in_own && within(root, &s) {
-            // 비밀의 안쪽을 연결했다 — 옆의 것은 덮여 있으니 그 폴더만 덮는다. 비밀을 통째로 덮으면 작업 폴더가 사라져 bwrap 이 뜨지 못하고,
-            // 가두지 못하는 PC 로 보아 명령이 갇히지 않은 채 돈다.
+        }
+        // 비밀의 안쪽을 연결했다 — 연결한 자리를 빈 폴더로 둔다. 비밀을 덮기만 하면 작업 폴더가 사라져 bwrap 이 뜨지 못하고, 가두지 못하는
+        // PC 로 보아 명령이 갇히지 않은 채 돈다.
+        if real(&s).is_some_and(|s| s != root && within(root, &s)) {
             out.extend(hide(root));
         }
     }

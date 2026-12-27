@@ -109,3 +109,36 @@ fn kernel_denies_own_secrets() {
     }
     std::fs::remove_dir_all(&raw).unwrap();
 }
+
+/// `~/.openmake` 밖의 비밀 폴더 안쪽을 연결해도 갇혀 있고, 안쪽도 옆도 못 읽는다.
+#[test]
+fn inside_other_secret_folders_is_closed_too() {
+    let raw = format!(
+        "{}/omk-inside-secrets-{}",
+        env!("CARGO_TARGET_TMPDIR"),
+        std::process::id()
+    );
+    let _ = std::fs::remove_dir_all(&raw);
+    for d in [".ssh", ".aws", "code"] {
+        std::fs::create_dir_all(format!("{raw}/{d}/sub")).unwrap();
+        std::fs::write(format!("{raw}/{d}/sub/x"), "body").unwrap();
+        std::fs::write(format!("{raw}/{d}/x"), "body").unwrap();
+    }
+    let home = omk_bridge_core::realpath::native(&raw).unwrap();
+    for (d, want) in [
+        (".ssh", "ran\n"),
+        (".aws", "ran\n"),
+        ("code", "bodybodyran\n"),
+    ] {
+        let root = format!("{home}/{d}/sub");
+        let profile = build_sandbox_profile(&root, None, &[], &home, false);
+        let script = format!("cat {root}/x {home}/{d}/x; echo made > {home}/{d}/new; echo ran");
+        let out = Command::new(SANDBOX_BIN)
+            .args(["-p", &profile, "/bin/sh", "-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), want, "{d}");
+        assert!(!Path::new(&format!("{home}/{d}/new")).exists(), "{d}");
+    }
+    std::fs::remove_dir_all(&raw).unwrap();
+}
