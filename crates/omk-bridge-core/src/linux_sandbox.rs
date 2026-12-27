@@ -174,8 +174,11 @@ fn mounted(args: &[String]) -> Vec<(&String, bool)> {
 /// `table`([`SOCKETS`])에 적힌 소켓 파일 가운데 `args` 로 가둔 안에서 보이는 것을 덮는다. 붙으면 `Connection refused` 다.
 ///
 /// 줄이는 것이지 막는 것이 아니다. 남는 것: 추상 소켓, 띄운 뒤에 생긴 것, 다른 네트워크 네임스페이스(컨테이너)가 연 것, `root` 가 아닌 곳에서
-/// 상대 경로로 연 것. 홈을 뒤지지 않는 까닭은 느려서다 — 이 목록은 홈의 크기와 상관없다.
-fn cover_sockets(args: &[String], table: &str, root: &str) -> Vec<String> {
+/// 상대 경로로 연 것, 연 뒤에 이름을 바꾸거나 하드링크한 것. 홈을 뒤지지 않는 까닭은 느려서다 — 이 목록은 홈의 크기와 상관없다.
+///
+/// `data`(그 서버의 전용 폴더)의 것은 두고 본다 — 다른 창에서 도는 같은 서버가 연 것이다. 덮으면 정해진 이름을 지우고 다시 여는 도구가 둘째
+/// 창에서 뜨지 못한다(`tsx` 의 `$TMPDIR/tsx-<uid>/<pid>.pipe` — 안의 pid 는 창마다 같다).
+fn cover_sockets(args: &[String], table: &str, root: &str, data: &str) -> Vec<String> {
     let mounts = mounted(args);
     let mut seen = HashSet::new();
     let found = table.lines().filter_map(|l| {
@@ -193,6 +196,7 @@ fn cover_sockets(args: &[String], table: &str, root: &str) -> Vec<String> {
             let last = mounts.iter().rev().find(|(d, _)| within(p, d));
             !last.is_some_and(|(_, hidden)| *hidden)
                 && !within(p, RESOLVER_DIR)
+                && !within(p, data)
                 && seen.insert(p.clone())
         })
         .flat_map(|p| hide(&p))
@@ -300,7 +304,7 @@ fn all_args(
             out.extend(hide(&s));
         }
     }
-    out.extend(cover_sockets(&out, sockets, root));
+    out.extend(cover_sockets(&out, sockets, root, &spec.cache));
     let locked = lock_hidden(&out);
     out.extend(locked);
     out.extend(owned(&["--chdir", cwd, "--"]));
@@ -568,10 +572,12 @@ mod tests {
         ]
         .concat();
         let args = super::owned(&["--ro-bind", "/", "/", "--tmpfs", &at(".ssh")]);
-        let got = super::cover_sockets(&args, &table, &at("repo"));
+        let got = super::cover_sockets(&args, &table, &at("repo"), "/none");
         // 가린 뒤에 다시 연 것은 보인다.
         let opened = [args, super::bind(&home)].concat();
-        let all = super::cover_sockets(&opened, &table, &at("repo"));
+        let all = super::cover_sockets(&opened, &table, &at("repo"), "/none");
+        // 그 서버의 전용 폴더에 있는 것은 둔다.
+        let own = super::cover_sockets(&opened, &table, &at("repo"), &at(".ssh"));
         let _ = fs::remove_dir_all(&home);
         assert!(made.iter().all(Result::is_ok));
         let covered = |list: &[&str]| -> Vec<String> {
@@ -580,6 +586,7 @@ mod tests {
         };
         assert_eq!(got, covered(&["x", "repo/a b/y", "repo/z"]));
         assert_eq!(all, covered(&["x", "repo/a b/y", "repo/z", ".ssh/c"]));
+        assert_eq!(own, got);
     }
 
     /// 상주 서버 — 더 연 폴더는 개인 폴더를 덮은 뒤에 열리고, 그 안의 자격 자리는 그래도 덮인다. 안의 것은 bwrap 과 함께 끝난다.

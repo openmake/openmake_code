@@ -511,11 +511,22 @@ fn a_received_server_does_not_see_sockets_that_were_open() {
     let sandbox = sandbox.unwrap();
     let _open = [home.at("s"), home.at("Documents/repo/s")].map(|p| UnixListener::bind(p).unwrap());
     let seen = |received: bool| {
+        // 전용 폴더를 만든다.
+        sandbox.confine("a", &[], "/", received).unwrap();
+        // 다른 창에서 도는 같은 서버가 전용 폴더에 연 것 — 다음에 띄우는 것이 지우고 다시 연다.
+        let own = format!("{}/s", sandbox.data_dir("a"));
+        let _ = std::fs::remove_file(&own);
+        let _own = UnixListener::bind(&own).unwrap();
         let c = sandbox.confine("a", &[], "/", received).unwrap();
         let _late = UnixListener::bind(home.at("late")).unwrap();
         // 작업 폴더에는 그대로 쓴다.
         let script = "for p; do [ -S \"$p\" ] && echo yes || echo no; done; : > new && echo made";
-        let files = [home.at("s"), home.at("Documents/repo/s"), home.at("late")];
+        let files = [
+            home.at("s"),
+            home.at("Documents/repo/s"),
+            home.at("late"),
+            own,
+        ];
         let out = Command::new(c.bin)
             .args(c.args)
             .args([
@@ -530,8 +541,8 @@ fn a_received_server_does_not_see_sockets_that_were_open() {
         std::fs::remove_file(home.at("late")).unwrap();
         String::from_utf8(out.stdout).unwrap()
     };
-    assert_eq!(seen(false), "yes\nyes\nyes\nmade\n");
-    assert_eq!(seen(true), "no\nno\nyes\nmade\n");
+    assert_eq!(seen(false), "yes\nyes\nyes\nyes\nmade\n");
+    assert_eq!(seen(true), "no\nno\nyes\nyes\nmade\n");
 }
 
 /// 계속 도는 명령도 `exec` 처럼 갇히고, 멈추거나 버리면 안의 셸과 손자까지 끝난다. 안쪽은 다른 세션이라 멈출 때 `grace` 를 기다리지 않는다.
