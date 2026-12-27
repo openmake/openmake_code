@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills, split_frontmatter};
 
 use crate::agent_config::{inside, valid_agent_name};
+use crate::bundle;
 use crate::commands::{self, Custom};
 use crate::out;
 use crate::received::{PROJECT_SKILLS, Project};
@@ -276,7 +277,12 @@ pub(crate) fn skill_note(command: &str, skills: &[Skill]) -> Option<String> {
             Origin::Project => PROJECT_SKILLS
                 .map(|d| format!("{d}/skills/{}", skill.id))
                 .to_vec(),
-            Origin::Bundle => Vec::new(),
+            // 꾸러미의 스킬은 `<꾸러미 자리>/<이름>/skills/<id>` 다.
+            Origin::Bundle => {
+                let name = skill.dir.iter().nth_back(2).unwrap_or_default();
+                let name = name.to_string_lossy();
+                vec![format!("/{}/{name}/skills/{}", bundle::PLACE, skill.id)]
+            }
         };
         for (form, whole) in [(&real, true)]
             .into_iter()
@@ -619,6 +625,28 @@ mod tests {
             );
         }
         assert_eq!(note("ls -la"), None);
+
+        // 꾸러미의 것도 홈을 줄여 적은 꼴까지 알아본다.
+        let store = bundle::store("/home/me", None);
+        assert!(store.ends_with(bundle::PLACE));
+        assert!(bundle::store("", Some("/local")).ends_with(bundle::PLACE));
+        let kit = Skill {
+            dir: store.join("kit/skills/review"),
+            origin: Origin::Bundle,
+            ..skill("review")
+        };
+        for home in ["/home/me", "~", "$HOME", "${HOME}"] {
+            let path = format!("{home}/.local/share/openmake-code/bundles/kit/skills/review/a.sh");
+            let note = skill_note(&format!("sh \"{path}\" x"), std::slice::from_ref(&kit));
+            assert!(
+                note.is_some_and(
+                    |n| n.contains(&format!("스킬 review 의 파일을 실행합니다: {path} —"))
+                ),
+                "{path}"
+            );
+        }
+        let other = "sh ~/.local/share/openmake-code/bundles/kit2/skills/review/a.sh";
+        assert_eq!(skill_note(other, &[kit]), None);
         assert_eq!(note("ls ~/.agents/skills/reviewer"), None);
     }
 }

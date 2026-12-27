@@ -28,7 +28,8 @@ const INCOMING: &str = ".incoming-";
 const LEFT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const SKIPPED_SHOWN: usize = 5;
 /// 더할 때는 어떻게 쓸지 모른다.
-const ASKS: &str = "명령 실행은 그대로 묻습니다. 파일 변경도 --auto-edit 이 아니면 묻습니다.";
+/// 꾸러미를 두는 자리의 끝 — 확인 창이 이 꼴로 꾸러미의 스킬을 알아본다([`store`]).
+pub(crate) const PLACE: &str = "openmake-code/bundles";
 
 /// 꾸러미를 두는 자리.
 pub(crate) fn store(home: &str, local_app_data: Option<&str>) -> PathBuf {
@@ -247,7 +248,7 @@ async fn offer(
     ));
     w.given(&now.version);
     w.given(&short(&now.description));
-    received::describe(&mut w, &found, ASKS);
+    received::describe(&mut w, &found, received::ASKS);
     if let servers @ 1.. = mcp_servers(incoming)? {
         w.say(&format!(
             "MCP 서버 {servers}개는 대화를 시작할 때 서버마다 따로 묻습니다"
