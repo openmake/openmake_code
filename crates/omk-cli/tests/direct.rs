@@ -1629,6 +1629,78 @@ fn a_folder_that_holds_the_trust_record_is_never_trusted() {
     }
 }
 
+/// 같은 이름의 MCP 서버는 쓰일 것만 묻는다 — 내 설정, 작업 폴더, 꾸러미의 차례다. 앞의 것을 거절하면 뒤의 것이 쓰일 것이다.
+#[cfg(target_os = "macos")]
+#[test]
+fn only_the_server_that_will_be_used_is_asked_about() {
+    let pc = Pc::new();
+    let made = pc.home.join("made/kit");
+    let docs = |command: &str| serde_json::json!({"docs": {"type": "local", "command": [command]}, "extra": {"type": "local", "command": [command], "enabled": false}});
+    let config = |command: &str| serde_json::json!({"mcp": {"servers": docs(command)}}).to_string();
+    write_private(
+        &made.join("bundle.json"),
+        r#"{"name":"kit","version":"1.0"}"#,
+    );
+    let add = |mcp: &str, shown: &str| {
+        write_private(&made.join("mcp.json"), mcp);
+        let mut t = pc.terminal(&["agent", "bundle", "add", made.to_str().unwrap()]);
+        t.until(shown);
+        t.answer("[y/N]: ", "y");
+        let r = t.end();
+        assert_eq!(r.code, Some(0), "{}", r.out);
+    };
+    add(r#"{"servers":{}}"#, "mcp.json 의 MCP 서버를 쓰지");
+    add(&config("/usr/bin/false"), "MCP 서버 1개는");
+    write_private(
+        &Path::new(&pc.work_str()).join("opencode.json"),
+        &config("/usr/bin/true"),
+    );
+
+    const FOLDER: &str = "이 폴더의 opencode.json 에 MCP 서버가 있습니다: docs";
+    const BUNDLE: &str = "꾸러미 kit 에 MCP 서버가 있습니다: docs";
+    let open = |asked: &[(&str, &str)]| {
+        let (url, server) = serve(vec![listed(&[("m", "local")]), says("답")]);
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        let mut t = pc.terminal(&["agent", "질문"]);
+        for (what, answer) in asked {
+            t.until(what);
+            t.answer("[y/N]: ", answer);
+        }
+        let r = t.end();
+        assert_eq!(r.code, Some(0), "{}", r.out);
+        let windows = r.out.matches("에 MCP 서버가 있습니다: docs").count();
+        assert_eq!(windows, asked.len(), "{}", r.out);
+        server.join().unwrap();
+        // 접힌 줄을 편다.
+        r.out.replace('\r', "").replace("\n  │ ", "")
+    };
+    let same = "docs 를 쓰지 않습니다 — 같은 이름의 서버가 이미 있습니다";
+    for asked in [&[(FOLDER, "y")][..], &[]] {
+        let out = open(asked);
+        assert!(
+            out.contains(&format!("꾸러미 kit 의 MCP 서버 {same}")),
+            "{out}"
+        );
+    }
+    let r = pc.run(&["agent", "trust", "forget", "."]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(!open(&[(FOLDER, "n"), (BUNDLE, "y")]).contains(same));
+    assert!(!open(&[]).contains(same));
+
+    let r = pc.run(&["agent", "trust", "forget", "."]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    write_private(
+        &pc.home.join(".openmake/agent.json"),
+        &config("/usr/bin/true"),
+    );
+    assert_eq!(open(&[]).matches(same).count(), 2);
+}
+
 /// 꾸러미는 내용을 보고 더하고, 더한 뒤에 파일이 바뀌면 쓰지 않는다.
 #[cfg(target_os = "macos")]
 #[test]

@@ -195,9 +195,11 @@ fn decide(allowed: bool, local: bool, confined: bool, terminal: bool) -> Use {
     }
 }
 
-/// 허락받은 서버만 값을 풀어 돌려준다. `confined` 는 로컬 서버를 가둘 수 있는가.
+/// 허락받은 서버만 값을 풀어 돌려준다. `mine` 은 내 설정의 것, `confined` 는 로컬 서버를 가둘 수 있는가. 같은 이름은 내 것, 작업 폴더,
+/// 꾸러미의 차례로 하나만 쓰므로 앞의 것을 쓰게 됐으면 뒤의 것은 묻지 않는다.
 pub(crate) async fn allowed(
     received: Received,
+    mine: &McpConfig,
     base: &Path,
     folder: &str,
     confined: bool,
@@ -226,6 +228,10 @@ pub(crate) async fn allowed(
                     s.name()
                 )
             };
+            if mine.has(s.name()) || out.has(s.name()) {
+                notices.push(not_used("같은 이름의 서버가 이미 있습니다"));
+                continue;
+            }
             let use_it = decide(
                 source.allowed(&known, folder, s),
                 local,
