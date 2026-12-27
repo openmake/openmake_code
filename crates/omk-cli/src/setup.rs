@@ -585,7 +585,7 @@ pub(crate) fn save(base: &Path, setup: &mut Setup) -> Result<Option<Saved>, Stri
 pub(crate) fn finish(s: &Saved, continuing: bool) {
     if let Some(moved) = &s.moved {
         out::say(&format!(
-            "읽지 못하는 providers.json 을 {moved} 으로 옮겼습니다. 그 파일에 API 키가 있을 수 있으니 필요 없으면 지우세요."
+            "읽지 못하는 providers.json 을 ~/.openmake/{moved} 으로 옮겼습니다. 그 파일에 API 키가 있을 수 있으니 필요 없으면 지우세요."
         ));
     }
     out::say(&format!(
@@ -817,7 +817,7 @@ mod lines_tests {
         let saved = save(&dir, &mut setup).unwrap().unwrap();
         assert!(saved.moved.is_some());
         finish(&saved, false);
-        let names: Vec<String> = std::fs::read_dir(&dir)
+        let names: Vec<String> = std::fs::read_dir(dir.join("broken"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();

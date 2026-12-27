@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::{
-    Kept, KeySource, Provider, Providers, keep, load, looks_like_key, parse, set_aside, spilled,
+    Kept, KeySource, MAX, Provider, Providers, aside_then, gather, keep, load, looks_like_key,
+    parse, set_aside, spilled,
 };
 
 const MARKER: &str = "omk_test_SYNTH_secret";
@@ -251,9 +252,9 @@ fn keep_round_trips_and_keeps_the_others() {
     let second = load(&d.0).unwrap().unwrap();
     assert_eq!(second.get("a"), first.get("a"));
     assert_eq!(second.get("b"), Some(&b));
-    // 깨진 파일은 덮어쓰지 않고 옆에 둔다.
+    // 깨진 파일은 덮어쓰지 않고 따로 둔다.
     put(&file, "{");
-    let moved = "providers.json.broken-9".to_owned();
+    let moved = "broken/providers.json.broken-9".to_owned();
     assert_eq!(
         keep(&d.0, provider("c"), false, 9),
         Ok(Kept::Saved(Some(moved.clone())))
@@ -340,21 +341,229 @@ fn loose_permissions_and_links_are_refused() {
     std::os::unix::fs::symlink(&target, &file).unwrap();
     assert!(load(&d.0).is_err());
     assert!(set_aside(&d.0, 7).is_err());
-    assert!(file.symlink_metadata().is_ok());
+    assert!(keep(&d.0, provider("a"), false, 7).is_err());
+    assert!(file.is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "{}");
 }
 
 #[test]
 fn set_aside_moves_the_broken_file() {
     let d = tmp("aside");
-    put(&d.0.join("providers.json"), "{");
+    let file = d.0.join("providers.json");
+    put(&file, "{");
     let name = set_aside(&d.0, 123).unwrap();
-    assert_eq!(name, "providers.json.broken-123");
-    assert!(!d.0.join("providers.json").exists());
+    assert_eq!(name, "broken/providers.json.broken-123");
+    assert!(!file.exists());
     assert_eq!(fs::read_to_string(d.0.join(&name)).unwrap(), "{");
-    // 같은 이름이 있으면 덮어쓰지 않는다.
-    put(&d.0.join("providers.json"), "{}");
-    assert!(set_aside(&d.0, 123).is_err());
-    assert!(d.0.join("providers.json").exists());
+    // 같은 이름이 있으면 덮어쓰지 않고 다른 이름으로 둔다.
+    put(&file, "[");
+    let next = set_aside(&d.0, 123).unwrap();
+    assert_eq!(next, "broken/providers.json.broken-123-2");
+    assert_eq!(fs::read_to_string(d.0.join(&name)).unwrap(), "{");
+    assert_eq!(fs::read_to_string(d.0.join(&next)).unwrap(), "[");
+}
+
+/// 옮길 수 없으면 까닭을 말하고 원본을 그대로 둔다.
+#[test]
+fn a_broken_file_that_cannot_be_moved_stays() {
+    let d = tmp("aside-stays");
+    let file = d.0.join("providers.json");
+    put(&file, "{");
+    put(&d.0.join("broken"), "x");
+    let why = keep(&d.0, provider("a"), false, 1).unwrap_err();
+    assert!(why.contains("폴더가 아닙니다"), "{why}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+    assert_eq!(fs::read_to_string(d.0.join("broken")).unwrap(), "x");
+}
+
+/// 새 것을 쓰지 못하면 앞의 것이 제자리에 남는다.
+#[test]
+fn a_broken_file_comes_back_when_the_new_one_is_not_written() {
+    let d = tmp("aside-back");
+    let file = d.0.join("providers.json");
+    put(&file, "{");
+    // 규칙에 어긋나 쓰지 않을 것이면 옮기지도 않는다.
+    assert!(keep(&d.0, provider("openmake"), false, 1).is_err());
+    assert!(!d.0.join("broken").exists());
+    let full = || Err("디스크가 찼습니다".to_owned());
+    assert_eq!(
+        aside_then(&d.0, 1, full),
+        Err("디스크가 찼습니다".to_owned())
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+    assert_eq!(fs::read_dir(d.0.join("broken")).unwrap().count(), 0);
+    // 그 사이 생긴 것은 덮어쓰지 않고, 앞의 것이 어디 있는지 말한다.
+    let why = aside_then(&d.0, 1, || {
+        put(&file, "[");
+        full()
+    })
+    .unwrap_err();
+    assert!(why.contains("broken/providers.json.broken-1"), "{why}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "[");
+}
+
+/// 여러 창이 한꺼번에 해도 깨진 것은 한 번만 옮기고, 저장한 것과 옮긴 것을 하나도 잃지 않는다.
+#[test]
+fn moving_at_once_loses_nothing() {
+    let d = tmp("move-at-once");
+    put(&d.0.join("providers.json"), "{now");
+    for n in 0..20 {
+        put(
+            &d.0.join(format!("providers.json.broken-{n}")),
+            &format!("{{{n}"),
+        );
+    }
+    let start = std::sync::Barrier::new(8);
+    let (saved, gathered) = std::thread::scope(|s| {
+        let (d, start) = (&d, &start);
+        let keeping: Vec<_> = (0..4)
+            .map(|i| {
+                s.spawn(move || {
+                    start.wait();
+                    // 옛 것과 이름이 겹치는 초다.
+                    keep(&d.0, provider(&format!("p{i}")), false, 7).unwrap()
+                })
+            })
+            .collect();
+        let gathering: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(move || {
+                    start.wait();
+                    gather(&d.0)
+                })
+            })
+            .collect();
+        let saved: Vec<_> = keeping.into_iter().map(|t| t.join().unwrap()).collect();
+        let gathered: Vec<_> = gathering.into_iter().map(|t| t.join().unwrap()).collect();
+        (saved, gathered)
+    });
+    let moved = saved.iter().filter(|k| **k != Kept::Saved(None)).count();
+    assert_eq!(moved, 1, "{saved:?}");
+    assert!(
+        gathered.iter().all(|(_, why)| why.is_none()),
+        "{gathered:?}"
+    );
+    let last = gather(&d.0);
+    let all: usize = gathered.iter().map(|(n, _)| n).sum();
+    assert_eq!((all + last.0, last.1), (20, None));
+    assert_eq!(load(&d.0).unwrap().unwrap().all.len(), 4);
+    let mut texts: Vec<_> = fs::read_dir(d.0.join("broken"))
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    texts.sort();
+    let mut want: Vec<_> = (0..20).map(|n| format!("{{{n}")).collect();
+    want.push("{now".to_owned());
+    want.sort();
+    assert_eq!(texts, want);
+}
+
+/// UTF-8 이 아니거나 아주 크거나 빈 파일도 까닭에 내용을 싣지 않고, 옮기고 새로 만든다. 적힌 키는 가린다.
+#[test]
+fn unreadable_files_do_not_show_their_text() {
+    let d = tmp("unreadable");
+    let file = d.0.join("providers.json");
+    let key = format!(r#"{{"api_key":"{MARKER}""#);
+    let big = " ".repeat(usize::try_from(MAX).unwrap());
+    for (n, (text, keys)) in [
+        ([key.as_bytes(), b"\xff\xfe"].concat(), 1),
+        ([key.as_bytes(), big.as_bytes()].concat(), 1),
+        (Vec::new(), 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put(&file, "");
+        fs::write(&file, &text).unwrap();
+        let why = load(&d.0).unwrap_err();
+        assert!(!why.contains(MARKER), "{why}");
+        assert_eq!(spilled(&d.0, true).len(), keys);
+        let now = i64::try_from(n).unwrap();
+        let saved = keep(&d.0, provider("a"), false, now).unwrap();
+        let Kept::Saved(Some(moved)) = saved else {
+            panic!("{saved:?}")
+        };
+        assert_eq!(fs::read(d.0.join(&moved)).unwrap(), text);
+        assert_eq!(spilled(&d.0, false).len(), keys);
+        fs::remove_file(d.0.join(moved)).unwrap();
+    }
+}
+
+/// 옛 판이 옆에 둔 것은 새 폴더로 옮긴다. 이름이 겹치면 덮어쓰지 않는다. 옮기기 앞뒤 모두 그 안의 키를 가린다.
+#[test]
+fn what_an_older_version_left_is_gathered() {
+    let d = tmp("gather");
+    let old = ["1", "2"].map(|n| d.0.join(format!("providers.json.broken-{n}")));
+    assert_eq!(gather(&d.0), (0, None));
+    assert!(!d.0.join("broken").exists() && !d.0.join("providers.lock").exists());
+    let key = |n: &str| format!("{MARKER}_{n}");
+    let text = |n: &str| format!(r#"{{"api_key":"{}""#, key(n));
+    put(&old[0], &text("one"));
+    put(&old[1], &text("two"));
+    fs::create_dir(d.0.join("broken")).unwrap();
+    let there = d.0.join("broken/providers.json.broken-1");
+    put(&there, &text("there"));
+    // 다른 창이 저장하는 중이면 다음에 옮긴다.
+    let held = super::lock(&d.0).unwrap();
+    assert_eq!(gather(&d.0), (0, None));
+    drop(held);
+    let mut want = vec![key("one"), key("two"), key("there")];
+    want.sort();
+    assert_eq!(spilled(&d.0, false), want);
+    assert_eq!(gather(&d.0), (2, None));
+    assert_eq!(spilled(&d.0, false), want);
+    assert!(!old[0].exists() && !old[1].exists());
+    assert_eq!(fs::read_to_string(&there).unwrap(), text("there"));
+    for (name, n) in [("broken-1-2", "one"), ("broken-2", "two")] {
+        let at = d.0.join(format!("broken/providers.json.{name}"));
+        assert_eq!(fs::read_to_string(at).unwrap(), text(n));
+    }
+    assert_eq!(gather(&d.0), (0, None));
+}
+
+/// 옮긴 것은 나만 보고, 링크는 따라가지도 옮기지도 않는다.
+#[cfg(unix)]
+#[test]
+fn what_is_moved_is_private_and_links_are_not_followed() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let d = tmp("gather-private");
+    let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let old = d.0.join("providers.json.broken-1");
+    put(&old, "{");
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
+    let broken = d.0.join("broken");
+    fs::create_dir(&broken).unwrap();
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+    // 링크인 옛 파일은 그대로 두고, 가리킨 것의 권한도 바꾸지 않는다.
+    let target = d.0.join("target.json");
+    fs::write(&target, "{").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    let link = d.0.join("providers.json.broken-0");
+    symlink(&target, &link).unwrap();
+    let (moved, why) = gather(&d.0);
+    assert_eq!(moved, 1);
+    assert!(
+        why.as_ref().is_some_and(|w| w.contains("심볼릭 링크")),
+        "{why:?}"
+    );
+    assert!(link.is_symlink());
+    assert_eq!(mode(&target), 0o644);
+    assert_eq!(mode(&broken), 0o700);
+    assert_eq!(mode(&broken.join("providers.json.broken-1")), 0o600);
+    // 폴더가 링크면 그리로 옮기지 않는다.
+    fs::remove_file(&link).unwrap();
+    fs::remove_dir_all(&broken).unwrap();
+    let out = d.0.join("elsewhere");
+    fs::create_dir(&out).unwrap();
+    symlink(&out, &broken).unwrap();
+    put(&old, "{");
+    let (moved, why) = gather(&d.0);
+    assert_eq!(moved, 0);
+    assert!(why.is_some_and(|w| w.contains("심볼릭 링크")));
+    put(&d.0.join("providers.json"), "{");
+    assert!(set_aside(&d.0, 7).is_err());
+    assert!(old.exists() && d.0.join("providers.json").exists());
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
 }
 
 /// 틀린 까닭과 고치는 법이 나온다. 적은 값은 나오지 않는다.

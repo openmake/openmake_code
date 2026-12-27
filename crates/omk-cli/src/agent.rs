@@ -1436,7 +1436,7 @@ pub(crate) fn find_sessions(
     Ok(hits.other(now).map(str::to_owned))
 }
 
-/// 이 PC 가 아는 비밀 — 로그인 키와 모든 제공자의 키. 고르지 않은 제공자의 키도 명령의 출력에 섞일 수 있다.
+/// 이 PC 가 아는 비밀 — 로그인 키와 모든 제공자의 키, 읽지 못해 옮겨 둔 설정의 키(옛 판이 남긴 것은 여기서 옮긴다). 고르지 않은 제공자의 키도 명령의 출력에 섞일 수 있다.
 fn known_secrets(
     ctx: &Context,
     loaded: &Result<Option<providers::Providers>, String>,
@@ -1445,6 +1445,18 @@ fn known_secrets(
     let env = |name: &str| std::env::var(name).ok();
     let listed = loaded.as_ref().ok().and_then(Option::as_ref);
     let mut secrets = listed.map(|p| p.secrets(&env)).unwrap_or_default();
+    let (moved, stuck) = providers::gather(&ctx.dir);
+    if moved > 0 {
+        out::err(&format!(
+            "옛 판이 남긴 읽지 못하는 providers.json {moved}개를 ~/.openmake/broken 폴더로 옮겼습니다. API 키가 있을 수 있으니 필요 없으면 지우세요."
+        ));
+    }
+    if let Some(why) = stuck {
+        out::err(&format!(
+            "주의: 옛 판이 남긴 providers.json.broken-… 을 ~/.openmake/broken 폴더로 옮기지 못했습니다. API 키가 있을 수 있으니 필요 없으면 지우세요. {}",
+            visible::line(&why)
+        ));
+    }
     secrets.extend(providers::spilled(&ctx.dir, loaded.is_err()));
     secrets.extend(login.map(|cfg| cfg.api_key.clone()));
     secrets
