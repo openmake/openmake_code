@@ -34,6 +34,21 @@ pub fn line(s: &str) -> String {
     out
 }
 
+/// 이미 보이는 꼴로 바꾼 우리 문구를 그리기 앞서 한 번 더 거른다 — [`line`] 과 같되 두 그림을 잇는 U+200D 는 둔다.
+pub fn drawn(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut emoji = Emoji::default();
+    while let Some(c) = chars.next() {
+        if emoji.part(c, chars.peek().copied()) {
+            out.push(c);
+        } else {
+            push(&mut out, c);
+        }
+    }
+    out
+}
+
 /// 받은 저장소·꾸러미가 적은 글 한 줄 — [`line`] 에 더해 이어진 빈칸(`␣`)과 빈칸처럼 보이는 글자도 보인다. 빈칸을 채워 다음 줄을 우리가 한
 /// 말처럼 시작하거나, 뒤의 글을 멀리 밀지 못한다.
 pub fn received(s: &str) -> String {
@@ -130,7 +145,14 @@ fn spelled(s: &str, m: &Marks) -> String {
         }
     };
     let mut joined = 0;
-    for (i, c) in s.char_indices() {
+    let mut chars = s.char_indices().peekable();
+    let mut emoji = Emoji::default();
+    while let Some((i, c)) = chars.next() {
+        if emoji.part(c, chars.peek().map(|(_, c)| *c)) {
+            turn(&mut out, false);
+            out.push(c);
+            continue;
+        }
         let space = c == ' ' && spaced(i);
         let escaped = !hidden(c) && (blank(c) || m.on.starts_with(c) || m.off.starts_with(c));
         turn(&mut out, space || escaped || hidden(c));
@@ -149,6 +171,50 @@ fn spelled(s: &str, m: &Marks) -> String {
     }
     turn(&mut out, false);
     out
+}
+
+/// 앞의 그림 글자를 색 있는 그림으로 그리게 하는 글자(⚠️).
+const EMOJI_STYLE: char = '\u{fe0f}';
+/// 두 그림 글자를 하나로 잇는 글자(👨‍👩‍👧).
+const JOINER: char = '\u{200d}';
+
+/// 글자를 차례로 받아 이모지에 딸린 보이지 않는 글자를 가린다.
+#[derive(Default)]
+struct Emoji {
+    before: Option<char>,
+    /// 바로 앞이 그림 글자다 — 그 뒤에 붙은 U+FE0F 하나까지.
+    picture: bool,
+}
+
+impl Emoji {
+    /// `c` 가 이모지에 딸린 글자인가. 그림 뒤에 하나만 붙은 U+FE0F 와 두 그림을 잇는 U+200D 만이다.
+    fn part(&mut self, c: char, next: Option<char>) -> bool {
+        let part = match c {
+            EMOJI_STYLE => self.before.is_some_and(pictured) && !next.is_some_and(selector),
+            JOINER => self.picture && next.is_some_and(pictured),
+            _ => false,
+        };
+        self.picture = pictured(c) || (c == EMOJI_STYLE && part);
+        self.before = Some(c);
+        part
+    }
+}
+
+/// 변이 선택자.
+fn selector(c: char) -> bool {
+    matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// 그림 글자인가. 유니코드의 `Extended_Pictographic` 을 덩어리로 어림한다 — 글자·숫자·빈칸은 들지 않는다.
+fn pictured(c: char) -> bool {
+    matches!(c,
+        '\u{a9}' | '\u{ae}' | '\u{203c}' | '\u{2049}' | '\u{2122}' | '\u{2139}' | '\u{2194}'..='\u{2199}'
+        | '\u{21a9}' | '\u{21aa}' | '\u{231a}' | '\u{231b}' | '\u{2328}' | '\u{23cf}' | '\u{23e9}'..='\u{23fa}'
+        | '\u{24c2}' | '\u{25aa}' | '\u{25ab}' | '\u{25b6}' | '\u{25c0}' | '\u{25fb}'..='\u{25fe}'
+        | '\u{2600}'..='\u{2767}' | '\u{2794}'..='\u{27bf}' | '\u{2934}' | '\u{2935}' | '\u{2b05}'..='\u{2b07}'
+        | '\u{2b1b}' | '\u{2b1c}' | '\u{2b50}' | '\u{2b55}' | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}'
+        | '\u{1f000}'..='\u{1faff}'
+    )
 }
 
 /// 앞 글자와 합쳐 그려져, 한 글자로 적은 것과 같아 보이는 글자 — 결합 부호, 한글의 가운뎃소리·끝소리, 가나의 탁점.
@@ -181,7 +247,9 @@ pub fn numbered(shown: &str, lines: usize, show: fn(&str) -> String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{command, command_plain, exact, hidden, line, numbered, question, received, text};
+    use super::{
+        command, command_plain, drawn, exact, hidden, line, numbered, question, received, text,
+    };
 
     #[test]
     fn blanks_of_received_text_are_shown() {
@@ -211,6 +279,25 @@ mod tests {
                 "\u{1100}\u{1161}\u{11a8}\x1b[7m‹풀어 쓴 글자 2개›\x1b[27m",
             ),
             ("e\u{301} ", "e\u{301}\x1b[7m␣‹풀어 쓴 글자 1개›\x1b[27m"),
+            // 그림 글자에 딸린 것은 그대로다.
+            ("⚠\u{fe0f} 주의", "⚠\u{fe0f} 주의"),
+            ("❤\u{fe0f}\u{200d}🔥", "❤\u{fe0f}\u{200d}🔥"),
+            ("👨🏽\u{200d}👩\u{200d}👧", "👨🏽\u{200d}👩\u{200d}👧"),
+            // 다른 데 붙었거나 더 붙은 것은 보인다.
+            ("a\u{fe0f}", "a\x1b[7m\\u{fe0f}\x1b[27m"),
+            ("1\u{fe0f}", "1\x1b[7m\\u{fe0f}\x1b[27m"),
+            ("가\u{fe0f}", "가\x1b[7m\\u{fe0f}\x1b[27m"),
+            ("⚠ \u{fe0f}", "⚠ \x1b[7m\\u{fe0f}\x1b[27m"),
+            ("\u{fe0f}⚠", "\x1b[7m\\u{fe0f}\x1b[27m⚠"),
+            ("⚠\u{fe0f}\u{fe0f}", "⚠\x1b[7m\\u{fe0f}\\u{fe0f}\x1b[27m"),
+            ("⚠\u{fe0e}", "⚠\x1b[7m\\u{fe0e}\x1b[27m"),
+            ("👨\u{200d}a", "👨\x1b[7m\\u{200d}\x1b[27ma"),
+            ("👨\u{200d}", "👨\x1b[7m\\u{200d}\x1b[27m"),
+            ("a\u{200d}👨", "a\x1b[7m\\u{200d}\x1b[27m👨"),
+            (
+                "👨\u{200d}\u{200d}👩",
+                "👨\x1b[7m\\u{200d}\\u{200d}\x1b[27m👩",
+            ),
         ] {
             assert_eq!(exact(raw), shown, "{raw:?}");
         }
@@ -282,6 +369,25 @@ mod tests {
             assert_eq!(question(s), s);
         }
         assert_eq!(text("가\n\n나\r\n"), "가\n\n나\\r\n");
+    }
+
+    #[test]
+    fn drawing_keeps_joined_pictures_and_nothing_else_hidden() {
+        for (s, want) in [
+            (
+                "👨\u{200d}👩\u{200d}👧 ⚠\u{fe0f}",
+                "👨\u{200d}👩\u{200d}👧 ⚠\u{fe0f}",
+            ),
+            ("❤\u{fe0f}\u{200d}🔥", "❤\u{fe0f}\u{200d}🔥"),
+            ("a\u{200d}b", "a\\u{200d}b"),
+            ("👨\u{200d}", "👨\\u{200d}"),
+            ("👨\u{200d}\u{200d}👩", "👨\\u{200d}\\u{200d}👩"),
+            ("a\u{202e}\x1b[1m\t\n", "a\\u{202e}\\x1b[1m\\t\\n"),
+        ] {
+            assert_eq!(drawn(s), want, "{s:?}");
+        }
+        // 이름과 주소에 쓰는 것은 앞처럼 모두 보인다.
+        assert_eq!(line("👨\u{200d}👩"), "👨\\u{200d}👩");
     }
 
     #[test]

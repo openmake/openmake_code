@@ -59,7 +59,7 @@ pub(crate) fn styled(s: &str) -> Vec<Spans> {
             if !text.is_empty() {
                 spans.push(Span {
                     style,
-                    text: visible::line(text),
+                    text: visible::drawn(text),
                 });
             }
         };
@@ -207,6 +207,16 @@ mod tests {
             text: s.to_owned(),
         }];
         wrap(&line, width, mark).iter().map(|r| text(r)).collect()
+    }
+
+    /// 확인 창이 그대로 둔 이모지를 화면이 다시 풀지 않고, 칸도 한 글자로 센다.
+    #[test]
+    fn a_joined_picture_stays_one() {
+        let family = "👨\u{200d}👩\u{200d}👧";
+        let got = styled(&format!("\x1b[32m| {family} | ⚠\u{fe0f} |\x1b[0m"));
+        assert_eq!(text(&got[0]), format!("| {family} | ⚠\u{fe0f} |"));
+        assert_eq!((width(family), width("⚠\u{fe0f}")), (2, 2));
+        assert_eq!(text(&styled("a\u{200d}b")[0]), "a\\u{200d}b");
     }
 
     #[test]
