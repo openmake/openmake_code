@@ -33,7 +33,7 @@ fn record(path: &str, before: Option<&str>, after: Option<&str>) -> ChangeRecord
 fn all_of(store: &mut UndoStore, question: usize, undone: bool) {
     let paths = store.of(question).into_iter().map(|e| e.path).collect();
     store
-        .mark(question, undone, paths, BTreeMap::new())
+        .mark(question, undone, paths, BTreeMap::new(), (0, &[]))
         .unwrap();
 }
 
@@ -185,7 +185,9 @@ fn what_could_not_be_undone_stays_and_can_be_passed() {
     store.add(2, &record("a", Some("1"), Some("2")));
     store.add(2, &record("b", None, Some("3")));
     let b = BTreeMap::from([("b".to_owned(), 0o600)]);
-    store.mark(2, true, vec!["b".to_owned()], b).unwrap();
+    store
+        .mark(2, true, vec!["b".to_owned()], b, (0, &[]))
+        .unwrap();
     for store in [&mut store, &mut UndoStore::open(&t.0, ID)] {
         let paths = |store: &UndoStore, redo| -> Vec<String> {
             store.left(2, redo).into_iter().map(|e| e.path).collect()
@@ -224,7 +226,7 @@ fn a_passed_question_is_reached_again() {
     assert!(store.pass(2, false));
     assert_eq!(store.next(false), Some(1));
     let a = vec!["a".to_owned()];
-    store.mark(1, true, a, BTreeMap::new()).unwrap();
+    store.mark(1, true, a, BTreeMap::new(), (0, &[])).unwrap();
     assert_eq!(store.next(false), Some(2));
 }
 
@@ -244,4 +246,33 @@ fn a_question_with_only_lost_changes_is_the_last_one() {
     );
     assert_eq!(store.next_undo(), Some(2));
     assert_eq!(UndoStore::open(&t.0, ID).next_undo(), Some(2));
+}
+
+/// 다시 열어도 마지막 질문 뒤에 되돌린 것을 안다. 그 뒤에 물었으면 이미 알린 것이다.
+#[test]
+fn what_was_undone_after_the_last_question_is_known_again() {
+    let t = tmp("untold");
+    let mut store = UndoStore::open(&t.0, ID);
+    store.add(1, &record("a", None, Some("1")));
+    store.add(1, &record("b", None, Some("1")));
+    let (a, both) = (vec!["a".to_owned()], vec!["a".to_owned(), "b".to_owned()]);
+    let mut mark = |undone, paths: &[String], seen: (usize, &[String])| {
+        let paths = paths.to_vec();
+        store.mark(1, undone, paths, BTreeMap::new(), seen).unwrap();
+    };
+    mark(true, &both, (1, &a));
+    mark(false, &both, (2, &both));
+    // 이미 그 내용이라 바꾼 것이 없으면 알릴 것도 없다.
+    mark(true, &both, (2, &[]));
+    let mut again = UndoStore::open(&t.0, ID);
+    let of = |asked| -> Vec<Moved> { again.moved_after(asked).cloned().collect() };
+    let redone = Moved {
+        redo: true,
+        asked: 2,
+        paths: both.clone(),
+    };
+    assert_eq!(of(3), []);
+    assert_eq!(of(2), [redone]);
+    assert_eq!(of(1).len(), 2);
+    assert!(again.take_notice().is_none());
 }

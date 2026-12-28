@@ -12,7 +12,7 @@ use omk_bridge_host::visible;
 
 use crate::changes::{Span, span};
 use crate::desk::Session;
-use crate::undo_store::Entry;
+use crate::undo_store::{Entry, UndoStore};
 
 /// 한 파일에 할 일. 내용은 sha256 으로 말한다.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +96,7 @@ pub enum End {
 pub struct Plan {
     question: usize,
     redo: bool,
+    earlier: bool,
     spans: Vec<Span>,
     steps: Vec<Step>,
 }
@@ -103,6 +104,11 @@ pub struct Plan {
 impl Plan {
     pub fn steps(&self) -> &[Step] {
         &self.steps
+    }
+
+    /// 마지막 질문이 아니라 더 앞의 질문이 바꾼 것이다.
+    pub fn earlier(&self) -> bool {
+        self.earlier
     }
 
     /// 바꿀 파일이 있다.
@@ -121,7 +127,10 @@ pub async fn plan(session: &Session, redo: bool) -> Option<Plan> {
     let spans = span(&entries);
     let mut now = BTreeMap::new();
     for s in &spans {
-        if let Ok(content) = session.tools.text(&s.path).await {
+        if session.tools.relinked(&s.path).await {
+            // 어느 내용과도 같지 않다 — 그 뒤에 바뀐 것이다.
+            now.insert(s.path.clone(), Some(String::new()));
+        } else if let Ok(content) = session.tools.text(&s.path).await {
             now.insert(s.path.clone(), sha(content.as_deref()));
         }
     }
@@ -129,6 +138,7 @@ pub async fn plan(session: &Session, redo: bool) -> Option<Plan> {
     Some(Plan {
         question,
         redo,
+        earlier: question < session.question.load(Ordering::SeqCst),
         spans,
         steps,
     })
@@ -182,10 +192,17 @@ fn decide(entries: &[Entry], now: &BTreeMap<String, Option<String>>, redo: bool)
 /// 다음 질문 앞에 붙일 줄(영어).
 fn note(paths: &[String], redo: bool) -> String {
     let what = if redo { "redid" } else { "undid" };
+    let paths: Vec<String> = paths.iter().map(|p| visible::line(p)).collect();
     format!(
         "{FILES_MOVED}{what} the file changes of the previous request: {}]",
         paths.join(", ")
     )
+}
+
+/// 이어 연 대화에서 모델이 아직 모르는 되돌리기 — `asked` 는 그 대화에서 물은 수다.
+pub(crate) fn untold(store: &UndoStore, asked: usize) -> Vec<String> {
+    let moved = store.moved_after(asked);
+    moved.map(|m| note(&m.paths, m.redo)).collect()
 }
 
 /// 끝까지 가지 못한 질문이 이미 바꾼 파일의 수. `before` 는 부르기 전의 질문 번호 — 질문이 아니었으면 그대로다.
@@ -209,6 +226,7 @@ pub async fn run(session: &mut Session, plan: Plan) -> Undone {
         redo,
         spans,
         steps,
+        ..
     } = plan;
     let mut files = Vec::new();
     // 끝난 것(이미 그 내용이던 것까지)과 실제로 바꾼 것.
@@ -260,7 +278,7 @@ pub async fn run(session: &mut Session, plan: Plan) -> Undone {
                             modes.insert(path.clone(), mode);
                         }
                         settled.push(path.clone());
-                        changed.push(visible::line(&path));
+                        changed.push(path.clone());
                         files.push(Moved::Put {
                             path,
                             removed: to.is_none(),
@@ -282,7 +300,11 @@ pub async fn run(session: &mut Session, plan: Plan) -> Undone {
             false => End::Stuck,
         }
     } else {
-        not_recorded = session.store().mark(question, !redo, settled, modes).err();
+        not_recorded = {
+            let seen = (session.talk.questions(), changed.as_slice());
+            let mut store = session.store();
+            store.mark(question, !redo, settled, modes, seen).err()
+        };
         if files.iter().any(|f| matches!(f, Moved::Skip { .. })) {
             End::Part
         } else if changed.is_empty() {

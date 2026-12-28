@@ -106,7 +106,7 @@
 "chat.side.none" = "Keine Dateien wurden geändert.";
 "chat.side.noRecord" = "Der vorherige Inhalt wurde nicht aufbewahrt.";
 "chat.side.cut" = "Zu lang. Nur der Anfang wird angezeigt.";
-"chat.side.undo" = "Letzte Frage rückgängig machen";
+"chat.side.undo" = "Rückgängig machen";
 "chat.side.redo" = "Wiederholen";
 "chat.side.commands" = "Änderungen durch Befehle stehen hier nicht und können nicht rückgängig gemacht werden.";
 "chat.undone.undo" = "Dateiänderungen rückgängig gemacht";
@@ -249,6 +249,7 @@
 "undo.ask.titleRedo" = "Dateiänderungen wiederholen?";
 "undo.ask.yes" = "Rückgängig machen";
 "undo.ask.yesRedo" = "Wiederholen";
+"undo.ask.earlier" = "Diese Änderungen stammen von einer früheren Frage.";
 "undo.ask.commands" = "Von Befehlen vorgenommene Änderungen sind nicht enthalten.";
 "undo.ask.undo" = "Rückgängig: %@";
 "undo.ask.redo" = "Wiederholen: %@";

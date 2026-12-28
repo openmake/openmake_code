@@ -106,7 +106,7 @@
 "chat.side.none" = "No files were changed.";
 "chat.side.noRecord" = "The earlier content was not kept.";
 "chat.side.cut" = "Too long. Only the beginning is shown.";
-"chat.side.undo" = "Undo last question";
+"chat.side.undo" = "Undo";
 "chat.side.redo" = "Redo";
 "chat.side.commands" = "Changes made by commands are not listed here and cannot be undone.";
 "chat.undone.undo" = "File changes undone";
@@ -249,6 +249,7 @@
 "undo.ask.titleRedo" = "Redo the file changes?";
 "undo.ask.yes" = "Undo";
 "undo.ask.yesRedo" = "Redo";
+"undo.ask.earlier" = "These changes were made by an earlier question.";
 "undo.ask.commands" = "Changes made by commands are not included.";
 "undo.ask.undo" = "Undo: %@";
 "undo.ask.redo" = "Redo: %@";

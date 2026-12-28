@@ -932,7 +932,13 @@ async fn undo_files(
     };
     if plan.writes() {
         let steps = plan.steps().to_vec();
-        let mut waiting = asks.ask(None, Ask::Undo { redo, steps });
+        let earlier = plan.earlier();
+        let ask = Ask::Undo {
+            redo,
+            earlier,
+            steps,
+        };
+        let mut waiting = asks.ask(None, ask);
         match until(rx, asks, waiting.answer()).await {
             Ok(Answer::Yes) => {}
             Ok(_) => return Some((End::Undone, None)),

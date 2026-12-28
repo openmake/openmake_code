@@ -61,6 +61,8 @@ pub enum Ask {
     /// 사용자가 시킨 되돌리기(`redo` 면 다시 하기). 파일마다 할 일이다.
     Undo {
         redo: bool,
+        /// 마지막 질문이 아니라 더 앞의 질문이 바꾼 것이다.
+        earlier: bool,
         steps: Vec<Step>,
     },
 }
@@ -364,8 +366,16 @@ impl Dialogs {
                     detail: match &c.ask {
                         Ask::Change(change) => Some(change_view(c, change, s)),
                         Ask::Mcp(call) => Some(call_view(c, call, s)),
-                        Ask::Undo { redo, steps } => Some(DetailView {
-                            notes: vec![label(key!("undo.ask.commands"))],
+                        Ask::Undo {
+                            redo,
+                            earlier,
+                            steps,
+                        } => Some(DetailView {
+                            notes: earlier
+                                .then(|| label(key!("undo.ask.earlier")))
+                                .into_iter()
+                                .chain([label(key!("undo.ask.commands"))])
+                                .collect(),
                             lines: changes::asked(steps, *redo, s),
                             ..DetailView::default()
                         }),
@@ -1211,13 +1221,31 @@ mod tests {
                 kept: vec![],
             },
         ];
-        let mut d = Dialogs::default();
-        d.push(Kind::Confirm(Confirm {
-            asker: Asker::Chat(1),
-            subagent: None,
-            ask: Ask::Undo { redo: false, steps },
-        }));
-        let v = d.view(&s, Instant::now()).unwrap();
+        let view = |earlier| {
+            let mut d = Dialogs::default();
+            d.push(Kind::Confirm(Confirm {
+                asker: Asker::Chat(1),
+                subagent: None,
+                ask: Ask::Undo {
+                    redo: false,
+                    earlier,
+                    steps: steps.clone(),
+                },
+            }));
+            d.view(&s, Instant::now()).unwrap()
+        };
+        let notes = |earlier| -> Vec<String> {
+            let notes = view(earlier).detail.unwrap().notes;
+            notes.iter().map(|n| format!("{n:?}")).collect()
+        };
+        assert_eq!(notes(false).len(), 1);
+        let told = notes(true);
+        assert!(
+            told[0].contains(s.get(key!("undo.ask.earlier"))),
+            "{told:?}"
+        );
+        assert_eq!(told[1..], notes(false));
+        let v = view(false);
         let lines = v.detail.unwrap().lines;
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(!lines[0].contains('\u{202e}'));

@@ -106,7 +106,7 @@
 "chat.side.none" = "変更されたファイルはありません。";
 "chat.side.noRecord" = "変更前の内容は残っていません。";
 "chat.side.cut" = "長いため、先頭だけを表示しています。";
-"chat.side.undo" = "最後の質問を元に戻す";
+"chat.side.undo" = "元に戻す";
 "chat.side.redo" = "やり直す";
 "chat.side.commands" = "コマンドによる変更はここに表示されず、元に戻すこともできません。";
 "chat.undone.undo" = "ファイルを元に戻しました";
@@ -249,6 +249,7 @@
 "undo.ask.titleRedo" = "ファイルの変更をやり直しますか？";
 "undo.ask.yes" = "元に戻す";
 "undo.ask.yesRedo" = "やり直す";
+"undo.ask.earlier" = "さらに前の質問による変更です。";
 "undo.ask.commands" = "コマンドが変更したものは含まれません。";
 "undo.ask.undo" = "元に戻します: %@";
 "undo.ask.redo" = "やり直します: %@";

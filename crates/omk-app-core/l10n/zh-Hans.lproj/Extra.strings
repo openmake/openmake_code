@@ -106,7 +106,7 @@
 "chat.side.none" = "没有更改任何文件。";
 "chat.side.noRecord" = "未保留更改前的内容。";
 "chat.side.cut" = "内容过长，仅显示开头部分。";
-"chat.side.undo" = "撤销上一次提问";
+"chat.side.undo" = "撤销";
 "chat.side.redo" = "重做";
 "chat.side.commands" = "由命令做出的更改不在此列出，也无法撤销。";
 "chat.undone.undo" = "已撤销文件更改";
@@ -249,6 +249,7 @@
 "undo.ask.titleRedo" = "要重做文件更改吗？";
 "undo.ask.yes" = "撤销";
 "undo.ask.yesRedo" = "重做";
+"undo.ask.earlier" = "这些是更早的提问所做的更改。";
 "undo.ask.commands" = "不包括命令所做的更改。";
 "undo.ask.undo" = "撤销: %@";
 "undo.ask.redo" = "重做: %@";

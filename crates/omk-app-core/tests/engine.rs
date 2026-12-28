@@ -511,7 +511,7 @@ fn undoing_asks_first_and_does_what_was_asked() {
     engine.undo(false);
     let (id, ask) = asked(&rx);
     assert!(
-        matches!(&ask, Ask::Undo { redo: false, steps } if steps.len() == 2),
+        matches!(&ask, Ask::Undo { redo: false, earlier: false, steps } if steps.len() == 2),
         "{ask:?}"
     );
     engine.answer(id, Answer::No);
@@ -578,6 +578,98 @@ fn undoing_asks_first_and_does_what_was_asked() {
         last.contains("[The user undid the file changes") && last.contains("[The user redid"),
         "{last}"
     );
+}
+
+/// 되돌린 뒤 이어 연 대화의 다음 질문에도 그 사실이 실린다 — 한 번만.
+#[test]
+fn an_undo_is_told_after_the_conversation_is_opened_again() {
+    let bed = Bed::new("untold");
+    let list = || plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]}));
+    let (url, seen) = bed.model(vec![
+        use_tool("write", json!({"path": "a.txt", "content": "하나\n"})),
+        says("끝"),
+        list(),
+        says("응"),
+        list(),
+        says("응"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("만들어 줘".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    engine.undo(false);
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    assert!(!bed.work("a.txt").exists());
+    drop(engine);
+    until_msg(&rx, |m| *m == Msg::Closed);
+    for _ in 0..2 {
+        let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+        engine.open(bed.open(&url, Start::Last));
+        until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+        engine.send("이어서".into());
+        done(&rx);
+        let last = seen.lock().unwrap().last().unwrap().1.to_string();
+        let told = "[The user undid the file changes of the previous request: a.txt]";
+        assert_eq!(last.matches(told).count(), 1, "{last}");
+        drop(engine);
+        until_msg(&rx, |m| *m == Msg::Closed);
+    }
+}
+
+/// 마지막 질문의 것을 되돌린 뒤 또 누르면 더 앞의 질문의 것이라고 말한다.
+#[test]
+fn undoing_an_earlier_question_is_told() {
+    let bed = Bed::new("earlier");
+    let write = |path: &str| use_tool("write", json!({"path": path, "content": "x\n"}));
+    let (url, _) = bed.model(vec![write("a"), says("끝"), write("b"), says("끝")]);
+    let (engine, rx) = bed.talking(&url);
+    for q in ["하나", "둘"] {
+        engine.send(q.into());
+        let (id, _) = asked(&rx);
+        engine.answer(id, Answer::Yes);
+        done(&rx);
+    }
+    for (redo, want) in [(false, false), (false, true), (true, true), (true, false)] {
+        engine.undo(redo);
+        let (id, ask) = asked(&rx);
+        assert!(
+            matches!(ask, Ask::Undo { earlier, .. } if earlier == want),
+            "{redo} {want}: {ask:?}"
+        );
+        engine.answer(id, Answer::Yes);
+        done(&rx);
+    }
+}
+
+/// 답한 뒤에 자리가 바뀐 파일은 묻기 전에 뺀다.
+#[cfg(unix)]
+#[test]
+fn a_file_whose_place_has_moved_is_left_alone() {
+    let bed = Bed::new("moved");
+    let (url, _) = bed.model(vec![
+        use_tool("write", json!({"path": "a.txt", "content": "x\n"})),
+        says("끝"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("만들어 줘".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    std::fs::rename(bed.work("a.txt"), bed.work("b.txt")).unwrap();
+    std::os::unix::fs::symlink("b.txt", bed.work("a.txt")).unwrap();
+    engine.undo(false);
+    let all = done(&rx);
+    assert!(!all.iter().any(|m| matches!(m, Msg::Ask { .. })), "{all:?}");
+    let why = Strings::new(Lang::Ko).get("undo.why.since").to_owned();
+    let skipped = |m: &Msg| {
+        matches!(m, Msg::Update(Update::Undone { files, .. }) if files.len() == 1
+        && files[0].state == UndoneState::Skipped && files[0].why.as_deref() == Some(why.as_str()))
+    };
+    assert!(all.iter().any(skipped), "{all:?}");
+    assert_eq!(std::fs::read_to_string(bed.work("b.txt")).unwrap(), "x\n");
 }
 
 /// 할 일 목록은 부를 때마다 통째로 오고, 이어 연 대화에는 마지막 것이 온다.

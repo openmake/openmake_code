@@ -1082,9 +1082,14 @@ impl<'a> Desk<'a> {
                 opts.context_tokens
             ));
         }
+        let mut untold: Vec<String> = talk.servers_gone().into_iter().map(Into::into).collect();
+        untold.extend(crate::undo::untold(
+            &undo.lock().unwrap_or_else(PoisonError::into_inner),
+            talk.questions(),
+        ));
         Ok(Session {
             id,
-            undone_note: talk.servers_gone().map(str::to_owned),
+            undone_note: (!untold.is_empty()).then(|| untold.join("\n")),
             talk,
             tools,
             opts,

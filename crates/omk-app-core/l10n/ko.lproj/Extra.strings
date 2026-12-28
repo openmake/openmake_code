@@ -106,7 +106,7 @@
 "chat.side.none" = "바뀐 파일이 없습니다.";
 "chat.side.noRecord" = "바꾸기 전 내용이 남아 있지 않습니다.";
 "chat.side.cut" = "길어서 앞부분만 보입니다.";
-"chat.side.undo" = "마지막 질문 되돌리기";
+"chat.side.undo" = "되돌리기";
 "chat.side.redo" = "다시 하기";
 "chat.side.commands" = "명령이 바꾼 것은 여기에 없고, 되돌리지도 못합니다.";
 "chat.undone.undo" = "파일을 되돌렸습니다";
@@ -249,6 +249,7 @@
 "undo.ask.titleRedo" = "파일 변경을 다시 할까요?";
 "undo.ask.yes" = "되돌리기";
 "undo.ask.yesRedo" = "다시 하기";
+"undo.ask.earlier" = "더 앞의 질문이 바꾼 것입니다.";
 "undo.ask.commands" = "명령이 바꾼 것은 여기에 없습니다.";
 "undo.ask.undo" = "되돌립니다: %@";
 "undo.ask.redo" = "다시 합니다: %@";
