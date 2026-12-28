@@ -773,7 +773,7 @@ fn every_folder_in_one_list() {
 /// 긴 대화는 뒤에서부터 나눠 읽는다. 나누는 크기는 열린 대화와 같다.
 #[test]
 fn a_long_conversation_is_read_in_pages() {
-    let p = pc("pages");
+    let p = pc("long");
     let said: Vec<String> = (0..450).map(|n| format!("글 {n}")).collect();
     let said: Vec<&str> = said.iter().map(String::as_str).collect();
     let id = p.saved(0, &said);
