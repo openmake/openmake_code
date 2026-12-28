@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 
 use super::sessions::Found;
 use super::{Controller, Handle, Msg, Shell};
-use crate::agent::{self, End, FindKey, Open, Talk, last_name};
+use crate::agent::{self, End, FindKey, Open, Talk, last_name, where_it_is};
 use crate::chat::changes::Changes;
 use crate::chat::compare::{Changed, Diff};
 use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State, View};
@@ -409,10 +409,7 @@ impl<S: Shell> Controller<S> {
             model: chosen.as_ref().and_then(|p| p.model.as_deref()).map(line),
             host: chosen
                 .and_then(|p| host_of(&p.base_url))
-                .map(|(host, here)| match here {
-                    true => "local".to_owned(),
-                    false => line(&host),
-                }),
+                .map(|(host, here)| where_it_is((!here).then(|| line(&host)))),
             name: folder.map(|f| visible::line(last_name(f))),
             short: folder.map(|f| visible::line(&self.backend.short(f))),
         }

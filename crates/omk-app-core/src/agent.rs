@@ -1133,7 +1133,7 @@ fn line(c: &ToolCall, clean: &dyn Fn(&str) -> String) -> String {
 }
 
 /// 이 PC 면 `local`. 이름이 `local` 인 다른 PC 는 끝에 점을 찍는다 — DNS 에서 같은 이름을 뜻하고, 이 PC 로 읽히지 않는다.
-fn where_it_is(away: Option<String>) -> String {
+pub(crate) fn where_it_is(away: Option<String>) -> String {
     match away {
         None => "local".to_owned(),
         Some(host) if host == "local" => "local.".to_owned(),

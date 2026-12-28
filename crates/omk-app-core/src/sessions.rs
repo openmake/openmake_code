@@ -18,7 +18,7 @@ use omk_desk::undo_store::UndoStore;
 use omk_desk::{config, providers, text};
 use serde::Serialize;
 
-use crate::agent::{last_name, todos, told};
+use crate::agent::{last_name, todos, told, where_it_is};
 use crate::chat::compare::{Changed, Diff};
 use crate::chat::model::{Block, Finished, Head, Model, Todo};
 use crate::chat::work::{Work, Works};
@@ -391,9 +391,9 @@ impl Reader<'_> {
         let hide = self.hide(&self.every());
         let line = |s: &str| visible::line(&hide(s));
         let (provider, dest) = linked(talk);
-        let host = host_of(&dest).map(|(host, here)| match here && provider != OPENMAKE {
-            true => "local".to_owned(),
-            false => line(&host),
+        let host = host_of(&dest).map(|(host, here)| {
+            let away = !here || provider == OPENMAKE;
+            where_it_is(away.then(|| line(&host)))
         });
         let changed = UndoStore::open(at.dir(), &id);
         let (said, _) = told(talk, &changed, &Works::default(), &hide, &hide);

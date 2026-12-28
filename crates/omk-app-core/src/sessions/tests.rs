@@ -484,6 +484,28 @@ fn what_the_screen_gets() {
     );
 }
 
+/// 이름이 `local` 인 서버의 대화를 이 PC 의 것이라고 하지 않는다.
+#[test]
+fn a_past_chat_with_a_server_named_local_is_not_from_this_pc() {
+    let p = pc("named-local");
+    let host = |url: &str| {
+        let (id, mut journal) = p.store.start().unwrap();
+        for line in [
+            json!({"type": "link", "provider": "a", "dest": url}),
+            json!({"type": "user", "n": 0, "text": "하나"}),
+        ] {
+            journal(&line.to_string()).unwrap();
+        }
+        drop(journal);
+        let Done::Read(Ok(shown)) = p.run(Job::Read(id, None)) else {
+            panic!("읽지 못했다");
+        };
+        serde_json::to_value(&shown).unwrap()["head"]["host"].take()
+    };
+    assert_eq!(host("http://127.0.0.1:1/v1"), "local");
+    assert_eq!(host("https://local/v1"), "local.");
+}
+
 /// 모든 폴더의 것을 최근에 쓴 것부터 준다. 없어진 폴더의 것은 볼 수만 있다.
 #[test]
 fn every_folder_in_one_list() {

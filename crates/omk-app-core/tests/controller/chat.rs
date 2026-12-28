@@ -272,6 +272,9 @@ fn the_first_screen_tells_what_is_chosen() {
     );
     a.fake.lock().chosen = Some(away);
     assert_eq!(a.setup()["host"], "m.example.com");
+    // 머리와 같은 규칙이다 — 이름이 `local` 인 서버는 이 PC 가 아니다.
+    a.fake.lock().chosen = Some(provider("https://local/v1", None));
+    assert_eq!(a.setup()["host"], "local.");
     a.talk(Msg::Opened(head()));
     assert!(a.setup().is_null());
 }
