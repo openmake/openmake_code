@@ -19,6 +19,9 @@ serde_json = "1.0.154"
 time = { version = "0.3.55", default-features = false, features = ["std", "parsing", "local-offset"] }
 tokio = { version = "1.54.1", default-features = false, features = ["time", "macros"] }
 
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
+
 [target.'cfg(unix)'.dependencies]
 # 파일이 내 것인지 본다(getuid) — std 에는 없고 직접 부르면 unsafe 다.
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }

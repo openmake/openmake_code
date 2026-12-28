@@ -2,6 +2,7 @@
 
 pub mod agent_config;
 pub mod api;
+pub mod ask;
 pub mod commands;
 pub mod config;
 pub mod context;
@@ -20,6 +21,7 @@ pub mod received;
 pub mod received_mcp;
 pub mod server_log;
 pub mod sessions;
+pub mod shown;
 pub mod text;
 pub mod trust;
 pub mod unconfined;

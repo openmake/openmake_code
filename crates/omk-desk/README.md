@@ -21,6 +21,7 @@
 | `extensions` · `received` · `received_mcp` | 사용자의 확장을 모으고, 폴더·꾸러미에서 받은 것을 허락에 따라 고른다 |
 | `kits` | 받은 꾸러미를 두는 자리 |
 | `open_url` · `server_log` | 띄운 서버의 주소를 열고, 서버의 기록을 남긴다 |
+| `ask` · `shown` | 허락을 물을 때 무엇을 보이고 내놓는가, 도구 호출과 결과 한 줄 — 두 화면이 같은 판정을 쓴다 |
 | `insecure_http` · `unconfined` | 암호화 없는 원격 주소의 거절, 가두지 못하는 PC 의 알림 |
 | `json_help` | 사람이 고치는 JSON 을 읽고, 틀린 곳을 알린다 |
 | `text` | 길이·자르기·공백·시각 — Node 판과 같은 셈 |
