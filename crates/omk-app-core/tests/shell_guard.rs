@@ -285,8 +285,8 @@ fn typing_is_not_sent_while_composing_and_keys_are_masked() {
 #[test]
 fn a_wrapped_line_is_indented() {
     let js = read("crates/omk-app/ui/dialog.js");
-    assert_eq!(js.matches("pre.append(rows(").count(), 2);
-    assert_eq!(js.matches("el('pre', 'command');").count(), 2);
+    assert_eq!(js.matches("pre.append(rows(").count(), 3);
+    assert_eq!(js.matches("el('pre', 'command');").count(), 3);
     let css = read("crates/omk-app/ui/style.css");
     assert!(css.contains(
         ".dialog .row, .dialog .where { padding-left: 2ch; text-indent: -2ch; direction: ltr; unicode-bidi: bidi-override; }"

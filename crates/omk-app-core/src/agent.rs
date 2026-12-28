@@ -20,7 +20,8 @@ use omk_bridge_host::visible;
 use omk_desk::ask;
 use omk_desk::context::{Context, Stop};
 use omk_desk::desk::{Desk, Session, Start, Wants, known_secrets};
-use omk_desk::front::{Asked, Early, ExecMore, Front, Given, Level, Note, Notes, Progress};
+use omk_desk::early::Early;
+use omk_desk::front::{Asked, ExecMore, Front, Given, Level, Note, Notes, Progress};
 use omk_desk::link::Link;
 use omk_desk::providers::{self, Provider};
 use omk_desk::{changes, config, shown, undo};
@@ -374,6 +375,9 @@ impl Window {
     }
 }
 
+/// 준비하는 동안의 물음이 넘지 않을 크기(칸, 줄).
+const SCREEN: (usize, usize) = (80, 24);
+
 impl Front for Window {
     fn can_ask(&self) -> bool {
         true
@@ -382,11 +386,6 @@ impl Front for Window {
     /// 받은 확장의 허락은 이 앱의 창이 아직 보이지 못한다.
     fn can_grant(&self) -> bool {
         false
-    }
-
-    /// 확인 창은 내려 볼 수 있다. 받은 것의 허락에만 쓰는 값이라 지금은 읽히지 않는다.
-    fn size(&self) -> (usize, usize) {
-        (80, 24)
     }
 
     fn exec(&self, mut req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer> {
@@ -433,8 +432,12 @@ impl Front for Window {
         })
     }
 
-    fn early(&self, what: Early) -> Asked<bool> {
-        self.ask(None, Ask::Early(what), |a| a != Answer::No)
+    /// 내려 볼 수 있는 창이지만, 터미널의 한 화면을 넘는 것은 여기서도 묻지 않는다 — 진짜 내용이 아래로 밀려 보지 못한 채 허락하지 않게.
+    fn early(&self, what: Early) -> Asked<Option<bool>> {
+        if what.told(SCREEN).is_none() {
+            return Box::pin(async { None });
+        }
+        self.ask(None, Ask::Early(what), |a| Some(a != Answer::No))
     }
 
     fn abandoned(&self, _: &str) {

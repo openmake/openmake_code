@@ -38,7 +38,7 @@ async function dialog(view) {
   timers[0]();
   assert.ok(byId.buttons.children.every((b) => !b.disabled));
   const key = (name, repeat = false) => keys.forEach((f) => f({ key: name, repeat, preventDefault() {} }));
-  return { buttons: byId.buttons.children, key, said };
+  return { buttons: byId.buttons.children, content: byId.content, key, said };
 }
 
 const buttons = async (view) => (await dialog(view)).buttons;
@@ -67,4 +67,12 @@ test('설정으로 이끄는 안내는 Esc 로 닫고 단추는 제 번호로 �
   d.buttons[1].on.click();
   d.buttons[0].on.click();
   assert.deepEqual(d.said, [[1, 'close'], [1, '1'], [1, '0']]);
+});
+
+test('준비하는 동안의 물음은 받은 글을 제 칸에 그린다', async () => {
+  const facts = [{ text: '어디로', warn: true, given: ['https://m.example', '둘째 줄'] }, { text: '말뿐', warn: false, given: [] }];
+  const d = await dialog({ ...view(['계속', '거부']), body: '', facts });
+  const box = d.content.children.at(-1);
+  assert.deepEqual(box.children.map((e) => [e.tag, e.className ?? '', e.textContent ?? '']), [['p', 'warn', '어디로'], ['pre', 'command', ''], ['p', '', '말뿐']]);
+  assert.deepEqual(box.children[1].children.map((e) => e.children.map((r) => [r.className, r.textContent])), [[['row', 'https://m.example']], [['row', '둘째 줄']]]);
 });

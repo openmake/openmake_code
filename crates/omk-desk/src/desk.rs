@@ -22,8 +22,9 @@ use omk_mcp::{Broken, Isolation, LaunchContext, Limits, ServerKind};
 use crate::agent_config::{self, Settings};
 use crate::config::Config;
 use crate::context::{self, Context, Stop};
+use crate::early::{Early, From, Move};
 use crate::extensions::{self, Gathered};
-use crate::front::{Around, Early, Env, ExecMore, Front, Given, Notes, Progress, Question};
+use crate::front::{Around, Env, ExecMore, Front, Given, Notes, Progress, Question};
 use crate::link::Link;
 use crate::server_log::{self, ServerLog};
 use crate::sessions::{Store, linked};
@@ -240,25 +241,21 @@ async fn agree_to_move(
     let Some((from, old)) = last.filter(|l| !same(l)) else {
         return Ok(());
     };
-    let was = if from.is_empty() {
-        "이 세션은 마지막에 어느 서버와 나눈 대화인지 알 수 없습니다(기록이 깨졌습니다).".to_owned()
-    } else if old.is_empty() {
-        "이 세션은 OpenMake 서버와 나눈 대화입니다(다른 서버와 나눴다는 기록이 없습니다)."
-            .to_owned()
-    } else {
-        format!("이 세션은 {} 로 나눈 대화입니다.", visible::line(&old))
+    let moving = Move {
+        from: match (from.is_empty(), old.is_empty()) {
+            (true, _) => From::Unknown,
+            (_, true) => From::OpenMake,
+            _ => From::At(old),
+        },
+        to: now.1.clone(),
     };
-    let notice = format!(
-        "{was} 이어 가면 지금까지의 대화(읽은 파일 내용 포함)가 {} 로 나갑니다.",
-        visible::line(&now.1)
-    );
     if front.can_ask() {
-        return match front.early(Early::Move(notice)).await {
-            true => Ok(()),
-            false => Err("그만두었습니다".to_owned().into()),
+        return match front.early(Early::Move(moving)).await {
+            Some(true) => Ok(()),
+            _ => Err("그만두었습니다".to_owned().into()),
         };
     }
-    notes.warn("moving", &notice);
+    notes.warn("moving", &moving.told());
     if chosen {
         return Ok(());
     }

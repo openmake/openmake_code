@@ -8,19 +8,16 @@ use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills};
 
 use crate::agent_config::inside;
 use crate::commands::Custom;
+use crate::early::{Early, Extensions, Listed};
 use crate::extensions::{load_agents, load_commands};
-use crate::front::{Early, Front};
+use crate::front::Front;
 use crate::kits;
 use crate::received_mcp;
 use crate::sessions;
 use crate::trust::{self, Text, Trust};
-use crate::window::Window;
 
 /// 작업 폴더에서 `skills` 를 찾는 자리 — 앞의 것이 이긴다.
 pub const PROJECT_SKILLS: [&str; 3] = [".agents", ".claude", ".opencode"];
-/// 받은 글이 시키는 일을 묻는지 — 허락 창의 말.
-pub const ASKS: &str = "명령 실행은 그대로 묻습니다. 파일 변경도 --auto-edit 이 아니면 묻습니다.";
-pub const ASKS_COMMANDS: &str = "명령 실행은 그대로 묻습니다. 파일 변경은 묻지 않고 합니다.";
 pub const TOO_MANY: &str = "들어 있는 것이 많아 한 화면에 다 보일 수 없어 묻지 않고 쓰지 않습니다(터미널을 키우면 물을 수 있습니다)";
 const CHANGED: &str = "이 폴더의 확장의 글이 지난번과 달라졌습니다 — 모델에 가는 지시가 바뀐 것입니다. 이름과 권한은 그대로라 다시 묻지 않고 씁니다(그만 쓰려면 openmake-code agent trust forget <폴더> 를 치고 다시 여세요)";
 /// 허락 창에 보이는 모델 이름의 길이.
@@ -279,43 +276,6 @@ fn body(p: &Project) -> String {
     trust::perms_digest(&skills.chain(commands).chain(agents).collect::<Vec<_>>())
 }
 
-/// 허락 창에 무엇이 들었는지 적는다. `asks` 는 이 글들이 시키는 일을 묻는지에 대한 말.
-pub fn describe(w: &mut Window, p: &Project, asks: &str) {
-    w.say(&format!(
-        "허락하면 아래의 글들이 모델에 지시로 전해질 수 있습니다. 권한은 주지 못합니다 — {asks}"
-    ));
-    let skills = p.skills.iter().map(|s| s.id.clone());
-    let commands = p.commands.iter().map(|c| {
-        let plan = match c.mode {
-            Some(Access::ReadOnly) => "(계획 모드)",
-            _ => "",
-        };
-        format!("/{}{plan}", c.name)
-    });
-    let agents = p.agents.iter().map(|a| {
-        let access = match a.access {
-            Access::ReadOnly => "읽기만, ",
-            Access::Full => "모든 도구, ",
-        };
-        let model = a.model.as_ref().map(|m| format!(", 모델 {m}"));
-        format!(
-            "{}({access}단계 {}{})",
-            a.name,
-            a.max_steps,
-            model.unwrap_or_default()
-        )
-    });
-    let rows: [(&str, Vec<String>); 3] = [
-        ("스킬", skills.collect()),
-        ("명령", commands.collect()),
-        ("하위 에이전트", agents.collect()),
-    ];
-    for (kind, names) in rows.iter().filter(|(_, names)| !names.is_empty()) {
-        w.say(kind);
-        w.given(&names.join(", "));
-    }
-}
-
 /// 허락 창에 적힌 그대로 보일 수 있는 모델 이름인가 — 목록의 다른 항목이나 물음처럼 보일 글자가 없고 길지 않다.
 fn plain(model: &str) -> bool {
     let known = |c: char| c.is_ascii_alphanumeric() || "-_.:/@+".contains(c);
@@ -435,17 +395,15 @@ pub async fn allowed_project(
         }
         ProjectUse::Blocked => "자동 승인이 켜져 있어 이 폴더의 확장을 쓰지 않습니다",
         ProjectUse::Ask => {
-            let mut w = Window::sized(front.size());
-            if before {
-                w.say("지난번에 답한 뒤로 구성이 바뀌어 다시 묻습니다");
-            }
-            w.say("이 폴더에 확장이 있습니다");
-            w.given(folder);
-            describe(&mut w, &found, if auto_edit { ASKS_COMMANDS } else { ASKS });
-            let Some(what) = w.text() else {
+            let asked = Early::Project(Extensions {
+                folder: folder.to_owned(),
+                again: before,
+                edits_ask: !auto_edit,
+                listed: Listed::of(&found),
+            });
+            let Some(yes) = front.early(asked).await else {
                 return (None, vec![TOO_MANY.to_owned()]);
             };
-            let yes = front.early(Early::Project(what)).await;
             let text = if yes { Text::Allow } else { Text::Deny };
             let saved = trust::update(base, |t| {
                 t.set_text(folder, text, &perms, &sessions::now());
@@ -475,6 +433,7 @@ pub async fn allowed_project(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::window::Window;
 
     struct Tmp(std::path::PathBuf);
     impl Drop for Tmp {
@@ -511,7 +470,7 @@ mod tests {
         let mut p = p;
         p.agents[0].name = "a\u{1b}[2Jb".to_owned();
         let mut w = Window::sized((80, 24));
-        describe(&mut w, &p, ASKS);
+        Listed::of(&p).told(&mut w, true);
         let shown = w.text().unwrap();
         assert!(!shown.contains('\u{1b}'), "{shown:?}");
     }
@@ -573,7 +532,7 @@ mod tests {
         );
         assert_eq!(lines()[0], "agent look tools=all steps=30 model=-");
         let mut w = Window::sized((80, 24));
-        describe(&mut w, &project(t.0.to_str().unwrap(), true).0, ASKS);
+        Listed::of(&project(t.0.to_str().unwrap(), true).0).told(&mut w, true);
         let shown = w.text().unwrap();
         assert!(shown.contains("  │ look(모든 도구, 단계 30)"), "{shown}");
         assert!(shown.contains("--auto-edit"), "{shown}");
@@ -586,7 +545,7 @@ mod tests {
             "agent look tools=read_only steps=4000 model=other"
         );
         let mut w = Window::sized((80, 24));
-        describe(&mut w, &project(t.0.to_str().unwrap(), true).0, ASKS);
+        Listed::of(&project(t.0.to_str().unwrap(), true).0).told(&mut w, true);
         let shown = w.text().unwrap();
         for line in [
             "  │ db",

@@ -12,6 +12,7 @@ use omk_agent::{
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 
 use crate::agent_config::Settings;
+use crate::early::Early;
 use crate::link::Link;
 use crate::providers::Provider;
 
@@ -23,16 +24,14 @@ pub trait Front: Send + Sync {
     fn can_ask(&self) -> bool;
     /// 받은 확장을 새로 허락받을 수 있는가 — 답은 `trust.json` 에 남으므로, 그 물음을 보이지 못하는 화면은 거짓을 준다.
     fn can_grant(&self) -> bool;
-    /// 한 화면의 폭과 줄 수 — 다 들지 않는 물음은 묻지 않는다([`crate::window::Window`]).
-    fn size(&self) -> (usize, usize);
     /// 물음은 `req.settled` 가 닫히면 스스로 거둔다 — 코어가 따로 띄운 태스크에서 돌아, 질문을 끊어도 남는다.
     /// 나머지 셋([`Front::change`]·[`Front::mcp`]·[`Front::early`])은 돌려준 future 가 버려지면 물음을 거둔다 — 질문을 끊으면
     /// 버려지고, 그 뒤의 답은 갈 곳이 없다.
     fn exec(&self, req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer>;
     fn change(&self, change: Change, subagent: Option<String>) -> Asked<ChangeAnswer>;
     fn mcp(&self, call: McpCall, subagent: Option<String>) -> Asked<McpAnswer>;
-    /// 준비하는 동안의 예/아니오. 물을 수 없으면 거짓이다.
-    fn early(&self, what: Early) -> Asked<bool>;
+    /// 준비하는 동안의 예/아니오. 물을 수 없으면 거짓이고, 한 화면에 다 보일 수 없어 묻지 않았으면 `None` 이다.
+    fn early(&self, what: Early) -> Asked<Option<bool>>;
     /// 허용한 명령을 코어가 실행하지 않았다(기다리는 동안 만료·취소).
     fn abandoned(&self, error: &str);
 }
@@ -44,17 +43,6 @@ pub struct ExecMore {
     pub subagent: Option<String>,
     /// 스킬의 스크립트라는 알림. 경계가 아니다.
     pub note: Option<String>,
-}
-
-/// 준비하는 동안 묻는 것. 글은 보이는 꼴을 이미 지났다.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Early {
-    /// 세션을 다른 곳으로 잇는다 — 지금까지의 대화가 그리로 나간다.
-    Move(String),
-    /// 이 폴더의 글 확장을 쓴다.
-    Project(String),
-    /// 받은 MCP 서버 하나를 쓴다.
-    Mcp(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

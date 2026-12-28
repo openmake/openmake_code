@@ -12,7 +12,7 @@ use omk_agent::{Change, ChangeKind, McpCall};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmKind};
 use omk_bridge_host::visible;
 use omk_desk::ask::{self, Mark};
-use omk_desk::front::Early;
+use omk_desk::early::Early;
 use omk_desk::undo::Step;
 use serde::Serialize;
 
@@ -22,6 +22,10 @@ use crate::identity::APP_NAME;
 use crate::key;
 use crate::l10n::{Strings, Text};
 use crate::update::UpdateBlock;
+
+mod early;
+
+pub use early::FactView;
 
 /// 창이 보인 뒤 답을 받기까지. 이보다 빠른 답은 앞 창을 누르던 손이거나 다른 데 치던 손이다.
 pub const ARM: Duration = Duration::from_millis(500);
@@ -217,6 +221,8 @@ pub struct View {
     pub command: Option<CommandView>,
     /// 파일 변경과 MCP 호출의 확인일 때만.
     pub detail: Option<DetailView>,
+    /// 준비하는 동안 묻는 것일 때만.
+    pub facts: Vec<FactView>,
     pub buttons: Vec<ButtonView>,
     /// 단추를 열기까지 남은 시간(ms).
     pub arm_ms: u64,
@@ -352,8 +358,6 @@ impl Dialogs {
                     }),
                     title: label(words.title),
                     body: match &c.ask {
-                        // 보이는 꼴을 이미 지난 글이다.
-                        Ask::Early(Early::Move(t) | Early::Project(t) | Early::Mcp(t)) => t.clone(),
                         // 대화가 아니라 사용자가 시킨 것이다.
                         Ask::Undo { .. } => String::new(),
                         _ if matches!(c.asker, Asker::Chat(_)) => label(key!("confirm.fromChat")),
@@ -381,6 +385,10 @@ impl Dialogs {
                         }),
                         _ => None,
                     },
+                    facts: match &c.ask {
+                        Ask::Early(what) => early::facts(what, s),
+                        _ => Vec::new(),
+                    },
                     buttons,
                     arm_ms,
                 }
@@ -392,6 +400,7 @@ impl Dialogs {
                 body: s.text(&m.body),
                 command: None,
                 detail: None,
+                facts: Vec::new(),
                 buttons: m
                     .buttons
                     .iter()
@@ -661,6 +670,8 @@ fn call_view(c: &Confirm, call: &McpCall, s: &Strings) -> DetailView {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use omk_agent::DiffLine;
+    use omk_desk::early::{Agent, Extensions, From, Listed, Move, Runs, Server};
+    use omk_desk::received_mcp::Source;
 
     use super::*;
     use crate::l10n::Lang;
@@ -954,7 +965,7 @@ mod tests {
         for (ask, all) in [
             (Ask::Change(edit()), true),
             (Ask::Mcp(mcp("{}", None)), true),
-            (Ask::Early(Early::Move("m".into())), false),
+            (Ask::Early(moving()), false),
             (Ask::Exec(exec("ls", Some("t"), true)), true),
         ] {
             for (button, want) in [
@@ -1254,5 +1265,126 @@ mod tests {
         assert_eq!(v.body, "");
         let ids: Vec<&str> = v.buttons.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, ["run", "deny"]);
+    }
+
+    fn moving() -> Early {
+        Early::Move(Move {
+            from: From::OpenMake,
+            to: "m".into(),
+        })
+    }
+
+    fn ask_early(what: Early, lang: Lang) -> View {
+        let mut d = Dialogs::default();
+        d.push(Kind::Confirm(Confirm {
+            asker: Asker::Chat(1),
+            subagent: None,
+            ask: Ask::Early(what),
+        }));
+        d.view(&Strings::new(lang), Instant::now()).unwrap()
+    }
+
+    fn server(runs: Runs) -> Early {
+        Early::Mcp(Server {
+            source: Source::Bundle("kit".into()),
+            name: "s".into(),
+            runs,
+            written: vec![("TOKEN".into(), "a b {env:DOCS}".into())],
+            vars: vec!["DOCS".into()],
+        })
+    }
+
+    /// 준비하는 동안의 물음도 다섯 언어의 말로 한다. 받은 글은 말 속에 들어가지 않고 제 칸에 그대로 있다.
+    #[test]
+    fn early_questions_are_told_in_every_language() {
+        let extensions = Early::Project(Extensions {
+            folder: "/given/work".into(),
+            again: true,
+            edits_ask: false,
+            listed: Listed {
+                skills: vec!["given-skill".into()],
+                commands: vec![("given-go".into(), false), ("given-look".into(), true)],
+                agents: vec![Agent {
+                    name: "given-agent".into(),
+                    access: omk_agent::Access::ReadOnly,
+                    steps: 7,
+                    model: Some("given-model".into()),
+                }],
+            },
+        });
+        let moves = Early::Move(Move {
+            from: From::At("https://given-old".into()),
+            to: "https://given-new".into(),
+        });
+        let local = server(Runs::Local {
+            command: vec!["given-run".into(), "x y".into()],
+            folder: None,
+        });
+        let remote = server(Runs::Remote {
+            address: "https://given-remote/p".into(),
+        });
+        let hangul = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
+        for (what, main, all) in [
+            (&extensions, "given-model", (9, 8)),
+            (&moves, "https://given-new", (2, 1)),
+            (&local, "given-run \"x y\"", (7, 2)),
+            (&remote, "https://given-remote/p", (6, 2)),
+        ] {
+            let mut said = Vec::new();
+            for lang in [Lang::Ko, Lang::En, Lang::De, Lang::Ja, Lang::ZhHans] {
+                let v = ask_early(what.clone(), lang);
+                let ours: Vec<&str> = v.facts.iter().map(|f| f.text.as_str()).collect();
+                assert_eq!(ours.len(), all.0, "{ours:?}");
+                for text in ours
+                    .iter()
+                    .copied()
+                    .chain([v.body.as_str(), v.title.as_str()])
+                {
+                    assert!(!text.contains("given-") && !text.contains("%"), "{text}");
+                    assert_eq!(hangul(text), lang == Lang::Ko, "{text}");
+                }
+                // 띄울 것과 붙을 곳이 앞에 있다.
+                assert_eq!(v.facts[all.1].given, [main]);
+                let given = v.facts.iter().flat_map(|f| f.given.clone());
+                said.push(given.collect::<Vec<_>>());
+            }
+            assert!(said.iter().all(|g| *g == said[0]), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_or_missing_record_is_told_apart() {
+        let told = |from| {
+            let to = "https://m.example".to_owned();
+            ask_early(Early::Move(Move { from, to }), Lang::Ko).facts
+        };
+        let texts = [
+            told(From::Unknown),
+            told(From::OpenMake),
+            told(From::At("https://a.example".into())),
+        ];
+        assert!(texts[0][0].text.contains("기록이 깨졌습니다"));
+        assert!(texts[1][0].text.contains("OpenMake 서버"));
+        assert_eq!(texts[2][0].given, ["https://a.example"]);
+        for t in &texts {
+            assert!(t[1].warn && t[1].given == ["https://m.example"]);
+        }
+    }
+
+    /// 받은 글은 숨은 글자를 드러내고, 줄을 스스로 나누지 못한다.
+    #[test]
+    fn received_text_stays_on_its_own_line() {
+        let v = ask_early(
+            server(Runs::Remote {
+                address: "https://a\n확인했습니다\u{202e}  x".into(),
+            }),
+            Lang::Ko,
+        );
+        for g in v.facts.iter().flat_map(|f| &f.given) {
+            assert!(
+                !g.contains(['\n', '\u{202e}']) && !g.contains("  "),
+                "{g:?}"
+            );
+        }
     }
 }

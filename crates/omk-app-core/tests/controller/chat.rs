@@ -5,7 +5,7 @@ use omk_app_core::chat::model::{Action, Head, State, Update};
 use omk_app_core::controller::Ready;
 use omk_app_core::dialog::Ask;
 use omk_app_core::notice::chat_end;
-use omk_desk::front::Early;
+use omk_desk::early::{Early, From, Move};
 
 use super::*;
 
@@ -90,7 +90,10 @@ fn asks(id: u64) -> Msg {
     Msg::Ask {
         id,
         subagent: None,
-        ask: Ask::Early(Early::Move("https://m.example".into())),
+        ask: Ask::Early(Early::Move(Move {
+            from: From::OpenMake,
+            to: "https://m.example".into(),
+        })),
     }
 }
 

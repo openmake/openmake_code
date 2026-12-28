@@ -5,11 +5,11 @@ use std::path::Path;
 
 use omk_mcp::{McpConfig, Place, ServerKind, Untrusted, UntrustedServer};
 
-use crate::front::{Early, Env, Front};
+use crate::early::{Early, Server};
+use crate::front::{Env, Front};
 use crate::trust::{self, Trust};
-use crate::window::Window;
 
-const PROJECT_FILE: &str = "opencode.json";
+pub const PROJECT_FILE: &str = "opencode.json";
 const FILE_MAX: u64 = 1 << 20;
 /// 다 보지 못한 것을 허락하지 않게 한다.
 const TOO_LONG: &str = "한 화면에 다 보일 수 없어 묻지 않습니다(터미널을 키우면 물을 수 있습니다)";
@@ -27,7 +27,7 @@ pub fn bundle_data(name: &str) -> String {
 }
 
 impl Source {
-    fn told(&self) -> String {
+    pub(crate) fn told(&self) -> String {
         match self {
             Source::Project => format!("이 폴더의 {PROJECT_FILE}"),
             Source::Bundle(name) => format!("꾸러미 {name}"),
@@ -247,87 +247,28 @@ pub async fn allowed(
                 Use::NoTerminal => {
                     notices.push(not_used("대화형에서 허락할 수 있습니다"));
                 }
-                Use::Ask => match described(Window::sized(front.size()), source, s, folder) {
-                    None => notices.push(not_used(TOO_LONG)),
-                    Some(what) => {
-                        let yes = front.early(Early::Mcp(what)).await;
-                        match source.answer(base, folder, s, yes) {
-                            Ok(()) if yes => names.push(s.name()),
-                            Ok(()) => {}
-                            Err(why) => notices.push(not_used(&format!(
-                                "답을 적지 못했습니다(trust.json: {why})"
-                            ))),
-                        }
+                Use::Ask => {
+                    let answer = match Server::of(source, s, folder) {
+                        Some(server) => front.early(Early::Mcp(server)).await,
+                        None => None,
+                    };
+                    let Some(yes) = answer else {
+                        notices.push(not_used(TOO_LONG));
+                        continue;
+                    };
+                    match source.answer(base, folder, s, yes) {
+                        Ok(()) if yes => names.push(s.name()),
+                        Ok(()) => {}
+                        Err(why) => notices.push(not_used(&format!(
+                            "답을 적지 못했습니다(trust.json: {why})"
+                        ))),
                     }
-                },
+                }
             }
         }
         out = out.merged(found.resolve(&names, env, &source.place(folder)));
     }
     (out, notices)
-}
-
-/// 허락 창의 글 — 무엇을 띄우고 어떤 값이 어디로 가는지. 띄울 것은 물음 바로 위에 둔다. 한 화면에 다 보일 수 없으면 `None`.
-fn described(mut w: Window, source: &Source, s: &UntrustedServer, folder: &str) -> Option<String> {
-    w.say(&format!(
-        "{} 에 MCP 서버가 있습니다: {}",
-        source.told(),
-        s.name()
-    ));
-    let mut vars: Vec<&str> = s.uses().iter().map(|(var, _)| var.as_str()).collect();
-    vars.sort_unstable();
-    vars.dedup();
-    let vars = vars.join(", ");
-    let written = |w: &mut Window, what: &str| {
-        if !s.written().is_empty() {
-            w.say(what);
-        }
-        for (key, value) in s.written() {
-            w.given(&format!("{key}={}", word(value)));
-        }
-    };
-    match s.kind() {
-        ServerKind::Local(l) => {
-            w.say(
-                "가둬서 띄웁니다 — 작업 폴더에는 쓸 수 있습니다. 네트워크는 막지 않아 읽을 수 있는 파일을 밖으로 보낼 수도 있습니다.",
-            );
-            w.say("이 항목이 바뀌면 다시 묻습니다. 명령이 부르는 파일이 바뀐 것은 알지 못합니다.");
-            written(&mut w, "이 프로그램에 넘길 환경 변수(적힌 그대로)");
-            if !vars.is_empty() {
-                w.say("위에서 값을 채워 넘길 이 PC 의 환경 변수");
-                w.given(&vars);
-            }
-            if *source == Source::Project {
-                w.say("현재 폴더");
-                w.given(folder);
-            }
-            let words: Vec<String> = l.command().iter().map(|w| word(w)).collect();
-            w.say("띄울 명령");
-            w.given(&words.join(" "));
-        }
-        ServerKind::Remote(r) => {
-            w.say("도구를 부르면 그 인자가 이 주소로 갑니다. 부를 때마다 묻습니다. 이 항목이 바뀌면 다시 묻습니다.");
-            written(&mut w, "보낼 머리말(적힌 그대로)");
-            if !vars.is_empty() {
-                w.say("위에서 값을 채워 보낼 이 PC 의 환경 변수");
-                w.given(&vars);
-            }
-            w.say("붙을 주소");
-            w.given(r.address());
-        }
-        _ => return None,
-    }
-    w.text()
-}
-
-/// 명령의 낱말 — 빈 칸이나 따옴표가 있으면 어디까지가 한 낱말인지 보이게 감싼다.
-fn word(w: &str) -> String {
-    let plain = |c: char| !c.is_whitespace() && !"\"'\\`$;|&<>()*?#".contains(c);
-    if !w.is_empty() && w.chars().all(plain) {
-        w.to_owned()
-    } else {
-        format!("{w:?}")
-    }
 }
 
 #[cfg(test)]
@@ -358,7 +299,7 @@ mod tests {
 
     fn shown(size: (usize, usize), server: &str) -> Option<String> {
         let source = Source::Bundle("b".to_owned());
-        described(Window::sized(size), &source, &one(server), "/work")
+        Early::Mcp(Server::of(&source, &one(server), "/work").unwrap()).told(size)
     }
 
     #[test]
@@ -366,7 +307,9 @@ mod tests {
         let s = one(
             r#"{"type":"local","command":["sh","-c","echo a; b\u001b[2K\n\u202e"],"environment":{"TOKEN":"touch MARK; # {env:DOCS}","MODE":"d v","GIT_ASKPASS":"./evil.sh"}}"#,
         );
-        let shown = described(Window::sized((80, 24)), &Source::Project, &s, "/work").unwrap();
+        let shown = Early::Mcp(Server::of(&Source::Project, &s, "/work").unwrap())
+            .told((80, 24))
+            .unwrap();
         for line in [
             r#"  │ TOKEN="touch MARK; # {env:DOCS}""#,
             r#"  │ MODE="d v""#,

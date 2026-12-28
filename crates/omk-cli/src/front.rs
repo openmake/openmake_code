@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use omk_agent::{Change, ChangeAnswer, McpAnswer, McpCall};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
-use omk_desk::front::{Asked, Early, ExecMore, Front, Note, Notes};
+use omk_desk::early::Early;
+use omk_desk::front::{Asked, ExecMore, Front, Note, Notes};
 
 use crate::tty::{self, Terminal, Tty};
 use crate::tui::{self, Answer, Ask, Wire};
@@ -41,10 +42,6 @@ impl Front for Screens {
 
     fn can_grant(&self) -> bool {
         self.can_ask()
-    }
-
-    fn size(&self) -> (usize, usize) {
-        window::size()
     }
 
     fn exec(&self, req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer> {
@@ -107,14 +104,14 @@ impl Front for Screens {
         })
     }
 
-    fn early(&self, what: Early) -> Asked<bool> {
+    fn early(&self, what: Early) -> Asked<Option<bool>> {
         let tty = Arc::clone(&self.tty);
         Box::pin(async move {
-            let (what, yes) = match &what {
-                Early::Move(t) => (t, "계속"),
-                Early::Project(t) | Early::Mcp(t) => (t, "사용"),
+            let yes = match what {
+                Early::Move(_) => "계속",
+                Early::Project(_) | Early::Mcp(_) => "사용",
             };
-            early(&tty, what, yes).await
+            Some(early(&tty, &what.told(window::size())?, yes).await)
         })
     }
 

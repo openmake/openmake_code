@@ -16,6 +16,7 @@ use crate::trust::{self, BundleTrust};
 use crate::tty::{self, Tty};
 use crate::window;
 use crate::{front, out, received, trust_cmd};
+use omk_desk::early::Listed;
 use omk_desk::kits::store;
 use omk_desk::window::Window;
 
@@ -247,7 +248,7 @@ async fn offer(
     w.given(&now.version);
     w.given(&short(&now.description));
     // 더할 때는 어떻게 쓸지 모른다 — 묻는 쪽의 글을 보인다.
-    received::describe(&mut w, &found, received::ASKS);
+    Listed::of(&found).told(&mut w, true);
     if servers > 0 {
         w.say(&format!(
             "MCP 서버 {servers}개는 대화를 시작할 때 서버마다 따로 묻습니다"

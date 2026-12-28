@@ -13,7 +13,8 @@ use omk_desk::ask::{Mark, count, rows};
 use omk_desk::changes::{self, Now};
 use omk_desk::context::{Context, Stop};
 use omk_desk::desk::{Desk, Session, Wants};
-use omk_desk::front::{Asked, Early, ExecMore, Front, Given, Note, Notes};
+use omk_desk::early::Early;
+use omk_desk::front::{Asked, ExecMore, Front, Given, Note, Notes};
 use omk_desk::link::Link;
 use omk_desk::providers::{KeySource, Provider};
 
@@ -32,9 +33,6 @@ impl Front for App {
     fn can_grant(&self) -> bool {
         false
     }
-    fn size(&self) -> (usize, usize) {
-        (120, 60)
-    }
     fn exec(&self, _: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer> {
         self.asked.lock().unwrap().push(more.bulk.is_some());
         let yes = self.yes;
@@ -51,8 +49,8 @@ impl Front for App {
     fn mcp(&self, _: McpCall, _: Option<String>) -> Asked<McpAnswer> {
         Box::pin(async { McpAnswer::No })
     }
-    fn early(&self, _: Early) -> Asked<bool> {
-        Box::pin(async { false })
+    fn early(&self, _: Early) -> Asked<Option<bool>> {
+        Box::pin(async { Some(false) })
     }
     fn abandoned(&self, _: &str) {}
 }

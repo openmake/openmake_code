@@ -16,7 +16,7 @@ use omk_app_core::l10n::{Lang, Strings};
 use omk_bridge_conn::runtime::named_runtime;
 use omk_desk::context::Context;
 use omk_desk::desk::Start;
-use omk_desk::front::Early;
+use omk_desk::early::{Early, From};
 use omk_desk::providers::{KeySource, Provider};
 use omk_fake_model::{Reply, Seen, asks, call, delta, plain, says, serve as model, sse};
 use serde_json::{Value, json};
@@ -441,7 +441,14 @@ fn moving_a_conversation_asks_first() {
     let (other, seen) = bed.model(vec![]);
     engine.open(bed.open(&other, Start::Last));
     let (id, ask) = asked(&rx);
-    assert!(matches!(ask, Ask::Early(Early::Move(_))), "{ask:?}");
+    let Ask::Early(Early::Move(asked)) = ask else {
+        panic!("{ask:?}");
+    };
+    assert!(
+        matches!(&asked.from, From::At(old) if old.starts_with(&url)),
+        "{asked:?}"
+    );
+    assert!(asked.to.starts_with(&other), "{asked:?}");
     engine.answer(id, Answer::No);
     assert!(matches!(next(&rx), Msg::Failed(why) if !why.is_empty()));
     assert!(seen.lock().unwrap().is_empty());

@@ -805,11 +805,18 @@ mod tests {
     use omk_bridge_host::event::Event;
 
     use super::{After, Effect, Model, STOP_LIMIT, Wire};
-    use omk_desk::front::Early;
+    use omk_desk::early::{Early, From, Move};
 
     use crate::dialog::{ARM, Answer, Ask, Button, Message};
     use crate::l10n::{Lang, Strings, Text};
     use crate::settings::Settings;
+
+    fn moving() -> Early {
+        Early::Move(Move {
+            from: From::OpenMake,
+            to: "m".into(),
+        })
+    }
 
     fn model(folders: &[&str]) -> Model {
         let s = Settings {
@@ -1174,8 +1181,7 @@ mod tests {
     fn the_chat_and_the_host_do_not_withdraw_each_other() {
         let mut m = up(&["/a"]);
         let t = Instant::now();
-        let move_to =
-            |m: &mut Model, id| m.chat_asks(id, None, Ask::Early(Early::Move("m".into())));
+        let move_to = |m: &mut Model, id| m.chat_asks(id, None, Ask::Early(moving()));
         ask(&mut m, 1, 1, "/a");
         move_to(&mut m, 1);
         move_to(&mut m, 2);
@@ -1209,7 +1215,7 @@ mod tests {
     #[test]
     fn quitting_denies_what_the_chat_asked() {
         let mut m = up(&["/a"]);
-        let asks = |m: &mut Model, id| m.chat_asks(id, None, Ask::Early(Early::Move("m".into())));
+        let asks = |m: &mut Model, id| m.chat_asks(id, None, Ask::Early(moving()));
         asks(&mut m, 1);
         ask(&mut m, 1, 7, "/a");
         asks(&mut m, 2);

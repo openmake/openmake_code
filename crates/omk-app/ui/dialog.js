@@ -28,6 +28,20 @@ function detail(d) {
   return box;
 }
 
+/** 준비하는 동안 묻는 것. 우리가 하는 말과 받은 글은 칸이 다르다. */
+function facts(list) {
+  const box = el('section');
+  for (const f of list) {
+    box.append(el('p', f.warn ? 'warn' : '', f.text));
+    if (!f.given.length) continue;
+    const pre = el('pre', 'command');
+    pre.tabIndex = 0;
+    for (const g of f.given) pre.append(rows('', g));
+    box.append(pre);
+  }
+  return box;
+}
+
 async function answer(id, button) {
   // 받지 않은 답이면 창은 그대로다.
   await invoke('dialog_answer', { id, button });
@@ -44,6 +58,7 @@ async function draw() {
   if (v.body) content.append(el('p', 'body', v.body));
   if (v.command) content.append(command(v.command));
   if (v.detail) content.append(detail(v.detail));
+  if (v.facts?.length) content.append(facts(v.facts));
   const buttons = v.buttons.map((b) => {
     const e = el('button', b.arms ? '' : 'primary', b.label);
     e.type = 'button';
