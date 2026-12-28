@@ -4,6 +4,8 @@
 
 use serde::Serialize;
 
+use crate::code::{self, Line, View};
+
 /// 코드 울타리의 언어 이름으로 받는 길이.
 const LANG_MAX: usize = 32;
 const DEPTH_MAX: u8 = 5;
@@ -35,6 +37,9 @@ pub enum Part {
         lang: String,
         text: String,
         open: bool,
+        /// 색을 입힌 `text` 의 줄. 모르는 언어이거나 토막이 너무 많으면 없다 — 화면은 `text` 를 그린다.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lines: Option<Vec<Line>>,
     },
     Rule,
 }
@@ -323,6 +328,25 @@ impl Parts {
         self.add(make(runs));
     }
 
+    /// 코드. 색의 토막도 조각으로 세고, 남은 수를 넘으면 색 없이 둔다.
+    fn add_code(&mut self, lang: &str, text: String, open: bool) {
+        let lines = code::of_name(lang)
+            .map(|lang| code::paint(Some(lang), &text, View::ALL))
+            .filter(|p| !p.plain)
+            .map(|p| p.lines);
+        let count = lines.iter().flatten().map(|l| 1 + l.len()).sum::<usize>();
+        let lines = lines.filter(|_| count < self.left);
+        if lines.is_some() {
+            self.left -= count;
+        }
+        self.add(Part::Code {
+            lang: lang.to_owned(),
+            text,
+            open,
+            lines,
+        });
+    }
+
     /// 꾸밈을 찾지 않는 문단.
     fn add_plain(&mut self, text: &str) {
         let mut runs = Vec::new();
@@ -357,11 +381,7 @@ pub fn split(text: &str) -> Vec<Part> {
                 }
                 body.push(dedent(line, opening.indent));
             }
-            parts.add(Part::Code {
-                lang: opening.lang.to_owned(),
-                text: body.join("\n"),
-                open,
-            });
+            parts.add_code(opening.lang, body.join("\n"), open);
         } else if line.trim().is_empty() {
             continue;
         } else if let Some((level, body)) = heading(line) {
@@ -441,6 +461,7 @@ mod tests {
             lang: lang.into(),
             text: text.into(),
             open,
+            lines: code::of_name(lang).map(|l| code::paint(Some(l), text, View::ALL).lines),
         }
     }
 
@@ -630,6 +651,38 @@ mod tests {
         // 상한 안에서는 끝까지 나눈다.
         let parts = split(&"- 가\n".repeat(PIECES_MAX / 2));
         assert_eq!(parts.len(), PIECES_MAX / 2);
+    }
+
+    /// 색은 글에 덧붙는 것이다 — 없어도 화면은 `text` 를 그린다.
+    #[test]
+    fn code_comes_with_colors_when_the_language_is_known() {
+        let json = |text: &str| serde_json::to_value(split(text)).unwrap();
+        assert_eq!(
+            json("```rust\nlet a\n\n```"),
+            serde_json::json!([{
+                "t": "code", "lang": "rust", "text": "let a\n", "open": false,
+                "lines": [[{"s": "let", "k": "kw"}, {"s": " a", "k": ""}], []],
+            }])
+        );
+        // 흘러오는 답도 그때까지의 글로 입힌다.
+        assert_eq!(json("```py\n'''가")[0]["lines"][0][0]["k"], "str");
+        for text in ["```\nlet a\n```", "```cobol\nlet a\n```"] {
+            assert_eq!(json(text)[0].get("lines"), None, "{text}");
+        }
+    }
+
+    /// 색의 토막도 요소가 된다. 상한을 넘을 코드는 색 없이 두고, 글은 잃지 않는다.
+    #[test]
+    fn colors_count_as_pieces() {
+        let block = |n: usize| format!("```rust\n{}\n```\n", "let a\n".repeat(n).trim_end());
+        // 한 줄이 셋(줄 하나와 토막 둘)이다.
+        let parts = split(&(block(3_000) + &block(3_000) + &block(100)));
+        let colored: Vec<bool> = parts
+            .iter()
+            .map(|p| matches!(p, Part::Code { lines: Some(_), .. }))
+            .collect();
+        assert_eq!(colored, [true, false, true]);
+        assert!(matches!(&parts[1], Part::Code { text, .. } if text.lines().count() == 3_000));
     }
 
     fn letters(s: &str) -> usize {
