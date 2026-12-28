@@ -998,4 +998,56 @@ mod tests {
         };
         assert!(!told.reason(limit).contains("--"));
     }
+
+    #[tokio::test]
+    async fn an_early_question_longer_than_a_screen_is_not_asked() {
+        use omk_desk::early::{Runs, Server};
+        use omk_desk::received_mcp::Source;
+
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let sink: Sink = Box::new(move |m| {
+            if let Msg::Ask { id, .. } = m {
+                seen.lock().unwrap().push(id);
+            }
+        });
+        let window = Window {
+            asks: Arc::new(Asks {
+                waits: Mutex::default(),
+                out: Arc::new(Out(Mutex::new(Gate {
+                    sink: Some(sink),
+                    text: String::new(),
+                }))),
+            }),
+            abandoned: String::new(),
+        };
+        let server = |args: usize| {
+            Early::Mcp(Server {
+                source: Source::Project,
+                name: "s".into(),
+                runs: Runs::Local {
+                    command: vec!["a-long-argument".into(); args],
+                    folder: None,
+                },
+                written: Vec::new(),
+                vars: Vec::new(),
+            })
+        };
+        // 물으면 답을 기다린다 — 기다리지 않고 바로 끝나야 한다.
+        let said = tokio::select! {
+            biased;
+            said = window.early(server(500)) => said,
+            () = std::future::ready(()) => panic!("한 화면을 넘는데 물었다"),
+        };
+        assert_eq!(said, None);
+        assert!(asked.lock().unwrap().is_empty());
+        for (answer, allowed) in [(Answer::Yes, true), (Answer::No, false)] {
+            let answered = async {
+                let id = asked.lock().unwrap().pop().unwrap();
+                window.asks.take(id).unwrap().send(answer).unwrap();
+            };
+            let (said, ()) = tokio::join!(biased; window.early(server(1)), answered);
+            assert_eq!(said, Some(allowed));
+        }
+    }
 }
