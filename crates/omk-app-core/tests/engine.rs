@@ -337,6 +337,35 @@ fn a_failure_tells_why() {
     );
 }
 
+/// 키를 거절당하면 앱의 글로 알린다 — 파일 이름이나 터미널 명령은 앱에서 할 일이 아니다. 여는 때에도, 묻는 도중에도 같다.
+#[test]
+fn a_refused_key_is_told_in_the_apps_words() {
+    let why = "이 연결의 키를 받지 않았습니다. 키를 다시 넣어 주세요";
+    for status in ["401 Unauthorized", "403 Forbidden"] {
+        let refused = || plain(status, &json!({"error": {"message": "no"}}));
+        for key in [None, Some("sk-synthetic".to_owned())] {
+            let bed = Bed::new("key-turn");
+            let (url, _) = bed.model(vec![refused()]);
+            let given = key.clone();
+            let (engine, rx) = bed.start(Arc::new(move |_| Ok(given.clone())));
+            engine.open(bed.open(&url, Start::New));
+            assert!(matches!(next(&rx), Msg::Opened(_)));
+            engine.send("안녕".into());
+            let told = Msg::Update(Update::Error(why.into(), Some(Action::Connect)));
+            assert_eq!(done(&rx)[0], told, "{status}");
+
+            let bed = Bed::new("key-open");
+            // 모델 목록부터 거절한다.
+            let (url, _) = bed.rt.block_on(model(vec![refused()]));
+            let (engine, rx) = bed.start(Arc::new(move |_| Ok(key.clone())));
+            let mut open = bed.open(&url, Start::New);
+            open.provider.model = None;
+            engine.open(open);
+            assert_eq!(next(&rx), Msg::Failed(why.into()), "{status}");
+        }
+    }
+}
+
 /// 저장한 대화를 다른 곳으로 이으면 먼저 묻고, 거부하면 그곳에 아무것도 보내지 않는다.
 #[test]
 fn moving_a_conversation_asks_first() {

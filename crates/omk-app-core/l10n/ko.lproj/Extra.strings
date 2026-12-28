@@ -212,3 +212,5 @@
 "connect.window.title" = "모델 연결";
 "chat.key.failed" = "키체인에서 이 연결의 키를 읽지 못했습니다";
 "chat.key.failed.windows" = "자격 증명 관리자에서 이 연결의 키를 읽지 못했습니다";
+"chat.key.refused" = "이 연결의 키를 받지 않았습니다. 키를 다시 넣어 주세요";
+"chat.connection.later" = "연결을 저장했습니다. 이 대화는 앞의 연결을 그대로 씁니다. 새 연결은 “새 대화”부터 씁니다.";

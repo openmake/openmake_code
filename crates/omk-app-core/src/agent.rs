@@ -402,6 +402,7 @@ impl Told {
         match name {
             "auto_edit" => self.strings.get(key!("chat.autoEdit")).to_owned(),
             "step_limit" => self.strings.get(key!("chat.stepLimit")).to_owned(),
+            "key" => self.strings.get(key!("chat.key.refused")).to_owned(),
             _ => uncolored(text),
         }
     }
@@ -736,7 +737,13 @@ async fn questions(
         let (end, cut) = match until(rx, out, guarded(turn)).await {
             Ok(Some(Ok(()))) => (End::Finished, None),
             Ok(Some(Err(why))) => {
-                let action = matches!(&why, Stop::Named { name: "link", .. });
+                let action = matches!(
+                    &why,
+                    Stop::Named {
+                        name: "link" | "key",
+                        ..
+                    }
+                );
                 let action = action.then_some(Action::Connect);
                 out.update(Update::Error(notes.reason(why), action));
                 (End::Failed, None)

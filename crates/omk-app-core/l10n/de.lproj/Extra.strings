@@ -212,3 +212,5 @@
 "connect.window.title" = "Modellverbindung";
 "chat.key.failed" = "Der Schlüssel dieser Verbindung konnte nicht aus dem Schlüsselbund gelesen werden";
 "chat.key.failed.windows" = "Der Schlüssel dieser Verbindung konnte nicht aus der Windows-Anmeldeinformationsverwaltung gelesen werden";
+"chat.key.refused" = "Der Schlüssel dieser Verbindung wurde nicht akzeptiert. Geben Sie den Schlüssel erneut ein";
+"chat.connection.later" = "Verbindung gespeichert. Diese Unterhaltung verwendet weiter die vorherige Verbindung. Die neue gilt ab „Neue Unterhaltung“.";

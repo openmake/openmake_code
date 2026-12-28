@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{self, FindKey, Talk};
+use omk_app_core::chat::model::Block;
 use omk_app_core::connect::{Done, Job, Key, KeyState, Models, SaveForm, View};
 use omk_app_core::controller::{
     self, Backend, Handle, Hooks, Link, Migration, Place, Ready, Saved, ServerCheck, SettingsForm,
@@ -1342,7 +1343,7 @@ fn a_saved_connection_opens_the_conversation() {
     fake.wait("talk open /c p");
     fake.wait("show chat");
     assert!(fake.at("connect_saved") < fake.at("show chat"));
-    // 열려 있는 대화에서 연결을 고치면 그 대화를 보이기만 한다.
+    // 열려 있는 대화가 있으면 그 대화를 보이고, 새 연결은 새 대화부터라고 알린다.
     let times = |what: &str| fake.all().iter().filter(|l| *l == what).count();
     save();
     assert_eq!(c.app.title(), "“again” 연결을 바꿀까요?");
@@ -1350,6 +1351,12 @@ fn a_saved_connection_opens_the_conversation() {
     c.app.until("다시 저장", |_| times("connect_saved") == 2);
     c.app.until("다시 보임", |_| times("show chat") == 2);
     assert_eq!(times("talk open /c p"), 1);
+    let v = c.app.rt.block_on(h.chat(0)).unwrap();
+    assert!(
+        matches!(&v.blocks[..], [Block::Note { text, .. }] if text.contains("새 대화")),
+        "{:?}",
+        v.blocks
+    );
 }
 
 /// 대화의 엔진도 연결 창과 같은 곳에서 키를 찾는다 — 허락한 주소로만 가고, 보관함은 한 번만 읽고, 읽지 못하면 키 없이 보내지 않는다.

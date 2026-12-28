@@ -161,6 +161,16 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>, keyed: bool) -> S
     }
 }
 
+/// 모델 서버의 오류로 멈춘다. 이름은 직접 연결이 키를 거절당했으면 `key`, 나머지는 `link` 다 — 글은 CLI 의 것이라 다른 화면은 이름을 보고 제
+/// 문구를 쓴다.
+fn link_stop(link: &Link, e: &ApiError, model: Option<&str>, keyed: bool) -> Stop {
+    let refused = link.is_direct() && matches!(e.status(), Some(401 | 403));
+    Stop::Named {
+        name: if refused { "key" } else { "link" },
+        text: link_reason(link, e, model, keyed),
+    }
+}
+
 /// 읽은 것이 이 PC 밖으로 나간다고 알리는 글.
 fn remote_notice(base_url: &str, going: bool) -> String {
     let talk = if going {
@@ -391,7 +401,7 @@ impl<'a> Desk<'a> {
                 Vec::new()
             }
             Err(e) => {
-                return Err(link_reason(&link, &e, determined, keyed).into());
+                return Err(link_stop(&link, &e, determined, keyed));
             }
         };
         if let Some(a) = &mut around {
@@ -578,10 +588,7 @@ impl<'a> Desk<'a> {
     fn stop(&self, e: AgentError, model: &str) -> Stop {
         Stop::Error(match e {
             AgentError::Api(e) => {
-                return Stop::Named {
-                    name: "link",
-                    text: link_reason(&self.link, &e, Some(model), self.keyed),
-                };
+                return link_stop(&self.link, &e, Some(model), self.keyed);
             }
             e @ AgentError::StepLimit(_) => {
                 return Stop::Named {

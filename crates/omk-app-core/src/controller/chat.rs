@@ -240,13 +240,19 @@ impl<S: Shell> Controller<S> {
         }
     }
 
-    /// 연결을 저장했다 — 고른 폴더에서 그 연결로 대화를 연다. 열려 있는 대화는 버리지 않고 보이기만 한다.
+    /// 연결을 저장했다 — 고른 폴더에서 그 연결로 대화를 연다. 열려 있는 대화는 버리지 않는다. 그 대화는 열 때의
+    /// 주소와 키를 끝까지 쓰므로, 새 연결은 새 대화부터라고 알린다.
     pub(super) fn chat_connected(&mut self) {
-        if self.early.is_none() && self.chat.model.state() == State::None {
-            self.chat_look(self.chat.folder.clone());
-        } else {
-            self.chat_open();
+        if self.early.is_some() {
+            return self.chat_open();
         }
+        if self.chat.model.state() == State::None {
+            return self.chat_look(self.chat.folder.clone());
+        }
+        let text = self.strings.get(key!("chat.connection.later"));
+        self.chat.model.remark(text.to_owned());
+        self.shell.show_chat();
+        self.shell.chat_changed();
     }
 
     /// 첫 실행 이전이 끝났다.

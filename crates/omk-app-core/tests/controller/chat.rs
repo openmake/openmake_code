@@ -1,7 +1,7 @@
 //! 이 PC 의 대화 — 메뉴에서 답까지, 알림, 멈추기, 종료와 업데이트의 차례. 엔진은 가짜다.
 
 use omk_app_core::agent::{End, Msg};
-use omk_app_core::chat::model::{Action, Block, Head, State, Update};
+use omk_app_core::chat::model::{Action, Head, State, Update};
 use omk_app_core::controller::Ready;
 use omk_app_core::dialog::Ask;
 use omk_app_core::notice::chat_end;

@@ -212,3 +212,5 @@
 "connect.window.title" = "模型连接";
 "chat.key.failed" = "无法从钥匙串读取此连接的密钥";
 "chat.key.failed.windows" = "无法从凭据管理器读取此连接的密钥";
+"chat.key.refused" = "此连接的密钥未被接受。请重新输入密钥";
+"chat.connection.later" = "连接已保存。此对话会继续使用之前的连接。选择“新对话”后才会使用新连接。";
