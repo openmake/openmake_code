@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# 연기 시험이 가짜 릴리스를 쓰는 길을 연다. 배포 빌드에는 넣지 않는다(crates/omk-app 의 `smoke` 와 함께 켜진다).
+smoke = []
+
 [dependencies]
 omk-agent = { path = "../omk-agent" }
 omk-api = { path = "../omk-api" }

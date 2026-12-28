@@ -1,0 +1,246 @@
+//! 새 판을 어디에, 언제 묻나 — 서버를 쓰면 서버에만, 쓰지 않으면 허락한 뒤에 공개 릴리스에.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use omk_app_core::agent::{End, Msg};
+use omk_app_core::identity::DEFAULT_SERVER;
+
+use super::chat::{done, head};
+use super::*;
+
+const DAILY: &str = "하루에 한 번 GitHub 에서 새 버전을 확인할까요?";
+const FOUND: &str = "새 버전 v0.9.0 이 있습니다 (현재 v0.8.0)";
+const HOUR: Duration = Duration::from_secs(3600);
+/// 자동 확인이 나갈 때(기동 뒤 300ms)를 넉넉히 넘긴다.
+const PAST_DELAY: Duration = Duration::from_millis(700);
+
+fn seconds(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+impl App {
+    /// 서버 주소도 키도 없는 앱을 켠다.
+    fn serverless(saved: Settings, edit: impl FnOnce(&mut World)) -> App {
+        let a = App::with(&[], None, Hooks::default(), HOUR, |w| {
+            w.saved = Some(saved);
+            edit(w);
+        });
+        a.handle.launch();
+        a.fake.wait("notifications");
+        a
+    }
+
+    /// 앞의 창에서 묻고 답을 하나 받는다.
+    fn answered(&self, end: End) {
+        if self.fake.at("show chat").is_none() {
+            self.handle.chat_folder("/c".into());
+            self.fake.wait("show chat");
+            self.talk(Msg::Opened(head()));
+            self.handle.chat_visible(true);
+        }
+        let sent = self.rt.block_on(self.handle.chat_send("질문".into()));
+        assert_eq!(sent.unwrap().text, None);
+        self.talk(done(end));
+        self.chat();
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.chat();
+        let all = self.fake.all();
+        all.into_iter()
+            .filter(|l| l.starts_with("check "))
+            .collect()
+    }
+
+    fn set(&self, server: &str, key: &str, update_check: bool) {
+        let f = SettingsForm {
+            server: server.into(),
+            key: key.into(),
+            clear_key: false,
+            browser_enabled: false,
+            allow_insecure: false,
+            update_check,
+        };
+        self.rt.block_on(self.handle.save(f)).unwrap();
+    }
+}
+
+#[test]
+fn a_server_address_or_a_key_keeps_the_question_with_the_server() {
+    let https = "https://a:1";
+    for (server, key, unreadable, want) in [
+        ("", None, false, "check releases"),
+        // 설정 창은 빈 칸을 기본 주소로 채워 저장한다.
+        (DEFAULT_SERVER, None, false, "check releases"),
+        (https, None, false, "check https://a:1"),
+        (https, Some(KEY), false, "check https://a:1"),
+        ("", Some(KEY), false, "check http://localhost:52416"),
+        // 키가 있는지 모르면 서버를 쓰는 것으로 본다.
+        ("", Some(KEY), true, "check http://localhost:52416"),
+    ] {
+        let saved = Settings {
+            server: server.into(),
+            update_check: Some(true),
+            update_asked_at: Some(seconds(SystemTime::now())),
+            ..Settings::default()
+        };
+        let a = App::with(&[], key, Hooks::default(), HOUR, |w| {
+            w.saved = Some(saved);
+            // 서버가 답하지 않아도 다른 곳에 묻지 않는다.
+            w.check_fails = Some(Text::key("update.network"));
+        });
+        a.store.lock().refuse_read = unreadable;
+        a.handle.launch();
+        a.fake.wait("notifications");
+        a.handle.pick(Pick::CheckUpdates);
+        a.fake.wait(want);
+        std::thread::sleep(PAST_DELAY);
+        let asked = a.asked();
+        assert!(
+            asked.iter().all(|l| l == want),
+            "{server} {key:?} {asked:?}"
+        );
+    }
+}
+
+#[test]
+fn nothing_is_asked_of_github_before_the_user_agrees() {
+    let a = App::serverless(Settings::default(), |_| {});
+    std::thread::sleep(PAST_DELAY);
+    assert_eq!(a.asked(), Vec::<String>::new());
+    // 창을 보고 있지 않거나 답이 끝까지 가지 않았으면 아직 묻지 않는다.
+    a.answered(End::Finished);
+    a.handle.focused(true);
+    a.answered(End::Failed);
+    a.answered(End::Stopped);
+    assert_eq!(a.front(), None);
+    a.answered(End::Finished);
+    assert_eq!(a.front().as_deref(), Some(DAILY));
+    assert_eq!(a.settings.get().update_check, None);
+    // 닫는 것도 거절이다. 다시 묻지 않는다.
+    a.press(Button::Close);
+    a.answered(End::Finished);
+    assert_eq!(a.front(), None);
+    assert_eq!(a.settings.get().update_check, Some(false));
+    assert_eq!(a.asked(), Vec::<String>::new());
+    // 메뉴로 묻는 것은 그 한 번의 허락이다.
+    a.handle.pick(Pick::CheckUpdates);
+    a.fake.wait("check releases");
+    assert_eq!(a.settings.get().update_check, Some(false));
+}
+
+#[test]
+fn after_the_user_agrees_github_is_asked_once_a_day() {
+    // 물었지만 답을 받지 못했다 — 그래도 하루를 기다린다.
+    let a = App::serverless(Settings::default(), |w| {
+        w.check_fails = Some(Text::key("update.github.network"));
+    });
+    a.handle.focused(true);
+    a.answered(End::Finished);
+    let before = seconds(SystemTime::now());
+    a.press(Button::Choice(0));
+    a.fake.wait("check releases");
+    let saved = a.settings.get();
+    assert_eq!(saved.update_check, Some(true));
+    assert!(saved.update_asked_at.unwrap() >= before);
+    assert_eq!(a.front(), None, "자동 확인의 실패는 알리지 않는다");
+    // 다시 켜도 그날은 묻지 않는다.
+    let b = App::serverless(saved.clone(), |_| {});
+    std::thread::sleep(PAST_DELAY);
+    b.handle.focused(true);
+    b.answered(End::Finished);
+    assert_eq!((b.asked(), b.front()), (vec![], None));
+    // 때가 지났으면 켜고 나서 곧 묻는다.
+    let old = Settings {
+        update_asked_at: Some(before - 3601),
+        ..saved
+    };
+    let c = App::serverless(old, |w| w.update = Some(Choice::Update(block())));
+    c.fake.wait("check releases");
+    assert_eq!(c.title(), FOUND);
+    c.press(Button::Choice(0));
+    c.fake.wait("fetch releases OpenMake-Code-0.9.0.dmg");
+}
+
+#[test]
+fn entering_a_server_drops_what_github_said() {
+    let a = App::serverless(Settings::default(), |w| {
+        w.update = Some(Choice::Update(block()));
+    });
+    a.handle.pick(Pick::CheckUpdates);
+    assert_eq!(a.title(), FOUND);
+    a.fake.lock().update = None;
+    // 주소는 그대로이고 키만 넣었다.
+    a.set("", KEY, false);
+    assert_eq!(a.front(), None);
+    assert!(!a.update_item().contains("0.9.0"));
+    a.fake.wait("check http://localhost:52416");
+    assert_eq!(a.checks("releases"), 1);
+    // 허락을 묻던 창도 거둔다.
+    let b = App::serverless(Settings::default(), |_| {});
+    b.handle.focused(true);
+    b.answered(End::Finished);
+    assert_eq!(b.front().as_deref(), Some(DAILY));
+    b.set("https://a:1", "", false);
+    assert_eq!(b.front(), None);
+    assert_eq!(b.settings.get().update_check, None);
+}
+
+/// 켜자마자 메뉴에서 고르면 서버를 쓰는지 안 뒤에 묻는다.
+#[test]
+fn a_question_before_the_migration_ends_waits_for_it() {
+    for (key, want) in [
+        (None, "check releases"),
+        (Some(KEY), "check http://localhost:52416"),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let a = App::with(&[], key, Hooks::default(), HOUR, |w| {
+            w.saved = Some(Settings::default());
+            w.migrate_wait = Some(rx);
+        });
+        a.handle.launch();
+        a.handle.pick(Pick::CheckUpdates);
+        assert_eq!(a.asked(), Vec::<String>::new());
+        tx.send(()).unwrap();
+        a.fake.wait(want);
+        assert_eq!(a.title(), "업데이트 없음");
+        assert_eq!(a.asked()[0], want);
+    }
+}
+
+/// 서버에 묻던 것을 서버를 뺐다고 GitHub 에 잇지 않는다.
+#[test]
+fn leaving_a_server_does_not_ask_github() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let a = App::with(&[], None, Hooks::default(), HOUR, |w| {
+        w.check_wait = Some(rx)
+    });
+    a.handle.launch();
+    a.fake.wait("notifications");
+    a.handle.pick(Pick::CheckUpdates);
+    a.fake.wait("check https://a:1");
+    a.set("", "", false);
+    tx.send(()).unwrap();
+    std::thread::sleep(PAST_DELAY);
+    assert_eq!((a.checks("releases"), a.front()), (0, None));
+}
+
+#[test]
+fn the_daily_check_can_be_changed_in_the_settings() {
+    let a = App::serverless(Settings::default(), |_| {});
+    let shown = || a.rt.block_on(a.handle.settings()).unwrap().update_check;
+    // 다른 것만 저장하면 답하지 않은 채로 남는다.
+    a.set("", "", false);
+    assert_eq!((shown(), a.settings.get().update_check), (false, None));
+    a.set("", "", true);
+    assert_eq!((shown(), a.settings.get().update_check), (true, Some(true)));
+    a.fake.wait("check releases");
+    a.set("", "", false);
+    assert_eq!(
+        (shown(), a.settings.get().update_check),
+        (false, Some(false))
+    );
+    a.handle.focused(true);
+    a.answered(End::Finished);
+    assert_eq!((a.front(), a.checks("releases")), (None, 1));
+}

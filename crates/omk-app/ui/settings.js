@@ -4,6 +4,7 @@ const server = $('server');
 const clear = $('clear');
 const browser = $('browser');
 const insecure = $('insecure');
+const updates = $('updates');
 let checking = 0;
 /** 암호화 없는 연결을 허용한 주소 — 글자가 하나라도 바뀌면 다시 허용해야 한다. */
 let agreed = '';
@@ -12,6 +13,7 @@ function show(v) {
   server.value = v.server;
   browser.checked = v.browserEnabled;
   insecure.checked = v.insecureAllowed;
+  updates.checked = v.updateCheck;
   agreed = v.server;
   $('stored').hidden = !v.hasKey;
   $('clear-row').hidden = !v.hasKey;
@@ -56,6 +58,7 @@ async function save(e) {
       clearKey: clear.checked,
       browserEnabled: browser.checked,
       allowInsecure: insecure.checked,
+      updateCheck: updates.checked,
     },
   });
   if (r.result === 'invalidServer') {

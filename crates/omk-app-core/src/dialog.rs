@@ -113,6 +113,8 @@ pub enum Then {
     Fetching,
     /// 첫 단추면 받아 둔 업데이트를 설치한다 — 열린 대화가 있어 바로 하지 않았다.
     Install,
+    /// 하루에 한 번 공개 릴리스에서 새 판을 확인해도 되는지 물었다. 다른 물음과 달리 거절도 알린다([`Outcome::Declined`]).
+    Daily,
     /// 연결 창이 물었다. 첫 단추면 [`crate::connect::Connect::agreed`].
     Connect,
     /// 지난 대화를 이리로 이을지 물었다 — 본문 대신 엔진이 물을 때와 같은 칸으로 보인다. 첫 단추면
@@ -166,7 +168,7 @@ impl Item {
     fn yields(&self) -> bool {
         matches!(
             &self.kind,
-            Kind::Message(m) if matches!(m.then, Then::Update(_) | Then::Fetching | Then::Install | Then::Delete(_))
+            Kind::Message(m) if matches!(m.then, Then::Update(_) | Then::Fetching | Then::Install | Then::Daily | Then::Delete(_))
         )
     }
 }
@@ -204,7 +206,16 @@ pub enum Outcome {
     },
     /// 첫 단추를 눌렀다.
     Accepted(Then),
+    /// 거절했거나 닫았다 — 거절을 적어 두는 물음([`Then::Daily`])만.
+    Declined(Then),
     Dismissed,
+}
+
+fn dismissed(m: &Message) -> Outcome {
+    match m.then {
+        Then::Daily => Outcome::Declined(Then::Daily),
+        _ => Outcome::Dismissed,
+    }
 }
 
 /// [`ConfirmAnswer`] 의 비교할 수 있는 꼴.
@@ -466,8 +477,8 @@ impl Dialogs {
             (Kind::Message(m), Button::Choice(0)) if m.buttons.len() > 1 => {
                 Outcome::Accepted(m.then.clone())
             }
-            (Kind::Message(m), Button::Choice(n)) if n < m.buttons.len() => Outcome::Dismissed,
-            (Kind::Message(_), Button::Close) => Outcome::Dismissed,
+            (Kind::Message(m), Button::Choice(n)) if n < m.buttons.len() => dismissed(m),
+            (Kind::Message(m), Button::Close) => dismissed(m),
             (Kind::Message(_), _) => return None,
         };
         self.queue.pop_front();

@@ -12,6 +12,7 @@ use omk_app_core::keys::{self, KeyCache};
 use omk_app_core::l10n::{Lang, Strings};
 use omk_app_core::model::STOP_LIMIT;
 use omk_app_core::settings::os_settings;
+use omk_app_core::update::Releases;
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 use crate::shell::TrayShell;
@@ -93,6 +94,7 @@ fn start(app: &AppHandle, identity: Identity, strings: Strings) -> Result<(), Fa
     let backend = Real {
         legacy: os::legacy_app(&identity),
         models: Real::models(&identity),
+        releases: releases(),
         identity,
         version,
     };
@@ -108,6 +110,15 @@ fn start(app: &AppHandle, identity: Identity, strings: Strings) -> Result<(), Fa
     crate::smoke::listen(app.clone());
     handle.launch();
     Ok(())
+}
+
+/// 서버를 쓰지 않을 때 새 판을 받는 곳. 연기 시험의 빌드만 가짜 릴리스를 받는다.
+fn releases() -> Releases {
+    #[cfg(feature = "smoke")]
+    if let Ok(base) = std::env::var("OMK_SMOKE_RELEASES") {
+        return Releases::at(&base);
+    }
+    Releases::public()
 }
 
 /// 이 앱의 창 가운데 하나라도 앞에 있는지 알린다 — 보고 있으면 알림을 내지 않는다. 한 창에서 다른 창으로 옮기면 앞의 것이 먼저 초점을 잃는다.

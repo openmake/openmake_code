@@ -108,7 +108,7 @@ pub(super) fn head() -> Head {
     }
 }
 
-fn done(end: End) -> Msg {
+pub(super) fn done(end: End) -> Msg {
     Msg::Done {
         end,
         ran_command: false,

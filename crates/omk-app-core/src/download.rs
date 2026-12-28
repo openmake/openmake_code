@@ -1,5 +1,6 @@
 //! 업데이트가 쓰는 GET — 응답 하나를 메모리로, 또는 파일로 받으며 sha256 을 센다. 연결 크레이트의 스트림·TLS(OS 신뢰 저장소)를 쓴다.
-//! 인증 헤더를 싣지 않고(공개 라우트) 리디렉션을 따르지 않는다 — 서버 응답이 다른 호스트의 파일을 받게 하지 못한다.
+//! 인증 헤더를 싣지 않고(공개 라우트) 리디렉션을 따르지 않는다 — 서버 응답이 다른 호스트의 파일을 받게 하지 못한다. 공개 릴리스에서 받을
+//! 때만 [`Follow`] 의 규칙대로 따른다.
 
 use std::future::Future;
 use std::io::{Read, Write};
@@ -10,7 +11,7 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::{Bytes, Incoming};
 use hyper_util::rt::TokioIo;
 use omk_bridge_conn::transport::{open_stream, tls_config};
-use url::Url;
+use url::{Position, Url};
 
 /// 한 단계(접속·응답·본문 조각)가 이만큼 조용하면 실패다.
 const IDLE: Duration = Duration::from_secs(60);
@@ -27,6 +28,23 @@ pub enum Error {
     TooLarge,
     /// 파일에 쓰지 못했다.
     File,
+    /// 따르지 않는 곳으로 돌려보냈거나 너무 여러 번 돌려보냈다.
+    Moved,
+}
+
+/// 돌려보낸 곳을 따르는 규칙. 처음 주소도 `may` 를 지나야 한다.
+#[derive(Debug, Clone, Copy)]
+pub struct Follow {
+    pub times: usize,
+    pub may: fn(&Url) -> bool,
+}
+
+impl Follow {
+    /// `from` 이 `to`(Location)로 돌려보냈다 — 갈 주소.
+    fn next(self, from: &Url, to: Option<&str>) -> Result<Url, Error> {
+        let to = to.and_then(|t| from.join(t).ok());
+        to.filter(self.may).ok_or(Error::Moved)
+    }
 }
 
 async fn idle<T, E>(f: impl Future<Output = Result<T, E>>) -> Result<T, Error> {
@@ -40,9 +58,33 @@ async fn idle<T, E>(f: impl Future<Output = Result<T, E>>) -> Result<T, Error> {
 async fn fetch(
     url: &str,
     max: u64,
+    follow: Option<Follow>,
     mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let u = Url::parse(url).map_err(|_| Error::Address)?;
+    let mut u = Url::parse(url).map_err(|_| Error::Address)?;
+    let Some(f) = follow else {
+        // 돌려보내면 200 이 아닌 답이다.
+        return get(&u, max, false, &mut sink).await.map(drop);
+    };
+    if !(f.may)(&u) {
+        return Err(Error::Address);
+    }
+    for _ in 0..=f.times {
+        match get(&u, max, true, &mut sink).await? {
+            None => return Ok(()),
+            Some(to) => u = f.next(&u, to.as_deref())?,
+        }
+    }
+    Err(Error::Moved)
+}
+
+/// 한 번 묻는다. `follows` 이고 돌려보냈으면 그 자리(Location, 읽지 못하면 `Some(None)`)를 준다 — 그때 본문은 읽지 않는다.
+async fn get(
+    u: &Url,
+    max: u64,
+    follows: bool,
+    sink: &mut impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<Option<Option<String>>, Error> {
     let tls = tls_config().map_err(|_| Error::Network)?;
     let tls = match u.scheme() {
         "http" => None,
@@ -59,15 +101,26 @@ async fn fetch(
         let authority = u
             .port()
             .map_or_else(|| host.to_string(), |p| format!("{host}:{p}"));
-        let req = hyper::Request::get(u.path())
-            .header(hyper::header::HOST, authority)
+        let mut req = hyper::Request::get(u.path()).header(hyper::header::HOST, authority);
+        if follows {
+            // 돌려보낸 주소에는 물음표 뒤의 값이 있다. GitHub 은 이름을 대지 않는 요청을 거절할 수 있다.
+            req = req
+                .uri(&u[Position::BeforePath..Position::AfterQuery])
+                .header(hyper::header::USER_AGENT, "openmake-code");
+        }
+        let req = req
             .body(Empty::<Bytes>::new())
             .map_err(|_| Error::Address)?;
         let res = idle(sender.send_request(req)).await?;
-        if res.status().as_u16() != 200 {
-            return Err(Error::Status(res.status().as_u16()));
+        let status = res.status().as_u16();
+        if follows && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let to = res.headers().get(hyper::header::LOCATION);
+            return Ok(Some(to.and_then(|v| v.to_str().ok()).map(str::to_owned)));
         }
-        read_body(res.into_body(), max, &mut sink).await
+        if status != 200 {
+            return Err(Error::Status(status));
+        }
+        read_body(res.into_body(), max, sink).await.map(|()| None)
     }
     .await;
     driver.abort();
@@ -96,9 +149,9 @@ async fn read_body(
     }
 }
 
-pub async fn to_memory(url: &str, max: u64) -> Result<Vec<u8>, Error> {
+pub async fn to_memory(url: &str, max: u64, follow: Option<Follow>) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
-    fetch(url, max, |d| {
+    fetch(url, max, follow, |d| {
         out.extend_from_slice(d);
         Ok(())
     })
@@ -107,14 +160,19 @@ pub async fn to_memory(url: &str, max: u64) -> Result<Vec<u8>, Error> {
 }
 
 /// 새 파일로 받고 sha256(소문자 16진)을 돌려준다. 이미 있는 자리에는 쓰지 않는다. 실패하면 쓰던 파일을 지운다.
-pub async fn to_file(url: &str, path: &Path, max: u64) -> Result<String, Error> {
+pub async fn to_file(
+    url: &str,
+    path: &Path,
+    max: u64,
+    follow: Option<Follow>,
+) -> Result<String, Error> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut file = opts.open(path).map_err(|_| Error::File)?;
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    let got = fetch(url, max, |d| {
+    let got = fetch(url, max, follow, |d| {
         hash.update(d);
         file.write_all(d).map_err(|_| Error::File)
     })

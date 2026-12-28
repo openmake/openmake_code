@@ -93,6 +93,14 @@
 "update.fetching.body" = "다 받으면 앱이 잠시 종료됐다가 다시 열립니다. 열린 대화가 있으면 먼저 묻습니다. 이 창은 닫아도 됩니다.";
 "update.ready.title" = "새 버전 v%@ 을 받았습니다";
 "update.ready.body" = "지금 설치하면 앱이 종료됩니다. 돌고 있는 대화는 멈추고, 대화가 띄워 둔 서버는 꺼집니다. 지금까지의 대화는 저장돼 있습니다.";
+"update.daily.title" = "하루에 한 번 GitHub 에서 새 버전을 확인할까요?";
+"update.daily.body" = "GitHub 에 이 컴퓨터의 IP 주소가 보입니다. 대화와 키는 보내지 않습니다. 설정에서 언제든 바꿀 수 있습니다.";
+"update.daily.yes" = "확인하기";
+"update.daily.no" = "하지 않기";
+"update.github.network" = "GitHub 에 연결하지 못했습니다";
+"update.github.moved" = "GitHub 이 알려 준 주소를 따라가지 않았습니다(https 가 아니거나 너무 여러 번 옮겨졌습니다)";
+"settings.updates.daily" = "서버 없이 쓸 때 하루에 한 번 GitHub 에서 새 버전 확인";
+"settings.updates.help" = "확인하면 GitHub 에 이 컴퓨터의 IP 주소가 보입니다. 대화와 키는 보내지 않습니다. 서버 주소나 API key 를 넣으면 그 서버에서만 확인합니다.";
 "update.download.title" = "업데이트를 받지 못했습니다";
 "update.noServer.body" = "서버 주소가 기본값(%@)이라 이 컴퓨터에 물었지만 연결하지 못했습니다. 설정에서 서버 주소를 넣으세요.";
 

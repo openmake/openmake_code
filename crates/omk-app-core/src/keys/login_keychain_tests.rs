@@ -14,6 +14,7 @@ use crate::controller::real::Real;
 use crate::controller::{Backend, Migration};
 use crate::identity::{Identity, KEY_ACCOUNT};
 use crate::settings::{Defaults, os_settings};
+use crate::update::Releases;
 
 /// 덫 안의 프로세스에 임시 홈을 알린다.
 const TRAPPED: &str = "OMK_TEST_KEYCHAIN_TRAP";
@@ -91,6 +92,7 @@ fn an_isolated_run_never_touches_the_login_keychain() {
             identity: identity.clone(),
             version: "0.0.0".into(),
             legacy: None,
+            releases: Releases::public(),
         };
         // 옛 앱의 설정과 키가 있는 자리에서 처음 켰을 때와 다시 켰을 때.
         let old = Secret::new("omk_live_old").unwrap();

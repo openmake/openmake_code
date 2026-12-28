@@ -93,6 +93,14 @@
 "update.fetching.body" = "The app will quit and reopen when the download finishes. If a chat is open, it asks first. You can close this window.";
 "update.ready.title" = "Version v%@ is ready to install";
 "update.ready.body" = "Installing now quits the app. A running chat stops, and servers started by the chat shut down. The chat so far is saved.";
+"update.daily.title" = "Check GitHub for a new version once a day?";
+"update.daily.body" = "GitHub will see this computer’s IP address. Your conversations and keys are not sent. You can change this in Settings at any time.";
+"update.daily.yes" = "Check daily";
+"update.daily.no" = "Don’t check";
+"update.github.network" = "Could not connect to GitHub";
+"update.github.moved" = "Did not follow the address GitHub gave (it is not https, or it was redirected too many times)";
+"settings.updates.daily" = "Without a server, check GitHub for a new version once a day";
+"settings.updates.help" = "When checking, GitHub sees this computer’s IP address. Your conversations and keys are not sent. If you enter a server address or an API key, only that server is checked.";
 "update.download.title" = "Could not download the update";
 "update.noServer.body" = "The server address is still the default (%@), so the app asked this computer and could not connect. Enter your server address in Settings.";
 
