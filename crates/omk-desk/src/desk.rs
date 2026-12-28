@@ -98,9 +98,26 @@ fn without_port(url: &str) -> bool {
     host.is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]")
 }
 
+/// 키를 거절당했을 때의 글. `keyed` 는 키를 보냈는가다.
+///
+/// 앱이 만든 연결은 `providers.json` 에 키 칸이 없다 — 파일을 보라고만 하면 거기서 틀린 것을 찾지 못한다. 앱이 만들었는지는 파일로 알 수 없어
+/// "앱에서 만든 연결이면"이라고 적는다. 앱처럼 파일 밖의 키를 준 쪽에는 붙이지 않는다.
+fn key_refused(p: &providers::Provider, keyed: bool) -> String {
+    let said = format!(
+        "키가 받아들여지지 않았습니다 — providers.json 의 {} 을 확인하세요",
+        p.name
+    );
+    if keyed || p.key != providers::KeySource::None {
+        return said;
+    }
+    format!(
+        "{said}\n이 연결에는 키가 적혀 있지 않습니다. 앱에서 만든 연결이면 키는 앱에만 있습니다 — openmake-code agent setup 으로 넣으세요"
+    )
+}
+
 /// 모델 서버의 오류를 연결에 맞는 글로 — 로그인·스코프 안내는 OpenMake 연결에서만 한다. 직접 연결은 서버마다 `code` 가 달라 상태 코드로만
 /// 가른다.
-fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
+fn link_reason(link: &Link, e: &ApiError, model: Option<&str>, keyed: bool) -> String {
     let Link::Direct(p) = link else {
         return reason(e);
     };
@@ -125,10 +142,7 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
         );
     }
     match e.status() {
-        Some(401 | 403) => format!(
-            "키가 받아들여지지 않았습니다 — providers.json 의 {} 을 확인하세요",
-            p.name
-        ),
+        Some(401 | 403) => key_refused(p, keyed),
         Some(404) => {
             let model = model.map_or(String::new(), |m| format!(", 모델 {}", visible::line(m)));
             let v1 = match p.base_url.contains("/v1") {
@@ -183,6 +197,8 @@ pub struct Desk<'a> {
     sandbox: KeptSandbox,
     client: ChatClient,
     pub models: Vec<Model>,
+    /// 키를 보내는가 — 거절당했을 때의 글이 달라진다.
+    keyed: bool,
     args: Wants,
     settings: Settings,
     mcp: Arc<McpServers>,
@@ -326,6 +342,7 @@ impl<'a> Desk<'a> {
         if let Some(k) = &own {
             warn_short(&*notes, k);
         }
+        let keyed = own.is_some();
         // 부르는 쪽이 `secrets` 에 넣었는지에 기대지 않는다.
         secrets.extend(own.clone());
         let secrets = Redactor::new(secrets);
@@ -374,7 +391,7 @@ impl<'a> Desk<'a> {
                 Vec::new()
             }
             Err(e) => {
-                return Err(link_reason(&link, &e, determined).into());
+                return Err(link_reason(&link, &e, determined, keyed).into());
             }
         };
         if let Some(a) = &mut around {
@@ -426,6 +443,7 @@ impl<'a> Desk<'a> {
             store,
             last_link,
             link,
+            keyed,
             told_remote: AtomicBool::new(false),
             ctx,
             front,
@@ -562,7 +580,7 @@ impl<'a> Desk<'a> {
             AgentError::Api(e) => {
                 return Stop::Named {
                     name: "link",
-                    text: link_reason(&self.link, &e, Some(model)),
+                    text: link_reason(&self.link, &e, Some(model), self.keyed),
                 };
             }
             e @ AgentError::StepLimit(_) => {
@@ -1394,7 +1412,35 @@ mod extra_tools_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::without_port;
+    use super::{key_refused, without_port};
+    use crate::providers::{KeySource, Provider};
+
+    /// 키 칸이 없고 다른 데서 받은 키도 없을 때만 한 줄이 붙는다. 나머지는 전과 한 글자도 다르지 않다.
+    #[test]
+    fn only_a_connection_without_a_key_is_told_where_the_key_is() {
+        let said = |key: KeySource, keyed| {
+            let p = Provider {
+                name: "local".to_owned(),
+                base_url: "https://api.example.com/v1".to_owned(),
+                key,
+                model: None,
+                context_tokens: None,
+                models: std::collections::BTreeMap::new(),
+                usage_in_stream: true,
+            };
+            key_refused(&p, keyed)
+        };
+        let before = "키가 받아들여지지 않았습니다 — providers.json 의 local 을 확인하세요";
+        assert_eq!(said(KeySource::Value("k".to_owned()), false), before);
+        assert_eq!(said(KeySource::Env("MY_KEY".to_owned()), false), before);
+        assert_eq!(said(KeySource::None, true), before);
+        let without = said(KeySource::None, false);
+        let added = without.strip_prefix(before).unwrap_or_default();
+        assert_eq!(
+            added,
+            "\n이 연결에는 키가 적혀 있지 않습니다. 앱에서 만든 연결이면 키는 앱에만 있습니다 — openmake-code agent setup 으로 넣으세요"
+        );
+    }
 
     #[test]
     fn a_local_address_without_a_port_is_noticed() {

@@ -450,6 +450,34 @@ fn a_direct_401_points_at_providers_json() {
         r.err
     );
     assert!(!r.err.contains("login"), "{}", r.err);
+    let hint = "이 연결에는 키가 적혀 있지 않습니다. 앱에서 만든 연결이면 키는 앱에만 있습니다 — openmake-code agent setup 으로 넣으세요";
+    assert_eq!(r.err.matches(hint).count(), 1, "{}", r.err);
+}
+
+/// 키가 적힌 연결의 글은 그대로다 — 앱의 키를 말하지 않는다.
+#[test]
+fn a_refused_key_in_the_file_is_not_blamed_on_the_app() {
+    let refused = |status| {
+        (
+            status,
+            "application/json",
+            r#"{"error":{"message":"no"}}"#.to_owned(),
+        )
+    };
+    let (url, server) = serve(vec![refused(403), refused(403)]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","api_key":"sk-synthetic-9","model":"m","context_tokens":32768}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1));
+    server.join().unwrap();
+    let told = "키가 받아들여지지 않았습니다 — providers.json 의 local 을 확인하세요";
+    assert!(r.err.contains(told), "{}", r.err);
+    assert!(!r.err.contains("앱에서"), "{}", r.err);
 }
 
 #[test]

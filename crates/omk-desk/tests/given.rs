@@ -89,33 +89,47 @@ fn told(why: Stop) -> String {
     }
 }
 
-/// 묻고 가두라고 준 채로 명령 하나를 부르고 결과의 글을 돌려준다.
-fn exec(root: &Root, app: &Arc<App>, command: &str) -> String {
+fn context(root: &Root) -> Context {
     let home = root.0.join("home");
-    let ctx = Context {
+    Context {
         dir: home.join(".openmake"),
         home: home.to_str().unwrap().to_owned(),
         insecure_http: false,
-    };
-    let link = Link::Direct(Provider {
+    }
+}
+
+/// 파일에 키 칸이 없는 연결.
+fn keyless(base_url: &str, model: Option<&str>) -> Link {
+    Link::Direct(Provider {
         name: "local".into(),
-        base_url: "http://127.0.0.1:9/v1".into(),
+        base_url: base_url.into(),
         key: KeySource::None,
-        model: Some("m".into()),
+        model: model.map(str::to_owned),
         context_tokens: Some(32_768),
         models: BTreeMap::new(),
         usage_in_stream: true,
-    });
-    let given = Given {
+    })
+}
+
+/// 묻고 가두라고 준다. `key` 는 파일에 없는 키다.
+fn given(app: &Arc<App>, key: Option<&'static str>) -> Given {
+    Given {
         front: Arc::clone(app) as Arc<dyn Front>,
         notes: Arc::new(Quiet),
-        // 파일에는 없는 키다. 가릴 값(`Desk::new` 의 마지막 인자)으로도 주지 않는다.
-        key: Box::new(|_| Ok(Some(KEY.to_owned()))),
+        key: Box::new(move |_| Ok(key.map(str::to_owned))),
         env: Box::new(|_| None),
         auto_approve: false,
         sandbox: true,
         around: None,
-    };
+    }
+}
+
+/// 명령 하나를 부르고 결과의 글을 돌려준다.
+fn exec(root: &Root, app: &Arc<App>, command: &str) -> String {
+    let ctx = context(root);
+    let link = keyless("http://127.0.0.1:9/v1", Some("m"));
+    // 가릴 값(`Desk::new` 의 마지막 인자)으로는 주지 않는다.
+    let given = given(app, Some(KEY));
     let work = root.0.join("work").to_str().unwrap().to_owned();
     host_runtime().unwrap().block_on(async {
         let desk = Desk::new(&ctx, given, &work, Wants::default(), link, Vec::new()).await;
@@ -137,6 +151,55 @@ fn the_given_key_is_hidden_without_being_listed() {
     });
     let text = exec(&root, &app, &format!("echo {KEY}"));
     assert!(text.contains("[REDACTED]") && !text.contains(KEY), "{text}");
+}
+
+/// 키 칸이 없는 연결이 거절당하면 키가 앱에 있을 수 있다고 알린다. 앱처럼 키를 준 쪽에는 말하지 않는다.
+#[test]
+fn a_refused_connection_without_a_key_is_told_where_the_key_may_be() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let mut s = l.accept().unwrap().0;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut b = [0; 1];
+                s.read_exact(&mut b).unwrap();
+                head.push(b[0]);
+            }
+            let refused = "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+            s.write_all(refused.as_bytes()).unwrap();
+        }
+    });
+    let root = Root::new("refused");
+    let app = Arc::new(App {
+        yes: false,
+        asked: Mutex::default(),
+    });
+    let said = |key| {
+        let (ctx, link) = (context(&root), keyless(&url, None));
+        let work = root.0.join("work").to_str().unwrap().to_owned();
+        host_runtime().unwrap().block_on(async {
+            let desk = Desk::new(
+                &ctx,
+                given(&app, key),
+                &work,
+                Wants::default(),
+                link,
+                Vec::new(),
+            );
+            told(desk.await.err().unwrap())
+        })
+    };
+    let before = "키가 받아들여지지 않았습니다 — providers.json 의 local 을 확인하세요";
+    assert_eq!(said(Some(KEY)), before);
+    let without = said(None);
+    assert!(
+        without.starts_with(before) && without.contains("키는 앱에만"),
+        "{without}"
+    );
+    server.join().unwrap();
 }
 
 /// 물려받은 환경 변수가 자동 승인을 켜고 가두기를 꺼도, 받은 값대로 묻고 가둔다. 변수는 자식 프로세스에만 켠다.
