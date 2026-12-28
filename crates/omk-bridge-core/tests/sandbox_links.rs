@@ -34,6 +34,8 @@ const FILES: [&str; 11] = [
     "own/bin/omk",
     "repo/x",
 ];
+/// 앱의 지원 폴더.
+const APP: &str = "Library/Application Support/OpenMakeCompanion";
 /// (가리키는 곳, 링크).
 const LINKS: [(&str, &str); 4] = [
     ("dots/ssh", ".ssh"),
@@ -314,6 +316,44 @@ fn the_link_scan_stops_at_its_limit() {
     let closed = lab.profiles("repo").scope.closed;
     assert!(closed.contains(&lab.at("repo/x")));
     assert!(!closed.contains(&lab.at("dots/late")));
+}
+
+/// 앱의 지원 폴더가 링크면 가리키는 곳까지, 그 바로 아래의 링크도 가리키는 곳까지 닫는다. 더 깊은 것은 보지 않는다 — 파일이 많을 수
+/// 있어, 다 보면 다른 자격 폴더의 링크를 볼 몫이 준다.
+#[test]
+fn app_folder_links_are_followed_one_level() {
+    for linked in [true, false] {
+        let lab = Lab::new();
+        for p in [
+            "moved/x",
+            "moved/sub/x",
+            "profile/x",
+            "profile/sub/x",
+            "deep/x",
+        ] {
+            put(&lab.at(p));
+        }
+        if linked {
+            lab.link("moved", APP);
+        } else {
+            put(&lab.at(&format!("{APP}/x")));
+        }
+        lab.link("profile", &format!("{APP}/profile"));
+        lab.link("deep/x", &format!("{APP}/sub/deep"));
+        let closed = ["moved/x", "moved/sub/x", "profile/x", "profile/sub/x"];
+        let closed = &closed[if linked { 0 } else { 2 }..];
+        for root in ["repo", ""] {
+            let made = lab.profiles(root);
+            assert!(lab.readable(&made.exec, closed).is_empty(), "{root}");
+            assert_eq!(lab.readable(&made.exec, &["deep/x"]), ["deep/x"], "{root}");
+            let through = [format!("{APP}/x"), format!("{APP}/profile/x")];
+            let through = through.each_ref().map(String::as_str);
+            assert!(lab.readable(&made.exec, &through).is_empty(), "{root}");
+            if root.is_empty() {
+                assert!(lab.readable(&made.tool, closed).is_empty());
+            }
+        }
+    }
 }
 
 const PERL: &str = "/usr/bin/perl";

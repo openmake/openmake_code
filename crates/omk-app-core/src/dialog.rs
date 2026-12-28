@@ -393,7 +393,10 @@ fn command_view(c: &Confirm, s: &Strings) -> CommandView {
             visible::command_plain(&c.command)
         },
         notes,
-        folder: s.text(&Text::with(key!("confirm.folder"), visible::line(&c.base))),
+        folder: s.text(&Text::with(
+            key!("confirm.folder"),
+            visible::name_plain(&c.base),
+        )),
         sandbox: c.sandbox,
         sandbox_note: s
             .get(if c.sandbox {
@@ -569,6 +572,16 @@ mod tests {
         };
         assert_eq!(shown("echo a\tb"), "echo a⟦\\t⟧b");
         assert_eq!(shown("echo a\\tb"), "echo a\\tb");
+    }
+
+    #[test]
+    fn the_folder_shows_every_blank() {
+        let mut d = Dialogs::default();
+        let mut c = confirm(1, "ls", None, true);
+        c.base = "/a  b ".into();
+        d.push(Kind::Confirm(c));
+        let got = d.view(&ko(), Instant::now()).unwrap().command.unwrap();
+        assert!(got.folder.contains("/a⟦␣␣⟧b⟦␣⟧"), "{}", got.folder);
     }
 
     #[test]

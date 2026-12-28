@@ -481,7 +481,7 @@ $ARGUMENTS 를 검토하고 위험한 곳부터 적어 줘.
 셸 명령과 MCP 도구의 인자는 셸·서버가 받는 글을 그대로 보인다. 보이지 않는 글자는 반전으로 칠해 적는다 — 반전된 `\t` 는 탭이고 그냥 `\t` 는 글자 둘이다. 줄 끝의 빈칸과 줄
 가운데의 이어진 빈칸은 반전된 `␣` 로 보인다. 빈칸을 채워 뒤의 글을 새 줄처럼 보이게 하지 못하게. 상주 앱의 창은 색 대신 `⟦\t⟧` 로 묶는다.
 
-허용한 명령은 OS 샌드박스로 감싼다 — 폴더 밖 쓰기와 비밀 파일(`.ssh`·`.aws`, `~/.openmake` 의 토큰·대화 기록·설치본 `.env` 등) 읽기를 커널이 막는다. macOS 는
+허용한 명령은 OS 샌드박스로 감싼다 — 폴더 밖 쓰기와 비밀 파일(`.ssh`·`.aws`, `~/.openmake` 의 토큰·대화 기록·설치본 `.env`, OpenMake Code 앱의 지원 폴더 등) 읽기를 커널이 막는다. macOS 는
 `sandbox-exec`, Linux 는 bubblewrap(`bwrap`)이다.
 
 - **도구 캐시는 연결 폴더마다 따로다.** 샌드박스 안의 npm·pnpm·yarn·corepack·pip·uv·cargo·go·gradle·maven 등은 `~/.openmake/exec-cache/<폴더>` 를 쓴다. 터미널에서 쓰는

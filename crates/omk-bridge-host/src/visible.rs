@@ -75,6 +75,8 @@ struct Marks {
     joined: fn(usize) -> String,
     /// 줄 가운데의 이어진 빈칸도 보이나.
     gaps: bool,
+    /// `gaps` 일 때 들여쓰기로 보고 그대로 두는 앞 빈칸의 수.
+    indent: usize,
 }
 
 /// 터미널 — 반전으로 칠한다. 결과에 색 표시가 든다.
@@ -83,6 +85,7 @@ const INVERSE: Marks = Marks {
     off: "\x1b[27m",
     joined: |n| format!("‹풀어 쓴 글자 {n}개›"),
     gaps: false,
+    indent: INDENT_MAX,
 };
 
 /// 색을 쓸 수 없는 창(상주 앱) — 괄호로 묶는다. 원문의 같은 괄호는 풀어 적는다.
@@ -91,6 +94,7 @@ const BRACKETS: Marks = Marks {
     off: "⟧",
     joined: |n| format!("◌×{n}"),
     gaps: true,
+    indent: INDENT_MAX,
 };
 
 /// 들여쓰기로 보는 앞 빈칸의 수 — 넘으면 글을 다음 줄로 밀어 새 줄처럼 보이게 할 수 있다.
@@ -116,13 +120,22 @@ pub fn command_plain(s: &str) -> String {
     spelled(s, &BRACKETS)
 }
 
+/// 파일·폴더·서버의 이름(색을 쓸 수 없는 창) — 이름에는 들여쓰기가 없으니 앞의 빈칸도 보인다. 빈칸의 수만 다른 두 이름이 같아 보이지 않는다.
+pub fn name_plain(s: &str) -> String {
+    let marks = Marks {
+        indent: 0,
+        ..BRACKETS
+    };
+    spelled(s, &marks)
+}
+
 fn spelled(s: &str, m: &Marks) -> String {
     let body = s.trim_end_matches(' ').len();
     let lead = s.len() - s.trim_start_matches(' ').len();
     let bytes = s.as_bytes();
     let spaced = |i: usize| {
         let near = bytes.get(i + 1) == Some(&b' ') || i > 0 && bytes[i - 1] == b' ';
-        i >= body || m.gaps && if i < lead { lead > INDENT_MAX } else { near }
+        i >= body || m.gaps && if i < lead { lead > m.indent } else { near }
     };
     let mut out = String::with_capacity(s.len());
     let mut marked = false;
@@ -236,7 +249,8 @@ pub fn numbered(shown: &str, lines: usize, show: fn(&str) -> String) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        command, command_plain, drawn, exact, hidden, line, numbered, question, received, text,
+        command, command_plain, drawn, exact, hidden, line, name_plain, numbered, question,
+        received, text,
     };
 
     #[test]
@@ -320,6 +334,21 @@ mod tests {
             format!("\x1b[7m{}\x1b[27m", "␣".repeat(24))
         );
         assert_eq!(exact("a  b"), "a  b");
+    }
+
+    #[test]
+    fn names_that_differ_only_in_blanks_look_different() {
+        for (raw, shown) in [
+            ("a b.txt", "a b.txt"),
+            ("a  b.txt", "a⟦␣␣⟧b.txt"),
+            (" a", "⟦␣⟧a"),
+            ("a ", "a⟦␣⟧"),
+            ("a\u{3164}b", "a⟦\\u{3164}⟧b"),
+            ("a\u{a0}b", "a⟦\\u{a0}⟧b"),
+            ("a\nb", "a⟦\\n⟧b"),
+        ] {
+            assert_eq!(name_plain(raw), shown, "{raw:?}");
+        }
     }
 
     #[test]

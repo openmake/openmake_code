@@ -77,10 +77,10 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
   assert.ok(EXE && fs.existsSync(EXE), '앱 실행 파일을 첫 인자로 준다');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'omk-app-smoke-')));
   const home = path.join(root, 'home');
-  const work = path.join(root, 'work & <b>');
+  const work = path.join(root, 'work  & <b>');
   fs.mkdirSync(home);
-  fs.mkdirSync(WIN ? path.join(root, 'work & b') : work);
-  const folder = WIN ? path.join(root, 'work & b') : work;
+  const folder = WIN ? path.join(root, 'work  & b') : work;
+  fs.mkdirSync(folder);
   const name = path.basename(folder);
   const server = await fakeServer();
   seed(home, server.url, folder);
@@ -102,6 +102,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       run = server.exec(name, { kind: 'exec', command: hidden, taskId: 'smoke-task-000001' });
       const text = await app.sees('dialog', 'smoke-out', FIRST_WINDOW_MS);
       assert.ok(!text.includes(RLO), '방향 바꿈 문자가 그대로 보인다');
+      assert.ok(text.includes('work⟦␣␣⟧& '), '폴더 이름의 겹친 빈칸이 하나로 보인다');
       assert.equal(await app.eval('dialog', 'document.querySelectorAll("b, img").length'), 0, 'HTML 로 해석됐다');
       assert.equal(await app.eval('dialog', 'document.activeElement.tagName'), 'BODY', '초점이 단추에 있다');
       await shot(app, 'confirm');

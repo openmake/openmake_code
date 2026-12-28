@@ -611,7 +611,8 @@ fn a_conversation_goes_on_in_a_terminal() {
     std::fs::write(pc.work.join("a.txt"), "값 7\n").unwrap();
     let mut t = pc.terminal(&["agent", "--no-tui"]);
     t.answer(PROMPT, "/help");
-    t.until("/compact");
+    // 도움말의 `<이름> ` 도 PROMPT 와 같은 글이다. 끝까지 읽어야 그 뒤의 것이 입력 표시다.
+    t.until("Ctrl+D 로 끝낸다");
     t.answer(PROMPT, "/없음");
     t.until("모르는 명령입니다: /없음");
     t.answer(PROMPT, "/model");
@@ -736,6 +737,7 @@ fn an_interrupt_stops_only_the_turn() {
     t.keys("\x03");
     t.until("한 번 더 누르면");
     t.answer(PROMPT, "/help");
+    t.until("Ctrl+D 로 끝낸다");
     t.shown(PROMPT);
     t.keys("\x03");
     t.until("한 번 더 누르면");

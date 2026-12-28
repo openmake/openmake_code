@@ -2,7 +2,7 @@
 //! 프로파일 텍스트는 `sandbox_profile::build_sandbox_profile` 이 만든다(TS 와 바이트 단위로 같다).
 
 use crate::constants::{
-    LINK_HOP_MAX, OWN_DIR, PATH_PROBE_ENV_EXTRA_POSIX, SECRET_LINK_LOOK_MAX,
+    APP_SUBPATHS, LINK_HOP_MAX, OWN_DIR, PATH_PROBE_ENV_EXTRA_POSIX, SECRET_LINK_LOOK_MAX,
     SECRET_LINK_SCAN_DEPTH, SECRET_LINK_SCAN_MAX, SECRET_SUBPATHS, TOOL_HOME_READ_SUBPATHS,
     TOOL_SECRET_SUBPATHS,
 };
@@ -10,10 +10,14 @@ use crate::exec_path::env_get;
 use crate::git_trust::GitPaths;
 // macOS(`sandbox-exec`) 전용이라 빌드 OS 와 상관없이 POSIX 경로다.
 use crate::node_path::posix as node_path;
+#[cfg(windows)]
+use crate::node_path::win32::within;
 use crate::platform::Platform;
+#[cfg(not(windows))]
+use crate::sandbox_profile::within;
 use crate::sandbox_profile::{
     ReadScope, SecretLinks, ToolRead, build_sandbox_profile, build_sandbox_profile_with,
-    link_followable, tool_read_scope, within,
+    link_followable, tool_read_scope,
 };
 
 /// macOS 에서만, `OMK_BRIDGE_SANDBOX` 가 정확히 `"0"` 일 때만 끈다. 코어는 환경을 읽지 않는다 — 호스트가 이것으로 채운다.
@@ -322,8 +326,8 @@ fn ours(_: &str, t: &str) -> bool {
 /// 비밀 폴더(`dirs` — 푼 경로) **안의** 링크와 그것이 가리키는 곳 — 얕은 것부터, 정한 단계와 개수까지만 닫는다. 그 너머는 닫지 못한 링크가
 /// 있는지만 본다. 실행 파일은 뺀다: docker 의 플러그인처럼 폴더 안에 도구로 가는 링크를 두는 것이 있고, 닫으면 그 도구가 돌지 않는다.
 /// 폴더를 가리키는 링크는 보통 하위 폴더처럼 다음 단계에서 본다 — 보통 하위 폴더가 먼저다.
-/// `open` 은 닫지 않을 폴더다 — 그것이나 그 위를 가리키는 링크는 따로 담고 따라가지 않는다.
-fn links_inside(home: &str, open: Option<&str>, mut dirs: Vec<String>) -> Inside {
+/// `open` 은 닫지 않을 폴더다 — 그것이나 그 위를 가리키는 링크는 따로 담고 따라가지 않는다. `flat` 의 폴더는 바로 아래의 링크만 본다.
+fn links_inside(home: &str, open: Option<&str>, mut dirs: Vec<String>, flat: &[String]) -> Inside {
     let mut out = Inside::default();
     let mut been = std::collections::HashSet::new();
     let mut seen = 0;
@@ -335,6 +339,7 @@ fn links_inside(home: &str, open: Option<&str>, mut dirs: Vec<String>) -> Inside
                 continue;
             }
             let (entries, whole) = entries(&dir);
+            let deeper = !flat.contains(&dir);
             for e in entries {
                 if seen == SECRET_LINK_LOOK_MAX {
                     out.stopped = Some(dir);
@@ -347,7 +352,9 @@ fn links_inside(home: &str, open: Option<&str>, mut dirs: Vec<String>) -> Inside
                 };
                 let p = node_path::join(&[&dir, &name]);
                 if kind.is_dir() {
-                    next.push(p);
+                    if deeper {
+                        next.push(p);
+                    }
                 } else if kind.is_symlink() {
                     let Some(t) = led(&p).filter(|t| !is_program(t)) else {
                         continue;
@@ -356,7 +363,7 @@ fn links_inside(home: &str, open: Option<&str>, mut dirs: Vec<String>) -> Inside
                         out.over.push((p, t));
                         continue;
                     }
-                    if !within(home, &t) && ours(home, &t) {
+                    if deeper && !within(home, &t) && ours(home, &t) {
                         linked.push(t.clone());
                     }
                     let to = if kept {
@@ -424,7 +431,7 @@ fn missed(home: &str, m: &Missed) -> Option<String> {
 }
 
 /// 닫는 자리의 링크가 가리키는 곳 — 중간 폴더가 링크인 것(`~/.config` 등)과 비밀 폴더 안의 링크도 담는다. 홈 자신이나 그 위를 가리키면
-/// 버린다: 막으면 아무 명령도 돌지 못한다. `~/.openmake` 의 비밀은 이 프로그램이 쓰는 폴더라 안을 훑지 않는다.
+/// 버린다: 막으면 아무 명령도 돌지 못한다. `~/.openmake` 의 비밀은 이 프로그램이 쓰는 폴더라 안을 훑지 않고, 앱의 지원 폴더는 바로 아래만 본다.
 /// 도구 자격 폴더 안의 링크가 연결 폴더 `root` 나 그 위를 가리키면 닫지 않고 알린다 — 만드는 플러그인을 링크해 둔 것이고, 닫으면 그 폴더에서
 /// 일하지 못한다. `home` 과 `root` 는 푼 경로다.
 pub(crate) fn secret_links(home: &str, root: &str) -> SecretLinks {
@@ -449,7 +456,7 @@ pub(crate) fn secret_links(home: &str, root: &str) -> SecretLinks {
             .collect()
     };
     let places = folders(SECRET_SUBPATHS);
-    let inside = links_inside(home, None, places.clone());
+    let inside = links_inside(home, None, places.clone(), &folders(APP_SUBPATHS));
     for (p, t) in inside.found {
         if within(home, &t) {
             continue;
@@ -460,7 +467,7 @@ pub(crate) fn secret_links(home: &str, root: &str) -> SecretLinks {
         }
     }
     let tool_places = folders(TOOL_SECRET_SUBPATHS);
-    let tool_inside = links_inside(home, Some(root), tool_places.clone());
+    let tool_inside = links_inside(home, Some(root), tool_places.clone(), &[]);
     for (p, t) in tool_inside.found {
         if within(home, &t) {
             continue;

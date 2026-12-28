@@ -10,10 +10,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use omk_bridge_core::constants::{SANDBOX_BIN, SECRET_SUBPATHS};
+use omk_bridge_core::constants::{APP_SUBPATHS, SANDBOX_BIN, SECRET_SUBPATHS};
 use omk_bridge_core::sandbox_profile::build_sandbox_profile;
 
-const OWN: [&str; 10] = [
+const OWN: [&str; 13] = [
     ".openmake/config.json",
     ".openmake/browser-profile/Default/Cookies",
     ".openmake/browser-profile-downloads/guid",
@@ -24,6 +24,9 @@ const OWN: [&str; 10] = [
     ".openmake/trust.json",
     ".openmake/evidence/key",
     ".openmake/broken/providers.json.broken-1",
+    "Library/Application Support/OpenMakeCompanion/a/b/x",
+    "Library/Application Support/openmake-desktop/x",
+    "AppData/Roaming/openmake-companion-desktop/x",
 ];
 /// 이름을 미리 적어 둘 수 없는 자격 — 설치본의 비밀, 백업, 아직 없는 이름. 설치본 폴더를 직접 연결하면 그 안은 읽는다.
 const UNLISTED: [&str; 5] = [
@@ -43,7 +46,7 @@ const OPEN: [&str; 3] = [
 #[test]
 fn list_holds_own_secrets_but_not_open_places() {
     let hit = |p: &str| SECRET_SUBPATHS.iter().any(|s| Path::new(p).starts_with(s));
-    assert_eq!((OWN.map(hit), OPEN.map(hit)), ([true; 10], [false; 3]));
+    assert_eq!((OWN.map(hit), OPEN.map(hit)), ([true; 13], [false; 3]));
 }
 
 /// 홈을 연결해도, 다른 폴더를 연결해도 자격은 못 읽고 worktree·도구는 읽는다. 설치본을 연결하면 그 안은 읽는다(realpath 도 된다).
@@ -141,4 +144,68 @@ fn inside_other_secret_folders_is_closed_too() {
         assert!(!Path::new(&format!("{home}/{d}/new")).exists(), "{d}");
     }
     std::fs::remove_dir_all(&raw).unwrap();
+}
+
+/// 앱의 지원 폴더는 폴더째 닫혀 있다 — 홈이나 그 폴더 자신, 그 안쪽을 연결해도, 폴더가 아직 없어도 읽고 쓰고 옮기지 못한다. 옆 폴더는 쓴다.
+#[test]
+fn app_folders_are_closed() {
+    for (n, app) in APP_SUBPATHS.iter().enumerate() {
+        for made in [true, false] {
+            let raw = format!(
+                "{}/omk-app-folder-{}-{n}-{made}",
+                env!("CARGO_TARGET_TMPDIR"),
+                std::process::id()
+            );
+            let _ = std::fs::remove_dir_all(&raw);
+            let beside = Path::new(app).with_file_name("Other");
+            let beside = beside.to_str().unwrap();
+            for d in ["project", beside] {
+                std::fs::create_dir_all(format!("{raw}/{d}")).unwrap();
+            }
+            if made {
+                std::fs::create_dir_all(format!("{raw}/{app}/sub")).unwrap();
+                std::fs::write(format!("{raw}/{app}/x"), "body").unwrap();
+                std::fs::write(format!("{raw}/{app}/sub/x"), "body").unwrap();
+            }
+            let home = omk_bridge_core::realpath::native(&raw).unwrap();
+            let up = Path::new(app).parent().unwrap().to_str().unwrap();
+            let sub = format!("{app}/sub");
+            for (root, tool) in [
+                ("", false),
+                ("", true),
+                ("project", false),
+                (up, false),
+                (up, true),
+                (app, false),
+                (app, true),
+                (&sub, false),
+                (&sub, true),
+            ] {
+                let root = format!("{home}/{root}");
+                let root = root.trim_end_matches('/');
+                let profile = build_sandbox_profile(root, None, &[], &home, tool);
+                let run = |script: &str| {
+                    let out = Command::new(SANDBOX_BIN)
+                        .args(["-p", &profile, "/bin/sh", "-c", script, "sh"])
+                        .args([format!("{home}/{app}"), format!("{home}/{beside}")])
+                        .output()
+                        .unwrap();
+                    String::from_utf8(out.stdout).unwrap()
+                };
+                let said = run(
+                    r#"cat "$1/x" "$1/sub/x"; ls "$1"; mkdir -p "$1/new" && echo made; echo a > "$1/x" && echo wrote
+                    mv "$1" "$1.old" && echo moved; mv "$(dirname "$1")" "$(dirname "$1").old" && echo moved up
+                    rm -rf "$1"; ln -s "$2" "$1" && echo linked; echo end"#,
+                );
+                assert_eq!(said, "end\n", "{app} {root} tool={tool} made={made}");
+                let left = std::fs::read_to_string(format!("{home}/{app}/x")).ok();
+                assert_eq!(left.as_deref(), made.then_some("body"), "{app} {root}");
+                if root == home || root.ends_with(up) {
+                    let said = run(r#"echo a > "$2/y" && cat "$2/y""#);
+                    assert_eq!(said, "a\n", "{app} {root} tool={tool}");
+                }
+            }
+            std::fs::remove_dir_all(&raw).unwrap();
+        }
+    }
 }
