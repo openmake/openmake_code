@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use super::blocks::{self, Part};
 use super::changes::UndoneFile;
+use super::tools::Count;
 use super::work::{Ended, Op, Touched};
 use crate::l10n::Line;
 
@@ -57,6 +58,8 @@ pub enum Update {
     /// 지금 가지 — 명령이 바꿀 수 있다.
     Branch(Option<String>),
     Link(Link),
+    /// MCP 서버의 수가 달라졌다.
+    Tools(Count),
     /// 할 일 목록 전체 — 앞의 것을 바꾼다. 이어 연 대화의 마지막 목록은 준비가 끝난 뒤에 온다.
     Todo(Vec<Todo>),
     /// 되돌린(다시 한) 결과와 그 아래의 한 줄.
@@ -115,6 +118,8 @@ pub struct Head {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub sandbox: Sandbox,
+    /// 열 때의 값. 부르다 연결이 끊기면 바뀐다([`Update::Tools`]).
+    pub tools: Count,
     pub provider: String,
     /// 모델 서버가 있는 곳 — 이 PC 면 `local`, 아니면 호스트 이름.
     pub host: String,
@@ -269,7 +274,8 @@ fn happened(update: &Update) -> bool {
         | Update::ToolEnd { .. }
         | Update::Undone { .. }
         | Update::Branch(_)
-        | Update::Link(_) => true,
+        | Update::Link(_)
+        | Update::Tools(_) => true,
         Update::Task { inner, .. } => {
             matches!(**inner, Update::Changed { .. } | Update::ToolEnd { .. })
         }
@@ -543,6 +549,12 @@ impl Model {
             Update::Link(link) => {
                 if let Some(head) = &mut self.head {
                     head.link = link;
+                    self.seq += 1;
+                }
+            }
+            Update::Tools(count) => {
+                if let Some(head) = &mut self.head {
+                    head.tools = count;
                     self.seq += 1;
                 }
             }
@@ -857,6 +869,7 @@ mod tests {
             short: "~/w".into(),
             branch: None,
             sandbox: Sandbox::On,
+            tools: Count::default(),
             provider: "p".into(),
             host: "local".into(),
             link: Link::Unknown,
@@ -1086,6 +1099,11 @@ mod tests {
         m.step(In::Stop);
         up(&mut m, Update::Branch(None));
         assert!(now(&m).get("branch").is_none());
+        // MCP 서버의 수도 머리에 실려 간다. 바뀌면 화면이 다시 가져갈 번호가 오른다.
+        let before = m.view(0).seq;
+        up(&mut m, Update::Tools(Count { on: 2, bad: 1 }));
+        assert_eq!(now(&m)["tools"], serde_json::json!({"on": 2, "bad": 1}));
+        assert!(m.view(0).seq > before);
         for (s, word) in [(Sandbox::Off, "off"), (Sandbox::None, "none")] {
             assert_eq!(serde_json::to_value(s).unwrap(), word);
         }

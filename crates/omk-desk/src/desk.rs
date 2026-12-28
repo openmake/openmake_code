@@ -226,6 +226,8 @@ pub struct Desk<'a> {
     args: Wants,
     settings: Settings,
     mcp: Arc<McpServers>,
+    /// 띄우지 않은 MCP 서버.
+    unused: Vec<UnusedServer>,
     pub store: Store,
     /// 이을 세션이 마지막으로 붙은 곳 — 지금과 다르면 옮겨도 되는지 이미 물었다.
     last_link: Option<(String, String)>,
@@ -306,6 +308,7 @@ pub struct Session {
     pub undo_told: bool,
     /// 같은 망에 열렸다고 이미 알린 서버의 pid.
     exposed_told: BTreeSet<u32>,
+    unused: Arc<[UnusedServer]>,
 }
 
 /// 대화를 붙들지 않고 읽는 손잡이 — 질문이 도는 동안에도 다른 태스크에서 쓴다. 파일은 대화와 같은 [`Tools`] 로만 읽어 경계도 같다.
@@ -313,6 +316,19 @@ pub struct Session {
 pub struct Look {
     pub tools: Arc<Tools>,
     pub undo: Arc<Mutex<UndoStore>>,
+    /// 띄우지 않은 MCP 서버. 띄운 것과 띄우다 실패한 것은 `tools` 에 있다.
+    pub unused: Arc<[UnusedServer]>,
+    /// 하위 에이전트를 부를 수 있다.
+    pub subagents: bool,
+}
+
+/// 띄우지 않은 MCP 서버 하나와 그 까닭. 이름은 받은 글이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusedServer {
+    pub name: String,
+    /// 허락하지 않아서인가. 아니면 띄울 수 없어서다.
+    pub refused: bool,
+    pub why: Said,
 }
 
 impl Look {
@@ -330,6 +346,8 @@ impl Session {
         Look {
             tools: Arc::clone(&self.tools),
             undo: Arc::clone(&self.undo),
+            unused: Arc::clone(&self.unused),
+            subagents: !self.opts.subagents.is_empty(),
         }
     }
 
@@ -514,6 +532,7 @@ impl<'a> Desk<'a> {
             args,
             settings,
             mcp: Arc::default(),
+            unused: Vec::new(),
         })
     }
 
@@ -813,7 +832,11 @@ impl<'a> Desk<'a> {
         );
         let isolation = self.isolation(received.has_local()).await;
         let confined = matches!(isolation, Isolation::On(_));
-        let (more, told) = received_mcp::allowed(
+        let received_mcp::Allowed {
+            config: more,
+            notices: told,
+            unused,
+        } = received_mcp::allowed(
             received,
             &self.settings.mcp,
             &self.ctx.dir,
@@ -826,6 +849,7 @@ impl<'a> Desk<'a> {
             let shown = |t| self.notes.received(&format!("주의: {t}"));
             self.notes.warned(t.told(shown));
         }
+        self.unused = unused;
         self.settings.mcp = std::mem::take(&mut self.settings.mcp).merged(more);
         let mcp = &self.settings.mcp;
         if mcp.servers().is_empty() && mcp.broken().is_empty() && mcp.notes().is_empty() {
@@ -861,8 +885,15 @@ impl<'a> Desk<'a> {
             Ok(l) => l.with_isolation(isolation),
             Err(e) => {
                 let text = format!("주의: MCP 서버를 쓰지 않습니다 — {e}");
-                self.notes
-                    .warned(Said::new("mcp_off", &[&e.to_string()], text));
+                let why = Said::new("mcp_off", &[&e.to_string()], text);
+                let servers = self.settings.mcp.servers().iter();
+                let left = servers.filter(|s| s.enabled()).map(|s| UnusedServer {
+                    name: s.name().to_owned(),
+                    refused: false,
+                    why: why.clone(),
+                });
+                self.unused.extend(left);
+                self.notes.warned(why);
                 return;
             }
         };
@@ -1150,6 +1181,7 @@ impl<'a> Desk<'a> {
             question,
             undo_told: false,
             exposed_told: BTreeSet::new(),
+            unused: self.unused.clone().into(),
         })
     }
 
@@ -1342,7 +1374,7 @@ pub fn mcp_line(notes: &dyn Notes, s: &McpStatus) -> String {
     let short = |t: &str| visible::line(&text::head16(t, MCP_SHOWN));
     match &s.state {
         McpState::Off => format!("MCP {}: 꺼짐(설정)", s.name),
-        McpState::Failed { why, stderr } => {
+        McpState::Failed { why, stderr, .. } => {
             let mut out = format!(
                 "\x1b[33m{}\x1b[0m",
                 notes.received(&format!(

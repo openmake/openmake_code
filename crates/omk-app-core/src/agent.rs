@@ -22,7 +22,7 @@ use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 use omk_bridge_host::visible;
 use omk_desk::ask;
 use omk_desk::context::{Context, Stop};
-use omk_desk::desk::{Desk, Session, Start, Wants, hiding, known_secrets};
+use omk_desk::desk::{self, Desk, Session, Start, Wants, hiding, known_secrets};
 use omk_desk::early::{Early, Move};
 use omk_desk::front::{Asked, ExecMore, Front, Given, Level, Note, Notes, Progress};
 use omk_desk::link::Link;
@@ -41,6 +41,7 @@ use crate::chat::compare;
 use crate::chat::model::{
     Action, ChangeKind, Head, Link as Linked, Said, Sandbox, Todo, TodoState, Update,
 };
+use crate::chat::tools::Count;
 use crate::chat::work::{self, Detail, Ended, Op, Touched, Works};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
@@ -604,6 +605,8 @@ struct Screen<'a> {
     reached: Reached,
     /// 화면에 알린 연결.
     link: Linked,
+    /// 화면에 알린 MCP 서버의 수. 상태는 부를 때만 달라진다.
+    counted: Count,
 }
 
 struct Running {
@@ -784,6 +787,17 @@ impl Progress for Screen<'_> {
             self.out.text(t);
         } else if let Some(u) = self.owned(e) {
             self.out.update(u);
+        }
+        let ended = match e {
+            Event::Task(_, inner) => inner,
+            e => e,
+        };
+        if matches!(ended, Event::ToolEnd(..)) {
+            let now = Count::of(&self.look.desk);
+            if now != self.counted {
+                self.counted = now;
+                self.out.update(Update::Tools(now));
+            }
         }
     }
 
@@ -983,6 +997,7 @@ async fn talk(
     let link = linked(&desk.reached());
     let lent = Lent(look);
     look.set(Some(reader.clone()));
+    let counted = Count::of(&reader.desk);
     out.send(Msg::Opened(Head {
         folder: visible::line(desk.folder()),
         name: visible::line(last_name(desk.folder())),
@@ -993,6 +1008,7 @@ async fn talk(
             Commands::Loose => Sandbox::Off,
             Commands::Refused => Sandbox::None,
         },
+        tools: counted,
         provider,
         host,
         link,
@@ -1122,6 +1138,7 @@ async fn questions(
         ran_command: false,
         reached: desk.reached(),
         link,
+        counted: Count::of(&look.desk),
     };
     loop {
         let text = match rx.recv().await {

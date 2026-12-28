@@ -5,6 +5,7 @@ use std::path::Path;
 
 use omk_mcp::{McpConfig, Place, ServerKind, Untrusted, UntrustedServer};
 
+use crate::desk::UnusedServer;
 use crate::early::{Early, Server};
 use crate::front::{Env, Front, Said};
 use crate::trust::{self, Trust};
@@ -61,6 +62,14 @@ impl Source {
                 cwd: None,
                 data: bundle_data(name),
             },
+        }
+    }
+
+    /// 쓰지 않기로 했다는 말의 이름.
+    fn denied(&self) -> &'static str {
+        match self {
+            Source::Project => "mcp_denied",
+            Source::Bundle(_) => "mcp_denied_bundle",
         }
     }
 
@@ -202,6 +211,16 @@ fn decide(allowed: bool, local: bool, confined: bool, terminal: bool) -> Use {
     }
 }
 
+/// 받은 서버를 가린 결과.
+#[derive(Default)]
+pub struct Allowed {
+    pub config: McpConfig,
+    /// 사용자에게 알릴 것.
+    pub notices: Vec<Said>,
+    /// 띄우지 않는 서버. 같은 이름의 앞의 것이 대신하는 서버는 들지 않는다.
+    pub unused: Vec<UnusedServer>,
+}
+
 /// 허락받은 서버만 값을 풀어 돌려준다. `mine` 은 내 설정의 것, `confined` 는 로컬 서버를 가둘 수 있는가. 같은 이름은 내 것, 작업 폴더,
 /// 꾸러미의 차례로 하나만 쓰므로 앞의 것을 쓰게 됐으면 뒤의 것은 묻지 않는다.
 pub async fn allowed(
@@ -211,18 +230,32 @@ pub async fn allowed(
     folder: &str,
     confined: bool,
     (front, env): (&dyn Front, &Env),
-) -> (McpConfig, Vec<Said>) {
+) -> Allowed {
     let mut notices = received.notices;
     let mut out = McpConfig::default();
+    let mut unused = Vec::new();
     if received.found.is_empty() {
-        return (out, notices);
+        return Allowed {
+            notices,
+            ..Allowed::default()
+        };
     }
     let known = match trust::load(base) {
         Ok(t) => t,
         Err(why) => {
             let text = format!("받은 MCP 서버를 쓰지 않습니다 — trust.json: {why}");
-            notices.push(Said::new("mcp_trust", &[&why], text));
-            return (out, notices);
+            let said = Said::new("mcp_trust", &[&why], text);
+            for s in received.found.iter().flat_map(|(_, f)| f.servers()) {
+                if !mine.has(s.name()) {
+                    leave(&mut unused, s.name(), false, said.clone());
+                }
+            }
+            notices.push(said);
+            return Allowed {
+                config: out,
+                notices,
+                unused,
+            };
         }
     };
     for (source, found) in &received.found {
@@ -249,20 +282,25 @@ pub async fn allowed(
             );
             match use_it {
                 Use::Start => names.push(s.name()),
-                Use::Unconfined => notices.push(not_used(
-                    "mcp_unconfined",
-                    "받은 로컬 서버는 가둬서만 띄우는데 이 PC 에서는 가두지 못합니다",
-                )),
+                Use::Unconfined => {
+                    let said = not_used(
+                        "mcp_unconfined",
+                        "받은 로컬 서버는 가둬서만 띄우는데 이 PC 에서는 가두지 못합니다",
+                    );
+                    leave(&mut unused, s.name(), false, said.clone());
+                    notices.push(said);
+                }
                 Use::Ask | Use::NoTerminal if source.refused(&known, folder, s) => {
-                    let name = match source {
-                        Source::Project => "mcp_denied",
-                        Source::Bundle(_) => "mcp_denied_bundle",
-                    };
+                    let name = source.denied();
                     let why = format!("쓰지 않기로 했습니다(바꾸려면 {})", source.ask_again());
-                    notices.push(not_used(name, &why));
+                    let said = not_used(name, &why);
+                    leave(&mut unused, s.name(), true, said.clone());
+                    notices.push(said);
                 }
                 Use::NoTerminal => {
-                    notices.push(not_used("mcp_unasked", "대화형에서 허락할 수 있습니다"));
+                    let said = not_used("mcp_unasked", "대화형에서 허락할 수 있습니다");
+                    leave(&mut unused, s.name(), true, said.clone());
+                    notices.push(said);
                 }
                 Use::Ask => {
                     let answer = match Server::of(source, s, folder) {
@@ -270,15 +308,25 @@ pub async fn allowed(
                         None => None,
                     };
                     let Some(yes) = answer else {
-                        notices.push(not_used("mcp_long", TOO_LONG));
+                        let said = not_used("mcp_long", TOO_LONG);
+                        leave(&mut unused, s.name(), true, said.clone());
+                        notices.push(said);
                         continue;
                     };
                     match source.answer(base, folder, s, yes) {
                         Ok(()) if yes => names.push(s.name()),
-                        Ok(()) => {}
+                        // 방금 거절했으니 알리지 않는다.
+                        Ok(()) => {
+                            let name = source.denied();
+                            let why =
+                                format!("쓰지 않기로 했습니다(바꾸려면 {})", source.ask_again());
+                            leave(&mut unused, s.name(), true, not_used(name, &why));
+                        }
                         Err(why) => {
                             let why = format!("답을 적지 못했습니다(trust.json: {why})");
-                            notices.push(not_used("mcp_unsaved", &why));
+                            let said = not_used("mcp_unsaved", &why);
+                            leave(&mut unused, s.name(), true, said.clone());
+                            notices.push(said);
                         }
                     }
                 }
@@ -286,7 +334,24 @@ pub async fn allowed(
         }
         out = out.merged(found.resolve(&names, env, &source.place(folder)));
     }
-    (out, notices)
+    // 뒤의 곳에서 받은 같은 이름의 것을 쓰게 됐다.
+    unused.retain(|u| !out.has(&u.name));
+    Allowed {
+        config: out,
+        notices,
+        unused,
+    }
+}
+
+/// 같은 이름이 또 오면 앞의 까닭을 둔다.
+fn leave(unused: &mut Vec<UnusedServer>, name: &str, refused: bool, why: Said) {
+    if !unused.iter().any(|u| u.name == name) {
+        unused.push(UnusedServer {
+            name: name.to_owned(),
+            refused,
+            why,
+        });
+    }
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use crate::agent::{self, End, FindKey, Open, Talk};
 use crate::chat::changes::Changes;
 use crate::chat::compare::{Changed, Diff};
 use crate::chat::model::{Block, In, Model, Out, SEND_MAX, State, View};
+use crate::chat::tools::ToolList;
 use crate::chat::work::Work;
 use crate::connect::{CLI_GUIDE, Key, KeyState};
 use crate::dialog::{Answer, Message};
@@ -187,6 +188,11 @@ impl Handle {
         let refuse = move |why| Work::refused(id, why);
         self.read(refuse, move |look| Work::read(look, id, call))
             .await
+    }
+
+    /// 이 대화가 지금 쓸 수 있는 도구.
+    pub async fn chat_tools(&self) -> Option<ToolList> {
+        self.read(ToolList::refused, ToolList::read).await
     }
 
     /// 바뀐 파일 하나의 비교. `path` 는 [`Handle::chat_changed`] 가 준 이름이다.

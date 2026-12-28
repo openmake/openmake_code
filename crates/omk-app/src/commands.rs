@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use omk_app_core::chat::changes::Changes;
 use omk_app_core::chat::compare::{Changed, Diff};
 use omk_app_core::chat::model as chat;
+use omk_app_core::chat::tools::ToolList;
 use omk_app_core::chat::work::Work;
 use omk_app_core::connect;
 use omk_app_core::controller::{
@@ -44,6 +45,7 @@ pub fn handler(now: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
         "chat_changed" => reply(invoke, chat_changed),
         "chat_diff" => reply(invoke, chat_diff),
         "chat_tool" => reply(invoke, chat_tool),
+        "chat_tools" => reply(invoke, chat_tools),
         "chat_undo" => reply(invoke, chat_undo),
         "chat_sessions" => reply(invoke, chat_sessions),
         "connect_view" => reply(invoke, connect_view),
@@ -218,6 +220,11 @@ async fn chat_changes(view: Webview, a: Range) -> Reply<Changes> {
 async fn chat_changed(view: Webview, a: Range) -> Reply<Changed> {
     let app = view.state::<App>();
     app.handle.chat_changed(a.all).await.ok_or(())
+}
+
+async fn chat_tools(view: Webview, _: IgnoredAny) -> Reply<ToolList> {
+    let app = view.state::<App>();
+    app.handle.chat_tools().await.ok_or(())
 }
 
 /// `path` 는 바뀐 파일의 목록에 있는 이름만 듣는다.

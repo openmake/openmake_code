@@ -16,7 +16,7 @@
   | 설정 | `settings_get`·`settings_save`·`settings_check_server`·`settings_open_api_access` |
   | 확인 | `dialog_current`·`dialog_answer` |
   | 작업 | `tasks_view`·`tasks_refresh`·`tasks_select`·`tasks_open_web`·`tasks_open_settings` |
-  | 대화 | `chat_view`·`chat_more`·`chat_changes`·`chat_changed`·`chat_diff`·`chat_tool`·`chat_undo`·`chat_sessions`·`chat_sessions_find`·`chat_sessions_more`·`chat_sessions_open`·`chat_send`·`chat_stop`·`chat_new`·`chat_pick_folder`·`chat_open_connect`·`chat_guide`·`chat_show_dialog` |
+  | 대화 | `chat_view`·`chat_more`·`chat_changes`·`chat_changed`·`chat_diff`·`chat_tool`·`chat_tools`·`chat_undo`·`chat_sessions`·`chat_sessions_find`·`chat_sessions_more`·`chat_sessions_open`·`chat_send`·`chat_stop`·`chat_new`·`chat_pick_folder`·`chat_open_connect`·`chat_guide`·`chat_show_dialog` |
   | 모델 연결 | `connect_view`·`connect_find`·`connect_test`·`connect_save`·`connect_use`·`connect_forget`·`connect_guide` |
 
 - 파일 변경과 명령의 허락은 확인 창에서만 답한다. 대화 창은 그 창을 앞으로 부르기만 한다. 되돌리기와 다시 하기도 바뀔 파일을 확인 창에서 보이고 허락을 받는다.

@@ -33,6 +33,9 @@ use tokio::runtime::Runtime;
 #[cfg(target_os = "macos")]
 #[path = "engine/children.rs"]
 mod children;
+#[cfg(unix)]
+#[path = "engine/kit.rs"]
+mod kit;
 #[path = "engine/limits.rs"]
 mod limits;
 #[path = "engine/overlap.rs"]

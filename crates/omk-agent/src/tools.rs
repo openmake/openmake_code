@@ -369,6 +369,16 @@ impl Tools {
     }
 
     /// 켜서 쓰는 도구(todo 등)를 낸다.
+    /// 붙여 둔 MCP 서버.
+    pub fn mcp(&self) -> Option<&McpServers> {
+        self.mcp.as_ref().map(|m| &*m.servers)
+    }
+
+    /// 켜 둔 곁 도구. 스킬은 모델에 보일 것이 있을 때만 참이다.
+    pub fn extras(&self) -> ExtraTools {
+        self.extras.shown()
+    }
+
     pub fn with_extras(mut self, on: ExtraTools) -> Tools {
         // 먼저 건 `on_server` 를 잃지 않는다.
         let mut extras = Extras::new(on);

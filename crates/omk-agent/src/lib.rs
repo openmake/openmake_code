@@ -62,6 +62,7 @@ pub use guide::{GUIDE_MAX_BYTES, Guide, instructions};
 pub use mask::{Mask, model_name};
 pub use mcp::{
     McpAnswer, McpCall, McpConfirm, McpGrant, McpPolicy, McpServers, McpState, McpStatus,
+    McpTrouble,
 };
 pub use received::{Place, Received, Withdrawn};
 pub use record::{Header, Loaded, load};

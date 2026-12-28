@@ -4,4 +4,5 @@ pub mod blocks;
 pub mod changes;
 pub mod compare;
 pub mod model;
+pub mod tools;
 pub mod work;

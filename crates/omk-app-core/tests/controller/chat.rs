@@ -3,6 +3,7 @@
 use omk_agent::{ChangePolicy, Tools};
 use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::model::{Action, Head, Link, Sandbox, State, Update};
+use omk_app_core::chat::tools::Count;
 use omk_app_core::controller::Ready;
 use omk_app_core::dialog::Ask;
 use omk_app_core::notice::chat_end;
@@ -81,6 +82,7 @@ pub(super) fn head() -> Head {
         short: "/c".into(),
         branch: None,
         sandbox: Sandbox::On,
+        tools: Count::default(),
         provider: "p".into(),
         host: "local".into(),
         link: Link::Ok,
@@ -540,6 +542,8 @@ fn look(dir: &Path, on: &tokio::runtime::Runtime) -> Look {
     let desk = omk_desk::desk::Look {
         tools: Arc::new(on.block_on(tools).unwrap()),
         undo: Arc::new(Mutex::new(UndoStore::in_memory())),
+        unused: Arc::new([]),
+        subagents: false,
     };
     Look::new(desk, Strings::new(Lang::Ko), on.handle().clone())
 }
