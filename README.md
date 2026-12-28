@@ -250,6 +250,7 @@ Cargo workspace 다. 서버·웹·TS 구현(적합성 기준)은 [openmake_llm](
 | [`omk-desk`](crates/omk-desk/README.md) | 로컬 에이전트를 붙이는 코드 — CLI 와 상주 앱이 함께 쓴다. 터미널도 화면도 모른다 |
 | [`omk-app`](crates/omk-app/README.md) · [`omk-app-core`](crates/omk-app-core/README.md) | 상주 앱(Tauri 2)의 껍데기와 화면 없는 부분 |
 | [`omk-helper`](crates/omk-helper/README.md) | 브리지 호스트를 stdio JSON-lines 로 부리는 실행 파일 — 시험용이며 배포하지 않는다 |
+| [`omk-fake-model`](crates/omk-fake-model/README.md) | 시험에만 쓰는 가짜 모델 서버 — 배포하지 않는다 |
 
 그 밖: `contracts/`(공용 계약 사본 — 여기서 고치지 않고 매일 동기화 PR 로 받는다), `vendor/regress`(패치한 정규식 엔진), `tools/`(릴리스·라이선스·계약 동기화·CI 재실행 스크립트와 연기 시험).
 
