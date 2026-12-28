@@ -2463,6 +2463,7 @@ dependencies = [
  "omk-bridge-conn",
  "omk-bridge-core",
  "omk-bridge-host",
+ "omk-desk",
  "omk-mcp",
  "ratatui-core",
  "ratatui-crossterm",
@@ -2472,6 +2473,17 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "omk-desk"
+version = "0.14.2"
+dependencies = [
+ "omk-bridge-conn",
+ "rustix",
+ "serde_json",
+ "time",
+ "tokio",
 ]
 
 [[package]]

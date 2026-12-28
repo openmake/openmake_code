@@ -21,6 +21,7 @@ omk-api = { path = "../omk-api" }
 omk-bridge-core = { path = "../omk-bridge-core" }
 omk-bridge-conn = { path = "../omk-bridge-conn" }
 omk-bridge-host = { path = "../omk-bridge-host" }
+omk-desk = { path = "../omk-desk" }
 omk-mcp = { path = "../omk-mcp" }
 serde_json = "1.0.154"
 # `agent` 대화형의 전체 화면(tui) — 칸 버퍼와 바뀐 칸만 그리기, 터미널 모드와 키 해석. 위젯은 쓰지 않아 `ratatui` 대신 그 핵심 둘만 둔다. 화면이
@@ -36,8 +37,8 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-mu
 time = { version = "0.3.55", default-features = false, features = ["std", "parsing", "local-offset"] }
 
 [target.'cfg(unix)'.dependencies]
-# 질문을 띄우기 직전에 이미 친 글을 버리고(tcflush), 세션 파일이 내 것인지 본다(getuid) — std 에는 없고 직접 부르면 unsafe 다. 상주 앱(omk-app-core)이 쓰는 판이다.
-rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "termios"] }
+# 질문을 띄우기 직전에 이미 친 글을 버린다(tcflush) — std 에는 없고 직접 부르면 unsafe 다. 상주 앱(omk-app-core)이 쓰는 판이다.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "termios"] }
 
 [target.'cfg(windows)'.dependencies]
 # 콘솔의 ANSI 색 해석을 켠다(SetConsoleMode) — 켜지 않으면 cmd.exe 창에 `←[36m` 글자가 그대로 보인다. Node 는 libuv 가 한다.

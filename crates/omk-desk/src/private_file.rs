@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-pub(crate) fn failed(what: &str, p: &Path, e: &std::io::Error) -> String {
+pub fn failed(what: &str, p: &Path, e: &std::io::Error) -> String {
     format!("{what} ({}): {e}", p.display())
 }
 
@@ -33,7 +33,7 @@ fn same(_: &Metadata, _: &Metadata) -> bool {
 }
 
 /// 내 것이고 링크가 아닌가 — 없으면 `None`.
-pub(crate) fn look(p: &Path) -> Result<Option<Metadata>, String> {
+pub fn look(p: &Path) -> Result<Option<Metadata>, String> {
     let m = match fs::symlink_metadata(p) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -52,7 +52,7 @@ pub(crate) fn look(p: &Path) -> Result<Option<Metadata>, String> {
 }
 
 /// 폴더가 쓸 만한가 — 없으면 `false`.
-pub(crate) fn folder_ok(p: &Path) -> Result<bool, String> {
+pub fn folder_ok(p: &Path) -> Result<bool, String> {
     match look(p)? {
         None => Ok(false),
         Some(m) if m.is_dir() => Ok(true),
@@ -61,7 +61,7 @@ pub(crate) fn folder_ok(p: &Path) -> Result<bool, String> {
 }
 
 /// 나만 들어가는 폴더로 만든다. 이미 있으면 권한을 좁힌다.
-pub(crate) fn private_dir(p: &Path) -> Result<(), String> {
+pub fn private_dir(p: &Path) -> Result<(), String> {
     if !folder_ok(p)? {
         let mut b = fs::DirBuilder::new();
         b.recursive(false);
@@ -81,13 +81,13 @@ pub(crate) fn private_dir(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) const IN_USE: &str = "다른 창에서 쓰는 중인 세션입니다";
+pub const IN_USE: &str = "다른 창에서 쓰는 중인 세션입니다";
 
 /// 덧붙이려고 여는 방식.
 ///
 /// Windows 는 쥔 동안 남이 읽기만 하게 연다 — 거기서 파일 잠금(`File::lock`)은 강제라 남의 읽기까지 막고, 그러면 쓰는 중인 세션이
 /// 목록에서 "읽지 못함"이 된다. 둘째로 쓰려는 쪽은 여는 데서 막힌다([`busy`]).
-pub(crate) fn writer() -> OpenOptions {
+pub fn writer() -> OpenOptions {
     let mut o = OpenOptions::new();
     // 읽기도 연다 — 이어 할 때 같은 핸들로 읽는다.
     o.read(true).append(true);
@@ -101,7 +101,7 @@ pub(crate) fn writer() -> OpenOptions {
 
 /// 다른 창이 쥐고 있어 난 오류인가. 잠금 위반(33)은 파일을 잠그는 v0.9.0 이 쥔 것이다.
 #[cfg(windows)]
-pub(crate) fn busy(e: &std::io::Error) -> bool {
+pub fn busy(e: &std::io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ERROR_LOCK_VIOLATION: i32 = 33;
     matches!(
@@ -111,12 +111,12 @@ pub(crate) fn busy(e: &std::io::Error) -> bool {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn busy(_: &std::io::Error) -> bool {
+pub fn busy(_: &std::io::Error) -> bool {
     false
 }
 
 /// 있는 파일을 연다 — 없으면 `None`.
-pub(crate) fn open(p: &Path, append: bool, max: u64) -> Result<Option<File>, String> {
+pub fn open(p: &Path, append: bool, max: u64) -> Result<Option<File>, String> {
     let Some(seen) = look(p)? else {
         return Ok(None);
     };
@@ -150,7 +150,7 @@ pub(crate) fn open(p: &Path, append: bool, max: u64) -> Result<Option<File>, Str
 }
 
 /// 여러 창이 함께 덧붙이는 파일에 글을 한 번에 쓴다 — 없으면 나만 읽게 만들고, `max` 를 넘을 것이면 쓰지 않는다.
-pub(crate) fn append_to(p: &Path, text: &str, max: u64) -> Result<(), String> {
+pub fn append_to(p: &Path, text: &str, max: u64) -> Result<(), String> {
     let mut o = OpenOptions::new();
     o.append(true);
     let len = match look(p)? {
@@ -173,7 +173,7 @@ pub(crate) fn append_to(p: &Path, text: &str, max: u64) -> Result<(), String> {
 }
 
 /// 새 파일을 만들어 쓴다. `private` 이면 나만 읽는다.
-pub(crate) fn write_new(p: &Path, text: &str, private: bool) -> std::io::Result<()> {
+pub fn write_new(p: &Path, text: &str, private: bool) -> std::io::Result<()> {
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -202,7 +202,7 @@ fn sweep_tmp(dir: &Path, name: &str) {
 }
 
 /// 폴더 `dir` 의 파일을 통째로 바꾼다(나만 읽는다) — 반쯤 쓴 것이 보이지 않는다. 여러 창이 함께 바꾸면 하나가 남는다.
-pub(crate) fn replace(dir: &Path, name: &str, text: &str) -> Result<(), String> {
+pub fn replace(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     static MADE: AtomicU32 = AtomicU32::new(0);
     let nth = MADE.fetch_add(1, Ordering::Relaxed);
     let to = dir.join(name);
@@ -218,11 +218,11 @@ pub(crate) fn replace(dir: &Path, name: &str, text: &str) -> Result<(), String> 
 
 /// [`again`] 이 해 보는 횟수와 간격.
 const TRIES: u32 = 20;
-pub(crate) const PAUSE: Duration = Duration::from_millis(10);
+pub const PAUSE: Duration = Duration::from_millis(10);
 
 /// 잠깐 막힐 수 있는 파일 일을 될 때까지 조금 다시 해 본다 — 스레드를 붙들지 않는다. 다른 창이 만지는 중이거나 Windows 에서 읽는 쪽이 공유하지
 /// 않고 연 것은 대개 금방 풀린다.
-pub(crate) async fn again<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+pub async fn again<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     for _ in 1..TRIES {
         if let Ok(v) = f() {
             return Ok(v);
@@ -247,7 +247,7 @@ fn only_mine(_: &File) -> bool {
 
 /// 이 파일을 가리키는 이름이 하나뿐인가. 심볼릭 링크는 [`read_text`] 가 거절한다.
 #[cfg(unix)]
-pub(crate) fn one_name(dir: &Path, name: &str) -> bool {
+pub fn one_name(dir: &Path, name: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     dir.join(name)
         .symlink_metadata()
@@ -255,17 +255,12 @@ pub(crate) fn one_name(dir: &Path, name: &str) -> bool {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn one_name(_: &Path, _: &str) -> bool {
+pub fn one_name(_: &Path, _: &str) -> bool {
     false
 }
 
 /// 폴더 `dir` 의 글 파일 하나 — 없으면 `None`. `secret` 이면 0600 이어야 한다.
-pub(crate) fn read_text(
-    dir: &Path,
-    name: &str,
-    max: u64,
-    secret: bool,
-) -> Result<Option<String>, String> {
+pub fn read_text(dir: &Path, name: &str, max: u64, secret: bool) -> Result<Option<String>, String> {
     if !folder_ok(dir)? {
         return Ok(None);
     }
