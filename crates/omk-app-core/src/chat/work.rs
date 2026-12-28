@@ -62,6 +62,24 @@ impl Op {
     }
 }
 
+/// 부른 MCP 서버와 그 도구.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Mcp {
+    pub server: String,
+    pub tool: String,
+}
+
+impl Mcp {
+    /// 서버의 이름에는 `__` 가 없다.
+    pub fn of(op: Op, name: &str) -> Option<Mcp> {
+        let (server, tool) = name.split_once("__").filter(|_| op == Op::Mcp)?;
+        Some(Mcp {
+            server: server.to_owned(),
+            tool: tool.to_owned(),
+        })
+    }
+}
+
 /// 이 줄이 바꾼 파일. 이름은 바뀐 파일의 목록에 있는 것과 같다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Touched {

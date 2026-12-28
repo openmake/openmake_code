@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::blocks::{self, Part};
 use super::changes::UndoneFile;
 use super::tools::Count;
-use super::work::{Ended, Op, Touched};
+use super::work::{Ended, Mcp, Op, Touched};
 use crate::l10n::Line;
 
 /// 화면에 한 번에 주는 조각의 수.
@@ -41,6 +41,8 @@ pub enum Update {
         op: Op,
         name: String,
         shown: String,
+        /// 시작한 때(1970년부터의 밀리초).
+        since: u64,
     },
     ToolEnd {
         call: u64,
@@ -216,6 +218,9 @@ pub enum Block {
         result: Option<String>,
         state: ToolState,
         op: Op,
+        /// MCP 도구면 서버와 도구의 이름.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp: Option<Mcp>,
         /// 걸린 시간. 확인 창의 답을 기다린 때는 뺀다. 다시 연 대화에는 없다.
         #[serde(skip_serializing_if = "Option::is_none")]
         ms: Option<u64>,
@@ -337,8 +342,22 @@ pub struct View {
     pub used: usize,
     pub from: u64,
     pub blocks: Vec<Block>,
+    /// 지금 도는 도구. 먼저 시작한 것이 앞에 온다. 하위 에이전트의 것도 있다.
+    pub running: Vec<Now>,
     /// 할 일 목록. 화면이 본 뒤로 그대로면 `None`, 없어졌으면 빈 목록이다.
     pub todos: Option<Vec<Todo>>,
+}
+
+/// 도는 도구 하나. `id` 는 조각의 번호다 — 조각은 창에서 벗어나 있을 수 있다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Now {
+    pub id: u64,
+    pub op: Op,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<Mcp>,
+    /// 시작한 때(1970년부터의 밀리초). 확인 창의 답을 기다린 때도 든다.
+    pub since: u64,
 }
 
 /// 조각과, 그것이 마지막으로 바뀐 때(`seq`).
@@ -367,8 +386,8 @@ pub struct Model {
     waiting: Vec<u64>,
     /// 이 질문에서 바뀐 파일.
     files: Vec<FileChange>,
-    /// 도는 도구의 (번호, 깊이)와 `kept` 의 자리.
-    running: Vec<((u64, u8), usize)>,
+    /// 도는 도구의 (번호, 깊이), `kept` 의 자리, 시작한 때.
+    running: Vec<((u64, u8), usize, u64)>,
 }
 
 impl Default for Model {
@@ -445,6 +464,7 @@ impl Model {
     }
 
     fn add_tool(&mut self, call: u64, depth: u8, op: Op, name: String, shown: String) {
+        let mcp = Mcp::of(op, &name);
         self.add(|id| Block::Tool {
             id,
             depth,
@@ -452,6 +472,7 @@ impl Model {
             shown,
             result: None,
             state: ToolState::Running,
+            mcp,
             op,
             ms: None,
             code: None,
@@ -525,7 +546,7 @@ impl Model {
     /// 질문이 끝나면 열린 것이 남지 않게 한다. 멈춘 도구는 끝을 알리지 않으므로, 두면 계속 도는 것으로 보인다.
     fn settle(&mut self) {
         self.close_answer();
-        for (_, at) in std::mem::take(&mut self.running) {
+        for (_, at, _) in std::mem::take(&mut self.running) {
             self.end_tool(at, None);
         }
     }
@@ -563,15 +584,16 @@ impl Model {
                 op,
                 name,
                 shown,
+                since,
             } => {
                 self.close_answer();
-                self.running.push(((call, depth), self.kept.len()));
+                self.running.push(((call, depth), self.kept.len(), since));
                 self.add_tool(call, depth, op, name, shown);
             }
             Update::ToolEnd { call, end } => {
-                let found = self.running.iter().rposition(|(k, _)| *k == (call, depth));
+                let found = self.running.iter().rposition(|(k, ..)| *k == (call, depth));
                 if let Some(found) = found {
-                    let (_, at) = self.running.remove(found);
+                    let (_, at, _) = self.running.remove(found);
                     self.end_tool(at, Some(end));
                 }
             }
@@ -840,8 +862,25 @@ impl Model {
             used: self.used,
             from,
             blocks: self.blocks(start, self.kept.len()),
+            running: self.now(),
             todos: (since == 0 || self.listed > since).then(|| self.todos.clone()),
         }
+    }
+
+    fn now(&self) -> Vec<Now> {
+        let one = |&(_, at, since): &(_, usize, u64)| match &self.kept.get(at)?.block {
+            Block::Tool {
+                id, op, name, mcp, ..
+            } => Some(Now {
+                id: *id,
+                op: *op,
+                name: name.clone(),
+                mcp: mcp.clone(),
+                since,
+            }),
+            _ => None,
+        };
+        self.running.iter().filter_map(one).collect()
     }
 
     /// 번호가 `before` 보다 작은 것 가운데 가장 새 것부터 [`MORE`] 개까지, 옛 것이 앞에 온다.
@@ -908,6 +947,7 @@ mod tests {
             op: Op::Edit,
             name: "write".into(),
             shown: "a.txt".into(),
+            since: 7,
         }
     }
     fn end(call: u64, ok: bool) -> Update {
@@ -959,6 +999,7 @@ mod tests {
             result: result.map(Into::into),
             state,
             op: Op::Edit,
+            mcp: None,
             ms: None,
             code: None,
             change: None,
@@ -1107,6 +1148,51 @@ mod tests {
         for (s, word) in [(Sandbox::Off, "off"), (Sandbox::None, "none")] {
             assert_eq!(serde_json::to_value(s).unwrap(), word);
         }
+    }
+
+    /// 화면이 앞의 조각을 버렸어도 무엇이 도는지 안다.
+    #[test]
+    fn what_runs_now_is_told_apart_from_the_blocks() {
+        let mut m = asked();
+        let mcp = |call, since| Update::ToolStart {
+            call,
+            op: Op::Mcp,
+            name: "notes__find__all".into(),
+            shown: String::new(),
+            since,
+        };
+        let inner = |u| Update::Task {
+            name: "look".into(),
+            inner: Box::new(u),
+        };
+        let now = |m: &Model| serde_json::to_value(m.view(m.view(0).seq).running).unwrap();
+        up(&mut m, start(1));
+        up(&mut m, inner(mcp(2, 9)));
+        let names = serde_json::json!({"server": "notes", "tool": "find__all"});
+        let (first, second) = (m.view(0).running[0].id, m.view(0).running[1].id);
+        assert_eq!(
+            now(&m),
+            serde_json::json!([
+                {"id": first, "op": "edit", "name": "write", "since": 7},
+                {"id": second, "op": "mcp", "name": "notes__find__all", "mcp": names, "since": 9},
+            ])
+        );
+        let block = serde_json::to_value(m.view(0).blocks).unwrap();
+        let row = |id: u64| {
+            let all = block.as_array().unwrap();
+            all.iter().find(|b| b["id"] == id).unwrap().clone()
+        };
+        assert_eq!(row(second)["mcp"], names);
+        assert!(row(first).get("mcp").is_none());
+        up(&mut m, inner(end(2, true)));
+        assert_eq!(now(&m).as_array().unwrap().len(), 1);
+        // 끝을 듣지 못한 것도 질문과 함께 끝난다.
+        m.step(In::Stop);
+        m.step(In::Done {
+            ok: false,
+            ran_command: false,
+        });
+        assert_eq!(now(&m), serde_json::json!([]));
     }
 
     /// 멈춘 질문의 요청이 알려 준 연결도 보인다.

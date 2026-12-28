@@ -22,7 +22,7 @@ use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 use omk_bridge_host::visible;
 use omk_desk::ask;
 use omk_desk::context::{Context, Stop};
-use omk_desk::desk::{self, Desk, Session, Start, Wants, hiding, known_secrets};
+use omk_desk::desk::{Desk, Session, Start, Wants, hiding, known_secrets};
 use omk_desk::early::{Early, Move};
 use omk_desk::front::{Asked, ExecMore, Front, Given, Level, Note, Notes, Progress};
 use omk_desk::link::Link;
@@ -699,6 +699,7 @@ impl Screen<'_> {
                     op: Op::of(&c.name),
                     name: visible::name_plain(&c.name),
                     shown: visible::name_plain(&shown::args(c)),
+                    since: now_ms(),
                 }
             }
             Event::ToolEnd(c, r) => {
@@ -1238,6 +1239,13 @@ async fn undo_files(
     let (files, text) = seen::undone(done, redo, s);
     out.update(Update::Undone { redo, files, text });
     Some((End::Undone, None))
+}
+
+/// 화면의 시계와 견줄 지금.
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+    now.and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or_default()
 }
 
 fn unix_now() -> i64 {
