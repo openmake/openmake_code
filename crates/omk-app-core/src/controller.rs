@@ -42,6 +42,7 @@ const UPDATE_LOOK: Duration = Duration::from_secs(60 * 60);
 
 mod chat;
 mod connect;
+mod files;
 mod sessions;
 
 pub use chat::{Ready, Sent};

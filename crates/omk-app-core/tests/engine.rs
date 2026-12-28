@@ -15,6 +15,7 @@ use omk_app_core::chat::compare::{Changed, Diff, Line as Row};
 use omk_app_core::chat::model::{Action, ChangeKind, Link, Said, Sandbox, Todo, TodoState, Update};
 use omk_app_core::chat::work::{Detail, Ended, Op, Work};
 use omk_app_core::dialog::{Answer, Ask};
+use omk_app_core::files::{Page, Paths, Tree};
 use omk_app_core::keys::Secret;
 use omk_app_core::l10n::{Lang, Line, Strings};
 use omk_app_core::look::Lost;
@@ -144,6 +145,27 @@ impl Bed {
             .block_on(read)
             .expect("읽기가 끝나지 않는다")
             .unwrap()
+    }
+
+    /// 나무·찾기·글을 화면이 읽는 길로 읽는다 — 이름이 서로 같고 첫 파일이 읽히는지 보고, 그 이름을 준다.
+    fn browse(&self, engine: &Engine) -> Vec<String> {
+        let look = engine.look().expect("읽을 손잡이가 없다");
+        let read = look.run(async |l| {
+            let tree = Tree::read(l.clone(), String::new()).await;
+            let found = Paths::read(l.clone()).await;
+            let page = Page::read(l, "a.txt".into(), 1).await;
+            (tree, found, page)
+        });
+        let read = async { tokio::time::timeout(WAIT, read).await };
+        let (tree, found, page) = self
+            .rt
+            .block_on(read)
+            .expect("읽기가 끝나지 않는다")
+            .unwrap();
+        let names: Vec<_> = tree.entries.into_iter().map(|e| e.name).collect();
+        assert_eq!(names, found.files);
+        assert_eq!((page.total, page.lines[0][0].s.as_str()), (1, "1"));
+        names
     }
 
     fn open(&self, url: &str, start: Start) -> Open {
@@ -720,6 +742,8 @@ fn reading_does_not_wait_for_the_answer() {
         (paths(true), paths(false)),
         (vec!["a.txt".into()], vec!["a.txt".into()])
     );
+    // 나무·글·찾기도 묻는 동안에 답하고, 방금 바뀐 것이 보인다.
+    assert_eq!(bed.browse(&engine), ["a.txt"]);
     engine.answer(id, Answer::Yes);
     done(&rx);
     assert_eq!(paths(true), ["a.txt", "b.txt"]);
@@ -736,6 +760,7 @@ fn reading_does_not_wait_for_the_answer() {
     engine.send("답이 없다".into());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(paths(true), [""; 0]);
+    assert_eq!(bed.browse(&engine), ["a.txt", "b.txt"]);
     engine.stop();
     done(&rx);
 

@@ -166,6 +166,43 @@ async function step(name, f) {
       await press(app, 'chat', '#sideClose');
       await until('쉼', () => !running());
     });
+    await step('폴더를 읽고, 답을 기다리는 동안과 묻는 동안에도 읽는다', async () => {
+      const read = async (command, args) => {
+        const got = await app.invoke('chat', command, args);
+        assert.ok(got.ok?.accepted, `${command}: ${JSON.stringify(got)}`);
+        return got.ok;
+      };
+      const look = async () => {
+        const tree = await read('files_list', { folder: '' });
+        assert.deepEqual(tree.entries, [{ name: 'src', dir: true }, { name: 'made.txt', dir: false }, { name: 'win.txt', dir: false }]);
+        assert.equal(tree.hidden, 1, '`.env` 를 말하지 않았다');
+        const page = await read('files_read', { path: 'src/a.rs', from: 2 });
+        assert.deepEqual([page.state, page.total, page.from, page.more], ['text', 2, 2, false]);
+        assert.ok(JSON.stringify(page.lines).includes('main'), JSON.stringify(page.lines));
+        const found = await read('files_find', {});
+        assert.deepEqual([...found.files].sort(), ['made.txt', 'src/a.rs', 'win.txt']);
+        const closed = await app.invoke('chat', 'files_read', { path: '.env', from: 1 });
+        assert.ok(closed.ok?.accepted === false && !JSON.stringify(closed).includes('smoke-secret'), JSON.stringify(closed));
+      };
+      fs.mkdirSync(path.join(work, 'src'));
+      fs.writeFileSync(path.join(work, 'src', 'a.rs'), '// 하나\nfn main() {}\n');
+      fs.writeFileSync(path.join(work, '.env'), 'KEY=smoke-secret\n');
+      await look();
+      model.replies.push({ text: '읽는 동안의 답', hold: true });
+      await ask('기다려 줘');
+      await app.sees('chat', '읽는 동안의 답');
+      await look();
+      assert.ok(running(), '읽기가 질문을 끝냈다');
+      model.release();
+      await until('쉼', () => !running());
+      model.replies.push({ call: ['write', { path: 'asked.txt', content: 'x' }] }, { text: '물은 뒤의 답' });
+      await ask('하나 더 만들어 줘');
+      await app.sees('dialog', 'asked.txt', FIRST_WINDOW_MS);
+      await look();
+      await allow('물은 것을 만듦', () => fs.existsSync(path.join(work, 'asked.txt')));
+      await app.sees('chat', '물은 뒤의 답');
+      await until('쉼', () => !running());
+    });
     await step('창을 닫아도 돌고, 메뉴에서 멈춘다', async () => {
       const before = ended();
       model.replies.push({ text: '오래 걸리는 답', hold: true });

@@ -400,3 +400,9 @@
 "said.command.open" = "openmake-code agent --dir <folder of this conversation>";
 "said.command.forget" = "openmake-code agent trust forget <folder of this conversation>";
 "said.command.bundle" = "openmake-code agent bundle add <bundle folder>";
+"files.private" = "This may contain secrets, so it is not shown.";
+"files.outside" = "This is outside the folder, so it is not opened.";
+"files.gone" = "There is no such folder.";
+"files.notFolder" = "This is not a folder.";
+"files.notFile" = "This is not a file.";
+"files.failed" = "Could not read it. Try again in a moment.";

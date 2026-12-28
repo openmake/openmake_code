@@ -305,6 +305,8 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
         ['settings', 'dialog_answer', { id: 1, button: 'run' }],
         ['settings', 'tasks_view', {}],
         ['tasks', 'settings_get', {}],
+        ['settings', 'files_list', { folder: '' }],
+        ['tasks', 'files_read', { path: 'a.txt', from: 1 }],
         ['tasks', 'plugin:event|emit', { event: 'dialog' }],
         ['settings', 'plugin:webview|create_webview_window', { options: { label: 'x', url: 'https://example.com' } }],
       ]) {

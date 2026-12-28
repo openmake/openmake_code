@@ -559,7 +559,22 @@ fn an_open_chat_is_read_while_it_runs() {
         .build()
         .unwrap();
     let a = App::new(&["/w"], Some(KEY), |w| w.look = Some(look(&dir, &engine)));
-    let read = || a.rt.block_on(a.handle.chat_changes(true)).unwrap();
+    let files = || {
+        a.rt.block_on(async {
+            let tree = a.handle.files_list(String::new()).await.unwrap();
+            let page = a.handle.files_read("없음".into(), 1).await.unwrap();
+            let paths = a.handle.files_find().await.unwrap();
+            let texts = [&tree.text, &page.text, &paths.text];
+            let got = [tree.accepted, page.accepted, paths.accepted];
+            assert_eq!(texts.map(Option::is_none), got);
+            got
+        })
+    };
+    let read = || {
+        let got = a.rt.block_on(a.handle.chat_changes(true)).unwrap();
+        assert_eq!(files(), [got.accepted; 3]);
+        got
+    };
     let refused = || {
         let got = read();
         !got.accepted && got.text.is_some_and(|t| !t.is_empty())

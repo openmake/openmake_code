@@ -16,6 +16,7 @@ pub mod connect;
 pub mod controller;
 pub mod dialog;
 pub mod download;
+pub mod files;
 #[cfg(target_os = "macos")]
 pub mod handoff;
 pub mod host;

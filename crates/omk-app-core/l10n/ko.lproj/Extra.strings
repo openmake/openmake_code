@@ -400,3 +400,9 @@
 "said.command.open" = "openmake-code agent --dir <이 대화의 폴더>";
 "said.command.forget" = "openmake-code agent trust forget <이 대화의 폴더>";
 "said.command.bundle" = "openmake-code agent bundle add <꾸러미 폴더>";
+"files.private" = "비밀이 들어 있을 수 있는 자리라 보이지 않습니다.";
+"files.outside" = "이 폴더 밖이라 열지 않습니다.";
+"files.gone" = "그런 폴더가 없습니다.";
+"files.notFolder" = "폴더가 아닙니다.";
+"files.notFile" = "파일이 아닙니다.";
+"files.failed" = "읽지 못했습니다. 잠시 뒤에 다시 해 보세요.";
