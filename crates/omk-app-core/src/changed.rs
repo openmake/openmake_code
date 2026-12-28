@@ -8,6 +8,9 @@ use std::borrow::Cow;
 use omk_agent::ChangeKind;
 use omk_desk::ask::{self, Mark, Row};
 
+use crate::key;
+use crate::l10n::Strings;
+
 /// 줄 끝에 대해 말로 알릴 것.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
@@ -17,6 +20,17 @@ pub enum End {
     Added,
     /// 보이는 줄이 모두 CRLF 로 끝난다. 줄마다 적으면 Windows 의 파일을 읽을 수 없다.
     Crlf,
+}
+
+impl End {
+    pub fn text(self, s: &Strings) -> &str {
+        s.get(match self {
+            End::Missing => key!("confirm.endMissing"),
+            End::Gone => key!("confirm.endGone"),
+            End::Added => key!("confirm.endAdded"),
+            End::Crlf => key!("confirm.endCrlf"),
+        })
+    }
 }
 
 pub fn lines(what: &ChangeKind) -> (Vec<Row<'_>>, Vec<End>) {

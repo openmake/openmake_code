@@ -7,6 +7,7 @@ use std::future::Future;
 use std::sync::atomic::Ordering;
 
 use omk_app_core::chat::changes::Changes;
+use omk_app_core::chat::compare::{Changed, Diff};
 use omk_app_core::chat::model as chat;
 use omk_app_core::connect;
 use omk_app_core::controller::{
@@ -39,6 +40,8 @@ pub fn handler(now: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
         "chat_more" => reply(invoke, chat_more),
         "chat_send" => reply(invoke, chat_send),
         "chat_changes" => reply(invoke, chat_changes),
+        "chat_changed" => reply(invoke, chat_changed),
+        "chat_diff" => reply(invoke, chat_diff),
         "chat_undo" => reply(invoke, chat_undo),
         "chat_sessions" => reply(invoke, chat_sessions),
         "connect_view" => reply(invoke, connect_view),
@@ -205,6 +208,23 @@ struct Range {
 async fn chat_changes(view: Webview, a: Range) -> Reply<Changes> {
     let app = view.state::<App>();
     app.handle.chat_changes(a.all).await.ok_or(())
+}
+
+async fn chat_changed(view: Webview, a: Range) -> Reply<Changed> {
+    let app = view.state::<App>();
+    app.handle.chat_changed(a.all).await.ok_or(())
+}
+
+/// `path` 는 바뀐 파일의 목록에 있는 이름만 듣는다.
+#[derive(Deserialize)]
+struct Compare {
+    path: String,
+    all: bool,
+}
+
+async fn chat_diff(view: Webview, a: Compare) -> Reply<Diff> {
+    let app = view.state::<App>();
+    app.handle.chat_diff(a.path, a.all).await.ok_or(())
 }
 
 #[derive(Deserialize)]

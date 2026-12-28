@@ -9,6 +9,8 @@
     "allow-chat-more",
     "allow-chat-send",
     "allow-chat-changes",
+    "allow-chat-changed",
+    "allow-chat-diff",
     "allow-chat-undo",
     "allow-chat-sessions",
     "allow-chat-sessions-find",

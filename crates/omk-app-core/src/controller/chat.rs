@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 use super::{Controller, Handle, Msg, Shell};
 use crate::agent::{self, End, FindKey, Open, Talk};
 use crate::chat::changes::Changes;
+use crate::chat::compare::{Changed, Diff};
 use crate::chat::model::{Block, In, Model, Out, SEND_MAX, State, View};
 use crate::connect::{CLI_GUIDE, Key, KeyState};
 use crate::dialog::{Answer, Message};
@@ -169,6 +170,18 @@ impl Handle {
             Err(Lost::Closed) => Some(refuse(closed)),
             Err(Lost::Panicked) => None,
         }
+    }
+
+    /// 바뀐 파일의 이름과 줄 수. `all` 이면 이 대화, 아니면 마지막으로 변경이 있던 질문.
+    pub async fn chat_changed(&self, all: bool) -> Option<Changed> {
+        self.read(Changed::refused, move |look| Changed::read(look, all))
+            .await
+    }
+
+    /// 바뀐 파일 하나의 비교. `path` 는 [`Handle::chat_changed`] 가 준 이름이다.
+    pub async fn chat_diff(&self, path: String, all: bool) -> Option<Diff> {
+        self.read(Diff::refused, move |look| Diff::read(look, path, all))
+            .await
     }
 
     /// 바뀐 파일의 비교. `all` 이면 이 대화, 아니면 마지막으로 변경이 있던 질문.

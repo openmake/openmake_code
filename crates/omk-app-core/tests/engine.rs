@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
 use omk_app_core::chat::changes::{Changes, FileState, UndoneState};
+use omk_app_core::chat::compare::{Changed, Diff, Line as Row};
 use omk_app_core::chat::model::{Action, ChangeKind, Said, Todo, TodoState, Update};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::keys::Secret;
@@ -611,6 +612,80 @@ fn reading_does_not_wait_for_the_answer() {
     engine.stop();
     assert!(matches!(next(&rx), Msg::Failed(_)));
     assert!(engine.look().is_none());
+}
+
+/// 비교는 묻는 동안에도 온다. 바꾼 적이 없는 이름은 듣지 않고, 아는 키는 가리며, 폴더 밖이 된 파일은 읽지 않는다.
+#[test]
+fn a_comparison_shows_only_what_was_changed() {
+    let bed = Bed::new("diff");
+    std::fs::write(bed.root.join("밖.txt"), "OUTSIDE\n").unwrap();
+    std::fs::write(bed.work(".env"), "HIDDEN\n").unwrap();
+    std::fs::write(bed.work("same.txt"), "그대로\n").unwrap();
+    let write = |text: &str| use_tool("write", json!({"path": "a.txt", "content": text}));
+    let (url, _) = bed.model(vec![
+        write("하나\nsk-test-SYNTH\n"),
+        write("둘\n"),
+        says("끝"),
+    ]);
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    let mut open = bed.open(&url, Start::New);
+    open.hide = vec![Secret::new("sk-test-SYNTH").unwrap()];
+    engine.open(open);
+    assert!(matches!(next(&rx), Msg::Opened(_)));
+    let diff = |path: &str| {
+        let path = path.to_owned();
+        let look = engine.look().unwrap();
+        let read = look.run(move |l| Diff::read(l, path, true));
+        bed.rt.block_on(read).unwrap()
+    };
+    let list = || {
+        let read = engine.look().unwrap().run(|l| Changed::read(l, false));
+        bed.rt.block_on(read).unwrap()
+    };
+    assert!(list().accepted && list().files.is_empty());
+    engine.send("만들어".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    let (id, _) = asked(&rx);
+
+    let got = list();
+    assert!(got.undo && got.files.len() == 1);
+    let f = &got.files[0];
+    assert_eq!(
+        (&*f.path, f.state, f.added, f.removed),
+        ("a.txt", FileState::New, 2, 0)
+    );
+    let Diff::Shown { state, lines, .. } = diff("a.txt") else {
+        panic!("비교가 없다");
+    };
+    assert_eq!(state, FileState::New);
+    let add = |new, s: &str| Row::Add { new, s: s.into() };
+    assert_eq!(lines.rows, [add(1, "하나"), add(2, "[REDACTED]")]);
+    for path in ["same.txt", ".env", "../밖.txt", "", "/etc/hosts"] {
+        assert!(matches!(diff(path), Diff::Refused { .. }), "{path}");
+    }
+    engine.answer(id, Answer::No);
+    done(&rx);
+
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(bed.work("a.txt")).unwrap();
+        for to in [bed.root.join("밖.txt"), bed.work(".env")] {
+            let _ = std::fs::remove_file(bed.work("a.txt"));
+            std::os::unix::fs::symlink(to, bed.work("a.txt")).unwrap();
+            let got = diff("a.txt");
+            assert!(
+                matches!(&got, Diff::Shown { state: FileState::Unread, lines, .. }
+                    if matches!(&lines.rows[..], [Row::Note { .. }])),
+                "{got:?}"
+            );
+            let told = format!("{got:?}");
+            assert!(
+                !told.contains("OUTSIDE") && !told.contains("HIDDEN"),
+                "{told}"
+            );
+        }
+    }
 }
 
 /// 엔진이 끝나면 돌던 읽기도 끝나고, 부른 쪽은 그것을 안다.

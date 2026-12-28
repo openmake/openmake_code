@@ -629,15 +629,9 @@ pub(crate) fn blocks(rows: &[ask::Row<'_>], ends: &[End], s: &Strings) -> Vec<Bl
         }
     }
     for end in ends {
-        let key = match end {
-            End::Missing => key!("confirm.endMissing"),
-            End::Gone => key!("confirm.endGone"),
-            End::Added => key!("confirm.endAdded"),
-            End::Crlf => key!("confirm.endCrlf"),
-        };
         blocks.push(BlockView {
             mark: "skip",
-            text: s.get(key).to_owned(),
+            text: end.text(s).to_owned(),
         });
     }
     blocks

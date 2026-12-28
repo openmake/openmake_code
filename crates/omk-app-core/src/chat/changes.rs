@@ -82,6 +82,16 @@ pub enum FileState {
     Unread,
 }
 
+impl FileState {
+    pub(super) fn of(new: bool, deleted: bool) -> FileState {
+        match (new, deleted) {
+            (_, true) => FileState::Deleted,
+            (true, false) => FileState::New,
+            (false, false) => FileState::Edited,
+        }
+    }
+}
+
 /// 되돌린(다시 한) 파일 하나.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UndoneFile {
@@ -125,11 +135,7 @@ pub fn shown(files: Vec<File>, s: &Strings) -> Vec<FileDiff> {
                     d.why = Some(failed(&why, s));
                 }
                 Now::Differs { new, deleted, edit } => {
-                    d.state = match (new, deleted) {
-                        (_, true) => FileState::Deleted,
-                        (true, false) => FileState::New,
-                        (false, false) => FileState::Edited,
-                    };
+                    d.state = FileState::of(new, deleted);
                     let (rows, mut ends) = changed::lines(&edit);
                     (d.added, d.removed) = ask::count(&rows);
                     let room = Room {
@@ -151,7 +157,7 @@ pub fn shown(files: Vec<File>, s: &Strings) -> Vec<FileDiff> {
 }
 
 /// 파일을 다루지 못한 까닭. Windows 는 다른 프로그램이 연 파일을 읽거나 바꾸거나 지우지 못하게 한다.
-fn failed(why: &str, s: &Strings) -> String {
+pub(super) fn failed(why: &str, s: &Strings) -> String {
     if why.contains("EBUSY") {
         return s.get(key!("undo.why.busy")).to_owned();
     }
