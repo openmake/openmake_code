@@ -11,7 +11,7 @@
 //! 켠 뒤에 나가지 않는다. 서버가 모으지 않으면(기능이 꺼졌거나, 사용자가 수집을 껐거나 고지를 확인하지 않았다) 모아 둔 것을 버리고 하루 쉰다([`Rest`]).
 
 use std::collections::HashSet;
-use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::fs::{self, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +29,7 @@ use time::format_description::well_known::{Rfc2822, Rfc3339};
 use crate::backoff::{Backoff, DAY};
 use crate::config;
 use crate::private_file::{
-    PAUSE, again, append_to, failed, folder_ok, look, open, private_dir, read_text, replace,
+    PAUSE, again, append_to, failed, folder_ok, lock, look, open, private_dir, read_text, replace,
 };
 use crate::sessions::{stamp, unix_now};
 
@@ -69,32 +69,6 @@ pub(crate) const LIMITS: RequestLimits = RequestLimits {
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// 쥔 잠금. 놓을 때 분명히 푼다 — 닫기만 하면, 명령을 띄우는 사이(fork 와 exec 사이)에 파일을 물려받은 자식이 있는 동안 풀리지 않는다.
-pub(crate) struct Lock(File);
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-/// 잠근다 — 남이 쥐고 있으면 `None`. 기다리지 않는다.
-pub(crate) fn lock(p: &Path) -> Result<Option<Lock>, String> {
-    look(p)?;
-    let mut o = OpenOptions::new();
-    // Windows 는 덧붙이기로만 연 파일을 잠그지 못한다.
-    o.create(true).write(true).truncate(false);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let broken = |e| failed("잠그지 못했습니다", p, &e);
-    let f = o.open(p).map_err(broken)?;
-    match f.try_lock() {
-        Ok(()) => Ok(Some(Lock(f))),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(broken(e)),
-    }
 }
 
 /// 파일을 지운다 — 지울 수 없으면 글이라도 비운다.

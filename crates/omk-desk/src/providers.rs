@@ -12,13 +12,11 @@ use std::time::{Duration, Instant};
 use omk_bridge_conn::endpoints::normalize_server_address;
 use serde_json::{Map, Value, json};
 
-use crate::agent::CONTEXT_MIN;
-use crate::agent_config::Fields;
+use crate::agent_config::{CONTEXT_MIN, Fields};
 use crate::json_help;
-use crate::private_file::{self, failed, folder_ok, look, private_dir, read_text, replace};
-use crate::upload::{self, Lock};
+use crate::private_file::{self, Lock, failed, folder_ok, look, private_dir, read_text, replace};
 
-pub(crate) const FILE: &str = "providers.json";
+pub const FILE: &str = "providers.json";
 /// 읽고 바꿔 쓰는 동안 쥐는 파일. `providers.json` 은 바꿔 넣을 때마다 다른 파일이 되어 그것을 잠글 수 없다.
 const LOCK_FILE: &str = "providers.lock";
 /// 읽지 못하는 설정을 옮겨 두는 폴더. 키가 든 채 이름이 매번 달라, 이름으로 막는 비밀 목록에는 이 폴더를 넣는다.
@@ -28,7 +26,7 @@ const MAX: u64 = 1 << 20;
 
 /// API 키를 어디서 얻는가.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum KeySource {
+pub enum KeySource {
     None,
     Env(String),
     Value(String),
@@ -47,16 +45,16 @@ impl fmt::Debug for KeySource {
 
 /// 제공자 하나.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Provider {
-    pub(crate) name: String,
-    pub(crate) base_url: String,
-    pub(crate) key: KeySource,
-    pub(crate) model: Option<String>,
-    pub(crate) context_tokens: Option<usize>,
+pub struct Provider {
+    pub name: String,
+    pub base_url: String,
+    pub key: KeySource,
+    pub model: Option<String>,
+    pub context_tokens: Option<usize>,
     /// 모델 id → 컨텍스트 크기.
-    pub(crate) models: BTreeMap<String, usize>,
+    pub models: BTreeMap<String, usize>,
     /// 기본은 켜짐 — `stream_options` 를 받지 않는 서버만 끈다.
-    pub(crate) usage_in_stream: bool,
+    pub usage_in_stream: bool,
 }
 
 impl fmt::Debug for Provider {
@@ -75,18 +73,18 @@ impl fmt::Debug for Provider {
 
 /// 파일 전체.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Providers {
-    pub(crate) default: Option<String>,
-    pub(crate) all: Vec<Provider>,
+pub struct Providers {
+    pub default: Option<String>,
+    pub all: Vec<Provider>,
 }
 
 impl Providers {
-    pub(crate) fn get(&self, name: &str) -> Option<&Provider> {
+    pub fn get(&self, name: &str) -> Option<&Provider> {
         self.all.iter().find(|p| p.name == name)
     }
 
     /// 같은 이름이면 바꾼다.
-    pub(crate) fn put(&mut self, p: Provider) {
+    pub fn put(&mut self, p: Provider) {
         match self.all.iter_mut().find(|old| old.name == p.name) {
             Some(old) => *old = p,
             None => self.all.push(p),
@@ -95,7 +93,7 @@ impl Providers {
 
     /// 가릴 값 — 파일의 값과 환경 변수에서 읽은 값 모두(길이는 거르지 않는다 — Redactor 가 한다).
     /// 환경 변수가 없으면 건너뛴다.
-    pub(crate) fn secrets(&self, env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    pub fn secrets(&self, env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
         let mut out = Vec::new();
         for p in &self.all {
             match &p.key {
@@ -114,10 +112,7 @@ impl Providers {
 
 impl Provider {
     /// `Env` 인데 변수가 없거나 비었으면 오류 — 글에는 변수 이름만 적는다.
-    pub(crate) fn key(
-        &self,
-        env: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Option<String>, String> {
+    pub fn key(&self, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<String>, String> {
         match &self.key {
             KeySource::None => Ok(None),
             KeySource::Value(v) => Ok(Some(v.clone())),
@@ -128,12 +123,12 @@ impl Provider {
         }
     }
 
-    pub(crate) fn context_of(&self, model: &str) -> Option<usize> {
+    pub fn context_of(&self, model: &str) -> Option<usize> {
         self.models.get(model).copied().or(self.context_tokens)
     }
 
     /// 알림에 쓸 글.
-    pub(crate) fn key_shown(&self) -> String {
+    pub fn key_shown(&self) -> String {
         match &self.key {
             KeySource::None => "키 없음".to_owned(),
             KeySource::Env(name) => format!("키: 환경 변수 {name}"),
@@ -142,17 +137,17 @@ impl Provider {
     }
 }
 
-pub(crate) fn valid_name(n: &str) -> bool {
+pub fn valid_name(n: &str) -> bool {
     let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_';
     !n.is_empty() && n.len() <= 32 && n.bytes().all(ok)
 }
 
 /// 이름 자리에 키가 왔을 때의 글 — 온 값은 보이지 않는다.
-pub(crate) const ENV_NAME_HERE: &str =
+pub const ENV_NAME_HERE: &str =
     "환경 변수의 이름을 적는 자리입니다 — 키는 환경 변수에 두고 그 이름을 적으세요";
 
 /// 변수 이름의 글자만으로 된 키인가 — 알려진 머리말이 붙었거나, `_` 로 나눈 한 토막이 길고 숫자가 섞였다.
-pub(crate) fn looks_like_key(n: &str) -> bool {
+pub fn looks_like_key(n: &str) -> bool {
     const HEADS: [&str; 10] = [
         "sk_",
         "gsk_",
@@ -169,7 +164,7 @@ pub(crate) fn looks_like_key(n: &str) -> bool {
     (n.len() >= 20 && HEADS.iter().any(|h| n.starts_with(h))) || n.split('_').any(long_mixed)
 }
 
-pub(crate) fn valid_env_name(n: &str) -> bool {
+pub fn valid_env_name(n: &str) -> bool {
     let mut bytes = n.bytes();
     let first = bytes
         .next()
@@ -199,7 +194,7 @@ fn bad_key(key: &str) -> Option<&'static str> {
 }
 
 /// 쓸 수 없는 주소면 그 까닭. 주소는 적지 않는다.
-pub(crate) fn bad_base_url(url: &str) -> Option<&'static str> {
+pub fn bad_base_url(url: &str) -> Option<&'static str> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Some("http:// 나 https:// 로 시작해야 합니다");
     }
@@ -299,7 +294,7 @@ fn provider(name: String, v: Value) -> Result<Provider, String> {
     })
 }
 
-pub(crate) fn parse(text: &str) -> Result<Providers, String> {
+pub fn parse(text: &str) -> Result<Providers, String> {
     let mut f = Fields::new(FILE, json_help::read(text)?)?;
     if let Some(version) = f.left.remove("version") {
         match version.as_u64() {
@@ -378,7 +373,7 @@ fn serialize(providers: &Providers) -> String {
 }
 
 /// 파일이 없으면 `Ok(None)`.
-pub(crate) fn load(base: &Path) -> Result<Option<Providers>, String> {
+pub fn load(base: &Path) -> Result<Option<Providers>, String> {
     match read_text(base, FILE, MAX, true)? {
         Some(text) => parse(&text).map(Some),
         None => Ok(None),
@@ -387,7 +382,7 @@ pub(crate) fn load(base: &Path) -> Result<Option<Providers>, String> {
 
 /// 저장한 결과.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Kept {
+pub enum Kept {
     /// 읽지 못하는 파일이 있어 옮겼으면 옮긴 이름.
     Saved(Option<String>),
     /// 같은 이름이 이미 있고, 바꿔도 된다는 답(`agreed`)이 없었다 — 아무것도 쓰지 않았다.
@@ -396,7 +391,7 @@ pub(crate) enum Kept {
 
 /// 제공자를 저장하고 기본으로 삼는다. 파일을 **다시 읽어** 그 위에 더하고, 읽어서 바꿔 넣을 때까지 다른 창을 기다리게 한다. 읽지 못하는
 /// 파일은 `broken/` 으로 옮기고 새로 만들지만, 권한만 문제면 그대로 두고 까닭을 돌려준다.
-pub(crate) fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<Kept, String> {
+pub fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<Kept, String> {
     private_dir(base)?;
     let _one = lock(base)?;
     let mut broken = false;
@@ -453,7 +448,7 @@ fn free(p: &Path) -> bool {
 fn lock(base: &Path) -> Result<Lock, String> {
     let until = Instant::now() + LOCK_WAIT;
     loop {
-        if let Some(l) = upload::lock(&base.join(LOCK_FILE))? {
+        if let Some(l) = private_file::lock(&base.join(LOCK_FILE))? {
             return Ok(l);
         }
         if Instant::now() >= until {
@@ -467,7 +462,7 @@ fn lock(base: &Path) -> Result<Lock, String> {
 
 /// 내용이 아니라 권한 때문에 읽지 않는 파일이면 고칠 방법. 멀쩡할 수 있으니 옮기지 않는다.
 #[cfg(unix)]
-pub(crate) fn only_permissions(base: &Path) -> Option<String> {
+pub fn only_permissions(base: &Path) -> Option<String> {
     let path = base.join(FILE);
     let m = look(&path).ok()??;
     let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
@@ -481,7 +476,7 @@ pub(crate) fn only_permissions(base: &Path) -> Option<String> {
 
 /// Windows 는 파일의 권한을 보지 않는다.
 #[cfg(not(unix))]
-pub(crate) fn only_permissions(_: &Path) -> Option<String> {
+pub fn only_permissions(_: &Path) -> Option<String> {
     None
 }
 
@@ -504,11 +499,11 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// 옛 판이 옆에 둔 것을 `broken/` 으로 옮긴다 — 옮긴 수와, 옮기지 못한 것이 있으면 까닭. 다른 창이 저장하는 중이면 다음에 한다.
-pub(crate) fn gather(base: &Path) -> (usize, Option<String>) {
+pub fn gather(base: &Path) -> (usize, Option<String>) {
     if left_beside(base).is_empty() {
         return (0, None);
     }
-    let _one = match upload::lock(&base.join(LOCK_FILE)) {
+    let _one = match private_file::lock(&base.join(LOCK_FILE)) {
         Ok(Some(l)) => l,
         Ok(None) => return (0, None),
         Err(e) => return (0, Some(e)),
@@ -526,7 +521,7 @@ pub(crate) fn gather(base: &Path) -> (usize, Option<String>) {
 }
 
 /// 옮겨 둔 것과, `broken` 이면 지금의 `providers.json` 에도 적힌 키 — 꼴이 깨져 있어 글에서 찾는다.
-pub(crate) fn spilled(base: &Path, broken: bool) -> Vec<String> {
+pub fn spilled(base: &Path, broken: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut read = |paths: Vec<PathBuf>| {
         for p in paths {

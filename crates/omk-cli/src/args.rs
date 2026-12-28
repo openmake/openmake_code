@@ -4,7 +4,8 @@
 
 use omk_bridge_conn::js_string;
 
-use crate::agent::{AgentArgs, CONTEXT_MIN, SessionsCommand, Start};
+use crate::agent::{AgentArgs, SessionsCommand, Start};
+use crate::agent_config::CONTEXT_MIN;
 use crate::browser_owner::is_uuid;
 use crate::share::ShareOptions;
 

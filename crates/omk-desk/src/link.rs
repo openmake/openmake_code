@@ -6,16 +6,16 @@ use omk_bridge_host::visible;
 use crate::config::Config;
 use crate::providers::{Provider, Providers};
 
-pub(crate) const OPENMAKE: &str = "openmake";
+pub const OPENMAKE: &str = "openmake";
 
 /// 붙을 곳 — `Config`에 `Debug`가 없어 derive 하지 않는다.
-pub(crate) enum Link {
+pub enum Link {
     OpenMake(Config),
     Direct(Provider),
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum NoLink {
+pub enum NoLink {
     /// 로그인도 제공자도 없다 — 터미널이면 설정 화면으로(P11c).
     Nothing,
     /// `--provider`·`default`가 가리키는 이름이 없다 — (이름, 있는 이름들).
@@ -32,7 +32,7 @@ fn names(providers: &Providers) -> Vec<String> {
     providers.all.iter().map(|p| p.name.clone()).collect()
 }
 
-pub(crate) fn choose(
+pub fn choose(
     flag: Option<&str>,
     providers: Result<Option<Providers>, String>,
     login: Option<Config>,
@@ -68,12 +68,12 @@ pub(crate) fn choose(
 }
 
 impl Link {
-    pub(crate) fn is_direct(&self) -> bool {
+    pub fn is_direct(&self) -> bool {
         matches!(self, Link::Direct(_))
     }
 
     /// 세션에 적을 것 — (제공자 이름, 주소). OpenMake는 ("openmake", 서버 주소).
-    pub(crate) fn dest(&self) -> (String, String) {
+    pub fn dest(&self) -> (String, String) {
         match self {
             Link::OpenMake(config) => (OPENMAKE.to_owned(), config.server_url.clone()),
             Link::Direct(p) => (p.name.clone(), p.base_url.clone()),
@@ -81,7 +81,7 @@ impl Link {
     }
 
     /// 시작할 때 알릴 줄. OpenMake 연결은 None(지금의 출력을 바꾸지 않는다).
-    pub(crate) fn told(&self) -> Option<String> {
+    pub fn told(&self) -> Option<String> {
         match self {
             Link::OpenMake(_) => None,
             Link::Direct(p) => Some(format!(
@@ -107,7 +107,7 @@ fn shown_names(names: &[String]) -> String {
 }
 
 impl NoLink {
-    pub(crate) fn told(&self) -> String {
+    pub fn told(&self) -> String {
         match self {
             NoLink::Nothing => "연결이 없습니다. openmake-code agent setup 으로 모델 서버를 정하거나 openmake-code login 으로 로그인하세요.".to_owned(),
             NoLink::UnknownProvider(name, names) => format!(

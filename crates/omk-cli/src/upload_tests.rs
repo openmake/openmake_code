@@ -261,7 +261,7 @@ fn unless_busy<T, F: Future<Output = Result<T, String>>>(mut f: impl FnMut() -> 
 }
 
 /// 다른 창이 쥔 잠금.
-fn lock(p: PathBuf) -> super::Lock {
+fn lock(p: PathBuf) -> crate::private_file::Lock {
     super::lock(&p).unwrap().unwrap()
 }
 
@@ -1309,19 +1309,6 @@ fn only_one_window_sends_at_a_time() {
     let sent = u.round(&question, Began::at(NOW), || NOW);
     wait(async { tokio::join!(sent, release).0 }).unwrap();
     assert_eq!(s.got(), [[1, 2]]);
-}
-
-/// 명령을 띄우는 사이 자식이 잠금 파일을 물려받아도, 놓은 잠금은 남지 않는다.
-#[test]
-fn a_released_lock_does_not_stay_with_a_child() {
-    let (t, _q) = queue("child");
-    let p = t.0.join("x.lock");
-    let held = lock(p.clone());
-    let child = held.0.try_clone().unwrap();
-    assert!(super::lock(&p).unwrap().is_none());
-    drop(held);
-    assert!(super::lock(&p).unwrap().is_some());
-    drop(child);
 }
 
 /// 대기열이 막혀 있어도 본작업은 기다리지 않는다. 들고 있던 것은 풀린 뒤에 차례대로 적힌다.

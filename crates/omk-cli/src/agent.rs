@@ -54,8 +54,6 @@ const RESPONSE_MAX: usize = 16 * 1024 * 1024;
 const MAX_STEPS: usize = 50;
 /// 서버가 모델의 컨텍스트 크기를 주지 않을 때 — openmake_llm 의 기본값(`DEFAULT_NUM_CTX`)과 같다.
 const CONTEXT_DEFAULT: usize = 32_768;
-/// 시스템 프롬프트와 도구 정의만으로 2천 토큰쯤 쓴다.
-pub(crate) const CONTEXT_MIN: usize = 4096;
 const NOT_A_TERMINAL: &str = "표준 입력이 터미널이 아니라 물을 수 없어 파일 변경을 거절했습니다(--auto-edit 를 주면 묻지 않고 고칩니다)";
 const NO_ONE_TO_ASK_MCP: &str = "표준 입력이 터미널이 아니라 물을 수 없어 MCP 도구를 거절했습니다(설정의 permissions.mcp 에서 allow 로 둔 것만 부릅니다)";
 /// `/mcp` 와 시작 알림에 보이는 서버 글의 길이(UTF-16 단위).

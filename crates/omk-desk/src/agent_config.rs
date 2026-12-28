@@ -11,48 +11,49 @@ use omk_bridge_core::realpath;
 use omk_mcp::McpConfig;
 use serde_json::{Map, Value, json};
 
-use crate::agent::CONTEXT_MIN;
 use crate::json_help;
 use crate::private_file::read_text;
 
-pub(crate) const FILE: &str = "agent.json";
+pub const FILE: &str = "agent.json";
 const SHOWN: &str = "~/.openmake/agent.json";
 const GUIDE: &str = "AGENTS.md";
 const FILE_MAX: u64 = 1 << 20;
 const AGENT_NAME_MAX: usize = 32;
+/// 시스템 프롬프트와 도구 정의만으로 2천 토큰쯤 쓴다.
+pub const CONTEXT_MIN: usize = 4096;
 
 #[derive(Debug)]
-pub(crate) struct Settings {
-    pub(crate) model: Option<String>,
-    pub(crate) context_tokens: Option<usize>,
-    pub(crate) max_steps: Option<usize>,
+pub struct Settings {
+    pub model: Option<String>,
+    pub context_tokens: Option<usize>,
+    pub max_steps: Option<usize>,
     /// 파일 변경을 묻지 않는다.
-    pub(crate) auto_edit: bool,
-    pub(crate) mcp: McpConfig,
-    pub(crate) mcp_allow: BTreeMap<String, McpGrant>,
-    pub(crate) subagents: Vec<Subagent>,
-    pub(crate) tools: ToolSwitches,
-    pub(crate) rsi: Rsi,
+    pub auto_edit: bool,
+    pub mcp: McpConfig,
+    pub mcp_allow: BTreeMap<String, McpGrant>,
+    pub subagents: Vec<Subagent>,
+    pub tools: ToolSwitches,
+    pub rsi: Rsi,
     /// 설정 파일에서 읽었다 — 아니면 모두 기본값이고, 꺼져 있는 것도 사용자가 끈 것이 아니다.
-    pub(crate) told: bool,
+    pub told: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ToolSwitches {
-    pub(crate) skill: Option<bool>,
-    pub(crate) todo: Option<bool>,
-    pub(crate) server: Option<bool>,
+pub struct ToolSwitches {
+    pub skill: Option<bool>,
+    pub todo: Option<bool>,
+    pub server: Option<bool>,
 }
 
 /// 자기개선(RSI)에 참여하는 정도 — 저마다 따로 켜고, 기본은 모두 꺼짐이다.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Rsi {
+pub struct Rsi {
     /// 실행 결과의 신호를 이 PC 에 쌓는다(`evidence`).
-    pub(crate) record: bool,
+    pub record: bool,
     /// 쌓은 신호를 서버에 올린다.
-    pub(crate) upload: bool,
+    pub upload: bool,
     /// 서버가 승격한 지침을 받아 시스템 프롬프트에 넣는다.
-    pub(crate) inject: bool,
+    pub inject: bool,
 }
 
 impl Default for Settings {
@@ -73,15 +74,15 @@ impl Default for Settings {
 }
 
 /// 객체 하나 — 꺼낸 키는 지운다. 남는 것이 모르는 키다.
-pub(crate) struct Fields {
-    pub(crate) at: String,
-    pub(crate) left: Map<String, Value>,
+pub struct Fields {
+    pub at: String,
+    pub left: Map<String, Value>,
     /// 꺼내 본 키 — 쓸 수 있는 것이다.
     known: Vec<String>,
 }
 
 impl Fields {
-    pub(crate) fn new(at: &str, v: Value) -> Result<Fields, String> {
+    pub fn new(at: &str, v: Value) -> Result<Fields, String> {
         match v {
             Value::Object(left) => Ok(Fields {
                 at: at.to_owned(),
@@ -92,18 +93,18 @@ impl Fields {
         }
     }
 
-    pub(crate) fn take(&mut self, k: &str) -> Option<Value> {
+    pub fn take(&mut self, k: &str) -> Option<Value> {
         self.known.push(k.to_owned());
         self.left.remove(k)
     }
 
     /// 안의 객체 — 없으면 빈 것.
-    pub(crate) fn inner(&mut self, k: &str) -> Result<Fields, String> {
+    pub fn inner(&mut self, k: &str) -> Result<Fields, String> {
         let v = self.take(k).unwrap_or_else(|| json!({}));
         Fields::new(&self.name(k), v)
     }
 
-    pub(crate) fn name(&self, k: &str) -> String {
+    pub fn name(&self, k: &str) -> String {
         if self.at == SHOWN {
             k.to_owned()
         } else {
@@ -111,7 +112,7 @@ impl Fields {
         }
     }
 
-    pub(crate) fn text(&mut self, k: &str) -> Result<Option<String>, String> {
+    pub fn text(&mut self, k: &str) -> Result<Option<String>, String> {
         match self.take(k) {
             None => Ok(None),
             Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s)),
@@ -119,7 +120,7 @@ impl Fields {
         }
     }
 
-    pub(crate) fn number(&mut self, k: &str, min: usize) -> Result<Option<usize>, String> {
+    pub fn number(&mut self, k: &str, min: usize) -> Result<Option<usize>, String> {
         let Some(v) = self.take(k) else {
             return Ok(None);
         };
@@ -132,12 +133,12 @@ impl Fields {
     }
 
     /// 켜고 끄는 값 — 없으면 꺼짐.
-    pub(crate) fn switch(&mut self, k: &str) -> Result<bool, String> {
+    pub fn switch(&mut self, k: &str) -> Result<bool, String> {
         Ok(self.maybe_switch(k)?.unwrap_or(false))
     }
 
     /// 적지 않았으면 `None`.
-    pub(crate) fn maybe_switch(&mut self, k: &str) -> Result<Option<bool>, String> {
+    pub fn maybe_switch(&mut self, k: &str) -> Result<Option<bool>, String> {
         match self.take(k) {
             None => Ok(None),
             Some(Value::Bool(b)) => Ok(Some(b)),
@@ -180,7 +181,7 @@ impl Fields {
         }
     }
 
-    pub(crate) fn done(self) -> Result<(), String> {
+    pub fn done(self) -> Result<(), String> {
         match self.left.keys().next() {
             None => Ok(()),
             Some(k) => Err(format!(
@@ -239,7 +240,7 @@ fn grants(f: Fields, mcp: &McpConfig) -> Result<BTreeMap<String, McpGrant>, Stri
     Ok(out)
 }
 
-pub(crate) fn valid_agent_name(n: &str) -> bool {
+pub fn valid_agent_name(n: &str) -> bool {
     let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_';
     !n.is_empty() && n.len() <= AGENT_NAME_MAX && n.bytes().all(ok)
 }
@@ -345,7 +346,7 @@ fn parse(text: &str) -> Result<Settings, String> {
 
 /// `~/.openmake` 가 작업 폴더 안에 있는가 — 홈이나 그 위를 작업 폴더로 열었을 때다.
 /// 둘 다 같은 꼴로 푼 뒤 견준다 — Windows 의 `\\?\` 접두가 한쪽에만 있으면 안의 것도 밖으로 보인다.
-pub(crate) fn inside(base: &Path, folder: &str) -> bool {
+pub fn inside(base: &Path, folder: &str) -> bool {
     let Ok(base) = realpath::native(base) else {
         return false;
     };
@@ -354,7 +355,7 @@ pub(crate) fn inside(base: &Path, folder: &str) -> bool {
 }
 
 /// 설정과 알릴 것. 파일이 없으면 기본값, 있는데 쓸 수 없으면 오류다 — 설정이 빠진 채 도는 것을 모르지 않게.
-pub(crate) fn load(base: &Path, folder: &str) -> Result<(Settings, Option<String>), String> {
+pub fn load(base: &Path, folder: &str) -> Result<(Settings, Option<String>), String> {
     if inside(base, folder) {
         let there = base.join(FILE).symlink_metadata().is_ok();
         let notice = there.then(|| {
@@ -371,7 +372,7 @@ pub(crate) fn load(base: &Path, folder: &str) -> Result<(Settings, Option<String
 }
 
 /// 사용자의 `~/.openmake/AGENTS.md`. 작업 폴더 안이면 보지 않는다(`.openmake` 는 읽지 않는 자리다).
-pub(crate) fn user_guide(base: &Path, folder: &str) -> Result<Option<Guide>, String> {
+pub fn user_guide(base: &Path, folder: &str) -> Result<Option<Guide>, String> {
     if inside(base, folder) {
         return Ok(None);
     }

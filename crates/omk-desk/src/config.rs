@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::api;
 use crate::private_file::write_new;
 
-pub(crate) const DIR_NAME: &str = ".openmake";
+pub const DIR_NAME: &str = ".openmake";
 const CONFIG_FILE: &str = "config.json";
 const HOST_ID_FILE: &str = "device-id";
 /// 빈 id 파일 재읽기 — 옛 CLI 가 비운 뒤 쓰는 중일 수 있다. 횟수 × 간격 ≈ 기다리는 상한.
@@ -23,17 +23,17 @@ const EMPTY_ID_RETRIES: u32 = 5;
 const EMPTY_ID_RETRY_MS: u64 = 100;
 
 /// 키를 담으므로 Debug 를 두지 않는다.
-pub(crate) struct Config {
-    pub(crate) server_url: String,
-    pub(crate) api_key: String,
+pub struct Config {
+    pub server_url: String,
+    pub api_key: String,
 }
 
 impl Config {
-    pub(crate) fn client(&self) -> Result<ApiClient, String> {
+    pub fn client(&self) -> Result<ApiClient, String> {
         self.client_with(api::limits())
     }
 
-    pub(crate) fn client_with(&self, limits: RequestLimits) -> Result<ApiClient, String> {
+    pub fn client_with(&self, limits: RequestLimits) -> Result<ApiClient, String> {
         ApiKey::new(self.api_key.as_str())
             .and_then(|k| ApiClient::new(&self.server_url, k, limits))
             .map_err(|e| api::reason(&e))
@@ -41,18 +41,18 @@ impl Config {
 
     /// 어느 서버의 어느 키인가 — 이 PC 의 파일이 다른 계정의 것과 섞이지 않게 하는 이름표다. 키 자체는 알아낼 수 없지만(키가 긴 난수다) 어느 PC
     /// 에서나 같으므로, 파일에는 이 PC 의 난수로 한 번 더 해시해 적는다.
-    pub(crate) fn account(&self) -> String {
+    pub fn account(&self) -> String {
         keyed_hash(&self.api_key, &format!("account\0{}", self.server_url))
     }
 }
 
 /// `replace(/\/+$/, '')`.
-pub(crate) fn trim_slashes(url: &str) -> &str {
+pub fn trim_slashes(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 
 /// 없거나 읽지 못하거나 모양이 다르면 `None`(로그인 전으로 본다).
-pub(crate) fn load(dir: &Path) -> Option<Config> {
+pub fn load(dir: &Path) -> Option<Config> {
     let bytes = fs::read(dir.join(CONFIG_FILE)).ok()?;
     let raw: Value = serde_json::from_slice(&bytes).ok()?;
     Some(Config {
@@ -62,7 +62,7 @@ pub(crate) fn load(dir: &Path) -> Option<Config> {
 }
 
 /// Node `JSON.stringify({ serverUrl, apiKey }, null, 2)` 와 같은 글자로 쓴다.
-pub(crate) fn save(dir: &Path, cfg: &Config) -> Result<(), String> {
+pub fn save(dir: &Path, cfg: &Config) -> Result<(), String> {
     let path = dir.join(CONFIG_FILE);
     let shown = path.to_string_lossy();
     fs::create_dir_all(dir)
@@ -132,13 +132,13 @@ fn create_id(
 
 /// `dir/device-id` 의 PC id — 없으면 한 번만 만들고, 자기가 만든 값이 아니라 **파일에 남은 값**을 돌려준다. 만들지도 읽지도 못하면
 /// 오류다 — 저장되지 않은 임시 id 로 연결하지 않는다. `before_link` 는 시험 주입용.
-pub(crate) fn ensure_host_id(dir: &Path, before_link: impl FnOnce()) -> Result<String, String> {
+pub fn ensure_host_id(dir: &Path, before_link: impl FnOnce()) -> Result<String, String> {
     ensure_id(dir, HOST_ID_FILE, "기기 id", false, before_link)
 }
 
 /// `dir/name` 에 한 번만 만들어 두는 난수(UUID v4). `what` 은 오류에 적을 이름, `private` 은 나만 읽는
 /// 파일(0600)인가다.
-pub(crate) fn ensure_id(
+pub fn ensure_id(
     dir: &Path,
     name: &str,
     what: &str,

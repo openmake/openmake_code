@@ -1,7 +1,7 @@
 //! `~/.openmake` 아래의 내 파일 — 심볼릭 링크와 남의 것은 읽지도 쓰지도 않는다. Windows 에서는 소유자와 권한을 보지 않는다(사용자 폴더의
 //! ACL 을 물려받는다).
 
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -280,13 +280,39 @@ pub fn read_text(dir: &Path, name: &str, max: u64, secret: bool) -> Result<Optio
     Ok(Some(text))
 }
 
+/// 쥔 잠금. 놓을 때 분명히 푼다 — 닫기만 하면, 명령을 띄우는 사이(fork 와 exec 사이)에 파일을 물려받은 자식이 있는 동안 풀리지 않는다.
+pub struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// 잠근다 — 남이 쥐고 있으면 `None`. 기다리지 않는다.
+pub fn lock(p: &Path) -> Result<Option<Lock>, String> {
+    look(p)?;
+    let mut o = OpenOptions::new();
+    // Windows 는 덧붙이기로만 연 파일을 잠그지 못한다.
+    o.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let broken = |e| failed("잠그지 못했습니다", p, &e);
+    let f = o.open(p).map_err(broken)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(Lock(f))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(broken(e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use std::fs;
     use std::time::SystemTime;
 
-    use super::{TMP_KEEP, replace};
+    use super::{TMP_KEEP, lock, replace};
 
     /// 여러 창이 잠금 없이 함께 바꿔도 하나의 온전한 글이 남는다. 쓰다 끝난 실행의 임시 파일은 치우고, 지금 쓰는 것은 두며, 이름이 다른 것은 보지
     /// 않는다.
@@ -322,6 +348,21 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["a.json", "a.json.2-0.tmp", "b.json.1-0.tmp"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 명령을 띄우는 사이 자식이 잠금 파일을 물려받아도, 놓은 잠금은 남지 않는다.
+    #[test]
+    fn a_released_lock_does_not_stay_with_a_child() {
+        let dir = std::env::temp_dir().join(format!("omk-desk-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.lock");
+        let held = lock(&p).unwrap().unwrap();
+        let child = held.0.try_clone().unwrap();
+        assert!(lock(&p).unwrap().is_none());
+        drop(held);
+        assert!(lock(&p).unwrap().is_some());
+        drop(child);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
