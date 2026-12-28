@@ -26,5 +26,6 @@ pub mod shown;
 pub mod text;
 pub mod trust;
 pub mod unconfined;
+pub mod undo;
 pub mod undo_store;
 pub mod window;

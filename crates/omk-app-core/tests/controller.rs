@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{self, FindKey, Talk};
+use omk_app_core::chat::changes::Changes;
 use omk_app_core::chat::model::Block;
 use omk_app_core::connect::{Done, Job, Key, KeyState, Models, SaveForm, View};
 use omk_app_core::controller::{
@@ -187,6 +188,16 @@ impl Talk for FakeTalk {
     }
     fn answer(&self, id: u64, answer: Answer) {
         self.0.log(format!("talk answer {id} {answer:?}"));
+    }
+    fn changes(&self, all: bool, to: tokio::sync::oneshot::Sender<Changes>) {
+        self.0.log(format!("talk changes {all}"));
+        let _ = to.send(Changes {
+            accepted: true,
+            ..Changes::default()
+        });
+    }
+    fn undo(&self, redo: bool) {
+        self.0.log(format!("talk undo {redo}"));
     }
 }
 

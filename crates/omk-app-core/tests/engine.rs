@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
+use omk_app_core::chat::changes::{FileState, UndoneState};
 use omk_app_core::chat::model::{Action, ChangeKind, Todo, TodoState, Update};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::keys::Secret;
@@ -408,6 +409,139 @@ fn moving_a_conversation_asks_first() {
     engine.answer(id, Answer::No);
     assert!(matches!(next(&rx), Msg::Failed(why) if !why.is_empty()));
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// 되돌리기는 묻고, 물은 것만 하고, 다음 질문에 그 사실이 실린다.
+#[test]
+fn undoing_asks_first_and_does_what_was_asked() {
+    let bed = Bed::new("undo");
+    std::fs::write(bed.work("a.txt"), "하나\n").unwrap();
+    let write = |path: &str, text: &str| use_tool("write", json!({"path": path, "content": text}));
+    let (url, seen) = bed.model(vec![
+        use_tool("read", json!({"path": "a.txt"})),
+        write("a.txt", "둘\n"),
+        write("new.txt", "새\n"),
+        says("끝"),
+        says("알겠습니다"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    let read = |name: &str| std::fs::read_to_string(bed.work(name)).ok();
+    let undone = |all: &[Msg]| -> Vec<(String, UndoneState)> {
+        let of = |m: &Msg| match m {
+            Msg::Update(Update::Undone { files, .. }) => Some(files.clone()),
+            _ => None,
+        };
+        let files = all.iter().filter_map(of).flatten();
+        files.map(|f| (f.path, f.state)).collect()
+    };
+    let quiet = |m: &Msg| {
+        matches!(
+            m,
+            Msg::Done {
+                end: End::Undone,
+                ..
+            }
+        )
+    };
+
+    engine.undo(false);
+    let none = until_msg(&rx, quiet);
+    assert!(matches!(none[0], Msg::Update(Update::Note(_))), "{none:?}");
+
+    engine.send("고쳐 줘".into());
+    for _ in 0..2 {
+        let (id, _) = asked(&rx);
+        engine.answer(id, Answer::Yes);
+    }
+    done(&rx);
+    let look = |all| {
+        let (tx, to) = tokio::sync::oneshot::channel();
+        engine.changes(all, tx);
+        to.blocking_recv().unwrap()
+    };
+    let seen_now = look(false);
+    let states: Vec<_> = seen_now
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.state))
+        .collect();
+    assert_eq!(
+        states,
+        [("a.txt", FileState::Edited), ("new.txt", FileState::New)]
+    );
+    assert!(seen_now.accepted && seen_now.undo && !seen_now.redo);
+
+    // 거부하면, 답하지 않고 멈추면 그대로다.
+    engine.undo(false);
+    let (id, ask) = asked(&rx);
+    assert!(
+        matches!(&ask, Ask::Undo { redo: false, steps } if steps.len() == 2),
+        "{ask:?}"
+    );
+    engine.answer(id, Answer::No);
+    assert_eq!(undone(&until_msg(&rx, quiet)), []);
+    engine.undo(false);
+    asked(&rx);
+    engine.stop();
+    let all = until_msg(&rx, |m| {
+        matches!(
+            m,
+            Msg::Done {
+                end: End::Stopped,
+                ..
+            }
+        )
+    });
+    assert!(
+        all.iter().any(|m| matches!(m, Msg::Withdrawn(_))),
+        "{all:?}"
+    );
+    assert_eq!(read("a.txt").as_deref(), Some("둘\n"));
+    assert!(read("new.txt").is_some());
+
+    // 묻는 동안 사람이 고친 파일은 건드리지 않는다.
+    engine.undo(false);
+    let (id, _) = asked(&rx);
+    std::fs::write(bed.work("a.txt"), "사람\n").unwrap();
+    engine.answer(id, Answer::Yes);
+    let told = undone(&until_msg(&rx, quiet));
+    let of = |path: &str, state| (path.to_owned(), state);
+    assert_eq!(
+        told,
+        [
+            of("a.txt", UndoneState::Skipped),
+            of("new.txt", UndoneState::Removed)
+        ]
+    );
+    assert_eq!(read("a.txt").as_deref(), Some("사람\n"));
+    assert_eq!(read("new.txt"), None);
+
+    // 할 수 있는 것이 없으면 묻지 않고 까닭만 말한다.
+    engine.undo(false);
+    let told = until_msg(&rx, quiet);
+    assert!(
+        !told.iter().any(|m| matches!(m, Msg::Ask { .. })),
+        "{told:?}"
+    );
+    assert_eq!(undone(&told), [of("a.txt", UndoneState::Skipped)]);
+
+    engine.undo(true);
+    let (id, ask) = asked(&rx);
+    assert!(matches!(ask, Ask::Undo { redo: true, .. }), "{ask:?}");
+    engine.answer(id, Answer::Yes);
+    assert_eq!(
+        undone(&until_msg(&rx, quiet)),
+        [of("new.txt", UndoneState::Done)]
+    );
+    assert_eq!(read("new.txt").as_deref(), Some("새\n"));
+
+    engine.send("그다음".into());
+    done(&rx);
+    let last = seen.lock().unwrap().last().unwrap().1.to_string();
+    assert!(
+        last.contains("[The user undid the file changes") && last.contains("[The user redid"),
+        "{last}"
+    );
 }
 
 /// 할 일 목록은 부를 때마다 통째로 오고, 이어 연 대화에는 마지막 것이 온다.

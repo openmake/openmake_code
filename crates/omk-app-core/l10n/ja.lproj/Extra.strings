@@ -219,3 +219,28 @@
 "confirm.endMissing" = "ファイルの末尾に改行がありません";
 "confirm.endGone" = "ファイルの末尾の改行がなくなります";
 "confirm.endAdded" = "ファイルの末尾に改行が追加されます";
+
+/* 되돌리기 */
+"undo.ask.title" = "ファイルを元に戻しますか？";
+"undo.ask.titleRedo" = "ファイルの変更をやり直しますか？";
+"undo.ask.yes" = "元に戻す";
+"undo.ask.yesRedo" = "やり直す";
+"undo.ask.commands" = "コマンドが変更したものは含まれません。";
+"undo.ask.undo" = "元に戻します: %@";
+"undo.ask.redo" = "やり直します: %@";
+"undo.ask.remove" = "削除します: %@";
+"undo.ask.skip" = "変更しません: %@ — %@";
+"undo.why.since" = "その後に変更されています";
+"undo.why.between" = "途中で別の変更がありました";
+"undo.why.unreadable" = "読み取れませんでした";
+"undo.why.notKept" = "変更前の内容が残っていません";
+"undo.kept.before" = "質問前の内容: %@";
+"undo.kept.between" = "途中で変更された内容: %@";
+"undo.none" = "元に戻すものがありません。";
+"undo.none.redo" = "やり直すものがありません。";
+"undo.end.same" = "すでにその内容なので、何も変更していません。";
+"undo.end.part" = "残ったファイルは、もう一度押すと再試行します。";
+"undo.end.earlier" = "もう一度押すと、さらに前の質問を元に戻します。";
+"undo.end.later" = "もう一度押すと、次の質問をやり直します。";
+"undo.end.notRecorded" = "ファイルは変更しましたが、記録できませんでした: %@";
+"chat.notNow" = "回答が終わってから実行できます。";

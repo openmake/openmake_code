@@ -23,13 +23,14 @@ use omk_desk::desk::{Desk, Session, Start, Wants, known_secrets};
 use omk_desk::front::{Asked, Early, ExecMore, Front, Given, Level, Note, Notes, Progress};
 use omk_desk::link::Link;
 use omk_desk::providers::{self, Provider};
-use omk_desk::{config, shown};
+use omk_desk::{changes, config, shown, undo};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::changed;
+use crate::chat::changes::{self as seen, Changes};
 use crate::chat::model::{Action, ChangeKind, Head, Todo, TodoState, Update};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
@@ -71,6 +72,8 @@ pub enum Msg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     Finished,
+    /// 질문이 아니라 되돌리기가 끝났다 — 했든 하지 않았든.
+    Undone,
     /// 까닭은 앞서 [`Update::Error`] 로 갔다.
     Failed,
     /// 사용자가 멈췄다.
@@ -104,6 +107,8 @@ pub trait Talk: Send {
     fn send(&self, text: String);
     fn stop(&self);
     fn answer(&self, id: u64, answer: Answer);
+    fn changes(&self, all: bool, to: oneshot::Sender<Changes>);
+    fn undo(&self, redo: bool);
 }
 
 impl Talk for Engine {
@@ -119,12 +124,20 @@ impl Talk for Engine {
     fn answer(&self, id: u64, answer: Answer) {
         Engine::answer(self, id, answer);
     }
+    fn changes(&self, all: bool, to: oneshot::Sender<Changes>) {
+        Engine::changes(self, all, to);
+    }
+    fn undo(&self, redo: bool) {
+        Engine::undo(self, redo);
+    }
 }
 
 enum Cmd {
     Open(Box<Open>),
     Send(String),
     Stop,
+    Changes(bool, oneshot::Sender<Changes>),
+    Undo(bool),
 }
 
 /// 엔진에 할 일을 보내는 끈. 놓으면 도는 질문을 멈추고 정리한 뒤 끝난다.
@@ -178,6 +191,16 @@ impl Engine {
     pub fn stop(&self) {
         self.asks.cut();
         self.send_cmd(Cmd::Stop);
+    }
+
+    /// 바뀐 파일의 비교(`all` 이면 대화 전체, 아니면 마지막으로 변경이 있던 질문). 질문이 도는 동안에는 답하지 않고 `to` 를 버린다.
+    pub fn changes(&self, all: bool, to: oneshot::Sender<Changes>) {
+        self.send_cmd(Cmd::Changes(all, to));
+    }
+
+    /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 바꿀 파일이 있으면 먼저 묻는다. 끝나면 [`End::Undone`].
+    pub fn undo(&self, redo: bool) {
+        self.send_cmd(Cmd::Undo(redo));
     }
 
     /// 물음에 답한다. 거둔 물음이면 버린다.
@@ -645,7 +668,7 @@ async fn first<T>(
                 None => return Err(Cut::End),
                 Some(Cmd::Stop) => return Err(Cut::Stop),
                 Some(Cmd::Open(o)) => return Err(Cut::Open(o)),
-                Some(Cmd::Send(_)) => {}
+                Some(Cmd::Send(_) | Cmd::Changes(..) | Cmd::Undo(_)) => {}
             },
             r = &mut work => return Ok(r),
             _ = tick.tick() => out.gate().flush(),
@@ -681,7 +704,7 @@ async fn serve(args: &Args, rx: &mut UnboundedReceiver<Cmd>, out: &Arc<Out>, ask
                     asks.heard();
                     continue;
                 }
-                Some(Cmd::Send(_)) => continue,
+                Some(Cmd::Send(_) | Cmd::Changes(..) | Cmd::Undo(_)) => continue,
             },
         };
         match talk(args, *open, rx, out, asks).await {
@@ -805,7 +828,7 @@ async fn questions(
     desk: &Desk<'_>,
     session: &mut Session,
     notes: &Told,
-    asks: &Asks,
+    asks: &Arc<Asks>,
     rx: &mut UnboundedReceiver<Cmd>,
 ) -> Cut {
     let out = &*notes.out;
@@ -829,6 +852,33 @@ async fn questions(
                 continue;
             }
             Some(Cmd::Send(text)) => text,
+            Some(Cmd::Changes(all, to)) => {
+                let Some(files) = guarded(changes::of(session, all)).await else {
+                    return Cut::End;
+                };
+                let store = session.store();
+                let _ = to.send(Changes {
+                    accepted: true,
+                    text: None,
+                    undo: store.next_undo().is_some(),
+                    redo: store.next_redo().is_some(),
+                    files: seen::shown(files, &notes.strings),
+                });
+                continue;
+            }
+            Some(Cmd::Undo(redo)) => {
+                let Some((end, cut)) = undo_files(session, notes, asks, redo, rx).await else {
+                    return Cut::End;
+                };
+                out.send(Msg::Done {
+                    end,
+                    ran_command: false,
+                });
+                match cut {
+                    Some(cut) => return cut,
+                    None => continue,
+                }
+            }
         };
         screen.running.clear();
         screen.ran_command = false;
@@ -860,6 +910,40 @@ async fn questions(
             return cut;
         }
     }
+}
+
+/// 바꿀 파일이 있으면 물은 뒤 그 계획대로 한다. 허락한 뒤에는 멈추지 않는다 — 도중에 버리면 바꾼 파일이 기록되지 않는다. 패닉하면 `None`.
+async fn undo_files(
+    session: &mut Session,
+    notes: &Told,
+    asks: &Arc<Asks>,
+    redo: bool,
+    rx: &mut UnboundedReceiver<Cmd>,
+) -> Option<(End, Option<Cut>)> {
+    let out = &*notes.out;
+    let s = &notes.strings;
+    let Some(plan) = guarded(undo::plan(session, redo)).await? else {
+        let none = match redo {
+            true => key!("undo.none.redo"),
+            false => key!("undo.none"),
+        };
+        out.update(Update::Note(s.get(none).to_owned()));
+        return Some((End::Undone, None));
+    };
+    if plan.writes() {
+        let steps = plan.steps().to_vec();
+        let mut waiting = asks.ask(None, Ask::Undo { redo, steps });
+        match until(rx, asks, waiting.answer()).await {
+            Ok(Answer::Yes) => {}
+            Ok(_) => return Some((End::Undone, None)),
+            Err(Cut::Stop) => return Some((End::Stopped, None)),
+            Err(cut) => return Some((End::Stopped, Some(cut))),
+        }
+    }
+    let done = guarded(undo::run(session, plan)).await?;
+    let (files, text) = seen::undone(done, redo, s);
+    out.update(Update::Undone { redo, files, text });
+    Some((End::Undone, None))
 }
 
 fn unix_now() -> i64 {

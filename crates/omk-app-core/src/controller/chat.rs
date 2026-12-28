@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 
 use super::{Controller, Handle, Msg, Shell};
 use crate::agent::{self, End, FindKey, Open, Talk};
+use crate::chat::changes::Changes;
 use crate::chat::model::{Block, In, Model, Out, SEND_MAX, State, View};
 use crate::connect::{Key, KeyState};
 use crate::dialog::{Answer, Message};
@@ -27,6 +28,8 @@ pub(super) enum Say {
     View(u64, oneshot::Sender<View>),
     More(u64, oneshot::Sender<Vec<Block>>),
     Send(String, oneshot::Sender<Sent>),
+    Changes(bool, oneshot::Sender<Changes>),
+    Undo(bool, oneshot::Sender<Sent>),
     Stop,
     New,
     PickFolder,
@@ -136,6 +139,16 @@ impl Handle {
         self.ask(|tx| Msg::Chat(Say::Send(text, tx))).await
     }
 
+    /// 바뀐 파일의 비교. `all` 이면 이 대화, 아니면 마지막으로 변경이 있던 질문.
+    pub async fn chat_changes(&self, all: bool) -> Option<Changes> {
+        self.ask(|tx| Msg::Chat(Say::Changes(all, tx))).await
+    }
+
+    /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 확인 창을 거치고, 결과는 대화의 조각으로 온다.
+    pub async fn chat_undo(&self, redo: bool) -> Option<Sent> {
+        self.ask(|tx| Msg::Chat(Say::Undo(redo, tx))).await
+    }
+
     pub fn chat_stop(&self) {
         self.send(Msg::Chat(Say::Stop));
     }
@@ -205,6 +218,25 @@ impl<S: Shell> Controller<S> {
                     accepted: why.is_none(),
                     text: why.map(|k| self.strings.get(k).to_owned()),
                 });
+            }
+            Say::Changes(all, tx) => {
+                if self.chat.model.state() == State::Idle {
+                    self.engine(|e| e.changes(all, tx));
+                } else {
+                    let _ = tx.send(Changes {
+                        text: Some(self.strings.get(key!("chat.notNow")).to_owned()),
+                        ..Changes::default()
+                    });
+                }
+            }
+            Say::Undo(redo, tx) => {
+                let accepted = self.chat.model.state() == State::Idle;
+                let why = (!accepted).then(|| self.strings.get(key!("chat.notNow")).to_owned());
+                let _ = tx.send(Sent {
+                    accepted,
+                    text: why,
+                });
+                self.chat_step(In::Undo(redo));
             }
             Say::Stop => self.chat_step(In::Stop),
             Say::New => self.chat_look(self.chat.folder.clone()),
@@ -395,6 +427,7 @@ impl<S: Shell> Controller<S> {
             match o {
                 Out::EngineOpen => self.engine_open(),
                 Out::EngineSend(text) => self.engine(|e| e.send(text)),
+                Out::EngineUndo(redo) => self.engine(|e| e.undo(redo)),
                 Out::EngineStop => self.engine(|e| e.stop()),
                 Out::Refuse(id) => self.engine(|e| e.answer(id, Answer::No)),
                 Out::WithdrawAll => {
@@ -488,7 +521,8 @@ impl<S: Shell> Controller<S> {
                     ok: end != End::Failed,
                     ran_command,
                 });
-                if end != End::Stopped {
+                // 되돌리기는 사용자가 보고 답한 것이라 끝을 알리지 않는다.
+                if !matches!(end, End::Stopped | End::Undone) {
                     self.chat_over(end == End::Finished);
                 }
             }

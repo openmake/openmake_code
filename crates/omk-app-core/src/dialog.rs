@@ -13,9 +13,11 @@ use omk_bridge_core::exec::{ConfirmAnswer, ConfirmKind};
 use omk_bridge_host::visible;
 use omk_desk::ask::{self, Mark};
 use omk_desk::front::Early;
+use omk_desk::undo::Step;
 use serde::Serialize;
 
 use crate::changed::{self, End};
+use crate::chat::changes;
 use crate::identity::APP_NAME;
 use crate::key;
 use crate::l10n::{Strings, Text};
@@ -56,6 +58,11 @@ pub enum Ask {
     Mcp(McpCall),
     /// 대화를 준비하는 동안의 예/아니오.
     Early(Early),
+    /// 사용자가 시킨 되돌리기(`redo` 면 다시 하기). 파일마다 할 일이다.
+    Undo {
+        redo: bool,
+        steps: Vec<Step>,
+    },
 }
 
 /// 명령 실행.
@@ -79,7 +86,7 @@ impl Ask {
         match self {
             Ask::Exec(e) => ask::offers_all(e.task_id.as_deref(), e.long, e.sandbox),
             Ask::Change(_) | Ask::Mcp(_) => true,
-            Ask::Early(_) => false,
+            Ask::Early(_) | Ask::Undo { .. } => false,
         }
     }
 }
@@ -345,6 +352,8 @@ impl Dialogs {
                     body: match &c.ask {
                         // 보이는 꼴을 이미 지난 글이다.
                         Ask::Early(Early::Move(t) | Early::Project(t) | Early::Mcp(t)) => t.clone(),
+                        // 대화가 아니라 사용자가 시킨 것이다.
+                        Ask::Undo { .. } => String::new(),
                         _ if matches!(c.asker, Asker::Chat(_)) => label(key!("confirm.fromChat")),
                         _ => String::new(),
                     },
@@ -355,6 +364,11 @@ impl Dialogs {
                     detail: match &c.ask {
                         Ask::Change(change) => Some(change_view(c, change, s)),
                         Ask::Mcp(call) => Some(call_view(c, call, s)),
+                        Ask::Undo { redo, steps } => Some(DetailView {
+                            notes: vec![label(key!("undo.ask.commands"))],
+                            lines: changes::asked(steps, *redo, s),
+                            ..DetailView::default()
+                        }),
                         _ => None,
                     },
                     buttons,
@@ -475,6 +489,8 @@ fn words(c: &Confirm) -> Words {
             key!("confirm.allow"),
         ),
         Ask::Mcp(_) => (key!("confirm.titleMcp"), key!("confirm.allow")),
+        Ask::Undo { redo: false, .. } => (key!("undo.ask.title"), key!("undo.ask.yes")),
+        Ask::Undo { redo: true, .. } => (key!("undo.ask.titleRedo"), key!("undo.ask.yesRedo")),
         Ask::Early(Early::Move(_)) => (key!("confirm.titleMove"), key!("confirm.go")),
         Ask::Early(Early::Project(_) | Early::Mcp(_)) => {
             (key!("confirm.titleReceived"), key!("confirm.allow"))
@@ -543,31 +559,18 @@ fn command_view(c: &Confirm, e: &Exec, s: &Strings) -> CommandView {
     }
 }
 
-fn change_view(c: &Confirm, change: &Change, s: &Strings) -> DetailView {
-    let of = |key, arg: String| s.text(&Text::with(key, arg));
-    let mut lines = vec![of(key!("confirm.file"), visible::name_plain(&change.path))];
-    if let Some(real) = &change.real {
-        let key = match change.what {
-            ChangeKind::Unlink => key!("confirm.keptFile"),
-            _ => key!("confirm.realFile"),
-        };
-        lines.push(of(key, visible::name_plain(real)));
-    }
-    if let ChangeKind::Delete(bytes) = change.what {
-        lines.push(of(key!("confirm.bytes"), bytes.to_string()));
-    }
-    let (rows, end) = changed::lines(&change.what);
-    let mut notes = asked_by(c, s);
-    if ask::preview(&rows, ask::CHANGE).1 {
-        notes.push(of(key!("confirm.longChange"), rows.len().to_string()));
-    }
+/// 바뀐 줄들을 같은 꼴끼리 묶고, 파일 끝의 줄바꿈에 대해 알릴 것이 있으면 한 줄 붙인다.
+pub(crate) fn blocks(rows: &[ask::Row<'_>], end: Option<End>, s: &Strings) -> Vec<BlockView> {
     let mut blocks: Vec<BlockView> = Vec::new();
-    for r in &rows {
+    for r in rows {
         let (mark, text) = match r.mark {
             Mark::Added => ("add", format!("+ {}", visible::command_plain(&r.text))),
             Mark::Removed => ("remove", format!("- {}", visible::command_plain(&r.text))),
             Mark::Same => ("same", format!("· {}", visible::command_plain(&r.text))),
-            Mark::Skipped(n) => ("skip", of(key!("confirm.sameLines"), n.to_string())),
+            Mark::Skipped(n) => (
+                "skip",
+                s.text(&Text::with(key!("confirm.sameLines"), n.to_string())),
+            ),
         };
         match blocks.last_mut() {
             Some(b) if b.mark == mark => {
@@ -588,6 +591,28 @@ fn change_view(c: &Confirm, change: &Change, s: &Strings) -> DetailView {
             text: s.get(key).to_owned(),
         });
     }
+    blocks
+}
+
+fn change_view(c: &Confirm, change: &Change, s: &Strings) -> DetailView {
+    let of = |key, arg: String| s.text(&Text::with(key, arg));
+    let mut lines = vec![of(key!("confirm.file"), visible::name_plain(&change.path))];
+    if let Some(real) = &change.real {
+        let key = match change.what {
+            ChangeKind::Unlink => key!("confirm.keptFile"),
+            _ => key!("confirm.realFile"),
+        };
+        lines.push(of(key, visible::name_plain(real)));
+    }
+    if let ChangeKind::Delete(bytes) = change.what {
+        lines.push(of(key!("confirm.bytes"), bytes.to_string()));
+    }
+    let (rows, end) = changed::lines(&change.what);
+    let mut notes = asked_by(c, s);
+    if ask::preview(&rows, ask::CHANGE).1 {
+        notes.push(of(key!("confirm.longChange"), rows.len().to_string()));
+    }
+    let blocks = blocks(&rows, end, s);
     DetailView {
         notes,
         lines,
@@ -1162,5 +1187,43 @@ mod tests {
         assert_eq!(body, "이 PC의 대화에서 묻습니다.");
         assert!(label.contains("이 대화") && c.all_hint.unwrap().contains("이 대화"));
         assert_eq!(c.notes, ["하위 에이전트의 요청: general", "스킬"]);
+    }
+
+    /// 사용자가 시킨 되돌리기 — 파일마다 할 일을 보이고, "모두"는 없다.
+    #[test]
+    fn an_undo_lists_every_file() {
+        let s = Strings::new(Lang::En);
+        let put = |path: &str, sha: Option<&str>| Step::Put {
+            path: path.into(),
+            sha: sha.map(str::to_owned),
+            from: None,
+        };
+        let steps = vec![
+            put("a\u{202e}", Some("1")),
+            put("new", None),
+            Step::Same {
+                path: "same".into(),
+            },
+            Step::Skip {
+                path: "b".into(),
+                why: omk_desk::undo::Why::ChangedSince,
+                kept: vec![],
+            },
+        ];
+        let mut d = Dialogs::default();
+        d.push(Kind::Confirm(Confirm {
+            asker: Asker::Chat(1),
+            subagent: None,
+            ask: Ask::Undo { redo: false, steps },
+        }));
+        let v = d.view(&s, Instant::now()).unwrap();
+        let lines = v.detail.unwrap().lines;
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(!lines[0].contains('\u{202e}'));
+        assert!(lines[1].starts_with("Delete"));
+        assert!(lines[2].contains(s.get(key!("undo.why.since"))));
+        assert_eq!(v.body, "");
+        let ids: Vec<&str> = v.buttons.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["run", "deny"]);
     }
 }

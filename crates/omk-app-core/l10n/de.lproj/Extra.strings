@@ -219,3 +219,28 @@
 "confirm.endMissing" = "Kein Zeilenumbruch am Dateiende";
 "confirm.endGone" = "Der Zeilenumbruch am Dateiende wird entfernt";
 "confirm.endAdded" = "Am Dateiende wird ein Zeilenumbruch hinzugefügt";
+
+/* 되돌리기 */
+"undo.ask.title" = "Dateiänderungen rückgängig machen?";
+"undo.ask.titleRedo" = "Dateiänderungen wiederholen?";
+"undo.ask.yes" = "Rückgängig machen";
+"undo.ask.yesRedo" = "Wiederholen";
+"undo.ask.commands" = "Von Befehlen vorgenommene Änderungen sind nicht enthalten.";
+"undo.ask.undo" = "Rückgängig: %@";
+"undo.ask.redo" = "Wiederholen: %@";
+"undo.ask.remove" = "Löschen: %@";
+"undo.ask.skip" = "Bleibt unverändert: %@ — %@";
+"undo.why.since" = "wurde danach geändert";
+"undo.why.between" = "wurde zwischendurch anderweitig geändert";
+"undo.why.unreadable" = "konnte nicht gelesen werden";
+"undo.why.notKept" = "der frühere Inhalt wurde nicht aufbewahrt";
+"undo.kept.before" = "Inhalt vor der Frage: %@";
+"undo.kept.between" = "Zwischendurch geänderter Inhalt: %@";
+"undo.none" = "Es gibt nichts rückgängig zu machen.";
+"undo.none.redo" = "Es gibt nichts zu wiederholen.";
+"undo.end.same" = "Die Dateien haben bereits diesen Inhalt. Es wurde nichts geändert.";
+"undo.end.part" = "Drücken Sie erneut, um die übrigen Dateien noch einmal zu versuchen.";
+"undo.end.earlier" = "Drücken Sie erneut, um eine frühere Frage rückgängig zu machen.";
+"undo.end.later" = "Drücken Sie erneut, um die nächste Frage zu wiederholen.";
+"undo.end.notRecorded" = "Die Dateien wurden geändert, aber das konnte nicht aufgezeichnet werden: %@";
+"chat.notNow" = "Das ist möglich, sobald die Antwort fertig ist.";

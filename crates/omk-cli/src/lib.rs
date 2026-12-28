@@ -55,7 +55,7 @@ use omk_bridge_conn::runtime::host_runtime;
 use omk_bridge_host::visible;
 use omk_desk::{
     agent_config, api, commands, config, extensions, link, open_url, private_file, probe,
-    providers, received, received_mcp, sessions, text, trust, undo_store,
+    providers, received, received_mcp, sessions, text, trust,
 };
 
 use args::Command;

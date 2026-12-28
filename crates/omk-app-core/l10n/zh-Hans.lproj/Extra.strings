@@ -219,3 +219,28 @@
 "confirm.endMissing" = "文件末尾没有换行符";
 "confirm.endGone" = "文件末尾的换行符将被删除";
 "confirm.endAdded" = "文件末尾将添加换行符";
+
+/* 되돌리기 */
+"undo.ask.title" = "要撤销文件更改吗？";
+"undo.ask.titleRedo" = "要重做文件更改吗？";
+"undo.ask.yes" = "撤销";
+"undo.ask.yesRedo" = "重做";
+"undo.ask.commands" = "不包括命令所做的更改。";
+"undo.ask.undo" = "撤销: %@";
+"undo.ask.redo" = "重做: %@";
+"undo.ask.remove" = "删除: %@";
+"undo.ask.skip" = "保持不变: %@ — %@";
+"undo.why.since" = "之后又被更改";
+"undo.why.between" = "期间有其他更改";
+"undo.why.unreadable" = "无法读取";
+"undo.why.notKept" = "未保留更改前的内容";
+"undo.kept.before" = "提问前的内容: %@";
+"undo.kept.between" = "期间更改的内容: %@";
+"undo.none" = "没有可撤销的内容。";
+"undo.none.redo" = "没有可重做的内容。";
+"undo.end.same" = "文件已是该内容，未做任何更改。";
+"undo.end.part" = "再按一次可重试剩余的文件。";
+"undo.end.earlier" = "再按一次可撤销更早的提问。";
+"undo.end.later" = "再按一次可重做下一个提问。";
+"undo.end.notRecorded" = "文件已更改，但无法记录: %@";
+"chat.notNow" = "回答结束后才能执行此操作。";

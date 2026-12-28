@@ -382,3 +382,32 @@ fn an_update_replaces_the_app_after_the_chat_ends() {
     a.handle.chat_new();
     a.until("새 대화", |a| a.count("talk start") == 2);
 }
+
+/// 도는 동안에는 되돌리기도 비교도 듣지 않는다. 되돌리기의 끝은 알리지 않는다.
+#[test]
+fn undoing_waits_for_the_answer_and_ends_quietly() {
+    let a = App::chatting(|_| {});
+    let changes = |all| a.rt.block_on(a.handle.chat_changes(all)).unwrap();
+    let undo = |redo| a.rt.block_on(a.handle.chat_undo(redo)).unwrap();
+    assert!(changes(true).accepted);
+    a.fake.wait("talk changes true");
+
+    assert_eq!(a.say("고쳐 줘"), None);
+    let no = undo(false);
+    assert!(!no.accepted && no.text.is_some());
+    let no = changes(false);
+    assert!(!no.accepted && no.text.is_some());
+    a.talk(done(End::Stopped));
+    assert_eq!(a.chat().state, State::Idle);
+    assert_eq!(a.count("talk undo false"), 0);
+    assert_eq!(a.count("talk changes false"), 0);
+
+    assert!(undo(false).accepted);
+    a.fake.wait("talk undo false");
+    assert!(a.say("도는 중").is_some());
+    assert!(!undo(true).accepted);
+    a.talk(done(End::Undone));
+    assert_eq!(a.chat().state, State::Idle);
+    // 창이 닫혀 있어도 사용자가 답한 일이다.
+    assert_eq!(a.count(END) + a.count(CRASH), 0);
+}

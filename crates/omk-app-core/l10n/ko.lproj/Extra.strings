@@ -219,3 +219,28 @@
 "confirm.endMissing" = "파일 끝에 줄바꿈이 없습니다";
 "confirm.endGone" = "파일 끝의 줄바꿈이 없어집니다";
 "confirm.endAdded" = "파일 끝에 줄바꿈이 생깁니다";
+
+/* 되돌리기 */
+"undo.ask.title" = "파일을 되돌릴까요?";
+"undo.ask.titleRedo" = "파일 변경을 다시 할까요?";
+"undo.ask.yes" = "되돌리기";
+"undo.ask.yesRedo" = "다시 하기";
+"undo.ask.commands" = "명령이 바꾼 것은 여기에 없습니다.";
+"undo.ask.undo" = "되돌립니다: %@";
+"undo.ask.redo" = "다시 합니다: %@";
+"undo.ask.remove" = "지웁니다: %@";
+"undo.ask.skip" = "건드리지 않습니다: %@ — %@";
+"undo.why.since" = "그 뒤에 바뀌었습니다";
+"undo.why.between" = "사이에 다른 변경이 있습니다";
+"undo.why.unreadable" = "읽지 못했습니다";
+"undo.why.notKept" = "바꾸기 전 내용이 남아 있지 않습니다";
+"undo.kept.before" = "질문 앞의 내용: %@";
+"undo.kept.between" = "사이에 바뀐 내용: %@";
+"undo.none" = "되돌릴 것이 없습니다.";
+"undo.none.redo" = "다시 할 것이 없습니다.";
+"undo.end.same" = "이미 그 내용이라 바꾼 것이 없습니다.";
+"undo.end.part" = "하지 못한 파일은 다시 누르면 한 번 더 해 봅니다.";
+"undo.end.earlier" = "한 번 더 누르면 더 앞의 질문을 되돌립니다.";
+"undo.end.later" = "한 번 더 누르면 그다음 질문을 다시 합니다.";
+"undo.end.notRecorded" = "파일은 바꿨지만 기록하지 못했습니다: %@";
+"chat.notNow" = "답이 끝난 뒤에 할 수 있습니다.";

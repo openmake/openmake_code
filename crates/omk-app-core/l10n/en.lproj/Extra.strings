@@ -219,3 +219,28 @@
 "confirm.endMissing" = "No newline at the end of the file";
 "confirm.endGone" = "The newline at the end of the file is removed";
 "confirm.endAdded" = "A newline is added at the end of the file";
+
+/* 되돌리기 */
+"undo.ask.title" = "Undo the file changes?";
+"undo.ask.titleRedo" = "Redo the file changes?";
+"undo.ask.yes" = "Undo";
+"undo.ask.yesRedo" = "Redo";
+"undo.ask.commands" = "Changes made by commands are not included.";
+"undo.ask.undo" = "Undo: %@";
+"undo.ask.redo" = "Redo: %@";
+"undo.ask.remove" = "Delete: %@";
+"undo.ask.skip" = "Leave as is: %@ — %@";
+"undo.why.since" = "it changed afterwards";
+"undo.why.between" = "something else changed it in between";
+"undo.why.unreadable" = "it could not be read";
+"undo.why.notKept" = "the earlier content was not kept";
+"undo.kept.before" = "Content before the question: %@";
+"undo.kept.between" = "Content changed in between: %@";
+"undo.none" = "There is nothing to undo.";
+"undo.none.redo" = "There is nothing to redo.";
+"undo.end.same" = "The files already have that content. Nothing was changed.";
+"undo.end.part" = "Press again to retry the files that were left.";
+"undo.end.earlier" = "Press again to undo an earlier question.";
+"undo.end.later" = "Press again to redo the next question.";
+"undo.end.notRecorded" = "The files were changed, but this could not be recorded: %@";
+"chat.notNow" = "You can do this after the answer is finished.";

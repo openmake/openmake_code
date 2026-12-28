@@ -6,6 +6,7 @@
 use serde::Serialize;
 
 use super::blocks::{self, Part};
+use super::changes::UndoneFile;
 
 /// 화면에 한 번에 주는 조각의 수.
 const WINDOW: usize = 200;
@@ -53,6 +54,12 @@ pub enum Update {
     Used(usize),
     /// 할 일 목록 전체 — 앞의 것을 바꾼다. 이어 연 대화의 마지막 목록은 준비가 끝난 뒤에 온다.
     Todo(Vec<Todo>),
+    /// 되돌린(다시 한) 결과와 그 아래의 한 줄.
+    Undone {
+        redo: bool,
+        files: Vec<UndoneFile>,
+        text: Option<String>,
+    },
     /// 하위 에이전트의 것. `inner` 는 `Task` 가 아니다.
     Task {
         name: String,
@@ -86,6 +93,8 @@ pub enum In {
     Failed(String),
     /// 화면이 보낸 질문.
     Send(String),
+    /// 되돌리기(참이면 다시 하기). 쉴 때만 듣고, 끝날 때까지 질문과 같이 도는 것으로 친다.
+    Undo(bool),
     Update(Update),
     /// 허락의 물음(번호)이 떴다.
     Ask(u64),
@@ -106,6 +115,7 @@ pub enum In {
 pub enum Out {
     EngineOpen,
     EngineSend(String),
+    EngineUndo(bool),
     EngineStop,
     /// 보내기를 받지 않았다.
     Rejected,
@@ -144,6 +154,13 @@ pub enum Block {
         files: Vec<FileChange>,
         commands: bool,
     },
+    /// 되돌린(다시 한) 결과.
+    Undone {
+        id: u64,
+        redo: bool,
+        files: Vec<UndoneFile>,
+        text: Option<String>,
+    },
     Note {
         id: u64,
         depth: u8,
@@ -170,7 +187,7 @@ pub enum Action {
 /// 이미 일어난 일인가 — 멈춘 뒤에 와도 사실이라 버리지 않는다. 엔진은 파일을 쓴 뒤에 알린다.
 fn happened(update: &Update) -> bool {
     match update {
-        Update::Changed { .. } | Update::ToolEnd { .. } => true,
+        Update::Changed { .. } | Update::ToolEnd { .. } | Update::Undone { .. } => true,
         Update::Task { inner, .. } => {
             matches!(**inner, Update::Changed { .. } | Update::ToolEnd { .. })
         }
@@ -185,6 +202,7 @@ impl Block {
             | Block::Answer { id, .. }
             | Block::Tool { id, .. }
             | Block::Changed { id, .. }
+            | Block::Undone { id, .. }
             | Block::Note { id, .. }
             | Block::Error { id, .. } => *id,
         }
@@ -420,6 +438,12 @@ impl Model {
             }
             // 하위의 하위는 없다.
             Update::Task { inner, .. } if depth == 0 => self.update(*inner, 1),
+            Update::Undone { redo, files, text } => self.add(|id| Block::Undone {
+                id,
+                redo,
+                files,
+                text,
+            }),
             // 하위 에이전트의 목록은 이 대화의 것이 아니다.
             Update::Task { .. } | Update::Todo(_) => {}
         }
@@ -523,7 +547,11 @@ impl Model {
                 });
                 vec![Out::EngineSend(text)]
             }
-            (_, In::Send(_)) => vec![Out::Rejected],
+            (Idle, In::Undo(redo)) => {
+                self.enter(Running);
+                vec![Out::EngineUndo(redo)]
+            }
+            (_, In::Send(_) | In::Undo(_)) => vec![Out::Rejected],
             // 이어 연 대화의 목록은 쉬는 동안에 온다.
             (Idle | Running | Asking | Stopping, In::Update(Update::Todo(todos))) => {
                 self.seq += 1;
@@ -1093,7 +1121,8 @@ mod tests {
             (Opening, In::Failed(_)) => (State::None, left),
             (Stopping, In::Opened(_) | In::Failed(_)) if !opened => (State::None, vec![]),
             (Idle, In::Send(t)) if t != " " => (Running, vec![Out::EngineSend(t.clone())]),
-            (s, In::Send(_)) => (s, vec![Out::Rejected]),
+            (Idle, In::Undo(r)) => (Running, vec![Out::EngineUndo(*r)]),
+            (s, In::Send(_) | In::Undo(_)) => (s, vec![Out::Rejected]),
             (Opening, In::Ask(n)) => {
                 asks.push(*n);
                 (Opening, vec![])
@@ -1135,6 +1164,7 @@ mod tests {
             In::Failed("x".into()),
             In::Send("a".into()),
             In::Send(" ".into()),
+            In::Undo(true),
             In::Update(text("a")),
             In::Update(start(1)),
             In::Update(task(end(1, true))),
@@ -1244,5 +1274,35 @@ mod tests {
         assert_eq!(m.view(seen).todos, Some(vec![]));
         m.step(todo(&["늦은 것"]));
         assert_eq!(m.view(0).todos, Some(vec![]));
+    }
+
+    #[test]
+    fn an_undo_runs_alone_and_leaves_what_it_did() {
+        let mut m = asked();
+        assert_eq!(m.step(In::Undo(false)), [Out::Rejected]);
+        m.step(In::Update(changed("a", ChangeKind::Delete)));
+        m.step(done(true));
+        let before = m.view(0);
+        assert_eq!(m.step(In::Undo(false)), [Out::EngineUndo(false)]);
+        assert_eq!(m.step(In::Send("다음".into())), [Out::Rejected]);
+        m.step(In::Ask(9));
+        assert_eq!(m.state(), State::Asking);
+        m.step(In::Answered(9));
+        // 허락한 뒤에 멈춰도 되돌린 것은 사실이다.
+        m.step(In::Stop);
+        m.step(In::Update(Update::Undone {
+            redo: false,
+            files: vec![],
+            text: None,
+        }));
+        m.step(done(true));
+        let v = m.view(before.seq);
+        assert_eq!(v.state, State::Idle);
+        // 앞 질문에서 바뀐 파일을 다시 보이지 않는다.
+        assert!(
+            matches!(v.blocks[..], [Block::Undone { .. }]),
+            "{:?}",
+            v.blocks
+        );
     }
 }
