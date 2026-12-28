@@ -4,7 +4,7 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use super::{Controller, Handle, Msg, Shell};
-use crate::connect::{self, Done, GUIDE, SaveForm, Step, View};
+use crate::connect::{Done, GUIDE, SaveForm, Step, View};
 use crate::dialog::{Message, Then};
 use crate::key;
 use crate::keys::Secret;
@@ -154,10 +154,10 @@ impl<S: Shell> Controller<S> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-pub(super) fn models(id: &crate::identity::Identity) -> connect::Models {
-    let base = connect::base_in(std::path::Path::new(&id.home));
+pub(super) fn models(id: &crate::identity::Identity) -> crate::connect::Models {
+    let base = crate::connect::base_in(std::path::Path::new(&id.home));
     let id = id.clone();
-    connect::Models::new(
+    crate::connect::Models::new(
         base,
         move |name| crate::keys::provider_key(&id, name),
         |name| std::env::var(name).ok(),

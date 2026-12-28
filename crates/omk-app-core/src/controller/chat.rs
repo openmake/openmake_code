@@ -523,7 +523,8 @@ impl<S: Shell> Controller<S> {
     }
 }
 
-/// 여는 데 드는 것을 본다. `base` 는 `~/.openmake`.
+/// 여는 데 드는 것을 본다. `base` 는 `~/.openmake`. 실제 화면이 없는 OS 에서는 시험만 부른다.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub(super) fn ready(
     base: &Path,
     home: &str,
