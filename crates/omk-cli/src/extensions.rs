@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 
 use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills, split_frontmatter};
 
+use omk_desk::front::Notes;
+
 use crate::agent_config::{inside, valid_agent_name};
 use crate::bundle;
 use crate::commands::{self, Custom};
-use crate::out;
 use crate::received::{PROJECT_SKILLS, Project};
 use crate::repl::COMMANDS;
 use crate::window;
@@ -33,10 +34,10 @@ pub(crate) struct Gathered {
     pub(crate) places: Vec<Place>,
 }
 
-/// 알릴 글을 찍는다 — 많으면 앞의 것과 남은 수만.
-pub(crate) fn tell(notices: &[String]) {
+/// 알린다 — 많으면 앞의 것과 남은 수만.
+pub(crate) fn tell(notes: &dyn Notes, notices: &[String]) {
     for line in shortened(notices) {
-        out::err(&shown(&line));
+        notes.info("extension", &shown(&line));
     }
 }
 

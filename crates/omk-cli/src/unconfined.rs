@@ -1,24 +1,15 @@
 //! 명령을 가두지 못하는 PC 에서 세션을 시작할 때 한 번 알리는 글. 명령마다 되풀이하지 않는다.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use omk_bridge_core::exec::auto_approve_from_env;
+use omk_desk::front::Notes;
 
 use crate::link::Link;
-use crate::out;
 use crate::providers::KeySource;
 
-/// 한 실행에 한 번 — `/clear` 로 도구를 다시 만들어도 되풀이하지 않는다.
-pub(crate) fn tell_once(confined: bool, link: &Link) {
-    static TOLD: AtomicBool = AtomicBool::new(false);
-    if TOLD.swap(true, Ordering::Relaxed) {
-        return;
-    }
+/// `auto` 는 실제로 자동 승인하는 값이어야 한다.
+pub(crate) fn tell(notes: &dyn Notes, confined: bool, link: &Link, auto: bool) {
     let key_in_file = matches!(link, Link::Direct(p) if matches!(p.key, KeySource::Value(_)));
-    // 실제로 자동 승인하는 값과 같은 판정이다.
-    let auto = auto_approve_from_env(std::env::var("OMK_BRIDGE_AUTO_APPROVE").ok().as_deref());
     for line in unconfined_notices(confined, key_in_file, auto) {
-        out::err(&line);
+        notes.warn("unconfined", &line);
     }
 }
 

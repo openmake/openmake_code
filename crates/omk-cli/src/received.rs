@@ -6,15 +6,15 @@ use std::path::Path;
 
 use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills};
 
+use omk_desk::front::{Early, Front};
+
 use crate::agent_config::inside;
 use crate::bundle;
 use crate::commands::Custom;
 use crate::extensions::{load_agents, load_commands};
-use crate::front;
 use crate::received_mcp;
 use crate::sessions;
 use crate::trust::{self, Text, Trust};
-use crate::tty::{self, Tty};
 use crate::window::Window;
 
 /// 작업 폴더에서 `skills` 를 찾는 자리 — 앞의 것이 이긴다.
@@ -169,12 +169,11 @@ pub(crate) fn places(
 /// 쓸 꾸러미들 — 꾸러미 이름순. 꾸러미 자리나 홈·`~/.openmake` 가 작업 폴더 안이면 모델이 고칠 수 있는 글이라 쓰지 않는다.
 pub(crate) fn allowed_bundles(
     base: &Path,
-    home: &str,
+    (home, local_app_data): &(&str, Option<String>),
     folder: &str,
-    skills_on: bool,
-    auto: bool,
+    (skills_on, auto): (bool, bool),
 ) -> (Vec<Project>, Vec<String>) {
-    let store = bundle::store(home, std::env::var("LOCALAPPDATA").ok().as_deref());
+    let store = bundle::store(home, local_app_data.as_deref());
     if !store.is_dir() || trust::within(base, home, folder) || inside(&store, folder) {
         return (Vec::new(), Vec::new());
     }
@@ -383,7 +382,7 @@ pub(crate) async fn allowed_project(
     folder: &str,
     skills_on: bool,
     (auto, auto_edit): (bool, bool),
-    tty: &Tty,
+    front: &dyn Front,
 ) -> (Option<Project>, Vec<String>) {
     let (found, mut notices) = project(folder, skills_on);
     let home_inside = trust::within(base, home, folder);
@@ -412,7 +411,7 @@ pub(crate) async fn allowed_project(
     let told = match decide(
         !found.is_empty(),
         answer,
-        tty::interactive(),
+        front.can_grant(),
         auto,
         home_inside,
     ) {
@@ -420,7 +419,7 @@ pub(crate) async fn allowed_project(
         ProjectUse::Use => {
             if known.as_deref() != Some(body.as_str()) {
                 // 적지 못하면 다음에 또 알린다. 물을 수 없는 실행은 적지 않는다 — 파이프로 한 번 돌린 뒤 대화에서 보지 못하지 않게.
-                if known.is_none() || tty::interactive() {
+                if known.is_none() || front.can_grant() {
                     let _ = trust::update(base, |t| t.set_body(folder, &body));
                 }
                 if known.is_some() {
@@ -448,7 +447,7 @@ pub(crate) async fn allowed_project(
             let Some(what) = w.text() else {
                 return (None, vec![TOO_MANY.to_owned()]);
             };
-            let yes = front::early(tty, &what, "사용").await;
+            let yes = front.early(Early::Project(what)).await;
             let text = if yes { Text::Allow } else { Text::Deny };
             let saved = trust::update(base, |t| {
                 t.set_text(folder, text, &perms, &sessions::now());

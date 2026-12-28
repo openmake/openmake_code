@@ -5,8 +5,9 @@ use std::path::Path;
 
 use omk_mcp::{McpConfig, Place, ServerKind, Untrusted, UntrustedServer};
 
+use omk_desk::front::{Early, Env, Front};
+
 use crate::trust::{self, Trust};
-use crate::tty::Tty;
 use crate::window::Window;
 
 const PROJECT_FILE: &str = "opencode.json";
@@ -203,7 +204,7 @@ pub(crate) async fn allowed(
     base: &Path,
     folder: &str,
     confined: bool,
-    tty: &Tty,
+    (front, env): (&dyn Front, &Env),
 ) -> (McpConfig, Vec<String>) {
     let mut notices = received.notices;
     let mut out = McpConfig::default();
@@ -236,7 +237,7 @@ pub(crate) async fn allowed(
                 source.allowed(&known, folder, s),
                 local,
                 confined,
-                crate::tty::interactive(),
+                front.can_grant(),
             );
             match use_it {
                 Use::Start => names.push(s.name()),
@@ -255,7 +256,7 @@ pub(crate) async fn allowed(
                 Use::Ask => match described(Window::new(), source, s, folder) {
                     None => notices.push(not_used(TOO_LONG)),
                     Some(what) => {
-                        let yes = crate::front::early(tty, &what, "사용").await;
+                        let yes = front.early(Early::Mcp(what)).await;
                         match source.answer(base, folder, s, yes) {
                             Ok(()) if yes => names.push(s.name()),
                             Ok(()) => {}
@@ -267,8 +268,7 @@ pub(crate) async fn allowed(
                 },
             }
         }
-        let env = |name: &str| std::env::var(name).ok();
-        out = out.merged(found.resolve(&names, &env, &source.place(folder)));
+        out = out.merged(found.resolve(&names, env, &source.place(folder)));
     }
     (out, notices)
 }

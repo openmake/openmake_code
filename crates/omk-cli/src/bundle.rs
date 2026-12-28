@@ -249,7 +249,7 @@ async fn offer(
     let (found, mut notices) = received::bundle(incoming);
     let (servers, unused) = mcp_servers(incoming)?;
     notices.extend(unused);
-    crate::extensions::tell(&notices);
+    crate::extensions::tell(&crate::front::Printed, &notices);
     let mut w = Window::new();
     w.say(&format!(
         "꾸러미 {name} 을 더합니다. 꾸러미가 적은 판과 설명"

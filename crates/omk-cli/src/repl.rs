@@ -15,6 +15,7 @@ use crate::run::{SIGINT_EXIT, Signals};
 use crate::screen::{Progress, Screen, todo_lines};
 use crate::sessions::unix_now;
 use crate::tty::Terminal;
+use crate::tty::Tty;
 use crate::{open_url, out, text, undo};
 
 const PROMPT: &str = "\n> ";
@@ -387,7 +388,7 @@ pub(crate) fn tell_left(s: &Session, before: usize) {
     }
 }
 
-pub(crate) async fn repl(desk: &Desk<'_>, mut s: Session) -> Result<u8, Stop> {
+pub(crate) async fn repl(desk: &Desk<'_>, tty: &Tty, mut s: Session) -> Result<u8, Stop> {
     let mut signals = Signals::new();
     let mut screen = Screen::live();
     out::err(WELCOME);
@@ -400,7 +401,7 @@ pub(crate) async fn repl(desk: &Desk<'_>, mut s: Session) -> Result<u8, Stop> {
             Access::ReadOnly => PLAN_PROMPT,
             Access::Full => PROMPT,
         };
-        let typed = async { desk.tty.dialog().await.ask(prompt).await };
+        let typed = async { tty.dialog().await.ask(prompt).await };
         let line = tokio::select! {
             l = typed => l,
             code = signals.next() => {

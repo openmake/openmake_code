@@ -4,6 +4,7 @@ pub mod agent_config;
 pub mod api;
 pub mod commands;
 pub mod config;
+pub mod front;
 pub mod json_help;
 pub mod link;
 pub mod private_file;
