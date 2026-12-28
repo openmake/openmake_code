@@ -44,7 +44,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 [target.'cfg(windows)'.dependencies]
 # 기본 브라우저·탐색기로 열기(ShellExecute).
 open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
-tauri-winrt-notification = "0.8.1"
+tauri-winrt-notification = "0.9.0"
 
 [lints]
 workspace = true
