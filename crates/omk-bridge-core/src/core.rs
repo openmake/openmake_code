@@ -219,6 +219,18 @@ impl BridgeCore {
         self.exec.as_deref().is_some_and(ExecState::uses_bwrap)
     }
 
+    /// 허용한 셸 명령을 가두는가(연결 뒤에 안다). 가둘 수 있는데 프로파일을 만들지 못했으면 `None` — 그때 명령은 거절된다.
+    pub fn confines_commands(&self) -> Option<bool> {
+        self.exec
+            .as_deref()
+            .map_or(Some(false), ExecState::confines_commands)
+    }
+
+    /// 연결할 때 믿기로 한 git 디렉터리.
+    pub fn git_dir(&self) -> Option<String> {
+        Some(self.exec.as_deref()?.git_paths()?.git_dir)
+    }
+
     /// 가둘 수 있는 PC 인데 이 폴더에서만 샌드박스가 뜨지 않아 명령을 거절하는 까닭(Linux, 연결 뒤에 안다).
     pub fn blocked(&self) -> Option<String> {
         self.exec.as_deref().and_then(ExecState::blocked)

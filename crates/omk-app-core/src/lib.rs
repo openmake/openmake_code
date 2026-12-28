@@ -6,7 +6,7 @@
 //! - [`dialog`] 확인 창·안내 창 차례와 답의 판정, [`menu`] 트레이 메뉴 모양, [`tasks`] 작업 창, [`notice`] 알림 글.
 //! - [`chat`] 대화 창의 상태와 글의 조각, [`code`] 코드의 색.
 //! - [`settings`]·[`keys`] 0.7.2(macOS)·Electron 앱(Windows)과 같은 자리의 설정과 OS 보관함, [`migrate`]·[`handoff`] macOS 첫 실행 이전과
-//!   업데이트 때의 키 넘겨받기, [`update`]·[`download`] 자체 업데이트, [`l10n`] 5개 언어.
+//!   업데이트 때의 키 넘겨받기, [`update`]·[`download`] 자체 업데이트, [`l10n`] 화면의 문구.
 
 pub mod agent;
 pub mod changed;

@@ -14,8 +14,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use omk_agent::{
-    Began, Change, ChangeAnswer, Conversation, Event, McpAnswer, McpCall, Speaker, TodoItem,
-    Told as Once, ToolCall, exit_code,
+    Began, Change, ChangeAnswer, Commands, Conversation, Event, McpAnswer, McpCall, Speaker,
+    TodoItem, Told as Once, ToolCall, exit_code,
 };
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
@@ -38,7 +38,7 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 use crate::changed;
 use crate::chat::changes as seen;
 use crate::chat::compare;
-use crate::chat::model::{Action, ChangeKind, Head, Said, Todo, TodoState, Update};
+use crate::chat::model::{Action, ChangeKind, Head, Said, Sandbox, Todo, TodoState, Update};
 use crate::chat::work::{self, Detail, Ended, Op, Touched, Works};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
@@ -952,10 +952,19 @@ async fn talk(
         let end = args.strings.get(key!("chat.past.end")).to_owned();
         out.send(Msg::Past(said, end));
     }
+    let at = branch(&session).await;
     let lent = Lent(look);
     look.set(Some(reader.clone()));
     out.send(Msg::Opened(Head {
-        folder: visible::line(&desk.short_folder()),
+        folder: visible::line(desk.folder()),
+        name: visible::line(last_name(desk.folder())),
+        short: visible::line(&desk.short_folder()),
+        branch: at.clone(),
+        sandbox: match session.tools.commands() {
+            Commands::Confined => Sandbox::On,
+            Commands::Loose => Sandbox::Off,
+            Commands::Refused => Sandbox::None,
+        },
         provider,
         model: visible::line(&session.opts().model),
         context: session.opts().context_tokens,
@@ -971,7 +980,7 @@ async fn talk(
     if !left.is_empty() {
         out.update(listed(left));
     }
-    let cut = questions(&desk, &mut session, (&notes, &reader, calls), asks, rx).await;
+    let cut = questions(&desk, &mut session, (&notes, &reader, calls, at), asks, rx).await;
     drop(lent);
     close(&desk).await;
     cut
@@ -1024,6 +1033,18 @@ pub(crate) fn told(
     (said, calls)
 }
 
+/// 경로의 끝 이름 — 뿌리면 그대로다.
+fn last_name(folder: &str) -> &str {
+    let last = std::path::Path::new(folder).file_name();
+    last.and_then(|n| n.to_str()).unwrap_or(folder)
+}
+
+/// 이름은 받은 글이다 — 아는 비밀을 가리고, 숨은 글자와 방향 문자를 드러낸다.
+async fn branch(session: &Session) -> Option<String> {
+    let name = session.tools.branch().await?;
+    Some(visible::line(&session.tools.clean(&name)))
+}
+
 fn failed(out: &Out, why: Line) -> Cut {
     out.send(Msg::Failed(why));
     Cut::Stop
@@ -1042,11 +1063,11 @@ async fn close(desk: &Desk<'_>) {
     let _ = timeout(CLOSE, guarded(desk.close())).await;
 }
 
-/// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지.
+/// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지. `at` 은 화면에 알린 가지다 — 달라졌을 때만 다시 알린다.
 async fn questions(
     desk: &Desk<'_>,
     session: &mut Session,
-    (notes, look, calls): (&Told, &Look, u64),
+    (notes, look, calls, mut at): (&Told, &Look, u64, Option<String>),
     asks: &Arc<Asks>,
     rx: &mut UnboundedReceiver<Cmd>,
 ) -> Cut {
@@ -1105,6 +1126,11 @@ async fn questions(
             Err(Cut::Stop) => (End::Stopped, None),
             Err(cut) => (End::Stopped, Some(cut)),
         };
+        let now = branch(session).await;
+        if now != at {
+            at.clone_from(&now);
+            out.update(Update::Branch(now));
+        }
         out.send(Msg::Done {
             end,
             ran_command: screen.ran_command,

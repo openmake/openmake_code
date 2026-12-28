@@ -59,6 +59,8 @@ impl TrayShell {
             .title(&w.title)
             .inner_size(w.size.0, w.size.1)
             .min_inner_size(w.min.0, w.min.1)
+            // 화면이 작으면 그 안에 맞춘다 — 지시 칸이 화면 밖으로 나가지 않는다.
+            .prevent_overflow()
             .center()
             .focused(true)
             .always_on_top(w.label == DIALOG)
@@ -224,8 +226,8 @@ impl Shell for TrayShell {
         let r = self.open(&Window {
             label: CHAT,
             title: state.strings.get(key!("chat.window.title")).to_owned(),
-            size: (900.0, 680.0),
-            min: (560.0, 420.0),
+            size: (1280.0, 800.0),
+            min: (900.0, 600.0),
         });
         if let Ok(Some(w)) = &r {
             let app = self.app.clone();

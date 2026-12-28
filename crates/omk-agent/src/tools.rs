@@ -9,6 +9,7 @@ use omk_bridge_core::closed::Closed;
 use omk_bridge_core::core::BridgeCore;
 use omk_bridge_core::diagnostics::Unchecked;
 use omk_bridge_core::exec::REJECTED;
+use omk_bridge_core::git_trust;
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
 use serde_json::{Map, Value, json};
 
@@ -284,6 +285,17 @@ fn exec_result(r: &BridgeResult, clean: &dyn Fn(&str) -> String) -> ToolResult {
     }
 }
 
+/// 셸 명령을 다루는 길.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Commands {
+    /// 가둔 채 돌린다.
+    Confined,
+    /// 가두지 못한다 — 명령마다 묻는다.
+    Loose,
+    /// 돌리지 않는다.
+    Refused,
+}
+
 impl Tools {
     /// `core` 의 폴더 밖은 다루지 못한다. 셸 실행과 진단은 `core` 에 실행 호스트가 있어야 돈다(없으면 코어가 거절한다). `check_timeout_ms` 는
     /// 코어에 넘기기 전 경로 검사의 시간 제한이다. 샌드박스 프로파일을 여기서 준비한다.
@@ -320,6 +332,23 @@ impl Tools {
     /// 셸 명령을 거절하는 까닭이나 다 지키지 못하는 것.
     pub fn notice(&self) -> Option<String> {
         self.core.notice()
+    }
+
+    /// 이 폴더에서 셸 명령을 어떻게 다루는가.
+    pub fn commands(&self) -> Commands {
+        match self.core.confines_commands() {
+            _ if self.refuses_commands() => Commands::Refused,
+            None => Commands::Refused,
+            Some(true) => Commands::Confined,
+            Some(false) => Commands::Loose,
+        }
+    }
+
+    /// 지금 가지의 이름 — 연결할 때 믿기로 한 git 폴더에서만 읽는다. 받은 글이다.
+    pub async fn branch(&self) -> Option<String> {
+        let dir = self.core.git_dir()?;
+        let read = self.on_disk(move |_, _| Ok(git_trust::branch(&dir)));
+        read.await.ok()?
     }
 
     /// 이 폴더에서 샌드박스가 뜨지 않아 셸 명령을 거절하고 있는가(Linux).

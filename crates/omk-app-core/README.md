@@ -20,7 +20,7 @@
 | `update`·`download`·`replace.sh` | 서버 `GET /api/desktop/latest` 를 읽는 자체 업데이트. Windows 는 설치 파일을 `/P /R /UPDATE` 로 띄운다(묻지 않고 덮고 앱을 다시 켠다). 언제 묻고 무엇을 알리는지는 `controller` 가 정한다: 켠 뒤 5초와 그 뒤 하루마다(실패했으면 한 시간마다), 자동 확인은 한 판을 한 번만 묻는다. 다 받았을 때 열린 대화가 있으면 설치하기 전에 한 번 더 묻는다 |
 | `signature` | 업데이트 서명 확인(아래) |
 | `staging` | 업데이트 파일을 두는 자리와 설치 직전의 재확인(아래) |
-| `l10n` | 5개 언어(ko·en·ja·zh-Hans·de) |
+| `l10n` | 화면의 말 — ko·en. 다른 언어의 PC 에서는 en. ja·zh-Hans·de 의 표는 남겨 두고 새 문구를 넣지 않는다 |
 
 ## 확인 창의 판정
 

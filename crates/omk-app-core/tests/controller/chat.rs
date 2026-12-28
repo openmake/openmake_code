@@ -2,7 +2,7 @@
 
 use omk_agent::{ChangePolicy, Tools};
 use omk_app_core::agent::{End, Msg};
-use omk_app_core::chat::model::{Action, Head, State, Update};
+use omk_app_core::chat::model::{Action, Head, Sandbox, State, Update};
 use omk_app_core::controller::Ready;
 use omk_app_core::dialog::Ask;
 use omk_app_core::notice::chat_end;
@@ -77,6 +77,10 @@ impl App {
 pub(super) fn head() -> Head {
     Head {
         folder: "/c".into(),
+        name: "c".into(),
+        short: "/c".into(),
+        branch: None,
+        sandbox: Sandbox::On,
         provider: "p".into(),
         model: "m".into(),
         context: 100,

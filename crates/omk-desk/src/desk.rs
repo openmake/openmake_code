@@ -572,6 +572,11 @@ impl<'a> Desk<'a> {
         extra_tools(self.settings.tools, self.link.is_direct()).skill
     }
 
+    /// 작업 폴더의 전체 경로.
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
+
     /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
     pub fn short_folder(&self) -> String {
         self.ctx.short(&self.folder)

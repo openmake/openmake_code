@@ -21,7 +21,7 @@ use omk_app_core::tasks;
 use serde::de::{DeserializeOwned, Error, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Invoke, InvokeBody, InvokeError};
-use tauri::{Manager, State, Webview, async_runtime};
+use tauri::{AppHandle, Manager, State, Webview, async_runtime};
 
 use crate::app::App;
 
@@ -85,13 +85,16 @@ where
 #[derive(Serialize)]
 pub struct Table {
     lang: &'static str,
+    /// 앱의 판 번호.
+    version: String,
     table: BTreeMap<String, String>,
 }
 
 #[tauri::command]
-pub fn strings(app: State<'_, App>) -> Table {
+pub fn strings(app: State<'_, App>, handle: AppHandle) -> Table {
     Table {
         lang: app.strings.lang.tag(),
+        version: handle.package_info().version.to_string(),
         table: app.strings.table().clone(),
     }
 }
@@ -286,6 +289,11 @@ pub fn chat_pick_folder(app: State<'_, App>) {
 #[tauri::command]
 pub fn chat_open_connect(app: State<'_, App>) {
     app.handle.chat_open_connect();
+}
+
+#[tauri::command]
+pub fn chat_open_settings(app: State<'_, App>) {
+    app.handle.pick(Pick::Settings);
 }
 
 #[tauri::command]

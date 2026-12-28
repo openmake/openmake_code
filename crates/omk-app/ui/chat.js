@@ -844,7 +844,7 @@ function show(v) {
     if (v.head.context > 0) {
       text += ' · ' + t('chat.used', Math.round(100 * (v.used || 0) / v.head.context) + '%');
     }
-    head.appendChild(folderName(v.head.folder || ''));
+    head.appendChild(folderName(v.head.short || ''));
     head.appendChild(el('span', 'note', text));
   }
   showLines((v.head && v.head.lines) || []);

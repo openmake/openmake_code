@@ -54,6 +54,8 @@ pub enum Update {
     Error(Line, Option<Action>),
     /// 지금까지 쓴 컨텍스트(토큰 어림).
     Used(usize),
+    /// 지금 가지 — 명령이 바꿀 수 있다.
+    Branch(Option<String>),
     /// 할 일 목록 전체 — 앞의 것을 바꾼다. 이어 연 대화의 마지막 목록은 준비가 끝난 뒤에 온다.
     Todo(Vec<Todo>),
     /// 되돌린(다시 한) 결과와 그 아래의 한 줄.
@@ -77,9 +79,29 @@ pub enum ChangeKind {
     Unlink,
 }
 
+/// 허락한 명령을 가두는가.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sandbox {
+    On,
+    /// 가두지 못한다 — 명령마다 묻는다.
+    Off,
+    /// 명령을 거절한다.
+    None,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Head {
+    /// 전체 경로.
     pub folder: String,
+    /// 폴더의 끝 이름.
+    pub name: String,
+    /// 홈을 `~` 로 줄인 경로.
+    pub short: String,
+    /// 지금 가지 — 믿는 git 폴더가 아니거나 가지에 있지 않으면 없다. 질문이 끝날 때마다 다시 읽어 달라졌으면 바꾼다([`Update::Branch`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub sandbox: Sandbox,
     pub provider: String,
     pub model: String,
     pub context: usize,
@@ -226,7 +248,10 @@ pub enum Action {
 /// 이미 일어난 일인가 — 멈춘 뒤에 와도 사실이라 버리지 않는다. 엔진은 파일을 쓴 뒤에 알린다.
 fn happened(update: &Update) -> bool {
     match update {
-        Update::Changed { .. } | Update::ToolEnd { .. } | Update::Undone { .. } => true,
+        Update::Changed { .. }
+        | Update::ToolEnd { .. }
+        | Update::Undone { .. }
+        | Update::Branch(_) => true,
         Update::Task { inner, .. } => {
             matches!(**inner, Update::Changed { .. } | Update::ToolEnd { .. })
         }
@@ -490,6 +515,12 @@ impl Model {
             Update::Used(n) => {
                 self.used = n;
                 self.seq += 1;
+            }
+            Update::Branch(name) => {
+                if let Some(head) = &mut self.head {
+                    head.branch = name;
+                    self.seq += 1;
+                }
             }
             Update::ToolStart {
                 call,
@@ -798,6 +829,10 @@ mod tests {
     fn head() -> Head {
         Head {
             folder: "~/work".into(),
+            name: "w".into(),
+            short: "~/w".into(),
+            branch: None,
+            sandbox: Sandbox::On,
             provider: "p".into(),
             model: "m".into(),
             context: 1000,
@@ -1007,6 +1042,27 @@ mod tests {
         assert_eq!(m.state(), State::Idle);
         // 끝난 도구가 도는 것으로 남지 않는다.
         assert_eq!(blocks(&m)[1], tool(2, 0, None, ToolState::Failed));
+    }
+
+    /// 화면과 정한 모양 — 가지가 없으면 자리째 없다. 멈춘 질문의 명령이 바꾼 가지도 보인다.
+    #[test]
+    fn the_head_tells_the_branch_of_now() {
+        let mut m = asked();
+        let now = |m: &Model| serde_json::to_value(m.view(0).head).unwrap();
+        let shown = now(&m);
+        assert_eq!(
+            (&shown["name"], &shown["short"], &shown["sandbox"]),
+            (&"w".into(), &"~/w".into(), &"on".into())
+        );
+        assert!(shown.get("branch").is_none());
+        up(&mut m, Update::Branch(Some("topic/x".into())));
+        assert_eq!(now(&m)["branch"], "topic/x");
+        m.step(In::Stop);
+        up(&mut m, Update::Branch(None));
+        assert!(now(&m).get("branch").is_none());
+        for (s, word) in [(Sandbox::Off, "off"), (Sandbox::None, "none")] {
+            assert_eq!(serde_json::to_value(s).unwrap(), word);
+        }
     }
 
     /// 이미 일어난 일은 멈춘 뒤에 와도 보인다 — 바뀐 파일이 목록에서 빠지거나 끝난 도구가 실패로 보이지 않는다.

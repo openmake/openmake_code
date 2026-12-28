@@ -82,6 +82,8 @@ fn used() -> Vec<(String, String)> {
     out
 }
 
+/// 화면이 말하는 두 언어(ko·en)는 표가 같아야 한다. 나머지는 빠진 문구가 영어로 채워지므로, 여기서 걸리는 것은 지운 문구가 남은 것과
+/// 어긋난 인자 자리다.
 #[test]
 fn every_language_has_the_same_keys_and_arguments() {
     let ko = Strings::for_os(Lang::Ko, false);

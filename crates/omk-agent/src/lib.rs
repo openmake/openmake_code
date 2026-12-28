@@ -69,5 +69,5 @@ pub use server::{ServerEvent, ServerHook, ServerStatus};
 pub use server_url::{FoundUrl, find_urls, is_exposed};
 pub use skill::{Origin, Skill, scan_skills};
 pub use todo::{TodoItem, TodoState};
-pub use tools::{Cause, ToolResult, Tools, exit_code};
+pub use tools::{Cause, Commands, ToolResult, Tools, exit_code};
 pub use undo::{ChangeLog, ChangeRecord, Restored};

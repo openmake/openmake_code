@@ -12,7 +12,7 @@ use omk_agent::ChangeTold;
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
 use omk_app_core::chat::changes::{Changes, FileState, UndoneState};
 use omk_app_core::chat::compare::{Changed, Diff, Line as Row};
-use omk_app_core::chat::model::{Action, ChangeKind, Said, Todo, TodoState, Update};
+use omk_app_core::chat::model::{Action, ChangeKind, Said, Sandbox, Todo, TodoState, Update};
 use omk_app_core::chat::work::{Detail, Ended, Op, Work};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::keys::Secret;
@@ -222,6 +222,87 @@ fn stopped(ran_command: bool) -> Msg {
 
 fn use_tool(name: &str, args: Value) -> Reply {
     asks(&[call("c1", name, args)])
+}
+
+fn git(at: &std::path::Path, args: &[&str]) {
+    let run = std::process::Command::new("git")
+        .args(args)
+        .current_dir(at)
+        .output();
+    let run = run.unwrap();
+    assert!(run.status.success(), "{run:?}");
+}
+
+/// 머리는 폴더와 지금 가지, 명령을 가두는지를 말한다. 가지는 질문이 끝날 때 다시 읽어 달라졌으면 알린다.
+#[test]
+fn the_head_tells_the_folder_and_the_branch() {
+    let bed = Bed::new("head");
+    let (work, head_file) = (bed.root.join("work"), bed.work(".git/HEAD"));
+    git(&work, &["init", "-q", "-b", "topic/one"]);
+    let (url, _) = bed.model((1..=4).map(|_| says("네")).collect());
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    let mut open = bed.open(&url, Start::New);
+    open.hide = vec![Secret::new("sk-test-BRANCH").unwrap()];
+    engine.open(open);
+    let Msg::Opened(head) = next(&rx) else {
+        panic!("열리지 않았다")
+    };
+    assert_eq!(
+        (&*head.name, head.branch.as_deref()),
+        ("work", Some("topic/one"))
+    );
+    assert!(std::path::Path::new(&head.folder).is_absolute());
+    assert!(head.folder.ends_with("work") && head.short.ends_with("work"));
+    let sandbox = if cfg!(target_os = "macos") {
+        Sandbox::On
+    } else if cfg!(windows) {
+        Sandbox::Off
+    } else {
+        head.sandbox
+    };
+    assert_eq!(head.sandbox, sandbox);
+
+    let branch = |all: &[Msg]| {
+        let mut told = all.iter().filter_map(|m| match m {
+            Msg::Update(Update::Branch(b)) => Some(b.clone()),
+            _ => None,
+        });
+        told.next_back()
+    };
+    // 이름은 받은 글이다 — 방향을 뒤집는 글자가 그대로 가지 않는다.
+    std::fs::write(&head_file, "ref: refs/heads/a\u{202e}b\n").unwrap();
+    engine.send("안녕".into());
+    let told = branch(&done(&rx)).flatten().unwrap();
+    assert!(
+        told.starts_with('a') && !told.contains('\u{202e}'),
+        "{told}"
+    );
+    // 아는 비밀은 가지 이름에서도 가린다.
+    std::fs::write(&head_file, "ref: refs/heads/x-sk-test-BRANCH\n").unwrap();
+    engine.send("그리고".into());
+    let told = branch(&done(&rx)).flatten().unwrap();
+    assert!(told.starts_with("x-") && !told.contains("BRANCH"), "{told}");
+    std::fs::write(&head_file, format!("{}\n", "0".repeat(40))).unwrap();
+    engine.send("또".into());
+    assert_eq!(branch(&done(&rx)), Some(None));
+    // 그대로면 다시 말하지 않는다.
+    engine.send("끝".into());
+    assert_eq!(branch(&done(&rx)), None);
+}
+
+/// 폴더의 `.git` 이 되가리키지 않는 남의 저장소면 그 가지를 읽지 않는다.
+#[test]
+fn a_borrowed_git_folder_tells_no_branch() {
+    let bed = Bed::new("borrowed");
+    let other = bed.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "theirs"]);
+    let to = other.join(".git");
+    std::fs::write(bed.work(".git"), format!("gitdir: {}\n", to.display())).unwrap();
+    let (url, _) = bed.model(vec![]);
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::New));
+    assert!(matches!(next(&rx), Msg::Opened(h) if h.branch.is_none()));
 }
 
 #[test]

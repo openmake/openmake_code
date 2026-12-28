@@ -21,6 +21,7 @@
     "allow-chat-new",
     "allow-chat-pick-folder",
     "allow-chat-open-connect",
+    "allow-chat-open-settings",
     "allow-chat-guide",
     "allow-chat-show-dialog"
   ]

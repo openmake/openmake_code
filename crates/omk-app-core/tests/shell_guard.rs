@@ -89,6 +89,7 @@ const OPEN: [(&str, &[&str]); 5] = [
             "allow-chat-more",
             "allow-chat-new",
             "allow-chat-open-connect",
+            "allow-chat-open-settings",
             "allow-chat-pick-folder",
             "allow-chat-send",
             "allow-chat-sessions",
