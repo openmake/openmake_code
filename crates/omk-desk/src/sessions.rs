@@ -6,7 +6,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use omk_agent::{Conversation, Header, Journal, Loaded, load};
 use omk_bridge_conn::device_id::{root_device_id, uuid_v4};
@@ -59,18 +59,30 @@ impl Drop for Locked {
 
 /// Windows 는 여는 방식([`writer`])이 이미 혼자 쓰게 한다.
 #[cfg(windows)]
-fn lock(f: File) -> Result<Locked, String> {
+fn lock(f: File, _: impl FnOnce()) -> Result<Locked, String> {
     Ok(Locked(f))
 }
 
+/// 막혔으면 `wait` 뒤에 한 번만 더 해 본다.
 #[cfg(not(windows))]
-fn lock(f: File) -> Result<Locked, String> {
+fn lock(f: File, wait: impl FnOnce()) -> Result<Locked, String> {
     use std::fs::TryLockError;
-    match f.try_lock() {
+    let mut tried = f.try_lock();
+    if matches!(tried, Err(TryLockError::WouldBlock)) {
+        wait();
+        tried = f.try_lock();
+    }
+    match tried {
         Ok(()) => Ok(Locked(f)),
         Err(TryLockError::WouldBlock) => Err(IN_USE.to_owned()),
         Err(TryLockError::Error(e)) => Err(format!("세션 파일을 잠그지 못했습니다: {e}")),
     }
+}
+
+/// 쓰려는 쪽의 기다림 — 목록이 쓰는 중인지 보는 동안([`Store::is_open`])만 막힌 것이면 이 안에 풀린다. 새 세션은 여기서 막히면 끝까지
+/// 저장되지 않는다.
+fn nap() {
+    std::thread::sleep(Duration::from_millis(10));
 }
 
 /// 있는 세션 파일을 연다.
@@ -179,7 +191,7 @@ impl Store {
         let f = o
             .open(&path)
             .map_err(|e| failed("세션 파일을 만들지 못했습니다", &path, &e))?;
-        let mut f = lock(f)?;
+        let mut f = lock(f, nap)?;
         let head = Header {
             id: id.to_owned(),
             folder: self.folder.clone(),
@@ -225,7 +237,7 @@ impl Store {
             }
             .to_owned());
         }
-        let mut f = lock(open(&path, true)?)?;
+        let mut f = lock(open(&path, true)?, nap)?;
         #[cfg(unix)]
         f.0.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .map_err(|e| failed("권한을 바꾸지 못했습니다", &path, &e))?;
@@ -288,7 +300,7 @@ impl Store {
 
     /// 어느 창이 쓰는 중인가. 보는 동안만 잠근다 — 파일은 바꾸지 않는다.
     pub fn is_open(&self, id: &str) -> bool {
-        let locked = |p: &Path| lock(open(p, true)?).map(drop);
+        let locked = |p: &Path| lock(open(p, true)?, || ()).map(drop);
         valid_id(id) && locked(&self.file(id)).is_err_and(|e| e == IN_USE)
     }
 
@@ -320,7 +332,7 @@ impl Store {
         // 링크이거나 남의 것이면 열지 않고 그 이름만 지운다.
         if look(&path).is_ok() {
             match writer().open(&path) {
-                Ok(f) => drop(lock(f)?),
+                Ok(f) => drop(lock(f, nap)?),
                 Err(e) if busy(&e) => return Err(IN_USE.to_owned()),
                 Err(_) => {}
             }
@@ -465,6 +477,26 @@ mod tests {
         assert!(why(s.resume(&id)).contains("다른 창"));
         assert!(why(s.delete(&id)).contains("다른 창"));
         drop(old);
+        assert!(s.resume(&id).is_ok());
+    }
+
+    /// 목록이 보느라 잠깐 잠근 것에 막히면 풀리기를 한 번 기다린다. 계속 쥔 것이면 쓰는 중이다.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_short_look_does_not_stop_a_writer() {
+        use super::{Duration, IN_USE, lock, open};
+        let t = tmp("look");
+        let s = store(&t, "a");
+        let id = written(&s);
+        let file = || open(&s.file(&id), true).unwrap();
+        let looking = file();
+        looking.lock().unwrap();
+        assert!(lock(file(), || ()).is_err_and(|e| e == IN_USE));
+        assert!(s.is_open(&id));
+        let from = std::time::Instant::now();
+        assert!(why(s.resume(&id)).contains("다른 창"));
+        assert!(from.elapsed() >= Duration::from_millis(10));
+        assert!(lock(file(), || looking.unlock().unwrap()).is_ok());
         assert!(s.resume(&id).is_ok());
     }
 
