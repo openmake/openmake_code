@@ -9,7 +9,7 @@
 | **터미널 CLI** `openmake-code` | 터미널에서 폴더를 연결하거나 작업을 바로 만들어 따라간다 | 터미널에서 쓰는 사람 |
 
 앱과 CLI 의 대부분은 **OpenMake 서버**([openmake_llm](https://github.com/openmake/openmake_llm))가 있어야 쓴다. 이 저장소에는 서버가 없다.
-서버 없이 쓸 수 있는 것은 하나, CLI 의 로컬 에이전트(`openmake-code agent`, 실험)다 — [서버 없이 쓰기](#서버-없이-쓰기).
+서버 없이 쓸 수 있는 것은 이 PC 에서 도는 대화다(미리 보기) — 앱의 메뉴 `대화 (미리 보기)…` 와 CLI 의 `openmake-code agent`. [서버 없이 쓰기](#서버-없이-쓰기).
 
 - [설치](#설치) · [처음 쓰기](#처음-쓰기) · [업데이트와 제거](#업데이트와-제거) · [문서](#문서) · [개발](#개발)
 
@@ -164,11 +164,16 @@ openmake-code help
 - `"<할 일>" --dir <폴더>` — 작업을 만들어 끝까지 따라간다.
 
 판은 `openmake-code --version` 으로 본다(0.10.0 부터). **0.9.0 까지는 `--version` 같은 모르는 첫 인자도 "목표"가 되어 작업을 만든다** — 도움말은 `help` 로 본다.
-모든 명령과 옵션, 실험 기능인 로컬 에이전트(`openmake-code agent`)는 [crates/omk-cli/README.md](crates/omk-cli/README.md).
+모든 명령과 옵션, 미리 보기인 로컬 에이전트(`openmake-code agent`)는 [crates/omk-cli/README.md](crates/omk-cli/README.md).
 
 ### 서버 없이 쓰기
 
-로컬 에이전트는 로그인하지 않고 이 PC 의 모델 서버(llama.cpp, Ollama)나 OpenAI 호환 제공자에 바로 붙여 쓸 수 있다(0.11.0 부터).
+로컬 에이전트는 로그인하지 않고 이 PC 의 모델 서버(llama.cpp, Ollama)나 OpenAI 호환 제공자에 바로 붙여 쓸 수 있다(CLI 는 0.11.0 부터).
+**미리 보기**다. 동작과 저장하는 형식이 바뀔 수 있다.
+
+앱에서는 메뉴의 `대화 (미리 보기)…` 를 고른다. 폴더를 고르고 모델을 연결하면 대화가 열린다. 파일을 바꾸거나 명령을 실행하기 전에 확인 창이 뜬다. 창을 닫아도 대화는 계속 돌고, 메뉴에서 멈출 수 있다.
+
+CLI 에서는 이렇게 쓴다.
 
 ```bash
 openmake-code agent setup
@@ -226,7 +231,7 @@ openmake-code agent --dir ~/work/my-project
 
 | 문서 | 내용 |
 |---|---|
-| [crates/omk-cli/README.md](crates/omk-cli/README.md) | CLI 의 명령·옵션·설정 파일·확인 창, 로컬 에이전트(실험) |
+| [crates/omk-cli/README.md](crates/omk-cli/README.md) | CLI 의 명령·옵션·설정 파일·확인 창, 로컬 에이전트(미리 보기) |
 | [crates/omk-app/README.md](crates/omk-app/README.md) · [omk-app-core](crates/omk-app-core/README.md) | 앱의 구조·빌드·시험, 저장 자리, 업데이트 |
 | [docs/releasing.md](docs/releasing.md) | 릴리스 만들기, 서버에 게시하기, 업데이트 서명, 되돌리기, 옛 앱에서 넘어오기 |
 | [crates/omk-bridge-core/README.md](crates/omk-bridge-core/README.md) | 보안 코어 — 파일·exec·샌드박스·로컬 브라우저의 설계와 남는 위험, 적합성 fixture |
@@ -246,7 +251,7 @@ Cargo workspace 다. 서버·웹·TS 구현(적합성 기준)은 [openmake_llm](
 | `omk-bridge-host` | 코어와 연결을 호스트 값으로 잇는 호스트 — 앱·CLI·헬퍼가 같은 코드를 쓴다 |
 | [`omk-api`](crates/omk-api/README.md) | REST 클라이언트 |
 | [`omk-cli`](crates/omk-cli/README.md) | 터미널 CLI(실행 파일 `openmake-code`) |
-| [`omk-agent`](crates/omk-agent/README.md) · [`omk-mcp`](crates/omk-mcp/README.md) | `openmake-code agent`(실험)의 로컬 에이전트 루프와 MCP 클라이언트 |
+| [`omk-agent`](crates/omk-agent/README.md) · [`omk-mcp`](crates/omk-mcp/README.md) | `openmake-code agent`(미리 보기)의 로컬 에이전트 루프와 MCP 클라이언트 |
 | [`omk-desk`](crates/omk-desk/README.md) | 로컬 에이전트를 붙이는 코드 — CLI 와 상주 앱이 함께 쓴다. 터미널도 화면도 모른다 |
 | [`omk-app`](crates/omk-app/README.md) · [`omk-app-core`](crates/omk-app-core/README.md) | 상주 앱(Tauri 2)의 껍데기와 화면 없는 부분 |
 | [`omk-helper`](crates/omk-helper/README.md) | 브리지 호스트를 stdio JSON-lines 로 부리는 실행 파일 — 시험용이며 배포하지 않는다 |

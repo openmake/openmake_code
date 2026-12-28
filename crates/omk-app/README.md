@@ -55,9 +55,12 @@ macOS 알림은 `.app` 묶음에서만 뜬다. 서명은 ad-hoc 이다. 판은 �
 (cd tools/helper-harness && npm ci --ignore-scripts)
 cargo build -p omk-app --features smoke
 node tools/app-smoke/smoke.cjs target/debug/omk-app
+node tools/app-smoke/chat.cjs target/debug/omk-app
 ```
 
-끝에 `--shots <폴더>` 를 붙이면 화면을 그 폴더에 찍어 둔다.
+`chat.cjs` 는 OpenMake 서버 없이 이 PC 의 대화를 돈다: 가짜 모델 서버로 폴더 → 연결 → 질문 → 허락 → 답, 창을 닫은 채 멈추기와 끝나기, 도는 중의 종료. 폴더 고르기 창과 알림은 OS 의 것이라 눈으로 본다.
+
+`smoke.cjs` 끝에 `--shots <폴더>` 를 붙이면 화면을 그 폴더에 찍어 둔다.
 
 깔린 앱이 스스로 바뀌는 길은 `tools/app-smoke/update.cjs` 가 Windows CI 에서 진짜 설치 프로그램으로 돈다: 판을 0.0.1 로 낮추고 임시 공개 키를 넣은
 옛 판을 깔아, 이번 판을 받게 한다. 파일이 서명과 다르면 버리는 것과, 바뀐 앱이 다시 켜져 같은 서버를 쓰는 것까지 본다. 릴리스 키는 쓰지 않는다.

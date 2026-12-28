@@ -291,6 +291,8 @@ impl Shell for TrayShell {
     }
 
     fn notify(&self, n: &Notice, title: String, body: String) {
+        #[cfg(feature = "smoke")]
+        println!("notify {}", n.id);
         os::notify(self.state().handle.clone(), n.clone(), title, body);
     }
 

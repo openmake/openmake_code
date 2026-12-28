@@ -1,4 +1,4 @@
-/** 앱 연기 시험(smoke.cjs)과 업데이트 연기 시험(update.cjs)이 함께 쓰는 손과 눈 — 가짜 서버, 설정 넣기, 앱을 띄워 고르고 읽기. */
+/** 앱 연기 시험(smoke.cjs·chat.cjs)과 업데이트 연기 시험(update.cjs)이 함께 쓰는 손과 눈 — 가짜 서버, 설정 넣기, 앱을 띄워 고르고 읽기. */
 'use strict';
 const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -128,6 +128,8 @@ function launch(exe, home, env) {
   const say = (l) => child.stdin.write(`${l}\n`);
   a.pick = (p) => say(`pick ${JSON.stringify(p)}`);
   a.close = (label) => say(`close ${label}`);
+  /** 대화할 폴더를 고른 셈 친다. */
+  a.folder = (dir) => say(`folder ${dir}`);
   a.state = () => say('state');
   /** 창에서 식을 하나 돌린다. 창이 없으면 null. 페이지가 바뀌는 순간의 물음은 답이 사라지므로 되풀이해 묻는 쪽은 짧게 기다린다. */
   a.eval = async (label, js, ms = 5000) => {
