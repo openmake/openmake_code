@@ -17,7 +17,6 @@ mod bundle;
 mod change_confirm;
 #[cfg(test)]
 mod change_shown_tests;
-mod commands;
 mod confirm;
 mod context;
 mod evidence;
@@ -39,20 +38,17 @@ mod rsi;
 mod run;
 mod screen;
 mod server_log;
-mod sessions;
 mod setup;
 mod share;
 #[cfg(test)]
 mod shell_shown_tests;
 mod show;
 mod tasks;
-mod trust;
 mod trust_cmd;
 mod tty;
 mod tui;
 mod unconfined;
 mod undo;
-mod undo_store;
 mod update_notice;
 mod upload;
 mod window;
@@ -62,7 +58,10 @@ use std::time::Duration;
 
 use omk_bridge_conn::runtime::host_runtime;
 use omk_bridge_host::visible;
-use omk_desk::{agent_config, api, config, link, private_file, providers, text};
+use omk_desk::{
+    agent_config, api, commands, config, link, private_file, providers, sessions, text, trust,
+    undo_store,
+};
 
 use args::Command;
 use context::{Context, Stop};

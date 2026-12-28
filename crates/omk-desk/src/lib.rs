@@ -2,9 +2,13 @@
 
 pub mod agent_config;
 pub mod api;
+pub mod commands;
 pub mod config;
 pub mod json_help;
 pub mod link;
 pub mod private_file;
 pub mod providers;
+pub mod sessions;
 pub mod text;
+pub mod trust;
+pub mod undo_store;

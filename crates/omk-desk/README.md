@@ -8,6 +8,10 @@
 | `config` | `~/.openmake/config.json` 과 PC id — Node 판과 같은 자리·형식 |
 | `agent_config` | `~/.openmake/agent.json` 과 사용자의 `AGENTS.md` |
 | `providers` · `link` | 모델 연결(`providers.json`)을 읽고 고치고, 이번에 쓸 연결을 고른다 |
+| `sessions` | 세션 파일 — 저장하고, 고르고, 잇는다 |
+| `undo_store` | 되돌리기 저장소 — 세션마다 내용 조각과 목록 |
+| `trust` | 허락의 기록 — 폴더·꾸러미마다 무엇을 허락했는지 |
+| `commands` | 사용자 명령 — 폴더의 `*.md` 가 `/이름` 명령이 된다 |
 | `api` | 한도와 REST 오류의 글 |
 | `json_help` | 사람이 고치는 JSON 을 읽고, 틀린 곳을 알린다 |
 | `text` | 길이·자르기·공백·시각 — Node 판과 같은 셈 |
