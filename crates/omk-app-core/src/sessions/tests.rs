@@ -130,6 +130,11 @@ fn link(name: &str, url: &str) -> Provider {
     }
 }
 
+/// 줄인 폴더. 나누는 글자는 OS 의 것이다.
+fn short(name: &str) -> String {
+    format!("~{}{name}", std::path::MAIN_SEPARATOR)
+}
+
 fn view(s: &Sessions) -> View {
     s.view("~/work", None, &Strings::new(Lang::De))
 }
@@ -505,7 +510,7 @@ fn what_was_asked_is_what_is_deleted() {
         panic!("지우기의 답이 아니다");
     };
     assert_eq!((done.gone, &done.ids), (1, &vec![id.clone()]));
-    assert_eq!(done.folder.as_deref(), Some("~/work"));
+    assert_eq!(done.folder, Some(short("work")));
     assert!(twin.exists() && !p.path(&id).exists());
 }
 
@@ -571,7 +576,7 @@ fn the_end_of_a_deletion_is_told_after_moving() {
     assert!(!v.deleting);
     assert_eq!(
         serde_json::to_value(v.deleted).unwrap(),
-        json!({"folder": "~/work", "ids": [id], "gone": 0, "missing": 1, "busy": 0, "failed": 0, "why": null})
+        json!({"folder": short("work"), "ids": [id], "gone": 0, "missing": 1, "busy": 0, "failed": 0, "why": null})
     );
 }
 
@@ -605,11 +610,11 @@ fn a_row_is_deleted_from_its_own_folder() {
     // 맨 앞은 고른 폴더의 것이다.
     assert_eq!((ids(&s).len(), &ids(&s)[0]), (3, &here));
 
-    for (id, folder, title) in [(&far, Some("~/blog"), "저기"), (&broken, None, "")] {
+    for (id, folder, title) in [(&far, Some(short("blog")), "저기"), (&broken, None, "")] {
         let Step::AskDelete(d) = s.delete(id) else {
             panic!("묻지 않았다");
         };
-        assert_eq!(d.folder.as_deref(), folder);
+        assert_eq!(d.folder, folder);
         assert_eq!(d.one.as_ref().unwrap().title, title);
         let step = s.delete_agreed(d, None);
         assert!(matches!(p.drive(&mut s, step), Step::None));
@@ -619,7 +624,7 @@ fn a_row_is_deleted_from_its_own_folder() {
 
     let far = make();
     let d = counted(&p, &mut s);
-    assert_eq!((&d.ids, d.folder.as_deref()), (&vec![here], Some("~/work")));
+    assert_eq!((&d.ids, &d.folder), (&vec![here], &Some(short("work"))));
     let step = s.delete_agreed(d, None);
     assert!(matches!(p.drive(&mut s, step), Step::None));
     assert_eq!(ids(&s), [far]);
@@ -627,7 +632,7 @@ fn a_row_is_deleted_from_its_own_folder() {
     let step = s.delete_all(None);
     assert!(matches!(p.drive(&mut s, step), Step::None));
     let none = Deleted {
-        folder: Some("~/work".to_owned()),
+        folder: Some(short("work")),
         ..Deleted::default()
     };
     assert_eq!(view(&s).deleted, Some(none));
@@ -643,7 +648,7 @@ fn what_the_screen_gets() {
     assert_eq!(
         v,
         json!({"folder": "~/work", "opening": null, "deleting": false, "asking": false, "opened": 0, "deleted": null, "all": false, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
-            {"id": id, "folder": {"name": "work", "short": "~/work"}, "title": "질문", "when": "12/29 00:43", "turns": 1, "state": "ok", "why": null, "hit": null}
+            {"id": id, "folder": {"name": "work", "short": short("work")}, "title": "질문", "when": "12/29 00:43", "turns": 1, "state": "ok", "why": null, "hit": null}
         ]})
     );
     assert_eq!(
@@ -733,7 +738,7 @@ fn every_folder_in_one_list() {
     );
     assert_eq!(
         (&v["head"]["short"], &v["head"]["host"], &v["head"]["gone"]),
-        (&json!("~/blog"), &json!("a.example.com"), &json!(true))
+        (&json!(short("blog")), &json!("a.example.com"), &json!(true))
     );
     let model = v["head"]["model"].as_str().unwrap();
     assert!(model.starts_with("m-"), "{model}");

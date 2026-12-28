@@ -7,7 +7,7 @@ use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::model::{Action, Block, Head, Link, Sandbox, State, Update};
 use omk_app_core::chat::tools::Count;
 use omk_app_core::chat::work::{Detail, Op};
-use omk_app_core::controller::Ready;
+use omk_app_core::controller::{Ready, Sent};
 use omk_app_core::dialog::Ask;
 use omk_app_core::notice::chat_end;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
@@ -46,7 +46,7 @@ impl App {
 
     fn say(&self, text: &str) -> Option<String> {
         self.rt
-            .block_on(self.handle.chat_send(text.into()))
+            .block_on(self.handle.chat_send(text.into(), None))
             .unwrap()
             .text
     }
@@ -483,7 +483,7 @@ fn an_update_replaces_the_app_after_the_chat_ends() {
     a.fake.wait("talk dropped");
     // 끝내는 동안 보낸 말은 받지 않는다 — 받으면 답 없이 사라진다.
     assert!(a.say("하나 더").is_some());
-    let undo = a.rt.block_on(a.handle.chat_undo(false)).unwrap();
+    let undo = a.rt.block_on(a.handle.chat_undo(false, None)).unwrap();
     assert!(!undo.accepted && undo.text.is_some());
     std::thread::sleep(Duration::from_millis(200));
     let installs = |a: &App| a.fake.all().iter().any(|l| l.starts_with("install"));
@@ -684,7 +684,7 @@ fn an_open_chat_is_read_while_it_runs() {
     a.talk(asks(1));
     assert_eq!(a.chat().state, State::Asking);
     assert!(read().accepted);
-    a.handle.chat_stop();
+    a.handle.chat_stop(None);
     assert_eq!(a.chat().state, State::Stopping);
     assert!(read().accepted);
     a.talk(done(End::Stopped));
@@ -759,7 +759,7 @@ fn a_line_is_opened_from_its_own_chat() {
 #[test]
 fn undoing_waits_for_the_answer_and_ends_quietly() {
     let a = App::chatting(|_| {});
-    let undo = |redo| a.rt.block_on(a.handle.chat_undo(redo)).unwrap();
+    let undo = |redo| a.rt.block_on(a.handle.chat_undo(redo, None)).unwrap();
     assert_eq!(a.say("고쳐 줘"), None);
     let no = undo(false);
     assert!(!no.accepted && no.text.is_some());
@@ -775,4 +775,105 @@ fn undoing_waits_for_the_answer_and_ends_quietly() {
     assert_eq!(a.chat().state, State::Idle);
     // 창이 닫혀 있어도 사용자가 답한 일이다.
     assert_eq!(a.count(END) + a.count(CRASH), 0);
+}
+
+/// 화면이 보고 있는 세션을 말하면, 그것이 열려 있을 때만 한다 — 보고 누르는 사이에 다른 세션이 열렸을 수 있다.
+#[test]
+fn what_is_meant_for_another_session_is_not_done() {
+    const OTHER: &str = "다른 세션이 열려 있어 하지 않았습니다.";
+    let a = App::chatting(|_| {});
+    let send = |to: &str| {
+        a.rt.block_on(a.handle.chat_send("해 줘".into(), Some(to.into())))
+            .unwrap()
+    };
+    let undo = |redo, to: &str| {
+        a.rt.block_on(a.handle.chat_undo(redo, Some(to.into())))
+            .unwrap()
+    };
+    let refused = |s: Sent| !s.accepted && s.text.as_deref() == Some(OTHER);
+
+    // 번호 없이 열린 세션도 화면이 말한 것과 같다고 보지 않는다.
+    assert!(refused(send("s1")) && refused(undo(false, "s1")));
+    a.handle.chat_new();
+    a.until("대화", |a| a.count("talk open /c p") == 2);
+    // 여는 중에는 세션이 아직 없다 — 하지 않지만, 다른 세션이 열려 있다고 말하지도 않는다.
+    let not_now = |s: Sent| !s.accepted && s.text.is_some_and(|t| t != OTHER);
+    assert!(not_now(send("s1")) && not_now(undo(false, "s1")));
+    a.handle.chat_stop(Some("s1".into()));
+    assert_eq!(a.chat().state, State::Opening);
+    a.talk(Msg::Opened(Head {
+        id: Some("s1".into()),
+        ..head()
+    }));
+    assert!(refused(send("s2")));
+    assert!(refused(undo(false, "s2")) && refused(undo(true, "s2")));
+    assert_eq!(a.chat().state, State::Idle);
+    assert!(a.chat().blocks.is_empty());
+
+    assert!(send("s1").accepted);
+    assert_eq!(a.chat().state, State::Running);
+    a.handle.chat_stop(Some("s2".into()));
+    assert_eq!(a.chat().state, State::Running);
+    a.handle.chat_stop(Some("s1".into()));
+    assert_eq!(a.chat().state, State::Stopping);
+    a.talk(done(End::Stopped));
+
+    assert!(undo(true, "s1").accepted);
+    a.talk(done(End::Undone));
+    assert_eq!(a.count("talk undo true"), 1);
+    assert_eq!(a.count("talk undo false"), 0);
+    assert_eq!(a.count("talk stop"), 1);
+    let all = a.fake.all();
+    let sent = all.iter().filter(|l| l.starts_with("talk send"));
+    assert_eq!(sent.count(), 1);
+
+    // 보고 있던 세션이 저절로 끝났다. 열린 것이 없다.
+    a.talk(Msg::Closed);
+    assert_eq!(a.chat().state, State::None);
+    assert!(not_now(send("s1")) && not_now(undo(false, "s1")));
+}
+
+/// 여는 중에 답을 기다리는 물음이 있으면 화면에 그렇게 말한다. 답하거나 거두면 자리째 없다.
+#[test]
+fn an_opening_chat_tells_when_it_waits_for_an_answer() {
+    let a = App::chatting(|_| {});
+    let waits = || {
+        let v = serde_json::to_value(a.chat()).unwrap();
+        (
+            v["state"].as_str().unwrap().to_owned(),
+            v.get("waits").cloned(),
+        )
+    };
+    let is = |state: &str, waits: Option<bool>| (state.to_owned(), waits.map(Value::Bool));
+    a.handle.chat_new();
+    a.until("여는 중", |a| a.chat().state == State::Opening);
+    assert_eq!(waits(), is("opening", None));
+    let seq = a.chat().seq;
+    a.talk(asks(1));
+    a.talk(asks(2));
+    assert_eq!(waits(), is("opening", Some(true)));
+    a.talk(Msg::Withdrawn(1));
+    assert_eq!(waits(), is("opening", Some(true)));
+    a.fake.wait("dialog true");
+    a.press(Button::Deny);
+    a.fake.wait("talk answer 2 No");
+    assert_eq!(waits(), is("opening", None));
+    // 물음 넷의 움직임도 바뀐 것이다 — `seq` 만 보는 화면도 다시 그린다.
+    assert_eq!(a.chat().seq, seq + 4);
+
+    // 묻는 사이에 멈췄다.
+    a.talk(asks(3));
+    assert_eq!(waits(), is("opening", Some(true)));
+    a.handle.chat_stop(None);
+    assert_eq!(waits(), is("stopping", None));
+    a.talk(Msg::Failed(Default::default()));
+    assert_eq!(a.chat().state, State::None);
+
+    // 다 연 뒤의 물음은 상태가 말한다.
+    a.handle.chat_new();
+    a.until("여는 중", |a| a.chat().state == State::Opening);
+    a.talk(Msg::Opened(head()));
+    assert_eq!(a.say("해 줘"), None);
+    a.talk(asks(4));
+    assert_eq!(waits(), is("asking", None));
 }

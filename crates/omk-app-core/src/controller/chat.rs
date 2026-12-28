@@ -38,11 +38,12 @@ use crate::sessions::{Got, Part};
 pub(super) enum Say {
     View(u64, oneshot::Sender<View>),
     More(u64, oneshot::Sender<Vec<Block>>),
-    Send(String, oneshot::Sender<Sent>),
+    /// 뒤의 글은 화면이 보고 있는 세션이다. 열린 세션과 다르면 하지 않는다. 없으면 가리지 않는다([`Say::Undo`]·[`Say::Stop`] 도 같다).
+    Send(String, Option<String>, oneshot::Sender<Sent>),
     /// 열린 대화를 읽는 손잡이, 또는 없는 까닭(화면의 언어).
     Look(oneshot::Sender<Result<Look, String>>),
-    Undo(bool, oneshot::Sender<Sent>),
-    Stop,
+    Undo(bool, Option<String>, oneshot::Sender<Sent>),
+    Stop(Option<String>),
     New,
     PickFolder,
     Folder(String),
@@ -149,6 +150,11 @@ impl Chat {
         self.model.state() != State::None
     }
 
+    /// 화면이 말한 세션이 지금 열린 것이 아니다. 화면이 말하지 않았으면 가리지 않는다.
+    fn is_other(&self, session: Option<&str>) -> bool {
+        session.is_some() && self.session() != session
+    }
+
     /// 창을 보고 있지 않다 — 창이 닫혔거나 앱이 앞에 있지 않다.
     fn is_away(&self) -> bool {
         !self.visible || !self.focused
@@ -167,8 +173,9 @@ impl Handle {
         self.ask(|tx| Msg::Chat(Say::More(before, tx))).await
     }
 
-    pub async fn chat_send(&self, text: String) -> Option<Sent> {
-        self.ask(|tx| Msg::Chat(Say::Send(text, tx))).await
+    /// `session` 을 주면 그 세션이 열려 있을 때만 보낸다.
+    pub async fn chat_send(&self, text: String, session: Option<String>) -> Option<Sent> {
+        self.ask(|tx| Msg::Chat(Say::Send(text, session, tx))).await
     }
 
     /// 열린 대화에서 하나를 읽는다 — 질문이 도는 동안에도 답한다. 열린 대화가 없거나 그사이 끝나면 `refuse` 가 까닭으로 답을 만든다.
@@ -263,13 +270,14 @@ impl Handle {
             .await
     }
 
-    /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 확인 창을 거치고, 결과는 대화의 조각으로 온다.
-    pub async fn chat_undo(&self, redo: bool) -> Option<Sent> {
-        self.ask(|tx| Msg::Chat(Say::Undo(redo, tx))).await
+    /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 확인 창을 거치고, 결과는 대화의 조각으로 온다. `session` 을 주면 그 세션이 열려 있을 때만 한다.
+    pub async fn chat_undo(&self, redo: bool, session: Option<String>) -> Option<Sent> {
+        self.ask(|tx| Msg::Chat(Say::Undo(redo, session, tx))).await
     }
 
-    pub fn chat_stop(&self) {
-        self.send(Msg::Chat(Say::Stop));
+    /// `session` 을 주면 그 세션이 열려 있을 때만 멈춘다. 여는 중에는 세션이 아직 없으니 주지 않고 부른다.
+    pub fn chat_stop(&self, session: Option<String>) {
+        self.send(Msg::Chat(Say::Stop(session)));
     }
 
     /// 같은 폴더에서 새 대화를 연다.
@@ -337,8 +345,8 @@ impl<S: Shell> Controller<S> {
                 self.explain(&mut blocks);
                 let _ = tx.send(blocks);
             }
-            Say::Send(text, tx) => {
-                let why = self.chat_send(text);
+            Say::Send(text, session, tx) => {
+                let why = self.chat_send(text, session.as_deref());
                 let _ = tx.send(Sent {
                     accepted: why.is_none(),
                     text: why.map(|k| self.strings.get(k).to_owned()),
@@ -347,18 +355,15 @@ impl<S: Shell> Controller<S> {
             Say::Look(tx) => {
                 let _ = tx.send(self.chat_reader());
             }
-            Say::Undo(redo, tx) => {
-                let accepted = self.chat.model.state() == State::Idle && !self.model.is_stopping();
-                let why = (!accepted).then(|| self.strings.get(key!("chat.notNow")).to_owned());
+            Say::Undo(redo, session, tx) => {
+                let why = self.chat_undo(redo, session.as_deref());
                 let _ = tx.send(Sent {
-                    accepted,
-                    text: why,
+                    accepted: why.is_none(),
+                    text: why.map(|k| self.strings.get(k).to_owned()),
                 });
-                if accepted {
-                    self.chat_step(In::Undo(redo));
-                }
             }
-            Say::Stop => self.chat_step(In::Stop),
+            Say::Stop(session) if self.chat.is_other(session.as_deref()) => {}
+            Say::Stop(_) => self.chat_stop(),
             Say::New => self.chat_look(By::Chat, self.chat.folder.clone()),
             Say::PickFolder => self.chat_pick_folder(),
             Say::Folder(f) => self.chat_look(By::Folder, f),
@@ -595,7 +600,22 @@ impl<S: Shell> Controller<S> {
     }
 
     /// 받지 않았으면 그 까닭의 문구.
-    fn chat_send(&mut self, text: String) -> Option<&'static str> {
+    fn chat_undo(&mut self, redo: bool, session: Option<&str>) -> Option<&'static str> {
+        if self.chat.model.is_talking() && self.chat.is_other(session) {
+            return Some(key!("chat.otherSession"));
+        }
+        if self.chat.model.state() != State::Idle || self.model.is_stopping() {
+            return Some(key!("chat.notNow"));
+        }
+        self.chat_step(In::Undo(redo));
+        None
+    }
+
+    /// 받지 않았으면 그 까닭의 문구.
+    fn chat_send(&mut self, text: String, session: Option<&str>) -> Option<&'static str> {
+        if self.chat.model.is_talking() && self.chat.is_other(session) {
+            return Some(key!("chat.otherSession"));
+        }
         let first = text.split_whitespace().next().unwrap_or("");
         if COMMANDS.iter().any(|(name, _)| *name == first) {
             return Some(key!("chat.notSent.command"));

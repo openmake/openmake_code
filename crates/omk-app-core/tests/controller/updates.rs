@@ -39,7 +39,7 @@ impl App {
             self.talk(Msg::Opened(head()));
             self.handle.chat_visible(true);
         }
-        let sent = self.rt.block_on(self.handle.chat_send("질문".into()));
+        let sent = self.rt.block_on(self.handle.chat_send("질문".into(), None));
         assert_eq!(sent.unwrap().text, None);
         self.talk(done(end));
         self.chat();
