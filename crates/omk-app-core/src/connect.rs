@@ -21,11 +21,14 @@ use serde::{Deserialize, Serialize};
 use crate::dialog::{Message, Then};
 use crate::key;
 use crate::keys::{Kept, ModelKey, NotSaved, ProviderKey, ReadResult, Secret};
-use crate::l10n::{Line, Strings, Text, Told};
+use crate::l10n::{Given, Line, Strings, Text, Told};
 use crate::said;
 
 /// `설명서 열기` 가 여는 곳. 화면이 주소를 정하지 않는다.
 pub const GUIDE: &str = "https://github.com/openmake/openmake_code/blob/main/crates/omk-cli/README.md#서버-없이-쓰기직접-연결";
+/// 터미널용 실행 파일을 받는 법.
+pub const CLI_GUIDE: &str =
+    "https://github.com/openmake/openmake_code/blob/main/README.md#터미널-cli";
 
 /// 실제로 붙여 확인한 서버 — `omk-cli/README.md` 의 표와 같다. 나머지는 찾아 주되 확인하지 않았다고 알린다.
 const CHECKED: [&str; 2] = ["Ollama", "llama.cpp"];
@@ -334,7 +337,7 @@ impl Models {
                         Some(how) => file(&how),
                         None => Told {
                             text: Text::key(key!("connect.warning.file")),
-                            given: vec![Text::Raw(why)],
+                            given: vec![Given::Got(Some(key!("said.from.why")), why)],
                         },
                     }),
                 };
@@ -536,7 +539,7 @@ fn beside(k: &KeySource) -> String {
 
 /// 저장하지 못했고 보관함의 키도 앞의 것이 아니다. 까닭은 곁에 둔다.
 fn not_back(why: Told) -> Fault {
-    let mut given = vec![why.text];
+    let mut given = vec![Given::Word(why.text)];
     given.extend(why.given);
     Fault {
         at: At::Form,
@@ -551,7 +554,7 @@ fn not_back(why: Told) -> Fault {
 fn file(why: &Said) -> Told {
     said::told(why).unwrap_or_else(|| Told {
         text: Text::key(key!("connect.err.file")),
-        given: vec![Text::Raw(why.text.clone())],
+        given: vec![Given::Got(None, why.text.clone())],
     })
 }
 

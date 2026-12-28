@@ -17,7 +17,7 @@ use super::{Controller, Handle, Msg, Shell};
 use crate::agent::{self, End, FindKey, Open, Talk};
 use crate::chat::changes::Changes;
 use crate::chat::model::{Block, In, Model, Out, SEND_MAX, State, View};
-use crate::connect::{Key, KeyState};
+use crate::connect::{CLI_GUIDE, Key, KeyState};
 use crate::dialog::{Answer, Message};
 use crate::key;
 use crate::keys::Secret;
@@ -36,6 +36,7 @@ pub(super) enum Say {
     PickFolder,
     Folder(String),
     OpenConnect,
+    Guide,
     ShowDialog,
     Visible(bool),
     Focused(bool),
@@ -177,6 +178,11 @@ impl Handle {
         self.send(Msg::Chat(Say::OpenConnect));
     }
 
+    /// 터미널용 실행 파일을 받는 법.
+    pub fn chat_guide(&self) {
+        self.send(Msg::Chat(Say::Guide));
+    }
+
     /// 확인 창을 앞으로 가져온다.
     pub fn chat_show_dialog(&self) {
         self.send(Msg::Chat(Say::ShowDialog));
@@ -251,6 +257,7 @@ impl<S: Shell> Controller<S> {
             Say::PickFolder => self.chat_pick_folder(),
             Say::Folder(f) => self.chat_look(f),
             Say::OpenConnect => self.shell.show_connect(),
+            Say::Guide => self.open_guide(CLI_GUIDE),
             Say::ShowDialog => self.raise_dialog(),
             Say::Visible(on) => {
                 self.chat.visible = on;

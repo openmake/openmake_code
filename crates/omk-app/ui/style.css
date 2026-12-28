@@ -52,25 +52,37 @@ input[type=text], input[type=password] {
 .note { color: var(--dim); font-size: 12px; }
 .good { color: var(--good); }
 .warn { color: var(--warn); }
-/* 말에 딸린 값과 명령 — 접힌 줄은 들여 쓰고, 글자는 적힌 차례대로 그린다. */
-.given {
+/* 말에 딸린 것 — 받은 글은 인용의 모양, 앱이 주는 명령은 명령의 모양이다. 글자는 적힌 차례대로 그린다. */
+.from { display: block; margin-top: 4px; color: var(--dim); font-size: 11px; font-weight: 600; }
+.given, .run {
   display: block;
   margin: 4px 0;
-  padding: 3px 8px 3px calc(8px + 2ch);
   max-height: 9em;
   overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel);
   color: var(--text);
-  font: 12px/1.5 ui-monospace, "SF Mono", Consolas, monospace;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  text-indent: -2ch;
   direction: ltr;
   unicode-bidi: bidi-override;
   user-select: text;
 }
+.given {
+  padding: 1px 8px;
+  border-left: 3px solid var(--line);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.from + .given { margin-top: 1px; }
+.run {
+  padding: 3px 8px 3px calc(8px + 2ch);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  font: 12px/1.5 ui-monospace, "SF Mono", Consolas, monospace;
+  text-indent: -2ch;
+}
+/* 골라 복사하면 딸려 오지 않는다. */
+.run::before { content: "$ "; color: var(--dim); }
 .bad { color: var(--bad); }
 .cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .line { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
@@ -143,6 +155,7 @@ input[type=text], input[type=password] {
     linear-gradient(transparent, color-mix(in srgb, var(--text) 30%, transparent)) bottom / 100% 12px no-repeat scroll;
 }
 .chat #lines .warn:first-child { margin-top: 6px; }
+.chat #lines button { margin-inline-start: 8px; }
 
 /* 글줄은 가운데 760px 까지. 입력 칸도 같은 자리에 맞춘다. */
 .chat .mid { flex: 1; min-height: 0; display: flex; position: relative; }

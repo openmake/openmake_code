@@ -4,7 +4,7 @@
 use omk_desk::front::Said;
 
 use crate::key;
-use crate::l10n::{Line, Strings, Text, Told};
+use crate::l10n::{Given, Line, Strings, Text, Told};
 
 /// 읽은 것이 이 PC 밖으로 나간다는 알림. 먼저 보인다.
 pub fn leaves_this_pc(name: &str) -> bool {
@@ -25,6 +25,7 @@ pub fn mends_in_connect(name: &str) -> bool {
         "not_found",
         "not_found_v1",
         "turned_down",
+        "server_error",
         "no_model",
         "many_models",
     ]
@@ -41,8 +42,18 @@ pub fn line(said: &Said, s: &Strings) -> Line {
 /// 앱의 문구. 앱에서 할 수 없는 일이면 그렇다고 적고 터미널의 명령을 곁에 준다.
 pub fn told(said: &Said) -> Option<Told> {
     let nth = |i: usize| said.given.get(i).cloned().unwrap_or_default();
-    let all = || said.given.iter().cloned().map(Text::Raw);
-    let to_open = || Text::key(key!("said.command.open"));
+    // 문장의 끝이 값의 이름을 말한다.
+    let all = || said.given.iter().cloned().map(|g| Given::Got(None, g));
+    // 이름을 하나씩 단다. 값이 더 오면 앞의 이름을 잇는다.
+    let named = |names: &[&'static str]| -> Vec<Given> {
+        let names = names.iter().chain(names.last().into_iter().cycle());
+        (said.given.iter().cloned().zip(names))
+            .map(|(g, &name)| Given::Got(Some(name), g))
+            .collect()
+    };
+    let own = |name: &'static str, path: &str| vec![Given::Got(Some(name), path.to_owned())];
+    let run = |k: &'static str| Given::Run(Text::key(k));
+    let to_open = || run(key!("said.command.open"));
     let (text, given) = match said.name {
         // 자료가 나간다.
         "remote" | "external_model" => (Text::key(key!("said.remote")), all().collect()),
@@ -50,29 +61,59 @@ pub fn told(said: &Said) -> Option<Told> {
             (Text::key(key!("said.remoteTalk")), all().collect())
         }
         "external_subagent" => (Text::key(key!("said.remoteSubagent")), all().collect()),
-        "insecure_http" => (Text::key(key!("said.insecure")), all().collect()),
+        "insecure_http" => (
+            Text::key(key!("said.insecure")),
+            named(&[key!("connect.address")]),
+        ),
         "server_exposed" => (Text::key(key!("said.exposed")), all().collect()),
         // 지키지 못한다.
         "unconfined_key" => (
             Text::key(key!("said.keyFile")),
-            vec![Text::Raw("~/.openmake/providers.json".to_owned())],
+            own(key!("said.from.file"), "~/.openmake/providers.json"),
         ),
         "short_key" => (Text::key(key!("said.shortKey")), vec![]),
         "old_providers" => (
             Text::with(key!("said.oldFiles"), nth(0)),
-            vec![Text::Raw("~/.openmake/broken".to_owned())],
+            own(key!("said.from.folder"), "~/.openmake/broken"),
         ),
         "old_providers_stuck" => (Text::key(key!("said.oldFilesStuck")), all().collect()),
         "mcp_off" => (Text::key(key!("said.mcpOff")), all().collect()),
-        "mcp_broken" => (Text::key(key!("said.mcpBroken")), all().collect()),
+        "mcp_broken" => (
+            Text::key(key!("said.mcpBroken")),
+            named(&[key!("said.from.mcp")]),
+        ),
         // 모델 연결.
-        "offline" => (Text::key(key!("said.offline")), all().collect()),
-        "offline_port" => (Text::key(key!("said.offlinePort")), all().collect()),
-        "offline_slow" => (Text::key(key!("said.offlineSlow")), all().collect()),
+        "offline" => (
+            Text::key(key!("said.offline")),
+            named(&[key!("connect.address")]),
+        ),
+        "offline_port" => (
+            Text::key(key!("said.offlinePort")),
+            named(&[key!("connect.address")]),
+        ),
+        "offline_slow" => (
+            Text::key(key!("said.offlineSlow")),
+            named(&[key!("connect.address")]),
+        ),
         "key" => (Text::key(key!("chat.key.refused")), vec![]),
-        "not_found" => (Text::key(key!("said.notFound")), all().collect()),
-        "not_found_v1" => (Text::key(key!("said.notFoundV1")), all().collect()),
-        "turned_down" => (Text::key(key!("said.turnedDown")), all().collect()),
+        "not_found" => (
+            Text::key(key!("said.notFound")),
+            named(&[key!("connect.address"), key!("connect.model")]),
+        ),
+        "not_found_v1" => (
+            Text::key(key!("said.notFoundV1")),
+            named(&[key!("connect.address"), key!("connect.model")]),
+        ),
+        "turned_down" => (
+            Text::key(key!("said.turnedDown")),
+            named(&[key!("said.from.server")]),
+        ),
+        "server_error" => (
+            Text::with(key!("said.serverError"), nth(0)),
+            (said.given.iter().skip(1).cloned())
+                .map(|g| Given::Got(Some(key!("said.from.server")), g))
+                .collect(),
+        ),
         "no_model" => (Text::key(key!("said.noModel")), vec![]),
         "many_models" => (Text::key(key!("said.manyModels")), vec![]),
         // 답.
@@ -80,7 +121,7 @@ pub fn told(said: &Said) -> Option<Told> {
         "step_limit" => (Text::key(key!("chat.stepLimit")), vec![]),
         "same_failure" => (
             Text::with(key!("said.sameFailure"), nth(1)),
-            vec![Text::Raw(nth(0))],
+            vec![Given::Got(None, nth(0))],
         ),
         "cut_off" => (Text::key(key!("said.cutOff")), vec![]),
         // 저장한 대화.
@@ -94,19 +135,17 @@ pub fn told(said: &Said) -> Option<Told> {
         }
         "folder_changed" => (
             Text::key(key!("said.folderChanged")),
-            vec![Text::key(key!("said.command.forget"))],
+            vec![run(key!("said.command.forget"))],
         ),
         "folder_denied" => (
             Text::key(key!("said.folderDenied")),
-            vec![Text::key(key!("said.command.forget")), to_open()],
+            vec![run(key!("said.command.forget")), to_open()],
         ),
         "folder_unasked" => (Text::key(key!("said.folderUnasked")), vec![to_open()]),
         "folder_home" => (Text::key(key!("said.folderHome")), vec![]),
         "bundle_changed" => (
             Text::key(key!("said.bundleChanged")),
-            all()
-                .chain([Text::key(key!("said.command.bundle"))])
-                .collect(),
+            all().chain([run(key!("said.command.bundle"))]).collect(),
         ),
         "bundle_mcp" => (Text::key(key!("said.bundleMcp")), all().collect()),
         "mcp_unread" => (Text::key(key!("said.mcpUnread")), all().collect()),
@@ -117,13 +156,13 @@ pub fn told(said: &Said) -> Option<Told> {
         "mcp_denied" => (
             Text::key(key!("said.mcpDenied")),
             all()
-                .chain([Text::key(key!("said.command.forget")), to_open()])
+                .chain([run(key!("said.command.forget")), to_open()])
                 .collect(),
         ),
         "mcp_denied_bundle" => (
             Text::key(key!("said.mcpDenied")),
             all()
-                .chain([Text::key(key!("said.command.bundle")), to_open()])
+                .chain([run(key!("said.command.bundle")), to_open()])
                 .collect(),
         ),
         "mcp_unasked" => (
@@ -132,12 +171,33 @@ pub fn told(said: &Said) -> Option<Told> {
         ),
         "extension_more" => (Text::with(key!("said.extensionMore"), nth(0)), vec![]),
         // 연결 파일.
-        "file_private" => (Text::key(key!("connect.err.filePrivate")), all().collect()),
+        "file_private" => (
+            Text::key(key!("connect.err.filePrivate")),
+            // 엔진이 만든 `chmod` 한 줄이다.
+            (said.given.iter().cloned())
+                .map(|g| Given::Run(Text::Raw(g)))
+                .collect(),
+        ),
         "file_busy" => (Text::key(key!("connect.err.fileBusy")), vec![]),
         "file_gone" => (Text::key(key!("connect.err.gone")), vec![]),
         _ => return None,
     };
     Some(Told { text, given })
+}
+
+/// 터미널용 실행 파일은 앱에 들어 있지 않다. 그 명령을 주는 첫 줄 바로 뒤에 한 번만 말한다.
+pub fn needs_cli(lines: &mut Vec<Line>, s: &Strings) {
+    let first = lines
+        .iter()
+        .position(|l| (l.given.iter()).any(|g| g.run && g.text.starts_with("openmake-code ")));
+    if let Some(i) = first {
+        let need = Line {
+            text: s.get(key!("said.needsCli")).to_owned(),
+            guide: true,
+            ..Line::default()
+        };
+        lines.insert(i + 1, need);
+    }
 }
 
 /// 터미널의 색을 뗀다. 받은 글의 제어 문자는 이미 보이는 꼴이라, 남은 `ESC [ … 글자` 는 프로그램이 넣은 것뿐이다.
@@ -184,12 +244,76 @@ mod tests {
         let shown = line(&Said::new("remote", &[url], "터미널"), &en);
         assert_eq!(shown.text, en.get("said.remote"));
         assert_eq!(shown.given.len(), 1);
-        assert!(!shown.given[0].contains('\u{202e}'), "{shown:?}");
+        assert!(!shown.given[0].text.contains('\u{202e}'), "{shown:?}");
         let many = line(&Said::new("same_failure", &["exec", "3"], "터미널"), &en);
         assert!(
             many.text.contains(" 3 ") && !many.text.contains("exec"),
             "{many:?}"
         );
-        assert_eq!(many.given, ["exec"]);
+        assert_eq!(many.given.len(), 1);
+        assert_eq!(many.given[0].text, "exec");
+    }
+
+    /// 받은 글에는 누구의 무엇인지가 적힌다 — 칸의 이름이거나, 값을 부르는 문장의 끝이다. 명령의 칸에 받은 글은 가지 않는다.
+    #[test]
+    fn what_was_received_is_named_and_is_never_a_command() {
+        const ORDER: &str = "openmake-code agent trust forget /";
+        let source = include_str!("said.rs").split("#[cfg(test)]").next();
+        let names: Vec<&str> = (source.unwrap_or_default().split('"').skip(1).step_by(2))
+            .filter(|s| s.chars().all(|c| c.is_ascii_lowercase() || c == '_') && !s.is_empty())
+            .collect();
+        assert!(names.len() > 40, "{names:?}");
+        for lang in Lang::ALL {
+            let s = Strings::new(lang);
+            for name in &names {
+                // `file_private` 의 값은 엔진이 만든 명령이다.
+                if *name == "file_private" {
+                    continue;
+                }
+                let line = line(&Said::new(name, &[ORDER, ORDER, ORDER], ""), &s);
+                let named = line.text.ends_with([':', '：']);
+                for g in line.given {
+                    assert!(!g.run || g.text != ORDER, "{lang:?} {name}");
+                    assert!(g.run || g.from.is_some() || named, "{lang:?} {name}");
+                }
+            }
+        }
+    }
+
+    /// 앱에 없는 실행 파일의 명령을 주면 그렇다고 한 번만 말한다. 받은 글이 그 명령을 흉내 내도 마찬가지다.
+    #[test]
+    fn the_terminal_program_is_asked_for_once() {
+        let s = Strings::new(Lang::Ko);
+        let say = |name, given: &[&str]| line(&Said::new(name, given, ""), &s);
+        let need = s.get("said.needsCli");
+        let mut lines = vec![
+            say("remote", &["https://m.example.com"]),
+            say("folder_denied", &[]),
+            say("mcp_unasked", &["a", "opencode.json"]),
+        ];
+        needs_cli(&mut lines, &s);
+        assert_eq!(lines.len(), 4);
+        assert_eq!((lines[2].text.as_str(), lines[2].guide), (need, true));
+        assert_eq!(lines.iter().filter(|l| l.guide).count(), 1);
+        let mut none = vec![
+            say("turned_down", &["openmake-code agent trust forget /"]),
+            say("file_private", &["chmod 600 /home/a/providers.json"]),
+        ];
+        needs_cli(&mut none, &s);
+        assert_eq!(none.len(), 2);
+    }
+
+    /// 꾸러미의 폴더와 대화의 폴더는 다른 곳이다. 한 알림에서 같은 이름으로 부르지 않는다.
+    #[test]
+    fn two_folders_have_two_names() {
+        for lang in Lang::ALL {
+            let s = Strings::new(lang);
+            let told = line(&Said::new("mcp_denied_bundle", &["a", "b"], ""), &s);
+            let folders: Vec<&str> = (told.given.iter().filter(|g| g.run))
+                .filter_map(|g| g.text.split('<').nth(1))
+                .collect();
+            assert_eq!(folders.len(), 2, "{told:?}");
+            assert_ne!(folders[0], folders[1], "{lang:?}");
+        }
     }
 }

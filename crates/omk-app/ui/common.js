@@ -10,10 +10,27 @@ function t(key, ...args) {
   return (table[key] ?? key).replace(/%@|%ld/g, () => args[i++] ?? '');
 }
 
-/** 말 하나. 우리가 하는 말 뒤에 받은 값과 명령을 제 칸으로 붙인다 — 받은 글이 문장의 이어지는 말로 읽히지 않는다. */
+/** 넘쳐서 굴러가는 칸에만 Tab 이 선다. 창의 폭이 바뀌면 다시 잰다. */
+const reach = new ResizeObserver(function (seen) {
+  for (const s of seen) tabStop(s.target);
+});
+function tabStop(box) {
+  if (box.scrollHeight > box.clientHeight) box.tabIndex = 0;
+  else box.removeAttribute('tabindex');
+}
+
+/**
+ * 말 하나. 우리가 하는 말 뒤에 받은 글과 명령을 제 칸으로 붙인다 — 받은 글이 문장의 이어지는 말로 읽히지 않는다.
+ * 받은 글의 칸은 이름을 달고, 명령의 모양은 앱이 주는 명령에만 쓴다.
+ */
 function say(parent, line) {
   parent.append(el('span', '', line.text || ''));
-  for (const g of line.given || []) parent.append(el('code', 'given', g));
+  for (const g of line.given || []) {
+    if (g.from) parent.append(el('span', 'from', g.from));
+    const box = g.run ? el('code', 'run', g.text) : el('span', 'given', g.text);
+    parent.append(box);
+    reach.observe(box);
+  }
   return parent;
 }
 

@@ -8,6 +8,7 @@ let sending = false;
 let firstDraw = true;
 let follow = true;
 let told = 0; // 되돌린 결과를 읽어 준 마지막 조각
+let heard = 0; // 여기까지의 오류는 읽어 주었다
 let pastAt = null; // 지난 대화의 마지막 값
 let pastDrawn = '';
 let pastOpened = null; // 판을 연 뒤 처음 받은 `opened` — 늘면 이 판에서 연 것이다
@@ -27,6 +28,7 @@ let sideAsking = false;
 let sideCan = { undo: false, redo: false };
 const sideExpanded = new Set();
 let shownLines = '[]';
+let unsaid = ''; // 아직 읽어 주지 않은 여는 알림
 
 const STATE = {
   opening: 'chat.state.opening',
@@ -762,10 +764,63 @@ function showLines(list) {
   const lines = $('lines');
   lines.textContent = '';
   lines.scrollTop = 0;
-  list.forEach(function (line) { lines.appendChild(say(el('div', 'warn'), line)); });
-  // 넘치면 이 칸 안에서 굴러간다. 비었으면 Tab 이 서지 않는다.
-  lines.tabIndex = list.length ? 0 : -1;
+  list.forEach(function (line) {
+    const box = say(el('div', 'warn'), line);
+    if (line.guide) {
+      box.appendChild(button(t('connect.guide'), function () { invoke('chat_guide').catch(quiet); }));
+    }
+    lines.appendChild(box);
+  });
+  lines.hidden = list.length === 0;
+  tabStop(lines); // 높이가 그대로인 채 글만 늘 수 있다
+  unsaid = list.length ? spoken(list[0]) : ''; // 자료가 나간다는 알림이 맨 앞이다
 }
+
+/** 읽어 줄 글. 받은 글은 길 수 있어 앞만 읽는다 — 나머지는 화면에 있다. */
+function spoken(line) {
+  const given = (line.given || []).filter(function (g) { return !g.run; }).map(function (g) {
+    return (g.from ? g.from + ': ' : '') + Array.from(g.text).slice(0, 200).join('');
+  });
+  return [line.text || ''].concat(given).join(' ');
+}
+
+/** 마지막 질문이 실패로 끝났으면 그 오류. 이미 읽은 것은 아니다 — 되돌리기는 새 질문 없이 끝난다. */
+function failure() {
+  for (let i = blocks.length - 1; i >= 0 && blocks[i].kind !== 'question'; i -= 1) {
+    if (blocks[i].kind === 'error') return blocks[i].id > heard ? blocks[i] : null;
+  }
+  return null;
+}
+
+/** 상태가 바뀔 때 읽어 줄 글. 눈에 보이는 것은 바뀌지 않는다. */
+function announce(oldState) {
+  const changed = state !== oldState;
+  let words = [];
+  if (changed && state === 'asking') {
+    words.push(t('chat.say.asking'));
+  } else if (changed && !firstDraw && (state === 'none' || (state === 'idle' && oldState !== 'opening' && oldState !== 'none'))) {
+    const why = failure();
+    if (why) {
+      words.push(state === 'idle' ? t('chat.say.failed') : t('chat.error'), spoken(why));
+    } else {
+      words.push(t(state === 'idle' ? 'chat.say.done' : 'chat.say.closed'));
+    }
+  }
+  if (state === 'idle' && unsaid) {
+    words.push(unsaid);
+    unsaid = '';
+  }
+  const end = blocks[blocks.length - 1];
+  if (state === 'idle' && end && end.kind === 'undone' && end.id !== told) {
+    told = end.id;
+    if (!firstDraw) words = [undoneTitle(end)];
+  }
+  if (end && (state === 'idle' || state === 'none')) heard = end.id;
+  // 같은 글이 다시 와도 읽히게, 바뀌었는데 할 말이 없으면 비워 둔다.
+  if (changed || words.length) $('say').textContent = words.join(' ');
+}
+
+reach.observe($('lines'));
 
 function show(v) {
   const main = $('main');
@@ -826,30 +881,14 @@ function show(v) {
   todosShow(v.todos);
   if (fresh) {
     sideReset();
+    heard = 0;
   }
   sideButtons();
   // 되돌리기는 화면이 도는 상태를 보기 전에 끝날 수 있다 — 새 조각으로도 안다.
   if (state !== oldState || fresh || files) {
     sideLoad();
   }
-  if (state !== oldState) {
-    if (state === 'asking') {
-      $('say').textContent = t('chat.say.asking');
-    } else if (!firstDraw && state === 'idle' && (oldState === 'running' || oldState === 'asking' || oldState === 'stopping')) {
-      $('say').textContent = t('chat.say.done');
-    } else if (!firstDraw && state === 'none') {
-      $('say').textContent = t('chat.say.closed');
-    } else {
-      $('say').textContent = ''; // 같은 글이 다시 와도 읽히게 비워 둔다
-    }
-  }
-  const end = blocks[blocks.length - 1];
-  if (state === 'idle' && end && end.kind === 'undone' && end.id !== told) {
-    told = end.id;
-    if (!firstDraw) {
-      $('say').textContent = undoneTitle(end);
-    }
-  }
+  announce(oldState);
   pastLoad();
   firstDraw = false;
   if (nearBottom || follow) {

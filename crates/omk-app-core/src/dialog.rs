@@ -21,7 +21,7 @@ use crate::changed::{self, End};
 use crate::chat::changes;
 use crate::identity::APP_NAME;
 use crate::key;
-use crate::l10n::{Line, Strings, Text, Told};
+use crate::l10n::{Given, Line, Strings, Text, Told};
 use crate::update::UpdateBlock;
 
 mod early;
@@ -583,7 +583,9 @@ fn command_view(c: &Confirm, e: &Exec, s: &Strings) -> CommandView {
         skill: e.skill.as_ref().map(|f| {
             s.line(&Told {
                 text: Text::key(key!("confirm.skill")),
-                given: [&f.skill, &f.path].map(|g| Text::Raw(g.clone())).to_vec(),
+                given: [&f.skill, &f.path]
+                    .map(|g| Given::Got(None, g.clone()))
+                    .to_vec(),
             })
         }),
         folder: s.text(&Text::with(
@@ -1237,7 +1239,10 @@ mod tests {
         assert!(label.contains("이 대화") && c.all_hint.unwrap().contains("이 대화"));
         assert_eq!(c.notes, ["하위 에이전트의 요청: general"]);
         // 스킬의 이름과 파일은 받은 글이라 문장에 끼우지 않는다.
-        assert_eq!(c.skill.unwrap().given, ["given-skill", "given/run.sh"]);
+        let given = c.skill.unwrap().given;
+        assert!(given.iter().all(|g| !g.run), "{given:?}");
+        let given: Vec<String> = given.into_iter().map(|g| g.text).collect();
+        assert_eq!(given, ["given-skill", "given/run.sh"]);
     }
 
     /// 사용자가 시킨 되돌리기 — 파일마다 할 일을 보이고, "모두"는 없다.

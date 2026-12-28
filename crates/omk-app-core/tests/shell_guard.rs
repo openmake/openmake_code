@@ -85,6 +85,7 @@ const OPEN: [(&str, &[&str]); 5] = [
     (
         "chat",
         &[
+            "allow-chat-guide",
             "allow-chat-more",
             "allow-chat-new",
             "allow-chat-open-connect",

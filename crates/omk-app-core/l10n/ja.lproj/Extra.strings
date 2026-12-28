@@ -104,6 +104,7 @@
 "chat.summarizing" = "会話の前半を要約しています…";
 "chat.waiting" = "リクエストが多すぎます。%ld 秒待ってから再試行します…";
 "chat.log" = "会話の内容";
+"chat.notices" = "お知らせ";
 "chat.used" = "%@ 使用";
 "chat.connect" = "接続";
 "chat.new" = "新しい会話";
@@ -161,6 +162,7 @@
 "chat.send" = "送信";
 "chat.stop" = "停止";
 "chat.say.done" = "回答が終わりました。";
+"chat.say.failed" = "回答を完了できませんでした。";
 "chat.say.asking" = "許可を待っています。";
 "chat.say.closed" = "会話が停止しました。";
 "chat.sendFailed" = "送信できませんでした。もう一度送信してください。";
@@ -368,6 +370,13 @@
 "said.mcpDenied" = "受け取った MCP サーバーを使わないと決めています。変更はアプリではできません。ターミナルで下のコマンドを順に実行して答え直してから、フォルダを選び直してください。サーバー、受け取った場所、コマンド:";
 "said.mcpUnasked" = "許可していない MCP サーバーがあるため使いません。許可はアプリではできません。使うにはターミナルで下のコマンドを実行して答えてから、フォルダを選び直してください。サーバー、受け取った場所、コマンド:";
 "said.extensionMore" = "拡張に関するお知らせがあと %ld件あります。";
-"said.command.open" = "openmake-code agent --dir <フォルダ>";
-"said.command.forget" = "openmake-code agent trust forget <フォルダ>";
-"said.command.bundle" = "openmake-code agent bundle add <フォルダ>";
+"said.from.server" = "サーバーの応答";
+"said.from.mcp" = "MCP サーバー";
+"said.from.file" = "ファイル";
+"said.from.folder" = "フォルダ";
+"said.from.why" = "理由";
+"said.serverError" = "モデルサーバーがエラーを返しました(HTTP %ld)。";
+"said.needsCli" = "openmake-code のコマンドには、ターミナル用の openmake-code が必要です。アプリには含まれていません。入手方法は README の「터미널 CLI」(ターミナル CLI)にあります。";
+"said.command.open" = "openmake-code agent --dir <この会話のフォルダ>";
+"said.command.forget" = "openmake-code agent trust forget <この会話のフォルダ>";
+"said.command.bundle" = "openmake-code agent bundle add <バンドルのフォルダ>";

@@ -472,7 +472,11 @@ fn a_file_with_loose_permissions_is_told_how_to_fix() {
     let mut c = p.opened();
     let warning = view(&c).warning.unwrap();
     assert!(!warning.text.contains("옮기고"), "{warning:?}");
-    assert!(warning.given[0].starts_with("chmod 600 "), "{warning:?}");
+    assert!(warning.given[0].run, "{warning:?}");
+    assert!(
+        warning.given[0].text.starts_with("chmod 600 "),
+        "{warning:?}"
+    );
     tested(&mut c, REMOTE, None, &["m1"]);
     let s = c.save(&form("m1"));
     assert_eq!(p.drive(&mut c, s), None);

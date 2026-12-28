@@ -73,6 +73,14 @@ impl Handle {
 }
 
 impl<S: Shell> Controller<S> {
+    /// 우리 설명서의 한 곳을 연다.
+    pub(super) fn open_guide(&self, page: &str) {
+        // 주소의 한글을 브라우저에 넘기기 전에 바꾼다.
+        if let Ok(url) = Url::parse(page) {
+            self.shell.open_url(url.as_str());
+        }
+    }
+
     pub(super) fn connect_said(&mut self, m: Say) {
         let step = match m {
             Say::View(tx) => {
@@ -80,10 +88,7 @@ impl<S: Shell> Controller<S> {
                 return;
             }
             Say::Guide => {
-                // 주소의 한글을 브라우저에 넘기기 전에 바꾼다.
-                if let Ok(url) = Url::parse(GUIDE) {
-                    self.shell.open_url(url.as_str());
-                }
+                self.open_guide(GUIDE);
                 return;
             }
             Say::Visible(false) => {

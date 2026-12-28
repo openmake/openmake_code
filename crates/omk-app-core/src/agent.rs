@@ -488,6 +488,7 @@ impl Told {
                 lines.push(line);
             }
         }
+        said::needs_cli(&mut lines, &self.strings);
         lines
     }
 
@@ -1003,7 +1004,7 @@ mod tests {
         assert_eq!(told.reason(Stop::Exit(1)), "받은 글".into());
         let lines = told.opened();
         assert_eq!(lines.len(), 3, "{lines:?}");
-        assert_eq!(lines[0].given, ["까닭"]);
+        assert_eq!(lines[0].given[0].text, "까닭");
         assert_eq!(lines[1], "받은 글".into());
         assert_eq!(lines[2].text, told.strings.get("chat.autoEdit"));
         let limit = Said::new("step_limit", &[], "--max-steps").into();
@@ -1036,6 +1037,7 @@ mod tests {
             "said.remoteSubagent",
             "said.remoteTalk",
             "said.folderUnasked",
+            "said.needsCli",
             "said.shortKey",
         ];
         assert_eq!(lines, want.map(|k| told.strings.get(k)));

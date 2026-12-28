@@ -104,6 +104,7 @@
 "chat.summarizing" = "Summarizing the earlier part of the conversation…";
 "chat.waiting" = "Too many requests. Trying again in %ld seconds…";
 "chat.log" = "Conversation";
+"chat.notices" = "Notices";
 "chat.used" = "%@ used";
 "chat.connect" = "Connection";
 "chat.new" = "New chat";
@@ -161,6 +162,7 @@
 "chat.send" = "Send";
 "chat.stop" = "Stop";
 "chat.say.done" = "The answer is finished.";
+"chat.say.failed" = "The answer could not be finished.";
 "chat.say.asking" = "Waiting for your permission.";
 "chat.say.closed" = "The chat has stopped.";
 "chat.sendFailed" = "Could not send. Try again.";
@@ -368,6 +370,13 @@
 "said.mcpDenied" = "You chose not to use a received MCP server. This can’t be changed in the app. Run the commands below in a terminal, one after the other, and answer again. Then choose the folder again. Server, source and commands:";
 "said.mcpUnasked" = "There is an MCP server you haven’t allowed, so it is not used. You can’t allow it in the app. To use it, run the command below in a terminal and answer. Then choose the folder again. Server, source and command:";
 "said.extensionMore" = "There are %ld more notices about extensions.";
-"said.command.open" = "openmake-code agent --dir <folder>";
-"said.command.forget" = "openmake-code agent trust forget <folder>";
-"said.command.bundle" = "openmake-code agent bundle add <folder>";
+"said.from.server" = "Server's reply";
+"said.from.mcp" = "MCP server";
+"said.from.file" = "File";
+"said.from.folder" = "Folder";
+"said.from.why" = "Reason";
+"said.serverError" = "The model server answered with an error (HTTP %ld).";
+"said.needsCli" = "The openmake-code commands need openmake-code for the terminal. It does not come with the app. See “터미널 CLI” (terminal CLI) in the README.";
+"said.command.open" = "openmake-code agent --dir <folder of this conversation>";
+"said.command.forget" = "openmake-code agent trust forget <folder of this conversation>";
+"said.command.bundle" = "openmake-code agent bundle add <bundle folder>";

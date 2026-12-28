@@ -104,6 +104,7 @@
 "chat.summarizing" = "대화의 앞부분을 요약하는 중…";
 "chat.waiting" = "요청이 너무 잦아 %ld초 기다렸다가 다시 부릅니다…";
 "chat.log" = "대화 내용";
+"chat.notices" = "알림";
 "chat.used" = "%@ 씀";
 "chat.connect" = "연결";
 "chat.new" = "새 대화";
@@ -161,6 +162,7 @@
 "chat.send" = "보내기";
 "chat.stop" = "멈추기";
 "chat.say.done" = "답이 끝났습니다.";
+"chat.say.failed" = "답을 끝내지 못했습니다.";
 "chat.say.asking" = "허락을 기다립니다.";
 "chat.say.closed" = "대화가 멈췄습니다.";
 "chat.sendFailed" = "보내지 못했습니다. 다시 보내 보세요.";
@@ -368,6 +370,13 @@
 "said.mcpDenied" = "받은 MCP 서버를 쓰지 않기로 했습니다. 바꾸는 것은 앱에서 할 수 없습니다. 터미널에서 아래의 명령을 차례로 실행해 다시 답한 뒤 폴더를 다시 고르세요. 서버, 받은 곳, 명령:";
 "said.mcpUnasked" = "허락하지 않은 MCP 서버가 있어 쓰지 않습니다. 허락은 앱에서 할 수 없습니다. 쓰려면 터미널에서 아래의 명령을 실행해 답한 뒤 폴더를 다시 고르세요. 서버, 받은 곳, 명령:";
 "said.extensionMore" = "확장에 관한 알림이 %ld개 더 있습니다.";
-"said.command.open" = "openmake-code agent --dir <폴더>";
-"said.command.forget" = "openmake-code agent trust forget <폴더>";
-"said.command.bundle" = "openmake-code agent bundle add <폴더>";
+"said.from.server" = "서버의 답";
+"said.from.mcp" = "MCP 서버";
+"said.from.file" = "파일";
+"said.from.folder" = "폴더";
+"said.from.why" = "까닭";
+"said.serverError" = "모델 서버가 오류로 답했습니다(HTTP %ld).";
+"said.needsCli" = "openmake-code 명령에는 터미널용 openmake-code 가 있어야 합니다. 앱에는 들어 있지 않습니다. 받는 법은 README 의 “터미널 CLI”에 있습니다.";
+"said.command.open" = "openmake-code agent --dir <이 대화의 폴더>";
+"said.command.forget" = "openmake-code agent trust forget <이 대화의 폴더>";
+"said.command.bundle" = "openmake-code agent bundle add <꾸러미 폴더>";

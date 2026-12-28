@@ -1573,4 +1573,10 @@ fn the_guide_opens_only_our_page() {
     let opened = log.iter().find(|l| l.starts_with("open ")).unwrap();
     let page = "open https://github.com/openmake/openmake_code/blob/main/crates/omk-cli/README.md#";
     assert!(opened.starts_with(page) && opened.is_ascii(), "{opened}");
+    c.app.handle.chat_guide();
+    let page = "open https://github.com/openmake/openmake_code/blob/main/README.md#";
+    c.app.until("터미널용을 받는 법", |a| {
+        let log = a.fake.all();
+        log.iter().any(|l| l.starts_with(page) && l.is_ascii())
+    });
 }

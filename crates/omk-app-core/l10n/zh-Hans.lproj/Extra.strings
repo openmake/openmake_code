@@ -104,6 +104,7 @@
 "chat.summarizing" = "正在总结对话的前半部分…";
 "chat.waiting" = "请求过于频繁，%ld 秒后重试…";
 "chat.log" = "对话内容";
+"chat.notices" = "提醒";
 "chat.used" = "已用 %@";
 "chat.connect" = "连接";
 "chat.new" = "新对话";
@@ -161,6 +162,7 @@
 "chat.send" = "发送";
 "chat.stop" = "停止";
 "chat.say.done" = "回答已完成。";
+"chat.say.failed" = "未能完成回答。";
 "chat.say.asking" = "正在等待你的许可。";
 "chat.say.closed" = "对话已停止。";
 "chat.sendFailed" = "发送失败。请重试。";
@@ -368,6 +370,13 @@
 "said.mcpDenied" = "你已决定不使用收到的 MCP 服务器。应用中无法更改。请在终端中依次运行下面的命令并重新回答，然后重新选择文件夹。服务器、收到之处和命令：";
 "said.mcpUnasked" = "有你未许可的 MCP 服务器，因此不使用。应用中无法许可。如要使用，请在终端中运行下面的命令并回答，然后重新选择文件夹。服务器、收到之处和命令：";
 "said.extensionMore" = "还有 %ld 条关于扩展的通知。";
-"said.command.open" = "openmake-code agent --dir <文件夹>";
-"said.command.forget" = "openmake-code agent trust forget <文件夹>";
-"said.command.bundle" = "openmake-code agent bundle add <文件夹>";
+"said.from.server" = "服务器的回复";
+"said.from.mcp" = "MCP 服务器";
+"said.from.file" = "文件";
+"said.from.folder" = "文件夹";
+"said.from.why" = "原因";
+"said.serverError" = "模型服务器返回了错误(HTTP %ld)。";
+"said.needsCli" = "运行 openmake-code 命令需要终端版 openmake-code。应用中不包含它。获取方法见 README 的“터미널 CLI”(终端 CLI)。";
+"said.command.open" = "openmake-code agent --dir <此对话的文件夹>";
+"said.command.forget" = "openmake-code agent trust forget <此对话的文件夹>";
+"said.command.bundle" = "openmake-code agent bundle add <扩展包文件夹>";

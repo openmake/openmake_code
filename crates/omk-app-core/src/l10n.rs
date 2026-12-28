@@ -91,11 +91,22 @@ impl Text {
     }
 }
 
-/// 말 하나와 곁에 둘 것 — 받은 값([`Text::Raw`])이거나 칠 명령이다. 문장에 끼우지 않는다.
+/// 말 하나와 곁에 둘 것. 문장에 끼우지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Told {
     pub text: Text,
-    pub given: Vec<Text>,
+    pub given: Vec<Given>,
+}
+
+/// 말 곁에 둘 것 하나. 받은 글은 무엇이라고 적혀 있든 앱이 시키는 명령으로 보이면 안 된다 — 갈래를 글이 아니라 여기서 정한다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Given {
+    /// 받은 글. 앞은 누구의 무엇인지를 적은 문구의 키다. 문장의 끝이 이미 말하면(`까닭:`) 비운다.
+    Got(Option<&'static str>, String),
+    /// 앱이 주는 명령.
+    Run(Text),
+    /// 앱의 말.
+    Word(Text),
 }
 
 impl From<Text> for Told {
@@ -112,14 +123,29 @@ impl From<Text> for Told {
 pub struct Line {
     pub text: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub given: Vec<String>,
+    pub given: Vec<Beside>,
+    /// 터미널용 실행 파일을 받는 법의 단추를 단다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guide: bool,
+}
+
+/// 제 칸에 그리는 것 하나.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Beside {
+    /// 칸 위에 적는 이름.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub text: String,
+    /// 앱이 주는 명령이다. 이것만 명령의 모양으로 그린다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub run: bool,
 }
 
 impl From<String> for Line {
     fn from(text: String) -> Line {
         Line {
             text,
-            given: Vec::new(),
+            ..Line::default()
         }
     }
 }
@@ -179,13 +205,26 @@ impl Strings {
 
     /// 받은 값은 숨은 글자를 드러낸다.
     pub fn line(&self, t: &Told) -> Line {
-        let given = t.given.iter().map(|g| match g {
+        let shown = |t: &Text| match t {
             Text::Raw(s) => visible::name_plain(s),
             words => self.text(words),
+        };
+        let given = t.given.iter().map(|g| match g {
+            Given::Got(from, text) => Beside {
+                from: from.map(|k| self.get(k).to_owned()),
+                text: visible::name_plain(text),
+                run: false,
+            },
+            Given::Run(t) | Given::Word(t) => Beside {
+                from: None,
+                text: shown(t),
+                run: matches!(g, Given::Run(_)),
+            },
         });
         Line {
             text: self.text(&t.text),
             given: given.collect(),
+            guide: false,
         }
     }
 

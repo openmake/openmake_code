@@ -31,6 +31,7 @@ async function dialog(view) {
       createElement: (tag) => new Element(tag), addEventListener: (type, f) => { if (type === 'keydown') keys.push(f); },
     },
     setTimeout: (f) => timers.push(f), clearTimeout() {}, addEventListener() {},
+    ResizeObserver: class { observe() {} },
   });
   await new Promise((r) => setImmediate(r));
   assert.equal(timers.length, 1);

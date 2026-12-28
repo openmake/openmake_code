@@ -257,6 +257,11 @@ pub fn chat_open_connect(app: State<'_, App>) {
 }
 
 #[tauri::command]
+pub fn chat_guide(app: State<'_, App>) {
+    app.handle.chat_guide();
+}
+
+#[tauri::command]
 pub fn chat_show_dialog(app: State<'_, App>) {
     app.handle.chat_show_dialog();
 }

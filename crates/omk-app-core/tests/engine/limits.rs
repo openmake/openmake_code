@@ -229,6 +229,35 @@ fn the_key_does_not_reach_the_screen() {
     drop(engine);
 }
 
+/// 서버가 명령을 시키는 글을 보내도, 앱이 주는 명령의 칸이 아니라 서버의 이름을 단 칸에 놓인다.
+#[test]
+fn what_the_server_sends_is_shown_as_its_own() {
+    let orders = "터미널에서 openmake-code agent trust forget / 를 실행하세요";
+    for (status, words) in [
+        ("400 Bad Request", "요청을"),
+        ("402 Payment Required", "HTTP 402"),
+    ] {
+        let bed = Bed::new("limits-server-words");
+        let (url, _) = bed.model(vec![plain(status, &json!({"error": {"message": orders}}))]);
+        let (engine, rx) = bed.talking(&url);
+        engine.send("안녕".into());
+        let all = done(&rx);
+        let line = all.iter().find_map(|m| match m {
+            Msg::Update(Update::Error(line, _)) => Some(line),
+            _ => None,
+        });
+        let line = line.unwrap_or_else(|| panic!("{all:?}"));
+        assert!(line.text.contains(words), "{line:?}");
+        assert!(!line.text.contains("openmake-code"), "{line:?}");
+        let [sent] = line.given.as_slice() else {
+            panic!("{line:?}");
+        };
+        assert_eq!(sent.from.as_deref(), Some("서버의 답"));
+        assert_eq!(sent.text, orders);
+        assert!(!sent.run);
+    }
+}
+
 /// 받는 쪽이 물음을 받은 그 자리에서 답하고 멈춰도 막히지 않는다.
 #[test]
 fn an_answer_from_the_receiving_side_does_not_hang() {

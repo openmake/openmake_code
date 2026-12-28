@@ -174,7 +174,13 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>, keyed: bool) -> S
                 "{said} — 컨텍스트를 넘었다면 providers.json 의 context_tokens 를 서버의 실제 크기로 적으세요"
             ),
         ),
-        _ => Said::new("link", &[], said),
+        Some(status) => {
+            let status = status.to_string();
+            let given = [status.as_str(), server];
+            let sent = if server.is_empty() { 1 } else { 2 };
+            Said::new("server_error", &given[..sent], said)
+        }
+        None => Said::new("link", &[], said),
     }
 }
 

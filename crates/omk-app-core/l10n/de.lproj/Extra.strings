@@ -104,6 +104,7 @@
 "chat.summarizing" = "Der frühere Teil der Unterhaltung wird zusammengefasst…";
 "chat.waiting" = "Zu viele Anfragen. Neuer Versuch in %ld Sekunden…";
 "chat.log" = "Verlauf der Unterhaltung";
+"chat.notices" = "Hinweise";
 "chat.used" = "%@ belegt";
 "chat.connect" = "Verbindung";
 "chat.new" = "Neue Unterhaltung";
@@ -161,6 +162,7 @@
 "chat.send" = "Senden";
 "chat.stop" = "Anhalten";
 "chat.say.done" = "Die Antwort ist fertig.";
+"chat.say.failed" = "Die Antwort konnte nicht beendet werden.";
 "chat.say.asking" = "Wartet auf Ihre Erlaubnis.";
 "chat.say.closed" = "Die Unterhaltung wurde beendet.";
 "chat.sendFailed" = "Senden fehlgeschlagen. Versuchen Sie es erneut.";
@@ -368,6 +370,13 @@
 "said.mcpDenied" = "Sie wollten einen erhaltenen MCP-Server nicht verwenden. In der App lässt sich das nicht ändern. Führen Sie die Befehle unten nacheinander in einem Terminal aus, antworten Sie erneut und wählen Sie den Ordner dann erneut. Server, Quelle und Befehle:";
 "said.mcpUnasked" = "Es gibt einen MCP-Server, den Sie nicht erlaubt haben, daher wird er nicht verwendet. In der App können Sie ihn nicht erlauben. Führen Sie zur Verwendung den Befehl unten in einem Terminal aus, antworten Sie und wählen Sie den Ordner dann erneut. Server, Quelle und Befehl:";
 "said.extensionMore" = "Es gibt %ld weitere Hinweise zu Erweiterungen.";
-"said.command.open" = "openmake-code agent --dir <Ordner>";
-"said.command.forget" = "openmake-code agent trust forget <Ordner>";
-"said.command.bundle" = "openmake-code agent bundle add <Ordner>";
+"said.from.server" = "Antwort des Servers";
+"said.from.mcp" = "MCP-Server";
+"said.from.file" = "Datei";
+"said.from.folder" = "Ordner";
+"said.from.why" = "Grund";
+"said.serverError" = "Der Modellserver hat mit einem Fehler geantwortet (HTTP %ld).";
+"said.needsCli" = "Für die openmake-code-Befehle brauchen Sie openmake-code für das Terminal. Es ist nicht in der App enthalten. Siehe README, Abschnitt „터미널 CLI“ (Terminal-CLI).";
+"said.command.open" = "openmake-code agent --dir <Ordner dieser Unterhaltung>";
+"said.command.forget" = "openmake-code agent trust forget <Ordner dieser Unterhaltung>";
+"said.command.bundle" = "openmake-code agent bundle add <Paketordner>";
