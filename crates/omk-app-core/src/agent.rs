@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use omk_agent::{Began, Change, ChangeAnswer, Event, McpAnswer, McpCall};
+use omk_agent::{Began, Change, ChangeAnswer, Event, McpAnswer, McpCall, TodoItem};
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 use omk_bridge_host::visible;
@@ -30,7 +30,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::changed;
-use crate::chat::model::{Action, ChangeKind, Head, Update};
+use crate::chat::model::{Action, ChangeKind, Head, Todo, TodoState, Update};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
 use crate::keys::Secret;
@@ -541,6 +541,7 @@ impl Screen<'_> {
                 kind: counted(c),
             },
             Event::Used(n) => Update::Used(*n),
+            Event::Todo(items) => listed(items),
             Event::Waiting(secs) => self.say(key!("chat.waiting"), vec![secs.to_string()]),
             Event::Summarizing => self.say(key!("chat.summarizing"), vec![]),
             Event::Compacted(c) => self.say(
@@ -561,6 +562,18 @@ impl Screen<'_> {
             _ => return None,
         })
     }
+}
+
+fn listed(items: &[TodoItem]) -> Update {
+    let one = |i: &TodoItem| Todo {
+        state: match i.state {
+            omk_agent::TodoState::Pending => TodoState::Pending,
+            omk_agent::TodoState::Doing => TodoState::Doing,
+            omk_agent::TodoState::Done => TodoState::Done,
+        },
+        text: visible::line(&i.text),
+    };
+    Update::Todo(items.iter().map(one).collect())
 }
 
 /// 바뀐 파일 목록에 보일 수 — 확인 창의 줄 수와 같다.
@@ -759,6 +772,11 @@ async fn talk(
         context: session.opts().context_tokens,
         lines: notes.opened(),
     }));
+    // 이어 연 대화가 남긴 것.
+    let left = session.talk.todos();
+    if !left.is_empty() {
+        out.update(listed(left));
+    }
     let cut = questions(&desk, &mut session, &notes, asks, rx).await;
     close(&desk).await;
     cut

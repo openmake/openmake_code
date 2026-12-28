@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
-use omk_app_core::chat::model::{Action, ChangeKind, Update};
+use omk_app_core::chat::model::{Action, ChangeKind, Todo, TodoState, Update};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::keys::Secret;
 use omk_app_core::l10n::{Lang, Strings};
@@ -408,6 +408,49 @@ fn moving_a_conversation_asks_first() {
     engine.answer(id, Answer::No);
     assert!(matches!(next(&rx), Msg::Failed(why) if !why.is_empty()));
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// 할 일 목록은 부를 때마다 통째로 오고, 이어 연 대화에는 마지막 것이 온다.
+#[test]
+fn todos_come_whole_and_again_when_continued() {
+    let bed = Bed::new("todo");
+    let list = |items| use_tool("todo", json!({ "items": items }));
+    let (url, _) = bed.model(vec![
+        list("[~] 읽기\n[ ] 고치기"),
+        list("[x] 읽기\n[~] 고치기"),
+        says("응"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("해 줘".into());
+    let lists = |all: &[Msg]| -> Vec<Vec<Todo>> {
+        let of = |m: &Msg| match m {
+            Msg::Update(Update::Todo(t)) => Some(t.clone()),
+            _ => None,
+        };
+        all.iter().filter_map(of).collect()
+    };
+    let told = lists(&done(&rx));
+    let item = |state, text: &str| Todo {
+        state,
+        text: text.into(),
+    };
+    use TodoState::{Doing, Done, Pending};
+    assert_eq!(
+        told,
+        [
+            vec![item(Doing, "읽기"), item(Pending, "고치기")],
+            vec![item(Done, "읽기"), item(Doing, "고치기")],
+        ]
+    );
+
+    let (again, _) = bed.model(vec![]);
+    let mut open = bed.open(&url, Start::Last);
+    open.provider = provider(&again);
+    engine.open(open);
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    assert_eq!(lists(&[next(&rx)]), told[1..]);
 }
 
 /// 가두어 실행하는 곳에서만 돌린다. 허용한 명령은 돌고, 멈추면 그 자식까지 끝난다.

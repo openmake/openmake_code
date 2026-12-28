@@ -51,6 +51,8 @@ pub enum Update {
     Error(String, Option<Action>),
     /// 지금까지 쓴 컨텍스트(토큰 어림).
     Used(usize),
+    /// 할 일 목록 전체 — 앞의 것을 바꾼다. 이어 연 대화의 마지막 목록은 준비가 끝난 뒤에 온다.
+    Todo(Vec<Todo>),
     /// 하위 에이전트의 것. `inner` 는 `Task` 가 아니다.
     Task {
         name: String,
@@ -197,6 +199,21 @@ pub enum ToolState {
     Failed,
 }
 
+/// 모델이 적은 할 일 하나.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Todo {
+    pub state: TodoState,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TodoState {
+    Pending,
+    Doing,
+    Done,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileChange {
     pub path: String,
@@ -214,6 +231,8 @@ pub struct View {
     pub used: usize,
     pub from: u64,
     pub blocks: Vec<Block>,
+    /// 할 일 목록. 화면이 본 뒤로 그대로면 `None`, 없어졌으면 빈 목록이다.
+    pub todos: Option<Vec<Todo>>,
 }
 
 /// 조각과, 그것이 마지막으로 바뀐 때(`seq`).
@@ -226,6 +245,9 @@ pub struct Model {
     state: State,
     head: Option<Head>,
     used: usize,
+    todos: Vec<Todo>,
+    /// 할 일 목록이 마지막으로 바뀐 때.
+    listed: u64,
     /// 무엇이든 바뀔 때마다 는다.
     seq: u64,
     /// 다음 조각의 번호. 새 대화에서도 이어 간다.
@@ -255,6 +277,8 @@ impl Model {
             state: State::None,
             head: None,
             used: 0,
+            todos: Vec::new(),
+            listed: 0,
             seq: 0,
             next_id: 1,
             kept: Vec::new(),
@@ -396,7 +420,8 @@ impl Model {
             }
             // 하위의 하위는 없다.
             Update::Task { inner, .. } if depth == 0 => self.update(*inner, 1),
-            Update::Task { .. } => {}
+            // 하위 에이전트의 목록은 이 대화의 것이 아니다.
+            Update::Task { .. } | Update::Todo(_) => {}
         }
     }
 
@@ -463,8 +488,10 @@ impl Model {
                 self.running.clear();
                 self.head = Option::None;
                 self.used = 0;
+                self.todos.clear();
                 self.enter(Opening);
                 self.cleared = self.seq;
+                self.listed = self.seq;
                 vec![Out::EngineOpen]
             }
             (Opening, In::Opened(head)) => {
@@ -497,6 +524,13 @@ impl Model {
                 vec![Out::EngineSend(text)]
             }
             (_, In::Send(_)) => vec![Out::Rejected],
+            // 이어 연 대화의 목록은 쉬는 동안에 온다.
+            (Idle | Running | Asking | Stopping, In::Update(Update::Todo(todos))) => {
+                self.seq += 1;
+                self.listed = self.seq;
+                self.todos = todos;
+                vec![]
+            }
             (Running | Asking, In::Update(update)) => {
                 self.update(update, 0);
                 vec![]
@@ -595,6 +629,7 @@ impl Model {
             used: self.used,
             from,
             blocks: self.blocks(start, self.kept.len()),
+            todos: (since == 0 || self.listed > since).then(|| self.todos.clone()),
         }
     }
 
@@ -1160,5 +1195,54 @@ mod tests {
         assert_eq!(v["blocks"][0]["kind"], "question");
         assert_eq!(v["blocks"][1]["kind"], "tool");
         assert_eq!(v["blocks"][1]["state"], "running");
+    }
+
+    #[test]
+    fn todos_are_the_last_list_and_are_given_once() {
+        let list = |texts: &[&str]| {
+            let one = |t: &&str| Todo {
+                state: TodoState::Doing,
+                text: (*t).to_owned(),
+            };
+            texts.iter().map(one).collect::<Vec<_>>()
+        };
+        let todo = |texts: &[&str]| In::Update(Update::Todo(list(texts)));
+        let mut m = Model::new();
+        assert_eq!(m.view(0).todos, Some(vec![]));
+        m.step(In::Open);
+        m.step(In::Opened(head()));
+        // 이어 연 대화의 것.
+        m.step(todo(&["앞"]));
+        let v = m.view(0);
+        assert_eq!(v.todos, Some(list(&["앞"])));
+        assert_eq!(m.view(v.seq).todos, None);
+
+        m.step(In::Send("해 줘".into()));
+        assert_eq!(m.view(v.seq).todos, None);
+        m.step(todo(&["가", "나"]));
+        let next = m.view(v.seq);
+        assert_eq!(next.todos, Some(list(&["가", "나"])));
+        // 목록은 조각이 아니다.
+        assert_eq!(next.blocks.len(), 1);
+        m.step(In::Update(Update::Task {
+            name: "하위".into(),
+            inner: Box::new(Update::Todo(list(&["남의 것"]))),
+        }));
+        assert_eq!(m.view(0).todos, Some(list(&["가", "나"])));
+        // 멈춘 뒤에 와도 세션에는 적힌 것이다.
+        m.step(In::Stop);
+        m.step(todo(&["다"]));
+        assert_eq!(m.view(next.seq).todos, Some(list(&["다"])));
+        m.step(In::Done {
+            ok: true,
+            ran_command: false,
+        });
+        assert_eq!(m.view(0).todos, Some(list(&["다"])));
+
+        let seen = m.view(0).seq;
+        m.step(In::Open);
+        assert_eq!(m.view(seen).todos, Some(vec![]));
+        m.step(todo(&["늦은 것"]));
+        assert_eq!(m.view(0).todos, Some(vec![]));
     }
 }
