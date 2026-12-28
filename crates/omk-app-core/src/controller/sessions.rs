@@ -4,6 +4,7 @@ use omk_bridge_host::visible;
 use omk_desk::desk::Start;
 use tokio::sync::oneshot;
 
+use super::chat::By;
 use super::{Controller, Handle, Msg, Ready, Shell};
 use crate::chat::model::State;
 use crate::dialog::{Message, Then};
@@ -184,7 +185,7 @@ impl<S: Shell> Controller<S> {
                 if matches!(ready, Ready::Go { .. }) {
                     self.sessions.opened();
                 }
-                self.chat_ready(folder, ready, Start::Id(id), agreed);
+                self.chat_ready(By::Chat, folder, ready, Start::Id(id), agreed);
             }
         }
         self.shell.chat_changed();

@@ -351,6 +351,21 @@ pub struct View {
     /// 지금 열려 있는 세션. 없으면 자리째 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<Live>,
+    /// 여는 데 드는 것 가운데 골라 둔 것. `head` 가 있으면 자리째 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Setup>,
+}
+
+/// 처음 화면의 두 단계 — 고른 연결과 지난번 폴더. 고르지 않은 것은 `null` 이다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Setup {
+    /// 연결을 골랐어도 모델을 정하지 않았으면 `null`.
+    pub model: Option<String>,
+    /// [`Head::host`] 와 같다. 연결을 골랐으면 있다.
+    pub host: Option<String>,
+    /// 폴더의 끝 이름과 짧은 경로.
+    pub name: Option<String>,
+    pub short: Option<String>,
 }
 
 /// 앱은 한 번에 한 세션만 연다 — 그것이 무엇이고 지금 무엇을 하는가.
@@ -895,6 +910,7 @@ impl Model {
             running: self.now(),
             todos: (since == 0 || self.listed > since).then(|| self.todos.clone()),
             live: self.live(),
+            setup: None,
         }
     }
 

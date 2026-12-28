@@ -13,6 +13,7 @@ use omk_app_core::notice::chat_end;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_desk::early::{Early, From, Move};
 use omk_desk::undo_store::UndoStore;
+use serde_json::{Value, json};
 
 use super::*;
 
@@ -30,6 +31,17 @@ impl App {
     /// 조율 스레드가 앞서 보낸 것을 모두 처리한 뒤의 값.
     pub(super) fn chat(&self) -> omk_app_core::chat::model::View {
         self.rt.block_on(self.handle.chat(0)).unwrap()
+    }
+
+    /// 화면이 받는 꼴 그대로의 `setup`. 자리가 없으면 `Null`.
+    fn setup(&self) -> Value {
+        serde_json::to_value(self.chat()).unwrap()["setup"].take()
+    }
+
+    fn picks_folder(&self) -> bool {
+        self.chat();
+        let all = self.fake.all();
+        all.iter().any(|l| l.starts_with("pick chat folder"))
     }
 
     fn say(&self, text: &str) -> Option<String> {
@@ -121,13 +133,17 @@ fn from_the_menu_to_an_answer() {
     a.handle.pick(Pick::Chat);
     assert_eq!(a.fake.at("show chat"), None);
     a.handle.launch();
+    // 창을 여는 길은 다른 창을 띄우지 않는다. 폴더 고르기는 사람이 누른 때만 뜬다.
+    a.fake.wait("show chat");
+    assert!(!a.picks_folder());
+    a.handle.chat_pick_folder();
     a.fake.wait(
         "pick chat folder 대화할 폴더 선택 — 이 PC의 대화는 이 폴더와 하위 폴더의 파일을 읽고 고칩니다",
     );
 
     a.handle.chat_folder("/c".into());
     a.fake.wait("talk open /c p");
-    a.fake.wait("show chat");
+    a.until("대화 창", |a| a.count("show chat") == 2);
     assert_eq!(a.settings.get().chat_folder, "/c");
     assert_eq!(a.settings.get().folders, ["/w"]);
     assert_eq!(a.chat().state, State::Opening);
@@ -154,7 +170,7 @@ fn from_the_menu_to_an_answer() {
 
     // 열려 있으면 메뉴는 그 창을 보일 뿐이다.
     a.handle.pick(Pick::Chat);
-    assert_eq!(a.count("show chat"), 2);
+    assert_eq!(a.count("show chat"), 3);
     assert_eq!(a.count("ready /c"), 1);
     // 새 대화는 같은 폴더에서 같은 엔진으로 연다.
     a.handle.chat_new();
@@ -164,13 +180,14 @@ fn from_the_menu_to_an_answer() {
 }
 
 #[test]
-fn what_is_missing_is_asked_first() {
+fn what_is_missing_is_shown_in_the_chat_window() {
     let a = App::new(&["/w"], Some(KEY), |w| w.ready = Some(Ready::NoProvider));
     a.settings.0.lock().unwrap().chat_folder = "/old".into();
     a.handle.launch();
     a.fake.wait("host1 Connect(\"/w\")");
     a.handle.chat_folder("/c".into());
-    a.fake.wait("show connect");
+    a.fake.wait("show chat");
+    assert_eq!(a.fake.at("show connect"), None);
     // 고른 폴더는 남는다 — 연결을 만든 뒤 다시 고르지 않는다.
     assert_eq!(a.settings.get().chat_folder, "/c");
 
@@ -179,18 +196,84 @@ fn what_is_missing_is_asked_first() {
     assert_eq!(a.title(), "대화 폴더");
     assert_eq!(a.settings.get().chat_folder, "/c");
 
-    // 지난번 폴더가 없어졌으면 다시 고르게 한다.
+    // 지난번 폴더가 없어졌으면 고르지 않은 것으로 보인다.
+    assert_eq!(a.setup()["name"], "c");
     a.fake.lock().ready = Some(Ready::NoFolder);
     a.handle.pick(Pick::Chat);
-    a.until("폴더 고르기", |a| {
-        a.fake
-            .all()
-            .iter()
-            .any(|l| l.starts_with("pick chat folder"))
-    });
+    a.until("대화 창", |a| a.count("show chat") == 2);
+    assert!(a.setup()["name"].is_null() && a.setup()["short"].is_null());
+    assert!(!a.picks_folder());
     assert_eq!(a.count("ready /c"), 2);
+    // 사람이 새 대화를 누르면 모자란 것을 고르는 창을 바로 띄운다.
+    a.handle.chat_new();
+    a.until("폴더 고르기", App::picks_folder);
+    a.fake.lock().ready = Some(Ready::NoProvider);
+    a.handle.chat_new();
+    a.fake.wait("show connect");
+    assert_eq!(a.setup()["name"], "c");
     assert_eq!(a.count("talk start"), 0);
-    assert_eq!(a.count("show chat"), 0);
+    assert_eq!(a.count("show chat"), 2);
+}
+
+/// 창을 열면 골라 둔 것만 말하고 다른 창을 띄우지 않는다. 둘 다 있으면 바로 연다.
+#[test]
+fn the_first_screen_tells_what_is_chosen() {
+    let provider = |base_url: &str, model: Option<&str>| Provider {
+        name: "p".into(),
+        base_url: base_url.into(),
+        key: KeySource::None,
+        model: model.map(str::to_owned),
+        context_tokens: None,
+        models: BTreeMap::new(),
+        usage_in_stream: true,
+    };
+    let here = provider("http://127.0.0.1:1/v1", Some("m1"));
+    let away = provider("https://m.example.com/v1", None);
+    let none = Value::Null;
+    let (c, short) = (json!("c"), json!("짧은 /c"));
+    for (chosen, folder, want) in [
+        (None, "", [&none, &none, &none, &none]),
+        (
+            Some(&here),
+            "",
+            [&json!("m1"), &json!("local"), &none, &none],
+        ),
+        (
+            Some(&away),
+            "",
+            [&none, &json!("m.example.com"), &none, &none],
+        ),
+        (None, "/c", [&none, &none, &c, &short]),
+    ] {
+        let a = App::new(&["/w"], Some(KEY), |w| {
+            w.chosen = chosen.cloned();
+            w.ready = Some(Ready::NoProvider);
+            w.last_folder = folder.into();
+        });
+        a.handle.launch();
+        a.handle.pick(Pick::Chat);
+        a.fake.wait("show chat");
+        let got = a.setup();
+        let got = ["model", "host", "name", "short"].map(|k| &got[k]);
+        assert_eq!(got, want, "{chosen:?} {folder}");
+        assert!(!a.picks_folder());
+        assert_eq!(a.fake.at("show connect"), None);
+        assert_eq!(a.count("talk start"), 0);
+    }
+    // 여는 중에도 지금 값이다. 열리면 머리가 말하므로 없다.
+    let a = App::new(&["/w"], Some(KEY), |w| w.chosen = Some(here.clone()));
+    a.handle.launch();
+    a.handle.chat_folder("/c".into());
+    a.fake.wait("talk open /c p");
+    assert_eq!(a.chat().state, State::Opening);
+    assert_eq!(
+        (&a.setup()["model"], &a.setup()["name"]),
+        (&json!("m1"), &c)
+    );
+    a.fake.lock().chosen = Some(away);
+    assert_eq!(a.setup()["host"], "m.example.com");
+    a.talk(Msg::Opened(head()));
+    assert!(a.setup().is_null());
 }
 
 #[test]

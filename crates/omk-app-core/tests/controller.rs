@@ -64,6 +64,10 @@ struct World {
     handoff: Option<Secret>,
     /// 대화를 열 준비 — 없으면 열 수 있다.
     ready: Option<Ready>,
+    /// 고른 연결.
+    chosen: Option<Provider>,
+    /// 앱을 켤 때 저장돼 있던 대화 폴더.
+    last_folder: String,
     talk: Option<agent::Sink>,
     /// 엔진이 내주는 읽기 손잡이.
     look: Option<Look>,
@@ -288,6 +292,9 @@ impl Backend for FakeOs {
             shared: served.iter().any(|f| f == folder),
         })
     }
+    fn chosen(&self) -> Option<Provider> {
+        self.0.lock().chosen.clone()
+    }
     fn provider_key(&self, p: &Provider) -> Key {
         let models = self.0.lock().models.clone();
         models.map_or(KeyState::None.into(), |m| m.key(p))
@@ -430,6 +437,7 @@ impl App {
             let mut s = settings.0.lock().unwrap();
             s.server = "https://a:1".into();
             s.folders = folders.iter().map(|f| (*f).to_owned()).collect();
+            s.chat_folder.clone_from(&fake.lock().last_folder);
         }
         let setup = Setup {
             settings: Box::new(settings.clone()),
@@ -1375,7 +1383,7 @@ fn a_connection_is_tried_asked_and_saved() {
     assert_eq!(c.store.value().unwrap().lines().nth(1), Some(key));
 }
 
-/// 연결이 없어 연결 창으로 갔다가 저장하면, 고른 폴더에서 그 연결로 대화가 열린다. 열려 있는 대화가 있으면 버리지 않는다.
+/// 연결이 없어 처음 화면을 보다가 저장하면, 고른 폴더에서 그 연결로 대화가 열린다. 열려 있는 대화가 있으면 버리지 않는다.
 #[test]
 fn a_saved_connection_opens_the_conversation() {
     let c = ConnectApp::answering("opens", 8);
@@ -1383,8 +1391,8 @@ fn a_saved_connection_opens_the_conversation() {
     h.launch();
     fake.lock().ready = Some(Ready::NoProvider);
     h.chat_folder("/c".into());
-    fake.wait("show connect");
-    assert_eq!(fake.at("show chat"), None);
+    fake.wait("show chat");
+    assert_eq!(fake.at("show connect"), None);
     fake.lock().ready = None;
     let save = || {
         h.connect_test(c.url.clone(), "", None);
@@ -1397,15 +1405,17 @@ fn a_saved_connection_opens_the_conversation() {
     };
     save();
     fake.wait("talk open /c p");
-    fake.wait("show chat");
-    assert!(fake.at("connect_saved") < fake.at("show chat"));
+    c.app.until("대화를 보임", |_| {
+        fake.all().iter().filter(|l| *l == "show chat").count() == 2
+    });
+    assert!(fake.at("connect_saved") < fake.at("talk open /c p"));
     // 열려 있는 대화가 있으면 그 대화를 보이고, 새 연결은 새 대화부터라고 알린다.
     let times = |what: &str| fake.all().iter().filter(|l| *l == what).count();
     save();
     assert_eq!(c.app.title(), "“again” 연결을 바꿀까요?");
     c.app.press(Button::Choice(0));
     c.app.until("다시 저장", |_| times("connect_saved") == 2);
-    c.app.until("다시 보임", |_| times("show chat") == 2);
+    c.app.until("다시 보임", |_| times("show chat") == 3);
     assert_eq!(times("talk open /c p"), 1);
     // 고르기만 해도 알린다. 같은 말을 잇달아 하지 않는다.
     h.connect_use("again".into());

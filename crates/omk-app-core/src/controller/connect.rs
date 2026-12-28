@@ -112,7 +112,11 @@ impl<S: Shell> Controller<S> {
             Say::Save(f) => self.connect.save(&f),
             Say::Use(name) => self.connect.choose(&name),
             Say::Forget(name) => self.connect.forget(&name),
-            Say::Done(turn, d) => self.connect.done(turn, d),
+            Say::Done(turn, d) => {
+                // 처음 화면은 고른 연결을 보인다.
+                self.shell.chat_changed();
+                self.connect.done(turn, d)
+            }
         };
         self.connect_step(step);
     }

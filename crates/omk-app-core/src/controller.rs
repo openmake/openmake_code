@@ -132,6 +132,8 @@ pub trait Backend: Send + Sync + 'static {
     fn tasks(&self, server: &str, key: &Secret, l: &Load) -> Loaded;
     /// `folder` 에서 대화를 열 수 있는가. `served` 는 서버에 이어 둔 폴더들.
     fn chat_ready(&self, folder: &str, served: &[String]) -> Ready;
+    /// 고른 연결.
+    fn chosen(&self) -> Option<Provider>;
     /// 그 연결에 보낼 키. 연결 창과 같은 [`models::Models`] 가 찾는다 — 보관함을 여는 곳이 둘이면 키체인 창도 두 번 뜬다.
     fn provider_key(&self, p: &Provider) -> models::Key;
     /// 대화의 엔진을 띄운다.
@@ -1428,6 +1430,10 @@ pub mod real {
             chat::ready(&ctx.dir, &ctx.home, folder, || {
                 served.iter().any(|f| self.same_folder(f, folder))
             })
+        }
+
+        fn chosen(&self) -> Option<Provider> {
+            chat::chosen(&self.context().dir)
         }
 
         fn provider_key(&self, p: &Provider) -> Key {
