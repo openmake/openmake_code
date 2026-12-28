@@ -711,9 +711,11 @@ impl Screen<'_> {
                 }
             }
             Event::Changed(c) => {
-                self.changed = Some(self.touched(c));
+                let touched = self.touched(c);
+                let path = touched.1.path.clone();
+                self.changed = Some(touched);
                 Update::Changed {
-                    path: visible::name_plain(&c.path),
+                    path,
                     kind: counted(c),
                 }
             }

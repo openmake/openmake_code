@@ -1125,6 +1125,64 @@ fn a_running_line_reads_like_the_line_opened_again() {
     assert_eq!(running, again);
 }
 
+/// 다른 이름으로 불러 고쳐도 바뀐 것의 이름은 하나다 — 그 이름으로 비교를 연다. 링크를 지운 것은 링크의 이름이다.
+#[cfg(unix)]
+#[test]
+fn a_file_changed_by_another_name_is_told_by_its_own() {
+    let bed = Bed::new("own-name");
+    std::fs::create_dir(bed.work("dir")).unwrap();
+    std::fs::write(bed.work("dir/a.txt"), "하나\n").unwrap();
+    std::fs::write(bed.work("README.md"), "하나\n").unwrap();
+    std::os::unix::fs::symlink("dir", bed.work("link")).unwrap();
+    std::os::unix::fs::symlink("README.md", bed.work("gone")).unwrap();
+    let mut calls = vec![("link/a.txt", "dir/a.txt")];
+    // 대소문자를 가리지 않는 디스크에서만 같은 파일이다.
+    if bed.work("readme.md").exists() {
+        calls.push(("readme.md", "README.md"));
+    }
+    let mut replies = Vec::new();
+    for (path, _) in &calls {
+        replies.push(use_tool("read", json!({"path": path})));
+        replies.push(use_tool("write", json!({"path": path, "content": "둘\n"})));
+    }
+    replies.push(use_tool("delete", json!({"path": "gone"})));
+    replies.push(says("끝"));
+    let mut want: Vec<_> = calls.iter().map(|(_, own)| (*own).to_owned()).collect();
+    want.push("gone".into());
+
+    let (url, _) = bed.model(replies);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("고쳐 줘".into());
+    let mut all = Vec::new();
+    for _ in &want {
+        all.extend(until_msg(&rx, |m| matches!(m, Msg::Ask { .. })));
+        let Some(Msg::Ask { id, .. }) = all.last() else {
+            unreachable!()
+        };
+        engine.answer(*id, Answer::Yes);
+    }
+    all.extend(done(&rx));
+    let (mut pieces, mut lines) = (Vec::new(), Vec::new());
+    for m in all {
+        match m {
+            Msg::Update(Update::Changed { path, .. }) => pieces.push(path),
+            Msg::Update(Update::ToolEnd { end, .. }) => lines.extend(end.change.map(|c| c.path)),
+            _ => {}
+        }
+    }
+    assert_eq!(lines, want);
+    assert_eq!(pieces, want);
+    for path in &pieces[..calls.len()] {
+        let path = path.clone();
+        let read = engine
+            .look()
+            .unwrap()
+            .run(move |l| Diff::read(l, path, true));
+        let got = bed.rt.block_on(read).unwrap();
+        assert!(matches!(got, Diff::Shown { .. }), "{got:?}");
+    }
+}
+
 /// 엔진이 끝나면 돌던 읽기도 끝나고, 부른 쪽은 그것을 안다.
 #[test]
 fn a_reading_ends_with_the_engine() {
