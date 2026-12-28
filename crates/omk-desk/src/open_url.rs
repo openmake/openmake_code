@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::private_file;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Target {
+pub enum Target {
     Url(String),
     /// 브라우저로만 여는 웹 페이지 — 폴더 안의 절대 경로. 곁의 파일이 있어야 해서 복사하지 않는다.
     Page(String),
@@ -48,11 +48,11 @@ fn kind(path: &str) -> Option<Kind> {
 }
 
 /// 열 수 있는 종류인가.
-pub(crate) fn shows(path: &str) -> bool {
+pub fn shows(path: &str) -> bool {
     kind(path).is_some()
 }
 
-pub(crate) const NOT_SHOWN: &str = "열 수 없는 종류입니다";
+pub const NOT_SHOWN: &str = "열 수 없는 종류입니다";
 
 /// 복사할 파일의 상한.
 const COPY_MAX: u64 = 64 * 1024 * 1024;
@@ -62,13 +62,13 @@ const STEM_MAX: usize = 40;
 const LEFT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// 복사한 것을 두는 폴더(`open-<우리 pid>`) — 세션 파일 곁이라 나만 읽고, 가둔 명령은 닿지 못한다. 버릴 때 지운다.
-pub(crate) struct Shelf {
+pub struct Shelf {
     dir: PathBuf,
     used: AtomicU32,
 }
 
 impl Shelf {
-    pub(crate) fn new(sessions: &Path) -> Shelf {
+    pub fn new(sessions: &Path) -> Shelf {
         Shelf {
             dir: sessions.join(format!("open-{}", std::process::id())),
             used: AtomicU32::new(0),
@@ -76,7 +76,7 @@ impl Shelf {
     }
 
     /// 작업 폴더 안의 파일(실제 경로) 하나를 열 것으로 만든다.
-    pub(crate) fn file(&self, real: &str, platform: Platform) -> Result<Target, String> {
+    pub fn file(&self, real: &str, platform: Platform) -> Result<Target, String> {
         match kind(real) {
             None => Err(NOT_SHOWN.to_owned()),
             Some(Kind::Page) if platform == Platform::Darwin => Ok(Target::Page(real.to_owned())),
@@ -141,7 +141,7 @@ impl Drop for Shelf {
 }
 
 /// 강제로 죽은 실행이 남긴 폴더를 하루 뒤에 지운다.
-pub(crate) fn sweep(sessions: &Path) {
+pub fn sweep(sessions: &Path) {
     for e in std::fs::read_dir(sessions).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let ours = name
@@ -161,11 +161,11 @@ pub(crate) fn sweep(sessions: &Path) {
 const URL_MAX: usize = 2048;
 
 /// 거절할 때 — 무엇을 열 수 있는지까지 말한다.
-pub(crate) const NOT_HERE: &str = "이 PC 의 주소(http://localhost:포트)와 이 폴더의 파일만 엽니다";
+pub const NOT_HERE: &str = "이 PC 의 주소(http://localhost:포트)와 이 폴더의 파일만 엽니다";
 
 /// http·https, 호스트가 localhost·127.x.x.x·[::1], 사용자 정보 없음, 제어 문자·공백 없음.
 /// `localhost.`(끝의 점)와 `LOCALHOST`는 같은 호스트라 받는다.
-pub(crate) fn url(text: &str) -> Result<Target, String> {
+pub fn url(text: &str) -> Result<Target, String> {
     let refuse = || NOT_HERE.to_owned();
     if text.chars().count() > URL_MAX
         || text
@@ -289,7 +289,7 @@ fn command(t: &Target, platform: Platform, browser: &dyn Fn() -> String) -> (Str
 }
 
 /// 지금 도는 OS.
-pub(crate) fn here() -> Platform {
+pub fn here() -> Platform {
     if cfg!(target_os = "macos") {
         Platform::Darwin
     } else if cfg!(target_os = "windows") {
@@ -328,7 +328,7 @@ fn failed_soon(child: &mut Child) -> bool {
 
 /// 띄우고 끝까지 기다리지 않는다. 표준 입출력은 닫는다.
 /// 좀비로 남지 않게, 기다리는 일은 따로 띄운 스레드가 맡는다.
-pub(crate) fn open(t: &Target) -> Result<(), String> {
+pub fn open(t: &Target) -> Result<(), String> {
     let (file, args) = command(t, here(), &browser);
     let mut opening = Command::new(&file);
     opening

@@ -8,7 +8,7 @@ use omk_mcp::{McpConfig, Place, ServerKind, Untrusted, UntrustedServer};
 use omk_desk::front::{Early, Env, Front};
 
 use crate::trust::{self, Trust};
-use crate::window::Window;
+use omk_desk::window::Window;
 
 const PROJECT_FILE: &str = "opencode.json";
 const FILE_MAX: u64 = 1 << 20;
@@ -253,7 +253,7 @@ pub(crate) async fn allowed(
                 Use::NoTerminal => {
                     notices.push(not_used("대화형에서 허락할 수 있습니다"));
                 }
-                Use::Ask => match described(Window::new(), source, s, folder) {
+                Use::Ask => match described(Window::sized(front.size()), source, s, folder) {
                     None => notices.push(not_used(TOO_LONG)),
                     Some(what) => {
                         let yes = front.early(Early::Mcp(what)).await;

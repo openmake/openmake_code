@@ -23,6 +23,8 @@ pub trait Front: Send + Sync {
     fn can_ask(&self) -> bool;
     /// 받은 확장을 새로 허락받을 수 있는가 — 답은 `trust.json` 에 남으므로, 그 물음을 보이지 못하는 화면은 거짓을 준다.
     fn can_grant(&self) -> bool;
+    /// 한 화면의 폭과 줄 수 — 다 들지 않는 물음은 묻지 않는다([`crate::window::Window`]).
+    fn size(&self) -> (usize, usize);
     /// 물음은 `req.settled` 가 닫히면 스스로 거둔다 — 코어가 따로 띄운 태스크에서 돌아, 질문을 끊어도 남는다.
     fn exec(&self, req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer>;
     fn change(&self, change: Change, subagent: Option<String>) -> Asked<ChangeAnswer>;
@@ -71,6 +73,9 @@ pub struct Note {
 
 pub trait Notes: Send + Sync {
     fn say(&self, note: Note);
+
+    /// 받은 이름이 섞인 글을 이 화면에 보일 꼴로 — 이름이 다음 줄을 프로그램의 말처럼 보이게 하지 못한다.
+    fn received(&self, text: &str) -> String;
 
     fn info(&self, name: &'static str, text: &str) {
         self.say(Note {

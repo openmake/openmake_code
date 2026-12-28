@@ -1,12 +1,11 @@
 //! 명령을 가두지 못하는 PC 에서 세션을 시작할 때 한 번 알리는 글. 명령마다 되풀이하지 않는다.
 
-use omk_desk::front::Notes;
-
+use crate::front::Notes;
 use crate::link::Link;
 use crate::providers::KeySource;
 
 /// `auto` 는 실제로 자동 승인하는 값이어야 한다.
-pub(crate) fn tell(notes: &dyn Notes, confined: bool, link: &Link, auto: bool) {
+pub fn tell(notes: &dyn Notes, confined: bool, link: &Link, auto: bool) {
     let key_in_file = matches!(link, Link::Direct(p) if matches!(p.key, KeySource::Value(_)));
     for line in unconfined_notices(confined, key_in_file, auto) {
         notes.warn("unconfined", &line);

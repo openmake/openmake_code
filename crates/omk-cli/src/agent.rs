@@ -43,7 +43,7 @@ use crate::tty::{self, Tty};
 use crate::undo_store::{self, UndoStore};
 use crate::{
     api, insecure_http, open_url, out, private_file, received, received_mcp, repl, text, tui,
-    unconfined, update_notice, window,
+    unconfined, update_notice,
 };
 
 /// 모델 호출 하나의 전체 시간 — 추론 모델은 첫 글자까지 오래 걸리고, 그동안 서버는 아무것도 보내지 않는다.
@@ -703,7 +703,7 @@ impl<'a> Desk<'a> {
         .await;
         for t in told {
             self.notes
-                .warn("mcp_received", &window::notice(&format!("주의: {t}")));
+                .warn("mcp_received", &self.notes.received(&format!("주의: {t}")));
         }
         self.settings.mcp = std::mem::take(&mut self.settings.mcp).merged(more);
         let mcp = &self.settings.mcp;
@@ -712,7 +712,7 @@ impl<'a> Desk<'a> {
         }
         for note in mcp.notes() {
             self.notes
-                .warn("mcp_setting", &window::notice(&format!("MCP {note}")));
+                .warn("mcp_setting", &self.notes.received(&format!("MCP {note}")));
         }
         for s in mcp.servers() {
             for note in Limits::default().with(s.timeouts()).1 {
@@ -728,7 +728,7 @@ impl<'a> Desk<'a> {
         }
         for s in self.mcp.status() {
             if s.state != McpState::Off {
-                self.notes.info("mcp_state", &mcp_line(&s));
+                self.notes.info("mcp_state", &mcp_line(&*self.notes, &s));
             }
         }
         self.check_grants();
@@ -1294,14 +1294,14 @@ fn how_to_open_received(name: &str) -> String {
 }
 
 /// MCP 서버 하나의 상태 — 이름은 설정이 거른 글자뿐이고, 나머지는 서버가 준 글이다.
-pub(crate) fn mcp_line(s: &McpStatus) -> String {
+pub(crate) fn mcp_line(notes: &dyn Notes, s: &McpStatus) -> String {
     let short = |t: &str| visible::line(&text::head16(t, MCP_SHOWN));
     match &s.state {
         McpState::Off => format!("MCP {}: 꺼짐(설정)", s.name),
         McpState::Failed { why, stderr } => {
             let mut out = format!(
                 "\x1b[33m{}\x1b[0m",
-                window::notice(&format!(
+                notes.received(&format!(
                     "MCP {}: 쓰지 못합니다 — {}",
                     s.name,
                     text::head16(why, MCP_SHOWN)

@@ -28,7 +28,6 @@ mod guidance;
 mod insecure_http;
 mod login;
 mod mcp_confirm;
-mod open_url;
 mod out;
 mod pending;
 mod received;
@@ -38,7 +37,6 @@ mod repl;
 mod rsi;
 mod run;
 mod screen;
-mod server_log;
 mod setup;
 mod share;
 #[cfg(test)]
@@ -48,7 +46,6 @@ mod tasks;
 mod trust_cmd;
 mod tty;
 mod tui;
-mod unconfined;
 mod undo;
 mod update_notice;
 mod upload;
@@ -60,8 +57,8 @@ use std::time::Duration;
 use omk_bridge_conn::runtime::host_runtime;
 use omk_bridge_host::visible;
 use omk_desk::{
-    agent_config, api, commands, config, link, private_file, probe, providers, sessions, text,
-    trust, undo_store,
+    agent_config, api, commands, config, kits, link, open_url, private_file, probe, providers,
+    server_log, sessions, text, trust, unconfined, undo_store,
 };
 
 use args::Command;

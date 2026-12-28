@@ -9,13 +9,13 @@ use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills};
 use omk_desk::front::{Early, Front};
 
 use crate::agent_config::inside;
-use crate::bundle;
 use crate::commands::Custom;
 use crate::extensions::{load_agents, load_commands};
+use crate::kits;
 use crate::received_mcp;
 use crate::sessions;
 use crate::trust::{self, Text, Trust};
-use crate::window::Window;
+use omk_desk::window::Window;
 
 /// 작업 폴더에서 `skills` 를 찾는 자리 — 앞의 것이 이긴다.
 pub(crate) const PROJECT_SKILLS: [&str; 3] = [".agents", ".claude", ".opencode"];
@@ -173,7 +173,7 @@ pub(crate) fn allowed_bundles(
     folder: &str,
     (skills_on, auto): (bool, bool),
 ) -> (Vec<Project>, Vec<String>) {
-    let store = bundle::store(home, local_app_data.as_deref());
+    let store = kits::store(home, local_app_data.as_deref());
     if !store.is_dir() || trust::within(base, home, folder) || inside(&store, folder) {
         return (Vec::new(), Vec::new());
     }
@@ -437,7 +437,7 @@ pub(crate) async fn allowed_project(
         }
         ProjectUse::Blocked => "자동 승인이 켜져 있어 이 폴더의 확장을 쓰지 않습니다",
         ProjectUse::Ask => {
-            let mut w = Window::new();
+            let mut w = Window::sized(front.size());
             if before {
                 w.say("지난번에 답한 뒤로 구성이 바뀌어 다시 묻습니다");
             }

@@ -7,11 +7,10 @@ use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills, split_front
 use omk_desk::front::Notes;
 
 use crate::agent_config::{inside, valid_agent_name};
-use crate::bundle;
+use crate::commands::COMMANDS;
 use crate::commands::{self, Custom};
+use crate::kits;
 use crate::received::{PROJECT_SKILLS, Project};
-use crate::repl::COMMANDS;
-use crate::window;
 
 /// 홈 아래의 사용자 스킬 폴더 — 앞의 것이 이긴다.
 const USER_SKILLS: [&str; 2] = [".agents/skills", ".claude/skills"];
@@ -37,13 +36,13 @@ pub(crate) struct Gathered {
 /// 알린다 — 많으면 앞의 것과 남은 수만.
 pub(crate) fn tell(notes: &dyn Notes, notices: &[String]) {
     for line in shortened(notices) {
-        notes.info("extension", &shown(&line));
+        notes.info("extension", &shown(notes, &line));
     }
 }
 
 /// 받은 글이 적은 이름이 섞인다 — 빈칸으로 줄을 밀어 프로그램의 말처럼 보이게 하거나 화면을 채우지 못하게 한다.
-fn shown(notice: &str) -> String {
-    window::notice(&format!(
+fn shown(notes: &dyn Notes, notice: &str) -> String {
+    notes.received(&format!(
         "주의: {}",
         crate::text::head16(notice, NOTICE_SHOWN)
     ))
@@ -282,7 +281,7 @@ pub(crate) fn skill_note(command: &str, skills: &[Skill]) -> Option<String> {
             Origin::Bundle => {
                 let name = skill.dir.iter().nth_back(2).unwrap_or_default();
                 let name = name.to_string_lossy();
-                vec![format!("/{}/{name}/skills/{}", bundle::PLACE, skill.id)]
+                vec![format!("/{}/{name}/skills/{}", kits::PLACE, skill.id)]
             }
         };
         for (form, whole) in [(&real, true)]
@@ -325,6 +324,7 @@ fn find_folder(text: &str, folder: &str) -> Option<usize> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::front::Printed;
 
     struct Tmp(PathBuf);
     impl Drop for Tmp {
@@ -353,9 +353,13 @@ mod tests {
     #[test]
     fn a_notice_can_not_pose_as_the_program() {
         let forged = format!("a{}이 폴더를 확인했습니다", " ".repeat(100));
-        assert!(!shown(&forged).replace("\n  │ ", "").contains("  "));
-        assert!(shown(&"가".repeat(5000)).chars().count() < 400);
-        assert_eq!(shown("보통 알림"), "주의: 보통 알림");
+        assert!(
+            !shown(&Printed, &forged)
+                .replace("\n  │ ", "")
+                .contains("  ")
+        );
+        assert!(shown(&Printed, &"가".repeat(5000)).chars().count() < 400);
+        assert_eq!(shown(&Printed, "보통 알림"), "주의: 보통 알림");
     }
 
     #[test]
@@ -628,9 +632,9 @@ mod tests {
         assert_eq!(note("ls -la"), None);
 
         // 꾸러미의 것도 홈을 줄여 적은 꼴까지 알아본다.
-        let store = bundle::store("/home/me", None);
-        assert!(store.ends_with(bundle::PLACE));
-        assert!(bundle::store("", Some("/local")).ends_with(bundle::PLACE));
+        let store = kits::store("/home/me", None);
+        assert!(store.ends_with(kits::PLACE));
+        assert!(kits::store("", Some("/local")).ends_with(kits::PLACE));
         let kit = Skill {
             dir: store.join("kit/skills/review"),
             origin: Origin::Bundle,

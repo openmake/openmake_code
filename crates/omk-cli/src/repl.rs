@@ -11,6 +11,7 @@ use omk_bridge_host::visible;
 
 use crate::agent::{Desk, Session, find_sessions, mcp_line, show_sessions};
 use crate::context::Stop;
+use crate::front::Printed;
 use crate::run::{SIGINT_EXIT, Signals};
 use crate::screen::{Progress, Screen, todo_lines};
 use crate::sessions::unix_now;
@@ -43,29 +44,6 @@ const HELP: &str = "명령:
   그 밖에 ~/.openmake/commands/<이름>.md 와, 허락한 폴더·꾸러미의 명령을 /<이름> 으로 부른다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
-/// 전체 화면의 자동완성에 보이는 명령과 짧은 설명 — `HELP` 와 같은 것이어야 한다(시험이 본다).
-pub(crate) const COMMANDS: [(&str, &str); 17] = [
-    ("/help", "명령 목록"),
-    ("/model", "모델 목록을 보거나 바꾼다"),
-    ("/plan", "계획 모드 — 읽기만 한다"),
-    ("/build", "계획 모드를 끝낸다"),
-    ("/mcp", "MCP 서버의 상태"),
-    ("/clear", "새 세션을 시작한다"),
-    ("/compact", "앞부분을 요약해 컨텍스트를 비운다"),
-    (
-        "/sessions",
-        "이 폴더에 저장된 세션. /sessions <말> 은 찾는다",
-    ),
-    ("/provider", "지금 연결과 저장된 제공자"),
-    ("/undo", "마지막 질문에서 바뀐 파일을 되돌린다"),
-    ("/redo", "되돌린 것을 다시 한다"),
-    ("/diff", "바뀐 파일의 차이"),
-    ("/todo", "모델이 적은 할 일"),
-    ("/skills", "설치된 스킬"),
-    ("/servers", "띄운 서버. /servers stop <이름> 은 끝낸다"),
-    ("/open", "띄운 서버의 주소를 연다. /open <주소나 파일>"),
-    ("/exit", "끝낸다"),
-];
 pub(crate) const STOPPED: &str = "멈췄습니다 — 이어서 말하면 지금까지의 대화에 잇습니다.";
 pub(crate) const WELCOME: &str = "대화형입니다 — /help 로 명령을 봅니다. 대화는 읽은 파일 내용·명령 출력과 함께 ~/.openmake/sessions 에 저장됩니다.";
 
@@ -308,7 +286,7 @@ pub(crate) async fn handle(
                 out::say("설정된 MCP 서버가 없습니다(~/.openmake/agent.json 의 mcp.servers).");
             }
             for m in &all {
-                out::say(&mcp_line(m));
+                out::say(&mcp_line(&Printed, m));
             }
         }
         Input::Clear => {
@@ -462,7 +440,8 @@ pub(crate) fn farewell(s: &Session) {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMMANDS, HELP, Input, parse};
+    use super::{HELP, Input, parse};
+    use crate::commands::COMMANDS;
 
     #[test]
     fn completed_commands_are_the_ones_in_the_help() {

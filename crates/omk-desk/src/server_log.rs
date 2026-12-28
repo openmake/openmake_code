@@ -21,7 +21,7 @@ const FILE_MAX: u64 = 64 * 1024;
 /// 기록과 알림에 남길 명령의 길이(UTF-16).
 const COMMAND_SHOWN: usize = 200;
 
-pub(crate) struct ServerLog {
+pub struct ServerLog {
     dir: PathBuf,
     state: Mutex<State>,
 }
@@ -72,7 +72,7 @@ fn write(f: &mut File, up: &BTreeMap<u32, (String, String)>) -> std::io::Result<
 }
 
 impl ServerLog {
-    pub(crate) fn new(dir: PathBuf) -> ServerLog {
+    pub fn new(dir: PathBuf) -> ServerLog {
         ServerLog {
             dir,
             state: Mutex::default(),
@@ -80,7 +80,7 @@ impl ServerLog {
     }
 
     /// 적지 못해도 서버는 그대로 돈다 — 알림만 없다.
-    pub(crate) fn see(&self, e: ServerEvent) {
+    pub fn see(&self, e: ServerEvent) {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let s = &mut *s;
         match e {
@@ -108,7 +108,7 @@ impl ServerLog {
 }
 
 /// 주인이 죽은 기록을 지우고, 남았을 수 있는 서버를 알릴 글을 돌려준다.
-pub(crate) fn leftovers(dir: &Path) -> Vec<String> {
+pub fn leftovers(dir: &Path) -> Vec<String> {
     let Ok(list) = std::fs::read_dir(dir) else {
         return Vec::new();
     };

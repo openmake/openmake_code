@@ -14,8 +14,10 @@ use crate::context::{Context, Stop};
 use crate::received_mcp::bundle_data;
 use crate::trust::{self, BundleTrust};
 use crate::tty::{self, Tty};
-use crate::window::{self, Window};
+use crate::window;
 use crate::{front, out, received, trust_cmd};
+use omk_desk::kits::store;
+use omk_desk::window::Window;
 
 const FILES_MAX: usize = 2_000;
 const BYTES_MAX: u64 = 64 << 20;
@@ -29,17 +31,6 @@ const INCOMING: &str = ".incoming-";
 const LEFT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const SKIPPED_SHOWN: usize = 5;
 /// 더할 때는 어떻게 쓸지 모른다.
-/// 꾸러미를 두는 자리의 끝 — 확인 창이 이 꼴로 꾸러미의 스킬을 알아본다([`store`]).
-pub(crate) const PLACE: &str = "openmake-code/bundles";
-
-/// 꾸러미를 두는 자리.
-pub(crate) fn store(home: &str, local_app_data: Option<&str>) -> PathBuf {
-    match local_app_data.filter(|_| cfg!(windows)) {
-        Some(dir) => Path::new(dir).join("openmake-code").join("bundles"),
-        None => Path::new(home).join(".local/share/openmake-code/bundles"),
-    }
-}
-
 pub(crate) struct Manifest {
     pub(crate) name: String,
     pub(crate) version: String,
@@ -250,7 +241,7 @@ async fn offer(
     let (servers, unused) = mcp_servers(incoming)?;
     notices.extend(unused);
     crate::extensions::tell(&crate::front::Printed, &notices);
-    let mut w = Window::new();
+    let mut w = Window::sized(window::size());
     w.say(&format!(
         "꾸러미 {name} 을 더합니다. 꾸러미가 적은 판과 설명"
     ));

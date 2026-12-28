@@ -9,7 +9,7 @@ use omk_desk::front::{Asked, Early, ExecMore, Front, Note, Notes};
 
 use crate::tty::{self, Terminal, Tty};
 use crate::tui::{self, Answer, Ask, Wire};
-use crate::{change_confirm, confirm, mcp_confirm, out};
+use crate::{change_confirm, confirm, mcp_confirm, out, window};
 
 /// 줄 단위 터미널. 전체 화면을 쓰면 그 화면에 묻는 길도 쥔다.
 #[derive(Clone)]
@@ -41,6 +41,10 @@ impl Front for Screens {
 
     fn can_grant(&self) -> bool {
         self.can_ask()
+    }
+
+    fn size(&self) -> (usize, usize) {
+        window::size()
     }
 
     fn exec(&self, req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer> {
@@ -125,6 +129,10 @@ pub(crate) struct Printed;
 impl Notes for Printed {
     fn say(&self, note: Note) {
         out::err(&note.text);
+    }
+
+    fn received(&self, text: &str) -> String {
+        window::notice(text)
     }
 }
 
