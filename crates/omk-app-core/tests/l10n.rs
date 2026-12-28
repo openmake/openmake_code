@@ -10,6 +10,9 @@ use omk_app_core::l10n::{Lang, Strings};
 /// 0.7.2 에서 온 표에 남겨 둔, 이 앱이 쓰지 않는 문구. 표를 그대로 두려고 지우지 않는다.
 const UNUSED: &[&str] = &[];
 
+/// 문구가 아니라 웹뷰에 탭의 번호를 두는 칸의 이름.
+const TABS: &str = "omk.tabs";
+
 /// 문구의 인자 자리 — 차례 없는 것은 나온 대로, 번호 있는 것은 번호로.
 fn holes(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -71,11 +74,16 @@ fn used() -> Vec<(String, String)> {
         for attr in ["data-t=\"", "data-t-label=\"", "data-t-placeholder=\""] {
             keys.extend(after(text, attr, '"'));
         }
-        // `t('a')` 와 `t(x ? 'a' : 'b')` — 점이 든 작은따옴표 글은 모두 키다.
+        // `t('a')` 와 `t(x ? "a" : "b")` — 따옴표 안의 점이 든 글은 모두 키다. 줄마다 따로 짝을 맞춘다.
         if f.ends_with(".js") {
-            keys.extend(text.split('\'').skip(1).step_by(2).filter(|s| {
-                s.contains('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
-            }));
+            for (line, q) in text.lines().flat_map(|l| [(l, '\''), (l, '"')]) {
+                keys.extend(line.split(q).skip(1).step_by(2).filter(|s| {
+                    s.contains('.')
+                        && !s.starts_with('.') // `.atList` 같은 고르개
+                        && *s != TABS
+                        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+                }));
+            }
         }
         out.extend(keys.into_iter().map(|k| (f.clone(), k.to_owned())));
     }

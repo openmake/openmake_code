@@ -1,10 +1,11 @@
 /**
- * 이 PC 의 대화 연기 시험 — OpenMake 서버 없이, 가짜 모델 서버에 진짜 앱을 붙여 "폴더 → 연결 → 질문 → 허락 → 답"을 돈다.
+ * 이 PC 의 대화 연기 시험 — OpenMake 서버 없이, 가짜 모델 서버에 진짜 앱을 붙여 "처음 화면 → 연결 → 폴더 → 질문 → 허락 → 답"을 돈다.
  *
  *   cargo build -p omk-app --features smoke
  *   node tools/app-smoke/chat.cjs <omk-app 실행 파일>
  *
  * 격리는 smoke.cjs 와 같다. OS 의 폴더 고르기 창과 알림은 보지 않는다 — 폴더는 표준 입력으로 넣고, 알림은 앱이 내라고 한 것까지만 안다.
+ * 화면의 것은 자리(id·class)가 아니라 역할과 보이는 이름으로 찾는다. 이름은 그 창의 `t()` 로 만들어 어느 언어에서나 같다.
  */
 'use strict';
 const assert = require('node:assert/strict');
@@ -16,6 +17,8 @@ const { FIRST_WINDOW_MS, launch, sleep, until } = require('./lib.cjs');
 
 const EXE = process.argv[2];
 const MODEL = 'smoke-model';
+/** 글로만 보여야 하는 것 — HTML 로 읽히면 `__hit` 이 선다. */
+const BAD = '<img src=x onerror="window.__hit=1">';
 
 /** 가짜 모델 서버 — 정해 둔 답을 차례로 준다. `hold` 면 `release` 까지 답을 끝내지 않는다. */
 async function fakeModel() {
@@ -56,12 +59,28 @@ async function fakeModel() {
   return s;
 }
 
-const type = (app, label, id, text) => app.eval(label, `(() => { const i = document.getElementById(${JSON.stringify(id)}); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input")); return true; })()`);
+/** 창 안에서 도는 눈 — 보이는 것만, 화면 읽기가 읽는 이름으로 찾는다. 펴고 접는 표시는 이름이 아니다. */
+const EYES = `
+  const seen = (e) => e.checkVisibility();
+  const name = (e) => (e.getAttribute("aria-label") || e.textContent).trim().replace(/\\s*[⌄▾▸]$/, "");
+  const all = (what) => [...document.querySelectorAll(what)].filter(seen);
+  const button = (words) => all("button, label, summary").find((e) => e.getAttribute("role") !== "tab" && name(e) === words);
+  const field = (words) => all("input, textarea, select").find((e) => [e.getAttribute("aria-label"), ...[...(e.labels || [])].map((l) => l.textContent.trim())].includes(words));
+  const tabs = () => all("[role=tab]");
+`;
+/** 창에서 식 하나를 `EYES` 와 함께 돌린다. */
+const see = (app, label, js) => app.eval(label, `(() => { ${EYES} return ${js}; })()`, 1000);
+/** 화면의 글 하나 — `[키, 인자…]` 를 그 창의 언어로. */
+const words = (w) => `t(${[].concat(w).map((x) => JSON.stringify(x)).join(', ')})`;
+const type = (app, label, w, text) => until(`${label} 의 칸 ${w}`, () => see(app, label, `(() => { const i = field(${words(w)}); if (!i) return false; i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input")); return true; })()`));
 /**
  * 사람이 누를 수 있게 되면 누른다 — 보이고, 막히지 않았을 때다. 화면의 스크립트는 `defer` 라 단추보다 늦게 온다. 접힌 칸 안의
  * 단추를 그 전에 누르면 받을 곳이 없어 사라진다.
  */
-const press = (app, label, selector) => until(`${label} 의 ${selector}`, () => app.eval(label, `(() => { const b = document.querySelector(${JSON.stringify(selector)}); if (!b || b.disabled || !b.checkVisibility()) return false; b.click(); return true; })()`, 1000));
+const pressIt = (app, label, what, js) => until(`${label} 의 ${what}`, () => see(app, label, `(() => { const b = ${js}; if (!b || b.disabled || b.getAttribute("aria-disabled")) return false; b.click(); return true; })()`));
+const press = (app, label, w) => pressIt(app, label, `단추 ${w}`, `button(${words(w)})`);
+/** 그 창에 이 글이 보이는가. 답하지 못한 창은 `null` 이다. */
+const has = (app, label, w) => see(app, label, `document.body.innerText.includes(${words(w)})`);
 
 const passed = [];
 /** 뒤 단계는 앞의 것이 있어야 한다 — 하나가 실패하면 멈춘다. */
@@ -79,10 +98,12 @@ async function step(name, f) {
   fs.mkdirSync(home);
   fs.mkdirSync(work);
   const model = await fakeModel();
-  const app = launch(EXE, home, {});
+  let app = launch(EXE, home, {});
   const ask = async (text) => {
-    await type(app, 'chat', 'input', text);
-    await press(app, 'chat', '#send');
+    await type(app, 'chat', 'chat.ide.inputPh', text);
+    // 멈추기에서 바뀐 바로 뒤(0.6초)의 누름은 화면이 버린다.
+    await sleep(700);
+    await press(app, 'chat', 'chat.send');
   };
   const running = () => app.menu.includes('ChatStop');
   const ended = () => app.out.split('\n').filter((l) => l === 'notify chat-end').length;
@@ -91,50 +112,66 @@ async function step(name, f) {
     await app.eval('dialog', 'document.querySelector("footer button")?.click()', 1000);
     return done();
   });
-  const side = () => app.eval('chat', 'document.getElementById("side").innerText');
+  /** 바뀐 것을 보이는 옆 칸의 글. */
+  const right = () => see(app, 'chat', 'document.querySelector("aside").innerText');
+  const UNDO = ['chat.ide.undoFiles', 1];
+  const REDO = 'chat.side.redo';
+  /** 받은 글이 요소가 되지 않았다 — 우리 화면에는 그림 파일도, 스스로 도는 속성도 없다. */
+  const plain = async (label) => assert.equal(await see(app, label, 'document.querySelectorAll("img, iframe, [onerror]").length + (window.__hit ? 100 : 0)'), 0, `${label}: HTML 로 해석됐다`);
   let ok = false;
   try {
-    await step('연결이 없으면 폴더를 고른 뒤 연결 창이 뜬다', async () => {
+    await step('연결도 폴더도 없으면 처음 화면이 모델부터 고르게 한다', async () => {
       await until('메뉴', () => app.menu.includes('Chat'), FIRST_WINDOW_MS);
-      app.folder(work);
-      await until('연결 창', () => app.eval('connect', '!!document.querySelector("#testBtn")', 1000), FIRST_WINDOW_MS);
+      app.pick('Chat');
+      await until('모델 고르기', () => has(app, 'chat', 'chat.ide.setupModel'), FIRST_WINDOW_MS);
+      assert.equal(await see(app, 'chat', `!!button(${words('chat.pickFolder')})`), false, '모델보다 폴더를 먼저 고르게 했다');
+      await press(app, 'chat', 'chat.ide.findLocal');
+      await until('연결 창', () => see(app, 'connect', `!!button(${words('connect.have.address')})`), FIRST_WINDOW_MS);
     });
-    await step('주소를 넣어 보고 저장하면 그 폴더의 대화가 열린다', async () => {
-      await press(app, 'connect', 'input[name="have"][value="address"]');
-      await type(app, 'connect', 'address', model.url);
-      await press(app, 'connect', '#testBtn');
-      await until('모델', () => app.eval('connect', `[...document.querySelectorAll("#model option")].some((o) => o.value === ${JSON.stringify(MODEL)})`, 1000));
-      await press(app, 'connect', '#save');
-      await app.sees('chat', MODEL, FIRST_WINDOW_MS);
+    await step('주소를 넣어 보고 저장하면 그다음은 폴더를 고르게 한다', async () => {
+      await press(app, 'connect', 'connect.have.address');
+      await type(app, 'connect', 'connect.address', model.url);
+      await press(app, 'connect', 'connect.test');
+      await until('모델', () => see(app, 'connect', `[...(field(${words('connect.model')})?.options ?? [])].some((o) => o.value === ${JSON.stringify(MODEL)})`));
+      await press(app, 'connect', 'connect.save');
+      await app.sees('chat', `✓ ${MODEL}`, FIRST_WINDOW_MS);
+      await until('폴더 고르기', () => see(app, 'chat', `!!button(${words('chat.pickFolder')})`));
       assert.deepEqual([...model.auth], [null], '키를 넣지 않았는데 보냈다');
     });
+    await step('폴더를 고르면 로고와 입력 칸이 나온다', async () => {
+      app.folder(work);
+      await until('로고와 입력 칸', () => see(app, 'chat', `all("[role=img]").some((e) => /openmake/i.test(name(e))) && !!field(${words('chat.ide.inputPh')}) && !!button(${words('chat.send')})`), FIRST_WINDOW_MS);
+      assert.equal(await has(app, 'chat', 'chat.ide.setupTitle'), false, '다 골랐는데 처음 시작하기가 남았다');
+      const text = await app.sees('chat', path.basename(work));
+      assert.ok(text.includes(MODEL), text);
+      assert.equal(model.asked.length, 0, '시키지 않았는데 물었다');
+    });
     await step('파일을 바꾸기 전에 묻고, 허용하면 바꾸고 답한다', async () => {
-      model.replies.push({ call: ['write', { path: 'made.txt', content: '하나\n둘\n' }] }, { text: '만들었습니다 <img src=x> 끝' });
-      await ask('파일을 만들어 줘');
+      model.replies.push({ call: ['write', { path: 'made.txt', content: '하나\n둘\n' }] }, { text: `만들었습니다 ${BAD} 끝` });
+      await ask(`파일을 만들어 줘 ${BAD}`);
       await app.sees('dialog', 'made.txt', FIRST_WINDOW_MS);
       assert.ok(!fs.existsSync(path.join(work, 'made.txt')), '묻기 전에 만들었다');
       await allow('허용', () => fs.existsSync(path.join(work, 'made.txt')));
-      const text = await app.sees('chat', '만들었습니다 <img src=x> 끝');
+      await until('끝', () => has(app, 'chat', 'chat.ide.stDone'));
+      const text = await app.sees('chat', `만들었습니다 ${BAD} 끝`);
       assert.ok(text.includes('made.txt') && text.includes('+2'), text);
-      assert.equal(await app.eval('chat', 'document.querySelectorAll("#blocks img").length'), 0, 'HTML 로 해석됐다');
+      await until('시킨 말', () => see(app, 'chat', `tabs().some((e) => name(e).startsWith("파일을 만들어 줘 <img"))`));
+      await plain('chat');
       assert.equal(fs.readFileSync(path.join(work, 'made.txt'), 'utf8'), '하나\n둘\n');
       await until('쉼', () => !running());
     });
     await step('바뀐 파일을 보고, 되돌리고, 다시 한다', async () => {
       const made = path.join(work, 'made.txt');
-      await press(app, 'chat', '#sideOpen');
-      await press(app, 'chat', '#sideFiles button');
-      assert.ok((await side()).includes('+ 하나'), await side());
-      await press(app, 'chat', '#sideUndo');
+      await until('바뀐 줄', async () => /\+\s*하나/.test(await right()));
+      await press(app, 'chat', UNDO);
       await app.sees('dialog', 'made.txt', FIRST_WINDOW_MS);
       assert.ok(fs.existsSync(made), '묻기 전에 되돌렸다');
       await allow('되돌림', () => !fs.existsSync(made));
-      await press(app, 'chat', '#sideRedo');
+      await until('되돌렸다는 말', () => has(app, 'chat', 'chat.ide.stUndo'));
+      await press(app, 'chat', REDO);
       await app.sees('dialog', 'made.txt');
       await allow('다시 함', () => fs.existsSync(made));
       assert.equal(fs.readFileSync(made, 'utf8'), '하나\n둘\n');
-      await until('다시 읽음', () => app.eval('chat', '!document.getElementById("sideUndo").disabled && document.querySelectorAll("#sideFiles > *").length === 1', 1000));
-      await press(app, 'chat', '#sideClose');
       await until('쉼', () => !running());
     });
     await step('CRLF 파일은 줄 끝까지 되돌아오고, 다시 해도 같다', async () => {
@@ -149,43 +186,33 @@ async function step(name, f) {
       await allow('줄 끝을 지킨 고침', () => read() === now);
       await app.sees('chat', '고쳤습니다');
       await until('쉼', () => !running());
-      await press(app, 'chat', '#sideOpen');
       await until('이번 질문의 파일만', async () => {
-        const text = await side();
-        return text.includes('win.txt') && !text.includes('made.txt');
+        const text = await right();
+        return text.includes('win.txt') && !text.includes('made.txt') && text.includes('바꿈');
       });
-      await press(app, 'chat', '#sideFiles button');
-      const text = await side();
-      assert.ok(text.includes('- 둘') && text.includes('+ 바꿈'), text);
+      const text = await right();
+      assert.ok(/−\s*둘/.test(text) && /\+\s*바꿈/.test(text), text);
       assert.equal(text.split('CRLF').length, 2, `줄 끝은 한 번만 말한다: ${text}`);
-      await press(app, 'chat', '#sideUndo');
+      await press(app, 'chat', UNDO);
       await app.sees('dialog', 'win.txt', FIRST_WINDOW_MS);
       assert.equal(read(), now, '묻기 전에 되돌렸다');
       await allow('줄 끝까지 되돌림', () => read() === was);
       assert.ok(fs.existsSync(path.join(work, 'made.txt')), '앞의 질문이 만든 것까지 되돌렸다');
-      await press(app, 'chat', '#sideRedo');
+      await press(app, 'chat', REDO);
       await app.sees('dialog', 'win.txt');
       await allow('줄 끝까지 다시 함', () => read() === now);
-      await press(app, 'chat', '#sideClose');
       await until('쉼', () => !running());
     });
-    await step('폴더를 읽고, 답을 기다리는 동안과 묻는 동안에도 읽는다', async () => {
-      const read = async (command, args) => {
-        const got = await app.invoke('chat', command, args);
-        assert.ok(got.ok?.accepted, `${command}: ${JSON.stringify(got)}`);
-        return got.ok;
-      };
+    await step('붙일 파일을 답을 기다리는 동안과 묻는 동안에도 찾고, 창에 열지 않은 읽기는 거절한다', async () => {
       const look = async () => {
-        const tree = await read('files_list', { folder: '' });
-        assert.deepEqual(tree.entries, [{ name: 'src', dir: true }, { name: 'made.txt', dir: false }, { name: 'win.txt', dir: false }]);
-        assert.equal(tree.hidden, 1, '`.env` 를 말하지 않았다');
-        const page = await read('files_read', { path: 'src/a.rs', from: 2 });
-        assert.deepEqual([page.state, page.total, page.from, page.more], ['text', 2, 2, false]);
-        assert.ok(JSON.stringify(page.lines).includes('main'), JSON.stringify(page.lines));
-        const found = await read('files_find', {});
-        assert.deepEqual([...found.files].sort(), ['made.txt', 'src/a.rs', 'win.txt']);
-        const closed = await app.invoke('chat', 'files_read', { path: '.env', from: 1 });
-        assert.ok(closed.ok?.accepted === false && !JSON.stringify(closed).includes('smoke-secret'), JSON.stringify(closed));
+        const found = await app.invoke('chat', 'files_find', {});
+        assert.ok(found.ok?.accepted, JSON.stringify(found));
+        // `.env` 는 이름도 나오지 않는다.
+        assert.deepEqual([...found.ok.files].sort(), ['made.txt', 'src/a.rs', 'win.txt']);
+        for (const [command, args] of [['files_list', { folder: '' }], ['files_read', { path: 'src/a.rs', from: 1 }], ['files_read', { path: '.env', from: 1 }]]) {
+          const got = await app.invoke('chat', command, args);
+          assert.ok(!('ok' in got) && !JSON.stringify(got).includes('smoke-secret'), `${command}: ${JSON.stringify(got)}`);
+        }
       };
       fs.mkdirSync(path.join(work, 'src'));
       fs.writeFileSync(path.join(work, 'src', 'a.rs'), '// 하나\nfn main() {}\n');
@@ -198,12 +225,16 @@ async function step(name, f) {
       assert.ok(running(), '읽기가 질문을 끝냈다');
       model.release();
       await until('쉼', () => !running());
-      model.replies.push({ call: ['write', { path: 'asked.txt', content: 'x' }] }, { text: '물은 뒤의 답' });
+      model.replies.push({ call: ['write', { path: 'asked.txt', content: `${BAD}\n` }] }, { text: '물은 뒤의 답' });
       await ask('하나 더 만들어 줘');
       await app.sees('dialog', 'asked.txt', FIRST_WINDOW_MS);
+      await app.sees('dialog', BAD);
+      await plain('dialog');
       await look();
       await allow('물은 것을 만듦', () => fs.existsSync(path.join(work, 'asked.txt')));
       await app.sees('chat', '물은 뒤의 답');
+      await until('비교에 보인 글', async () => (await right())?.includes(BAD));
+      await plain('chat');
       await until('쉼', () => !running());
     });
     await step('창을 닫아도 돌고, 메뉴에서 멈춘다', async () => {
@@ -230,48 +261,93 @@ async function step(name, f) {
       await until('알림', () => ended() === before + 1);
       app.pick('Chat');
       const text = await app.sees('chat', '다 됐습니다');
-      assert.ok(text.includes('파일을 만들어 줘') && text.includes('오래 걸리는 답'), text);
+      assert.ok(text.includes('파일을 만들어 줘') && text.includes('오래 해 줘'), text);
     });
     // 대화 파일은 두 OS 모두 홈의 `.openmake/sessions/<폴더>/<id>.jsonl` 이다. 되돌리기의 기록은 그 옆의 `<id>.undo` 폴더에 있다.
     const elsewhere = '11111111-2222-4333-8444-555555555555';
     const sessions = path.join(home, '.openmake', 'sessions');
     const files = () => fs.readdirSync(sessions).flatMap((d) => fs.readdirSync(path.join(sessions, d)).filter((f) => f.endsWith('.jsonl')).map((f) => path.join(sessions, d, f)));
-    /** 쉬는 창에 그 글이 있는가(`not` 이면 없는가). 답하지 못한 창은 `null` 이라 어느 쪽도 아니다. */
-    const shows = (text, not = '') => app.eval('chat', `!document.getElementById("input").disabled && ${not}document.getElementById("blocks").innerText.includes(${JSON.stringify(text)})`, 1000);
-    /** 목록을 열어 그 대화를 누른다. 누를 수 없는 줄은 `disabled` 가 아니라 `aria-disabled` 다. */
-    const openPast = async (id) => {
-      await press(app, 'chat', '#pastOpen');
-      await press(app, 'chat', `#pastRows [data-id="${id}"]:not([aria-disabled])`);
+    const shows = (text) => see(app, 'chat', `document.body.innerText.includes(${JSON.stringify(text)})`);
+    /** 엔진이 열어 둔 세션. 보는 탭과 다를 수 있다. */
+    const live = async () => (await app.invoke('chat', 'chat_view', { since: 0 })).ok?.live?.id;
+    /** 탭의 이름들과, 고른 탭의 이름. */
+    const tabs = () => see(app, 'chat', 'JSON.stringify(tabs().map(name))');
+    const at = () => see(app, 'chat', 'name(tabs().find((e) => e.getAttribute("aria-selected") === "true"))');
+    const goTab = (title) => pressIt(app, 'chat', `탭 ${title}`, `tabs().find((e) => name(e).startsWith(${JSON.stringify(title)}))`);
+    /** 지난 세션의 줄 — 단추이고, 제목으로 시작한다. */
+    const row = (title) => `all("button").find((e) => e.getAttribute("role") !== "tab" && !e.hasAttribute("aria-label") && e.textContent.trim().startsWith(${JSON.stringify(title)}))`;
+    const openPast = async (title) => {
+      await press(app, 'chat', 'chat.ide.pastSessions');
+      await pressIt(app, 'chat', `목록의 ${title}`, row(title));
     };
-    await step('새 대화를 열었다가 목록에서 앞의 것으로 돌아온다', async () => {
-      const [file, ...more] = files();
-      assert.ok(file && more.length === 0, `대화 파일이 하나가 아니다: ${files()}`);
-      await press(app, 'chat', '#new');
-      await until('빈 대화', () => shows('다 됐습니다', '!'));
-      await openPast(path.basename(file, '.jsonl'));
+    const FIRST = '파일을 만들어 줘';
+    const SECOND = '새로 해 줘';
+    const MOVED = '다른 곳에서 시킨 일';
+    const [first, ...more] = files();
+    assert.ok(first && more.length === 0, `대화 파일이 하나가 아니다: ${files()}`);
+    const firstId = path.basename(first, '.jsonl');
+    await step('새 탭에서 보내면 새 세션이 열리고, 앞의 것은 열지 않고 읽다가 보낼 때 이어진다', async () => {
+      await press(app, 'chat', 'chat.ide.newSession');
+      await until('빈 탭', async () => await shows('다 됐습니다') === false);
+      assert.equal(await live(), firstId, '탭을 여는 것만으로 앞의 세션을 닫았다');
+      model.replies.push({ text: '새 세션의 답' });
+      await ask(SECOND);
+      await app.sees('chat', '새 세션의 답');
+      await until('쉼', () => !running());
+      assert.ok(!JSON.stringify(model.asked.at(-1)).includes(FIRST), '앞 세션의 글을 실었다');
+      const second = await live();
+      assert.notEqual(second, firstId);
+      await until('탭 둘', async () => { const got = await tabs(); return got?.length === 2 && got[0].startsWith(FIRST) && got[1] === SECOND; });
+      assert.equal(await at(), SECOND);
+
+      await press(app, 'chat', 'chat.ide.pastSessions');
+      await until('지난 세션에 둘 다', () => see(app, 'chat', `!!${row(FIRST)} && !!${row(SECOND)}`));
+      await plain('chat');
+      await press(app, 'chat', 'chat.ide.pastSessions');
+
+      await goTab(FIRST);
       await until('앞의 글', () => shows('다 됐습니다'));
-      // 묻기 전에도 앞의 글이 쓴 만큼 보인다. 문구는 앱의 언어를 따르므로 수만 본다.
-      await until('쓴 양', () => app.eval('chat', '/[1-9][0-9]*%/.test(document.getElementById("head").innerText)', 1000));
+      assert.equal(await live(), second, '보기만 했는데 열었다');
+      model.replies.push({ text: '돌아와 답합니다' });
+      await ask('돌아왔다');
+      await app.sees('chat', '돌아와 답합니다');
+      await until('쉼', () => !running());
+      assert.equal(await live(), firstId);
+      assert.ok(JSON.stringify(model.asked.at(-1)).includes(FIRST), '앞의 글이 실리지 않았다');
 
       // 같은 대화를 다른 연결에서 나눈 것으로 옮겨 적는다. 글도 하나 바꿔 어느 것이 열렸는지 안다.
-      const was = fs.readFileSync(file, 'utf8');
-      const moved = was.replaceAll(path.basename(file, '.jsonl'), elsewhere).replaceAll(model.url, 'https://old.example.com/v1').replaceAll('다 됐습니다', '다른 곳의 답');
-      assert.ok(moved.includes('old.example.com') && moved.includes('다른 곳의 답'), '옮겨 적지 못했다');
-      fs.writeFileSync(path.join(path.dirname(file), `${elsewhere}.jsonl`), moved, { mode: 0o600 });
+      const was = fs.readFileSync(first, 'utf8');
+      const moved = was.replaceAll(firstId, elsewhere).replaceAll(model.url, 'https://old.example.com/v1').replaceAll('돌아와 답합니다', '다른 곳의 답').replaceAll(FIRST, MOVED);
+      assert.ok(moved.includes('old.example.com') && moved.includes('다른 곳의 답') && moved.includes(MOVED), '옮겨 적지 못했다');
+      fs.writeFileSync(path.join(path.dirname(first), `${elsewhere}.jsonl`), moved, { mode: 0o600 });
     });
-    await step('다른 곳과 나눈 대화는 묻고, 허락하면 앞의 글과 함께 이어진다', async () => {
+    await step('탭을 닫은 세션도 지난 세션에서 이어 열린다', async () => {
+      const second = path.basename(files().find((f) => ![firstId, elsewhere].includes(path.basename(f, '.jsonl'))), '.jsonl');
+      await pressIt(app, 'chat', `탭 ${SECOND} 의 닫기`, `all("button").find((e) => name(e) === ${JSON.stringify(SECOND)} + " " + ${words('chat.side.close')})`);
+      await until('탭 하나', async () => (await tabs())?.length === 1);
+      await openPast(SECOND);
+      await until('앞의 글', () => shows('새 세션의 답'));
+      model.replies.push({ text: '닫았던 세션의 답' });
+      await ask('다시 왔다');
+      await app.sees('chat', '닫았던 세션의 답');
+      await until('쉼', () => !running());
+      assert.equal(await live(), second);
+      const sent = JSON.stringify(model.asked.at(-1));
+      assert.ok(sent.includes(SECOND) && !sent.includes(FIRST), '그 세션의 글만 실리지 않았다');
+    });
+    await step('다른 곳과 나눈 대화는 보내기 전에 묻고, 허락하면 앞의 글과 함께 이어진다', async () => {
       const asked = model.asked.length;
-      await openPast(elsewhere);
-      const what = await app.sees('dialog', 'https://old.example.com/v1', FIRST_WINDOW_MS);
-      assert.ok(what.includes(model.url), what);
-      assert.notEqual(await shows('다른 곳의 답'), true, '묻기 전에 열었다');
-      await allow('이어 열림', () => shows('다른 곳의 답'));
-      assert.equal(model.asked.length, asked, '묻지 않았는데 보냈다');
+      await openPast(MOVED);
+      await until('앞의 글', () => shows('다른 곳의 답'));
       model.replies.push({ text: '이어서 답합니다' });
       await ask('이어서');
+      const what = await app.sees('dialog', 'https://old.example.com/v1', FIRST_WINDOW_MS);
+      assert.ok(what.includes(model.url), what);
+      assert.equal(model.asked.length, asked, '묻기 전에 보냈다');
+      await allow('이어 열림', () => model.asked.length > asked);
       await app.sees('chat', '이어서 답합니다');
       const sent = JSON.stringify(model.asked.at(-1));
-      assert.ok(sent.includes('파일을 만들어 줘') && sent.includes('다른 곳의 답'), '앞의 글이 실리지 않았다');
+      assert.ok(sent.includes(MOVED) && sent.includes('다른 곳의 답'), '앞의 글이 실리지 않았다');
       await until('쉼', () => !running());
     });
     await step('도는 중에 종료해도 0 으로 끝난다', async () => {
@@ -282,6 +358,24 @@ async function step(name, f) {
       app.pick('Quit');
       assert.equal(await app.exited(20000), 0);
       assert.ok(!app.out.includes('panic'), app.out);
+    });
+    await step('다시 켜도 탭과 지난 세션이 남아 있고, 이어서 시킬 수 있다', async () => {
+      app = launch(EXE, home, {});
+      await until('메뉴', () => app.menu.includes('Chat'), FIRST_WINDOW_MS);
+      app.pick('Chat');
+      await until('남은 탭', async () => { const got = await tabs(); return [FIRST, SECOND, MOVED].every((x) => got?.some((y) => y.startsWith(x))); }, FIRST_WINDOW_MS);
+      const asked = model.asked.length;
+      await goTab(FIRST);
+      await until('앞의 글', () => shows('돌아와 답합니다'));
+      model.replies.push({ text: '다시 켠 뒤의 답' });
+      await ask('다시 켰다');
+      await app.sees('chat', '다시 켠 뒤의 답');
+      assert.equal(model.asked.length, asked + 1);
+      assert.ok(JSON.stringify(model.asked.at(-1)).includes(FIRST), '앞의 글이 실리지 않았다');
+      assert.equal(await live(), firstId);
+      await until('쉼', () => !running());
+      app.pick('Quit');
+      assert.equal(await app.exited(20000), 0);
     });
     ok = true;
   } finally {

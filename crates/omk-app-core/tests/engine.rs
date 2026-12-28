@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use omk_agent::ChangeTold;
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
-use omk_app_core::chat::changes::{Changes, FileState, UndoneState};
+use omk_app_core::chat::changes::{FileState, UndoneState};
 use omk_app_core::chat::compare::{Changed, Diff, Line as Row};
 use omk_app_core::chat::model::{
     Action, ChangeKind, Finished, Link, Said, Sandbox, Todo, TodoState, ToolState, Update,
@@ -141,9 +141,9 @@ impl Bed {
     }
 
     /// 화면이 읽는 길로 읽은 바뀐 파일.
-    fn changes(&self, engine: &Engine, all: bool) -> Changes {
+    fn changes(&self, engine: &Engine, all: bool) -> Changed {
         let look = engine.look().expect("읽을 손잡이가 없다");
-        let read = look.run(move |l| Changes::read(l, all));
+        let read = look.run(move |l| Changed::read(l, all));
         let read = async { tokio::time::timeout(WAIT, read).await };
         self.rt
             .block_on(read)
@@ -1222,7 +1222,7 @@ fn a_reading_ends_with_the_engine() {
     closed(engine, &rx);
     let stuck = async { tokio::time::timeout(WAIT, stuck).await };
     assert_eq!(bed.rt.block_on(stuck).unwrap().unwrap(), Err(Lost::Closed));
-    let late = later.run(|l| Changes::read(l, true));
+    let late = later.run(|l| Changed::read(l, true));
     assert_eq!(bed.rt.block_on(late), Err(Lost::Closed));
 }
 

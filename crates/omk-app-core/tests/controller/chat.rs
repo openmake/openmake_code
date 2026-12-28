@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 
 use super::*;
 
-const END: &str = "notify chat-end 대화가 끝났습니다";
-const CRASH: &str = "notify chat-end 대화가 오류로 멈췄습니다";
+const END: &str = "notify chat-end 세션의 일이 끝났습니다";
+const CRASH: &str = "notify chat-end 세션이 오류로 멈췄습니다";
 const ASKS: &str = "notify chat-asks 확인이 필요합니다";
 
 pub(super) const READY: &str = "새 버전 v0.9.0 을 받았습니다";
@@ -75,7 +75,7 @@ impl App {
         let items = w.menu.iter().flat_map(|m| &m.items);
         let mut found = items.filter_map(|i| match i {
             Item::Button(t, Pick::Chat) => Some((t.clone(), vec![Pick::Chat])),
-            Item::Submenu(t, sub) if t.contains("대화") => {
+            Item::Submenu(t, sub) if t.contains("세션") => {
                 let picks = sub.iter().filter_map(|i| match i {
                     Item::Button(_, p) => Some(p.clone()),
                     _ => None,
@@ -138,7 +138,7 @@ fn from_the_menu_to_an_answer() {
     assert!(!a.picks_folder());
     a.handle.chat_pick_folder();
     a.fake.wait(
-        "pick chat folder 대화할 폴더 선택 — 이 PC의 대화는 이 폴더와 하위 폴더의 파일을 읽고 고칩니다",
+        "pick chat folder 세션을 열 폴더 선택 — 이 PC의 세션은 이 폴더와 하위 폴더의 파일을 읽고 고칩니다",
     );
 
     a.handle.chat_folder("/c".into());
@@ -193,7 +193,7 @@ fn what_is_missing_is_shown_in_the_chat_window() {
 
     a.fake.lock().ready = Some(Ready::Private);
     a.handle.chat_folder("/c/.git".into());
-    assert_eq!(a.title(), "대화 폴더");
+    assert_eq!(a.title(), "세션 폴더");
     assert_eq!(a.settings.get().chat_folder, "/c");
 
     // 지난번 폴더가 없어졌으면 고르지 않은 것으로 보인다.
@@ -305,7 +305,7 @@ fn an_engine_that_does_not_start_or_dies_is_told() {
         b => panic!("{b:?}"),
     };
     assert_eq!(a.chat().state, State::None);
-    assert!(error(&a).contains("새 대화를 여세요"));
+    assert!(error(&a).contains("새 세션을 여세요"));
     // 까닭이 남아 있는 창을 보인다. 다시 여는 것은 창에서 한다.
     a.handle.pick(Pick::Chat);
     assert_eq!(a.count("ready /c"), 1);
@@ -319,7 +319,7 @@ fn an_engine_that_does_not_start_or_dies_is_told() {
     a.fake.wait("dialog true");
     a.talk(Msg::Closed);
     assert_eq!(a.chat().state, State::None);
-    assert!(error(&a).contains("새 대화를 여세요"));
+    assert!(error(&a).contains("새 세션을 여세요"));
     assert_eq!(a.front(), None);
     assert_eq!(a.count(CRASH), 1);
     // 다음 대화는 새 엔진이 연다.
@@ -383,12 +383,12 @@ fn a_running_chat_is_stopped_from_the_menu() {
     let a = App::chatting(|_| {});
     assert_eq!(
         a.chat_items(),
-        ("대화 (미리 보기)…".into(), vec![Pick::Chat])
+        ("OpenMake Code 열기 (미리 보기)…".into(), vec![Pick::Chat])
     );
     assert_eq!(a.say("해 줘"), None);
     a.talk(asks(1));
     a.fake.wait("dialog true");
-    let running = ("대화 — 도는 중".into(), vec![Pick::Chat, Pick::ChatStop]);
+    let running = ("세션 — 도는 중".into(), vec![Pick::Chat, Pick::ChatStop]);
     assert_eq!(a.chat_items(), running);
 
     // 도는 동안에는 다른 대화를 열지 않는다.
@@ -661,7 +661,7 @@ fn an_open_chat_is_read_while_it_runs() {
         })
     };
     let read = || {
-        let got = a.rt.block_on(a.handle.chat_changes(true)).unwrap();
+        let got = a.rt.block_on(a.handle.chat_changed(true, None)).unwrap();
         assert_eq!(files(), [got.accepted; 3]);
         got
     };

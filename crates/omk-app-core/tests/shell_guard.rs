@@ -89,7 +89,6 @@ const OPEN: [(&str, &[&str]); 5] = [
             "allow-chat-more",
             "allow-chat-new",
             "allow-chat-open-connect",
-            "allow-chat-open-settings",
             "allow-chat-pick-folder",
             "allow-chat-send",
             "allow-chat-sessions",
@@ -97,13 +96,10 @@ const OPEN: [(&str, &[&str]); 5] = [
             "allow-chat-sessions-more",
             "allow-chat-sessions-open",
             "allow-chat-session-look",
-            "allow-chat-changes",
             "allow-chat-changed",
             "allow-chat-diff",
             "allow-chat-tool",
             "allow-chat-tools",
-            "allow-files-list",
-            "allow-files-read",
             "allow-files-find",
             "allow-chat-undo",
             "allow-chat-show-dialog",
@@ -251,9 +247,23 @@ fn pages_load_nothing_from_outside_and_cannot_run_inline_code() {
     assert_eq!(conf["app"]["windows"], serde_json::json!([]));
     assert_eq!(conf["identifier"], omk_app_core::identity::BUNDLE_ID);
     assert_eq!(conf["productName"], omk_app_core::identity::APP_NAME);
+    // 막는 것 가운데 화면이 쓰는 꼴 — 열어 둔 탭의 번호, 우리가 셈한 폭과 높이, SVG 의 이름. 그 밖의 쓰임은 그대로 걸린다.
+    let ours = [
+        ("chat.js", "localStorage.getItem(\"omk.tabs\")"),
+        ("chat.js", "localStorage.setItem(\"omk.tabs\", "),
+        ("chat.js", ".style.setProperty(\"flex\", "),
+        ("chat.js", ".style.removeProperty(\"flex\")"),
+        ("ask.js", ".style.setProperty(\"height\", "),
+        // 주소처럼 생긴 이름일 뿐 아무것도 받아 오지 않는다.
+        ("flow.js", "\"http://www.w3.org/2000/svg\""),
+    ];
     for e in std::fs::read_dir(root().join("crates/omk-app/ui")).unwrap() {
         let p = e.unwrap().path();
-        let text = std::fs::read_to_string(&p).unwrap();
+        let mut text = std::fs::read_to_string(&p).unwrap();
+        for (_, way) in ours.iter().filter(|(f, _)| p.ends_with(f)) {
+            assert!(text.contains(way), "{}: {way}", p.display());
+            text = text.replace(way, "");
+        }
         // 받은 값을 HTML 로 읽는 길과 바깥 주소.
         for bad in [
             ".innerHTML",
@@ -289,8 +299,10 @@ fn pages_load_nothing_from_outside_and_cannot_run_inline_code() {
 /// 한글을 조합하는 중의 Enter 는 보내기가 아니다. 두 웹뷰가 조합을 끝내는 Enter 를 다르게 알릴 수 있어 둘 다 본다. 키는 가려서 받는다.
 #[test]
 fn typing_is_not_sent_while_composing_and_keys_are_masked() {
-    let chat = read("crates/omk-app/ui/chat.js");
-    assert!(chat.contains("e.isComposing || e.keyCode === 229"));
+    for page in ["chat", "ask"] {
+        let js = read(&format!("crates/omk-app/ui/{page}.js"));
+        assert!(js.contains("e.isComposing || e.keyCode === 229"), "{page}");
+    }
     let connect = read("crates/omk-app/ui/connect.html");
     assert!(connect.contains("<input type=\"password\" id=\"key\""));
 }
@@ -301,17 +313,20 @@ fn a_wrapped_line_is_indented() {
     let js = read("crates/omk-app/ui/dialog.js");
     assert_eq!(js.matches("pre.append(rows(").count(), 3);
     assert_eq!(js.matches("el('pre', 'command');").count(), 3);
-    let css = read("crates/omk-app/ui/style.css");
+    let css = read("crates/omk-app/ui/windows.css");
     assert!(css.contains(
-        ".dialog .row, .dialog .where { padding-left: 2ch; text-indent: -2ch; direction: ltr; unicode-bidi: bidi-override; }"
+        ".dialog .row,.dialog .where{padding-left:2ch;text-indent:-2ch;direction:ltr;unicode-bidi:bidi-override}"
     ));
-    assert!(css.contains("padding-left: 10ch; text-indent: -10ch;"));
-    // 옆 판의 비교도 같은 함수와 같은 글자 차례로 그린다.
-    let chat = read("crates/omk-app/ui/chat.js");
-    assert_eq!(chat.matches("pre.appendChild(rows(").count(), 1);
-    assert!(css.contains(
-        ".chat .detail .row, .chat .path { direction: ltr; unicode-bidi: bidi-override; }"
-    ));
+    assert!(css.contains("padding-left:10ch;text-indent:-10ch"));
+    // 접지 않으면 긴 명령의 끝이 칸 밖에 숨는다.
+    assert!(!css.contains("white-space:pre;"));
+    // 받은 글·이름·명령·출력·비교는 두 화면 모두 글자를 적힌 차례대로 그린다.
+    let given = "direction:ltr;unicode-bidi:bidi-override";
+    let rule = |css: &str, on: &str| css.lines().any(|l| l.starts_with(on) && l.contains(given));
+    assert!(rule(&css, ".given,.run{"));
+    let chat = read("crates/omk-app/ui/chat.css");
+    let on = ".given,.run,.path,.what,.nm,.cmd1,.out,table.code td{";
+    assert!(rule(&chat, on));
 }
 
 /// 판은 루트 `Cargo.toml` 한 곳에만 있다 — 앱·CLI·설치 파일이 모두 그것을 읽는다. 릴리스 태그와는 `tools/release.mjs` 가 견준다.

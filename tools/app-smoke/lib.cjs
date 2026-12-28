@@ -130,6 +130,9 @@ function launch(exe, home, env) {
   a.close = (label) => say(`close ${label}`);
   /** 대화할 폴더를 고른 셈 친다. */
   a.folder = (dir) => say(`folder ${dir}`);
+  /** 창을 그 크기로 끌고, OS 의 밝기를 바꾼 셈 친다. */
+  a.size = (label, w, h) => say(`size ${label} ${w} ${h}`);
+  a.theme = (label, name) => say(`theme ${label} ${name}`);
   a.state = () => say('state');
   /** 창에서 식을 하나 돌린다. 창이 없으면 null. 페이지가 바뀌는 순간의 물음은 답이 사라지므로 되풀이해 묻는 쪽은 짧게 기다린다. */
   a.eval = async (label, js, ms = 5000) => {

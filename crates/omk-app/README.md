@@ -7,7 +7,7 @@
 
 ## 웹뷰 경계
 
-- 화면은 `ui/` 의 파일 그대로다(프레임워크·npm 의존성 없음). 원격 콘텐츠를 띄우지 않고, 링크는 기본 브라우저가 연다. 다른 주소로의 이동과 새 창은 막는다. Windows 는 웹뷰의 이름 찾기도 끈다(WebView2 는 이동을 취소해도 요청 하나를 먼저 보낸다).
+- 화면은 `ui/` 의 파일 그대로다(프레임워크·npm 의존성 없음). 대화 창은 `chat.html`·`chat.css` 와 여섯 스크립트(`chat`·`card`·`flow`·`changes`·`tabs`·`ask`)이고, 나머지 네 창은 `windows.css` 를 함께 쓴다. 원격 콘텐츠를 띄우지 않고, 링크는 기본 브라우저가 연다. 다른 주소로의 이동과 새 창은 막는다. Windows 는 웹뷰의 이름 찾기도 끈다(WebView2 는 이동을 취소해도 요청 하나를 먼저 보낸다).
 - 화면이 부를 수 있는 Rust 명령은 아래 34개뿐이고, 창마다 제 것만 연다(`capabilities/`). 임의 경로를 읽거나 명령을 실행하는 것은 없다.
 
   | 창 | 명령 |
@@ -16,7 +16,7 @@
   | 설정 | `settings_get`·`settings_save`·`settings_check_server`·`settings_open_api_access` |
   | 확인 | `dialog_current`·`dialog_answer` |
   | 작업 | `tasks_view`·`tasks_refresh`·`tasks_select`·`tasks_open_web`·`tasks_open_settings` |
-  | 대화 | `chat_view`·`chat_more`·`chat_changes`·`chat_changed`·`chat_diff`·`chat_tool`·`chat_tools`·`files_list`·`files_read`·`files_find`·`chat_undo`·`chat_sessions`·`chat_sessions_find`·`chat_sessions_more`·`chat_sessions_open`·`chat_send`·`chat_stop`·`chat_new`·`chat_pick_folder`·`chat_open_connect`·`chat_open_settings`·`chat_guide`·`chat_show_dialog` |
+  | 대화 | `chat_view`·`chat_more`·`chat_send`·`chat_changed`·`chat_diff`·`chat_tool`·`chat_tools`·`files_find`·`chat_undo`·`chat_sessions`·`chat_sessions_find`·`chat_sessions_more`·`chat_sessions_open`·`chat_session_look`·`chat_stop`·`chat_new`·`chat_pick_folder`·`chat_open_connect`·`chat_guide`·`chat_show_dialog` |
   | 모델 연결 | `connect_view`·`connect_find`·`connect_test`·`connect_save`·`connect_use`·`connect_forget`·`connect_guide` |
 
 - 파일 변경과 명령의 허락은 확인 창에서만 답한다. 대화 창은 그 창을 앞으로 부르기만 한다. 되돌리기와 다시 하기도 바뀔 파일을 확인 창에서 보이고 허락을 받는다.
@@ -58,7 +58,7 @@ node tools/app-smoke/smoke.cjs target/debug/omk-app
 node tools/app-smoke/chat.cjs target/debug/omk-app
 ```
 
-`chat.cjs` 는 OpenMake 서버 없이 이 PC 의 대화를 돈다: 가짜 모델 서버로 폴더 → 연결 → 질문 → 허락 → 답, 바뀐 파일 보기 → 되돌리기 → 다시 하기, 창을 닫은 채 멈추기와 끝나기, 지난 대화를 목록에서 이어 열기, 도는 중의 종료. 폴더 고르기 창과 알림은 OS 의 것이라 눈으로 본다.
+`chat.cjs` 는 OpenMake 서버 없이 이 PC 의 대화를 돈다: 가짜 모델 서버로 폴더 → 연결 → 질문 → 허락 → 답, 바뀐 파일 보기 → 되돌리기 → 다시 하기, 창을 닫은 채 멈추기와 끝나기, 앞 세션을 열지 않고 읽다가 이어 보내기, 다른 곳과 나눈 대화는 보내기 전에 묻기, 도는 중의 종료. 폴더 고르기 창과 알림은 OS 의 것이라 눈으로 본다.
 
 `smoke.cjs` 끝에 `--shots <폴더>` 를 붙이면 화면을 그 폴더에 찍어 둔다.
 

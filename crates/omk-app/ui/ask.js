@@ -1,0 +1,229 @@
+"use strict";
+// 입력 칸과 @ 파일 — 한글 조합 중 Enter 는 보내지 않는다.
+let atFiles = null;
+let atIndex = 0;
+let atStart = -1;
+let composerEls = null;
+/**
+ * 엔진이 그 세션을 다 열 때까지 기다린다. 확인 창이 떠 있는 동안은 사람을 기다리는 것이라 시간을 세지 않는다.
+ * 열기 전에 그만둔 것은 대화의 상태로 오지 않는다 — 지난 세션은 목록의 `error` 로 까닭이 오고, 새 세션은 다른 창(폴더·연결)이 뜬다.
+ */
+async function opened(target, k) {
+  let quietFor = 0;
+  for (let left = 600; left > 0;) {
+    await new Promise((r) => setTimeout(r, 100));
+    const there = target === null ? S.liveId && S.liveId !== S.openFrom : S.liveId === target;
+    if (there && S.liveState === "idle") return true;
+    if (S.liveState === "none" && S.openSeen) return false;
+    // 폴더를 믿는지, 서버를 켤지도 여는 동안 묻는다. 멈추기가 있어 갇히지 않는다.
+    if (S.liveState === "opening" || S.liveState === "asking") { quietFor = 0; openAsks(false); continue; }
+    if (++quietFor % 10 !== 3) { left--; continue; }
+    if (target === null) { if (quietFor >= 30) return false; continue; }
+    const v = await invoke("chat_sessions").catch(() => null);
+    openAsks(!!(v && v.asking));
+    if (!v || v.asking) continue;
+    if (v.opening) { left -= 10; continue; }
+    // 막 열기 시작했으면 아직 상태가 오지 않았을 수 있다. 한 번 더 본다.
+    if (!v.error && quietFor < 20) continue;
+    if (v.error) k.reject = v.error;
+    return false;
+  }
+  return false;
+}
+function openAsks(yes) { if (S.openAsk !== yes) { S.openAsk = yes; renderAll(); } }
+async function openFor(target, k) {
+  S.openFrom = S.liveId;
+  S.openSeen = false;
+  k.reject = "";
+  S.opening = target;
+  applyView();
+  renderAll();
+  try {
+    const got = target === null ? await invoke("chat_new") : await invoke("chat_sessions_open", { id: target });
+    if (got && got.accepted === false) { k.reject = got.text || t("chat.sendFailed"); return false; }
+    draw();
+    if (await opened(target, k)) return true;
+    const err = [...S.liveBlocks].reverse().find((b) => b.kind === "error");
+    if (!k.reject) k.reject = S.openSeen && err ? { text: err.text, given: err.given } : t((target === null && lacks()) || "chat.ide.openTimeout");
+    return false;
+  } finally {
+    S.opening = undefined;
+    S.openAsk = false;
+    applyView();
+  }
+}
+/** 보낸 글은 받아들여졌을 때만 칸에서 지운다. 기다리는 동안 탭을 옮겨도 이 세션으로만 간다. */
+async function sendText(text) {
+  if (S.sending || !text.trim()) return;
+  const target = S.viewing;
+  if (!isLive() && liveBusy()) { S.reject = t("chat.ide.blocked", sessionTitle(S.liveId)); renderComposer(); return; }
+  // 고르고 나서 저절로 보내지는 않는다. 글은 칸에 남는다.
+  if (target === null && lacks()) { S.reject = t(lacks()); renderComposer(); return; }
+  // 새 탭의 것은 세션이 열리면 그 번호로 옮겨 가므로 여기서 잡아 둔다.
+  const k = keepOf(target);
+  S.sending = true;
+  k.reject = "";
+  renderComposer();
+  let why = "";
+  try {
+    if (!isLive() || S.liveState === "none") {
+      if (!(await openFor(target, k))) { why = k.reject; return; }
+    }
+    const to = S.liveId;
+    const result = await invoke("chat_send", sessionOf(to, { text }));
+    if (result && result.accepted) {
+      if (k.draft === text) k.draft = "";
+      k.answerOpen = false;
+      k.follow = true;
+      if (S.viewing === to) S.follow = true;
+    } else why = (result && result.text) || t("chat.sendFailed");
+  } catch (e) {
+    why = t("chat.sendFailed");
+  } finally {
+    S.sending = false;
+    k.reject = why;
+    renderAll();
+    draw();
+  }
+}
+function initComposer() {
+  const host = $("composer");
+  host.textContent = "";
+  const col = el("div", "col");
+  host.appendChild(col);
+  const note = el("div", "blocked"); note.hidden = true; col.appendChild(note);
+  const rej = el("p"); rej.id = "reject"; rej.setAttribute("role", "status"); col.appendChild(rej);
+  const box = el("div", "box");
+  const ta = el("textarea");
+  ta.id = "input"; ta.rows = 1;
+  ta.addEventListener("input", () => {
+    S.draft = ta.value;
+    S.reject = "";
+    renderComposer();
+    fitInput(ta);
+    updateAt(ta, box);
+  });
+  ta.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    const list = box.querySelector(".atList");
+    if (list && !list.hidden) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        atIndex = Math.max(0, Math.min(list.children.length - 1, atIndex + (e.key === "ArrowDown" ? 1 : -1)));
+        paintAt(box); return;
+      }
+      if (e.key === "Enter") { e.preventDefault(); pickAt(ta, box); return; }
+      if (e.key === "Escape") { e.preventDefault(); hideAt(box); return; }
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (!e.repeat && !composerEls.blocked) sendText(ta.value);
+    }
+  });
+  const row = el("div", "row2");
+  row.appendChild(ta);
+  const sendBtn = btn("", "", () => {
+    if (composerEls.working) stop();
+    // 멈추려고 누르는 사이에 일이 끝나면 같은 자리가 보내기로 바뀐다. 그 누름으로 쓰던 글을 보내지 않는다.
+    else if (!composerEls.blocked && Date.now() - composerEls.freed > 600) sendText(ta.value);
+  });
+  row.appendChild(sendBtn);
+  box.appendChild(row);
+  col.appendChild(box);
+  composerEls = { note, rej, box, ta, sendBtn, blocked: false, working: false, freed: 0 };
+}
+function fitInput(ta) {
+  ta.style.setProperty("height", "auto");
+  ta.style.setProperty("height", Math.min(ta.scrollHeight, 140) + "px");
+}
+function renderComposer() {
+  if (!composerEls) return;
+  const { note, rej, ta, sendBtn } = composerEls;
+  const opens = S.opening !== undefined && S.opening !== S.viewing;
+  const blocked = opens || (!isLive() && !pending() && liveBusy());
+  const asks = S.liveState === "asking" || (S.opening !== undefined || S.liveState === "opening") && openWaits();
+  composerEls.blocked = blocked;
+  // 엔진은 한 번에 한 세션만 연다. 다른 세션에 보내면 앞 세션이 닫히고 그 서버도 꺼진다.
+  const stops = !blocked && !isLive() && !!S.draft.trim() && serversUp();
+  note.hidden = !blocked && !stops;
+  if (stops) note.textContent = t("chat.ide.stopsServer", sessionTitle(S.liveId));
+  if (blocked) {
+    note.textContent = "";
+    note.appendChild(el("span", "", t(asks ? "chat.ide.waitOther" : opens || S.liveState === "opening" ? "chat.ide.openingOther" : "chat.ide.blocked",
+      sessionTitle(busyId()))));
+    note.appendChild(btn(asks ? t("chat.showDialog") : t("chat.ide.viewSession"), "", () => {
+      goTab(busyId());
+      if (asks) invoke("chat_show_dialog").catch(quiet);
+    }));
+  }
+  // 같은 글을 다시 넣으면 화면 읽기가 다시 읽는다.
+  const why = JSON.stringify(S.reject);
+  if (why !== composerEls.why) {
+    composerEls.why = why;
+    rej.textContent = "";
+    if (S.reject) say(rej, asLine(S.reject));
+  }
+  ta.placeholder = t("chat.ide.inputPh");
+  ta.setAttribute("aria-label", t("chat.ide.inputPh"));
+  if (ta.value !== S.draft) { ta.value = S.draft; fitInput(ta); hideAt(composerEls.box); }
+  const working = isLive() && liveBusy();
+  if (composerEls.working && !working) composerEls.freed = Date.now();
+  composerEls.working = working;
+  sendBtn.textContent = working ? t("chat.stop") : t("chat.send");
+  sendBtn.id = working ? "stop" : "send";
+  sendBtn.disabled = blocked || curState() === "stopping" || (S.sending && !working);
+}
+async function updateAt(ta, box) {
+  const pos = ta.selectionStart;
+  const before = ta.value.slice(0, pos);
+  // 메일 주소의 @ 는 파일이 아니다. 파일의 이름은 열린 세션의 폴더에서만 찾을 수 있다.
+  const m = isLive() && S.liveHead && before.match(/(?:^|\s)@([^\s@]*)$/);
+  if (!m) { hideAt(box); return; }
+  const at = pos - m[1].length - 1;
+  const where = S.viewing;
+  if (at !== atStart) atFiles = null;
+  atStart = at;
+  if (!atFiles) {
+    try {
+      const got = await invoke("files_find", {});
+      atFiles = got.accepted ? got.files || [] : [];
+    } catch (e) { atFiles = []; }
+    if (S.viewing !== where) { atFiles = null; hideAt(box); return; }
+  }
+  const q = m[1].toLowerCase();
+  const list = atFiles.filter((f) => f.toLowerCase().includes(q)).slice(0, 12);
+  let host = box.querySelector(".atList");
+  if (!host) { host = el("div", "atList"); box.appendChild(host); }
+  host.textContent = "";
+  host.hidden = !list.length;
+  atIndex = 0;
+  list.forEach((f, i) => {
+    const b = btn(f, "", () => { atIndex = i; pickAt(ta, box); });
+    b.dataset.path = f;
+    b.setAttribute("role", "option");
+    host.appendChild(b);
+  });
+  paintAt(box);
+}
+function paintAt(box) {
+  const items = box.querySelectorAll(".atList button");
+  items.forEach((b, i) => b.setAttribute("aria-selected", String(i === atIndex)));
+}
+function hideAt(box) {
+  const host = box.querySelector(".atList");
+  if (host) host.hidden = true;
+  atStart = -1;
+}
+function pickAt(ta, box) {
+  const items = box.querySelectorAll(".atList button");
+  const chosen = items[atIndex];
+  if (!chosen || atStart < 0) return;
+  const pos = ta.selectionStart;
+  const next = ta.value.slice(0, atStart) + "@" + chosen.dataset.path + " " + ta.value.slice(pos);
+  S.draft = next;
+  ta.value = next;
+  hideAt(box);
+  const caret = atStart + chosen.dataset.path.length + 2;
+  ta.focus();
+  ta.setSelectionRange(caret, caret);
+}

@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::Ordering;
 
-use omk_app_core::chat::changes::Changes;
 use omk_app_core::chat::compare::{Changed, Diff};
 use omk_app_core::chat::model as chat;
 use omk_app_core::chat::tools::ToolList;
@@ -16,7 +15,7 @@ use omk_app_core::controller::{
     Saved, Sent, ServerCheck, SettingsForm, SettingsView, check_server,
 };
 use omk_app_core::dialog::{self, Button};
-use omk_app_core::files::{Page, Paths, Tree};
+use omk_app_core::files::Paths;
 use omk_app_core::menu::Pick;
 use omk_app_core::sessions;
 use omk_app_core::tasks;
@@ -42,13 +41,10 @@ pub fn handler(now: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
         "chat_view" => reply(invoke, chat_view),
         "chat_more" => reply(invoke, chat_more),
         "chat_send" => reply(invoke, chat_send),
-        "chat_changes" => reply(invoke, chat_changes),
         "chat_changed" => reply(invoke, chat_changed),
         "chat_diff" => reply(invoke, chat_diff),
         "chat_tool" => reply(invoke, chat_tool),
         "chat_tools" => reply(invoke, chat_tools),
-        "files_list" => reply(invoke, files_list),
-        "files_read" => reply(invoke, files_read),
         "files_find" => reply(invoke, files_find),
         "chat_undo" => reply(invoke, chat_undo),
         "chat_sessions" => reply(invoke, chat_sessions),
@@ -215,16 +211,6 @@ async fn chat_send(view: Webview, a: Question) -> Reply<Sent> {
 }
 
 #[derive(Deserialize)]
-struct Range {
-    all: bool,
-}
-
-async fn chat_changes(view: Webview, a: Range) -> Reply<Changes> {
-    let app = view.state::<App>();
-    app.handle.chat_changes(a.all).await.ok_or(())
-}
-
-#[derive(Deserialize)]
 struct Which {
     all: bool,
     session: Option<String>,
@@ -264,28 +250,6 @@ struct Row {
 async fn chat_tool(view: Webview, a: Row) -> Reply<Work> {
     let app = view.state::<App>();
     app.handle.chat_tool(a.id, a.session).await.ok_or(())
-}
-
-#[derive(Deserialize)]
-struct Folder {
-    folder: String,
-}
-
-async fn files_list(view: Webview, a: Folder) -> Reply<Tree> {
-    let app = view.state::<App>();
-    app.handle.files_list(a.folder).await.ok_or(())
-}
-
-#[derive(Deserialize)]
-struct Lines {
-    path: String,
-    /// 1부터.
-    from: usize,
-}
-
-async fn files_read(view: Webview, a: Lines) -> Reply<Page> {
-    let app = view.state::<App>();
-    app.handle.files_read(a.path, a.from).await.ok_or(())
 }
 
 async fn files_find(view: Webview, _: IgnoredAny) -> Reply<Paths> {
@@ -352,11 +316,6 @@ pub fn chat_pick_folder(app: State<'_, App>) {
 #[tauri::command]
 pub fn chat_open_connect(app: State<'_, App>) {
     app.handle.chat_open_connect();
-}
-
-#[tauri::command]
-pub fn chat_open_settings(app: State<'_, App>) {
-    app.handle.pick(Pick::Settings);
 }
 
 #[tauri::command]

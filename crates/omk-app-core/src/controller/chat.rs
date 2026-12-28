@@ -20,7 +20,6 @@ use tokio::sync::oneshot;
 use super::sessions::Found;
 use super::{Controller, Handle, Msg, Shell};
 use crate::agent::{self, End, FindKey, Open, Talk, last_name, where_it_is};
-use crate::chat::changes::Changes;
 use crate::chat::compare::{Changed, Diff};
 use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State, View};
 use crate::chat::tools::ToolList;
@@ -262,12 +261,6 @@ impl Handle {
             }
             Found::Here(Err(why)) => Some(refuse(why)),
         }
-    }
-
-    /// 바뀐 파일의 비교. `all` 이면 이 대화, 아니면 마지막으로 변경이 있던 질문.
-    pub async fn chat_changes(&self, all: bool) -> Option<Changes> {
-        self.read(Changes::refused, move |look| Changes::read(look, all))
-            .await
     }
 
     /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 확인 창을 거치고, 결과는 대화의 조각으로 온다. `session` 을 주면 그 세션이 열려 있을 때만 한다.

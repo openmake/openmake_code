@@ -8,13 +8,10 @@
     "allow-chat-view",
     "allow-chat-more",
     "allow-chat-send",
-    "allow-chat-changes",
     "allow-chat-changed",
     "allow-chat-diff",
     "allow-chat-tool",
     "allow-chat-tools",
-    "allow-files-list",
-    "allow-files-read",
     "allow-files-find",
     "allow-chat-undo",
     "allow-chat-sessions",
@@ -26,7 +23,6 @@
     "allow-chat-new",
     "allow-chat-pick-folder",
     "allow-chat-open-connect",
-    "allow-chat-open-settings",
     "allow-chat-guide",
     "allow-chat-show-dialog"
   ]

@@ -1425,7 +1425,7 @@ fn a_saved_connection_opens_the_conversation() {
     c.until("고름", |v| v.busy.is_none());
     let v = c.app.rt.block_on(h.chat(0)).unwrap();
     assert!(
-        matches!(&v.blocks[..], [Block::Note { line, .. }] if line.text.contains("새 대화")),
+        matches!(&v.blocks[..], [Block::Note { line, .. }] if line.text.contains("새 세션")),
         "{:?}",
         v.blocks
     );
