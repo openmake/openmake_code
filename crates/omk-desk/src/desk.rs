@@ -512,7 +512,7 @@ impl<'a> Desk<'a> {
     pub async fn renew(&self, s: &mut Session) -> Result<(), Stop> {
         // 새 id 와 새 저장소를 먼저 만들고 도구를 만든다 — 변경이 새 세션의 저장소에 간다.
         let (id, talk) = self.fresh()?;
-        let (undo, question) = self.undo_of(id.as_deref());
+        let (undo, question) = self.undo_of(id.as_deref(), &talk);
         let tools = self.tools(Arc::clone(&undo), Arc::clone(&question)).await?;
         s.opts.instructions = self.guide(&tools).await;
         (s.id, s.talk, s.tools) = (id, talk, tools);
@@ -1069,7 +1069,7 @@ impl<'a> Desk<'a> {
         for told in server_log::leftovers(self.store.dir()) {
             self.notes.info("server_leftover", &told);
         }
-        let (undo, question) = self.undo_of(id.as_deref());
+        let (undo, question) = self.undo_of(id.as_deref(), &talk);
         let tools = self.tools(Arc::clone(&undo), Arc::clone(&question)).await?;
         opts.instructions = self.guide(&tools).await;
         let fixed = overhead(&self.client, &tools, &opts);
@@ -1108,8 +1108,13 @@ impl<'a> Desk<'a> {
         Ok(())
     }
 
-    /// 그 세션의 되돌리기 저장소와 질문 번호 — 저장하지 않는 대화면 메모리에만 둔다.
-    fn undo_of(&self, id: Option<&str>) -> (Arc<Mutex<UndoStore>>, Arc<AtomicUsize>) {
+    /// 그 세션의 되돌리기 저장소와 질문 번호 — 저장하지 않는 대화면 메모리에만 둔다. 저장소는 파일을 바꾼 질문만 알아, 답만 한 질문은
+    /// 대화에서 센다.
+    fn undo_of(
+        &self,
+        id: Option<&str>,
+        talk: &Conversation,
+    ) -> (Arc<Mutex<UndoStore>>, Arc<AtomicUsize>) {
         let mut store = match id {
             Some(id) => UndoStore::open(self.store.dir(), id),
             None => UndoStore::in_memory(),
@@ -1117,7 +1122,7 @@ impl<'a> Desk<'a> {
         if let Some(notice) = store.take_notice() {
             self.notes.warn("undo", &notice);
         }
-        let question = store.last_question();
+        let question = store.last_question().max(talk.questions());
         (
             Arc::new(Mutex::new(store)),
             Arc::new(AtomicUsize::new(question)),

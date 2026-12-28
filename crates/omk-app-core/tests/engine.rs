@@ -691,6 +691,40 @@ fn undoing_an_earlier_question_is_told() {
     }
 }
 
+/// 답만 한 질문이 뒤에 있으면, 대화를 이어 연 뒤에도 더 앞의 질문의 것이라고 말한다.
+#[test]
+fn an_earlier_question_is_told_after_opening_again() {
+    let bed = Bed::new("earlier-again");
+    let (url, _) = bed.model(vec![
+        use_tool("write", json!({"path": "a", "content": "x\n"})),
+        says("끝"),
+        says("답만"),
+    ]);
+    let earlier = |engine: &Engine, rx: &Receiver<Msg>| {
+        engine.undo(false);
+        let (id, ask) = asked(rx);
+        engine.answer(id, Answer::No);
+        done(rx);
+        matches!(ask, Ask::Undo { earlier: true, .. })
+    };
+    let (engine, rx) = bed.talking(&url);
+    engine.send("하나".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    assert!(!earlier(&engine, &rx));
+    engine.send("둘".into());
+    done(&rx);
+    assert!(earlier(&engine, &rx));
+    closed(engine, &rx);
+
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::Last));
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    assert!(earlier(&engine, &rx));
+    closed(engine, &rx);
+}
+
 /// 답한 뒤에 자리가 바뀐 파일은 묻기 전에 뺀다.
 #[cfg(unix)]
 #[test]
