@@ -192,6 +192,48 @@ async function step(name, f) {
       const text = await app.sees('chat', '다 됐습니다');
       assert.ok(text.includes('파일을 만들어 줘') && text.includes('오래 걸리는 답'), text);
     });
+    // 대화 파일은 두 OS 모두 홈의 `.openmake/sessions/<폴더>/<id>.jsonl` 이다. 되돌리기의 기록은 그 옆의 `<id>.undo` 폴더에 있다.
+    const elsewhere = '11111111-2222-4333-8444-555555555555';
+    const sessions = path.join(home, '.openmake', 'sessions');
+    const files = () => fs.readdirSync(sessions).flatMap((d) => fs.readdirSync(path.join(sessions, d)).filter((f) => f.endsWith('.jsonl')).map((f) => path.join(sessions, d, f)));
+    /** 쉬는 창에 그 글이 있는가(`not` 이면 없는가). 답하지 못한 창은 `null` 이라 어느 쪽도 아니다. */
+    const shows = (text, not = '') => app.eval('chat', `!document.getElementById("input").disabled && ${not}document.getElementById("blocks").innerText.includes(${JSON.stringify(text)})`, 1000);
+    /** 목록을 열어 그 대화를 누른다. 누를 수 없는 줄은 `disabled` 가 아니라 `aria-disabled` 다. */
+    const openPast = async (id) => {
+      await press(app, 'chat', '#pastOpen');
+      await press(app, 'chat', `#pastRows [data-id="${id}"]:not([aria-disabled])`);
+    };
+    await step('새 대화를 열었다가 목록에서 앞의 것으로 돌아온다', async () => {
+      const [file, ...more] = files();
+      assert.ok(file && more.length === 0, `대화 파일이 하나가 아니다: ${files()}`);
+      await press(app, 'chat', '#new');
+      await until('빈 대화', () => shows('다 됐습니다', '!'));
+      await openPast(path.basename(file, '.jsonl'));
+      await until('앞의 글', () => shows('다 됐습니다'));
+      // 묻기 전에도 앞의 글이 쓴 만큼 보인다. 문구는 앱의 언어를 따르므로 수만 본다.
+      await until('쓴 양', () => app.eval('chat', '/[1-9][0-9]*%/.test(document.getElementById("head").innerText)', 1000));
+
+      // 같은 대화를 다른 연결에서 나눈 것으로 옮겨 적는다. 글도 하나 바꿔 어느 것이 열렸는지 안다.
+      const was = fs.readFileSync(file, 'utf8');
+      const moved = was.replaceAll(path.basename(file, '.jsonl'), elsewhere).replaceAll(model.url, 'https://old.example.com/v1').replaceAll('다 됐습니다', '다른 곳의 답');
+      assert.ok(moved.includes('old.example.com') && moved.includes('다른 곳의 답'), '옮겨 적지 못했다');
+      fs.writeFileSync(path.join(path.dirname(file), `${elsewhere}.jsonl`), moved, { mode: 0o600 });
+    });
+    await step('다른 곳과 나눈 대화는 묻고, 허락하면 앞의 글과 함께 이어진다', async () => {
+      const asked = model.asked.length;
+      await openPast(elsewhere);
+      const what = await app.sees('dialog', 'https://old.example.com/v1', FIRST_WINDOW_MS);
+      assert.ok(what.includes(model.url), what);
+      assert.notEqual(await shows('다른 곳의 답'), true, '묻기 전에 열었다');
+      await allow('이어 열림', () => shows('다른 곳의 답'));
+      assert.equal(model.asked.length, asked, '묻지 않았는데 보냈다');
+      model.replies.push({ text: '이어서 답합니다' });
+      await ask('이어서');
+      await app.sees('chat', '이어서 답합니다');
+      const sent = JSON.stringify(model.asked.at(-1));
+      assert.ok(sent.includes('파일을 만들어 줘') && sent.includes('다른 곳의 답'), '앞의 글이 실리지 않았다');
+      await until('쉼', () => !running());
+    });
     await step('도는 중에 종료해도 0 으로 끝난다', async () => {
       const held = model.held;
       model.replies.push({ text: '끝나지 않는 답', hold: true });
