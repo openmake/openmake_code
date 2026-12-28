@@ -214,3 +214,9 @@ test('개인 키는 서명 단계의 환경에만 준다', () => {
   assert.ok(step.includes('OMK_UPDATE_SIGNING_KEY: ${{ secrets.OMK_UPDATE_SIGNING_KEY }}'));
   assert.ok(step.includes('run: node tools/release.mjs sign out'));
 });
+
+test('만든 릴리스를 최신으로 하지 않는다 — 서버 없이 쓰는 앱이 곧바로 받는다', () => {
+  const made = read('.github/workflows/release.yml').split('\n').filter((l) => l.includes('gh release create'));
+  assert.equal(made.length, 1);
+  assert.match(made[0], / --latest=false /);
+});

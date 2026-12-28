@@ -262,7 +262,7 @@ openmake-code agent --dir ~/work/my-project
 |---|---|
 | [crates/omk-cli/README.md](crates/omk-cli/README.md) | CLI 의 명령·옵션·설정 파일·확인 창, 로컬 에이전트(미리 보기) |
 | [crates/omk-app/README.md](crates/omk-app/README.md) · [omk-app-core](crates/omk-app-core/README.md) | 앱의 구조·빌드·시험, 저장 자리, 업데이트 |
-| [docs/releasing.md](docs/releasing.md) | 릴리스 만들기, 서버에 게시하기, 업데이트 서명, 되돌리기, 옛 앱에서 넘어오기 |
+| [docs/releasing.md](docs/releasing.md) | 릴리스 만들기, 서버에 게시하기, 최신 릴리스로 열기, 업데이트 서명, 되돌리기, 옛 앱에서 넘어오기 |
 | [crates/omk-bridge-core/README.md](crates/omk-bridge-core/README.md) | 보안 코어 — 파일·exec·샌드박스·로컬 브라우저의 설계와 남는 위험, 적합성 fixture |
 | [contracts/README.md](contracts/README.md) | 서버와 함께 쓰는 공용 계약 사본 |
 
