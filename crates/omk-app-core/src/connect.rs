@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dialog::{Message, Then};
 use crate::key;
-use crate::keys::{Kept, ModelKey, NotSaved, ProviderKey, Secret};
+use crate::keys::{Kept, ModelKey, NotSaved, ProviderKey, ReadResult, Secret};
 use crate::l10n::{Strings, Text};
 
 /// `설명서 열기` 가 여는 곳. 화면이 주소를 정하지 않는다.
@@ -124,6 +124,8 @@ pub struct Row {
     model: Option<String>,
     context_tokens: Option<usize>,
     key: KeyState,
+    /// 보관함까지 보고 안 것이다. 아니면 앱에 넣은 키가 따로 있을 수 있다.
+    looked: bool,
     /// 지금 쓰는 연결.
     chosen: bool,
 }
@@ -222,15 +224,8 @@ impl Models {
             Err(TryLockError::Poisoned(v)) => v.into_inner(),
             Err(TryLockError::WouldBlock) => return Vec::new(),
         };
-        let all = vault.held.iter().filter_map(|(name, k)| {
-            let (origin, key) = k.held()?;
-            Some(ModelKey {
-                name: name.clone(),
-                origin: origin.to_owned(),
-                key,
-            })
-        });
-        all.collect()
+        let all = vault.held.iter();
+        all.filter_map(|(name, k)| k.held(name)).collect()
     }
 
     /// 옛 판이 넘긴 키를 기억한다. 지금 `providers.json` 에 있고 보낼 곳이 같은 연결의 것만 — 그 사이 파일이 바뀌었으면 버린다. 보관함은
@@ -248,7 +243,7 @@ impl Models {
             if all.get(&h.name).is_some_and(same) {
                 self.vault(|v| {
                     if let Some(k) = v.of(&h.name) {
-                        k.receive(&h.origin, &h.key);
+                        k.receive(&h);
                     }
                 });
             }
@@ -270,10 +265,15 @@ impl Models {
         n
     }
 
-    /// 찾는 차례: 보관함 → 파일의 값 → 파일의 환경 변수. 보관함의 키가 다른 주소의 것이면 쓰지 않는다.
+    /// 찾는 차례: 보관함 → 파일의 값 → 파일의 환경 변수. 보관함의 키가 다른 주소의 것이거나, 넣은 뒤에 사용자가 파일의 키를 바꿨으면 쓰지
+    /// 않는다.
     pub fn key(&self, p: &Provider) -> Key {
         let origin = probe::origin_of(&p.base_url);
-        let kept = self.vault(|v| v.of(&p.name).map_or(Kept::NotFound, |k| k.read(&origin)));
+        let beside = beside(&p.key);
+        let kept = self.vault(|v| {
+            v.of(&p.name)
+                .map_or(Kept::NotFound, |k| k.read(&origin, &beside))
+        });
         if let Kept::Value(k) = kept {
             return Key {
                 state: KeyState::Stored,
@@ -306,15 +306,16 @@ impl Models {
         }
     }
 
-    /// 보관함에 새로 묻지 않고 아는 만큼.
-    fn known(&self, p: &Provider) -> KeyState {
+    /// 보관함에 새로 묻지 않고 아는 만큼. 둘째는 보관함까지 보았는가다.
+    fn known(&self, p: &Provider) -> (KeyState, bool) {
         if self.vault(|v| v.held.contains_key(&p.name)) {
-            return self.key(p).state;
+            return (self.key(p).state, true);
         }
-        match self.written(p).state {
+        let state = match self.written(p).state {
             KeyState::None | KeyState::EnvMissing { .. } => KeyState::Unseen,
             s => s,
-        }
+        };
+        (state, false)
     }
 
     fn list(&self) -> Listing {
@@ -333,15 +334,17 @@ impl Models {
         };
         let row = |p: &Provider| {
             let chosen = all.default.as_deref() == Some(p.name.as_str());
+            let (key, looked) = match chosen {
+                true => (self.key(p).state, true),
+                false => self.known(p),
+            };
             Row {
                 name: p.name.clone(),
                 base_url: visible::line(&p.base_url),
                 model: p.model.as_deref().map(visible::line),
                 context_tokens: p.context_tokens,
-                key: match chosen {
-                    true => self.key(p).state,
-                    false => self.known(p),
-                },
+                key,
+                looked,
                 chosen,
             }
         };
@@ -379,24 +382,30 @@ impl Models {
         Done::Changed(r, self.list())
     }
 
-    /// 키를 먼저 둔다 — 보관함이 받지 않으면 키 없는 연결을 남기지 않는다.
+    /// 키를 먼저 둔다 — 보관함이 받지 않으면 키 없는 연결을 남기지 않는다. 파일에서 실패하면 보관함을 앞의 것으로 되돌린다.
     fn save(&self, new: New) -> Result<Change, Fault> {
-        let there = |name: &str| {
-            providers::load(&self.base)
-                .ok()
-                .flatten()
-                .is_some_and(|all| all.get(name).is_some())
+        let (all, broken) = match providers::load(&self.base) {
+            Ok(all) => (all.unwrap_or_default(), false),
+            // 읽지 못해 있던 연결인지 모른다. 파일도 쓰지 못하니 보관함에 손대기 전에 끝낸다.
+            Err(_) => match providers::only_permissions(&self.base) {
+                Some(how) => return Err(raw(how)),
+                None => (providers::Providers::default(), true),
+            },
         };
-        let replaces = there(&new.name);
-        if replaces && !new.agreed {
+        if !new.agreed && all.get(&new.name).is_some() {
             return Ok(Change::Taken);
         }
-        match &new.key {
-            Some(k) => self.keep_key(&new.name, &new.base_url, k)?,
-            // 지운 연결이 남긴 키가 새 연결에 쓰이지 않게 한다.
-            None => self.drop_key(&new.name)?,
+        let was = self.stored(&new.name);
+        // 깨진 파일에 있던 이름인지는 키가 남아 있는지로 안다.
+        if !new.agreed && broken && was != ReadResult::NotFound {
+            return Ok(Change::Taken);
         }
         let name = new.name.clone();
+        match &new.key {
+            Some(k) => self.keep_key(&name, &new.base_url, k, &KeySource::None, &was)?,
+            // 지운 연결이 남긴 키가 새 연결에 쓰이지 않게 한다.
+            None => self.drop_key(&name)?,
+        }
         let p = Provider {
             name: new.name,
             base_url: new.base_url,
@@ -406,23 +415,51 @@ impl Models {
             models: BTreeMap::new(),
             usage_in_stream: true,
         };
-        let r = providers::keep(&self.base, p, new.agreed, omk_desk::sessions::unix_now());
-        if !matches!(r, Ok(providers::Kept::Saved(_))) && !replaces {
-            // 쓰지 못한 연결의 키를 남기지 않는다. 그 까닭이 먼저라 지우지 못한 것은 알리지 않는다.
-            let _ = self.drop_key(&name);
-        }
-        match r {
+        match providers::keep(&self.base, p, new.agreed, omk_desk::sessions::unix_now()) {
             Ok(providers::Kept::Saved(moved)) => Ok(Change::Saved(moved)),
-            Ok(providers::Kept::Taken) => Ok(Change::Taken),
-            Err(why) => Err(raw(why)),
+            Ok(providers::Kept::Taken) => match self.put_back(&name, &was) {
+                true => Ok(Change::Taken),
+                false => Err(not_back("그 사이 같은 이름의 연결이 생겼습니다".to_owned())),
+            },
+            Err(why) => Err(self.undone(&name, &was, why)),
         }
     }
 
-    fn keep_key(&self, name: &str, base_url: &str, key: &Secret) -> Result<(), Fault> {
+    fn stored(&self, name: &str) -> ReadResult {
+        self.vault(|v| {
+            v.of(name)
+                .map_or(ReadResult::NotFound, |k| k.current().clone())
+        })
+    }
+
+    fn put_back(&self, name: &str, was: &ReadResult) -> bool {
+        self.vault(|v| v.of(name).is_none_or(|k| k.restore(was)))
+    }
+
+    /// 파일에 쓰지 못했다 — 키를 되돌리고 알릴 글을 만든다.
+    fn undone(&self, name: &str, was: &ReadResult, why: String) -> Fault {
+        match self.put_back(name, was) {
+            true => raw(why),
+            false => not_back(why),
+        }
+    }
+
+    /// `file` 은 저장이 끝났을 때 파일에 있을 키, `was` 는 보관함에 있던 것이다.
+    fn keep_key(
+        &self,
+        name: &str,
+        base_url: &str,
+        key: &Secret,
+        file: &KeySource,
+        was: &ReadResult,
+    ) -> Result<(), Fault> {
         let origin = probe::origin_of(base_url);
         let done = self.vault(|v| {
-            v.of(name)
-                .map_or(Err(NotSaved::Refused), |k| k.save(&origin, key))
+            let k = v.of(name).ok_or(NotSaved::Refused)?;
+            match k.save(&origin, key, &beside(file)) {
+                Err(NotSaved::Lost) if k.restore(was) => Err(NotSaved::Refused),
+                r => r,
+            }
         });
         done.map_err(|e| match e {
             NotSaved::TooLong { max } => {
@@ -443,16 +480,22 @@ impl Models {
     /// 저장된 연결에 받은 키를 넣고 그 연결을 쓴다. CLI 가 읽는 파일의 키 칸은 그대로 둔다.
     fn update(&self, new: &New) -> Result<Change, Fault> {
         let all = providers::load(&self.base).map_err(raw)?;
-        all.as_ref()
+        let p = all
+            .as_ref()
             .and_then(|all| all.get(&new.name))
             .filter(|p| p.base_url == new.base_url)
             .ok_or_else(|| At::Form.key(key!("connect.err.gone")))?;
-        if let Some(k) = &new.key {
-            self.keep_key(&new.name, &new.base_url, k)?;
+        // 키를 바꾸지 않으면 보관함을 볼 일도 없다.
+        let was = new.key.as_ref().map(|k| (k, self.stored(&new.name)));
+        if let Some((k, was)) = &was {
+            self.keep_key(&new.name, &new.base_url, k, &p.key, was)?;
         }
         providers::set_model(&self.base, &new.name, &new.model, new.context_tokens)
             .and_then(|()| providers::choose(&self.base, &new.name))
-            .map_err(raw)?;
+            .map_err(|why| match &was {
+                Some((_, was)) => self.undone(&new.name, was, why),
+                None => raw(why),
+            })?;
         Ok(Change::Saved(None))
     }
 
@@ -468,6 +511,20 @@ impl From<KeyState> for Key {
     fn from(state: KeyState) -> Key {
         Key { state, value: None }
     }
+}
+
+/// 파일에 적힌 키를 가리키는 글 — 보관함의 키를 넣은 뒤에 바뀌었는지 볼 때만 쓴다. 환경 변수는 이름만 본다: 값은 앱에 보이지 않을 때가 많다.
+fn beside(k: &KeySource) -> String {
+    match k {
+        KeySource::None => String::new(),
+        KeySource::Value(v) => format!("value:{v}"),
+        KeySource::Env(name) => format!("env:{name}"),
+    }
+}
+
+/// 저장하지 못했고 보관함의 키도 앞의 것이 아니다.
+fn not_back(why: String) -> Fault {
+    At::Form.text(Text::with(key!("connect.err.keyNotBack"), why))
 }
 
 /// `providers.json` 을 읽고 쓰는 쪽의 글.
@@ -1079,6 +1136,9 @@ pub struct SavedView {
     pub key: &'static str,
     /// `key` 가 `env` 일 때의 변수 이름.
     pub env: Option<String>,
+    /// 지금 쓰는 키가 어느 것인가 — `app`(앱에 넣은 키)·`file`(`providers.json` 의 키). 쓰는 키가 없거나 환경 변수이거나, 보관함을 아직
+    /// 보지 않아 모르면 `None`.
+    pub key_from: Option<&'static str>,
     pub current: bool,
 }
 
@@ -1100,6 +1160,11 @@ impl From<&Row> for SavedView {
             model: r.model.clone(),
             key,
             env,
+            key_from: match r.key {
+                KeyState::Stored => Some("app"),
+                KeyState::File if r.looked => Some("file"),
+                _ => None,
+            },
             current: r.chosen,
         }
     }

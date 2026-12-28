@@ -205,6 +205,8 @@
 "connect.err.keyStore.windows" = "資格情報マネージャーにキーを保存できませんでした";
 "connect.err.keyLost" = "キーチェーンに新しいキーを保存できず、以前のキーも消えました — キーを入力し直してください";
 "connect.err.keyLost.windows" = "資格情報マネージャーに新しいキーを保存できず、以前のキーも消えました — キーを入力し直してください";
+"connect.err.keyNotBack" = "保存できず、キーチェーンにあったこの接続のキーも元に戻せませんでした — キーを入力し直してください。理由: %@";
+"connect.err.keyNotBack.windows" = "保存できず、資格情報マネージャーにあったこの接続のキーも元に戻せませんでした — キーを入力し直してください。理由: %@";
 "connect.err.keyStays" = "キーチェーンにあるこの接続のキーを削除できませんでした";
 "connect.err.keyStays.windows" = "資格情報マネージャーにあるこの接続のキーを削除できませんでした";
 "connect.err.internal" = "処理を完了できませんでした — もう一度お試しください";

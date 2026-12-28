@@ -205,6 +205,8 @@
 "connect.err.keyStore.windows" = "자격 증명 관리자에 키를 저장하지 못했습니다";
 "connect.err.keyLost" = "키체인에 새 키를 저장하지 못했고 있던 키도 지워졌습니다 — 키를 다시 넣으세요";
 "connect.err.keyLost.windows" = "자격 증명 관리자에 새 키를 저장하지 못했고 있던 키도 지워졌습니다 — 키를 다시 넣으세요";
+"connect.err.keyNotBack" = "저장하지 못했고, 키체인에 있던 이 연결의 키도 되돌리지 못했습니다 — 키를 다시 넣으세요. 까닭: %@";
+"connect.err.keyNotBack.windows" = "저장하지 못했고, 자격 증명 관리자에 있던 이 연결의 키도 되돌리지 못했습니다 — 키를 다시 넣으세요. 까닭: %@";
 "connect.err.keyStays" = "키체인에 있는 이 연결의 키를 지우지 못했습니다";
 "connect.err.keyStays.windows" = "자격 증명 관리자에 있는 이 연결의 키를 지우지 못했습니다";
 "connect.err.internal" = "일을 마치지 못했습니다 — 다시 해 보세요";

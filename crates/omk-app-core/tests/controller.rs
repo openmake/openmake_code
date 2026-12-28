@@ -1316,7 +1316,7 @@ fn a_connection_is_tried_asked_and_saved() {
     assert!(c.app.fake.at("connect_saved").is_some());
     let file = std::fs::read_to_string(c.dir.join("providers.json")).unwrap();
     assert!(!file.contains(key), "{file}");
-    assert!(c.store.value().unwrap().ends_with(key));
+    assert_eq!(c.store.value().unwrap().lines().nth(1), Some(key));
 }
 
 /// 연결이 없어 연결 창으로 갔다가 저장하면, 고른 폴더에서 그 연결로 대화가 열린다. 열려 있는 대화가 있으면 버리지 않는다.

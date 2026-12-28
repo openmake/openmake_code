@@ -186,7 +186,7 @@ impl Fields {
             None => Ok(()),
             Some(k) => Err(format!(
                 "모르는 키입니다: {:?} — {}",
-                self.name(k),
+                self.name(&crate::providers::shown_name(k)),
                 self.instead(k)
             )),
         }

@@ -125,6 +125,35 @@ pub struct ModelKey {
     /// 키를 보낼 곳.
     pub origin: String,
     pub key: Secret,
+    /// 넣을 때 파일에 있던 키의 지문([`mark`]).
+    pub mark: Option<String>,
+}
+
+/// 지문의 길이 — 소금 16바이트와 SHA-256 을 16진수로.
+const MARK_LEN: usize = 96;
+
+/// `beside` 의 지문. 나중에 같은 글인지만 가린다 — 파일의 키를 보관함에 한 벌 더 두지 않는다.
+fn mark(beside: &str, salt: &[u8]) -> String {
+    let mut all = salt.to_vec();
+    all.extend(beside.as_bytes());
+    let hash = ring::digest::digest(&ring::digest::SHA256, &all);
+    let bytes = salt.iter().chain(hash.as_ref());
+    bytes.map(|b| format!("{b:02x}")).collect()
+}
+
+fn new_mark(beside: &str) -> Option<String> {
+    use ring::rand::SecureRandom;
+    let mut salt = [0; 16];
+    ring::rand::SystemRandom::new().fill(&mut salt).ok()?;
+    Some(mark(beside, &salt))
+}
+
+/// 소금을 꺼낸다. 지문의 꼴이 아니면 `None`.
+fn salt(mark: &str) -> Option<Vec<u8>> {
+    let ok = mark.len() == MARK_LEN && mark.bytes().all(|b| b.is_ascii_hexdigit());
+    let pairs = mark.as_bytes().chunks(2).take(16);
+    let byte = |p: &[u8]| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok();
+    ok.then(|| pairs.map(byte).collect()).flatten()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +162,8 @@ pub enum Kept {
     NotFound,
     /// 다른 곳에 보내려고 넣은 키다 — 다시 넣어야 한다.
     Elsewhere,
+    /// 넣은 뒤에 `providers.json` 의 키가 바뀌었다 — 사용자가 나중에 적은 것은 파일의 것이다.
+    Outdated,
     /// 조회 실패·거부.
     Failed,
 }
@@ -164,32 +195,72 @@ impl ProviderKey {
         }
     }
 
-    pub fn read(&mut self, origin: &str) -> Kept {
-        let kept = match self.seen.get_or_insert_with(|| self.store.read()) {
+    /// `beside` 는 지금 파일에 적힌 키를 가리키는 글이다 — 없으면 비어 있고, 그때는 견주지 않는다.
+    pub fn read(&mut self, origin: &str, beside: &str) -> Kept {
+        let kept = match self.current() {
             ReadResult::Value(kept) => kept,
             ReadResult::NotFound => return Kept::NotFound,
             ReadResult::Failed => return Kept::Failed,
         };
-        kept.expose()
-            .split_once('\n')
-            .filter(|(of, _)| *of == origin)
-            .and_then(|(_, key)| Secret::new(key))
-            .map_or(Kept::Elsewhere, Kept::Value)
+        let Some((of, key, was)) = parts(kept) else {
+            return Kept::Elsewhere;
+        };
+        let changed = |was: &str| salt(was).is_none_or(|s| mark(beside, &s) != was);
+        if of != origin {
+            Kept::Elsewhere
+        } else if !beside.is_empty() && was.is_some_and(changed) {
+            Kept::Outdated
+        } else {
+            Kept::Value(key)
+        }
+    }
+
+    /// 보관함에 있는 그대로. 바꾸기 전에 쥐었다가 [`restore`](Self::restore) 에 준다.
+    pub fn current(&mut self) -> &ReadResult {
+        self.seen.get_or_insert_with(|| self.store.read())
+    }
+
+    /// `was` 로 되돌린다. 읽지 못했던 것은 되돌릴 수 없다.
+    pub fn restore(&mut self, was: &ReadResult) -> bool {
+        if self.current() == was {
+            return true;
+        }
+        match was {
+            ReadResult::Value(kept) => {
+                let done = self.store.save(kept);
+                match done {
+                    Ok(()) => self.seen = Some(was.clone()),
+                    Err(NotSaved::Lost) => self.seen = Some(ReadResult::NotFound),
+                    Err(_) => return false,
+                }
+                self.handed = false;
+                done.is_ok()
+            }
+            ReadResult::NotFound => self.delete(),
+            ReadResult::Failed => false,
+        }
     }
 
     /// 이미 읽었거나 넣은 키와 그 보낼 곳. 보관함을 새로 보지 않는다.
-    pub fn held(&self) -> Option<(&str, Secret)> {
+    pub fn held(&self, name: &str) -> Option<ModelKey> {
         let Some(ReadResult::Value(kept)) = &self.seen else {
             return None;
         };
-        let (origin, key) = kept.expose().split_once('\n')?;
-        Some((origin, Secret::new(key)?))
+        let (origin, key, mark) = parts(kept)?;
+        Some(ModelKey {
+            name: name.to_owned(),
+            origin: origin.to_owned(),
+            key,
+            mark: mark.map(str::to_owned),
+        })
     }
 
     /// 옛 판이 넘긴 키를 기억한다. 보관함은 건드리지 않는다 — 옛 판의 항목을 읽으면 창이 뜬다.
-    pub fn receive(&mut self, origin: &str, key: &Secret) {
-        if self.seen.is_none() && is_origin(origin) {
-            self.seen = Some(ReadResult::Value(joined(origin, key)));
+    pub fn receive(&mut self, k: &ModelKey) {
+        let marked = k.mark.as_deref().is_none_or(|m| salt(m).is_some());
+        if self.seen.is_none() && is_origin(&k.origin) && marked {
+            let kept = joined(&k.origin, &k.key, k.mark.as_deref());
+            self.seen = Some(ReadResult::Value(kept));
             self.handed = true;
         }
     }
@@ -204,18 +275,19 @@ impl ProviderKey {
     }
 
     /// 들어가지 않는 키는 보관함에 닿기 전에 거른다 — 있던 키가 그대로 남는다.
-    pub fn save(&mut self, origin: &str, key: &Secret) -> Result<(), NotSaved> {
-        if !is_origin(origin) {
+    /// `beside` 는 이 저장이 끝났을 때 파일에 적혀 있을 키를 가리키는 글이다([`read`](Self::read)).
+    pub fn save(&mut self, origin: &str, key: &Secret, beside: &str) -> Result<(), NotSaved> {
+        let Some(mark) = new_mark(beside).filter(|_| is_origin(origin)) else {
             return Err(NotSaved::Refused);
-        }
+        };
         let units = |s: &str| s.encode_utf16().count();
         if let Some(room) = self.store.room() {
-            let max = room.saturating_sub(units(origin) + 1);
+            let max = room.saturating_sub(units(origin) + MARK_LEN + 2);
             if units(key.expose()) > max {
                 return Err(NotSaved::TooLong { max });
             }
         }
-        let kept = joined(origin, key);
+        let kept = joined(origin, key, Some(&mark));
         let done = self.store.save(&kept);
         match done {
             Ok(()) => self.seen = Some(ReadResult::Value(kept)),
@@ -238,9 +310,19 @@ impl ProviderKey {
     }
 }
 
-/// 보관함에 넣는 꼴.
-fn joined(origin: &str, key: &Secret) -> Secret {
-    Secret(format!("{origin}\n{}", key.expose()))
+/// 보관함에 넣는 꼴 — 보낼 곳, 키, 지문이 한 줄씩. 지문이 없던 판의 항목은 두 줄이다.
+fn joined(origin: &str, key: &Secret, mark: Option<&str>) -> Secret {
+    let mark = mark.map_or_else(String::new, |m| format!("\n{m}"));
+    Secret(format!("{origin}\n{}{mark}", key.expose()))
+}
+
+fn parts(kept: &Secret) -> Option<(&str, Secret, Option<&str>)> {
+    let (origin, rest) = kept.expose().split_once('\n')?;
+    let (key, mark) = match rest.split_once('\n') {
+        Some((key, mark)) => (key, Some(mark)),
+        None => (rest, None),
+    };
+    Some((origin, Secret::new(key)?, mark))
 }
 
 /// 연결 `name` 의 키 자리. 항목과 (격리 실행의) 파일 이름이 되므로 `providers.json` 이 받는 이름만 연다.
@@ -509,6 +591,8 @@ pub mod testing {
         pub reads: usize,
         pub refuse_read: bool,
         pub refuse_save: bool,
+        /// 다음에 넣을 때 한 번만 있던 것을 잃는다.
+        pub lose_once: bool,
         /// 저장이 있던 값을 지운 뒤 실패한다(macOS 는 지우고 더한다).
         pub lose_on_save: bool,
         pub room: Option<usize>,
@@ -547,6 +631,10 @@ pub mod testing {
 
         fn save(&self, key: &Secret) -> Result<(), NotSaved> {
             let mut i = self.lock();
+            if std::mem::take(&mut i.lose_once) {
+                i.value = None;
+                return Err(NotSaved::Lost);
+            }
             if i.lose_on_save && i.value.take().is_some() {
                 return Err(NotSaved::Lost);
             }
@@ -572,7 +660,7 @@ pub mod testing {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::testing::MemoryStore;
-    use super::{Kept, KeyCache, NotSaved, ProviderKey, Secret};
+    use super::{Kept, KeyCache, ModelKey, NotSaved, ProviderKey, Secret};
 
     #[test]
     fn the_store_is_read_once_and_the_value_is_not_printed() {
@@ -603,22 +691,22 @@ mod tests {
         let s = MemoryStore::default();
         let open = || ProviderKey::new(Box::new(s.clone()));
         let key = Secret::new("sk-test").unwrap();
-        assert_eq!(open().read(HOME), Kept::NotFound);
-        assert_eq!(open().save(HOME, &key), Ok(()));
-        assert_eq!(open().read(HOME), Kept::Value(key.clone()));
+        assert_eq!(open().read(HOME, ""), Kept::NotFound);
+        assert_eq!(open().save(HOME, &key, ""), Ok(()));
+        assert_eq!(open().read(HOME, ""), Kept::Value(key.clone()));
         for other in [
             "http://api.example.com",
             "https://api.example.com:8443",
             "https://api.example.co",
             "",
         ] {
-            assert_eq!(open().read(other), Kept::Elsewhere, "{other}");
+            assert_eq!(open().read(other, ""), Kept::Elsewhere, "{other}");
         }
         // 출처 없이 넣은 값은 어디로도 주지 않는다.
         s.lock().value = Some(key);
-        assert_eq!(open().read(HOME), Kept::Elsewhere);
+        assert_eq!(open().read(HOME, ""), Kept::Elsewhere);
         s.lock().refuse_read = true;
-        assert_eq!(open().read(HOME), Kept::Failed);
+        assert_eq!(open().read(HOME, ""), Kept::Failed);
         assert!(open().delete());
         assert_eq!(s.value(), None);
     }
@@ -644,7 +732,7 @@ mod tests {
             "ftp://api.example.com",
             "file:///tmp",
         ] {
-            assert_eq!(p.save(bad, &key), Err(NotSaved::Refused), "{bad:?}");
+            assert_eq!(p.save(bad, &key, ""), Err(NotSaved::Refused), "{bad:?}");
         }
         assert_eq!(s.value(), None);
         for good in [
@@ -653,8 +741,8 @@ mod tests {
             "http://[::1]:8080",
             "https://xn--pi-6kc.example.com",
         ] {
-            assert_eq!(p.save(good, &key), Ok(()), "{good}");
-            assert_eq!(p.read(good), Kept::Value(key.clone()), "{good}");
+            assert_eq!(p.save(good, &key, ""), Ok(()), "{good}");
+            assert_eq!(p.read(good, ""), Kept::Value(key.clone()), "{good}");
         }
     }
 
@@ -665,41 +753,47 @@ mod tests {
         let open = || ProviderKey::new(Box::new(s.clone()));
         let key = |k: &str| Kept::Value(Secret::new(k).unwrap());
         let mut p = open();
-        assert_eq!(p.read(HOME), key("sk-old"));
-        assert_eq!(p.read("https://b.example.com"), Kept::Elsewhere);
-        assert_eq!((p.read(HOME), s.lock().reads), (key("sk-old"), 1));
+        assert_eq!(p.read(HOME, ""), key("sk-old"));
+        assert_eq!(p.read("https://b.example.com", ""), Kept::Elsewhere);
+        assert_eq!((p.read(HOME, ""), s.lock().reads), (key("sk-old"), 1));
         // 넣고 지운 것은 읽지 않고 안다.
-        assert_eq!(p.save(HOME, &Secret::new("sk-new").unwrap()), Ok(()));
-        assert_eq!(p.read(HOME), key("sk-new"));
+        assert_eq!(p.save(HOME, &Secret::new("sk-new").unwrap(), ""), Ok(()));
+        assert_eq!(p.read(HOME, ""), key("sk-new"));
         assert!(p.delete());
-        assert_eq!((p.read(HOME), s.lock().reads), (Kept::NotFound, 1));
+        assert_eq!((p.read(HOME, ""), s.lock().reads), (Kept::NotFound, 1));
 
         s.lock().refuse_read = true;
         let mut p = open();
-        assert_eq!((p.read(HOME), p.read(HOME)), (Kept::Failed, Kept::Failed));
+        assert_eq!(
+            (p.read(HOME, ""), p.read(HOME, "")),
+            (Kept::Failed, Kept::Failed)
+        );
         assert_eq!(s.lock().reads, 2);
     }
 
     #[test]
     fn a_save_that_failed_tells_whether_the_old_key_is_left() {
         let s = MemoryStore::default();
-        let max = 1280 - HOME.len() - 1;
+        let max = 1280 - HOME.len() - super::MARK_LEN - 2;
         s.lock().room = Some(1280);
         let mut p = ProviderKey::new(Box::new(s.clone()));
         let key = |n: usize| Secret::new(&"k".repeat(n)).unwrap();
-        assert_eq!(p.save(HOME, &key(max)), Ok(()));
+        assert_eq!(p.save(HOME, &key(max), ""), Ok(()));
         assert_eq!(s.value().unwrap().len(), 1280);
-        assert_eq!(p.save(HOME, &key(max + 1)), Err(NotSaved::TooLong { max }));
-        assert_eq!(p.read(HOME), Kept::Value(key(max)));
+        assert_eq!(
+            p.save(HOME, &key(max + 1), ""),
+            Err(NotSaved::TooLong { max })
+        );
+        assert_eq!(p.read(HOME, ""), Kept::Value(key(max)));
         s.lock().refuse_save = true;
-        assert_eq!(p.save(HOME, &key(1)), Err(NotSaved::Refused));
-        assert_eq!(p.read(HOME), Kept::Value(key(max)));
+        assert_eq!(p.save(HOME, &key(1), ""), Err(NotSaved::Refused));
+        assert_eq!(p.read(HOME, ""), Kept::Value(key(max)));
 
         s.lock().lose_on_save = true;
-        assert_eq!(p.save(HOME, &key(1)), Err(NotSaved::Lost));
-        assert_eq!((p.read(HOME), s.value()), (Kept::NotFound, None));
+        assert_eq!(p.save(HOME, &key(1), ""), Err(NotSaved::Lost));
+        assert_eq!((p.read(HOME, ""), s.value()), (Kept::NotFound, None));
         // 잃을 것이 없었으면 잃었다고 하지 않는다.
-        assert_eq!(p.save(HOME, &key(1)), Err(NotSaved::Refused));
+        assert_eq!(p.save(HOME, &key(1), ""), Err(NotSaved::Refused));
     }
 
     /// 실제 보관함 — 이 시험만의 항목을 만들고 지운다. macOS 는 `login_keychain_tests` 가 임시 홈의 키체인에서 한다.
@@ -737,9 +831,9 @@ mod tests {
         let open = |name| super::provider_key(&id, name);
         provider_round_trip(&|| open("local").unwrap().store);
         let key = Secret::new("sk-test").unwrap();
-        assert_eq!(open("local").unwrap().save(HOME, &key), Ok(()));
-        assert_eq!(open("local").unwrap().read(HOME), Kept::Value(key));
-        assert_eq!(open("other").unwrap().read(HOME), Kept::NotFound);
+        assert_eq!(open("local").unwrap().save(HOME, &key, ""), Ok(()));
+        assert_eq!(open("local").unwrap().read(HOME, ""), Kept::Value(key));
+        assert_eq!(open("other").unwrap().read(HOME, ""), Kept::NotFound);
         assert!(
             matches!(store.read(), super::ReadResult::Value(k) if k.expose() == "omk_live_test")
         );
@@ -770,38 +864,62 @@ mod tests {
         let store = MemoryStore::with(&format!("{HOME}\nold"));
         let open = || ProviderKey::new(Box::new(store.clone()));
         let k = Secret::new("handed").unwrap();
+        let of = |origin: &str, key: &Secret| ModelKey {
+            name: "a".to_owned(),
+            origin: origin.to_owned(),
+            key: key.clone(),
+            mark: None,
+        };
         let mut p = open();
-        assert_eq!(p.held(), None);
+        assert_eq!(p.held("a"), None);
         assert_eq!(p.renew(), None);
-        p.receive("https://api.example.com/v1", &k);
-        assert_eq!(p.held(), None);
-        p.receive(HOME, &k);
-        assert_eq!(p.held(), Some((HOME, k.clone())));
-        assert_eq!(p.read(HOME), Kept::Value(k.clone()));
+        p.receive(&of("https://api.example.com/v1", &k));
+        // 지문의 꼴이 아닌 것이 오면 통째로 버린다.
+        p.receive(&ModelKey {
+            mark: Some("0f".to_owned()),
+            ..of(HOME, &k)
+        });
+        assert_eq!(p.held("a"), None);
+        p.receive(&of(HOME, &k));
+        assert_eq!(p.held("a"), Some(of(HOME, &k)));
+        assert_eq!(p.read(HOME, ""), Kept::Value(k.clone()));
         store.lock().refuse_save = true;
         assert_eq!(p.renew(), Some(false));
         assert_eq!(store.value().unwrap(), format!("{HOME}\nold"));
-        assert_eq!(p.read(HOME), Kept::Value(k.clone()));
+        assert_eq!(p.read(HOME, ""), Kept::Value(k.clone()));
         store.lock().refuse_save = false;
 
         let mut p = open();
-        p.receive(HOME, &k);
+        p.receive(&of(HOME, &k));
         assert_eq!((p.renew(), p.renew()), (Some(true), None));
         assert_eq!(store.value().unwrap(), format!("{HOME}\nhanded"));
         assert_eq!(store.lock().reads, 0);
 
         // 그 사이 사용자가 넣거나 지운 것을 넘겨받은 것으로 덮지 않는다.
         let mut p = open();
-        p.receive(HOME, &k);
+        p.receive(&of(HOME, &k));
         let new = Secret::new("typed").unwrap();
-        assert_eq!((p.save(HOME, &new), p.renew()), (Ok(()), None));
-        assert_eq!(p.held(), Some((HOME, new)));
+        assert_eq!((p.save(HOME, &new, ""), p.renew()), (Ok(()), None));
+        assert_eq!(p.held("a").unwrap().key, new);
         let mut p = open();
-        p.receive(HOME, &k);
-        assert_eq!((p.delete(), p.renew(), p.held()), (true, None, None));
+        p.receive(&of(HOME, &k));
+        assert_eq!((p.delete(), p.renew(), p.held("a")), (true, None, None));
         // 이미 아는 것이 먼저다.
-        p.receive(HOME, &k);
-        assert_eq!(p.held(), None);
+        p.receive(&of(HOME, &k));
+        assert_eq!(p.held("a"), None);
+    }
+
+    /// 같은 키의 지문도 넣을 때마다 다르다 — 지문만 보고 두 연결의 키가 같은지 알 수 없다.
+    #[test]
+    fn a_mark_is_salted() {
+        let marks = ["value:k", "value:k"].map(|k| super::new_mark(k).unwrap());
+        assert_ne!(marks[0], marks[1]);
+        assert!(marks.iter().all(|m| m.len() == super::MARK_LEN));
+        for m in &marks {
+            let salt = super::salt(m).unwrap();
+            assert_eq!(&super::mark("value:k", &salt), m);
+            assert_ne!(&super::mark("value:j", &salt), m);
+        }
     }
 
     /// 넣을 수 없는 키체인이면 있던 항목을 지우지 않는다.
@@ -841,13 +959,13 @@ mod tests {
     pub(super) fn provider_round_trip(open: &dyn Fn() -> Box<dyn super::KeyStore>) {
         // 기억이 아니라 보관함에서 읽게 그때마다 새로 연다.
         let p = || ProviderKey::new(open());
-        let max = open().room().unwrap_or(5000) - HOME.len() - 1;
+        let max = open().room().unwrap_or(5000) - HOME.len() - super::MARK_LEN - 2;
         let key = Secret::new(&"k".repeat(max)).unwrap();
-        assert_eq!(p().read(HOME), Kept::NotFound);
-        assert_eq!(p().save(HOME, &key), Ok(()));
-        assert_eq!(p().read(HOME), Kept::Value(key));
-        assert_eq!(p().read("http://127.0.0.1:1"), Kept::Elsewhere);
+        assert_eq!(p().read(HOME, ""), Kept::NotFound);
+        assert_eq!(p().save(HOME, &key, ""), Ok(()));
+        assert_eq!(p().read(HOME, ""), Kept::Value(key));
+        assert_eq!(p().read("http://127.0.0.1:1", ""), Kept::Elsewhere);
         assert!(p().delete());
-        assert_eq!(p().read(HOME), Kept::NotFound);
+        assert_eq!(p().read(HOME, ""), Kept::NotFound);
     }
 }

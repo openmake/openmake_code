@@ -393,6 +393,7 @@ pub mod mac {
                 name: "api".into(),
                 origin: "https://api.example.com".into(),
                 key: Secret::new("sk-synthetic-$HOME'\"\\n").unwrap(),
+                mark: None,
             }];
             let strings = Strings::new(Lang::Ko);
             // 끝나기를 기다릴 앱.
@@ -480,7 +481,7 @@ pub mod mac {
             // 받은 글자 그대로다 — 셸이 풀어 쓰지 않는다.
             assert_eq!(
                 read("key"),
-                "\nserver omk_live_x\nmodel api https://api.example.com sk-synthetic-$HOME'\"\\n\n"
+                "\nserver omk_live_x\nmodel api https://api.example.com - sk-synthetic-$HOME'\"\\n\n"
             );
             assert!(log.contains("OK: updated"));
             assert!(!log.contains("omk_live_x") && !log.contains("sk-synthetic"));

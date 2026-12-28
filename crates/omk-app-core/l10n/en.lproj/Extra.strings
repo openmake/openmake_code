@@ -205,6 +205,8 @@
 "connect.err.keyStore.windows" = "Couldn’t save the key in Credential Manager";
 "connect.err.keyLost" = "Couldn’t save the new key in the keychain, and the old key was erased — enter the key again";
 "connect.err.keyLost.windows" = "Couldn’t save the new key in Credential Manager, and the old key was erased — enter the key again";
+"connect.err.keyNotBack" = "Couldn’t save, and couldn’t put this connection’s earlier key back in the keychain — enter the key again. Reason: %@";
+"connect.err.keyNotBack.windows" = "Couldn’t save, and couldn’t put this connection’s earlier key back in Credential Manager — enter the key again. Reason: %@";
 "connect.err.keyStays" = "Couldn’t delete this connection’s key from the keychain";
 "connect.err.keyStays.windows" = "Couldn’t delete this connection’s key from Credential Manager";
 "connect.err.internal" = "Couldn’t finish — try again";

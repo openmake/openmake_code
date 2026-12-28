@@ -146,6 +146,14 @@ pub fn valid_name(n: &str) -> bool {
 pub const ENV_NAME_HERE: &str =
     "환경 변수의 이름을 적는 자리입니다 — 키는 환경 변수에 두고 그 이름을 적으세요";
 
+/// 오류 글에 적을 이름 — 이름의 자리에 키를 적었으면 가린다.
+pub fn shown_name(n: &str) -> String {
+    match looks_like_key(n) {
+        true => "[REDACTED]".to_owned(),
+        false => omk_agent::model_name(n),
+    }
+}
+
 /// 변수 이름의 글자만으로 된 키인가 — 알려진 머리말이 붙었거나, `_` 로 나눈 한 토막이 길고 숫자가 섞였다.
 pub fn looks_like_key(n: &str) -> bool {
     const HEADS: [&str; 10] = [
@@ -222,7 +230,7 @@ fn valid_base_url(url: &str) -> bool {
 }
 
 fn provider(name: String, v: Value) -> Result<Provider, String> {
-    let at = format!("{FILE}.providers.{name}");
+    let at = format!("{FILE}.providers.{}", shown_name(&name));
     let mut f = Fields::new(&at, v)?;
     let base_url = f
         .text("base_url")?

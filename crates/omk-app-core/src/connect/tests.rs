@@ -62,6 +62,12 @@ impl Pc {
             .clone()
     }
 
+    /// 보관함의 주소와 키 — 지문은 뺀다.
+    fn kept(&self, name: &str) -> String {
+        let all = self.store(name).value().unwrap_or_default();
+        all.lines().take(2).collect::<Vec<_>>().join("\n")
+    }
+
     fn file(&self) -> String {
         fs::read_to_string(self.base.join(providers::FILE)).unwrap_or_default()
     }
@@ -281,10 +287,7 @@ fn a_saved_key_is_only_in_the_store() {
     assert_eq!(p.drive(&mut c, s), None);
     assert!(p.file().contains(REMOTE), "{}", p.file());
     assert!(!p.file().contains(KEY) && !p.file().contains("api_key"));
-    assert_eq!(
-        p.store("api").value().unwrap(),
-        format!("https://api.example.com\n{KEY}")
-    );
+    assert_eq!(p.kept("api"), format!("https://api.example.com\n{KEY}"));
     let v = view(&c);
     assert!(!serde_json::to_string(&v).unwrap().contains(KEY));
     // 화면의 지시서에 적힌 꼴 그대로다.
@@ -294,7 +297,7 @@ fn a_saved_key_is_only_in_the_store() {
             "busy": null, "found": null, "tested": null, "error": null,
             "note": "저장했습니다.", "warning": null,
             "saved": [{
-                "name": "api", "base_url": REMOTE, "model": "m1", "key": "stored", "env": null, "current": true,
+                "name": "api", "base_url": REMOTE, "model": "m1", "key": "stored", "env": null, "key_from": "app", "current": true,
             }],
         })
     );
@@ -375,7 +378,7 @@ fn a_name_in_use_is_replaced_only_after_a_yes() {
     assert!(matches!(s, Step::Work(..)));
     assert!(p.drive(&mut c, s).is_some());
     assert_eq!(p.file(), before);
-    assert!(p.store("api").value().unwrap().ends_with(KEY));
+    assert!(p.kept("api").ends_with(KEY));
 }
 
 /// 키 없이 저장하면 그 이름으로 남아 있던 키가 새 연결에 쓰이지 않는다.
@@ -407,7 +410,7 @@ fn a_failed_save_leaves_neither_half() {
     // 붙어 본 것은 남아 다시 할 수 있다.
     assert!(view(&c).tested.is_some());
     p.store("api").lock().refuse_save = false;
-    p.store("api").lock().room = Some(30);
+    p.store("api").lock().room = Some(30 + 98 - 1);
     let s = c.save(&form("m1"));
     assert_eq!(p.drive(&mut c, s), None);
     assert_eq!(
@@ -544,6 +547,7 @@ fn a_handed_key_that_cannot_be_stored_leaves_the_old_item() {
         name: "a".to_owned(),
         origin: "https://a.example.com".to_owned(),
         key: secret("old").unwrap(),
+        mark: None,
     }]);
     assert_eq!(p.models.renew(), (0, 1));
     assert_eq!(p.store("a").value().unwrap(), "https://a.example.com\nold");
@@ -660,10 +664,7 @@ fn a_key_for_a_saved_connection_leaves_its_key_field_alone() {
         (Some("m2"), Some(9000))
     );
     assert!(!p.file().contains(KEY), "{}", p.file());
-    assert_eq!(
-        p.store("a").value().unwrap(),
-        format!("{}\n{KEY}", probe::origin_of(&url))
-    );
+    assert_eq!(p.kept("a"), format!("{}\n{KEY}", probe::origin_of(&url)));
     // 파일의 주소를 누가 바꾸면 그 키는 나가지 않는다.
     p.write(&p.file().replace(&url, "https://evil.example.com"));
     let all = providers::load(&p.base).unwrap().unwrap();
@@ -918,6 +919,7 @@ fn names_are_made_from_where_it_connects() {
         model: None,
         context_tokens: None,
         key: KeyState::None,
+        looked: true,
         chosen: false,
     };
     let found = Found {
@@ -985,4 +987,297 @@ fn a_refusal_does_not_repeat_what_the_server_said() {
     assert_eq!(run(), reached(&[]));
     drop(rt);
     assert_eq!(run(), failed(At::Form.key(key!("connect.err.offline"))));
+}
+
+const OLD: &str = "sk-synthetic-old";
+
+/// 전부터 있던 연결 `a` — 이 실행에서는 아직 보지 않았다.
+fn old_one(p: &Pc) {
+    p.write(r#"{"providers":{"a":{"base_url":"https://old.example.com/v1","model":"m0"}}}"#);
+    p.store("a").lock().value = secret(&format!("https://old.example.com\n{OLD}"));
+    p.models.vault(|v| v.held.clear());
+}
+
+fn new_one(agreed: bool, key: Option<&str>) -> New {
+    New {
+        name: "a".into(),
+        known: false,
+        base_url: REMOTE.into(),
+        key: key.and_then(Secret::new),
+        model: "m1".into(),
+        context_tokens: None,
+        agreed,
+    }
+}
+
+fn kept_old(p: &Pc) -> bool {
+    p.kept("a") == format!("https://old.example.com\n{OLD}")
+}
+
+/// 저장하지 못했으면 있던 연결의 키가 그대로다 — 새 키를 넣었든, 키 없이 저장했든.
+#[test]
+fn a_failed_save_keeps_the_key_that_was_there() {
+    for key in [Some(KEY), None] {
+        #[cfg(unix)]
+        {
+            // 권한이 풀려 읽지 않는 파일 — 있던 이름인지 모르니 보관함을 건드리지도 보지도 않는다.
+            let p = pc("keep-loose");
+            old_one(&p);
+            let loose = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+            fs::set_permissions(p.base.join(providers::FILE), loose).unwrap();
+            let how = providers::only_permissions(&p.base).unwrap();
+            assert_eq!(p.models.save(new_one(false, key)), Err(raw(how)));
+            assert!(kept_old(&p) && p.store("a").lock().reads == 0);
+        }
+        // 바꾸기로 했는데 파일에 쓰지 못한다.
+        let p = pc("keep-lock");
+        old_one(&p);
+        let lock = p.base.join("providers.lock");
+        fs::create_dir(&lock).unwrap();
+        assert!(p.models.save(new_one(true, key)).is_err());
+        assert!(kept_old(&p) && p.file().contains("old.example.com"));
+        // 이 실행이 기억하는 것도 옛 키다.
+        let all = providers::load(&p.base).unwrap().unwrap();
+        let k = p.models.key(all.get("a").unwrap());
+        assert_eq!(k.value.unwrap().expose(), OLD);
+        fs::remove_dir(&lock).unwrap();
+        assert_eq!(p.models.save(new_one(true, key)), Ok(Change::Saved(None)));
+        assert!(!kept_old(&p));
+    }
+    // 있는 연결에 키만 넣을 때도 같다.
+    let p = pc("keep-update");
+    old_one(&p);
+    fs::create_dir(p.base.join("providers.lock")).unwrap();
+    let mut new = new_one(false, Some(KEY));
+    (new.known, new.base_url) = (true, "https://old.example.com/v1".into());
+    assert!(matches!(
+        p.models.run(Job::Save(new)),
+        Done::Changed(Err(_), _)
+    ));
+    assert!(kept_old(&p));
+}
+
+/// 되돌리지도 못하면 그렇다고 알린다. 키의 값은 싣지 않는다.
+#[test]
+fn a_key_that_cannot_be_put_back_is_told() {
+    // 있던 키를 읽지 못해 되돌릴 것이 없다.
+    let p = pc("not-back");
+    old_one(&p);
+    p.store("a").lock().refuse_read = true;
+    fs::create_dir(p.base.join("providers.lock")).unwrap();
+    let why = p.models.save(new_one(true, Some(KEY))).unwrap_err();
+    let shown = format!("{why:?}");
+    assert!(shown.contains("connect.err.keyNotBack"), "{shown}");
+    assert!(!shown.contains(OLD) && !shown.contains(KEY), "{shown}");
+
+    // 새 키를 넣다 있던 것까지 지워지면 다시 넣어 보고, 안 되면 알린다.
+    let p = pc("lost");
+    old_one(&p);
+    p.store("a").lock().lose_on_save = true;
+    let why = p.models.save(new_one(true, Some(KEY))).unwrap_err();
+    assert_eq!(Some(why), at(At::Form, key!("connect.err.keyLost")));
+
+    // 다시 넣어졌으면 있던 키가 그대로고, 저장하지 못했다고만 한다.
+    let p = pc("lost-once");
+    old_one(&p);
+    p.store("a").lock().lose_once = true;
+    let why = p.models.save(new_one(true, Some(KEY))).unwrap_err();
+    assert_eq!(Some(why), at(At::Form, key!("connect.err.keyStore")));
+    assert!(kept_old(&p));
+}
+
+/// 깨진 파일은 새로 만들어지지만, 그 이름의 키가 남아 있으면 바꾼다고 먼저 묻는다.
+#[test]
+fn a_broken_file_still_asks_before_replacing_a_kept_key() {
+    let broken = r#"{"providers":{"a":{"base_url":"https://old.example.com/v1"},}}"#;
+    let p = pc("broken-ask");
+    old_one(&p);
+    p.write(broken);
+    assert_eq!(p.models.save(new_one(false, Some(KEY))), Ok(Change::Taken));
+    assert!(kept_old(&p) && p.file() == broken);
+    let saved = p.models.save(new_one(true, Some(KEY)));
+    assert!(matches!(saved, Ok(Change::Saved(Some(_)))), "{saved:?}");
+    assert_eq!(p.kept("a"), format!("https://api.example.com\n{KEY}"));
+    // 남은 키가 없으면 묻지 않는다.
+    let p = pc("broken-new");
+    p.write(broken);
+    let saved = p.models.save(new_one(false, Some(KEY)));
+    assert!(matches!(saved, Ok(Change::Saved(Some(_)))), "{saved:?}");
+}
+
+/// 앱에 넣은 뒤에 파일의 키를 바꾸면 파일의 것을 쓴다 — 버린 키를 계속 보내지 않는다.
+#[test]
+fn a_key_written_to_the_file_later_wins() {
+    let p = pc("later");
+    let file = |key: &str| {
+        p.write(&format!(
+            r#"{{"default":"a","providers":{{"a":{{"base_url":"{REMOTE}","model":"m0"{key}}}}}}}"#
+        ));
+    };
+    let used = |restarted: bool| {
+        if restarted {
+            p.models.vault(|v| v.held.clear());
+        }
+        let all = providers::load(&p.base).unwrap().unwrap();
+        let k = p.models.key(all.get("a").unwrap());
+        let v = view(&p.opened()).saved.remove(0);
+        (k.value.unwrap().expose().to_owned(), v.key, v.key_from)
+    };
+    let (app, written) = ((KEY.to_owned(), "stored", Some("app")), |k: &str| {
+        (k.to_owned(), "stored", Some("file"))
+    });
+    let put = |known: bool| {
+        let mut new = new_one(true, Some(KEY));
+        new.known = known;
+        let done = p.models.run(Job::Save(new));
+        assert!(matches!(done, Done::Changed(Ok(_), _)), "{done:?}");
+    };
+    // 파일에 키가 있는 연결에 앱에서 새 키를 넣었다.
+    file(r#","api_key":"sk-in-file-1""#);
+    assert_eq!(used(true), written("sk-in-file-1"));
+    put(true);
+    for restarted in [false, true] {
+        assert_eq!(used(restarted), app);
+    }
+    // 지문은 보관함에만 있고, 파일의 키를 그대로 담지 않는다.
+    let kept = p.store("a").value().unwrap();
+    assert!(!kept.contains("sk-in-file-1"));
+    let print = kept.lines().nth(2).unwrap();
+    assert!(!p.file().contains(print));
+    file(r#","api_key":"sk-in-file-2""#);
+    for restarted in [false, true] {
+        assert_eq!(used(restarted), written("sk-in-file-2"));
+    }
+    // 되돌려 적으면 다시 앱의 것이고, 파일의 키를 빼도 앱의 것이다.
+    file(r#","api_key":"sk-in-file-1""#);
+    assert_eq!(used(true), app);
+    file("");
+    assert_eq!(used(true), app);
+    // 키 없던 파일에 나중에 적은 것도 파일의 것이다.
+    put(false);
+    assert_eq!(used(true), app);
+    file(r#","api_key":"sk-in-file-3""#);
+    assert_eq!(used(true), written("sk-in-file-3"));
+    // 같은 파일의 키라도 지문은 넣을 때마다 다르다.
+    let first = p.store("a").value();
+    put(true);
+    assert_ne!(p.store("a").value(), first);
+    // 업데이트로 넘어가도 지문이 따라간다.
+    file(r#","api_key":"sk-in-file-4""#);
+    let handed = p.models.held();
+    p.models.vault(|v| v.held.clear());
+    p.models.receive(handed);
+    assert_eq!(p.models.renew(), (1, 0));
+    assert_eq!(used(false), written("sk-in-file-4"));
+    assert_eq!(used(true), written("sk-in-file-4"));
+}
+
+/// 쓰지 않는 연결의 보관함은 보지 않으므로, 앱에 넣은 키가 따로 있는지 모른다고 말한다.
+#[test]
+fn where_the_key_comes_from_is_not_guessed() {
+    let p = pc("from");
+    p.write(&format!(
+        r#"{{"default":"b","providers":{{"a":{{"base_url":"{REMOTE}","api_key":"x"}},"b":{{"base_url":"{REMOTE}","api_key":"y"}}}}}}"#
+    ));
+    let rows = view(&p.opened()).saved;
+    let from: Vec<_> = rows.iter().map(|r| (r.key, r.key_from)).collect();
+    assert_eq!(from, [("stored", None), ("stored", Some("file"))]);
+    assert_eq!(p.store("a").lock().reads, 0);
+}
+
+/// 어디에 잘못 적은 키도 화면과 오류 글에 실리지 않는다.
+#[test]
+fn a_key_in_a_malformed_file_is_not_shown() {
+    let bad = [
+        r#"{"providers":{"a":{"base_url":"KEY"}}}"#,
+        r#"{"providers":{"a":{"base_url":"https://a.example.com","context_tokens":"KEY"}}}"#,
+        r#"{"providers":{"a":{"base_url":"https://a.example.com","models":"KEY"}}}"#,
+        r#"{"providers":{"a":"KEY"}}"#,
+        r#"{"providers":"KEY"}"#,
+        r#""KEY""#,
+        r#"{"providers":{"a":{"base_url":"https://a.example.com","KEY":1}}}"#,
+        r#"{"KEY":1,"providers":{}}"#,
+        r#"{"providers":{"KEY":{"base_url":1}}}"#,
+        r#"{"providers":{"KEY!":{"base_url":"https://a.example.com"}}}"#,
+        r#"{"providers":{"a":{"base_url":"https://a.example.com","api_key":{"x":"KEY"}}}}"#,
+        r#"{"providers":{"a":{"base_url":"https://u:KEY@a.example.com/v1"}}}"#,
+        r#"{"default":"KEY","providers":{"a":{"base_url":"https://a.example.com"}}}"#,
+        r#"{"providers":{"a":{"api_key":"KEY" "base_url":1}}}"#,
+        r#"{"providers":{"a":{"base_url":"https://a.example.com","api_key":"{env:KEY}"}}}"#,
+    ];
+    for key in [KEY, "0f1e2d3c4b5a69788796a5b4c3d2e1f0"] {
+        for text in bad {
+            let p = pc("bad");
+            p.write(&text.replace("KEY", key));
+            let c = p.opened();
+            let shown = format!("{:?} {c:?}", view(&c));
+            // `{env:…}` 는 이름을 적는 바른 꼴이라 알림이 없다. 그 자리의 키도 실리지 않아야 한다.
+            assert!(
+                view(&c).warning.is_some() || text.contains("{env:"),
+                "{text}"
+            );
+            assert!(!shown.contains(key), "{text}: {shown}");
+        }
+    }
+}
+
+/// 되돌려 보내는 서버를 따라가지 않는다 — 다른 주소는 요청을 받지 않는다.
+#[test]
+fn a_redirect_does_not_carry_the_key() {
+    let (_other_rt, other, seen) = server(1, &["m"]);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    for status in [
+        "301 Moved Permanently",
+        "302 Found",
+        "307 Temporary Redirect",
+        "308 Permanent Redirect",
+    ] {
+        let mut r = plain(status, &json!({}));
+        let to = format!("\r\nLocation: {other}/models\r\n\r\n");
+        r.head = r.head.replace("\r\n\r\n", &to);
+        let (url, _) = rt.block_on(serve(vec![r]));
+        let done = pc("redirect").models.run(Job::Test {
+            base_url: format!("{url}/v1"),
+            key: secret(KEY),
+        });
+        assert!(matches!(done, Done::Tested(Err(_))), "{status}: {done:?}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 0);
+}
+
+/// 확인 창에 보인 곳이 키가 갈 곳이다. 속이는 주소는 묻기 전에 거절한다.
+#[test]
+fn the_place_shown_is_the_place_used() {
+    let asked = |url: &str| match Connect::default().test(url, secret(KEY), None) {
+        Step::Ask(m) => Some(format!("{:?}", m.body)),
+        step => {
+            assert_eq!(step, Step::None, "{url}");
+            None
+        }
+    };
+    for (url, place) in [
+        (
+            "https://\u{430}pi.example.com/v1",
+            "https://xn--pi-6kc.example.com",
+        ),
+        ("https://API.example.com:443/v1", "https://api.example.com"),
+    ] {
+        let shown = asked(url).unwrap();
+        assert!(shown.contains(&format!("{place:?}")), "{shown}");
+    }
+    for url in [
+        "https://api.example.com@evil.example.net/v1",
+        "https://api.example.com\\@evil.example.net/v1",
+        "https://api.example.com/v1?x=@evil.example.net",
+        "https://api.example.com\t.evil.net/v1",
+        "http://localhost.evil.net/v1",
+        "http://127.0.0.1.evil.net/v1",
+        "http://[::ffff:8.8.8.8]/v1",
+    ] {
+        assert_eq!(asked(url), None, "{url}");
+    }
 }

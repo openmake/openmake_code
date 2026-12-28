@@ -205,6 +205,8 @@
 "connect.err.keyStore.windows" = "Der Schlüssel konnte nicht in der Anmeldeinformationsverwaltung gespeichert werden";
 "connect.err.keyLost" = "Der neue Schlüssel konnte nicht im Schlüsselbund gespeichert werden, und der alte wurde gelöscht — geben Sie den Schlüssel erneut ein";
 "connect.err.keyLost.windows" = "Der neue Schlüssel konnte nicht in der Anmeldeinformationsverwaltung gespeichert werden, und der alte wurde gelöscht — geben Sie den Schlüssel erneut ein";
+"connect.err.keyNotBack" = "Speichern fehlgeschlagen, und der bisherige Schlüssel dieser Verbindung konnte im Schlüsselbund nicht wiederhergestellt werden — geben Sie den Schlüssel erneut ein. Grund: %@";
+"connect.err.keyNotBack.windows" = "Speichern fehlgeschlagen, und der bisherige Schlüssel dieser Verbindung konnte in der Anmeldeinformationsverwaltung nicht wiederhergestellt werden — geben Sie den Schlüssel erneut ein. Grund: %@";
 "connect.err.keyStays" = "Der Schlüssel dieser Verbindung konnte nicht aus dem Schlüsselbund gelöscht werden";
 "connect.err.keyStays.windows" = "Der Schlüssel dieser Verbindung konnte nicht aus der Anmeldeinformationsverwaltung gelöscht werden";
 "connect.err.internal" = "Der Vorgang konnte nicht abgeschlossen werden — versuchen Sie es erneut";

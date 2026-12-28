@@ -3,7 +3,7 @@
 //! 키는 디스크·인자·환경·로그 어디에도 남지 않는다.
 //!
 //! 모델 연결의 키도 같은 파이프로 온다. 넘길 연결이 없으면 글은 서버 키 하나뿐이다(0.7.2 부터의 꼴). 있으면 빈 줄로 시작하고 한 줄에 하나씩
-//! `server <키>`, `model <이름> <보낼 곳> <키>` 다.
+//! `server <키>`, `model <이름> <보낼 곳> <지문이나 -> <키>` 다.
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
@@ -45,7 +45,8 @@ pub fn pack(server: Option<&Secret>, models: &[ModelKey]) -> Parcel {
     }
     let mut any = false;
     for m in models {
-        let line = format!("model {} {} {}\n", m.name, m.origin, m.key.expose());
+        let mark = m.mark.as_deref().unwrap_or("-");
+        let line = format!("model {} {} {mark} {}\n", m.name, m.origin, m.key.expose());
         if clean(m.key.expose()) && all.len() + line.len() <= MAX {
             all.push_str(&line);
             any = true;
@@ -74,11 +75,12 @@ fn unpack(all: &str) -> Handed {
     {
         match line.split(' ').collect::<Vec<_>>().as_slice() {
             ["server", key] => got.server = server_key(key),
-            ["model", name, origin, key] if clean(key) => {
+            ["model", name, origin, mark, key] if clean(key) => {
                 got.models.extend(Secret::new(key).map(|key| ModelKey {
                     name: (*name).to_owned(),
                     origin: (*origin).to_owned(),
                     key,
+                    mark: (*mark != "-").then(|| (*mark).to_owned()),
                 }));
             }
             _ => {}
@@ -190,6 +192,7 @@ mod tests {
             name: name.to_owned(),
             origin: "https://api.example.com".to_owned(),
             key: Secret::new(key).unwrap(),
+            mark: (name == "b").then(|| "0f".repeat(48)),
         }
     }
 
