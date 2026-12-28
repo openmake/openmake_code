@@ -83,6 +83,12 @@ async function step(name, f) {
   };
   const running = () => app.menu.includes('ChatStop');
   const ended = () => app.out.split('\n').filter((l) => l === 'notify chat-end').length;
+  /** 확인 창에서 허용한다. 보인 지 0.5초가 안 된 답은 버려지므로 될 때까지 누른다. */
+  const allow = (what, done) => until(what, async () => {
+    await app.eval('dialog', 'document.querySelector("footer button")?.click()', 1000);
+    return done();
+  });
+  const side = () => app.eval('chat', 'document.getElementById("side").innerText');
   let ok = false;
   try {
     await step('연결이 없으면 폴더를 고른 뒤 연결 창이 뜬다', async () => {
@@ -104,11 +110,7 @@ async function step(name, f) {
       await ask('파일을 만들어 줘');
       await app.sees('dialog', 'made.txt', FIRST_WINDOW_MS);
       assert.ok(!fs.existsSync(path.join(work, 'made.txt')), '묻기 전에 만들었다');
-      // 보인 지 0.5초가 안 된 답은 버려진다.
-      await until('허용', async () => {
-        await app.eval('dialog', 'document.querySelector("footer button")?.click()', 1000);
-        return fs.existsSync(path.join(work, 'made.txt'));
-      });
+      await allow('허용', () => fs.existsSync(path.join(work, 'made.txt')));
       const text = await app.sees('chat', '만들었습니다 <img src=x> 끝');
       assert.ok(text.includes('made.txt') && text.includes('+2'), text);
       assert.equal(await app.eval('chat', 'document.querySelectorAll("#blocks img").length'), 0, 'HTML 로 해석됐다');
@@ -117,13 +119,8 @@ async function step(name, f) {
     });
     await step('바뀐 파일을 보고, 되돌리고, 다시 한다', async () => {
       const made = path.join(work, 'made.txt');
-      const allow = (what, done) => until(what, async () => {
-        await app.eval('dialog', 'document.querySelector("footer button")?.click()', 1000);
-        return done();
-      });
       await press(app, 'chat', '#sideOpen');
       await press(app, 'chat', '#sideFiles button');
-      const side = () => app.eval('chat', 'document.getElementById("side").innerText');
       assert.ok((await side()).includes('+ 하나'), await side());
       await press(app, 'chat', '#sideUndo');
       await app.sees('dialog', 'made.txt', FIRST_WINDOW_MS);
@@ -134,6 +131,38 @@ async function step(name, f) {
       await allow('다시 함', () => fs.existsSync(made));
       assert.equal(fs.readFileSync(made, 'utf8'), '하나\n둘\n');
       await until('다시 읽음', () => app.eval('chat', '!document.getElementById("sideUndo").disabled && document.querySelectorAll("#sideFiles > *").length === 1', 1000));
+      await press(app, 'chat', '#sideClose');
+      await until('쉼', () => !running());
+    });
+    await step('CRLF 파일은 줄 끝까지 되돌아오고, 다시 해도 같다', async () => {
+      const file = path.join(work, 'win.txt');
+      const [was, now] = ['하나\r\n둘\r\n셋\r\n', '하나\r\n바꿈\r\n셋\r\n'];
+      // 바꿔 끼우는 사이에는 Windows 에서 읽지 못할 수 있다.
+      const read = () => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
+      fs.writeFileSync(file, was);
+      model.replies.push({ call: ['edit', { path: 'win.txt', old: '둘', new: '바꿈' }] }, { text: '고쳤습니다' });
+      await ask('둘을 바꿔 줘');
+      await app.sees('dialog', 'win.txt', FIRST_WINDOW_MS);
+      await allow('줄 끝을 지킨 고침', () => read() === now);
+      await app.sees('chat', '고쳤습니다');
+      await until('쉼', () => !running());
+      await press(app, 'chat', '#sideOpen');
+      await until('이번 질문의 파일만', async () => {
+        const text = await side();
+        return text.includes('win.txt') && !text.includes('made.txt');
+      });
+      await press(app, 'chat', '#sideFiles button');
+      const text = await side();
+      assert.ok(text.includes('- 둘') && text.includes('+ 바꿈'), text);
+      assert.equal(text.split('CRLF').length, 2, `줄 끝은 한 번만 말한다: ${text}`);
+      await press(app, 'chat', '#sideUndo');
+      await app.sees('dialog', 'win.txt', FIRST_WINDOW_MS);
+      assert.equal(read(), now, '묻기 전에 되돌렸다');
+      await allow('줄 끝까지 되돌림', () => read() === was);
+      assert.ok(fs.existsSync(path.join(work, 'made.txt')), '앞의 질문이 만든 것까지 되돌렸다');
+      await press(app, 'chat', '#sideRedo');
+      await app.sees('dialog', 'win.txt');
+      await allow('줄 끝까지 다시 함', () => read() === now);
       await press(app, 'chat', '#sideClose');
       await until('쉼', () => !running());
     });
