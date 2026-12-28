@@ -130,6 +130,11 @@ fn link(name: &str, url: &str) -> Provider {
     }
 }
 
+/// 줄인 폴더. 나누는 글자는 OS 의 것이다.
+fn short(name: &str) -> String {
+    format!("~{}{name}", std::path::MAIN_SEPARATOR)
+}
+
 fn view(s: &Sessions) -> View {
     s.view("~/work", None, &Strings::new(Lang::De))
 }
@@ -475,7 +480,7 @@ fn what_the_screen_gets() {
     assert_eq!(
         v,
         json!({"folder": "~/work", "opening": null, "asking": false, "opened": 0, "all": false, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
-            {"id": id, "folder": {"name": "work", "short": "~/work"}, "title": "질문", "when": "12/29 00:43", "turns": 1, "state": "ok", "why": null, "hit": null}
+            {"id": id, "folder": {"name": "work", "short": short("work")}, "title": "질문", "when": "12/29 00:43", "turns": 1, "state": "ok", "why": null, "hit": null}
         ]})
     );
     assert_eq!(
@@ -565,7 +570,7 @@ fn every_folder_in_one_list() {
     );
     assert_eq!(
         (&v["head"]["short"], &v["head"]["host"], &v["head"]["gone"]),
-        (&json!("~/blog"), &json!("a.example.com"), &json!(true))
+        (&json!(short("blog")), &json!("a.example.com"), &json!(true))
     );
     let model = v["head"]["model"].as_str().unwrap();
     assert!(model.starts_with("m-"), "{model}");
