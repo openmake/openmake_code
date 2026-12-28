@@ -438,23 +438,21 @@ impl Tools {
         };
         let link = name == DELETE && self.entry(&spot.rel).await.is_some_and(|e| e.link);
         let (what, done) = match (&before, &after) {
-            (_, None) if link && spot.len.is_some() => {
-                (ChangeKind::Unlink, "지웠습니다".to_owned())
-            }
+            (_, None) if link && spot.len.is_some() => (ChangeKind::Unlink, DELETED.to_owned()),
             (_, None) => {
                 let len = spot.len.ok_or_else(missing)?;
-                (ChangeKind::Delete(len), "지웠습니다".to_owned())
+                (ChangeKind::Delete(len), DELETED.to_owned())
             }
             (None, Some(new)) => (
                 ChangeKind::New(new.clone()),
-                format!("새로 만들었습니다({} bytes)", new.len()),
+                format!("{MADE}{} bytes)", new.len()),
             ),
             (Some(old), Some(new)) if old == new => {
-                return Ok(format!("이미 같은 내용입니다: {}", spot.rel));
+                return Ok(format!("{SAME}{}", spot.rel));
             }
             (Some(old), Some(new)) => {
                 let lines = diff(old, new);
-                let done = format!("고쳤습니다({})", stat(&lines));
+                let done = format!("{EDITED}{})", stat(&lines));
                 (ChangeKind::Edit(lines), done)
             }
         };
@@ -513,6 +511,83 @@ impl Tools {
             });
         }
         Ok(format!("{done}: {}", spot.rel))
+    }
+}
+
+const MADE: &str = "새로 만들었습니다(";
+const EDITED: &str = "고쳤습니다(";
+const DELETED: &str = "지웠습니다";
+const SAME: &str = "이미 같은 내용입니다: ";
+
+/// 결과 글에 적힌 변경.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToldChange {
+    pub path: String,
+    pub what: ChangeTold,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeTold {
+    Made {
+        bytes: usize,
+    },
+    Edited {
+        added: usize,
+        removed: usize,
+    },
+    Deleted,
+    /// 이미 그 내용이라 바꾸지 않았다.
+    Same,
+}
+
+/// 파일을 바꾸는 도구의 결과 글을 다시 읽는다. 바꾸지 못한 까닭이면 `None`.
+pub fn told_change(text: &str) -> Option<ToldChange> {
+    let of = |path: &str, what| {
+        Some(ToldChange {
+            path: path.to_owned(),
+            what,
+        })
+    };
+    if let Some(path) = text.strip_prefix(SAME) {
+        return of(path, ChangeTold::Same);
+    }
+    if let Some(rest) = text.strip_prefix(MADE) {
+        let (bytes, path) = rest.split_once(" bytes): ")?;
+        let bytes = bytes.parse().ok()?;
+        return of(path, ChangeTold::Made { bytes });
+    }
+    if let Some(rest) = text.strip_prefix(EDITED) {
+        let (stat, path) = rest.split_once("): ")?;
+        let (added, removed) = stat.strip_prefix('+')?.split_once(" -")?;
+        let (added, removed) = (added.parse().ok()?, removed.parse().ok()?);
+        return of(path, ChangeTold::Edited { added, removed });
+    }
+    let path = text.strip_prefix(DELETED)?.strip_prefix(": ")?;
+    of(path, ChangeTold::Deleted)
+}
+
+#[cfg(test)]
+mod told_tests {
+    use super::*;
+
+    #[test]
+    fn a_result_is_read_back() {
+        let of = |t: &str| told_change(t).map(|t| (t.path, t.what));
+        let made = ChangeTold::Made { bytes: 12 };
+        let edited = ChangeTold::Edited {
+            added: 1,
+            removed: 20,
+        };
+        for (text, want) in [
+            (format!("{MADE}12 bytes): a): b"), Some(made)),
+            (format!("{EDITED}+1 -20): a): b"), Some(edited)),
+            (format!("{DELETED}: a): b"), Some(ChangeTold::Deleted)),
+            (format!("{SAME}a): b"), Some(ChangeTold::Same)),
+            ("파일이 없습니다: a".to_owned(), None),
+            (format!("{EDITED}+x -1): a"), None),
+        ] {
+            assert_eq!(of(&text), want.map(|w| ("a): b".to_owned(), w)), "{text}");
+        }
     }
 }
 

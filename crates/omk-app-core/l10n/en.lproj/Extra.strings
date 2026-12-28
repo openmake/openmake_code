@@ -135,6 +135,7 @@
 "chat.side.last" = "This question";
 "chat.side.all" = "This conversation";
 "chat.side.none" = "No files were changed.";
+"chat.tool.gone" = "The details are no longer available.";
 "chat.side.noRecord" = "The earlier content was not kept.";
 "chat.side.cut" = "Too long. Only the beginning is shown.";
 "chat.side.undo" = "Undo";

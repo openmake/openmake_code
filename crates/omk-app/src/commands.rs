@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use omk_app_core::chat::changes::Changes;
 use omk_app_core::chat::compare::{Changed, Diff};
 use omk_app_core::chat::model as chat;
+use omk_app_core::chat::work::Work;
 use omk_app_core::connect;
 use omk_app_core::controller::{
     Saved, Sent, ServerCheck, SettingsForm, SettingsView, check_server,
@@ -42,6 +43,7 @@ pub fn handler(now: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
         "chat_changes" => reply(invoke, chat_changes),
         "chat_changed" => reply(invoke, chat_changed),
         "chat_diff" => reply(invoke, chat_diff),
+        "chat_tool" => reply(invoke, chat_tool),
         "chat_undo" => reply(invoke, chat_undo),
         "chat_sessions" => reply(invoke, chat_sessions),
         "connect_view" => reply(invoke, connect_view),
@@ -225,6 +227,16 @@ struct Compare {
 async fn chat_diff(view: Webview, a: Compare) -> Reply<Diff> {
     let app = view.state::<App>();
     app.handle.chat_diff(a.path, a.all).await.ok_or(())
+}
+
+#[derive(Deserialize)]
+struct Row {
+    id: u64,
+}
+
+async fn chat_tool(view: Webview, a: Row) -> Reply<Work> {
+    let app = view.state::<App>();
+    app.handle.chat_tool(a.id).await.ok_or(())
 }
 
 #[derive(Deserialize)]

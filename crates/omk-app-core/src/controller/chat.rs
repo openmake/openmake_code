@@ -19,6 +19,7 @@ use crate::agent::{self, End, FindKey, Open, Talk};
 use crate::chat::changes::Changes;
 use crate::chat::compare::{Changed, Diff};
 use crate::chat::model::{Block, In, Model, Out, SEND_MAX, State, View};
+use crate::chat::work::Work;
 use crate::connect::{CLI_GUIDE, Key, KeyState};
 use crate::dialog::{Answer, Message};
 use crate::key;
@@ -34,6 +35,8 @@ pub(super) enum Say {
     Send(String, oneshot::Sender<Sent>),
     /// 열린 대화를 읽는 손잡이, 또는 없는 까닭(화면의 언어).
     Look(oneshot::Sender<Result<Look, String>>),
+    /// 그 조각의 호출 번호.
+    Call(u64, oneshot::Sender<Option<u64>>),
     Undo(bool, oneshot::Sender<Sent>),
     Stop,
     New,
@@ -178,6 +181,14 @@ impl Handle {
             .await
     }
 
+    /// 도구의 줄을 편 내용. `id` 는 조각의 번호다.
+    pub async fn chat_tool(&self, id: u64) -> Option<Work> {
+        let call = self.ask(|tx| Msg::Chat(Say::Call(id, tx))).await?;
+        let refuse = move |why| Work::refused(id, why);
+        self.read(refuse, move |look| Work::read(look, id, call))
+            .await
+    }
+
     /// 바뀐 파일 하나의 비교. `path` 는 [`Handle::chat_changed`] 가 준 이름이다.
     pub async fn chat_diff(&self, path: String, all: bool) -> Option<Diff> {
         self.read(Diff::refused, move |look| Diff::read(look, path, all))
@@ -269,6 +280,9 @@ impl<S: Shell> Controller<S> {
                     accepted: why.is_none(),
                     text: why.map(|k| self.strings.get(k).to_owned()),
                 });
+            }
+            Say::Call(block, tx) => {
+                let _ = tx.send(self.chat.model.call(block));
             }
             Say::Look(tx) => {
                 let engine = self.chat.engine.as_ref();

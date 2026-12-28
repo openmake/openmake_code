@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use super::blocks::{self, Part};
 use super::changes::UndoneFile;
+use super::work::{Ended, Op, Touched};
 use crate::l10n::Line;
 
 /// 화면에 한 번에 주는 조각의 수.
@@ -36,13 +37,13 @@ pub enum Update {
     TurnEnd,
     ToolStart {
         call: u64,
+        op: Op,
         name: String,
         shown: String,
     },
     ToolEnd {
         call: u64,
-        result: String,
-        ok: bool,
+        end: Ended,
     },
     /// 파일 도구가 파일을 바꿨다.
     Changed {
@@ -93,6 +94,15 @@ pub struct Head {
 pub enum Said {
     Question(String),
     Answer(String),
+    /// 그때 부른 도구. `end` 가 없으면 끝나기 전에 멈춘 것이다.
+    Tool {
+        call: u64,
+        depth: u8,
+        op: Op,
+        name: String,
+        shown: String,
+        end: Option<Ended>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +171,20 @@ pub enum Block {
         shown: String,
         result: Option<String>,
         state: ToolState,
+        op: Op,
+        /// 걸린 시간. 확인 창의 답을 기다린 때는 뺀다. 다시 연 대화에는 없다.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ms: Option<u64>,
+        /// 명령의 종료 코드.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        change: Option<Touched>,
+        /// 펴 볼 것이 있다.
+        detail: bool,
+        /// 엔진이 센 호출의 번호.
+        #[serde(skip)]
+        call: u64,
     },
     Changed {
         id: u64,
@@ -371,15 +395,54 @@ impl Model {
         self.raw.clear();
     }
 
-    /// 도구 하나를 끝난 것으로 바꾼다.
-    fn end_tool(&mut self, at: usize, ok: bool, text: Option<String>) {
+    fn add_tool(&mut self, call: u64, depth: u8, op: Op, name: String, shown: String) {
+        self.add(|id| Block::Tool {
+            id,
+            depth,
+            name,
+            shown,
+            result: None,
+            state: ToolState::Running,
+            op,
+            ms: None,
+            code: None,
+            change: None,
+            detail: false,
+            call,
+        });
+    }
+
+    /// 그 번호의 조각이 도구의 줄이면 엔진이 센 호출의 번호.
+    pub fn call(&self, block: u64) -> Option<u64> {
+        self.kept.iter().find_map(|k| match k.block {
+            Block::Tool { id, call, .. } if id == block => Some(call),
+            _ => None,
+        })
+    }
+
+    /// 도구 하나를 끝난 것으로 바꾼다. 끝을 듣지 못했으면 `None`.
+    fn end_tool(&mut self, at: usize, end: Option<Ended>) {
         if let Some(Kept {
-            block: Block::Tool { result, state, .. },
+            block:
+                Block::Tool {
+                    result,
+                    state,
+                    op,
+                    ms,
+                    code,
+                    change,
+                    detail,
+                    ..
+                },
             seq,
         }) = self.kept.get_mut(at)
         {
-            *result = text;
-            *state = if ok {
+            let told = end.is_some();
+            let end = end.unwrap_or_default();
+            *result = told.then_some(end.result);
+            *op = end.op.unwrap_or(*op);
+            (*ms, *code, *change, *detail) = (end.ms, end.code, end.change, end.detail);
+            *state = if end.ok {
                 ToolState::Done
             } else {
                 ToolState::Failed
@@ -414,7 +477,7 @@ impl Model {
     fn settle(&mut self) {
         self.close_answer();
         for (_, at) in std::mem::take(&mut self.running) {
-            self.end_tool(at, false, None);
+            self.end_tool(at, None);
         }
     }
 
@@ -428,23 +491,21 @@ impl Model {
                 self.used = n;
                 self.seq += 1;
             }
-            Update::ToolStart { call, name, shown } => {
+            Update::ToolStart {
+                call,
+                op,
+                name,
+                shown,
+            } => {
                 self.close_answer();
                 self.running.push(((call, depth), self.kept.len()));
-                self.add(|id| Block::Tool {
-                    id,
-                    depth,
-                    name,
-                    shown,
-                    result: None,
-                    state: ToolState::Running,
-                });
+                self.add_tool(call, depth, op, name, shown);
             }
-            Update::ToolEnd { call, result, ok } => {
+            Update::ToolEnd { call, end } => {
                 let found = self.running.iter().rposition(|(k, _)| *k == (call, depth));
                 if let Some(found) = found {
                     let (_, at) = self.running.remove(found);
-                    self.end_tool(at, ok, Some(result));
+                    self.end_tool(at, Some(end));
                 }
             }
             Update::Changed { path, kind } => self.changed(path, kind),
@@ -550,6 +611,17 @@ impl Model {
                         Said::Answer(text) => {
                             self.answer(&text);
                             self.close_answer();
+                        }
+                        Said::Tool {
+                            call,
+                            depth,
+                            op,
+                            name,
+                            shown,
+                            end,
+                        } => {
+                            self.add_tool(call, depth, op, name, shown);
+                            self.end_tool(self.kept.len() - 1, end);
                         }
                     }
                 }
@@ -759,6 +831,7 @@ mod tests {
     fn start(call: u64) -> Update {
         Update::ToolStart {
             call,
+            op: Op::Edit,
             name: "write".into(),
             shown: "a.txt".into(),
         }
@@ -766,8 +839,11 @@ mod tests {
     fn end(call: u64, ok: bool) -> Update {
         Update::ToolEnd {
             call,
-            result: "고쳤습니다(+1 −0)".into(),
-            ok,
+            end: Ended {
+                ok,
+                result: "고쳤습니다(+1 −0)".into(),
+                ..Ended::default()
+            },
         }
     }
     fn task(inner: Update) -> Update {
@@ -808,10 +884,23 @@ mod tests {
             shown: "a.txt".into(),
             result: result.map(Into::into),
             state,
+            op: Op::Edit,
+            ms: None,
+            code: None,
+            change: None,
+            detail: false,
+            call: 0,
         }
     }
+    /// 호출의 번호는 따로 본다.
     fn blocks(m: &Model) -> Vec<Block> {
-        m.view(0).blocks
+        let mut all = m.view(0).blocks;
+        for b in &mut all {
+            if let Block::Tool { call, .. } = b {
+                *call = 0;
+            }
+        }
+        all
     }
     const RESULT: Option<&str> = Some("고쳤습니다(+1 −0)");
 
@@ -1285,6 +1374,82 @@ mod tests {
         assert_eq!(v["blocks"][0]["kind"], "question");
         assert_eq!(v["blocks"][1]["kind"], "tool");
         assert_eq!(v["blocks"][1]["state"], "running");
+        assert_eq!(v["blocks"][1]["op"], "edit");
+        assert_eq!(v["blocks"][1]["detail"], false);
+        for key in ["ms", "code", "change", "call"] {
+            assert_eq!(v["blocks"][1].get(key), None, "{key}");
+        }
+        let full = Ended {
+            ok: true,
+            op: Some(Op::Make),
+            result: String::new(),
+            ms: Some(12),
+            code: Some(0),
+            change: Some(Touched {
+                path: "a".into(),
+                added: 1,
+                removed: 0,
+            }),
+            detail: true,
+        };
+        up(&mut m, Update::ToolEnd { call: 1, end: full });
+        let v = serde_json::to_value(m.view(0)).unwrap();
+        let v = &v["blocks"][1];
+        assert_eq!(
+            (&v["op"], &v["ms"], &v["code"]),
+            (&"make".into(), &12.into(), &0.into())
+        );
+        let change = serde_json::json!({"path": "a", "added": 1, "removed": 0});
+        assert_eq!((&v["change"], &v["detail"]), (&change, &true.into()));
+    }
+
+    /// 앞의 글과 한 일은 있었던 차례로 서고, 줄마다 제 호출을 안다. 끝나기 전에 멈춘 것은 실패로 남는다.
+    #[test]
+    fn what_was_done_before_comes_back_in_order() {
+        let tool = |call, depth, end| Said::Tool {
+            call,
+            depth,
+            op: Op::Cmd,
+            name: "exec".into(),
+            shown: "ls".into(),
+            end,
+        };
+        let ok = Ended {
+            ok: true,
+            code: Some(0),
+            ..Ended::default()
+        };
+        let mut m = Model::new();
+        m.step(In::Open);
+        let said = vec![
+            Said::Question("하나".into()),
+            tool(1, 0, Some(ok)),
+            tool(2, 1, None),
+            Said::Answer("답".into()),
+        ];
+        m.step(In::Past(said, "여기까지".into()));
+        m.step(In::Opened(head()));
+        let v = serde_json::to_value(m.view(0)).unwrap();
+        let of = |k: &str| {
+            (0..5)
+                .map(|n| v["blocks"][n][k].to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of("kind")[..4],
+            ["\"question\"", "\"tool\"", "\"tool\"", "\"answer\""]
+        );
+        assert_eq!(of("state")[1..3], ["\"done\"", "\"failed\""]);
+        assert_eq!(of("depth")[1..3], ["0", "1"]);
+        assert_eq!(
+            (1..=5).map(|id| m.call(id)).collect::<Vec<_>>(),
+            [None, Some(1), Some(2), None, None]
+        );
+        // 이어 하는 질문의 도구.
+        m.step(In::Send("둘".into()));
+        up(&mut m, start(3));
+        let last = blocks(&m).len() as u64;
+        assert_eq!(m.call(last), Some(3));
     }
 
     #[test]

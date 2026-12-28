@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use omk_agent::{ChangeKind, line_diff};
+use omk_agent::{ChangeKind, DiffLine, line_diff};
 use omk_bridge_host::visible;
 use omk_desk::ask::{self, Mark, Room, Row};
 use omk_desk::changes::{self, Now, Sides};
@@ -98,6 +98,17 @@ pub enum Line {
     },
 }
 
+impl Line {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Line::Same { s, .. } | Line::Add { s, .. } | Line::Del { s, .. } | Line::Note { s } => {
+                s
+            }
+            Line::Skip { .. } => "",
+        }
+    }
+}
+
 impl Changed {
     pub fn refused(text: String) -> Changed {
         Changed {
@@ -183,9 +194,45 @@ impl Diff {
 }
 
 /// 두 글을 견준다. 수는 온 그대로의 글에서 세고, 보이는 글은 `clean` 을 거친다 — 가린 값만 바뀐 줄도 바뀐 줄로 남는다.
-fn compare(old: &str, new: &str, clean: &dyn Fn(&str) -> String, s: &Strings) -> Compared {
+pub(super) fn compare(
+    old: &str,
+    new: &str,
+    clean: &dyn Fn(&str) -> String,
+    s: &Strings,
+) -> Compared {
     let edit = ChangeKind::Edit(line_diff(old, new));
     rows(&edit, &cleaned(old, clean), &cleaned(new, clean), s)
+}
+
+/// 도구가 한 변경 하나. 고친 것은 바뀐 곳의 앞뒤만 있으므로 이어진 줄끼리 가린다. 지운 것에는 줄이 없다.
+pub fn change(what: &ChangeKind, clean: &dyn Fn(&str) -> String, s: &Strings) -> Compared {
+    let lines = match what {
+        ChangeKind::New(content) => return rows(what, &[], &cleaned(content, clean), s),
+        ChangeKind::Edit(lines) => lines,
+        ChangeKind::Delete(_) | ChangeKind::Unlink => return Compared::default(),
+    };
+    let side = |own: fn(&DiffLine) -> Option<&str>| {
+        let mut out: Vec<String> = Vec::new();
+        for part in lines.split_inclusive(|l| matches!(l, DiffLine::Skipped(_))) {
+            let near: Vec<&str> = part.iter().filter_map(own).collect();
+            if !near.is_empty() {
+                out.extend(cleaned(&near.join("\n"), clean));
+            }
+            if let Some(DiffLine::Skipped(n)) = part.last() {
+                out.resize(out.len() + n, String::new());
+            }
+        }
+        out
+    };
+    let old = side(|l| match l {
+        DiffLine::Same(s) | DiffLine::Removed(s) => Some(s),
+        DiffLine::Added(_) | DiffLine::Skipped(_) => None,
+    });
+    let new = side(|l| match l {
+        DiffLine::Same(s) | DiffLine::Added(s) => Some(s),
+        DiffLine::Removed(_) | DiffLine::Skipped(_) => None,
+    });
+    rows(what, &old, &new, s)
 }
 
 /// 줄마다 가린 글 — 줄의 수는 그대로다. 여러 줄에 걸친 값이 있으면 달라진 자리의 줄을 모두 가린다.
@@ -370,6 +417,28 @@ mod tests {
                 "+4 [REDACTED]",
                 "2 5 z"
             ]
+        );
+    }
+
+    /// 도구의 변경은 앞뒤만 있어도 두 글을 견준 것과 같다.
+    #[test]
+    fn a_folded_change_reads_the_same() {
+        let old: String = (1..=30).map(|n| format!("{n}\n")).collect();
+        let new = old.replacen("5\n", "K1\nK2\n", 1);
+        let s = Strings::new(Lang::En);
+        let hide = |t: &str| t.replace("K1\nK2", "[REDACTED]");
+        let what = ChangeKind::Edit(line_diff(&old, &new));
+        let got = change(&what, &hide, &s);
+        assert_eq!(got, compare(&old, &new, &hide, &s));
+        assert!(!format!("{got:?}").contains("K1"));
+        let what = ChangeKind::New("a\nK1\nK2".into());
+        assert_eq!(
+            told(&change(&what, &hide, &s))[..3],
+            ["+1 a", "+2 [REDACTED]", "+3 [REDACTED]"]
+        );
+        assert_eq!(
+            change(&ChangeKind::Delete(3), &hide, &s),
+            Compared::default()
         );
     }
 

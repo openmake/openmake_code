@@ -44,10 +44,13 @@ mod tools;
 mod undo;
 
 pub use agents::{Access, Asker, Subagent};
-pub use change::{Change, ChangeAnswer, ChangeConfirm, ChangeKind, ChangePolicy};
+pub use change::{
+    Change, ChangeAnswer, ChangeConfirm, ChangeKind, ChangePolicy, ChangeTold, ToldChange,
+    told_change,
+};
 pub use chat::{ChatClient, Completion, Message, Model, ToolCall, external_provider, find_model};
 pub use compact::Compacted;
-pub use conversation::{Conversation, FILES_MOVED, Journal, Speaker};
+pub use conversation::{Called, Conversation, FILES_MOVED, Journal, Speaker, Told};
 pub use diff::{DiffLine, diff as line_diff};
 pub use evidence::{Asked, Began, Clock, Evidence, EvidenceSink};
 pub use extras::ExtraTools;
@@ -66,5 +69,5 @@ pub use server::{ServerEvent, ServerHook, ServerStatus};
 pub use server_url::{FoundUrl, find_urls, is_exposed};
 pub use skill::{Origin, Skill, scan_skills};
 pub use todo::{TodoItem, TodoState};
-pub use tools::{Cause, ToolResult, Tools};
+pub use tools::{Cause, ToolResult, Tools, exit_code};
 pub use undo::{ChangeLog, ChangeRecord, Restored};

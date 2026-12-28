@@ -87,11 +87,62 @@ fn a_running_command_does_not_hold_the_reading() {
         engine.answer(id, Answer::Yes);
     }
     let running = pid(&bed.work("pid"));
+    // 끝나지 않은 명령에는 아직 내용이 없다.
+    assert!(!work(&bed, &engine, 2).accepted);
     let files = bed.changes(&engine, true).files;
     assert!(files.len() == 1 && files[0].path == "a", "{files:?}");
     assert!(alive(&running));
     engine.stop();
     done(&rx);
+}
+
+/// 명령의 출력과 종료 코드는 다시 열어도 그대로다.
+#[test]
+fn the_output_of_a_command_comes_back() {
+    let bed = Bed::new("output");
+    let ex = |c: &str| use_tool("exec", json!({"command": c}));
+    let (url, _) = bed.model(vec![
+        ex("echo out; echo err >&2; exit 3"),
+        ex("printf '\\033[2Jend'"),
+        says("끝"),
+    ]);
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::New));
+    let Msg::Opened(head) = next(&rx) else {
+        panic!("열리지 않았다");
+    };
+    engine.send("돌려".into());
+    let mut all = Vec::new();
+    for _ in 0..2 {
+        let (id, _) = asked(&rx);
+        engine.answer(id, Answer::Yes);
+    }
+    all.extend(done(&rx));
+    let was = [work(&bed, &engine, 1), work(&bed, &engine, 2)];
+    let output = was[0].output.as_deref().unwrap();
+    assert!(output.contains("out") && output.contains("err"), "{output}");
+    let output = was[1].output.as_deref().unwrap();
+    assert!(
+        output.contains("end") && !output.contains('\u{1b}'),
+        "{output}"
+    );
+
+    engine.open(bed.open(&url, Start::Id(head.id.unwrap())));
+    let Msg::Past(said, _) = next(&rx) else {
+        panic!("앞의 글이 먼저 오지 않았다");
+    };
+    assert!(matches!(next(&rx), Msg::Opened(_)));
+    let ends: Vec<_> = said
+        .iter()
+        .filter_map(|s| match s {
+            Said::Tool {
+                op, end: Some(e), ..
+            } => Some((*op, e.ok, e.code)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [(Op::Cmd, false, Some(3)), (Op::Cmd, true, Some(0))]);
+    assert_eq!([work(&bed, &engine, 1), work(&bed, &engine, 2)], was);
 }
 
 /// 끝내라는 신호를 무시하는 명령과 서버도 끝낸다.

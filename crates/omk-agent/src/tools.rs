@@ -249,10 +249,17 @@ fn without_half_line(text: &str) -> &str {
     &text[..end]
 }
 
+const EXIT: &str = "종료 코드: ";
+
+/// `exec` 의 결과 글에 적힌 종료 코드. 돌지 않은 명령(거절)의 글에는 없다.
+pub fn exit_code(text: &str) -> Option<i32> {
+    text.lines().next()?.strip_prefix(EXIT)?.trim().parse().ok()
+}
+
 /// 명령 결과 — 종료 코드가 0 이 아니면 실패다.
 fn exec_result(r: &BridgeResult, clean: &dyn Fn(&str) -> String) -> ToolResult {
     let code = r.exit_code.unwrap_or(1);
-    let mut text = format!("종료 코드: {code}");
+    let mut text = format!("{EXIT}{code}");
     for (name, out) in [("stdout", &r.stdout), ("stderr", &r.stderr)] {
         if let Some(out) = out.as_deref().filter(|o| !o.is_empty()) {
             let out = match r.truncated == Some(true) && name == "stdout" {

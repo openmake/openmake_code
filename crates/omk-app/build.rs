@@ -20,6 +20,7 @@ const COMMANDS: &[&str] = &[
     "chat_changes",
     "chat_changed",
     "chat_diff",
+    "chat_tool",
     "chat_undo",
     "chat_sessions",
     "chat_sessions_find",

@@ -209,6 +209,22 @@ fn calls(v: Value, notes: &mut Notes) -> Option<Vec<ToolCall>> {
         .collect()
 }
 
+/// 하위 에이전트의 기록에서 보일 것 — 부른 것과 그 결과. 다른 종류이거나 꼴이 다르면 보이지 않을 뿐이라 알리지 않는다.
+fn inner(entry: Map<String, Value>) -> Option<Message> {
+    let mut f = Fields(entry);
+    match f.text("type")?.as_str() {
+        "assistant" => Some(Message::Assistant {
+            text: String::new(),
+            tool_calls: calls(f.0.remove("tool_calls")?, &mut Notes::default())?,
+        }),
+        "tool" => Some(Message::Tool {
+            call_id: f.text("call_id")?,
+            content: f.text("content")?,
+        }),
+        _ => None,
+    }
+}
+
 /// 붙은 곳을 적은 줄의 표.
 const LINK: &[u8] = br#""type":"link""#;
 
@@ -261,12 +277,18 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
             let dest = f.text("dest")?;
             !provider.is_empty() && !dest.is_empty() && c.restore_link(provider, dest)
         }
-        // 부모의 메시지 열에는 결과(`tool`)만 들어간다 — 꼴만 본다.
+        // 부모의 메시지 열에는 결과(`tool`)만 들어간다. 이것은 다시 연 대화를 보일 때만 쓴다.
         "task" => {
-            f.number("turn")?;
-            f.text("call_id")?;
+            let turn = f.number("turn")?;
+            let call_id = f.text("call_id")?;
             f.text("agent")?;
-            f.0.remove("entry")?.is_object()
+            let Value::Object(entry) = f.0.remove("entry")? else {
+                return None;
+            };
+            if let Some(m) = inner(entry) {
+                c.restore_task(turn, call_id, m);
+            }
+            true
         }
         "user" | "assistant" | "tool" => {
             let n = f.number("n")?;

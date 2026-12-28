@@ -98,6 +98,7 @@ const OPEN: [(&str, &[&str]); 5] = [
             "allow-chat-changes",
             "allow-chat-changed",
             "allow-chat-diff",
+            "allow-chat-tool",
             "allow-chat-undo",
             "allow-chat-show-dialog",
             "allow-chat-stop",

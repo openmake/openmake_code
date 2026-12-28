@@ -2,16 +2,20 @@
 //! 도는 동안에도 답한다. 바꾸는 일은 여기에 두지 않는다.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use omk_desk::desk;
 use tokio::runtime::Handle;
 
+use crate::chat::work::Works;
 use crate::l10n::Strings;
 
 #[derive(Clone)]
 pub struct Look {
     pub desk: desk::Look,
     pub strings: Strings,
+    /// 도구가 남긴 내용.
+    pub works: Arc<Works>,
     /// 읽는 일이 도는 곳 — 엔진의 런타임이다. 엔진이 끝나면 읽기도 끝난다.
     on: Handle,
 }
@@ -27,7 +31,12 @@ pub enum Lost {
 
 impl Look {
     pub fn new(desk: desk::Look, strings: Strings, on: Handle) -> Look {
-        Look { desk, strings, on }
+        Look {
+            desk,
+            strings,
+            works: Arc::default(),
+            on,
+        }
     }
 
     /// 읽기 하나를 돌린다. 패닉해도 대화에는 닿지 않는다.

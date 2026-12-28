@@ -135,6 +135,7 @@
 "chat.side.last" = "이번 질문";
 "chat.side.all" = "이 대화";
 "chat.side.none" = "바뀐 파일이 없습니다.";
+"chat.tool.gone" = "내용이 남아 있지 않습니다.";
 "chat.side.noRecord" = "바꾸기 전 내용이 남아 있지 않습니다.";
 "chat.side.cut" = "길어서 앞부분만 보입니다.";
 "chat.side.undo" = "되돌리기";

@@ -47,6 +47,36 @@ pub enum Speaker {
     Model,
 }
 
+/// 다시 연 대화에서 보일 것 하나 — 있었던 차례대로다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told<'a> {
+    Said(Speaker, &'a str),
+    Called(Called<'a>),
+}
+
+/// 지난 도구 호출.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Called<'a> {
+    /// 몇 번째 질문에서인가(1부터).
+    pub question: usize,
+    /// 하위 에이전트가 부른 것이다.
+    pub inner: bool,
+    pub call: &'a ToolCall,
+    /// 답을 받기 전에 멈췄으면 `None`.
+    pub result: Option<&'a str>,
+}
+
+/// 부른 턴 뒤에 이어진 결과에서 그 호출의 것을 찾는다.
+fn result_of<'a>(after: impl Iterator<Item = &'a Message>, id: &str) -> Option<&'a str> {
+    after
+        .map_while(|m| match m {
+            Message::Tool { call_id, content } => Some((call_id, content)),
+            _ => None,
+        })
+        .find(|(call_id, _)| *call_id == id)
+        .map(|(_, content)| content.as_str())
+}
+
 /// 하위 에이전트의 대화가 어디에 딸린 것인가.
 struct Parent {
     /// 맡긴 턴의 기록 번호.
@@ -78,6 +108,8 @@ pub struct Conversation {
     next_received: Option<Received>,
     /// 그 가운데 이 창에서 뺀 것.
     withdrawn: BTreeSet<usize>,
+    /// 세션 파일에서 읽은 하위 에이전트의 기록 — (맡긴 턴, 맡긴 호출)마다. 보이기만 하고 모델에는 보내지 않는다.
+    tasks: BTreeMap<(usize, String), Vec<Message>>,
 }
 
 impl Default for Conversation {
@@ -97,6 +129,7 @@ impl Default for Conversation {
             received: BTreeMap::new(),
             next_received: None,
             withdrawn: BTreeSet::new(),
+            tasks: BTreeMap::new(),
         }
     }
 }
@@ -203,22 +236,66 @@ impl Conversation {
 
     /// 사용자가 친 글과 모델의 답 — 시간 순서. 받은 명령의 글은 사용자가 친 줄로 바꾸고, 도구의 결과와 요약, 질문 앞에 붙인 알림은 없다.
     pub fn said(&self) -> impl Iterator<Item = (Speaker, &str)> {
-        self.log.iter().enumerate().filter_map(|(n, m)| {
-            let (who, text) = match m.as_ref()? {
-                Message::User(t) => (Speaker::User, t),
-                Message::Assistant { text, .. } => (Speaker::Model, text),
-                Message::System(_) | Message::Tool { .. } => return None,
+        (0..self.log.len()).filter_map(|n| self.said_at(n))
+    }
+
+    fn said_at(&self, n: usize) -> Option<(Speaker, &str)> {
+        let (who, text) = match self.log.get(n)?.as_ref()? {
+            Message::User(t) => (Speaker::User, t),
+            Message::Assistant { text, .. } => (Speaker::Model, text),
+            Message::System(_) | Message::Tool { .. } => return None,
+        };
+        let text = match self.received.get(&n) {
+            Some(from) => from.typed.as_ref()?,
+            None => text,
+        };
+        let text = match who {
+            Speaker::User => without_notes(text),
+            Speaker::Model => text,
+        };
+        (!text.trim().is_empty()).then_some((who, text))
+    }
+
+    /// 한 말([`Conversation::said`])과 그 사이의 도구 호출. 하위 에이전트의 호출은 맡긴 호출 바로 뒤에 온다.
+    pub fn told(&self) -> Vec<Told<'_>> {
+        let mut out = Vec::new();
+        let mut question = 0;
+        for (n, m) in self.log.iter().enumerate() {
+            question += usize::from(matches!(m, Some(Message::User(_))));
+            out.extend(self.said_at(n).map(|(who, text)| Told::Said(who, text)));
+            let Some(Message::Assistant { tool_calls, .. }) = m else {
+                continue;
             };
-            let text = match self.received.get(&n) {
-                Some(from) => from.typed.as_ref()?,
-                None => text,
-            };
-            let text = match who {
-                Speaker::User => without_notes(text),
-                Speaker::Model => text,
-            };
-            (!text.trim().is_empty()).then_some((who, text))
-        })
+            for call in tool_calls {
+                let after = self.log[n + 1..].iter().flatten();
+                out.push(Told::Called(Called {
+                    question,
+                    inner: false,
+                    call,
+                    result: result_of(after, &call.id),
+                }));
+                let inner = self.tasks.get(&(n, call.id.clone()));
+                let inner = inner.map_or(&[][..], Vec::as_slice);
+                for (i, m) in inner.iter().enumerate() {
+                    let Message::Assistant { tool_calls, .. } = m else {
+                        continue;
+                    };
+                    out.extend(tool_calls.iter().map(|call| {
+                        Told::Called(Called {
+                            question,
+                            inner: true,
+                            call,
+                            result: result_of(inner[i + 1..].iter(), &call.id),
+                        })
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn restore_task(&mut self, turn: usize, call_id: String, m: Message) {
+        self.tasks.entry((turn, call_id)).or_default().push(m);
     }
 
     /// 줄이지 않은 원문 — 시간 순서. 세션 파일에서 잃은 자리는 건너뛴다.

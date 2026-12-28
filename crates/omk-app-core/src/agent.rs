@@ -11,9 +11,12 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use omk_agent::{Began, Change, ChangeAnswer, Event, McpAnswer, McpCall, Speaker, TodoItem};
+use omk_agent::{
+    Began, Change, ChangeAnswer, Conversation, Event, McpAnswer, McpCall, Speaker, TodoItem,
+    Told as Once, ToolCall, exit_code,
+};
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 use omk_bridge_host::visible;
@@ -24,6 +27,7 @@ use omk_desk::early::{Early, Move};
 use omk_desk::front::{Asked, ExecMore, Front, Given, Level, Note, Notes, Progress};
 use omk_desk::link::Link;
 use omk_desk::providers::{self, Provider};
+use omk_desk::undo_store::UndoStore;
 use omk_desk::{config, shown, undo};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -33,7 +37,9 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::changed;
 use crate::chat::changes as seen;
+use crate::chat::compare;
 use crate::chat::model::{Action, ChangeKind, Head, Said, Todo, TodoState, Update};
+use crate::chat::work::{self, Detail, Ended, Op, Touched, Works};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
 use crate::keys::Secret;
@@ -312,6 +318,20 @@ struct Waits {
     by: BTreeMap<u64, Option<oneshot::Sender<Answer>>>,
     /// 불렀으나 엔진이 아직 듣지 못한 멈추기와 열기. 있는 동안에는 답을 받지도 새로 묻지도 않는다.
     cuts: usize,
+    /// 물음이 하나라도 떠 있기 시작한 때와, 그렇게 보낸 시간의 합.
+    since: Option<Instant>,
+    waited: Duration,
+}
+
+impl Waits {
+    /// 물음이 생기거나 없어진 뒤에 부른다.
+    fn count(&mut self) {
+        if !self.by.is_empty() {
+            self.since.get_or_insert_with(Instant::now);
+        } else if let Some(from) = self.since.take() {
+            self.waited += from.elapsed();
+        }
+    }
 }
 
 /// 물음의 번호 — 엔진을 다시 띄워도 이어 센다. 늦은 답이 다음 엔진의 물음에 가지 않는다.
@@ -326,6 +346,7 @@ impl Asks {
         let mut w = self.waits();
         let tx = w.by.get_mut(&id)?.take()?;
         w.by.remove(&id);
+        w.count();
         Some(tx)
     }
 
@@ -344,6 +365,12 @@ impl Asks {
         w.cuts = w.cuts.saturating_sub(1);
     }
 
+    /// 지금까지 사용자의 답을 기다린 시간.
+    fn waited(&self) -> Duration {
+        let w = self.waits();
+        w.waited + w.since.map_or(Duration::ZERO, |s| s.elapsed())
+    }
+
     fn ask(self: &Arc<Self>, subagent: Option<String>, ask: Ask) -> Waiting {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (tx, answer) = oneshot::channel();
@@ -352,6 +379,7 @@ impl Asks {
             let open = w.cuts == 0;
             if open {
                 w.by.insert(id, Some(tx));
+                w.count();
             }
             open
         };
@@ -385,7 +413,12 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        let left = self.asks.waits().by.remove(&self.id);
+        let left = {
+            let mut w = self.asks.waits();
+            let left = w.by.remove(&self.id);
+            w.count();
+            left
+        };
         if left.is_some() {
             self.asks.out.send(Msg::Withdrawn(self.id));
         }
@@ -558,13 +591,74 @@ impl Notes for Told {
 struct Screen<'a> {
     out: &'a Out,
     strings: &'a Strings,
-    /// 도구 호출의 번호 — 모델이 준 id 는 겹칠 수 있다.
+    asks: &'a Asks,
+    look: &'a Look,
+    /// 도구 호출의 번호 — 모델이 준 id 는 겹칠 수 있다. 앞에 나눈 글의 것에 이어 센다.
     calls: u64,
-    running: Vec<(String, u64)>,
+    running: Vec<Running>,
+    /// 방금 끝난 호출이 바꾼 것. 바로 뒤에 그 끝이 온다.
+    changed: Option<(Op, Touched, Detail)>,
     ran_command: bool,
 }
 
+struct Running {
+    id: String,
+    call: u64,
+    from: Instant,
+    /// 그때까지 사용자의 답을 기다린 시간.
+    waited: Duration,
+}
+
 impl Screen<'_> {
+    /// 고친 줄은 확인 창과 같은 것이고, 그 밖은 모델이 받은 글이다.
+    fn ended(&mut self, r: Running, c: &ToolCall, got: &omk_agent::ToolResult) -> Ended {
+        let waited = self.asks.waited().saturating_sub(r.waited);
+        let took = r.from.elapsed().saturating_sub(waited);
+        let (op, change, detail) = match self.changed.take() {
+            Some((op, change, detail)) => (Some(op), Some(change), Some(detail)),
+            None => (None, None, None),
+        };
+        let clean = |t: &str| self.look.desk.tools.clean(t);
+        let detail = match detail {
+            // 지운 것에는 줄이 없다.
+            None | Some(Detail::Gone) => Detail::output(&got.text, &clean),
+            some => some,
+        };
+        let end = Ended {
+            ok: got.ok,
+            op,
+            result: visible::name_plain(&shown::result(c, got).unwrap_or_default()),
+            ms: u64::try_from(took.as_millis()).ok(),
+            code: (Op::of(&c.name) == Op::Cmd)
+                .then(|| exit_code(&got.text))
+                .flatten(),
+            change,
+            detail: detail.is_some(),
+        };
+        if let Some(detail) = detail {
+            self.look.works.add(r.call, detail);
+        }
+        end
+    }
+
+    fn touched(&self, c: &Change) -> (Op, Touched, Detail) {
+        use omk_agent::ChangeKind as Kind;
+        let clean = |t: &str| self.look.desk.tools.clean(t);
+        let rows = compare::change(&c.what, &clean, self.strings);
+        // 바뀐 기록에 적히는 이름 — 링크를 지운 것만 링크의 이름이다.
+        let real = c.real.as_ref().filter(|_| c.what != Kind::Unlink);
+        let change = Touched {
+            path: visible::name_plain(real.unwrap_or(&c.path)),
+            added: rows.added,
+            removed: rows.removed,
+        };
+        match c.what {
+            Kind::New(_) => (Op::Make, change, Detail::Rows(rows)),
+            Kind::Edit(_) => (Op::Edit, change, Detail::Rows(rows)),
+            Kind::Delete(_) | Kind::Unlink => (Op::Delete, change, Detail::Gone),
+        }
+    }
+
     fn say(&self, k: &'static str, args: Vec<String>) -> Update {
         let args = args.into_iter().map(Text::Raw).collect();
         Update::Note(self.strings.text(&Text::Key(k, args)).into())
@@ -576,26 +670,35 @@ impl Screen<'_> {
             Event::TurnEnd => Update::TurnEnd,
             Event::ToolStart(c) => {
                 self.calls += 1;
-                self.running.push((c.id.clone(), self.calls));
+                self.running.push(Running {
+                    id: c.id.clone(),
+                    call: self.calls,
+                    from: Instant::now(),
+                    waited: self.asks.waited(),
+                });
                 self.ran_command |= ["exec", "server"].contains(&c.name.as_str());
                 Update::ToolStart {
                     call: self.calls,
+                    op: Op::of(&c.name),
                     name: visible::name_plain(&c.name),
                     shown: visible::name_plain(&shown::args(c)),
                 }
             }
             Event::ToolEnd(c, r) => {
-                let at = self.running.iter().rposition(|(id, _)| *id == c.id)?;
+                let at = self.running.iter().rposition(|r| r.id == c.id)?;
+                let running = self.running.remove(at);
                 Update::ToolEnd {
-                    call: self.running.remove(at).1,
-                    result: visible::name_plain(&shown::result(c, r).unwrap_or_default()),
-                    ok: r.ok,
+                    call: running.call,
+                    end: self.ended(running, c, r),
                 }
             }
-            Event::Changed(c) => Update::Changed {
-                path: visible::name_plain(&c.path),
-                kind: counted(c),
-            },
+            Event::Changed(c) => {
+                self.changed = Some(self.touched(c));
+                Update::Changed {
+                    path: visible::name_plain(&c.path),
+                    kind: counted(c),
+                }
+            }
             Event::Used(n) => Update::Used(*n),
             Event::Todo(items) => listed(items),
             Event::Waiting(secs) => self.say(key!("chat.waiting"), vec![secs.to_string()]),
@@ -834,21 +937,23 @@ async fn talk(
             return unopened(out, cut);
         }
     };
+    let reader = Look::new(session.look(), args.strings.clone(), Handle::current());
+    let mut calls = 0;
     if past {
-        let said = session.talk.said().map(|(who, text)| match who {
-            Speaker::User => Said::Question(hide(text)),
-            // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
-            Speaker::Model => Said::Answer(visible::text(&hide(text))),
-        });
+        let said;
+        let clean = |t: &str| reader.desk.tools.clean(&hide(t));
+        (said, calls) = told(
+            &session.talk,
+            &session.store(),
+            &reader.works,
+            &hide,
+            &clean,
+        );
         let end = args.strings.get(key!("chat.past.end")).to_owned();
-        out.send(Msg::Past(said.collect(), end));
+        out.send(Msg::Past(said, end));
     }
     let lent = Lent(look);
-    look.set(Some(Look::new(
-        session.look(),
-        args.strings.clone(),
-        Handle::current(),
-    )));
+    look.set(Some(reader.clone()));
     out.send(Msg::Opened(Head {
         folder: visible::line(&desk.short_folder()),
         provider,
@@ -866,10 +971,57 @@ async fn talk(
     if !left.is_empty() {
         out.update(listed(left));
     }
-    let cut = questions(&desk, &mut session, &notes, asks, rx).await;
+    let cut = questions(&desk, &mut session, (&notes, &reader, calls), asks, rx).await;
     drop(lent);
     close(&desk).await;
     cut
+}
+
+/// 저장된 대화의 앞의 글과 한 일. 내용은 살아 있는 대화와 같은 한도로 `works` 에 담고, 쓴 호출의 수를 함께 돌려준다. 읽기만 하므로 열지 않은 대화에도 쓴다.
+///
+/// `hide` 는 글에, `clean` 은 도구의 인자와 결과에 건다. 저장할 때 이미 가렸으나, 그 뒤에 알게 된 비밀은 여기서 가려진다.
+pub(crate) fn told(
+    talk: &Conversation,
+    store: &UndoStore,
+    works: &Works,
+    hide: &dyn Fn(&str) -> String,
+    clean: &dyn Fn(&str) -> String,
+) -> (Vec<Said>, u64) {
+    let (mut calls, mut question, mut entries) = (0, 0, Vec::new());
+    let one = |t: Once<'_>| match t {
+        Once::Said(Speaker::User, text) => Said::Question(hide(text)),
+        // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
+        Once::Said(Speaker::Model, text) => Said::Answer(visible::text(&hide(text))),
+        Once::Called(c) => {
+            if c.question != question {
+                question = c.question;
+                entries = store.of(question);
+            }
+            calls += 1;
+            let (name, arguments) = (&c.call.name, &c.call.arguments);
+            let end = c.result.map(|text| {
+                let (end, detail) = work::revived(name, arguments, text, &mut entries, clean);
+                if let Some(detail) = detail {
+                    works.add(calls, detail);
+                }
+                end
+            });
+            let call = ToolCall {
+                arguments: clean(arguments),
+                ..c.call.clone()
+            };
+            Said::Tool {
+                call: calls,
+                depth: u8::from(c.inner),
+                op: Op::of(name),
+                name: visible::name_plain(name),
+                shown: visible::name_plain(&shown::args(&call)),
+                end,
+            }
+        }
+    };
+    let said = talk.told().into_iter().map(one).collect();
+    (said, calls)
 }
 
 fn failed(out: &Out, why: Line) -> Cut {
@@ -894,7 +1046,7 @@ async fn close(desk: &Desk<'_>) {
 async fn questions(
     desk: &Desk<'_>,
     session: &mut Session,
-    notes: &Told,
+    (notes, look, calls): (&Told, &Look, u64),
     asks: &Arc<Asks>,
     rx: &mut UnboundedReceiver<Cmd>,
 ) -> Cut {
@@ -902,8 +1054,11 @@ async fn questions(
     let mut screen = Screen {
         out,
         strings: &notes.strings,
-        calls: 0,
+        asks,
+        look,
+        calls,
         running: Vec::new(),
+        changed: None,
         ran_command: false,
     };
     loop {
@@ -934,6 +1089,7 @@ async fn questions(
             }
         };
         screen.running.clear();
+        screen.changed = None;
         screen.ran_command = false;
         let turn = desk.ask(session, &text, Began::at(unix_now()), &mut screen);
         let (end, cut) = match until(rx, asks, guarded(turn)).await {
