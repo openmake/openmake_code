@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use omk_agent::{
     Access, AgentError, AgentOptions, Asker, Began, ChangePolicy, ChatClient, Compacted,
-    Conversation, Event, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Redactor,
-    Tools, Withdrawn, compact, external_provider, find_model, instructions, overhead, run, usage,
+    Conversation, Event, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Reached,
+    Redactor, Tools, Withdrawn, compact, external_provider, find_model, instructions, overhead,
+    run, usage,
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn, KeptSandbox};
@@ -570,6 +571,16 @@ impl<'a> Desk<'a> {
     /// 스킬 도구가 켜져 있는가 — 꺼져 있으면 스킬을 찾지 않았다.
     pub fn skills_on(&self) -> bool {
         extra_tools(self.settings.tools, self.link.is_direct()).skill
+    }
+
+    /// 모델 서버가 있는 곳 — 이 PC 면 `None`, 아니면 호스트 이름.
+    pub fn away(&self) -> Option<&str> {
+        (!self.client.is_local()).then(|| self.client.host())
+    }
+
+    /// 모델 서버에 닿는가.
+    pub fn reached(&self) -> Reached {
+        self.client.reached()
     }
 
     /// 작업 폴더의 전체 경로.

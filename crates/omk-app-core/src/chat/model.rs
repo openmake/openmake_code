@@ -56,6 +56,7 @@ pub enum Update {
     Used(usize),
     /// 지금 가지 — 명령이 바꿀 수 있다.
     Branch(Option<String>),
+    Link(Link),
     /// 할 일 목록 전체 — 앞의 것을 바꾼다. 이어 연 대화의 마지막 목록은 준비가 끝난 뒤에 온다.
     Todo(Vec<Todo>),
     /// 되돌린(다시 한) 결과와 그 아래의 한 줄.
@@ -77,6 +78,18 @@ pub enum ChangeKind {
     Edit { added: u32, removed: u32 },
     Delete,
     Unlink,
+}
+
+/// 모델 서버와의 연결 — 이미 한 요청의 결과다. 상태를 알려고 따로 묻지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Link {
+    /// 아직 묻지 않았다.
+    Unknown,
+    /// 마지막 요청에 답이 왔다(거절도 답이다).
+    Ok,
+    /// 붙지 못했거나 끊겼다.
+    Down,
 }
 
 /// 허락한 명령을 가두는가.
@@ -103,6 +116,10 @@ pub struct Head {
     pub branch: Option<String>,
     pub sandbox: Sandbox,
     pub provider: String,
+    /// 모델 서버가 있는 곳 — 이 PC 면 `local`, 아니면 호스트 이름.
+    pub host: String,
+    /// 달라지면 바꾼다([`Update::Link`]).
+    pub link: Link,
     pub model: String,
     pub context: usize,
     pub lines: Vec<Line>,
@@ -251,7 +268,8 @@ fn happened(update: &Update) -> bool {
         Update::Changed { .. }
         | Update::ToolEnd { .. }
         | Update::Undone { .. }
-        | Update::Branch(_) => true,
+        | Update::Branch(_)
+        | Update::Link(_) => true,
         Update::Task { inner, .. } => {
             matches!(**inner, Update::Changed { .. } | Update::ToolEnd { .. })
         }
@@ -519,6 +537,12 @@ impl Model {
             Update::Branch(name) => {
                 if let Some(head) = &mut self.head {
                     head.branch = name;
+                    self.seq += 1;
+                }
+            }
+            Update::Link(link) => {
+                if let Some(head) = &mut self.head {
+                    head.link = link;
                     self.seq += 1;
                 }
             }
@@ -834,6 +858,8 @@ mod tests {
             branch: None,
             sandbox: Sandbox::On,
             provider: "p".into(),
+            host: "local".into(),
+            link: Link::Unknown,
             model: "m".into(),
             context: 1000,
             lines: vec![],
@@ -1063,6 +1089,22 @@ mod tests {
         for (s, word) in [(Sandbox::Off, "off"), (Sandbox::None, "none")] {
             assert_eq!(serde_json::to_value(s).unwrap(), word);
         }
+    }
+
+    /// 멈춘 질문의 요청이 알려 준 연결도 보인다.
+    #[test]
+    fn the_head_tells_the_link_of_now() {
+        let mut m = asked();
+        let now = |m: &Model| serde_json::to_value(m.view(0).head).unwrap();
+        assert_eq!(
+            (&now(&m)["host"], &now(&m)["link"]),
+            (&"local".into(), &"unknown".into())
+        );
+        up(&mut m, Update::Link(Link::Ok));
+        assert_eq!(now(&m)["link"], "ok");
+        m.step(In::Stop);
+        up(&mut m, Update::Link(Link::Down));
+        assert_eq!(now(&m)["link"], "down");
     }
 
     /// 이미 일어난 일은 멈춘 뒤에 와도 보인다 — 바뀐 파일이 목록에서 빠지거나 끝난 도구가 실패로 보이지 않는다.

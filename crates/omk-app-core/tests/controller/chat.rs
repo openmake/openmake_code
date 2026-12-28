@@ -2,7 +2,7 @@
 
 use omk_agent::{ChangePolicy, Tools};
 use omk_app_core::agent::{End, Msg};
-use omk_app_core::chat::model::{Action, Head, Sandbox, State, Update};
+use omk_app_core::chat::model::{Action, Head, Link, Sandbox, State, Update};
 use omk_app_core::controller::Ready;
 use omk_app_core::dialog::Ask;
 use omk_app_core::notice::chat_end;
@@ -82,6 +82,8 @@ pub(super) fn head() -> Head {
         branch: None,
         sandbox: Sandbox::On,
         provider: "p".into(),
+        host: "local".into(),
+        link: Link::Ok,
         model: "m".into(),
         context: 100,
         lines: vec!["엔진의 줄".into()],

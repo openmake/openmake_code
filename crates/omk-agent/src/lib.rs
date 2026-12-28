@@ -48,7 +48,9 @@ pub use change::{
     Change, ChangeAnswer, ChangeConfirm, ChangeKind, ChangePolicy, ChangeTold, ToldChange,
     told_change,
 };
-pub use chat::{ChatClient, Completion, Message, Model, ToolCall, external_provider, find_model};
+pub use chat::{
+    ChatClient, Completion, Message, Model, Reach, Reached, ToolCall, external_provider, find_model,
+};
 pub use compact::Compacted;
 pub use conversation::{Called, Conversation, FILES_MOVED, Journal, Speaker, Told};
 pub use diff::{DiffLine, diff as line_diff};

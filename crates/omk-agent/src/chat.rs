@@ -1,5 +1,7 @@
 //! chat completions 요청·응답 — 스트리밍과 비스트리밍을 같은 [`Completion`] 으로 모은다.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use omk_api::{ApiError, OpenAiClient, OpenAiResponse};
@@ -278,8 +280,47 @@ pub fn external_provider(models: &[Model], id: &str) -> Option<String> {
     (!own).then(|| provider.to_owned())
 }
 
+/// 모델 서버에 닿는가 — 이미 한 요청의 결과로만 안다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// 아직 묻지 않았다.
+    Unknown,
+    /// 마지막 요청에 답이 왔다. 거절도 답이다.
+    Ok,
+    /// 붙지 못했거나, 답이 없거나, 도중에 끊겼다.
+    Down,
+}
+
+/// 지금의 [`Reach`] 를 읽는 손잡이.
+#[derive(Debug, Clone, Default)]
+pub struct Reached(Arc<AtomicU8>);
+
+impl Reached {
+    pub fn now(&self) -> Reach {
+        match self.0.load(Ordering::Relaxed) {
+            0 => Reach::Unknown,
+            1 => Reach::Ok,
+            _ => Reach::Down,
+        }
+    }
+
+    /// 요청 하나의 결과를 적는다. 보내기 전에 그만둔 것은 적지 않는다.
+    fn after<T>(&self, r: Result<T, ApiError>) -> Result<T, ApiError> {
+        let now = match &r {
+            Err(ApiError::InvalidInput(_)) => return r,
+            Err(
+                ApiError::Network | ApiError::Cut | ApiError::Timeout | ApiError::ConnectTimeout,
+            ) => 2,
+            _ => 1,
+        };
+        self.0.store(now, Ordering::Relaxed);
+        r
+    }
+}
+
 pub struct ChatClient {
     http: OpenAiClient,
+    reached: Reached,
     usage_in_stream: bool,
     more: Redactor,
 }
@@ -288,6 +329,7 @@ impl ChatClient {
     pub fn new(http: OpenAiClient) -> ChatClient {
         ChatClient {
             http,
+            reached: Reached::default(),
             usage_in_stream: true,
             more: Redactor::default(),
         }
@@ -313,6 +355,15 @@ impl ChatClient {
     /// 직접 연결한 서버가 이 PC 에 있는가(루프백).
     pub fn is_local(&self) -> bool {
         self.http.is_direct() && self.http.is_loopback()
+    }
+
+    /// 보내는 곳의 호스트 이름.
+    pub fn host(&self) -> &str {
+        self.http.host()
+    }
+
+    pub fn reached(&self) -> Reached {
+        self.reached.clone()
     }
 
     /// 이 PC 의 서버에 지금의 컨텍스트 크기를 묻는다. 서버 종류마다 자리가 달라 차례로 묻고 먼저 답한 것을 쓴다 — 실패한 것은 넘어간다.
@@ -345,7 +396,8 @@ impl ChatClient {
 
     /// 쓸 수 있는 모델 — 서버가 준 순서.
     pub async fn models(&self) -> Result<Vec<Model>, ApiError> {
-        let v = self.http.models().await?.json().await?;
+        let asked = async { self.http.models().await?.json().await };
+        let v = self.reached.after(asked.await)?;
         let list = v["data"].as_array().ok_or(ApiError::Decode)?;
         Ok(list
             .iter()
@@ -371,6 +423,18 @@ impl ChatClient {
         stream: bool,
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Completion, ApiError> {
+        let asked = self.ask(model, messages, tools, stream, on_text);
+        self.reached.after(asked.await)
+    }
+
+    async fn ask(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[Value],
+        stream: bool,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<Completion, ApiError> {
         let messages: Vec<Value> = messages.iter().map(Message::to_json).collect();
         let mut body = json!({"model": model, "messages": messages, "stream": stream});
         if stream && self.usage_in_stream && self.http.is_direct() {
@@ -380,7 +444,10 @@ impl ChatClient {
             body["tools"] = tools.into();
             body["tool_choice"] = "auto".into();
         }
-        let res = self.http.chat_completions(&body).await?;
+        // 답이 시작되면 바로 안다 — 끝까지 기다리지 않는다.
+        let res = self
+            .reached
+            .after(self.http.chat_completions(&body).await)?;
         if res.is_event_stream() {
             self.read_stream(res, on_text).await
         } else {
@@ -532,11 +599,11 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use std::time::Duration;
 
-    use omk_api::{ApiKey, OpenAiClient, RequestLimits};
+    use omk_api::{ApiError, ApiKey, OpenAiClient, RequestLimits};
 
     use serde_json::{Value, json};
 
-    use super::{ChatClient, Completion, Reading};
+    use super::{ChatClient, Completion, Reach, Reached, Reading};
     use crate::redact::Redactor;
 
     #[test]
@@ -558,6 +625,46 @@ mod tests {
         let key = ApiKey::new("omk_test_SYNTH").unwrap();
         let openmake = OpenAiClient::new("http://127.0.0.1:1", key, limits, false).unwrap();
         assert!(!ChatClient::new(openmake).is_local());
+    }
+
+    /// 화면에 보일 이름이다 — 포트와 경로, 사용자 정보는 들지 않는다.
+    #[test]
+    fn the_host_is_only_the_name() {
+        let limits = RequestLimits {
+            timeout: Duration::from_secs(1),
+            body_max_bytes: 1024,
+        };
+        let direct = |url| OpenAiClient::direct(url, None, limits, false);
+        for (url, host) in [
+            ("https://api.example.com/v1", "api.example.com"),
+            ("https://API.example.com:8443/SYNTH/v1", "api.example.com"),
+            ("https://[2001:db8::1]:8443/v1", "[2001:db8::1]"),
+        ] {
+            assert_eq!(ChatClient::new(direct(url).unwrap()).host(), host);
+        }
+        // 이런 주소로는 붙지 않는다.
+        assert!(direct("https://user:SYNTH@api.example.com/v1").is_err());
+    }
+
+    #[test]
+    fn what_each_result_says_about_the_link() {
+        let reached = Reached::default();
+        assert_eq!(reached.now(), Reach::Unknown);
+        for (e, now) in [
+            (ApiError::InvalidInput("x"), Reach::Unknown),
+            (ApiError::Network, Reach::Down),
+            (ApiError::InvalidInput("x"), Reach::Down),
+            (ApiError::Decode, Reach::Ok),
+            (ApiError::Cut, Reach::Down),
+            (ApiError::ResponseTooLarge, Reach::Ok),
+            (ApiError::Timeout, Reach::Down),
+            (ApiError::ConnectTimeout, Reach::Down),
+        ] {
+            let _ = reached.after(Err::<(), _>(e));
+            assert_eq!(reached.now(), now);
+        }
+        reached.after(Ok(())).unwrap();
+        assert_eq!(reached.now(), Reach::Ok);
     }
 
     #[test]

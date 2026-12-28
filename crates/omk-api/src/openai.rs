@@ -110,6 +110,11 @@ impl OpenAiClient {
         self.base.origin().ascii_serialization()
     }
 
+    /// 주소의 호스트만 — 사용자 정보와 포트, 경로는 뺀다.
+    pub fn host(&self) -> &str {
+        self.base.host_str().unwrap_or_default()
+    }
+
     /// `plain_http_allowed` 와 같은 판정.
     pub fn is_loopback(&self) -> bool {
         plain_http_allowed(&self.base)

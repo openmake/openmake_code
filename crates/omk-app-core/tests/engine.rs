@@ -12,7 +12,7 @@ use omk_agent::ChangeTold;
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
 use omk_app_core::chat::changes::{Changes, FileState, UndoneState};
 use omk_app_core::chat::compare::{Changed, Diff, Line as Row};
-use omk_app_core::chat::model::{Action, ChangeKind, Said, Sandbox, Todo, TodoState, Update};
+use omk_app_core::chat::model::{Action, ChangeKind, Link, Said, Sandbox, Todo, TodoState, Update};
 use omk_app_core::chat::work::{Detail, Ended, Op, Work};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::keys::Secret;
@@ -288,6 +288,55 @@ fn the_head_tells_the_folder_and_the_branch() {
     // 그대로면 다시 말하지 않는다.
     engine.send("끝".into());
     assert_eq!(branch(&done(&rx)), None);
+}
+
+/// 연결은 이미 하는 요청의 결과로만 말한다 — 거절도 답이고, 상태를 알려고 더 묻지 않는다.
+#[test]
+fn the_head_tells_where_and_whether_it_is_linked() {
+    let links = |all: &[Msg]| -> Vec<Link> {
+        let link = |m: &Msg| match m {
+            Msg::Update(Update::Link(l)) => Some(*l),
+            _ => None,
+        };
+        all.iter().filter_map(link).collect()
+    };
+    let opened = |bed: &Bed, url: &str| {
+        let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+        engine.open(bed.open(url, Start::New));
+        match next(&rx) {
+            Msg::Opened(head) => (engine, rx, head),
+            other => panic!("열리지 않았다: {other:?}"),
+        }
+    };
+
+    let bed = Bed::new("link");
+    let refused = plain("401 Unauthorized", &json!({"error": {"message": "no"}}));
+    let (url, seen) = bed.model(vec![says("하나"), refused]);
+    let (engine, rx, head) = opened(&bed, &url);
+    assert_eq!((&*head.host, head.link), ("local", Link::Ok));
+    for _ in 0..2 {
+        engine.send("안녕".into());
+        assert_eq!(links(&done(&rx)), []);
+    }
+    // 이제 듣는 서버가 없다.
+    engine.send("또".into());
+    let all = done(&rx);
+    assert_eq!(links(&all), [Link::Down], "{all:?}");
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    // 여는 때의 물음에는 답이 없었다. 답이 시작되면 그 글보다 먼저 안다.
+    let bed = Bed::new("link-back");
+    let cut = Reply {
+        head: String::new(),
+        parts: vec![],
+    };
+    let (url, _) = bed.rt.block_on(model(vec![cut, says("왔다")]));
+    let (engine, rx, head) = opened(&bed, &url);
+    assert_eq!(head.link, Link::Down);
+    engine.send("안녕".into());
+    let all = done(&rx);
+    assert_eq!(links(&all), [Link::Ok]);
+    assert_eq!(all[0], Msg::Update(Update::Link(Link::Ok)), "{all:?}");
 }
 
 /// 폴더의 `.git` 이 되가리키지 않는 남의 저장소면 그 가지를 읽지 않는다.

@@ -14,8 +14,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use omk_agent::{
-    Began, Change, ChangeAnswer, Commands, Conversation, Event, McpAnswer, McpCall, Speaker,
-    TodoItem, Told as Once, ToolCall, exit_code,
+    Began, Change, ChangeAnswer, Commands, Conversation, Event, McpAnswer, McpCall, Reach, Reached,
+    Speaker, TodoItem, Told as Once, ToolCall, exit_code,
 };
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
@@ -38,7 +38,9 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 use crate::changed;
 use crate::chat::changes as seen;
 use crate::chat::compare;
-use crate::chat::model::{Action, ChangeKind, Head, Said, Sandbox, Todo, TodoState, Update};
+use crate::chat::model::{
+    Action, ChangeKind, Head, Link as Linked, Said, Sandbox, Todo, TodoState, Update,
+};
 use crate::chat::work::{self, Detail, Ended, Op, Touched, Works};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
@@ -599,6 +601,9 @@ struct Screen<'a> {
     /// 방금 끝난 호출이 바꾼 것. 바로 뒤에 그 끝이 온다.
     changed: Option<(Op, Touched, Detail)>,
     ran_command: bool,
+    reached: Reached,
+    /// 화면에 알린 연결.
+    link: Linked,
 }
 
 struct Running {
@@ -656,6 +661,15 @@ impl Screen<'_> {
             Kind::New(_) => (Op::Make, change, Detail::Rows(rows)),
             Kind::Edit(_) => (Op::Edit, change, Detail::Rows(rows)),
             Kind::Delete(_) | Kind::Unlink => (Op::Delete, change, Detail::Gone),
+        }
+    }
+
+    /// 연결이 달라졌으면 알린다.
+    fn tell_link(&mut self) {
+        let now = linked(&self.reached);
+        if now != self.link {
+            self.link = now;
+            self.out.update(Update::Link(now));
         }
     }
 
@@ -723,6 +737,14 @@ impl Screen<'_> {
     }
 }
 
+fn linked(reached: &Reached) -> Linked {
+    match reached.now() {
+        Reach::Unknown => Linked::Unknown,
+        Reach::Ok => Linked::Ok,
+        Reach::Down => Linked::Down,
+    }
+}
+
 fn listed(items: &[TodoItem]) -> Update {
     let one = |i: &TodoItem| Todo {
         state: match i.state {
@@ -757,6 +779,7 @@ pub(crate) fn counted(c: &Change) -> ChangeKind {
 
 impl Progress for Screen<'_> {
     fn show(&mut self, e: &Event<'_>) {
+        self.tell_link();
         if let Event::Text(t) = e {
             self.out.text(t);
         } else if let Some(u) = self.owned(e) {
@@ -953,6 +976,11 @@ async fn talk(
         out.send(Msg::Past(said, end));
     }
     let at = branch(&session).await;
+    let host = desk.away().map_or_else(
+        || "local".to_owned(),
+        |host| visible::line(&session.tools.clean(host)),
+    );
+    let link = linked(&desk.reached());
     let lent = Lent(look);
     look.set(Some(reader.clone()));
     out.send(Msg::Opened(Head {
@@ -966,6 +994,8 @@ async fn talk(
             Commands::Refused => Sandbox::None,
         },
         provider,
+        host,
+        link,
         model: visible::line(&session.opts().model),
         context: session.opts().context_tokens,
         lines: notes.opened(),
@@ -980,7 +1010,15 @@ async fn talk(
     if !left.is_empty() {
         out.update(listed(left));
     }
-    let cut = questions(&desk, &mut session, (&notes, &reader, calls, at), asks, rx).await;
+    let cut = questions(
+        &desk,
+        &mut session,
+        (&notes, &reader, calls),
+        (at, link),
+        asks,
+        rx,
+    )
+    .await;
     drop(lent);
     close(&desk).await;
     cut
@@ -1063,11 +1101,12 @@ async fn close(desk: &Desk<'_>) {
     let _ = timeout(CLOSE, guarded(desk.close())).await;
 }
 
-/// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지. `at` 은 화면에 알린 가지다 — 달라졌을 때만 다시 알린다.
+/// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지. `at` 과 `link` 는 화면에 알린 가지와 연결이다 — 달라졌을 때만 다시 알린다.
 async fn questions(
     desk: &Desk<'_>,
     session: &mut Session,
-    (notes, look, calls, mut at): (&Told, &Look, u64, Option<String>),
+    (notes, look, calls): (&Told, &Look, u64),
+    (mut at, link): (Option<String>, Linked),
     asks: &Arc<Asks>,
     rx: &mut UnboundedReceiver<Cmd>,
 ) -> Cut {
@@ -1081,6 +1120,8 @@ async fn questions(
         running: Vec::new(),
         changed: None,
         ran_command: false,
+        reached: desk.reached(),
+        link,
     };
     loop {
         let text = match rx.recv().await {
@@ -1126,6 +1167,7 @@ async fn questions(
             Err(Cut::Stop) => (End::Stopped, None),
             Err(cut) => (End::Stopped, Some(cut)),
         };
+        screen.tell_link();
         let now = branch(session).await;
         if now != at {
             at.clone_from(&now);
