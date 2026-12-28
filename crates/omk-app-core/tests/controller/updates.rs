@@ -11,6 +11,7 @@ use super::*;
 const DAILY: &str = "하루에 한 번 GitHub 에서 새 버전을 확인할까요?";
 const FOUND: &str = "새 버전 v0.9.0 이 있습니다 (현재 v0.8.0)";
 const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(24 * 3600);
 /// 자동 확인이 나갈 때(기동 뒤 300ms)를 넉넉히 넘긴다.
 const PAST_DELAY: Duration = Duration::from_millis(700);
 
@@ -21,7 +22,7 @@ fn seconds(t: SystemTime) -> u64 {
 impl App {
     /// 서버 주소도 키도 없는 앱을 켠다.
     fn serverless(saved: Settings, edit: impl FnOnce(&mut World)) -> App {
-        let a = App::with(&[], None, Hooks::default(), HOUR, |w| {
+        let a = App::with(&[], None, Hooks::default(), DAY, |w| {
             w.saved = Some(saved);
             edit(w);
         });
@@ -52,14 +53,15 @@ impl App {
             .collect()
     }
 
-    fn set(&self, server: &str, key: &str, update_check: bool) {
+    /// `update_check` 는 사용자가 설정 창에서 고른 것이다.
+    fn set(&self, server: &str, key: &str, update_check: impl Into<Option<bool>>) {
         let f = SettingsForm {
             server: server.into(),
             key: key.into(),
             clear_key: false,
             browser_enabled: false,
             allow_insecure: false,
-            update_check,
+            update_check: update_check.into(),
         };
         self.rt.block_on(self.handle.save(f)).unwrap();
     }
@@ -131,9 +133,9 @@ fn nothing_is_asked_of_github_before_the_user_agrees() {
 
 #[test]
 fn after_the_user_agrees_github_is_asked_once_a_day() {
-    // 물었지만 답을 받지 못했다 — 그래도 하루를 기다린다.
+    // GitHub 에 닿았지만 새 판을 알지 못했다 — 그래도 하루를 기다린다.
     let a = App::serverless(Settings::default(), |w| {
-        w.check_fails = Some(Text::key("update.github.network"));
+        w.check_fails = Some(Text::key("update.github.moved"));
     });
     a.handle.focused(true);
     a.answered(End::Finished);
@@ -152,7 +154,7 @@ fn after_the_user_agrees_github_is_asked_once_a_day() {
     assert_eq!((b.asked(), b.front()), (vec![], None));
     // 때가 지났으면 켜고 나서 곧 묻는다.
     let old = Settings {
-        update_asked_at: Some(before - 3601),
+        update_asked_at: Some(before - DAY.as_secs() - 1),
         ..saved
     };
     let c = App::serverless(old, |w| w.update = Some(Choice::Update(block())));
@@ -160,6 +162,32 @@ fn after_the_user_agrees_github_is_asked_once_a_day() {
     assert_eq!(c.title(), FOUND);
     c.press(Button::Choice(0));
     c.fake.wait("fetch releases OpenMake-Code-0.9.0.dmg");
+}
+
+/// 인터넷 없이 켜는 일이 되풀이되어도 새 판을 안다.
+#[test]
+fn a_github_that_was_not_reached_is_asked_again_in_an_hour() {
+    let allowed = Settings {
+        update_check: Some(true),
+        ..Settings::default()
+    };
+    let a = App::serverless(allowed, |w| {
+        w.check_fails = Some(Text::key("update.github.network"));
+    });
+    a.fake.wait("check releases");
+    std::thread::sleep(PAST_DELAY);
+    assert_eq!((a.checks("releases"), a.front()), (1, None));
+    // 바로 다시 켜면 묻지 않는다.
+    let saved = a.settings.get();
+    let b = App::serverless(saved.clone(), |_| {});
+    std::thread::sleep(PAST_DELAY);
+    assert_eq!(b.asked(), Vec::<String>::new());
+    let hour_later = Settings {
+        update_asked_at: saved.update_asked_at.map(|t| t - HOUR.as_secs()),
+        ..saved
+    };
+    let c = App::serverless(hour_later, |_| {});
+    c.fake.wait("check releases");
 }
 
 #[test]
@@ -222,7 +250,79 @@ fn leaving_a_server_does_not_ask_github() {
     a.set("", "", false);
     tx.send(()).unwrap();
     std::thread::sleep(PAST_DELAY);
-    assert_eq!((a.checks("releases"), a.front()), (0, None));
+    assert_eq!(a.checks("releases"), 0);
+    // 사용자가 물은 것은 말없이 사라지지 않는다.
+    let v = a.rt.block_on(a.handle.dialog()).expect("답이 없다");
+    assert_eq!(v.title, "업데이트 확인 실패");
+    assert!(v.body.contains("다시 확인하면 GitHub"), "{}", v.body);
+    a.press(Button::Close);
+    a.handle.pick(Pick::CheckUpdates);
+    a.fake.wait("check releases");
+}
+
+/// 서버를 빼면서 날마다의 확인을 켰으면 묻던 것을 잇는다. 사용자가 묻지 않은 것은 말하지 않는다.
+#[test]
+fn leaving_a_server_goes_on_only_with_consent() {
+    for (picked, on) in [(true, Some(true)), (false, None)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let a = App::with(&[], None, Hooks::default(), HOUR, |w| {
+            w.check_wait = Some(rx)
+        });
+        a.handle.launch();
+        if picked {
+            a.fake.wait("notifications");
+            a.handle.pick(Pick::CheckUpdates);
+        }
+        a.fake.wait("check https://a:1");
+        a.set("", "", on);
+        tx.send(()).unwrap();
+        if picked {
+            a.fake.wait("check releases");
+            assert_eq!(a.title(), "업데이트 없음");
+        } else {
+            std::thread::sleep(PAST_DELAY);
+            assert_eq!((a.checks("releases"), a.front()), (0, None));
+        }
+    }
+}
+
+/// 키를 읽지 못하면 서버를 쓰는지 모른다 — 서버 주소를 넣으라고 하지 않는다.
+#[test]
+fn a_key_that_could_not_be_read_is_told() {
+    for (unreadable, body) in [
+        (false, "설정에서 서버 주소를"),
+        (true, "저장된 키를 읽지 못해"),
+    ] {
+        let a = App::with(&[], Some(KEY), Hooks::default(), HOUR, |w| {
+            w.saved = Some(Settings::default());
+            w.check_fails = Some(Text::key("update.network"));
+        });
+        a.store.lock().refuse_read = unreadable;
+        a.handle.launch();
+        a.fake.wait("notifications");
+        a.handle.pick(Pick::CheckUpdates);
+        assert_eq!(a.title(), "업데이트 확인 실패");
+        let v = a.rt.block_on(a.handle.dialog()).unwrap();
+        assert!(v.body.contains(body), "{unreadable} {}", v.body);
+        assert_eq!(a.checks("releases"), 0);
+    }
+}
+
+/// 설정 창을 열어 둔 채 묻는 창에서 답했다. 그 뒤 설정 창에서 다른 것을 저장해도 답은 남는다.
+#[test]
+fn an_answer_given_while_the_settings_are_open_is_kept() {
+    let a = App::serverless(Settings::default(), |_| {});
+    a.handle.focused(true);
+    a.answered(End::Finished);
+    assert!(a.fake.at("settings changed").is_none());
+    a.press(Button::Choice(0));
+    a.fake.wait("check releases");
+    a.set("", "", None);
+    assert_eq!(a.settings.get().update_check, Some(true));
+    let v = a.rt.block_on(a.handle.settings()).unwrap();
+    assert!(v.update_check);
+    // 열려 있는 설정 창도 다시 읽는다.
+    a.fake.wait("settings changed");
 }
 
 #[test]

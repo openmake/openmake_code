@@ -6,6 +6,8 @@ const browser = $('browser');
 const insecure = $('insecure');
 const updates = $('updates');
 let checking = 0;
+/** 이 창에서 업데이트 확인을 골랐다 — 고르지 않았으면 보내지 않는다. 묻는 창에서 그사이 답했을 수 있다. */
+let picked = false;
 /** 암호화 없는 연결을 허용한 주소 — 글자가 하나라도 바뀌면 다시 허용해야 한다. */
 let agreed = '';
 
@@ -14,6 +16,7 @@ function show(v) {
   browser.checked = v.browserEnabled;
   insecure.checked = v.insecureAllowed;
   updates.checked = v.updateCheck;
+  picked = false;
   agreed = v.server;
   $('stored').hidden = !v.hasKey;
   $('clear-row').hidden = !v.hasKey;
@@ -58,7 +61,7 @@ async function save(e) {
       clearKey: clear.checked,
       browserEnabled: browser.checked,
       allowInsecure: insecure.checked,
-      updateCheck: updates.checked,
+      updateCheck: picked ? updates.checked : null,
     },
   });
   if (r.result === 'invalidServer') {
@@ -81,6 +84,7 @@ insecure.addEventListener('change', () => {
   agreed = server.value;
   serverState('insecure');
 });
+updates.addEventListener('change', () => { picked = true; });
 $('api-access').addEventListener('click', () => invoke('settings_open_api_access', { typed: server.value }));
 $('form').addEventListener('submit', save);
 
@@ -89,4 +93,9 @@ $('form').addEventListener('submit', save);
   show(await invoke('settings_get'));
   await typed();
   key.focus();
+  // 적던 것은 두고, 창 밖에서 답할 수 있는 것만 다시 읽는다.
+  addEventListener('redraw', async () => {
+    const v = await invoke('settings_get');
+    if (!picked) updates.checked = v.updateCheck;
+  });
 })();

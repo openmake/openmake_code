@@ -54,6 +54,8 @@ pub trait Shell: Send + 'static {
     /// 보일 창이 있으면 연다(내용은 화면이 [`Handle::dialog`] 로 가져간다), 없으면 닫는다.
     fn dialog(&self, open: bool);
     fn show_settings(&self);
+    /// 설정 창 밖에서 설정이 바뀌었다 — 화면이 [`Handle::settings`] 로 다시 읽는다.
+    fn settings_changed(&self);
     fn show_tasks(&self);
     /// 작업 창의 내용이 바뀌었다 — 화면이 [`Handle::tasks`] 로 다시 읽는다.
     fn tasks_changed(&self);
@@ -231,7 +233,8 @@ pub struct SettingsForm {
     pub browser_enabled: bool,
     /// `server` 가 암호화 없는 원격 주소여도 붙는다 — 이 주소에만 듣는다.
     pub allow_insecure: bool,
-    pub update_check: bool,
+    /// 사용자가 이 창에서 고르지 않았으면 `None` — 창을 연 뒤에 다른 곳에서 답한 것을 옛 값으로 덮지 않는다.
+    pub update_check: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -934,11 +937,12 @@ impl<S: Shell> Controller<S> {
             self.load(l);
             self.shell.tasks_changed();
         }
+        // 묻는 곳을 바꾸기 앞에 — 서버를 빼면서 허락했으면 묻던 것을 잇는다.
+        self.save_daily(f.update_check, now);
         // 서버의 주소뿐 아니라 키를 넣거나 지워도 묻는 곳이 바뀐다.
         if self.feed() != from {
             self.forget_updates(now);
         }
-        self.save_daily(f.update_check, now);
         Saved::Saved {
             view: self.settings_view(),
             key_stored,
@@ -1028,7 +1032,7 @@ impl<S: Shell> Controller<S> {
     }
 
     /// 묻는 곳이 바뀌었다 — 확인해 둔 판, 묻는 창, 받고 있는 파일은 옛 곳의 것이라 모두 버린다. 새 서버에는 기동 때처럼 곧 묻고, 사용자가
-    /// 묻던 중이면 바로 묻는다. 공개 릴리스에는 날마다의 확인을 허락했을 때만 그렇게 한다.
+    /// 묻던 중이면 바로 묻는다. 공개 릴리스에는 날마다의 확인을 허락했을 때만 그렇게 하고, 아니면 그만두었다고 답한다.
     fn forget_updates(&mut self, now: Instant) {
         (self.checked_at, self.found, self.offered) = (None, menu::Update::Check, None);
         self.model.drop_messages(|t| {
@@ -1042,7 +1046,15 @@ impl<S: Shell> Controller<S> {
         self.begin(Busy::Idle);
         if asked && (self.feed() != Feed::Releases || self.daily.is_allowed()) {
             self.check_update(true);
-        } else if self.update_at.is_some() {
+            return;
+        }
+        if asked {
+            self.model.show(Message::info(
+                Text::key(key!("update.failed.title")),
+                Text::key(key!("update.serverLeft")),
+            ));
+        }
+        if self.update_at.is_some() {
             self.update_at = Some(now + self.update_delay);
         }
     }
@@ -1072,17 +1084,25 @@ impl<S: Shell> Controller<S> {
                 }
             }
             // 닿지 못한 것은 아는 것을 바꾸지 않는다.
+            Err(t) if *t == Text::key(key!("update.github.network")) => self.missed_releases(),
             Err(_) => {}
         }
         let v = || Text::Raw(self.version.clone());
         let (title, body) = match r {
-            // 기본 주소(이 PC)에 답하는 서버가 없다 — 대개 서버 주소를 넣지 않은 것이라 설정으로 이끈다.
+            // 기본 주소(이 PC)에 답하는 서버가 없다. 키가 없는데도 서버에 물은 것은 보관함을 읽지 못해서다([`Controller::feed`]) — 서버 없이 쓰는
+            // 사람일 수 있으니 주소를 넣으라고 하지 않는다. 키가 있으면 대개 서버 주소를 넣지 않은 것이라 설정으로 이끈다.
             Err(t)
                 if asked
                     && self.feed() != Feed::Releases
                     && self.model.server() == DEFAULT_SERVER
                     && t == Text::key(key!("update.network")) =>
             {
+                if !self.model.has_key {
+                    let body = Text::key(key!("update.keyUnread"));
+                    let title = Text::key(key!("update.failed.title"));
+                    self.model.show(Message::info(title, body));
+                    return;
+                }
                 self.model.show(Message {
                     title: Text::key(key!("update.failed.title")),
                     body: Text::with(key!("update.noServer.body"), DEFAULT_SERVER.to_owned()),

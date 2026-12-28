@@ -146,6 +146,9 @@ impl Shell for Fake {
     fn show_settings(&self) {
         self.log("settings");
     }
+    fn settings_changed(&self) {
+        self.log("settings changed");
+    }
     fn show_tasks(&self) {
         self.log("tasks");
     }
@@ -495,7 +498,7 @@ impl App {
             key: key.into(),
             clear_key,
             browser_enabled: false,
-            update_check: false,
+            update_check: None,
             allow_insecure: false,
         };
         self.rt.block_on(self.handle.save(f)).unwrap()
@@ -508,7 +511,7 @@ impl App {
             key: String::new(),
             clear_key: false,
             browser_enabled: false,
-            update_check: false,
+            update_check: None,
             allow_insecure: true,
         };
         self.rt.block_on(self.handle.save(f)).unwrap()

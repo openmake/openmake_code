@@ -99,6 +99,8 @@
 "update.daily.no" = "Don’t check";
 "update.github.network" = "Could not connect to GitHub";
 "update.github.moved" = "Did not follow the address GitHub gave (it is not https, or it was redirected too many times)";
+"update.serverLeft" = "The server setting changed during the check, so the check was stopped. Check again to ask GitHub.";
+"update.keyUnread" = "The saved key could not be read, so the app cannot tell whether you use a server and did not ask GitHub. Restart the app and check again.";
 "settings.updates.daily" = "Without a server, check GitHub for a new version once a day";
 "settings.updates.help" = "When checking, GitHub sees this computer’s IP address. Your conversations and keys are not sent. If you enter a server address or an API key, only that server is checked.";
 "update.download.title" = "Could not download the update";

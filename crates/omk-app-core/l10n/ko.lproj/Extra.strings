@@ -99,6 +99,8 @@
 "update.daily.no" = "하지 않기";
 "update.github.network" = "GitHub 에 연결하지 못했습니다";
 "update.github.moved" = "GitHub 이 알려 준 주소를 따라가지 않았습니다(https 가 아니거나 너무 여러 번 옮겨졌습니다)";
+"update.serverLeft" = "확인하는 동안 서버 설정이 바뀌어 그만두었습니다. 다시 확인하면 GitHub 에 묻습니다.";
+"update.keyUnread" = "저장된 키를 읽지 못해 서버를 쓰는지 알 수 없습니다. 그래서 GitHub 에 묻지 않았습니다. 앱을 다시 켠 뒤 확인하세요.";
 "settings.updates.daily" = "서버 없이 쓸 때 하루에 한 번 GitHub 에서 새 버전 확인";
 "settings.updates.help" = "확인하면 GitHub 에 이 컴퓨터의 IP 주소가 보입니다. 대화와 키는 보내지 않습니다. 서버 주소나 API key 를 넣으면 그 서버에서만 확인합니다.";
 "update.download.title" = "업데이트를 받지 못했습니다";

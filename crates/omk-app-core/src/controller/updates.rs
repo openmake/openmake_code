@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{Controller, Shell, due};
+use super::{Controller, Shell, UPDATE_LOOK, due};
 use crate::dialog::{Message, Then};
 use crate::identity::DEFAULT_SERVER;
 use crate::key;
@@ -18,7 +18,7 @@ use crate::update::Feed;
 pub(super) struct Daily {
     /// `None` 이면 아직 답하지 않았다.
     allowed: Option<bool>,
-    /// 마지막으로 물은 때 — 앱을 다시 켜도 이어진다.
+    /// 마지막으로 물은 때 — 앱을 다시 켜도 이어진다. 닿지 못했으면 [`UPDATE_LOOK`] 뒤에 다시 물을 만큼 당겨 적는다.
     asked_at: Option<SystemTime>,
     /// 이번 실행에서 허락을 물었다 — 답 없이 창이 사라져도 되풀이해 묻지 않는다.
     offered: bool,
@@ -75,11 +75,23 @@ impl<S: Shell> Controller<S> {
         }
     }
 
-    /// 공개 릴리스에 묻기 바로 앞 — 실패해도 하루를 기다리므로 먼저 적는다.
+    /// 공개 릴리스에 묻기 바로 앞 — 답이 무엇이든 하루를 기다리므로 먼저 적는다.
     pub(super) fn asks_releases(&mut self) {
+        self.asked_releases(SystemTime::now());
+    }
+
+    /// 공개 릴리스에 닿지 못했다. 하루를 기다리면 늘 인터넷 없이 켜는 사람은 새 판을 끝내 모른다.
+    pub(super) fn missed_releases(&mut self) {
         let now = SystemTime::now();
-        self.daily.asked_at = Some(now);
-        if let Ok(t) = now.duration_since(UNIX_EPOCH) {
+        let early = self.update_every.saturating_sub(UPDATE_LOOK);
+        self.asked_releases(now.checked_sub(early).unwrap_or(now));
+        // 물을 때를 보는 것이 조금 일러 한 번을 거르지 않게 함께 센다.
+        self.update_at = Some(Instant::now() + self.update_every.min(UPDATE_LOOK));
+    }
+
+    fn asked_releases(&mut self, at: SystemTime) {
+        self.daily.asked_at = Some(at);
+        if let Ok(t) = at.duration_since(UNIX_EPOCH) {
             self.settings.save_update_asked_at(t.as_secs());
         }
     }
@@ -108,11 +120,14 @@ impl<S: Shell> Controller<S> {
 
     pub(super) fn daily_answered(&mut self, yes: bool) {
         self.allow_daily(yes, Instant::now());
+        self.shell.settings_changed();
     }
 
-    /// 설정 창에서 저장했다. 바꾸지 않았으면 답하지 않은 채로 둔다.
-    pub(super) fn save_daily(&mut self, on: bool, now: Instant) {
-        if on != self.daily.is_allowed() {
+    /// 설정 창에서 저장했다. 사용자가 고르지 않았거나 지금과 같으면 그대로 둔다 — 답하지 않은 것은 답하지 않은 채로 남는다.
+    pub(super) fn save_daily(&mut self, picked: Option<bool>, now: Instant) {
+        if let Some(on) = picked
+            && on != self.daily.is_allowed()
+        {
             self.model.drop_messages(|t| *t == Then::Daily);
             self.allow_daily(on, now + self.update_delay);
         }
