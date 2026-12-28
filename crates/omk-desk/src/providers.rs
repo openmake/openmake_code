@@ -7,7 +7,6 @@ use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use omk_bridge_conn::endpoints::normalize_server_address;
 use serde_json::{Map, Value, json};
@@ -21,7 +20,6 @@ pub const FILE: &str = "providers.json";
 const LOCK_FILE: &str = "providers.lock";
 /// 읽지 못하는 설정을 옮겨 두는 폴더. 키가 든 채 이름이 매번 달라, 이름으로 막는 비밀 목록에는 이 폴더를 넣는다.
 const BROKEN: &str = "broken";
-const LOCK_WAIT: Duration = Duration::from_secs(3);
 const MAX: u64 = 1 << 20;
 
 /// API 키를 어디서 얻는가.
@@ -519,18 +517,9 @@ fn free(p: &Path) -> bool {
 
 /// 저장하는 동안 쥔다. 다른 창이 쥐고 있으면 잠깐 기다린다.
 fn lock(base: &Path) -> Result<Lock, String> {
-    let until = Instant::now() + LOCK_WAIT;
-    loop {
-        if let Some(l) = private_file::lock(&base.join(LOCK_FILE))? {
-            return Ok(l);
-        }
-        if Instant::now() >= until {
-            return Err(
-                "다른 창이 providers.json 을 저장하고 있습니다. 잠시 뒤에 다시 하세요".to_owned(),
-            );
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    private_file::wait_lock(&base.join(LOCK_FILE))?.ok_or_else(|| {
+        "다른 창이 providers.json 을 저장하고 있습니다. 잠시 뒤에 다시 하세요".to_owned()
+    })
 }
 
 /// 내용이 아니라 권한 때문에 읽지 않는 파일이면 고칠 방법. 멀쩡할 수 있으니 옮기지 않는다.
