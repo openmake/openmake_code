@@ -24,7 +24,7 @@ use crate::config::Config;
 use crate::context::{self, Context, Stop};
 use crate::early::{Early, From, Move};
 use crate::extensions::{self, Gathered};
-use crate::front::{Around, Env, ExecMore, Front, Given, Notes, Progress, Question};
+use crate::front::{Around, Env, ExecMore, Front, Given, Notes, Progress, Question, Said};
 use crate::link::Link;
 use crate::server_log::{self, ServerLog};
 use crate::sessions::{Store, linked};
@@ -118,71 +118,77 @@ fn key_refused(p: &providers::Provider, keyed: bool) -> String {
 
 /// 모델 서버의 오류를 연결에 맞는 글로 — 로그인·스코프 안내는 OpenMake 연결에서만 한다. 직접 연결은 서버마다 `code` 가 달라 상태 코드로만
 /// 가른다.
-fn link_reason(link: &Link, e: &ApiError, model: Option<&str>, keyed: bool) -> String {
+///
+/// 이름은 까닭마다 다르고, 따로 부를 것이 없으면 `link` 다.
+fn link_reason(link: &Link, e: &ApiError, model: Option<&str>, keyed: bool) -> Said {
     let Link::Direct(p) = link else {
-        return reason(e);
+        return Said::new("link", &[], reason(e));
     };
-    let said = match e.server().and_then(|s| s.server_message()).unwrap_or("") {
+    let url = p.base_url.as_str();
+    let server = e.server().and_then(|s| s.server_message()).unwrap_or("");
+    let sent = [server];
+    let said = match server {
         "" => format!("{e}"),
         m => format!("{e}: {}", visible::line(m)),
     };
     if matches!(e, ApiError::ConnectTimeout) {
-        return format!(
+        let text = format!(
             "{e} — 주소와 http/https 를 확인하세요: {}",
-            visible::line(&p.base_url)
+            visible::line(url)
         );
+        return Said::new("offline_slow", &[url], text);
     }
     if matches!(e, ApiError::Network) {
-        let port = match without_port(&p.base_url) {
-            true => " (포트가 없습니다. 예: http://127.0.0.1:11434/v1)",
-            false => "",
+        let (name, port) = match without_port(url) {
+            true => (
+                "offline_port",
+                " (포트가 없습니다. 예: http://127.0.0.1:11434/v1)",
+            ),
+            false => ("offline", ""),
         };
-        return format!(
+        let text = format!(
             "{e} — 모델 서버가 켜져 있는지 확인하세요: {}{port}",
-            visible::line(&p.base_url)
+            visible::line(url)
         );
+        return Said::new(name, &[url], text);
     }
     match e.status() {
-        Some(401 | 403) => key_refused(p, keyed),
+        Some(401 | 403) => Said::new("key", &[], key_refused(p, keyed)),
         Some(404) => {
-            let model = model.map_or(String::new(), |m| format!(", 모델 {}", visible::line(m)));
-            let v1 = match p.base_url.contains("/v1") {
-                true => "",
-                false => ". 주소는 보통 /v1 로 끝납니다",
+            let (name, v1) = match url.contains("/v1") {
+                true => ("not_found", ""),
+                false => ("not_found_v1", ". 주소는 보통 /v1 로 끝납니다"),
             };
-            format!(
+            let given: Vec<&str> = [Some(url), model].into_iter().flatten().collect();
+            let model = model.map_or(String::new(), |m| format!(", 모델 {}", visible::line(m)));
+            let text = format!(
                 "주소나 모델 이름이 맞지 않습니다 — {}{model}{v1}",
-                visible::line(&p.base_url)
-            )
+                visible::line(url)
+            );
+            Said::new(name, &given, text)
         }
-        Some(400 | 413 | 422) => format!(
-            "{said} — 컨텍스트를 넘었다면 providers.json 의 context_tokens 를 서버의 실제 크기로 적으세요"
+        Some(400 | 413 | 422) => Said::new(
+            "turned_down",
+            if server.is_empty() { &[] } else { &sent },
+            format!(
+                "{said} — 컨텍스트를 넘었다면 providers.json 의 context_tokens 를 서버의 실제 크기로 적으세요"
+            ),
         ),
-        _ => said,
+        _ => Said::new("link", &[], said),
     }
 }
 
-/// 모델 서버의 오류로 멈춘다. 이름은 직접 연결이 키를 거절당했으면 `key`, 나머지는 `link` 다 — 글은 CLI 의 것이라 다른 화면은 이름을 보고 제
-/// 문구를 쓴다.
-fn link_stop(link: &Link, e: &ApiError, model: Option<&str>, keyed: bool) -> Stop {
-    let refused = link.is_direct() && matches!(e.status(), Some(401 | 403));
-    Stop::Named {
-        name: if refused { "key" } else { "link" },
-        text: link_reason(link, e, model, keyed),
-    }
-}
-
-/// 읽은 것이 이 PC 밖으로 나간다고 알리는 글.
-fn remote_notice(base_url: &str, going: bool) -> String {
-    let talk = if going {
-        "지금까지의 대화와 "
-    } else {
-        ""
+/// 읽은 것이 이 PC 밖으로 나간다고 알리는 글. `going` 은 이미 나눈 대화가 있는가다.
+fn remote_notice(base_url: &str, going: bool) -> Said {
+    let (name, talk) = match going {
+        true => ("remote_talk", "지금까지의 대화와 "),
+        false => ("remote", ""),
     };
-    format!(
+    let text = format!(
         "주의: {talk}읽은 파일 내용이 {} 로 나갑니다.",
         visible::line(base_url)
-    )
+    );
+    Said::new(name, &[base_url], text)
 }
 
 /// 에이전트를 돌리는 데 드는 것 한 벌.
@@ -258,7 +264,7 @@ async fn agree_to_move(
     if front.can_ask() {
         return match front.early(Early::Move(moving)).await {
             Some(true) => Ok(()),
-            _ => Err("그만두었습니다".to_owned().into()),
+            _ => Err(Said::new("not_moved", &[], "그만두었습니다").into()),
         };
     }
     notes.warn("moving", &moving.told());
@@ -329,7 +335,8 @@ impl<'a> Desk<'a> {
             Link::Direct(p) => &p.base_url,
         };
         if let Some(why) = insecure_http::refusal(url, ctx.insecure_http) {
-            notes.warn("insecure_http", &format!("\x1b[31m{why}\x1b[0m"));
+            let why = format!("\x1b[31m{why}\x1b[0m");
+            notes.warned(Said::new("insecure_http", &[url], why));
             return Err(Stop::Exit(1));
         }
         let folder = context::realpath(dir)?;
@@ -404,7 +411,7 @@ impl<'a> Desk<'a> {
                 Vec::new()
             }
             Err(e) => {
-                return Err(link_stop(&link, &e, determined, keyed));
+                return Err(link_reason(&link, &e, determined, keyed).into());
             }
         };
         if let Some(a) = &mut around {
@@ -443,7 +450,8 @@ impl<'a> Desk<'a> {
         let lost = extensions::add_agents(&mut agents, &gathered.agents);
         gathered.notices.extend(
             lost.iter()
-                .map(|n| format!("에이전트 {n}: 같은 이름이 이미 있어 파일의 것은 쓰지 않습니다")),
+                .map(|n| format!("에이전트 {n}: 같은 이름이 이미 있어 파일의 것은 쓰지 않습니다"))
+                .map(Said::from),
         );
         extensions::tell(&*notes, &gathered.notices);
         Ok(Desk {
@@ -581,17 +589,17 @@ impl<'a> Desk<'a> {
 
     /// 턴이 끝난 까닭 — 연결에 맞는 안내를 붙인다.
     fn stop(&self, e: AgentError, model: &str) -> Stop {
-        Stop::Error(match e {
-            AgentError::Api(e) => {
-                return link_stop(&self.link, &e, Some(model), self.keyed);
+        let text = visible::line(&e.to_string());
+        Stop::Named(match e {
+            AgentError::Api(e) => link_reason(&self.link, &e, Some(model), self.keyed),
+            AgentError::StepLimit(_) => Said::new(
+                "step_limit",
+                &[],
+                format!("{text} — 더 돌리려면 --max-steps 를 늘리세요"),
+            ),
+            AgentError::SameFailure { tool, times } => {
+                Said::new("same_failure", &[&tool, &times.to_string()], text)
             }
-            e @ AgentError::StepLimit(_) => {
-                return Stop::Named {
-                    name: "step_limit",
-                    text: format!("{e} — 더 돌리려면 --max-steps 를 늘리세요"),
-                };
-            }
-            e @ AgentError::SameFailure { .. } => visible::line(&e.to_string()),
         })
     }
 
@@ -602,7 +610,7 @@ impl<'a> Desk<'a> {
         opts: &mut AgentOptions,
         id: Option<&str>,
         going: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Said> {
         if let Link::Direct(p) = &self.link {
             let model = match id
                 .map(str::to_owned)
@@ -613,23 +621,27 @@ impl<'a> Desk<'a> {
                 }) {
                 Some(model) => model,
                 None if self.models.is_empty() => {
-                    return Err(
-                        "모델을 알아내지 못했습니다 — providers.json 의 model 이나 --model 로 정하세요"
-                            .to_owned(),
-                    );
+                    return Err(Said::new(
+                        "no_model",
+                        &[],
+                        "모델을 알아내지 못했습니다 — providers.json 의 model 이나 --model 로 정하세요",
+                    ));
                 }
                 None => {
                     let names: Vec<String> =
                         self.models.iter().map(|m| visible::line(&m.id)).collect();
-                    return Err(format!(
-                        "모델이 여럿입니다: {} — providers.json 의 model 이나 --model 로 정하세요",
-                        names.join(", ")
+                    return Err(Said::new(
+                        "many_models",
+                        &[],
+                        format!(
+                            "모델이 여럿입니다: {} — providers.json 의 model 이나 --model 로 정하세요",
+                            names.join(", ")
+                        ),
                     ));
                 }
             };
             if !self.client.is_local() && !self.told_remote.swap(true, Ordering::Relaxed) {
-                self.notes
-                    .warn("remote", &remote_notice(&p.base_url, going));
+                self.notes.warned(remote_notice(&p.base_url, going));
             }
             self.notes
                 .info("model", &format!("모델: {}", visible::line(&model)));
@@ -644,18 +656,15 @@ impl<'a> Desk<'a> {
         let model = match id {
             Some(id) => {
                 if let Some(p) = external_provider(&self.models, id) {
-                    self.notes.warn(
-                        "external_model",
-                        &format!(
-                            "주의: 외부 모델입니다 — {}읽은 파일 내용이 {} 로 나갑니다.",
-                            if going {
-                                "지금까지의 대화와 "
-                            } else {
-                                ""
-                            },
-                            visible::line(&p)
-                        ),
+                    let (name, talk) = match going {
+                        true => ("external_model_talk", "지금까지의 대화와 "),
+                        false => ("external_model", ""),
+                    };
+                    let text = format!(
+                        "주의: 외부 모델입니다 — {talk}읽은 파일 내용이 {} 로 나갑니다.",
+                        visible::line(&p)
                     );
+                    self.notes.warned(Said::new(name, &[&p], text));
                 }
                 id.to_owned()
             }
@@ -664,9 +673,10 @@ impl<'a> Desk<'a> {
                 .iter()
                 .find(|m| m.is_own())
                 .map(|m| m.id.clone())
-                .ok_or(
-                    "서버에 자체 운영 모델이 없습니다 — 외부 모델을 쓰려면 --model 로 지정하세요",
-                )?,
+                .ok_or_else(|| {
+                    "서버에 자체 운영 모델이 없습니다 — 외부 모델을 쓰려면 --model 로 지정하세요"
+                        .to_owned()
+                })?,
         };
         self.notes
             .info("model", &format!("모델: {}", visible::line(&model)));
@@ -690,11 +700,13 @@ impl<'a> Desk<'a> {
             if matches!(self.link, Link::OpenMake(_))
                 && let Some(p) = external_provider(&self.models, model)
             {
-                self.notes.warn("external_subagent", &format!(
+                let text = format!(
                     "주의: 하위 에이전트 {} 은 외부 모델입니다 — 맡긴 일과 읽은 파일 내용이 {} 로 나갑니다.",
                     a.name,
                     visible::line(&p)
-                ));
+                );
+                self.notes
+                    .warned(Said::new("external_subagent", &[&a.name, &p], text));
             }
         }
         AgentOptions {
@@ -763,8 +775,8 @@ impl<'a> Desk<'a> {
         )
         .await;
         for t in told {
-            self.notes
-                .warn("mcp_received", &self.notes.received(&format!("주의: {t}")));
+            let shown = |t| self.notes.received(&format!("주의: {t}"));
+            self.notes.warned(t.told(shown));
         }
         self.settings.mcp = std::mem::take(&mut self.settings.mcp).merged(more);
         let mcp = &self.settings.mcp;
@@ -800,8 +812,9 @@ impl<'a> Desk<'a> {
         let launch = match LaunchContext::from_process(self.ctx.home.clone().into()) {
             Ok(l) => l.with_isolation(isolation),
             Err(e) => {
+                let text = format!("주의: MCP 서버를 쓰지 않습니다 — {e}");
                 self.notes
-                    .warn("mcp_off", &format!("주의: MCP 서버를 쓰지 않습니다 — {e}"));
+                    .warned(Said::new("mcp_off", &[&e.to_string()], text));
                 return;
             }
         };
@@ -879,7 +892,7 @@ impl<'a> Desk<'a> {
             Arc::clone(&self.gathered),
         );
         let ask: ConfirmFn = Box::new(move |req| {
-            let note = extensions::skill_note(&req.command, &gathered.skills);
+            let skill = extensions::skill_file(&req.command, &gathered.skills);
             let ((front, notes), who) = (t.clone(), who.subagent());
             Box::pin(async move {
                 if !front.can_ask() {
@@ -892,7 +905,7 @@ impl<'a> Desk<'a> {
                 let more = ExecMore {
                     bulk,
                     subagent: who,
-                    note,
+                    skill,
                 };
                 front.exec(req, more).await
             })
@@ -975,13 +988,12 @@ impl<'a> Desk<'a> {
     async fn tell_exposed(&self, tools: &Tools, told: &mut BTreeSet<u32>) {
         for server in tools.servers().await {
             if server.exposed && server.pid.is_some_and(|pid| told.insert(pid)) {
-                self.notes.warn(
-                    "server_exposed",
-                    &format!(
-                        "주의: 서버 {} 는 같은 망의 다른 기기에서도 보일 수 있습니다.",
-                        visible::line(&server.name)
-                    ),
+                let text = format!(
+                    "주의: 서버 {} 는 같은 망의 다른 기기에서도 보일 수 있습니다.",
+                    visible::line(&server.name)
                 );
+                self.notes
+                    .warned(Said::new("server_exposed", &[&server.name], text));
             }
         }
     }
@@ -1022,10 +1034,9 @@ impl<'a> Desk<'a> {
         let resumed = id.is_some();
         let (id, mut talk) = match id {
             Some(id) => {
-                let (loaded, journal) = self
-                    .store
-                    .resume(&id)
-                    .map_err(|e| format!("세션 {} 을 열지 못했습니다: {e}", visible::line(&id)))?;
+                let (loaded, journal) = self.store.resume(&id).map_err(|e| {
+                    e.told(|e| format!("세션 {} 을 열지 못했습니다: {e}", visible::line(&id)))
+                })?;
                 for n in &loaded.notices {
                     self.notes.warn(
                         "session",
@@ -1227,15 +1238,20 @@ fn settings_are_closed(ctx: &Context, settings: &Settings) -> Result<bool, Strin
         && private_file::one_name(&ctx.dir, agent_config::FILE))
 }
 
-fn broken_servers(broken: &[Broken]) -> String {
+fn broken_servers(broken: &[Broken]) -> Said {
+    let each: Vec<String> = (broken.iter())
+        .map(|b| format!("{}: {}", b.name, b.why))
+        .collect();
     let mut out =
         "MCP 서버의 설정이 틀려 시작하지 않습니다 — 허락한 명령이나 서버가 설정 파일을 읽을 수 있어, 틀린 서버에 적힌 비밀을 지키지 못합니다."
             .to_owned();
-    for b in broken {
+    for b in &each {
         out.push_str("\n  ");
-        out.push_str(&visible::line(&format!("{}: {}", b.name, b.why)));
+        out.push_str(&visible::line(b));
     }
-    out + "\n그 서버를 고치거나 빼면 시작합니다(~/.openmake/agent.json)."
+    out += "\n그 서버를 고치거나 빼면 시작합니다(~/.openmake/agent.json).";
+    let each: Vec<&str> = each.iter().map(String::as_str).collect();
+    Said::new("mcp_broken", &each, out)
 }
 
 /// `Redactor` 가 가리지 않는 길이의 키를 쓰면 알린다.
@@ -1401,15 +1417,17 @@ pub fn known_secrets(
     let mut secrets = listed.map(|p| p.secrets(env)).unwrap_or_default();
     let (moved, stuck) = providers::gather(&ctx.dir);
     if moved > 0 {
-        notes.warn("old_providers", &format!(
+        let text = format!(
             "옛 판이 남긴 읽지 못하는 providers.json {moved}개를 ~/.openmake/broken 폴더로 옮겼습니다. API 키가 있을 수 있으니 필요 없으면 지우세요."
-        ));
+        );
+        notes.warned(Said::new("old_providers", &[&moved.to_string()], text));
     }
     if let Some(why) = stuck {
-        notes.warn("old_providers", &format!(
+        let text = format!(
             "주의: 옛 판이 남긴 providers.json.broken-… 을 ~/.openmake/broken 폴더로 옮기지 못했습니다. API 키가 있을 수 있으니 필요 없으면 지우세요. {}",
             visible::line(&why)
-        ));
+        );
+        notes.warned(Said::new("old_providers_stuck", &[&why], text));
     }
     secrets.extend(providers::spilled(&ctx.dir, loaded.is_err()));
     secrets.extend(login.map(|cfg| cfg.api_key.clone()));

@@ -176,7 +176,7 @@ fn stopping_and_quitting_do_not_wait_for_the_key() {
         let from = Instant::now();
         if !quit {
             engine.stop();
-            assert_eq!(next(&rx), Msg::Failed(String::new()));
+            assert_eq!(next(&rx), Msg::Failed(Line::default()));
             assert!(from.elapsed() < Duration::from_secs(2));
             // 앞의 것이 막혀 있어도 엔진은 다음 명령을 듣는다.
             engine.stop();

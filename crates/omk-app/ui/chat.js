@@ -26,6 +26,7 @@ let sideAgain = false;
 let sideAsking = false;
 let sideCan = { undo: false, redo: false };
 const sideExpanded = new Set();
+let shownLines = '[]';
 
 const STATE = {
   opening: 'chat.state.opening',
@@ -170,10 +171,10 @@ function blockNode(b) {
   } else if (b.kind === 'undone') {
     undoneFill(wrap, b);
   } else if (b.kind === 'note') {
-    wrap.appendChild(el('span', 'note', b.text || ''));
+    wrap.appendChild(say(el('div', 'note'), b));
   } else if (b.kind === 'error') {
     wrap.appendChild(el('strong', 'bad', t('chat.error') + ' '));
-    wrap.appendChild(el('span', '', b.text || ''));
+    say(wrap, b);
     if (b.action === 'connect') {
       wrap.appendChild(button(t('chat.connect'), function () { invoke('chat_open_connect').catch(quiet); }));
     } else if (b.action === 'new') {
@@ -753,6 +754,19 @@ function folderName(folder) {
   return box;
 }
 
+/** 여는 알림. 바뀐 때만 다시 그린다 — 답이 흐르는 동안에도 적힌 명령을 골라 복사할 수 있게. */
+function showLines(list) {
+  const now = JSON.stringify(list);
+  if (now === shownLines) return;
+  shownLines = now;
+  const lines = $('lines');
+  lines.textContent = '';
+  lines.scrollTop = 0;
+  list.forEach(function (line) { lines.appendChild(say(el('div', 'warn'), line)); });
+  // 넘치면 이 칸 안에서 굴러간다. 비었으면 Tab 이 서지 않는다.
+  lines.tabIndex = list.length ? 0 : -1;
+}
+
 function show(v) {
   const main = $('main');
   const nearBottom = main.scrollHeight - main.scrollTop - main.clientHeight < 24;
@@ -768,13 +782,7 @@ function show(v) {
     head.appendChild(folderName(v.head.folder || ''));
     head.appendChild(el('span', 'note', text));
   }
-  const lines = $('lines');
-  lines.textContent = '';
-  if (v.head) {
-    (v.head.lines || []).forEach(function (line) {
-      lines.appendChild(el('div', 'warn', line));
-    });
-  }
+  showLines((v.head && v.head.lines) || []);
   // 가진 것이 하나도 이어지지 않으면 새 대화다. `from` 이 1 인 것만으로는 모른다 — 많이 뒤처졌을 때도 1 이다.
   const last = blocks.length ? blocks[blocks.length - 1].id : 0;
   const got = v.blocks || [];

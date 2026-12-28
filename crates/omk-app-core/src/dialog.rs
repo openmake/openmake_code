@@ -13,6 +13,7 @@ use omk_bridge_core::exec::{ConfirmAnswer, ConfirmKind};
 use omk_bridge_host::visible;
 use omk_desk::ask::{self, Mark};
 use omk_desk::early::{Early, Move};
+use omk_desk::extensions::SkillFile;
 use omk_desk::undo::Step;
 use serde::Serialize;
 
@@ -20,7 +21,7 @@ use crate::changed::{self, End};
 use crate::chat::changes;
 use crate::identity::APP_NAME;
 use crate::key;
-use crate::l10n::{Strings, Text};
+use crate::l10n::{Line, Strings, Text, Told};
 use crate::update::UpdateBlock;
 
 mod early;
@@ -82,8 +83,8 @@ pub struct Exec {
     pub kind: ConfirmKind,
     /// 끝낼 때까지 도는 명령인가.
     pub long: bool,
-    /// 스킬의 스크립트라는 알림. 경계가 아니다.
-    pub skill: Option<String>,
+    /// 스킬에 딸린 파일을 부르는 명령이면 그 파일. 경계가 아니라 알림이다.
+    pub skill: Option<SkillFile>,
 }
 
 impl Ask {
@@ -240,6 +241,8 @@ pub struct CommandView {
     pub text: String,
     /// 여러 줄·긴 명령 안내.
     pub notes: Vec<String>,
+    /// 스킬에 딸린 파일을 부르면 그 말과, 스킬의 이름과 파일.
+    pub skill: Option<Line>,
     pub folder: String,
     pub sandbox: bool,
     pub sandbox_note: String,
@@ -556,7 +559,6 @@ fn command_view(c: &Confirm, e: &Exec, s: &Strings) -> CommandView {
     if e.long {
         notes.push(s.get(key!("confirm.keepsRunning")).to_owned());
     }
-    notes.extend(e.skill.as_deref().map(visible::line));
     if lines > 1 {
         notes.push(s.text(&Text::with(key!("confirm.lines"), lines.to_string())));
     }
@@ -570,6 +572,12 @@ fn command_view(c: &Confirm, e: &Exec, s: &Strings) -> CommandView {
             visible::command_plain(&e.command)
         },
         notes,
+        skill: e.skill.as_ref().map(|f| {
+            s.line(&Told {
+                text: Text::key(key!("confirm.skill")),
+                given: [&f.skill, &f.path].map(|g| Text::Raw(g.clone())).to_vec(),
+            })
+        }),
         folder: s.text(&Text::with(
             key!("confirm.folder"),
             visible::name_plain(&e.base),
@@ -1206,7 +1214,10 @@ mod tests {
         assert!(label.contains("이 작업") && c.all_hint.unwrap().contains("이 작업"));
         assert!(c.notes.is_empty() && body.is_empty());
         let asked = Exec {
-            skill: Some("스킬".into()),
+            skill: Some(SkillFile {
+                skill: "given-skill".into(),
+                path: "given/run.sh".into(),
+            }),
             ..exec("ls", Some("t"), true)
         };
         let mut asked = chat(1, Ask::Exec(asked));
@@ -1216,7 +1227,9 @@ mod tests {
         let (label, body, c) = of(asked);
         assert_eq!(body, "이 PC의 대화에서 묻습니다.");
         assert!(label.contains("이 대화") && c.all_hint.unwrap().contains("이 대화"));
-        assert_eq!(c.notes, ["하위 에이전트의 요청: general", "스킬"]);
+        assert_eq!(c.notes, ["하위 에이전트의 요청: general"]);
+        // 스킬의 이름과 파일은 받은 글이라 문장에 끼우지 않는다.
+        assert_eq!(c.skill.unwrap().given, ["given-skill", "given/run.sh"]);
     }
 
     /// 사용자가 시킨 되돌리기 — 파일마다 할 일을 보이고, "모두"는 없다.

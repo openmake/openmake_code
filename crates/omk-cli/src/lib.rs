@@ -84,7 +84,7 @@ pub fn run(args: Vec<String>) -> u8 {
 fn report(stop: &Stop) -> u8 {
     match stop {
         Stop::Exit(code) => *code,
-        Stop::Error(m) | Stop::Named { text: m, .. } => {
+        Stop::Error(m) | Stop::Named(omk_desk::front::Said { text: m, .. }) => {
             out::err(&format!("\x1b[31m오류: {m}\x1b[0m"));
             1
         }

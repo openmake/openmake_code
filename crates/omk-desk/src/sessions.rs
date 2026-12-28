@@ -13,6 +13,7 @@ use omk_bridge_conn::device_id::{root_device_id, uuid_v4};
 use omk_bridge_core::realpath;
 use time::OffsetDateTime;
 
+use crate::front::Said;
 use crate::link::OPENMAKE;
 use crate::private_file::{self, IN_USE, busy, failed, folder_ok, look, private_dir, writer};
 
@@ -21,6 +22,7 @@ const EXT: &str = "jsonl";
 /// 읽는 세션 파일의 상한(bytes).
 const FILE_MAX: u64 = 256 * 1024 * 1024;
 const NONE_HERE: &str = "이 폴더에 그런 세션이 없습니다";
+const ELSEWHERE: &str = "다른 폴더에서 시작한 세션입니다 — 그 폴더에서 이어 하세요(--dir)";
 
 /// 한 작업 폴더의 세션들.
 #[derive(Clone)]
@@ -222,7 +224,18 @@ impl Store {
     }
 
     /// 이어 할 세션. 돌려준 `Journal` 을 쥔 동안 다른 창은 이 세션을 열지 못한다.
-    pub fn resume(&self, id: &str) -> Result<(Loaded, Journal), String> {
+    pub fn resume(&self, id: &str) -> Result<(Loaded, Journal), Said> {
+        self.reopen(id).map_err(|why| {
+            let name = match why.as_str() {
+                IN_USE => "session_busy",
+                ELSEWHERE => "session_elsewhere",
+                _ => "session_unopened",
+            };
+            Said::new(name, &[&why], why.as_str())
+        })
+    }
+
+    fn reopen(&self, id: &str) -> Result<(Loaded, Journal), String> {
         if !valid_id(id) {
             return Err(
                 "세션 id 의 꼴이 아닙니다 — id 없이 `openmake-code agent --resume` 을 쓰면 골라 엽니다".to_owned(),
@@ -231,7 +244,7 @@ impl Store {
         let path = self.file(id);
         if !self.exists()? || look(&path)?.is_none() {
             return Err(if self.elsewhere(id) {
-                "다른 폴더에서 시작한 세션입니다 — 그 폴더에서 이어 하세요(--dir)"
+                ELSEWHERE
             } else {
                 NONE_HERE
             }
@@ -403,8 +416,8 @@ mod tests {
         id
     }
 
-    fn why<T>(r: Result<T, String>) -> String {
-        r.err().unwrap()
+    fn why<T>(r: Result<T, impl Into<String>>) -> String {
+        r.err().unwrap().into()
     }
 
     #[test]

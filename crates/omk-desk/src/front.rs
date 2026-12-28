@@ -13,6 +13,7 @@ use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 
 use crate::agent_config::Settings;
 use crate::early::Early;
+use crate::extensions::SkillFile;
 use crate::link::Link;
 use crate::providers::Provider;
 
@@ -41,8 +42,8 @@ pub struct ExecMore {
     /// 일괄 승인의 범위. 내놓지 않으면 `None`.
     pub bulk: Option<&'static str>,
     pub subagent: Option<String>,
-    /// 스킬의 스크립트라는 알림. 경계가 아니다.
-    pub note: Option<String>,
+    /// 스킬에 딸린 파일을 부르는 명령이면 그 파일. 경계가 아니라 알림이다.
+    pub skill: Option<SkillFile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,14 +52,54 @@ pub enum Level {
     Warn,
 }
 
+/// 하는 말 하나 — 알림이거나 멈춘 까닭이다. 글은 CLI 의 것이라, 다른 화면은 이름으로 제 문구를 고르고 값을 곁에 보인다. 모르는
+/// 이름이면 글을 그대로 보인다. 글을 나눠 읽어 값을 꺼내지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    /// 바뀌지 않는 이름. 따로 부를 일이 없는 말이면 비었다.
+    pub name: &'static str,
+    /// 글에 든 값 — 주소·이름·수. 차례는 이름마다 정해져 있다. 받은 그대로라 보이는 쪽이 숨은 글자를 드러낸다.
+    pub given: Vec<String>,
+    /// 터미널의 글 그대로다 — ANSI 색이 들 수 있다.
+    pub text: String,
+}
+
+impl Said {
+    pub fn new(name: &'static str, given: &[&str], text: impl Into<String>) -> Said {
+        Said {
+            name,
+            given: given.iter().map(|&g| g.to_owned()).collect(),
+            text: text.into(),
+        }
+    }
+
+    /// 글만 바꾼다 — 부르는 쪽이 말머리를 붙일 때.
+    pub fn told(self, text: impl FnOnce(String) -> String) -> Said {
+        Said {
+            text: text(self.text),
+            ..self
+        }
+    }
+}
+
+impl From<String> for Said {
+    fn from(text: String) -> Said {
+        Said::new("", &[], text)
+    }
+}
+
+/// 글만 쓰는 쪽(터미널)의 것.
+impl From<Said> for String {
+    fn from(said: Said) -> String {
+        said.text
+    }
+}
+
 /// 알리는 글 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub level: Level,
-    /// 바뀌지 않는 이름 — 화면이 글 대신 제 문구를 쓰거나 골라 보일 때 본다.
-    pub name: &'static str,
-    /// 터미널의 글 그대로다 — ANSI 색이 들 수 있다.
-    pub text: String,
+    pub said: Said,
 }
 
 pub trait Notes: Send + Sync {
@@ -70,16 +111,19 @@ pub trait Notes: Send + Sync {
     fn info(&self, name: &'static str, text: &str) {
         self.say(Note {
             level: Level::Info,
-            name,
-            text: text.to_owned(),
+            said: Said::new(name, &[], text),
         });
     }
 
     fn warn(&self, name: &'static str, text: &str) {
+        self.warned(Said::new(name, &[], text));
+    }
+
+    /// 값이 든 주의.
+    fn warned(&self, said: Said) {
         self.say(Note {
             level: Level::Warn,
-            name,
-            text: text.to_owned(),
+            said,
         });
     }
 }

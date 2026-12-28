@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use super::blocks::{self, Part};
 use super::changes::UndoneFile;
+use crate::l10n::Line;
 
 /// 화면에 한 번에 주는 조각의 수.
 const WINDOW: usize = 200;
@@ -48,8 +49,8 @@ pub enum Update {
         path: String,
         kind: ChangeKind,
     },
-    Note(String),
-    Error(String, Option<Action>),
+    Note(Line),
+    Error(Line, Option<Action>),
     /// 지금까지 쓴 컨텍스트(토큰 어림).
     Used(usize),
     /// 할 일 목록 전체 — 앞의 것을 바꾼다. 이어 연 대화의 마지막 목록은 준비가 끝난 뒤에 온다.
@@ -81,7 +82,7 @@ pub struct Head {
     pub provider: String,
     pub model: String,
     pub context: usize,
-    pub lines: Vec<String>,
+    pub lines: Vec<Line>,
     /// 이 대화의 세션. 화면은 [`crate::sessions::State::Now`] 로 받는다.
     #[serde(skip)]
     pub id: Option<String>,
@@ -102,7 +103,7 @@ pub enum In {
     Past(Vec<Said>, String),
     /// 엔진의 준비가 끝났다.
     Opened(Head),
-    Failed(String),
+    Failed(Line),
     /// 화면이 보낸 질문.
     Send(String),
     /// 되돌리기(참이면 다시 하기). 쉴 때만 듣고, 끝날 때까지 질문과 같이 도는 것으로 친다.
@@ -176,12 +177,14 @@ pub enum Block {
     Note {
         id: u64,
         depth: u8,
-        text: String,
+        #[serde(flatten)]
+        line: Line,
     },
     Error {
         id: u64,
         depth: u8,
-        text: String,
+        #[serde(flatten)]
+        line: Line,
         action: Option<Action>,
     },
 }
@@ -440,16 +443,16 @@ impl Model {
                 }
             }
             Update::Changed { path, kind } => self.changed(path, kind),
-            Update::Note(text) => {
+            Update::Note(line) => {
                 self.close_answer();
-                self.add(|id| Block::Note { id, depth, text });
+                self.add(|id| Block::Note { id, depth, line });
             }
-            Update::Error(text, action) => {
+            Update::Error(line, action) => {
                 self.close_answer();
                 self.add(|id| Block::Error {
                     id,
                     depth,
-                    text,
+                    line,
                     action,
                 });
             }
@@ -548,7 +551,7 @@ impl Model {
                 self.add(|id| Block::Note {
                     id,
                     depth: 0,
-                    text: end,
+                    line: end.into(),
                 });
                 vec![]
             }
@@ -557,12 +560,12 @@ impl Model {
                 self.enter(Idle);
                 self.withdraw()
             }
-            (Opening, In::Failed(text)) => {
+            (Opening, In::Failed(line)) => {
                 self.enter(None);
                 self.add(|id| Block::Error {
                     id,
                     depth: 0,
-                    text,
+                    line,
                     action: Some(Action::Connect),
                 });
                 self.withdraw()
@@ -648,7 +651,7 @@ impl Model {
                 self.add(|id| Block::Error {
                     id,
                     depth: 0,
-                    text: String::new(),
+                    line: Line::default(),
                     action: Some(Action::New),
                 });
                 self.withdraw()
@@ -664,8 +667,8 @@ impl Model {
     /// 질문과 상관없는 알림을 대화에 남긴다. 상태는 그대로다. 바로 앞의 것과 같으면 되풀이하지 않는다.
     pub fn remark(&mut self, text: &str) {
         let last = self.view(0).blocks.pop();
-        if !matches!(last, Some(Block::Note { text: t, .. }) if t == text) {
-            self.update(Update::Note(text.to_owned()), 0);
+        if !matches!(last, Some(Block::Note { line, .. }) if line.text == text) {
+            self.update(Update::Note(text.into()), 0);
         }
     }
 
@@ -1062,7 +1065,7 @@ mod tests {
                 Block::Error {
                     id: 4,
                     depth: 0,
-                    text: String::new(),
+                    line: Line::default(),
                     action: Some(Action::New),
                 }
             ]
@@ -1134,7 +1137,7 @@ mod tests {
                 Block::Note {
                     id: 4,
                     depth: 1,
-                    text: "n".into()
+                    line: "n".into()
                 }
             ]
         );

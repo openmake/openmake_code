@@ -407,7 +407,7 @@ pub(crate) async fn repl(desk: &Desk<'_>, tty: &Tty, mut s: Session) -> Result<u
         match done {
             Ok(true) => break,
             Ok(false) => {}
-            Err(Stop::Error(m) | Stop::Named { text: m, .. }) => {
+            Err(Stop::Error(m) | Stop::Named(omk_desk::front::Said { text: m, .. })) => {
                 out::err(&format!("\x1b[31m오류: {m}\x1b[0m"));
                 tell_left(&s, before);
             }

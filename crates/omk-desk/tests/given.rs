@@ -14,7 +14,7 @@ use omk_desk::changes::{self, Now};
 use omk_desk::context::{Context, Stop};
 use omk_desk::desk::{Desk, Session, Wants};
 use omk_desk::early::Early;
-use omk_desk::front::{Asked, ExecMore, Front, Given, Note, Notes};
+use omk_desk::front::{Asked, ExecMore, Front, Given, Note, Notes, Said};
 use omk_desk::link::Link;
 use omk_desk::providers::{KeySource, Provider};
 
@@ -85,7 +85,7 @@ impl Drop for Root {
 fn told(why: Stop) -> String {
     match why {
         Stop::Exit(code) => format!("exit {code}"),
-        Stop::Error(m) | Stop::Named { text: m, .. } => m,
+        Stop::Error(m) | Stop::Named(Said { text: m, .. }) => m,
     }
 }
 

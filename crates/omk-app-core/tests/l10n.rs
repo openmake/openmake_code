@@ -138,3 +138,32 @@ fn windows_words_replace_the_mac_ones_only_on_windows() {
         }
     }
 }
+
+/// 엔진이 이름을 바꾸면 앱은 받은 글(터미널의 말)로 돌아간다. 앱이 아는 이름은 모두 엔진에 있어야 한다.
+#[test]
+fn every_name_the_app_words_is_said_by_the_engine() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ours = std::fs::read_to_string(root.join("src/said.rs")).unwrap();
+    let ours = ours.split("#[cfg(test)]").next().unwrap();
+    // 이름은 낱말과 밑줄뿐이다 — 문구 키와 파일에는 점이 있다.
+    let names: Vec<&str> = ours
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_lowercase() || "_1".contains(c))
+        })
+        .collect();
+    assert!(names.len() > 40, "{names:?}");
+    let mut engine = Vec::new();
+    files(&root.join("../omk-desk/src"), &["rs"], &mut engine);
+    for name in names {
+        let quoted = format!("\"{name}\"");
+        assert!(
+            engine.iter().any(|(_, text)| text.contains(&quoted)),
+            "{name}"
+        );
+    }
+}

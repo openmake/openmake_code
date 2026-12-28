@@ -428,7 +428,7 @@ fn a_failed_save_leaves_neither_half() {
             error(&c),
             Some(Fault {
                 at: At::Form,
-                text: Text::Raw(_)
+                said: Told { .. }
             })
         ),
         "{:?}",
@@ -443,7 +443,7 @@ fn a_broken_file_moves_only_on_save() {
     let p = pc("broken");
     p.write("{");
     let mut c = p.opened();
-    assert!(view(&c).warning.unwrap().contains("옆으로 옮기고"));
+    assert!(view(&c).warning.unwrap().text.contains("옆으로 옮기고"));
     for job in [Job::Use("a".to_owned()), Job::Forget("a".to_owned())] {
         assert!(matches!(p.models.run(job), Done::Changed(Err(_), _)));
     }
@@ -471,11 +471,12 @@ fn a_file_with_loose_permissions_is_told_how_to_fix() {
     let before = p.file();
     let mut c = p.opened();
     let warning = view(&c).warning.unwrap();
-    assert!(!warning.contains("옮기고"), "{warning}");
+    assert!(!warning.text.contains("옮기고"), "{warning:?}");
+    assert!(warning.given[0].starts_with("chmod 600 "), "{warning:?}");
     tested(&mut c, REMOTE, None, &["m1"]);
     let s = c.save(&form("m1"));
     assert_eq!(p.drive(&mut c, s), None);
-    assert_eq!(error(&c), Some(At::Form.text(Text::Raw(warning))));
+    assert_eq!(view(&c).error.unwrap().line, warning);
     assert_eq!(p.file(), before);
 }
 
@@ -1026,7 +1027,7 @@ fn a_failed_save_keeps_the_key_that_was_there() {
             let loose = std::os::unix::fs::PermissionsExt::from_mode(0o644);
             fs::set_permissions(p.base.join(providers::FILE), loose).unwrap();
             let how = providers::only_permissions(&p.base).unwrap();
-            assert_eq!(p.models.save(new_one(false, key)), Err(raw(how)));
+            assert_eq!(p.models.save(new_one(false, key)), Err(unsaved(how)));
             assert!(kept_old(&p) && p.store("a").lock().reads == 0);
         }
         // 바꾸기로 했는데 파일에 쓰지 못한다.

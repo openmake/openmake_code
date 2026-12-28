@@ -5,6 +5,7 @@ let timer = 0;
 function command(c) {
   const box = el('section');
   for (const n of c.notes) box.append(el('p', 'warn', n));
+  if (c.skill) box.append(say(el('p', 'warn'), c.skill));
   const pre = el('pre', 'command');
   pre.append(rows('', c.text, c.text.includes('\n')));
   pre.tabIndex = 0;

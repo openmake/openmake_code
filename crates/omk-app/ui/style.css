@@ -52,6 +52,25 @@ input[type=text], input[type=password] {
 .note { color: var(--dim); font-size: 12px; }
 .good { color: var(--good); }
 .warn { color: var(--warn); }
+/* 말에 딸린 값과 명령 — 접힌 줄은 들여 쓰고, 글자는 적힌 차례대로 그린다. */
+.given {
+  display: block;
+  margin: 4px 0;
+  padding: 3px 8px 3px calc(8px + 2ch);
+  max-height: 9em;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: 12px/1.5 ui-monospace, "SF Mono", Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-indent: -2ch;
+  direction: ltr;
+  unicode-bidi: bidi-override;
+  user-select: text;
+}
 .bad { color: var(--bad); }
 .cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .line { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
@@ -101,7 +120,8 @@ input[type=text], input[type=password] {
 #detail li { border-top: 1px solid var(--line); padding: 6px 0; }
 #detail li pre { max-height: 420px; overflow: auto; }
 
-.chat { display: flex; flex-direction: column; height: 100vh; min-width: 560px; min-height: 420px; overflow-x: hidden; }
+/* 가장 작은 창(560×420)은 맥에서 제목 줄을 빼면 388px 이다. */
+.chat { display: flex; flex-direction: column; height: 100vh; min-width: 560px; min-height: 380px; overflow-x: hidden; }
 .chat header, .chat footer { padding: 10px 16px; }
 .chat header { border-bottom: 1px solid var(--line); }
 .chat footer { border-top: 1px solid var(--line); }
@@ -112,7 +132,16 @@ input[type=text], input[type=password] {
 .chat #head .last { flex: none; max-width: 75%; }
 .chat #head .note { display: block; }
 .chat .acts { display: flex; flex-wrap: wrap; gap: 8px; }
-.chat #lines { font-size: 12px; overflow-wrap: anywhere; }
+/* 알림이 많아도 가장 작은 창에서 대화가 보이게 높이를 묶는다. 아래에 더 있으면 그림자가 지고, 끝까지 내리면 가려진다. */
+.chat #lines {
+  max-height: 25vh;
+  overflow-y: auto;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  background:
+    linear-gradient(var(--back), var(--back)) bottom / 100% 12px no-repeat local,
+    linear-gradient(transparent, color-mix(in srgb, var(--text) 30%, transparent)) bottom / 100% 12px no-repeat scroll;
+}
 .chat #lines .warn:first-child { margin-top: 6px; }
 
 /* 글줄은 가운데 760px 까지. 입력 칸도 같은 자리에 맞춘다. */

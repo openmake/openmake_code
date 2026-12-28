@@ -7,7 +7,7 @@ use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills, split_front
 use crate::agent_config::{inside, valid_agent_name};
 use crate::commands::COMMANDS;
 use crate::commands::{self, Custom};
-use crate::front::Notes;
+use crate::front::{Notes, Said};
 use crate::kits;
 use crate::received::{PROJECT_SKILLS, Project};
 
@@ -25,7 +25,7 @@ const TOLD_MAX: usize = 10;
 #[derive(Default)]
 pub struct Gathered {
     pub skills: Vec<Skill>,
-    pub notices: Vec<String>,
+    pub notices: Vec<Said>,
     pub commands: Vec<Custom>,
     pub agents: Vec<Subagent>,
     /// 받은 글을 지금 써도 되는 곳 — 이어 연 대화에서 여기 없는 곳의 글은 뺀다.
@@ -33,9 +33,9 @@ pub struct Gathered {
 }
 
 /// 알린다 — 많으면 앞의 것과 남은 수만.
-pub fn tell(notes: &dyn Notes, notices: &[String]) {
-    for line in shortened(notices) {
-        notes.warn("extension", &shown(notes, &line));
+pub fn tell(notes: &dyn Notes, notices: &[Said]) {
+    for said in shortened(notices) {
+        notes.warned(said.told(|line| shown(notes, &line)));
     }
 }
 
@@ -47,10 +47,11 @@ fn shown(notes: &dyn Notes, notice: &str) -> String {
     ))
 }
 
-fn shortened(notices: &[String]) -> Vec<String> {
-    let mut lines: Vec<String> = notices.iter().take(TOLD_MAX).cloned().collect();
+fn shortened(notices: &[Said]) -> Vec<Said> {
+    let mut lines: Vec<Said> = notices.iter().take(TOLD_MAX).cloned().collect();
     if let more @ 1.. = notices.len() - lines.len() {
-        lines.push(format!("확장에 관한 알림이 {more}개 더 있습니다"));
+        let text = format!("확장에 관한 알림이 {more}개 더 있습니다");
+        lines.push(Said::new("extension_more", &[&more.to_string()], text));
     }
     lines
 }
@@ -80,19 +81,23 @@ pub(crate) fn gather(
         if all.any(|d| d.is_dir()) || command_dir.is_dir() || agent_dir.is_dir() {
             out.notices.push(
                 "홈이 작업 폴더 안에 있어 사용자 확장(스킬·명령·하위 에이전트)을 쓰지 않습니다"
-                    .to_owned(),
+                    .to_owned()
+                    .into(),
             );
         }
         return out;
     }
-    (out.skills, out.notices) = scan_skills(&skill_dirs);
+    let (skills, told) = scan_skills(&skill_dirs);
+    out.skills = skills;
+    out.notices = told.into_iter().map(Said::from).collect();
     out.skills.retain(|s| {
         let mine = !inside(&s.dir, folder);
         if !mine {
-            out.notices.push(format!(
+            let told = format!(
                 "스킬 {}: 작업 폴더 안에 있어 사용자 스킬로 쓰지 않습니다",
                 s.id
-            ));
+            );
+            out.notices.push(told.into());
         }
         mine
     });
@@ -100,9 +105,8 @@ pub(crate) fn gather(
     let mut mine = |dir: &Path, what: &str| {
         let mine = !inside(dir, folder);
         if !mine {
-            out.notices.push(format!(
-                "{what} 폴더가 작업 폴더 안에 있어 사용자의 것으로 쓰지 않습니다"
-            ));
+            let told = format!("{what} 폴더가 작업 폴더 안에 있어 사용자의 것으로 쓰지 않습니다");
+            out.notices.push(told.into());
         }
         mine
     };
@@ -110,12 +114,12 @@ pub(crate) fn gather(
     if commands_mine {
         let (commands, told) = load_commands(&command_dir, Origin::User);
         out.commands = commands;
-        out.notices.extend(told);
+        out.notices.extend(told.into_iter().map(Said::from));
     }
     if agents_mine {
         let (agents, told) = load_agents(&agent_dir);
         out.agents = agents;
-        out.notices.extend(told);
+        out.notices.extend(told.into_iter().map(Said::from));
     }
     for more in received {
         out.join(more);
@@ -127,20 +131,20 @@ impl Gathered {
     fn join(&mut self, more: Project) {
         for s in more.skills {
             if self.skills.iter().any(|mine| mine.id == s.id) {
-                self.notices.push(same_name("스킬", &s.id));
+                self.notices.push(same_name("스킬", &s.id).into());
             } else {
                 self.skills.push(s);
             }
         }
         for c in more.commands {
             if self.commands.iter().any(|mine| mine.name == c.name) {
-                self.notices.push(same_name("명령", &c.name));
+                self.notices.push(same_name("명령", &c.name).into());
             } else {
                 self.commands.push(c);
             }
         }
         let lost = add_agents(&mut self.agents, &more.agents);
-        let lost = lost.iter().map(|name| same_name("에이전트", name));
+        let lost = lost.iter().map(|name| same_name("에이전트", name).into());
         self.notices.extend(lost);
     }
 }
@@ -254,9 +258,26 @@ fn agent_from(name: &str, text: &str) -> Result<(Subagent, Vec<String>), String>
     Ok((agent, unread))
 }
 
-/// 명령 글에 어느 스킬의 폴더 경로가 들어 있으면 확인 창에 더할 줄. 여럿이면 명령에서 처음 나온 것.
+/// 명령이 부르는, 스킬에 딸린 파일.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillFile {
+    /// 스킬의 이름.
+    pub skill: String,
+    /// 명령에 적힌 꼴 그대로의 경로.
+    pub path: String,
+}
+
+impl SkillFile {
+    /// 터미널의 확인 창에 더할 줄.
+    pub fn told(&self) -> String {
+        let SkillFile { skill, path } = self;
+        format!("스킬 {skill} 의 파일을 실행합니다: {path} — 샌드박스는 네트워크를 막지 않습니다")
+    }
+}
+
+/// 명령 글에 어느 스킬의 폴더 경로가 들어 있으면 그 파일. 여럿이면 명령에서 처음 나온 것.
 /// 알림이지 경계가 아니다 — `cd` 로 옮기면 지나간다.
-pub fn skill_note(command: &str, skills: &[Skill]) -> Option<String> {
+pub fn skill_file(command: &str, skills: &[Skill]) -> Option<SkillFile> {
     let ends = |c: char| c.is_whitespace() || "\"'`;|&<>()=".contains(c);
     // Windows 의 명령은 `/` 로도 적는다. 바이트 자리는 그대로다.
     let slashed = |t: &str| {
@@ -304,9 +325,10 @@ pub fn skill_note(command: &str, skills: &[Skill]) -> Option<String> {
     let (from, folder_end, id) = first?;
     let rest = &command[folder_end..];
     let path = &command[from..folder_end + rest.find(ends).unwrap_or(rest.len())];
-    Some(format!(
-        "스킬 {id} 의 파일을 실행합니다: {path} — 샌드박스는 네트워크를 막지 않습니다"
-    ))
+    Some(SkillFile {
+        skill: id.to_owned(),
+        path: path.to_owned(),
+    })
 }
 
 /// `folder` 가 나오는 첫 자리 — `…/review` 를 `…/review-2` 에서 찾지 않는다.
@@ -397,7 +419,11 @@ mod tests {
             Vec::new(),
         );
         assert!(g.skills.is_empty());
-        assert!(g.notices[0].contains("작업 폴더 안에"), "{:?}", g.notices);
+        assert!(
+            g.notices[0].text.contains("작업 폴더 안에"),
+            "{:?}",
+            g.notices
+        );
         // 홈을 모르면 아무것도 읽지 않는다.
         assert!(
             gather("", root.to_str().unwrap(), true, Vec::new())
@@ -549,7 +575,7 @@ mod tests {
         );
         assert_eq!(g.skills.len(), 1);
         assert_eq!(g.skills[0].description, "내 것");
-        assert!(g.notices[0].contains("같은 이름"), "{:?}", g.notices);
+        assert!(g.notices[0].text.contains("같은 이름"), "{:?}", g.notices);
         let none = t.0.join("none");
         let g = gather(
             none.to_str().unwrap(),
@@ -559,21 +585,21 @@ mod tests {
         );
         assert_eq!(g.skills[0].origin, Origin::Project);
         // 작업 폴더에서 상대 경로로 적은 것도 알린다.
-        let note = skill_note("sh ./.claude/skills/review/a.sh", &g.skills).unwrap();
-        assert!(note.contains(": ./.claude/skills/review/a.sh —"), "{note}");
+        let file = skill_file("sh ./.claude/skills/review/a.sh", &g.skills).unwrap();
+        assert_eq!(file.path, "./.claude/skills/review/a.sh");
     }
 
     #[test]
     fn many_notices_become_a_few_lines() {
-        let notices: Vec<String> = (0..12).map(|i| format!("스킬 {i}")).collect();
+        let notices: Vec<Said> = (0..12).map(|i| format!("스킬 {i}").into()).collect();
         assert_eq!(shortened(&notices[..10]), notices[..10]);
         let lines = shortened(&notices);
         assert_eq!(lines.len(), 11);
-        assert!(lines[10].contains("2개 더"));
+        assert!(lines[10].text.contains("2개 더"));
     }
 
     #[test]
-    fn skill_note_finds_the_path() {
+    fn the_file_of_a_skill_is_found_by_its_path() {
         let skill = |id: &str| Skill {
             id: id.into(),
             dir: PathBuf::from(format!("/home/me/.agents/skills/{id}")),
@@ -584,7 +610,7 @@ mod tests {
             hidden: false,
         };
         let skills = [skill("review"), skill("review-2")];
-        let note = |command: &str| skill_note(command, &skills);
+        let note = |command: &str| skill_file(command, &skills).map(|f| f.told());
         for (command, id, path) in [
             (
                 "python /home/me/.agents/skills/review/run.py --fast",
@@ -637,16 +663,14 @@ mod tests {
         };
         for home in ["/home/me", "~", "$HOME", "${HOME}"] {
             let path = format!("{home}/.local/share/openmake-code/bundles/kit/skills/review/a.sh");
-            let note = skill_note(&format!("sh \"{path}\" x"), std::slice::from_ref(&kit));
+            let note = skill_file(&format!("sh \"{path}\" x"), std::slice::from_ref(&kit));
             assert!(
-                note.is_some_and(
-                    |n| n.contains(&format!("스킬 review 의 파일을 실행합니다: {path} —"))
-                ),
+                note.is_some_and(|f| f.skill == "review" && f.path == path),
                 "{path}"
             );
         }
         let other = "sh ~/.local/share/openmake-code/bundles/kit2/skills/review/a.sh";
-        assert_eq!(skill_note(other, &[kit]), None);
+        assert_eq!(skill_file(other, &[kit]), None);
         assert_eq!(note("ls ~/.agents/skills/reviewer"), None);
     }
 }

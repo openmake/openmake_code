@@ -21,7 +21,7 @@ use crate::connect::{Key, KeyState};
 use crate::dialog::{Answer, Message};
 use crate::key;
 use crate::keys::Secret;
-use crate::l10n::{Strings, Text};
+use crate::l10n::{Line, Strings, Text};
 use crate::notice::{self, CHAT_ASKS, CHAT_END};
 
 /// 대화 창에서 온 말과 엔진·일꾼의 말.
@@ -82,8 +82,8 @@ pub(super) struct Chat {
     /// 지난번 폴더. 비면 없다.
     pub(super) folder: String,
     /// 엔진에 넘길 다음 대화와, 그 머리에 더할 줄.
-    next: Option<(Open, Vec<String>)>,
-    lines: Vec<String>,
+    next: Option<(Open, Vec<Line>)>,
+    lines: Vec<Line>,
     /// 답을 기다리는 물음.
     asks: BTreeSet<u64>,
     /// 물음이 있다고 알림을 냈다.
@@ -393,10 +393,10 @@ impl<S: Shell> Controller<S> {
         };
         let mut lines = Vec::new();
         if home {
-            lines.push(self.strings.get(key!("chat.folder.home")).to_owned());
+            lines.push(self.strings.get(key!("chat.folder.home")).into());
         }
         if shared {
-            lines.push(self.strings.get(key!("chat.folder.shared")).to_owned());
+            lines.push(self.strings.get(key!("chat.folder.shared")).into());
         }
         let open = Open {
             folder: folder.clone(),
@@ -574,10 +574,12 @@ impl<S: Shell> Controller<S> {
     /// 엔진이 까닭 없이 끝난 자리에 글을 넣는다.
     fn explain(&self, blocks: &mut [Block]) {
         for b in blocks {
-            if let Block::Error { text, .. } = b
-                && text.is_empty()
+            if let Block::Error { line, .. } = b
+                && line.text.is_empty()
             {
-                self.strings.get(key!("chat.closed")).clone_into(text);
+                self.strings
+                    .get(key!("chat.closed"))
+                    .clone_into(&mut line.text);
             }
         }
     }

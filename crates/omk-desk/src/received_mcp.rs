@@ -6,7 +6,7 @@ use std::path::Path;
 use omk_mcp::{McpConfig, Place, ServerKind, Untrusted, UntrustedServer};
 
 use crate::early::{Early, Server};
-use crate::front::{Env, Front};
+use crate::front::{Env, Front, Said};
 use crate::trust::{self, Trust};
 
 pub const PROJECT_FILE: &str = "opencode.json";
@@ -35,6 +35,14 @@ impl Source {
     }
 
     /// 거절한 답을 바꾸는 법.
+    /// 받은 곳의 이름만 — 파일이거나 꾸러미다.
+    fn given(&self) -> &str {
+        match self {
+            Source::Project => PROJECT_FILE,
+            Source::Bundle(name) => name,
+        }
+    }
+
     fn ask_again(&self) -> &'static str {
         match self {
             Source::Project => "openmake-code agent trust forget <폴더> 를 치고 다시 여세요",
@@ -93,7 +101,7 @@ impl Source {
 #[derive(Default)]
 pub struct Received {
     found: Vec<(Source, Untrusted)>,
-    pub notices: Vec<String>,
+    pub notices: Vec<Said>,
 }
 
 impl Received {
@@ -107,9 +115,10 @@ impl Received {
         match McpConfig::parse_untrusted(text) {
             Ok(u) if u.servers().is_empty() && u.broken().is_empty() => {}
             Ok(u) => self.found.push((source, u)),
-            Err(e) => self.notices.push(format!(
-                "{} 의 MCP 서버를 쓰지 않습니다 — {e}",
-                source.told()
+            Err(e) => self.notices.push(Said::new(
+                "mcp_unread",
+                &[source.given(), &e.to_string()],
+                format!("{} 의 MCP 서버를 쓰지 않습니다 — {e}", source.told()),
             )),
         }
     }
@@ -121,30 +130,33 @@ pub fn read(folder: &str, bundles: &[(String, String)], auto: bool, home_inside:
     let root = Path::new(folder);
     match project_file(root) {
         Ok(Some(text)) => out.add(Source::Project, &text),
-        Ok(None) if root.join("opencode.jsonc").exists() => out.notices.push(
-            "이 폴더의 opencode.jsonc 는 읽지 않습니다 — 주석 없는 opencode.json 만 읽습니다"
-                .to_owned(),
-        ),
+        Ok(None) if root.join("opencode.jsonc").exists() => out.notices.push(Said::new(
+            "mcp_comments",
+            &[],
+            "이 폴더의 opencode.jsonc 는 읽지 않습니다 — 주석 없는 opencode.json 만 읽습니다",
+        )),
         Ok(None) => {}
-        Err(why) => out
-            .notices
-            .push(format!("이 폴더의 {PROJECT_FILE} 을 읽지 않습니다 — {why}")),
+        Err(why) => out.notices.push(Said::new(
+            "mcp_unread",
+            &[PROJECT_FILE, &why],
+            format!("이 폴더의 {PROJECT_FILE} 을 읽지 않습니다 — {why}"),
+        )),
     }
     for (name, text) in bundles {
         out.add(Source::Bundle(name.clone()), text);
     }
-    let why = match (auto, home_inside) {
-        (true, _) => "자동 승인이 켜져 있어",
-        (_, true) => "홈이나 ~/.openmake 가 작업 폴더 안에 있어",
+    let (name, why) = match (auto, home_inside) {
+        (true, _) => ("mcp_auto", "자동 승인이 켜져 있어"),
+        (_, true) => ("mcp_home", "홈이나 ~/.openmake 가 작업 폴더 안에 있어"),
         _ => return out,
     };
     if !out.found.is_empty() {
         let from: Vec<String> = out.found.iter().map(|(s, _)| s.told()).collect();
+        let given: Vec<&str> = out.found.iter().map(|(s, _)| s.given()).collect();
+        let text = format!("{why} {} 의 MCP 서버를 쓰지 않습니다", from.join(", "));
+        let told = Said::new(name, &given, text);
         out = Received::default();
-        out.notices.push(format!(
-            "{why} {} 의 MCP 서버를 쓰지 않습니다",
-            from.join(", ")
-        ));
+        out.notices.push(told);
     }
     out
 }
@@ -199,7 +211,7 @@ pub async fn allowed(
     folder: &str,
     confined: bool,
     (front, env): (&dyn Front, &Env),
-) -> (McpConfig, Vec<String>) {
+) -> (McpConfig, Vec<Said>) {
     let mut notices = received.notices;
     let mut out = McpConfig::default();
     if received.found.is_empty() {
@@ -208,7 +220,8 @@ pub async fn allowed(
     let known = match trust::load(base) {
         Ok(t) => t,
         Err(why) => {
-            notices.push(format!("받은 MCP 서버를 쓰지 않습니다 — trust.json: {why}"));
+            let text = format!("받은 MCP 서버를 쓰지 않습니다 — trust.json: {why}");
+            notices.push(Said::new("mcp_trust", &[&why], text));
             return (out, notices);
         }
     };
@@ -216,15 +229,16 @@ pub async fn allowed(
         let mut names = Vec::new();
         for s in found.servers() {
             let local = matches!(s.kind(), ServerKind::Local(_));
-            let not_used = |why: &str| {
-                format!(
+            let not_used = |name: &'static str, why: &str| {
+                let text = format!(
                     "{} 의 MCP 서버 {} 를 쓰지 않습니다 — {why}",
                     source.told(),
                     s.name()
-                )
+                );
+                Said::new(name, &[s.name(), source.given()], text)
             };
             if mine.has(s.name()) || out.has(s.name()) {
-                notices.push(not_used("같은 이름의 서버가 이미 있습니다"));
+                notices.push(not_used("mcp_same", "같은 이름의 서버가 이미 있습니다"));
                 continue;
             }
             let use_it = decide(
@@ -236,16 +250,19 @@ pub async fn allowed(
             match use_it {
                 Use::Start => names.push(s.name()),
                 Use::Unconfined => notices.push(not_used(
+                    "mcp_unconfined",
                     "받은 로컬 서버는 가둬서만 띄우는데 이 PC 에서는 가두지 못합니다",
                 )),
                 Use::Ask | Use::NoTerminal if source.refused(&known, folder, s) => {
-                    notices.push(not_used(&format!(
-                        "쓰지 않기로 했습니다(바꾸려면 {})",
-                        source.ask_again()
-                    )));
+                    let name = match source {
+                        Source::Project => "mcp_denied",
+                        Source::Bundle(_) => "mcp_denied_bundle",
+                    };
+                    let why = format!("쓰지 않기로 했습니다(바꾸려면 {})", source.ask_again());
+                    notices.push(not_used(name, &why));
                 }
                 Use::NoTerminal => {
-                    notices.push(not_used("대화형에서 허락할 수 있습니다"));
+                    notices.push(not_used("mcp_unasked", "대화형에서 허락할 수 있습니다"));
                 }
                 Use::Ask => {
                     let answer = match Server::of(source, s, folder) {
@@ -253,15 +270,16 @@ pub async fn allowed(
                         None => None,
                     };
                     let Some(yes) = answer else {
-                        notices.push(not_used(TOO_LONG));
+                        notices.push(not_used("mcp_long", TOO_LONG));
                         continue;
                     };
                     match source.answer(base, folder, s, yes) {
                         Ok(()) if yes => names.push(s.name()),
                         Ok(()) => {}
-                        Err(why) => notices.push(not_used(&format!(
-                            "답을 적지 못했습니다(trust.json: {why})"
-                        ))),
+                        Err(why) => {
+                            let why = format!("답을 적지 못했습니다(trust.json: {why})");
+                            notices.push(not_used("mcp_unsaved", &why));
+                        }
                     }
                 }
             }

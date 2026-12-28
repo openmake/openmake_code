@@ -10,6 +10,13 @@ function t(key, ...args) {
   return (table[key] ?? key).replace(/%@|%ld/g, () => args[i++] ?? '');
 }
 
+/** 말 하나. 우리가 하는 말 뒤에 받은 값과 명령을 제 칸으로 붙인다 — 받은 글이 문장의 이어지는 말로 읽히지 않는다. */
+function say(parent, line) {
+  parent.append(el('span', '', line.text || ''));
+  for (const g of line.given || []) parent.append(el('code', 'given', g));
+  return parent;
+}
+
 /** 표를 받아 `data-t`(글)·`data-t-label`(aria-label·title)·`data-t-placeholder` 를 채운다. */
 async function localize() {
   const s = await invoke('strings');

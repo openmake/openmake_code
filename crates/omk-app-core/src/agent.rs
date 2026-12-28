@@ -36,9 +36,9 @@ use crate::chat::model::{Action, ChangeKind, Head, Said, Todo, TodoState, Update
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
 use crate::keys::Secret;
-use crate::l10n::{Strings, Text};
+use crate::l10n::{Line, Strings, Text};
 use crate::sessions::Quiet;
-use crate::{key, spawn};
+use crate::{key, said, spawn};
 
 /// 흘러오는 답을 모으는 시간 — 화면은 받을 때마다 답 전체를 다시 나눈다.
 const GATHER: Duration = Duration::from_millis(50);
@@ -53,7 +53,7 @@ pub enum Msg {
     Past(Vec<Said>, String),
     Opened(Head),
     /// 대화를 열지 못했다. 까닭이 비었으면 사용자가 멈춘 것이다.
-    Failed(String),
+    Failed(Line),
     Update(Update),
     /// 허락을 묻는다. 번호는 앱이 도는 동안 되풀이되지 않는다.
     Ask {
@@ -411,7 +411,7 @@ impl Front for Window {
                 sandbox: req.confined && more.bulk.is_some(),
                 kind: req.kind,
                 long: req.long,
-                skill: more.note,
+                skill: more.skill,
             });
             let mut waiting = asks.ask(more.subagent, ask);
             tokio::select! {
@@ -454,7 +454,9 @@ impl Front for Window {
     }
 
     fn abandoned(&self, _: &str) {
-        self.asks.out.update(Update::Note(self.abandoned.clone()));
+        self.asks
+            .out
+            .update(Update::Note(self.abandoned.as_str().into()));
     }
 }
 
@@ -471,36 +473,33 @@ impl Told {
     }
 
     /// 여는 일이 끝났다. 뒤에도 늘 보일 줄을 돌려준다 — 조심할 것과, 묻지 않는 것이 있다는 알림.
-    fn opened(&self) -> Vec<String> {
+    fn opened(&self) -> Vec<Line> {
         let notes = self.opening().take().unwrap_or_default();
-        notes
+        let shown = notes
             .iter()
-            .filter(|n| n.level == Level::Warn || n.name == "auto_edit")
-            .map(|n| self.words(n.name, &n.text))
-            .collect()
-    }
-
-    /// 터미널에서만 맞는 말이 든 글은 앱의 문구로 바꾼다.
-    fn words(&self, name: &str, text: &str) -> String {
-        match name {
-            "auto_edit" => self.strings.get(key!("chat.autoEdit")).to_owned(),
-            "step_limit" => self.strings.get(key!("chat.stepLimit")).to_owned(),
-            "key" => self.strings.get(key!("chat.key.refused")).to_owned(),
-            _ => uncolored(text),
+            .filter(|n| n.level == Level::Warn || n.said.name == "auto_edit");
+        let mut lines = Vec::new();
+        for n in shown {
+            let line = said::line(&n.said, &self.strings);
+            // 터미널의 글 여럿이 앱에서는 한 말일 수 있다.
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
         }
+        lines
     }
 
     /// 멈춘 까닭. 이미 알린 것이면 마지막 알림이 까닭이다.
-    fn reason(&self, why: Stop) -> String {
+    fn reason(&self, why: Stop) -> Line {
         match why {
-            Stop::Error(text) => uncolored(&text),
-            Stop::Named { name, text } => self.words(name, &text),
+            Stop::Error(text) => said::line(&text.into(), &self.strings),
+            Stop::Named(said) => said::line(&said, &self.strings),
             Stop::Exit(_) => {
                 let told = self.opening();
                 let last = told.iter().flatten().rfind(|n| n.level == Level::Warn);
                 match last {
-                    Some(n) => self.words(n.name, &n.text),
-                    None => self.strings.get(key!("chat.failed")).to_owned(),
+                    Some(n) => said::line(&n.said, &self.strings),
+                    None => self.strings.get(key!("chat.failed")).into(),
                 }
             }
         }
@@ -513,28 +512,13 @@ impl Notes for Told {
             kept.push(note);
             return;
         }
-        let text = self.words(note.name, &note.text);
-        self.out.update(Update::Note(text));
+        let line = said::line(&note.said, &self.strings);
+        self.out.update(Update::Note(line));
     }
 
     fn received(&self, text: &str) -> String {
         visible::received(text)
     }
-}
-
-/// 터미널의 색을 뗀다. 받은 글의 제어 문자는 이미 보이는 꼴이라, 남은 `ESC [ … 글자` 는 프로그램이 넣은 것뿐이다.
-fn uncolored(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find("\x1b[") {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i + 2..];
-        rest = tail
-            .find(|c: char| ('@'..='~').contains(&c))
-            .map_or("", |end| &tail[end + 1..]);
-    }
-    out.push_str(rest);
-    out
 }
 
 /// 도는 질문의 진행을 소유한 값으로 바꿔 보낸다.
@@ -550,7 +534,7 @@ struct Screen<'a> {
 impl Screen<'_> {
     fn say(&self, k: &'static str, args: Vec<String>) -> Update {
         let args = args.into_iter().map(Text::Raw).collect();
-        Update::Note(self.strings.text(&Text::Key(k, args)))
+        Update::Note(self.strings.text(&Text::Key(k, args)).into())
     }
 
     /// 화면이 보일 것이 없으면 `None`. 이름의 겹친 빈칸은 확인 창처럼 드러낸다 — 화면은 이어진 빈칸을 하나로 그린다.
@@ -749,7 +733,7 @@ async fn talk(
     // 기다리는 동안에도 멈추기와 끝내기를 듣는다. 버린 뒤에 온 키는 아무도 받지 않고 지워진다.
     let own = match until(rx, asks, spawn_blocking(move || find(&to))).await {
         Ok(Ok(Ok(own))) => own,
-        Ok(Ok(Err(why))) => return failed(out, why),
+        Ok(Ok(Err(why))) => return failed(out, why.into()),
         // 찾다가 패닉했다.
         Ok(Err(_)) => return Cut::End,
         Err(cut) => return unopened(out, cut),
@@ -837,7 +821,7 @@ async fn talk(
     cut
 }
 
-fn failed(out: &Out, why: String) -> Cut {
+fn failed(out: &Out, why: Line) -> Cut {
     out.send(Msg::Failed(why));
     Cut::Stop
 }
@@ -845,7 +829,7 @@ fn failed(out: &Out, why: String) -> Cut {
 /// 여는 동안 버렸다. 다시 여는 것이면 앞의 것은 말없이 버린다.
 fn unopened(out: &Out, cut: Cut) -> Cut {
     if matches!(cut, Cut::Stop) {
-        out.send(Msg::Failed(String::new()));
+        out.send(Msg::Failed(Line::default()));
     }
     cut
 }
@@ -918,13 +902,7 @@ async fn questions(
         let (end, cut) = match until(rx, asks, guarded(turn)).await {
             Ok(Some(Ok(()))) => (End::Finished, None),
             Ok(Some(Err(why))) => {
-                let action = matches!(
-                    &why,
-                    Stop::Named {
-                        name: "link" | "key",
-                        ..
-                    }
-                );
+                let action = matches!(&why, Stop::Named(s) if said::mends_in_connect(s.name));
                 let action = action.then_some(Action::Connect);
                 out.update(Update::Error(notes.reason(why), action));
                 (End::Failed, None)
@@ -959,7 +937,7 @@ async fn undo_files(
             true => key!("undo.none.redo"),
             false => key!("undo.none"),
         };
-        out.update(Update::Note(s.get(none).to_owned()));
+        out.update(Update::Note(s.get(none).into()));
         return Some((End::Undone, None));
     };
     if plan.writes() {
@@ -995,13 +973,13 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    use omk_desk::front::Said;
+
     use super::*;
     use crate::l10n::Lang;
 
     #[test]
-    fn terminal_colors_and_terminal_words_do_not_reach_the_app() {
-        assert_eq!(uncolored("\x1b[33m주의: a\x1b[0m b"), "주의: a b");
-        assert_eq!(uncolored("a\x1b[1"), "a");
+    fn terminal_words_do_not_reach_the_app() {
         let told = Told {
             out: Arc::new(Out(Mutex::new(Gate {
                 sink: None,
@@ -1011,21 +989,19 @@ mod tests {
             opening: Mutex::new(Some(Vec::new())),
         };
         told.info("model", "모델: m");
-        told.warn("remote", "\x1b[33m나갑니다\x1b[0m");
+        let trust = || Said::new("folder_trust", &["까닭"], "trust.json: 까닭");
+        told.warned(trust());
+        told.warned(trust());
+        told.warn("settings", "\x1b[33m받은 글\x1b[0m");
         told.info("auto_edit", "--ask-edit");
-        assert_eq!(told.reason(Stop::Exit(1)), "나갑니다");
-        assert_eq!(
-            told.opened(),
-            [
-                "나갑니다",
-                "File changes are not confirmed, as set in your settings."
-            ]
-        );
-        let limit = Stop::Named {
-            name: "step_limit",
-            text: "--max-steps".into(),
-        };
-        assert!(!told.reason(limit).contains("--"));
+        assert_eq!(told.reason(Stop::Exit(1)), "받은 글".into());
+        let lines = told.opened();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0].given, ["까닭"]);
+        assert_eq!(lines[1], "받은 글".into());
+        assert_eq!(lines[2].text, told.strings.get("chat.autoEdit"));
+        let limit = Said::new("step_limit", &[], "--max-steps").into();
+        assert!(!told.reason(limit).text.contains("--"));
     }
 
     #[tokio::test]

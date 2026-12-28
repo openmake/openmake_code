@@ -3,6 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use omk_bridge_host::visible;
+use serde::Serialize;
+
 /// 문구 키 — 그대로 돌려준다. 이 꼴로 적은 키만 시험이 찾는다.
 #[macro_export]
 macro_rules! key {
@@ -88,6 +91,45 @@ impl Text {
     }
 }
 
+/// 말 하나와 곁에 둘 것 — 받은 값([`Text::Raw`])이거나 칠 명령이다. 문장에 끼우지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Told {
+    pub text: Text,
+    pub given: Vec<Text>,
+}
+
+impl From<Text> for Told {
+    fn from(text: Text) -> Told {
+        Told {
+            text,
+            given: Vec::new(),
+        }
+    }
+}
+
+/// 화면이 그리는 말 하나 — 우리가 하는 말과, 제 칸에 보일 것(하나가 한 줄).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Line {
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<String>,
+}
+
+impl From<String> for Line {
+    fn from(text: String) -> Line {
+        Line {
+            text,
+            given: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for Line {
+    fn from(text: &str) -> Line {
+        text.to_owned().into()
+    }
+}
+
 /// 한 언어의 표.
 #[derive(Debug, Clone)]
 pub struct Strings {
@@ -132,6 +174,18 @@ impl Strings {
                 let args: Vec<String> = args.iter().map(|a| self.text(a)).collect();
                 fill(self.get(k), &args)
             }
+        }
+    }
+
+    /// 받은 값은 숨은 글자를 드러낸다.
+    pub fn line(&self, t: &Told) -> Line {
+        let given = t.given.iter().map(|g| match g {
+            Text::Raw(s) => visible::name_plain(s),
+            words => self.text(words),
+        });
+        Line {
+            text: self.text(&t.text),
+            given: given.collect(),
         }
     }
 

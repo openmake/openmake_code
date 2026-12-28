@@ -10,7 +10,7 @@ use crate::agent_config::inside;
 use crate::commands::Custom;
 use crate::early::{Early, Extensions, Listed};
 use crate::extensions::{load_agents, load_commands};
-use crate::front::Front;
+use crate::front::{Front, Said};
 use crate::kits;
 use crate::received_mcp;
 use crate::sessions;
@@ -167,7 +167,7 @@ pub fn allowed_bundles(
     (home, local_app_data): &(&str, Option<String>),
     folder: &str,
     (skills_on, auto): (bool, bool),
-) -> (Vec<Project>, Vec<String>) {
+) -> (Vec<Project>, Vec<Said>) {
     let store = kits::store(home, local_app_data.as_deref());
     if !store.is_dir() || trust::within(base, home, folder) || inside(&store, folder) {
         return (Vec::new(), Vec::new());
@@ -180,7 +180,7 @@ pub fn allowed_bundles(
                 let names = names.collect::<Vec<_>>().join(", ");
                 let told = format!("자동 승인이 켜져 있어 꾸러미의 글을 쓰지 않습니다: {names}");
                 found.iter_mut().for_each(Project::without_text);
-                return (found, vec![told]);
+                return (found, vec![Said::new("bundle_auto", &[&names], told)]);
             }
             if !skills_on {
                 found.iter_mut().for_each(|b| b.skills.clear());
@@ -189,13 +189,17 @@ pub fn allowed_bundles(
         }
         Err(why) => (
             Vec::new(),
-            vec![format!("꾸러미를 쓰지 않습니다 — trust.json: {why}")],
+            vec![Said::new(
+                "bundle_trust",
+                &[&why],
+                format!("꾸러미를 쓰지 않습니다 — trust.json: {why}"),
+            )],
         ),
     }
 }
 
 /// 허락한 뒤로 바뀌지 않은 꾸러미만. 링크인 폴더와 `.` 으로 시작하는 것은 보지 않는다.
-fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<String>) {
+fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<Said>) {
     let (mut out, mut notices) = (Vec::new(), Vec::new());
     let mut names: Vec<String> = std::fs::read_dir(store)
         .into_iter()
@@ -212,18 +216,21 @@ fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<String>) {
             !b.digest.is_empty() && trust::tree_digest(&dir).is_ok_and(|d| d == b.digest)
         });
         if !unchanged {
-            notices.push(format!(
-                "꾸러미 {name} 의 파일이 바뀌었습니다 — agent bundle add 로 다시 더하세요"
-            ));
+            let told =
+                format!("꾸러미 {name} 의 파일이 바뀌었습니다 — agent bundle add 로 다시 더하세요");
+            notices.push(Said::new("bundle_changed", &[&name], told));
             continue;
         }
         let (mut found, told) = bundle(&dir);
-        notices.extend(told);
+        notices.extend(told.into_iter().map(Said::from));
         let mcp = dir.join("mcp.json");
         if mcp.is_file() {
             match received_mcp::bounded(&mcp) {
                 Ok(text) => found.mcp = Some((name.clone(), text)),
-                Err(why) => notices.push(format!("꾸러미 {name} 의 mcp.json: {why}")),
+                Err(why) => {
+                    let told = format!("꾸러미 {name} 의 mcp.json: {why}");
+                    notices.push(Said::new("bundle_mcp", &[&name, &why], told));
+                }
             }
         }
         found.digest = trust
@@ -341,8 +348,16 @@ pub async fn allowed_project(
     skills_on: bool,
     (auto, auto_edit): (bool, bool),
     front: &dyn Front,
-) -> (Option<Project>, Vec<String>) {
-    let (found, mut notices) = project(folder, skills_on);
+) -> (Option<Project>, Vec<Said>) {
+    let (found, told) = project(folder, skills_on);
+    let mut notices: Vec<Said> = told.into_iter().map(Said::from).collect();
+    let not_read = |head: &str, why: &str| {
+        Said::new(
+            "folder_trust",
+            &[why],
+            format!("{head}이 폴더의 확장을 쓰지 않습니다 — trust.json: {why}"),
+        )
+    };
     let home_inside = trust::within(base, home, folder);
     let perms = trust::perms_digest(&perms(&found));
     let mut answer = None;
@@ -356,14 +371,7 @@ pub async fn allowed_project(
                 before = t.asked_before(folder);
                 known = t.body(folder).map(str::to_owned);
             }
-            Err(why) => {
-                return (
-                    None,
-                    vec![format!(
-                        "이 폴더의 확장을 쓰지 않습니다 — trust.json: {why}"
-                    )],
-                );
-            }
+            Err(why) => return (None, vec![not_read("", &why)]),
         }
     }
     let told = match decide(
@@ -381,19 +389,27 @@ pub async fn allowed_project(
                     let _ = trust::update(base, |t| t.set_body(folder, &body));
                 }
                 if known.is_some() {
-                    notices.insert(0, CHANGED.to_owned());
+                    notices.insert(0, Said::new("folder_changed", &[], CHANGED));
                 }
             }
             return (Some(found), notices);
         }
-        ProjectUse::Denied => {
-            "이 폴더의 확장은 쓰지 않기로 했습니다(바꾸려면 openmake-code agent trust forget <폴더> 를 치고 다시 여세요)"
-        }
-        ProjectUse::NoTerminal => "이 폴더의 확장을 쓰지 않습니다(대화형에서 허락할 수 있습니다)",
-        ProjectUse::Blocked if home_inside => {
-            "홈이나 ~/.openmake 가 작업 폴더 안에 있어 이 폴더의 확장을 쓰지 않습니다"
-        }
-        ProjectUse::Blocked => "자동 승인이 켜져 있어 이 폴더의 확장을 쓰지 않습니다",
+        ProjectUse::Denied => (
+            "folder_denied",
+            "이 폴더의 확장은 쓰지 않기로 했습니다(바꾸려면 openmake-code agent trust forget <폴더> 를 치고 다시 여세요)",
+        ),
+        ProjectUse::NoTerminal => (
+            "folder_unasked",
+            "이 폴더의 확장을 쓰지 않습니다(대화형에서 허락할 수 있습니다)",
+        ),
+        ProjectUse::Blocked if home_inside => (
+            "folder_home",
+            "홈이나 ~/.openmake 가 작업 폴더 안에 있어 이 폴더의 확장을 쓰지 않습니다",
+        ),
+        ProjectUse::Blocked => (
+            "folder_auto",
+            "자동 승인이 켜져 있어 이 폴더의 확장을 쓰지 않습니다",
+        ),
         ProjectUse::Ask => {
             let asked = Early::Project(Extensions {
                 folder: folder.to_owned(),
@@ -402,7 +418,7 @@ pub async fn allowed_project(
                 listed: Listed::of(&found),
             });
             let Some(yes) = front.early(asked).await else {
-                return (None, vec![TOO_MANY.to_owned()]);
+                return (None, vec![Said::new("folder_many", &[], TOO_MANY)]);
             };
             let text = if yes { Text::Allow } else { Text::Deny };
             let saved = trust::update(base, |t| {
@@ -412,21 +428,13 @@ pub async fn allowed_project(
             match saved {
                 Ok(()) if yes => return (Some(found), notices),
                 Ok(()) => return (None, notices),
-                Err(why) => {
-                    return (
-                        None,
-                        vec![format!(
-                            "답을 적지 못해 이 폴더의 확장을 쓰지 않습니다 — trust.json: {why}"
-                        )],
-                    );
-                }
+                Err(why) => return (None, vec![not_read("답을 적지 못해 ", &why)]),
             }
         }
     };
     // 쓰지 않을 것의 잔 사정은 알리지 않는다.
-    notices.clear();
-    notices.push(told.to_owned());
-    (None, notices)
+    let (name, text) = told;
+    (None, vec![Said::new(name, &[], text)])
 }
 
 #[cfg(test)]

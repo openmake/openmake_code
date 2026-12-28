@@ -48,11 +48,12 @@ impl Front for Screens {
         let Screens { tty, full } = self.clone();
         Box::pin(async move {
             let subagent = more.subagent.as_deref();
+            let note = more.skill.map(|s| s.told());
             let Some(wire) = full else {
-                return confirm::ask(&tty, req, more.bulk, subagent, more.note).await;
+                return confirm::ask(&tty, req, more.bulk, subagent, note).await;
             };
             let ask = Ask {
-                what: confirm::whole(&req, subagent, more.note.as_deref()),
+                what: confirm::whole(&req, subagent, note.as_deref()),
                 yes: "실행",
                 all: confirm::offers_all(&req, more.bulk).then_some("이 세션 동안 모두"),
             };
@@ -125,7 +126,7 @@ pub(crate) struct Printed;
 
 impl Notes for Printed {
     fn say(&self, note: Note) {
-        out::err(&note.text);
+        out::err(&note.said.text);
     }
 
     fn received(&self, text: &str) -> String {

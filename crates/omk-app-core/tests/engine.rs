@@ -13,7 +13,7 @@ use omk_app_core::chat::changes::{FileState, UndoneState};
 use omk_app_core::chat::model::{Action, ChangeKind, Said, Todo, TodoState, Update};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::keys::Secret;
-use omk_app_core::l10n::{Lang, Strings};
+use omk_app_core::l10n::{Lang, Line, Strings};
 use omk_bridge_conn::runtime::named_runtime;
 use omk_desk::context::Context;
 use omk_desk::desk::Start;
@@ -374,7 +374,7 @@ fn stopping_while_opening_leaves_no_reason() {
     engine.open(bed.open(&bed.silent(false), Start::New));
     std::thread::sleep(Duration::from_millis(300));
     engine.stop();
-    assert_eq!(next(&rx), Msg::Failed(String::new()));
+    assert_eq!(next(&rx), Msg::Failed(Line::default()));
     // 엔진은 남아 다음 대화를 연다.
     let (url, _) = bed.model(vec![]);
     engine.open(bed.open(&url, Start::New));
@@ -400,7 +400,7 @@ fn a_failure_tells_why() {
     engine.send("안녕".into());
     let all = done(&rx);
     assert!(
-        matches!(&all[..], [Msg::Update(Update::Error(why, Some(Action::Connect))), Msg::Done { end: End::Failed, .. }] if !why.is_empty()),
+        matches!(&all[..], [Msg::Update(Update::Error(why, Some(Action::Connect))), Msg::Done { end: End::Failed, .. }] if !why.text.is_empty()),
         "{all:?}"
     );
 }
@@ -454,7 +454,7 @@ fn moving_a_conversation_asks_first() {
     );
     assert!(asked.to.starts_with(&other), "{asked:?}");
     engine.answer(id, Answer::No);
-    assert!(matches!(next(&rx), Msg::Failed(why) if !why.is_empty()));
+    assert!(matches!(next(&rx), Msg::Failed(why) if why.text.starts_with("대화를 다른 곳으로")));
     assert!(seen.lock().unwrap().is_empty());
 }
 

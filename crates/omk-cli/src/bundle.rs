@@ -17,6 +17,7 @@ use crate::tty::{self, Tty};
 use crate::window;
 use crate::{front, out, received, trust_cmd};
 use omk_desk::early::Listed;
+use omk_desk::front::Said;
 use omk_desk::kits::store;
 use omk_desk::window::Window;
 
@@ -240,6 +241,7 @@ async fn offer(
     let (found, mut notices) = received::bundle(incoming);
     let (servers, unused) = mcp_servers(incoming)?;
     notices.extend(unused);
+    let notices: Vec<_> = notices.into_iter().map(Said::from).collect();
     crate::extensions::tell(&crate::front::Printed, &notices);
     let mut w = Window::sized(window::size());
     w.say(&format!(

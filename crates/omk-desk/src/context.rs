@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use omk_api::ApiError;
 use omk_bridge_conn::device_id::{DeviceIdentity, node_realpath_sync};
 
+use crate::front::Said;
 use crate::{api, config};
 
 /// 명령을 끝내는 까닭.
@@ -13,13 +14,19 @@ pub enum Stop {
     Exit(u8),
     /// `오류: …` 로 알리고 1(Node 판의 `main().catch`).
     Error(String),
-    /// [`Stop::Error`] 와 같다. 글에 터미널에서만 맞는 말이 들어, 다른 화면은 `name` 을 보고 제 문구를 쓴다.
-    Named { name: &'static str, text: String },
+    /// [`Stop::Error`] 와 같다. 글에 터미널에서만 맞는 말이 들어, 다른 화면은 이름을 보고 제 문구를 쓴다.
+    Named(Said),
 }
 
 impl From<String> for Stop {
     fn from(m: String) -> Stop {
         Stop::Error(m)
+    }
+}
+
+impl From<Said> for Stop {
+    fn from(said: Said) -> Stop {
+        Stop::Named(said)
     }
 }
 

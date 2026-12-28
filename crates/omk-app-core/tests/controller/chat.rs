@@ -121,7 +121,7 @@ fn from_the_menu_to_an_answer() {
     a.talk(Msg::Opened(head()));
     let v = a.chat();
     assert_eq!(v.state, State::Idle);
-    assert_eq!(v.head.unwrap().lines, ["엔진의 줄"]);
+    assert_eq!(v.head.unwrap().lines, ["엔진의 줄".into()]);
 
     assert_eq!(a.say("고쳐 줘"), None);
     a.fake.wait("talk send 고쳐 줘");
@@ -187,7 +187,7 @@ fn a_folder_that_is_also_served_is_told() {
     a.talk(Msg::Opened(head()));
     let lines = a.chat().head.unwrap().lines;
     assert_eq!(lines.len(), 2);
-    assert!(lines[1].contains("웹의 작업"), "{lines:?}");
+    assert!(lines[1].text.contains("웹의 작업"), "{lines:?}");
 }
 
 #[test]
@@ -198,10 +198,10 @@ fn an_engine_that_does_not_start_or_dies_is_told() {
     a.fake.wait("show chat");
     let error = |a: &App| match a.chat().blocks.last() {
         Some(Block::Error {
-            text,
+            line,
             action: Some(Action::New),
             ..
-        }) => text.clone(),
+        }) => line.text.clone(),
         b => panic!("{b:?}"),
     };
     assert_eq!(a.chat().state, State::None);
