@@ -29,6 +29,8 @@ use tokio::runtime::Runtime;
 mod children;
 #[path = "engine/limits.rs"]
 mod limits;
+#[path = "engine/overlap.rs"]
+mod overlap;
 
 /// 하나를 기다리는 상한. 바쁜 장비에서도 넘지 않을 만큼 길다.
 const WAIT: Duration = Duration::from_secs(20);
