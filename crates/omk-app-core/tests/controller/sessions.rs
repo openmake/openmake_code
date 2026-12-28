@@ -177,10 +177,13 @@ fn going_elsewhere_is_asked_before_the_update_questions() {
     let a = &p.app;
     a.fake.lock().update = Some(Choice::Update(block()));
     let id = p.elsewhere();
+    let drawn = || a.fake.all().iter().filter(|l| *l == "dialog true").count();
     let asked = |question: &str| {
+        let before = drawn();
         a.handle.sessions_open(id.clone());
         p.until("물음", |v| v.asking);
         assert_eq!(a.title(), "이 대화를 다른 연결로 이어 갈까요?");
+        assert!(drawn() > before, "앞에 선 물음을 창에 다시 그리지 않았다");
         a.press(Button::Choice(1));
         p.until("거둠", |v| v.opening.is_none());
         assert_eq!(a.front().as_deref(), Some(question));
