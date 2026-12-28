@@ -81,6 +81,28 @@ fn lock(f: File, wait: impl FnOnce()) -> Result<Locked, String> {
     }
 }
 
+/// 이어 쓸 세션 파일을 열어 쥔다. Windows 는 잠그기 전에 여는 데서 막혀, 거기서도 한 번 기다린다.
+fn hold(p: &Path, wait: impl FnOnce()) -> Result<Locked, String> {
+    match open(p, true) {
+        Err(e) if e == IN_USE => {
+            wait();
+            lock(open(p, true)?, || ())
+        }
+        f => lock(f?, wait),
+    }
+}
+
+/// 다른 창이 쓰는 중인지 본다 — 돌려준 것을 쥔 동안 남은 쓰지 못한다. 보는 쪽끼리는 막지 않는다. 혼자 쥐고 보면 둘이 함께 볼 때
+/// 서로를 쓰는 중으로 읽어, 아무도 쓰지 않는 대화가 열리지 않는다.
+fn peek(p: &Path) -> Result<Locked, String> {
+    let f = private_file::open_to_look(p, FILE_MAX)?.ok_or_else(|| NONE_HERE.to_owned())?;
+    #[cfg(not(windows))]
+    if matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+        return Err(IN_USE.to_owned());
+    }
+    Ok(Locked(f))
+}
+
 /// 쓰려는 쪽의 기다림 — 목록이 쓰는 중인지 보는 동안([`Store::is_open`])만 막힌 것이면 이 안에 풀린다. 새 세션은 여기서 막히면 끝까지
 /// 저장되지 않는다.
 fn nap() {
@@ -254,7 +276,7 @@ impl Store {
             }
             .to_owned());
         }
-        let mut f = lock(open(&path, true)?, nap)?;
+        let mut f = hold(&path, nap)?;
         #[cfg(unix)]
         f.0.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .map_err(|e| failed("권한을 바꾸지 못했습니다", &path, &e))?;
@@ -317,8 +339,7 @@ impl Store {
 
     /// 어느 창이 쓰는 중인가. 보는 동안만 잠근다 — 파일은 바꾸지 않는다.
     pub fn is_open(&self, id: &str) -> bool {
-        let locked = |p: &Path| lock(open(p, true)?, || ()).map(drop);
-        valid_id(id) && locked(&self.file(id)).is_err_and(|e| e == IN_USE)
+        valid_id(id) && peek(&self.file(id)).is_err_and(|e| e == IN_USE)
     }
 
     /// 마지막으로 쓴 세션의 id.
@@ -348,7 +369,12 @@ impl Store {
         }
         // 링크이거나 남의 것이면 열지 않고 그 이름만 지운다.
         if look(&path).is_ok() {
-            match writer().open(&path) {
+            let mut opened = writer().open(&path);
+            if opened.as_ref().is_err_and(busy) {
+                nap();
+                opened = writer().open(&path);
+            }
+            match opened {
                 Ok(f) => drop(lock(f, nap)?),
                 Err(e) if busy(&e) => return Err(IN_USE.to_owned()),
                 Err(_) => {}
@@ -497,24 +523,43 @@ mod tests {
         assert!(s.resume(&id).is_ok());
     }
 
-    /// 목록이 보느라 잠깐 잠근 것에 막히면 풀리기를 한 번 기다린다. 계속 쥔 것이면 쓰는 중이다.
-    #[cfg(not(windows))]
+    /// 목록이 보느라 잠깐 쥔 것에 막히면 풀리기를 한 번 기다린다. 계속 쥔 것이면 쓰는 중이다.
     #[test]
     fn a_short_look_does_not_stop_a_writer() {
-        use super::{Duration, IN_USE, lock, open};
+        use super::{Duration, IN_USE, hold, peek};
         let t = tmp("look");
         let s = store(&t, "a");
         let id = written(&s);
-        let file = || open(&s.file(&id), true).unwrap();
-        let looking = file();
-        looking.lock().unwrap();
-        assert!(lock(file(), || ()).is_err_and(|e| e == IN_USE));
-        assert!(s.is_open(&id));
+        let file = s.file(&id);
+        let looking = peek(&file).unwrap();
+        assert!(hold(&file, || ()).is_err_and(|e| e == IN_USE));
         let from = std::time::Instant::now();
         assert!(why(s.resume(&id)).contains("다른 창"));
-        assert!(from.elapsed() >= Duration::from_millis(10));
-        assert!(lock(file(), || looking.unlock().unwrap()).is_ok());
+        assert!(why(s.delete(&id)).contains("다른 창"));
+        assert!(from.elapsed() >= Duration::from_millis(20));
+        assert!(hold(&file, || drop(looking)).is_ok());
         assert!(s.resume(&id).is_ok());
+    }
+
+    /// 두 번 누르거나 두 창이 함께 목록을 읽으면 보는 것이 겹친다. 쓰는 창이 있을 때만 쓰는 중이다.
+    #[test]
+    fn looking_together_is_not_writing() {
+        let t = tmp("looks");
+        let s = store(&t, "a");
+        let id = written(&s);
+        let looking = super::peek(&s.file(&id)).unwrap();
+        assert!(!s.is_open(&id));
+        drop(looking);
+        let wrong = std::thread::scope(|scope| {
+            let look = || (0..2000).filter(|_| s.is_open(&id)).count();
+            let all: Vec<_> = (0..4).map(|_| scope.spawn(look)).collect();
+            all.into_iter().map(|h| h.join().unwrap()).sum::<usize>()
+        });
+        assert_eq!(wrong, 0);
+        let kept = s.resume(&id).unwrap();
+        assert!(s.is_open(&id));
+        drop(kept);
+        assert!(!s.is_open(&id));
     }
 
     #[test]
