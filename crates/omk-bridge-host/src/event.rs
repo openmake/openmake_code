@@ -43,6 +43,8 @@ pub enum Event {
         sandbox: bool,
         /// 무엇을 묻는가(제목 문구용) — 앱만 본다(헬퍼·FFI 의 이벤트에는 싣지 않는다).
         kind: ConfirmKind,
+        /// 계속 도는 명령인가 — 앱만 본다(위와 같다). 코어는 "모두 허용"을 이번 것만으로 낮춘다.
+        long: bool,
     },
     AutoApprove {
         count: usize,
@@ -135,14 +137,15 @@ impl Event {
             folder: folder.to_owned(),
             sandbox,
             kind: ConfirmKind::Exec,
+            long: false,
         }
     }
 
-    /// 확인 요청의 종류를 정한다(다른 이벤트는 그대로).
+    /// 확인 요청의 종류와, 계속 도는 명령인지를 정한다(다른 이벤트는 그대로).
     #[must_use]
-    pub fn asking(mut self, of: ConfirmKind) -> Event {
-        if let Event::Confirm { kind, .. } = &mut self {
-            *kind = of;
+    pub fn asking(mut self, of: ConfirmKind, runs_on: bool) -> Event {
+        if let Event::Confirm { kind, long, .. } = &mut self {
+            (*kind, *long) = (of, runs_on);
         }
         self
     }

@@ -35,13 +35,14 @@ pub struct Confirm {
     pub sandbox: bool,
     /// 무엇을 묻는가 — 제목은 이것으로만 정한다(명령의 글은 서버가 정할 수 있다).
     pub kind: ConfirmKind,
+    /// 끝낼 때까지 도는 명령인가.
+    pub long: bool,
 }
 
 impl Confirm {
-    /// "이 작업 동안 모두 실행" 을 내놓는가 — 작업 안의 명령이고 샌드박스가 켜져 있을 때만(코어의 판정과 같은 조건). Windows 는 샌드박스가
-    /// 없어 언제나 거짓이다.
+    /// "이 작업 동안 모두 실행" 을 내놓는가. Windows 는 샌드박스가 없어 언제나 거짓이다.
     pub fn offers_all(&self) -> bool {
-        self.sandbox && self.task_id.as_deref().is_some_and(|t| !t.is_empty())
+        omk_desk::ask::offers_all(self.task_id.as_deref(), self.long, self.sandbox)
     }
 }
 
@@ -429,6 +430,7 @@ mod tests {
             folder: "/w".into(),
             sandbox,
             kind: omk_bridge_core::exec::ConfirmKind::Exec,
+            long: false,
         }
     }
 
@@ -526,15 +528,20 @@ mod tests {
     }
 
     #[test]
-    fn bulk_needs_a_task_and_a_sandbox() {
-        for (task, sandbox, offers) in [
-            (Some("t"), true, true),
-            (Some("t"), false, false),
-            (None, true, false),
-            (Some(""), true, false),
+    fn bulk_needs_a_task_a_sandbox_and_a_command_that_ends() {
+        for (task, sandbox, long, offers) in [
+            (Some("t"), true, false, true),
+            (Some("t"), true, true, false),
+            (Some("t"), false, false, false),
+            (None, true, false, false),
+            (Some(""), true, false, false),
         ] {
             let mut d = Dialogs::default();
-            d.push(Kind::Confirm(confirm(1, "ls", task, sandbox)));
+            let asked = Confirm {
+                long,
+                ..confirm(1, "ls", task, sandbox)
+            };
+            d.push(Kind::Confirm(asked));
             let t = Instant::now();
             let v = d.view(&ko(), t).unwrap();
             assert_eq!(v.buttons.iter().any(|b| b.id == "all"), offers);

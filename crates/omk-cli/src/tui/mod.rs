@@ -30,11 +30,12 @@ use crate::context::Stop;
 use crate::link::Link;
 use crate::repl::{self, Input};
 use crate::run::{SIGINT_EXIT, Signals};
-use crate::screen::{note, shown_call, todo_line, tool_line};
+use crate::screen::{note, todo_line, tool_line};
 use crate::{change_confirm, out, tty};
 use app::{Act, App, Status};
 use omk_desk::desk::{Desk, Session};
 use omk_desk::front::Progress;
+use omk_desk::shown;
 use term::{Full, Keys};
 
 /// 글이 쏟아질 때 다시 그리는 간격.
@@ -124,7 +125,7 @@ impl Feed {
     fn progress(&self, e: &Event<'_>, indent: usize) {
         match e {
             Event::ToolStart(c) => {
-                let line = format!("\x1b[2m· {}\x1b[0m", shown_call(c));
+                let line = format!("\x1b[2m· {}\x1b[0m", shown::call(c));
                 self.send(Msg::ToolStart(line, indent));
             }
             Event::ToolEnd(c, r) => self.send(Msg::ToolEnd(tool_line(c, r))),
@@ -341,7 +342,7 @@ fn show_past<'m>(app: &mut App, past: impl Iterator<Item = &'m Message>) {
                     app.talk.end_answer();
                 }
                 for c in tool_calls {
-                    let line = format!("\x1b[2m· {}\x1b[0m", shown_call(c));
+                    let line = format!("\x1b[2m· {}\x1b[0m", shown::call(c));
                     app.talk.say(&line, 0);
                 }
             }

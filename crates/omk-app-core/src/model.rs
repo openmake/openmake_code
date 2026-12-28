@@ -593,6 +593,7 @@ impl Model {
                 folder,
                 sandbox,
                 kind,
+                long,
             } => {
                 let before = self.dialogs.front_id();
                 self.dialogs.push(Kind::Confirm(Confirm {
@@ -604,6 +605,7 @@ impl Model {
                     folder,
                     sandbox,
                     kind,
+                    long,
                 }));
                 if self.dialogs.front_id() != before {
                     self.push(Effect::Dialog);

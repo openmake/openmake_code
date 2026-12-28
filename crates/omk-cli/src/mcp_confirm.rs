@@ -3,26 +3,14 @@
 
 use omk_agent::{McpAnswer, McpCall};
 use omk_bridge_host::visible;
+use omk_desk::ask;
 
 use crate::confirm::from;
-use crate::text::{head16, len16};
 use crate::tty::{Terminal, Tty};
-
-/// 먼저 보이는 줄 수와 글자 수 — 넘으면 전체 보기(v)를 안내한다.
-const PREVIEW_LINES: usize = 40;
-const PREVIEW_CHARS: usize = 2000;
-
-/// 인자의 앞부분과, 잘렸는지.
-fn preview(all: &str) -> (String, bool) {
-    let head: Vec<&str> = all.split('\n').take(PREVIEW_LINES).collect();
-    let head = head.join("\n");
-    let cut = head.len() < all.len() || len16(&head) > PREVIEW_CHARS;
-    (head16(&head, PREVIEW_CHARS), cut)
-}
 
 /// 묻는 글 — `shown` 은 인자 전체이거나 그 앞부분이다.
 fn described(c: &McpCall, shown: &str, subagent: Option<&str>) -> String {
-    let free = if c.isolated == Some(false) {
+    let free = if ask::runs_free(c) {
         " (격리 없음 — 이 PC 에서 사용자와 같은 권한으로 돕니다)"
     } else {
         ""
@@ -50,7 +38,7 @@ async fn ask_on(term: &mut impl Terminal, c: &McpCall, subagent: Option<&str>) -
         return McpAnswer::No;
     }
     let lines = c.arguments.split('\n').count();
-    let (shown, cut) = preview(&c.arguments);
+    let (shown, cut) = ask::head(&c.arguments, ask::ARGUMENTS);
     term.say(&format!("\n{}", described(c, &shown, subagent)));
     if cut {
         term.say(&format!(

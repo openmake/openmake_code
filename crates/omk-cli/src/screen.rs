@@ -6,12 +6,9 @@ use serde_json::Value;
 
 use crate::{out, text};
 use omk_desk::front::Progress;
+use omk_desk::shown;
 
-const CHANGES: [&str; 3] = ["write", "edit", "delete"];
-/// 진행 줄에 보이는 도구 인자의 길이(UTF-16 단위).
-const ARGS_SHOWN: usize = 160;
-
-/// 진행 줄에 보일 인자 — 파일 내용은 싣지 않는다(확인 창이 보인다).
+/// 줄 단위 화면의 진행 줄에 보일 인자 — 핵심만 고르는 `shown::args` 와 달리 원문 그대로다. 파일 내용은 싣지 않는다(확인 창이 보인다).
 fn shown_args(c: &ToolCall) -> String {
     let args = match serde_json::from_str::<Value>(&c.arguments) {
         Ok(v) if v.is_object() && ["write", "edit"].contains(&c.name.as_str()) => {
@@ -20,13 +17,7 @@ fn shown_args(c: &ToolCall) -> String {
         Err(_) if !c.arguments.is_empty() => "(깨진 인자)".to_owned(),
         _ => c.arguments.clone(),
     };
-    visible::line(&text::head16(&args, ARGS_SHOWN))
-}
-
-/// 결과 글의 첫 줄.
-fn first_line(s: &str) -> String {
-    let line = s.split('\n').next().unwrap_or("");
-    visible::line(&text::head16(line, ARGS_SHOWN))
+    visible::line(&text::head16(&args, shown::SHOWN))
 }
 
 /// 할 일 한 줄 — `할 일 2/5 — ▶ 라우팅`. 목록이 없으면 비었다. 항목은 모델의 글이다.
@@ -110,20 +101,20 @@ impl Screen {
             | Event::Guided(_) => return None,
             // 오래 걸릴 수 있는 것만 시작을 알린다.
             Event::ToolStart(c) if self.live => {
-                if !["exec", "diagnostics", "task"].contains(&c.name.as_str()) && !is_mcp(c) {
+                if !["exec", "diagnostics", "task"].contains(&c.name.as_str()) && !shown::is_mcp(c) {
                     return None;
                 }
-                format!("\x1b[2m· {}\x1b[0m", shown_call(c))
+                format!("\x1b[2m· {}\x1b[0m", shown::call(c))
             }
             Event::ToolEnd(c, r) if self.live => tool_line(c, r),
             Event::ToolStart(c) => format!(
                 "· {} {}",
-                visible::line(&text::head16(&c.name, ARGS_SHOWN)),
+                visible::line(&text::head16(&c.name, shown::SHOWN)),
                 shown_args(c)
             ),
-            Event::ToolEnd(_, r) if !r.ok => format!("  실패: {}", first_line(&r.text)),
-            Event::ToolEnd(c, r) if CHANGES.contains(&c.name.as_str()) => {
-                format!("  {}", first_line(&r.text))
+            Event::ToolEnd(_, r) if !r.ok => format!("  실패: {}", shown::first_line(&r.text)),
+            Event::ToolEnd(c, r) if shown::is_change(c) => {
+                format!("  {}", shown::first_line(&r.text))
             }
             Event::ToolEnd(..) => return None,
             e @ (Event::Waiting(_)
@@ -164,34 +155,6 @@ impl Progress for Screen {
     }
 }
 
-/// `<서버>__<도구>` — 내장 도구의 이름에는 `__` 가 없다.
-fn is_mcp(c: &ToolCall) -> bool {
-    c.name.contains("__")
-}
-
-/// 도구 이름과 핵심 인자.
-pub(crate) fn shown_call(c: &ToolCall) -> String {
-    let args = match serde_json::from_str::<Value>(&c.arguments) {
-        // 무엇이 핵심인지 모르는 도구다.
-        Ok(v) if v.is_object() && is_mcp(c) => c.arguments.clone(),
-        Ok(v) if v.is_object() => [
-            "action", "name", "command", "op", "pattern", "glob", "path", "offset", "agent",
-            "prompt",
-        ]
-        .iter()
-        .filter_map(|k| match &v[*k] {
-            Value::String(s) => Some(s.clone()),
-            Value::Number(n) => Some(format!("{k}={n}")),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join(" "),
-        _ => "(깨진 인자)".to_owned(),
-    };
-    let all = format!("{} {args}", c.name);
-    visible::line(&text::head16(all.trim_end(), ARGS_SHOWN))
-}
-
 /// 끝난 도구 호출 한 줄.
 pub(crate) fn tool_line(c: &ToolCall, r: &ToolResult) -> String {
     let mark = if r.ok {
@@ -199,16 +162,8 @@ pub(crate) fn tool_line(c: &ToolCall, r: &ToolResult) -> String {
     } else {
         "\x1b[31m✗\x1b[0m"
     };
-    // 읽은 내용은 찍지 않는다. 명령은 첫 줄이 종료 코드다.
-    let told = !r.ok
-        || ["exec", "server"].contains(&c.name.as_str())
-        || CHANGES.contains(&c.name.as_str());
-    let more = if told {
-        format!(" — {}", first_line(&r.text))
-    } else {
-        String::new()
-    };
-    format!("{mark} {}{more}", shown_call(c))
+    let more = shown::result(c, r).map_or(String::new(), |t| format!(" — {t}"));
+    format!("{mark} {}{more}", shown::call(c))
 }
 
 #[cfg(test)]

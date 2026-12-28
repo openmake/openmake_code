@@ -1,56 +1,21 @@
 //! 로컬 에이전트(`agent`)의 파일 변경 확인 창 — 바뀔 내용을 보인 뒤 묻는다. 셸 실행 확인(`confirm`)과 같은 차례를 쓴다.
 
-use omk_agent::{Change, ChangeAnswer, ChangeKind, DiffLine};
+use omk_agent::{Change, ChangeAnswer, ChangeKind};
 use omk_bridge_host::visible;
+use omk_desk::ask::{self, Mark, Row, rows};
 
 use crate::confirm::from;
-use crate::text::{head16, len16};
 use crate::tty::{Terminal, Tty};
 
-/// 먼저 보이는 줄 수와 글자 수 — 넘으면 전체 보기(v)를 안내한다.
-const PREVIEW_LINES: usize = 40;
-const PREVIEW_CHARS: usize = 4000;
-
-/// 화면의 한 줄 — 색, 앞의 표, 내용(원문).
-pub(crate) struct Row {
-    color: &'static str,
-    mark: String,
-    text: String,
-}
-
-impl Row {
-    fn show(&self, text: &str) -> String {
-        let body = format!("  {}{}", self.mark, visible::exact(text));
-        if self.color.is_empty() {
-            body
-        } else {
-            format!("{}{body}\x1b[0m", self.color)
-        }
-    }
-}
-
-pub(crate) fn rows(what: &ChangeKind) -> Vec<Row> {
-    let row = |color, mark: &str, text: &str| Row {
-        color,
-        mark: mark.to_owned(),
-        text: text.to_owned(),
+/// 화면의 한 줄 — `text` 는 그 줄의 내용(원문)이다.
+fn show(r: &Row<'_>) -> String {
+    let (color, mark) = match r.mark {
+        Mark::Added => ("\x1b[32m", "+ "),
+        Mark::Removed => ("\x1b[31m", "- "),
+        Mark::Same => return format!("    {}", visible::exact(&r.text)),
+        Mark::Skipped(n) => return format!("\x1b[2m  ⋯ 같은 줄 {n}개\x1b[0m"),
     };
-    match what {
-        ChangeKind::New(content) => content
-            .split('\n')
-            .map(|l| row("\x1b[32m", "+ ", l))
-            .collect(),
-        ChangeKind::Edit(lines) => lines
-            .iter()
-            .map(|l| match l {
-                DiffLine::Same(s) => row("", "  ", s),
-                DiffLine::Removed(s) => row("\x1b[31m", "- ", s),
-                DiffLine::Added(s) => row("\x1b[32m", "+ ", s),
-                DiffLine::Skipped(n) => row("\x1b[2m", &format!("⋯ 같은 줄 {n}개"), ""),
-            })
-            .collect(),
-        ChangeKind::Delete(_) | ChangeKind::Unlink => Vec::new(),
-    }
+    format!("{color}  {mark}{}\x1b[0m", visible::exact(&r.text))
 }
 
 /// 접어 둘 비교의 줄 수.
@@ -59,16 +24,11 @@ const FOLDED_LINES: usize = 400;
 /// 묻지 않고 바꾼 것을 도구 줄 아래에 접어 보일 글 — (요약, 펼친 줄). 지운 것은 보일 줄이 없다.
 pub(crate) fn folded(c: &Change) -> Option<(String, Vec<String>)> {
     let all = rows(&c.what);
-    let count = |mark: &str| all.iter().filter(|r| r.mark == mark).count();
-    let (added, removed) = (count("+ "), count("- "));
+    let (added, removed) = ask::count(&all);
     if added + removed == 0 {
         return None;
     }
-    let mut lines: Vec<String> = all
-        .iter()
-        .take(FOLDED_LINES)
-        .map(|r| r.show(&r.text))
-        .collect();
+    let mut lines: Vec<String> = all.iter().take(FOLDED_LINES).map(show).collect();
     if let Some(left) = all.len().checked_sub(FOLDED_LINES + 1) {
         lines.push(format!("  \x1b[2m… {}줄 더 있음 (/diff)\x1b[0m", left + 1));
     }
@@ -76,27 +36,15 @@ pub(crate) fn folded(c: &Change) -> Option<(String, Vec<String>)> {
     Some((summary, lines))
 }
 
-fn whole(rows: &[Row]) -> String {
-    let lines: Vec<String> = rows.iter().map(|r| r.show(&r.text)).collect();
+fn whole(rows: &[Row<'_>]) -> String {
+    let lines: Vec<String> = rows.iter().map(show).collect();
     lines.join("\n")
 }
 
 /// 앞부분과, 잘렸는지.
-pub(crate) fn preview(rows: &[Row]) -> (String, bool) {
-    let mut left = PREVIEW_CHARS;
-    let mut lines = Vec::new();
-    let mut cut = rows.len() > PREVIEW_LINES;
-    for r in rows.iter().take(PREVIEW_LINES) {
-        let len = len16(&r.text);
-        if len > left {
-            lines.push(r.show(&head16(&r.text, left)));
-            cut = true;
-            break;
-        }
-        left -= len;
-        lines.push(r.show(&r.text));
-    }
-    (lines.join("\n"), cut)
+pub(crate) fn preview(rows: &[Row<'_>]) -> (String, bool) {
+    let (head, cut) = ask::preview(rows, ask::CHANGE);
+    (whole(&head), cut)
 }
 
 fn title(c: &Change, subagent: Option<&str>) -> String {
