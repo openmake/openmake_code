@@ -251,6 +251,35 @@ mod tests {
         assert_eq!(last, Some((true, 1)));
     }
 
+    /// 확인 창과 같은 줄을 센다. 끝의 줄바꿈은 줄이 아니라 말로 알리고, 앞부분만 보일 때는 말하지 않는다.
+    #[test]
+    fn the_end_of_a_file_and_blanks_in_its_name_are_told() {
+        let s = Strings::new(Lang::En);
+        let long = "x\n".repeat(5_000) + "end";
+        let all = shown(
+            vec![
+                file("a  b", "", "1\n2\n"),
+                file("gone", "1\n2\n", "1\n3"),
+                file("long", "", &long),
+            ],
+            &s,
+        );
+        assert_ne!(all[0].path, "a  b");
+        assert_eq!((all[0].added, all[0].removed), (2, 0));
+        assert_eq!(all[0].blocks.len(), 1);
+        assert_eq!((all[1].added, all[1].removed), (1, 1));
+        let last = |f: &FileDiff| f.blocks.last().map(|b| b.text.clone());
+        assert_eq!(
+            last(&all[1]).as_deref(),
+            Some(s.get(key!("confirm.endGone")))
+        );
+        assert!(all[2].cut);
+        assert_ne!(
+            last(&all[2]).as_deref(),
+            Some(s.get(key!("confirm.endMissing")))
+        );
+    }
+
     #[test]
     fn what_was_not_done_says_why_and_where_it_is() {
         let s = Strings::new(Lang::En);

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::Ordering;
 
+use omk_app_core::chat::changes::Changes;
 use omk_app_core::chat::model as chat;
 use omk_app_core::connect;
 use omk_app_core::controller::{
@@ -36,6 +37,8 @@ pub fn handler(now: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
         "chat_view" => reply(invoke, chat_view),
         "chat_more" => reply(invoke, chat_more),
         "chat_send" => reply(invoke, chat_send),
+        "chat_changes" => reply(invoke, chat_changes),
+        "chat_undo" => reply(invoke, chat_undo),
         "connect_view" => reply(invoke, connect_view),
         "connect_test" => reply(invoke, connect_test),
         "connect_save" => reply(invoke, connect_save),
@@ -190,6 +193,26 @@ struct Question {
 
 async fn chat_send(view: Webview, a: Question) -> Reply<Sent> {
     view.state::<App>().handle.chat_send(a.text).await.ok_or(())
+}
+
+#[derive(Deserialize)]
+struct Range {
+    all: bool,
+}
+
+async fn chat_changes(view: Webview, a: Range) -> Reply<Changes> {
+    let app = view.state::<App>();
+    app.handle.chat_changes(a.all).await.ok_or(())
+}
+
+#[derive(Deserialize)]
+struct Way {
+    redo: bool,
+}
+
+/// 부르기만 한다. 바꾸기 전의 물음은 확인 창이 하고, 결과는 대화의 조각으로 온다.
+async fn chat_undo(view: Webview, a: Way) -> Reply<Sent> {
+    view.state::<App>().handle.chat_undo(a.redo).await.ok_or(())
 }
 
 #[tauri::command]

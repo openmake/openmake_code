@@ -17,6 +17,8 @@ const COMMANDS: &[&str] = &[
     "chat_view",
     "chat_more",
     "chat_send",
+    "chat_changes",
+    "chat_undo",
     "chat_stop",
     "chat_new",
     "chat_pick_folder",

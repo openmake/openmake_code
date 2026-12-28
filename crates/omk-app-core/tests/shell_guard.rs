@@ -90,6 +90,8 @@ const OPEN: [(&str, &[&str]); 5] = [
             "allow-chat-open-connect",
             "allow-chat-pick-folder",
             "allow-chat-send",
+            "allow-chat-changes",
+            "allow-chat-undo",
             "allow-chat-show-dialog",
             "allow-chat-stop",
             "allow-chat-view",

@@ -115,6 +115,28 @@ async function step(name, f) {
       assert.equal(fs.readFileSync(path.join(work, 'made.txt'), 'utf8'), '하나\n둘\n');
       await until('쉼', () => !running());
     });
+    await step('바뀐 파일을 보고, 되돌리고, 다시 한다', async () => {
+      const made = path.join(work, 'made.txt');
+      const allow = (what, done) => until(what, async () => {
+        await app.eval('dialog', 'document.querySelector("footer button")?.click()', 1000);
+        return done();
+      });
+      await press(app, 'chat', '#sideOpen');
+      await press(app, 'chat', '#sideFiles button');
+      const side = () => app.eval('chat', 'document.getElementById("side").innerText');
+      assert.ok((await side()).includes('+ 하나'), await side());
+      await press(app, 'chat', '#sideUndo');
+      await app.sees('dialog', 'made.txt', FIRST_WINDOW_MS);
+      assert.ok(fs.existsSync(made), '묻기 전에 되돌렸다');
+      await allow('되돌림', () => !fs.existsSync(made));
+      await press(app, 'chat', '#sideRedo');
+      await app.sees('dialog', 'made.txt');
+      await allow('다시 함', () => fs.existsSync(made));
+      assert.equal(fs.readFileSync(made, 'utf8'), '하나\n둘\n');
+      await until('다시 읽음', () => app.eval('chat', '!document.getElementById("sideUndo").disabled && document.querySelectorAll("#sideFiles > *").length === 1', 1000));
+      await press(app, 'chat', '#sideClose');
+      await until('쉼', () => !running());
+    });
     await step('창을 닫아도 돌고, 메뉴에서 멈춘다', async () => {
       const before = ended();
       model.replies.push({ text: '오래 걸리는 답', hold: true });

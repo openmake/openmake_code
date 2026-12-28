@@ -8,6 +8,8 @@
     "allow-chat-view",
     "allow-chat-more",
     "allow-chat-send",
+    "allow-chat-changes",
+    "allow-chat-undo",
     "allow-chat-stop",
     "allow-chat-new",
     "allow-chat-pick-folder",

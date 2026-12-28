@@ -16,10 +16,10 @@
   | 설정 | `settings_get`·`settings_save`·`settings_check_server`·`settings_open_api_access` |
   | 확인 | `dialog_current`·`dialog_answer` |
   | 작업 | `tasks_view`·`tasks_refresh`·`tasks_select`·`tasks_open_web`·`tasks_open_settings` |
-  | 대화 | `chat_view`·`chat_more`·`chat_send`·`chat_stop`·`chat_new`·`chat_pick_folder`·`chat_open_connect`·`chat_show_dialog` |
+  | 대화 | `chat_view`·`chat_more`·`chat_changes`·`chat_undo`·`chat_send`·`chat_stop`·`chat_new`·`chat_pick_folder`·`chat_open_connect`·`chat_show_dialog` |
   | 모델 연결 | `connect_view`·`connect_find`·`connect_test`·`connect_save`·`connect_use`·`connect_forget`·`connect_guide` |
 
-- 파일 변경과 명령의 허락은 확인 창에서만 답한다. 대화 창은 그 창을 앞으로 부르기만 한다.
+- 파일 변경과 명령의 허락은 확인 창에서만 답한다. 대화 창은 그 창을 앞으로 부르기만 한다. 되돌리기와 다시 하기도 바뀔 파일을 확인 창에서 보이고 허락을 받는다.
 
 - 화면에 가는 답은 주 스레드에서만 보낸다. `#[tauri::command] async fn` 과 Tauri 이벤트(`listen`)는 작업 스레드에서 답하고 거기서 웹뷰를 놓아, 창이 닫히는 순간과 겹치면 macOS 에서 앱이 죽는다(`src/commands.rs` 의 `handler`).
 - 받은 글은 글자로만 넣는다(`textContent`). CSP 는 `default-src 'none'` 에서 시작하고, `sandbox` 로 팝업·내려받기도 막는다.
@@ -58,7 +58,7 @@ node tools/app-smoke/smoke.cjs target/debug/omk-app
 node tools/app-smoke/chat.cjs target/debug/omk-app
 ```
 
-`chat.cjs` 는 OpenMake 서버 없이 이 PC 의 대화를 돈다: 가짜 모델 서버로 폴더 → 연결 → 질문 → 허락 → 답, 창을 닫은 채 멈추기와 끝나기, 도는 중의 종료. 폴더 고르기 창과 알림은 OS 의 것이라 눈으로 본다.
+`chat.cjs` 는 OpenMake 서버 없이 이 PC 의 대화를 돈다: 가짜 모델 서버로 폴더 → 연결 → 질문 → 허락 → 답, 바뀐 파일 보기 → 되돌리기 → 다시 하기, 창을 닫은 채 멈추기와 끝나기, 도는 중의 종료. 폴더 고르기 창과 알림은 OS 의 것이라 눈으로 본다.
 
 `smoke.cjs` 끝에 `--shots <폴더>` 를 붙이면 화면을 그 폴더에 찍어 둔다.
 
