@@ -368,7 +368,6 @@ impl Tools {
         self
     }
 
-    /// 켜서 쓰는 도구(todo 등)를 낸다.
     /// 붙여 둔 MCP 서버.
     pub fn mcp(&self) -> Option<&McpServers> {
         self.mcp.as_ref().map(|m| &*m.servers)
@@ -379,6 +378,7 @@ impl Tools {
         self.extras.shown()
     }
 
+    /// 켜서 쓰는 도구(todo 등)를 낸다.
     pub fn with_extras(mut self, on: ExtraTools) -> Tools {
         // 먼저 건 `on_server` 를 잃지 않는다.
         let mut extras = Extras::new(on);
