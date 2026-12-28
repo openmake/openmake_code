@@ -57,8 +57,11 @@ async function fakeModel() {
 }
 
 const type = (app, label, id, text) => app.eval(label, `(() => { const i = document.getElementById(${JSON.stringify(id)}); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input")); return true; })()`);
-/** 누를 수 있게 되면 누른다. */
-const press = (app, label, selector) => until(`${label} 의 ${selector}`, () => app.eval(label, `(() => { const b = document.querySelector(${JSON.stringify(selector)}); if (!b || b.hidden || b.disabled) return false; b.click(); return true; })()`, 1000));
+/**
+ * 사람이 누를 수 있게 되면 누른다 — 보이고, 막히지 않았을 때다. 화면의 스크립트는 `defer` 라 단추보다 늦게 온다. 접힌 칸 안의
+ * 단추를 그 전에 누르면 받을 곳이 없어 사라진다.
+ */
+const press = (app, label, selector) => until(`${label} 의 ${selector}`, () => app.eval(label, `(() => { const b = document.querySelector(${JSON.stringify(selector)}); if (!b || b.disabled || !b.checkVisibility()) return false; b.click(); return true; })()`, 1000));
 
 const passed = [];
 /** 뒤 단계는 앞의 것이 있어야 한다 — 하나가 실패하면 멈춘다. */
