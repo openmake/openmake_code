@@ -484,7 +484,11 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     engine.send("만들어 줘".into());
     let (ask, _) = asked(&rx);
     engine.answer(ask, Answer::Yes);
-    done(&rx);
+    let used = |m: &Msg| match m {
+        Msg::Update(Update::Used(n)) => Some(*n),
+        _ => None,
+    };
+    let was = done(&rx).iter().filter_map(used).max().unwrap();
 
     // 이 창에서 새 대화를 열었다가 앞의 것으로 돌아온다.
     engine.open(bed.open(&url, Start::New));
@@ -504,6 +508,9 @@ fn a_past_chat_comes_back_with_what_it_changed() {
         "{said:?}"
     );
     assert!(matches!(next(&rx), Msg::Opened(h) if h.id.as_ref() == Some(&id)));
+    // 묻기 전에도 앞의 글이 쓴 양을 안다.
+    let now = used(&next(&rx)).unwrap();
+    assert!(now >= was, "{now} < {was}");
 
     let (tx, to) = tokio::sync::oneshot::channel();
     engine.changes(true, tx);
@@ -877,7 +884,8 @@ fn todos_come_whole_and_again_when_continued() {
     let (id, _) = asked(&rx);
     engine.answer(id, Answer::Yes);
     until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
-    assert_eq!(lists(&[next(&rx)]), told[1..]);
+    let left = until_msg(&rx, |m| matches!(m, Msg::Update(Update::Todo(_))));
+    assert_eq!(lists(&left), told[1..]);
 }
 
 /// 가두어 실행하는 곳에서만 돌린다. 허용한 명령은 돌고, 멈추면 그 자식까지 끝난다.

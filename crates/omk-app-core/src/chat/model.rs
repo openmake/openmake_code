@@ -596,7 +596,9 @@ impl Model {
                 self.todos = todos;
                 vec![]
             }
-            (Running | Asking, In::Update(update)) => {
+            // 이어 연 대화가 이미 쓴 만큼은 쉬는 때에 온다.
+            (Idle, In::Update(update @ Update::Used(_)))
+            | (Running | Asking, In::Update(update)) => {
                 self.update(update, 0);
                 vec![]
             }
@@ -1115,6 +1117,21 @@ mod tests {
         m.step(In::Send("새로".into()));
         let v = m.view(seq);
         assert_eq!((v.from, v.blocks.len()), (3, 1));
+    }
+
+    /// 이어 연 대화가 이미 쓴 양은 묻기 전에 온다. 쉬는 동안의 다른 조각은 여전히 버린다.
+    #[test]
+    fn a_past_talk_tells_what_it_uses_before_a_question() {
+        let mut m = Model::default();
+        m.step(In::Open);
+        m.step(In::Past(vec![Said::Question("앞".into())], "끝".into()));
+        m.step(In::Opened(head()));
+        let seen = m.view(0).seq;
+        up(&mut m, Update::Used(12));
+        let v = m.view(0);
+        assert!(v.used == 12 && v.seq > seen);
+        up(&mut m, text("늦은 글"));
+        assert_eq!((m.view(0).seq, m.state()), (v.seq, State::Idle));
     }
 
     #[test]

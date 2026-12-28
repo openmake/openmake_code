@@ -813,6 +813,10 @@ async fn talk(
         lines: notes.opened(),
         id: session.id.clone(),
     }));
+    // 앞의 글이 이미 자리를 쓴다. 쓴 양은 답이 도는 동안에만 오므로, 다음 질문까지 0% 로 보이지 않게 먼저 알린다.
+    if past {
+        out.update(Update::Used(desk.usage(&mut session)));
+    }
     // 이어 연 대화가 남긴 것.
     let left = session.talk.todos();
     if !left.is_empty() {
