@@ -184,6 +184,9 @@ pub fn valid_env_name(n: &str) -> bool {
         && !upper.starts_with("OPENMAKE_")
 }
 
+/// MCP 설정에서 환경 변수를 부르는 꼴. 이 파일에서는 풀지 않는다.
+const ENV_REF: &str = "{env:";
+
 /// 키 값이 아닌 것을 적었으면 그 까닭 — 키는 적지 않는다.
 fn bad_key(key: &str) -> Option<&'static str> {
     let env = |n: &str| {
@@ -195,6 +198,11 @@ fn bad_key(key: &str) -> Option<&'static str> {
         .is_some_and(|(n, v)| valid_env_name(n) && env(n) && !v.trim_matches('=').is_empty())
     {
         return Some("`이름=` 을 빼고 키 값만 적으세요");
+    }
+    if key.contains(ENV_REF) {
+        return Some(
+            "이 자리는 환경 변수를 풀지 않습니다 — api_key 를 지우고 api_key_env 에 그 이름을 적으세요",
+        );
     }
     (!key.bytes().all(|b| b.is_ascii_graphic()))
         .then_some("키에 빈칸이나 영문이 아닌 글자가 있습니다 — 키 값만 적으세요")
@@ -623,7 +631,8 @@ pub fn spilled(base: &Path, broken: bool) -> Vec<String> {
     out
 }
 
-/// `api_key` 뒤에 적힌 값들. `api_key_env` 의 값은 이름이라, 이름일 수 없거나 키 같을 때만 넣는다.
+/// `api_key` 뒤에 적힌 값들. `api_key_env` 의 값은 이름이라, 이름일 수 없거나 키 같을 때만 넣는다. `{env:이름}` 뿐인 것도 이름이다 — 가리면
+/// 같은 글이 든 다른 설정이 달리 보인다.
 fn keys_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for rest in text.split("api_key").skip(1) {
@@ -641,6 +650,10 @@ fn keys_in(text: &str) -> Vec<String> {
             }
         });
         let value = &value[..end.unwrap_or(value.len())];
+        let inner = value
+            .strip_prefix(ENV_REF)
+            .and_then(|v| v.strip_suffix('}'));
+        let (named, value) = inner.map_or((named, value), |name| (true, name));
         if !value.is_empty() && (!named || looks_like_key(value) || !valid_env_name(value)) {
             out.push(value.to_owned());
         }

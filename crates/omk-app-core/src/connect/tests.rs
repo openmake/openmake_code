@@ -1177,6 +1177,21 @@ fn a_key_written_to_the_file_later_wins() {
     assert_eq!(used(true), written("sk-in-file-4"));
 }
 
+/// 파일의 `api_key` 에 적은 `{env:…}` 는 키로 쓰지 않는다 — 터미널과 같은 말로 적을 자리를 알린다.
+#[test]
+fn an_env_reference_in_the_file_is_not_used_as_the_key() {
+    let p = pc("env-ref");
+    p.write(&format!(
+        r#"{{"default":"a","providers":{{"a":{{"base_url":"{REMOTE}","model":"m","api_key":"{{env:MY_KEY}}"}}}}}}"#
+    ));
+    let all = p.models.list();
+    assert!(all.rows.is_empty());
+    let Some(Given::Got(_, why)) = all.error.unwrap().given.pop() else {
+        panic!("까닭이 없다");
+    };
+    assert!(why.contains("api_key_env"), "{why}");
+}
+
 /// 쓰지 않는 연결의 보관함은 보지 않으므로, 앱에 넣은 키가 따로 있는지 모른다고 말한다.
 #[test]
 fn where_the_key_comes_from_is_not_guessed() {

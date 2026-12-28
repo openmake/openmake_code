@@ -4,8 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::{
-    Kept, KeySource, MAX, Provider, Providers, aside_then, choose, forget, gather, keep, load,
-    looks_like_key, parse, set_aside, set_model, spilled,
+    Kept, KeySource, MAX, Provider, Providers, aside_then, choose, forget, gather, keep, keys_in,
+    load, looks_like_key, parse, set_aside, set_model, spilled,
 };
 
 const MARKER: &str = "omk_test_SYNTH_secret";
@@ -190,6 +190,14 @@ fn every_rule_is_checked_without_echoing_the_key() {
         let e = parse(text).unwrap_err();
         assert!(!e.contains(MARKER), "{what}: {e}");
     }
+    // 풀지 않는 글을 키로 보내지 않고, 적을 자리를 말한다.
+    for key in ["{env:MY_KEY}", "x{env:MY_KEY}", "{env:MY_KEY"] {
+        let e = parse(&format!(
+            r#"{{"providers":{{"a":{{"base_url":"https://x.example/v1","api_key":"{key}"}}}}}}"#
+        ));
+        let e = e.unwrap_err();
+        assert!(e.contains("api_key_env") && !e.contains("MY_KEY"), "{e}");
+    }
     assert_eq!(
         parse(r#"{"version":2}"#).unwrap_err(),
         "더 새로운 판이 쓴 파일입니다"
@@ -366,6 +374,14 @@ fn a_file_with_only_wrong_permissions_stays() {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(load(&d.0).unwrap().unwrap().all.len(), 1);
     }
+}
+
+/// `{env:이름}` 만 적은 것은 이름이라 가리지 않는다. 그 자리에 키를 넣은 것은 키다.
+#[test]
+fn a_name_in_an_env_reference_is_not_a_key() {
+    assert_eq!(keys_in(r#"{"api_key":"{env:MY_KEY}"}"#), [""; 0]);
+    let odd = format!("sk-{MARKER}");
+    assert_eq!(keys_in(&format!(r#"{{"api_key":"{{env:{odd}}}"}}"#)), [odd]);
 }
 
 /// 꼴이 깨진 파일에 적힌 키도 가릴 것에 든다.

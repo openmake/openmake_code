@@ -314,6 +314,23 @@ fn a_missing_env_key_names_only_the_variable() {
     assert!(err.contains("DIRECT_MISSING_XYZ_123"), "{err}");
 }
 
+/// `api_key` 에 적은 `{env:…}` 는 키로 보내지 않고, 이름을 적을 자리를 알린다.
+#[test]
+fn an_env_reference_is_not_sent_as_the_key() {
+    let (url, server) = serve(vec![says("답")]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768,"api_key":"{{env:HOME}}"}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1), "{}", r.out);
+    assert!(r.err.contains("api_key_env"), "{}", r.err);
+    assert!(!server.is_finished(), "모델 서버를 불렀다");
+}
+
 #[test]
 fn a_server_without_models_still_runs_when_the_model_is_set() {
     let (url, server) = serve(vec![
