@@ -88,12 +88,21 @@ fn lock(f: File, wait: impl FnOnce()) -> Result<Locked, String> {
 
 /// 이어 쓸 세션 파일을 열어 쥔다. Windows 는 잠그기 전에 여는 데서 막혀, 거기서도 한 번 기다린다.
 fn hold(p: &Path, wait: impl FnOnce()) -> Result<Locked, String> {
-    match open(p, true) {
+    let f = match open(p, true) {
         Err(e) if e == IN_USE => {
             wait();
             lock(open(p, true)?, || ())
         }
         f => lock(f?, wait),
+    };
+    still(f?, p)
+}
+
+/// 쥔 것이 아직 그 자리에 있는가. 연 뒤 잠그기 전에 다른 창이 지웠으면 이름 없는 파일이다 — 거기에 쓴 기록은 사라진다.
+fn still(f: Locked, p: &Path) -> Result<Locked, String> {
+    match look(p)? {
+        Some(_) => Ok(f),
+        None => Err(NONE_HERE.to_owned()),
     }
 }
 
@@ -361,7 +370,7 @@ impl Store {
         let f = o
             .open(&path)
             .map_err(|e| failed("세션 파일을 만들지 못했습니다", &path, &e))?;
-        let mut f = lock(f, nap)?;
+        let mut f = still(lock(f, nap)?, &path)?;
         let head = Header {
             id: id.to_owned(),
             folder: self.folder.clone(),
@@ -490,13 +499,16 @@ impl Store {
         Ok(self.ids()?.into_iter().map(row))
     }
 
-    /// 깨진 세션도 지운다. 쓰는 중인 것은 지우지 않는다.
+    /// 깨진 세션도 지운다. 쓰는 중인 것은 지우지 않는다. 되돌리기에 쓰는 앞의 내용(`<id>.undo`)을 먼저 지운다 — 그것이 남았는데 세션이
+    /// 없으면 다시 지울 길이 없다.
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let path = self.file(id);
         if !valid_id(id) || !self.exists()? || fs::symlink_metadata(&path).is_err() {
             return Err(NONE_HERE.to_owned());
         }
-        // 링크이거나 남의 것이면 열지 않고 그 이름만 지운다.
+        // 다 지울 때까지 쥔다 — 놓은 사이에 다른 창이 열면 그 창의 기록이 사라진 파일에 쌓인다. 링크이거나 남의 것이면 열지 않고 그 이름만
+        // 지운다.
+        let mut held = None;
         if look(&path).is_ok() {
             let mut opened = writer().open(&path);
             if opened.as_ref().is_err_and(busy) {
@@ -504,10 +516,17 @@ impl Store {
                 opened = writer().open(&path);
             }
             match opened {
-                Ok(f) => drop(lock(f, nap)?),
+                Ok(f) => held = Some(lock(f, nap)?),
                 Err(e) if busy(&e) => return Err(IN_USE.to_owned()),
                 Err(_) => {}
             }
+        }
+        let undo = self.dir.join(format!("{id}.undo"));
+        remove_all(&undo)
+            .map_err(|e| failed("되돌리기에 쓰는 앞의 내용을 지우지 못했습니다", &undo, &e))?;
+        // Windows 는 쥔 파일을 지우지 못한다. 놓은 사이에 다른 창이 열면 아래가 막힌다.
+        if cfg!(windows) {
+            held = None;
         }
         fs::remove_file(&path).map_err(|e| {
             if busy(&e) {
@@ -516,10 +535,7 @@ impl Store {
                 failed("지우지 못했습니다", &path, &e)
             }
         })?;
-        let undo = self.dir.join(format!("{id}.undo"));
-        if fs::symlink_metadata(&undo).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
-            let _ = fs::remove_dir_all(&undo);
-        }
+        drop(held);
         Ok(())
     }
 
@@ -535,6 +551,20 @@ impl Store {
         // 남은 것이 있으면 실패한다 — 그대로 둔다.
         let _ = fs::remove_dir(&self.dir);
         Ok((gone, kept))
+    }
+}
+
+/// 폴더째 지운다. 링크면 그 이름만 지운다. 없으면 할 일이 없다.
+fn remove_all(p: &Path) -> std::io::Result<()> {
+    let done = match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(p),
+        // Windows 의 폴더 링크는 폴더를 지우듯 지운다.
+        Ok(_) => fs::remove_file(p).or_else(|e| fs::remove_dir(p).map_err(|_| e)),
+        Err(e) => Err(e),
+    };
+    match done {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
     }
 }
 
@@ -796,6 +826,74 @@ mod tests {
         assert!(s.delete(&x).is_err());
         assert_eq!(s.delete_all().unwrap().0, 1);
         assert!(!s.dir.exists());
+    }
+
+    /// 되돌리기에 쓰는 앞의 내용이 있는 대화.
+    #[cfg(unix)]
+    fn with_undo(s: &Store) -> (String, PathBuf) {
+        let id = written(s);
+        let undo = s.dir.join(format!("{id}.undo"));
+        fs::create_dir_all(undo.join("blobs")).unwrap();
+        fs::write(undo.join("blobs/b"), "앞의 내용").unwrap();
+        (id, undo)
+    }
+
+    /// 앞의 내용이 남았는데 "지웠습니다"라고 하지 않는다 — 대화가 남아야 다시 지울 수 있다.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_stays_when_its_undo_cannot_be_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("undo-stuck");
+        let s = store(&t, "a");
+        let (id, undo) = with_undo(&s);
+        let mode = |m| fs::set_permissions(undo.join("blobs"), fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let one = s.delete(&id);
+        let all = s.delete_all().unwrap();
+        mode(0o700).unwrap();
+        assert!(why(one).contains("되돌리기"));
+        assert_eq!((all.0, all.1.len()), (0, 1));
+        assert!(s.file(&id).exists() && undo.join("blobs/b").exists());
+        s.delete(&id).unwrap();
+        assert!(!undo.exists());
+    }
+
+    /// 지우는 동안 다른 창이 열면, 그 창의 기록이 사라진 파일에 쌓인다.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_being_deleted_is_not_opened() {
+        let t = tmp("undo-race");
+        let s = store(&t, "a");
+        for _ in 0..40 {
+            let (id, _) = with_undo(&s);
+            let (go, other) = (std::sync::Barrier::new(2), s.clone());
+            std::thread::scope(|scope| {
+                let opened = scope.spawn(|| {
+                    go.wait();
+                    (0..200).find_map(|_| other.resume(&id).ok())
+                });
+                go.wait();
+                let gone = s.delete(&id).is_ok();
+                let opened = opened.join().unwrap();
+                assert!(!(gone && opened.is_some()), "지운 대화를 열었다");
+            });
+            let _ = s.delete(&id);
+        }
+    }
+
+    /// 링크는 그 이름만 지운다.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_undo_is_unlinked() {
+        let t = tmp("undo-link");
+        let s = store(&t, "a");
+        let (id, undo) = with_undo(&s);
+        let away = t.0.join("away");
+        fs::rename(&undo, &away).unwrap();
+        std::os::unix::fs::symlink(&away, &undo).unwrap();
+        s.delete(&id).unwrap();
+        assert!(fs::symlink_metadata(&undo).is_err());
+        assert!(away.join("blobs/b").exists());
     }
 
     #[cfg(unix)]
