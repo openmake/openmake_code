@@ -6,6 +6,14 @@ use omk_desk::front::Said;
 use crate::key;
 use crate::l10n::{Line, Strings, Text, Told};
 
+/// 읽은 것이 이 PC 밖으로 나간다는 알림. 먼저 보인다.
+pub fn leaves_this_pc(name: &str) -> bool {
+    matches!(
+        name,
+        "remote" | "external_model" | "remote_talk" | "external_model_talk" | "external_subagent"
+    )
+}
+
 /// 이 이름으로 멈췄으면 모델 연결 창에서 고칠 수 있다.
 pub fn mends_in_connect(name: &str) -> bool {
     [

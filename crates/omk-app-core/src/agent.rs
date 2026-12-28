@@ -473,13 +473,15 @@ impl Told {
     }
 
     /// 여는 일이 끝났다. 뒤에도 늘 보일 줄을 돌려준다 — 조심할 것과, 묻지 않는 것이 있다는 알림.
+    /// 작은 창에서는 앞의 것만 보이므로, 자료가 이 PC 밖으로 나간다는 것을 맨 앞에 둔다. 나머지는 받은 차례대로다.
     fn opened(&self) -> Vec<Line> {
         let notes = self.opening().take().unwrap_or_default();
-        let shown = notes
+        let (leaving, rest): (Vec<_>, Vec<_>) = notes
             .iter()
-            .filter(|n| n.level == Level::Warn || n.said.name == "auto_edit");
+            .filter(|n| n.level == Level::Warn || n.said.name == "auto_edit")
+            .partition(|n| said::leaves_this_pc(n.said.name));
         let mut lines = Vec::new();
-        for n in shown {
+        for n in leaving.into_iter().chain(rest) {
             let line = said::line(&n.said, &self.strings);
             // 터미널의 글 여럿이 앱에서는 한 말일 수 있다.
             if !lines.contains(&line) {
@@ -1002,6 +1004,37 @@ mod tests {
         assert_eq!(lines[2].text, told.strings.get("chat.autoEdit"));
         let limit = Said::new("step_limit", &[], "--max-steps").into();
         assert!(!told.reason(limit).text.contains("--"));
+    }
+
+    /// 작은 창에서 굴리지 않고 보이는 것은 앞의 것뿐이다.
+    #[test]
+    fn data_leaving_this_pc_is_told_first() {
+        let told = Told {
+            out: Arc::new(Out(Mutex::new(Gate {
+                sink: None,
+                text: String::new(),
+            }))),
+            strings: Strings::new(Lang::En),
+            opening: Mutex::new(Some(Vec::new())),
+        };
+        for name in [
+            "folder_unasked",
+            "remote",
+            "short_key",
+            "external_subagent",
+            "remote_talk",
+        ] {
+            told.warned(Said::new(name, &["값"], name));
+        }
+        let lines: Vec<_> = told.opened().into_iter().map(|l| l.text).collect();
+        let want = [
+            "said.remote",
+            "said.remoteSubagent",
+            "said.remoteTalk",
+            "said.folderUnasked",
+            "said.shortKey",
+        ];
+        assert_eq!(lines, want.map(|k| told.strings.get(k)));
     }
 
     #[tokio::test]
