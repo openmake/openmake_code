@@ -279,6 +279,7 @@
 "undo.end.notRecorded" = "파일은 바꿨지만 기록하지 못했습니다: %@";
 "chat.notNow" = "답이 끝난 뒤에 할 수 있습니다.";
 "chat.otherSession" = "다른 세션이 열려 있어 하지 않았습니다.";
+"chat.servers.gone" = "앞 세션이 띄운 서버를 껐습니다: %@";
 "chat.past.loading" = "읽는 중…";
 "chat.past.noMatch" = "맞는 세션이 없습니다.";
 "chat.past.noWords" = "찾을 말을 넣어 주세요.";

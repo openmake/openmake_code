@@ -63,6 +63,10 @@ pub enum Update {
     Link(Link),
     /// MCP 서버의 수가 달라졌다.
     Tools(Count),
+    /// 떠 있는 서버가 달라졌다 — 지금 떠 있는 것의 이름 전체.
+    Servers(Vec<String>),
+    /// 앞 세션을 닫으며 끈 서버를 말하는 글.
+    ServersGone(Line),
     /// 할 일 목록 전체 — 앞의 것을 바꾼다. 이어 연 대화의 마지막 목록은 준비가 끝난 뒤에 온다.
     Todo(Vec<Todo>),
     /// 되돌린(다시 한) 결과와 그 아래의 한 줄.
@@ -283,7 +287,8 @@ fn happened(update: &Update) -> bool {
         | Update::Undone { .. }
         | Update::Branch(_)
         | Update::Link(_)
-        | Update::Tools(_) => true,
+        | Update::Tools(_)
+        | Update::Servers(_) => true,
         Update::Task { inner, .. } => {
             matches!(**inner, Update::Changed { .. } | Update::ToolEnd { .. })
         }
@@ -387,6 +392,9 @@ pub struct View {
     pub blocks: Vec<Block>,
     /// 지금 도는 도구. 먼저 시작한 것이 앞에 온다. 하위 에이전트의 것도 있다.
     pub running: Vec<Now>,
+    /// 이 세션이 띄워 지금 떠 있는 서버의 이름. 스스로 끝난 것은 곧 빠진다. 없으면 자리째 없다.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<String>,
     /// 할 일 목록. 화면이 본 뒤로 그대로면 `None`, 없어졌으면 빈 목록이다.
     pub todos: Option<Vec<Todo>>,
     /// 지금 열려 있는 세션. 없으면 자리째 없다.
@@ -470,6 +478,8 @@ pub struct Model {
     files: Vec<FileChange>,
     /// 도는 도구의 (번호, 깊이), `kept` 의 자리, 시작한 때.
     running: Vec<((u64, u8), usize, u64)>,
+    /// 떠 있는 서버의 이름.
+    servers: Vec<String>,
     ended: Option<Finished>,
     /// 도는 것이 질문이 아니라 되돌리기다.
     undoing: bool,
@@ -497,6 +507,7 @@ impl Model {
             waiting: Vec::new(),
             files: Vec::new(),
             running: Vec::new(),
+            servers: Vec::new(),
             ended: None,
             undoing: false,
         }
@@ -672,6 +683,11 @@ impl Model {
                     self.seq += 1;
                 }
             }
+            Update::Servers(up) => {
+                self.servers = up;
+                self.seq += 1;
+            }
+            Update::ServersGone(line) => self.add(|id| Block::Note { id, depth, line }),
             Update::Tools(count) => {
                 if let Some(head) = &mut self.head {
                     head.tools = count;
@@ -786,6 +802,7 @@ impl Model {
                 self.running.clear();
                 self.head = Option::None;
                 self.used = 0;
+                self.servers.clear();
                 self.todos.clear();
                 self.ended = Option::None;
                 self.enter(Opening);
@@ -867,7 +884,9 @@ impl Model {
                 vec![]
             }
             // 이어 연 대화가 이미 쓴 만큼은 쉬는 때에 온다.
-            (Idle, In::Update(update @ Update::Used(_)))
+            (Idle, In::Update(update @ (Update::Used(_) | Update::Servers(_))))
+            // 열지 못했어도 앞 세션의 서버는 꺼졌다.
+            | (None | Idle, In::Update(update @ Update::ServersGone(_)))
             | (Running | Asking, In::Update(update)) => {
                 self.update(update, 0);
                 vec![]
@@ -924,6 +943,7 @@ impl Model {
             }
             (Opening | Running | Asking | Stopping, In::Closed) => {
                 self.settle(ToolState::Failed);
+                self.servers.clear();
                 if self.head.is_some() {
                     self.finish(Finished::Failed);
                 }
@@ -940,6 +960,7 @@ impl Model {
                 self.withdraw()
             }
             (Idle, In::Closed) => {
+                self.servers.clear();
                 self.enter(None);
                 vec![]
             }
@@ -991,6 +1012,7 @@ impl Model {
             from,
             blocks: self.blocks(start, self.kept.len()),
             running: self.now(),
+            servers: self.servers.clone(),
             todos: (since == 0 || self.listed > since).then(|| self.todos.clone()),
             live: self.live(),
             setup: None,
@@ -1288,6 +1310,48 @@ mod tests {
         assert_eq!(m.state(), State::Idle);
         // 끝난 도구가 도는 것으로 남지 않는다.
         assert_eq!(blocks(&m)[1], tool(2, 0, None, ToolState::Failed));
+    }
+
+    /// 떠 있는 서버는 지금 것만 있고, 없으면 자리째 없다. 앞 세션과 함께 꺼진 것은 열지 못한 뒤에도 말한다.
+    #[test]
+    fn servers_belong_to_the_session_that_started_them() {
+        let now = |m: &Model| {
+            serde_json::to_value(m.view(0))
+                .unwrap()
+                .get("servers")
+                .cloned()
+        };
+        let web = || Update::Servers(vec!["web".into()]);
+        let mut m = asked();
+        assert_eq!(now(&m), None);
+        let seq = m.view(0).seq;
+        up(&mut m, web());
+        assert!(m.view(0).seq > seq);
+        assert_eq!(now(&m), Some(serde_json::json!(["web"])));
+        // 멈추는 동안과 쉬는 동안에 온 것도 듣는다.
+        m.step(In::Stop);
+        up(&mut m, Update::Servers(vec![]));
+        assert_eq!(now(&m), None);
+        m.step(done(false));
+        up(&mut m, web());
+        assert_eq!(now(&m), Some(serde_json::json!(["web"])));
+
+        m.step(In::Open);
+        assert_eq!(now(&m), None);
+        m.step(In::Failed("까닭".into()));
+        up(&mut m, Update::ServersGone("껐습니다".into()));
+        let last = blocks(&m).pop();
+        assert!(matches!(last, Some(Block::Note { line, .. }) if line.text == "껐습니다"));
+
+        for idle in [false, true] {
+            let mut m = asked();
+            if idle {
+                m.step(done(false));
+            }
+            up(&mut m, web());
+            m.step(In::Closed);
+            assert_eq!(now(&m), None);
+        }
     }
 
     /// 화면과 정한 모양 — 가지가 없으면 자리째 없다. 멈춘 질문의 명령이 바꾼 가지도 보인다.

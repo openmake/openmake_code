@@ -279,6 +279,7 @@
 "undo.end.notRecorded" = "The files were changed, but this could not be recorded: %@";
 "chat.notNow" = "You can do this after the answer is finished.";
 "chat.otherSession" = "Another session is open, so nothing was done.";
+"chat.servers.gone" = "Servers started by the previous session were stopped: %@";
 "chat.past.loading" = "Loading…";
 "chat.past.noMatch" = "No matching sessions.";
 "chat.past.noWords" = "Enter something to search for.";

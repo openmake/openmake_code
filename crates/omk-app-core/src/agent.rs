@@ -5,6 +5,7 @@
 //! - 스레드와 런타임 일꾼의 이름이 [`WORKER_THREAD`] 로 시작한다. 여기서 난 패닉은 앱도 브리지 호스트도 내리지 않는다.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::future::{Future, pending, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
@@ -900,6 +901,8 @@ async fn serve(
     look: &Slot,
 ) {
     let mut next = None;
+    // 앞 세션을 닫으며 끈 서버 — 다음 세션이 열리거나 열지 못했을 때 한 번 말한다.
+    let mut gone = Vec::new();
     loop {
         let open = match next.take() {
             Some(open) => open,
@@ -916,15 +919,16 @@ async fn serve(
                 Some(Cmd::Send(_) | Cmd::Undo(_)) => continue,
             },
         };
-        match talk(args, *open, rx, out, asks, look).await {
-            Cut::Stop => {}
+        match talk(args, *open, rx, out, asks, look, &mut gone).await {
+            Cut::Stop => tell_gone(out, &args.strings, &mut gone),
             Cut::Open(open) => next = Some(open),
             Cut::End => return,
         }
     }
 }
 
-/// 대화 하나 — 열고, 질문을 차례로 돌리고, 닫는다. [`Cut::Stop`] 은 열지 못한 것이다.
+/// 대화 하나 — 열고, 질문을 차례로 돌리고, 닫는다. [`Cut::Stop`] 은 열지 못한 것이다. `gone` 은 앞 세션과 함께 꺼진 서버이고, 닫을 때는 이 세션의
+/// 것을 담는다.
 async fn talk(
     args: &Args,
     open: Open,
@@ -932,6 +936,7 @@ async fn talk(
     out: &Arc<Out>,
     asks: &Arc<Asks>,
     look: &Slot,
+    gone: &mut Vec<String>,
 ) -> Cut {
     let notes = Arc::new(Told {
         out: Arc::clone(out),
@@ -1055,23 +1060,53 @@ async fn talk(
     if past {
         out.update(Update::Used(desk.usage(&mut session)));
     }
+    tell_gone(out, &args.strings, gone);
     // 이어 연 대화가 남긴 것.
     let left = session.talk.todos();
     if !left.is_empty() {
         out.update(listed(left));
     }
-    let cut = questions(
+    let tools = Arc::clone(&session.tools);
+    let asked = questions(
         &desk,
         &mut session,
         (&notes, &reader, calls),
         link,
         asks,
         rx,
-    )
-    .await;
+    );
+    // 같은 태스크에서 지켜본다 — 닫은 뒤에 늦은 말이 다음 세션으로 가지 않는다.
+    let cut = tokio::select! {
+        biased;
+        cut = asked => cut,
+        never = watch_servers(&tools, out) => match never {},
+    };
+    let up = tools.servers_up().await;
     drop(lent);
-    close(&desk).await;
+    // 닫지 못했으면 껐다고 하지 않는다.
+    if close(&desk).await && matches!(cut, Cut::Open(_)) {
+        *gone = up;
+    }
     cut
+}
+
+/// 떠 있는 서버가 달라질 때마다 알린다.
+async fn watch_servers(tools: &Tools, out: &Out) -> Infallible {
+    let mut up = Vec::new();
+    loop {
+        up = tools.servers_changed(&up).await;
+        out.update(Update::Servers(up.clone()));
+    }
+}
+
+/// 앞 세션과 함께 꺼진 서버를 한 번 말한다. 세션 파일에는 남지 않는다.
+fn tell_gone(out: &Out, s: &Strings, gone: &mut Vec<String>) {
+    if gone.is_empty() {
+        return;
+    }
+    let names = Text::Raw(std::mem::take(gone).join(", "));
+    let text = Text::Key(key!("chat.servers.gone"), vec![names]);
+    out.update(Update::ServersGone(s.text(&text).into()));
 }
 
 /// 저장된 대화의 앞의 글과 한 일. 내용은 살아 있는 대화와 같은 한도로 `works` 에 담고, 쓴 호출의 수를 함께 돌려준다. 읽기만 하므로 열지 않은 대화에도 쓴다.
@@ -1175,9 +1210,9 @@ fn unopened(out: &Out, cut: Cut) -> Cut {
     cut
 }
 
-/// 띄운 서버와 명령을 닫는다. 닫히지 않는 것은 런타임과 함께 버린다.
-async fn close(desk: &Desk<'_>) {
-    let _ = timeout(CLOSE, guarded(desk.close())).await;
+/// 띄운 서버와 명령을 닫는다. 닫히지 않는 것은 런타임과 함께 버린다. 다 닫았으면 참이다.
+async fn close(desk: &Desk<'_>) -> bool {
+    matches!(timeout(CLOSE, guarded(desk.close())).await, Ok(Some(())))
 }
 
 /// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지. `link` 는 화면에 알린 연결이다 — 달라졌을 때만 다시 알린다.

@@ -169,6 +169,42 @@ fn early_exit_refusal_and_the_limit() {
     });
 }
 
+/// 떠 있는 것이 달라지면 알려 준다 — 띄운 것, 끝낸 것, 스스로 끝난 것. 그대로면 깨지 않는다.
+#[test]
+fn a_change_in_what_runs_is_told() {
+    let t = folder();
+    let a = Asked::new([ConfirmAnswer::Yes, ConfirmAnswer::Yes]);
+    block(async {
+        let tools = with_server(&t, &a).await;
+        let wait = |seen: Vec<String>| {
+            let tools = &tools;
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), tools.servers_changed(&seen)).await
+            }
+        };
+        let short = |seen: Vec<String>| {
+            let tools = &tools;
+            async move {
+                tokio::time::timeout(Duration::from_millis(1500), tools.servers_changed(&seen))
+                    .await
+            }
+        };
+        let calls = [
+            start("web", UP),
+            start("job", "echo http://localhost:5173/; sleep 1"),
+        ];
+        let (began, _) = tokio::join!(wait(vec![]), drive(&tools, &calls, omk_agent::Access::Full));
+        assert_eq!(began.unwrap(), ["web"]);
+        // `job` 은 곧 스스로 끝난다.
+        let both = vec!["web".to_owned(), "job".to_owned()];
+        assert_eq!(wait(both).await.unwrap(), ["web"]);
+        assert!(short(vec!["web".into()]).await.is_err());
+        tools.stop_server("web").await.unwrap();
+        assert!(wait(vec!["web".into()]).await.unwrap().is_empty());
+        assert!(short(vec![]).await.is_err());
+    });
+}
+
 #[test]
 fn plan_mode_has_no_server() {
     let t = folder();

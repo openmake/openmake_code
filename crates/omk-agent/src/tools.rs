@@ -419,6 +419,16 @@ impl Tools {
         self.extras.servers.status().await
     }
 
+    /// 지금 떠 있는 서버의 이름.
+    pub async fn servers_up(&self) -> Vec<String> {
+        self.extras.servers.up().await
+    }
+
+    /// 떠 있는 서버가 `seen` 과 달라질 때까지 기다린다 — 스스로 끝난 것도 안다. 한 번에 한 곳에서만 부른다.
+    pub async fn servers_changed(&self, seen: &[String]) -> Vec<String> {
+        self.extras.servers.changed(seen).await
+    }
+
     pub async fn stop_server(&self, name: &str) -> Result<(), String> {
         self.extras.servers.stop(name).await
     }
