@@ -7,6 +7,7 @@ pub mod config;
 pub mod json_help;
 pub mod link;
 pub mod private_file;
+pub mod probe;
 pub mod providers;
 pub mod sessions;
 pub mod text;

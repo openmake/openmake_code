@@ -59,8 +59,8 @@ use std::time::Duration;
 use omk_bridge_conn::runtime::host_runtime;
 use omk_bridge_host::visible;
 use omk_desk::{
-    agent_config, api, commands, config, link, private_file, providers, sessions, text, trust,
-    undo_store,
+    agent_config, api, commands, config, link, private_file, probe, providers, sessions, text,
+    trust, undo_store,
 };
 
 use args::Command;
