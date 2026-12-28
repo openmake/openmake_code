@@ -628,6 +628,44 @@ fn an_undo_is_told_after_the_conversation_is_opened_again() {
     }
 }
 
+/// 업데이트나 종료로 답의 도중에 끊긴 대화도 저장돼 있다 — 이어 열면 한 일을 알고, 되돌릴 수 있다.
+#[test]
+fn a_conversation_cut_in_the_middle_goes_on_when_opened_again() {
+    let bed = Bed::new("cut");
+    let write = |path: &str| use_tool("write", json!({"path": path, "content": "하나\n"}));
+    let (url, seen) = bed.model(vec![
+        write("a.txt"),
+        write("b.txt"),
+        plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]})),
+        says("응"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("둘을 만들어 줘".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    // 둘째의 허락을 묻는 채로 끊는다.
+    asked(&rx);
+    drop(engine);
+    until_msg(&rx, |m| *m == Msg::Closed);
+    assert!(bed.work("a.txt").exists() && !bed.work("b.txt").exists());
+
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::Last));
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    engine.send("이어서".into());
+    done(&rx);
+    let last = seen.lock().unwrap().last().unwrap().1.to_string();
+    for known in ["둘을 만들어 줘", "a.txt", "이어서"] {
+        assert!(last.contains(known), "{known}: {last}");
+    }
+    engine.undo(false);
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    assert!(!bed.work("a.txt").exists());
+    closed(engine, &rx);
+}
+
 /// 마지막 질문의 것을 되돌린 뒤 또 누르면 더 앞의 질문의 것이라고 말한다.
 #[test]
 fn undoing_an_earlier_question_is_told() {
