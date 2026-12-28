@@ -8,6 +8,7 @@ use omk_bridge_conn::sha256_hex;
 use omk_bridge_host::visible;
 
 use crate::undo_store::Entry;
+use omk_desk::changes::{self, File, Now, Span, span};
 use omk_desk::desk::Session;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,53 +34,6 @@ pub(crate) const CHANGED_SINCE: &str = "그 뒤에 바뀌어 건드리지 않았
 pub(crate) const CHANGED_BETWEEN: &str = "사이에 다른 변경이 있어 건드리지 않았습니다";
 pub(crate) const UNREADABLE: &str = "읽지 못해 건드리지 않았습니다";
 pub(crate) const NOT_KEPT: &str = "되돌릴 자료가 없어 건드리지 않았습니다";
-
-/// 한 파일에 한 일을 접은 것.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Span {
-    pub(crate) path: String,
-    pub(crate) before: Option<String>,
-    pub(crate) after: Option<String>,
-    /// 에이전트가 지웠으면 그때의 권한.
-    mode: Option<u32>,
-    /// 도중에 지운 적이 있다.
-    deleted: bool,
-    /// 앞 변경의 뒤 내용과 다음 변경의 앞 내용이 다르다 — 그 사이에 사람이나 셸이 바꿨다. 다음 변경의 앞 내용들.
-    between: Vec<Option<String>>,
-    /// 담지 못한 변경이 있다.
-    pub(crate) lost: bool,
-}
-
-/// 파일별로 처음 앞 내용과 마지막 뒤 내용 — 경로의 첫 등장 차례.
-pub(crate) fn span(entries: &[Entry]) -> Vec<Span> {
-    let mut out: Vec<Span> = Vec::new();
-    for e in entries {
-        let i = match out.iter().position(|s| s.path == e.path) {
-            Some(i) => {
-                let s = &mut out[i];
-                if !s.lost && !e.lost && s.after != e.before {
-                    s.between.push(e.before.clone());
-                }
-                i
-            }
-            None => {
-                out.push(Span {
-                    path: e.path.clone(),
-                    before: e.before.clone(),
-                    ..Span::default()
-                });
-                out.len() - 1
-            }
-        };
-        let s = &mut out[i];
-        s.after = e.after.clone();
-        s.lost |= e.lost;
-        if e.after.is_none() && !e.lost {
-            (s.mode, s.deleted) = (e.mode, true);
-        }
-    }
-    out
-}
 
 /// `entries`는 한 질문의 것(쓴 차례). `now`는 경로 → 지금 디스크 내용의 sha256(없는 파일이면 None).
 pub(crate) fn plan(
@@ -293,55 +247,24 @@ pub(crate) async fn run(session: &mut Session, redo: bool) -> Vec<String> {
 
 /// `all`이면 세션 전체, 아니면 마지막으로 변경이 있던 질문. 찍을 줄들.
 pub(crate) async fn diff(session: &Session, all: bool) -> Vec<String> {
-    let entries = {
-        let store = session.store();
-        if all {
-            store.all().to_vec()
-        } else {
-            store.of(store.last_question())
-        }
-    };
     let mut lines = Vec::new();
-    for Span {
-        path, before, lost, ..
-    } in span(&entries)
-    {
-        if lost {
-            lines.push(format!("── {} (자료가 없습니다)", visible::line(&path)));
-            continue;
-        }
-        let old = match &before {
-            None => None,
-            Some(sha) => {
-                let blob = session.store().blob(sha);
-                match blob {
-                    Ok(content) => Some(content),
-                    Err(_) => {
-                        lines.push(format!("── {} (자료가 없습니다)", visible::line(&path)));
-                        continue;
-                    }
-                }
+    for File { path, now } in changes::of(session, all).await {
+        let path = visible::line(&path);
+        let edit = match now {
+            Now::Differs { edit, .. } => edit,
+            Now::NoRecord => {
+                lines.push(format!("── {path} (자료가 없습니다)"));
+                continue;
             }
-        };
-        let now = match session.tools.text(&path).await {
-            Ok(content) => content,
-            Err(why) => {
-                lines.push(format!(
-                    "── {} (읽지 못했습니다: {})",
-                    visible::line(&path),
-                    visible::line(&why)
-                ));
+            Now::Unread(why) => {
+                let why = visible::line(&why);
+                lines.push(format!("── {path} (읽지 못했습니다: {why})"));
                 continue;
             }
         };
-        if old == now {
-            continue;
-        }
-        let diff_lines = omk_agent::line_diff(&old.unwrap_or_default(), &now.unwrap_or_default());
-        let edit = omk_agent::ChangeKind::Edit(diff_lines);
         let rows = omk_desk::ask::rows(&edit);
         let (added, removed) = omk_desk::ask::count(&rows);
-        lines.push(format!("── {} (+{added} -{removed})", visible::line(&path)));
+        lines.push(format!("── {path} (+{added} -{removed})"));
         let (shown, cut) = crate::change_confirm::preview(&rows);
         if !shown.is_empty() {
             lines.push(shown);

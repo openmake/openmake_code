@@ -3,6 +3,7 @@
 pub mod agent_config;
 pub mod api;
 pub mod ask;
+pub mod changes;
 pub mod commands;
 pub mod config;
 pub mod context;

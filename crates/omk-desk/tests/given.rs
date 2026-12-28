@@ -6,11 +6,13 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use omk_agent::{Access, Change, ChangeAnswer, McpAnswer, McpCall};
+use omk_agent::{Access, Change, ChangeAnswer, ChangeRecord, McpAnswer, McpCall};
 use omk_bridge_conn::runtime::host_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
+use omk_desk::ask::{Mark, count, rows};
+use omk_desk::changes::{self, Now};
 use omk_desk::context::{Context, Stop};
-use omk_desk::desk::{Desk, Wants};
+use omk_desk::desk::{Desk, Session, Wants};
 use omk_desk::front::{Asked, Early, ExecMore, Front, Given, Note, Notes};
 use omk_desk::link::Link;
 use omk_desk::providers::{KeySource, Provider};
@@ -124,8 +126,8 @@ fn given(app: &Arc<App>, key: Option<&'static str>) -> Given {
     }
 }
 
-/// 명령 하나를 부르고 결과의 글을 돌려준다.
-fn exec(root: &Root, app: &Arc<App>, command: &str) -> String {
+/// 대화를 열어 쓴다.
+fn open<T>(root: &Root, app: &Arc<App>, f: impl AsyncFnOnce(&Session) -> T) -> T {
     let ctx = context(root);
     let link = keyless("http://127.0.0.1:9/v1", Some("m"));
     // 가릴 값(`Desk::new` 의 마지막 인자)으로는 주지 않는다.
@@ -135,10 +137,17 @@ fn exec(root: &Root, app: &Arc<App>, command: &str) -> String {
         let desk = Desk::new(&ctx, given, &work, Wants::default(), link, Vec::new()).await;
         let mut desk = desk.map_err(told).unwrap();
         let session = desk.begin(false).await.map_err(told).unwrap();
-        let args = format!(r#"{{"command":"{command}"}}"#);
-        let done = session.tools.call(Access::Full, "exec", &args).await;
+        let done = f(&session).await;
         desk.close().await;
-        done.text
+        done
+    })
+}
+
+/// 명령 하나를 부르고 결과의 글을 돌려준다.
+fn exec(root: &Root, app: &Arc<App>, command: &str) -> String {
+    let args = format!(r#"{{"command":"{command}"}}"#);
+    open(root, app, async |s| {
+        s.tools.call(Access::Full, "exec", &args).await.text
     })
 }
 
@@ -228,4 +237,89 @@ fn the_given_choices_win_over_the_environment() {
     let bulk = cfg!(target_os = "macos");
     assert_eq!(*app.asked.lock().unwrap(), [bulk], "{text}");
     assert!(!root.0.join("work/made").exists());
+}
+
+/// 처음 바꾸기 전 내용과 지금 디스크를 견준다 — 이번 질문과 대화 전체가 다르다.
+#[test]
+fn what_changed_is_read_from_the_disk() {
+    let root = Root::new("changes");
+    let work = root.0.join("work");
+    for (name, now) in [("a", "3\n"), ("same", "0\n"), ("new", "n\n"), ("gone", "x")] {
+        std::fs::write(work.join(name), now).unwrap();
+    }
+    std::fs::write(work.join("raw"), [0xff, 0x00]).unwrap();
+    let app = Arc::new(App {
+        yes: false,
+        asked: Mutex::default(),
+    });
+    let change = |path: &str, before: Option<&str>, after: Option<&str>| ChangeRecord {
+        path: path.into(),
+        before: before.map(str::to_owned),
+        after: after.map(str::to_owned),
+        mode: None,
+        lost: false,
+    };
+    let (all, last) = open(&root, &app, async |s| {
+        assert_eq!(changes::of(s, true).await, []);
+        let lost = ChangeRecord {
+            lost: true,
+            ..change("lost", None, None)
+        };
+        {
+            let mut store = s.store();
+            for (question, c) in [
+                (1, change("a", Some("1\n"), Some("2\n"))),
+                (1, change("same", Some("0\n"), Some("9\n"))),
+                (1, change("raw", Some("글"), Some("글2"))),
+                (1, lost),
+                (2, change("a", Some("2\n"), Some("3\n"))),
+                (2, change("new", None, Some("n\n"))),
+                (2, change("deleted", Some("d"), None)),
+                (2, change("gone", Some("x"), Some("y"))),
+            ] {
+                store.add(question, &c);
+            }
+        }
+        // 우리가 쓴 뒤에 사라진 파일도 지워진 것이다.
+        std::fs::remove_file(work.join("gone")).unwrap();
+        (changes::of(s, true).await, changes::of(s, false).await)
+    });
+    let shown = |files: &[changes::File]| -> Vec<String> {
+        let one = |f: &changes::File| match &f.now {
+            Now::Differs { new, deleted, edit } => {
+                let (added, removed) = count(&rows(edit));
+                format!("{} +{added} -{removed} {new} {deleted}", f.path)
+            }
+            Now::NoRecord => format!("{} 기록 없음", f.path),
+            Now::Unread(_) => format!("{} 읽지 못함", f.path),
+        };
+        files.iter().map(one).collect()
+    };
+    let new = [
+        "new +1 -0 true false",
+        "deleted +1 -1 false true",
+        "gone +1 -1 false true",
+    ];
+    assert_eq!(
+        shown(&all),
+        [
+            &["a +1 -1 false false", "raw 읽지 못함", "lost 기록 없음"][..],
+            &new[..]
+        ]
+        .concat()
+    );
+    assert_eq!(
+        shown(&last),
+        [&["a +1 -1 false false"][..], &new[..]].concat()
+    );
+    // 이번 질문의 것은 이번 질문 앞의 내용과 견준다.
+    let removed = |files: &[changes::File]| match &files[0].now {
+        Now::Differs { edit, .. } => rows(edit)
+            .iter()
+            .find(|r| r.mark == Mark::Removed)
+            .map(|r| r.text.to_string()),
+        _ => None,
+    };
+    assert_eq!(removed(&all).as_deref(), Some("1"));
+    assert_eq!(removed(&last).as_deref(), Some("2"));
 }
