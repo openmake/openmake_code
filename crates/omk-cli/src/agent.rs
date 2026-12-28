@@ -856,9 +856,12 @@ impl<'a> Desk<'a> {
         };
         let fs_ms = fs_timeout_from_env(std::env::var("OMK_BRIDGE_FS_TIMEOUT_MS").ok().as_deref());
         let tools = Tools::new(core, fs_ms, changes).await?;
-        match tools.notice() {
-            Some(why) => out::err(&format!("주의: {}", visible::line(&why))),
-            None => unconfined::tell_once(sandboxed || tools.uses_bwrap(), &self.link),
+        if let Some(why) = tools.notice() {
+            out::err(&format!("주의: {}", visible::line(&why)));
+        }
+        // 명령을 거절하고 있으면 가두지 않은 채 도는 것이 없다.
+        if !tools.refuses_commands() {
+            unconfined::tell_once(sandboxed || tools.uses_bwrap(), &self.link);
         }
         let tools = tools.log_changes(Box::new(move |r| {
             undo.lock()

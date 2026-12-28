@@ -48,7 +48,7 @@ open "OpenMake-Code-$V-arm64.dmg"
 ### 앱 — Windows
 
 [릴리스](https://github.com/openmake/openmake_code/releases/latest)의 파일 목록에서 `OpenMake-Companion-Setup-<판>.exe` 하나를 받는다(`<판>` 은 그 릴리스의 번호다. 파일 이름만 옛 이름이고, 깔리는 앱은 `OpenMake Code` 다).
-**실행하기 전에** 받은 파일이 맞는지 PowerShell 로 본다 — 같은 릴리스의 `SHA256SUMS` 에 적힌 값과 같아야 한다. 대문자·소문자가 다르게 보여도 같은 값이다.
+**실행하기 전에** 받은 파일이 있는 폴더에서 PowerShell 을 열고, 받은 파일이 맞는지 본다 — 같은 릴리스의 `SHA256SUMS` 에 적힌 값과 같아야 한다. 대문자·소문자가 다르게 보여도 같은 값이다.
 
 ```powershell
 (Get-FileHash .\OpenMake-Companion-Setup-<판>.exe).Hash

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use rustix::fs::{Mode, OFlags};
@@ -45,6 +46,8 @@ const RECORD_MAX: u64 = 1 << 18;
 const PLACES_MAX: usize = 32;
 /// 비밀 폴더 **안의** 링크가 가리키던 곳을 적는 칸 — 비밀 자리마다의 한계([`PLACES_MAX`])를 쓰지 않게 따로 둔다.
 const LINKS: &str = "links";
+/// 도구 전용 자격 폴더 안의 링크가 가리키던 곳 — 도구의 자격과 같은 때만 덮는다.
+const TOOL_LINKS: &str = "toolLinks";
 /// 이보다 긴 경로는 적지 않는다 — Linux 의 경로 한계다.
 const PLACE_MAX: usize = 4096;
 
@@ -109,8 +112,8 @@ impl Name {
 #[derive(Debug, Clone, Default)]
 pub struct Seen {
     names: Vec<Name>,
-    /// 비밀 자리(홈 기준)가 링크를 거쳐 가리키는, 또는 전에 가리키던 곳.
-    places: BTreeMap<String, Vec<String>>,
+    /// 비밀 자리(홈 기준)가 링크를 거쳐 가리키는, 또는 전에 가리키던 곳. 띄울 때마다 더한다([`Seen::look_again`]).
+    places: Arc<Mutex<Places>>,
     /// 비밀 폴더 안의 링크가 연결할 때 가리킨 곳. 전에 가리키던 것까지는 `places` 의 [`LINKS`] 에 있다.
     links_now: Vec<String>,
     /// 서브모듈·worktree 가 많아 다 보지 못했다.
@@ -127,8 +130,8 @@ pub(super) struct Keep<'a> {
 impl Seen {
     pub(crate) fn see(spec: &LinuxSandboxSpec, record: &mut Record) -> Seen {
         let mut seen = Seen {
-            links_now: record.links_now(&spec.home),
-            places: record.places_now(&spec.home),
+            links_now: record.links_now(&spec.home, &spec.root),
+            places: Arc::new(Mutex::new(record.places_now(&spec.home))),
             ..Seen::default()
         };
         let own = join(&[&spec.home, OWN_DIR]);
@@ -186,10 +189,27 @@ impl Seen {
         })
     }
 
+    fn known(&self) -> MutexGuard<'_, Places> {
+        self.places.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 비밀 자리가 지금 가리키는 곳을 더하고 적어 둔다 — 명령과 서버를 띄우기 바로 앞에 부른다. 연결한 뒤에 바뀐 링크가 가리키는 곳도
+    /// 덮고, 그 링크가 다시 바뀌어도 잊지 않는다.
+    pub(crate) fn look_again(&self, home: &str, root: &str) {
+        let mut known = self.known();
+        let mut record = Record::at(home);
+        record.places = std::mem::take(&mut known);
+        // 다른 창과 서버가 본 것도 안다. 읽지 못하면 여기서 본 것만으로 덮는다.
+        let _ = record.merge();
+        record.links_now(home, root);
+        *known = record.places_now(home);
+        record.save();
+    }
+
     /// 비밀 자리 `sub`(홈 기준)로 덮을 곳들 — 지금 것과 전에 가리키던 곳. 모두 푼 경로다.
     pub(super) fn places(&self, home: &str, sub: &str) -> Vec<String> {
         let mut all: Vec<String> = real(&join(&[home, sub])).into_iter().collect();
-        for p in self.places.get(sub).into_iter().flatten() {
+        for p in self.known().get(sub).into_iter().flatten() {
             if !all.contains(p) && real(p).as_deref() == Some(p) {
                 all.push(p.clone());
             }
@@ -198,8 +218,12 @@ impl Seen {
     }
 
     /// 비밀 폴더 안의 링크로 덮을 곳들 — 지금 것과 전에 가리키던 곳 가운데 지금 있는 것. 모두 푼 경로다.
-    pub(super) fn linked(&self) -> Vec<String> {
-        let all = self.places.get(LINKS).into_iter().flatten();
+    /// `tool` 이면 도구 전용 자격 폴더의 것도 준다 — 연결 폴더 `root` 를 품은 것은 뺀다(다른 폴더를 연결했을 때 적은 것이다).
+    pub(super) fn linked(&self, tool: bool, root: &str) -> Vec<String> {
+        let known = self.known();
+        let more = if tool { known.get(TOOL_LINKS) } else { None };
+        let more = more.into_iter().flatten().filter(|p| !within(root, p));
+        let all = known.get(LINKS).into_iter().flatten().chain(more);
         all.filter(|p| real(p).as_deref() == Some(p.as_str()))
             .cloned()
             .collect()
@@ -217,7 +241,7 @@ impl Seen {
         });
         let (key, what) = match sub {
             Some(sub) => (*sub, format!("~/{sub} 가")),
-            None if old(self.linked(), &self.links_now) => {
+            None if old(self.linked(false, &spec.root), &self.links_now) => {
                 (LINKS, "비밀 폴더 안의 링크가".to_owned())
             }
             None => return None,
@@ -391,13 +415,17 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    /// 파일이 없으면 빈 기록이다. 있는데 다 읽지 못하면 까닭을 돌려준다 — 잊은 채 이어 가지 않는다.
-    pub(crate) fn load(home: &str) -> Result<Record, String> {
+    fn at(home: &str) -> Record {
         let own = join(&[home, OWN_DIR]);
-        let mut r = Record {
+        Record {
             dir: real(&own).unwrap_or(own),
             ..Record::default()
-        };
+        }
+    }
+
+    /// 파일이 없으면 빈 기록이다. 있는데 다 읽지 못하면 까닭을 돌려준다 — 잊은 채 이어 가지 않는다.
+    pub(crate) fn load(home: &str) -> Result<Record, String> {
+        let mut r = Record::at(home);
         r.merge().map_err(|e| {
             format!(
                 "~/{OWN_DIR}/{RECORD} 을 읽지 못해 명령을 실행하지 않습니다({}). 비밀이 있던 자리를 적어 둔 파일입니다. ~/.ssh 같은 비밀 폴더가 링크였던 적이 있으면 가리키던 폴더에 비밀이 남아 있지 않은지 보고, 이 파일을 지우세요. 그런 다음 {LEFT} 다시 연결하세요(openmake-code agent 는 다시 켜세요).",
@@ -458,7 +486,7 @@ impl Record {
     fn text(&mut self) -> String {
         for (sub, all) in &mut self.places {
             all.retain(|p| p.len() <= PLACE_MAX);
-            all.truncate(if sub == LINKS {
+            all.truncate(if sub == LINKS || sub == TOOL_LINKS {
                 SECRET_LINK_SCAN_MAX
             } else {
                 PLACES_MAX
@@ -469,7 +497,7 @@ impl Record {
             let text = format!("{v:#}\n");
             let size = |sub: &str, all: &[String]| {
                 let all = all.iter().map(String::len).sum::<usize>();
-                (sub == LINKS && all > 0, all)
+                ((sub == LINKS || sub == TOOL_LINKS) && all > 0, all)
             };
             let most = self
                 .places
@@ -484,14 +512,22 @@ impl Record {
     }
 
     /// 비밀 폴더 안의 링크가 지금 가리키는 곳을 더하고 돌려준다. 비밀 자리로 이미 덮는 것은 뺀다.
-    fn links_now(&mut self, home: &str) -> Vec<String> {
-        let subs = SECRET_SUBPATHS.iter();
-        let shut: Vec<String> = subs.filter_map(|s| real(&join(&[home, s]))).collect();
-        let mut now = crate::sandbox::secret_links(home).secrets;
-        now.retain(|t| !shut.iter().any(|s| within(t, s)));
-        if !now.is_empty() {
-            let all = self.places.entry(LINKS.to_owned()).or_default();
-            for t in &now {
+    fn links_now(&mut self, home: &str, root: &str) -> Vec<String> {
+        let shut = |list: &[&str]| -> Vec<String> {
+            let all = list.iter();
+            all.filter_map(|s| real(&join(&[home, s]))).collect()
+        };
+        let links = crate::sandbox::secret_links(home, root);
+        let (mut now, mut tool) = (links.secrets, links.tool_secrets);
+        let (secret, own) = (shut(SECRET_SUBPATHS), shut(TOOL_SECRET_SUBPATHS));
+        now.retain(|t| !secret.iter().any(|s| within(t, s)));
+        tool.retain(|t| !own.iter().any(|s| within(t, s)));
+        for (key, list) in [(LINKS, &now), (TOOL_LINKS, &tool)] {
+            if list.is_empty() {
+                continue;
+            }
+            let all = self.places.entry(key.to_owned()).or_default();
+            for t in list {
                 if !all.contains(t) {
                     all.push(t.clone());
                 }
@@ -501,7 +537,7 @@ impl Record {
     }
 
     /// 지금 가리키는 곳을 더해 돌려준다 — 링크를 거치지 않는 자리는 적지 않는다.
-    fn places_now(&mut self, home: &str) -> BTreeMap<String, Vec<String>> {
+    fn places_now(&mut self, home: &str) -> Places {
         let own = join(&[home, OWN_DIR]);
         let own_real = real(&own).unwrap_or(own);
         let subs = [
@@ -572,15 +608,19 @@ impl Record {
 }
 
 /// 비밀 자리가 전에 가리키던 곳 — 파일 도구도 함께 닫는다(`closed`). 기록을 읽지 못하면 까닭이다.
-pub(crate) fn once(home: &str) -> Result<Once, String> {
+pub(crate) fn once(home: &str, root: &str) -> Result<Once, String> {
     let mut places = Record::load(home)?.places;
+    // [`Seen::linked`] 와 같이 연결 폴더를 품은 것은 뺀다.
+    if let Some(tool) = places.get_mut(TOOL_LINKS) {
+        tool.retain(|p| !within(root, p));
+    }
     let mut take = |sub: &str| places.remove(sub).unwrap_or_default();
     Ok(Once {
         own: take(OWN_DIR),
         secrets: SECRET_SUBPATHS
             .iter()
             .chain(TOOL_SECRET_SUBPATHS)
-            .chain(&[LINKS])
+            .chain(&[LINKS, TOOL_LINKS])
             .flat_map(|s| take(s))
             .collect(),
     })

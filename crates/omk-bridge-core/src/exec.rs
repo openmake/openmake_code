@@ -483,13 +483,21 @@ impl ExecState {
 
     /// 사용자에게 알릴 것 — 명령을 거절하고 있으면 그 까닭, 다 지키지 못하는 것이 있으면 그 글. 새로 살피지는 않는다.
     pub(crate) fn notice(&self) -> Option<String> {
+        let missed = match &*lock(&self.closed) {
+            Some(Ok(c)) => c.missed().map(str::to_owned),
+            _ => None,
+        };
         #[cfg(unix)]
-        return match &*lock(&self.kept.of.bwrap) {
-            Err(why) => Some(why.clone()),
-            Ok(b) => b.as_ref()?.notice().map(str::to_owned),
+        let first = match &*lock(&self.kept.of.bwrap) {
+            Err(why) => return Some(why.clone()),
+            Ok(b) => b.as_ref().and_then(|b| b.notice()),
         };
         #[cfg(not(unix))]
-        None
+        let first: Option<&str> = None;
+        match (first, missed) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (a, b) => b.or(a.map(str::to_owned)),
+        }
     }
 
     /// 이 PC 에서 exec 를 bwrap 으로 가두는가(Linux, 연결 뒤에 안다).

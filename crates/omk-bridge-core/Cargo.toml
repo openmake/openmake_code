@@ -21,6 +21,8 @@ url = "2.5.8"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "sync", "process", "io-util"] }
 # 전용 캐시의 폴더 이름(sha256) — 연결 크레이트의 TLS 때문에 이미 트리에 있는 판이다.
 ring = "0.17.14"
+# 닫힌 자리의 이름 견주기(NFD) — url 아래(idna)로 이미 잠금 파일에 있던 판이다.
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]

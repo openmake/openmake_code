@@ -150,6 +150,7 @@ fn closed() {
             own: i["links"]["own"].as_str().map(str::to_owned),
             secrets: list("secrets"),
             tool_secrets: list("toolSecrets"),
+            ..SecretLinks::default()
         };
         let closed = Closed::new(text("home"), text("root"), &links);
         let got = if closed.has(text("path")) {

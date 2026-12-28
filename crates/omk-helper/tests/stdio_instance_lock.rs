@@ -222,8 +222,8 @@ fn support_dir_failure_reports_lock_failed() {
 }
 
 #[cfg(unix)]
-/// 정상 종료 중에는 런타임 정리(블록된 FS 작업을 기다림)가 끝날 때까지 잠금을 쥔다 — 기다리던 헬퍼는 이전 헬퍼가 끝난 뒤에야
-/// 잡는다(리뷰 r2).
+/// 정상 종료 중에는 런타임 정리(블록된 FS 작업을 기다림)가 끝날 때까지 잠금을 쥔다 — 기다리던 헬퍼는 이전 헬퍼가 정리를 마친
+/// 뒤에야 잡는다(리뷰 r2).
 #[test]
 fn graceful_shutdown_holds_lock_until_runtime_cleanup() {
     let server = Server::start();
@@ -245,11 +245,16 @@ fn graceful_shutdown_holds_lock_until_runtime_cleanup() {
     let mut b = Helper::start(c, TmpDir::new());
     b.wait_ev("b waiting", is_global("connecting"));
 
+    // 잠금을 놓은 것과 프로세스가 끝난 것 사이에는 틈이 있어 "이미 끝났는가"로 보면 흔들린다. 걸린 읽기 때문에 정리는 상한을 다
+    // 채우므로, 잠금이 정리 뒤에 풀렸다면 그보다 일찍 넘어올 수 없다. 장비가 느리면 길어지기만 한다.
+    let cleanup = Duration::from_millis(omk_helper::RUNTIME_SHUTDOWN_MS);
+    let t = Instant::now();
     a.send(&json!({"cmd": "quit"}));
     b.wait_ev("b idle", is_global("idle"));
     assert!(
-        a.child.try_wait().unwrap().is_some(),
-        "이전 헬퍼가 끝나기 전에 잠금을 넘겼다"
+        t.elapsed() >= cleanup,
+        "이전 헬퍼가 정리를 마치기 전에 잠금을 넘겼다: {:?}",
+        t.elapsed()
     );
     assert_eq!(a.wait_exit(Duration::from_secs(8)).code(), Some(0));
     b.send(&json!({"cmd": "quit"}));

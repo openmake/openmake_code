@@ -3,6 +3,7 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use omk_bridge_core::closed::Closed;
 use omk_bridge_core::realpath;
 use serde_json::{Value, json};
 
@@ -248,9 +249,10 @@ pub(crate) fn definition(skills: &[Skill], budget: usize) -> Value {
 }
 
 /// 본문(`file`이 없을 때) 또는 그 폴더 안의 파일. 앞에 믿지 않는 글 머리글을 붙인다.
-/// `offset`(1부터)·`limit`은 줄이다.
+/// `offset`(1부터)·`limit`은 줄이다. `closed` 의 비밀이면 이름과 상관없이 읽지 않는다.
 pub(crate) fn read(
     skill: &Skill,
+    closed: &Closed,
     file: Option<&str>,
     offset: Option<usize>,
     limit: Option<usize>,
@@ -266,6 +268,9 @@ pub(crate) fn read(
         return Err("자격증명 파일은 읽을 수 없습니다".to_owned());
     }
     let path = inside(&skill.dir, rel).ok_or("스킬 폴더 안에 읽을 수 있는 그 파일이 없습니다")?;
+    if !path.to_str().is_some_and(|p| !closed.is_secret(p)) {
+        return Err("자격증명 파일은 읽을 수 없습니다".to_owned());
+    }
     let text = read_text(&path)?;
     let body = if file.is_none() {
         split_frontmatter(&text).map_or(text.clone(), |(f, _)| f.body)
@@ -368,7 +373,7 @@ mod tests {
         assert!(text.contains("(and 1 more)"), "{text}");
         let hidden = skills.iter().find(|s| s.id == "secret").unwrap();
         assert!(
-            read(hidden, None, None, None)
+            read(hidden, &Closed::default(), None, None, None)
                 .unwrap()
                 .contains("본문 secret")
         );
@@ -465,7 +470,7 @@ mod tests {
         let skill = &skills[0];
         let (mut at, mut seen) = (1, String::new());
         for _ in 0..10 {
-            let out = read(skill, Some("many.txt"), Some(at), None).unwrap();
+            let out = read(skill, &Closed::default(), Some("many.txt"), Some(at), None).unwrap();
             assert!(out.len() <= RESULT_MAX + 64);
             let body = out.split_once('\n').unwrap().1;
             match body.rsplit_once("(more: call again with offset=") {
@@ -480,17 +485,51 @@ mod tests {
             }
         }
         assert_eq!(seen, many);
-        let out = read(skill, Some("wide.txt"), None, None).unwrap();
+        let out = read(skill, &Closed::default(), Some("wide.txt"), None, None).unwrap();
         assert!(
             out.len() <= RESULT_MAX + 64
                 && out.ends_with("(line cut)\n(more: call again with offset=2)")
         );
         assert!(
-            read(skill, Some("wide.txt"), Some(2), Some(usize::MAX))
-                .unwrap()
-                .ends_with("\n끝\n")
+            read(
+                skill,
+                &Closed::default(),
+                Some("wide.txt"),
+                Some(2),
+                Some(usize::MAX)
+            )
+            .unwrap()
+            .ends_with("\n끝\n")
         );
-        assert!(read(skill, Some("wide.txt"), Some(3), None).is_err());
+        assert!(read(skill, &Closed::default(), Some("wide.txt"), Some(3), None).is_err());
+    }
+
+    /// 닫는 자리가 스킬 폴더 안을 가리키면 그 파일은 이름이 평범해도 읽지 않는다. 전용 폴더(`~/.openmake`)의 스킬은 읽는다.
+    #[cfg(unix)]
+    #[test]
+    fn files_that_closed_places_point_to_are_not_read() {
+        use omk_bridge_core::sandbox_profile::SecretLinks;
+        let t = tmp("closed");
+        let home = t.0.canonicalize().unwrap();
+        let root = home.join(".openmake/skills");
+        make(&root, "review", "검토", "");
+        make(&root, "vault", "보관", "");
+        let dir = root.join("review");
+        for f in ["keys.txt", "notes.txt"] {
+            std::fs::write(dir.join(f), "안").unwrap();
+        }
+        let at = |p: PathBuf| p.to_str().unwrap().to_owned();
+        let links = SecretLinks {
+            secrets: vec![at(dir.join("keys.txt"))],
+            tool_secrets: vec![at(root.join("vault"))],
+            ..SecretLinks::default()
+        };
+        let closed = Closed::new(&at(home.clone()), &at(home.join("repo")), &links);
+        let (skills, _) = scan_skills(&[(root, Origin::User)]);
+        assert!(read(&skills[0], &closed, Some("keys.txt"), None, None).is_err());
+        assert!(read(&skills[0], &closed, Some("notes.txt"), None, None).is_ok());
+        assert!(read(&skills[0], &closed, None, None, None).is_ok());
+        assert!(read(&skills[1], &closed, None, None, None).is_err());
     }
 
     /// 링크의 이름이 평범해도 가리키는 것이 폴더 밖이거나 자격증명이면 읽지 않는다.
@@ -520,10 +559,19 @@ mod tests {
         symlink(t.0.join("outside.txt"), dir.join("out.txt")).unwrap();
         symlink(dir.join(".env"), dir.join("notes.txt")).unwrap();
         symlink(dir.join("real.txt"), dir.join("ok.txt")).unwrap();
-        assert!(read(&skills[0], Some("out.txt"), None, None).is_err());
-        assert!(read(&skills[0], Some("notes.txt"), None, None).is_err());
+        assert!(read(&skills[0], &Closed::default(), Some("out.txt"), None, None).is_err());
         assert!(
-            read(&skills[0], Some("./ok.txt"), None, None)
+            read(
+                &skills[0],
+                &Closed::default(),
+                Some("notes.txt"),
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            read(&skills[0], &Closed::default(), Some("./ok.txt"), None, None)
                 .unwrap()
                 .ends_with("\n안\n")
         );
@@ -531,7 +579,7 @@ mod tests {
         std::fs::remove_file(dir.join("SKILL.md")).unwrap();
         symlink(t.0.join("outside.txt"), dir.join("SKILL.md")).unwrap();
         assert!(scan_skills(&[(user, Origin::User)]).0.is_empty());
-        assert!(read(&skills[0], None, None, None).is_err());
+        assert!(read(&skills[0], &Closed::default(), None, None, None).is_err());
     }
 
     /// 본문이 `scripts/go.sh` 라고만 적어도 돌릴 수 있게 폴더의 절대 경로를 준다. 폴더 이름이 머리글을 끝내지는 못한다.
@@ -544,7 +592,7 @@ mod tests {
         let dir = realpath::native(t.0.join("review")).unwrap();
         assert!(Path::new(&dir).is_absolute());
         for file in [None, Some("go.sh")] {
-            let out = read(&skills[0], file, None, None).unwrap();
+            let out = read(&skills[0], &Closed::default(), file, None, None).unwrap();
             let head = out.lines().next().unwrap();
             assert!(
                 head.contains(&format!("Its folder is \"{dir}\";")),
@@ -574,19 +622,22 @@ mod tests {
         make(&t.0, "review", "검토", "");
         let (skills, _) = scan_skills(&[(t.0.clone(), Origin::User)]);
         let skill = &skills[0];
-        assert!(read(skill, Some("../x"), None, None).is_err());
-        assert!(read(skill, Some("/etc/passwd"), None, None).is_err());
+        assert!(read(skill, &Closed::default(), Some("../x"), None, None).is_err());
+        assert!(read(skill, &Closed::default(), Some("/etc/passwd"), None, None).is_err());
         // 있는 파일이어야 이름 때문에 거절한 것이다.
         for name in [".env", ".git/config"] {
             let path = skill.dir.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "KEY=1").unwrap();
-            assert!(read(skill, Some(name), None, None).is_err(), "{name}");
+            assert!(
+                read(skill, &Closed::default(), Some(name), None, None).is_err(),
+                "{name}"
+            );
         }
         std::fs::write(skill.dir.join("bin"), [0xff, 0xfe]).unwrap();
-        assert!(read(skill, Some("bin"), None, None).is_err());
-        assert!(read(skill, Some("sub/../bin"), None, None).is_err());
-        let out = read(skill, None, Some(2), Some(1)).unwrap();
+        assert!(read(skill, &Closed::default(), Some("bin"), None, None).is_err());
+        assert!(read(skill, &Closed::default(), Some("sub/../bin"), None, None).is_err());
+        let out = read(skill, &Closed::default(), None, Some(2), Some(1)).unwrap();
         assert!(
             out.contains("둘째 줄") && !out.contains("본문 review"),
             "{out}"

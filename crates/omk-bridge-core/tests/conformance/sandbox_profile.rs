@@ -52,6 +52,7 @@ fn sandbox_profile() {
                 own: links["own"].as_str().map(home),
                 secrets: list(&links["secrets"]),
                 tool_secrets: list(&links["toolSecrets"]),
+                ..SecretLinks::default()
             },
         };
         let git = git.as_ref();

@@ -315,6 +315,11 @@ impl Tools {
         self.core.notice()
     }
 
+    /// 이 폴더에서 샌드박스가 뜨지 않아 셸 명령을 거절하고 있는가(Linux).
+    pub fn refuses_commands(&self) -> bool {
+        self.core.blocked().is_some()
+    }
+
     /// 확인 창이 누가 묻는지 알 수 있게 — 확인을 만드는 쪽과 같은 것을 준다.
     pub fn asked_by(mut self, asker: Asker) -> Tools {
         self.asker = asker;
