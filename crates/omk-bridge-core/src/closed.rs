@@ -6,7 +6,7 @@ use crate::constants::{
     SECRET_SUBPATHS, TOOL_SECRET_SUBPATHS,
 };
 use crate::node_error;
-use crate::node_path::{join, within};
+use crate::node_path::{SEP, join};
 use crate::sandbox::secret_links;
 use crate::sandbox_profile::SecretLinks;
 
@@ -23,6 +23,12 @@ pub struct Closed {
     ways: Vec<String>,
     /// 다 닫지 못했을 때 사용자에게 알릴 글.
     missed: Option<String>,
+}
+
+/// `p` 가 `dir` 자신이거나 그 안인가. 구분자로 끝나는 것(드라이브의 뿌리 `D:\`)도 폴더로 본다.
+fn within(p: &str, dir: &str) -> bool {
+    p.strip_prefix(dir)
+        .is_some_and(|r| r.is_empty() || dir.ends_with(SEP) || r.starts_with(SEP))
 }
 
 /// 닫는 자리가 전에 가리키던 곳 — Linux 샌드박스가 적어 둔 것이다. 링크가 없어져도 샌드박스와 함께 닫는다.
@@ -168,7 +174,7 @@ impl Closed {
 
 #[cfg(test)]
 mod tests {
-    use super::{Closed, fold};
+    use super::{Closed, fold, within};
     use crate::node_path::join;
     use crate::sandbox_profile::SecretLinks;
 
@@ -225,6 +231,23 @@ mod tests {
             ("가É", "\u{1100}\u{1161}e\u{301}"),
         ] {
             assert_eq!(fold(from), to);
+        }
+    }
+
+    /// 드라이브의 뿌리처럼 구분자로 끝나는 자리도 그 안을 닫는다.
+    #[test]
+    fn a_place_that_is_a_root_closes_what_is_in_it() {
+        assert!(within(&os("/keys/a"), &os("/")) && within(&os("/"), &os("/")));
+        assert!(!within(&os("/keys2"), &os("/keys")));
+        if cfg!(windows) {
+            let links = SecretLinks {
+                secrets: vec!["D:\\".into(), "C:\\".into()],
+                ..SecretLinks::default()
+            };
+            let c = Closed::new("C:\\u\\me", "C:\\u\\me\\w", &links);
+            assert!(c.has("D:\\keys\\a") && c.is_secret("D:\\") && c.is_under("D:\\"));
+            // 홈을 품은 것은 버린다.
+            assert!(!c.has("C:\\u\\me\\w") && !c.has("C:\\other"));
         }
     }
 }

@@ -725,6 +725,14 @@ pub fn extname(path: &str) -> String {
     }
 }
 
+/// `p` 가 `dir` 자신이거나 그 안인가 — 적은 꼴(`/`·끝의 `\`)은 맞춰 보고, 대소문자는 가린다. `C:\` 처럼 뿌리인 것도 폴더로 본다.
+pub fn within(p: &str, dir: &str) -> bool {
+    let plain = |p: &str| normalize(p).trim_end_matches('\\').to_owned();
+    let (p, dir) = (plain(p), plain(dir));
+    p.strip_prefix(&dir)
+        .is_some_and(|r| r.is_empty() || r.starts_with('\\'))
+}
+
 /// libuv 가 Windows realpath 끝에 하는 것 — `\\?\C:\…` 는 `C:\…`, `\\?\UNC\서버\…` 는 `\\서버\…` 로(장치 경로는 그대로).
 /// `std::fs::canonicalize` 가 돌려주는 verbatim 꼴을 Node `fs.realpathSync.native`·`fs.promises.realpath` 의 글자로 맞춘다.
 pub fn strip_verbatim(p: &str) -> String {
@@ -744,7 +752,7 @@ pub fn strip_verbatim(p: &str) -> String {
 mod tests {
     use super::{
         basename, dirname, extname, is_absolute, join, normalize, relative, resolve, resolve_args,
-        strip_verbatim,
+        strip_verbatim, within,
     };
 
     /// 기대값은 Node 26.15 `path.win32` 실행 결과다(macOS 에서 생성 — 현재 폴더가 끼지 않는 입력만).
@@ -873,5 +881,25 @@ mod tests {
         );
         assert_eq!(strip_verbatim("\\\\?\\Volume{0}\\x"), "\\\\?\\Volume{0}\\x");
         assert_eq!(strip_verbatim("C:\\work"), "C:\\work");
+    }
+
+    #[test]
+    fn within_sees_folders_however_they_are_written() {
+        for (p, dir, want) in [
+            ("C:\\u\\me", "C:\\u\\me", true),
+            ("C:\\u\\me\\.ssh", "C:\\u\\me", true),
+            ("C:\\u\\me/.ssh", "C:\\u/me\\", true),
+            ("C:\\u\\me", "C:\\", true),
+            ("C:\\", "C:\\", true),
+            (".openmake/keys", ".openmake", true),
+            ("\\\\srv\\share\\x", "\\\\srv\\share\\", true),
+            ("C:\\u\\me2", "C:\\u\\me", false),
+            ("C:\\u", "C:\\u\\me", false),
+            ("D:\\u\\me", "C:\\", false),
+            ("C:\\dev\\null", "/dev", false),
+            ("C:\\U\\me", "C:\\u", false),
+        ] {
+            assert_eq!(within(p, dir), want, "{p:?} in {dir:?}");
+        }
     }
 }

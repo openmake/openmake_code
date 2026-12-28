@@ -8,7 +8,9 @@ use std::path::Path;
 
 #[cfg(unix)]
 use omk_bridge_core::constants::SECRET_LINK_LOOK_MAX;
-use omk_bridge_core::constants::{CLOSED_PLACE_ERROR, HOLDS_CLOSED_ERROR, SECRET_LINK_SCAN_MAX};
+use omk_bridge_core::constants::{
+    APP_SUBPATHS, CLOSED_PLACE_ERROR, HOLDS_CLOSED_ERROR, SECRET_LINK_SCAN_MAX,
+};
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::{ConfirmAnswer, ExecHost};
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult};
@@ -77,6 +79,10 @@ fn home() -> TmpDir {
 }
 
 fn core(t: &TmpDir) -> BridgeCore {
+    core_at(t, "w")
+}
+
+fn core_at(t: &TmpDir, folder: &str) -> BridgeCore {
     let home = t.join("h");
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let host = ExecHost {
@@ -95,7 +101,7 @@ fn core(t: &TmpDir) -> BridgeCore {
         exec_timeout_ms: 15_000,
     };
     let options = BridgeCoreOptions {
-        folder: t.join("w"),
+        folder: t.join(folder),
         fs_timeout_ms: 15_000,
         on_task_end: None,
     };
@@ -197,6 +203,51 @@ fn links_beyond_the_limits_are_told() {
     assert_eq!(shut, None);
 }
 
+/// 앱의 지원 폴더 — 파일 kind 도 다루지 않고, 그 폴더가 든 폴더를 통째로 지우지 않는다. 안에 파일이 많거나 깊은 링크가 있어도 알리지 않는다.
+#[test]
+fn app_folders_are_not_handled() {
+    for app in APP_SUBPATHS {
+        let t = home();
+        let at = |p: &str| Path::new(&t.path).join("h").join(p);
+        let up = app.rsplit_once('/').unwrap().0;
+        put(&at(app).join("x"));
+        put(&at(app).join("a/b/c/x"));
+        put(&at(up).join("Other/x"));
+        let open = Path::new(&t.path).join("w/open.txt");
+        link(&open, &at(app).join("a/b/c/key"), false);
+        runtime().block_on(async {
+            // 홈을 연결하면 그 안의 것을, 그 폴더를 연결하면 모두 거절한다.
+            for (root, inside) in [
+                ("h", format!("{app}/")),
+                (&*format!("h/{app}"), String::new()),
+            ] {
+                let core = core_at(&t, root);
+                core.prepare().await;
+                assert_eq!(core.notice(), None, "{root}");
+                let send = async |m: Value| core.handle_exec(&BridgeMsg::from_json(&m)).await;
+                for m in [
+                    json!({"kind": "read", "path": format!("{inside}x")}),
+                    json!({"kind": "write", "path": format!("{inside}new"), "contentB64": "eA=="}),
+                    json!({"kind": "delete", "path": format!("{inside}x")}),
+                    json!({"kind": "list", "path": format!("{inside}a")}),
+                ] {
+                    let r = send(m.clone()).await;
+                    assert!(!r.ok, "{root} {m}: {r:?}");
+                    assert!(format!("{r:?}").contains(CLOSED_PLACE_ERROR), "{m}: {r:?}");
+                }
+                if root == "h" {
+                    let r = send(json!({"kind": "delete", "path": up})).await;
+                    assert!(format!("{r:?}").contains(HOLDS_CLOSED_ERROR), "{r:?}");
+                    let r = send(json!({"kind": "read", "path": format!("{up}/Other/x")})).await;
+                    assert!(r.ok, "{r:?}");
+                }
+            }
+        });
+        assert_eq!(std::fs::read_to_string(at(app).join("x")).unwrap(), BODY);
+        assert!(!at(app).join("new").exists());
+    }
+}
+
 /// 도구 자격 폴더 안의 링크가 연결한 폴더를 가리키면 거절하지 않고 알린다. 비밀 폴더 안의 링크면 전처럼 거절한다.
 #[test]
 fn a_project_that_a_tool_folder_links_to_is_not_refused() {
@@ -214,6 +265,39 @@ fn a_project_that_a_tool_folder_links_to_is_not_refused() {
         let root = omk_bridge_core::realpath::native(w.to_str().unwrap()).unwrap();
         assert_eq!(closed.covers_root(&root), refused);
         assert_eq!(notice.is_some_and(|n| n.contains("mine")), !refused);
+    }
+}
+
+/// 연결한 폴더의 위를 가리켜도 같다. 홈이나 그 위를 가리키는 링크는 어느 폴더의 것이든 버린다 — 알리지 않고, 다른 자리는 그대로 닫는다.
+#[test]
+fn a_link_to_a_folder_above_the_project_does_not_refuse_it() {
+    for (from, to, refused, told) in [
+        (".terraform.d/plugins", "w", false, true),
+        (".aws/plugins", "w", true, false),
+        (".terraform.d/plugins", ".", false, false),
+        (".aws/plugins", ".", false, false),
+        (".aws/plugins", "h", false, false),
+    ] {
+        let t = home();
+        let at = |p: &str| Path::new(&t.path).join(p);
+        std::fs::create_dir_all(at("w/app")).unwrap();
+        std::fs::create_dir_all(at("h").join(from)).unwrap();
+        link(&at(to), &at("h").join(from).join("up"), true);
+        let (closed, notice) = runtime().block_on(async {
+            let core = core_at(&t, "w/app");
+            core.prepare().await;
+            (core.closed().await.unwrap(), core.notice())
+        });
+        let real = |p: &str| omk_bridge_core::realpath::native(at(p)).unwrap();
+        assert_eq!(closed.covers_root(&real("w/app")), refused, "{from} {to}");
+        assert_eq!(
+            notice.is_some_and(|n| n.contains("up")),
+            told,
+            "{from} {to}"
+        );
+        for p in ["w/ssh", "w/one.txt", "w/hosts.yml"] {
+            assert!(closed.has(&real(p)), "{from} {to} {p}");
+        }
     }
 }
 

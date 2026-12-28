@@ -28,7 +28,7 @@ use support::runtime;
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-const SECRETS: [&str; 12] = [
+const SECRETS: [&str; 13] = [
     ".ssh/id_ed25519",
     ".aws/credentials",
     ".openmake/config.json",
@@ -40,6 +40,7 @@ const SECRETS: [&str; 12] = [
     ".openmake/broken/providers.json.broken-1",
     ".openmake/online/llm/.env",
     ".openmake/some-new-secret",
+    "Library/Application Support/OpenMakeCompanion/x",
     "Documents/private.txt",
 ];
 const OPEN: [&str; 3] = [".openmake/bin/omk", ".openmake/node/bin/node", ".npmrc"];
@@ -246,7 +247,8 @@ fn secrets_cannot_be_read_and_tools_can() {
     assert_eq!(readable(&free, &home, &SECRETS), SECRETS);
     assert_eq!(readable(&confined, &home, &SECRETS), [""; 0]);
     assert_eq!(readable(&confined, &home, &OPEN), OPEN);
-    assert_eq!(*confined.asked.lock().unwrap(), [true; 15]);
+    let all = [true; SECRETS.len() + OPEN.len()];
+    assert_eq!(*confined.asked.lock().unwrap(), all);
 }
 
 /// 홈을 연결하면 문서 폴더는 연결한 것이다 — 비밀 자리는 그래도 닫는다.
@@ -294,6 +296,7 @@ fn connecting_inside_a_secret_folder_does_not_open_it() {
         (".ssh/sub", false, false),
         (".aws/sub", false, false),
         (".config/gcloud/a/b", false, false),
+        ("AppData/Roaming/openmake-companion-desktop/a", false, false),
         (".ssh", false, true),
         (".openmake/exec-cache/a", true, false),
         (".openmake/online/llm", true, false),

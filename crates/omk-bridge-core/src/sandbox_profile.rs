@@ -479,13 +479,16 @@ fn profile(
         .chain(more.iter().map(String::as_str))
         .collect();
     // 연결 폴더 밖에서 쓰기를 여는 자리에는 링크에서 온 것만 본다 — git 폴더까지 보면 git 이 `worktrees` 를 치우지 못한다.
-    let beside: Vec<&str> = git
+    let mut beside: Vec<&str> = git
         .iter()
         .flat_map(|g| [g.git_dir.as_str(), common_of(g)])
         .chain(["/private/tmp"])
         .chain(linked.iter().filter_map(|p| user_tmp(p)))
         .chain(open.iter().filter(|_| !tool).map(String::as_str))
         .collect();
+    // 링크마다 같은 임시 폴더가 온다 — 한 번만 본다.
+    let mut seen = std::collections::HashSet::new();
+    beside.retain(|d| seen.insert(*d));
     let steps = steps_inside(&roots, &closed).into_iter();
     for d in dedupe(steps.chain(steps_inside(&beside, &linked))) {
         pinned.push_str(&format!(" (literal {})", sbq(&d)));
