@@ -45,6 +45,8 @@ pub enum Effect {
     Send(u64, Command),
     /// 대화가 물은 것의 답 — 물은 번호와 함께.
     ChatAnswer(u64, Answer),
+    /// 대화의 엔진을 끝낸다. 끝나면 [`Model::chat_ended`].
+    StopChat,
     SaveFolders(Vec<String>),
     /// 메뉴를 다시 그린다.
     Menu,
@@ -56,7 +58,7 @@ pub enum Effect {
     TasksSignal,
     /// 안내 창에서 첫 단추를 눌렀다.
     Accepted(Then),
-    /// 기다리던 호스트들이 끝났다(또는 상한을 넘겼다).
+    /// 기다리던 호스트들과 대화의 엔진이 끝났다(또는 상한을 넘겼다).
     Stopped(After),
 }
 
@@ -101,6 +103,9 @@ pub struct Model {
     /// 종료가 시작됐다 — 되돌리지 않는다.
     quit: bool,
     dialogs: Dialogs,
+    /// 대화의 엔진이 떠 있다.
+    chat_live: bool,
+    chatting: bool,
     update: menu::Update,
     notices: u64,
     effects: Vec<Effect>,
@@ -130,6 +135,8 @@ impl Model {
             closed: false,
             quit: false,
             dialogs: Dialogs::default(),
+            chat_live: false,
+            chatting: false,
             update: menu::Update::default(),
             notices: 0,
             effects: Vec::new(),
@@ -206,7 +213,16 @@ impl Model {
             browser_enabled: self.browser_enabled,
             user_control: self.user_control,
             insecure: self.wire() == Wire::Allowed,
+            chatting: self.chatting,
             update: &self.update,
+        }
+    }
+
+    /// 대화가 여는 중이거나 도는 중인가 — 메뉴에 드러낸다.
+    pub fn set_chatting(&mut self, on: bool) {
+        if self.chatting != on {
+            self.chatting = on;
+            self.redraw();
         }
     }
 
@@ -392,7 +408,7 @@ impl Model {
         self.tick(now);
     }
 
-    /// 모든 호스트를 끄고 끝나기를 기다린다. 업데이트를 기다리는 중에 종료가 오면 종료가 이긴다.
+    /// 모든 호스트와 대화의 엔진을 끄고 끝나기를 기다린다. 업데이트를 기다리는 중에 종료가 오면 종료가 이긴다.
     pub fn stop_all(&mut self, after: After, now: Instant) {
         if self.quit {
             return;
@@ -402,6 +418,9 @@ impl Model {
         let deadline = self.stopping.map_or(now + STOP_LIMIT, |(_, d)| d);
         self.stopping = Some((after, deadline));
         self.stop_host();
+        if self.chat_live {
+            self.push(Effect::StopChat);
+        }
         if after == After::Quit {
             self.quit = true;
             // 호스트는 끝나며 스스로 거절한다. 대화는 답을 기다린다.
@@ -435,7 +454,7 @@ impl Model {
     /// 기다리던 것이 끝났거나 상한을 넘겼는지 본다.
     pub fn tick(&mut self, now: Instant) {
         if let Some((after, deadline)) = self.stopping
-            && (self.live.is_empty() || now >= deadline)
+            && (self.live.is_empty() && !self.chat_live || now >= deadline)
         {
             self.stopping = None;
             self.push(Effect::Stopped(after));
@@ -689,6 +708,21 @@ impl Model {
         }
     }
 
+    /// 대화의 엔진을 띄웠다 — 종료와 업데이트가 이것이 끝나기를 기다린다.
+    pub fn chat_started(&mut self) {
+        self.chat_live = true;
+    }
+
+    pub fn chat_ended(&mut self, now: Instant) {
+        self.chat_live = false;
+        self.tick(now);
+    }
+
+    /// 종료나 업데이트의 교체를 위해 모두 끄는 중이다 — 새 대화를 열지 않는다.
+    pub fn is_stopping(&self) -> bool {
+        self.quit || self.stopping.is_some()
+    }
+
     /// 이 PC 의 대화가 묻는다. 번호는 앱이 도는 동안 되풀이되지 않아야 한다. 답은 [`Effect::ChatAnswer`] 로 간다.
     pub fn chat_asks(&mut self, id: u64, subagent: Option<String>, ask: Ask) {
         let asker = Asker::Chat(id);
@@ -783,6 +817,7 @@ mod tests {
             folders: folders.iter().map(|f| (*f).to_owned()).collect(),
             browser_enabled: false,
             insecure_server: String::new(),
+            chat_folder: String::new(),
         };
         Model::new(s, true)
     }

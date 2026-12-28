@@ -6,23 +6,28 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use omk_app_core::agent::{self, FindKey, Talk};
 use omk_app_core::controller::{
-    self, Backend, Handle, Hooks, Link, Migration, Place, Saved, ServerCheck, SettingsForm, Setup,
-    Shell, check_server,
+    self, Backend, Handle, Hooks, Link, Migration, Place, Ready, Saved, ServerCheck, SettingsForm,
+    Setup, Shell, check_server,
 };
-use omk_app_core::dialog::{ARM, Button};
+use omk_app_core::dialog::{ARM, Answer, Button};
 use omk_app_core::host::{HostMsg, Sink};
 use omk_app_core::keys::testing::MemoryStore;
 use omk_app_core::keys::{KeyCache, Secret};
 use omk_app_core::l10n::{Lang, Strings, Text};
 use omk_app_core::menu::{Item, Menu, Pick};
-use omk_app_core::notice::Notice;
+use omk_app_core::notice::{Click, Notice};
 use omk_app_core::settings::testing::MemorySettings;
 use omk_app_core::staging::Staged;
 use omk_app_core::tasks::{Load, Loaded};
 use omk_app_core::update::{Choice, Os, UpdateBlock};
 use omk_bridge_host::command::Command;
 use omk_bridge_host::event::Event;
+use omk_desk::providers::{KeySource, Provider};
+
+#[path = "controller/chat.rs"]
+mod chat;
 
 const KEY: &str = "omk_live_secret";
 
@@ -49,6 +54,12 @@ struct World {
     /// 끄라는 말에 바로 끝나지 않는 호스트.
     stubborn: bool,
     handoff: Option<Secret>,
+    /// 대화를 열 준비 — 없으면 열 수 있다.
+    ready: Option<Ready>,
+    talk: Option<agent::Sink>,
+    /// 놓아도 바로 끝나지 않는 엔진.
+    stubborn_talk: bool,
+    talk_fails: bool,
 }
 
 #[derive(Clone, Default)]
@@ -110,6 +121,21 @@ impl Shell for Fake {
         self.log("tasks");
     }
     fn tasks_changed(&self) {}
+    fn show_chat(&self) {
+        self.log("show chat");
+    }
+    fn chat_changed(&self) {
+        self.log("chat changed");
+    }
+    fn show_connect(&self) {
+        self.log("show connect");
+    }
+    fn raise_dialog(&self) {
+        self.log("raise dialog");
+    }
+    fn pick_chat_folder(&self, prompt: String) {
+        self.log(format!("pick chat folder {prompt}"));
+    }
     fn request_notifications(&self) {
         self.log("notifications");
     }
@@ -133,6 +159,36 @@ impl Shell for Fake {
     }
     fn exit(&self) {
         self.log("exit");
+    }
+}
+
+struct FakeTalk(Fake);
+
+impl Talk for FakeTalk {
+    fn open(&self, o: agent::Open) {
+        self.0
+            .log(format!("talk open {} {}", o.folder, o.provider.name));
+    }
+    fn send(&self, text: String) {
+        self.0.log(format!("talk send {text}"));
+    }
+    fn stop(&self) {
+        self.0.log("talk stop");
+    }
+    fn answer(&self, id: u64, answer: Answer) {
+        self.0.log(format!("talk answer {id} {answer:?}"));
+    }
+}
+
+impl Drop for FakeTalk {
+    fn drop(&mut self) {
+        self.0.log("talk dropped");
+        let mut w = self.0.lock();
+        if !w.stubborn_talk
+            && let Some(sink) = w.talk.take()
+        {
+            sink(agent::Msg::Closed);
+        }
     }
 }
 
@@ -176,6 +232,40 @@ impl Backend for FakeOs {
             w.log.push(format!("start{g} insecure"));
         }
         Ok(Box::new(FakeLink(g, self.0.clone())))
+    }
+    fn chat_ready(&self, folder: &str, served: &[String]) -> Ready {
+        let mut w = self.0.lock();
+        w.log.push(format!("ready {folder}"));
+        w.ready.clone().unwrap_or(Ready::Go {
+            provider: Provider {
+                name: "p".into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                key: KeySource::None,
+                model: None,
+                context_tokens: None,
+                models: BTreeMap::new(),
+                usage_in_stream: true,
+            },
+            home: false,
+            shared: served.iter().any(|f| f == folder),
+        })
+    }
+    fn provider_key(&self, _: &Provider) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn start_chat(
+        &self,
+        _: Strings,
+        _: Arc<FindKey>,
+        sink: agent::Sink,
+    ) -> std::io::Result<Box<dyn Talk>> {
+        let mut w = self.0.lock();
+        w.log.push("talk start".into());
+        if w.talk_fails {
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        w.talk = Some(sink);
+        Ok(Box::new(FakeTalk(self.0.clone())))
     }
     fn tasks(&self, server: &str, _: &Secret, l: &Load) -> Loaded {
         self.0.log(format!("load {server} {l:?}"));
@@ -621,7 +711,7 @@ fn links_open_only_web_addresses() {
     let a = App::up();
     a.handle.pick(Pick::Web);
     a.fake.wait("open https://a:1/web");
-    a.handle.notice_clicked(Some("t 1".into()));
+    a.handle.notice_clicked(Click::Web(Some("t 1".into())));
     a.fake.wait("open https://a:1/web/agent-tasks?task=t+1");
     // 아직 저장하지 않은 주소의 키 발급 페이지.
     a.handle.open_api_access("http://c:3".into());

@@ -10,10 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use omk_bridge_conn::endpoints::{is_plain_remote_http, normalize_server_address};
 use omk_bridge_host::command::Command;
+use omk_desk::providers::Provider;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use url::Url;
 
+use crate::agent::{self, FindKey, Talk};
 use crate::dialog::{self, Button, Message, Then};
 use crate::host::{HostMsg, Sink, WORKER_THREAD};
 use crate::identity::DEFAULT_SERVER;
@@ -22,7 +24,7 @@ use crate::keys::{KeyCache, Secret};
 use crate::l10n::{Strings, Text};
 use crate::menu::{self, Menu, Pick};
 use crate::model::{After, Effect, Model, Wire};
-use crate::notice::{Notice, task_url};
+use crate::notice::{Click, Notice, task_url};
 use crate::settings::SettingsStore;
 use crate::staging::Staged;
 use crate::tasks::{self, Load, Loaded, Tasks};
@@ -36,6 +38,10 @@ pub const UPDATE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// 이만큼 뒤에 다시 묻는다.
 const UPDATE_LOOK: Duration = Duration::from_secs(60 * 60);
 
+mod chat;
+
+pub use chat::{Ready, Sent};
+
 /// 화면 쪽. 부르는 스레드를 막지 않아야 한다.
 pub trait Shell: Send + 'static {
     fn menu(&self, m: Menu);
@@ -45,6 +51,14 @@ pub trait Shell: Send + 'static {
     fn show_tasks(&self);
     /// 작업 창의 내용이 바뀌었다 — 화면이 [`Handle::tasks`] 로 다시 읽는다.
     fn tasks_changed(&self);
+    /// 이 PC 의 대화 창을 앞으로 — 없으면 만든다.
+    fn show_chat(&self);
+    /// 대화가 바뀌었다 — 화면이 [`Handle::chat`] 으로 다시 읽는다.
+    fn chat_changed(&self);
+    /// 모델 연결 창을 앞으로 — 없으면 만든다.
+    fn show_connect(&self);
+    /// 떠 있는 확인 창을 앞으로 가져온다 — 사용자가 찾을 때만 부른다.
+    fn raise_dialog(&self);
     fn request_notifications(&self);
     fn notify(&self, n: &Notice, title: String, body: String);
     fn remove_notice(&self, id: &str);
@@ -53,6 +67,8 @@ pub trait Shell: Send + 'static {
     fn open_folder(&self, path: &str);
     /// 폴더 고르기 창 — 고르면 [`Handle::folder`].
     fn pick_folder(&self, prompt: String);
+    /// 대화할 폴더 고르기 창 — 고르면 [`Handle::chat_folder`].
+    fn pick_chat_folder(&self, prompt: String);
     fn trash(&self, path: &Path);
     fn exit(&self);
 }
@@ -89,7 +105,8 @@ pub enum Place {
     NoBundle,
 }
 
-/// OS·서버 쪽. `handoff`·`start_host`·`place`·`install` 은 조율 스레드에서, 나머지는 일꾼 스레드에서 불린다.
+/// OS·서버 쪽. `handoff`·`start_host`·`start_chat`·`place`·`install` 은 조율 스레드에서, `provider_key` 는 대화의 엔진 스레드에서, 나머지는
+/// 일꾼 스레드에서 불린다.
 pub trait Backend: Send + Sync + 'static {
     /// 업데이트한 옛 판이 넘긴 키.
     fn handoff(&self) -> Option<Secret>;
@@ -104,6 +121,17 @@ pub trait Backend: Send + Sync + 'static {
         sink: Sink,
     ) -> std::io::Result<Box<dyn Link>>;
     fn tasks(&self, server: &str, key: &Secret, l: &Load) -> Loaded;
+    /// `folder` 에서 대화를 열 수 있는가. `served` 는 서버에 이어 둔 폴더들.
+    fn chat_ready(&self, folder: &str, served: &[String]) -> Ready;
+    /// 그 연결에 보낼 키. 키가 없어도 되는 연결이면 `None`, 있어야 하는데 없으면 그 까닭.
+    fn provider_key(&self, p: &Provider) -> Result<Option<String>, String>;
+    /// 대화의 엔진을 띄운다.
+    fn start_chat(
+        &self,
+        strings: Strings,
+        key: Arc<FindKey>,
+        sink: agent::Sink,
+    ) -> std::io::Result<Box<dyn Talk>>;
     fn web_url(&self, server: &str) -> String;
     fn check_update(&self, server: &str) -> Result<Choice, Text>;
     fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text>;
@@ -232,7 +260,7 @@ enum Msg {
     Migrated(Migration),
     Pick(Pick),
     Folder(String),
-    NoticeClicked(Option<String>),
+    NoticeClicked(Click),
     Host(u64, HostMsg),
     Dialog(oneshot::Sender<Option<dialog::View>>),
     Answer(u64, Button, oneshot::Sender<bool>),
@@ -246,6 +274,7 @@ enum Msg {
     TasksSelect(Option<String>),
     TasksOpenWeb,
     Loaded(Load, Loaded),
+    Chat(chat::Say),
     WebUrl(String, String, Open),
     /// 앞의 수는 [`Controller::turn`].
     Checked(u64, Result<Choice, Text>),
@@ -280,8 +309,8 @@ impl Handle {
         self.send(Msg::Folder(path));
     }
 
-    pub fn notice_clicked(&self, task_id: Option<String>) {
-        self.send(Msg::NoticeClicked(task_id));
+    pub fn notice_clicked(&self, click: Click) {
+        self.send(Msg::NoticeClicked(click));
     }
 
     pub fn quit(&self) {
@@ -402,6 +431,7 @@ struct Controller<S> {
     update_every: Duration,
     model: Model,
     tasks: Tasks,
+    chat: chat::Chat,
     hosts: BTreeMap<u64, Box<dyn Link>>,
     /// 이전이 끝나기 전에 고른 폴더 — 끝난 뒤 연결한다. `None` 이면 이전이 끝났다.
     early: Option<Vec<String>>,
@@ -425,7 +455,9 @@ impl<S: Shell> Controller<S> {
     fn new(setup: Setup, shell: S, backend: impl Backend, tx: Sender<Msg>) -> Controller<S> {
         let mut settings = setup.settings;
         // 키는 이전 뒤에 읽는다 — 먼저 읽으면 넘겨받은 키를 저장하기 전에 키체인 창이 뜬다.
-        let model = Model::new(settings.load(), false);
+        let saved = settings.load();
+        let chat = chat::Chat::new(saved.chat_folder.clone());
+        let model = Model::new(saved, false);
         Controller {
             shell,
             backend: Arc::new(backend),
@@ -439,6 +471,7 @@ impl<S: Shell> Controller<S> {
             update_every: setup.update_every,
             model,
             tasks: Tasks::new(false),
+            chat,
             hosts: BTreeMap::new(),
             early: Some(Vec::new()),
             loading: Vec::new(),
@@ -492,6 +525,7 @@ impl<S: Shell> Controller<S> {
                 Busy::Fetching(v) => menu::Update::Fetching(v.clone()),
                 _ => self.found.clone(),
             });
+            self.model.set_chatting(self.chat.is_busy());
             let effects = self.model.take_effects();
             if effects.is_empty() {
                 return;
@@ -512,7 +546,8 @@ impl<S: Shell> Controller<S> {
                 Some(v) => v.push(f),
                 None => self.model.connect(&f),
             },
-            Msg::NoticeClicked(id) => self.open_web(Open::Task(id)),
+            Msg::NoticeClicked(Click::Web(id)) => self.open_web(Open::Task(id)),
+            Msg::NoticeClicked(Click::Chat) => self.chat_clicked(),
             Msg::Host(g, HostMsg::Event(e)) => self.model.event(g, e),
             Msg::Host(_, HostMsg::ExecAbandoned) => self.model.exec_abandoned(),
             Msg::Host(g, HostMsg::ConfirmWithdrawn(id)) => self.model.confirm_withdrawn(g, id),
@@ -565,6 +600,7 @@ impl<S: Shell> Controller<S> {
                 }
             }
             Msg::Loaded(l, r) => self.loaded(&l, r),
+            Msg::Chat(m) => self.chat_said(m, now),
             Msg::WebUrl(server, url, what) => {
                 self.model.set_web_url(&server, &url);
                 self.open_at(&url, &what);
@@ -602,18 +638,15 @@ impl<S: Shell> Controller<S> {
                     h.send(c);
                 }
             }
-            // 묻는 대화가 아직 없다 — 대화를 여는 쪽이 생기면 거기로 보낸다.
-            Effect::ChatAnswer(..) => {}
+            Effect::ChatAnswer(id, a) => self.chat_answered(id, a),
+            Effect::StopChat => self.chat_close(),
             Effect::SaveFolders(f) => self.settings.save_folders(&f),
             Effect::Menu => self.draw_menu(),
             Effect::Dialog => {
                 let open = !self.model.dialogs().is_empty();
                 self.shell.dialog(open);
             }
-            Effect::Notify(n) => {
-                let (title, body) = (self.strings.text(&n.title), self.strings.text(&n.body));
-                self.shell.notify(&n, title, body);
-            }
+            Effect::Notify(n) => self.notify(&n),
             Effect::RemoveNotice(id) => self.shell.remove_notice(&id),
             Effect::TasksSignal => {
                 let l = self.tasks.signaled();
@@ -631,6 +664,11 @@ impl<S: Shell> Controller<S> {
     fn exit(&mut self) {
         self.done = true;
         self.shell.exit();
+    }
+
+    fn notify(&self, n: &Notice) {
+        let (title, body) = (self.strings.text(&n.title), self.strings.text(&n.body));
+        self.shell.notify(n, title, body);
     }
 
     fn draw_menu(&self) {
@@ -672,6 +710,12 @@ impl<S: Shell> Controller<S> {
     }
 
     fn migrated(&mut self, m: Migration, now: Instant) {
+        self.after_migration(m, now);
+        // 대화는 옛 앱도 서버도 쓰지 않는다 — 이전이 막혔어도 연다.
+        self.chat_migrated();
+    }
+
+    fn after_migration(&mut self, m: Migration, now: Instant) {
         let early = self.early.take().unwrap_or_default();
         self.update_at = Some(now + self.update_delay);
         let (trash, key) = match m {
@@ -761,6 +805,8 @@ impl<S: Shell> Controller<S> {
             Pick::ClearAutoApprove => self.model.clear_auto_approve(),
             Pick::BrowserControl(user) => self.model.set_user_control(user),
             Pick::BrowserStop => self.model.stop_browser(),
+            Pick::Chat => self.chat_open(),
+            Pick::ChatStop => self.chat_stop(),
             Pick::Tasks => self.shell.show_tasks(),
             Pick::Web => self.open_web(Open::Task(None)),
             Pick::CheckUpdates => self.check_update(true),
@@ -1123,8 +1169,13 @@ mod tests {
 pub mod real {
     #[cfg(target_os = "macos")]
     use std::path::PathBuf;
+    use std::sync::Arc;
 
-    use super::{Backend, Link, Migration, Place};
+    use omk_desk::context::Context;
+    use omk_desk::providers::Provider;
+
+    use super::{Backend, Link, Migration, Place, Ready, chat};
+    use crate::agent::{self, Args, Engine, FindKey, Talk};
     use crate::host::{self, Sink, StartArgs};
     use crate::identity::{Identity, UPDATE_PUBLIC_KEYS};
     use crate::keys::Secret;
@@ -1166,6 +1217,15 @@ pub mod real {
             let r = rt.block_on(f);
             rt.shutdown_background();
             r
+        }
+
+        /// 대화가 CLI 와 함께 쓰는 자리.
+        fn context(&self) -> Context {
+            Context {
+                home: self.identity.home.clone(),
+                dir: std::path::Path::new(&self.identity.home).join(".openmake"),
+                insecure_http: false,
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -1245,6 +1305,31 @@ pub mod real {
 
         fn tasks(&self, server: &str, key: &Secret, l: &Load) -> Loaded {
             tasks::fetch(server, key, l)
+        }
+
+        fn chat_ready(&self, folder: &str, served: &[String]) -> Ready {
+            let ctx = self.context();
+            chat::ready(&ctx.dir, &ctx.home, folder, || {
+                served.iter().any(|f| self.same_folder(f, folder))
+            })
+        }
+
+        fn provider_key(&self, p: &Provider) -> Result<Option<String>, String> {
+            p.key(&|name| std::env::var(name).ok())
+        }
+
+        fn start_chat(
+            &self,
+            strings: Strings,
+            key: Arc<FindKey>,
+            sink: agent::Sink,
+        ) -> std::io::Result<Box<dyn Talk>> {
+            let args = Args {
+                ctx: self.context(),
+                strings,
+                key,
+            };
+            Ok(Box::new(Engine::start(args, sink)?))
         }
 
         fn web_url(&self, server: &str) -> String {

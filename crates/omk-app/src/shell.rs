@@ -6,10 +6,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use omk_app_core::controller::Shell;
+use omk_app_core::controller::{Handle, Shell};
 use omk_app_core::identity::APP_NAME;
 use omk_app_core::key;
-use omk_app_core::menu::Menu;
+use omk_app_core::menu::{Item, Menu, Pick};
 use omk_app_core::notice::Notice;
 use tauri::webview::NewWindowResponse;
 use tauri::{
@@ -122,7 +122,9 @@ fn report(what: &str, r: tauri::Result<()>) {
 }
 
 impl Shell for TrayShell {
-    fn menu(&self, m: Menu) {
+    fn menu(&self, mut m: Menu) {
+        m.items
+            .retain(|i| !matches!(i, Item::Button(_, Pick::Chat)));
         let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
         if drawn.as_ref() == Some(&m) {
             return;
@@ -216,6 +218,17 @@ impl Shell for TrayShell {
         self.redraw(TASKS);
     }
 
+    // 대화 창과 연결 창은 아직 없다 — 메뉴의 항목도 `menu` 가 뺀다.
+    fn show_chat(&self) {}
+    fn chat_changed(&self) {}
+    fn show_connect(&self) {}
+
+    fn raise_dialog(&self) {
+        if let Some(w) = self.app.get_webview_window(DIALOG) {
+            report("dialog", w.set_focus());
+        }
+    }
+
     fn request_notifications(&self) {
         os::request_notifications();
     }
@@ -237,6 +250,25 @@ impl Shell for TrayShell {
     }
 
     fn pick_folder(&self, prompt: String) {
+        self.pick(prompt, Handle::folder);
+    }
+
+    fn pick_chat_folder(&self, prompt: String) {
+        self.pick(prompt, Handle::chat_folder);
+    }
+
+    fn trash(&self, path: &Path) {
+        os::trash(path);
+    }
+
+    fn exit(&self) {
+        self.app.exit(0);
+    }
+}
+
+impl TrayShell {
+    /// OS 의 폴더 고르기 창 — 고른 것을 `to` 로 보낸다.
+    fn pick(&self, prompt: String, to: fn(&Handle, String)) {
         let handle = self.state().handle.clone();
         // 창은 주 스레드에서 만들고, 고르기를 기다리는 것은 비동기다.
         let r = self.app.run_on_main_thread(move || {
@@ -246,18 +278,10 @@ impl Shell for TrayShell {
                 if let Some(f) = picked.await
                     && let Some(p) = f.path().to_str()
                 {
-                    handle.folder(p.to_owned());
+                    to(&handle, p.to_owned());
                 }
             });
         });
         report("folder", r);
-    }
-
-    fn trash(&self, path: &Path) {
-        os::trash(path);
-    }
-
-    fn exit(&self) {
-        self.app.exit(0);
     }
 }

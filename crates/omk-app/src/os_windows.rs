@@ -43,13 +43,13 @@ pub fn request_notifications() {}
 
 /// 알림의 주인은 설치 프로그램이 시작 메뉴 바로가기에 적는 앱 식별자다. 설치하지 않은 실행에서는 보이지 않을 수 있다.
 pub fn notify(handle: Handle, n: Notice, title: String, body: String) {
-    let task = n.task_id;
+    let click = n.click;
     let shown = Toast::new(BUNDLE_ID)
         .title(&title)
         .text1(&body)
         .sound(n.sound.then_some(Sound::Default))
         .on_activated(move |_| {
-            handle.notice_clicked(task.clone());
+            handle.notice_clicked(click.clone());
             Ok(())
         })
         .show();

@@ -16,6 +16,8 @@ pub struct Settings {
     pub browser_enabled: bool,
     /// 암호화 없이(http) 붙어도 된다고 사용자가 허용한 서버 주소 — 비면 없다. 지금 주소와 같을 때만 듣는다.
     pub insecure_server: String,
+    /// 이 PC 의 대화가 마지막으로 쓴 폴더 — 비면 없다. 서버에 잇는 `folders` 와는 따로다.
+    pub chat_folder: String,
 }
 
 pub trait SettingsStore: Send {
@@ -25,10 +27,13 @@ pub trait SettingsStore: Send {
     fn save_browser(&mut self, enabled: bool);
     /// 빈 글이면 허용을 거둔다.
     fn save_insecure_server(&mut self, server: &str);
+    fn save_chat_folder(&mut self, folder: &str);
 }
 
 /// 허용한 http 서버의 자리 — 옛 앱은 모르는 칸이라 무시한다.
 const INSECURE_SERVER: &str = "insecureHttpServer";
+/// 지난번 대화 폴더의 자리.
+const CHAT_FOLDER: &str = "chatFolder";
 
 /// Electron 앱의 `settings.json`. 모르는 칸은 그대로 둔다.
 pub struct JsonSettings {
@@ -90,6 +95,11 @@ impl SettingsStore for JsonSettings {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
+            chat_folder: raw
+                .get(CHAT_FOLDER)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
         }
     }
 
@@ -108,6 +118,10 @@ impl SettingsStore for JsonSettings {
     fn save_insecure_server(&mut self, server: &str) {
         self.patch(INSECURE_SERVER, json!(server));
     }
+
+    fn save_chat_folder(&mut self, folder: &str) {
+        self.patch(CHAT_FOLDER, json!(folder));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -119,7 +133,7 @@ mod mac {
 
     use plist::{Dictionary, Value};
 
-    use super::{INSECURE_SERVER, Settings, SettingsStore};
+    use super::{CHAT_FOLDER, INSECURE_SERVER, Settings, SettingsStore};
 
     const DEFAULTS: &str = "/usr/bin/defaults";
     /// 0.7.2 이전 설정의 "로컬" 선택지가 가리키던 주소.
@@ -216,6 +230,7 @@ mod mac {
                 v.as_boolean() == Some(true) || v.as_signed_integer().is_some_and(|n| n != 0)
             }),
             insecure_server: string(d, INSECURE_SERVER).unwrap_or("").to_owned(),
+            chat_folder: string(d, CHAT_FOLDER).unwrap_or("").to_owned(),
         }
     }
 
@@ -241,6 +256,10 @@ mod mac {
 
         fn save_insecure_server(&mut self, server: &str) {
             self.write(INSECURE_SERVER, &Value::String(server.to_owned()));
+        }
+
+        fn save_chat_folder(&mut self, folder: &str) {
+            self.write(CHAT_FOLDER, &Value::String(folder.to_owned()));
         }
     }
 }
@@ -295,6 +314,9 @@ pub mod testing {
         fn save_insecure_server(&mut self, server: &str) {
             self.edit(|s| s.insecure_server = server.to_owned());
         }
+        fn save_chat_folder(&mut self, folder: &str) {
+            self.edit(|s| s.chat_folder = folder.to_owned());
+        }
     }
 }
 
@@ -328,16 +350,19 @@ mod tests {
                 folders: vec!["C:\\작업".into()],
                 browser_enabled: true,
                 insecure_server: String::new(),
+                chat_folder: String::new(),
             }
         );
         s.save_folders(&["D:\\b".into()]);
         s.save_browser(false);
         s.save_insecure_server("http://omk.example");
         assert_eq!(s.load().insecure_server, "http://omk.example");
+        s.save_chat_folder("/w/대화");
+        assert_eq!(s.load().chat_folder, "/w/대화");
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(
             raw,
-            serde_json::json!({"server": "https://omk.example/", "browserEnabled": false, "folders": ["D:\\b"], "later": 1, "insecureHttpServer": "http://omk.example"})
+            serde_json::json!({"server": "https://omk.example/", "browserEnabled": false, "folders": ["D:\\b"], "later": 1, "insecureHttpServer": "http://omk.example", "chatFolder": "/w/대화"})
         );
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -373,6 +398,7 @@ mod tests {
                 folders: vec!["/one".into()],
                 browser_enabled: false,
                 insecure_server: String::new(),
+                chat_folder: String::new(),
             }
         );
         let folders = vec!["/tmp/a (b), \"c\"".to_owned(), "/tmp/한글 -폴더".to_owned()];
@@ -380,6 +406,7 @@ mod tests {
         d.save_server("https://omk.example");
         d.save_browser(true);
         d.save_insecure_server("http://omk.example");
+        d.save_chat_folder("/w/대화");
         let raw = d.export();
         assert_eq!(raw.get("browserEnabled"), Some(&Value::Boolean(true)));
         assert!(!raw.contains_key("lastFolder") && !raw.contains_key("backend"));
@@ -390,6 +417,7 @@ mod tests {
                 folders,
                 browser_enabled: true,
                 insecure_server: "http://omk.example".into(),
+                chat_folder: "/w/대화".into(),
             }
         );
         d.save_folders(&[]);

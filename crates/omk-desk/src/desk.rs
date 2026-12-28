@@ -559,7 +559,12 @@ impl<'a> Desk<'a> {
     /// 턴이 끝난 까닭 — 연결에 맞는 안내를 붙인다.
     fn stop(&self, e: AgentError, model: &str) -> Stop {
         Stop::Error(match e {
-            AgentError::Api(e) => link_reason(&self.link, &e, Some(model)),
+            AgentError::Api(e) => {
+                return Stop::Named {
+                    name: "link",
+                    text: link_reason(&self.link, &e, Some(model)),
+                };
+            }
             e @ AgentError::StepLimit(_) => {
                 return Stop::Named {
                     name: "step_limit",

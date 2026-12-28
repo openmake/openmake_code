@@ -28,7 +28,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
-use crate::chat::model::{ChangeKind, Head, Update};
+use crate::chat::model::{Action, ChangeKind, Head, Update};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
 use crate::keys::Secret;
@@ -94,6 +94,29 @@ pub struct Open {
     pub start: Start,
     /// 명령의 출력에서 더 가릴 값 — 앱이 쥔 서버의 키.
     pub hide: Vec<Secret>,
+}
+
+/// 엔진에 닿는 끈 — 조율 스레드는 이것만 안다(시험은 가짜를 준다). 놓으면 도는 질문을 멈추고 정리한 뒤 끝난다.
+pub trait Talk: Send {
+    fn open(&self, open: Open);
+    fn send(&self, text: String);
+    fn stop(&self);
+    fn answer(&self, id: u64, answer: Answer);
+}
+
+impl Talk for Engine {
+    fn open(&self, open: Open) {
+        Engine::open(self, open);
+    }
+    fn send(&self, text: String) {
+        Engine::send(self, text);
+    }
+    fn stop(&self) {
+        Engine::stop(self);
+    }
+    fn answer(&self, id: u64, answer: Answer) {
+        Engine::answer(self, id, answer);
+    }
 }
 
 enum Cmd {
@@ -713,7 +736,9 @@ async fn questions(
         let (end, cut) = match until(rx, out, guarded(turn)).await {
             Ok(Some(Ok(()))) => (End::Finished, None),
             Ok(Some(Err(why))) => {
-                out.update(Update::Error(notes.reason(why)));
+                let action = matches!(&why, Stop::Named { name: "link", .. });
+                let action = action.then_some(Action::Connect);
+                out.update(Update::Error(notes.reason(why), action));
                 (End::Failed, None)
             }
             // 대화가 어떤 꼴로 남았는지 모른다 — 스레드를 끝내고 `Closed` 로 알린다.

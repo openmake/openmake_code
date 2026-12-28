@@ -20,6 +20,10 @@ pub enum Pick {
     ClearAutoApprove,
     BrowserControl(bool),
     BrowserStop,
+    /// 이 PC 의 대화 창.
+    Chat,
+    /// 도는 대화를 창을 열지 않고 멈춘다.
+    ChatStop,
     Tasks,
     Web,
     CheckUpdates,
@@ -68,6 +72,8 @@ pub struct State<'a> {
     pub user_control: bool,
     /// 사용자가 허용한 서버라 암호화 없이 붙는다.
     pub insecure: bool,
+    /// 이 PC 의 대화가 여는 중이거나 도는 중이다.
+    pub chatting: bool,
     pub update: &'a Update,
 }
 
@@ -132,6 +138,15 @@ pub fn build(m: &State<'_>, s: &Strings) -> Menu {
         items.push(button(key!("menu.browser.stop"), Pick::BrowserStop));
     }
     items.push(Item::Separator);
+    items.push(if m.chatting {
+        let sub = vec![
+            button(key!("menu.chatOpen"), Pick::Chat),
+            button(key!("menu.chatStop"), Pick::ChatStop),
+        ];
+        Item::Submenu(s.get(key!("menu.chatRunning")).to_owned(), sub)
+    } else {
+        button(key!("menu.chat"), Pick::Chat)
+    });
     items.push(button(key!("menu.openTasks"), Pick::Tasks));
     items.push(button(key!("menu.openWeb"), Pick::Web));
     let update = match m.update {
@@ -173,6 +188,7 @@ mod tests {
             browser_enabled: true,
             user_control: false,
             insecure: false,
+            chatting: false,
             update: &Update::Check,
         }
     }
@@ -198,6 +214,7 @@ mod tests {
                 "-",
                 "작업 폴더 연결…",
                 "-",
+                "대화 (미리 보기)…",
                 "작업 보기…",
                 "웹에서 열기",
                 "업데이트 확인…",

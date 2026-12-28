@@ -90,7 +90,7 @@ pub fn notify(handle: Handle, n: Notice, title: String, body: String) {
         }
         let Ok(sent) = x.send().await else { return };
         if sent.response().await.is_ok_and(|r| r.is_default_action()) {
-            handle.notice_clicked(n.task_id);
+            handle.notice_clicked(n.click);
         }
     });
 }

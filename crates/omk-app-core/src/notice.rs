@@ -13,8 +13,46 @@ pub struct Notice {
     pub title: Text,
     pub body: Text,
     pub sound: bool,
-    /// 눌렀을 때 여는 웹 작업(없으면 웹 첫 화면).
-    pub task_id: Option<String>,
+    pub click: Click,
+}
+
+/// 알림을 눌렀을 때 여는 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Click {
+    /// 웹의 작업(없으면 웹 첫 화면).
+    Web(Option<String>),
+    /// 이 PC 의 대화 창. 묻는 것이 있으면 확인 창도 앞으로 온다.
+    Chat,
+}
+
+/// 이 PC 의 대화가 허락을 기다린다는 알림. 물음이 여럿이어도 하나다.
+pub const CHAT_ASKS: &str = "chat-asks";
+/// 이 PC 의 대화가 끝났다는 알림.
+pub const CHAT_END: &str = "chat-end";
+
+pub fn chat_asks() -> Notice {
+    Notice {
+        id: CHAT_ASKS.to_owned(),
+        title: Text::key(key!("notify.chatAsks.title")),
+        body: Text::key(key!("notify.chatAsks.body")),
+        sound: true,
+        click: Click::Chat,
+    }
+}
+
+pub fn chat_end(ok: bool) -> Notice {
+    let title = if ok {
+        key!("notify.chatEnd.title")
+    } else {
+        key!("notify.chatFailed.title")
+    };
+    Notice {
+        id: CHAT_END.to_owned(),
+        title: Text::key(title),
+        body: Text::key(key!("notify.chatEnd.body")),
+        sound: false,
+        click: Click::Chat,
+    }
 }
 
 /// 승인 대기 알림의 식별자 — 작업마다 하나.
@@ -28,7 +66,7 @@ pub fn task_end(task_id: Option<&str>, seq: u64) -> Notice {
         title: Text::key(key!("notify.taskEnd.title")),
         body: Text::key(key!("notify.taskEnd.body")),
         sound: false,
-        task_id: task_id.map(str::to_owned),
+        click: Click::Web(task_id.map(str::to_owned)),
     }
 }
 
@@ -39,7 +77,7 @@ pub fn exec_abandoned() -> Notice {
         title: Text::key(key!("confirm.window")),
         body: Text::key(key!("notify.execAbandoned.body")),
         sound: false,
-        task_id: None,
+        click: Click::Web(None),
     }
 }
 
@@ -50,7 +88,7 @@ pub fn insecure(server: &str) -> Notice {
         title: Text::key(key!("notify.insecure.title")),
         body: Text::with(key!("notify.insecure.body"), visible::line(server)),
         sound: false,
-        task_id: None,
+        click: Click::Web(None),
     }
 }
 
@@ -86,7 +124,7 @@ pub fn approval(
         title: Text::key(title),
         body,
         sound: true,
-        task_id: Some(task_id.to_owned()),
+        click: Click::Web(Some(task_id.to_owned())),
     }
 }
 

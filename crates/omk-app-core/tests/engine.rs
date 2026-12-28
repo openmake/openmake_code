@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open};
-use omk_app_core::chat::model::{ChangeKind, Update};
+use omk_app_core::chat::model::{Action, ChangeKind, Update};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::l10n::{Lang, Strings};
 use omk_bridge_conn::runtime::named_runtime;
@@ -332,7 +332,7 @@ fn a_failure_tells_why() {
     engine.send("안녕".into());
     let all = done(&rx);
     assert!(
-        matches!(&all[..], [Msg::Update(Update::Error(why)), Msg::Done { end: End::Failed, .. }] if !why.is_empty()),
+        matches!(&all[..], [Msg::Update(Update::Error(why, Some(Action::Connect))), Msg::Done { end: End::Failed, .. }] if !why.is_empty()),
         "{all:?}"
     );
 }

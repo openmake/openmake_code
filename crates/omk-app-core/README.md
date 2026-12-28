@@ -8,6 +8,7 @@
 | `controller` | 상태기계를 쥔 스레드 하나. 화면(`Shell`)과 OS·서버(`Backend`)를 밖에서 받는다 |
 | `host` | `omk-bridge-host` 를 같은 프로세스의 스레드에서 돌린다. 끝은 언제나 `Exited(code)` 하나다 |
 | `spawn` | exec 자식·Chrome 에 앱의 fd 와 키 환경 변수를 넘기지 않는다 |
+| `agent`·`chat` | 이 PC 의 대화(미리 보기). `agent` 는 `omk-desk` 를 같은 프로세스의 스레드에서 돌리고, `chat` 은 화면에 보일 조각을 쥔다. 서버에 이은 것과 따로 돈다. 창을 닫아도 계속 돌고, 종료와 업데이트는 이것이 끝난 뒤에 한다 |
 | `dialog` | 확인·안내 창의 차례, 답의 판정(아래) |
 | `menu`·`status`·`notice`·`tasks` | 트레이 메뉴 모양, 상태 글, 알림 글, 작업 창의 내용 |
 | `settings`·`keys`·`identity` | 옛 앱과 같은 저장 자리, OS 보관함 |

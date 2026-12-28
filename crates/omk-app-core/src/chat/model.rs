@@ -12,7 +12,7 @@ const WINDOW: usize = 200;
 /// 옛 조각을 더 달라고 할 때 주는 수.
 const MORE: usize = 100;
 /// 받는 질문의 길이(바이트).
-const SEND_MAX: usize = 1024 * 1024;
+pub const SEND_MAX: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -48,7 +48,7 @@ pub enum Update {
         kind: ChangeKind,
     },
     Note(String),
-    Error(String),
+    Error(String, Option<Action>),
     /// 지금까지 쓴 컨텍스트(토큰 어림).
     Used(usize),
     /// 하위 에이전트의 것. `inner` 는 `Task` 가 아니다.
@@ -151,7 +151,18 @@ pub enum Block {
         id: u64,
         depth: u8,
         text: String,
+        action: Option<Action>,
     },
+}
+
+/// 오류 조각에 붙는 단추.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// 연결 창을 연다.
+    Connect,
+    /// 새 대화를 연다.
+    New,
 }
 
 /// 이미 일어난 일인가 — 멈춘 뒤에 와도 사실이라 버리지 않는다. 엔진은 파일을 쓴 뒤에 알린다.
@@ -257,6 +268,11 @@ impl Model {
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// 대화를 연 적이 없다 — 보일 것이 없다.
+    pub fn is_unused(&self) -> bool {
+        self.state == State::None && self.kept.is_empty()
     }
 
     fn enter(&mut self, state: State) {
@@ -369,9 +385,14 @@ impl Model {
                 self.close_answer();
                 self.add(|id| Block::Note { id, depth, text });
             }
-            Update::Error(text) => {
+            Update::Error(text, action) => {
                 self.close_answer();
-                self.add(|id| Block::Error { id, depth, text });
+                self.add(|id| Block::Error {
+                    id,
+                    depth,
+                    text,
+                    action,
+                });
             }
             // 하위의 하위는 없다.
             Update::Task { inner, .. } if depth == 0 => self.update(*inner, 1),
@@ -453,7 +474,12 @@ impl Model {
             }
             (Opening, In::Failed(text)) => {
                 self.enter(None);
-                self.add(|id| Block::Error { id, depth: 0, text });
+                self.add(|id| Block::Error {
+                    id,
+                    depth: 0,
+                    text,
+                    action: Some(Action::Connect),
+                });
                 self.withdraw()
             }
             // 멈춘 준비가 끝났다. 멈출 때 바로 닫으면 늦게 온 `Opened` 가 다음 대화의 것이 된다.
@@ -527,6 +553,7 @@ impl Model {
                     id,
                     depth: 0,
                     text: String::new(),
+                    action: Some(Action::New),
                 });
                 self.withdraw()
             }
@@ -929,7 +956,8 @@ mod tests {
                 Block::Error {
                     id: 4,
                     depth: 0,
-                    text: String::new()
+                    text: String::new(),
+                    action: Some(Action::New),
                 }
             ]
         );
