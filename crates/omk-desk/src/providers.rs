@@ -471,7 +471,7 @@ pub fn forget(base: &Path, name: &str) -> Result<(), String> {
     })
 }
 
-/// 모델만 바꾼다. `context` 를 주면 그 모델에 쓰일 컨텍스트 크기도 바꾼다.
+/// 모델을 바꾸고 그 연결을 기본으로 고른다 — 한 번에 쓰므로 하나만 바뀌는 일이 없다. `context` 를 주면 그 모델에 쓰일 컨텍스트 크기도 바꾼다.
 pub fn set_model(
     base: &Path,
     name: &str,
@@ -488,6 +488,7 @@ pub fn set_model(
                 None => p.context_tokens = Some(n),
             }
         }
+        all.default = Some(name.to_owned());
         Some(())
     })
 }

@@ -302,6 +302,8 @@ fn a_change_touches_only_what_it_names() {
 
     assert_eq!(choose(&d.0, "a"), Ok(()));
     assert_eq!(now(), of(Some("a"), &[&a, &b]));
+    // 모델을 바꾼 연결이 고른 것이 된다.
+    assert_eq!(choose(&d.0, "b"), Ok(()));
     assert_eq!(set_model(&d.0, "a", "m2", None), Ok(()));
     a.model = Some("m2".to_owned());
     assert_eq!(now(), of(Some("a"), &[&a, &b]));

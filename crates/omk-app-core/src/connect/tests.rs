@@ -1281,3 +1281,175 @@ fn the_place_shown_is_the_place_used() {
         assert_eq!(asked(url), None, "{url}");
     }
 }
+
+/// 지우기와 더하기를 하나씩 실패시킬 수 있는 보관함. macOS 처럼 있던 것을 지우고 더한다.
+#[cfg(unix)]
+#[derive(Clone)]
+struct Steps(Arc<Mutex<StepsIn>>);
+
+#[cfg(unix)]
+struct StepsIn {
+    value: Option<Secret>,
+    unreadable: bool,
+    /// `n` 번째 동작이 실패하는가 — 비트마다 하나.
+    fail: u32,
+    n: u32,
+}
+
+#[cfg(unix)]
+impl StepsIn {
+    fn works(&mut self) -> bool {
+        let bad = self.fail >> self.n & 1 == 1;
+        self.n += 1;
+        !bad
+    }
+
+    fn kept(&self) -> ReadResult {
+        self.value
+            .clone()
+            .map_or(ReadResult::NotFound, ReadResult::Value)
+    }
+}
+
+#[cfg(unix)]
+impl crate::keys::KeyStore for Steps {
+    fn read(&self) -> ReadResult {
+        let s = self.0.lock().unwrap();
+        if s.unreadable {
+            return ReadResult::Failed;
+        }
+        s.kept()
+    }
+
+    fn save(&self, key: &Secret) -> Result<(), NotSaved> {
+        let mut s = self.0.lock().unwrap();
+        let had = s.value.is_some();
+        if had {
+            if !s.works() {
+                return Err(NotSaved::Refused);
+            }
+            s.value = None;
+        }
+        if !s.works() {
+            return Err(if had {
+                NotSaved::Lost
+            } else {
+                NotSaved::Refused
+            });
+        }
+        s.value = Some(key.clone());
+        Ok(())
+    }
+
+    fn delete(&self) -> bool {
+        let mut s = self.0.lock().unwrap();
+        if s.value.is_some() {
+            if !s.works() {
+                return false;
+            }
+            s.value = None;
+        }
+        true
+    }
+}
+
+/// 어느 단계가 실패해도 말없이 바뀌는 것이 없다: 저장하지 못했으면 파일은 그대로고, 키는 그대로거나 달라졌다고 알린다. 저장했으면 새 키가 있고 옛 키는
+/// 남지 않는다. 파일의 상태 × 보관함의 상태 × 새 키 × 저장의 갈래 × 실패하는 단계를 모두 곱한다.
+#[cfg(unix)]
+#[test]
+fn a_failure_at_any_step_changes_nothing_silently() {
+    use std::os::unix::fs::PermissionsExt;
+    // 한 번의 저장이 보관함을 바꾸는 횟수의 상한. 모자라면 아래의 단언이 알린다.
+    const STEPS: u32 = 5;
+    let mode =
+        |p: &std::path::Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    let mut cases = Vec::new();
+    for file in ["있음", "쓸 수 없음", "권한이 풀림", "깨짐", "없음"] {
+        for vault in ["없음", "같은 곳", "다른 곳", "읽지 못함"] {
+            for with_key in [true, false] {
+                for how in ["새로", "바꾸기로 답함", "저장된 연결"] {
+                    for fail in 0..1 << STEPS {
+                        cases.push((file, vault, with_key, how, fail));
+                    }
+                }
+            }
+        }
+    }
+    let (mut saved_some, mut told_some) = (0, 0);
+    for case in cases {
+        let (file, vault, with_key, how, fail) = case;
+        let p = pc("steps");
+        let at = p.base.join(providers::FILE);
+        match file {
+            "깨짐" => p.write("{ nope"),
+            "없음" => {}
+            _ => p.write(
+                r#"{"version":1,"default":"p","providers":{"p":{"base_url":"https://api.example.com/v1","model":"m0","api_key":"sk-in-file"}}}"#,
+            ),
+        }
+        let origin = match vault {
+            "없음" => None,
+            "다른 곳" => Some("https://other.example"),
+            _ => Some("https://api.example.com"),
+        };
+        let store = Steps(Arc::new(Mutex::new(StepsIn {
+            value: origin.and_then(|o| Secret::new(&format!("{o}\nsk-old"))),
+            unreadable: vault == "읽지 못함",
+            fail,
+            n: 0,
+        })));
+        let kept = || store.0.lock().unwrap().kept();
+        let was = kept();
+        let mine = store.clone();
+        let models = Models::new(
+            p.base.clone(),
+            move |_| Some(ProviderKey::new(Box::new(mine.clone()))),
+            |_| None,
+        );
+        match file {
+            "권한이 풀림" => mode(&at, 0o644),
+            "쓸 수 없음" => mode(&p.base, 0o500),
+            _ => {}
+        }
+        let before = fs::read(&at).ok();
+        let new = New {
+            name: "p".to_owned(),
+            base_url: REMOTE.to_owned(),
+            key: with_key.then(|| Secret::new(KEY).unwrap()),
+            model: "m1".to_owned(),
+            context_tokens: None,
+            agreed: how == "바꾸기로 답함",
+            known: how == "저장된 연결",
+        };
+        let known = new.known;
+        let done = if known {
+            models.update(&new)
+        } else {
+            models.save(new)
+        };
+        mode(&p.base, 0o700);
+
+        assert!(store.0.lock().unwrap().n <= STEPS, "{case:?}");
+        let now = kept();
+        if let Ok(Change::Saved(_)) = done {
+            saved_some += 1;
+            let has_new = matches!(&now, ReadResult::Value(v) if v.expose().contains(KEY));
+            assert!(has_new || !with_key, "{case:?}");
+            assert!(with_key || known || now == ReadResult::NotFound, "{case:?}");
+        } else {
+            let told = format!("{done:?}");
+            let told = ["connect.err.keyNotBack", "connect.err.keyLost"]
+                .iter()
+                .any(|k| told.contains(k));
+            told_some += u32::from(told);
+            assert_eq!(told, now != was, "{case:?} {done:?}");
+            assert_eq!(fs::read(&at).ok(), before, "{case:?} {done:?}");
+        }
+        // 앱이 기억하는 것도 보관함에 든 것과 같다.
+        if vault != "읽지 못함" {
+            let held = models.vault(|v| v.of("p").unwrap().current().clone());
+            assert_eq!(held, now, "{case:?}");
+        }
+    }
+    assert!(saved_some > 0 && told_some > 0);
+}

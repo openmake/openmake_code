@@ -490,12 +490,12 @@ impl Models {
         if let Some((k, was)) = &was {
             self.keep_key(&new.name, &new.base_url, k, &p.key, was)?;
         }
-        providers::set_model(&self.base, &new.name, &new.model, new.context_tokens)
-            .and_then(|()| providers::choose(&self.base, &new.name))
-            .map_err(|why| match &was {
+        providers::set_model(&self.base, &new.name, &new.model, new.context_tokens).map_err(
+            |why| match &was {
                 Some((_, was)) => self.undone(&new.name, was, why),
                 None => raw(why),
-            })?;
+            },
+        )?;
         Ok(Change::Saved(None))
     }
 
