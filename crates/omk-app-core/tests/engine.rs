@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open};
+use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
 use omk_app_core::chat::model::{Action, ChangeKind, Update};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::keys::Secret;
@@ -88,6 +88,12 @@ impl Bed {
     }
 
     fn start(&self, key: Arc<FindKey>) -> (Engine, Receiver<Msg>) {
+        let (tx, rx) = channel();
+        let sink = Box::new(move |m| tx.send(m).unwrap_or(()));
+        (self.start_to(key, sink), rx)
+    }
+
+    fn start_to(&self, key: Arc<FindKey>, sink: Sink) -> Engine {
         let home = self.root.join("home");
         let args = Args {
             ctx: Context {
@@ -98,9 +104,23 @@ impl Bed {
             strings: Strings::new(Lang::Ko),
             key,
         };
-        let (tx, rx) = channel();
-        let sink = Box::new(move |m| tx.send(m).unwrap_or(()));
-        (Engine::start(args, sink).unwrap(), rx)
+        Engine::start(args, sink).unwrap()
+    }
+
+    /// 열린 대화. `at` 인 것을 보낸 엔진의 스레드를 끈으로 놓아줄 때까지 그 자리에 붙들어 둔다 — 느린 PC 에서만 나오는 차례를 만든다.
+    fn held(&self, url: &str, at: fn(&Msg) -> bool) -> (Engine, Receiver<Msg>, Sender<()>) {
+        let ((tx, rx), (go, wait)) = (channel(), channel());
+        let sink = Box::new(move |m| {
+            let hold = at(&m);
+            tx.send(m).unwrap_or(());
+            if hold {
+                let _ = wait.recv_timeout(WAIT);
+            }
+        });
+        let engine = self.start_to(Arc::new(|_| Ok(None)), sink);
+        engine.open(self.open(url, Start::New));
+        assert!(matches!(next(&rx), Msg::Opened(_)));
+        (engine, rx, go)
     }
 
     fn open(&self, url: &str, start: Start) -> Open {

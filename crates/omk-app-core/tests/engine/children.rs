@@ -114,7 +114,9 @@ for line in sys.stdin:
     elif k == "tools/list": r = {"tools": [{"name": n, "description": n, "inputSchema": {"type": "object"}} for n in ("one", "two")]}
     elif k != "tools/call":
         print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}}), flush=True); continue
-    else: r = {"content": [{"type": "text", "text": "called " + m["params"]["name"]}]}
+    else:
+        open(__file__ + "." + m["params"]["name"], "w").close()
+        r = {"content": [{"type": "text", "text": "called " + m["params"]["name"]}]}
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
 time.sleep(300)
 "#;
@@ -172,12 +174,32 @@ fn a_tool_call_waits_for_its_own_answer() {
     done(&rx);
     let sent = format!("{:?}", seen.lock().unwrap());
     assert!(sent.contains("called one") && !sent.contains("called two"));
+    let called = |n: &str| stub.with_extension(format!("py.{n}")).exists();
+    assert!(called("one") && !called("two"));
     assert!(running(&stub) > 0);
     let from = Instant::now();
     drop(engine);
     until_msg(&rx, |m| *m == Msg::Closed);
     assert_eq!(running(&stub), 0);
     assert!(from.elapsed() < Duration::from_secs(10));
+}
+
+/// 묻고 답을 보기 바로 전에 멈추기와 허락이 함께 와도 도구를 부르지 않는다.
+#[test]
+fn a_tool_is_not_called_when_the_answer_overtakes_stopping() {
+    let bed = Bed::new("limits-mcp-overtake");
+    let stub = with_mcp(&bed, "talk");
+    let (url, _) = bed.model(vec![use_tool("s__one", json!({"k": "v"})), says("끝")]);
+    let (engine, rx, go) = bed.held(&url, |m| matches!(m, Msg::Ask { .. }));
+    engine.send("불러".into());
+    let (id, _) = asked(&rx);
+    engine.stop();
+    engine.answer(id, Answer::Yes);
+    go.send(()).unwrap();
+    assert_eq!(done(&rx), [Msg::Withdrawn(id), stopped(false)]);
+    engine.send("또".into());
+    done(&rx);
+    assert!(!stub.with_extension("py.one").exists());
 }
 
 /// 인사하지 않는 서버를 여는 동안에도 끝난다. 그 서버도 남기지 않는다.

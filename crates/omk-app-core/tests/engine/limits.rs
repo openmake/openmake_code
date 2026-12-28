@@ -47,6 +47,83 @@ fn an_answer_after_stopping_changes_nothing() {
     assert_eq!(n, 0);
 }
 
+/// 엔진이 물음을 보내고 답을 보기 바로 전에 멈추기와 허락이 함께 와도 하지 않는다. 멈추기는 몇 번을 눌러도 다음 질문을 막지 않는다.
+#[test]
+fn an_answer_that_overtakes_stopping_is_dropped() {
+    let write = |f: &str| use_tool("write", json!({"path": f, "content": "x\n"}));
+    let exec = |f: &str| use_tool("exec", json!({"command": format!("touch {f}")}));
+    for (tag, tool) in [("write", &write as &dyn Fn(&str) -> Reply), ("exec", &exec)] {
+        let bed = Bed::new(&format!("limits-overtake-{tag}"));
+        let (url, _) = bed.model(vec![tool("no"), tool("yes"), says("끝")]);
+        let (engine, rx, go) = bed.held(&url, |m| matches!(m, Msg::Ask { .. }));
+        engine.send("해".into());
+        let (id, _) = asked(&rx);
+        engine.stop();
+        engine.answer(id, Answer::Yes);
+        go.send(()).unwrap();
+        let mut told = done(&rx);
+        // 명령의 물음은 따로 띄운 태스크가 거두어 끝보다 늦을 수 있다.
+        if told.len() == 1 {
+            told.insert(0, next(&rx));
+        }
+        assert!(!bed.work("no").exists(), "{tag}");
+        // 화면의 창은 엔진이 거둔다.
+        assert_eq!(told, [Msg::Withdrawn(id), stopped(tag == "exec")], "{tag}");
+
+        engine.stop();
+        engine.stop();
+        engine.send("또".into());
+        let (id, _) = asked(&rx);
+        engine.answer(id, Answer::Yes);
+        go.send(()).unwrap();
+        done(&rx);
+        assert!(
+            !bed.work("no").exists() && bed.work("yes").exists(),
+            "{tag}"
+        );
+    }
+}
+
+/// 다른 대화를 열라고 한 뒤의 허락도 버린다.
+#[test]
+fn an_answer_that_overtakes_opening_is_dropped() {
+    let bed = Bed::new("limits-overtake-open");
+    let write = |f: &str| use_tool("write", json!({"path": f, "content": "x\n"}));
+    // 다시 열 때 모델 목록을 또 받는다.
+    let list = plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]}));
+    let (url, _) = bed.model(vec![write("no"), list, write("yes"), says("끝")]);
+    let (engine, rx, go) = bed.held(&url, |m| matches!(m, Msg::Ask { .. }));
+    engine.send("해".into());
+    let (id, _) = asked(&rx);
+    engine.open(bed.open(&url, Start::New));
+    engine.answer(id, Answer::Yes);
+    go.send(()).unwrap();
+    let told = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    assert!(told.contains(&Msg::Withdrawn(id)) && !bed.work("no").exists());
+    engine.send("또".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    go.send(()).unwrap();
+    done(&rx);
+    assert!(bed.work("yes").exists());
+}
+
+/// 멈추기를 부른 뒤에는 새로 묻지 않는다 — 물었다가는 거둔 창이 잠깐 뜨고, 그 창의 허락이 남는다.
+#[test]
+fn nothing_is_asked_after_stopping() {
+    let bed = Bed::new("limits-stop-ask");
+    let write = use_tool("write", json!({"path": "f", "content": "x\n"}));
+    let (url, _) = bed.model(vec![write]);
+    let start = |m: &Msg| matches!(m, Msg::Update(Update::ToolStart { .. }));
+    let (engine, rx, go) = bed.held(&url, start);
+    engine.send("써".into());
+    until_msg(&rx, start);
+    engine.stop();
+    go.send(()).unwrap();
+    assert_eq!(done(&rx), [stopped(false)]);
+    assert!(!bed.work("f").exists());
+}
+
 /// 끝난 물음의 답은 버린다 — 다음 물음의 답이 되지 않는다.
 #[test]
 fn an_answer_to_an_ended_question_is_dropped() {

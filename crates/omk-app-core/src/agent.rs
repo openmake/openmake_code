@@ -5,7 +5,7 @@
 //! - 스레드와 런타임 일꾼의 이름이 [`WORKER_THREAD`] 로 시작한다. 여기서 난 패닉은 앱도 브리지 호스트도 내리지 않는다.
 
 use std::collections::BTreeMap;
-use std::future::{Future, poll_fn};
+use std::future::{Future, pending, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -143,7 +143,7 @@ impl Engine {
             text: String::new(),
         })));
         let asks = Arc::new(Asks {
-            waiting: Mutex::default(),
+            waits: Mutex::default(),
             out: Arc::clone(&out),
         });
         let (tx, mut rx) = unbounded_channel();
@@ -164,8 +164,9 @@ impl Engine {
         Ok(Engine { tx, asks })
     }
 
-    /// 대화를 연다. 열린 것이 있으면 그것을 닫고 연다.
+    /// 대화를 연다. 열린 것이 있으면 그것을 닫고 연다. 돌아온 뒤에 온 앞 대화의 답은 버린다.
     pub fn open(&self, open: Open) {
+        self.asks.cut();
         self.send_cmd(Cmd::Open(Box::new(open)));
     }
 
@@ -173,8 +174,9 @@ impl Engine {
         self.send_cmd(Cmd::Send(text));
     }
 
-    /// 여는 일이나 도는 질문을 멈춘다. 쉬고 있으면 아무 일도 없다.
+    /// 여는 일이나 도는 질문을 멈춘다. 쉬고 있으면 아무 일도 없다. 돌아온 뒤에 온 답은 버린다.
     pub fn stop(&self) {
+        self.asks.cut();
         self.send_cmd(Cmd::Stop);
     }
 
@@ -241,27 +243,62 @@ impl Gate {
 
 /// 답을 기다리는 물음들.
 struct Asks {
-    waiting: Mutex<BTreeMap<u64, oneshot::Sender<Answer>>>,
+    waits: Mutex<Waits>,
     out: Arc<Out>,
+}
+
+#[derive(Default)]
+struct Waits {
+    /// 끈이 없는 것은 답을 받지 않는다 — 기다리던 쪽이 버려지며 물음을 거둔다.
+    by: BTreeMap<u64, Option<oneshot::Sender<Answer>>>,
+    /// 불렀으나 엔진이 아직 듣지 못한 멈추기와 열기. 있는 동안에는 답을 받지도 새로 묻지도 않는다.
+    cuts: usize,
 }
 
 /// 물음의 번호 — 엔진을 다시 띄워도 이어 센다. 늦은 답이 다음 엔진의 물음에 가지 않는다.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 impl Asks {
+    fn waits(&self) -> MutexGuard<'_, Waits> {
+        self.waits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn take(&self, id: u64) -> Option<oneshot::Sender<Answer>> {
-        let mut w = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        w.remove(&id)
+        let mut w = self.waits();
+        let tx = w.by.get_mut(&id)?.take()?;
+        w.by.remove(&id);
+        Some(tx)
+    }
+
+    /// 멈추기나 열기를 불렀다. 명령을 보내는 것만으로는 늦다 — 엔진이 그것을 듣기 전에 답을 먼저 볼 수 있다.
+    fn cut(&self) {
+        let mut w = self.waits();
+        w.cuts += 1;
+        for tx in w.by.values_mut() {
+            *tx = None;
+        }
+    }
+
+    /// 그 하나를 엔진이 들었다. 하던 일을 버린 뒤에 부른다 — 먼저 부르면 버려지기 전의 일이 다시 묻는다.
+    fn heard(&self) {
+        let mut w = self.waits();
+        w.cuts = w.cuts.saturating_sub(1);
     }
 
     fn ask(self: &Arc<Self>, subagent: Option<String>, ask: Ask) -> Waiting {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (tx, answer) = oneshot::channel();
-        self.waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, tx);
-        self.out.send(Msg::Ask { id, subagent, ask });
+        let open = {
+            let mut w = self.waits();
+            let open = w.cuts == 0;
+            if open {
+                w.by.insert(id, Some(tx));
+            }
+            open
+        };
+        if open {
+            self.out.send(Msg::Ask { id, subagent, ask });
+        }
         Waiting {
             id,
             answer,
@@ -279,13 +316,18 @@ struct Waiting {
 
 impl Waiting {
     async fn answer(&mut self) -> Answer {
-        (&mut self.answer).await.unwrap_or(Answer::No)
+        match (&mut self.answer).await {
+            Ok(a) => a,
+            // 멈추기나 열기가 끈을 놓았다. 곧 통째로 버려진다 — 거부로 돌려주면 사용자가 거절한 것으로 대화에 적힌다.
+            Err(_) => pending().await,
+        }
     }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if self.asks.take(self.id).is_some() {
+        let left = self.asks.waits().by.remove(&self.id);
+        if left.is_some() {
             self.asks.out.send(Msg::Withdrawn(self.id));
         }
     }
@@ -564,6 +606,19 @@ enum Cut {
 /// 일이 끝나거나 버릴 때까지. 그동안 모인 글을 내보낸다. 도는 동안 온 질문은 받지 않는다.
 async fn until<T>(
     rx: &mut UnboundedReceiver<Cmd>,
+    asks: &Asks,
+    work: impl Future<Output = T>,
+) -> Result<T, Cut> {
+    let got = first(rx, &asks.out, work).await;
+    if matches!(got, Err(Cut::Stop | Cut::Open(_))) {
+        asks.heard();
+    }
+    got
+}
+
+/// [`until`] 의 몸 — 돌아왔을 때 `work` 는 이미 버려져 있다.
+async fn first<T>(
+    rx: &mut UnboundedReceiver<Cmd>,
     out: &Out,
     work: impl Future<Output = T>,
 ) -> Result<T, Cut> {
@@ -605,8 +660,15 @@ async fn serve(args: &Args, rx: &mut UnboundedReceiver<Cmd>, out: &Arc<Out>, ask
             Some(open) => open,
             None => match rx.recv().await {
                 None => return,
-                Some(Cmd::Open(open)) => open,
-                Some(Cmd::Send(_) | Cmd::Stop) => continue,
+                Some(Cmd::Open(open)) => {
+                    asks.heard();
+                    open
+                }
+                Some(Cmd::Stop) => {
+                    asks.heard();
+                    continue;
+                }
+                Some(Cmd::Send(_)) => continue,
             },
         };
         match talk(args, *open, rx, out, asks).await {
@@ -633,7 +695,7 @@ async fn talk(
     let find = Arc::clone(&args.key);
     let to = open.provider.clone();
     // 기다리는 동안에도 멈추기와 끝내기를 듣는다. 버린 뒤에 온 키는 아무도 받지 않고 지워진다.
-    let own = match until(rx, out, spawn_blocking(move || find(&to))).await {
+    let own = match until(rx, asks, spawn_blocking(move || find(&to))).await {
         Ok(Ok(Ok(own))) => own,
         Ok(Ok(Err(why))) => return failed(out, why),
         // 찾다가 패닉했다.
@@ -669,12 +731,12 @@ async fn talk(
     };
     let link = Link::Direct(open.provider);
     let made = Desk::new(&args.ctx, given, &open.folder, wants, link, secrets);
-    let mut desk = match until(rx, out, made).await {
+    let mut desk = match until(rx, asks, made).await {
         Ok(Ok(desk)) => desk,
         Ok(Err(why)) => return failed(out, notes.reason(why)),
         Err(cut) => return unopened(out, cut),
     };
-    let begun = until(rx, out, guarded(desk.begin(true))).await;
+    let begun = until(rx, asks, guarded(desk.begin(true))).await;
     let mut session = match begun {
         Ok(Some(Ok(session))) => session,
         Ok(Some(Err(why))) => {
@@ -697,7 +759,7 @@ async fn talk(
         context: session.opts().context_tokens,
         lines: notes.opened(),
     }));
-    let cut = questions(&desk, &mut session, &notes, rx).await;
+    let cut = questions(&desk, &mut session, &notes, asks, rx).await;
     close(&desk).await;
     cut
 }
@@ -725,6 +787,7 @@ async fn questions(
     desk: &Desk<'_>,
     session: &mut Session,
     notes: &Told,
+    asks: &Asks,
     rx: &mut UnboundedReceiver<Cmd>,
 ) -> Cut {
     let out = &*notes.out;
@@ -738,15 +801,21 @@ async fn questions(
     loop {
         let text = match rx.recv().await {
             None => return Cut::End,
-            Some(Cmd::Open(open)) => return Cut::Open(open),
+            Some(Cmd::Open(open)) => {
+                asks.heard();
+                return Cut::Open(open);
+            }
             // 멈추기와 끝이 엇갈렸다.
-            Some(Cmd::Stop) => continue,
+            Some(Cmd::Stop) => {
+                asks.heard();
+                continue;
+            }
             Some(Cmd::Send(text)) => text,
         };
         screen.running.clear();
         screen.ran_command = false;
         let turn = desk.ask(session, &text, Began::at(unix_now()), &mut screen);
-        let (end, cut) = match until(rx, out, guarded(turn)).await {
+        let (end, cut) = match until(rx, asks, guarded(turn)).await {
             Ok(Some(Ok(()))) => (End::Finished, None),
             Ok(Some(Err(why))) => {
                 let action = matches!(
