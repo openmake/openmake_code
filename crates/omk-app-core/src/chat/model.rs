@@ -154,6 +154,17 @@ pub enum Block {
     },
 }
 
+/// 이미 일어난 일인가 — 멈춘 뒤에 와도 사실이라 버리지 않는다. 엔진은 파일을 쓴 뒤에 알린다.
+fn happened(update: &Update) -> bool {
+    match update {
+        Update::Changed { .. } | Update::ToolEnd { .. } => true,
+        Update::Task { inner, .. } => {
+            matches!(**inner, Update::Changed { .. } | Update::ToolEnd { .. })
+        }
+        _ => false,
+    }
+}
+
 impl Block {
     fn id(&self) -> u64 {
         match self {
@@ -213,7 +224,7 @@ pub struct Model {
     cleared: u64,
     /// 열린 답의 원문.
     raw: String,
-    /// 답을 기다리는 물음의 번호.
+    /// 답을 기다리는 물음의 번호. 준비 중에도 온다.
     waiting: Vec<u64>,
     /// 이 질문에서 바뀐 파일.
     files: Vec<FileChange>,
@@ -295,10 +306,30 @@ impl Model {
         }
     }
 
-    /// 질문이 끝나면 열린 것이 남지 않게 한다. 멈춘 뒤의 `ToolEnd` 는 버리므로, 두면 끝난 도구가 계속 도는 것으로 보인다.
+    /// 기다리던 물음이 남아 있으면 거두게 한다.
+    fn withdraw(&mut self) -> Vec<Out> {
+        if std::mem::take(&mut self.waiting).is_empty() {
+            vec![]
+        } else {
+            vec![Out::WithdrawAll]
+        }
+    }
+
+    /// 이 질문에서 바뀐 파일을 보인다.
+    fn show_changed(&mut self, commands: bool) {
+        let files = std::mem::take(&mut self.files);
+        if !files.is_empty() {
+            self.add(|id| Block::Changed {
+                id,
+                files,
+                commands,
+            });
+        }
+    }
+
+    /// 질문이 끝나면 열린 것이 남지 않게 한다. 멈춘 도구는 끝을 알리지 않으므로, 두면 계속 도는 것으로 보인다.
     fn settle(&mut self) {
         self.close_answer();
-        self.waiting.clear();
         for (_, at) in std::mem::take(&mut self.running) {
             self.end_tool(at, false, None);
         }
@@ -418,11 +449,16 @@ impl Model {
             (Opening, In::Opened(head)) => {
                 self.head = Some(head);
                 self.enter(Idle);
-                vec![]
+                self.withdraw()
             }
             (Opening, In::Failed(text)) => {
                 self.enter(None);
                 self.add(|id| Block::Error { id, depth: 0, text });
+                self.withdraw()
+            }
+            // 멈춘 준비가 끝났다. 멈출 때 바로 닫으면 늦게 온 `Opened` 가 다음 대화의 것이 된다.
+            (Stopping, In::Opened(_) | In::Failed(_)) if self.head.is_none() => {
+                self.enter(None);
                 vec![]
             }
             (Idle, In::Send(text)) if !text.trim().is_empty() && text.len() <= SEND_MAX => {
@@ -439,6 +475,19 @@ impl Model {
                 self.update(update, 0);
                 vec![]
             }
+            (Stopping, In::Update(update)) if happened(&update) => {
+                self.update(update, 0);
+                vec![]
+            }
+            // 묻는 동안에도 준비 중이다.
+            (Opening, In::Ask(n)) => {
+                self.waiting.push(n);
+                vec![]
+            }
+            (Opening, In::Answered(n) | In::Withdrawn(n)) => {
+                self.waiting.retain(|w| *w != n);
+                vec![]
+            }
             (Running | Asking, In::Ask(n)) => {
                 self.waiting.push(n);
                 self.enter(Asking);
@@ -453,40 +502,33 @@ impl Model {
                 });
                 vec![]
             }
-            (Running | Asking, In::Stop) => {
+            (Opening | Running | Asking, In::Stop) => {
                 self.close_answer();
                 self.waiting.clear();
                 self.enter(Stopping);
                 vec![Out::EngineStop, Out::WithdrawAll]
             }
-            (Stopping, In::Ask(n)) => vec![Out::Refuse(n)],
-            (Running | Asking | Stopping, In::Done { ok, ran_command }) => {
+            (None | Idle | Stopping, In::Ask(n)) => vec![Out::Refuse(n)],
+            (Running | Asking | Stopping, In::Done { ok, ran_command }) if self.head.is_some() => {
                 self.settle();
                 self.enter(Idle);
-                let files = std::mem::take(&mut self.files);
-                if !files.is_empty() {
-                    self.add(|id| Block::Changed {
-                        id,
-                        files,
-                        commands: ran_command,
-                    });
-                }
-                vec![Out::Ended { ok }]
+                self.show_changed(ran_command);
+                let mut out = self.withdraw();
+                out.push(Out::Ended { ok });
+                out
             }
-            (was @ (Opening | Running | Asking | Stopping), In::Closed) => {
+            (Opening | Running | Asking | Stopping, In::Closed) => {
                 self.settle();
                 self.enter(None);
+                // 명령을 실행했는지 듣지 못했다 — 실행했다고 본다.
+                self.show_changed(true);
                 // 까닭의 글은 밖에서 화면의 언어로 넣는다.
                 self.add(|id| Block::Error {
                     id,
                     depth: 0,
                     text: String::new(),
                 });
-                if was == Asking {
-                    vec![Out::WithdrawAll]
-                } else {
-                    vec![]
-                }
+                self.withdraw()
             }
             (Idle, In::Closed) => {
                 self.enter(None);
@@ -721,8 +763,11 @@ mod tests {
         assert_eq!(m.step(In::Stop), [Out::EngineStop, Out::WithdrawAll]);
         assert_eq!(blocks(&m)[2], answer(3, false, "가"));
         let seq = m.view(0).seq;
-        up(&mut m, text("늦은 글"));
-        up(&mut m, end(1, true));
+        for late in [text("늦은 글"), start(2), note("n"), Update::Used(9)] {
+            up(&mut m, late.clone());
+            up(&mut m, task(late));
+        }
+        up(&mut m, end(2, true));
         assert_eq!(m.step(In::Ask(9)), [Out::Refuse(9)]);
         assert_eq!(m.step(In::Stop), []);
         assert_eq!((m.state(), m.view(0).seq), (State::Stopping, seq));
@@ -730,6 +775,98 @@ mod tests {
         assert_eq!(m.state(), State::Idle);
         // 끝난 도구가 도는 것으로 남지 않는다.
         assert_eq!(blocks(&m)[1], tool(2, 0, None, ToolState::Failed));
+    }
+
+    /// 이미 일어난 일은 멈춘 뒤에 와도 보인다 — 바뀐 파일이 목록에서 빠지거나 끝난 도구가 실패로 보이지 않는다.
+    #[test]
+    fn what_already_happened_counts_after_stopping() {
+        let mut m = asked();
+        for u in [start(1), start(2), task(start(1))] {
+            up(&mut m, u);
+        }
+        up(&mut m, changed("a", ChangeKind::Delete));
+        m.step(In::Stop);
+        up(&mut m, changed("b", ChangeKind::New { lines: 1 }));
+        up(&mut m, task(changed("c", ChangeKind::Delete)));
+        let seq = m.view(0).seq;
+        up(&mut m, end(1, true));
+        assert_eq!(m.view(0).seq, seq + 1);
+        up(&mut m, task(end(1, false)));
+        assert_eq!(m.step(done(false)), [Out::Ended { ok: false }]);
+        let all = blocks(&m);
+        assert_eq!(
+            all[1..4],
+            [
+                tool(2, 0, RESULT, ToolState::Done),
+                tool(3, 0, None, ToolState::Failed),
+                tool(4, 1, RESULT, ToolState::Failed),
+            ]
+        );
+        let Block::Changed { files, .. } = &all[4] else {
+            panic!("{all:?}");
+        };
+        let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn files_are_shown_even_if_the_engine_dies() {
+        for stop in [false, true] {
+            let mut m = asked();
+            up(&mut m, changed("a", ChangeKind::Delete));
+            if stop {
+                m.step(In::Stop);
+            }
+            m.step(In::Closed);
+            let all = blocks(&m);
+            assert!(
+                matches!(
+                    &all[1..],
+                    [Block::Changed { files, commands: true, .. }, Block::Error { .. }] if files.len() == 1
+                ),
+                "{all:?}"
+            );
+        }
+    }
+
+    /// 물음이 떠 있는 채 그 일이 끝나면 거둔다. 받을 수 없는 물음에는 거부로 답한다.
+    #[test]
+    fn no_question_is_left_up() {
+        let mut m = asked();
+        m.step(In::Ask(5));
+        assert_eq!(
+            m.step(done(true)),
+            [Out::WithdrawAll, Out::Ended { ok: true }]
+        );
+        assert_eq!(m.step(In::Ask(6)), [Out::Refuse(6)]);
+        assert_eq!(Model::new().step(In::Ask(6)), [Out::Refuse(6)]);
+        for last in [In::Opened(head()), In::Failed("x".into()), In::Closed] {
+            for answered in [false, true] {
+                let mut m = Model::new();
+                m.step(In::Open);
+                assert_eq!(m.step(In::Ask(1)), []);
+                if answered {
+                    m.step(In::Answered(1));
+                }
+                let want: &[Out] = if answered { &[] } else { &[Out::WithdrawAll] };
+                assert_eq!(m.step(last.clone()), want, "{last:?}");
+            }
+        }
+    }
+
+    /// 준비를 멈추면 엔진의 답을 기다렸다가 닫는다 — 바로 닫으면 늦게 온 `Opened` 가 다음 대화의 것이 된다.
+    #[test]
+    fn opening_can_be_stopped() {
+        for late in [In::Opened(head()), In::Failed("멈춤".into())] {
+            let mut m = Model::new();
+            m.step(In::Open);
+            assert_eq!(m.step(In::Stop), [Out::EngineStop, Out::WithdrawAll]);
+            assert_eq!((m.step(In::Open), m.state()), (vec![], State::Stopping));
+            assert_eq!(m.step(late), []);
+            let v = m.view(0);
+            assert_eq!((v.state, v.head, v.blocks), (State::None, None, vec![]));
+            assert_eq!(m.step(In::Open), [Out::EngineOpen]);
+        }
     }
 
     #[test]
@@ -871,33 +1008,48 @@ mod tests {
         assert_eq!(blocks(&m)[2], tool(3, 1, RESULT, ToolState::Failed));
     }
 
-    /// 전이 표를 그대로 옮긴 것 — 다음 상태와 돌려주는 것. `asks` 는 기다리는 물음이다.
-    fn table(from: State, asks: &mut Vec<u64>, input: &In) -> (State, Vec<Out>) {
+    /// 전이 표를 그대로 옮긴 것 — 다음 상태와 돌려주는 것. `opened` 는 대화의 머리가 있는가, `asks` 는 기다리는 물음이다.
+    fn table(from: State, opened: bool, asks: &mut Vec<u64>, input: &In) -> (State, Vec<Out>) {
         use State::*;
+        let left = if asks.is_empty() {
+            vec![]
+        } else {
+            vec![Out::WithdrawAll]
+        };
         let (to, out) = match (from, input) {
             (State::None | Idle, In::Open) => (Opening, vec![Out::EngineOpen]),
-            (Opening, In::Opened(_)) => (Idle, vec![]),
-            (Opening, In::Failed(_)) => (State::None, vec![]),
+            (Opening, In::Opened(_)) => (Idle, left),
+            (Opening, In::Failed(_)) => (State::None, left),
+            (Stopping, In::Opened(_) | In::Failed(_)) if !opened => (State::None, vec![]),
             (Idle, In::Send(t)) if t != " " => (Running, vec![Out::EngineSend(t.clone())]),
             (s, In::Send(_)) => (s, vec![Out::Rejected]),
+            (Opening, In::Ask(n)) => {
+                asks.push(*n);
+                (Opening, vec![])
+            }
             (Running | Asking, In::Ask(n)) => {
                 asks.push(*n);
                 (Asking, vec![])
+            }
+            (s @ (State::None | Idle | Stopping), In::Ask(n)) => (s, vec![Out::Refuse(*n)]),
+            (Opening, In::Answered(n) | In::Withdrawn(n)) => {
+                asks.retain(|a| a != n);
+                (Opening, vec![])
             }
             (Asking, In::Answered(n) | In::Withdrawn(n)) => {
                 asks.retain(|a| a != n);
                 (if asks.is_empty() { Running } else { Asking }, vec![])
             }
-            (Running | Asking, In::Stop) => (Stopping, vec![Out::EngineStop, Out::WithdrawAll]),
-            (Stopping, In::Ask(n)) => (Stopping, vec![Out::Refuse(*n)]),
-            (Running | Asking | Stopping, In::Done { ok, .. }) => {
-                (Idle, vec![Out::Ended { ok: *ok }])
+            (Opening | Running | Asking, In::Stop) => {
+                (Stopping, vec![Out::EngineStop, Out::WithdrawAll])
             }
-            (Asking, In::Closed) => (State::None, vec![Out::WithdrawAll]),
-            (_, In::Closed) => (State::None, vec![]),
+            (Running | Asking | Stopping, In::Done { ok, .. }) if opened => {
+                (Idle, [left, vec![Out::Ended { ok: *ok }]].concat())
+            }
+            (_, In::Closed) => (State::None, left),
             (s, _) => (s, vec![]),
         };
-        if to != Asking {
+        if !matches!(to, Opening | Asking) {
             asks.clear();
         }
         (to, out)
@@ -927,6 +1079,8 @@ mod tests {
         let begin = [
             vec![],
             vec![In::Open],
+            vec![In::Open, In::Ask(1)],
+            vec![In::Open, In::Stop],
             vec![In::Open, In::Opened(head())],
             vec![In::Open, In::Opened(head()), In::Send("a".into())],
             vec![
@@ -944,12 +1098,18 @@ mod tests {
         {
             let rest = [order / n / n, order / n % n, order % n].map(|k| inputs[k].clone());
             let (mut m, mut state, mut asks) = (Model::new(), State::None, vec![]);
+            let mut opened = false;
             for input in first.iter().chain(&rest) {
                 let seq = m.view(0).seq;
-                let (to, out) = table(state, &mut asks, input);
+                let (to, out) = table(state, opened, &mut asks, input);
                 assert_eq!(m.step(input.clone()), out, "{state:?} {input:?}");
                 assert_eq!(m.state(), to, "{state:?} {input:?}");
                 assert!(to == state || m.view(0).seq > seq, "{state:?} {input:?}");
+                opened = match (state, to) {
+                    (_, State::Opening) => false,
+                    (State::Opening, State::Idle) => true,
+                    _ => opened,
+                };
                 state = to;
             }
         }

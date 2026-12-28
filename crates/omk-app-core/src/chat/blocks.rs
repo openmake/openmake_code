@@ -7,6 +7,8 @@ use serde::Serialize;
 /// 코드 울타리의 언어 이름으로 받는 길이.
 const LANG_MAX: usize = 32;
 const DEPTH_MAX: u8 = 5;
+/// 답 하나를 나누는 수(조각과 [`Run`] 을 합쳐) — 짧은 표시가 이어진 글이 화면에 요소를 수십만 개 만들게 하지 않는다.
+const PIECES_MAX: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -125,7 +127,8 @@ impl Inline<'_> {
     }
 }
 
-fn runs_of(text: &str) -> Vec<Run> {
+/// `max` 개를 만들면 나머지는 꾸밈을 찾지 않고 그대로 둔다.
+fn runs_of(text: &str, max: usize) -> Vec<Run> {
     let bytes = text.as_bytes();
     let part = |a: usize, b: usize| text.get(a..b).unwrap_or_default();
     let mut inline = Inline {
@@ -136,7 +139,7 @@ fn runs_of(text: &str) -> Vec<Run> {
     // `plain` 은 아직 내지 않은 글의 처음이다.
     let (mut i, mut plain) = (0, 0);
     let (mut bold, mut no_bold) = (false, false);
-    while let Some(b) = bytes.get(i) {
+    while let Some(b) = bytes.get(i).filter(|_| out.len() < max) {
         match b {
             b'`' => {
                 let (end, next) = inline.after_ticks(i);
@@ -175,38 +178,62 @@ fn runs_of(text: &str) -> Vec<Run> {
 }
 
 /// 코드 울타리로 읽은 줄.
-struct Fence {
+struct Fence<'a> {
+    indent: &'a str,
     mark: char,
     count: usize,
-    lang: String,
-    /// 뒤에 글이 없다 — 닫는 줄이 될 수 있다.
-    bare: bool,
+    lang: &'a str,
+    /// 언어의 이름이 아닌 뒷글.
+    note: &'a str,
 }
 
-fn fence(line: &str) -> Option<Fence> {
-    let rest = line.trim_start_matches(' ');
+impl Fence<'_> {
+    /// `self` 가 `opening` 을 닫는 줄인가 — 뒤에 글이 없어야 한다.
+    fn closes(&self, opening: &Fence<'_>) -> bool {
+        self.mark == opening.mark
+            && self.count >= opening.count
+            && self.lang.is_empty()
+            && self.note.is_empty()
+    }
+}
+
+/// 앞 공백은 몇 칸이든 받는다 — 모델은 목록 아래의 코드를 깊게 들여 쓴다.
+fn fence(line: &str) -> Option<Fence<'_>> {
+    let rest = line.trim_start_matches([' ', '\t']);
     let mark = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let after = rest.trim_start_matches(mark);
     let count = rest.len() - after.len();
-    // 백틱 울타리의 뒤에 백틱이 있으면 한 줄에 적은 코드다. 울타리로 보면 그 아래 글을 모두 삼킨다.
-    if line.len() - rest.len() > 3 || count < 3 || (mark == '`' && after.contains('`')) {
+    let after = after.trim();
+    let mut words = after.split_whitespace();
+    let word = words.next().unwrap_or_default();
+    // 백틱 울타리의 뒤에 백틱이 있으면 한 줄에 적은 코드이고, 물결표 뒤에 말이 이어지면 말투다(`~~~ 네 알겠습니다`). 울타리로 보면 그 아래
+    // 글을 모두 삼킨다.
+    let prose = match mark {
+        '`' => after.contains('`'),
+        _ => words.next().is_some(),
+    };
+    if count < 3 || prose {
         return None;
     }
-    let word = after.split_whitespace().next().unwrap_or_default();
     let named = word.chars().count() <= LANG_MAX
         && word
             .chars()
             .all(|c| c.is_alphanumeric() || "+-_#.".contains(c));
+    let lang = if named { word } else { "" };
     Some(Fence {
+        indent: line.strip_suffix(rest).unwrap_or_default(),
         mark,
         count,
-        lang: if named {
-            word.to_owned()
-        } else {
-            String::new()
-        },
-        bare: after.trim().is_empty(),
+        lang,
+        note: after.strip_prefix(lang).unwrap_or(after).trim(),
     })
+}
+
+/// 줄의 앞에서 `indent` 와 같은 부분을 뗀다.
+fn dedent<'a>(line: &'a str, indent: &str) -> &'a str {
+    let same = line.bytes().zip(indent.bytes());
+    let same = same.take_while(|(a, b)| a == b).count();
+    line.get(same..).unwrap_or(line)
 }
 
 fn is_rule(line: &str) -> bool {
@@ -257,46 +284,93 @@ fn starts_block(line: &str) -> bool {
         || list_item(line).is_some()
 }
 
+/// 아직 읽지 않은 글을 줄로 읽는다. 상한을 넘으면 나머지를 그대로 내야 해서 [`str::lines`] 를 쓰지 않는다.
+struct Lines<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Lines<'a> {
+    fn next_if(&mut self, want: impl Fn(&str) -> bool) -> Option<&'a str> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let (line, rest) = match self.rest.split_once('\n') {
+            Some((line, rest)) => (line.strip_suffix('\r').unwrap_or(line), rest),
+            None => (self.rest, ""),
+        };
+        want(line).then(|| {
+            self.rest = rest;
+            line
+        })
+    }
+}
+
+/// 나눈 조각과, 더 만들어도 되는 수.
+struct Parts {
+    out: Vec<Part>,
+    left: usize,
+}
+
+impl Parts {
+    fn add(&mut self, part: Part) {
+        self.left = self.left.saturating_sub(1);
+        self.out.push(part);
+    }
+
+    fn add_runs(&mut self, text: &str, make: impl FnOnce(Vec<Run>) -> Part) {
+        let runs = runs_of(text, self.left);
+        self.left = self.left.saturating_sub(runs.len());
+        self.add(make(runs));
+    }
+
+    /// 꾸밈을 찾지 않는 문단.
+    fn add_plain(&mut self, text: &str) {
+        let mut runs = Vec::new();
+        push_run(&mut runs, text, false, false);
+        if !runs.is_empty() {
+            self.left = self.left.saturating_sub(1);
+            self.add(Part::P { runs });
+        }
+    }
+}
+
 /// 글 전체를 조각으로 나눈다. 흘러오는 답에서는 지금까지 온 글 전체로 다시 부른다.
 ///
 /// 마크다운의 작은 부분만 알아보고 모르는 문법은 글자 그대로 둔다. 제어 문자를 보이는 꼴로 바꾸는 일은 부르는 쪽이 먼저 한다.
 pub fn split(text: &str) -> Vec<Part> {
-    let mut lines = text.lines().peekable();
-    let mut out = Vec::new();
-    while let Some(line) = lines.next() {
+    let mut lines = Lines { rest: text };
+    let mut parts = Parts {
+        out: Vec::new(),
+        left: PIECES_MAX,
+    };
+    while parts.left > 0
+        && let Some(line) = lines.next_if(|_| true)
+    {
         if let Some(opening) = fence(line) {
+            parts.add_plain(opening.note);
             let mut body = Vec::new();
             let mut open = true;
-            for line in lines.by_ref() {
-                if fence(line)
-                    .is_some_and(|f| f.bare && f.mark == opening.mark && f.count >= opening.count)
-                {
+            while let Some(line) = lines.next_if(|_| true) {
+                if fence(line).is_some_and(|f| f.closes(&opening)) {
                     open = false;
                     break;
                 }
-                body.push(line);
+                body.push(dedent(line, opening.indent));
             }
-            out.push(Part::Code {
-                lang: opening.lang,
+            parts.add(Part::Code {
+                lang: opening.lang.to_owned(),
                 text: body.join("\n"),
                 open,
             });
         } else if line.trim().is_empty() {
             continue;
         } else if let Some((level, body)) = heading(line) {
-            out.push(Part::H {
-                level,
-                runs: runs_of(body),
-            });
+            parts.add_runs(body, |runs| Part::H { level, runs });
         } else if is_rule(line) {
-            out.push(Part::Rule);
+            parts.add(Part::Rule);
         } else if let Some((depth, mark, body)) = list_item(line) {
             if !body.is_empty() {
-                out.push(Part::Li {
-                    depth,
-                    mark,
-                    runs: runs_of(body),
-                });
+                parts.add_runs(body, |runs| Part::Li { depth, mark, runs });
             }
         } else if line.starts_with('>') {
             let mut body = vec![unquoted(line)];
@@ -305,21 +379,19 @@ pub fn split(text: &str) -> Vec<Part> {
             }
             let body = body.join("\n");
             if !body.trim().is_empty() {
-                out.push(Part::Quote {
-                    runs: runs_of(&body),
-                });
+                parts.add_runs(&body, |runs| Part::Quote { runs });
             }
         } else {
             let mut body = vec![line];
             while let Some(line) = lines.next_if(|l| !starts_block(l)) {
                 body.push(line);
             }
-            out.push(Part::P {
-                runs: runs_of(&body.join("\n")),
-            });
+            parts.add_runs(&body.join("\n"), |runs| Part::P { runs });
         }
     }
-    out
+    let rest = lines.rest.replace("\r\n", "\n");
+    parts.add_plain(rest.trim_start_matches('\n').trim_end());
+    parts.out
 }
 
 fn unquoted(line: &str) -> &str {
@@ -402,10 +474,40 @@ mod tests {
                 "````\n```\n~~~~\n````js\n````` \n끝",
                 vec![code("", "```\n~~~~\n````js", false), p(vec![run("끝")])],
             ),
-            ("~~~ c++ x\na\n~~~", vec![code("c++", "a", false)]),
-            ("```<b>\na\n```", vec![code("", "a", false)]),
+            ("~~~ c++\na\n~~~", vec![code("c++", "a", false)]),
+            // 언어의 이름이 아닌 뒷글은 버리지 않는다.
+            (
+                "```<b>\na\n```",
+                vec![p(vec![run("<b>")]), code("", "a", false)],
+            ),
+            (
+                "```js  title=\"**a**\" \nx\n```",
+                vec![p(vec![run("title=\"**a**\"")]), code("js", "x", false)],
+            ),
+            ("~~~ 네!\na", vec![p(vec![run("네!")]), code("", "a", true)]),
+            // 물결표는 말투로도 쓴다.
+            (
+                "~~~ 네 알겠습니다\n가",
+                vec![p(vec![run("~~~ 네 알겠습니다\n가")])],
+            ),
             ("```코드```\n아래", vec![p(vec![run("```코드```\n아래")])]),
-            ("    ```\nx", vec![p(vec![run("    ```\nx")])]),
+            // 목록 아래의 코드 — 연 줄의 들여쓰기만큼만 뗀다.
+            (
+                "1. 가\n    ```sh\n    a ** b\n      c\n  d\n\n    ---\n    ```\n끝",
+                vec![
+                    li(0, "1.", "가"),
+                    code("sh", "a ** b\n  c\nd\n\n---", false),
+                    p(vec![run("끝")]),
+                ],
+            ),
+            (
+                "\t```\n\ta\n\t\tb\n    c\n\t```",
+                vec![code("", "a\n\tb\n    c", false)],
+            ),
+            (
+                "```\na\n    ```\n끝",
+                vec![code("", "a", false), p(vec![run("끝")])],
+            ),
             (
                 "- 하나\n  - 둘\n1. 셋",
                 vec![li(0, "•", "하나"), li(1, "•", "둘"), li(0, "1.", "셋")],
@@ -490,6 +592,59 @@ mod tests {
         );
     }
 
+    /// 요소를 끝없이 만들게 하는 글 — 넘으면 나머지는 글자 그대로 한 문단이다.
+    #[test]
+    fn a_long_answer_makes_only_so_many_pieces() {
+        let count = |parts: &[Part]| -> usize { parts.iter().map(|p| 1 + runs(p).len()).sum() };
+        for unit in [
+            "`가` ",
+            "**가** 나 ",
+            "- 가\n",
+            "가\n\n",
+            "> 가\n\n",
+            "```가 나\n다\n```\n",
+            "---\n가\n",
+        ] {
+            let text = unit.repeat(20_000);
+            let parts = split(&text);
+            let n = count(&parts);
+            assert!((PIECES_MAX..PIECES_MAX + 8).contains(&n), "{unit:?} {n}");
+            let kept: usize = parts
+                .iter()
+                .map(|p| match p {
+                    Part::Code { lang, text, .. } => letters(lang) + letters(text),
+                    p => runs(p).iter().map(|r| letters(&r.s)).sum(),
+                })
+                .sum();
+            assert_eq!(kept, letters(&text), "{unit:?}");
+        }
+        // 남은 글은 꾸미지 않고, 줄바꿈은 앞과 같은 꼴이다.
+        let parts = split(&format!(
+            "{}- **끝**\r\n\r\n# 뒤\r\n",
+            "- 가\n".repeat(PIECES_MAX)
+        ));
+        let Some(Part::P { runs }) = parts.last() else {
+            panic!("{:?}", parts.last());
+        };
+        assert!(runs.len() == 1 && runs[0].s.ends_with("- 가\n- **끝**\n\n# 뒤"));
+        // 상한 안에서는 끝까지 나눈다.
+        let parts = split(&"- 가\n".repeat(PIECES_MAX / 2));
+        assert_eq!(parts.len(), PIECES_MAX / 2);
+    }
+
+    fn letters(s: &str) -> usize {
+        s.chars().filter(|c| c.is_alphanumeric()).count()
+    }
+    fn runs(part: &Part) -> &[Run] {
+        match part {
+            Part::P { runs }
+            | Part::H { runs, .. }
+            | Part::Li { runs, .. }
+            | Part::Quote { runs } => runs,
+            Part::Code { .. } | Part::Rule => &[],
+        }
+    }
+
     /// 짧은 글의 모든 조합에서 패닉이 없고, 꾸밈의 표시 밖의 글자를 잃지 않는다.
     #[test]
     fn no_short_text_panics_or_loses_letters() {
@@ -518,10 +673,7 @@ mod tests {
                     }
                 })
                 .sum();
-            // 울타리의 뒷글 가운데 이름이 아닌 것만 버린다.
-            if !text.contains('`') && !text.contains("~~~") {
-                assert_eq!(shown, kept(&text), "{text:?}");
-            }
+            assert_eq!(shown, kept(&text), "{text:?}");
         }
     }
 

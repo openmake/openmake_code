@@ -242,7 +242,7 @@ fn first_run(d: &Deps<'_>, new: &Dictionary, pending: bool) -> Outcome {
             ReadResult::NotFound => (KeyCopy::NoLegacyKey, None),
             ReadResult::Failed => (KeyCopy::Failed, None),
             ReadResult::Value(v) => {
-                let saved = d.store.save(&v) && persisted(d.store).as_ref() == Some(&v);
+                let saved = d.store.save(&v).is_ok() && persisted(d.store).as_ref() == Some(&v);
                 let copy = if saved {
                     KeyCopy::Copied
                 } else {

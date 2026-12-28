@@ -42,8 +42,7 @@ pub enum ReadResult {
 /// 보관함 항목 하나.
 pub trait KeyStore: Send {
     fn read(&self) -> ReadResult;
-    /// 저장했으면 참.
-    fn save(&self, key: &Secret) -> bool;
+    fn save(&self, key: &Secret) -> Result<(), NotSaved>;
     /// 지웠거나 원래 없으면 참.
     fn delete(&self) -> bool;
     /// 한 항목에 들어가는 길이(UTF-16 단위). 상한이 없으면 `None`.
@@ -81,7 +80,7 @@ impl KeyCache {
     pub fn save(&mut self, key: Option<&Secret>) -> bool {
         self.cached = Some(key.cloned());
         match key {
-            Some(k) => self.store.save(k),
+            Some(k) => self.store.save(k).is_ok(),
             None => self.store.delete(),
         }
     }
@@ -98,8 +97,13 @@ impl KeyCache {
 
 /// 모델 제공자 하나의 키. 그 키를 보낼 곳(주소의 출처 — 방식·호스트·포트)과 함께 둔다 — 연결의 주소는 다른 프로그램도 고치는 파일에 있어,
 /// 바뀐 주소로 키가 나가지 않게 한다.
+///
+/// 읽은 것은 실행 동안 기억한다([`KeyCache`] 와 같은 까닭) — 연결마다 하나를 만들어 쥐고 쓴다. 키가 있는지 볼 때마다 새로 만들면 그때마다
+/// 키체인 창이 뜰 수 있다.
 pub struct ProviderKey {
     store: Box<dyn KeyStore>,
+    /// 보관함에서 읽었거나 거기 넣은 것 — `None` 이면 아직 모른다.
+    seen: Option<ReadResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,22 +116,31 @@ pub enum Kept {
     Failed,
 }
 
+/// 저장하지 못한 까닭. [`NotSaved::Lost`] 가 아니면 있던 키는 그대로다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotSaved {
     /// 이 PC 의 보관함에는 키가 이 길이까지 들어간다.
-    TooLong {
-        max: usize,
-    },
+    TooLong { max: usize },
+    /// 보관함이 받지 않았거나, 보낼 곳이 출처가 아니다.
     Refused,
+    /// 있던 키를 지운 뒤 새 키를 넣지 못했다 — 둘 다 없으니 다시 넣어야 한다.
+    Lost,
+}
+
+/// 요청을 만드는 쪽이 내는 꼴 그대로의 출처인가. 다른 꼴로 넣으면 읽을 때 어긋난다.
+fn is_origin(s: &str) -> bool {
+    url::Url::parse(s).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https") && u.origin().ascii_serialization() == s
+    })
 }
 
 impl ProviderKey {
     pub fn new(store: Box<dyn KeyStore>) -> ProviderKey {
-        ProviderKey { store }
+        ProviderKey { store, seen: None }
     }
 
-    pub fn read(&self, origin: &str) -> Kept {
-        let kept = match self.store.read() {
+    pub fn read(&mut self, origin: &str) -> Kept {
+        let kept = match self.seen.get_or_insert_with(|| self.store.read()) {
             ReadResult::Value(kept) => kept,
             ReadResult::NotFound => return Kept::NotFound,
             ReadResult::Failed => return Kept::Failed,
@@ -140,7 +153,10 @@ impl ProviderKey {
     }
 
     /// 들어가지 않는 키는 보관함에 닿기 전에 거른다 — 있던 키가 그대로 남는다.
-    pub fn save(&self, origin: &str, key: &Secret) -> Result<(), NotSaved> {
+    pub fn save(&mut self, origin: &str, key: &Secret) -> Result<(), NotSaved> {
+        if !is_origin(origin) {
+            return Err(NotSaved::Refused);
+        }
         let units = |s: &str| s.encode_utf16().count();
         if let Some(room) = self.store.room() {
             let max = room.saturating_sub(units(origin) + 1);
@@ -148,17 +164,23 @@ impl ProviderKey {
                 return Err(NotSaved::TooLong { max });
             }
         }
-        // 출처와 키를 가르는 줄바꿈이 출처에 있으면 읽을 때 어긋난다.
-        Secret::new(&format!("{origin}\n{}", key.expose()))
-            .filter(|_| !origin.is_empty() && !origin.contains('\n'))
-            .is_some_and(|kept| self.store.save(&kept))
-            .then_some(())
-            .ok_or(NotSaved::Refused)
+        let kept = Secret(format!("{origin}\n{}", key.expose()));
+        let done = self.store.save(&kept);
+        match done {
+            Ok(()) => self.seen = Some(ReadResult::Value(kept)),
+            Err(NotSaved::Lost) => self.seen = Some(ReadResult::NotFound),
+            Err(_) => {}
+        }
+        done
     }
 
     /// 지웠거나 원래 없으면 참.
-    pub fn delete(&self) -> bool {
-        self.store.delete()
+    pub fn delete(&mut self) -> bool {
+        let done = self.store.delete();
+        if done {
+            self.seen = Some(ReadResult::NotFound);
+        }
+        done
     }
 }
 
@@ -200,7 +222,7 @@ mod isolated {
     use std::io::{ErrorKind, Write};
     use std::path::{Path, PathBuf};
 
-    use super::{KeyStore, ReadResult, Secret};
+    use super::{KeyStore, NotSaved, ReadResult, Secret};
 
     pub(super) struct Store {
         file: PathBuf,
@@ -234,8 +256,20 @@ mod isolated {
             }
         }
 
-        fn save(&self, key: &Secret) -> bool {
-            self.delete() && self.write(key).is_ok()
+        fn save(&self, key: &Secret) -> Result<(), NotSaved> {
+            let had = self.file.exists();
+            if !self.delete() {
+                return Err(NotSaved::Refused);
+            }
+            self.write(key).map_err(|_| {
+                // 쓰다 만 것을 키로 읽지 않게 한다.
+                self.delete();
+                if had {
+                    NotSaved::Lost
+                } else {
+                    NotSaved::Refused
+                }
+            })
         }
 
         fn delete(&self) -> bool {
@@ -253,7 +287,7 @@ mod os {
         delete_generic_password, get_generic_password, set_generic_password,
     };
 
-    use super::{KeyStore, ReadResult, Secret};
+    use super::{KeyStore, NotSaved, ReadResult, Secret};
     use crate::identity::KEY_ACCOUNT;
 
     /// `errSecItemNotFound`.
@@ -284,9 +318,17 @@ mod os {
         }
 
         /// 지운 뒤 더한다(0.7.2 와 같다) — 있는 항목을 고치면 옛 빌드의 신원이 남아 읽을 때마다 창이 뜬다.
-        fn save(&self, key: &Secret) -> bool {
-            self.delete();
-            set_generic_password(&self.service, KEY_ACCOUNT, key.expose().as_bytes()).is_ok()
+        fn save(&self, key: &Secret) -> Result<(), NotSaved> {
+            let gone = delete_generic_password(&self.service, KEY_ACCOUNT).is_ok();
+            set_generic_password(&self.service, KEY_ACCOUNT, key.expose().as_bytes()).map_err(
+                |_| {
+                    if gone {
+                        NotSaved::Lost
+                    } else {
+                        NotSaved::Refused
+                    }
+                },
+            )
         }
 
         fn delete(&self) -> bool {
@@ -307,7 +349,7 @@ mod os {
     use keyring_core::{Entry, Error};
     use windows_native_keyring_store::Store as Native;
 
-    use super::{KeyStore, ReadResult, Secret};
+    use super::{KeyStore, NotSaved, ReadResult, Secret};
     use crate::identity::KEY_ACCOUNT;
 
     /// `CRED_MAX_CREDENTIAL_BLOB_SIZE`(2,560바이트)에 UTF-16 으로 들어가는 길이.
@@ -345,9 +387,11 @@ mod os {
             }
         }
 
-        fn save(&self, key: &Secret) -> bool {
+        /// 있는 항목을 덮어쓴다 — 실패하면 있던 것이 남는다.
+        fn save(&self, key: &Secret) -> Result<(), NotSaved> {
             self.entry()
-                .is_some_and(|e| e.set_password(key.expose()).is_ok())
+                .and_then(|e| e.set_password(key.expose()).ok())
+                .ok_or(NotSaved::Refused)
         }
 
         fn delete(&self) -> bool {
@@ -369,7 +413,7 @@ mod login_keychain_tests;
 pub mod testing {
     use std::sync::{Arc, Mutex, PoisonError};
 
-    use super::{KeyStore, ReadResult, Secret};
+    use super::{KeyStore, NotSaved, ReadResult, Secret};
 
     #[derive(Debug, Default)]
     pub struct Inner {
@@ -377,6 +421,8 @@ pub mod testing {
         pub reads: usize,
         pub refuse_read: bool,
         pub refuse_save: bool,
+        /// 저장이 있던 값을 지운 뒤 실패한다(macOS 는 지우고 더한다).
+        pub lose_on_save: bool,
         pub room: Option<usize>,
     }
 
@@ -411,12 +457,16 @@ pub mod testing {
                 .map_or(ReadResult::NotFound, ReadResult::Value)
         }
 
-        fn save(&self, key: &Secret) -> bool {
+        fn save(&self, key: &Secret) -> Result<(), NotSaved> {
             let mut i = self.lock();
-            if !i.refuse_save {
-                i.value = Some(key.clone());
+            if i.lose_on_save && i.value.take().is_some() {
+                return Err(NotSaved::Lost);
             }
-            !i.refuse_save
+            if i.refuse_save || i.lose_on_save {
+                return Err(NotSaved::Refused);
+            }
+            i.value = Some(key.clone());
+            Ok(())
         }
 
         fn delete(&self) -> bool {
@@ -463,43 +513,104 @@ mod tests {
     #[test]
     fn a_provider_key_goes_only_where_it_was_meant_to() {
         let s = MemoryStore::default();
-        let p = ProviderKey::new(Box::new(s.clone()));
+        let open = || ProviderKey::new(Box::new(s.clone()));
         let key = Secret::new("sk-test").unwrap();
-        assert_eq!(p.read(HOME), Kept::NotFound);
-        assert_eq!(p.save(HOME, &key), Ok(()));
-        assert_eq!(p.read(HOME), Kept::Value(key.clone()));
+        assert_eq!(open().read(HOME), Kept::NotFound);
+        assert_eq!(open().save(HOME, &key), Ok(()));
+        assert_eq!(open().read(HOME), Kept::Value(key.clone()));
         for other in [
             "http://api.example.com",
             "https://api.example.com:8443",
             "https://api.example.co",
             "",
         ] {
-            assert_eq!(p.read(other), Kept::Elsewhere, "{other}");
+            assert_eq!(open().read(other), Kept::Elsewhere, "{other}");
         }
         // 출처 없이 넣은 값은 어디로도 주지 않는다.
-        s.lock().value = Some(key.clone());
-        assert_eq!(p.read(HOME), Kept::Elsewhere);
-        for bad in ["", "https://a\nhttps://b"] {
-            assert_eq!(p.save(bad, &key), Err(NotSaved::Refused));
-        }
+        s.lock().value = Some(key);
+        assert_eq!(open().read(HOME), Kept::Elsewhere);
         s.lock().refuse_read = true;
-        assert_eq!(p.read(HOME), Kept::Failed);
-        assert!(p.delete());
+        assert_eq!(open().read(HOME), Kept::Failed);
+        assert!(open().delete());
         assert_eq!(s.value(), None);
     }
 
+    /// 다른 꼴로 넣으면 저장했다고 하고 읽을 때 주지 않는다.
     #[test]
-    fn a_key_too_long_for_the_store_keeps_the_old_one() {
+    fn a_key_is_kept_only_for_an_origin() {
+        let s = MemoryStore::default();
+        let mut p = ProviderKey::new(Box::new(s.clone()));
+        let key = Secret::new("sk-test").unwrap();
+        for bad in [
+            "",
+            "null",
+            "api.example.com",
+            " https://api.example.com",
+            "https://api.example.com\r",
+            "https://a\nhttps://b",
+            "https://api.example.com/",
+            "https://api.example.com/v1",
+            "https://API.example.com",
+            "https://api.example.com:443",
+            "https://user:pw@api.example.com",
+            "ftp://api.example.com",
+            "file:///tmp",
+        ] {
+            assert_eq!(p.save(bad, &key), Err(NotSaved::Refused), "{bad:?}");
+        }
+        assert_eq!(s.value(), None);
+        for good in [
+            HOME,
+            "http://127.0.0.1:11434",
+            "http://[::1]:8080",
+            "https://xn--pi-6kc.example.com",
+        ] {
+            assert_eq!(p.save(good, &key), Ok(()), "{good}");
+            assert_eq!(p.read(good), Kept::Value(key.clone()), "{good}");
+        }
+    }
+
+    /// 있는지 볼 때마다 보관함에 가면 그때마다 키체인 창이 뜰 수 있다. 거절한 것도 다시 묻지 않는다.
+    #[test]
+    fn a_provider_key_is_read_from_the_store_once() {
+        let s = MemoryStore::with(&format!("{HOME}\nsk-old"));
+        let open = || ProviderKey::new(Box::new(s.clone()));
+        let key = |k: &str| Kept::Value(Secret::new(k).unwrap());
+        let mut p = open();
+        assert_eq!(p.read(HOME), key("sk-old"));
+        assert_eq!(p.read("https://b.example.com"), Kept::Elsewhere);
+        assert_eq!((p.read(HOME), s.lock().reads), (key("sk-old"), 1));
+        // 넣고 지운 것은 읽지 않고 안다.
+        assert_eq!(p.save(HOME, &Secret::new("sk-new").unwrap()), Ok(()));
+        assert_eq!(p.read(HOME), key("sk-new"));
+        assert!(p.delete());
+        assert_eq!((p.read(HOME), s.lock().reads), (Kept::NotFound, 1));
+
+        s.lock().refuse_read = true;
+        let mut p = open();
+        assert_eq!((p.read(HOME), p.read(HOME)), (Kept::Failed, Kept::Failed));
+        assert_eq!(s.lock().reads, 2);
+    }
+
+    #[test]
+    fn a_save_that_failed_tells_whether_the_old_key_is_left() {
         let s = MemoryStore::default();
         let max = 1280 - HOME.len() - 1;
         s.lock().room = Some(1280);
-        let p = ProviderKey::new(Box::new(s.clone()));
+        let mut p = ProviderKey::new(Box::new(s.clone()));
         let key = |n: usize| Secret::new(&"k".repeat(n)).unwrap();
         assert_eq!(p.save(HOME, &key(max)), Ok(()));
         assert_eq!(s.value().unwrap().len(), 1280);
         assert_eq!(p.save(HOME, &key(max + 1)), Err(NotSaved::TooLong { max }));
         assert_eq!(p.read(HOME), Kept::Value(key(max)));
         s.lock().refuse_save = true;
+        assert_eq!(p.save(HOME, &key(1)), Err(NotSaved::Refused));
+        assert_eq!(p.read(HOME), Kept::Value(key(max)));
+
+        s.lock().lose_on_save = true;
+        assert_eq!(p.save(HOME, &key(1)), Err(NotSaved::Lost));
+        assert_eq!((p.read(HOME), s.value()), (Kept::NotFound, None));
+        // 잃을 것이 없었으면 잃었다고 하지 않는다.
         assert_eq!(p.save(HOME, &key(1)), Err(NotSaved::Refused));
     }
 
@@ -523,7 +634,7 @@ mod tests {
         round_trip(store.as_ref());
         // 다시 켜도 남고, 옛 앱의 항목과 섞이지 않는다.
         let k = Secret::new("omk_live_test").unwrap();
-        assert!(store.save(&k));
+        assert_eq!(store.save(&k), Ok(()));
         assert_eq!(super::store(&id).read(), super::ReadResult::Value(k));
         assert_eq!(legacy.read(), super::ReadResult::NotFound);
         let file = id.support_dir().join("isolated-keys").join(&id.service);
@@ -558,7 +669,7 @@ mod tests {
         assert!(s.delete());
         for v in ["omk_live_test_1", "omk_live_test_2"] {
             let k = Secret::new(v).unwrap();
-            assert!(s.save(&k));
+            assert_eq!(s.save(&k), Ok(()));
             assert_eq!(s.read(), ReadResult::Value(k));
         }
         assert!(s.delete());
@@ -568,6 +679,7 @@ mod tests {
     /// 상한까지 찬 키를 저장하고, 다시 열어 읽고, 지운다.
     #[cfg(any(target_os = "macos", windows))]
     pub(super) fn provider_round_trip(open: &dyn Fn() -> Box<dyn super::KeyStore>) {
+        // 기억이 아니라 보관함에서 읽게 그때마다 새로 연다.
         let p = || ProviderKey::new(open());
         let max = open().room().unwrap_or(5000) - HOME.len() - 1;
         let key = Secret::new(&"k".repeat(max)).unwrap();

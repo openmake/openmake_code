@@ -87,7 +87,7 @@ fn an_isolated_run_never_touches_the_login_keychain() {
         };
         // 옛 앱의 설정과 키가 있는 자리에서 처음 켰을 때와 다시 켰을 때.
         let old = Secret::new("omk_live_old").unwrap();
-        assert!(legacy_store(&identity).save(&old));
+        assert_eq!(legacy_store(&identity).save(&old), Ok(()));
         assert!(
             Defaults::new(&identity.legacy_settings_domain())
                 .write("server", &"https://a:1".to_owned().into())
