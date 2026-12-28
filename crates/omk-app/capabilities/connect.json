@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "connect",
+  "description": "모델 연결 창 — 키는 넣기만 하고 돌려받지 않는다",
+  "windows": ["connect"],
+  "permissions": [
+    "allow-strings",
+    "allow-connect-view",
+    "allow-connect-find",
+    "allow-connect-test",
+    "allow-connect-save",
+    "allow-connect-use",
+    "allow-connect-forget",
+    "allow-connect-guide"
+  ]
+}

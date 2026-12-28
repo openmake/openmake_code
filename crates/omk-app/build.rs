@@ -14,6 +14,21 @@ const COMMANDS: &[&str] = &[
     "tasks_select",
     "tasks_open_web",
     "tasks_open_settings",
+    "chat_view",
+    "chat_more",
+    "chat_send",
+    "chat_stop",
+    "chat_new",
+    "chat_pick_folder",
+    "chat_open_connect",
+    "chat_show_dialog",
+    "connect_view",
+    "connect_find",
+    "connect_test",
+    "connect_save",
+    "connect_use",
+    "connect_forget",
+    "connect_guide",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

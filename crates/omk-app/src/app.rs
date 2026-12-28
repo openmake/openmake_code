@@ -43,6 +43,15 @@ pub fn run() -> Result<(), Failure> {
             commands::tasks_select,
             commands::tasks_open_web,
             commands::tasks_open_settings,
+            commands::chat_stop,
+            commands::chat_new,
+            commands::chat_pick_folder,
+            commands::chat_open_connect,
+            commands::chat_show_dialog,
+            commands::connect_find,
+            commands::connect_guide,
+            commands::connect_use,
+            commands::connect_forget,
         ]))
         .on_menu_event(tray::on_pick)
         .setup(move |app| {

@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "chat",
+  "description": "대화 창 — 허락은 확인 창에서만 한다",
+  "windows": ["chat"],
+  "permissions": [
+    "allow-strings",
+    "allow-chat-view",
+    "allow-chat-more",
+    "allow-chat-send",
+    "allow-chat-stop",
+    "allow-chat-new",
+    "allow-chat-pick-folder",
+    "allow-chat-open-connect",
+    "allow-chat-show-dialog"
+  ]
+}
