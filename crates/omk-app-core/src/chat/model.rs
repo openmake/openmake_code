@@ -1,0 +1,968 @@
+//! 대화 창의 상태기계. 입출력이 없다 — 사건([`In`])을 받아 상태를 바꾸고, 밖에서 할 일([`Out`])을 값으로 돌려준다. 화면은 [`Model::view`] 로
+//! 바뀐 조각만 가져간다.
+//!
+//! 글은 이미 보이는 꼴을 지났다. 엔진의 타입에 기대지 않는다 — 바꿔 주는 일은 엔진을 돌리는 쪽이 한다.
+
+use serde::Serialize;
+
+use super::blocks::{self, Part};
+
+/// 화면에 한 번에 주는 조각의 수.
+const WINDOW: usize = 200;
+/// 옛 조각을 더 달라고 할 때 주는 수.
+const MORE: usize = 100;
+/// 받는 질문의 길이(바이트).
+const SEND_MAX: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    None,
+    Opening,
+    Idle,
+    Running,
+    Asking,
+    Stopping,
+}
+
+/// 엔진이 알리는 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// 답의 글 조각 — 이어 붙인다.
+    Text(String),
+    /// 모델의 한 턴이 끝났다. 질문의 끝은 [`In::Done`] 이다.
+    TurnEnd,
+    ToolStart {
+        call: u64,
+        name: String,
+        shown: String,
+    },
+    ToolEnd {
+        call: u64,
+        result: String,
+        ok: bool,
+    },
+    /// 파일 도구가 파일을 바꿨다.
+    Changed {
+        path: String,
+        kind: ChangeKind,
+    },
+    Note(String),
+    Error(String),
+    /// 지금까지 쓴 컨텍스트(토큰 어림).
+    Used(usize),
+    /// 하위 에이전트의 것. `inner` 는 `Task` 가 아니다.
+    Task {
+        name: String,
+        inner: Box<Update>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    New { lines: u32 },
+    Edit { added: u32, removed: u32 },
+    Delete,
+    Unlink,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Head {
+    pub folder: String,
+    pub provider: String,
+    pub model: String,
+    pub context: usize,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum In {
+    /// 대화를 연다. 열려 있으면 새 대화다.
+    Open,
+    /// 엔진의 준비가 끝났다.
+    Opened(Head),
+    Failed(String),
+    /// 화면이 보낸 질문.
+    Send(String),
+    Update(Update),
+    /// 허락의 물음(번호)이 떴다.
+    Ask(u64),
+    Answered(u64),
+    Withdrawn(u64),
+    Stop,
+    /// 질문 하나가 끝났다.
+    Done {
+        ok: bool,
+        ran_command: bool,
+    },
+    /// 엔진 스레드가 끝났다.
+    Closed,
+}
+
+/// 밖에서 할 일.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Out {
+    EngineOpen,
+    EngineSend(String),
+    EngineStop,
+    /// 보내기를 받지 않았다.
+    Rejected,
+    /// 이 물음에 거부로 답한다.
+    Refuse(u64),
+    /// 기다리던 확인을 모두 거둔다.
+    WithdrawAll,
+    /// 질문이 끝났다 — 창이 닫혀 있으면 알림을 낸다.
+    Ended {
+        ok: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Block {
+    Question {
+        id: u64,
+        text: String,
+    },
+    Answer {
+        id: u64,
+        open: bool,
+        parts: Vec<Part>,
+    },
+    Tool {
+        id: u64,
+        depth: u8,
+        name: String,
+        shown: String,
+        result: Option<String>,
+        state: ToolState,
+    },
+    Changed {
+        id: u64,
+        files: Vec<FileChange>,
+        commands: bool,
+    },
+    Note {
+        id: u64,
+        depth: u8,
+        text: String,
+    },
+    Error {
+        id: u64,
+        depth: u8,
+        text: String,
+    },
+}
+
+impl Block {
+    fn id(&self) -> u64 {
+        match self {
+            Block::Question { id, .. }
+            | Block::Answer { id, .. }
+            | Block::Tool { id, .. }
+            | Block::Changed { id, .. }
+            | Block::Note { id, .. }
+            | Block::Error { id, .. } => *id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolState {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileChange {
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+    pub new: bool,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct View {
+    pub seq: u64,
+    pub state: State,
+    pub head: Option<Head>,
+    pub used: usize,
+    pub from: u64,
+    pub blocks: Vec<Block>,
+}
+
+/// 조각과, 그것이 마지막으로 바뀐 때(`seq`).
+struct Kept {
+    block: Block,
+    seq: u64,
+}
+
+pub struct Model {
+    state: State,
+    head: Option<Head>,
+    used: usize,
+    /// 무엇이든 바뀔 때마다 는다.
+    seq: u64,
+    /// 다음 조각의 번호. 새 대화에서도 이어 간다.
+    next_id: u64,
+    kept: Vec<Kept>,
+    /// 지금 대화를 열며 비운 때 — 그 전을 본 화면은 가진 것을 버려야 한다.
+    cleared: u64,
+    /// 열린 답의 원문.
+    raw: String,
+    /// 답을 기다리는 물음의 번호.
+    waiting: Vec<u64>,
+    /// 이 질문에서 바뀐 파일.
+    files: Vec<FileChange>,
+    /// 도는 도구의 (번호, 깊이)와 `kept` 의 자리.
+    running: Vec<((u64, u8), usize)>,
+}
+
+impl Default for Model {
+    fn default() -> Model {
+        Model::new()
+    }
+}
+
+impl Model {
+    pub fn new() -> Model {
+        Model {
+            state: State::None,
+            head: None,
+            used: 0,
+            seq: 0,
+            next_id: 1,
+            kept: Vec::new(),
+            cleared: 0,
+            raw: String::new(),
+            waiting: Vec::new(),
+            files: Vec::new(),
+            running: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    fn enter(&mut self, state: State) {
+        self.state = state;
+        self.seq += 1;
+    }
+
+    fn add(&mut self, make: impl FnOnce(u64) -> Block) {
+        self.seq += 1;
+        self.kept.push(Kept {
+            block: make(self.next_id),
+            seq: self.seq,
+        });
+        self.next_id += 1;
+    }
+
+    /// 열린 답은 마지막 조각일 때만 열려 있다 — 다른 조각이 붙기 전에 닫는다.
+    fn close_answer(&mut self) {
+        if let Some(Kept {
+            block: Block::Answer { open, .. },
+            seq,
+        }) = self.kept.last_mut()
+            && *open
+        {
+            *open = false;
+            self.seq += 1;
+            *seq = self.seq;
+        }
+        self.raw.clear();
+    }
+
+    /// 도구 하나를 끝난 것으로 바꾼다.
+    fn end_tool(&mut self, at: usize, ok: bool, text: Option<String>) {
+        if let Some(Kept {
+            block: Block::Tool { result, state, .. },
+            seq,
+        }) = self.kept.get_mut(at)
+        {
+            *result = text;
+            *state = if ok {
+                ToolState::Done
+            } else {
+                ToolState::Failed
+            };
+            self.seq += 1;
+            *seq = self.seq;
+        }
+    }
+
+    /// 질문이 끝나면 열린 것이 남지 않게 한다. 멈춘 뒤의 `ToolEnd` 는 버리므로, 두면 끝난 도구가 계속 도는 것으로 보인다.
+    fn settle(&mut self) {
+        self.close_answer();
+        self.waiting.clear();
+        for (_, at) in std::mem::take(&mut self.running) {
+            self.end_tool(at, false, None);
+        }
+    }
+
+    /// 하위 에이전트의 것은 `depth` 가 1 이다. 그 글과 쓴 양은 보이지 않는다.
+    fn update(&mut self, update: Update, depth: u8) {
+        match update {
+            Update::Text(_) | Update::TurnEnd | Update::Used(_) if depth > 0 => {}
+            Update::Text(text) => self.answer(&text),
+            Update::TurnEnd => self.close_answer(),
+            Update::Used(n) => {
+                self.used = n;
+                self.seq += 1;
+            }
+            Update::ToolStart { call, name, shown } => {
+                self.close_answer();
+                self.running.push(((call, depth), self.kept.len()));
+                self.add(|id| Block::Tool {
+                    id,
+                    depth,
+                    name,
+                    shown,
+                    result: None,
+                    state: ToolState::Running,
+                });
+            }
+            Update::ToolEnd { call, result, ok } => {
+                let found = self.running.iter().rposition(|(k, _)| *k == (call, depth));
+                if let Some(found) = found {
+                    let (_, at) = self.running.remove(found);
+                    self.end_tool(at, ok, Some(result));
+                }
+            }
+            Update::Changed { path, kind } => self.changed(path, kind),
+            Update::Note(text) => {
+                self.close_answer();
+                self.add(|id| Block::Note { id, depth, text });
+            }
+            Update::Error(text) => {
+                self.close_answer();
+                self.add(|id| Block::Error { id, depth, text });
+            }
+            // 하위의 하위는 없다.
+            Update::Task { inner, .. } if depth == 0 => self.update(*inner, 1),
+            Update::Task { .. } => {}
+        }
+    }
+
+    fn answer(&mut self, text: &str) {
+        if let Some(Kept {
+            block: Block::Answer {
+                open: true, parts, ..
+            },
+            seq,
+        }) = self.kept.last_mut()
+        {
+            self.raw.push_str(text);
+            *parts = blocks::split(&self.raw);
+            self.seq += 1;
+            *seq = self.seq;
+            return;
+        }
+        text.clone_into(&mut self.raw);
+        let parts = blocks::split(text);
+        self.add(|id| Block::Answer {
+            id,
+            open: true,
+            parts,
+        });
+    }
+
+    /// 파일마다 한 줄로 모은다. 질문이 끝날 때 보인다.
+    fn changed(&mut self, path: String, kind: ChangeKind) {
+        let at = self.files.iter().position(|f| f.path == path);
+        let at = at.unwrap_or_else(|| {
+            self.files.push(FileChange {
+                path,
+                added: 0,
+                removed: 0,
+                new: false,
+                deleted: false,
+            });
+            self.files.len() - 1
+        });
+        let Some(file) = self.files.get_mut(at) else {
+            return;
+        };
+        match kind {
+            ChangeKind::New { lines } => {
+                file.new = true;
+                file.deleted = false;
+                file.added = file.added.saturating_add(lines);
+            }
+            ChangeKind::Edit { added, removed } => {
+                file.added = file.added.saturating_add(added);
+                file.removed = file.removed.saturating_add(removed);
+            }
+            ChangeKind::Delete | ChangeKind::Unlink => file.deleted = true,
+        }
+    }
+
+    /// 상태를 바꾸는 유일한 길 — 밖에서 할 일을 돌려준다. 지금 상태에 맞지 않는 사건은 아무것도 바꾸지 않는다.
+    pub fn step(&mut self, input: In) -> Vec<Out> {
+        use State::{Asking, Idle, None, Opening, Running, Stopping};
+        match (self.state, input) {
+            (None | Idle, In::Open) => {
+                self.kept.clear();
+                self.files.clear();
+                self.running.clear();
+                self.head = Option::None;
+                self.used = 0;
+                self.enter(Opening);
+                self.cleared = self.seq;
+                vec![Out::EngineOpen]
+            }
+            (Opening, In::Opened(head)) => {
+                self.head = Some(head);
+                self.enter(Idle);
+                vec![]
+            }
+            (Opening, In::Failed(text)) => {
+                self.enter(None);
+                self.add(|id| Block::Error { id, depth: 0, text });
+                vec![]
+            }
+            (Idle, In::Send(text)) if !text.trim().is_empty() && text.len() <= SEND_MAX => {
+                self.files.clear();
+                self.enter(Running);
+                self.add(|id| Block::Question {
+                    id,
+                    text: text.clone(),
+                });
+                vec![Out::EngineSend(text)]
+            }
+            (_, In::Send(_)) => vec![Out::Rejected],
+            (Running | Asking, In::Update(update)) => {
+                self.update(update, 0);
+                vec![]
+            }
+            (Running | Asking, In::Ask(n)) => {
+                self.waiting.push(n);
+                self.enter(Asking);
+                vec![]
+            }
+            (Asking, In::Answered(n) | In::Withdrawn(n)) if self.waiting.contains(&n) => {
+                self.waiting.retain(|w| *w != n);
+                self.enter(if self.waiting.is_empty() {
+                    Running
+                } else {
+                    Asking
+                });
+                vec![]
+            }
+            (Running | Asking, In::Stop) => {
+                self.close_answer();
+                self.waiting.clear();
+                self.enter(Stopping);
+                vec![Out::EngineStop, Out::WithdrawAll]
+            }
+            (Stopping, In::Ask(n)) => vec![Out::Refuse(n)],
+            (Running | Asking | Stopping, In::Done { ok, ran_command }) => {
+                self.settle();
+                self.enter(Idle);
+                let files = std::mem::take(&mut self.files);
+                if !files.is_empty() {
+                    self.add(|id| Block::Changed {
+                        id,
+                        files,
+                        commands: ran_command,
+                    });
+                }
+                vec![Out::Ended { ok }]
+            }
+            (was @ (Opening | Running | Asking | Stopping), In::Closed) => {
+                self.settle();
+                self.enter(None);
+                // 까닭의 글은 밖에서 화면의 언어로 넣는다.
+                self.add(|id| Block::Error {
+                    id,
+                    depth: 0,
+                    text: String::new(),
+                });
+                if was == Asking {
+                    vec![Out::WithdrawAll]
+                } else {
+                    vec![]
+                }
+            }
+            (Idle, In::Closed) => {
+                self.enter(None);
+                vec![]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// `since` 뒤로 바뀐 것. 화면은 가진 조각 가운데 번호가 `from` 이상인 것을 버리고 `blocks` 를 잇는다.
+    pub fn view(&self, since: u64) -> View {
+        let window = self.kept.len().saturating_sub(WINDOW);
+        let first = self
+            .kept
+            .iter()
+            .position(|k| k.seq > since)
+            .unwrap_or(self.kept.len());
+        let start = first.max(window);
+        let from = if since > 0 && (since < self.cleared || first < window) {
+            // 앞 대화를 보고 있거나 사이가 창을 벗어나 다 줄 수 없다 — 가진 것을 모두 버리게 한다.
+            1
+        } else {
+            self.kept.get(start).map_or(self.next_id, |k| k.block.id())
+        };
+        View {
+            seq: self.seq,
+            state: self.state,
+            head: self.head.clone(),
+            used: self.used,
+            from,
+            blocks: self.blocks(start, self.kept.len()),
+        }
+    }
+
+    /// 번호가 `before` 보다 작은 것 가운데 가장 새 것부터 [`MORE`] 개까지, 옛 것이 앞에 온다.
+    pub fn more(&self, before: u64) -> Vec<Block> {
+        let end = self.kept.partition_point(|k| k.block.id() < before);
+        self.blocks(end.saturating_sub(MORE), end)
+    }
+
+    fn blocks(&self, start: usize, end: usize) -> Vec<Block> {
+        let some = self.kept.get(start..end).unwrap_or_default();
+        some.iter().map(|k| k.block.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::super::blocks::Run;
+    use super::*;
+
+    fn head() -> Head {
+        Head {
+            folder: "~/work".into(),
+            provider: "p".into(),
+            model: "m".into(),
+            context: 1000,
+            lines: vec![],
+        }
+    }
+    fn idle() -> Model {
+        let mut m = Model::new();
+        assert_eq!(m.step(In::Open), [Out::EngineOpen]);
+        assert_eq!(m.step(In::Opened(head())), []);
+        m
+    }
+    fn asked() -> Model {
+        let mut m = idle();
+        assert_eq!(
+            m.step(In::Send("안녕".into())),
+            [Out::EngineSend("안녕".into())]
+        );
+        m
+    }
+    fn up(m: &mut Model, u: Update) {
+        assert_eq!(m.step(In::Update(u)), []);
+    }
+    fn text(s: &str) -> Update {
+        Update::Text(s.into())
+    }
+    fn note(s: &str) -> Update {
+        Update::Note(s.into())
+    }
+    fn start(call: u64) -> Update {
+        Update::ToolStart {
+            call,
+            name: "write".into(),
+            shown: "a.txt".into(),
+        }
+    }
+    fn end(call: u64, ok: bool) -> Update {
+        Update::ToolEnd {
+            call,
+            result: "고쳤습니다(+1 −0)".into(),
+            ok,
+        }
+    }
+    fn task(inner: Update) -> Update {
+        Update::Task {
+            name: "찾기".into(),
+            inner: Box::new(inner),
+        }
+    }
+    fn changed(path: &str, kind: ChangeKind) -> Update {
+        Update::Changed {
+            path: path.into(),
+            kind,
+        }
+    }
+    fn done(ok: bool) -> In {
+        In::Done {
+            ok,
+            ran_command: true,
+        }
+    }
+    fn answer(id: u64, open: bool, s: &str) -> Block {
+        let runs = vec![Run {
+            s: s.into(),
+            bold: false,
+            code: false,
+        }];
+        Block::Answer {
+            id,
+            open,
+            parts: vec![Part::P { runs }],
+        }
+    }
+    fn tool(id: u64, depth: u8, result: Option<&str>, state: ToolState) -> Block {
+        Block::Tool {
+            id,
+            depth,
+            name: "write".into(),
+            shown: "a.txt".into(),
+            result: result.map(Into::into),
+            state,
+        }
+    }
+    fn blocks(m: &Model) -> Vec<Block> {
+        m.view(0).blocks
+    }
+    const RESULT: Option<&str> = Some("고쳤습니다(+1 −0)");
+
+    #[test]
+    fn opens_and_sends() {
+        let mut m = Model::new();
+        assert_eq!((m.state(), m.view(0).from), (State::None, 1));
+        assert_eq!(m.step(In::Open), [Out::EngineOpen]);
+        assert_eq!(m.state(), State::Opening);
+        m.step(In::Opened(head()));
+        assert_eq!((m.state(), m.view(0).head), (State::Idle, Some(head())));
+
+        let seq = m.view(0).seq;
+        for bad in ["  \n".to_owned(), "a".repeat(SEND_MAX + 1)] {
+            assert_eq!(m.step(In::Send(bad)), [Out::Rejected]);
+        }
+        assert_eq!(m.view(0).seq, seq);
+        assert_eq!(
+            m.step(In::Send("안녕".into())),
+            [Out::EngineSend("안녕".into())]
+        );
+        assert_eq!(m.step(In::Send("또".into())), [Out::Rejected]);
+        assert_eq!(m.state(), State::Running);
+        assert_eq!(
+            blocks(&m),
+            [Block::Question {
+                id: 1,
+                text: "안녕".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_answer_grows_until_something_follows_it() {
+        let mut m = asked();
+        up(&mut m, text("가"));
+        let seq = m.view(0).seq;
+        up(&mut m, text("나"));
+        let v = m.view(seq);
+        assert_eq!((v.from, v.blocks), (2, vec![answer(2, true, "가나")]));
+
+        up(&mut m, start(7));
+        assert_eq!(
+            blocks(&m)[1..],
+            [
+                answer(2, false, "가나"),
+                tool(3, 0, None, ToolState::Running)
+            ]
+        );
+        up(&mut m, end(7, true));
+        assert_eq!(blocks(&m)[2], tool(3, 0, RESULT, ToolState::Done));
+        let seq = m.view(0).seq;
+        up(&mut m, end(99, true));
+        up(&mut m, end(7, false));
+        up(&mut m, Update::TurnEnd);
+        assert_eq!(m.view(0).seq, seq);
+
+        // 사이에 다른 것이 끼면 새 답이다.
+        up(&mut m, text("다"));
+        up(&mut m, note("알림"));
+        up(&mut m, text("라"));
+        up(&mut m, Update::TurnEnd);
+        up(&mut m, text("마"));
+        let all = blocks(&m);
+        assert_eq!(all[3], answer(4, false, "다"));
+        assert_eq!(all[5..], [answer(6, false, "라"), answer(7, true, "마")]);
+        up(&mut m, Update::Used(12));
+        let v = m.view(m.view(0).seq - 1);
+        assert_eq!((v.used, v.from, v.blocks), (12, 8, vec![]));
+    }
+
+    #[test]
+    fn asking_waits_for_every_answer() {
+        let mut m = asked();
+        m.step(In::Ask(5));
+        m.step(In::Ask(6));
+        let seq = m.view(0).seq;
+        m.step(In::Answered(9));
+        assert_eq!((m.state(), m.view(0).seq), (State::Asking, seq));
+        m.step(In::Answered(5));
+        assert_eq!(m.state(), State::Asking);
+        m.step(In::Withdrawn(6));
+        assert_eq!(m.state(), State::Running);
+    }
+
+    #[test]
+    fn stopping_drops_what_comes_late() {
+        let mut m = asked();
+        up(&mut m, start(1));
+        up(&mut m, text("가"));
+        m.step(In::Ask(5));
+        assert_eq!(m.step(In::Stop), [Out::EngineStop, Out::WithdrawAll]);
+        assert_eq!(blocks(&m)[2], answer(3, false, "가"));
+        let seq = m.view(0).seq;
+        up(&mut m, text("늦은 글"));
+        up(&mut m, end(1, true));
+        assert_eq!(m.step(In::Ask(9)), [Out::Refuse(9)]);
+        assert_eq!(m.step(In::Stop), []);
+        assert_eq!((m.state(), m.view(0).seq), (State::Stopping, seq));
+        assert_eq!(m.step(done(false)), [Out::Ended { ok: false }]);
+        assert_eq!(m.state(), State::Idle);
+        // 끝난 도구가 도는 것으로 남지 않는다.
+        assert_eq!(blocks(&m)[1], tool(2, 0, None, ToolState::Failed));
+    }
+
+    #[test]
+    fn changed_files_are_summed_at_the_end() {
+        let mut m = asked();
+        let seq = m.view(0).seq;
+        let edit = |added, removed| ChangeKind::Edit { added, removed };
+        up(
+            &mut m,
+            changed("src/Login.tsx", ChangeKind::New { lines: 42 }),
+        );
+        up(&mut m, changed("src/App.tsx", edit(3, 1)));
+        up(&mut m, task(changed("src/App.tsx", edit(2, 0))));
+        up(&mut m, changed("old", edit(u32::MAX, 1)));
+        up(&mut m, changed("old", edit(1, 0)));
+        up(&mut m, changed("old", ChangeKind::Delete));
+        up(&mut m, changed("back", ChangeKind::Unlink));
+        up(&mut m, changed("back", ChangeKind::New { lines: 1 }));
+        assert_eq!(m.view(0).seq, seq);
+        m.step(done(true));
+        let file = |path: &str, added, removed, new, deleted| FileChange {
+            path: path.into(),
+            added,
+            removed,
+            new,
+            deleted,
+        };
+        assert_eq!(
+            blocks(&m)[1..],
+            [Block::Changed {
+                id: 2,
+                files: vec![
+                    file("src/Login.tsx", 42, 0, true, false),
+                    file("src/App.tsx", 5, 1, false, false),
+                    file("old", u32::MAX, 1, false, true),
+                    file("back", 1, 0, true, false),
+                ],
+                commands: true,
+            }]
+        );
+        // 다음 질문의 목록은 비어서 시작한다.
+        m.step(In::Send("또".into()));
+        m.step(done(true));
+        assert_eq!(blocks(&m).len(), 3);
+    }
+
+    #[test]
+    fn the_engine_can_end_at_any_time() {
+        let mut m = asked();
+        up(&mut m, start(1));
+        up(&mut m, text("가"));
+        m.step(In::Ask(1));
+        assert_eq!(m.step(In::Closed), [Out::WithdrawAll]);
+        assert_eq!(m.state(), State::None);
+        assert_eq!(
+            blocks(&m)[1..],
+            [
+                tool(2, 0, None, ToolState::Failed),
+                answer(3, false, "가"),
+                Block::Error {
+                    id: 4,
+                    depth: 0,
+                    text: String::new()
+                }
+            ]
+        );
+        assert_eq!(asked().step(In::Closed), []);
+        let mut m = idle();
+        let seq = m.view(0).seq;
+        assert_eq!(m.step(In::Closed), []);
+        assert_eq!((m.state(), m.view(0).seq), (State::None, seq + 1));
+        m.step(In::Closed);
+        assert_eq!(m.view(0).seq, seq + 1);
+    }
+
+    #[test]
+    fn only_the_newest_are_given() {
+        let mut m = asked();
+        let early = m.view(0).seq;
+        for _ in 0..250 {
+            up(&mut m, note("n"));
+        }
+        let v = m.view(0);
+        assert_eq!((v.from, v.blocks.len()), (52, 200));
+        assert_eq!(v.blocks[0].id(), 52);
+        let ids = |b: Vec<Block>| b.iter().map(Block::id).collect::<Vec<_>>();
+        assert_eq!(ids(m.more(52)), (1..=51).collect::<Vec<_>>());
+        assert_eq!(ids(m.more(150)), (50..=149).collect::<Vec<_>>());
+        assert!(m.more(1).is_empty());
+        // 사이가 비므로 화면이 가진 것을 버리게 한다.
+        let v = m.view(early);
+        assert_eq!((v.from, v.blocks[0].id(), v.blocks.len()), (1, 52, 200));
+        let v = m.view(m.view(0).seq - 1);
+        assert_eq!((v.from, v.blocks.len()), (251, 1));
+    }
+
+    #[test]
+    fn a_new_talk_replaces_the_old_one() {
+        let mut m = asked();
+        up(&mut m, text("가"));
+        m.step(done(true));
+        let old = m.view(0).seq;
+        assert_eq!(m.step(In::Open), [Out::EngineOpen]);
+        let v = m.view(old);
+        assert_eq!((v.from, v.blocks, v.head, v.used), (1, vec![], None, 0));
+        // 비운 것을 본 화면에는 새 것만 준다.
+        let seq = v.seq;
+        m.step(In::Opened(head()));
+        m.step(In::Send("새로".into()));
+        let v = m.view(seq);
+        assert_eq!((v.from, v.blocks.len()), (3, 1));
+    }
+
+    #[test]
+    fn a_subagent_is_indented_and_its_calls_are_its_own() {
+        let mut m = asked();
+        up(&mut m, start(7));
+        up(&mut m, task(start(7)));
+        let seq = m.view(0).seq;
+        for u in [text("x"), Update::TurnEnd, Update::Used(1), task(note("x"))] {
+            up(&mut m, task(u));
+        }
+        assert_eq!(m.view(0).seq, seq);
+        up(&mut m, end(7, true));
+        up(&mut m, task(note("n")));
+        assert_eq!(
+            blocks(&m)[1..],
+            [
+                tool(2, 0, RESULT, ToolState::Done),
+                tool(3, 1, None, ToolState::Running),
+                Block::Note {
+                    id: 4,
+                    depth: 1,
+                    text: "n".into()
+                }
+            ]
+        );
+        up(&mut m, task(end(7, false)));
+        assert_eq!(blocks(&m)[2], tool(3, 1, RESULT, ToolState::Failed));
+    }
+
+    /// 전이 표를 그대로 옮긴 것 — 다음 상태와 돌려주는 것. `asks` 는 기다리는 물음이다.
+    fn table(from: State, asks: &mut Vec<u64>, input: &In) -> (State, Vec<Out>) {
+        use State::*;
+        let (to, out) = match (from, input) {
+            (State::None | Idle, In::Open) => (Opening, vec![Out::EngineOpen]),
+            (Opening, In::Opened(_)) => (Idle, vec![]),
+            (Opening, In::Failed(_)) => (State::None, vec![]),
+            (Idle, In::Send(t)) if t != " " => (Running, vec![Out::EngineSend(t.clone())]),
+            (s, In::Send(_)) => (s, vec![Out::Rejected]),
+            (Running | Asking, In::Ask(n)) => {
+                asks.push(*n);
+                (Asking, vec![])
+            }
+            (Asking, In::Answered(n) | In::Withdrawn(n)) => {
+                asks.retain(|a| a != n);
+                (if asks.is_empty() { Running } else { Asking }, vec![])
+            }
+            (Running | Asking, In::Stop) => (Stopping, vec![Out::EngineStop, Out::WithdrawAll]),
+            (Stopping, In::Ask(n)) => (Stopping, vec![Out::Refuse(*n)]),
+            (Running | Asking | Stopping, In::Done { ok, .. }) => {
+                (Idle, vec![Out::Ended { ok: *ok }])
+            }
+            (Asking, In::Closed) => (State::None, vec![Out::WithdrawAll]),
+            (_, In::Closed) => (State::None, vec![]),
+            (s, _) => (s, vec![]),
+        };
+        if to != Asking {
+            asks.clear();
+        }
+        (to, out)
+    }
+
+    /// 어느 상태에서든 셋까지의 모든 차례가 표와 같고, 상태가 바뀌면 `seq` 도 는다.
+    #[test]
+    fn every_order_follows_the_table() {
+        let inputs = [
+            In::Open,
+            In::Opened(head()),
+            In::Failed("x".into()),
+            In::Send("a".into()),
+            In::Send(" ".into()),
+            In::Update(text("a")),
+            In::Update(start(1)),
+            In::Update(task(end(1, true))),
+            In::Update(changed("a", ChangeKind::Delete)),
+            In::Ask(1),
+            In::Ask(2),
+            In::Answered(1),
+            In::Withdrawn(2),
+            In::Stop,
+            done(true),
+            In::Closed,
+        ];
+        let begin = [
+            vec![],
+            vec![In::Open],
+            vec![In::Open, In::Opened(head())],
+            vec![In::Open, In::Opened(head()), In::Send("a".into())],
+            vec![
+                In::Open,
+                In::Opened(head()),
+                In::Send("a".into()),
+                In::Ask(1),
+            ],
+            vec![In::Open, In::Opened(head()), In::Send("a".into()), In::Stop],
+        ];
+        let n = inputs.len();
+        for (first, order) in begin
+            .iter()
+            .flat_map(|b| (0..n.pow(3)).map(move |o| (b, o)))
+        {
+            let rest = [order / n / n, order / n % n, order % n].map(|k| inputs[k].clone());
+            let (mut m, mut state, mut asks) = (Model::new(), State::None, vec![]);
+            for input in first.iter().chain(&rest) {
+                let seq = m.view(0).seq;
+                let (to, out) = table(state, &mut asks, input);
+                assert_eq!(m.step(input.clone()), out, "{state:?} {input:?}");
+                assert_eq!(m.state(), to, "{state:?} {input:?}");
+                assert!(to == state || m.view(0).seq > seq, "{state:?} {input:?}");
+                state = to;
+            }
+        }
+    }
+
+    #[test]
+    fn json_shape() {
+        let mut m = asked();
+        up(&mut m, start(1));
+        let v = serde_json::to_value(m.view(0)).unwrap();
+        assert_eq!(v["state"], "running");
+        assert_eq!(v["blocks"][0]["kind"], "question");
+        assert_eq!(v["blocks"][1]["kind"], "tool");
+        assert_eq!(v["blocks"][1]["state"], "running");
+    }
+}
