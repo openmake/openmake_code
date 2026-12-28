@@ -26,14 +26,15 @@ use omk_bridge_host::visible;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep_until;
 
-use crate::agent::{Desk, Session};
 use crate::context::Stop;
 use crate::link::Link;
 use crate::repl::{self, Input};
 use crate::run::{SIGINT_EXIT, Signals};
-use crate::screen::{Progress, note, shown_call, todo_line, tool_line};
+use crate::screen::{note, shown_call, todo_line, tool_line};
 use crate::{change_confirm, out, tty};
 use app::{Act, App, Status};
+use omk_desk::desk::{Desk, Session};
+use omk_desk::front::Progress;
 use term::{Full, Keys};
 
 /// 글이 쏟아질 때 다시 그리는 간격.

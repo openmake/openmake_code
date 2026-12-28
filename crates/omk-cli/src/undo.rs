@@ -7,8 +7,8 @@ use omk_agent::{FILES_MOVED, Restored};
 use omk_bridge_conn::sha256_hex;
 use omk_bridge_host::visible;
 
-use crate::agent::Session;
 use crate::undo_store::Entry;
+use omk_desk::desk::Session;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {

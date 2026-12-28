@@ -5,7 +5,7 @@ use omk_api::ApiClient;
 use omk_api::types::{ShareDocument, ShareState};
 use omk_bridge_host::visible;
 
-use crate::context::{Context, Stop, fail};
+use crate::context::{Context, Login, Stop, fail};
 use crate::text::len16;
 use crate::tty::{self, Terminal, Tty};
 use crate::{api, out};

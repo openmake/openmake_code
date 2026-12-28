@@ -10,7 +10,7 @@ use omk_api::{ApiClient, ApiError, CreateSubmission};
 
 use crate::bridge::CliBridge;
 use crate::config::Config;
-use crate::context::{self, Context, Stop, fail};
+use crate::context::{self, Context, Login, Stop, fail};
 use crate::register::Outcome;
 use crate::text::{head16, percent};
 use crate::tty::{self, Tty};

@@ -5,8 +5,8 @@ use std::path::Path;
 
 use omk_mcp::{McpConfig, Place, ServerKind, Untrusted, UntrustedServer};
 
+use crate::front::{Early, Env, Front};
 use crate::trust::{self, Trust};
-use crate::tty::Tty;
 use crate::window::Window;
 
 const PROJECT_FILE: &str = "opencode.json";
@@ -16,13 +16,13 @@ const TOO_LONG: &str = "한 화면에 다 보일 수 없어 묻지 않습니다(
 
 /// 어디서 받았는가.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Source {
+pub enum Source {
     Project,
     Bundle(String),
 }
 
 /// 꾸러미 서버의 전용 폴더 이름의 앞머리. 꾸러미와 서버의 이름에 `.` 이 없어 다른 꾸러미의 것과 겹치지 않는다.
-pub(crate) fn bundle_data(name: &str) -> String {
+pub fn bundle_data(name: &str) -> String {
     format!("_b.{name}.")
 }
 
@@ -91,14 +91,14 @@ impl Source {
 
 /// 읽어 둔 것 — 아직 아무것도 허락하지 않았다.
 #[derive(Default)]
-pub(crate) struct Received {
+pub struct Received {
     found: Vec<(Source, Untrusted)>,
-    pub(crate) notices: Vec<String>,
+    pub notices: Vec<String>,
 }
 
 impl Received {
     /// 띄울 수 있는 로컬 서버가 있는가 — 가두는 방법을 알아볼지 정한다.
-    pub(crate) fn has_local(&self) -> bool {
+    pub fn has_local(&self) -> bool {
         let mut all = self.found.iter().flat_map(|(_, u)| u.servers());
         all.any(|s| matches!(s.kind(), ServerKind::Local(_)))
     }
@@ -116,12 +116,7 @@ impl Received {
 }
 
 /// 받은 것을 읽는다. 자동 승인이 켜져 있거나 홈이나 `~/.openmake` 가 작업 폴더 안이면 읽지 않고 있다는 것만 알린다.
-pub(crate) fn read(
-    folder: &str,
-    bundles: &[(String, String)],
-    auto: bool,
-    home_inside: bool,
-) -> Received {
+pub fn read(folder: &str, bundles: &[(String, String)], auto: bool, home_inside: bool) -> Received {
     let mut out = Received::default();
     let root = Path::new(folder);
     match project_file(root) {
@@ -165,7 +160,7 @@ fn project_file(root: &Path) -> Result<Option<String>, String> {
 }
 
 /// 상한 안의 UTF-8 글.
-pub(crate) fn bounded(path: &Path) -> Result<String, String> {
+pub fn bounded(path: &Path) -> Result<String, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(FILE_MAX + 1).read_to_end(&mut bytes))
@@ -197,13 +192,13 @@ fn decide(allowed: bool, local: bool, confined: bool, terminal: bool) -> Use {
 
 /// 허락받은 서버만 값을 풀어 돌려준다. `mine` 은 내 설정의 것, `confined` 는 로컬 서버를 가둘 수 있는가. 같은 이름은 내 것, 작업 폴더,
 /// 꾸러미의 차례로 하나만 쓰므로 앞의 것을 쓰게 됐으면 뒤의 것은 묻지 않는다.
-pub(crate) async fn allowed(
+pub async fn allowed(
     received: Received,
     mine: &McpConfig,
     base: &Path,
     folder: &str,
     confined: bool,
-    tty: &Tty,
+    (front, env): (&dyn Front, &Env),
 ) -> (McpConfig, Vec<String>) {
     let mut notices = received.notices;
     let mut out = McpConfig::default();
@@ -236,7 +231,7 @@ pub(crate) async fn allowed(
                 source.allowed(&known, folder, s),
                 local,
                 confined,
-                crate::tty::interactive(),
+                front.can_grant(),
             );
             match use_it {
                 Use::Start => names.push(s.name()),
@@ -252,10 +247,10 @@ pub(crate) async fn allowed(
                 Use::NoTerminal => {
                     notices.push(not_used("대화형에서 허락할 수 있습니다"));
                 }
-                Use::Ask => match described(Window::new(), source, s, folder) {
+                Use::Ask => match described(Window::sized(front.size()), source, s, folder) {
                     None => notices.push(not_used(TOO_LONG)),
                     Some(what) => {
-                        let yes = crate::front::early(tty, &what, "사용").await;
+                        let yes = front.early(Early::Mcp(what)).await;
                         match source.answer(base, folder, s, yes) {
                             Ok(()) if yes => names.push(s.name()),
                             Ok(()) => {}
@@ -267,8 +262,7 @@ pub(crate) async fn allowed(
                 },
             }
         }
-        let env = |name: &str| std::env::var(name).ok();
-        out = out.merged(found.resolve(&names, &env, &source.place(folder)));
+        out = out.merged(found.resolve(&names, env, &source.place(folder)));
     }
     (out, notices)
 }

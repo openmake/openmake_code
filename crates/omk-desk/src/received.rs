@@ -7,23 +7,21 @@ use std::path::Path;
 use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills};
 
 use crate::agent_config::inside;
-use crate::bundle;
 use crate::commands::Custom;
 use crate::extensions::{load_agents, load_commands};
-use crate::front;
+use crate::front::{Early, Front};
+use crate::kits;
 use crate::received_mcp;
 use crate::sessions;
 use crate::trust::{self, Text, Trust};
-use crate::tty::{self, Tty};
 use crate::window::Window;
 
 /// 작업 폴더에서 `skills` 를 찾는 자리 — 앞의 것이 이긴다.
-pub(crate) const PROJECT_SKILLS: [&str; 3] = [".agents", ".claude", ".opencode"];
+pub const PROJECT_SKILLS: [&str; 3] = [".agents", ".claude", ".opencode"];
 /// 받은 글이 시키는 일을 묻는지 — 허락 창의 말.
-pub(crate) const ASKS: &str =
-    "명령 실행은 그대로 묻습니다. 파일 변경도 --auto-edit 이 아니면 묻습니다.";
-pub(crate) const ASKS_COMMANDS: &str = "명령 실행은 그대로 묻습니다. 파일 변경은 묻지 않고 합니다.";
-pub(crate) const TOO_MANY: &str = "들어 있는 것이 많아 한 화면에 다 보일 수 없어 묻지 않고 쓰지 않습니다(터미널을 키우면 물을 수 있습니다)";
+pub const ASKS: &str = "명령 실행은 그대로 묻습니다. 파일 변경도 --auto-edit 이 아니면 묻습니다.";
+pub const ASKS_COMMANDS: &str = "명령 실행은 그대로 묻습니다. 파일 변경은 묻지 않고 합니다.";
+pub const TOO_MANY: &str = "들어 있는 것이 많아 한 화면에 다 보일 수 없어 묻지 않고 쓰지 않습니다(터미널을 키우면 물을 수 있습니다)";
 const CHANGED: &str = "이 폴더의 확장의 글이 지난번과 달라졌습니다 — 모델에 가는 지시가 바뀐 것입니다. 이름과 권한은 그대로라 다시 묻지 않고 씁니다(그만 쓰려면 openmake-code agent trust forget <폴더> 를 치고 다시 여세요)";
 /// 허락 창에 보이는 모델 이름의 길이.
 const MODEL_SHOWN: usize = 64;
@@ -32,15 +30,15 @@ const BUNDLE_AGENT_HEAD: &str = "The text below comes from a bundle the user add
 
 /// 받은 것 한 벌 — 작업 폴더의 것이거나 꾸러미 하나의 것.
 #[derive(Default)]
-pub(crate) struct Project {
-    pub(crate) skills: Vec<Skill>,
-    pub(crate) commands: Vec<Custom>,
-    pub(crate) agents: Vec<Subagent>,
+pub struct Project {
+    pub skills: Vec<Skill>,
+    pub commands: Vec<Custom>,
+    pub agents: Vec<Subagent>,
     /// 꾸러미의 이름과 `mcp.json` 의 글 — 서버마다 따로 묻는다.
-    pub(crate) mcp: Option<(String, String)>,
+    pub mcp: Option<(String, String)>,
     /// 꾸러미의 이름과, 허락할 때의 해시.
-    pub(crate) name: String,
-    pub(crate) digest: String,
+    pub name: String,
+    pub digest: String,
 }
 
 impl Project {
@@ -67,7 +65,7 @@ impl Project {
         self.agents.clear();
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.skills.is_empty() && self.commands.is_empty() && self.agents.is_empty()
     }
 }
@@ -77,7 +75,7 @@ fn linked(path: &Path) -> bool {
 }
 
 /// 작업 폴더 루트의 프로젝트 확장. 어느 층이든 링크면 쓰지 않는다 — 폴더 밖의 글을 이 폴더의 것이라고 묻게 된다. 둘째는 알릴 글.
-pub(crate) fn project(folder: &str, skills_on: bool) -> (Project, Vec<String>) {
+pub fn project(folder: &str, skills_on: bool) -> (Project, Vec<String>) {
     let root = Path::new(folder);
     let mut notices = Vec::new();
     let mut usable = |top: &str, name: &str| {
@@ -123,7 +121,7 @@ pub(crate) fn project(folder: &str, skills_on: bool) -> (Project, Vec<String>) {
 }
 
 /// 꾸러미 폴더 하나의 것. 둘째는 알릴 글.
-pub(crate) fn bundle(dir: &Path) -> (Project, Vec<String>) {
+pub fn bundle(dir: &Path) -> (Project, Vec<String>) {
     let (skills, mut notices) = scan_skills(&[(dir.join("skills"), Origin::Bundle)]);
     let (commands, told) = load_commands(&dir.join("commands"), Origin::Bundle);
     notices.extend(told);
@@ -143,7 +141,7 @@ pub(crate) fn bundle(dir: &Path) -> (Project, Vec<String>) {
 
 /// 받은 글을 지금 써도 되는 곳. 자동 승인이면 없다 — 새로 읽는 것과 대화에 남은 것을 똑같이 본다.
 /// 폴더에 확장이 더는 없으면 전에 한 답을 따른다.
-pub(crate) fn places(
+pub fn places(
     base: &Path,
     home: &str,
     folder: &str,
@@ -167,14 +165,13 @@ pub(crate) fn places(
 }
 
 /// 쓸 꾸러미들 — 꾸러미 이름순. 꾸러미 자리나 홈·`~/.openmake` 가 작업 폴더 안이면 모델이 고칠 수 있는 글이라 쓰지 않는다.
-pub(crate) fn allowed_bundles(
+pub fn allowed_bundles(
     base: &Path,
-    home: &str,
+    (home, local_app_data): &(&str, Option<String>),
     folder: &str,
-    skills_on: bool,
-    auto: bool,
+    (skills_on, auto): (bool, bool),
 ) -> (Vec<Project>, Vec<String>) {
-    let store = bundle::store(home, std::env::var("LOCALAPPDATA").ok().as_deref());
+    let store = kits::store(home, local_app_data.as_deref());
     if !store.is_dir() || trust::within(base, home, folder) || inside(&store, folder) {
         return (Vec::new(), Vec::new());
     }
@@ -283,7 +280,7 @@ fn body(p: &Project) -> String {
 }
 
 /// 허락 창에 무엇이 들었는지 적는다. `asks` 는 이 글들이 시키는 일을 묻는지에 대한 말.
-pub(crate) fn describe(w: &mut Window, p: &Project, asks: &str) {
+pub fn describe(w: &mut Window, p: &Project, asks: &str) {
     w.say(&format!(
         "허락하면 아래의 글들이 모델에 지시로 전해질 수 있습니다. 권한은 주지 못합니다 — {asks}"
     ));
@@ -377,13 +374,13 @@ fn decide(
 
 /// 이 폴더의 확장을 쓸지 정한다 — 답은 `trust.json` 에 남아 다시 묻지 않는다. 둘째는 알릴 글.
 /// 자동 승인(`auto`)이면 묻지 않고 쓰지 않는다 — 받은 글이 시킨 명령을 아무도 보지 못한다. `auto_edit` 이면 창이 그렇게 말한다.
-pub(crate) async fn allowed_project(
+pub async fn allowed_project(
     base: &Path,
     home: &str,
     folder: &str,
     skills_on: bool,
     (auto, auto_edit): (bool, bool),
-    tty: &Tty,
+    front: &dyn Front,
 ) -> (Option<Project>, Vec<String>) {
     let (found, mut notices) = project(folder, skills_on);
     let home_inside = trust::within(base, home, folder);
@@ -412,7 +409,7 @@ pub(crate) async fn allowed_project(
     let told = match decide(
         !found.is_empty(),
         answer,
-        tty::interactive(),
+        front.can_grant(),
         auto,
         home_inside,
     ) {
@@ -420,7 +417,7 @@ pub(crate) async fn allowed_project(
         ProjectUse::Use => {
             if known.as_deref() != Some(body.as_str()) {
                 // 적지 못하면 다음에 또 알린다. 물을 수 없는 실행은 적지 않는다 — 파이프로 한 번 돌린 뒤 대화에서 보지 못하지 않게.
-                if known.is_none() || tty::interactive() {
+                if known.is_none() || front.can_grant() {
                     let _ = trust::update(base, |t| t.set_body(folder, &body));
                 }
                 if known.is_some() {
@@ -438,7 +435,7 @@ pub(crate) async fn allowed_project(
         }
         ProjectUse::Blocked => "자동 승인이 켜져 있어 이 폴더의 확장을 쓰지 않습니다",
         ProjectUse::Ask => {
-            let mut w = Window::new();
+            let mut w = Window::sized(front.size());
             if before {
                 w.say("지난번에 답한 뒤로 구성이 바뀌어 다시 묻습니다");
             }
@@ -448,7 +445,7 @@ pub(crate) async fn allowed_project(
             let Some(what) = w.text() else {
                 return (None, vec![TOO_MANY.to_owned()]);
             };
-            let yes = front::early(tty, &what, "사용").await;
+            let yes = front.early(Early::Project(what)).await;
             let text = if yes { Text::Allow } else { Text::Deny };
             let saved = trust::update(base, |t| {
                 t.set_text(folder, text, &perms, &sessions::now());

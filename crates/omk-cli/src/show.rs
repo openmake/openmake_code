@@ -3,7 +3,7 @@
 use omk_api::types::{SubagentStep, SubagentTrace, Task, TaskStep};
 use omk_bridge_conn::js_string;
 
-use crate::context::{Context, Stop};
+use crate::context::{Context, Login, Stop};
 use crate::out;
 use crate::text::{head16, len16, one_line, percent, when};
 

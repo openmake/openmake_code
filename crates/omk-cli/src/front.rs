@@ -5,73 +5,134 @@ use std::sync::Arc;
 
 use omk_agent::{Change, ChangeAnswer, McpAnswer, McpCall};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
+use omk_desk::front::{Asked, Early, ExecMore, Front, Note, Notes};
 
 use crate::tty::{self, Terminal, Tty};
 use crate::tui::{self, Answer, Ask, Wire};
-use crate::{change_confirm, confirm, mcp_confirm};
+use crate::{change_confirm, confirm, mcp_confirm, out, window};
 
+/// 줄 단위 터미널. 전체 화면을 쓰면 그 화면에 묻는 길도 쥔다.
 #[derive(Clone)]
-pub(crate) enum Front {
-    Lines(Arc<Tty>),
-    Full(Wire),
+pub(crate) struct Screens {
+    tty: Arc<Tty>,
+    full: Option<Wire>,
 }
 
-impl Front {
-    pub(crate) async fn exec(
-        &self,
-        req: ConfirmRequest,
-        bulk: Option<&str>,
-        subagent: Option<&str>,
-        note: Option<String>,
-    ) -> ConfirmAnswer {
-        let wire = match self {
-            Front::Lines(tty) => return confirm::ask(tty, req, bulk, subagent, note).await,
-            Front::Full(wire) => wire,
-        };
-        let ask = Ask {
-            what: confirm::whole(&req, subagent, note.as_deref()),
-            yes: "실행",
-            all: confirm::offers_all(&req, bulk).then_some("이 세션 동안 모두"),
-        };
-        match tui::ask(wire, ask).await {
-            Answer::Yes => ConfirmAnswer::Yes,
-            Answer::All => ConfirmAnswer::All,
-            Answer::No => ConfirmAnswer::No,
+impl Screens {
+    pub(crate) fn lines(tty: &Arc<Tty>) -> Screens {
+        Screens {
+            tty: Arc::clone(tty),
+            full: None,
         }
     }
 
-    pub(crate) async fn change(&self, change: Change, subagent: Option<&str>) -> ChangeAnswer {
-        let wire = match self {
-            Front::Lines(tty) => return change_confirm::ask(tty, change, subagent).await,
-            Front::Full(wire) => wire,
-        };
-        let ask = Ask {
-            what: change_confirm::described(&change, subagent),
-            yes: "허용",
-            all: Some("이 세션 동안 파일 변경 모두"),
-        };
-        match tui::ask(wire, ask).await {
-            Answer::Yes => ChangeAnswer::Yes,
-            Answer::All => ChangeAnswer::All,
-            Answer::No => ChangeAnswer::No,
+    pub(crate) fn full(tty: &Arc<Tty>, wire: Wire) -> Screens {
+        Screens {
+            tty: Arc::clone(tty),
+            full: Some(wire),
         }
     }
+}
 
-    pub(crate) async fn mcp(&self, call: &McpCall, subagent: Option<&str>) -> McpAnswer {
-        let wire = match self {
-            Front::Lines(tty) => return mcp_confirm::ask(tty, call, subagent).await,
-            Front::Full(wire) => wire,
-        };
-        let ask = Ask {
-            what: mcp_confirm::whole(call, subagent),
-            yes: "허용",
-            all: Some("이 세션 동안 이 도구"),
-        };
-        match tui::ask(wire, ask).await {
-            Answer::Yes => McpAnswer::Yes,
-            Answer::All => McpAnswer::Always,
-            Answer::No => McpAnswer::No,
-        }
+impl Front for Screens {
+    fn can_ask(&self) -> bool {
+        tty::interactive()
+    }
+
+    fn can_grant(&self) -> bool {
+        self.can_ask()
+    }
+
+    fn size(&self) -> (usize, usize) {
+        window::size()
+    }
+
+    fn exec(&self, req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer> {
+        let Screens { tty, full } = self.clone();
+        Box::pin(async move {
+            let subagent = more.subagent.as_deref();
+            let Some(wire) = full else {
+                return confirm::ask(&tty, req, more.bulk, subagent, more.note).await;
+            };
+            let ask = Ask {
+                what: confirm::whole(&req, subagent, more.note.as_deref()),
+                yes: "실행",
+                all: confirm::offers_all(&req, more.bulk).then_some("이 세션 동안 모두"),
+            };
+            match tui::ask(&wire, ask).await {
+                Answer::Yes => ConfirmAnswer::Yes,
+                Answer::All => ConfirmAnswer::All,
+                Answer::No => ConfirmAnswer::No,
+            }
+        })
+    }
+
+    fn change(&self, change: Change, subagent: Option<String>) -> Asked<ChangeAnswer> {
+        let Screens { tty, full } = self.clone();
+        Box::pin(async move {
+            let subagent = subagent.as_deref();
+            let Some(wire) = full else {
+                return change_confirm::ask(&tty, change, subagent).await;
+            };
+            let ask = Ask {
+                what: change_confirm::described(&change, subagent),
+                yes: "허용",
+                all: Some("이 세션 동안 파일 변경 모두"),
+            };
+            match tui::ask(&wire, ask).await {
+                Answer::Yes => ChangeAnswer::Yes,
+                Answer::All => ChangeAnswer::All,
+                Answer::No => ChangeAnswer::No,
+            }
+        })
+    }
+
+    fn mcp(&self, call: McpCall, subagent: Option<String>) -> Asked<McpAnswer> {
+        let Screens { tty, full } = self.clone();
+        Box::pin(async move {
+            let subagent = subagent.as_deref();
+            let Some(wire) = full else {
+                return mcp_confirm::ask(&tty, &call, subagent).await;
+            };
+            let ask = Ask {
+                what: mcp_confirm::whole(&call, subagent),
+                yes: "허용",
+                all: Some("이 세션 동안 이 도구"),
+            };
+            match tui::ask(&wire, ask).await {
+                Answer::Yes => McpAnswer::Yes,
+                Answer::All => McpAnswer::Always,
+                Answer::No => McpAnswer::No,
+            }
+        })
+    }
+
+    fn early(&self, what: Early) -> Asked<bool> {
+        let tty = Arc::clone(&self.tty);
+        Box::pin(async move {
+            let (what, yes) = match &what {
+                Early::Move(t) => (t, "계속"),
+                Early::Project(t) | Early::Mcp(t) => (t, "사용"),
+            };
+            early(&tty, what, yes).await
+        })
+    }
+
+    fn abandoned(&self, error: &str) {
+        confirm::abandoned(error);
+    }
+}
+
+/// 알림을 표준 오류에 찍는다.
+pub(crate) struct Printed;
+
+impl Notes for Printed {
+    fn say(&self, note: Note) {
+        out::err(&note.text);
+    }
+
+    fn received(&self, text: &str) -> String {
+        window::notice(text)
     }
 }
 

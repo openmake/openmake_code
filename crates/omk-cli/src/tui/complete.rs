@@ -2,7 +2,7 @@
 
 use omk_bridge_host::visible;
 
-use crate::repl::COMMANDS;
+use crate::commands::COMMANDS;
 
 /// 고를 수 있는 것의 상한.
 const ITEMS_MAX: usize = 200;

@@ -1,7 +1,7 @@
 //! `login`·`status`.
 
 use crate::config::{self, Config};
-use crate::context::{self, Context, Stop, fail};
+use crate::context::{self, Context, Login, Stop, fail};
 use crate::text::head16;
 use crate::tty::{Terminal, Tty};
 use crate::{api, out};
