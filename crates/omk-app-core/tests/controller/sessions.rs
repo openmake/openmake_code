@@ -325,7 +325,7 @@ fn what_changed_while_asking_is_seen_again() {
     p.until("물음", |v| v.asking);
     p.app
         .rt
-        .block_on(p.app.handle.chat_send("먼저".into()))
+        .block_on(p.app.handle.chat_send("먼저".into(), None))
         .unwrap();
     p.app.title();
     p.app.press(Button::Choice(0));
@@ -416,7 +416,7 @@ fn another_chat_is_read_while_one_works() {
     }));
     p.app
         .rt
-        .block_on(p.app.handle.chat_send("일해".into()))
+        .block_on(p.app.handle.chat_send("일해".into(), None))
         .unwrap();
     let before = p.app.chat();
     assert_eq!(before.state, Chat::Running);

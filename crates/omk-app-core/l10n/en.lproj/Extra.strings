@@ -310,6 +310,7 @@
 "undo.end.later" = "Press again to redo the next question.";
 "undo.end.notRecorded" = "The files were changed, but this could not be recorded: %@";
 "chat.notNow" = "You can do this after the answer is finished.";
+"chat.otherSession" = "Another session is open, so nothing was done.";
 "chat.past.open" = "Past chats";
 "chat.past.title" = "Past chats";
 "chat.past.find" = "Search chats";

@@ -206,10 +206,12 @@ async fn chat_more(view: Webview, a: Before) -> Reply<Vec<chat::Block>> {
 #[derive(Deserialize)]
 struct Question {
     text: String,
+    session: Option<String>,
 }
 
 async fn chat_send(view: Webview, a: Question) -> Reply<Sent> {
-    view.state::<App>().handle.chat_send(a.text).await.ok_or(())
+    let app = view.state::<App>();
+    app.handle.chat_send(a.text, a.session).await.ok_or(())
 }
 
 #[derive(Deserialize)]
@@ -293,11 +295,13 @@ async fn files_find(view: Webview, _: IgnoredAny) -> Reply<Paths> {
 #[derive(Deserialize)]
 struct Way {
     redo: bool,
+    session: Option<String>,
 }
 
 /// 부르기만 한다. 바꾸기 전의 물음은 확인 창이 하고, 결과는 대화의 조각으로 온다.
 async fn chat_undo(view: Webview, a: Way) -> Reply<Sent> {
-    view.state::<App>().handle.chat_undo(a.redo).await.ok_or(())
+    let app = view.state::<App>();
+    app.handle.chat_undo(a.redo, a.session).await.ok_or(())
 }
 
 async fn chat_sessions(view: Webview, _: IgnoredAny) -> Reply<sessions::View> {
@@ -331,8 +335,8 @@ pub fn chat_sessions_open(app: State<'_, App>, id: String) {
 }
 
 #[tauri::command]
-pub fn chat_stop(app: State<'_, App>) {
-    app.handle.chat_stop();
+pub fn chat_stop(app: State<'_, App>, session: Option<String>) {
+    app.handle.chat_stop(session);
 }
 
 #[tauri::command]

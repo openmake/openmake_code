@@ -378,6 +378,9 @@ pub struct FileChange {
 pub struct View {
     pub seq: u64,
     pub state: State,
+    /// 여는 중인데 답을 기다리는 물음이 있다 — 사람을 기다리는 것이라 오래 걸려도 멈춘 것이 아니다. 없으면 자리째 없다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waits: bool,
     pub head: Option<Head>,
     pub used: usize,
     pub from: u64,
@@ -876,10 +879,12 @@ impl Model {
             // 묻는 동안에도 준비 중이다.
             (Opening, In::Ask(n)) => {
                 self.waiting.push(n);
+                self.seq += 1;
                 vec![]
             }
             (Opening, In::Answered(n) | In::Withdrawn(n)) => {
                 self.waiting.retain(|w| *w != n);
+                self.seq += 1;
                 vec![]
             }
             (Running | Asking, In::Ask(n)) => {
@@ -980,6 +985,7 @@ impl Model {
         View {
             seq: self.seq,
             state: self.state,
+            waits: self.state == State::Opening && !self.waiting.is_empty(),
             head: self.head.clone(),
             used: self.used,
             from,

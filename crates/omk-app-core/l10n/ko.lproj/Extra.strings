@@ -310,6 +310,7 @@
 "undo.end.later" = "한 번 더 누르면 그다음 질문을 다시 합니다.";
 "undo.end.notRecorded" = "파일은 바꿨지만 기록하지 못했습니다: %@";
 "chat.notNow" = "답이 끝난 뒤에 할 수 있습니다.";
+"chat.otherSession" = "다른 세션이 열려 있어 하지 않았습니다.";
 "chat.past.open" = "지난 대화";
 "chat.past.title" = "지난 대화";
 "chat.past.find" = "대화에서 찾기";

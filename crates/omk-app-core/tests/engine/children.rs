@@ -179,6 +179,30 @@ fn quitting_leaves_no_command_behind() {
     assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
+/// 다른 세션을 열면 앞 세션이 띄워 둔 서버도 끝난다 — 새 세션이 열렸다고 말할 때에는 이미 없다.
+#[test]
+fn opening_another_session_ends_the_servers_of_the_last_one() {
+    let bed = Bed::new("switch-server");
+    let (url, _) = bed.model(vec![
+        use_tool(
+            "server",
+            json!({"action": "start", "name": "s", "command": "sleep 300 & echo $! > p; wait"}),
+        ),
+        says("끝"),
+        plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]})),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("띄워".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    let server = pid(&bed.work("p"));
+    assert!(alive(&server));
+    engine.open(bed.open(&url, Start::New));
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    assert!(!alive(&server));
+}
+
 /// MCP 서버 흉내 — TERM 을 무시하고, `mute` 면 첫 인사에도 답하지 않는다.
 const STUB: &str = r#"
 import sys, json, signal, time
