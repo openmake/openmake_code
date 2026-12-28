@@ -222,6 +222,16 @@ input[type=text], input[type=password] {
 .chat .skip { color: var(--dim); }
 @media (max-width: 859px) { .chat #side, .chat #past { position: absolute; inset: 0; width: auto; border: 0; } }
 @media (max-height: 560px) { .chat #side #sideFiles { flex: none; min-height: 0; } }
+/* 낮은 창에서는 머리와 발치를 촘촘히 해 대화의 자리를 남긴다. */
+@media (max-height: 480px) {
+  .chat header, .chat footer { padding-block: 6px; }
+  .chat .top, .chat .acts { gap: 4px 8px; }
+  .chat #head { flex-basis: 100%; display: flex; align-items: baseline; gap: 8px; }
+  .chat #head strong { flex: 1; min-width: 0; }
+  .chat #head .note { max-width: 60%; }
+  /* 옆 판이 열린 동안은 알림을 접어 판에 자리를 준다. */
+  .chat:has(#side:not([hidden]), #past:not([hidden])) #lines { display: none; }
+}
 
 .chat #past #pastFind { width: 100%; box-sizing: border-box; }
 .chat #past #pastList { flex: 1 1 0; min-height: 0; overflow-y: auto; }
