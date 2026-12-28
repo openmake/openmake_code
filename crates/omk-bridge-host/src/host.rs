@@ -179,6 +179,12 @@ impl Host {
         }
     }
 
+    /// 자동 승인을 환경이 아니라 부르는 쪽이 정한다 — 앱은 물려받은 환경 변수로 묻지 않고 실행하지 않는다.
+    pub fn with_auto_approve(mut self, on: bool) -> Host {
+        self.auto_approve_all = on;
+        self
+    }
+
     /// 이 폴더에서 일하는 상주 서버(MCP)를 가둘 샌드박스 — 샌드박스가 없는 OS 이거나 껐거나 Linux 에서 bwrap 이 돌지 않으면 `None`.
     /// `folder` 는 realpath 여야 한다.
     pub async fn server_sandbox(&self, folder: &str) -> Result<Option<ServerSandbox>, String> {
@@ -259,6 +265,21 @@ mod tests {
             !child.values().any(|v| v.contains("omk_live_")),
             "{child:?}"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 부르는 쪽이 정한 값이 환경에서 읽은 값을 이긴다 — 어느 쪽으로든.
+    #[test]
+    fn the_caller_decides_auto_approval() {
+        let tmp = std::env::temp_dir().join(format!("omk-host-auto-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let identity = DeviceIdentity::load_or_create(&tmp).unwrap();
+        let mut host = Host::new("/tmp".into(), &tmp, identity, false, Vec::new());
+        for (from_env, asked) in [(true, false), (false, true)] {
+            host.auto_approve_all = from_env;
+            host = host.with_auto_approve(asked);
+            assert_eq!(host.auto_approve_all, asked);
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -5,6 +5,7 @@ use omk_bridge_host::visible;
 use serde_json::Value;
 
 use crate::{out, text};
+use omk_desk::front::Progress;
 
 const CHANGES: [&str; 3] = ["write", "edit", "delete"];
 /// 진행 줄에 보이는 도구 인자의 길이(UTF-16 단위).
@@ -26,13 +27,6 @@ fn shown_args(c: &ToolCall) -> String {
 fn first_line(s: &str) -> String {
     let line = s.split('\n').next().unwrap_or("");
     visible::line(&text::head16(line, ARGS_SHOWN))
-}
-
-/// 진행을 받아 보이는 쪽 — 줄 단위([`Screen`])나 전체 화면(`tui`).
-pub(crate) trait Progress: Send {
-    fn show(&mut self, e: &Event<'_>);
-    /// 줄바꿈 없이 끝난 답 뒤에 다른 글이 붙지 않게 한다.
-    fn close_line(&mut self);
 }
 
 /// 할 일 한 줄 — `할 일 2/5 — ▶ 라우팅`. 목록이 없으면 비었다. 항목은 모델의 글이다.

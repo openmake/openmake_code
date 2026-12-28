@@ -9,15 +9,17 @@ use std::sync::atomic::Ordering;
 use omk_agent::{Access, Began, Event, Received, compact};
 use omk_bridge_host::visible;
 
-use crate::agent::{Desk, Session, find_sessions, mcp_line, show_sessions};
+use crate::agent::{find_sessions, show_sessions};
 use crate::context::Stop;
 use crate::front::Printed;
 use crate::run::{SIGINT_EXIT, Signals};
-use crate::screen::{Progress, Screen, todo_lines};
+use crate::screen::{Screen, todo_lines};
 use crate::sessions::unix_now;
 use crate::tty::Terminal;
 use crate::tty::Tty;
 use crate::{open_url, out, text, undo};
+use omk_desk::desk::{Desk, Session, mcp_line};
+use omk_desk::front::Progress;
 
 const PROMPT: &str = "\n> ";
 const PLAN_PROMPT: &str = "\n계획> ";

@@ -143,6 +143,13 @@ pub trait During: Send {
     fn end(&mut self, done: &Result<Outcome, AgentError>);
 }
 
+/// 도는 턴의 진행을 받아 보이는 쪽.
+pub trait Progress: Send {
+    fn show(&mut self, e: &Event<'_>);
+    /// 줄바꿈 없이 끝난 답 뒤에 다른 글이 붙지 않게 한다.
+    fn close_line(&mut self);
+}
+
 /// 시험의 알림 — 버린다.
 #[cfg(test)]
 pub(crate) struct Plain;

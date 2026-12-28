@@ -5,6 +5,7 @@ pub mod api;
 pub mod commands;
 pub mod config;
 pub mod context;
+pub mod desk;
 pub mod extensions;
 pub mod front;
 pub mod insecure_http;
