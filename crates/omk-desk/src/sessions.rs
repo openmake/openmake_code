@@ -142,6 +142,17 @@ pub fn linked(c: &Conversation) -> (String, String) {
     (provider.to_owned(), dest.to_owned())
 }
 
+/// 세션을 열지 못한 까닭에 이름을 단다.
+pub fn unopened(why: String) -> Said {
+    let name = match why.as_str() {
+        IN_USE => "session_busy",
+        ELSEWHERE => "session_elsewhere",
+        NONE_HERE => "session_gone",
+        _ => "session_unopened",
+    };
+    Said::new(name, &[&why], why.as_str())
+}
+
 impl Store {
     pub fn new(base: &Path, folder: &str) -> Result<Store, String> {
         let folder =
@@ -225,14 +236,7 @@ impl Store {
 
     /// 이어 할 세션. 돌려준 `Journal` 을 쥔 동안 다른 창은 이 세션을 열지 못한다.
     pub fn resume(&self, id: &str) -> Result<(Loaded, Journal), Said> {
-        self.reopen(id).map_err(|why| {
-            let name = match why.as_str() {
-                IN_USE => "session_busy",
-                ELSEWHERE => "session_elsewhere",
-                _ => "session_unopened",
-            };
-            Said::new(name, &[&why], why.as_str())
-        })
+        self.reopen(id).map_err(unopened)
     }
 
     fn reopen(&self, id: &str) -> Result<(Loaded, Journal), String> {

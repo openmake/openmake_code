@@ -8,7 +8,7 @@ use super::{Controller, Handle, Msg, Ready, Shell};
 use crate::chat::model::State;
 use crate::dialog::{Message, Then};
 use crate::key;
-use crate::l10n::Text;
+use crate::l10n::{Text, Told};
 use crate::sessions::{Done, Job, Opened, Step, View};
 
 /// 대화 창의 판에서 온 말과 일꾼의 결과.
@@ -46,7 +46,10 @@ impl<S: Shell> Controller<S> {
         let step = match m {
             Say::View(tx) => {
                 let folder = visible::line(&self.backend.short(self.chat.folder()));
-                let _ = tx.send(self.sessions.view(&folder, self.chat.session()));
+                let _ = tx.send(
+                    self.sessions
+                        .view(&folder, self.chat.session(), &self.strings),
+                );
                 return;
             }
             // 고른 폴더가 없으면 볼 것도 없다.
@@ -56,8 +59,7 @@ impl<S: Shell> Controller<S> {
             Say::Open(id) => {
                 self.sessions_unask();
                 if self.cannot_open() || self.chat.session() == Some(&id) {
-                    self.sessions
-                        .cannot_open(self.strings.get(key!("chat.notNow")));
+                    self.sessions.cannot_open();
                     Step::None
                 } else {
                     self.sessions.open(&id)
@@ -106,11 +108,11 @@ impl<S: Shell> Controller<S> {
         match step {
             Step::None => {}
             Step::Work(turn, job) => {
-                let (why, lost): (_, fn(String) -> Done) = match &job {
+                let (why, lost): (_, fn(Told) -> Done) = match &job {
                     Job::Look(_) => (key!("chat.past.openFailed"), |e| Done::Looked(Err(e))),
                     _ => (key!("chat.past.failed"), |e| Done::Page(Err(e))),
                 };
-                let lost = lost(self.strings.get(why).to_owned());
+                let lost = lost(Text::key(why).into());
                 let folder = self.chat.folder().to_owned();
                 let served = self.model.saved_folders().to_vec();
                 let hide = self.chat_hide();
@@ -135,8 +137,7 @@ impl<S: Shell> Controller<S> {
             }),
             // 보거나 묻는 사이에 질문을 보냈다.
             Step::Open(_) if self.cannot_open() => {
-                self.sessions
-                    .cannot_open(self.strings.get(key!("chat.notNow")));
+                self.sessions.cannot_open();
             }
             Step::Open(Opened { id, ready, agreed }) => {
                 if matches!(ready, Ready::Go { .. }) {

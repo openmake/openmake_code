@@ -159,7 +159,7 @@ impl Item {
         matches!(&self.kind, Kind::Message(m) if m.then == Then::Fetching)
     }
 
-    /// 업데이트의 안내와 물음인가 — 늦게 답해도 되어, 답을 기다리며 일을 세워 둔 확인에 자리를 내준다.
+    /// 업데이트의 안내와 물음인가 — 늦게 답해도 되어, 답을 기다리며 일을 세워 둔 물음에 자리를 내준다.
     fn yields(&self) -> bool {
         matches!(
             &self.kind,
@@ -291,13 +291,16 @@ pub struct Dialogs {
 }
 
 impl Dialogs {
-    /// 줄 끝에 세운다. 확인은 업데이트의 안내와 물음보다 앞에 선다 — 닫을 때까지 떠 있는 것이 답을 기다리는 확인을 막지 않는다.
+    /// 줄 끝에 세운다. 확인과 대화를 이을지 묻는 것은 업데이트의 안내와 물음보다 앞에 선다 — 닫을 때까지 떠 있는 것이 답을 기다리는
+    /// 물음을 막지 않는다.
     pub fn push(&mut self, kind: Kind) {
         self.seq += 1;
-        let at = match kind {
-            Kind::Confirm(_) => self.queue.iter().position(Item::yields),
-            Kind::Message(_) => None,
+        let waits = match &kind {
+            Kind::Confirm(_) => true,
+            Kind::Message(m) => matches!(m.then, Then::Session(_)),
         };
+        let first = || self.queue.iter().position(Item::yields);
+        let at = waits.then(first).flatten();
         let item = Item {
             id: self.seq,
             kind,

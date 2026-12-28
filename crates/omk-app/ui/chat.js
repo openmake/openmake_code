@@ -15,6 +15,7 @@ let pastOpened = null; // 판을 연 뒤 처음 받은 `opened` — 늘면 이 �
 let pastWords = null; // 마지막으로 찾은 말. 실패했으면 비워 다시 찾을 수 있게 한다
 let pastFolder = null;
 let pastFail = ''; // 부름의 실패 — 사람이 다시 부를 때 지운다
+let pastTold = ''; // 판에 적어 둔 말
 let pastLost = false; // 목록을 읽지 못했다 — 다시 읽히면 지운다
 let pastTimer = null;
 let pastTurn = 0; // 판을 열 때마다 는다 — 그 앞의 부름의 답은 버린다
@@ -372,9 +373,11 @@ function pastRow(r, ready) {
     hit.append(r.hit.before, el('mark', '', r.hit.word), r.hit.after);
     line.appendChild(hit);
   }
-  const why = r.state === 'busy' ? t('chat.past.busyWhy') : r.why;
-  if (why) {
-    line.appendChild(el('span', 'why note', why));
+  if (r.state === 'busy') {
+    line.appendChild(el('span', 'why note', t('chat.past.busyWhy')));
+  } else if (r.why) {
+    // 엔진의 글이다. 줄이 단추라 안에 초점이 설 칸을 두지 않는다 — `say` 를 쓰지 않는다.
+    line.append(el('span', 'from', t('said.from.why')), el('span', 'given', r.why));
   }
   line.addEventListener('click', function () { pastPick(r); });
   const item = el('li');
@@ -454,8 +457,15 @@ function pastSay() {
   } else if (!text && state !== 'idle' && state !== 'none') {
     text = t('chat.past.wait');
   }
-  if ($('pastStatus').textContent !== text) {
-    $('pastStatus').textContent = text; // 같은 글을 다시 넣으면 다시 읽힌다
+  const line = typeof text === 'string' ? { text } : text;
+  const now = JSON.stringify(line);
+  if (pastTold !== now) { // 같은 글을 다시 넣으면 다시 읽힌다
+    pastTold = now;
+    const box = $('pastStatus');
+    box.textContent = '';
+    if (line.text) {
+      say(box, line);
+    }
   }
 }
 

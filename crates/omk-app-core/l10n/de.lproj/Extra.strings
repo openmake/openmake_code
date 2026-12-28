@@ -308,6 +308,7 @@
 "chat.past.loading" = "Wird geladen…";
 "chat.past.none" = "In diesem Ordner gibt es keine Unterhaltungen.";
 "chat.past.noMatch" = "Keine passenden Unterhaltungen.";
+"chat.past.noWords" = "Geben Sie einen Suchbegriff ein.";
 "chat.past.noFolder" = "Wählen Sie einen Ordner, um dessen Unterhaltungen zu sehen.";
 "chat.past.more" = "Mehr anzeigen";
 "chat.past.turns" = "Fragen: %ld";
@@ -354,7 +355,10 @@
 "said.notMoved" = "Die Unterhaltung wurde nicht geöffnet, weil Sie sie nicht an einen anderen Server senden wollten.";
 "said.sessionBusy" = "Diese Unterhaltung wird in einem anderen Fenster oder Terminal verwendet. Schließen Sie sie dort und öffnen Sie sie erneut.";
 "said.sessionElsewhere" = "Diese Unterhaltung wurde in einem anderen Ordner begonnen. Wählen Sie diesen Ordner und öffnen Sie sie dann.";
+"said.sessionGone" = "Diese Unterhaltung wurde in diesem Ordner nicht gefunden. Möglicherweise wurde sie gelöscht.";
 "said.sessionUnopened" = "Diese Unterhaltung konnte nicht geöffnet werden. Grund:";
+"said.sessionPartly" = "Teile der früheren Unterhaltung fehlen. Details:";
+"said.undoPartly" = "Einige Änderungen lassen sich möglicherweise nicht rückgängig machen. Grund:";
 "said.trust" = "Die Datei mit Ihren Erlaubnissen (~/.openmake/trust.json) konnte nicht gelesen oder geschrieben werden, daher werden erhaltene Erweiterungen und MCP-Server nicht verwendet. Grund:";
 "said.folderChanged" = "Die Texte der Erweiterung dieses Ordners haben sich seit dem letzten Mal geändert, daher haben sich die Anweisungen an das Modell geändert. Namen und Berechtigungen sind gleich, daher wird sie ohne erneute Frage verwendet. In der App können Sie die Verwendung nicht beenden. Führen Sie Folgendes in einem Terminal aus und wählen Sie den Ordner dann erneut.";
 "said.folderDenied" = "Sie wollten die Erweiterung dieses Ordners nicht verwenden. In der App lässt sich das nicht ändern. Führen Sie Folgendes nacheinander in einem Terminal aus, antworten Sie erneut und wählen Sie den Ordner dann erneut.";

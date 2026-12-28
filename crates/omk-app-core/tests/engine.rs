@@ -19,6 +19,7 @@ use omk_desk::context::Context;
 use omk_desk::desk::Start;
 use omk_desk::early::{Early, From, Move};
 use omk_desk::providers::{KeySource, Provider};
+use omk_desk::sessions::Store;
 use omk_fake_model::{Reply, Seen, asks, call, delta, plain, says, serve as model, sse};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -956,4 +957,51 @@ fn a_panic_ends_only_the_engine() {
     assert_eq!(next(&rx), Msg::Closed);
     // 이미 달렸으면 거짓이다.
     assert!(!omk_bridge_core::proc::set_spawn_hook(Arc::new(|_| {})));
+}
+
+/// 깨진 데가 있는 대화를 이어 열면 앱의 말로 알리고, 무엇이 깨졌는지는 제 칸에 인용한다.
+#[test]
+fn what_is_missing_from_a_past_chat_is_told_in_the_words_of_the_app() {
+    let bed = Bed::new("damaged");
+    let (url, _) = bed.model(vec![]);
+    let work = bed.root.join("work");
+    let base = bed.root.join("home/.openmake");
+    let store = Store::new(&base, work.to_str().unwrap()).unwrap();
+    let (id, mut journal) = store.start().unwrap();
+    for line in [
+        json!({"type": "user", "n": 0, "text": "질문"}).to_string(),
+        "{깨진 줄".to_owned(),
+    ] {
+        journal(&line).unwrap();
+    }
+    drop(journal);
+    // 폴더가 열려 있으면 엔진이 읽지 않는다.
+    let undo = store.dir().join(format!("{id}.undo"));
+    omk_desk::private_file::private_dir(&undo).unwrap();
+    std::fs::write(undo.join("index.jsonl"), "깨진 글\n").unwrap();
+
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::Id(id)));
+    let head = loop {
+        match next(&rx) {
+            Msg::Opened(h) => break h,
+            Msg::Ask { id, .. } => engine.answer(id, Answer::Yes),
+            Msg::Failed(why) => panic!("{why:?}"),
+            _ => {}
+        }
+    };
+    let s = Strings::new(Lang::Ko);
+    for (k, what) in [
+        ("said.sessionPartly", "(줄 3)"),
+        ("said.undoPartly", "깨진 줄 1개"),
+    ] {
+        let line = head.lines.iter().find(|l| l.text == s.get(k));
+        let given = &line
+            .unwrap_or_else(|| panic!("{k}: {:?}", head.lines))
+            .given;
+        assert!(
+            matches!(&given[..], [g] if g.text.contains(what) && !g.run),
+            "{given:?}"
+        );
+    }
 }

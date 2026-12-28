@@ -241,6 +241,12 @@ pub struct Desk<'a> {
     bundle_mcp: Vec<(String, String)>,
 }
 
+/// 되돌리기 자료의 알림 — 하나가 한 줄이다.
+fn undo_said(notice: String) -> Said {
+    let lines: Vec<&str> = notice.lines().collect();
+    Said::new("undo", &lines, notice.as_str())
+}
+
 /// `last` 와 나눈 대화를 `now` 로 이으면 물을 것. 같은 곳이면 `None`.
 pub fn moving((from, old): (String, String), now: &(String, String)) -> Option<Move> {
     // 주소를 모르는 OpenMake 의 세션은 지금도 OpenMake 이면 같은 곳으로 본다.
@@ -1044,10 +1050,9 @@ impl<'a> Desk<'a> {
                     e.told(|e| format!("세션 {} 을 열지 못했습니다: {e}", visible::line(&id)))
                 })?;
                 for n in &loaded.notices {
-                    self.notes.warn(
-                        "session",
-                        &format!("주의: 세션 파일 — {}", visible::line(n)),
-                    );
+                    let n = visible::line(n);
+                    let text = format!("주의: 세션 파일 — {n}");
+                    self.notes.warned(Said::new("session", &[&n], text));
                 }
                 let mut talk = loaded.conversation;
                 talk.save_to(journal);
@@ -1135,7 +1140,7 @@ impl<'a> Desk<'a> {
             None => UndoStore::in_memory(),
         };
         if let Some(notice) = store.take_notice() {
-            self.notes.warn("undo", &notice);
+            self.notes.warned(undo_said(notice));
         }
         let question = store.last_question().max(talk.questions());
         (
@@ -1202,7 +1207,7 @@ impl<'a> Desk<'a> {
         }
         screen.close_line();
         if let Some(notice) = s.store().take_notice() {
-            self.notes.warn("undo", &notice);
+            self.notes.warned(undo_said(notice));
         }
         self.tell_exposed(&s.tools, &mut s.exposed_told).await;
         let done = done.map_err(|e| self.stop(e, &s.opts.model))?;

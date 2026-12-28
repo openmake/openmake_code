@@ -308,6 +308,7 @@
 "chat.past.loading" = "Loading…";
 "chat.past.none" = "There are no chats in this folder.";
 "chat.past.noMatch" = "No matching chats.";
+"chat.past.noWords" = "Enter something to search for.";
 "chat.past.noFolder" = "Choose a folder to see its chats.";
 "chat.past.more" = "Show more";
 "chat.past.turns" = "Questions: %ld";
@@ -354,7 +355,10 @@
 "said.notMoved" = "The conversation was not opened because you chose not to send it to another server.";
 "said.sessionBusy" = "This conversation is in use in another window or terminal. Close it there, then open it again.";
 "said.sessionElsewhere" = "This conversation was started in another folder. Choose that folder, then open it.";
+"said.sessionGone" = "Couldn’t find this conversation in this folder. It may have been deleted.";
 "said.sessionUnopened" = "Couldn’t open this conversation. Reason:";
+"said.sessionPartly" = "Parts of the past conversation are missing. Details:";
+"said.undoPartly" = "Some changes may not be possible to undo. Reason:";
 "said.trust" = "The file that records what you allowed (~/.openmake/trust.json) couldn’t be read or written, so received extensions and MCP servers are not used. Reason:";
 "said.folderChanged" = "The texts of this folder’s extension have changed since last time, so the instructions sent to the model have changed. The names and permissions are the same, so it is used without asking again. You can’t stop using it in the app. Run the following in a terminal, then choose the folder again.";
 "said.folderDenied" = "You chose not to use this folder’s extension. This can’t be changed in the app. Run the following in a terminal, one after the other, and answer again. Then choose the folder again.";

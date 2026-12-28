@@ -308,6 +308,7 @@
 "chat.past.loading" = "正在读取…";
 "chat.past.none" = "此文件夹中没有对话。";
 "chat.past.noMatch" = "没有匹配的对话。";
+"chat.past.noWords" = "请输入要查找的内容。";
 "chat.past.noFolder" = "选择文件夹后会显示其中的对话。";
 "chat.past.more" = "显示更多";
 "chat.past.turns" = "%ld 个问题";
@@ -354,7 +355,10 @@
 "said.notMoved" = "因为决定不把对话发送到其他地方，所以没有打开。";
 "said.sessionBusy" = "这是正在其他窗口或终端中使用的对话。请先在那边关闭，再重新打开。";
 "said.sessionElsewhere" = "这是从其他文件夹开始的对话。请选择该文件夹后再打开。";
+"said.sessionGone" = "在此文件夹中找不到此对话，可能已被删除。";
 "said.sessionUnopened" = "无法打开此对话。原因：";
+"said.sessionPartly" = "过去的对话有缺失的部分。内容：";
+"said.undoPartly" = "有些更改可能无法撤销。原因：";
 "said.trust" = "无法读取或写入记录许可的文件（~/.openmake/trust.json），因此不使用收到的扩展和 MCP 服务器。原因：";
 "said.folderChanged" = "此文件夹扩展的文本与上次不同了。也就是说，发送给模型的指示已改变。名称和权限相同，因此不再询问就使用。应用中无法停止使用。请在终端中运行以下命令，然后重新选择文件夹。";
 "said.folderDenied" = "你已决定不使用此文件夹的扩展。应用中无法更改。请在终端中依次运行以下命令并重新回答，然后重新选择文件夹。";

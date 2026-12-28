@@ -8,14 +8,16 @@ use omk_bridge_host::visible;
 use omk_desk::context::Context;
 use omk_desk::desk::{hiding, known_secrets, moving};
 use omk_desk::early::Move;
-use omk_desk::find::{Item, NO_WORDS, QUESTION_SHOWN, Query, Search};
+use omk_desk::find::{Item, QUESTION_SHOWN, Query, Search};
 use omk_desk::front::{Env, Note, Notes};
 use omk_desk::private_file::IN_USE;
-use omk_desk::sessions::Store;
+use omk_desk::sessions::{Store, unopened};
 use omk_desk::{config, providers, text};
 use serde::Serialize;
 
 use crate::controller::Ready;
+use crate::l10n::{Given, Line, Strings, Text, Told};
+use crate::{key, said};
 
 /// 한 번에 주는 대화의 수.
 pub const PAGE: usize = 50;
@@ -53,7 +55,7 @@ pub struct Row {
     pub when: String,
     pub turns: usize,
     pub state: State,
-    /// 읽지 못한 까닭.
+    /// 읽지 못한 까닭 — 엔진의 글이다. 화면이 이름을 달아 인용한다.
     pub why: Option<String>,
     pub hit: Option<Hit>,
 }
@@ -77,7 +79,7 @@ pub struct View {
     pub asking: bool,
     /// 이 판에서 연 횟수 — 늘었으면 화면이 판을 닫는다.
     pub opened: u64,
-    pub error: Option<String>,
+    pub error: Option<Line>,
 }
 
 /// 읽다 멈춘 자리.
@@ -112,9 +114,22 @@ pub struct Looked {
     pub moves: Option<Move>,
 }
 
+/// 하지 못했으면 앱의 말과 까닭.
 pub enum Done {
-    Page(Result<Page, String>),
-    Looked(Result<Looked, String>),
+    Page(Result<Page, Told>),
+    Looked(Result<Looked, Told>),
+}
+
+/// 앱이 아는 까닭은 앱의 말로 하고, 모르는 것은 엔진의 글을 인용한다.
+fn not_opened(why: String) -> Told {
+    said::told(&unopened(why)).unwrap_or_else(|| Text::key(key!("chat.past.openFailed")).into())
+}
+
+fn not_listed(why: String) -> Told {
+    Told {
+        text: Text::key(key!("chat.past.failed")),
+        given: vec![Given::Got(Some(key!("said.from.why")), why)],
+    }
 }
 
 /// 일꾼 스레드에서 이 폴더의 세션 파일을 읽는다.
@@ -143,26 +158,33 @@ impl Reader<'_> {
     pub fn run(self, job: Job, ready: impl FnOnce() -> Ready) -> Done {
         let store = Store::new(&self.ctx.dir, self.folder);
         match job {
-            Job::Look(id) => Done::Looked(store.and_then(|s| {
-                if s.is_open(&id) {
-                    return Err(IN_USE.to_owned());
-                }
-                let from = s.linked_to(&id)?;
-                let ready = ready();
-                let moves = match &ready {
-                    Ready::Go { provider: p, .. } => {
-                        moving(from, &(p.name.clone(), p.base_url.clone()))
+            Job::Look(id) => {
+                let looked = store.and_then(|s| {
+                    if s.is_open(&id) {
+                        return Err(IN_USE.to_owned());
                     }
-                    _ => None,
-                };
-                Ok(Looked { ready, moves })
-            })),
-            Job::List(query) => Done::Page(store.and_then(|s| {
-                let search = Search::new(&s, query)?;
-                Ok(self.page(&s, None, search))
-            })),
+                    let from = s.linked_to(&id)?;
+                    let ready = ready();
+                    let moves = match &ready {
+                        Ready::Go { provider: p, .. } => {
+                            moving(from, &(p.name.clone(), p.base_url.clone()))
+                        }
+                        _ => None,
+                    };
+                    Ok(Looked { ready, moves })
+                });
+                Done::Looked(looked.map_err(not_opened))
+            }
+            Job::List(query) => {
+                let page = store.and_then(|s| {
+                    let search = Search::new(&s, query)?;
+                    Ok(self.page(&s, None, search))
+                });
+                Done::Page(page.map_err(not_listed))
+            }
             Job::More(rest) => {
-                Done::Page(store.map(|s| self.page(&s, Some(rest.ahead), rest.search)))
+                let page = store.map(|s| self.page(&s, Some(rest.ahead), rest.search));
+                Done::Page(page.map_err(not_listed))
             }
         }
     }
@@ -299,7 +321,7 @@ pub struct Sessions {
     rows: Vec<Row>,
     rest: Option<Rest>,
     skipped: usize,
-    error: Option<String>,
+    error: Option<Told>,
     opening: Option<Opening>,
     opened: u64,
     listed: bool,
@@ -327,7 +349,7 @@ impl Sessions {
         let query = Query::parse(&words);
         self.error = None;
         if query.is_none() && !words.is_empty() {
-            self.error = Some(NO_WORDS.to_owned());
+            self.error = Some(Text::key(key!("chat.past.noWords")).into());
             return Step::None;
         }
         self.words = words;
@@ -380,9 +402,9 @@ impl Sessions {
     }
 
     /// 지금은 열 수 없다.
-    pub fn cannot_open(&mut self, why: &str) {
+    pub fn cannot_open(&mut self) {
         self.opening = None;
-        self.error = Some(why.to_owned());
+        self.error = Some(Text::key(key!("chat.notNow")).into());
     }
 
     /// 묻고 있는가 — 다른 것을 열면 부르는 쪽이 그 확인 창을 거둔다.
@@ -429,7 +451,7 @@ impl Sessions {
         }
     }
 
-    fn paged(&mut self, r: Result<Page, String>) {
+    fn paged(&mut self, r: Result<Page, Told>) {
         if std::mem::take(&mut self.fresh) {
             self.rows.clear();
             self.skipped = 0;
@@ -440,11 +462,11 @@ impl Sessions {
                 self.skipped += p.skipped;
                 self.rest = p.rest;
             }
-            Err(e) => self.error = Some(visible::line(&e)),
+            Err(e) => self.error = Some(e),
         }
     }
 
-    fn looked(&mut self, r: Result<Looked, String>) -> Step {
+    fn looked(&mut self, r: Result<Looked, Told>) -> Step {
         let Some(o) = self.opening.take() else {
             return Step::None;
         };
@@ -465,7 +487,7 @@ impl Sessions {
                 agreed: l.moves,
             }),
             Err(e) => {
-                self.error = Some(visible::line(&e));
+                self.error = Some(e);
                 Step::None
             }
         }
@@ -477,7 +499,7 @@ impl Sessions {
     }
 
     /// `now` 는 이 창의 대화다.
-    pub fn view(&self, folder: &str, now: Option<&str>) -> View {
+    pub fn view(&self, folder: &str, now: Option<&str>, s: &Strings) -> View {
         let mut rows = self.rows.clone();
         for r in rows.iter_mut().filter(|r| Some(&*r.id) == now) {
             (r.state, r.why) = (State::Now, None);
@@ -492,7 +514,7 @@ impl Sessions {
             opening: self.opening.as_ref().map(|o| o.id.clone()),
             asking: self.is_asking(),
             opened: self.opened,
-            error: self.error.clone(),
+            error: self.error.as_ref().map(|e| s.line(e)),
         }
     }
 }

@@ -13,7 +13,7 @@ const END: &str = "notify chat-end 대화가 끝났습니다";
 const CRASH: &str = "notify chat-end 대화가 오류로 멈췄습니다";
 const ASKS: &str = "notify chat-asks 확인이 필요합니다";
 
-const READY: &str = "새 버전 v0.9.0 을 받았습니다";
+pub(super) const READY: &str = "새 버전 v0.9.0 을 받았습니다";
 
 impl App {
     pub(super) fn talk(&self, m: Msg) {

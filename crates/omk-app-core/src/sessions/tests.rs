@@ -8,6 +8,7 @@ use omk_desk::providers::{KeySource, Provider};
 use serde_json::json;
 
 use super::*;
+use crate::l10n::Lang;
 
 struct Pc {
     root: PathBuf,
@@ -128,7 +129,25 @@ fn link(name: &str, url: &str) -> Provider {
 }
 
 fn view(s: &Sessions) -> View {
-    s.view("~/work", None)
+    s.view("~/work", None, &Strings::new(Lang::De))
+}
+
+fn german(k: &str) -> Line {
+    Strings::new(Lang::De).get(k).into()
+}
+
+/// 폴더가 없어지면 목록도 앱의 말로 말한다.
+#[test]
+fn a_list_that_cannot_be_read_says_why() {
+    let p = pc("list-why");
+    let mut s = Sessions::default();
+    let step = s.find("");
+    fs::remove_dir_all(p.store.folder()).unwrap();
+    assert!(matches!(p.drive(&mut s, step), Step::None));
+    let e = view(&s).error.unwrap();
+    assert_eq!(e.text, german("chat.past.failed").text);
+    let from = german("said.from.why").text;
+    assert!(matches!(&e.given[..], [g] if g.from.as_ref() == Some(&from) && !g.text.is_empty()));
 }
 
 fn ids(s: &Sessions) -> Vec<String> {
@@ -287,7 +306,10 @@ fn finding_follows_the_rules_of_the_cli() {
     // 찾을 말이 없는 글은 앞의 목록을 두고 까닭을 말한다. 비우면 모두다.
     find("로그인 오류");
     let v = find("\"\"");
-    assert_eq!((v.rows.len(), v.error.as_deref()), (2, Some(NO_WORDS)));
+    assert_eq!(
+        (v.rows.len(), v.error),
+        (2, Some(german("chat.past.noWords")))
+    );
     let v = find("");
     assert_eq!((v.rows.len(), v.skipped, v.error), (4, 0, None));
     assert!(v.rows.iter().all(|r| r.hit.is_none()));
@@ -397,10 +419,14 @@ fn a_conversation_that_cannot_be_opened_says_why() {
         assert!(!s.is_asking());
         view(&s).error.unwrap()
     };
-    assert_eq!(why(&busy), IN_USE);
-    let none = why("../../etc/passwd");
-    assert_eq!(none, why("00000000-0000-4000-8000-000000000000"));
-    assert!(![IN_USE, &none].contains(&why(&broken).as_str()));
+    // 앱의 말로 말하고, 앱이 모르는 까닭만 엔진의 글을 제 칸에 인용한다.
+    assert_eq!(why(&busy), german("said.sessionBusy"));
+    for none in ["../../etc/passwd", "00000000-0000-4000-8000-000000000000"] {
+        assert_eq!(why(none), german("said.sessionGone"));
+    }
+    let broken = why(&broken);
+    assert_eq!(broken.text, german("said.sessionUnopened").text);
+    assert!(matches!(&broken.given[..], [g] if g.text.contains("첫 줄") && !g.run));
 }
 
 /// 보는 사이에 거두면 늦게 온 답이 대화를 열지도 묻지도 않는다.
@@ -430,7 +456,7 @@ fn the_conversation_here_is_told_apart() {
     let (id, mut journal) = p.store.start().unwrap();
     journal(r#"{"type":"user","n":0,"text":"여기"}"#).unwrap();
     let s = p.listed();
-    let state = |now| s.view("", now).rows[0].state;
+    let state = |now| s.view("", now, &Strings::new(Lang::Ko)).rows[0].state;
     assert_eq!(
         (state(None), state(Some("다른 것")), state(Some(&id))),
         (State::Busy, State::Busy, State::Now)

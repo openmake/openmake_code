@@ -128,6 +128,9 @@ pub fn told(said: &Said) -> Option<Told> {
         "not_moved" => (Text::key(key!("said.notMoved")), vec![]),
         "session_busy" => (Text::key(key!("said.sessionBusy")), vec![]),
         "session_elsewhere" => (Text::key(key!("said.sessionElsewhere")), vec![]),
+        "session_gone" => (Text::key(key!("said.sessionGone")), vec![]),
+        "session" => (Text::key(key!("said.sessionPartly")), all().collect()),
+        "undo" => (Text::key(key!("said.undoPartly")), all().collect()),
         "session_unopened" => (Text::key(key!("said.sessionUnopened")), all().collect()),
         // 받은 확장. 허락을 적은 파일 하나를 셋이 함께 본다.
         "folder_trust" | "bundle_trust" | "mcp_trust" => {

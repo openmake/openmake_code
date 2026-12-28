@@ -19,7 +19,7 @@ class Element {
 
 const table = {
   'chat.say.asking': '물음', 'chat.say.done': '끝', 'chat.say.failed': '실패', 'chat.say.closed': '닫힘', 'chat.error': '오류',
-  'connect.guide': '설명서', 'chat.undone.undo': '되돌림', 'chat.undone.nothing': '되돌린 것 없음',
+  'connect.guide': '설명서', 'said.from.why': '까닭', 'chat.undone.undo': '되돌림', 'chat.undone.nothing': '되돌린 것 없음',
 };
 
 /** 창 하나. `show` 는 Rust 가 준 모습을 그리게 한다. */
@@ -47,7 +47,7 @@ async function chat() {
     vm.runInContext('show(v)', context);
     return $('say').textContent;
   };
-  return { $, show, called, resized: (box) => seen([{ target: box }]) };
+  return { $, show, called, run: (code) => vm.runInContext(code, context), resized: (box) => seen([{ target: box }]) };
 }
 
 const server = { text: '요청을 받지 않았습니다.', given: [{ from: '서버의 답', text: 'openmake-code agent trust forget /' }] };
@@ -113,4 +113,20 @@ test('넘치는 칸에만 Tab 이 선다', async () => {
   box.clientHeight = 690;
   c.resized(box);
   assert.equal(box.tabIndex, undefined);
+});
+
+test('지난 대화의 까닭은 앱의 말과 이름을 단 인용이다', async () => {
+  const c = await chat();
+  const drawn = (e) => e.children.map((x) => [x.className ?? '', x.textContent]);
+  const say = (error) => c.run(`state = 'idle'; pastAt = ${JSON.stringify({ error })}; pastSay()`);
+  const status = c.$('pastStatus');
+  say({ text: '열지 못했습니다. 까닭:', given: [{ text: '첫 줄' }] });
+  assert.deepEqual(drawn(status), [['', '열지 못했습니다. 까닭:'], ['given', '첫 줄']]);
+  const before = status.children[0];
+  say({ text: '열지 못했습니다. 까닭:', given: [{ text: '첫 줄' }] });
+  assert.equal(status.children[0], before, '같은 글을 다시 넣어 다시 읽히게 하지 않는다');
+  say(null);
+  assert.equal(status.children.length, 0, '할 말이 없으면 비운다');
+  const row = (r) => c.run(`pastRow(${JSON.stringify({ id: 'a', title: 't', when: '', turns: 1, hit: null, ...r })}, true)`).children[0].children;
+  assert.deepEqual(row({ state: 'broken', why: 'openmake-code' }).slice(-2).map((x) => [x.className, x.textContent]), [['from', '까닭'], ['given', 'openmake-code']]);
 });

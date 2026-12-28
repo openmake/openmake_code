@@ -103,7 +103,9 @@ impl Past {
         self.app.handle.sessions_open(id.to_owned());
         let v = self.until("거절", |v| v.opening.is_none());
         assert_eq!(self.opened(), 0);
-        v.error.unwrap()
+        let e = v.error.unwrap();
+        assert!(e.given.is_empty());
+        e.text
     }
 
     /// 이어 연 횟수.
@@ -164,8 +166,34 @@ fn a_past_chat_opens_in_this_window() {
     assert_eq!(blocks[1]["open"], false);
     // 지금 대화는 다시 열지 않는다.
     p.app.handle.sessions_open(id);
-    assert_eq!(p.view().error.as_deref(), Some(NOT_NOW));
+    assert_eq!(p.view().error, Some(NOT_NOW.into()));
     assert_eq!(p.opened(), 1);
+}
+
+/// 업데이트의 안내와 물음이 떠 있어도 이을지 먼저 묻는다. 답하면 그것이 다시 앞에 온다.
+#[test]
+fn going_elsewhere_is_asked_before_the_update_questions() {
+    let p = Past::new("asks-first");
+    let a = &p.app;
+    a.fake.lock().update = Some(Choice::Update(block()));
+    let id = p.elsewhere();
+    let asked = |question: &str| {
+        a.handle.sessions_open(id.clone());
+        p.until("물음", |v| v.asking);
+        assert_eq!(a.title(), "이 대화를 다른 연결로 이어 갈까요?");
+        a.press(Button::Choice(1));
+        p.until("거둠", |v| v.opening.is_none());
+        assert_eq!(a.front().as_deref(), Some(question));
+    };
+    a.handle.pick(Pick::CheckUpdates);
+    let offer = a.title();
+    asked(&offer);
+    a.press(Button::Choice(0));
+    a.until("받은 뒤의 물음", |a| {
+        a.front().as_deref() == Some(super::chat::READY)
+    });
+    asked(super::chat::READY);
+    assert_eq!(p.opened(), 0);
 }
 
 /// 다른 곳으로 가게 되면 묻고, 거절하면 열려 있던 대화가 그대로다.
@@ -247,7 +275,7 @@ fn what_changed_while_asking_is_seen_again() {
     p.app.title();
     p.app.press(Button::Choice(0));
     let v = p.until("그만둠", |v| v.opening.is_none());
-    assert_eq!((v.error.as_deref(), p.opened()), (Some(NOT_NOW), 0));
+    assert_eq!((v.error, p.opened()), (Some(NOT_NOW.into()), 0));
     // 도는 동안에는 보지도 않는다.
     assert_eq!(p.refused(&id), NOT_NOW);
     p.app.talk(Msg::Done {
@@ -261,7 +289,7 @@ fn what_changed_while_asking_is_seen_again() {
     p.app.title();
     p.app.press(Button::Choice(0));
     let v = p.until("없음", |v| v.opening.is_none());
-    assert!(v.error.is_some_and(|e| e != NOT_NOW));
+    assert!(v.error.is_some_and(|e| e.text != NOT_NOW));
     assert_eq!((p.opened(), p.app.chat().state), (0, Chat::Idle));
 }
 
@@ -275,8 +303,10 @@ fn what_is_not_here_is_not_opened() {
     let (busy, mut journal) = p.store.start().unwrap();
     journal(r#"{"type":"user","n":0,"text":"CLI"}"#).unwrap();
     assert_eq!(p.list().rows[0].state, State::Busy);
-    assert_eq!(p.refused(&busy), "다른 창에서 쓰는 중인 세션입니다");
+    let s = Strings::new(Lang::Ko);
+    assert_eq!(p.refused(&busy), s.get("said.sessionBusy"));
     let none = p.refused(&far);
+    assert_eq!(none, s.get("said.sessionGone"));
     assert_eq!(p.refused("00000000-0000-4000-8000-000000000000"), none);
     assert_eq!(p.refused("../../base/config"), none);
     assert_eq!(p.app.chat().state, Chat::Idle);
