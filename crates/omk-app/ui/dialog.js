@@ -12,6 +12,21 @@ function command(c) {
   return box;
 }
 
+/** 파일 변경·MCP 호출. 줄의 `+`·`-` 는 글에 들어 있다. */
+function detail(d) {
+  const box = el('section');
+  for (const n of d.notes) box.append(el('p', 'warn', n));
+  for (const l of d.lines) box.append(el('p', 'where', l));
+  if (d.blocks.length) {
+    const pre = el('pre', 'command');
+    pre.tabIndex = 0;
+    for (const b of d.blocks) pre.append(el('div', b.mark, b.text));
+    box.append(pre);
+  }
+  if (d.allHint) box.append(el('p', 'note', d.allHint));
+  return box;
+}
+
 async function answer(id, button) {
   // 받지 않은 답이면 창은 그대로다.
   await invoke('dialog_answer', { id, button });
@@ -27,6 +42,7 @@ async function draw() {
   content.replaceChildren(el('h1', '', v.title));
   if (v.body) content.append(el('p', 'body', v.body));
   if (v.command) content.append(command(v.command));
+  if (v.detail) content.append(detail(v.detail));
   const buttons = v.buttons.map((b) => {
     const e = el('button', b.arms ? '' : 'primary', b.label);
     e.type = 'button';

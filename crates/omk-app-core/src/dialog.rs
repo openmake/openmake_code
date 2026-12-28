@@ -1,4 +1,4 @@
-//! 앱이 띄우는 창의 차례와 답의 판정 — 셸 실행 확인, 안내, 업데이트 물음. 한 번에 하나만 보인다.
+//! 앱이 띄우는 창의 차례와 답의 판정 — 서버 작업과 이 PC 의 대화가 묻는 확인, 안내, 업데이트 물음. 한 번에 하나만 보인다.
 //!
 //! 답은 화면이 아니라 여기서 정한다. 화면이 보낸 답은 (1) 지금 보이는 그 창의 번호이고 (2) 그 창이 내놓은 단추이며 (3) 창이 보인 뒤
 //! [`ARM`] 이 지났을 때만 받는다. 그 밖은 아무 일도 하지 않는다 — 앞 창에 답하던 손이나 다른 데 치던 손이 보지 못한 물음에 답하지 않는다.
@@ -8,8 +8,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use omk_agent::{Change, ChangeKind, McpCall};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmKind};
 use omk_bridge_host::visible;
+use omk_desk::ask::{self, Mark};
+use omk_desk::front::Early;
 use serde::Serialize;
 
 use crate::identity::APP_NAME;
@@ -22,27 +25,61 @@ pub const ARM: Duration = Duration::from_millis(500);
 /// 이보다 긴 명령은 끝까지 내려 보라고 알린다(0.7.2 가 앞부분만 보이던 길이).
 const LONG_CHARS: usize = 800;
 
-/// 호스트가 물은 셸 실행 확인.
+/// 누가 물었는가 — 거두는 일도 답도 물은 쪽의 것에만 미친다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asker {
+    /// 서버에 이은 호스트. 번호는 호스트마다 새로 세므로 세대와 함께 본다. 폴더를 끊으면 그 폴더의 것을 거둔다.
+    Host {
+        generation: u64,
+        id: u64,
+        folder: String,
+    },
+    /// 이 PC 의 대화. 번호는 앱이 도는 동안 되풀이되지 않는다.
+    Chat(u64),
+}
+
+/// 사람의 허락을 기다리는 물음 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confirm {
-    /// 물은 호스트의 세대와 그 호스트 안의 번호 — 답은 물은 호스트에만 간다.
-    pub generation: u64,
-    pub id: u64,
+    pub asker: Asker,
+    /// 일을 맡은 하위 에이전트가 물었으면 그 이름.
+    pub subagent: Option<String>,
+    pub ask: Ask,
+}
+
+/// 무엇을 묻는가.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    Exec(Exec),
+    Change(Change),
+    Mcp(McpCall),
+    /// 대화를 준비하는 동안의 예/아니오.
+    Early(Early),
+}
+
+/// 명령 실행.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exec {
     pub command: String,
     pub task_id: Option<String>,
     pub base: String,
-    pub folder: String,
     pub sandbox: bool,
-    /// 무엇을 묻는가 — 제목은 이것으로만 정한다(명령의 글은 서버가 정할 수 있다).
+    /// 무엇을 묻는가 — 제목은 이것과 `long` 으로만 정한다(명령의 글은 서버가 정할 수 있다).
     pub kind: ConfirmKind,
     /// 끝낼 때까지 도는 명령인가.
     pub long: bool,
+    /// 스킬의 스크립트라는 알림. 경계가 아니다.
+    pub skill: Option<String>,
 }
 
-impl Confirm {
-    /// "이 작업 동안 모두 실행" 을 내놓는가. Windows 는 샌드박스가 없어 언제나 거짓이다.
+impl Ask {
+    /// "모두"를 내놓는가. 명령은 Windows 에 샌드박스가 없어 거기서는 언제나 거짓이다.
     pub fn offers_all(&self) -> bool {
-        omk_desk::ask::offers_all(self.task_id.as_deref(), self.long, self.sandbox)
+        match self {
+            Ask::Exec(e) => ask::offers_all(e.task_id.as_deref(), e.long, e.sandbox),
+            Ask::Change(_) | Ask::Mcp(_) => true,
+            Ask::Early(_) => false,
+        }
     }
 }
 
@@ -129,8 +166,7 @@ impl Button {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Confirm {
-        generation: u64,
-        id: u64,
+        asker: Asker,
         answer: Answer,
     },
     /// 첫 단추를 눌렀다.
@@ -165,8 +201,10 @@ pub struct View {
     pub window: String,
     pub title: String,
     pub body: String,
-    /// 셸 실행 확인일 때만.
+    /// 명령 실행의 확인일 때만.
     pub command: Option<CommandView>,
+    /// 파일 변경과 MCP 호출의 확인일 때만.
+    pub detail: Option<DetailView>,
     pub buttons: Vec<ButtonView>,
     /// 단추를 열기까지 남은 시간(ms).
     pub arm_ms: u64,
@@ -183,6 +221,25 @@ pub struct CommandView {
     pub sandbox: bool,
     pub sandbox_note: String,
     pub all_hint: Option<String>,
+}
+
+/// 무엇이 바뀌는가, 무엇을 보내는가 — 전부다. 숨은 글자는 보이는 꼴이다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailView {
+    /// 먼저 읽을 것.
+    pub notes: Vec<String>,
+    /// 어느 파일·어느 서버의 어떤 도구.
+    pub lines: Vec<String>,
+    pub blocks: Vec<BlockView>,
+    pub all_hint: Option<String>,
+}
+
+/// 같은 꼴의 이어진 줄들. 앞의 `+`·`-` 가 글에 들어 있어 색을 보지 못해도 갈린다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlockView {
+    pub mark: &'static str,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -261,31 +318,35 @@ impl Dialogs {
         };
         Some(match &item.kind {
             Kind::Confirm(c) => {
-                let mut buttons = vec![button("run", s.get(key!("confirm.run")).to_owned(), true)];
-                if c.offers_all() {
-                    buttons.push(button(
-                        "all",
-                        s.get(key!("confirm.runAll")).to_owned(),
-                        true,
-                    ));
+                let words = words(c);
+                let label = |k| s.get(k).to_owned();
+                let mut buttons = vec![button("run", label(words.yes), true)];
+                if c.ask.offers_all() {
+                    buttons.push(button("all", label(words.all), true));
                 }
-                buttons.push(button(
-                    "deny",
-                    s.get(key!("confirm.deny")).to_owned(),
-                    false,
-                ));
+                buttons.push(button("deny", label(key!("confirm.deny")), false));
                 View {
                     id: item.id,
-                    window: s.get(key!("confirm.window")).to_owned(),
-                    title: s
-                        .get(match c.kind {
-                            ConfirmKind::Exec => key!("confirm.title"),
-                            ConfirmKind::Tool => key!("confirm.titleTool"),
-                            ConfirmKind::Upload => key!("confirm.titleUpload"),
-                        })
-                        .to_owned(),
-                    body: String::new(),
-                    command: Some(command_view(c, s)),
+                    window: label(match c.ask {
+                        Ask::Exec(_) => key!("confirm.window"),
+                        _ => key!("confirm.windowAllow"),
+                    }),
+                    title: label(words.title),
+                    body: match &c.ask {
+                        // 보이는 꼴을 이미 지난 글이다.
+                        Ask::Early(Early::Move(t) | Early::Project(t) | Early::Mcp(t)) => t.clone(),
+                        _ if matches!(c.asker, Asker::Chat(_)) => label(key!("confirm.fromChat")),
+                        _ => String::new(),
+                    },
+                    command: match &c.ask {
+                        Ask::Exec(e) => Some(command_view(c, e, s)),
+                        _ => None,
+                    },
+                    detail: match &c.ask {
+                        Ask::Change(change) => Some(change_view(c, change, s)),
+                        Ask::Mcp(call) => Some(call_view(c, call, s)),
+                        _ => None,
+                    },
                     buttons,
                     arm_ms,
                 }
@@ -296,6 +357,7 @@ impl Dialogs {
                 title: s.text(&m.title),
                 body: s.text(&m.body),
                 command: None,
+                detail: None,
                 buttons: m
                     .buttons
                     .iter()
@@ -323,13 +385,12 @@ impl Dialogs {
             (Kind::Confirm(c), b) => {
                 let answer = match b {
                     Button::Run => Answer::Yes,
-                    Button::RunAll if c.offers_all() => Answer::All,
+                    Button::RunAll if c.ask.offers_all() => Answer::All,
                     Button::Deny | Button::Close => Answer::No,
                     _ => return None,
                 };
                 Outcome::Confirm {
-                    generation: c.generation,
-                    id: c.id,
+                    asker: c.asker.clone(),
                     answer,
                 }
             }
@@ -348,20 +409,19 @@ impl Dialogs {
     pub fn close_front(&mut self) -> Option<Outcome> {
         Some(match self.queue.pop_front()?.kind {
             Kind::Confirm(c) => Outcome::Confirm {
-                generation: c.generation,
-                id: c.id,
+                asker: c.asker,
                 answer: Answer::No,
             },
             Kind::Message(_) => Outcome::Dismissed,
         })
     }
 
-    /// 조건에 맞는 확인을 거둔다 — 호스트가 끝났거나 폴더가 끊겼다. 거둔 것을 돌려준다(부르는 쪽이 거부로 답한다).
-    pub fn withdraw(&mut self, gone: impl Fn(&Confirm) -> bool) -> Vec<Confirm> {
+    /// 조건에 맞는 쪽이 물은 확인을 거둔다. 거둔 것의 물은 쪽을 돌려준다(부르는 쪽이 거부로 답한다).
+    pub fn withdraw(&mut self, gone: impl Fn(&Asker) -> bool) -> Vec<Asker> {
         let mut out = Vec::new();
         self.queue.retain(|i| match &i.kind {
-            Kind::Confirm(c) if gone(c) => {
-                out.push(c.clone());
+            Kind::Confirm(c) if gone(&c.asker) => {
+                out.push(c.asker.clone());
                 false
             }
             _ => true,
@@ -370,17 +430,80 @@ impl Dialogs {
     }
 
     /// 앱이 끝난다 — 모두 거둔다.
-    pub fn clear(&mut self) -> Vec<Confirm> {
+    pub fn clear(&mut self) -> Vec<Asker> {
         let c = self.withdraw(|_| true);
         self.queue.clear();
         c
     }
 }
 
-fn command_view(c: &Confirm, s: &Strings) -> CommandView {
-    let lines = c.command.split('\n').count();
-    let chars = c.command.chars().count();
-    let mut notes = Vec::new();
+/// 확인 하나의 제목과 단추 글.
+struct Words {
+    title: &'static str,
+    yes: &'static str,
+    all: &'static str,
+}
+
+fn words(c: &Confirm) -> Words {
+    let (title, yes) = match &c.ask {
+        Ask::Exec(e) => (
+            match e.kind {
+                ConfirmKind::Exec if e.long => key!("confirm.titleServer"),
+                ConfirmKind::Exec => key!("confirm.title"),
+                ConfirmKind::Tool => key!("confirm.titleTool"),
+                ConfirmKind::Upload => key!("confirm.titleUpload"),
+            },
+            key!("confirm.run"),
+        ),
+        Ask::Change(change) => (
+            match change.what {
+                ChangeKind::New(_) => key!("confirm.titleNew"),
+                ChangeKind::Edit(_) => key!("confirm.titleEdit"),
+                ChangeKind::Delete(_) => key!("confirm.titleDelete"),
+                ChangeKind::Unlink => key!("confirm.titleUnlink"),
+            },
+            key!("confirm.allow"),
+        ),
+        Ask::Mcp(_) => (key!("confirm.titleMcp"), key!("confirm.allow")),
+        Ask::Early(Early::Move(_)) => (key!("confirm.titleMove"), key!("confirm.go")),
+        Ask::Early(Early::Project(_) | Early::Mcp(_)) => {
+            (key!("confirm.titleReceived"), key!("confirm.allow"))
+        }
+    };
+    let all = match (&c.ask, &c.asker) {
+        (Ask::Change(_), _) => key!("confirm.allChanges"),
+        (Ask::Mcp(_), _) => key!("confirm.allTool"),
+        (_, Asker::Chat(_)) => key!("confirm.runAllChat"),
+        (_, Asker::Host { .. }) => key!("confirm.runAll"),
+    };
+    Words { title, yes, all }
+}
+
+/// "모두"를 고르면 어디까지인가 — 내놓을 때만.
+fn all_hint(c: &Confirm, s: &Strings) -> Option<String> {
+    let key = match c.asker {
+        Asker::Host { .. } => key!("confirm.allHint"),
+        Asker::Chat(_) => key!("confirm.allHintChat"),
+    };
+    c.ask.offers_all().then(|| s.get(key).to_owned())
+}
+
+/// 하위 에이전트가 물었으면 그 이름을 적은 줄.
+fn asked_by(c: &Confirm, s: &Strings) -> Vec<String> {
+    let name = c.subagent.as_deref().map(visible::line);
+    name.map(|n| s.text(&Text::with(key!("confirm.subagent"), n)))
+        .into_iter()
+        .collect()
+}
+
+fn command_view(c: &Confirm, e: &Exec, s: &Strings) -> CommandView {
+    let lines = e.command.split('\n').count();
+    let chars = e.command.chars().count();
+    let mut notes = asked_by(c, s);
+    if e.long {
+        notes.push(s.get(key!("confirm.keepsRunning")).to_owned());
+    }
+    notes.extend(e.skill.as_deref().map(visible::line));
     if lines > 1 {
         notes.push(s.text(&Text::with(key!("confirm.lines"), lines.to_string())));
     }
@@ -389,48 +512,127 @@ fn command_view(c: &Confirm, s: &Strings) -> CommandView {
     }
     CommandView {
         text: if lines > 1 {
-            visible::numbered(&c.command, lines, visible::command_plain)
+            visible::numbered(&e.command, lines, visible::command_plain)
         } else {
-            visible::command_plain(&c.command)
+            visible::command_plain(&e.command)
         },
         notes,
         folder: s.text(&Text::with(
             key!("confirm.folder"),
-            visible::name_plain(&c.base),
+            visible::name_plain(&e.base),
         )),
-        sandbox: c.sandbox,
+        sandbox: e.sandbox,
         sandbox_note: s
-            .get(if c.sandbox {
+            .get(if e.sandbox {
                 key!("confirm.sandboxOn")
             } else {
                 key!("confirm.sandboxOff")
             })
             .to_owned(),
-        all_hint: c
-            .offers_all()
-            .then(|| s.get(key!("confirm.allHint")).to_owned()),
+        all_hint: all_hint(c, s),
+    }
+}
+
+fn change_view(c: &Confirm, change: &Change, s: &Strings) -> DetailView {
+    let of = |key, arg: String| s.text(&Text::with(key, arg));
+    let mut lines = vec![of(key!("confirm.file"), visible::exact_plain(&change.path))];
+    if let Some(real) = &change.real {
+        let key = match change.what {
+            ChangeKind::Unlink => key!("confirm.keptFile"),
+            _ => key!("confirm.realFile"),
+        };
+        lines.push(of(key, visible::exact_plain(real)));
+    }
+    if let ChangeKind::Delete(bytes) = change.what {
+        lines.push(of(key!("confirm.bytes"), bytes.to_string()));
+    }
+    let rows = ask::rows(&change.what);
+    let mut notes = asked_by(c, s);
+    if ask::preview(&rows, ask::CHANGE).1 {
+        notes.push(of(key!("confirm.longChange"), rows.len().to_string()));
+    }
+    let mut blocks: Vec<BlockView> = Vec::new();
+    for r in &rows {
+        let (mark, text) = match r.mark {
+            Mark::Added => ("add", format!("+ {}", visible::exact_plain(&r.text))),
+            Mark::Removed => ("remove", format!("- {}", visible::exact_plain(&r.text))),
+            Mark::Same => ("same", format!("  {}", visible::exact_plain(&r.text))),
+            Mark::Skipped(n) => ("skip", of(key!("confirm.sameLines"), n.to_string())),
+        };
+        match blocks.last_mut() {
+            Some(b) if b.mark == mark => {
+                b.text.push('\n');
+                b.text.push_str(&text);
+            }
+            _ => blocks.push(BlockView { mark, text }),
+        }
+    }
+    DetailView {
+        notes,
+        lines,
+        blocks,
+        all_hint: all_hint(c, s),
+    }
+}
+
+fn call_view(c: &Confirm, call: &McpCall, s: &Strings) -> DetailView {
+    let of = |key, arg: String| s.text(&Text::with(key, arg));
+    let mut notes = asked_by(c, s);
+    if ask::runs_free(call) {
+        notes.push(s.get(key!("confirm.serverUnconfined")).to_owned());
+    }
+    if ask::head(&call.arguments, ask::ARGUMENTS).1 {
+        let chars = call.arguments.chars().count();
+        notes.push(of(key!("confirm.longCall"), chars.to_string()));
+    }
+    let lines = call.arguments.split('\n').count();
+    DetailView {
+        notes,
+        lines: vec![
+            of(key!("confirm.server"), visible::line(&call.server)),
+            of(key!("confirm.tool"), visible::line(&call.tool)),
+        ],
+        blocks: vec![BlockView {
+            mark: "same",
+            text: visible::numbered(&call.arguments, lines, visible::command_plain),
+        }],
+        all_hint: all_hint(c, s),
     }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use std::time::{Duration, Instant};
+    use omk_agent::DiffLine;
 
-    use super::{ARM, Answer, Button, Confirm, Dialogs, Kind, Message, Outcome, Then};
-    use crate::l10n::{Lang, Strings, Text};
+    use super::*;
+    use crate::l10n::Lang;
 
     fn confirm(id: u64, command: &str, task: Option<&str>, sandbox: bool) -> Confirm {
         Confirm {
+            asker: host(id),
+            subagent: None,
+            ask: Ask::Exec(exec(command, task, sandbox)),
+        }
+    }
+
+    fn host(id: u64) -> Asker {
+        Asker::Host {
             generation: 1,
             id,
+            folder: "/w".into(),
+        }
+    }
+
+    fn exec(command: &str, task: Option<&str>, sandbox: bool) -> Exec {
+        Exec {
             command: command.into(),
             task_id: task.map(str::to_owned),
             base: "/w".into(),
-            folder: "/w".into(),
             sandbox,
-            kind: omk_bridge_core::exec::ConfirmKind::Exec,
+            kind: ConfirmKind::Exec,
             long: false,
+            skill: None,
         }
     }
 
@@ -440,8 +642,7 @@ mod tests {
 
     fn yes(id: u64, answer: Answer) -> Option<Outcome> {
         Some(Outcome::Confirm {
-            generation: 1,
-            id,
+            asker: host(id),
             answer,
         })
     }
@@ -537,10 +738,11 @@ mod tests {
             (Some(""), true, false, false),
         ] {
             let mut d = Dialogs::default();
-            let asked = Confirm {
+            let mut asked = confirm(1, "ls", task, sandbox);
+            asked.ask = Ask::Exec(Exec {
                 long,
-                ..confirm(1, "ls", task, sandbox)
-            };
+                ..exec("ls", task, sandbox)
+            });
             d.push(Kind::Confirm(asked));
             let t = Instant::now();
             let v = d.view(&ko(), t).unwrap();
@@ -584,9 +786,13 @@ mod tests {
     #[test]
     fn the_folder_shows_every_blank() {
         let mut d = Dialogs::default();
-        let mut c = confirm(1, "ls", None, true);
-        c.base = "/a  b ".into();
-        d.push(Kind::Confirm(c));
+        let mut e = exec("ls", None, true);
+        e.base = "/a  b ".into();
+        d.push(Kind::Confirm(Confirm {
+            asker: host(1),
+            subagent: None,
+            ask: Ask::Exec(e),
+        }));
         let got = d.view(&ko(), Instant::now()).unwrap().command.unwrap();
         assert!(got.folder.contains("/a⟦␣␣⟧b⟦␣⟧"), "{}", got.folder);
     }
@@ -637,7 +843,7 @@ mod tests {
         d.push(Kind::Confirm(confirm(2, "b", None, true)));
         let now = Instant::now();
         assert_eq!(d.view(&ko(), now).unwrap().window, "명령 실행 확인");
-        assert_eq!(d.withdraw(|c| c.id == 1).len(), 1);
+        assert_eq!(d.withdraw(|a| *a == host(1)).len(), 1);
         assert_eq!(d.front_id(), Some(2));
         // 안내를 실행 확인으로 읽지 않게 제목 줄이 다르다.
         assert_eq!(d.view(&ko(), now).unwrap().window, "OpenMake Code");
@@ -652,5 +858,143 @@ mod tests {
         for s in ["", "yes", "Run", "-1"] {
             assert_eq!(Button::parse(s), None, "{s}");
         }
+    }
+
+    fn chat(id: u64, ask: Ask) -> Kind {
+        Kind::Confirm(Confirm {
+            asker: Asker::Chat(id),
+            subagent: None,
+            ask,
+        })
+    }
+
+    fn edit() -> Change {
+        Change {
+            path: "a.rs".into(),
+            real: None,
+            what: ChangeKind::Edit(vec![
+                DiffLine::Skipped(4),
+                DiffLine::Same("s".into()),
+                DiffLine::Removed("\told".into()),
+                DiffLine::Added("new\u{202e}".into()),
+                DiffLine::Added("<b>".into()),
+            ]),
+        }
+    }
+
+    fn mcp(arguments: &str, isolated: Option<bool>) -> McpCall {
+        McpCall {
+            server: "files\n".into(),
+            tool: "rm".into(),
+            arguments: arguments.into(),
+            isolated,
+        }
+    }
+
+    /// 새 종류도 번호와 0.5초와 내놓은 단추의 규칙을 그대로 지난다.
+    #[test]
+    fn every_kind_is_answered_by_the_same_rules() {
+        for (ask, all) in [
+            (Ask::Change(edit()), true),
+            (Ask::Mcp(mcp("{}", None)), true),
+            (Ask::Early(Early::Move("m".into())), false),
+            (Ask::Exec(exec("ls", Some("t"), true)), true),
+        ] {
+            for (button, want) in [
+                (Button::Run, Some(Answer::Yes)),
+                (Button::RunAll, all.then_some(Answer::All)),
+                (Button::Deny, Some(Answer::No)),
+                (Button::Close, Some(Answer::No)),
+                (Button::Choice(0), None),
+            ] {
+                let mut d = Dialogs::default();
+                d.push(chat(9, ask.clone()));
+                let t = Instant::now();
+                let v = d.view(&ko(), t).unwrap();
+                assert_eq!(v.buttons.iter().any(|b| b.id == "all"), all, "{ask:?}");
+                assert_eq!(d.answer(v.id, button, t + ARM / 2), None);
+                assert_eq!(d.answer(v.id + 1, button, t + ARM), None);
+                let want = want.map(|answer| Outcome::Confirm {
+                    asker: Asker::Chat(9),
+                    answer,
+                });
+                assert_eq!(d.answer(v.id, button, t + ARM), want, "{ask:?} {button:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_is_shown_whole_with_signs_and_hidden_characters() {
+        let mut d = Dialogs::default();
+        d.push(chat(1, Ask::Change(edit())));
+        let v = d.view(&ko(), Instant::now()).unwrap();
+        let got = v.detail.unwrap();
+        assert_eq!(got.lines, ["파일: a.rs"]);
+        let blocks: Vec<(&str, &str)> = got
+            .blocks
+            .iter()
+            .map(|b| (b.mark, b.text.as_str()))
+            .collect();
+        assert_eq!(
+            blocks,
+            [
+                ("skip", "⋯ 같은 줄 4개"),
+                ("same", "  s"),
+                ("remove", "- ⟦\\t⟧old"),
+                ("add", "+ new⟦\\u{202e}⟧\n+ <b>"),
+            ]
+        );
+        assert!(got.notes.is_empty() && v.command.is_none());
+
+        // 길면 그렇다고 알리고, 그래도 끝까지 싣는다.
+        let mut d = Dialogs::default();
+        let long = Change {
+            real: Some("b.rs".into()),
+            what: ChangeKind::New("x\n".repeat(100) + "END"),
+            ..edit()
+        };
+        d.push(chat(1, Ask::Change(long)));
+        let got = d.view(&ko(), Instant::now()).unwrap().detail.unwrap();
+        assert_eq!(got.notes, ["긴 변경입니다(101줄). 끝까지 내려 확인하세요."]);
+        assert_eq!(got.lines[1], "실제로 바뀌는 파일: b.rs");
+        assert!(got.blocks[0].text.ends_with("+ END"));
+    }
+
+    #[test]
+    fn a_call_tells_the_server_and_whether_it_is_confined() {
+        for (isolated, warned) in [(Some(false), 1), (Some(true), 0), (None, 0)] {
+            let mut d = Dialogs::default();
+            d.push(chat(1, Ask::Mcp(mcp("{\n  \"a\": 1\n}", isolated))));
+            let got = d.view(&ko(), Instant::now()).unwrap().detail.unwrap();
+            assert_eq!(got.notes.len(), warned, "{isolated:?}");
+            assert_eq!(got.lines, ["서버: files\\n", "도구: rm"]);
+            assert!(got.blocks[0].text.contains("\"a\": 1"));
+        }
+    }
+
+    /// "모두"가 미치는 범위는 물은 쪽에 따라 다르다 — 작업이거나 이 대화다.
+    #[test]
+    fn the_words_follow_who_asked() {
+        let of = |kind: Kind| {
+            let mut d = Dialogs::default();
+            d.push(kind);
+            let v = d.view(&ko(), Instant::now()).unwrap();
+            (v.buttons[1].label.clone(), v.body, v.command.unwrap())
+        };
+        let (label, body, c) = of(Kind::Confirm(confirm(1, "ls", Some("t"), true)));
+        assert!(label.contains("이 작업") && c.all_hint.unwrap().contains("이 작업"));
+        assert!(c.notes.is_empty() && body.is_empty());
+        let asked = Exec {
+            skill: Some("스킬".into()),
+            ..exec("ls", Some("t"), true)
+        };
+        let mut asked = chat(1, Ask::Exec(asked));
+        if let Kind::Confirm(c) = &mut asked {
+            c.subagent = Some("general".into());
+        }
+        let (label, body, c) = of(asked);
+        assert_eq!(body, "이 PC의 대화에서 묻습니다.");
+        assert!(label.contains("이 대화") && c.all_hint.unwrap().contains("이 대화"));
+        assert_eq!(c.notes, ["하위 에이전트의 요청: general", "스킬"]);
     }
 }

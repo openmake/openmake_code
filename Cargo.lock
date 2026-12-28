@@ -2387,6 +2387,7 @@ dependencies = [
  "hyper-util",
  "keyring-core",
  "libc",
+ "omk-agent",
  "omk-api",
  "omk-bridge-conn",
  "omk-bridge-core",

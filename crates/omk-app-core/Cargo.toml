@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+omk-agent = { path = "../omk-agent" }
 omk-api = { path = "../omk-api" }
 omk-bridge-conn = { path = "../omk-bridge-conn" }
 omk-bridge-core = { path = "../omk-bridge-core" }

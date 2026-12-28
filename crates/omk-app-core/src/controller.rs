@@ -602,6 +602,8 @@ impl<S: Shell> Controller<S> {
                     h.send(c);
                 }
             }
+            // 묻는 대화가 아직 없다 — 대화를 여는 쪽이 생기면 거기로 보낸다.
+            Effect::ChatAnswer(..) => {}
             Effect::SaveFolders(f) => self.settings.save_folders(&f),
             Effect::Menu => self.draw_menu(),
             Effect::Dialog => {

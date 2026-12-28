@@ -129,6 +129,15 @@ pub fn name_plain(s: &str) -> String {
     spelled(s, &marks)
 }
 
+/// [`exact`] 와 같지만 색을 쓸 수 없는 창에.
+pub fn exact_plain(s: &str) -> String {
+    let marks = Marks {
+        gaps: false,
+        ..BRACKETS
+    };
+    spelled(s, &marks)
+}
+
 fn spelled(s: &str, m: &Marks) -> String {
     let body = s.trim_end_matches(' ').len();
     let lead = s.len() - s.trim_start_matches(' ').len();

@@ -69,6 +69,9 @@ input[type=text], input[type=password] {
   border-radius: 6px;
   background: var(--panel);
 }
+.dialog .add { color: var(--good); }
+.dialog .remove { color: var(--bad); }
+.dialog .skip { color: var(--dim); }
 .dialog footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); }
 
 .tasks { display: grid; grid-template-columns: 320px 1fr; }
