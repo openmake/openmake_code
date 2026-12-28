@@ -79,6 +79,28 @@ async function fakeServer() {
   return s;
 }
 
+/**
+ * 가짜 공개 릴리스 — GitHub 처럼 두 번 돌려보내고, 마지막 주소에는 물음표 뒤의 값을 붙인다. 연기 시험의 앱은 `OMK_SMOKE_RELEASES` 로 여기를 본다.
+ * `files` 는 판마다의 파일(`v1.2.3/이름` → 내용), `latest` 는 최신 판이다. `asked` 는 받은 처음 주소들이다.
+ */
+async function fakeReleases() {
+  const s = { asked: [], files: {}, latest: null };
+  const app = http.createServer((req, res) => {
+    const to = (where) => { res.writeHead(302, { location: where }); res.end(); };
+    const url = new URL(req.url, s.url);
+    const [, kind, rest] = /^\/(releases\/latest\/download|releases\/download|asset)\/(.+)$/.exec(url.pathname) ?? [];
+    if (kind?.startsWith('releases')) s.asked.push(url.pathname);
+    if (kind === 'releases/latest/download' && s.latest) to(`${s.url}/releases/download/v${s.latest}/${rest}`);
+    else if (kind === 'releases/download' && s.files[rest]) to(`/asset/${rest}?sig=a%2Fb&part=1`);
+    else if (kind === 'asset' && url.search === '?sig=a%2Fb&part=1') res.end(s.files[rest]);
+    else { res.writeHead(404); res.end(); }
+  });
+  await new Promise((r) => app.listen(0, '127.0.0.1', r));
+  s.url = `http://127.0.0.1:${app.address().port}`;
+  s.close = () => { app.closeAllConnections(); app.close(); };
+  return s;
+}
+
 async function until(what, f, ms = LIMIT_MS) {
   const end = Date.now() + ms;
   for (;;) {
@@ -166,4 +188,4 @@ function launch(exe, home, env) {
   return a;
 }
 
-module.exports = { FIRST_WINDOW_MS, KEY, WIN, fakeServer, l10n, launch, seed, sleep, until };
+module.exports = { FIRST_WINDOW_MS, KEY, WIN, fakeReleases, fakeServer, l10n, launch, seed, sleep, until };
