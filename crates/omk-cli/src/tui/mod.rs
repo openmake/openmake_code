@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use omk_agent::{Access, Event, Message, Tools, usage};
+use omk_agent::{Access, Event, Message, Tools};
 use omk_bridge_host::visible;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep_until;
@@ -297,14 +297,14 @@ impl Ui {
 
 fn status(desk: &Desk<'_>, s: &mut Session) -> Status {
     Status {
-        model: match &desk.link {
-            Link::Direct(p) => format!("{} ({})", s.opts.model, p.name),
-            Link::OpenMake(_) => s.opts.model.clone(),
+        model: match desk.link() {
+            Link::Direct(p) => format!("{} ({})", s.opts().model, p.name),
+            Link::OpenMake(_) => s.opts().model.clone(),
         },
         folder: desk.short_folder(),
-        plan: s.opts.access == Access::ReadOnly,
-        used: usage(&desk.client, &s.tools, &s.opts, &mut s.talk),
-        limit: s.opts.context_tokens,
+        plan: s.opts().access == Access::ReadOnly,
+        used: desk.usage(s),
+        limit: s.opts().context_tokens,
         session: s.id.clone().filter(|_| s.talk.is_saving()),
         servers: String::new(),
     }
@@ -383,14 +383,14 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
         ui.app.talk.say(&l, 0);
     }
     ui.app.custom_commands = desk
-        .gathered
+        .gathered()
         .commands
         .iter()
         .map(|c| (c.name.clone(), c.description.clone()))
         .collect();
     show_past(&mut ui.app, s.talk.history());
     out::err(repl::WELCOME);
-    if s.opts.access == Access::ReadOnly {
+    if s.opts().access == Access::ReadOnly {
         out::err(repl::PLANNING);
     }
     let mut feed = Feed(wire);
@@ -423,7 +423,7 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
             Woke::Done(Ok(true)) | Woke::Quit => return Ok(()),
             Woke::Done(Ok(false)) if what == Input::Help => ui.app.keys_help(),
             Woke::Done(Ok(false)) | Woke::Submit(_) => {}
-            Woke::Done(Err(Stop::Error(m))) => {
+            Woke::Done(Err(Stop::Error(m) | Stop::Named { text: m, .. })) => {
                 out::err(&format!("\x1b[31m오류: {m}\x1b[0m"));
                 repl::tell_left(s, before);
             }

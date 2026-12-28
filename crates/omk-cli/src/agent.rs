@@ -29,7 +29,7 @@ use crate::setup;
 use crate::tty::{self, Tty};
 use crate::{out, repl, tui, update_notice};
 
-fn var(name: &str) -> Option<String> {
+pub(crate) fn var(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
@@ -144,6 +144,7 @@ pub(crate) async fn agent(
         key: Box::new(move |p| p.key(&var)),
         env: Box::new(var),
         auto_approve: auto_approve_from_env(var("OMK_BRIDGE_AUTO_APPROVE").as_deref()),
+        sandbox: var("OMK_BRIDGE_SANDBOX").as_deref() != Some("0"),
         around: Some(Box::new(Rounds::new(&ctx.dir))),
     };
     match &link {
@@ -225,7 +226,7 @@ pub(crate) fn find_sessions(
 /// 대화를 열지 않고 저장된 것을 보일 때 가리는 것 — 아는 비밀과 MCP 설정의 비밀.
 fn hiding(ctx: &Context, folder: &str, secrets: Vec<String>) -> impl Fn(&str) -> String {
     let secrets = Redactor::new(secrets);
-    let settings = match agent_config::load(&ctx.dir, folder) {
+    let settings = match agent_config::load(&ctx.dir, folder, &var) {
         Ok((s, _)) => {
             let broken: Vec<&str> = s.mcp.broken().iter().map(|b| b.name.as_str()).collect();
             if !broken.is_empty() {

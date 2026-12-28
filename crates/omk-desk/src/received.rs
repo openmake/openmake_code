@@ -75,7 +75,7 @@ fn linked(path: &Path) -> bool {
 }
 
 /// 작업 폴더 루트의 프로젝트 확장. 어느 층이든 링크면 쓰지 않는다 — 폴더 밖의 글을 이 폴더의 것이라고 묻게 된다. 둘째는 알릴 글.
-pub fn project(folder: &str, skills_on: bool) -> (Project, Vec<String>) {
+pub(crate) fn project(folder: &str, skills_on: bool) -> (Project, Vec<String>) {
     let root = Path::new(folder);
     let mut notices = Vec::new();
     let mut usable = |top: &str, name: &str| {

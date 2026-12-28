@@ -15,8 +15,19 @@ use serde_json::Value;
 
 use crate::private_file;
 
+/// 열어도 되는 것 — [`url`] 과 [`Shelf::file`] 만 만든다.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
+pub struct Target(What);
+
+impl Target {
+    /// 읽기만 되는 복사본을 여는가.
+    pub fn is_copy(&self) -> bool {
+        matches!(self.0, What::Copy(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum What {
     Url(String),
     /// 브라우저로만 여는 웹 페이지 — 폴더 안의 절대 경로. 곁의 파일이 있어야 해서 복사하지 않는다.
     Page(String),
@@ -79,7 +90,9 @@ impl Shelf {
     pub fn file(&self, real: &str, platform: Platform) -> Result<Target, String> {
         match kind(real) {
             None => Err(NOT_SHOWN.to_owned()),
-            Some(Kind::Page) if platform == Platform::Darwin => Ok(Target::Page(real.to_owned())),
+            Some(Kind::Page) if platform == Platform::Darwin => {
+                Ok(Target(What::Page(real.to_owned())))
+            }
             // 브라우저를 정해 넘길 길이 없다 — `xdg-open` 과 Windows 의 셸은 링크를 따라가 앱을 고를 수 있다.
             Some(Kind::Page) => Err(format!(
                 "이 OS 에서는 웹 페이지 파일을 대신 열지 않습니다 — 브라우저에서 직접 여세요: {real}"
@@ -128,7 +141,7 @@ impl Shelf {
             let _ = std::fs::remove_file(&to);
             return Err(format!("파일이 너무 큽니다: {}", real.display()));
         }
-        Ok(Target::Copy(to.to_string_lossy().into_owned()))
+        Ok(Target(What::Copy(to.to_string_lossy().into_owned())))
     }
 }
 
@@ -211,7 +224,7 @@ pub fn url(text: &str) -> Result<Target, String> {
     if !host_ok {
         return Err(refuse());
     }
-    Ok(Target::Url(text.to_owned()))
+    Ok(Target(What::Url(text.to_owned())))
 }
 
 fn is_loopback_v4(host: &str) -> bool {
@@ -266,16 +279,16 @@ fn https_app(handlers: &Value) -> Option<String> {
 
 /// OS의 여는 명령 — (실행 파일, 인자). **셸을 거치지 않는다.**
 fn command(t: &Target, platform: Platform, browser: &dyn Fn() -> String) -> (String, Vec<String>) {
-    let arg = match t {
-        Target::Url(u) => u.clone(),
+    let arg = match &t.0 {
+        What::Url(u) => u.clone(),
         // macOS 에서만 만든다([`Shelf::file`]).
-        Target::Page(p) => {
+        What::Page(p) => {
             return (
                 "/usr/bin/open".to_owned(),
                 vec!["-b".to_owned(), browser(), p.clone()],
             );
         }
-        Target::Copy(p) => p.clone(),
+        What::Copy(p) => p.clone(),
     };
     match platform {
         Platform::Darwin => ("/usr/bin/open".to_owned(), vec![arg]),
@@ -409,7 +422,7 @@ mod tests {
     fn the_command_of_each_os() {
         let safari = || SAFARI.to_owned();
         let command = |t: &Target, p| super::command(t, p, &safari);
-        let page = Target::Page("/w/a.html".to_owned());
+        let page = Target(What::Page("/w/a.html".to_owned()));
         assert_eq!(
             command(&page, Platform::Darwin),
             (
@@ -417,7 +430,7 @@ mod tests {
                 vec!["-b".to_owned(), SAFARI.to_owned(), "/w/a.html".to_owned()]
             )
         );
-        let t = Target::Url("http://localhost:3000/".to_owned());
+        let t = Target(What::Url("http://localhost:3000/".to_owned()));
         assert_eq!(
             command(&t, Platform::Darwin),
             (
@@ -511,7 +524,7 @@ mod tests {
         let shelf = f.shelf();
         let real = real.to_str().unwrap();
         for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
-            let Target::Copy(to) = shelf.file(real, platform).unwrap() else {
+            let Target(What::Copy(to)) = shelf.file(real, platform).unwrap() else {
                 panic!("복사하지 않았다");
             };
             let to = PathBuf::from(to);
@@ -531,7 +544,7 @@ mod tests {
         let page = page.to_str().unwrap();
         assert_eq!(
             shelf.file(page, Platform::Darwin),
-            Ok(Target::Page(page.to_owned()))
+            Ok(Target(What::Page(page.to_owned())))
         );
         for other in [Platform::Linux, Platform::Win32] {
             assert!(shelf.file(page, other).unwrap_err().ends_with(page));
@@ -585,7 +598,7 @@ mod tests {
             let real = work.join(name).canonicalize().unwrap();
             turn(name, true);
             match shelf.file(real.to_str().unwrap(), Platform::Darwin) {
-                Ok(t @ Target::Page(_)) => {
+                Ok(t @ Target(What::Page(_))) => {
                     let (_, args) = command(&t, Platform::Darwin, &|| SAFARI.to_owned());
                     assert_eq!(args[..2], ["-b".to_owned(), SAFARI.to_owned()]);
                 }

@@ -35,7 +35,7 @@ pub struct Gathered {
 /// 알린다 — 많으면 앞의 것과 남은 수만.
 pub fn tell(notes: &dyn Notes, notices: &[String]) {
     for line in shortened(notices) {
-        notes.info("extension", &shown(notes, &line));
+        notes.warn("extension", &shown(notes, &line));
     }
 }
 
@@ -60,7 +60,12 @@ fn shortened(notices: &[String]) -> Vec<String> {
 /// 알린다. 작업 폴더 안에 있는 스킬도 같은 까닭으로 뺀다: 모델이 고칠 수 있는 글이라 사용자가 둔 것이라고 말할 수 없다.
 ///
 /// `received` 는 허락받은 꾸러미와 프로젝트의 것이다. 차례대로 뒤에 잇고, 이름이 같으면 앞의 것이 이긴다.
-pub fn gather(home: &str, folder: &str, skills_on: bool, received: Vec<Project>) -> Gathered {
+pub(crate) fn gather(
+    home: &str,
+    folder: &str,
+    skills_on: bool,
+    received: Vec<Project>,
+) -> Gathered {
     let home = Path::new(home);
     let mut out = Gathered::default();
     // 홈을 모르면 상대 경로가 되어 작업 폴더의 것을 사용자 것으로 읽는다.

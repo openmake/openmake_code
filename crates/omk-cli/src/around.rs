@@ -42,7 +42,7 @@ impl Rounds {
     /// 증거를 올리는 것 — 창이 뜬 뒤에 올리기를 껐으면 `None` 이고, 한 번 알린다. 동의를 거두는 설정이라 질문마다 다시 읽는다.
     fn uploads(&self) -> Option<&Arc<Uploader>> {
         let u = self.upload.as_ref()?;
-        match agent_config::load(&self.dir, &self.folder) {
+        match agent_config::load(&self.dir, &self.folder, &crate::agent::var) {
             Ok((s, _)) if s.rsi.upload => {}
             Ok((s, _)) => {
                 evidence::forget_queues(&self.dir, s.told);

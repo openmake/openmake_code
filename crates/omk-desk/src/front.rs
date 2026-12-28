@@ -26,6 +26,8 @@ pub trait Front: Send + Sync {
     /// 한 화면의 폭과 줄 수 — 다 들지 않는 물음은 묻지 않는다([`crate::window::Window`]).
     fn size(&self) -> (usize, usize);
     /// 물음은 `req.settled` 가 닫히면 스스로 거둔다 — 코어가 따로 띄운 태스크에서 돌아, 질문을 끊어도 남는다.
+    /// 나머지 셋([`Front::change`]·[`Front::mcp`]·[`Front::early`])은 돌려준 future 가 버려지면 물음을 거둔다 — 질문을 끊으면
+    /// 버려지고, 그 뒤의 답은 갈 곳이 없다.
     fn exec(&self, req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer>;
     fn change(&self, change: Change, subagent: Option<String>) -> Asked<ChangeAnswer>;
     fn mcp(&self, call: McpCall, subagent: Option<String>) -> Asked<McpAnswer>;
@@ -97,15 +99,18 @@ pub trait Notes: Send + Sync {
 type Key = dyn Fn(&Provider) -> Result<Option<String>, String> + Send + Sync;
 pub type Env = dyn Fn(&str) -> Option<String> + Send + Sync;
 
-/// 붙이는 코드가 밖에서 받는 것 — 키·환경 변수·표준 출력을 스스로 읽거나 쓰지 않는다.
+/// 붙이는 코드가 밖에서 받는 것. 키와 표준 출력에 스스로 손대지 않고, 무엇을 묻고 가둘지를 프로세스의 환경에서 정하지 않는다.
+/// 명령과 서버에 물려줄 환경(`env_snapshot`)과 도구의 시간 제한은 아직 프로세스의 것이다.
 pub struct Given {
     pub front: Arc<dyn Front>,
     pub notes: Arc<dyn Notes>,
-    /// 고른 연결의 키. 키가 없는 연결이면 `None`.
+    /// 고른 연결의 키. 키가 없는 연결이면 `None`. 받은 키는 명령의 출력과 오류에서 가린다.
     pub key: Box<Key>,
     pub env: Box<Env>,
     /// 명령을 묻지 않고 허용하는가.
     pub auto_approve: bool,
+    /// 셸 명령과 로컬 MCP 서버를 가두는가 — 가둘 수 있는 OS 에서만 뜻이 있다.
+    pub sandbox: bool,
     pub around: Option<Box<dyn Around>>,
 }
 
