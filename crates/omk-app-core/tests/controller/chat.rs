@@ -435,6 +435,30 @@ fn a_downloaded_update_asks_before_it_ends_the_chat() {
     assert!(order[0] < order[2] && order[1] < order[2]);
 }
 
+/// 업데이트의 물음이 떠 있어도 뒤에 온 대화의 확인이 먼저 보인다. 답하면 물음이 다시 앞에 온다.
+#[test]
+fn a_confirmation_comes_before_the_update_questions() {
+    let a = App::chatting(|w| w.update = Some(Choice::Update(block())));
+    let confirmed = |id: u64, question: &str| {
+        a.talk(asks(id));
+        a.chat();
+        assert_ne!(a.front().as_deref(), Some(question), "확인이 가려졌다");
+        a.press(Button::Run);
+        a.fake.wait(&format!("talk answer {id} Yes"));
+        assert_eq!(a.front().as_deref(), Some(question));
+    };
+    a.handle.pick(Pick::CheckUpdates);
+    let offer = a.title();
+    assert_eq!(a.say("고쳐 줘"), None);
+    confirmed(1, &offer);
+    a.press(Button::Choice(0));
+    a.until("받은 뒤의 물음", |a| {
+        a.front().as_deref() == Some(READY)
+    });
+    confirmed(2, READY);
+    assert_eq!(a.count("talk dropped"), 0);
+}
+
 /// 받아 둔 사이에 게시를 거두거나 다른 판을 올리면 받아 둔 것은 설치하지 않는다.
 #[test]
 fn a_downloaded_update_that_is_no_longer_published_is_dropped() {

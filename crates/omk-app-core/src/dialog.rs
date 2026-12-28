@@ -158,6 +158,14 @@ impl Item {
     fn is_fetching(&self) -> bool {
         matches!(&self.kind, Kind::Message(m) if m.then == Then::Fetching)
     }
+
+    /// 업데이트의 안내와 물음인가 — 늦게 답해도 되어, 답을 기다리며 일을 세워 둔 확인에 자리를 내준다.
+    fn yields(&self) -> bool {
+        matches!(
+            &self.kind,
+            Kind::Message(m) if matches!(m.then, Then::Update(_) | Then::Fetching | Then::Install)
+        )
+    }
 }
 
 /// 화면이 누를 수 있는 것.
@@ -283,11 +291,11 @@ pub struct Dialogs {
 }
 
 impl Dialogs {
-    /// 줄 끝에 세운다. 확인은 받는 중이라는 안내보다 앞에 선다 — 닫을 때까지 떠 있는 안내가 답을 기다리는 확인을 막지 않는다.
+    /// 줄 끝에 세운다. 확인은 업데이트의 안내와 물음보다 앞에 선다 — 닫을 때까지 떠 있는 것이 답을 기다리는 확인을 막지 않는다.
     pub fn push(&mut self, kind: Kind) {
         self.seq += 1;
         let at = match kind {
-            Kind::Confirm(_) => self.queue.iter().position(Item::is_fetching),
+            Kind::Confirm(_) => self.queue.iter().position(Item::yields),
             Kind::Message(_) => None,
         };
         let item = Item {
@@ -296,7 +304,7 @@ impl Dialogs {
             shown: None,
         };
         if let Some(i) = at {
-            // 물러난 안내는 다시 보일 때부터 [`ARM`] 을 센다.
+            // 물러난 것은 다시 보일 때부터 [`ARM`] 을 센다.
             self.queue[i].shown = None;
             self.queue.insert(i, item);
         } else {
