@@ -26,6 +26,24 @@ fn code(p: &str) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+/// 키를 새 판에 넘기는 것은 macOS 뿐이다. Windows 의 보관함은 판이 바뀌어도 창 없이 읽히므로, 넘기면 키가 지나는 길만 늘어난다.
+#[test]
+fn only_macos_hands_keys_to_the_next_version() {
+    let lib = code("crates/omk-app-core/src/lib.rs");
+    assert!(lib.contains("#[cfg(target_os = \"macos\")]\npub mod handoff;"));
+    let c = code("crates/omk-app-core/src/controller.rs");
+    let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
+    for windows in [
+        "#[cfg(windows)] fn handoff(&self) -> Option<Secret> { None }",
+        "#[cfg(windows)] fn install(&self, file: &Staged, _: Option<&Secret>, _: &Strings) -> std::io::Result<()> { update::launch_installer(file) }",
+    ] {
+        assert!(c.contains(windows), "{windows}");
+    }
+    let migrate = c.split("#[cfg(windows)] fn migrate(").nth(1).unwrap();
+    let migrate = migrate.split(" fn ").next().unwrap();
+    assert!(!migrate.contains("self.models"), "{migrate}");
+}
+
 /// OS 보관함을 여는 코드는 `keys.rs` 에만 있다 — 거기서 격리 실행을 가른다(`keys::store`). 다른 곳에서 열면 격리 시험이 사용자의
 /// 보관함을 건드린다.
 #[test]

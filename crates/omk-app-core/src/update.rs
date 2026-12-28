@@ -221,9 +221,9 @@ pub mod mac {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
+    use crate::handoff::Parcel;
     use crate::identity::APP_NAME;
     use crate::key;
-    use crate::keys::Secret;
     use crate::l10n::Strings;
     use crate::spawn;
     use crate::staging::Staged;
@@ -256,7 +256,7 @@ pub mod mac {
         pub dmg: &'a Staged,
         /// 새 앱이 키를 받을 파이프([`crate::handoff`]).
         pub handoff: &'a Path,
-        pub key: Option<&'a Secret>,
+        pub keys: &'a Parcel,
         pub strings: &'a Strings,
         /// 끝나기를 기다릴 앱.
         pub pid: u32,
@@ -299,8 +299,9 @@ pub mod mac {
         spawn::prepare(&mut cmd);
         let mut child = cmd.spawn()?;
         if let Some(mut pipe) = child.stdin.take() {
-            let line = format!("{}\n", r.key.map_or("", Secret::expose));
-            let _ = pipe.write_all(line.as_bytes());
+            // 끝의 0 까지 받아야 스크립트가 쓴다 — 잘린 키를 넘기지 않는다.
+            let all = format!("{}\0", r.keys.expose());
+            let _ = pipe.write_all(all.as_bytes());
         }
         Ok(child)
     }
@@ -313,7 +314,8 @@ pub mod mac {
 
         use super::{Replace, bundle, can_replace, spawn_with};
         use crate::download;
-        use crate::keys::Secret;
+        use crate::handoff;
+        use crate::keys::{ModelKey, Secret};
         use crate::l10n::{Lang, Strings};
         use crate::staging::{self, Staged};
 
@@ -378,7 +380,7 @@ pub mod mac {
             stub(
                 &bin,
                 "open",
-                "T=\"$(dirname \"$0\")/..\"; echo \"$2\" > \"$T/opened\"\n[ -p \"$OMK_KH\" ] && cat \"$OMK_KH\" > \"$T/key\"; true",
+                "T=\"$(dirname \"$0\")/..\"; env > \"$T/env\"; echo \"$2\" > \"$T/opened\"\n[ -p \"$OMK_KH\" ] && cat \"$OMK_KH\" > \"$T/key\"; true",
             );
             stub(
                 &bin,
@@ -387,6 +389,11 @@ pub mod mac {
             );
             let handoff = support.join("key-handoff");
             let key = Secret::new("omk_live_x").unwrap();
+            let models = [ModelKey {
+                name: "api".into(),
+                origin: "https://api.example.com".into(),
+                key: Secret::new("sk-synthetic-$HOME'\"\\n").unwrap(),
+            }];
             let strings = Strings::new(Lang::Ko);
             // 끝나기를 기다릴 앱.
             let mut old = Command::new("/bin/sleep").arg("60").spawn().unwrap();
@@ -394,7 +401,7 @@ pub mod mac {
                 app: &app,
                 dmg: &dmg,
                 handoff: &handoff,
-                key: Some(&key),
+                keys: &handoff::pack(Some(&key), &models),
                 strings: &strings,
                 pid: old.id(),
             };
@@ -446,7 +453,7 @@ pub mod mac {
                 app: &root.join("x.app"),
                 dmg: &dmg,
                 handoff: &root.join("key-handoff"),
-                key: None,
+                keys: &handoff::pack(None, &[]),
                 strings: &Strings::new(Lang::Ko),
                 pid: 999_999,
             };
@@ -470,11 +477,52 @@ pub mod mac {
                 read("opened").trim_end(),
                 root.join("Apps/OpenMake Code.app").to_str().unwrap()
             );
-            assert_eq!(read("key"), "omk_live_x");
-            assert!(log.contains("OK: updated") && !log.contains("omk_live_x"));
+            // 받은 글자 그대로다 — 셸이 풀어 쓰지 않는다.
+            assert_eq!(
+                read("key"),
+                "\nserver omk_live_x\nmodel api https://api.example.com sk-synthetic-$HOME'\"\\n\n"
+            );
+            assert!(log.contains("OK: updated"));
+            assert!(!log.contains("omk_live_x") && !log.contains("sk-synthetic"));
+            // 스크립트가 띄운 것의 환경에도 없다.
+            assert!(read("env").contains("OMK_KH=") && !read("env").contains("OMK_KEY="));
             assert!(can_replace(&root.join("Apps/OpenMake Code.app")));
             assert!(!can_replace(Path::new("/System/x.app")));
             let _ = std::fs::remove_dir_all(root.parent().unwrap());
+        }
+
+        /// 스크립트는 끝까지 받은 글만 쓰고, 물려받은 같은 이름의 변수로 키가 자식의 환경에 나가지 않는다.
+        #[test]
+        fn the_script_takes_only_a_whole_parcel() {
+            use std::io::Write;
+            let (head, _) = super::SCRIPT.split_once("\nfail() {").unwrap();
+            let script = format!("{head}\nprintf '<%s>' \"$OMK_KEY\"; env | grep -c '^OMK_KEY='");
+            let log = std::env::temp_dir().join(format!("omk-app-parcel-{}", std::process::id()));
+            for (sent, got) in [
+                ("omk_live_x\0", "<omk_live_x>0\n"),
+                (
+                    "\nserver a\nmodel b c d\n\0",
+                    "<\nserver a\nmodel b c d\n>0\n",
+                ),
+                ("\0", "<>0\n"),
+                ("omk_live", "<>0\n"),
+                ("", "<>0\n"),
+            ] {
+                let _ = std::fs::remove_file(&log);
+                let mut child = Command::new("/bin/bash")
+                    .args(["-c", &script])
+                    .env("OMK_LOG", &log)
+                    .env("OMK_KEY", "inherited")
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut pipe = child.stdin.take().unwrap();
+                pipe.write_all(sent.as_bytes()).unwrap();
+                drop(pipe);
+                child.wait().unwrap();
+                assert_eq!(std::fs::read_to_string(&log).unwrap(), got, "{sent:?}");
+            }
+            let _ = std::fs::remove_file(&log);
         }
 
         #[test]
@@ -484,6 +532,8 @@ pub mod mac {
             assert!(!ok);
             assert_eq!(v.unwrap(), "old");
             assert!(!root.join("Apps/OpenMake Code.app.new").exists());
+            // 바꾸지 못했으면 키를 내놓지 않는다 — 옛 판이 제 항목을 그대로 읽는다.
+            assert!(!root.join("key").exists() && !root.join("support/key-handoff").exists());
             let alert = std::fs::read_to_string(root.join("alert")).unwrap();
             assert!(
                 alert.contains("이미지 안에서 앱을 찾지 못했습니다."),

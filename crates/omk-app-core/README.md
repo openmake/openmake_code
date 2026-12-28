@@ -13,7 +13,7 @@
 | `menu`·`status`·`notice`·`tasks` | 트레이 메뉴 모양, 상태 글, 알림 글, 작업 창의 내용 |
 | `settings`·`keys`·`identity` | 옛 앱과 같은 저장 자리, OS 보관함 |
 | `connect` | 모델 연결 창의 판정(창은 아직 없다). 연결의 목록은 CLI 와 함께 쓰는 `~/.openmake/providers.json`, 이 창에서 받은 키는 OS 보관함에만. 키는 보낼 곳을 확인한 뒤에만 나간다 |
-| `migrate`·`handoff` | macOS 0.4.x 에서의 첫 실행 이전, 업데이트 때 새 판이 키를 넘겨받는 길(FIFO) |
+| `migrate`·`handoff` | macOS 0.4.x 에서의 첫 실행 이전, 업데이트 때 새 판이 서버 키와 이미 읽은 연결의 키를 넘겨받는 길(FIFO). 연결의 키는 보낼 곳이 `providers.json` 과 같을 때만 쓴다 |
 | `update`·`download`·`replace.sh` | 서버 `GET /api/desktop/latest` 를 읽는 자체 업데이트. Windows 는 설치 파일을 `/P /R /UPDATE` 로 띄운다(묻지 않고 덮고 앱을 다시 켠다). 언제 묻고 무엇을 알리는지는 `controller` 가 정한다: 켠 뒤 5초와 그 뒤 하루마다(실패했으면 한 시간마다), 자동 확인은 한 판을 한 번만 묻는다 |
 | `signature` | 업데이트 서명 확인(아래) |
 | `staging` | 업데이트 파일을 두는 자리와 설치 직전의 재확인(아래) |

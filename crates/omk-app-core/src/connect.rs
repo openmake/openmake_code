@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, TryLockError};
 
 use omk_api::ApiError;
 use omk_bridge_conn::endpoints::is_plain_remote_http;
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dialog::{Message, Then};
 use crate::key;
-use crate::keys::{Kept, NotSaved, ProviderKey, Secret};
+use crate::keys::{Kept, ModelKey, NotSaved, ProviderKey, Secret};
 use crate::l10n::{Strings, Text};
 
 /// `설명서 열기` 가 여는 곳. 화면이 주소를 정하지 않는다.
@@ -212,6 +212,62 @@ impl Models {
 
     fn vault<T>(&self, f: impl FnOnce(&mut Vault) -> T) -> T {
         f(&mut self.vault.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// 업데이트 때 새 판에 넘길 키 — 이미 읽었거나 넣은 것만. 넘기려고 보관함을 열면 창이 뜬다. 일꾼이 보관함을 쥐고 있으면(키체인 창에서
+    /// 멈췄을 수 있다) 기다리지 않고 넘기지 않는다.
+    pub fn held(&self) -> Vec<ModelKey> {
+        let vault = match self.vault.try_lock() {
+            Ok(v) => v,
+            Err(TryLockError::Poisoned(v)) => v.into_inner(),
+            Err(TryLockError::WouldBlock) => return Vec::new(),
+        };
+        let all = vault.held.iter().filter_map(|(name, k)| {
+            let (origin, key) = k.held()?;
+            Some(ModelKey {
+                name: name.clone(),
+                origin: origin.to_owned(),
+                key,
+            })
+        });
+        all.collect()
+    }
+
+    /// 옛 판이 넘긴 키를 기억한다. 지금 `providers.json` 에 있고 보낼 곳이 같은 연결의 것만 — 그 사이 파일이 바뀌었으면 버린다. 보관함은
+    /// 건드리지 않는다([`Models::renew`]).
+    pub fn receive(&self, handed: Vec<ModelKey>) {
+        if handed.is_empty() {
+            return;
+        }
+        let all = providers::load(&self.base)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        for h in handed {
+            let same = |p: &Provider| probe::origin_of(&p.base_url) == h.origin;
+            if all.get(&h.name).is_some_and(same) {
+                self.vault(|v| {
+                    if let Some(k) = v.of(&h.name) {
+                        k.receive(&h.origin, &h.key);
+                    }
+                });
+            }
+        }
+    }
+
+    /// 넘겨받은 키를 이 판의 신원으로 다시 저장한다 — 저장한 수와 못 한 수. 일꾼 스레드에서 부른다.
+    pub fn renew(&self) -> (usize, usize) {
+        let names: Vec<String> = self.vault(|v| v.held.keys().cloned().collect());
+        let mut n = (0, 0);
+        for name in names {
+            // 하나씩 쥔다 — 그 사이에 다른 일이 끼어들 수 있다.
+            match self.vault(|v| v.held.get_mut(&name).and_then(ProviderKey::renew)) {
+                Some(true) => n.0 += 1,
+                Some(false) => n.1 += 1,
+                None => {}
+            }
+        }
+        n
     }
 
     /// 찾는 차례: 보관함 → 파일의 값 → 파일의 환경 변수. 보관함의 키가 다른 주소의 것이면 쓰지 않는다.

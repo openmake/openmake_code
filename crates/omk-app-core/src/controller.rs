@@ -1258,7 +1258,11 @@ pub mod real {
     impl Backend for Real {
         #[cfg(target_os = "macos")]
         fn handoff(&self) -> Option<Secret> {
-            crate::handoff::consume(&crate::handoff::path(&self.identity.support_dir()))
+            let path = crate::handoff::path(&self.identity.support_dir());
+            let got = crate::handoff::consume(&path)?;
+            // 보관함을 처음 보기 전에 기억해 둔다. 다시 저장하는 것은 [`Backend::migrate`] 가 일꾼 스레드에서 한다.
+            self.models.receive(got.models);
+            got.server
         }
 
         #[cfg(windows)]
@@ -1271,6 +1275,10 @@ pub mod real {
             use crate::settings::Defaults;
             let support = self.identity.support_dir();
             staging::sweep(&staging::root(&support));
+            let (stored, left) = self.models.renew();
+            if stored + left > 0 {
+                eprintln!("launch: model keys handed over, stored {stored}, not stored {left}");
+            }
             let (store, legacy_store) = (
                 crate::keys::store(&self.identity),
                 crate::keys::legacy_store(&self.identity),
@@ -1390,7 +1398,7 @@ pub mod real {
                 app: &app,
                 dmg: file,
                 handoff: &crate::handoff::path(&self.identity.support_dir()),
-                key,
+                keys: &crate::handoff::pack(key, &self.models.held()),
                 strings: s,
                 pid: std::process::id(),
             })

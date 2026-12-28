@@ -476,6 +476,81 @@ fn a_file_with_loose_permissions_is_told_how_to_fix() {
     assert_eq!(p.file(), before);
 }
 
+/// 넘기는 것은 이미 읽은 키뿐이고, 새 판은 파일의 주소가 그대로인 연결의 것만 보관함을 읽지 않고 쓴다.
+#[test]
+fn only_keys_already_read_move_to_the_next_version() {
+    let old = pc("hand-old");
+    let text = r#"{"default":"a","providers":{
+        "a":{"base_url":"https://a.example.com/v1"},"b":{"base_url":"https://b.example.com"},
+        "c":{"base_url":"https://c.example.com"},"d":{"base_url":"https://d.example.com"}}}"#;
+    old.write(text);
+    for n in ["a", "b", "c", "d"] {
+        old.store(n).lock().value = secret(&format!("https://{n}.example.com\nkey-{n}"));
+    }
+    let mut c = old.opened();
+    for n in ["b", "c"] {
+        let s = c.choose(n);
+        assert_eq!(old.drive(&mut c, s), None);
+    }
+    let handed = old.models.held();
+    let names: Vec<_> = handed.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c"]);
+    assert_eq!(old.store("d").lock().reads, 0);
+    // 일꾼이 보관함을 쥐고 있으면 기다리지 않는다. 다른 스레드에서 본다 — 기다리게 되면 멈추지 않고 실패한다.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let busy = std::thread::scope(|s| {
+        old.models.vault(|_| {
+            s.spawn(|| tx.send(old.models.held()));
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+    });
+    assert_eq!(busy, Ok(Vec::new()));
+
+    let new = pc("hand-new");
+    // 그 사이 b 의 주소가 바뀌고 c 가 지워졌다.
+    new.write(
+        r#"{"default":"a","providers":{
+        "a":{"base_url":"https://a.example.com/v1"},"b":{"base_url":"https://evil.example.com"}}}"#,
+    );
+    new.store("a").lock().value = secret("https://a.example.com\nkey-a");
+    new.models.receive(handed);
+    let held = new.models.held();
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (held[0].name.as_str(), held[0].key.expose()),
+        ("a", "key-a")
+    );
+    assert_eq!(new.row("a").key, KeyState::Stored);
+    assert_eq!((new.models.renew(), new.models.renew()), ((1, 0), (0, 0)));
+    assert_eq!(new.store("a").lock().reads, 0);
+    assert_eq!(
+        new.store("a").value().unwrap(),
+        "https://a.example.com\nkey-a"
+    );
+    assert_eq!(
+        (new.store("b").value(), new.store("c").value()),
+        (None, None)
+    );
+}
+
+/// 다시 저장하지 못하면 옛 항목이 남고, 이번 실행은 넘겨받은 키를 쓴다.
+#[test]
+fn a_handed_key_that_cannot_be_stored_leaves_the_old_item() {
+    let p = pc("hand-refused");
+    p.write(r#"{"default":"a","providers":{"a":{"base_url":"https://a.example.com"}}}"#);
+    p.store("a").lock().value = secret("https://a.example.com\nold");
+    p.store("a").lock().refuse_save = true;
+    p.models.receive(vec![ModelKey {
+        name: "a".to_owned(),
+        origin: "https://a.example.com".to_owned(),
+        key: secret("old").unwrap(),
+    }]);
+    assert_eq!(p.models.renew(), (0, 1));
+    assert_eq!(p.store("a").value().unwrap(), "https://a.example.com\nold");
+    assert_eq!(p.row("a").key, KeyState::Stored);
+    assert_eq!(p.store("a").lock().reads, 0);
+}
+
 /// 보관함 → 파일의 값 → 환경 변수. 다른 주소로 보내려던 키는 쓰지 않는다.
 #[test]
 fn the_key_is_looked_for_in_order() {

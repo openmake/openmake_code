@@ -49,6 +49,10 @@ pub enum ReadResult {
 pub trait KeyStore: Send {
     fn read(&self) -> ReadResult;
     fn save(&self, key: &Secret) -> Result<(), NotSaved>;
+    /// 옛 판이 넘긴 것을 이 판의 신원으로 다시 넣는다. 넣을 수 없으면 있던 항목을 지우지 않는다.
+    fn renew(&self, key: &Secret) -> Result<(), NotSaved> {
+        self.save(key)
+    }
     /// 지웠거나 원래 없으면 참.
     fn delete(&self) -> bool;
     /// 한 항목에 들어가는 길이(UTF-16 단위). 상한이 없으면 `None`.
@@ -110,6 +114,17 @@ pub struct ProviderKey {
     store: Box<dyn KeyStore>,
     /// 보관함에서 읽었거나 거기 넣은 것 — `None` 이면 아직 모른다.
     seen: Option<ReadResult>,
+    /// `seen` 은 옛 판이 넘긴 것이다 — 이 판의 신원으로 아직 다시 넣지 않았다.
+    handed: bool,
+}
+
+/// 업데이트 때 새 판에 넘기는 연결의 키 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelKey {
+    pub name: String,
+    /// 키를 보낼 곳.
+    pub origin: String,
+    pub key: Secret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,7 +157,11 @@ fn is_origin(s: &str) -> bool {
 
 impl ProviderKey {
     pub fn new(store: Box<dyn KeyStore>) -> ProviderKey {
-        ProviderKey { store, seen: None }
+        ProviderKey {
+            store,
+            seen: None,
+            handed: false,
+        }
     }
 
     pub fn read(&mut self, origin: &str) -> Kept {
@@ -158,6 +177,32 @@ impl ProviderKey {
             .map_or(Kept::Elsewhere, Kept::Value)
     }
 
+    /// 이미 읽었거나 넣은 키와 그 보낼 곳. 보관함을 새로 보지 않는다.
+    pub fn held(&self) -> Option<(&str, Secret)> {
+        let Some(ReadResult::Value(kept)) = &self.seen else {
+            return None;
+        };
+        let (origin, key) = kept.expose().split_once('\n')?;
+        Some((origin, Secret::new(key)?))
+    }
+
+    /// 옛 판이 넘긴 키를 기억한다. 보관함은 건드리지 않는다 — 옛 판의 항목을 읽으면 창이 뜬다.
+    pub fn receive(&mut self, origin: &str, key: &Secret) {
+        if self.seen.is_none() && is_origin(origin) {
+            self.seen = Some(ReadResult::Value(joined(origin, key)));
+            self.handed = true;
+        }
+    }
+
+    /// 넘겨받은 것을 이 판의 신원으로 다시 넣는다. 그럴 것이 없으면 `None`, 넣지 못했으면 거짓 — 이번 실행은 기억한 것을 쓴다.
+    pub fn renew(&mut self) -> Option<bool> {
+        let Some(ReadResult::Value(kept)) = self.seen.as_ref().filter(|_| self.handed) else {
+            return None;
+        };
+        self.handed = false;
+        Some(self.store.renew(kept).is_ok())
+    }
+
     /// 들어가지 않는 키는 보관함에 닿기 전에 거른다 — 있던 키가 그대로 남는다.
     pub fn save(&mut self, origin: &str, key: &Secret) -> Result<(), NotSaved> {
         if !is_origin(origin) {
@@ -170,13 +215,15 @@ impl ProviderKey {
                 return Err(NotSaved::TooLong { max });
             }
         }
-        let kept = Secret(format!("{origin}\n{}", key.expose()));
+        let kept = joined(origin, key);
         let done = self.store.save(&kept);
         match done {
             Ok(()) => self.seen = Some(ReadResult::Value(kept)),
             Err(NotSaved::Lost) => self.seen = Some(ReadResult::NotFound),
-            Err(_) => {}
+            // 있던 항목이 그대로다 — 넘겨받은 것이면 아직 다시 넣어야 한다.
+            Err(_) => return done,
         }
+        self.handed = false;
         done
     }
 
@@ -185,9 +232,15 @@ impl ProviderKey {
         let done = self.store.delete();
         if done {
             self.seen = Some(ReadResult::NotFound);
+            self.handed = false;
         }
         done
     }
+}
+
+/// 보관함에 넣는 꼴.
+fn joined(origin: &str, key: &Secret) -> Secret {
+    Secret(format!("{origin}\n{}", key.expose()))
 }
 
 /// 연결 `name` 의 키 자리. 항목과 (격리 실행의) 파일 이름이 되므로 `providers.json` 이 받는 이름만 연다.
@@ -299,6 +352,33 @@ mod os {
     /// `errSecItemNotFound`.
     const NOT_FOUND: i32 = -25300;
 
+    fn gone(service: &str) -> bool {
+        match delete_generic_password(service, KEY_ACCOUNT) {
+            Ok(()) => true,
+            Err(e) => e.code() == NOT_FOUND,
+        }
+    }
+
+    /// 있던 항목은 이 판의 것이 아니라 고칠 수 없고 지운 뒤 더해야 한다. 지우기 앞에 다른 이름의 빈 항목을 넣어 본다 — 키체인이 잠겼거나
+    /// 받지 않으면 여기서 멈추고 있던 것이 남는다.
+    pub(super) fn renew_with(
+        service: &str,
+        key: &str,
+        add: impl Fn(&str, &str) -> bool,
+        gone: impl Fn(&str) -> bool,
+    ) -> Result<(), NotSaved> {
+        let trial = format!("{service}.new");
+        let can = gone(&trial) && add(&trial, "-");
+        gone(&trial);
+        if !can || !gone(service) {
+            return Err(NotSaved::Refused);
+        }
+        match add(service, key) {
+            true => Ok(()),
+            false => Err(NotSaved::Lost),
+        }
+    }
+
     pub(super) struct Store {
         service: String,
     }
@@ -337,11 +417,13 @@ mod os {
             )
         }
 
+        fn renew(&self, key: &Secret) -> Result<(), NotSaved> {
+            let add = |s: &str, v: &str| set_generic_password(s, KEY_ACCOUNT, v.as_bytes()).is_ok();
+            renew_with(&self.service, key.expose(), add, gone)
+        }
+
         fn delete(&self) -> bool {
-            match delete_generic_password(&self.service, KEY_ACCOUNT) {
-                Ok(()) => true,
-                Err(e) => e.code() == NOT_FOUND,
-            }
+            gone(&self.service)
         }
     }
 }
@@ -680,6 +762,78 @@ mod tests {
         }
         assert!(s.delete());
         assert_eq!(s.read(), ReadResult::NotFound);
+    }
+
+    /// 넘겨받은 키는 보관함을 읽지 않고 쓰이고, 한 번만 다시 넣는다. 넣지 못해도 있던 항목과 기억이 남는다.
+    #[test]
+    fn a_handed_key_is_used_without_a_read_and_stored_again_once() {
+        let store = MemoryStore::with(&format!("{HOME}\nold"));
+        let open = || ProviderKey::new(Box::new(store.clone()));
+        let k = Secret::new("handed").unwrap();
+        let mut p = open();
+        assert_eq!(p.held(), None);
+        assert_eq!(p.renew(), None);
+        p.receive("https://api.example.com/v1", &k);
+        assert_eq!(p.held(), None);
+        p.receive(HOME, &k);
+        assert_eq!(p.held(), Some((HOME, k.clone())));
+        assert_eq!(p.read(HOME), Kept::Value(k.clone()));
+        store.lock().refuse_save = true;
+        assert_eq!(p.renew(), Some(false));
+        assert_eq!(store.value().unwrap(), format!("{HOME}\nold"));
+        assert_eq!(p.read(HOME), Kept::Value(k.clone()));
+        store.lock().refuse_save = false;
+
+        let mut p = open();
+        p.receive(HOME, &k);
+        assert_eq!((p.renew(), p.renew()), (Some(true), None));
+        assert_eq!(store.value().unwrap(), format!("{HOME}\nhanded"));
+        assert_eq!(store.lock().reads, 0);
+
+        // 그 사이 사용자가 넣거나 지운 것을 넘겨받은 것으로 덮지 않는다.
+        let mut p = open();
+        p.receive(HOME, &k);
+        let new = Secret::new("typed").unwrap();
+        assert_eq!((p.save(HOME, &new), p.renew()), (Ok(()), None));
+        assert_eq!(p.held(), Some((HOME, new)));
+        let mut p = open();
+        p.receive(HOME, &k);
+        assert_eq!((p.delete(), p.renew(), p.held()), (true, None, None));
+        // 이미 아는 것이 먼저다.
+        p.receive(HOME, &k);
+        assert_eq!(p.held(), None);
+    }
+
+    /// 넣을 수 없는 키체인이면 있던 항목을 지우지 않는다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_old_item_goes_only_after_a_trial() {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+        let run = |refuse: &str| {
+            let items = RefCell::new(BTreeMap::from([("s".to_owned(), "old".to_owned())]));
+            let add = |s: &str, v: &str| {
+                let ok = refuse != "add" && !(refuse == "last" && s == "s");
+                if ok {
+                    items.borrow_mut().insert(s.to_owned(), v.to_owned());
+                }
+                ok
+            };
+            let gone = |s: &str| {
+                let ok = !(refuse == "delete" && s == "s");
+                if ok {
+                    items.borrow_mut().remove(s);
+                }
+                ok
+            };
+            let r = super::os::renew_with("s", "new", add, gone);
+            (r, items.into_inner().into_iter().collect::<Vec<_>>())
+        };
+        let left = |v: &str| vec![("s".to_owned(), v.to_owned())];
+        assert_eq!(run(""), (Ok(()), left("new")));
+        assert_eq!(run("add"), (Err(NotSaved::Refused), left("old")));
+        assert_eq!(run("delete"), (Err(NotSaved::Refused), left("old")));
+        assert_eq!(run("last"), (Err(NotSaved::Lost), Vec::new()));
     }
 
     /// 상한까지 찬 키를 저장하고, 다시 열어 읽고, 지운다.
