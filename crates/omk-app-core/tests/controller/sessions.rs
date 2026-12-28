@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use omk_app_core::agent::Msg;
 use omk_app_core::chat::compare::Diff;
 use omk_app_core::chat::model::{Finished, Said, State as Chat};
-use omk_app_core::sessions::{Deleted, State, View};
+use omk_app_core::sessions::{State, View};
 use omk_desk::sessions::Store;
 
 use super::chat::head;
@@ -492,12 +492,14 @@ impl Past {
         assert_eq!(self.app.title(), FIRST);
     }
 
-    /// 허락하고 결과를 기다린다.
-    fn agree(&self) -> Deleted {
+    /// 허락하고 결과를 기다린다 — 지운 것, 이미 없던 것, 쓰는 중인 것, 지우지 못한 것의 수.
+    fn agree(&self) -> [usize; 4] {
         self.app.press(Button::Choice(0));
         let v = self.until("지움", |v| !v.deleting && !v.loading);
         assert_eq!(v.error, None);
-        v.deleted.unwrap()
+        let d = v.deleted.unwrap();
+        assert_eq!(d.ids.len(), d.gone + d.missing);
+        [d.gone, d.missing, d.busy, d.failed]
     }
 
     /// 묻지도 지우지도 않고 쉰다.
@@ -519,11 +521,8 @@ impl Past {
     }
 }
 
-fn gone(n: usize) -> Deleted {
-    Deleted {
-        gone: n,
-        ..Deleted::default()
-    }
+fn gone(n: usize) -> [usize; 4] {
+    [n, 0, 0, 0]
 }
 
 /// 묻고, 거절하면 그대로고, 허락하면 되돌리기에 쓰는 앞의 내용까지 지운다.
@@ -532,7 +531,7 @@ fn a_past_chat_is_deleted_after_asking() {
     let p = Past::new("delete");
     let (id, undo) = p.with_undo();
     let other = p.here();
-    p.list();
+    let when = p.list().rows[0].when.clone();
     p.ask_delete(&id);
     let v = p.app.rt.block_on(p.app.handle.dialog()).unwrap();
     let facts: Vec<_> = v
@@ -544,6 +543,8 @@ fn a_past_chat_is_deleted_after_asking() {
         facts,
         [
             ("첫 질문", vec!["질문".to_owned()]),
+            ("시작한 때", vec![when]),
+            ("폴더", vec![p.store.folder().to_owned()]),
             (
                 "되돌리기에 쓰는 앞의 내용도 지웁니다. 다시 살릴 수 없습니다.",
                 vec![]
@@ -583,7 +584,7 @@ fn deleting_all_takes_only_what_was_counted() {
     assert_eq!(v.buttons[0].label, "2개 지우기");
     assert!(v.facts[0].given[0].ends_with("work"), "{:?}", v.facts);
     let later = p.here();
-    assert_eq!(p.agree(), Deleted { busy: 1, ..gone(2) });
+    assert_eq!(p.agree(), [2, 0, 1, 0]);
     let left = [&one, &broken, &busy, &later].map(|id| p.path(id).exists());
     assert_eq!(left, [false, false, true, true]);
 }
@@ -596,12 +597,13 @@ fn the_chat_here_is_not_deleted() {
     p.list();
     p.ask_delete(&now);
     p.opened_here(&now);
-    assert_eq!(p.agree(), gone(0));
+    p.app.press(Button::Choice(0));
+    let refused = || p.quiet().error.unwrap().text;
+    assert_eq!(refused(), "새 대화를 시작한 뒤 지울 수 있습니다.");
+    p.app.handle.sessions_find(String::new(), false);
+    assert_eq!(p.quiet().error, None);
     p.app.handle.sessions_delete(now.clone());
-    assert_eq!(
-        p.quiet().error.as_deref(),
-        Some("새 대화를 시작한 뒤 지울 수 있습니다.")
-    );
+    assert_eq!(refused(), "새 대화를 시작한 뒤 지울 수 있습니다.");
     p.app.handle.sessions_delete_all();
     p.until("물음", |v| v.asking);
     assert_eq!(p.app.title(), "이 폴더의 대화 1개를 지울까요?");
@@ -689,8 +691,14 @@ fn what_could_not_be_deleted_says_why() {
     mode(0o500);
     let d = p.agree();
     mode(0o700);
-    assert_eq!((d.gone, d.busy, d.failed), (0, 0, 1));
-    assert!(d.why.is_some_and(|w| w.contains("되돌리기")));
+    assert_eq!(d, [0, 0, 0, 1]);
+    assert!(
+        p.view()
+            .deleted
+            .unwrap()
+            .why
+            .is_some_and(|w| w.contains("되돌리기"))
+    );
     assert_eq!(p.view().rows[0].id, id);
     p.ask_delete(&id);
     assert_eq!(p.agree(), gone(1));

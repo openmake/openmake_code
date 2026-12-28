@@ -4,7 +4,7 @@
 //! Windows 에서는 소유자와 권한을 보지 않는다 — 사용자 폴더의 ACL 을 물려받는다.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -16,6 +16,7 @@ use time::OffsetDateTime;
 use crate::front::Said;
 use crate::link::OPENMAKE;
 use crate::private_file::{self, IN_USE, busy, failed, folder_ok, look, private_dir, writer};
+use crate::undo_store;
 
 const DIR_NAME: &str = "sessions";
 const EXT: &str = "jsonl";
@@ -31,7 +32,7 @@ const OTHER_FOLDER: &str = "다른 폴더에서 시작한 세션입니다";
 const HEAD_MAX: u64 = 64 * 1024;
 
 /// 한 작업 폴더의 세션들.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Store {
     /// `~/.openmake`.
     base: PathBuf,
@@ -43,6 +44,8 @@ pub struct Store {
 /// 목록의 한 줄.
 pub struct Row {
     pub id: String,
+    /// 든 곳. 모든 폴더의 것을 볼 때 읽지 못한 것이면 작업 폴더를 몰라 [`Store::folder`] 가 비어 있다 — 지울 수는 있다.
+    pub at: Store,
     /// 읽지 못했으면 까닭.
     pub loaded: Result<Loaded, String>,
 }
@@ -238,17 +241,20 @@ impl Everywhere {
         }
         found.sort_by(|a, b| b.cmp(a));
         let base = self.base.clone();
-        Ok(found.into_iter().map(move |(_, id, dir)| Row {
-            loaded: open(&file_in(&dir, &id), false)
+        Ok(found.into_iter().map(move |(_, id, dir)| {
+            let read = open(&file_in(&dir, &id), false)
                 .and_then(|f| read(&f))
-                .and_then(|bytes| load(&bytes))
-                .and_then(|l| {
-                    let store = Store::recorded(&base, l.header.folder.clone());
-                    (store.dir == dir)
-                        .then_some(l)
-                        .ok_or_else(|| OTHER_FOLDER.to_owned())
-                }),
-            id,
+                .and_then(|bytes| load(&bytes));
+            let mut at = Store::within(&base, dir);
+            let loaded = read.and_then(|l| {
+                let store = Store::recorded(&base, l.header.folder.clone());
+                if store.dir != at.dir {
+                    return Err(OTHER_FOLDER.to_owned());
+                }
+                at = store;
+                Ok(l)
+            });
+            Row { id, at, loaded }
         }))
     }
 
@@ -285,14 +291,8 @@ impl Everywhere {
 
     /// 어느 창이 쓰는 중인가([`Store::is_open`]). 읽지 못한 것도 본다.
     pub fn is_open(&self, id: &str) -> bool {
-        self.dir_of(id).is_ok_and(|dir| {
-            let store = Store {
-                base: self.base.clone(),
-                folder: String::new(),
-                dir,
-            };
-            store.is_open(id)
-        })
+        self.dir_of(id)
+            .is_ok_and(|dir| Store::within(&self.base, dir).is_open(id))
     }
 }
 
@@ -305,6 +305,15 @@ impl Store {
         let folder =
             realpath::native(folder).map_err(|_| format!("폴더가 존재하지 않습니다: {folder}"))?;
         Ok(Store::recorded(base, folder))
+    }
+
+    /// 세션 폴더만 안다.
+    fn within(base: &Path, dir: PathBuf) -> Store {
+        Store {
+            base: base.to_owned(),
+            folder: String::new(),
+            dir,
+        }
     }
 
     /// 세션 파일에 적힌 폴더([`Header::folder`])의 것 — 폴더가 없어졌어도 된다.
@@ -496,6 +505,7 @@ impl Store {
                 .and_then(|f| read(&f))
                 .and_then(|b| store.check(&b)),
             id,
+            at: store.clone(),
         };
         Ok(self.ids()?.into_iter().map(row))
     }
@@ -504,9 +514,15 @@ impl Store {
     /// 없으면 다시 지울 길이 없다.
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let path = self.file(id);
-        if !valid_id(id) || !self.exists()? || fs::symlink_metadata(&path).is_err() {
-            return Err(NONE_HERE.to_owned());
+        let none = || NONE_HERE.to_owned();
+        if !valid_id(id) || !self.exists()? {
+            return Err(none());
         }
+        // 볼 수 없는 것은 없는 것이 아니다.
+        fs::symlink_metadata(&path).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => none(),
+            _ => failed("세션 파일을 보지 못했습니다", &path, &e),
+        })?;
         // 다 지울 때까지 쥔다 — 놓은 사이에 다른 창이 열면 그 창의 기록이 사라진 파일에 쌓인다. 링크이거나 남의 것이면 열지 않고 그 이름만
         // 지운다.
         let mut held = None;
@@ -519,7 +535,14 @@ impl Store {
             match opened {
                 Ok(f) => held = Some(lock(f, nap)?),
                 Err(e) if busy(&e) => return Err(IN_USE.to_owned()),
-                Err(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => return Err(none()),
+                Err(e) => {
+                    return Err(failed(
+                        "쓰는 중인지 알 수 없어 지우지 않았습니다",
+                        &path,
+                        &e,
+                    ));
+                }
             }
         }
         let undo = self.dir.join(format!("{id}.undo"));
@@ -532,6 +555,8 @@ impl Store {
         fs::remove_file(&path).map_err(|e| {
             if busy(&e) {
                 IN_USE.to_owned()
+            } else if e.kind() == ErrorKind::NotFound {
+                none()
             } else {
                 failed("지우지 못했습니다", &path, &e)
             }
@@ -542,7 +567,9 @@ impl Store {
 
     /// 이 폴더의 세션을 모두 지운다 — 지운 수와, 지우지 못한 것(id, 까닭).
     pub fn delete_all(&self) -> Result<(usize, Vec<(String, String)>), String> {
-        Ok(self.delete_these(self.ids()?))
+        let done = self.delete_these(self.ids()?);
+        self.sweep();
+        Ok(done)
     }
 
     /// 이것들만 지운다. 돌려주는 것은 [`delete_all`](Self::delete_all) 과 같다.
@@ -558,6 +585,14 @@ impl Store {
         let _ = fs::remove_dir(&self.dir);
         (gone, kept)
     }
+
+    /// 대화 없이 남은 되돌리기의 내용을 지운다.
+    pub fn sweep(&self) {
+        if self.exists() == Ok(true) {
+            undo_store::sweep(&self.dir);
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
 }
 
 /// 폴더째 지운다. 링크면 그 이름만 지운다. 없으면 할 일이 없다.
@@ -569,7 +604,7 @@ fn remove_all(p: &Path) -> std::io::Result<()> {
         Err(e) => Err(e),
     };
     match done {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         done => done,
     }
 }
@@ -829,13 +864,84 @@ mod tests {
         fs::write(s.file(&y), "깨짐").unwrap();
         assert_eq!(s.rows().unwrap().filter(|r| r.loaded.is_err()).count(), 1);
         s.delete(&x).unwrap();
-        assert!(s.delete(&x).is_err());
+        assert_eq!(why(s.delete(&x)), NONE_HERE);
+        // 대화 없이 남은 되돌리기의 내용도 함께 지운다.
+        let (orphan, undo) = with_undo(&s);
+        fs::remove_file(s.file(&orphan)).unwrap();
         assert_eq!(s.delete_all().unwrap().0, 1);
-        assert!(!s.dir.exists());
+        assert!(!undo.exists() && !s.dir.exists());
+    }
+
+    /// 작업 폴더가 없어졌거나 읽지 못하는 것도 모든 폴더의 목록에서 지운다. 다른 폴더의 것은 그대로다.
+    #[test]
+    fn a_session_is_deleted_where_it_was_listed() {
+        let t = tmp("listed");
+        let all = Everywhere::new(&t.0.join(".openmake"));
+        let (a, b) = (store(&t, "a"), store(&t, "b"));
+        let ((lost, undo), broken, other) = (with_undo(&a), written(&b), written(&b));
+        fs::write(b.file(&broken), "깨짐").unwrap();
+        fs::remove_dir(t.0.join("a")).unwrap();
+        for r in all.rows().unwrap().filter(|r| r.id != other) {
+            assert_eq!(r.at.dir() == a.dir(), r.id == lost);
+            r.at.delete(&r.id).unwrap();
+        }
+        assert!(!undo.exists() && !a.file(&lost).exists());
+        assert!(!b.file(&broken).exists() && b.file(&other).exists());
+    }
+
+    /// 쓰는 중이면 되돌리기의 내용도 그대로다.
+    #[test]
+    fn a_session_in_use_keeps_its_undo() {
+        let t = tmp("undo-in-use");
+        let s = store(&t, "a");
+        let (id, undo) = with_undo(&s);
+        let kept = s.resume(&id).unwrap();
+        assert!(why(s.delete(&id)).contains("다른 창"));
+        assert!(s.file(&id).exists() && undo.join("blobs/b").exists());
+        drop(kept);
+        s.delete(&id).unwrap();
+        assert!(!s.file(&id).exists() && !undo.exists());
+    }
+
+    /// 볼 수 없는 것을 없다고 하지 않고, 쓰는 중인지 알 수 없는 것을 지우지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_checked_is_not_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("unseen");
+        let s = store(&t, "a");
+        let id = written(&s);
+        let mode = |p: &std::path::Path, m| {
+            fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(&s.dir, 0o400);
+        let unseen = why(s.delete(&id));
+        mode(&s.dir, 0o700);
+        assert!(unseen.contains("보지 못했습니다"), "{unseen}");
+        let kept = s.resume(&id).unwrap();
+        mode(&s.file(&id), 0o400);
+        assert!(why(s.delete(&id)).contains("쓰는 중인지"));
+        drop(kept);
+        mode(&s.file(&id), 0o600);
+        s.delete(&id).unwrap();
+    }
+
+    /// 쥐기를 기다리는 사이에 지워진 것은 열지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_deleted_while_waiting_is_not_held() {
+        let t = tmp("hold-gone");
+        let s = store(&t, "a");
+        let file = s.file(&written(&s));
+        let looking = super::peek(&file).unwrap();
+        let held = super::hold(&file, || {
+            fs::remove_file(&file).unwrap();
+            drop(looking);
+        });
+        assert!(held.is_err_and(|e| e == NONE_HERE));
     }
 
     /// 되돌리기에 쓰는 앞의 내용이 있는 대화.
-    #[cfg(unix)]
     fn with_undo(s: &Store) -> (String, PathBuf) {
         let id = written(s);
         let undo = s.dir.join(format!("{id}.undo"));

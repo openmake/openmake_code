@@ -84,13 +84,22 @@ pub fn moving(m: &Move, s: &Strings) -> Vec<FactView> {
 /// 지난 대화를 지울 때.
 pub fn deleting(d: &Doomed, s: &Strings) -> Vec<FactView> {
     let mut f = Facts { s, out: Vec::new() };
-    match &d.title {
-        Some(title) if title.is_empty() => f.say(key!("chat.past.untitled")),
-        Some(title) => f.given(key!("chat.delete.question"), std::slice::from_ref(title)),
-        None => {
-            f.given(key!("said.from.folder"), std::slice::from_ref(&d.folder));
-            f.say(key!("chat.delete.keeps"));
+    if let Some(one) = &d.one {
+        if one.title.is_empty() {
+            f.say(key!("chat.past.untitled"));
+        } else {
+            f.given(
+                key!("chat.delete.question"),
+                std::slice::from_ref(&one.title),
+            );
         }
+        if !one.when.is_empty() {
+            f.given(key!("chat.delete.when"), std::slice::from_ref(&one.when));
+        }
+    }
+    f.given(key!("said.from.folder"), d.folder.as_slice());
+    if d.one.is_none() {
+        f.say(key!("chat.delete.keeps"));
     }
     f.warn(key!("chat.delete.undo"), &[]);
     f.say(key!("chat.delete.stays"));

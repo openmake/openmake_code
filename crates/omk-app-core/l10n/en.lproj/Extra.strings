@@ -323,7 +323,7 @@
 "chat.past.untitled" = "(No title)";
 "chat.past.now" = "Current";
 "chat.past.busy" = "In use";
-"chat.past.busyWhy" = "Open in another window.";
+"chat.past.busyWhy" = "In use in another window, so it can’t be opened or deleted.";
 "chat.past.broken" = "Damaged";
 "chat.past.skipped" = "Chats that could not be read: %ld";
 "chat.past.model" = "Model";
@@ -336,6 +336,7 @@
 "chat.delete.one" = "Delete this chat?";
 "chat.delete.all" = "Delete the chats in this folder? (%ld)";
 "chat.delete.question" = "First question";
+"chat.delete.when" = "Started";
 "chat.delete.keeps" = "The current chat and chats in use in other windows are kept.";
 "chat.delete.undo" = "The earlier file contents used for undo are deleted too. This cannot be undone.";
 "chat.delete.stays" = "Changed files stay as they are. What was already sent to the AI service is not deleted.";
@@ -348,6 +349,8 @@
 "chat.past.deleted" = "Deleted: %ld.";
 "chat.past.keptBusy" = "Kept because they are in use in another window: %ld.";
 "chat.past.notDeleted" = "Could not delete: %ld.";
+"chat.past.wasGone" = "Already deleted: %ld.";
+"chat.past.nothing" = "There are no chats to delete.";
 "chat.past.deleteFailed" = "The chat could not be deleted.";
 
 "confirm.skill" = "This runs a file that belongs to a skill. Network access is not blocked. Skill and file:";

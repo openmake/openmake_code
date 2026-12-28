@@ -70,12 +70,12 @@ impl Handle {
         self.send(Msg::Sessions(Say::Open(id)));
     }
 
-    /// 하나를 지운다 — 확인 창에서 먼저 묻는다.
+    /// 목록의 하나를 그 대화의 폴더에서 지운다 — 확인 창에서 먼저 묻는다.
     pub fn sessions_delete(&self, id: String) {
         self.send(Msg::Sessions(Say::Delete(id)));
     }
 
-    /// 이 폴더의 것을 모두 지운다 — 세어서 묻고, 물을 때 센 것만 지운다.
+    /// 고른 폴더의 것을 모두 지운다 — 세어서 묻고, 물을 때 센 것만 지운다.
     pub fn sessions_delete_all(&self) {
         self.send(Msg::Sessions(Say::DeleteAll));
     }
@@ -125,7 +125,7 @@ impl<S: Shell> Controller<S> {
             }
             Say::Delete(id) => {
                 self.sessions_unask();
-                self.sessions.delete(self.chat.folder(), &id)
+                self.sessions.delete(&id)
             }
             Say::DeleteAll if self.chat.folder().is_empty() => return,
             Say::DeleteAll => {
@@ -268,7 +268,7 @@ impl<S: Shell> Controller<S> {
             }),
             Step::AskDelete(d) => {
                 let n = d.ids.len().to_string();
-                let (title, yes) = match d.title {
+                let (title, yes) = match d.one {
                     Some(_) => (
                         Text::key(key!("chat.delete.one")),
                         Text::key(key!("chat.delete.go")),

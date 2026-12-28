@@ -336,6 +336,7 @@
 "chat.delete.one" = "이 대화를 지울까요?";
 "chat.delete.all" = "이 폴더의 대화 %ld개를 지울까요?";
 "chat.delete.question" = "첫 질문";
+"chat.delete.when" = "시작한 때";
 "chat.delete.keeps" = "지금 대화와 다른 창에서 쓰는 대화는 남깁니다.";
 "chat.delete.undo" = "되돌리기에 쓰는 앞의 내용도 지웁니다. 다시 살릴 수 없습니다.";
 "chat.delete.stays" = "바뀐 파일은 그대로 둡니다. AI 서비스로 이미 보낸 내용은 지워지지 않습니다.";
@@ -348,6 +349,8 @@
 "chat.past.deleted" = "%ld개를 지웠습니다.";
 "chat.past.keptBusy" = "%ld개는 다른 창에서 쓰는 중이라 남겼습니다.";
 "chat.past.notDeleted" = "%ld개는 지우지 못했습니다.";
+"chat.past.wasGone" = "%ld개는 이미 지워져 있었습니다.";
+"chat.past.nothing" = "지울 대화가 없습니다.";
 "chat.past.deleteFailed" = "대화를 지우지 못했습니다.";
 
 "confirm.skill" = "스킬에 딸린 파일을 실행합니다. 네트워크는 막지 않습니다. 스킬의 이름과 파일:";

@@ -80,24 +80,45 @@ pub struct Row {
     /// 읽지 못한 까닭 — 엔진의 글이다. 화면이 이름을 달아 인용한다.
     pub why: Option<String>,
     pub hit: Option<Hit>,
+    /// 든 곳 — 지울 때 쓴다. 화면으로 가지 않는다.
+    #[serde(skip)]
+    pub at: Store,
 }
 
 /// 지울 대화 — 확인 창이 이것을 묻고, 허락하면 이것만 지운다. 묻는 사이에 고른 폴더가 바뀌거나 대화가 새로 생겨도 물은 것과 지우는 것이
-/// 같도록 폴더와 id 를 함께 묶는다.
+/// 같도록 든 곳과 id 를 함께 묶는다. 든 곳은 그 대화의 것이다 — 고른 폴더와 다를 수 있다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Doomed {
-    pub folder: String,
+    pub at: Store,
+    /// 그 폴더의 [`Place::short`]. 읽지 못해 모르면 없다.
+    pub folder: Option<String>,
     pub ids: Vec<String>,
-    /// 하나를 골랐으면 그 첫 질문(없으면 빈 글). 이 폴더의 것 모두면 `None`.
-    pub title: Option<String>,
+    /// 하나를 골랐으면 그 대화. 폴더의 것 모두면 `None`.
+    pub one: Option<One>,
     /// 셀 때 다른 창이 쓰고 있어 넣지 않은 것의 수.
     pub busy: usize,
 }
 
-/// 지운 결과.
+/// 지울 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct One {
+    /// [`Row::title`].
+    pub title: String,
+    /// [`Row::when`].
+    pub when: String,
+}
+
+/// 지운 결과. 수가 모두 0 이면 지울 것이 없었다.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Deleted {
+    /// 지운 폴더의 [`Place::short`] — 지우는 사이에 고른 폴더가 바뀔 수 있다. 모르면 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// 이제 없는 대화 — 화면은 이것의 탭을 닫는다.
+    pub ids: Vec<String>,
     pub gone: usize,
+    /// 다른 창이 먼저 지워 이미 없던 것.
+    pub missing: usize,
     /// 다른 창이 쓰고 있어 남긴 것.
     pub busy: usize,
     /// 그 밖의 까닭으로 지우지 못한 것.
@@ -406,23 +427,21 @@ impl Reader<'_> {
                 Done::Page(page.map_err(not_listed))
             }
             Job::Count(now) => {
+                let short = visible::line(&self.ctx.short(self.folder));
                 let counted = store.and_then(|s| {
                     let all = s.ids()?.into_iter().filter(|id| Some(id) != now.as_ref());
                     let (busy, ids): (Vec<_>, Vec<_>) = all.partition(|id| s.is_open(id));
                     Ok(Doomed {
-                        folder: self.folder.to_owned(),
+                        at: s,
+                        folder: Some(short),
                         ids,
-                        title: None,
+                        one: None,
                         busy: busy.len(),
                     })
                 });
                 Done::Counted(counted.map_err(not_deleted))
             }
-            // 물을 때의 폴더다 — 지금 고른 것이 아니다.
-            Job::Delete(d) => {
-                let at = Store::new(&self.ctx.dir, &d.folder);
-                Done::Deleted(at.map(|s| delete(&s, &d)).map_err(not_deleted))
-            }
+            Job::Delete(d) => Done::Deleted(Ok(delete(d))),
         }
     }
 
@@ -523,7 +542,7 @@ impl Reader<'_> {
                 page.skipped += 1;
                 continue;
             }
-            let ahead = self.row(here, item);
+            let ahead = self.row(item);
             if page.rows.len() == PAGE {
                 page.rest = Some(Rest {
                     ahead,
@@ -537,20 +556,11 @@ impl Reader<'_> {
         page
     }
 
-    fn row(&self, here: Option<&Store>, item: Item) -> Row {
-        let there = match &item {
-            Item::Found(f) => Some(Store::recorded(&self.ctx.dir, f.about.folder.clone())),
-            Item::Broken(..) => None,
-        };
-        let at = here.or(there.as_ref());
+    fn row(&self, item: Item) -> Row {
         let mut r = row(item);
-        r.folder = at.map(|s| self.place(s));
-        let is_open = match at {
-            Some(s) => s.is_open(&r.id),
-            None => Everywhere::new(&self.ctx.dir).is_open(&r.id),
-        };
+        r.folder = (!r.at.folder().is_empty()).then(|| self.place(&r.at));
         // Windows 에서는 쓰는 중인 파일을 읽지도 못해 까닭으로 온다.
-        if is_open {
+        if r.at.is_open(&r.id) {
             r.state = State::Busy;
             r.why = None;
         }
@@ -559,22 +569,29 @@ impl Reader<'_> {
 }
 
 /// 쓰는 중인지는 여기서 엔진의 잠금이 정한다 — 목록과 물을 때의 상태는 옛것일 수 있다.
-fn delete(store: &Store, d: &Doomed) -> Deleted {
-    let (gone, kept) = store.delete_these(d.ids.clone());
+fn delete(d: Doomed) -> Deleted {
+    let (gone, kept) = d.at.delete_these(d.ids.clone());
+    if d.one.is_none() {
+        d.at.sweep();
+    }
     let mut done = Deleted {
+        folder: d.folder,
+        ids: d.ids,
         gone,
         busy: d.busy,
         ..Deleted::default()
     };
-    for (_, why) in kept {
-        match why.as_str() {
-            IN_USE => done.busy += 1,
-            // 그 사이 다른 창이 지웠다.
-            NONE_HERE => {}
-            _ => {
-                done.failed += 1;
-                done.why.get_or_insert_with(|| visible::line(&why));
-            }
+    for (id, why) in kept {
+        if why == NONE_HERE {
+            done.missing += 1;
+            continue;
+        }
+        done.ids.retain(|i| *i != id);
+        if why == IN_USE {
+            done.busy += 1;
+        } else {
+            done.failed += 1;
+            done.why.get_or_insert_with(|| visible::line(&why));
         }
     }
     done
@@ -599,9 +616,11 @@ fn row(item: Item) -> Row {
                 after: visible::stripped(&near.after),
             }),
             id: f.id,
+            at: f.at,
         },
-        Item::Broken(id, why) => Row {
+        Item::Broken(id, at, why) => Row {
             id,
+            at,
             folder: None,
             title: String::new(),
             when: String::new(),
@@ -706,9 +725,16 @@ impl Sessions {
         if self.all {
             return Step::None;
         }
+        // 이미 지우는 중인 것은 끝까지 가고, 그 결과는 새 목록 위에서 말한다.
+        let (deleting, delete_turn) = match self.is_deleting() {
+            true => (self.deleting, self.delete_turn),
+            false => (None, 0),
+        };
         *self = Sessions {
             turn: self.turn,
             opened: self.opened,
+            deleting,
+            delete_turn,
             ..Sessions::default()
         };
         self.list(None)
@@ -787,22 +813,26 @@ impl Sessions {
         self.opened += 1;
     }
 
-    /// 하나를 지울지 묻는다. 목록에 없는 id 면 목록이 옛것이다 — 다시 읽는다.
-    pub fn delete(&mut self, folder: &str, id: &str) -> Step {
+    /// 목록의 하나를 지울지 묻는다. 목록에 없는 id 면 목록이 옛것이다 — 다시 읽는다.
+    pub fn delete(&mut self, id: &str) -> Step {
         self.clear();
         let Some(row) = self.rows.iter().find(|r| r.id == id) else {
             return self.again();
         };
-        let title = row.title.clone();
-        self.ask_delete(Doomed {
-            folder: folder.to_owned(),
+        let doomed = Doomed {
+            at: row.at.clone(),
+            folder: row.folder.as_ref().map(|p| p.short.clone()),
             ids: vec![id.to_owned()],
-            title: Some(title),
+            one: Some(One {
+                title: row.title.clone(),
+                when: row.when.clone(),
+            }),
             busy: 0,
-        })
+        };
+        self.ask_delete(doomed)
     }
 
-    /// 이 폴더의 것을 모두 지울지 묻는다 — 먼저 센다. 찾는 중에는 찾은 것만 지운다고 읽히므로 하지 않는다.
+    /// 고른 폴더의 것을 모두 지울지 묻는다 — 먼저 센다. 모든 폴더를 보는 중에도 고른 폴더의 것만이고, 확인 창이 그 폴더를 말한다. 찾는 중에는 찾은 것만 지운다고 읽히므로 하지 않는다.
     pub fn delete_all(&mut self, now: Option<&str>) -> Step {
         self.clear();
         if !self.words.is_empty() {
@@ -824,6 +854,11 @@ impl Sessions {
             return Step::None;
         }
         d.ids.retain(|id| Some(id.as_str()) != now);
+        if d.ids.is_empty() {
+            self.cannot(Text::key(key!("chat.past.nowWhy")));
+            self.deleting = None;
+            return Step::None;
+        }
         self.deleting = Some(Deleting::Working);
         self.delete_turn = self.next_turn();
         Step::Work(self.delete_turn, Job::Delete(d))
@@ -879,7 +914,8 @@ impl Sessions {
     pub fn refused(&mut self) {
         self.opening = None;
         if !self.is_deleting() {
-            self.deleting = None;
+            // 세던 것도 거둔다 — 늦게 온 셈이 뒤에 고른 것의 물음을 건드리지 않는다.
+            (self.deleting, self.delete_turn) = (None, 0);
         }
     }
 
@@ -899,8 +935,15 @@ impl Sessions {
                 // 세는 사이에 다른 것을 골랐으면 거둔 것이다.
                 match (self.deleting.take(), r) {
                     (None, _) => Step::None,
-                    // 그 사이 다른 창이 지웠거나 쓰고 있다 — 목록이 그것을 보인다.
-                    (_, Ok(d)) if d.ids.is_empty() => self.again(),
+                    // 지울 것이 없다.
+                    (_, Ok(d)) if d.ids.is_empty() => {
+                        self.deleted = Some(Deleted {
+                            folder: d.folder,
+                            busy: d.busy,
+                            ..Deleted::default()
+                        });
+                        self.again()
+                    }
                     (_, Ok(d)) => self.ask_delete(d),
                     (_, Err(e)) => {
                         self.error = Some(e);

@@ -8,7 +8,16 @@ use std::path::Path;
 use omk_app_core::l10n::{Lang, Strings};
 
 /// 0.7.2 에서 온 표에 남겨 둔, 이 앱이 쓰지 않는 문구. 표를 그대로 두려고 지우지 않는다.
-const UNUSED: &[&str] = &[];
+/// 지난 대화를 지우는 것은 화면이 아직 부르지 않는다 — 붙이면 여기서 뺀다.
+const UNUSED: &[&str] = &[
+    "chat.past.deleteAll",
+    "chat.past.deleted",
+    "chat.past.deleting",
+    "chat.past.keptBusy",
+    "chat.past.notDeleted",
+    "chat.past.nothing",
+    "chat.past.wasGone",
+];
 
 /// 문구의 인자 자리 — 차례 없는 것은 나온 대로, 번호 있는 것은 번호로.
 fn holes(s: &str) -> Vec<String> {
