@@ -18,6 +18,7 @@ use crate::chat::model::{Block, In, Model, Out, SEND_MAX, State, View};
 use crate::connect::{Key, KeyState};
 use crate::dialog::{Answer, Message};
 use crate::key;
+use crate::keys::Secret;
 use crate::l10n::{Strings, Text};
 use crate::notice::{self, CHAT_ASKS, CHAT_END};
 
@@ -174,12 +175,10 @@ impl Handle {
 }
 
 /// 엔진에 넘길 키, 또는 보낼 수 없는 까닭. 키가 있어야 하는데 없으면 키 없이 보내지 않는다.
-fn to_send(strings: &Strings, k: Key) -> Result<Option<String>, String> {
+fn to_send(strings: &Strings, k: Key) -> Result<Option<Secret>, String> {
     match k.state {
         KeyState::None => Ok(None),
-        KeyState::Stored | KeyState::File | KeyState::Env { .. } => {
-            Ok(k.value.map(|v| v.expose().to_owned()))
-        }
+        KeyState::Stored | KeyState::File | KeyState::Env { .. } => Ok(k.value),
         KeyState::EnvMissing { .. } | KeyState::Elsewhere | KeyState::Unseen => {
             Err(strings.get(key!("connect.has.needed")).to_owned())
         }
@@ -249,10 +248,17 @@ impl<S: Shell> Controller<S> {
         if self.chat.model.state() == State::None {
             return self.chat_look(self.chat.folder.clone());
         }
-        let text = self.strings.get(key!("chat.connection.later"));
-        self.chat.model.remark(text.to_owned());
+        self.chat_keeps_connection();
         self.shell.show_chat();
-        self.shell.chat_changed();
+    }
+
+    /// 쓸 연결이 바뀌었다 — 열린 대화가 있으면 그 대화는 앞의 것을 그대로 쓴다고 알린다.
+    pub(super) fn chat_keeps_connection(&mut self) {
+        if self.chat.model.state() != State::None {
+            let text = self.strings.get(key!("chat.connection.later"));
+            self.chat.model.remark(text);
+            self.shell.chat_changed();
+        }
     }
 
     /// 첫 실행 이전이 끝났다.

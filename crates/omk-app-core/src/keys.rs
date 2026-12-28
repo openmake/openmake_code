@@ -9,7 +9,7 @@ use std::fmt;
 #[cfg(any(target_os = "macos", windows))]
 use crate::identity::Identity;
 
-/// 키 값 — Debug 에 찍히지 않는다.
+/// 키 값 — Debug 에 찍히지 않고, 다 쓰면 메모리에서 지운다.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
@@ -22,6 +22,12 @@ impl Secret {
 
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
     }
 }
 

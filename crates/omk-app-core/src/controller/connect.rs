@@ -136,6 +136,7 @@ impl<S: Shell> Controller<S> {
                 });
             }
             Step::Ask(m) => self.model.show(m),
+            Step::Chosen => self.chat_keeps_connection(),
             Step::Saved(moved) => {
                 self.shell.connect_saved();
                 self.chat_connected();

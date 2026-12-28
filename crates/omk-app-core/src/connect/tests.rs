@@ -77,7 +77,7 @@ impl Pc {
     fn drive(&self, c: &mut Connect, mut step: Step) -> Option<Message> {
         loop {
             match step {
-                Step::None | Step::Saved(_) => return None,
+                Step::None | Step::Saved(_) | Step::Chosen => return None,
                 Step::Ask(m) => return Some(m),
                 Step::Work(turn, job) => step = c.done(turn, self.models.run(job)),
             }

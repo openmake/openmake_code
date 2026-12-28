@@ -26,8 +26,10 @@ use omk_desk::providers::{self, Provider};
 use omk_desk::{config, shown};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
+use crate::changed;
 use crate::chat::model::{Action, ChangeKind, Head, Update};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
@@ -77,8 +79,8 @@ pub enum End {
 
 /// 받는 쪽 — 막지 않아야 한다(엔진의 스레드들에서 불린다).
 pub type Sink = Box<dyn Fn(Msg) + Send>;
-/// 제공자의 키를 찾는다. 엔진의 스레드에서 불리므로 막아도 된다.
-pub type FindKey = dyn Fn(&Provider) -> Result<Option<String>, String> + Send + Sync;
+/// 제공자의 키를 찾는다. 키체인 창이 뜨면 답할 때까지 막히므로 따로 둔 스레드에서 부른다.
+pub type FindKey = dyn Fn(&Provider) -> Result<Option<Secret>, String> + Send + Sync;
 
 pub struct Args {
     pub ctx: Context,
@@ -519,15 +521,16 @@ impl Screen<'_> {
     }
 }
 
-fn counted(c: &Change) -> ChangeKind {
+/// 바뀐 파일 목록에 보일 수 — 확인 창의 줄 수와 같다.
+pub(crate) fn counted(c: &Change) -> ChangeKind {
     use omk_agent::ChangeKind as Kind;
     let n = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     match &c.what {
-        Kind::New(text) => ChangeKind::New {
-            lines: n(text.lines().count()),
+        Kind::New(_) => ChangeKind::New {
+            lines: n(changed::lines(&c.what).0.len()),
         },
         Kind::Edit(_) => {
-            let (added, removed) = ask::count(&ask::rows(&c.what));
+            let (added, removed) = ask::count(&changed::lines(&c.what).0);
             ChangeKind::Edit {
                 added: n(added),
                 removed: n(removed),
@@ -627,6 +630,16 @@ async fn talk(
         strings: args.strings.clone(),
         opening: Mutex::new(Some(Vec::new())),
     });
+    let find = Arc::clone(&args.key);
+    let to = open.provider.clone();
+    // 기다리는 동안에도 멈추기와 끝내기를 듣는다. 버린 뒤에 온 키는 아무도 받지 않고 지워진다.
+    let own = match until(rx, out, spawn_blocking(move || find(&to))).await {
+        Ok(Ok(Ok(own))) => own,
+        Ok(Ok(Err(why))) => return failed(out, why),
+        // 찾다가 패닉했다.
+        Ok(Err(_)) => return Cut::End,
+        Err(cut) => return unopened(out, cut),
+    };
     let env = |name: &str| std::env::var(name).ok();
     let mut secrets = known_secrets(
         &args.ctx,
@@ -636,14 +649,13 @@ async fn talk(
         &*notes,
     );
     secrets.extend(open.hide.iter().map(|s| s.expose().to_owned()));
-    let find = Arc::clone(&args.key);
     let given = Given {
         front: Arc::new(Window {
             asks: Arc::clone(asks),
             abandoned: args.strings.get(key!("chat.abandoned")).to_owned(),
         }),
         notes: Arc::clone(&notes) as Arc<dyn Notes>,
-        key: Box::new(move |p| find(p)),
+        key: Box::new(move |_| Ok(own.as_ref().map(|k| k.expose().to_owned()))),
         env: Box::new(env),
         // 앱의 대화는 언제나 묻고 언제나 가둔다 — 환경 변수로 바뀌지 않는다.
         auto_approve: false,

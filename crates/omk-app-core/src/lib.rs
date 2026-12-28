@@ -9,6 +9,7 @@
 //!   업데이트 때의 키 넘겨받기, [`update`]·[`download`] 자체 업데이트, [`l10n`] 5개 언어.
 
 pub mod agent;
+pub mod changed;
 pub mod chat;
 pub mod connect;
 pub mod controller;

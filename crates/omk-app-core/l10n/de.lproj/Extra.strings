@@ -213,4 +213,7 @@
 "chat.key.failed" = "Der Schlüssel dieser Verbindung konnte nicht aus dem Schlüsselbund gelesen werden";
 "chat.key.failed.windows" = "Der Schlüssel dieser Verbindung konnte nicht aus der Windows-Anmeldeinformationsverwaltung gelesen werden";
 "chat.key.refused" = "Der Schlüssel dieser Verbindung wurde nicht akzeptiert. Geben Sie den Schlüssel erneut ein";
-"chat.connection.later" = "Verbindung gespeichert. Diese Unterhaltung verwendet weiter die vorherige Verbindung. Die neue gilt ab „Neue Unterhaltung“.";
+"chat.connection.later" = "Diese Unterhaltung verwendet weiter die vorherige Verbindung. Die neue gilt ab „Neue Unterhaltung“.";
+"confirm.endMissing" = "Kein Zeilenumbruch am Dateiende";
+"confirm.endGone" = "Der Zeilenumbruch am Dateiende wird entfernt";
+"confirm.endAdded" = "Am Dateiende wird ein Zeilenumbruch hinzugefügt";

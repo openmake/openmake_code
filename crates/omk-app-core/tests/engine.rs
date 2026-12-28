@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open};
 use omk_app_core::chat::model::{Action, ChangeKind, Update};
 use omk_app_core::dialog::{Answer, Ask};
+use omk_app_core::keys::Secret;
 use omk_app_core::l10n::{Lang, Strings};
 use omk_bridge_conn::runtime::named_runtime;
 use omk_desk::context::Context;
@@ -21,6 +22,12 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
+
+#[cfg(target_os = "macos")]
+#[path = "engine/children.rs"]
+mod children;
+#[path = "engine/limits.rs"]
+mod limits;
 
 /// 하나를 기다리는 상한. 바쁜 장비에서도 넘지 않을 만큼 길다.
 const WAIT: Duration = Duration::from_secs(20);
@@ -343,7 +350,7 @@ fn a_refused_key_is_told_in_the_apps_words() {
     let why = "이 연결의 키를 받지 않았습니다. 키를 다시 넣어 주세요";
     for status in ["401 Unauthorized", "403 Forbidden"] {
         let refused = || plain(status, &json!({"error": {"message": "no"}}));
-        for key in [None, Some("sk-synthetic".to_owned())] {
+        for key in [None, Secret::new("sk-synthetic")] {
             let bed = Bed::new("key-turn");
             let (url, _) = bed.model(vec![refused()]);
             let given = key.clone();

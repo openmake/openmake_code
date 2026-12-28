@@ -565,9 +565,12 @@ impl Model {
         }
     }
 
-    /// 질문과 상관없는 알림을 대화에 남긴다. 상태는 그대로다.
-    pub fn remark(&mut self, text: String) {
-        self.update(Update::Note(text), 0);
+    /// 질문과 상관없는 알림을 대화에 남긴다. 상태는 그대로다. 바로 앞의 것과 같으면 되풀이하지 않는다.
+    pub fn remark(&mut self, text: &str) {
+        let last = self.view(0).blocks.pop();
+        if !matches!(last, Some(Block::Note { text: t, .. }) if t == text) {
+            self.update(Update::Note(text.to_owned()), 0);
+        }
     }
 
     /// `since` 뒤로 바뀐 것. 화면은 가진 조각 가운데 번호가 `from` 이상인 것을 버리고 `blocks` 를 잇는다.

@@ -69,6 +69,8 @@ input[type=text], input[type=password] {
   border-radius: 6px;
   background: var(--panel);
 }
+.dialog .row { min-height: 1.5em; padding-left: 2ch; text-indent: -2ch; }
+.dialog .row.numbered { padding-left: 10ch; text-indent: -10ch; }
 .dialog .add { color: var(--good); }
 .dialog .remove { color: var(--bad); }
 .dialog .skip { color: var(--dim); }
@@ -175,6 +177,9 @@ input[type=text], input[type=password] {
 .connect button { margin: 4px 0; }
 .connect .row { flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
 .connect #save { margin-inline-start: auto; }
+/* 창이 낮아도 저장 단추는 늘 보인다. 자판으로 옮긴 칸이 그 밑에 가려지지 않게 한다. */
+html:has(.connect) { scroll-padding-bottom: 64px; }
+.connect .row.save { position: sticky; bottom: 0; padding: 6px 0; background: var(--back); }
 
 /* 고르는 것 하나가 카드 하나. 고른 것은 라디오와 테두리로 함께 보인다. */
 .connect .choice { display: flex; align-items: flex-start; gap: 10px; margin: 8px 0; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-weight: 400; }

@@ -1351,11 +1351,48 @@ fn a_saved_connection_opens_the_conversation() {
     c.app.until("다시 저장", |_| times("connect_saved") == 2);
     c.app.until("다시 보임", |_| times("show chat") == 2);
     assert_eq!(times("talk open /c p"), 1);
+    // 고르기만 해도 알린다. 같은 말을 잇달아 하지 않는다.
+    h.connect_use("again".into());
+    c.until("고름", |v| v.busy.is_none());
     let v = c.app.rt.block_on(h.chat(0)).unwrap();
     assert!(
         matches!(&v.blocks[..], [Block::Note { text, .. }] if text.contains("새 대화")),
         "{:?}",
         v.blocks
+    );
+}
+
+/// 연결 창에서 다른 연결을 고르기만 해도, 열려 있는 대화에 새 연결은 새 대화부터라고 알린다. 지우는 것은 알리지 않는다.
+#[test]
+fn choosing_a_connection_tells_the_open_conversation() {
+    let c = ConnectApp::answering("chosen", 4);
+    let (h, fake) = (&c.app.handle, &c.app.fake);
+    h.launch();
+    h.connect_test(c.url.clone(), "", None);
+    c.until("붙어 봄", |v| v.tested.is_some());
+    h.connect_save(SaveForm {
+        model: "m1".into(),
+        name: Some("one".into()),
+        context_tokens: None,
+    });
+    c.until("저장", |v| v.saved.len() == 1);
+    let notes = || {
+        let v = c.app.rt.block_on(h.chat(0)).unwrap();
+        v.blocks.len()
+    };
+    // 열린 대화가 없으면 알릴 곳이 없다.
+    h.connect_use("one".into());
+    c.until("고름", |v| v.busy.is_none());
+    assert_eq!(notes(), 0);
+    h.chat_folder("/c".into());
+    fake.wait("talk open /c p");
+    let shown = fake.all().iter().filter(|l| *l == "show chat").count();
+    h.connect_use("one".into());
+    c.app.until("알림", |_| notes() == 1);
+    // 창을 앞으로 부르지는 않는다.
+    assert_eq!(
+        fake.all().iter().filter(|l| *l == "show chat").count(),
+        shown
     );
 }
 
@@ -1390,8 +1427,8 @@ fn the_conversation_uses_the_same_keys_as_the_connection_window() {
         usage_in_stream: true,
     };
     let reads = c.store.lock().reads;
-    assert_eq!(find(&to(&c.url)), Ok(Some(key.into())));
-    assert_eq!(find(&to(&c.url)), Ok(Some(key.into())));
+    assert_eq!(find(&to(&c.url)), Ok(Secret::new(key)));
+    assert_eq!(find(&to(&c.url)), Ok(Secret::new(key)));
     assert_eq!(c.store.lock().reads, reads);
     let needed = Err("이 연결의 키를 앱에 넣으세요".to_owned());
     assert_eq!(find(&to("https://other.example/v1")), needed);

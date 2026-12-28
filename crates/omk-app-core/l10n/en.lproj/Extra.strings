@@ -213,4 +213,7 @@
 "chat.key.failed" = "Could not read this connection’s key from the Keychain";
 "chat.key.failed.windows" = "Could not read this connection’s key from Credential Manager";
 "chat.key.refused" = "This connection’s key was not accepted. Enter the key again";
-"chat.connection.later" = "Connection saved. This chat keeps using the previous connection. Choose “New chat” to use the new one.";
+"chat.connection.later" = "This chat keeps using the previous connection. Choose “New chat” to use the new one.";
+"confirm.endMissing" = "No newline at the end of the file";
+"confirm.endGone" = "The newline at the end of the file is removed";
+"confirm.endAdded" = "A newline is added at the end of the file";

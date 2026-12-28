@@ -261,6 +261,17 @@ fn typing_is_not_sent_while_composing_and_keys_are_masked() {
     assert!(connect.contains("<input type=\"password\" id=\"key\""));
 }
 
+/// 확인 창은 한 덩이를 줄마다 나눠 그리고 접힌 줄을 들여 쓴다. 실제 폭에서의 꼴은 연기 시험(`tools/app-smoke/smoke.cjs`)이 잰다.
+#[test]
+fn a_wrapped_line_is_indented() {
+    let js = read("crates/omk-app/ui/dialog.js");
+    assert_eq!(js.matches("pre.append(rows(").count(), 2);
+    assert_eq!(js.matches("el('pre', 'command');").count(), 2);
+    let css = read("crates/omk-app/ui/style.css");
+    assert!(css.contains("padding-left: 2ch; text-indent: -2ch;"));
+    assert!(css.contains("padding-left: 10ch; text-indent: -10ch;"));
+}
+
 /// 판은 루트 `Cargo.toml` 한 곳에만 있다 — 앱·CLI·설치 파일이 모두 그것을 읽는다. 릴리스 태그와는 `tools/release.mjs` 가 견준다.
 #[test]
 fn the_version_is_written_once() {

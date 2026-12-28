@@ -534,8 +534,8 @@ enum Phase {
     Finding,
     Testing(Target),
     Saving(New),
-    /// 고르거나 지운다.
-    Changing,
+    Choosing,
+    Forgetting,
 }
 
 /// 부르는 쪽이 할 일.
@@ -549,6 +549,8 @@ pub enum Step {
     Ask(Message),
     /// 저장했다 — 창을 닫는다. 읽지 못하는 파일을 옮겼으면 옮긴 이름.
     Saved(Option<String>),
+    /// 쓸 연결을 바꿨다. 창은 그대로 둔다.
+    Chosen,
 }
 
 /// 연결 창의 상태. 번호의 0 은 "기다리는 것이 없다"다.
@@ -615,7 +617,7 @@ impl Connect {
         self.job_turn = self.turn;
         match phase {
             // 이 일이 새 목록을 준다. 먼저 읽던 목록이 나중에 와 덮지 않게 한다.
-            Phase::Saving(_) | Phase::Changing => self.list_turn = self.turn,
+            Phase::Saving(_) | Phase::Choosing | Phase::Forgetting => self.list_turn = self.turn,
             Phase::Finding => self.find_turn = self.turn,
             _ => {}
         }
@@ -659,7 +661,10 @@ impl Connect {
     ///
     /// 뒤에 부른 것이 이긴다 — 앞의 것은 묻던 것이든 하던 것이든 받은 키와 함께 버린다. 저장하거나 지우는 중에는 받지 않는다.
     pub fn test(&mut self, base_url: &str, key: Option<Secret>, name: Option<&str>) -> Step {
-        if matches!(self.phase, Phase::Saving(_) | Phase::Changing) {
+        if matches!(
+            self.phase,
+            Phase::Saving(_) | Phase::Choosing | Phase::Forgetting
+        ) {
             return Step::None;
         }
         self.phase = Phase::Idle;
@@ -770,7 +775,7 @@ impl Connect {
         if !self.has(name) {
             return self.fail(At::Form.key(key!("connect.err.gone")));
         }
-        self.work(Phase::Changing, Job::Use(name.to_owned()))
+        self.work(Phase::Choosing, Job::Use(name.to_owned()))
     }
 
     pub fn forget(&mut self, name: &str) -> Step {
@@ -801,7 +806,7 @@ impl Connect {
                 new.agreed = true;
                 self.work(Phase::Saving(new.clone()), Job::Save(new))
             }
-            Phase::Asking(Asked::Forget(name)) => self.work(Phase::Changing, Job::Forget(name)),
+            Phase::Asking(Asked::Forget(name)) => self.work(Phase::Forgetting, Job::Forget(name)),
             other => {
                 self.phase = other;
                 Step::None
@@ -844,7 +849,14 @@ impl Connect {
                     Err(why) => self.error = Some(why),
                 }
             }
-            (Phase::Changing, Done::Changed(r, listing)) => {
+            (Phase::Choosing, Done::Changed(r, listing)) => {
+                self.listing = listing;
+                match r {
+                    Ok(_) => return Step::Chosen,
+                    Err(why) => self.error = Some(why),
+                }
+            }
+            (Phase::Forgetting, Done::Changed(r, listing)) => {
                 self.listing = listing;
                 self.error = r.err();
             }
@@ -904,7 +916,7 @@ impl Connect {
                 Phase::Asking(_) => Some("asking"),
                 Phase::Finding => Some("finding"),
                 Phase::Testing(_) => Some("testing"),
-                Phase::Saving(_) | Phase::Changing => Some("saving"),
+                Phase::Saving(_) | Phase::Choosing | Phase::Forgetting => Some("saving"),
             },
             found: self.found.as_ref().map(|all| {
                 all.iter()

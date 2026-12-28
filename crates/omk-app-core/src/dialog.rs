@@ -15,6 +15,7 @@ use omk_desk::ask::{self, Mark};
 use omk_desk::front::Early;
 use serde::Serialize;
 
+use crate::changed::{self, End};
 use crate::identity::APP_NAME;
 use crate::key;
 use crate::l10n::{Strings, Text};
@@ -237,7 +238,7 @@ pub struct DetailView {
     pub all_hint: Option<String>,
 }
 
-/// 같은 꼴의 이어진 줄들. 앞의 `+`·`-` 가 글에 들어 있어 색을 보지 못해도 갈린다.
+/// 같은 꼴의 이어진 줄들. 앞의 `+`·`-` 가 글에 들어 있어 색을 보지 못해도 갈린다. 화면은 줄마다 나눠 그리고 접힌 줄을 들여 쓴다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BlockView {
     pub mark: &'static str,
@@ -499,7 +500,7 @@ fn all_hint(c: &Confirm, s: &Strings) -> Option<String> {
 
 /// 하위 에이전트가 물었으면 그 이름을 적은 줄.
 fn asked_by(c: &Confirm, s: &Strings) -> Vec<String> {
-    let name = c.subagent.as_deref().map(visible::line);
+    let name = c.subagent.as_deref().map(visible::name_plain);
     name.map(|n| s.text(&Text::with(key!("confirm.subagent"), n)))
         .into_iter()
         .collect()
@@ -544,18 +545,18 @@ fn command_view(c: &Confirm, e: &Exec, s: &Strings) -> CommandView {
 
 fn change_view(c: &Confirm, change: &Change, s: &Strings) -> DetailView {
     let of = |key, arg: String| s.text(&Text::with(key, arg));
-    let mut lines = vec![of(key!("confirm.file"), visible::exact_plain(&change.path))];
+    let mut lines = vec![of(key!("confirm.file"), visible::name_plain(&change.path))];
     if let Some(real) = &change.real {
         let key = match change.what {
             ChangeKind::Unlink => key!("confirm.keptFile"),
             _ => key!("confirm.realFile"),
         };
-        lines.push(of(key, visible::exact_plain(real)));
+        lines.push(of(key, visible::name_plain(real)));
     }
     if let ChangeKind::Delete(bytes) = change.what {
         lines.push(of(key!("confirm.bytes"), bytes.to_string()));
     }
-    let rows = ask::rows(&change.what);
+    let (rows, end) = changed::lines(&change.what);
     let mut notes = asked_by(c, s);
     if ask::preview(&rows, ask::CHANGE).1 {
         notes.push(of(key!("confirm.longChange"), rows.len().to_string()));
@@ -563,9 +564,9 @@ fn change_view(c: &Confirm, change: &Change, s: &Strings) -> DetailView {
     let mut blocks: Vec<BlockView> = Vec::new();
     for r in &rows {
         let (mark, text) = match r.mark {
-            Mark::Added => ("add", format!("+ {}", visible::exact_plain(&r.text))),
-            Mark::Removed => ("remove", format!("- {}", visible::exact_plain(&r.text))),
-            Mark::Same => ("same", format!("  {}", visible::exact_plain(&r.text))),
+            Mark::Added => ("add", format!("+ {}", visible::command_plain(&r.text))),
+            Mark::Removed => ("remove", format!("- {}", visible::command_plain(&r.text))),
+            Mark::Same => ("same", format!("  {}", visible::command_plain(&r.text))),
             Mark::Skipped(n) => ("skip", of(key!("confirm.sameLines"), n.to_string())),
         };
         match blocks.last_mut() {
@@ -575,6 +576,17 @@ fn change_view(c: &Confirm, change: &Change, s: &Strings) -> DetailView {
             }
             _ => blocks.push(BlockView { mark, text }),
         }
+    }
+    if let Some(end) = end {
+        let key = match end {
+            End::Missing => key!("confirm.endMissing"),
+            End::Gone => key!("confirm.endGone"),
+            End::Added => key!("confirm.endAdded"),
+        };
+        blocks.push(BlockView {
+            mark: "skip",
+            text: s.get(key).to_owned(),
+        });
     }
     DetailView {
         notes,
@@ -598,11 +610,11 @@ fn call_view(c: &Confirm, call: &McpCall, s: &Strings) -> DetailView {
     DetailView {
         notes,
         lines: vec![
-            of(key!("confirm.server"), visible::line(&call.server)),
-            of(key!("confirm.tool"), visible::line(&call.tool)),
+            of(key!("confirm.server"), visible::name_plain(&call.server)),
+            of(key!("confirm.tool"), visible::name_plain(&call.tool)),
         ],
         blocks: vec![BlockView {
-            mark: "same",
+            mark: "call",
             text: visible::numbered(&call.arguments, lines, visible::command_plain),
         }],
         all_hint: all_hint(c, s),
@@ -967,6 +979,151 @@ mod tests {
         assert_eq!(got.notes, ["긴 변경입니다(101줄). 끝까지 내려 확인하세요."]);
         assert_eq!(got.lines[1], "실제로 바뀌는 파일: b.rs");
         assert!(got.blocks[0].text.ends_with("+ END"));
+        // 끝에 줄바꿈이 없는 것은 말로 알린다.
+        assert_eq!(got.blocks[1].mark, "skip");
+        assert_eq!(got.blocks[1].text, "파일 끝에 줄바꿈이 없습니다");
+    }
+
+    /// 확인 창에 보인 더한 줄·뺀 줄의 수와, 바뀐 파일 목록의 수가 같다.
+    #[test]
+    fn the_changed_files_list_counts_what_was_shown() {
+        use crate::chat::model::ChangeKind as Counted;
+        let edit = |old, new| ChangeKind::Edit(omk_agent::line_diff(old, new));
+        for (what, added, removed) in [
+            (ChangeKind::New("a\nb\n".into()), 2, 0),
+            (ChangeKind::New("a\nb".into()), 2, 0),
+            (ChangeKind::New(String::new()), 0, 0),
+            (edit("a\n", "a\nb\n"), 1, 0),
+            (edit("a\nb\n", "a"), 0, 1),
+            (edit("a", "a\n"), 0, 0),
+            (edit("a\nb", "c\n"), 1, 2),
+        ] {
+            let change = Change {
+                path: "a".into(),
+                real: None,
+                what,
+            };
+            let told = match crate::agent::counted(&change) {
+                Counted::New { lines } => (lines, 0),
+                Counted::Edit { added, removed } => (added, removed),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(told, (added, removed), "{:?}", change.what);
+            let mut d = Dialogs::default();
+            d.push(chat(1, Ask::Change(change)));
+            let got = d.view(&ko(), Instant::now()).unwrap().detail.unwrap();
+            let shown = |mark: &str| -> usize {
+                let of = got.blocks.iter().filter(|b| b.mark == mark);
+                of.map(|b| b.text.split('\n').count()).sum()
+            };
+            assert_eq!(
+                (shown("add"), shown("remove")),
+                (added as usize, removed as usize)
+            );
+        }
+    }
+
+    /// 빈칸의 수나 빈칸처럼 보이는 글자만 다른 이름은 다르게 보이고, 빈칸으로 뒤의 글을 밀지 못한다.
+    #[test]
+    fn blanks_in_names_and_changes_are_shown() {
+        let of = |ask| {
+            let mut d = Dialogs::default();
+            d.push(chat(1, ask));
+            d.view(&ko(), Instant::now()).unwrap()
+        };
+        let got = of(Ask::Change(Change {
+            path: "a  b.rs".into(),
+            real: Some(" c.rs".into()),
+            what: ChangeKind::Edit(vec![DiffLine::Added("ok()   x".into())]),
+        }));
+        let got = got.detail.unwrap();
+        assert_eq!(got.lines[0], "파일: a⟦␣␣⟧b.rs");
+        assert!(got.lines[1].ends_with(": ⟦␣⟧c.rs"));
+        assert_eq!(got.blocks[0].text, "+ ok()⟦␣␣␣⟧x");
+        let call = McpCall {
+            server: "sa\u{3164}fe".into(),
+            tool: "re  ad\u{2800}".into(),
+            ..mcp("{}", None)
+        };
+        let got = of(Ask::Mcp(call)).detail.unwrap();
+        assert_eq!(
+            got.lines,
+            ["서버: sa⟦\\u{3164}⟧fe", "도구: re⟦␣␣⟧ad⟦\\u{2800}⟧"]
+        );
+        let e = Exec {
+            base: "/a  b".into(),
+            ..exec("ls", None, true)
+        };
+        let got = of(Ask::Exec(e)).command.unwrap();
+        assert!(got.folder.contains("/a⟦␣␣⟧b"), "{}", got.folder);
+    }
+
+    /// 두 쪽의 물음을 섞고 거두고 답한다 — 답은 언제나 화면에 보인 그 물음의 것이다.
+    #[test]
+    fn an_answer_goes_to_the_question_that_was_shown() {
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let (mut d, mut now) = (Dialogs::default(), Instant::now());
+        let (mut next, mut answered, mut stale) = (0u64, 0, 0);
+        let mut seen: Vec<(u64, String)> = Vec::new();
+        for _ in 0..50_000 {
+            match rnd(6) {
+                0 | 1 => {
+                    next += 1;
+                    // 두 쪽이 같은 번호를 쓴다.
+                    let id = next / 2;
+                    let asker = if next.is_multiple_of(2) {
+                        Asker::Chat(id)
+                    } else {
+                        Asker::Host {
+                            generation: 1,
+                            id,
+                            folder: "/a".into(),
+                        }
+                    };
+                    let ask = Ask::Exec(exec(&format!("{asker:?}"), Some("t"), true));
+                    d.push(Kind::Confirm(Confirm {
+                        asker,
+                        subagent: None,
+                        ask,
+                    }));
+                }
+                2 => {
+                    let (n, chat) = (rnd(3), rnd(2) == 0);
+                    d.withdraw(|a| match a {
+                        Asker::Chat(i) => chat && i % 3 == n,
+                        Asker::Host { id, .. } => !chat && id % 3 == n,
+                    });
+                }
+                3 => {
+                    if let Some(v) = d.view(&ko(), now) {
+                        seen.push((v.id, v.command.unwrap().text));
+                    }
+                }
+                4 => now += ARM * u32::try_from(rnd(3)).unwrap() / 2,
+                _ => {
+                    // 지금 것이나 옛 화면에서 온 답.
+                    let back = usize::try_from(rnd(3)).unwrap();
+                    let Some((id, text)) = seen.iter().rev().nth(back).cloned() else {
+                        continue;
+                    };
+                    match d.answer(id, Button::RunAll, now) {
+                        Some(Outcome::Confirm { asker, .. }) => {
+                            assert_eq!(format!("{asker:?}"), text);
+                            answered += 1;
+                        }
+                        Some(o) => panic!("{o:?}"),
+                        None => stale += 1,
+                    }
+                }
+            }
+        }
+        assert!(answered > 100 && stale > 100, "{answered} {stale}");
     }
 
     #[test]
@@ -976,7 +1133,7 @@ mod tests {
             d.push(chat(1, Ask::Mcp(mcp("{\n  \"a\": 1\n}", isolated))));
             let got = d.view(&ko(), Instant::now()).unwrap().detail.unwrap();
             assert_eq!(got.notes.len(), warned, "{isolated:?}");
-            assert_eq!(got.lines, ["서버: files\\n", "도구: rm"]);
+            assert_eq!(got.lines, ["서버: files⟦\\n⟧", "도구: rm"]);
             assert!(got.blocks[0].text.contains("\"a\": 1"));
         }
     }

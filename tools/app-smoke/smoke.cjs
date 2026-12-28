@@ -105,6 +105,25 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       assert.ok(text.includes('work⟦␣␣⟧& '), '폴더 이름의 겹친 빈칸이 하나로 보인다');
       assert.equal(await app.eval('dialog', 'document.querySelectorAll("b, img").length'), 0, 'HTML 로 해석됐다');
       assert.equal(await app.eval('dialog', 'document.activeElement.tagName'), 'BODY', '초점이 단추에 있다');
+      // 폭에 맞춰 접힌 줄이 새 줄로 보이지 않는다 — 이어진 줄은 모두 첫 칸보다 안에서 시작한다.
+      const folds = await app.eval('dialog', `(() => {
+        const long = (sign) => sign + 'x'.repeat(700);
+        const box = detail({ notes: [], lines: [], blocks: [
+          { mark: 'add', text: long('+ ') + '\\n' + long('+ ') }, { mark: 'remove', text: long('- ') }, { mark: 'call', text: long('  1 │ ') },
+        ] });
+        document.getElementById('content').append(box);
+        const got = [...box.querySelectorAll('.row')].map((row) => {
+          const r = document.createRange();
+          r.selectNodeContents(row);
+          const all = [...r.getClientRects()];
+          const next = all.filter((c) => c.top > all[0].top + 4).map((c) => c.left);
+          return { folded: next.length, first: all[0].left, rest: Math.min(...next) };
+        });
+        box.remove();
+        return JSON.stringify(got);
+      })()`);
+      assert.equal(folds.length, 4);
+      for (const f of folds) assert.ok(f.folded > 0 && f.rest > f.first + 8, JSON.stringify(folds));
       await shot(app, 'confirm');
       assert.deepEqual(await app.invoke('dialog', 'dialog_answer', { id: 999, button: 'run' }), { ok: false });
       assert.deepEqual(await app.invoke('dialog', 'dialog_answer', { id: 1, button: 'constructor' }), { ok: false });

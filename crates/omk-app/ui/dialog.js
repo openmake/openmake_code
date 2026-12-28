@@ -2,10 +2,18 @@
 let shown = null;
 let timer = 0;
 
+/** 줄마다 하나로 나눠 그린다. 폭에 맞춰 접힌 줄은 들여 쓰여 새 줄로 보이지 않는다. 번호가 붙은 줄은 번호의 자리보다 더 들어간다. */
+function rows(mark, text, numbered) {
+  const box = el('div', mark);
+  for (const l of text.split('\n')) box.append(el('div', numbered ? 'row numbered' : 'row', l));
+  return box;
+}
+
 function command(c) {
   const box = el('section');
   for (const n of c.notes) box.append(el('p', 'warn', n));
-  const pre = el('pre', 'command', c.text);
+  const pre = el('pre', 'command');
+  pre.append(rows('', c.text, c.text.includes('\n')));
   pre.tabIndex = 0;
   box.append(pre, el('p', 'note', c.folder), el('p', c.sandbox ? 'note' : 'warn', c.sandboxNote));
   if (c.allHint) box.append(el('p', 'note', c.allHint));
@@ -20,7 +28,7 @@ function detail(d) {
   if (d.blocks.length) {
     const pre = el('pre', 'command');
     pre.tabIndex = 0;
-    for (const b of d.blocks) pre.append(el('div', b.mark, b.text));
+    for (const b of d.blocks) pre.append(rows(b.mark, b.text, b.mark === 'call'));
     box.append(pre);
   }
   if (d.allHint) box.append(el('p', 'note', d.allHint));
