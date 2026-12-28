@@ -340,7 +340,7 @@ impl Backend for FakeOs {
             env: &|_| None,
             notes: &past::Quiet,
         };
-        reader.run(job, || self.chat_ready(folder, served))
+        reader.run(job, |folder| self.chat_ready(folder, served))
     }
     fn web_url(&self, server: &str) -> String {
         if server.contains("evil") {

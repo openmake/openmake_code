@@ -4,7 +4,7 @@
 //! Windows 에서는 소유자와 권한을 보지 않는다 — 사용자 폴더의 ACL 을 물려받는다.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -23,6 +23,11 @@ const EXT: &str = "jsonl";
 const FILE_MAX: u64 = 256 * 1024 * 1024;
 const NONE_HERE: &str = "이 폴더에 그런 세션이 없습니다";
 const ELSEWHERE: &str = "다른 폴더에서 시작한 세션입니다 — 그 폴더에서 이어 하세요(--dir)";
+
+const FOLDER_GONE: &str = "이 대화를 나눈 폴더가 없어졌습니다";
+const OTHER_FOLDER: &str = "다른 폴더에서 시작한 세션입니다";
+/// 세션 파일의 첫 줄에서 읽는 길이.
+const HEAD_MAX: u64 = 64 * 1024;
 
 /// 한 작업 폴더의 세션들.
 #[derive(Clone)]
@@ -170,23 +175,153 @@ pub fn unopened(why: String) -> Said {
         IN_USE => "session_busy",
         ELSEWHERE => "session_elsewhere",
         NONE_HERE => "session_gone",
+        FOLDER_GONE => "session_folder_gone",
         _ => "session_unopened",
     };
     Said::new(name, &[&why], why.as_str())
+}
+
+/// 세션 폴더 하나에 든 것 — 마지막으로 쓴 때와 id.
+fn ids_in(dir: &Path) -> Result<Vec<(SystemTime, String)>, String> {
+    let list = fs::read_dir(dir).map_err(|e| failed("세션 폴더를 읽지 못했습니다", dir, &e))?;
+    Ok(list
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let id = name.strip_suffix(&format!(".{EXT}"))?;
+            let at = e.metadata().and_then(|m| m.modified());
+            valid_id(id).then(|| (at.unwrap_or(SystemTime::UNIX_EPOCH), id.to_owned()))
+        })
+        .collect())
+}
+
+/// 모든 폴더의 세션들. 어느 폴더의 것인지는 세션 파일의 첫 줄이 말한다.
+pub struct Everywhere {
+    base: PathBuf,
+}
+
+impl Everywhere {
+    pub fn new(base: &Path) -> Everywhere {
+        Everywhere {
+            base: base.to_owned(),
+        }
+    }
+
+    /// 세션 폴더들. 링크이거나 남의 것이면 뺀다 — 하나 때문에 나머지를 못 보지 않게 한다.
+    fn dirs(&self) -> Result<Vec<PathBuf>, String> {
+        let all = self.base.join(DIR_NAME);
+        if !folder_ok(&self.base)? || !folder_ok(&all)? {
+            return Ok(Vec::new());
+        }
+        let list =
+            fs::read_dir(&all).map_err(|e| failed("세션 폴더를 읽지 못했습니다", &all, &e))?;
+        let dirs = list.flatten().map(|e| e.path());
+        Ok(dirs.filter(|d| folder_ok(d) == Ok(true)).collect())
+    }
+
+    /// 최근에 쓴 것부터 하나씩 읽는다.
+    pub fn rows(&self) -> Result<impl Iterator<Item = Row> + use<>, String> {
+        let mut found = Vec::new();
+        for dir in self.dirs()? {
+            let here = ids_in(&dir).unwrap_or_default();
+            found.extend(here.into_iter().map(|(at, id)| (at, id, dir.clone())));
+        }
+        found.sort_by(|a, b| b.cmp(a));
+        let base = self.base.clone();
+        Ok(found.into_iter().map(move |(_, id, dir)| Row {
+            loaded: open(&file_in(&dir, &id), false)
+                .and_then(|f| read(&f))
+                .and_then(|bytes| load(&bytes))
+                .and_then(|l| {
+                    let store = Store::recorded(&base, l.header.folder.clone());
+                    (store.dir == dir)
+                        .then_some(l)
+                        .ok_or_else(|| OTHER_FOLDER.to_owned())
+                }),
+            id,
+        }))
+    }
+
+    fn dir_of(&self, id: &str) -> Result<PathBuf, String> {
+        let mut dirs = match valid_id(id) {
+            true => self.dirs()?.into_iter(),
+            false => Vec::new().into_iter(),
+        };
+        dirs.find(|d| matches!(look(&file_in(d, id)), Ok(Some(_))))
+            .ok_or_else(|| NONE_HERE.to_owned())
+    }
+
+    /// 이 세션이 든 곳. 첫 줄만 읽는다.
+    pub fn find(&self, id: &str) -> Result<Store, String> {
+        let dir = self.dir_of(id)?;
+        let mut line = Vec::new();
+        BufReader::new(open(&file_in(&dir, id), false)?)
+            .take(HEAD_MAX)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| {
+                if busy(&e) {
+                    IN_USE.to_owned()
+                } else {
+                    format!("세션 파일을 읽지 못했습니다: {e}")
+                }
+            })?;
+        let store = Store::recorded(&self.base, load(&line)?.header.folder);
+        if store.dir == dir {
+            Ok(store)
+        } else {
+            Err(OTHER_FOLDER.to_owned())
+        }
+    }
+
+    /// 어느 창이 쓰는 중인가([`Store::is_open`]). 읽지 못한 것도 본다.
+    pub fn is_open(&self, id: &str) -> bool {
+        self.dir_of(id).is_ok_and(|dir| {
+            let store = Store {
+                base: self.base.clone(),
+                folder: String::new(),
+                dir,
+            };
+            store.is_open(id)
+        })
+    }
+}
+
+fn file_in(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.{EXT}"))
 }
 
 impl Store {
     pub fn new(base: &Path, folder: &str) -> Result<Store, String> {
         let folder =
             realpath::native(folder).map_err(|_| format!("폴더가 존재하지 않습니다: {folder}"))?;
+        Ok(Store::recorded(base, folder))
+    }
+
+    /// 세션 파일에 적힌 폴더([`Header::folder`])의 것 — 폴더가 없어졌어도 된다.
+    pub fn recorded(base: &Path, folder: String) -> Store {
         // 폴더 해시는 기기 id 와 같은 셈이다(sha256 앞 12자). 겹쳐도 파일 첫 줄의 폴더로 가린다.
         let hash = root_device_id("", &folder);
         let dir = base.join(DIR_NAME).join(hash.trim_start_matches("-r-"));
-        Ok(Store {
+        Store {
             base: base.to_owned(),
             folder,
             dir,
-        })
+        }
+    }
+
+    /// 작업 폴더가 그 자리에 그대로 있는가. 링크로 바뀌었으면 같은 폴더가 아니다.
+    pub fn is_there(&self) -> bool {
+        Path::new(&self.folder).is_dir()
+            && realpath::native(&self.folder).is_ok_and(|real| real == self.folder)
+    }
+
+    /// 여기서 이어 할 수 있는가 — 폴더가 없어졌으면 까닭.
+    pub fn check_there(&self) -> Result<(), String> {
+        if self.is_there() {
+            Ok(())
+        } else {
+            Err(FOLDER_GONE.to_owned())
+        }
     }
 
     /// 심링크를 푼 작업 폴더.
@@ -199,7 +334,7 @@ impl Store {
     }
 
     fn file(&self, id: &str) -> PathBuf {
-        self.dir.join(format!("{id}.{EXT}"))
+        file_in(&self.dir, id)
     }
 
     /// 이 폴더의 세션 폴더가 있는가. 길목에 링크나 남의 것이 있으면 오류다.
@@ -292,7 +427,7 @@ impl Store {
     fn check(&self, bytes: &[u8]) -> Result<Loaded, String> {
         let loaded = load(bytes)?;
         if loaded.header.folder != self.folder {
-            return Err("다른 폴더에서 시작한 세션입니다".to_owned());
+            return Err(OTHER_FOLDER.to_owned());
         }
         Ok(loaded)
     }
@@ -308,17 +443,7 @@ impl Store {
         if !self.exists()? {
             return Ok(Vec::new());
         }
-        let list = fs::read_dir(&self.dir)
-            .map_err(|e| failed("세션 폴더를 읽지 못했습니다", &self.dir, &e))?;
-        let mut found: Vec<(SystemTime, String)> = list
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                let id = name.strip_suffix(&format!(".{EXT}"))?;
-                let at = e.metadata().and_then(|m| m.modified());
-                valid_id(id).then(|| (at.unwrap_or(SystemTime::UNIX_EPOCH), id.to_owned()))
-            })
-            .collect();
+        let mut found = ids_in(&self.dir)?;
         found.sort_by(|a, b| b.cmp(a));
         Ok(found.into_iter().map(|(_, id)| id).collect())
     }
@@ -330,11 +455,15 @@ impl Store {
 
     /// [`last_link`](Self::last_link) 와 같되, 읽지 못하면 까닭을 준다.
     pub fn linked_to(&self, id: &str) -> Result<(String, String), String> {
+        Ok(linked(&self.read(id)?.conversation))
+    }
+
+    /// 읽기만 한다 — 잠그지 않아 쓰는 창을 막지 않는다. Windows 는 쓰는 중인 것을 읽지 못한다.
+    pub fn read(&self, id: &str) -> Result<Loaded, String> {
         if !valid_id(id) || !self.exists()? {
             return Err(NONE_HERE.to_owned());
         }
-        let bytes = read(&open(&self.file(id), false)?)?;
-        Ok(linked(&self.check(&bytes)?.conversation))
+        self.check(&read(&open(&self.file(id), false)?)?)
     }
 
     /// 어느 창이 쓰는 중인가. 보는 동안만 잠근다 — 파일은 바꾸지 않는다.
@@ -412,10 +541,11 @@ impl Store {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use std::fs;
+    use std::fs::{self, File};
     use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
 
-    use super::Store;
+    use super::{Everywhere, NONE_HERE, OTHER_FOLDER, Store, unopened};
 
     struct Tmp(PathBuf);
     impl Drop for Tmp {
@@ -477,6 +607,59 @@ mod tests {
     }
 
     /// 쓰는 중인 세션(이 창의 것도)은 목록에 내용이 보인다. Windows 의 파일 잠금은 남의 읽기까지 막아 "읽지 못함"이었다.
+    /// 모든 폴더의 것을 최근에 쓴 것부터 준다. 폴더가 없어져도 읽히고, 적힌 폴더와 든 곳이 다르면 열지 않는다.
+    #[test]
+    fn sessions_of_every_folder_are_found() {
+        let t = tmp("every");
+        let base = t.0.join(".openmake");
+        let all = Everywhere::new(&base);
+        assert_eq!(all.rows().unwrap().count(), 0);
+        let (a, b) = (store(&t, "a"), store(&t, "b"));
+        let (old, new) = (written(&a), written(&b));
+        let f = File::options().append(true).open(a.file(&old)).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        drop(f);
+        let ids = || -> Vec<String> { all.rows().unwrap().map(|r| r.id).collect() };
+        assert_eq!(ids(), [new.clone(), old.clone()]);
+        assert_eq!(all.find(&old).unwrap().folder(), a.folder());
+        assert!(all.find(&old).unwrap().check_there().is_ok());
+
+        fs::remove_dir(t.0.join("a")).unwrap();
+        let gone = all.find(&old).unwrap();
+        assert_eq!(
+            unopened(why(gone.check_there())).name,
+            "session_folder_gone"
+        );
+        assert!(gone.read(&old).is_ok());
+        assert_eq!(ids().len(), 2);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(t.0.join("b"), t.0.join("a")).unwrap();
+            assert!(!gone.is_there());
+        }
+
+        // 다른 폴더의 자리로 옮긴 파일, 없는 것, 경로를 끼운 것.
+        fs::rename(a.file(&old), b.file(&old)).unwrap();
+        assert_eq!(why(all.find(&old)), OTHER_FOLDER);
+        assert!(
+            all.rows()
+                .unwrap()
+                .any(|r| r.id == old && r.loaded.is_err())
+        );
+        for id in ["00000000-0000-4000-8000-000000000000", "../config"] {
+            assert_eq!(why(all.find(id)), NONE_HERE);
+        }
+        #[cfg(unix)]
+        {
+            let out = t.0.join("out");
+            fs::rename(b.dir(), &out).unwrap();
+            std::os::unix::fs::symlink(&out, b.dir()).unwrap();
+            assert_eq!(ids().len(), 0);
+            assert_eq!(why(all.find(&new)), NONE_HERE);
+        }
+    }
+
     #[test]
     fn a_session_in_use_is_listed_with_its_question() {
         let t = tmp("in-use");

@@ -96,6 +96,7 @@ const OPEN: [(&str, &[&str]); 5] = [
             "allow-chat-sessions-find",
             "allow-chat-sessions-more",
             "allow-chat-sessions-open",
+            "allow-chat-session-look",
             "allow-chat-changes",
             "allow-chat-changed",
             "allow-chat-diff",

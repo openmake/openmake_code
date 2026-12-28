@@ -3,7 +3,7 @@
 
 use omk_agent::{Loaded, Speaker};
 
-use crate::sessions::{Row, Store};
+use crate::sessions::{Everywhere, Row, Store};
 use crate::text;
 
 /// 첫 질문의 길이(UTF-16 단위).
@@ -153,6 +153,8 @@ fn around(text: &str, term: &Term) -> Near {
 
 /// 대화 하나를 알아보게 하는 것.
 pub struct About {
+    /// 대화를 나눈 폴더(전체 경로).
+    pub folder: String,
     /// 시작한 때([`text::when`]).
     pub when: String,
     pub turns: usize,
@@ -162,6 +164,7 @@ pub struct About {
 
 pub fn about(l: &Loaded, hide: Hide<'_>) -> About {
     About {
+        folder: l.header.folder.clone(),
         when: text::when(Some(&l.header.created)),
         turns: l.conversation.questions(),
         question: plain(&hide(l.conversation.first_question().unwrap_or(""))),
@@ -193,6 +196,14 @@ impl Search {
     pub fn new(store: &Store, query: Option<Query>) -> Result<Search, String> {
         Ok(Search {
             rows: Box::new(store.rows()?),
+            query,
+        })
+    }
+
+    /// 모든 폴더의 것에서 찾는다.
+    pub fn everywhere(all: &Everywhere, query: Option<Query>) -> Result<Search, String> {
+        Ok(Search {
+            rows: Box::new(all.rows()?),
             query,
         })
     }

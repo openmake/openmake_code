@@ -30,6 +30,7 @@ const COMMANDS: &[&str] = &[
     "chat_sessions_find",
     "chat_sessions_more",
     "chat_sessions_open",
+    "chat_session_look",
     "chat_stop",
     "chat_new",
     "chat_pick_folder",

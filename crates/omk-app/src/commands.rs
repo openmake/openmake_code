@@ -52,6 +52,7 @@ pub fn handler(now: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
         "files_find" => reply(invoke, files_find),
         "chat_undo" => reply(invoke, chat_undo),
         "chat_sessions" => reply(invoke, chat_sessions),
+        "chat_session_look" => reply(invoke, chat_session_look),
         "connect_view" => reply(invoke, connect_view),
         "connect_test" => reply(invoke, connect_test),
         "connect_save" => reply(invoke, connect_save),
@@ -294,8 +295,19 @@ async fn chat_sessions(view: Webview, _: IgnoredAny) -> Reply<sessions::View> {
 }
 
 #[tauri::command]
-pub fn chat_sessions_find(app: State<'_, App>, text: String) {
-    app.handle.sessions_find(text);
+pub fn chat_sessions_find(app: State<'_, App>, text: String, all: Option<bool>) {
+    app.handle.sessions_find(text, all.unwrap_or(false));
+}
+
+#[derive(Deserialize)]
+struct Look {
+    id: String,
+    before: Option<u64>,
+}
+
+async fn chat_session_look(view: Webview, a: Look) -> Reply<sessions::Shown> {
+    let handle = &view.state::<App>().handle;
+    handle.session_look(a.id, a.before).await.ok_or(())
 }
 
 #[tauri::command]

@@ -371,7 +371,8 @@
 "said.notMoved" = "대화를 다른 곳으로 보내지 않기로 해서 열지 않았습니다.";
 "said.sessionBusy" = "다른 창이나 터미널에서 쓰고 있는 대화입니다. 그쪽을 닫고 다시 여세요.";
 "said.sessionElsewhere" = "다른 폴더에서 시작한 대화입니다. 그 폴더를 고른 뒤 여세요.";
-"said.sessionGone" = "이 폴더에서 이 대화를 찾지 못했습니다. 지워졌을 수 있습니다.";
+"said.sessionGone" = "이 대화를 찾지 못했습니다. 지워졌을 수 있습니다.";
+"said.sessionFolderGone" = "이 대화를 나눈 폴더가 없어져 이어 할 수 없습니다. 기록은 볼 수 있습니다.";
 "said.sessionUnopened" = "이 대화를 열지 못했습니다. 까닭:";
 "said.sessionPartly" = "지난 대화 가운데 빠진 것이 있습니다. 내용:";
 "said.undoPartly" = "되돌리지 못하는 변경이 있을 수 있습니다. 까닭:";

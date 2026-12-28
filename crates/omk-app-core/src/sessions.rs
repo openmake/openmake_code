@@ -1,20 +1,26 @@
-//! 이 폴더의 대화 목록 — 보고, 찾고, 이어 열 것을 고른다. 목록과 찾기의 규칙은 CLI 와 한 벌이다([`omk_desk::find`]·[`omk_desk::sessions`]).
+//! 저장된 대화의 목록 — 이 폴더의 것이나 모든 폴더의 것을 보고, 찾고, 이어 열 것을 고른다. 열지 않고 읽기만 할 수도 있다. 목록과 찾기의 규칙은 CLI 와 한 벌이다([`omk_desk::find`]·[`omk_desk::sessions`]).
 //!
 //! [`Sessions`] 는 조율 스레드가 쥐는 상태이고 파일을 보지 않는다. 파일은 [`Reader`] 가 일꾼 스레드에서 읽는다. 대화를 실제로 여는 것은
 //! `Desk` 다 — 여기서는 세션 파일에 아무것도 쓰지 않는다.
 
-use omk_agent::Speaker;
+use omk_agent::{Conversation, Speaker};
+use omk_api::host_of;
 use omk_bridge_host::visible;
 use omk_desk::context::Context;
 use omk_desk::desk::{hiding, known_secrets, moving};
 use omk_desk::early::Move;
 use omk_desk::find::{Item, QUESTION_SHOWN, Query, Search};
 use omk_desk::front::{Env, Note, Notes};
+use omk_desk::link::OPENMAKE;
 use omk_desk::private_file::IN_USE;
-use omk_desk::sessions::{Store, unopened};
+use omk_desk::sessions::{Everywhere, Store, linked, unopened};
+use omk_desk::undo_store::UndoStore;
 use omk_desk::{config, providers, text};
 use serde::Serialize;
 
+use crate::agent::{last_name, todos, told};
+use crate::chat::model::{Block, Head, Model, Said, Todo};
+use crate::chat::work::Works;
 use crate::controller::Ready;
 use crate::l10n::{Given, Line, Strings, Text, Told};
 use crate::{key, said};
@@ -46,9 +52,24 @@ pub struct Hit {
     pub after: String,
 }
 
+/// 대화를 나눈 폴더.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Place {
+    /// 끝 이름.
+    pub name: String,
+    /// 홈을 `~` 로 줄인 경로.
+    pub short: String,
+    /// 그 폴더가 없어졌다 — 볼 수는 있고 이어 열 수는 없다. 있으면 자리째 없다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Row {
     pub id: String,
+    /// 모든 폴더를 볼 때, 읽지 못해 어디 것인지 모르면 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Place>,
     /// 첫 질문. 읽지 못했거나 보일 글자가 없으면 비어 있다.
     pub title: String,
     /// 시작한 때(이 PC 의 시간). 읽지 못했으면 비어 있다.
@@ -65,6 +86,8 @@ pub struct Row {
 pub struct View {
     /// 비면 고른 폴더가 없다.
     pub folder: String,
+    /// 모든 폴더의 것이다.
+    pub all: bool,
     /// 찾은 말. 비어 있으면 모두다.
     pub words: String,
     pub rows: Vec<Row>,
@@ -87,6 +110,78 @@ pub struct Rest {
     /// 더 있는지 보려고 미리 읽은 것.
     ahead: Row,
     search: Search,
+    all: bool,
+}
+
+/// 열지 않고 읽은 대화의 한 쪽. 화면으로 간다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Shown {
+    /// 읽지 못했으면 거짓이고 `error` 가 까닭이다.
+    pub accepted: bool,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<Then>,
+    pub blocks: Vec<Block>,
+    /// `blocks` 의 맨 앞보다 옛 것이 더 있다.
+    pub more: bool,
+    pub todos: Vec<Todo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Line>,
+}
+
+/// 그 대화의 머리 — 세션 파일이 아는 것만.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Then {
+    /// 전체 경로.
+    pub folder: String,
+    #[serde(flatten)]
+    pub place: Place,
+    /// 마지막으로 붙은 연결.
+    pub provider: String,
+    /// [`Head::host`] 와 같다. 적힌 주소가 없으면 자리째 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// 열려 있는 대화만 안다 — 세션 파일에는 모델이 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl Shown {
+    /// 이 창에 열려 있는 대화 — 파일을 다시 읽지 않는다.
+    pub fn live(id: String, head: &Head, m: &Model, before: Option<u64>) -> Shown {
+        let leaf = m.leaf(before);
+        Shown {
+            accepted: true,
+            id,
+            head: Some(Then {
+                folder: head.folder.clone(),
+                place: Place {
+                    name: head.name.clone(),
+                    short: head.short.clone(),
+                    gone: false,
+                },
+                provider: head.provider.clone(),
+                host: Some(head.host.clone()),
+                model: Some(head.model.clone()),
+            }),
+            blocks: leaf.blocks,
+            more: leaf.more,
+            todos: m.todos().to_vec(),
+            error: None,
+        }
+    }
+
+    pub fn refused(id: String, why: Line) -> Shown {
+        Shown {
+            accepted: false,
+            id,
+            head: None,
+            blocks: vec![],
+            more: false,
+            todos: vec![],
+            error: Some(why),
+        }
+    }
 }
 
 pub struct Page {
@@ -98,17 +193,24 @@ pub struct Page {
 
 /// 일꾼이 할 일.
 pub enum Job {
-    /// 처음부터. 말이 없으면 모두다.
-    List(Option<Query>),
+    /// 처음부터. 말이 없으면 모두 보인다. `all` 이면 모든 폴더에서.
+    List {
+        query: Option<Query>,
+        all: bool,
+    },
     More(Box<Rest>),
     /// 이어 열어도 되는가 — 읽기만 한다.
     Look(String),
+    /// 열지 않고 읽는다. 번호가 이보다 작은 조각의 한 쪽이고, 없으면 맨 끝의 것이다.
+    Read(String, Option<u64>),
 }
 
 /// 이어 열 수 있는 대화.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Looked {
-    /// 지금 고른 연결과 폴더의 준비.
+    /// 그 대화의 폴더 — 고른 폴더와 다르면 그리로 옮겨 연다.
+    pub folder: String,
+    /// 지금 고른 연결과 그 폴더의 준비.
     pub ready: Ready,
     /// 그 연결로 이으면 물을 것. 같은 곳이면 `None`.
     pub moves: Option<Move>,
@@ -118,6 +220,7 @@ pub struct Looked {
 pub enum Done {
     Page(Result<Page, Told>),
     Looked(Result<Looked, Told>),
+    Read(Result<Shown, Told>),
 }
 
 /// 앱이 아는 까닭은 앱의 말로 하고, 모르는 것은 엔진의 글을 인용한다.
@@ -132,7 +235,7 @@ fn not_listed(why: String) -> Told {
     }
 }
 
-/// 일꾼 스레드에서 이 폴더의 세션 파일을 읽는다.
+/// 일꾼 스레드에서 세션 파일을 읽는다. `folder` 는 고른 폴더다 — 고르지 않았으면 비어 있다.
 pub struct Reader<'a> {
     pub ctx: &'a Context,
     pub folder: &'a str,
@@ -154,42 +257,74 @@ impl Notes for Quiet {
 }
 
 impl Reader<'_> {
-    /// `ready` 는 대화를 열 준비를 본다 — 이어 열 것을 볼 때만 부른다.
-    pub fn run(self, job: Job, ready: impl FnOnce() -> Ready) -> Done {
+    /// `ready` 는 그 폴더에서 대화를 열 준비를 본다 — 이어 열 것을 볼 때만 부른다.
+    pub fn run(self, job: Job, ready: impl FnOnce(&str) -> Ready) -> Done {
         let store = Store::new(&self.ctx.dir, self.folder);
+        let all = Everywhere::new(&self.ctx.dir);
         match job {
             Job::Look(id) => {
-                let looked = store.and_then(|s| {
+                let looked = all.find(&id).and_then(|s| {
                     if s.is_open(&id) {
                         return Err(IN_USE.to_owned());
                     }
+                    s.check_there()?;
                     let from = s.linked_to(&id)?;
-                    let ready = ready();
+                    // 고른 폴더면 고른 그대로 쓴다 — 링크를 푼 경로를 다른 폴더로 읽지 않는다.
+                    let folder = match &store {
+                        Ok(here) if here.folder() == s.folder() => self.folder,
+                        _ => s.folder(),
+                    };
+                    let ready = ready(folder);
                     let moves = match &ready {
                         Ready::Go { provider: p, .. } => {
                             moving(from, &(p.name.clone(), p.base_url.clone()))
                         }
                         _ => None,
                     };
-                    Ok(Looked { ready, moves })
+                    Ok(Looked {
+                        folder: folder.to_owned(),
+                        ready,
+                        moves,
+                    })
+                });
+                // 쓰는 중인 파일은 읽다가 막히거나 아직 비어 있을 수 있다.
+                let looked = looked.map_err(|why| match all.is_open(&id) {
+                    true => IN_USE.to_owned(),
+                    false => why,
                 });
                 Done::Looked(looked.map_err(not_opened))
             }
-            Job::List(query) => {
+            Job::Read(id, before) => {
+                let read = all.find(&id).and_then(|s| {
+                    let loaded = s.read(&id)?;
+                    Ok(self.shown(&s, id, &loaded.conversation, before))
+                });
+                Done::Read(read.map_err(not_opened))
+            }
+            Job::List { query, all: true } => {
+                let search = Search::everywhere(&all, query);
+                let page = search.map(|s| self.page(None, None, s));
+                Done::Page(page.map_err(not_listed))
+            }
+            Job::More(rest) if rest.all => {
+                Done::Page(Ok(self.page(None, Some(rest.ahead), rest.search)))
+            }
+            Job::List { query, .. } => {
                 let page = store.and_then(|s| {
                     let search = Search::new(&s, query)?;
-                    Ok(self.page(&s, None, search))
+                    Ok(self.page(Some(&s), None, search))
                 });
                 Done::Page(page.map_err(not_listed))
             }
             Job::More(rest) => {
-                let page = store.map(|s| self.page(&s, Some(rest.ahead), rest.search));
+                let page = store.map(|s| self.page(Some(&s), Some(rest.ahead), rest.search));
                 Done::Page(page.map_err(not_listed))
             }
         }
     }
 
-    fn page(mut self, store: &Store, ahead: Option<Row>, mut search: Search) -> Page {
+    /// 가리는 것. 숨은 글자가 낀 비밀까지 가리지는 않는다.
+    fn hide(&mut self, folder: &str) -> impl Fn(&str) -> String + use<> {
         let login = config::load(&self.ctx.dir);
         let listed = providers::load(&self.ctx.dir);
         let mut secrets = std::mem::take(&mut self.secrets);
@@ -200,7 +335,66 @@ impl Reader<'_> {
             self.env,
             self.notes,
         ));
-        let hide = hiding(self.ctx, store.folder(), secrets, self.env, self.notes);
+        hiding(self.ctx, folder, secrets, self.env, self.notes)
+    }
+
+    /// 여러 폴더의 것을 가릴 때 쓰는 자리 — 작업 폴더에 따라 설정의 비밀을 빼고 가리는 일이 없다.
+    fn every(&self) -> String {
+        self.ctx.dir.join("sessions").to_string_lossy().into_owned()
+    }
+
+    fn shown(mut self, at: &Store, id: String, talk: &Conversation, before: Option<u64>) -> Shown {
+        let hide = self.hide(&self.every());
+        let line = |s: &str| visible::line(&hide(s));
+        let (provider, dest) = linked(talk);
+        let host = host_of(&dest).map(|(host, here)| match here && provider != OPENMAKE {
+            true => "local".to_owned(),
+            false => line(&host),
+        });
+        let changed = UndoStore::open(at.dir(), &id);
+        let (mut said, _) = told(talk, &changed, &Works::default(), &hide, &hide);
+        // 줄을 펴는 명령은 열린 대화의 것만 안다. 번호가 겹치므로 여기서는 펼 것이 있다고 하지 않는다.
+        for s in &mut said {
+            if let Said::Tool { end: Some(end), .. } = s {
+                end.detail = false;
+            }
+        }
+        let leaf = Model::of_past(said).leaf(before);
+        let mut todos = todos(talk.todos());
+        for t in &mut todos {
+            t.text = line(&t.text);
+        }
+        Shown {
+            accepted: true,
+            id,
+            head: Some(Then {
+                folder: visible::line(at.folder()),
+                place: self.place(at),
+                provider: line(&provider),
+                host,
+                model: None,
+            }),
+            blocks: leaf.blocks,
+            more: leaf.more,
+            todos,
+            error: None,
+        }
+    }
+
+    fn place(&self, at: &Store) -> Place {
+        Place {
+            name: visible::line(last_name(at.folder())),
+            short: visible::line(&self.ctx.short(at.folder())),
+            gone: !at.is_there(),
+        }
+    }
+
+    /// `here` 가 없으면 모든 폴더의 것이다.
+    fn page(mut self, here: Option<&Store>, ahead: Option<Row>, mut search: Search) -> Page {
+        let hide = match here {
+            Some(s) => self.hide(s.folder()),
+            None => self.hide(&self.every()),
+        };
         // 숨은 글자가 낀 비밀은 그 글자를 빼면 온전해진다 — 빼고 한 번 더 가린다. 빼기만 먼저 하면 숨은 글자가 든 채로 적힌 비밀을 놓친다.
         let hide = |s: &str| hide(&visible::stripped(&text::one_line(&hide(s))));
         let finding = search.finding();
@@ -214,20 +408,45 @@ impl Reader<'_> {
                 page.skipped += 1;
                 continue;
             }
-            let ahead = row(store, item);
+            let ahead = self.row(here, item);
             if page.rows.len() == PAGE {
-                page.rest = Some(Rest { ahead, search });
+                page.rest = Some(Rest {
+                    ahead,
+                    search,
+                    all: here.is_none(),
+                });
                 break;
             }
             page.rows.push(ahead);
         }
         page
     }
+
+    fn row(&self, here: Option<&Store>, item: Item) -> Row {
+        let there = match &item {
+            Item::Found(f) => Some(Store::recorded(&self.ctx.dir, f.about.folder.clone())),
+            Item::Broken(..) => None,
+        };
+        let at = here.or(there.as_ref());
+        let mut r = row(item);
+        r.folder = at.map(|s| self.place(s));
+        let is_open = match at {
+            Some(s) => s.is_open(&r.id),
+            None => Everywhere::new(&self.ctx.dir).is_open(&r.id),
+        };
+        // Windows 에서는 쓰는 중인 파일을 읽지도 못해 까닭으로 온다.
+        if is_open {
+            r.state = State::Busy;
+            r.why = None;
+        }
+        r
+    }
 }
 
-fn row(store: &Store, item: Item) -> Row {
-    let mut r = match item {
+fn row(item: Item) -> Row {
+    match item {
         Item::Found(f) => Row {
+            folder: None,
             title: title(&f.about.question),
             when: f.about.when,
             turns: f.about.turns,
@@ -246,6 +465,7 @@ fn row(store: &Store, item: Item) -> Row {
         },
         Item::Broken(id, why) => Row {
             id,
+            folder: None,
             title: String::new(),
             when: String::new(),
             turns: 0,
@@ -253,13 +473,7 @@ fn row(store: &Store, item: Item) -> Row {
             why: Some(visible::line(&why)),
             hit: None,
         },
-    };
-    // Windows 에서는 쓰는 중인 파일을 읽지도 못해 까닭으로 온다.
-    if store.is_open(&r.id) {
-        r.state = State::Busy;
-        r.why = None;
     }
-    r
 }
 
 /// 대화에서 온 글을 한 줄로 — 줄바꿈과 보이지 않는 글자(제어·글 방향)를 뺀다.
@@ -293,7 +507,7 @@ pub enum Step {
     /// 확인 창에 이것을 묻는다 — 답은 [`Sessions::agreed`] 나 [`Sessions::refused`].
     Ask(Move),
     /// 이 대화를 연다.
-    Open(Opened),
+    Open(Box<Opened>),
 }
 
 /// 여는 대화. `agreed` 는 사용자가 이미 허락한 것이다 — 엔진이 같은 것을 물으면 다시 묻지 않고, 다르면(그사이 붙은 곳이
@@ -301,6 +515,7 @@ pub enum Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
     pub id: String,
+    pub folder: String,
     pub ready: Ready,
     pub agreed: Option<Move>,
 }
@@ -317,6 +532,8 @@ struct Opening {
 /// 목록의 상태.
 #[derive(Default)]
 pub struct Sessions {
+    /// 모든 폴더의 것을 본다.
+    all: bool,
     words: String,
     rows: Vec<Row>,
     rest: Option<Rest>,
@@ -334,17 +551,21 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    /// 폴더가 바뀌었다 — 가진 것을 버리고 처음부터 읽는다.
+    /// 폴더가 바뀌었다 — 가진 것을 버리고 처음부터 읽는다. 모든 폴더의 목록은 그대로다.
     pub fn moved(&mut self) -> Step {
+        if self.all {
+            return Step::None;
+        }
         *self = Sessions {
             turn: self.turn,
+            opened: self.opened,
             ..Sessions::default()
         };
         self.list(None)
     }
 
-    /// 빈 말이면 모두 보인다.
-    pub fn find(&mut self, words: &str) -> Step {
+    /// 빈 말이면 모두 보인다. `all` 이면 모든 폴더에서 찾는다.
+    pub fn find(&mut self, words: &str, all: bool) -> Step {
         let words = text::head16(words.trim(), WORDS_MAX);
         let query = Query::parse(&words);
         self.error = None;
@@ -352,6 +573,10 @@ impl Sessions {
             self.error = Some(Text::key(key!("chat.past.noWords")).into());
             return Step::None;
         }
+        if self.all != all {
+            self.rows.clear();
+        }
+        self.all = all;
         self.words = words;
         self.list(query)
     }
@@ -362,7 +587,13 @@ impl Sessions {
         self.fresh = true;
         self.listed = true;
         self.list_turn = self.next_turn();
-        Step::Work(self.list_turn, Job::List(query))
+        Step::Work(
+            self.list_turn,
+            Job::List {
+                query,
+                all: self.all,
+            },
+        )
     }
 
     fn next_turn(&mut self) -> u64 {
@@ -481,11 +712,12 @@ impl Sessions {
                 });
                 Step::Ask(moves)
             }
-            Ok(l) => Step::Open(Opened {
+            Ok(l) => Step::Open(Box::new(Opened {
                 id: o.id,
+                folder: l.folder,
                 ready: l.ready,
                 agreed: l.moves,
-            }),
+            })),
             Err(e) => {
                 self.error = Some(e);
                 Step::None
@@ -506,6 +738,7 @@ impl Sessions {
         }
         View {
             folder: folder.to_owned(),
+            all: self.all,
             words: self.words.clone(),
             rows,
             more: self.rest.is_some(),

@@ -285,9 +285,11 @@ pub fn external_provider(models: &[Model], id: &str) -> Option<String> {
 pub enum Reach {
     /// 아직 묻지 않았다.
     Unknown,
-    /// 마지막 요청에 답이 왔다. 거절도 답이다.
+    /// 마지막 요청에 답이 왔다.
     Ok,
-    /// 붙지 못했거나, 답이 없거나, 도중에 끊겼다.
+    /// 서버가 키를 받지 않았다(401·403).
+    Refused,
+    /// 붙지 못했거나, 답이 없거나, 도중에 끊겼거나, 서버가 고장을 알렸다(5xx).
     Down,
 }
 
@@ -300,6 +302,7 @@ impl Reached {
         match self.0.load(Ordering::Relaxed) {
             0 => Reach::Unknown,
             1 => Reach::Ok,
+            2 => Reach::Refused,
             _ => Reach::Down,
         }
     }
@@ -308,9 +311,14 @@ impl Reached {
     fn after<T>(&self, r: Result<T, ApiError>) -> Result<T, ApiError> {
         let now = match &r {
             Err(ApiError::InvalidInput(_)) => return r,
+            Err(ApiError::Authentication(_) | ApiError::Forbidden(_)) => 2,
             Err(
-                ApiError::Network | ApiError::Cut | ApiError::Timeout | ApiError::ConnectTimeout,
-            ) => 2,
+                ApiError::Server(_)
+                | ApiError::Network
+                | ApiError::Cut
+                | ApiError::Timeout
+                | ApiError::ConnectTimeout,
+            ) => 3,
             _ => 1,
         };
         self.0.store(now, Ordering::Relaxed);

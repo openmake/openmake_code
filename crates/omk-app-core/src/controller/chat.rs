@@ -636,7 +636,7 @@ impl<S: Shell> Controller<S> {
     }
 
     /// 엔진이 까닭 없이 끝난 자리에 글을 넣는다.
-    fn explain(&self, blocks: &mut [Block]) {
+    pub(super) fn explain(&self, blocks: &mut [Block]) {
         for b in blocks {
             if let Block::Error { line, .. } = b
                 && line.text.is_empty()

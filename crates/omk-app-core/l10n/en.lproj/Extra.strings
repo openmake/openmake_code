@@ -371,7 +371,8 @@
 "said.notMoved" = "The conversation was not opened because you chose not to send it to another server.";
 "said.sessionBusy" = "This conversation is in use in another window or terminal. Close it there, then open it again.";
 "said.sessionElsewhere" = "This conversation was started in another folder. Choose that folder, then open it.";
-"said.sessionGone" = "Couldn’t find this conversation in this folder. It may have been deleted.";
+"said.sessionGone" = "Couldn’t find this conversation. It may have been deleted.";
+"said.sessionFolderGone" = "The folder of this conversation is gone, so it can’t be continued. You can still read it.";
 "said.sessionUnopened" = "Couldn’t open this conversation. Reason:";
 "said.sessionPartly" = "Parts of the past conversation are missing. Details:";
 "said.undoPartly" = "Some changes may not be possible to undo. Reason:";

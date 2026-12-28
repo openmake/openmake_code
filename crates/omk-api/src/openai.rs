@@ -58,6 +58,12 @@ fn plain_http_allowed(u: &Url) -> bool {
 }
 
 /// 주소를 읽고 평문 http 규칙을 건다 — 두 방언이 함께 쓴다.
+/// 저장해 둔 주소의 호스트와, 그것이 이 PC 인가. 주소가 아니면 `None`.
+pub fn host_of(base_url: &str) -> Option<(String, bool)> {
+    let base = parse_base(base_url).ok()?;
+    Some((base.host_str()?.to_owned(), plain_http_allowed(&base)))
+}
+
 fn checked_base(url: &str, plain_remote: bool) -> Result<Url, ApiError> {
     let base = parse_base(url)?;
     if base.scheme() != "https" && !plain_remote && !plain_http_allowed(&base) {

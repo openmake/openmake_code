@@ -33,6 +33,8 @@ fn pc(tag: &str) -> Pc {
     for d in [".openmake", "work"] {
         fs::create_dir_all(root.join(d)).unwrap();
     }
+    // 세션 파일에는 링크를 푼 경로가 적힌다. macOS 의 임시 폴더는 링크다.
+    let root = PathBuf::from(omk_bridge_core::realpath::native(root.to_str().unwrap()).unwrap());
     let ctx = Context {
         home: root.to_str().unwrap().to_owned(),
         dir: root.join(".openmake"),
@@ -82,7 +84,7 @@ impl Pc {
             env: &|_| None,
             notes: &Quiet,
         }
-        .run(job, || self.ready())
+        .run(job, |_| self.ready())
     }
 
     fn ready(&self) -> Ready {
@@ -108,7 +110,7 @@ impl Pc {
 
     fn listed(&self) -> Sessions {
         let mut s = Sessions::default();
-        let step = s.find("");
+        let step = s.find("", false);
         assert!(view(&s).loading);
         assert!(matches!(self.drive(&mut s, step), Step::None));
         assert!(!view(&s).loading);
@@ -141,7 +143,7 @@ fn german(k: &str) -> Line {
 fn a_list_that_cannot_be_read_says_why() {
     let p = pc("list-why");
     let mut s = Sessions::default();
-    let step = s.find("");
+    let step = s.find("", false);
     fs::remove_dir_all(p.store.folder()).unwrap();
     assert!(matches!(p.drive(&mut s, step), Step::None));
     let e = view(&s).error.unwrap();
@@ -261,7 +263,7 @@ fn a_secret_split_by_hidden_characters_stays_hidden() {
         title.starts_with("키 ") && title.ends_with(" 를 써"),
         "{title}"
     );
-    let step = s.find("끝");
+    let step = s.find("끝", false);
     assert!(matches!(p.drive(&mut s, step), Step::None));
     let v = view(&s);
     let hit = v.rows[0].hit.as_ref().unwrap();
@@ -286,7 +288,7 @@ fn finding_follows_the_rules_of_the_cli() {
     let mut s = p.listed();
     assert_eq!(view(&s).rows.len(), 4);
     let mut find = |words: &str| {
-        let step = s.find(words);
+        let step = s.find(words, false);
         assert!(matches!(p.drive(&mut s, step), Step::None));
         view(&s)
     };
@@ -321,11 +323,11 @@ fn a_late_page_is_dropped() {
     let p = pc("late");
     p.saved(1, &["하나"]);
     let mut s = Sessions::default();
-    let Step::Work(first, job) = s.find("") else {
+    let Step::Work(first, job) = s.find("", false) else {
         panic!("읽지 않았다");
     };
     let late = p.run(job);
-    let step = s.find("없는 말");
+    let step = s.find("없는 말", false);
     assert!(matches!(s.done(first, late), Step::None));
     assert!(view(&s).loading && view(&s).rows.is_empty());
     assert!(matches!(p.drive(&mut s, step), Step::None));
@@ -472,14 +474,117 @@ fn what_the_screen_gets() {
     v["rows"][0]["when"] = json!("12/29 00:43");
     assert_eq!(
         v,
-        json!({"folder": "~/work", "opening": null, "asking": false, "opened": 0, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
-            {"id": id, "title": "질문", "when": "12/29 00:43", "turns": 1, "state": "ok", "why": null, "hit": null}
+        json!({"folder": "~/work", "opening": null, "asking": false, "opened": 0, "all": false, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
+            {"id": id, "folder": {"name": "work", "short": "~/work"}, "title": "질문", "when": "12/29 00:43", "turns": 1, "state": "ok", "why": null, "hit": null}
         ]})
     );
     assert_eq!(
         serde_json::to_value([State::Now, State::Busy, State::Broken]).unwrap(),
         json!(["now", "busy", "broken"])
     );
+}
+
+/// 모든 폴더의 것을 최근에 쓴 것부터 준다. 없어진 폴더의 것은 볼 수만 있다.
+#[test]
+fn every_folder_in_one_list() {
+    let p = pc("every");
+    let there = p.root.join("blog");
+    fs::create_dir(&there).unwrap();
+    let store = Store::new(&p.ctx.dir, there.to_str().unwrap()).unwrap();
+    let here = p.saved(60, &["여기"]);
+    let (far, mut journal) = store.start().unwrap();
+    for line in [
+        json!({"type": "link", "provider": "a", "dest": "https://a.example.com:8443/v1"}),
+        json!({"type": "user", "n": 0, "text": "저기 sk-test-SYNTH"}),
+        json!({"type": "assistant", "n": 1, "text": "답 sk-test-SYNTH\u{202e}", "tool_calls": [
+            {"id": "c1", "name": "exec", "arguments": "{\"command\":\"echo sk-test-SYNTH\"}"}
+        ]}),
+        json!({"type": "tool", "n": 2, "call_id": "c1", "content": "종료 코드: 0\nsk-test-SYNTH"}),
+        json!({"type": "todo", "items": [{"state": "doing", "text": "할 일 sk-test-SYNTH"}]}),
+    ] {
+        journal(&line.to_string()).unwrap();
+    }
+    let mut s = Sessions::default();
+    let list = |s: &mut Sessions, words: &str, all| {
+        let step = s.find(words, all);
+        assert!(matches!(p.drive(s, step), Step::None));
+        view(s)
+    };
+    assert_eq!(list(&mut s, "", false).rows.len(), 1);
+    let v = list(&mut s, "", true);
+    let got: Vec<_> = v.rows.iter().map(|r| (&*r.id, r.state)).collect();
+    assert_eq!(got, [(&*far, State::Busy), (&*here, State::Ok)]);
+    let place = |n: usize| v.rows[n].folder.clone().unwrap();
+    assert_eq!((&*place(0).name, &*place(1).name), ("blog", "work"));
+    assert!(v.all && !place(0).gone);
+    assert_eq!(ids(&s).len(), 2);
+    assert_eq!(list(&mut s, "저기", true).rows.len(), 1);
+    // 고른 폴더가 바뀌어도 모든 폴더의 목록은 그대로다.
+    assert!(matches!(s.moved(), Step::None));
+    assert_eq!(view(&s).words, "저기");
+
+    let read = |id: &str, before| match p.run(Job::Read(id.to_owned(), before)) {
+        Done::Read(r) => r,
+        _ => panic!("읽기의 답이 아니다"),
+    };
+    // 쓰는 중인 것도 읽는다(Windows 는 쓰는 중인 파일을 읽지 못한다).
+    if cfg!(not(windows)) {
+        assert!(read(&far, None).is_ok());
+    }
+    drop(journal);
+    fs::remove_dir(&there).unwrap();
+    let shown = read(&far, None).unwrap();
+    let v = serde_json::to_value(&shown).unwrap();
+    let text = v.to_string();
+    assert!(
+        !text.contains("SYNTH") && !text.contains('\u{202e}'),
+        "{text}"
+    );
+    assert_eq!(
+        (&v["head"]["short"], &v["head"]["host"], &v["head"]["gone"]),
+        (&json!("~/blog"), &json!("a.example.com"), &json!(true))
+    );
+    assert_eq!((v["head"].get("model"), v.get("error")), (None, None));
+    assert_eq!(
+        (shown.blocks.len(), shown.more, shown.todos.len()),
+        (3, false, 1)
+    );
+    // 한 일도 이어 연 대화와 같은 줄로 보인다.
+    assert_eq!(v["blocks"][2]["name"], "exec", "{text}");
+    assert!(v["blocks"][2]["shown"].as_str().unwrap().contains("echo"));
+    assert_eq!(v["blocks"][2]["code"], 0);
+    assert_eq!(v["blocks"][2]["detail"], false);
+
+    let step = s.open(&far);
+    assert!(matches!(p.drive(&mut s, step), Step::None));
+    assert_eq!(view(&s).error, Some(german("said.sessionFolderGone")));
+    let v = list(&mut s, "", true);
+    assert!(v.rows[0].folder.as_ref().unwrap().gone);
+    for none in ["../../etc/passwd", "00000000-0000-4000-8000-000000000000"] {
+        assert!(read(none, None).is_err());
+    }
+}
+
+/// 긴 대화는 뒤에서부터 나눠 읽는다. 나누는 크기는 열린 대화와 같다.
+#[test]
+fn a_long_conversation_is_read_in_pages() {
+    let p = pc("pages");
+    let said: Vec<String> = (0..450).map(|n| format!("글 {n}")).collect();
+    let said: Vec<&str> = said.iter().map(String::as_str).collect();
+    let id = p.saved(0, &said);
+    let (mut before, mut sizes, mut all) = (None, vec![], 0);
+    loop {
+        let Done::Read(Ok(shown)) = p.run(Job::Read(id.clone(), before)) else {
+            panic!("읽지 못했다");
+        };
+        sizes.push(shown.blocks.len());
+        all += shown.blocks.len();
+        before = shown.blocks.first().map(Block::id);
+        if !shown.more {
+            break;
+        }
+    }
+    assert_eq!((sizes, all), (vec![200, 100, 100, 50], 450));
 }
 
 /// 대화 1,000개(하나에 약 18KB)의 시간 — `--ignored --nocapture` 로 잰다.
@@ -505,9 +610,9 @@ fn a_thousand_conversations() {
         );
     };
     eprintln!("TIME 파일 하나 {size} 바이트");
-    timed("첫 50개", |s| s.find(""));
+    timed("첫 50개", |s| s.find("", false));
     timed("더 보기", Sessions::more);
     timed("맞는 것이 없는 찾기(모두 읽음)", |s| {
-        s.find("없는말")
+        s.find("없는말", false)
     });
 }

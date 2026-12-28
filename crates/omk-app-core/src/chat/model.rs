@@ -91,9 +91,11 @@ pub enum ChangeKind {
 pub enum Link {
     /// 아직 묻지 않았다.
     Unknown,
-    /// 마지막 요청에 답이 왔다(거절도 답이다).
+    /// 마지막 요청에 답이 왔다.
     Ok,
-    /// 붙지 못했거나 끊겼다.
+    /// 서버가 키를 받지 않았다.
+    Refused,
+    /// 붙지 못했거나 끊겼거나, 서버가 고장을 알렸다.
     Down,
 }
 
@@ -289,7 +291,7 @@ fn happened(update: &Update) -> bool {
 }
 
 impl Block {
-    fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         match self {
             Block::Question { id, .. }
             | Block::Answer { id, .. }
@@ -346,6 +348,24 @@ pub struct View {
     pub running: Vec<Now>,
     /// 할 일 목록. 화면이 본 뒤로 그대로면 `None`, 없어졌으면 빈 목록이다.
     pub todos: Option<Vec<Todo>>,
+    /// 지금 열려 있는 세션. 없으면 자리째 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<Live>,
+}
+
+/// 앱은 한 번에 한 세션만 연다 — 그것이 무엇이고 지금 무엇을 하는가.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Live {
+    pub id: String,
+    pub state: State,
+}
+
+/// 기록의 한 쪽 — 옛 것이 앞에 온다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leaf {
+    pub blocks: Vec<Block>,
+    /// 이보다 앞의 것이 더 있다.
+    pub more: bool,
 }
 
 /// 도는 도구 하나. `id` 는 조각의 번호다 — 조각은 창에서 벗어나 있을 수 있다.
@@ -413,6 +433,16 @@ impl Model {
             files: Vec::new(),
             running: Vec::new(),
         }
+    }
+
+    /// 저장해 둔 대화를 보기만 할 때의 것 — 조각은 이어 연 대화와 같다.
+    pub fn of_past(said: Vec<Said>) -> Model {
+        let mut m = Model::new();
+        m.step(In::Open);
+        m.step(In::Past(said, String::new()));
+        // 이어 여는 자리가 아니니 여기까지라는 줄은 없다.
+        m.kept.pop();
+        m
     }
 
     /// 열린 대화의 세션.
@@ -864,6 +894,36 @@ impl Model {
             blocks: self.blocks(start, self.kept.len()),
             running: self.now(),
             todos: (since == 0 || self.listed > since).then(|| self.todos.clone()),
+            live: self.live(),
+        }
+    }
+
+    fn live(&self) -> Option<Live> {
+        let id = self.session().filter(|_| self.state != State::None)?;
+        Some(Live {
+            id: id.to_owned(),
+            state: self.state,
+        })
+    }
+
+    pub fn head(&self) -> Option<&Head> {
+        self.head.as_ref()
+    }
+
+    pub fn todos(&self) -> &[Todo] {
+        &self.todos
+    }
+
+    /// `before` 앞의 한 쪽. 없으면 맨 끝의 것이다. 나누는 크기는 [`view`](Self::view)·[`more`](Self::more) 와 같다.
+    pub fn leaf(&self, before: Option<u64>) -> Leaf {
+        let blocks = match before {
+            Some(n) => self.more(n),
+            None => self.view(0).blocks,
+        };
+        let first = self.kept.first().map(|k| k.block.id());
+        Leaf {
+            more: blocks.first().is_some_and(|b| Some(b.id()) != first),
+            blocks,
         }
     }
 
@@ -1135,6 +1195,17 @@ mod tests {
             (&"w".into(), &"~/w".into(), &"on".into())
         );
         assert!(shown.get("branch").is_none());
+        let live = |m: &Model| {
+            serde_json::to_value(m.view(0))
+                .unwrap()
+                .get("live")
+                .cloned()
+        };
+        assert_eq!(live(&Model::new()), None);
+        assert_eq!(
+            live(&m).unwrap(),
+            serde_json::json!({"id": "s", "state": "running"})
+        );
         up(&mut m, Update::Branch(Some("topic/x".into())));
         assert_eq!(now(&m)["branch"], "topic/x");
         m.step(In::Stop);
@@ -1204,8 +1275,10 @@ mod tests {
             (&now(&m)["host"], &now(&m)["link"]),
             (&"local".into(), &"unknown".into())
         );
-        up(&mut m, Update::Link(Link::Ok));
-        assert_eq!(now(&m)["link"], "ok");
+        for (link, word) in [(Link::Ok, "ok"), (Link::Refused, "refused")] {
+            up(&mut m, Update::Link(link));
+            assert_eq!(now(&m)["link"], word);
+        }
         m.step(In::Stop);
         up(&mut m, Update::Link(Link::Down));
         assert_eq!(now(&m)["link"], "down");

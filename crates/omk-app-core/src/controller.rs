@@ -147,7 +147,7 @@ pub trait Backend: Send + Sync + 'static {
     fn held(&self) -> Vec<Secret>;
     /// 보일 폴더 — 홈은 `~` 다.
     fn short(&self, folder: &str) -> String;
-    /// 지난 대화의 일 — `folder` 의 세션 파일을 읽는다. `hide` 는 가릴 값이다.
+    /// 지난 대화의 일 — 세션 파일을 읽는다. `folder` 는 고른 폴더다. `hide` 는 가릴 값이다.
     fn sessions(
         &self,
         folder: &str,
@@ -1474,7 +1474,7 @@ pub mod real {
                 env: &|name| std::env::var(name).ok(),
                 notes: &past::Quiet,
             };
-            reader.run(job, || self.chat_ready(folder, served))
+            reader.run(job, |folder| self.chat_ready(folder, served))
         }
 
         fn web_url(&self, server: &str) -> String {

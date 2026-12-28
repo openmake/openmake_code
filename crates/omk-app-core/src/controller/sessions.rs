@@ -9,14 +9,16 @@ use crate::chat::model::State;
 use crate::dialog::{Message, Then};
 use crate::key;
 use crate::l10n::{Text, Told};
-use crate::sessions::{Done, Job, Opened, Step, View};
+use crate::sessions::{Done, Job, Opened, Shown, Step, View};
 
 /// 대화 창의 판에서 온 말과 일꾼의 결과.
 pub(super) enum Say {
     View(oneshot::Sender<View>),
-    Find(String),
+    Find(String, bool),
     More,
     Open(String),
+    Read(String, Option<u64>, oneshot::Sender<Shown>),
+    Shown(String, Box<Result<Shown, Told>>, oneshot::Sender<Shown>),
     Done(u64, Box<Done>),
 }
 
@@ -26,16 +28,22 @@ impl Handle {
         self.ask(|tx| Msg::Sessions(Say::View(tx))).await
     }
 
-    /// 처음부터 다시 읽는다. 빈 말이면 모두다.
-    pub fn sessions_find(&self, text: String) {
-        self.send(Msg::Sessions(Say::Find(text)));
+    /// 처음부터 다시 읽는다. 빈 말이면 모두 보인다. `all` 이면 모든 폴더의 것이다.
+    pub fn sessions_find(&self, text: String, all: bool) {
+        self.send(Msg::Sessions(Say::Find(text, all)));
+    }
+
+    /// 열지 않고 읽는다 — 다른 대화가 도는 동안에도 답한다. `before` 는 가진 조각의 가장 작은 번호.
+    pub async fn session_look(&self, id: String, before: Option<u64>) -> Option<Shown> {
+        self.ask(|tx| Msg::Sessions(Say::Read(id, before, tx)))
+            .await
     }
 
     pub fn sessions_more(&self) {
         self.send(Msg::Sessions(Say::More));
     }
 
-    /// 이어 연다. 앞의 대화가 다른 곳으로 가게 되면 확인 창에서 먼저 묻는다.
+    /// 이어 연다. 다른 폴더의 것이면 그 폴더로 옮겨 간다. 앞의 대화가 다른 곳으로 가게 되면 확인 창에서 먼저 묻는다.
     pub fn sessions_open(&self, id: String) {
         self.send(Msg::Sessions(Say::Open(id)));
     }
@@ -53,8 +61,14 @@ impl<S: Shell> Controller<S> {
                 return;
             }
             // 고른 폴더가 없으면 볼 것도 없다.
-            Say::Find(_) if self.chat.folder().is_empty() => return,
-            Say::Find(text) => self.sessions.find(&text),
+            Say::Find(_, false) if self.chat.folder().is_empty() => return,
+            Say::Find(text, all) => self.sessions.find(&text, all),
+            Say::Read(id, before, tx) => return self.session_read(id, before, tx),
+            Say::Shown(id, r, tx) => {
+                let shown = r.unwrap_or_else(|why| Shown::refused(id, self.strings.line(&why)));
+                let _ = tx.send(shown);
+                return;
+            }
             Say::More => self.sessions.more(),
             Say::Open(id) => {
                 self.sessions_unask();
@@ -68,6 +82,27 @@ impl<S: Shell> Controller<S> {
             Say::Done(turn, d) => self.sessions.done(turn, *d),
         };
         self.sessions_step(step);
+    }
+
+    fn session_read(&mut self, id: String, before: Option<u64>, tx: oneshot::Sender<Shown>) {
+        // 이 창의 대화는 쥐고 있는 것이 가장 새 것이다. Windows 는 쓰는 중인 파일을 읽지도 못한다.
+        if self.chat.session() == Some(&id)
+            && let Some(head) = self.chat.model.head()
+        {
+            let mut shown = Shown::live(id, head, &self.chat.model, before);
+            self.explain(&mut shown.blocks);
+            let _ = tx.send(shown);
+            return;
+        }
+        let folder = self.chat.folder().to_owned();
+        let hide = self.chat_hide();
+        self.work(move |b| {
+            let r = match b.sessions(&folder, &[], hide, Job::Read(id.clone(), before)) {
+                Done::Read(r) => r,
+                _ => Err(Text::key(key!("chat.past.openFailed")).into()),
+            };
+            Msg::Sessions(Say::Shown(id, Box::new(r), tx))
+        });
     }
 
     /// 확인 창에서 이어 가도 된다고 했다.
@@ -139,11 +174,16 @@ impl<S: Shell> Controller<S> {
             Step::Open(_) if self.cannot_open() => {
                 self.sessions.cannot_open();
             }
-            Step::Open(Opened { id, ready, agreed }) => {
+            Step::Open(opened) => {
+                let Opened {
+                    id,
+                    folder,
+                    ready,
+                    agreed,
+                } = *opened;
                 if matches!(ready, Ready::Go { .. }) {
                     self.sessions.opened();
                 }
-                let folder = self.chat.folder().to_owned();
                 self.chat_ready(folder, ready, Start::Id(id), agreed);
             }
         }

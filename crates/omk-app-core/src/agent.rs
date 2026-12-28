@@ -745,11 +745,16 @@ fn linked(reached: &Reached) -> Linked {
     match reached.now() {
         Reach::Unknown => Linked::Unknown,
         Reach::Ok => Linked::Ok,
+        Reach::Refused => Linked::Refused,
         Reach::Down => Linked::Down,
     }
 }
 
 fn listed(items: &[TodoItem]) -> Update {
+    Update::Todo(todos(items))
+}
+
+pub(crate) fn todos(items: &[TodoItem]) -> Vec<Todo> {
     let one = |i: &TodoItem| Todo {
         state: match i.state {
             omk_agent::TodoState::Pending => TodoState::Pending,
@@ -758,7 +763,7 @@ fn listed(items: &[TodoItem]) -> Update {
         },
         text: visible::line(&i.text),
     };
-    Update::Todo(items.iter().map(one).collect())
+    items.iter().map(one).collect()
 }
 
 /// 바뀐 파일 목록에 보일 수 — 확인 창의 줄 수와 같다.
@@ -1089,7 +1094,7 @@ pub(crate) fn told(
 }
 
 /// 경로의 끝 이름 — 뿌리면 그대로다.
-fn last_name(folder: &str) -> &str {
+pub(crate) fn last_name(folder: &str) -> &str {
     let last = std::path::Path::new(folder).file_name();
     last.and_then(|n| n.to_str()).unwrap_or(folder)
 }
@@ -1172,7 +1177,10 @@ async fn questions(
         screen.changed = None;
         screen.ran_command = false;
         let turn = desk.ask(session, &text, Began::at(unix_now()), &mut screen);
-        let (end, cut) = match until(rx, asks, guarded(turn)).await {
+        let ended = until(rx, asks, guarded(turn)).await;
+        // 까닭보다 먼저 — 키를 거절당했다는 글 옆에 이어졌다고 보이지 않게.
+        screen.tell_link();
+        let (end, cut) = match ended {
             Ok(Some(Ok(()))) => (End::Finished, None),
             Ok(Some(Err(why))) => {
                 let action = matches!(&why, Stop::Named(s) if said::mends_in_connect(s.name));
@@ -1185,7 +1193,6 @@ async fn questions(
             Err(Cut::Stop) => (End::Stopped, None),
             Err(cut) => (End::Stopped, Some(cut)),
         };
-        screen.tell_link();
         let now = branch(session).await;
         if now != at {
             at.clone_from(&now);

@@ -315,7 +315,7 @@ fn the_head_tells_the_folder_and_the_branch() {
     assert_eq!(branch(&done(&rx)), None);
 }
 
-/// 연결은 이미 하는 요청의 결과로만 말한다 — 거절도 답이고, 상태를 알려고 더 묻지 않는다.
+/// 연결은 이미 하는 요청의 결과로만 말한다 — 상태를 알려고 더 묻지 않는다. 키를 거절당했으면 이어졌다고 하지 않는다.
 #[test]
 fn the_head_tells_where_and_whether_it_is_linked() {
     let links = |all: &[Msg]| -> Vec<Link> {
@@ -335,19 +335,31 @@ fn the_head_tells_where_and_whether_it_is_linked() {
     };
 
     let bed = Bed::new("link");
-    let refused = plain("401 Unauthorized", &json!({"error": {"message": "no"}}));
-    let (url, seen) = bed.model(vec![says("하나"), refused]);
+    let fails = |status: &str| plain(status, &json!({"error": {"message": "no"}}));
+    let (url, seen) = bed.model(vec![
+        says("하나"),
+        fails("401 Unauthorized"),
+        fails("403 Forbidden"),
+        fails("503 Service Unavailable"),
+        fails("404 Not Found"),
+    ]);
     let (engine, rx, head) = opened(&bed, &url);
     assert_eq!((&*head.host, head.link), ("local", Link::Ok));
-    for _ in 0..2 {
+    for now in [
+        vec![],
+        vec![Link::Refused],
+        vec![],
+        vec![Link::Down],
+        vec![Link::Ok],
+    ] {
         engine.send("안녕".into());
-        assert_eq!(links(&done(&rx)), []);
+        assert_eq!(links(&done(&rx)), now);
     }
     // 이제 듣는 서버가 없다.
     engine.send("또".into());
     let all = done(&rx);
     assert_eq!(links(&all), [Link::Down], "{all:?}");
-    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert_eq!(seen.lock().unwrap().len(), 6);
 
     // 여는 때의 물음에는 답이 없었다. 답이 시작되면 그 글보다 먼저 안다.
     let bed = Bed::new("link-back");
@@ -574,7 +586,7 @@ fn a_failure_tells_why() {
     engine.send("안녕".into());
     let all = done(&rx);
     assert!(
-        matches!(&all[..], [Msg::Update(Update::Error(why, Some(Action::Connect))), Msg::Done { end: End::Failed, .. }] if !why.text.is_empty()),
+        matches!(&all[..], [Msg::Update(Update::Link(Link::Refused)), Msg::Update(Update::Error(why, Some(Action::Connect))), Msg::Done { end: End::Failed, .. }] if !why.text.is_empty()),
         "{all:?}"
     );
 }
@@ -594,6 +606,9 @@ fn a_refused_key_is_told_in_the_apps_words() {
             assert!(matches!(next(&rx), Msg::Opened(_)));
             engine.send("안녕".into());
             let told = Msg::Update(Update::Error(why.into(), Some(Action::Connect)));
+            // 연결이 거절됐다는 것이 까닭보다 먼저다.
+            let link = Msg::Update(Update::Link(Link::Refused));
+            assert_eq!(next(&rx), link);
             assert_eq!(done(&rx)[0], told, "{status}");
 
             let bed = Bed::new("key-open");
