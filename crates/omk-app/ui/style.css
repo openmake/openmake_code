@@ -69,7 +69,10 @@ input[type=text], input[type=password] {
   border-radius: 6px;
   background: var(--panel);
 }
-.dialog .row { min-height: 1.5em; padding-left: 2ch; text-indent: -2ch; }
+/* 접힌 줄은 들여 쓰고, 글자는 적힌 차례대로 그린다 — 오른쪽에서 왼쪽으로 쓰는 글자가 섞여도 앞뒤가 바뀌지 않는다. */
+.dialog .row, .dialog .where { padding-left: 2ch; text-indent: -2ch; direction: ltr; unicode-bidi: bidi-override; }
+.dialog .row { display: block; min-height: 1.5em; }
+.dialog .sign { display: inline-block; width: 2ch; text-indent: 0; }
 .dialog .row.numbered { padding-left: 10ch; text-indent: -10ch; }
 .dialog .add { color: var(--good); }
 .dialog .remove { color: var(--bad); }

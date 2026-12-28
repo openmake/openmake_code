@@ -566,7 +566,7 @@ fn change_view(c: &Confirm, change: &Change, s: &Strings) -> DetailView {
         let (mark, text) = match r.mark {
             Mark::Added => ("add", format!("+ {}", visible::command_plain(&r.text))),
             Mark::Removed => ("remove", format!("- {}", visible::command_plain(&r.text))),
-            Mark::Same => ("same", format!("  {}", visible::command_plain(&r.text))),
+            Mark::Same => ("same", format!("· {}", visible::command_plain(&r.text))),
             Mark::Skipped(n) => ("skip", of(key!("confirm.sameLines"), n.to_string())),
         };
         match blocks.last_mut() {
@@ -960,7 +960,7 @@ mod tests {
             blocks,
             [
                 ("skip", "⋯ 같은 줄 4개"),
-                ("same", "  s"),
+                ("same", "· s"),
                 ("remove", "- ⟦\\t⟧old"),
                 ("add", "+ new⟦\\u{202e}⟧\n+ <b>"),
             ]

@@ -286,7 +286,9 @@ fn a_wrapped_line_is_indented() {
     assert_eq!(js.matches("pre.append(rows(").count(), 2);
     assert_eq!(js.matches("el('pre', 'command');").count(), 2);
     let css = read("crates/omk-app/ui/style.css");
-    assert!(css.contains("padding-left: 2ch; text-indent: -2ch;"));
+    assert!(css.contains(
+        ".dialog .row, .dialog .where { padding-left: 2ch; text-indent: -2ch; direction: ltr; unicode-bidi: bidi-override; }"
+    ));
     assert!(css.contains("padding-left: 10ch; text-indent: -10ch;"));
 }
 

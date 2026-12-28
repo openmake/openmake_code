@@ -2,10 +2,21 @@
 let shown = null;
 let timer = 0;
 
-/** 줄마다 하나로 나눠 그린다. 폭에 맞춰 접힌 줄은 들여 쓰여 새 줄로 보이지 않는다. 번호가 붙은 줄은 번호의 자리보다 더 들어간다. */
+/**
+ * 줄마다 하나로 나눠 그린다. 폭에 맞춰 접힌 줄은 들여 쓰여 새 줄로 보이지 않는다. 번호가 붙은 줄은 번호의 자리보다 더 들어간다.
+ * 그대로인 줄의 표(`· `)는 눈으로만 가리는 것이라 화면 읽기가 읽지 않는다.
+ */
 function rows(mark, text, numbered) {
   const box = el('div', mark);
-  for (const l of text.split('\n')) box.append(el('div', numbered ? 'row numbered' : 'row', l));
+  for (const l of text.split('\n')) {
+    const row = el('div', numbered ? 'row numbered' : 'row', mark === 'same' ? '' : l);
+    if (mark === 'same') {
+      const sign = el('span', 'sign', l.slice(0, 2));
+      sign.ariaHidden = 'true';
+      row.append(sign, l.slice(2));
+    }
+    box.append(row);
+  }
   return box;
 }
 
@@ -15,12 +26,12 @@ function command(c) {
   const pre = el('pre', 'command');
   pre.append(rows('', c.text, c.text.includes('\n')));
   pre.tabIndex = 0;
-  box.append(pre, el('p', 'note', c.folder), el('p', c.sandbox ? 'note' : 'warn', c.sandboxNote));
+  box.append(pre, el('p', 'note where', c.folder), el('p', c.sandbox ? 'note' : 'warn', c.sandboxNote));
   if (c.allHint) box.append(el('p', 'note', c.allHint));
   return box;
 }
 
-/** 파일 변경·MCP 호출. 줄의 `+`·`-` 는 글에 들어 있다. */
+/** 파일 변경·MCP 호출. 줄의 `+`·`-`·`·` 는 글에 들어 있다. */
 function detail(d) {
   const box = el('section');
   for (const n of d.notes) box.append(el('p', 'warn', n));

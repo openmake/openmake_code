@@ -105,25 +105,53 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       assert.ok(text.includes('work⟦␣␣⟧& '), '폴더 이름의 겹친 빈칸이 하나로 보인다');
       assert.equal(await app.eval('dialog', 'document.querySelectorAll("b, img").length'), 0, 'HTML 로 해석됐다');
       assert.equal(await app.eval('dialog', 'document.activeElement.tagName'), 'BODY', '초점이 단추에 있다');
-      // 폭에 맞춰 접힌 줄이 새 줄로 보이지 않는다 — 이어진 줄은 모두 첫 칸보다 안에서 시작한다.
-      const folds = await app.eval('dialog', `(() => {
+      // 폭에 맞춰 접힌 줄이 새 줄로 보이지 않는다 — 이어진 줄은 모두 첫 칸보다 안에서 시작하고, 새 줄의 첫 칸에는 늘 표가 있다. 낱말은 적힌
+      // 차례대로 왼쪽부터 놓인다(오른쪽에서 왼쪽으로 쓰는 글자도).
+      const drawn = await app.eval('dialog', `(() => {
         const long = (sign) => sign + 'x'.repeat(700);
-        const box = detail({ notes: [], lines: [], blocks: [
-          { mark: 'add', text: long('+ ') + '\\n' + long('+ ') }, { mark: 'remove', text: long('- ') }, { mark: 'call', text: long('  1 │ ') },
+        const rtl = '\\u05d0\\u05d0\\u05d0 \\u05d1\\u05d1\\u05d1';
+        const box = detail({ notes: [], lines: [long('a '), rtl], blocks: [
+          { mark: 'add', text: long('+ ') + '\\n' + long('+ ') }, { mark: 'remove', text: long('- ') }, { mark: 'same', text: long('· ') + '\\n· ' + rtl },
+          { mark: 'call', text: long('  1 │ ') },
         ] });
+        const cmd = command({ notes: [], text: rtl, folder: long('/ '), sandbox: true, sandboxNote: '' });
+        const at = document.getElementById('content');
+        at.append(box, cmd);
+        const lines = [...box.querySelectorAll('.row, .where'), ...cmd.querySelectorAll('.row, .where')];
+        const got = lines.map((line) => {
+          const r = document.createRange();
+          r.selectNodeContents(line);
+          const all = [...r.getClientRects()];
+          const next = all.filter((c) => c.top > all[0].top + 4).map((c) => c.left);
+          const text = line.lastChild;
+          const x = (i) => { r.setStart(text, i); r.setEnd(text, i + 1); return r.getBoundingClientRect().left; };
+          const i = text.data.indexOf('\\u05d0');
+          return { sign: line.textContent.slice(0, 2), folded: next.length, first: all[0].left, rest: Math.min(...next), order: i < 0 ? null : x(i) < x(i + 2) && x(i + 2) < x(i + 4) };
+        });
+        box.remove();
+        cmd.remove();
+        return JSON.stringify(got);
+      })()`);
+      const folds = drawn.filter((l) => l.order === null);
+      const orders = drawn.filter((l) => l.order !== null);
+      assert.deepEqual([folds.length, orders.length], [7, 3], JSON.stringify(drawn));
+      for (const f of folds) assert.ok(f.folded > 0 && f.rest > f.first + 8, JSON.stringify(drawn));
+      // 그대로인 줄의 글은 더한 줄의 글과 같은 칸에서 시작한다. 글 노드의 가운데부터 재면 WebKit 이 자리를 정수로 맞추므로, 글을 나눠 처음부터 잰다.
+      const starts = await app.eval('dialog', `(() => {
+        const box = detail({ notes: [], lines: [], blocks: [{ mark: 'add', text: '+ x' }, { mark: 'same', text: '· x' }] });
         document.getElementById('content').append(box);
         const got = [...box.querySelectorAll('.row')].map((row) => {
           const r = document.createRange();
-          r.selectNodeContents(row);
-          const all = [...r.getClientRects()];
-          const next = all.filter((c) => c.top > all[0].top + 4).map((c) => c.left);
-          return { folded: next.length, first: all[0].left, rest: Math.min(...next) };
+          const text = row.lastChild;
+          const i = text.data.indexOf('x');
+          r.selectNodeContents(i > 0 ? text.splitText(i) : text);
+          return r.getBoundingClientRect().left;
         });
         box.remove();
         return JSON.stringify(got);
       })()`);
-      assert.equal(folds.length, 4);
-      for (const f of folds) assert.ok(f.folded > 0 && f.rest > f.first + 8, JSON.stringify(folds));
+      assert.ok(Math.abs(starts[0] - starts[1]) < 0.5, JSON.stringify(starts));
+      for (const o of orders) assert.ok(o.order, JSON.stringify(drawn));
       await shot(app, 'confirm');
       assert.deepEqual(await app.invoke('dialog', 'dialog_answer', { id: 999, button: 'run' }), { ok: false });
       assert.deepEqual(await app.invoke('dialog', 'dialog_answer', { id: 1, button: 'constructor' }), { ok: false });
