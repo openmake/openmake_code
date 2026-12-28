@@ -36,8 +36,8 @@ pub(super) enum Say {
     Send(String, oneshot::Sender<Sent>),
     /// 열린 대화를 읽는 손잡이, 또는 없는 까닭(화면의 언어).
     Look(oneshot::Sender<Result<Look, String>>),
-    /// 그 조각의 호출 번호.
-    Call(u64, oneshot::Sender<Option<u64>>),
+    /// 같은 손잡이와 그 조각의 호출 번호. 따로 물으면 그사이 열린 다른 대화의 것과 섞인다.
+    Call(u64, oneshot::Sender<Result<(Look, Option<u64>), String>>),
     Undo(bool, oneshot::Sender<Sent>),
     Stop,
     New,
@@ -164,10 +164,21 @@ impl Handle {
         T: Send + 'static,
         F: Future<Output = T> + Send + 'static,
     {
-        let look = match self.ask(|tx| Msg::Chat(Say::Look(tx))).await? {
-            Ok(look) => look,
-            Err(why) => return Some(refuse(why)),
-        };
+        match self.ask(|tx| Msg::Chat(Say::Look(tx))).await? {
+            Ok(look) => Self::read_by(look, refuse, read).await,
+            Err(why) => Some(refuse(why)),
+        }
+    }
+
+    async fn read_by<T, F>(
+        look: Look,
+        refuse: impl FnOnce(String) -> T,
+        read: impl FnOnce(Look) -> F,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
         let closed = look.strings.get(key!("chat.closed")).to_owned();
         match look.run(read).await {
             Ok(got) => Some(got),
@@ -184,10 +195,13 @@ impl Handle {
 
     /// 도구의 줄을 편 내용. `id` 는 조각의 번호다.
     pub async fn chat_tool(&self, id: u64) -> Option<Work> {
-        let call = self.ask(|tx| Msg::Chat(Say::Call(id, tx))).await?;
         let refuse = move |why| Work::refused(id, why);
-        self.read(refuse, move |look| Work::read(look, id, call))
-            .await
+        match self.ask(|tx| Msg::Chat(Say::Call(id, tx))).await? {
+            Ok((look, call)) => {
+                Self::read_by(look, refuse, move |look| Work::read(look, id, call)).await
+            }
+            Err(why) => Some(refuse(why)),
+        }
     }
 
     /// 이 대화가 지금 쓸 수 있는 도구.
@@ -288,15 +302,11 @@ impl<S: Shell> Controller<S> {
                 });
             }
             Say::Call(block, tx) => {
-                let _ = tx.send(self.chat.model.call(block));
+                let call = self.chat.model.call(block);
+                let _ = tx.send(self.chat_reader().map(|look| (look, call)));
             }
             Say::Look(tx) => {
-                let engine = self.chat.engine.as_ref();
-                let look = engine
-                    .filter(|_| self.chat.model.is_talking())
-                    .and_then(|e| e.look());
-                let none = || self.strings.get(key!("chat.noFolder")).to_owned();
-                let _ = tx.send(look.ok_or_else(none));
+                let _ = tx.send(self.chat_reader());
             }
             Say::Undo(redo, tx) => {
                 let accepted = self.chat.model.state() == State::Idle && !self.model.is_stopping();
@@ -332,6 +342,15 @@ impl<S: Shell> Controller<S> {
             // 끝낸 엔진이 정리하며 한 말이다.
             Say::Engine(..) => {}
         }
+    }
+
+    /// 열린 대화를 읽는 손잡이, 또는 없는 까닭.
+    fn chat_reader(&self) -> Result<Look, String> {
+        let engine = self.chat.engine.as_ref();
+        let look = engine
+            .filter(|_| self.chat.model.is_talking())
+            .and_then(|e| e.look());
+        look.ok_or_else(|| self.strings.get(key!("chat.noFolder")).to_owned())
     }
 
     /// 메뉴에서 — 연 적이 있으면 그것을 보이고(끝났으면 까닭이 거기 있다), 없으면 지난번 폴더와 고른 연결로 연다.

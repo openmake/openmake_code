@@ -1,9 +1,12 @@
 //! 이 PC 의 대화 — 메뉴에서 답까지, 알림, 멈추기, 종료와 업데이트의 차례. 엔진은 가짜다.
 
+use std::task::Poll;
+
 use omk_agent::{ChangePolicy, Tools};
 use omk_app_core::agent::{End, Msg};
-use omk_app_core::chat::model::{Action, Head, Link, Sandbox, State, Update};
+use omk_app_core::chat::model::{Action, Block, Head, Link, Sandbox, State, Update};
 use omk_app_core::chat::tools::Count;
+use omk_app_core::chat::work::{Detail, Op};
 use omk_app_core::controller::Ready;
 use omk_app_core::dialog::Ask;
 use omk_app_core::notice::chat_end;
@@ -604,6 +607,54 @@ fn an_open_chat_is_read_while_it_runs() {
     assert!(refused());
     a.fake.lock().look = None;
     assert!(refused());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 줄을 펴는 사이에 다른 대화가 열려도 그 대화의 것을 주지 않는다 — 호출의 번호는 대화마다 1부터라 겹친다.
+#[test]
+fn a_line_is_opened_from_its_own_chat() {
+    let dir = std::env::temp_dir().join(format!("omk-line-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let with = |text: &str| {
+        let look = look(&dir, &engine);
+        let detail = Detail::output(text, &|t| t.to_owned()).unwrap();
+        look.works.add(1, detail);
+        look
+    };
+    let a = App::chatting(|w| w.look = Some(with("앞 대화")));
+    assert_eq!(a.say("해 줘"), None);
+    a.talk(Msg::Update(Update::ToolStart {
+        call: 1,
+        op: Op::Read,
+        name: "read".into(),
+        shown: "a.txt".into(),
+        since: 0,
+    }));
+    let blocks = a.chat().blocks;
+    let id = blocks.iter().find_map(|b| match b {
+        Block::Tool { id, .. } => Some(*id),
+        _ => None,
+    });
+    a.talk(done(End::Finished));
+    let mut read = std::pin::pin!(a.handle.chat_tool(id.unwrap()));
+    // 한 번만 민다 — 첫 물음은 이미 줄에 섰다.
+    let once = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx)));
+    let first = match a.rt.block_on(once) {
+        Poll::Ready(got) => Some(got),
+        Poll::Pending => None,
+    };
+    a.fake.lock().look = Some(with("새 대화"));
+    a.handle.chat_new();
+    a.until("새 대화", |a| a.count("talk open /c p") == 2);
+    a.talk(Msg::Opened(head()));
+    assert_eq!(a.chat().state, State::Idle);
+    let got = first.unwrap_or_else(|| a.rt.block_on(read)).unwrap();
+    assert_eq!(got.output.as_deref(), Some("앞 대화"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
