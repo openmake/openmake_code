@@ -99,6 +99,25 @@ pub fn writer() -> OpenOptions {
     o
 }
 
+/// 다른 창이 쓰는 중인지만 보려고 여는 방식.
+///
+/// [`writer`] 로 보면 보는 쪽끼리도 서로를 쓰는 중으로 읽는다. Windows 는 남의 쓰기만 막고 열어, 쓰는 창이 있을 때에만 막힌다([`busy`]).
+/// 이름을 지우는 것은 막지 않는다 — 지우는 쪽이 쓰는 중인지 확인한 바로 뒤에 보기 시작해도 지운다.
+fn looker() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        std::os::windows::fs::OpenOptionsExt::share_mode(
+            &mut o,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+        );
+    }
+    o
+}
+
 /// 다른 창이 쥐고 있어 난 오류인가. 잠금 위반(33)은 파일을 잠그는 v0.9.0 이 쥔 것이다.
 #[cfg(windows)]
 pub fn busy(e: &std::io::Error) -> bool {
@@ -117,6 +136,20 @@ pub fn busy(_: &std::io::Error) -> bool {
 
 /// 있는 파일을 연다 — 없으면 `None`.
 pub fn open(p: &Path, append: bool, max: u64) -> Result<Option<File>, String> {
+    if append {
+        open_as(p, &writer(), true, max)
+    } else {
+        open_as(p, OpenOptions::new().read(true), false, max)
+    }
+}
+
+/// 다른 창이 쓰는 중인지 보려고 연다 — 그렇다면 [`IN_USE`].
+pub fn open_to_look(p: &Path, max: u64) -> Result<Option<File>, String> {
+    open_as(p, &looker(), true, max)
+}
+
+/// `alone` 이면 막힌 것을 다른 창이 쓰는 중이라고 말한다.
+fn open_as(p: &Path, how: &OpenOptions, alone: bool, max: u64) -> Result<Option<File>, String> {
     let Some(seen) = look(p)? else {
         return Ok(None);
     };
@@ -130,13 +163,8 @@ pub fn open(p: &Path, append: bool, max: u64) -> Result<Option<File>, String> {
             p.display()
         ));
     }
-    let opened = if append {
-        writer().open(p)
-    } else {
-        File::open(p)
-    };
-    let f = opened.map_err(|e| {
-        if append && busy(&e) {
+    let f = how.open(p).map_err(|e| {
+        if alone && busy(&e) {
             IN_USE.to_owned()
         } else {
             failed("파일을 열지 못했습니다", p, &e)
