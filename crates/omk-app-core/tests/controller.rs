@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{self, FindKey, Talk};
-use omk_app_core::connect::{Done, Job, Models, SaveForm, View};
+use omk_app_core::connect::{Done, Job, Key, KeyState, Models, SaveForm, View};
 use omk_app_core::controller::{
     self, Backend, Handle, Hooks, Link, Migration, Place, Ready, Saved, ServerCheck, SettingsForm,
     Setup, Shell, check_server,
@@ -58,6 +58,8 @@ struct World {
     /// 대화를 열 준비 — 없으면 열 수 있다.
     ready: Option<Ready>,
     talk: Option<agent::Sink>,
+    /// 엔진이 키를 찾는 길.
+    find: Option<Arc<FindKey>>,
     /// 놓아도 바로 끝나지 않는 엔진.
     stubborn_talk: bool,
     talk_fails: bool,
@@ -257,13 +259,14 @@ impl Backend for FakeOs {
             shared: served.iter().any(|f| f == folder),
         })
     }
-    fn provider_key(&self, _: &Provider) -> Result<Option<String>, String> {
-        Ok(None)
+    fn provider_key(&self, p: &Provider) -> Key {
+        let models = self.0.lock().models.clone();
+        models.map_or(KeyState::None.into(), |m| m.key(p))
     }
     fn start_chat(
         &self,
         _: Strings,
-        _: Arc<FindKey>,
+        find: Arc<FindKey>,
         sink: agent::Sink,
     ) -> std::io::Result<Box<dyn Talk>> {
         let mut w = self.0.lock();
@@ -272,6 +275,7 @@ impl Backend for FakeOs {
             return Err(std::io::ErrorKind::OutOfMemory.into());
         }
         w.talk = Some(sink);
+        w.find = Some(find);
         Ok(Box::new(FakeTalk(self.0.clone())))
     }
     fn tasks(&self, server: &str, _: &Secret, l: &Load) -> Loaded {
@@ -1235,6 +1239,11 @@ impl Drop for ConnectApp {
 
 impl ConnectApp {
     fn new(tag: &str) -> ConnectApp {
+        ConnectApp::answering(tag, 1)
+    }
+
+    /// 모델 서버가 물음 `times` 번에 답한다. 한 번 붙어 볼 때 넷까지 묻는다(모델 목록, 컨텍스트 크기 셋).
+    fn answering(tag: &str, times: usize) -> ConnectApp {
         let dir =
             std::env::temp_dir().join(format!("omk-app-connect-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1252,8 +1261,9 @@ impl ConnectApp {
             .enable_all()
             .build()
             .unwrap();
-        let reply = omk_fake_model::plain("200 OK", &serde_json::json!({"data": [{"id": "m1"}]}));
-        let (url, seen) = server.block_on(omk_fake_model::serve(vec![reply]));
+        let list = serde_json::json!({"data": [{"id": "m1"}]});
+        let replies = (0..times).map(|_| omk_fake_model::plain("200 OK", &list));
+        let (url, seen) = server.block_on(omk_fake_model::serve(replies.collect()));
         let app = App::new(&[], Some(KEY), |w| w.models = Some(Arc::new(models)));
         app.handle.connect_visible(true);
         ConnectApp {
@@ -1306,6 +1316,106 @@ fn a_connection_is_tried_asked_and_saved() {
     let file = std::fs::read_to_string(c.dir.join("providers.json")).unwrap();
     assert!(!file.contains(key), "{file}");
     assert!(c.store.value().unwrap().ends_with(key));
+}
+
+/// 연결이 없어 연결 창으로 갔다가 저장하면, 고른 폴더에서 그 연결로 대화가 열린다. 열려 있는 대화가 있으면 버리지 않는다.
+#[test]
+fn a_saved_connection_opens_the_conversation() {
+    let c = ConnectApp::answering("opens", 8);
+    let (h, fake) = (&c.app.handle, &c.app.fake);
+    h.launch();
+    fake.lock().ready = Some(Ready::NoProvider);
+    h.chat_folder("/c".into());
+    fake.wait("show connect");
+    assert_eq!(fake.at("show chat"), None);
+    fake.lock().ready = None;
+    let save = || {
+        h.connect_test(c.url.clone(), "", None);
+        c.until("붙어 봄", |v| v.tested.is_some());
+        h.connect_save(SaveForm {
+            model: "m1".into(),
+            name: Some("again".into()),
+            context_tokens: None,
+        });
+    };
+    save();
+    fake.wait("talk open /c p");
+    fake.wait("show chat");
+    assert!(fake.at("connect_saved") < fake.at("show chat"));
+    // 열려 있는 대화에서 연결을 고치면 그 대화를 보이기만 한다.
+    let times = |what: &str| fake.all().iter().filter(|l| *l == what).count();
+    save();
+    assert_eq!(c.app.title(), "“again” 연결을 바꿀까요?");
+    c.app.press(Button::Choice(0));
+    c.app.until("다시 저장", |_| times("connect_saved") == 2);
+    c.app.until("다시 보임", |_| times("show chat") == 2);
+    assert_eq!(times("talk open /c p"), 1);
+}
+
+/// 대화의 엔진도 연결 창과 같은 곳에서 키를 찾는다 — 허락한 주소로만 가고, 보관함은 한 번만 읽고, 읽지 못하면 키 없이 보내지 않는다.
+#[test]
+fn the_conversation_uses_the_same_keys_as_the_connection_window() {
+    let c = ConnectApp::new("same-keys");
+    let key = "sk-synthetic-9";
+    let (h, fake) = (&c.app.handle, &c.app.fake);
+    h.launch();
+    h.connect_test(c.url.clone(), key, None);
+    assert_eq!(c.app.title(), "키를 보낼까요?");
+    c.app.press(Button::Choice(0));
+    c.until("붙어 봄", |v| v.tested.is_some());
+    h.connect_save(SaveForm {
+        model: "m1".into(),
+        name: None,
+        context_tokens: None,
+    });
+    c.app
+        .until("저장", |a| a.fake.at("connect_saved").is_some());
+    h.chat_folder("/c".into());
+    fake.wait("talk start");
+    let find = fake.lock().find.clone().unwrap();
+    let to = |url: &str| Provider {
+        name: "local".into(),
+        base_url: url.into(),
+        key: KeySource::None,
+        model: None,
+        context_tokens: None,
+        models: BTreeMap::new(),
+        usage_in_stream: true,
+    };
+    let reads = c.store.lock().reads;
+    assert_eq!(find(&to(&c.url)), Ok(Some(key.into())));
+    assert_eq!(find(&to(&c.url)), Ok(Some(key.into())));
+    assert_eq!(c.store.lock().reads, reads);
+    let needed = Err("이 연결의 키를 앱에 넣으세요".to_owned());
+    assert_eq!(find(&to("https://other.example/v1")), needed);
+    let env = Provider {
+        name: "work".into(),
+        key: KeySource::Env("WORK_LLM_KEY".into()),
+        ..to("https://work.example/v1")
+    };
+    assert_eq!(find(&env), needed);
+}
+
+#[test]
+fn a_key_that_cannot_be_read_stops_the_question() {
+    let c = ConnectApp::new("unread");
+    c.store.lock().refuse_read = true;
+    let (h, fake) = (&c.app.handle, &c.app.fake);
+    h.launch();
+    h.chat_folder("/c".into());
+    fake.wait("talk start");
+    let find = fake.lock().find.clone().unwrap();
+    let p = Provider {
+        name: "local".into(),
+        base_url: c.url.clone(),
+        key: KeySource::None,
+        model: None,
+        context_tokens: None,
+        models: BTreeMap::new(),
+        usage_in_stream: true,
+    };
+    let why = "키체인에서 이 연결의 키를 읽지 못했습니다";
+    assert_eq!(find(&p), Err(why.to_owned()));
 }
 
 /// 거절하거나, 확인 창이 닫히거나, 연결 창을 닫으면 키는 나가지 않고 물음도 남지 않는다.

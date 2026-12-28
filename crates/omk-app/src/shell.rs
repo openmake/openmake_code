@@ -1,5 +1,5 @@
 //! `omk-app-core` 의 화면 쪽([`Shell`]). 조율 스레드에서 불리고, 창·메뉴 일은 Tauri 가 주 스레드로 넘긴다. 창은 부를 때 만들고 닫으면 없앤다 —
-//! 쉬는 동안 웹뷰 프로세스가 없다.
+//! 쉬는 동안 웹뷰 프로세스가 없다. 대화 창만 숨긴다: 도는 대화는 이어지고, 적던 글도 남는다.
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use omk_app_core::controller::{Handle, Shell};
 use omk_app_core::identity::APP_NAME;
 use omk_app_core::key;
-use omk_app_core::menu::{Item, Menu, Pick};
+use omk_app_core::menu::Menu;
 use omk_app_core::notice::Notice;
 use tauri::webview::NewWindowResponse;
 use tauri::{
@@ -22,6 +22,8 @@ use crate::{os, tray};
 const SETTINGS: &str = "settings";
 const DIALOG: &str = "dialog";
 const TASKS: &str = "tasks";
+const CHAT: &str = "chat";
+const CONNECT: &str = "connect";
 
 pub struct TrayShell {
     app: AppHandle,
@@ -46,6 +48,7 @@ impl TrayShell {
         if let Some(open) = self.app.get_webview_window(w.label) {
             // 확인 창은 이미 맨 위에 있다. 다음 물음으로 넘어갈 때 초점을 또 가져오면 다른 앱에 치던 글자가 이 창으로 들어온다.
             if w.label != DIALOG {
+                open.show()?;
                 open.unminimize()?;
                 open.set_focus()?;
             }
@@ -60,7 +63,7 @@ impl TrayShell {
             .focused(true)
             .always_on_top(w.label == DIALOG)
             .minimizable(w.label != DIALOG)
-            .maximizable(w.label == TASKS)
+            .maximizable(matches!(w.label, TASKS | CHAT))
             // 실행 파일에 묻은 화면 말고는 어디로도 가지 않는다.
             .on_navigation(is_ours)
             .on_new_window(|_, _| NewWindowResponse::Deny);
@@ -122,9 +125,7 @@ fn report(what: &str, r: tauri::Result<()>) {
 }
 
 impl Shell for TrayShell {
-    fn menu(&self, mut m: Menu) {
-        m.items
-            .retain(|i| !matches!(i, Item::Button(_, Pick::Chat)));
+    fn menu(&self, m: Menu) {
         let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
         if drawn.as_ref() == Some(&m) {
             return;
@@ -218,10 +219,56 @@ impl Shell for TrayShell {
         self.redraw(TASKS);
     }
 
-    // 대화 창과 연결 창은 아직 없다 — 메뉴의 항목도 `menu` 가 뺀다.
-    fn show_chat(&self) {}
-    fn chat_changed(&self) {}
-    fn show_connect(&self) {}
+    fn show_chat(&self) {
+        let state = self.state();
+        let r = self.open(&Window {
+            label: CHAT,
+            title: state.strings.get(key!("chat.window.title")).to_owned(),
+            size: (900.0, 680.0),
+            min: (560.0, 420.0),
+        });
+        if let Ok(Some(w)) = &r {
+            let app = self.app.clone();
+            w.on_window_event(move |e| {
+                if let WindowEvent::CloseRequested { api, .. } = e {
+                    api.prevent_close();
+                    if let Some(w) = app.get_webview_window(CHAT) {
+                        report("chat", w.hide());
+                    }
+                    app.state::<App>().handle.chat_visible(false);
+                }
+            });
+        }
+        let shown = r.is_ok();
+        report("chat", r.map(drop));
+        state.handle.chat_visible(shown);
+    }
+
+    fn chat_changed(&self) {
+        self.redraw(CHAT);
+    }
+
+    /// 닫으면 없앤다 — 적던 키가 숨은 화면에 남지 않는다.
+    fn show_connect(&self) {
+        let state = self.state();
+        let r = self.open(&Window {
+            label: CONNECT,
+            title: state.strings.get(key!("connect.window.title")).to_owned(),
+            size: (480.0, 600.0),
+            min: (400.0, 360.0),
+        });
+        if let Ok(Some(w)) = &r {
+            let app = self.app.clone();
+            w.on_window_event(move |e| {
+                if matches!(e, WindowEvent::Destroyed) {
+                    app.state::<App>().handle.connect_visible(false);
+                }
+            });
+        }
+        let shown = r.is_ok();
+        report("connect", r.map(drop));
+        state.handle.connect_visible(shown);
+    }
 
     fn raise_dialog(&self) {
         if let Some(w) = self.app.get_webview_window(DIALOG) {
@@ -229,10 +276,15 @@ impl Shell for TrayShell {
         }
     }
 
-    // 연결 창은 아직 없다 — 창이 생기면 다시 그리게 한다.
-    fn connect_changed(&self) {}
+    fn connect_changed(&self) {
+        self.redraw(CONNECT);
+    }
 
-    fn connect_saved(&self) {}
+    fn connect_saved(&self) {
+        if let Some(w) = self.app.get_webview_window(CONNECT) {
+            report("connect", w.destroy());
+        }
+    }
 
     fn request_notifications(&self) {
         os::request_notifications();

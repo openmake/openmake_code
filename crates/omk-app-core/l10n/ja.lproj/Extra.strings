@@ -208,3 +208,7 @@
 "connect.err.keyStays" = "キーチェーンにあるこの接続のキーを削除できませんでした";
 "connect.err.keyStays.windows" = "資格情報マネージャーにあるこの接続のキーを削除できませんでした";
 "connect.err.internal" = "処理を完了できませんでした — もう一度お試しください";
+"chat.window.title" = "会話（プレビュー）";
+"connect.window.title" = "モデル接続";
+"chat.key.failed" = "キーチェーンからこの接続のキーを読み取れませんでした";
+"chat.key.failed.windows" = "資格情報マネージャーからこの接続のキーを読み取れませんでした";

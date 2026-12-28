@@ -208,3 +208,7 @@
 "connect.err.keyStays" = "无法从钥匙串中删除此连接的密钥";
 "connect.err.keyStays.windows" = "无法从凭据管理器中删除此连接的密钥";
 "connect.err.internal" = "未能完成 — 请重试";
+"chat.window.title" = "对话（预览）";
+"connect.window.title" = "模型连接";
+"chat.key.failed" = "无法从钥匙串读取此连接的密钥";
+"chat.key.failed.windows" = "无法从凭据管理器读取此连接的密钥";

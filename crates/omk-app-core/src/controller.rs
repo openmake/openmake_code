@@ -63,7 +63,7 @@ pub trait Shell: Send + 'static {
     fn raise_dialog(&self);
     /// 연결 창의 내용이 바뀌었다 — 화면이 [`Handle::connect_view`] 로 다시 읽는다.
     fn connect_changed(&self);
-    /// 연결을 저장했다 — 연결 창을 닫고 대화 창을 연다.
+    /// 연결을 저장했다 — 연결 창을 닫는다. 대화 창은 [`Shell::show_chat`] 으로 따로 온다.
     fn connect_saved(&self);
     fn request_notifications(&self);
     fn notify(&self, n: &Notice, title: String, body: String);
@@ -129,8 +129,8 @@ pub trait Backend: Send + Sync + 'static {
     fn tasks(&self, server: &str, key: &Secret, l: &Load) -> Loaded;
     /// `folder` 에서 대화를 열 수 있는가. `served` 는 서버에 이어 둔 폴더들.
     fn chat_ready(&self, folder: &str, served: &[String]) -> Ready;
-    /// 그 연결에 보낼 키. 키가 없어도 되는 연결이면 `None`, 있어야 하는데 없으면 그 까닭.
-    fn provider_key(&self, p: &Provider) -> Result<Option<String>, String>;
+    /// 그 연결에 보낼 키. 연결 창과 같은 [`models::Models`] 가 찾는다 — 보관함을 여는 곳이 둘이면 키체인 창도 두 번 뜬다.
+    fn provider_key(&self, p: &Provider) -> models::Key;
     /// 대화의 엔진을 띄운다.
     fn start_chat(
         &self,
@@ -1190,7 +1190,7 @@ pub mod real {
 
     use super::{Backend, Link, Migration, Place, Ready, chat};
     use crate::agent::{self, Args, Engine, FindKey, Talk};
-    use crate::connect::{Done, Job, Models};
+    use crate::connect::{Done, Job, Key, Models};
     use crate::host::{self, Sink, StartArgs};
     use crate::identity::{Identity, UPDATE_PUBLIC_KEYS};
     use crate::keys::Secret;
@@ -1335,8 +1335,8 @@ pub mod real {
             })
         }
 
-        fn provider_key(&self, p: &Provider) -> Result<Option<String>, String> {
-            p.key(&|name| std::env::var(name).ok())
+        fn provider_key(&self, p: &Provider) -> Key {
+            self.models.key(p)
         }
 
         fn start_chat(

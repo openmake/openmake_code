@@ -1,14 +1,14 @@
 # omk-app — 상주 앱 (Tauri 2)
 
 메뉴바(macOS)·트레이(Windows)에 상주하며 이 컴퓨터의 폴더를 OpenMake 서버에 연결하는 앱이다. macOS SwiftUI 앱(0.7.2)과 Windows Electron 앱(0.1.11)을 한 벌로 잇는다.
-기능 범위는 0.7.2 와 같다 — 채팅·에이전트 루프는 없다.
+기능 범위는 0.7.2 와 같고, 여기에 이 PC 에서 도는 대화(미리 보기)를 더한다 — 고른 모델 서버에 바로 붙으며 OpenMake 서버가 없어도 된다.
 
 이 크레이트는 트레이·창·알림·OS 열기만 하는 껍데기이고, 판단은 모두 [`omk-app-core`](../omk-app-core/README.md) 에 있다. 브리지 호스트(`omk-bridge-host`)는 같은 프로세스에서 돈다.
 
 ## 웹뷰 경계
 
 - 화면은 `ui/` 의 파일 그대로다(프레임워크·npm 의존성 없음). 원격 콘텐츠를 띄우지 않고, 링크는 기본 브라우저가 연다. 다른 주소로의 이동과 새 창은 막는다. Windows 는 웹뷰의 이름 찾기도 끈다(WebView2 는 이동을 취소해도 요청 하나를 먼저 보낸다).
-- 화면이 부를 수 있는 Rust 명령은 아래 12개뿐이고, 창마다 제 것만 연다(`capabilities/`). 임의 경로를 읽거나 명령을 실행하는 것은 없다.
+- 화면이 부를 수 있는 Rust 명령은 아래 27개뿐이고, 창마다 제 것만 연다(`capabilities/`). 임의 경로를 읽거나 명령을 실행하는 것은 없다.
 
   | 창 | 명령 |
   |---|---|
@@ -16,11 +16,15 @@
   | 설정 | `settings_get`·`settings_save`·`settings_check_server`·`settings_open_api_access` |
   | 확인 | `dialog_current`·`dialog_answer` |
   | 작업 | `tasks_view`·`tasks_refresh`·`tasks_select`·`tasks_open_web`·`tasks_open_settings` |
+  | 대화 | `chat_view`·`chat_more`·`chat_send`·`chat_stop`·`chat_new`·`chat_pick_folder`·`chat_open_connect`·`chat_show_dialog` |
+  | 모델 연결 | `connect_view`·`connect_find`·`connect_test`·`connect_save`·`connect_use`·`connect_forget`·`connect_guide` |
+
+- 파일 변경과 명령의 허락은 확인 창에서만 답한다. 대화 창은 그 창을 앞으로 부르기만 한다.
 
 - 화면에 가는 답은 주 스레드에서만 보낸다. `#[tauri::command] async fn` 과 Tauri 이벤트(`listen`)는 작업 스레드에서 답하고 거기서 웹뷰를 놓아, 창이 닫히는 순간과 겹치면 macOS 에서 앱이 죽는다(`src/commands.rs` 의 `handler`).
 - 받은 글은 글자로만 넣는다(`textContent`). CSP 는 `default-src 'none'` 에서 시작하고, `sandbox` 로 팝업·내려받기도 막는다.
 - 저장된 API 키는 화면으로 가지 않는다 — 있는지만 알린다.
-- 창은 부를 때 만들고 닫으면 없앤다. 쉬는 동안 웹뷰 프로세스가 없다.
+- 창은 부를 때 만들고 닫으면 없앤다. 쉬는 동안 웹뷰 프로세스가 없다. 대화 창만 닫으면 숨긴다 — 도는 대화는 이어지고 적던 글도 남는다.
 
 ## 빌드
 

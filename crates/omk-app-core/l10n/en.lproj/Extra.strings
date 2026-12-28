@@ -208,3 +208,7 @@
 "connect.err.keyStays" = "Couldn’t delete this connection’s key from the keychain";
 "connect.err.keyStays.windows" = "Couldn’t delete this connection’s key from Credential Manager";
 "connect.err.internal" = "Couldn’t finish — try again";
+"chat.window.title" = "Conversation (Preview)";
+"connect.window.title" = "Model connection";
+"chat.key.failed" = "Could not read this connection’s key from the Keychain";
+"chat.key.failed.windows" = "Could not read this connection’s key from Credential Manager";

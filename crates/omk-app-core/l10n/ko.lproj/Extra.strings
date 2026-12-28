@@ -208,3 +208,7 @@
 "connect.err.keyStays" = "키체인에 있는 이 연결의 키를 지우지 못했습니다";
 "connect.err.keyStays.windows" = "자격 증명 관리자에 있는 이 연결의 키를 지우지 못했습니다";
 "connect.err.internal" = "일을 마치지 못했습니다 — 다시 해 보세요";
+"chat.window.title" = "대화 (미리 보기)";
+"connect.window.title" = "모델 연결";
+"chat.key.failed" = "키체인에서 이 연결의 키를 읽지 못했습니다";
+"chat.key.failed.windows" = "자격 증명 관리자에서 이 연결의 키를 읽지 못했습니다";

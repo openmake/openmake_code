@@ -15,9 +15,10 @@ use tokio::sync::oneshot;
 use super::{Controller, Handle, Msg, Shell};
 use crate::agent::{self, End, FindKey, Open, Talk};
 use crate::chat::model::{Block, In, Model, Out, SEND_MAX, State, View};
+use crate::connect::{Key, KeyState};
 use crate::dialog::{Answer, Message};
 use crate::key;
-use crate::l10n::Text;
+use crate::l10n::{Strings, Text};
 use crate::notice::{self, CHAT_ASKS, CHAT_END};
 
 /// 대화 창에서 온 말과 엔진·일꾼의 말.
@@ -172,6 +173,20 @@ impl Handle {
     }
 }
 
+/// 엔진에 넘길 키, 또는 보낼 수 없는 까닭. 키가 있어야 하는데 없으면 키 없이 보내지 않는다.
+fn to_send(strings: &Strings, k: Key) -> Result<Option<String>, String> {
+    match k.state {
+        KeyState::None => Ok(None),
+        KeyState::Stored | KeyState::File | KeyState::Env { .. } => {
+            Ok(k.value.map(|v| v.expose().to_owned()))
+        }
+        KeyState::EnvMissing { .. } | KeyState::Elsewhere | KeyState::Unseen => {
+            Err(strings.get(key!("connect.has.needed")).to_owned())
+        }
+        KeyState::Failed => Err(strings.get(key!("chat.key.failed")).to_owned()),
+    }
+}
+
 impl<S: Shell> Controller<S> {
     pub(super) fn chat_said(&mut self, m: Say, now: Instant) {
         match m {
@@ -222,6 +237,15 @@ impl<S: Shell> Controller<S> {
             self.chat_look(self.chat.folder.clone());
         } else {
             self.shell.show_chat();
+        }
+    }
+
+    /// 연결을 저장했다 — 고른 폴더에서 그 연결로 대화를 연다. 열려 있는 대화는 버리지 않고 보이기만 한다.
+    pub(super) fn chat_connected(&mut self) {
+        if self.early.is_none() && self.chat.model.state() == State::None {
+            self.chat_look(self.chat.folder.clone());
+        } else {
+            self.chat_open();
         }
     }
 
@@ -401,7 +425,8 @@ impl<S: Shell> Controller<S> {
             let _ = tx.send(Msg::Chat(Say::Engine(no, m)));
         });
         let backend = Arc::clone(&self.backend);
-        let key: Arc<FindKey> = Arc::new(move |p| backend.provider_key(p));
+        let strings = self.strings.clone();
+        let key: Arc<FindKey> = Arc::new(move |p| to_send(&strings, backend.provider_key(p)));
         match self.backend.start_chat(self.strings.clone(), key, sink) {
             Ok(e) => {
                 self.chat.engine = Some(e);

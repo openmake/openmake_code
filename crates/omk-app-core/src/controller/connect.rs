@@ -138,6 +138,7 @@ impl<S: Shell> Controller<S> {
             Step::Ask(m) => self.model.show(m),
             Step::Saved(moved) => {
                 self.shell.connect_saved();
+                self.chat_connected();
                 // 연결 창은 닫히니 따로 알린다.
                 if let Some(at) = moved {
                     self.model.show(Message::info(

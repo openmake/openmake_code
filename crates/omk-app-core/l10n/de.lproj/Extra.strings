@@ -208,3 +208,7 @@
 "connect.err.keyStays" = "Der Schlüssel dieser Verbindung konnte nicht aus dem Schlüsselbund gelöscht werden";
 "connect.err.keyStays.windows" = "Der Schlüssel dieser Verbindung konnte nicht aus der Anmeldeinformationsverwaltung gelöscht werden";
 "connect.err.internal" = "Der Vorgang konnte nicht abgeschlossen werden — versuchen Sie es erneut";
+"chat.window.title" = "Unterhaltung (Vorschau)";
+"connect.window.title" = "Modellverbindung";
+"chat.key.failed" = "Der Schlüssel dieser Verbindung konnte nicht aus dem Schlüsselbund gelesen werden";
+"chat.key.failed.windows" = "Der Schlüssel dieser Verbindung konnte nicht aus der Windows-Anmeldeinformationsverwaltung gelesen werden";
