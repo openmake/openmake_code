@@ -6,7 +6,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-use super::tests::round_trip;
+use super::tests::{provider_round_trip, round_trip};
 use super::{KeyCache, KeyStore, ReadResult, Secret, legacy_store, os, store};
 use crate::controller::real::Real;
 use crate::controller::{Backend, Migration};
@@ -129,6 +129,7 @@ fn os_store_round_trip() {
     if trapped().is_some() {
         let name = format!("cc.openmake.code.test.{}", std::process::id());
         round_trip(&os::Store::new(&name));
+        provider_round_trip(&|| Box::new(os::Store::new(&name)));
         return;
     }
     let tmp = Tmp::new("store");

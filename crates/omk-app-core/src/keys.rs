@@ -46,6 +46,10 @@ pub trait KeyStore: Send {
     fn save(&self, key: &Secret) -> bool;
     /// 지웠거나 원래 없으면 참.
     fn delete(&self) -> bool;
+    /// 한 항목에 들어가는 길이(UTF-16 단위). 상한이 없으면 `None`.
+    fn room(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// 실행 동안의 기억 — 보관함은 처음 한 번만 읽는다.
@@ -90,6 +94,80 @@ impl KeyCache {
     pub fn store(&self) -> &dyn KeyStore {
         self.store.as_ref()
     }
+}
+
+/// 모델 제공자 하나의 키. 그 키를 보낼 곳(주소의 출처 — 방식·호스트·포트)과 함께 둔다 — 연결의 주소는 다른 프로그램도 고치는 파일에 있어,
+/// 바뀐 주소로 키가 나가지 않게 한다.
+pub struct ProviderKey {
+    store: Box<dyn KeyStore>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kept {
+    Value(Secret),
+    NotFound,
+    /// 다른 곳에 보내려고 넣은 키다 — 다시 넣어야 한다.
+    Elsewhere,
+    /// 조회 실패·거부.
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSaved {
+    /// 이 PC 의 보관함에는 키가 이 길이까지 들어간다.
+    TooLong {
+        max: usize,
+    },
+    Refused,
+}
+
+impl ProviderKey {
+    pub fn new(store: Box<dyn KeyStore>) -> ProviderKey {
+        ProviderKey { store }
+    }
+
+    pub fn read(&self, origin: &str) -> Kept {
+        let kept = match self.store.read() {
+            ReadResult::Value(kept) => kept,
+            ReadResult::NotFound => return Kept::NotFound,
+            ReadResult::Failed => return Kept::Failed,
+        };
+        kept.expose()
+            .split_once('\n')
+            .filter(|(of, _)| *of == origin)
+            .and_then(|(_, key)| Secret::new(key))
+            .map_or(Kept::Elsewhere, Kept::Value)
+    }
+
+    /// 들어가지 않는 키는 보관함에 닿기 전에 거른다 — 있던 키가 그대로 남는다.
+    pub fn save(&self, origin: &str, key: &Secret) -> Result<(), NotSaved> {
+        let units = |s: &str| s.encode_utf16().count();
+        if let Some(room) = self.store.room() {
+            let max = room.saturating_sub(units(origin) + 1);
+            if units(key.expose()) > max {
+                return Err(NotSaved::TooLong { max });
+            }
+        }
+        // 출처와 키를 가르는 줄바꿈이 출처에 있으면 읽을 때 어긋난다.
+        Secret::new(&format!("{origin}\n{}", key.expose()))
+            .filter(|_| !origin.is_empty() && !origin.contains('\n'))
+            .is_some_and(|kept| self.store.save(&kept))
+            .then_some(())
+            .ok_or(NotSaved::Refused)
+    }
+
+    /// 지웠거나 원래 없으면 참.
+    pub fn delete(&self) -> bool {
+        self.store.delete()
+    }
+}
+
+/// 연결 `name` 의 키 자리. 항목과 (격리 실행의) 파일 이름이 되므로 `providers.json` 이 받는 이름만 연다.
+#[cfg(any(target_os = "macos", windows))]
+pub fn provider_key(id: &Identity, name: &str) -> Option<ProviderKey> {
+    let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_';
+    let named = !name.is_empty() && name.len() <= 32 && name.bytes().all(ok);
+    named.then(|| ProviderKey::new(open(id, &format!("{}.provider.{name}", id.service))))
 }
 
 /// 이 실행의 보관함.
@@ -232,6 +310,9 @@ mod os {
     use super::{KeyStore, ReadResult, Secret};
     use crate::identity::KEY_ACCOUNT;
 
+    /// `CRED_MAX_CREDENTIAL_BLOB_SIZE`(2,560바이트)에 UTF-16 으로 들어가는 길이.
+    const ROOM: usize = 2560 / 2;
+
     /// 일반 자격 증명 하나. 이 PC 에만 둔다(`Local` — 로밍 프로필로 나가지 않는다).
     pub(super) struct Store {
         service: String,
@@ -273,6 +354,10 @@ mod os {
             let done = self.entry().map(|e| e.delete_credential());
             matches!(done, Some(Ok(()) | Err(Error::NoEntry)))
         }
+
+        fn room(&self) -> Option<usize> {
+            Some(ROOM)
+        }
     }
 }
 
@@ -292,6 +377,7 @@ pub mod testing {
         pub reads: usize,
         pub refuse_read: bool,
         pub refuse_save: bool,
+        pub room: Option<usize>,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -337,6 +423,10 @@ pub mod testing {
             self.lock().value = None;
             true
         }
+
+        fn room(&self) -> Option<usize> {
+            self.lock().room
+        }
     }
 }
 
@@ -344,7 +434,7 @@ pub mod testing {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::testing::MemoryStore;
-    use super::{KeyCache, Secret};
+    use super::{Kept, KeyCache, NotSaved, ProviderKey, Secret};
 
     #[test]
     fn the_store_is_read_once_and_the_value_is_not_printed() {
@@ -368,12 +458,58 @@ mod tests {
         assert_eq!(c.load(), None);
     }
 
+    const HOME: &str = "https://api.example.com";
+
+    #[test]
+    fn a_provider_key_goes_only_where_it_was_meant_to() {
+        let s = MemoryStore::default();
+        let p = ProviderKey::new(Box::new(s.clone()));
+        let key = Secret::new("sk-test").unwrap();
+        assert_eq!(p.read(HOME), Kept::NotFound);
+        assert_eq!(p.save(HOME, &key), Ok(()));
+        assert_eq!(p.read(HOME), Kept::Value(key.clone()));
+        for other in [
+            "http://api.example.com",
+            "https://api.example.com:8443",
+            "https://api.example.co",
+            "",
+        ] {
+            assert_eq!(p.read(other), Kept::Elsewhere, "{other}");
+        }
+        // 출처 없이 넣은 값은 어디로도 주지 않는다.
+        s.lock().value = Some(key.clone());
+        assert_eq!(p.read(HOME), Kept::Elsewhere);
+        for bad in ["", "https://a\nhttps://b"] {
+            assert_eq!(p.save(bad, &key), Err(NotSaved::Refused));
+        }
+        s.lock().refuse_read = true;
+        assert_eq!(p.read(HOME), Kept::Failed);
+        assert!(p.delete());
+        assert_eq!(s.value(), None);
+    }
+
+    #[test]
+    fn a_key_too_long_for_the_store_keeps_the_old_one() {
+        let s = MemoryStore::default();
+        let max = 1280 - HOME.len() - 1;
+        s.lock().room = Some(1280);
+        let p = ProviderKey::new(Box::new(s.clone()));
+        let key = |n: usize| Secret::new(&"k".repeat(n)).unwrap();
+        assert_eq!(p.save(HOME, &key(max)), Ok(()));
+        assert_eq!(s.value().unwrap().len(), 1280);
+        assert_eq!(p.save(HOME, &key(max + 1)), Err(NotSaved::TooLong { max }));
+        assert_eq!(p.read(HOME), Kept::Value(key(max)));
+        s.lock().refuse_save = true;
+        assert_eq!(p.save(HOME, &key(1)), Err(NotSaved::Refused));
+    }
+
     /// 실제 보관함 — 이 시험만의 항목을 만들고 지운다. macOS 는 `login_keychain_tests` 가 임시 홈의 키체인에서 한다.
     #[cfg(windows)]
     #[test]
     fn os_store_round_trip() {
         let name = format!("cc.openmake.code.test.{}", std::process::id());
         round_trip(&super::os::Store::new(&name));
+        provider_round_trip(&|| Box::new(super::os::Store::new(&name)));
     }
 
     #[cfg(any(target_os = "macos", windows))]
@@ -398,6 +534,19 @@ mod tests {
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        // 연결마다 한 항목이고, 앱의 키와 섞이지 않는다.
+        let open = |name| super::provider_key(&id, name);
+        provider_round_trip(&|| open("local").unwrap().store);
+        let key = Secret::new("sk-test").unwrap();
+        assert_eq!(open("local").unwrap().save(HOME, &key), Ok(()));
+        assert_eq!(open("local").unwrap().read(HOME), Kept::Value(key));
+        assert_eq!(open("other").unwrap().read(HOME), Kept::NotFound);
+        assert!(
+            matches!(store.read(), super::ReadResult::Value(k) if k.expose() == "omk_live_test")
+        );
+        for bad in ["", "../x", "A", "a.b", "a/b", &"a".repeat(33)] {
+            assert!(open(bad).is_none(), "{bad}");
+        }
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -414,5 +563,19 @@ mod tests {
         }
         assert!(s.delete());
         assert_eq!(s.read(), ReadResult::NotFound);
+    }
+
+    /// 상한까지 찬 키를 저장하고, 다시 열어 읽고, 지운다.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn provider_round_trip(open: &dyn Fn() -> Box<dyn super::KeyStore>) {
+        let p = || ProviderKey::new(open());
+        let max = open().room().unwrap_or(5000) - HOME.len() - 1;
+        let key = Secret::new(&"k".repeat(max)).unwrap();
+        assert_eq!(p().read(HOME), Kept::NotFound);
+        assert_eq!(p().save(HOME, &key), Ok(()));
+        assert_eq!(p().read(HOME), Kept::Value(key));
+        assert_eq!(p().read("http://127.0.0.1:1"), Kept::Elsewhere);
+        assert!(p().delete());
+        assert_eq!(p().read(HOME), Kept::NotFound);
     }
 }
