@@ -135,7 +135,7 @@ function launch(exe, home, env) {
   a.eval = async (label, js, ms = 5000) => {
     const id = ++seq;
     const got = new Promise((resolve) => { waiting.set(id, resolve); });
-    say(`eval ${id} ${label} ${js}`);
+    say(`eval ${id} ${label} ${js.replace(/\s*\n\s*/g, ' ')}`); // 앱은 한 줄에 하나씩 읽는다. 그래서 `//` 주석은 넣지 않는다
     const r = await Promise.race([got, sleep(ms).then(() => 'silent')]);
     if (['none', 'failed', 'silent'].includes(r)) {
       a.blind[r] = (a.blind[r] ?? 0) + 1;
