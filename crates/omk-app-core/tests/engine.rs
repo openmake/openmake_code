@@ -1079,6 +1079,52 @@ fn a_past_chat_shows_what_was_done() {
     assert!(!format!("{:?}", works(&engine)).contains("later-key"));
 }
 
+/// 도는 중의 줄도 다시 연 줄과 같은 글로 보인다.
+#[test]
+fn a_running_line_reads_like_the_line_opened_again() {
+    let bed = Bed::new("same-line");
+    let (url, _) = bed.model(vec![
+        use_tool("read", json!({"path": "sk-test-SYNTH.txt", "offset": 2})),
+        use_tool("grep", json!({"pattern": "sk-test-SYNTH", "path": "."})),
+        use_tool("없는__도구", json!({"x": "sk-test-SYNTH  둘"})),
+        says("끝"),
+    ]);
+    let hidden = |start| {
+        let mut open = bed.open(&url, start);
+        open.hide = vec![Secret::new("sk-test-SYNTH").unwrap()];
+        open
+    };
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(hidden(Start::New));
+    let Msg::Opened(head) = next(&rx) else {
+        panic!("열리지 않았다");
+    };
+    engine.send("찾아 줘".into());
+    let running: Vec<String> = done(&rx)
+        .into_iter()
+        .filter_map(|m| match m {
+            Msg::Update(Update::ToolStart { shown, .. }) => Some(shown),
+            _ => None,
+        })
+        .collect();
+    engine.open(hidden(Start::Id(head.id.unwrap())));
+    let past = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    let past = past.into_iter().find_map(|m| match m {
+        Msg::Past(said, _) => Some(said),
+        _ => None,
+    });
+    let again: Vec<String> = past
+        .unwrap()
+        .into_iter()
+        .filter_map(|s| match s {
+            Said::Tool { shown, .. } => Some(shown),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(running.len(), 3);
+    assert_eq!(running, again);
+}
+
 /// 엔진이 끝나면 돌던 읽기도 끝나고, 부른 쪽은 그것을 안다.
 #[test]
 fn a_reading_ends_with_the_engine() {

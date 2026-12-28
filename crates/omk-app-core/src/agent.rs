@@ -698,7 +698,7 @@ impl Screen<'_> {
                     call: self.calls,
                     op: Op::of(&c.name),
                     name: visible::name_plain(&c.name),
-                    shown: visible::name_plain(&shown::args(c)),
+                    shown: line(c, &|t| self.look.desk.tools.clean(t)),
                     since: now_ms(),
                 }
             }
@@ -1075,22 +1075,27 @@ pub(crate) fn told(
                 }
                 end
             });
-            let call = ToolCall {
-                arguments: clean(arguments),
-                ..c.call.clone()
-            };
             Said::Tool {
                 call: calls,
                 depth: u8::from(c.inner),
                 op: Op::of(name),
                 name: visible::name_plain(name),
-                shown: visible::name_plain(&shown::args(&call)),
+                shown: line(c.call, clean),
                 end,
             }
         }
     };
     let said = talk.told().into_iter().map(one).collect();
     (said, calls)
+}
+
+/// 도구의 줄에 보일 인자 — 도는 중에도, 다시 열어도 같은 글이다.
+fn line(c: &ToolCall, clean: &dyn Fn(&str) -> String) -> String {
+    let call = ToolCall {
+        arguments: clean(&c.arguments),
+        ..c.clone()
+    };
+    visible::name_plain(&shown::args(&call))
 }
 
 /// 경로의 끝 이름 — 뿌리면 그대로다.
