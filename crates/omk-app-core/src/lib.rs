@@ -4,9 +4,11 @@
 //! - [`model`] 상태기계(호스트 세대·폴더·확인 대기), [`controller`] 그것을 돌리는 스레드 하나.
 //! - [`host`] 브리지 호스트(`omk-bridge-host`)를 같은 프로세스의 스레드에서 돌린다. [`spawn`] 자식에게 fd 를 넘기지 않는다.
 //! - [`dialog`] 확인 창·안내 창 차례와 답의 판정, [`menu`] 트레이 메뉴 모양, [`tasks`] 작업 창, [`notice`] 알림 글.
+//! - [`chat`] 대화 창의 상태와 글의 조각.
 //! - [`settings`]·[`keys`] 0.7.2(macOS)·Electron 앱(Windows)과 같은 자리의 설정과 OS 보관함, [`migrate`]·[`handoff`] macOS 첫 실행 이전과
 //!   업데이트 때의 키 넘겨받기, [`update`]·[`download`] 자체 업데이트, [`l10n`] 5개 언어.
 
+pub mod chat;
 pub mod controller;
 pub mod dialog;
 pub mod download;
