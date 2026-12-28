@@ -115,8 +115,11 @@ impl Extras {
                     format!("no skill named {id}; available: {}", ids.join(", ")),
                 ));
             };
+            // 닫힌 자리를 모르면 읽지 않는다.
+            let closed = core.closed().await;
+            let closed = closed.map_err(|e| Failed::new(Cause::Other, e))?;
             let text = tokio::task::spawn_blocking(move || {
-                skill::read(&found, file.as_deref(), offset, limit)
+                skill::read(&found, &closed, file.as_deref(), offset, limit)
             })
             .await
             .map_err(|_| Failed::new(Cause::BadCall, "skill read failed".to_owned()))?

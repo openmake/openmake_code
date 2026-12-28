@@ -68,6 +68,12 @@ pub struct SecretLinks {
     pub secrets: Vec<String>,
     /// [`TOOL_SECRET_SUBPATHS`].
     pub tool_secrets: Vec<String>,
+    /// 닫는 자리에서 가리키는 곳까지 거치는 링크들의 자리(닫는 자리 자신은 뺀다) — 읽기는 그대로 두고 바꾸지 못하게 한다.
+    pub ways: Vec<String>,
+    /// [`TOOL_SECRET_SUBPATHS`] 의 것 — 승인된 명령은 그 파일을 쓰므로 도구 프로파일에서만 지킨다.
+    pub tool_ways: Vec<String>,
+    /// 훑는 한계를 넘어 지키지 못하는 것이 있으면 사용자에게 알릴 글.
+    pub missed: Option<String>,
 }
 
 impl SecretLinks {
@@ -98,6 +104,17 @@ fn steps_inside(roots: &[&str], closed: &[String]) -> Vec<String> {
         }
     }
     dedupe(out.into_iter())
+}
+
+/// `p` 가 든 사용자 임시 폴더(`/private/var/folders/…/…/T`).
+fn user_tmp(p: &str) -> Option<&str> {
+    let rest = p.strip_prefix("/private/var/folders/")?;
+    let end: usize = rest.splitn(3, '/').take(2).map(|s| s.len() + 1).sum();
+    let tail = rest.get(end..)?;
+    let inside = tail.strip_prefix('T')?;
+    inside
+        .starts_with('/')
+        .then(|| &p[..p.len() - inside.len()])
 }
 
 /// 도구 프로파일이 홈에서 읽기를 여는 범위 — 프로파일을 만들 때 쓴 값 그대로(설계 D-22·§9 N2).
@@ -442,10 +459,17 @@ fn profile(
     let secret = shut(home, SECRET_SUBPATHS, &read.links.secrets);
     let tool_secret = shut(home, TOOL_SECRET_SUBPATHS, &read.links.tool_secrets);
     let mut closed = secret.clone();
+    let mut ways = read.links.ways.clone();
+    // 링크에서 온 자리 — 가운데 링크와 가리키는 곳.
+    let mut linked = [ways.clone(), read.links.secrets.clone()].concat();
     if tool || matches!(mode, Mode::Server(_, true)) {
         closed.extend(tool_secret.iter().cloned());
+        ways.extend(read.links.tool_ways.iter().cloned());
+        linked.extend(read.links.tool_ways.iter().cloned());
+        linked.extend(read.links.tool_secrets.iter().cloned());
     }
     closed.push(own_at.clone());
+    closed.extend(ways.iter().cloned());
     for p in protect.iter().filter(|p| !p.git_dir.is_empty()) {
         closed.extend([common_of(p).to_owned(), p.git_dir.clone()]);
     }
@@ -454,7 +478,16 @@ fn profile(
     let roots: Vec<&str> = std::iter::once(root)
         .chain(more.iter().map(String::as_str))
         .collect();
-    for d in steps_inside(&roots, &closed) {
+    // 연결 폴더 밖에서 쓰기를 여는 자리에는 링크에서 온 것만 본다 — git 폴더까지 보면 git 이 `worktrees` 를 치우지 못한다.
+    let beside: Vec<&str> = git
+        .iter()
+        .flat_map(|g| [g.git_dir.as_str(), common_of(g)])
+        .chain(["/private/tmp"])
+        .chain(linked.iter().filter_map(|p| user_tmp(p)))
+        .chain(open.iter().filter(|_| !tool).map(String::as_str))
+        .collect();
+    let steps = steps_inside(&roots, &closed).into_iter();
+    for d in dedupe(steps.chain(steps_inside(&beside, &linked))) {
         pinned.push_str(&format!(" (literal {})", sbq(&d)));
     }
     lines.push(format!("(deny file-write-unlink {pinned})"));
@@ -489,6 +522,10 @@ fn profile(
     }
     let secret = subs(&secret);
     lines.push(format!("(deny file-read* file-write* {secret})"));
+    if !ways.is_empty() {
+        let ways = ways.iter().map(|w| format!(" (literal {})", sbq(w)));
+        lines.push(format!("(deny file-write*{})", ways.collect::<String>()));
+    }
     if tool {
         let tool_secret = subs(&tool_secret);
         lines.push(format!("(deny file-read* file-write* {tool_secret})"));

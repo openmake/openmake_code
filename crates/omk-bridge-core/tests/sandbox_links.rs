@@ -276,6 +276,7 @@ fn links_inside_a_closed_folder_are_followed_two_levels() {
         put(&lab.at(p));
     }
     let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::write(lab.at("dots/plugin"), "#!/bin/sh\n").unwrap();
     std::fs::set_permissions(lab.at("dots/plugin"), mode).unwrap();
     lab.link("dots/cred", ".aws/credentials");
     lab.link("dots/deep", ".aws/a/k");
@@ -293,8 +294,13 @@ fn links_inside_a_closed_folder_are_followed_two_levels() {
     );
     let out = ["dots/deeper", "dots/plugin", "", "dots/ssh/id"];
     assert!(!out.iter().any(has));
-    let files = ["dots/cred", "dots/deep", "dots/plugin"];
-    assert_eq!(lab.readable(&made.exec, &files), ["dots/plugin"]);
+    assert!(
+        lab.readable(&made.exec, &["dots/cred", "dots/deep"])
+            .is_empty()
+    );
+    let args = ["-p".to_owned(), made.exec.clone()];
+    let plugin = run(SANDBOX_BIN, &args, &["/bin/cat", &lab.at("dots/plugin")]);
+    assert!(plugin.status.success());
 }
 
 #[test]
@@ -469,4 +475,236 @@ fn many_links_are_cut_by_name() {
     let closed = lab.profiles("repo").scope.closed;
     assert!(closed.contains(&lab.at("dots/first")));
     assert!(!closed.contains(&lab.at("dots/last")));
+}
+
+/// 실행 권한이 붙은 비밀도 닫는다(권한을 그대로 옮긴 사본, 권한이 없는 디스크). 도구로 가는 링크는 머리로 알아보고 연 채 둔다.
+#[test]
+fn a_secret_with_the_run_bit_is_still_closed() {
+    let lab = Lab::new();
+    let mode = std::fs::Permissions::from_mode(0o777);
+    let files: [(&str, &[u8]); 5] = [
+        ("dots/cred", b"[default]\nkey = x\n"),
+        ("dots/empty", b""),
+        ("dots/script", b"#!/bin/sh\n"),
+        ("dots/elf", b"\x7fELF\x02\x01"),
+        ("dots/macho", b"\xcf\xfa\xed\xfe\x0c"),
+    ];
+    for (i, (p, body)) in files.iter().enumerate() {
+        std::fs::write(lab.at(p), body).unwrap();
+        std::fs::set_permissions(lab.at(p), mode.clone()).unwrap();
+        lab.link(p, &format!(".aws/{i}"));
+    }
+    let names = files.map(|(p, _)| p);
+    let made = lab.profiles("repo");
+    let args = ["-p".to_owned(), made.exec.clone()];
+    let opens = |p: &&str| {
+        let out = run(SANDBOX_BIN, &args, &["/bin/cat", &lab.at(p)]);
+        out.status.success()
+    };
+    let open: Vec<&str> = names.into_iter().filter(opens).collect();
+    assert_eq!(open, names[2..]);
+    let closed = |p: &&str| made.scope.closed.contains(&lab.at(p));
+    assert_eq!(names.iter().filter(|p| closed(p)).count(), 2);
+}
+
+/// 닫는 자리까지 여러 링크를 거치면 가운데 것도 지킨다 — 바꾸거나 옮기거나 그 폴더의 이름을 바꾸지 못한다. 옆의 것은 그대로 된다.
+#[test]
+fn links_on_the_way_keep_their_places() {
+    let lab = Lab::new();
+    for p in ["keys/id", "token", "other/id", "repo/in/x"] {
+        put(&lab.at(p));
+    }
+    std::fs::remove_file(lab.at(".ssh")).unwrap();
+    lab.link("keys", "repo/in/a");
+    lab.link("repo/in/a", ".ssh");
+    // 가운데 폴더가 링크인 것, 도구의 자격, 비밀 폴더 안의 링크에서 이어진 것.
+    lab.link("dots", "repo/d");
+    lab.link("repo/d/x", ".kube");
+    lab.link("dots/npmrc", "repo/n");
+    lab.link("repo/n", ".netrc");
+    lab.link("token", "repo/t");
+    lab.link("repo/t", ".aws/token");
+    lab.link("other", "repo/mine");
+    let made = lab.profiles("repo");
+    for text in [&made.exec, &made.tool] {
+        let args = ["-p".to_owned(), text.clone()];
+        let ok = |command: &[&str]| run(SANDBOX_BIN, &args, command).status.success();
+        for a in ["repo/in/a", "repo/d", "repo/t"] {
+            let a = lab.at(a);
+            assert!(!ok(&["/bin/ln", "-sfn", &lab.at("other"), &a]), "{a}");
+            assert!(!ok(&["/bin/rm", &a]), "{a}");
+            assert!(!ok(&["/bin/mv", &a, &lab.at("repo/moved")]), "{a}");
+        }
+        // 승인된 명령은 도구의 자격을 다룬다.
+        let rm = ok(&["/bin/rm", &lab.at("repo/n")]);
+        assert_eq!(rm, text == &made.exec);
+        if rm {
+            lab.link("dots/npmrc", "repo/n");
+        }
+        assert!(!ok(&["/bin/mv", &lab.at("repo/in"), &lab.at("repo/out")]));
+        assert!(ok(&[
+            "/bin/ln",
+            "-sfn",
+            &lab.at("dots"),
+            &lab.at("repo/mine")
+        ]));
+        assert!(ok(&["/usr/bin/touch", &lab.at("repo/in/y")]));
+        assert!(ok(&["/bin/rm", &lab.at("repo/in/y")]));
+        // 링크를 거쳐 가는 것은 막지 않는다.
+        assert!(ok(&["/bin/ls", &lab.at("repo/d/")]) || text == &made.tool);
+    }
+    assert!(lab.readable(&made.exec, &["keys/id", "token"]).is_empty());
+}
+
+/// 도구 전용 자격 폴더 안의 링크도 따라간다 — 도구와 파일 도구에만 닫고, 승인된 명령은 전처럼 읽는다. 도구로 가는 링크는 열어 둔다.
+#[test]
+fn links_inside_tool_credential_folders_are_followed_too() {
+    let lab = Lab::new();
+    for p in ["repo/hosts", "repo/deep", "repo/tool"] {
+        put(&lab.at(p));
+    }
+    std::fs::write(lab.at("repo/tool"), "#!body").unwrap();
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(lab.at("repo/tool"), mode).unwrap();
+    lab.link("repo/hosts", ".config/gh/hosts.yml");
+    lab.link("repo/deep", ".azure/a/token");
+    lab.link("repo/tool", ".terraform.d/plugins/p");
+    let made = lab.profiles("repo");
+    let files = ["repo/hosts", "repo/deep", "repo/x"];
+    assert_eq!(lab.readable(&made.exec, &files), files);
+    assert_eq!(lab.readable(&made.tool, &files), ["repo/x"]);
+    let closed = |p: &str| made.scope.closed.contains(&lab.at(p));
+    assert!(closed("repo/hosts") && closed("repo/deep") && !closed("repo/tool"));
+}
+
+/// 링크에 적힌 표기가 디스크와 달라도 거쳐 가는 링크를 지킨다.
+#[test]
+fn links_on_the_way_are_kept_under_any_spelling() {
+    let lab = Lab::new();
+    for p in ["keys/id", "other/id"] {
+        put(&lab.at(p));
+    }
+    std::fs::remove_file(lab.at(".ssh")).unwrap();
+    lab.link("keys", "repo/In/way\u{e9}");
+    lab.link("REPO/in/WAYe\u{301}", ".ssh");
+    let args = ["-p".to_owned(), lab.profiles("repo").exec];
+    let ok = |command: &[&str]| run(SANDBOX_BIN, &args, command).status.success();
+    let way = lab.at("repo/In/way\u{e9}");
+    if std::fs::symlink_metadata(lab.at("REPO/in/WAYe\u{301}")).is_err() {
+        return; // 대소문자를 가리는 볼륨.
+    }
+    assert!(!ok(&["/bin/rm", &way]));
+    assert!(!ok(&["/bin/ln", "-sfn", &lab.at("other"), &way]));
+    assert!(!ok(&["/bin/mv", &lab.at("repo/In"), &lab.at("repo/out")]));
+}
+
+/// 도구 자격 폴더 안의 링크가 연결한 폴더나 그 위를 가리켜도 그 폴더에서 일할 수 있다. 다른 곳을 가리키는 링크는 그대로 닫는다.
+#[test]
+fn a_tool_folder_that_links_to_the_project_leaves_it_open() {
+    for (to, from) in [
+        ("repo", ".terraform.d/plugins/mine"),
+        ("work", ".azure/cliextensions/mine"),
+    ] {
+        let lab = Lab::new();
+        put(&lab.at("work/repo/x"));
+        lab.link(to, from);
+        lab.link("dots/x", ".config/gh/token");
+        let root = if to == "repo" { "repo" } else { "work/repo" };
+        let made = lab.profiles(root);
+        let x = format!("{root}/x");
+        assert_eq!(lab.readable(&made.tool, &[&x]), [&x], "{from}");
+        assert!(made.scope.closed.contains(&lab.at("dots/x")));
+        assert!(!made.scope.closed.contains(&lab.at(to)));
+    }
+}
+
+/// 가운데 링크가 연결 폴더 밖의 쓸 수 있는 자리(임시 폴더, 따로 있는 git 폴더)에 있어도 그 폴더의 이름을 바꾸지 못한다. 옆에서 하던 일은
+/// 그대로 된다.
+#[test]
+fn links_on_the_way_outside_the_folder_keep_their_places() {
+    let lab = Lab::new();
+    put(&lab.at("keys/id"));
+    std::fs::remove_file(lab.at(".ssh")).unwrap();
+    let id = format!("{:010}", std::process::id());
+    let tmp = omk_bridge_core::realpath::native(std::env::temp_dir().to_str().unwrap()).unwrap();
+    let mut places = vec![format!("/private/tmp/omk-way-{id}"), lab.at("git")];
+    if tmp.starts_with("/private/var/folders/") {
+        places.push(format!("{tmp}/omk.{id}"));
+    }
+    for t in places {
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(format!("{t}/in")).unwrap();
+        symlink(lab.at("keys"), format!("{t}/in/a")).unwrap();
+        symlink(format!("{t}/in/a"), lab.at(".ssh")).unwrap();
+        let git = GitPaths {
+            git_dir: lab.at("git"),
+            common_dir: lab.at("git"),
+        };
+        let cache = format!("{}/cache", lab.0);
+        let read = ReadInputs::default();
+        let (root, home) = (lab.at("repo"), lab.home());
+        let made = sandbox_profiles(&root, Some(&git), &[], &home, &read, &cache).unwrap();
+        for text in [&made.exec, &made.tool] {
+            let args = ["-p".to_owned(), text.clone()];
+            let ok = |line: &str| {
+                let command = ["/bin/sh", "-c", line, "sh", &t];
+                run(SANDBOX_BIN, &args, &command).status.success()
+            };
+            assert!(!ok("rm \"$1/in/a\""), "{t}");
+            assert!(!ok("mv \"$1/in\" \"$1/out\""), "{t}");
+            // 폴더 만들기, 이름 바꾸기, 지우기, 같은 폴더의 파일.
+            for line in [
+                "mkdir -p \"$1/b/c\" && mv \"$1/b\" \"$1/d\" && rm -r \"$1/d\"",
+                "echo x > \"$1/in/y\" && mv \"$1/in/y\" \"$1/y\" && rm \"$1/y\"",
+                "d=$(mktemp -d /private/tmp/omk.XXXXXXXXXX) && mv $d $d.2 && rmdir $d.2",
+            ] {
+                assert!(ok(line), "{t}: {line}");
+            }
+        }
+        std::fs::remove_dir_all(&t).unwrap();
+        std::fs::remove_file(lab.at(".ssh")).unwrap();
+    }
+}
+
+/// 비밀 폴더 안의 링크가 폴더를 가리키면 그 안의 링크도 따라간다 — 보통 하위 폴더에 있던 것처럼. 고리에서도 끝나고, 보통 하위 폴더의 것이
+/// 먼저다. 남이 가진 폴더(시스템의 것) 안은 따라가지 않는다.
+#[test]
+fn links_inside_a_linked_folder_are_followed_too() {
+    let lab = Lab::new();
+    for p in ["dots/more/own", "dots/key", "dots/later", "dots/kept"] {
+        put(&lab.at(p));
+    }
+    lab.link("dots/more", ".aws/a");
+    lab.link("dots/key", "dots/more/key");
+    lab.link(".aws", "dots/more/back");
+    lab.link("dots/more", "dots/more/self");
+    std::fs::create_dir_all(lab.at("dots/more/z")).unwrap();
+    lab.link("dots/later", "dots/more/z/k"); // 세 단계째다.
+    for i in 0..SECRET_LINK_SCAN_MAX {
+        put(&lab.at(&format!("dots/more/y{i:03}")));
+    }
+    lab.link("dots/kept", ".aws/sub/k");
+    symlink("/private/etc", lab.at(".aws/sys")).unwrap();
+    let made = lab.profiles("repo");
+    let closed = &made.scope.closed;
+    for p in ["dots/more", "dots/key", "dots/kept"] {
+        assert!(closed.contains(&lab.at(p)), "{p}");
+    }
+    assert!(!closed.contains(&lab.at("dots/later")));
+    assert!(closed.contains(&"/private/etc".to_owned()));
+    // `/etc/localtime` 이 가리키는 곳.
+    assert!(!closed.iter().any(|p| p.contains("zoneinfo")), "{closed:?}");
+    assert!(lab.readable(&made.exec, &["dots/key"]).is_empty());
+}
+
+/// 열어 보지 못하는 파일은 실행 권한이 있어도 비밀로 본다 — 연결 폴더 안이면 명령이 권한을 바꿔 읽는다.
+#[test]
+fn a_secret_that_cannot_be_opened_is_closed() {
+    let lab = Lab::new();
+    put(&lab.at("repo/key"));
+    let mode = std::fs::Permissions::from_mode(0o111);
+    std::fs::set_permissions(lab.at("repo/key"), mode).unwrap();
+    lab.link("repo/key", ".aws/key");
+    let made = lab.profiles("repo");
+    assert!(made.scope.closed.contains(&lab.at("repo/key")));
 }

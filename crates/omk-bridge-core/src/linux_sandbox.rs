@@ -422,6 +422,8 @@ fn all_args(
     git_protect(&mut out, &spec.protect, seen);
     // 기록은 `~/.openmake` 자신을 연결했을 때만 드러난다.
     let record = join(&[OWN_DIR, LINUX_SANDBOX_RECORD]);
+    // 도구의 자격까지 덮는 때는 그 폴더 안의 링크도 덮는다.
+    let tools = secrets.contains(&TOOL_SECRET_SUBPATHS[0]);
     let secrets = secrets.iter().copied().chain([record.as_str()]);
     for s in secrets.flat_map(|s| seen.places(home, s)) {
         if !is_shut(&out, &s) {
@@ -433,7 +435,7 @@ fn all_args(
             out.extend(hide(root));
         }
     }
-    out.extend(cover_links(&out, seen.linked(), root));
+    out.extend(cover_links(&out, seen.linked(tools, root), root));
     out.extend(cover_sockets(&out, sockets, root, &spec.cache));
     let mut out = hold_parents(&out);
     let locked = lock_hidden(&out);
@@ -677,6 +679,11 @@ impl Bwrap {
 
     /// 띄울 파일 앞에 붙이는 인자 — 명령마다 새로 만든다(그 사이 생긴 비밀 자리도 덮게).
     pub fn args(&self, cwd: &str) -> std::io::Result<Vec<String>> {
+        self.seen.look_again(&self.spec.home, &self.spec.root);
+        // 연결한 폴더가 그 사이 비밀 자리가 되었으면 까닭을 말한다 — 덮기만 하면 빈 폴더로 보인다.
+        if let Some(why) = self.seen.once_secret(&self.spec) {
+            return Err(std::io::Error::other(why));
+        }
         let mut out = bwrap_args(&self.spec, &self.seen, cwd)?;
         out.extend(self.die.iter().cloned());
         Ok(out)
@@ -1075,6 +1082,27 @@ mod tests {
         assert_eq!(see(&l.0).once_secret(&l.0), None);
     }
 
+    /// 도구 전용 자격 폴더 안의 링크가 가리키는 곳은 따로 적고, 링크가 없어져도 기억한다.
+    #[test]
+    fn links_inside_tool_credential_folders_are_remembered_apart() {
+        let l = Lab::new("tool-links");
+        fs::create_dir_all(l.at(".config/gh")).unwrap();
+        fs::create_dir_all(l.at("dots")).unwrap();
+        fs::write(l.at("dots/hosts"), "").unwrap();
+        let link = l.at(".config/gh/hosts.yml");
+        std::os::unix::fs::symlink(l.at("dots/hosts"), &link).unwrap();
+        for _ in 0..2 {
+            let mut r = Record::load(&l.0.home).unwrap();
+            let seen = Seen::see(&l.0, &mut r);
+            r.save();
+            let has = |tool| seen.linked(tool, &l.0.root).contains(&l.at("dots/hosts"));
+            assert_eq!((has(true), has(false)), (true, false));
+            let once = super::once(&l.0.home, &l.0.root).unwrap();
+            assert!(once.secrets.contains(&l.at("dots/hosts")));
+            let _ = fs::remove_file(&link);
+        }
+    }
+
     /// 비밀 폴더 안의 링크가 많아도 비밀 자리마다 기억하는 것은 줄지 않는다.
     #[test]
     fn links_inside_do_not_use_up_the_other_places() {
@@ -1088,7 +1116,7 @@ mod tests {
             std::os::unix::fs::symlink(&to, l.at(&format!(".ssh/f{i}"))).unwrap();
         }
         let seen = Seen::see(&l.0, &mut r);
-        assert_eq!(seen.linked().len(), 400);
+        assert_eq!(seen.linked(false, &l.0.root).len(), 400);
         fs::create_dir_all(l.at("dots/aws")).unwrap();
         fs::remove_dir_all(l.at(".aws")).unwrap();
         std::os::unix::fs::symlink(l.at("dots/aws"), l.at(".aws")).unwrap();

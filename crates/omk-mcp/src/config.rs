@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn the_opencode_shape_is_read() {
+    fn the_openmake_code_shape_is_read() {
         let c = McpConfig::parse_with(
             r#"{"mcp": {"timeout": {"startup": 30000},
            "servers": {

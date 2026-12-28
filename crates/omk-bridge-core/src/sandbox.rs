@@ -2,8 +2,9 @@
 //! 프로파일 텍스트는 `sandbox_profile::build_sandbox_profile` 이 만든다(TS 와 바이트 단위로 같다).
 
 use crate::constants::{
-    LINK_HOP_MAX, OWN_DIR, PATH_PROBE_ENV_EXTRA_POSIX, SECRET_LINK_SCAN_DEPTH,
-    SECRET_LINK_SCAN_MAX, SECRET_SUBPATHS, TOOL_HOME_READ_SUBPATHS, TOOL_SECRET_SUBPATHS,
+    LINK_HOP_MAX, OWN_DIR, PATH_PROBE_ENV_EXTRA_POSIX, SECRET_LINK_LOOK_MAX,
+    SECRET_LINK_SCAN_DEPTH, SECRET_LINK_SCAN_MAX, SECRET_SUBPATHS, TOOL_HOME_READ_SUBPATHS,
+    TOOL_SECRET_SUBPATHS,
 };
 use crate::exec_path::env_get;
 use crate::git_trust::GitPaths;
@@ -164,16 +165,37 @@ fn tool_read(
         top: inputs.top.clone(),
         extra,
         literals: inputs.git_config.iter().filter_map(|p| real(p)).collect(),
-        links: secret_links(home),
+        links: secret_links(home, root),
     }
 }
 
-/// 실행 권한이 있는 보통 파일인가.
+/// 프로그램인가 — 실행 권한이 있고 머리도 프로그램의 것인 보통 파일. 권한만 보면 권한을 그대로 옮긴 사본이나 권한이 없는 디스크
+/// (모두 0777 로 보인다)의 비밀까지 프로그램이 된다. 머리를 읽지 못하면 아니라고 본다 — 연결 폴더 안이면 명령이 권한을 바꿔 읽을 수 있다.
 #[cfg(unix)]
 fn is_program(p: &str) -> bool {
+    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    if !std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+        return false;
+    }
+    let mut head = Vec::new();
+    let read = std::fs::File::open(p).and_then(|f| f.take(4).read_to_end(&mut head));
+    read.is_ok() && PROGRAM_HEADS.iter().any(|h| head.starts_with(h))
 }
+
+/// 스크립트, ELF, Mach-O(한 구조와 여러 구조, 두 바이트 차례), Windows 실행 파일(WSL 이 띄운다).
+#[cfg(unix)]
+const PROGRAM_HEADS: [&[u8]; 9] = [
+    b"#!",
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xca\xfe\xba\xbf",
+    b"MZ",
+];
 
 #[cfg(not(unix))]
 fn is_program(_: &str) -> bool {
@@ -209,64 +231,293 @@ fn led(p: &str) -> Option<String> {
     aim(p, LINK_HOPS_MAX).filter(|t| !within(t, "/dev"))
 }
 
-/// 비밀 폴더(`dirs` — 푼 경로) **안의** 링크가 가리키는 곳 — 얕은 것부터, 정한 단계와 개수까지만 본다. 실행 파일은 뺀다: docker 의
-/// 플러그인처럼 폴더 안에 도구로 가는 링크를 두는 것이 있고, 닫으면 그 도구가 돌지 않는다.
-fn links_inside(mut dirs: Vec<String>) -> Vec<String> {
+/// `p` 를 풀며 거치는 링크들의 자리 — 폴더까지는 푼 경로다. `p` 자신이 링크면 그것도 든다.
+fn ways(p: &str) -> Vec<String> {
+    use std::path::{Component, PathBuf};
+    let parts = |p: &std::path::Path| -> Vec<PathBuf> {
+        let all = p.components().rev();
+        all.map(|c| PathBuf::from(c.as_os_str())).collect()
+    };
     let mut out = Vec::new();
-    let mut left = SECRET_LINK_SCAN_MAX;
-    for _ in 0..SECRET_LINK_SCAN_DEPTH {
-        let mut next = Vec::new();
-        for dir in &dirs {
-            // 폴더가 아니거나 읽지 못하면 건너뛴다. 넘칠 때 같은 것이 남게 이름순으로 본다(TS 의 `readdir` 과 같다).
-            let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-            let mut entries: Vec<_> = entries.collect();
-            entries.sort_by_cached_key(std::fs::DirEntry::file_name);
-            for e in entries {
-                if left == 0 {
-                    return out;
-                }
-                left -= 1;
-                let (Ok(kind), Ok(name)) = (e.file_type(), e.file_name().into_string()) else {
-                    continue;
-                };
-                let p = node_path::join(&[dir, &name]);
-                if kind.is_dir() {
-                    next.push(p);
-                } else if kind.is_symlink() {
-                    out.extend(led(&p).filter(|t| !is_program(t)));
+    let mut left = parts(p.as_ref());
+    let mut at = PathBuf::new();
+    while let Some(part) = left.pop() {
+        match part.components().next() {
+            Some(Component::ParentDir) => {
+                at.pop();
+            }
+            Some(Component::CurDir) | None => {}
+            // 뿌리면 앞의 것을 갈음한다.
+            Some(_) => {
+                let next = at.join(part);
+                match std::fs::read_link(&next) {
+                    Ok(to) if out.len() < LINK_HOPS_MAX => {
+                        // 폴더는 디스크의 표기로 — 링크에 적힌 대소문자는 다를 수 있다.
+                        let on_disk = real(&at.to_string_lossy()).map(PathBuf::from);
+                        let on_disk = on_disk.unwrap_or_else(|| at.clone());
+                        let name = next.file_name().unwrap_or_default();
+                        out.push(on_disk.join(name).to_string_lossy().into_owned());
+                        left.extend(parts(&to));
+                    }
+                    _ => at = next,
                 }
             }
         }
-        dirs = next;
     }
     out
 }
 
-/// 닫는 자리의 링크가 가리키는 곳 — 중간 폴더가 링크인 것(`~/.config` 등)과 비밀 폴더 안의 링크도 담는다. 홈 자신이나 그 위를 가리키면
-/// 버린다: 막으면 아무 명령도 돌지 못한다. `~/.openmake` 의 비밀은 이 프로그램이 쓰는 폴더라 안을 훑지 않는다. `home` 은 푼 경로다.
-pub(crate) fn secret_links(home: &str) -> SecretLinks {
-    let target = |d: &str| {
-        let p = node_path::join(&[home, d]);
-        led(&p).filter(|t| *t != p && !within(home, t))
+/// 폴더 안을 훑은 것 — 링크와 그것이 가리키는 곳.
+#[derive(Default)]
+struct Inside {
+    found: Vec<(String, String)>,
+    /// 한계를 넘은 곳에 있어 닫지 않는 것.
+    beyond: Vec<(String, String)>,
+    /// 연결 폴더를 품은 곳으로 가서 닫지 않는 것.
+    over: Vec<(String, String)>,
+    /// 다 보지 못하고 멈춘 폴더.
+    stopped: Option<String>,
+    /// 읽지 못한 폴더.
+    unread: Vec<String>,
+}
+
+/// 폴더 안의 것 — 넘칠 때 같은 것이 남게 모두 읽어 이름순으로 놓는다(TS 의 `readdir` 과 같다). 둘째는 다 읽었는가. 폴더가 아니거나 없으면
+/// 빈 폴더와 같다.
+fn entries(dir: &str) -> (Vec<std::fs::DirEntry>, bool) {
+    use std::io::ErrorKind;
+    let list = match std::fs::read_dir(dir) {
+        Ok(list) => list,
+        Err(e) => {
+            let none = matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+            return (Vec::new(), none);
+        }
     };
-    let targets =
-        |list: &[&str]| -> Vec<String> { list.iter().filter_map(|d| target(d)).collect() };
-    let mut secrets = targets(SECRET_SUBPATHS);
-    let places: Vec<String> = SECRET_SUBPATHS
-        .iter()
-        .filter(|d| !within(d, OWN_DIR))
-        .filter_map(|d| real(&node_path::join(&[home, d])))
-        .filter(|p| !within(home, p))
-        .collect();
-    for t in links_inside(places.clone()) {
-        if !within(home, &t) && !places.iter().chain(&secrets).any(|s| within(&t, s)) {
+    let mut all = Vec::new();
+    let mut whole = true;
+    for e in list {
+        match e {
+            Ok(e) => all.push(e),
+            Err(_) => {
+                whole = false;
+                break;
+            }
+        }
+    }
+    all.sort_by_cached_key(std::fs::DirEntry::file_name);
+    (all, whole)
+}
+
+/// 링크가 가리키는 폴더 `t` 의 안도 볼 것인가 — 주인이 홈의 주인과 같을 때만이다. 시스템의 폴더 안에서 링크를 따라가면 시스템 파일을 닫는다.
+#[cfg(unix)]
+fn ours(home: &str, t: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let of = |p: &str| std::fs::metadata(p).ok().map(|m| (m.is_dir(), m.uid()));
+    of(t).is_some_and(|(dir, owner)| dir && of(home).is_some_and(|(_, me)| me == owner))
+}
+#[cfg(not(unix))]
+fn ours(_: &str, t: &str) -> bool {
+    std::path::Path::new(t).is_dir()
+}
+
+/// 비밀 폴더(`dirs` — 푼 경로) **안의** 링크와 그것이 가리키는 곳 — 얕은 것부터, 정한 단계와 개수까지만 닫는다. 그 너머는 닫지 못한 링크가
+/// 있는지만 본다. 실행 파일은 뺀다: docker 의 플러그인처럼 폴더 안에 도구로 가는 링크를 두는 것이 있고, 닫으면 그 도구가 돌지 않는다.
+/// 폴더를 가리키는 링크는 보통 하위 폴더처럼 다음 단계에서 본다 — 보통 하위 폴더가 먼저다.
+/// `open` 은 닫지 않을 폴더다 — 그것이나 그 위를 가리키는 링크는 따로 담고 따라가지 않는다.
+fn links_inside(home: &str, open: Option<&str>, mut dirs: Vec<String>) -> Inside {
+    let mut out = Inside::default();
+    let mut been = std::collections::HashSet::new();
+    let mut seen = 0;
+    let mut depth = 0;
+    while !dirs.is_empty() {
+        let (mut next, mut linked) = (Vec::new(), Vec::new());
+        for dir in dirs {
+            if !been.insert(dir.clone()) {
+                continue;
+            }
+            let (entries, whole) = entries(&dir);
+            for e in entries {
+                if seen == SECRET_LINK_LOOK_MAX {
+                    out.stopped = Some(dir);
+                    return out;
+                }
+                let kept = depth < SECRET_LINK_SCAN_DEPTH && seen < SECRET_LINK_SCAN_MAX;
+                seen += 1;
+                let (Ok(kind), Ok(name)) = (e.file_type(), e.file_name().into_string()) else {
+                    continue;
+                };
+                let p = node_path::join(&[&dir, &name]);
+                if kind.is_dir() {
+                    next.push(p);
+                } else if kind.is_symlink() {
+                    let Some(t) = led(&p).filter(|t| !is_program(t)) else {
+                        continue;
+                    };
+                    if open.is_some_and(|o| within(o, &t)) && !within(home, &t) {
+                        out.over.push((p, t));
+                        continue;
+                    }
+                    if !within(home, &t) && ours(home, &t) {
+                        linked.push(t.clone());
+                    }
+                    let to = if kept {
+                        &mut out.found
+                    } else {
+                        &mut out.beyond
+                    };
+                    to.push((p, t));
+                }
+            }
+            if !whole {
+                out.unread.push(dir);
+            }
+        }
+        next.append(&mut linked);
+        dirs = next;
+        depth += 1;
+    }
+    out
+}
+
+/// 다 지키지 못한 까닭과 그 자리들.
+#[derive(Default)]
+struct Missed {
+    /// 닫지 못한 링크.
+    links: Vec<String>,
+    stopped: Vec<String>,
+    unread: Vec<String>,
+    /// 연결 폴더를 품은 곳으로 가는 링크.
+    over: Vec<String>,
+}
+
+/// 닫지 못한 것을 사용자에게 알리는 글 — 까닭마다 한 마디.
+fn missed(home: &str, m: &Missed) -> Option<String> {
+    let shown = |list: &[String]| {
+        let p = list.first()?;
+        let rel = node_path::relative(home, p);
+        let p = if rel.starts_with("..") {
+            p.clone()
+        } else {
+            format!("~/{rel}")
+        };
+        let p = p.replace(crate::shown::hidden, "?");
+        Some(match list.len() {
+            1 => p,
+            n => format!("{p} 등 {n}개"),
+        })
+    };
+    let told = [
+        shown(&m.links).map(|p| format!(
+            "자격증명 폴더 안의 링크가 너무 깊거나 많아 다 지키지 못합니다. {p} 가 가리키는 파일은 명령과 도구가 읽을 수 있습니다. 링크를 그 폴더의 {SECRET_LINK_SCAN_DEPTH}단계 안으로 옮기거나 쓰지 않는 파일을 지운 뒤 다시 연결하세요."
+        )),
+        shown(&m.stopped).map(|p| format!(
+            "자격증명 폴더에 파일이 너무 많아 {p} 부터는 링크가 있는지 보지 못했습니다. 그 링크가 가리키는 파일은 명령과 도구가 읽을 수 있습니다. 쓰지 않는 파일을 지운 뒤 다시 연결하세요."
+        )),
+        shown(&m.unread).map(|p| format!(
+            "자격증명 폴더 안의 {p} 는 읽을 권한이 없어 링크가 있는지 보지 못했습니다. 그 링크가 가리키는 파일은 명령과 도구가 읽을 수 있습니다. 폴더의 권한을 고친 뒤 다시 연결하세요."
+        )),
+        shown(&m.over).map(|p| format!(
+            "도구의 자격증명 폴더 안의 링크 {p} 가 연결한 폴더나 그 위를 가리킵니다. 그 폴더에서 일할 수 있게 닫지 않으므로 그 안의 파일은 도구가 읽을 수 있습니다."
+        )),
+    ];
+    let told: Vec<String> = told.into_iter().flatten().collect();
+    (!told.is_empty()).then(|| told.join(" "))
+}
+
+/// 닫는 자리의 링크가 가리키는 곳 — 중간 폴더가 링크인 것(`~/.config` 등)과 비밀 폴더 안의 링크도 담는다. 홈 자신이나 그 위를 가리키면
+/// 버린다: 막으면 아무 명령도 돌지 못한다. `~/.openmake` 의 비밀은 이 프로그램이 쓰는 폴더라 안을 훑지 않는다.
+/// 도구 자격 폴더 안의 링크가 연결 폴더 `root` 나 그 위를 가리키면 닫지 않고 알린다 — 만드는 플러그인을 링크해 둔 것이고, 닫으면 그 폴더에서
+/// 일하지 못한다. `home` 과 `root` 는 푼 경로다.
+pub(crate) fn secret_links(home: &str, root: &str) -> SecretLinks {
+    let target = |d: &str, passed: &mut Vec<String>| {
+        let p = node_path::join(&[home, d]);
+        let t = led(&p).filter(|t| *t != p && !within(home, t))?;
+        passed.extend(ways(&p).into_iter().filter(|w| *w != p));
+        Some(t)
+    };
+    let targets = |list: &[&str], passed: &mut Vec<String>| -> Vec<String> {
+        list.iter().filter_map(|d| target(d, passed)).collect()
+    };
+    let (mut passed, mut tool_passed) = (Vec::new(), Vec::new());
+    let mut secrets = targets(SECRET_SUBPATHS, &mut passed);
+    let mut tool_secrets = targets(TOOL_SECRET_SUBPATHS, &mut tool_passed);
+    let own = target(OWN_DIR, &mut passed);
+    let folders = |list: &[&str]| -> Vec<String> {
+        list.iter()
+            .filter(|d| !within(d, OWN_DIR))
+            .filter_map(|d| real(&node_path::join(&[home, d])))
+            .filter(|p| !within(home, p))
+            .collect()
+    };
+    let places = folders(SECRET_SUBPATHS);
+    let inside = links_inside(home, None, places.clone());
+    for (p, t) in inside.found {
+        if within(home, &t) {
+            continue;
+        }
+        passed.extend(ways(&p));
+        if !places.iter().chain(&secrets).any(|s| within(&t, s)) {
             secrets.push(t);
         }
     }
+    let tool_places = folders(TOOL_SECRET_SUBPATHS);
+    let tool_inside = links_inside(home, Some(root), tool_places.clone());
+    for (p, t) in tool_inside.found {
+        if within(home, &t) {
+            continue;
+        }
+        tool_passed.extend(ways(&p));
+        let mut shut = places.iter().chain(&secrets).chain(&tool_places);
+        if !shut.any(|s| within(&t, s)) && !tool_secrets.iter().any(|s| within(&t, s)) {
+            tool_secrets.push(t);
+        }
+    }
+    let left = |t: &String, more: &[&Vec<String>]| {
+        let mut shut = places
+            .iter()
+            .chain(&secrets)
+            .chain(more.iter().copied().flatten());
+        !within(home, t) && !shut.any(|s| within(t, s))
+    };
+    let tools = [&tool_places, &tool_secrets];
+    let own_left = inside.beyond.iter().filter(|(_, t)| left(t, &[]));
+    let tool_left = tool_inside.beyond.iter().filter(|(_, t)| left(t, &tools));
+    let missed = missed(
+        home,
+        &Missed {
+            links: own_left.chain(tool_left).map(|(p, _)| p.clone()).collect(),
+            stopped: inside
+                .stopped
+                .into_iter()
+                .chain(tool_inside.stopped)
+                .collect(),
+            unread: [inside.unread, tool_inside.unread].concat(),
+            over: tool_inside
+                .over
+                .iter()
+                .filter(|(_, t)| left(t, &tools))
+                .map(|(p, _)| p.clone())
+                .collect(),
+        },
+    );
+    // 닫는 자리 안의 것은 이미 바꾸지 못한다.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut once = |list: Vec<String>, more: &[String]| -> Vec<String> {
+        let shut = |w: &String| {
+            let mut all = places.iter().chain(&secrets).chain(more);
+            all.any(|s| within(w, s))
+        };
+        let list = list.into_iter().filter(|w| !shut(w));
+        list.filter(|w| seen.insert(w.clone())).collect()
+    };
+    let ways = once(passed, &[]);
+    let tool_ways = once(tool_passed, &tool_places);
     SecretLinks {
-        own: target(OWN_DIR),
+        own,
         secrets,
-        tool_secrets: targets(TOOL_SECRET_SUBPATHS),
+        tool_secrets,
+        ways,
+        tool_ways,
+        missed,
     }
 }
 

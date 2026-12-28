@@ -393,7 +393,7 @@ $ARGUMENTS 를 검토하고 위험한 곳부터 적어 줘.
 - `agent` 가 `plan`·`build` 가 아니면 그 명령을 쓰지 않고 알린다 — 읽기만 하려던 명령이 고칠 수 있는 채로 돌지 않게. 거꾸로 `agent: build` 인 명령은 계획 모드에서 불러도 그 질문만 파일을 고칠 수 있다(부를 때 한 줄로 알린다).
 - 이 폴더들이 작업 폴더 안에 있거나 그 안을 가리키는 링크면 쓰지 않는다 — 모델이 고칠 수 있는 글이다.
 - 이름이 겹치면 내장, `agent.json`, 내 파일, 꾸러미, 프로젝트의 차례로 앞의 것을 쓰고 알린다.
-- opencode 와 다른 점: 명령의 `` !`셸` `` 은 돌리지 않는다. `model`·`subagent` 와 `permissions` 는 읽지 않는다.
+- openmake_code 가 쓰지 않는 것: 명령의 `` !`셸` `` 은 돌리지 않는다. `model`·`subagent` 와 `permissions` 는 읽지 않는다.
 
 #### 받은 폴더의 확장과 꾸러미
 
@@ -415,7 +415,7 @@ $ARGUMENTS 를 검토하고 위험한 곳부터 적어 줘.
     skills/<이름>/SKILL.md
     commands/<이름>.md
     agents/<이름>.md
-    mcp.json                  {"mcp": {"servers": {…}}} — opencode.json 과 같은 꼴
+    mcp.json                  {"mcp": {"servers": {…}}} — openmake_code 의 agent.json 과 같은 꼴
   ```
 
   `bundle.json` 만 꼭 있어야 한다. `name` 은 영문 소문자·숫자·`-`·`_` 32자까지, `version` 은 비지 않은 64자까지의 글이고 `description` 은 없어도 된다. 다른 키가 있으면 더하지 않는다. 최상위의 다른 파일은 복사하지 않고 알린다. 링크가 들어 있으면 더하지 않는다.

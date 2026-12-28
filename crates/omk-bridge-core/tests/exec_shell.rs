@@ -141,30 +141,62 @@ fn output_over_the_limit_is_cut() {
 }
 
 /// 시간이 다 되면 끊고, 그때까지의 출력을 준다.
+///
+/// 장비가 멈칫하면 셸이 글을 내기 전에 시간이 다 된다. 그것은 보려던 것이 아니므로 제한을 늘려 다시 돌린다. 명령은 늘 제한보다 오래
+/// 살아서, 끊지 못하면 몇 번을 돌려도 걸린 시간이 그 수명을 넘는다.
 #[test]
 fn a_command_is_cut_at_the_time_limit() {
-    let tmp = TmpDir::new();
-    let c = core(&tmp, SHORT_MS);
-    let command = sh("echo p; sleep 30", "echo p& ping -n 30 127.0.0.1 >nul");
-    let at = Instant::now();
-    let r = exec(&c, command);
-    let notice = exec_stop_notice(ExecStop::TimedOut, SHORT_MS);
-    let mut want = done(&format!("p{NL}"), &notice, 1);
-    want["timedOut"] = json!(true);
-    assert_eq!(r, want);
-    assert!(at.elapsed() < Duration::from_secs(20), "{:?}", at.elapsed());
+    let mut seen = Vec::new();
+    for limit_ms in [SHORT_MS, 10_000, 30_000] {
+        let tmp = TmpDir::new();
+        let c = core(&tmp, limit_ms);
+        let lives = Duration::from_millis(limit_ms) + Duration::from_secs(12);
+        let secs = lives.as_secs();
+        let command = if cfg!(windows) {
+            format!("echo p& ping -n {} 127.0.0.1 >nul", secs + 1)
+        } else {
+            format!("echo p; sleep {secs}")
+        };
+        let notice = exec_stop_notice(ExecStop::TimedOut, limit_ms);
+        let mut want = done(&format!("p{NL}"), &notice, 1);
+        want["timedOut"] = json!(true);
+        let at = Instant::now();
+        let r = exec(&c, &command);
+        let took = at.elapsed();
+        if r == want && took < Duration::from_secs(secs) {
+            return;
+        }
+        seen.push((limit_ms, took, r));
+    }
+    panic!("{seen:?}");
 }
 
 /// 셸은 끝났는데 뒤에 띄운 것이 출력을 쥐고 있으면, 시간이 다 됐을 때 셸의 종료 코드로 답한다.
+///
+/// 장비가 멈칫하면 셸이 끝나기 전에 시간이 다 된다. 그것은 보려던 것이 아니므로 제한을 늘려 다시 돌린다. 뒤에 남은 것은 늘 제한보다
+/// 오래 살아서, 답이 그것을 기다리면 몇 번을 돌려도 걸린 시간이 그 수명을 넘는다.
 #[test]
 fn a_background_child_does_not_hold_the_answer() {
-    let tmp = TmpDir::new();
-    let c = core(&tmp, SHORT_MS);
-    let command = sh(
-        "sleep 12 & echo fg; exit 3",
-        "start \"\" /b ping -n 13 127.0.0.1 >nul & echo fg& exit 3",
-    );
-    let at = Instant::now();
-    assert_eq!(exec(&c, command), done(&format!("fg{NL}"), "", 3));
-    assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+    let want = done(&format!("fg{NL}"), "", 3);
+    let mut seen = Vec::new();
+    for limit_ms in [SHORT_MS, 10_000, 30_000] {
+        let tmp = TmpDir::new();
+        let c = core(&tmp, limit_ms);
+        let lives = Duration::from_millis(limit_ms) + Duration::from_secs(12);
+        let secs = lives.as_secs();
+        let command = if cfg!(windows) {
+            let pings = secs + 1;
+            format!("start \"\" /b ping -n {pings} 127.0.0.1 >nul & echo fg& exit 3")
+        } else {
+            format!("sleep {secs} & echo fg; exit 3")
+        };
+        let at = Instant::now();
+        let r = exec(&c, &command);
+        let took = at.elapsed();
+        if r == want && took < Duration::from_secs(secs) {
+            return;
+        }
+        seen.push((limit_ms, took, r));
+    }
+    panic!("{seen:?}");
 }

@@ -653,3 +653,23 @@ fn a_linked_evidence_folder_is_not_written() {
     assert!(names(&away).is_empty());
     server.join().unwrap();
 }
+
+/// 다 지키지 못한다는 알림이 있어도, 가두지 않은 채 묻지 않고 실행한다는 주의는 그대로 뜬다.
+#[test]
+fn one_warning_does_not_hide_the_other() {
+    let (url, server) = serve(vec![says("답")]);
+    let pc = Pc::logged_in(&url);
+    let deep = pc.home.join(".aws/a/b/c");
+    std::fs::create_dir_all(&deep).unwrap();
+    let to = pc.home.join("plain");
+    std::fs::write(&to, "x").unwrap();
+    std::os::unix::fs::symlink(&to, deep.join("key")).unwrap();
+    let mut c = pc.command(&["agent", "가"]);
+    c.env("OMK_BRIDGE_AUTO_APPROVE", "1");
+    c.env("OMK_BRIDGE_SANDBOX", "0");
+    let r = Live::spawn(c).end();
+    server.join().unwrap();
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(r.err.contains("~/.aws/a/b/c/key"), "{}", r.err);
+    assert!(r.err.contains("묻지 않고 그대로 실행됩니다"), "{}", r.err);
+}

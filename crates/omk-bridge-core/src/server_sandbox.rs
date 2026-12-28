@@ -169,7 +169,7 @@ impl ServerSandbox {
                     links: if linux {
                         SecretLinks::default()
                     } else {
-                        secret_links(&home)
+                        secret_links(&home, &root)
                     },
                     ..ToolRead::default()
                 }),
@@ -301,6 +301,7 @@ impl ServerSandbox {
         #[cfg(unix)]
         if let Some(bwrap) = &self.bwrap {
             let spec = self.linux_spec(data.to_owned());
+            self.seen.look_again(&self.home, &self.root);
             return (
                 bwrap.clone(),
                 linux_sandbox::server_args(&spec, &self.seen, &allowed, cwd, received),
@@ -352,7 +353,7 @@ mod tests {
                 git: None,
                 protect: Vec::new(),
                 read: Box::new(ToolRead {
-                    links: secret_links(&self.at("home")),
+                    links: secret_links(&self.at("home"), &self.at("work")),
                     ..ToolRead::default()
                 }),
                 home: self.at("home"),

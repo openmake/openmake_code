@@ -213,7 +213,10 @@ fn cache_of(b: &Bridge) -> String {
 fn readable<'a>(b: &Bridge, home: &Home, files: &[&'a str]) -> Vec<&'a str> {
     files
         .iter()
-        .filter(|f| b.stdout(&format!("cat '{}' 2>/dev/null", home.at(f))) == "body")
+        .filter(|f| {
+            b.stdout(&format!("cat '{}' 2>/dev/null", home.at(f)))
+                .ends_with("body")
+        })
         .copied()
         .collect()
 }
@@ -796,6 +799,102 @@ fn a_removed_link_does_not_open_what_it_pointed_to() {
     }
 }
 
+/// 비밀 자리까지 거쳐 가는 링크를 명령이 다른 곳으로 돌리거나 지워도, 원래 가리키던 곳과 새로 가리키게 된 곳이 다음 명령부터 닫혀
+/// 있다 — 같은 연결에서도, 다시 켠 뒤에도. 비밀이 아닌 옆 파일은 그대로 읽힌다.
+#[test]
+fn a_turned_middle_link_opens_neither_place() {
+    use std::os::unix::fs::symlink;
+    let mut open = Vec::new();
+    for (link, to, hop, old, new) in [
+        (".aws", "mid/aws", "mid", "far", "new"),
+        (".aws", "mid", "mid", "far/aws", "new/aws"),
+        (".ssh/key", "mid/aws/key", "mid", "far", "new"),
+        (".ssh/key", "mid", "mid", "far/aws/key", "new/aws/key"),
+    ] {
+        let home = Home::new();
+        for p in ["far/aws/key", "far/note", "new/note"] {
+            put(home.at(p));
+        }
+        std::fs::create_dir_all(home.at("new/aws")).unwrap();
+        if link == ".aws" {
+            std::fs::remove_dir_all(home.at(link)).unwrap();
+        }
+        symlink(home.at(old), home.at(hop)).unwrap();
+        symlink(home.at(to), home.at(link)).unwrap();
+        let Some((confined, free)) = pair(&home, &home.0) else {
+            return;
+        };
+        let server = runtime().block_on(ServerSandbox::detect(
+            &home.root(),
+            &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            Platform::Linux,
+            &home.0,
+            &home.at(".openmake"),
+            15_000,
+        ));
+        let server = server.unwrap().unwrap();
+        let all = ["far/aws/key", "new/aws/key", "far/note", "new/note"];
+        let mut look = |b: &Bridge, when: &str| {
+            let seen = readable(b, &home, &all);
+            if seen != all[2..] {
+                open.push(format!("{link} → {to} → {old}, {when}: {seen:?}"));
+            }
+            // 연결할 때 준비해 둔 서버를 지금 띄운다.
+            let seen = all.map(|f| {
+                let c = server.confine("a", &[], "/", false).unwrap();
+                let mut cat = Command::new(c.bin);
+                cat.args(c.args).args(["/bin/cat", &home.at(f)]);
+                cat.output().unwrap().stdout == b"body"
+            });
+            if seen != [false, false, true, true] {
+                open.push(format!("{link} → {to} → {old}, {when}, 서버: {seen:?}"));
+            }
+        };
+        look(&confined, "처음");
+        confined.stdout(&format!("ln -sfn '{}' {hop}", home.at(new)));
+        assert_eq!(
+            std::fs::read_link(home.at(hop)).unwrap().to_str(),
+            Some(home.at(new).as_str())
+        );
+        // 사용자가 그 자리에 비밀을 쓴다.
+        put(home.at("new/aws/key"));
+        assert_eq!(readable(&free, &home, &all), all);
+        look(&confined, "돌린 뒤");
+        confined.stdout(&format!("rm {hop}"));
+        assert!(std::fs::symlink_metadata(home.at(hop)).is_err());
+        look(&confined, "지운 뒤");
+        for _ in 0..2 {
+            let again = Bridge::new(&home, &home.0, false, EXEC_TIMEOUT_MS);
+            assert!(works(&again));
+            look(&again, "다시 켠 뒤");
+        }
+    }
+    assert!(open.is_empty(), "{open:#?}");
+}
+
+/// 연결한 폴더가 그 사이 비밀 자리가 되면 까닭을 말하고 명령을 거절한다. 링크가 그 폴더를 떠나고 기록에서 지우면 다시 돈다.
+#[test]
+fn a_folder_that_became_a_secret_place_is_refused_with_the_reason() {
+    use std::os::unix::fs::symlink;
+    let home = Home::new();
+    put(home.at("far/key"));
+    symlink(home.at("far"), home.at("hop")).unwrap();
+    symlink(home.at("hop"), home.at(".ssh/more")).unwrap();
+    let Some((confined, _)) = pair(&home, &home.root()) else {
+        return;
+    };
+    assert_eq!(confined.stdout("echo ran"), "ran\n");
+    std::fs::remove_file(home.at("hop")).unwrap();
+    symlink(home.root(), home.at("hop")).unwrap();
+    let r = confined.exec("echo ran");
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r.to_string().contains("linux-sandbox.json"), "{r}");
+    std::fs::remove_file(home.at("hop")).unwrap();
+    std::fs::remove_file(home.at(".openmake/linux-sandbox.json")).unwrap();
+    let again = Bridge::new(&home, &home.root(), false, EXEC_TIMEOUT_MS);
+    assert_eq!(again.stdout("echo ran"), "ran\n");
+}
+
 /// 비밀 폴더 안의 파일이 하나씩 링크여도 가리키는 파일을 닫는다. 링크를 지우고 다시 켜도 같다.
 #[test]
 fn a_file_linked_from_a_secret_folder_is_closed() {
@@ -812,6 +911,7 @@ fn a_file_linked_from_a_secret_folder_is_closed() {
     }
     std::fs::create_dir_all(home.at(".ssh/more")).unwrap();
     let run = std::fs::Permissions::from_mode(0o755);
+    std::fs::write(home.at("dots/tool"), "#!body").unwrap();
     std::fs::set_permissions(home.at("dots/tool"), run).unwrap();
     link("dots/aws/cred", ".aws/cred");
     link("dots/sub", ".ssh/more/sub");
@@ -873,8 +973,10 @@ fn a_connected_folder_of_linked_files_still_works() {
     let again = Bridge::new(&home, &root, false, EXEC_TIMEOUT_MS);
     assert!(works(&again));
     let read = "cat aws/cred ssh/conf 2>/dev/null; cat aws/note aws/l3";
-    assert_eq!(confined.stdout(read), "bodybodybodybody");
+    assert_eq!(free.stdout(read), "bodybodybodybody");
     assert_eq!(again.stdout(read), "bodybody");
+    // 링크가 생기기 전에 연결해 둔 쪽도 같다.
+    assert_eq!(confined.stdout(read), "bodybody");
     let edit = format!(
         "echo new > aws/new && echo more >> aws/note && git add aws/new aws/note && {who} commit -qm two && git show --stat --format=%s | head -4"
     );
@@ -1550,6 +1652,86 @@ fn a_received_server_does_not_see_sockets_that_were_open() {
     };
     assert_eq!(seen(false), "yes\nyes\nyes\nyes\nmade\n");
     assert_eq!(seen(true), "no\nno\nyes\nyes\nmade\n");
+}
+
+/// 받은 서버에게는 도구 전용 자격 폴더 안의 링크가 가리키는 파일도 덮는다 — 링크가 없어진 뒤에도. 사용자의 서버와 명령은 전처럼 읽는다.
+#[test]
+fn a_received_server_does_not_read_linked_tool_credentials() {
+    let home = Home::new();
+    put(home.at("dots/hosts"));
+    std::fs::create_dir_all(home.at(".config/gh")).unwrap();
+    let link = home.at(".config/gh/hosts.yml");
+    std::os::unix::fs::symlink(home.at("dots/hosts"), &link).unwrap();
+    for round in ["linked", "gone"] {
+        let sandbox = runtime().block_on(ServerSandbox::detect(
+            &home.root(),
+            &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            Platform::Linux,
+            &home.0,
+            &home.at(".openmake"),
+            15_000,
+        ));
+        let sandbox = sandbox.unwrap();
+        if !as_pinned(sandbox.is_some()) {
+            println!("SKIP(bwrap): 이 PC 에서 bwrap 이 돌지 않는다");
+            return;
+        }
+        let sandbox = sandbox.unwrap();
+        let reads = |received: bool| {
+            let c = sandbox.confine("a", &[], "/", received).unwrap();
+            let mut cat = Command::new(c.bin);
+            cat.args(c.args).args(["/bin/cat", &home.at("dots/hosts")]);
+            cat.output().unwrap().stdout == b"body"
+        };
+        assert_eq!((reads(false), reads(true)), (true, false), "{round}");
+        let Some((confined, _)) = pair(&home, &home.root()) else {
+            return;
+        };
+        assert_eq!(readable(&confined, &home, &["dots/hosts"]), ["dots/hosts"]);
+        let _ = std::fs::remove_file(&link);
+    }
+}
+
+/// 도구 자격 폴더 안의 링크가 연결한 폴더를 가리켜도 받은 서버와 파일 도구가 그 폴더에서 일한다 — 다른 폴더를 연결했을 때 적어 둔 뒤에도.
+#[test]
+fn a_project_that_a_tool_folder_links_to_stays_open() {
+    let home = Home::new();
+    put(home.at("Documents/repo/x"));
+    put(home.at("other/y"));
+    std::fs::create_dir_all(home.at(".terraform.d/plugins")).unwrap();
+    let link = home.at(".terraform.d/plugins/mine");
+    std::os::unix::fs::symlink(home.root(), link).unwrap();
+    // 셋째에서 앞의 기록을 읽는다.
+    for (root, open) in [
+        (home.root(), true),
+        (home.at("other"), false),
+        (home.root(), true),
+    ] {
+        let sandbox = runtime().block_on(ServerSandbox::detect(
+            &root,
+            &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            Platform::Linux,
+            &home.0,
+            &home.at(".openmake"),
+            15_000,
+        ));
+        let sandbox = sandbox.unwrap();
+        if !as_pinned(sandbox.is_some()) {
+            println!("SKIP(bwrap): 이 PC 에서 bwrap 이 돌지 않는다");
+            return;
+        }
+        let c = sandbox.unwrap().confine("a", &[], "/", true).unwrap();
+        let mut cat = Command::new(c.bin);
+        cat.args(c.args)
+            .args(["/bin/cat", &home.at("Documents/repo/x")]);
+        assert_eq!(cat.output().unwrap().stdout == b"body", open, "{root}");
+        let b = Bridge::new(&home, &root, false, EXEC_TIMEOUT_MS);
+        let closed = runtime().block_on(b.core.closed()).unwrap();
+        assert_eq!(closed.covers_root(&home.root()), !open, "{root}");
+        assert_eq!(b.stdout("echo ran"), "ran\n");
+    }
+    let record = std::fs::read_to_string(home.at(".openmake/linux-sandbox.json")).unwrap();
+    assert!(record.contains("toolLinks"), "{record}");
 }
 
 /// 계속 도는 명령도 `exec` 처럼 갇히고, 멈추거나 버리면 안의 셸과 손자까지 끝난다. 안쪽은 다른 세션이라 멈출 때 `grace` 를 기다리지 않는다.
