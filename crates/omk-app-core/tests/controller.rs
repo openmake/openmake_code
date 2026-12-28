@@ -1458,7 +1458,11 @@ fn a_key_that_cannot_be_read_stops_the_question() {
         models: BTreeMap::new(),
         usage_in_stream: true,
     };
-    let why = "키체인에서 이 연결의 키를 읽지 못했습니다";
+    let why = if cfg!(windows) {
+        "자격 증명 관리자에서 이 연결의 키를 읽지 못했습니다"
+    } else {
+        "키체인에서 이 연결의 키를 읽지 못했습니다"
+    };
     assert_eq!(find(&p), Err(why.to_owned()));
 }
 
