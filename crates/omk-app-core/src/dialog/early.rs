@@ -1,4 +1,4 @@
-//! 준비하는 동안 묻는 것을 이 언어의 말로. 받은 글(주소, 이름, 명령)은 말 속에 끼우지 않고 제 칸에 둔다 — 번역문의 앞뒤 말처럼 읽히지 않는다.
+//! 준비하는 동안 묻는 것과 지난 대화를 지울지를 이 언어의 말로. 받은 글(주소, 이름, 명령)은 말 속에 끼우지 않고 제 칸에 둔다 — 번역문의 앞뒤 말처럼 읽히지 않는다.
 
 use omk_agent::Access;
 use omk_bridge_host::visible;
@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::key;
 use crate::l10n::{Strings, Text};
+use crate::sessions::Doomed;
 
 /// 우리가 하는 말 하나와, 그 말이 가리키는 받은 글(보이는 꼴, 하나가 한 줄).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -77,6 +78,22 @@ pub fn moving(m: &Move, s: &Strings) -> Vec<FactView> {
         From::At(old) => f.given(key!("early.from"), std::slice::from_ref(old)),
     }
     f.warn(key!("early.to"), std::slice::from_ref(&m.to));
+    f.out
+}
+
+/// 지난 대화를 지울 때.
+pub fn deleting(d: &Doomed, s: &Strings) -> Vec<FactView> {
+    let mut f = Facts { s, out: Vec::new() };
+    match &d.title {
+        Some(title) if title.is_empty() => f.say(key!("chat.past.untitled")),
+        Some(title) => f.given(key!("chat.delete.question"), std::slice::from_ref(title)),
+        None => {
+            f.given(key!("said.from.folder"), std::slice::from_ref(&d.folder));
+            f.say(key!("chat.delete.keeps"));
+        }
+    }
+    f.warn(key!("chat.delete.undo"), &[]);
+    f.say(key!("chat.delete.stays"));
     f.out
 }
 

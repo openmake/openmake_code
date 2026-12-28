@@ -46,6 +46,8 @@ pub fn run() -> Result<(), Failure> {
             commands::chat_sessions_find,
             commands::chat_sessions_more,
             commands::chat_sessions_open,
+            commands::chat_sessions_delete,
+            commands::chat_sessions_delete_all,
             commands::chat_stop,
             commands::chat_new,
             commands::chat_pick_folder,

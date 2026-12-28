@@ -465,6 +465,69 @@ fn the_conversation_here_is_told_apart() {
     );
 }
 
+/// 모두 지울 것을 세어 묻는 데까지.
+fn counted(p: &Pc, s: &mut Sessions) -> Doomed {
+    let Step::Work(turn, job) = s.delete_all(None) else {
+        panic!("세지 않았다");
+    };
+    match s.done(turn, p.run(job)) {
+        Step::AskDelete(d) => d,
+        _ => panic!("묻지 않았다"),
+    }
+}
+
+/// 물은 뒤 폴더를 바꿔도 물은 폴더의 것만 지운다. 바꾼 폴더에 같은 id 가 있어도 그대로다.
+#[test]
+fn what_was_asked_is_what_is_deleted() {
+    let p = pc("bound");
+    let id = p.saved(0, &["질문"]);
+    let mut s = p.listed();
+    let d = counted(&p, &mut s);
+    assert_eq!((&d.ids, d.busy), (&vec![id.clone()], 0));
+    let Step::Work(_, job) = s.delete_agreed(d, None) else {
+        panic!("지우지 않았다");
+    };
+    let other = p.root.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let there = Store::new(&p.ctx.dir, other.to_str().unwrap()).unwrap();
+    fs::create_dir_all(there.dir()).unwrap();
+    let twin = there.dir().join(format!("{id}.jsonl"));
+    fs::copy(p.path(&id), &twin).unwrap();
+    let done = Reader {
+        ctx: &p.ctx,
+        folder: other.to_str().unwrap(),
+        secrets: Vec::new(),
+        env: &|_| None,
+        notes: &Quiet,
+    }
+    .run(job, || p.ready());
+    assert!(matches!(done, Done::Deleted(Ok(Deleted { gone: 1, .. }))));
+    assert!(twin.exists() && !p.path(&id).exists());
+}
+
+/// 거두거나 폴더를 옮긴 뒤에 온 셈은 묻지 않고, 한 번 답한 물음으로 두 번 지우지 않는다. 지우는 중인 것은 거두지 못한다.
+#[test]
+fn a_deletion_taken_back_stays_taken_back() {
+    let p = pc("undelete");
+    p.saved(0, &["질문"]);
+    let mut s = p.listed();
+    for back in [Sessions::refused, |s: &mut Sessions| drop(s.moved())] {
+        let Step::Work(turn, job) = s.delete_all(None) else {
+            panic!("세지 않았다");
+        };
+        let late = p.run(job);
+        back(&mut s);
+        assert!(matches!(s.done(turn, late), Step::None));
+        assert!(!s.is_asking_delete() && !view(&s).deleting);
+    }
+    let d = counted(&p, &mut s);
+    assert!(view(&s).asking && view(&s).deleting);
+    assert!(matches!(s.delete_agreed(d.clone(), None), Step::Work(..)));
+    s.refused();
+    assert!(s.is_deleting() && !view(&s).asking);
+    assert!(matches!(s.delete_agreed(d, None), Step::None));
+}
+
 /// 화면으로 가는 값의 꼴.
 #[test]
 fn what_the_screen_gets() {
@@ -474,7 +537,7 @@ fn what_the_screen_gets() {
     v["rows"][0]["when"] = json!("12/29 00:43");
     assert_eq!(
         v,
-        json!({"folder": "~/work", "opening": null, "asking": false, "opened": 0, "all": false, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
+        json!({"folder": "~/work", "opening": null, "deleting": false, "asking": false, "opened": 0, "deleted": null, "all": false, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
             {"id": id, "folder": {"name": "work", "short": "~/work"}, "title": "질문", "when": "12/29 00:43", "turns": 1, "state": "ok", "why": null, "hit": null}
         ]})
     );

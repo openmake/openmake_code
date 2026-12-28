@@ -115,7 +115,7 @@ fn done(end: End) -> Msg {
     }
 }
 
-fn asks(id: u64) -> Msg {
+pub fn asks(id: u64) -> Msg {
     Msg::Ask {
         id,
         subagent: None,

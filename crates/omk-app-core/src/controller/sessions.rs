@@ -12,7 +12,7 @@ use crate::dialog::{Message, Then};
 use crate::key;
 use crate::l10n::{Text, Told};
 use crate::look::Look;
-use crate::sessions::{Done, Got, Job, Opened, Part, Shown, Step, View};
+use crate::sessions::{Done, Doomed, Got, Job, Opened, Part, Shown, Step, View};
 
 /// 대화 창의 판에서 온 말과 일꾼의 결과.
 pub(super) enum Say {
@@ -25,6 +25,8 @@ pub(super) enum Say {
     /// 그 세션에서 하나를 펴 본다. 없으면 이 창에 열린 것에서다.
     Part(Option<String>, Part, oneshot::Sender<Found>),
     Got(Part, Box<Result<Got, Told>>, oneshot::Sender<Found>),
+    Delete(String),
+    DeleteAll,
     Done(u64, Box<Done>),
 }
 
@@ -67,6 +69,16 @@ impl Handle {
     pub fn sessions_open(&self, id: String) {
         self.send(Msg::Sessions(Say::Open(id)));
     }
+
+    /// 하나를 지운다 — 확인 창에서 먼저 묻는다.
+    pub fn sessions_delete(&self, id: String) {
+        self.send(Msg::Sessions(Say::Delete(id)));
+    }
+
+    /// 이 폴더의 것을 모두 지운다 — 세어서 묻고, 물을 때 센 것만 지운다.
+    pub fn sessions_delete_all(&self) {
+        self.send(Msg::Sessions(Say::DeleteAll));
+    }
 }
 
 impl<S: Shell> Controller<S> {
@@ -96,16 +108,35 @@ impl<S: Shell> Controller<S> {
                 return;
             }
             Say::More => self.sessions.more(),
+            // 지우는 동안에는 화면도 막는다.
+            Say::Open(_) | Say::Delete(_) | Say::DeleteAll if self.sessions.is_deleting() => return,
             Say::Open(id) => {
                 self.sessions_unask();
                 if self.cannot_open() || self.chat.session() == Some(&id) {
-                    self.sessions.cannot_open();
+                    self.sessions.cannot(Text::key(key!("chat.notNow")));
                     Step::None
                 } else {
                     self.sessions.open(&id)
                 }
             }
-            Say::Done(turn, d) => self.sessions.done(turn, *d),
+            Say::Delete(id) if self.chat.session() == Some(&id) => {
+                self.sessions.cannot(Text::key(key!("chat.past.nowWhy")));
+                Step::None
+            }
+            Say::Delete(id) => {
+                self.sessions_unask();
+                self.sessions.delete(self.chat.folder(), &id)
+            }
+            Say::DeleteAll if self.chat.folder().is_empty() => return,
+            Say::DeleteAll => {
+                self.sessions_unask();
+                self.sessions.delete_all(self.chat.session())
+            }
+            Say::Done(turn, d) => {
+                let step = self.sessions.done(turn, *d);
+                self.sessions.here(self.chat.session());
+                step
+            }
         };
         self.sessions_step(step);
     }
@@ -165,10 +196,18 @@ impl<S: Shell> Controller<S> {
         self.sessions_step(step);
     }
 
-    /// 할 일을 모두 한 뒤 부른다 — 묻던 창이 허락 없이 사라졌으면 여는 것도 그만둔다.
+    /// 확인 창에서 지워도 된다고 했다. `d` 는 그 창이 물은 것이다.
+    pub(super) fn sessions_delete_agreed(&mut self, d: Doomed) {
+        let step = self.sessions.delete_agreed(d, self.chat.session());
+        self.sessions_step(step);
+    }
+
+    /// 할 일을 모두 한 뒤 부른다 — 묻던 창이 허락 없이 사라졌으면 열거나 지우는 것도 그만둔다.
     pub(super) fn sessions_settled(&mut self) {
-        let shown = |t: &Then| matches!(t, Then::Session(_));
-        if self.sessions.is_asking() && !self.model.dialogs().asks(shown) {
+        let asks = self.model.dialogs();
+        let gone = self.sessions.is_asking() && !asks.asks(|t| matches!(t, Then::Session(_)))
+            || self.sessions.is_asking_delete() && !asks.asks(|t| matches!(t, Then::Delete(_)));
+        if gone {
             self.sessions.refused();
             self.shell.chat_changed();
         }
@@ -186,7 +225,8 @@ impl<S: Shell> Controller<S> {
     /// 앞의 것을 묻던 창에 답하면 그 답이 다른 대화의 것이 된다.
     fn sessions_unask(&mut self) {
         self.sessions.refused();
-        self.model.drop_messages(|t| matches!(t, Then::Session(_)));
+        self.model
+            .drop_messages(|t| matches!(t, Then::Session(_) | Then::Delete(_)));
     }
 
     fn cannot_open(&self) -> bool {
@@ -199,6 +239,8 @@ impl<S: Shell> Controller<S> {
             Step::Work(turn, job) => {
                 let (why, lost): (_, fn(Told) -> Done) = match &job {
                     Job::Look(_) => (key!("chat.past.openFailed"), |e| Done::Looked(Err(e))),
+                    Job::Count(_) => (key!("chat.past.deleteFailed"), |e| Done::Counted(Err(e))),
+                    Job::Delete(_) => (key!("chat.past.deleteFailed"), |e| Done::Deleted(Err(e))),
                     _ => (key!("chat.past.failed"), |e| Done::Page(Err(e))),
                 };
                 let lost = lost(Text::key(why).into());
@@ -224,9 +266,28 @@ impl<S: Shell> Controller<S> {
                 ],
                 then: Then::Session(to),
             }),
+            Step::AskDelete(d) => {
+                let n = d.ids.len().to_string();
+                let (title, yes) = match d.title {
+                    Some(_) => (
+                        Text::key(key!("chat.delete.one")),
+                        Text::key(key!("chat.delete.go")),
+                    ),
+                    None => (
+                        Text::with(key!("chat.delete.all"), n.clone()),
+                        Text::with(key!("chat.delete.goAll"), n),
+                    ),
+                };
+                self.model.show(Message {
+                    title,
+                    body: Text::Raw(String::new()),
+                    buttons: vec![yes, Text::key(key!("chat.delete.cancel"))],
+                    then: Then::Delete(d),
+                });
+            }
             // 보거나 묻는 사이에 질문을 보냈다.
             Step::Open(_) if self.cannot_open() => {
-                self.sessions.cannot_open();
+                self.sessions.cannot(Text::key(key!("chat.notNow")));
             }
             Step::Open(opened) => {
                 let Opened {

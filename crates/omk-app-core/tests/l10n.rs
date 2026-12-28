@@ -104,6 +104,22 @@ fn every_language_has_the_same_keys_and_arguments() {
     }
 }
 
+/// 새 글은 한국어와 영어만 만든다 — 다른 언어에서는 키 이름이 아니라 영어로 보인다.
+#[test]
+fn a_word_not_yet_translated_is_said_in_english() {
+    let (ko, en) = (
+        Strings::for_os(Lang::Ko, false),
+        Strings::for_os(Lang::En, false),
+    );
+    assert_ne!(ko.get("chat.delete.one"), en.get("chat.delete.one"));
+    for lang in [Lang::De, Lang::Ja, Lang::ZhHans] {
+        let s = Strings::for_os(lang, false);
+        assert_eq!(s.get("chat.delete.one"), en.get("chat.delete.one"));
+        // 옮긴 것은 그 언어 그대로다.
+        assert_ne!(s.get("chat.past.busyWhy"), en.get("chat.past.busyWhy"));
+    }
+}
+
 #[test]
 fn every_key_in_use_exists_and_every_key_is_used() {
     let ko = Strings::for_os(Lang::Ko, false);

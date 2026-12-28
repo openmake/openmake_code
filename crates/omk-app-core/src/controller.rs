@@ -149,7 +149,7 @@ pub trait Backend: Send + Sync + 'static {
     fn held(&self) -> Vec<Secret>;
     /// 보일 폴더 — 홈은 `~` 다.
     fn short(&self, folder: &str) -> String;
-    /// 지난 대화의 일 — 세션 파일을 읽는다. `folder` 는 고른 폴더다. `hide` 는 가릴 값이다.
+    /// 지난 대화의 일 — 세션 파일을 읽거나 지운다. `folder` 는 고른 폴더다. `hide` 는 가릴 값이다.
     fn sessions(
         &self,
         folder: &str,
@@ -692,6 +692,7 @@ impl<S: Shell> Controller<S> {
             Effect::Accepted(Then::Settings) => self.shell.show_settings(),
             Effect::Accepted(Then::Connect) => self.connect_agreed(),
             Effect::Accepted(Then::Session(_)) => self.sessions_agreed(),
+            Effect::Accepted(Then::Delete(d)) => self.sessions_delete_agreed(d),
             Effect::Accepted(Then::Nothing | Then::Fetching) => {}
             Effect::Stopped(After::Quit) => self.exit(),
             Effect::Stopped(After::Update) => self.install(),

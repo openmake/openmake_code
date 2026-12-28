@@ -21,7 +21,8 @@ const DIR_NAME: &str = "sessions";
 const EXT: &str = "jsonl";
 /// 읽는 세션 파일의 상한(bytes).
 const FILE_MAX: u64 = 256 * 1024 * 1024;
-const NONE_HERE: &str = "이 폴더에 그런 세션이 없습니다";
+/// 이 폴더에 없는 세션 — 지운 것도 이렇다.
+pub const NONE_HERE: &str = "이 폴더에 그런 세션이 없습니다";
 const ELSEWHERE: &str = "다른 폴더에서 시작한 세션입니다 — 그 폴더에서 이어 하세요(--dir)";
 
 const FOLDER_GONE: &str = "이 대화를 나눈 폴더가 없어졌습니다";
@@ -448,7 +449,7 @@ impl Store {
     }
 
     /// 최근에 쓴 것부터.
-    fn ids(&self) -> Result<Vec<String>, String> {
+    pub fn ids(&self) -> Result<Vec<String>, String> {
         if !self.exists()? {
             return Ok(Vec::new());
         }
@@ -541,8 +542,13 @@ impl Store {
 
     /// 이 폴더의 세션을 모두 지운다 — 지운 수와, 지우지 못한 것(id, 까닭).
     pub fn delete_all(&self) -> Result<(usize, Vec<(String, String)>), String> {
+        Ok(self.delete_these(self.ids()?))
+    }
+
+    /// 이것들만 지운다. 돌려주는 것은 [`delete_all`](Self::delete_all) 과 같다.
+    pub fn delete_these(&self, ids: Vec<String>) -> (usize, Vec<(String, String)>) {
         let (mut gone, mut kept) = (0, Vec::new());
-        for id in self.ids()? {
+        for id in ids {
             match self.delete(&id) {
                 Ok(()) => gone += 1,
                 Err(e) => kept.push((id, e)),
@@ -550,7 +556,7 @@ impl Store {
         }
         // 남은 것이 있으면 실패한다 — 그대로 둔다.
         let _ = fs::remove_dir(&self.dir);
-        Ok((gone, kept))
+        (gone, kept)
     }
 }
 

@@ -323,7 +323,7 @@
 "chat.past.untitled" = "(제목 없음)";
 "chat.past.now" = "지금";
 "chat.past.busy" = "쓰는 중";
-"chat.past.busyWhy" = "다른 창에서 쓰는 중이라 열 수 없습니다.";
+"chat.past.busyWhy" = "다른 창에서 쓰는 중이라 열거나 지울 수 없습니다.";
 "chat.past.broken" = "깨짐";
 "chat.past.skipped" = "읽지 못한 대화 %ld개는 빠졌습니다.";
 "chat.past.model" = "모델";
@@ -333,6 +333,22 @@
 "chat.past.failed" = "대화 목록을 읽지 못했습니다.";
 "chat.past.openFailed" = "대화를 열지 못했습니다.";
 "chat.past.end" = "여기까지가 지난 대화입니다. 도구를 쓴 기록은 보이지 않습니다.";
+"chat.delete.one" = "이 대화를 지울까요?";
+"chat.delete.all" = "이 폴더의 대화 %ld개를 지울까요?";
+"chat.delete.question" = "첫 질문";
+"chat.delete.keeps" = "지금 대화와 다른 창에서 쓰는 대화는 남깁니다.";
+"chat.delete.undo" = "되돌리기에 쓰는 앞의 내용도 지웁니다. 다시 살릴 수 없습니다.";
+"chat.delete.stays" = "바뀐 파일은 그대로 둡니다. AI 서비스로 이미 보낸 내용은 지워지지 않습니다.";
+"chat.delete.go" = "지우기";
+"chat.delete.goAll" = "%ld개 지우기";
+"chat.delete.cancel" = "취소";
+"chat.past.deleteAll" = "모두 지우기";
+"chat.past.nowWhy" = "새 대화를 시작한 뒤 지울 수 있습니다.";
+"chat.past.deleting" = "지우는 중…";
+"chat.past.deleted" = "%ld개를 지웠습니다.";
+"chat.past.keptBusy" = "%ld개는 다른 창에서 쓰는 중이라 남겼습니다.";
+"chat.past.notDeleted" = "%ld개는 지우지 못했습니다.";
+"chat.past.deleteFailed" = "대화를 지우지 못했습니다.";
 
 "confirm.skill" = "스킬에 딸린 파일을 실행합니다. 네트워크는 막지 않습니다. 스킬의 이름과 파일:";
 "connect.err.filePrivate" = "연결 파일의 권한이 맞지 않아 읽지 않았습니다. 앱에서는 고칠 수 없습니다. 터미널에서 아래를 실행한 뒤 이 창을 다시 여세요.";

@@ -333,6 +333,22 @@
 "chat.past.failed" = "Could not read the list of chats.";
 "chat.past.openFailed" = "Could not open the chat.";
 "chat.past.end" = "This is where the past chat ends. Tool use is not shown.";
+"chat.delete.one" = "Delete this chat?";
+"chat.delete.all" = "Delete the chats in this folder? (%ld)";
+"chat.delete.question" = "First question";
+"chat.delete.keeps" = "The current chat and chats in use in other windows are kept.";
+"chat.delete.undo" = "The earlier file contents used for undo are deleted too. This cannot be undone.";
+"chat.delete.stays" = "Changed files stay as they are. What was already sent to the AI service is not deleted.";
+"chat.delete.go" = "Delete";
+"chat.delete.goAll" = "Delete (%ld)";
+"chat.delete.cancel" = "Cancel";
+"chat.past.deleteAll" = "Delete all";
+"chat.past.nowWhy" = "You can delete it after starting a new chat.";
+"chat.past.deleting" = "Deleting…";
+"chat.past.deleted" = "Deleted: %ld.";
+"chat.past.keptBusy" = "Kept because they are in use in another window: %ld.";
+"chat.past.notDeleted" = "Could not delete: %ld.";
+"chat.past.deleteFailed" = "The chat could not be deleted.";
 
 "confirm.skill" = "This runs a file that belongs to a skill. Network access is not blocked. Skill and file:";
 "connect.err.filePrivate" = "The connection file was not read because its permissions are not right. This can’t be fixed in the app. Run the following in a terminal, then open this window again.";

@@ -1,7 +1,7 @@
-//! 저장된 대화의 목록 — 이 폴더의 것이나 모든 폴더의 것을 보고, 찾고, 이어 열 것을 고른다. 열지 않고 읽기만 할 수도 있다. 목록과 찾기의 규칙은 CLI 와 한 벌이다([`omk_desk::find`]·[`omk_desk::sessions`]).
+//! 저장된 대화의 목록 — 이 폴더의 것이나 모든 폴더의 것을 보고, 찾고, 이어 열거나 지울 것을 고른다. 열지 않고 읽기만 할 수도 있다. 목록과 찾기의 규칙은 CLI 와 한 벌이다([`omk_desk::find`]·[`omk_desk::sessions`]).
 //!
-//! [`Sessions`] 는 조율 스레드가 쥐는 상태이고 파일을 보지 않는다. 파일은 [`Reader`] 가 일꾼 스레드에서 읽는다. 대화를 실제로 여는 것은
-//! `Desk` 다 — 여기서는 세션 파일에 아무것도 쓰지 않는다.
+//! [`Sessions`] 는 조율 스레드가 쥐는 상태이고 파일을 보지 않는다. 파일은 [`Reader`] 가 일꾼 스레드에서 읽고 지운다. 대화를 실제로 여는
+//! 것은 `Desk` 다 — 여기서는 세션 파일에 아무것도 쓰지 않는다.
 
 use omk_agent::{Conversation, Speaker};
 use omk_api::host_of;
@@ -13,7 +13,7 @@ use omk_desk::find::{Item, QUESTION_SHOWN, Query, Search};
 use omk_desk::front::{Env, Note, Notes};
 use omk_desk::link::OPENMAKE;
 use omk_desk::private_file::IN_USE;
-use omk_desk::sessions::{Everywhere, Store, linked, unopened};
+use omk_desk::sessions::{Everywhere, NONE_HERE, Store, linked, unopened};
 use omk_desk::undo_store::UndoStore;
 use omk_desk::{config, providers, text};
 use serde::Serialize;
@@ -82,6 +82,30 @@ pub struct Row {
     pub hit: Option<Hit>,
 }
 
+/// 지울 대화 — 확인 창이 이것을 묻고, 허락하면 이것만 지운다. 묻는 사이에 고른 폴더가 바뀌거나 대화가 새로 생겨도 물은 것과 지우는 것이
+/// 같도록 폴더와 id 를 함께 묶는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Doomed {
+    pub folder: String,
+    pub ids: Vec<String>,
+    /// 하나를 골랐으면 그 첫 질문(없으면 빈 글). 이 폴더의 것 모두면 `None`.
+    pub title: Option<String>,
+    /// 셀 때 다른 창이 쓰고 있어 넣지 않은 것의 수.
+    pub busy: usize,
+}
+
+/// 지운 결과.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Deleted {
+    pub gone: usize,
+    /// 다른 창이 쓰고 있어 남긴 것.
+    pub busy: usize,
+    /// 그 밖의 까닭으로 지우지 못한 것.
+    pub failed: usize,
+    /// 그 첫 까닭.
+    pub why: Option<String>,
+}
+
 /// 화면으로 가는 값.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct View {
@@ -99,10 +123,14 @@ pub struct View {
     pub skipped: usize,
     /// 여는 중인 대화.
     pub opening: Option<String>,
-    /// 그것을 확인 창에 묻고 있다.
+    /// 지울 것을 세거나, 묻거나, 지우는 중이다 — 끝날 때까지 다른 것을 열거나 지우지 않는다.
+    pub deleting: bool,
+    /// 확인 창에 묻고 있다.
     pub asking: bool,
     /// 이 판에서 연 횟수 — 늘었으면 화면이 판을 닫는다.
     pub opened: u64,
+    /// 마지막으로 지운 결과.
+    pub deleted: Option<Deleted>,
     pub error: Option<Line>,
 }
 
@@ -211,6 +239,9 @@ pub enum Job {
     Read(String, Option<u64>),
     /// 열지 않은 대화에서 하나를 펴 본다.
     Open(String, Part, Strings),
+    /// 모두 지울 때 지울 것을 센다. 앞의 것(이 창의 대화)은 빼고 센다.
+    Count(Option<String>),
+    Delete(Doomed),
 }
 
 /// 펴 볼 것.
@@ -259,6 +290,8 @@ pub enum Done {
     Looked(Result<Looked, Told>),
     Read(Result<Shown, Told>),
     Open(Result<Got, Told>),
+    Counted(Result<Doomed, Told>),
+    Deleted(Result<Deleted, Told>),
 }
 
 /// 앱이 아는 까닭은 앱의 말로 하고, 모르는 것은 엔진의 글을 인용한다.
@@ -266,14 +299,22 @@ fn not_opened(why: String) -> Told {
     said::told(&unopened(why)).unwrap_or_else(|| Text::key(key!("chat.past.openFailed")).into())
 }
 
-fn not_listed(why: String) -> Told {
+fn quoted(text: Text, why: String) -> Told {
     Told {
-        text: Text::key(key!("chat.past.failed")),
+        text,
         given: vec![Given::Got(Some(key!("said.from.why")), why)],
     }
 }
 
-/// 일꾼 스레드에서 세션 파일을 읽는다. `folder` 는 고른 폴더다 — 고르지 않았으면 비어 있다.
+fn not_listed(why: String) -> Told {
+    quoted(Text::key(key!("chat.past.failed")), why)
+}
+
+fn not_deleted(why: String) -> Told {
+    quoted(Text::key(key!("chat.past.deleteFailed")), why)
+}
+
+/// 일꾼 스레드에서 세션 파일을 읽고 지운다. `folder` 는 고른 폴더다 — 고르지 않았으면 비어 있다.
 pub struct Reader<'a> {
     pub ctx: &'a Context,
     pub folder: &'a str,
@@ -363,6 +404,24 @@ impl Reader<'_> {
             Job::More(rest) => {
                 let page = store.map(|s| self.page(Some(&s), Some(rest.ahead), rest.search));
                 Done::Page(page.map_err(not_listed))
+            }
+            Job::Count(now) => {
+                let counted = store.and_then(|s| {
+                    let all = s.ids()?.into_iter().filter(|id| Some(id) != now.as_ref());
+                    let (busy, ids): (Vec<_>, Vec<_>) = all.partition(|id| s.is_open(id));
+                    Ok(Doomed {
+                        folder: self.folder.to_owned(),
+                        ids,
+                        title: None,
+                        busy: busy.len(),
+                    })
+                });
+                Done::Counted(counted.map_err(not_deleted))
+            }
+            // 물을 때의 폴더다 — 지금 고른 것이 아니다.
+            Job::Delete(d) => {
+                let at = Store::new(&self.ctx.dir, &d.folder);
+                Done::Deleted(at.map(|s| delete(&s, &d)).map_err(not_deleted))
             }
         }
     }
@@ -499,6 +558,28 @@ impl Reader<'_> {
     }
 }
 
+/// 쓰는 중인지는 여기서 엔진의 잠금이 정한다 — 목록과 물을 때의 상태는 옛것일 수 있다.
+fn delete(store: &Store, d: &Doomed) -> Deleted {
+    let (gone, kept) = store.delete_these(d.ids.clone());
+    let mut done = Deleted {
+        gone,
+        busy: d.busy,
+        ..Deleted::default()
+    };
+    for (_, why) in kept {
+        match why.as_str() {
+            IN_USE => done.busy += 1,
+            // 그 사이 다른 창이 지웠다.
+            NONE_HERE => {}
+            _ => {
+                done.failed += 1;
+                done.why.get_or_insert_with(|| visible::line(&why));
+            }
+        }
+    }
+    done
+}
+
 fn row(item: Item) -> Row {
     match item {
         Item::Found(f) => Row {
@@ -562,6 +643,8 @@ pub enum Step {
     Work(u64, Job),
     /// 확인 창에 이것을 묻는다 — 답은 [`Sessions::agreed`] 나 [`Sessions::refused`].
     Ask(Move),
+    /// 확인 창에 이것을 지울지 묻는다 — 답은 [`Sessions::delete_agreed`] 나 [`Sessions::refused`].
+    AskDelete(Doomed),
     /// 이 대화를 연다.
     Open(Box<Opened>),
 }
@@ -585,6 +668,14 @@ struct Opening {
     agreed: Option<Move>,
 }
 
+/// 지우기의 어디인가.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deleting {
+    Counting,
+    Asked,
+    Working,
+}
+
 /// 목록의 상태.
 #[derive(Default)]
 pub struct Sessions {
@@ -597,11 +688,14 @@ pub struct Sessions {
     error: Option<Told>,
     opening: Option<Opening>,
     opened: u64,
+    deleting: Option<Deleting>,
+    deleted: Option<Deleted>,
     listed: bool,
     turn: u64,
-    /// 기다리는 목록과 열기의 번호 — 0 은 없다. 다른 번호로 온 결과는 버린다.
+    /// 기다리는 목록과 열기, 지우기의 번호 — 0 은 없다. 다른 번호로 온 결과는 버린다.
     list_turn: u64,
     open_turn: u64,
+    delete_turn: u64,
     /// 오는 것이 처음부터 읽은 것이다 — 앞의 목록을 버린다.
     fresh: bool,
 }
@@ -624,7 +718,7 @@ impl Sessions {
     pub fn find(&mut self, words: &str, all: bool) -> Step {
         let words = text::head16(words.trim(), WORDS_MAX);
         let query = Query::parse(&words);
-        self.error = None;
+        self.clear();
         if query.is_none() && !words.is_empty() {
             self.error = Some(Text::key(key!("chat.past.noWords")).into());
             return Step::None;
@@ -635,6 +729,11 @@ impl Sessions {
         self.all = all;
         self.words = words;
         self.list(query)
+    }
+
+    /// 앞의 일이 남긴 말을 지운다.
+    fn clear(&mut self) {
+        (self.error, self.deleted) = (None, None);
     }
 
     /// 앞의 목록은 새 것이 올 때까지 남긴다.
@@ -668,7 +767,7 @@ impl Sessions {
 
     /// 앞서 열려던 것은 거둔다.
     pub fn open(&mut self, id: &str) -> Step {
-        self.error = None;
+        self.clear();
         self.look(Opening {
             id: id.to_owned(),
             asked: None,
@@ -688,15 +787,73 @@ impl Sessions {
         self.opened += 1;
     }
 
-    /// 지금은 열 수 없다.
-    pub fn cannot_open(&mut self) {
-        self.opening = None;
-        self.error = Some(Text::key(key!("chat.notNow")).into());
+    /// 하나를 지울지 묻는다. 목록에 없는 id 면 목록이 옛것이다 — 다시 읽는다.
+    pub fn delete(&mut self, folder: &str, id: &str) -> Step {
+        self.clear();
+        let Some(row) = self.rows.iter().find(|r| r.id == id) else {
+            return self.again();
+        };
+        let title = row.title.clone();
+        self.ask_delete(Doomed {
+            folder: folder.to_owned(),
+            ids: vec![id.to_owned()],
+            title: Some(title),
+            busy: 0,
+        })
     }
 
-    /// 묻고 있는가 — 다른 것을 열면 부르는 쪽이 그 확인 창을 거둔다.
+    /// 이 폴더의 것을 모두 지울지 묻는다 — 먼저 센다. 찾는 중에는 찾은 것만 지운다고 읽히므로 하지 않는다.
+    pub fn delete_all(&mut self, now: Option<&str>) -> Step {
+        self.clear();
+        if !self.words.is_empty() {
+            return Step::None;
+        }
+        self.deleting = Some(Deleting::Counting);
+        self.delete_turn = self.next_turn();
+        Step::Work(self.delete_turn, Job::Count(now.map(str::to_owned)))
+    }
+
+    fn ask_delete(&mut self, d: Doomed) -> Step {
+        self.deleting = Some(Deleting::Asked);
+        Step::AskDelete(d)
+    }
+
+    /// 확인 창에서 허락했다 — `d` 는 그 창이 물은 것이다. 묻는 사이에 이 창에서 연 대화(`now`)는 남긴다.
+    pub fn delete_agreed(&mut self, mut d: Doomed, now: Option<&str>) -> Step {
+        if self.deleting != Some(Deleting::Asked) {
+            return Step::None;
+        }
+        d.ids.retain(|id| Some(id.as_str()) != now);
+        self.deleting = Some(Deleting::Working);
+        self.delete_turn = self.next_turn();
+        Step::Work(self.delete_turn, Job::Delete(d))
+    }
+
+    /// 지우는 중인가 — 이때는 다른 일을 받지 않는다. 묻는 중이면 거둘 수 있어 아니다.
+    pub fn is_deleting(&self) -> bool {
+        self.deleting == Some(Deleting::Working)
+    }
+
+    /// 같은 말로 처음부터 다시 읽는다.
+    fn again(&mut self) -> Step {
+        self.list(Query::parse(&self.words))
+    }
+
+    /// 지금은 할 수 없다.
+    pub fn cannot(&mut self, why: Text) {
+        self.clear();
+        self.opening = None;
+        self.error = Some(why.into());
+    }
+
+    /// 이을지 묻고 있는가 — 다른 것을 열거나 지우면 부르는 쪽이 그 확인 창을 거둔다.
     pub fn is_asking(&self) -> bool {
         self.opening.as_ref().is_some_and(|o| o.asked.is_some())
+    }
+
+    /// 지울지 묻고 있는가.
+    pub fn is_asking_delete(&self) -> bool {
+        self.deleting == Some(Deleting::Asked)
     }
 
     /// 확인 창에서 허락했다. 묻는 사이에 고른 연결이나 그 대화가 달라졌을 수 있어 다시 보고 연다.
@@ -718,9 +875,12 @@ impl Sessions {
         }
     }
 
-    /// 거절했거나 창이 거두어졌다. 세션 파일은 그대로다.
+    /// 거절했거나 창이 거두어졌다. 세션 파일은 그대로다. 이미 지우는 중인 것은 거둘 수 없다.
     pub fn refused(&mut self) {
         self.opening = None;
+        if !self.is_deleting() {
+            self.deleting = None;
+        }
     }
 
     pub fn done(&mut self, turn: u64, done: Done) -> Step {
@@ -734,7 +894,38 @@ impl Sessions {
                 self.open_turn = 0;
                 self.looked(r)
             }
+            Done::Counted(r) if turn == self.delete_turn => {
+                self.delete_turn = 0;
+                // 세는 사이에 다른 것을 골랐으면 거둔 것이다.
+                match (self.deleting.take(), r) {
+                    (None, _) => Step::None,
+                    // 그 사이 다른 창이 지웠거나 쓰고 있다 — 목록이 그것을 보인다.
+                    (_, Ok(d)) if d.ids.is_empty() => self.again(),
+                    (_, Ok(d)) => self.ask_delete(d),
+                    (_, Err(e)) => {
+                        self.error = Some(e);
+                        Step::None
+                    }
+                }
+            }
+            Done::Deleted(r) if turn == self.delete_turn => {
+                (self.delete_turn, self.deleting) = (0, None);
+                match r {
+                    Ok(d) => self.deleted = Some(d),
+                    Err(e) => self.error = Some(e),
+                }
+                self.again()
+            }
             _ => Step::None,
+        }
+    }
+
+    /// `now`(이 창의 대화)의 잠금은 이 창이 쥔 것이다. 쓰는 중으로 적어 두면 새 대화를 시작한 뒤에도 다른 창이 쓰는 것으로 보여 지울 수
+    /// 없다.
+    pub fn here(&mut self, now: Option<&str>) {
+        let mine = |r: &&mut Row| Some(&*r.id) == now && r.state == State::Busy;
+        if let Some(r) = self.rows.iter_mut().find(mine) {
+            r.state = State::Ok;
         }
     }
 
@@ -801,8 +992,10 @@ impl Sessions {
             loading: self.list_turn != 0,
             skipped: self.skipped,
             opening: self.opening.as_ref().map(|o| o.id.clone()),
-            asking: self.is_asking(),
+            deleting: self.deleting.is_some(),
+            asking: self.is_asking() || self.is_asking_delete(),
             opened: self.opened,
+            deleted: self.deleted.clone(),
             error: self.error.as_ref().map(|e| s.line(e)),
         }
     }

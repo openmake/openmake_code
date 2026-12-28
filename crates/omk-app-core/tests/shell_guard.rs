@@ -93,6 +93,8 @@ const OPEN: [(&str, &[&str]); 5] = [
             "allow-chat-pick-folder",
             "allow-chat-send",
             "allow-chat-sessions",
+            "allow-chat-sessions-delete",
+            "allow-chat-sessions-delete-all",
             "allow-chat-sessions-find",
             "allow-chat-sessions-more",
             "allow-chat-sessions-open",

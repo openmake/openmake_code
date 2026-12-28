@@ -22,6 +22,7 @@ use crate::chat::changes;
 use crate::identity::APP_NAME;
 use crate::key;
 use crate::l10n::{Given, Line, Strings, Text, Told};
+use crate::sessions::Doomed;
 use crate::update::UpdateBlock;
 
 mod early;
@@ -117,6 +118,8 @@ pub enum Then {
     /// 지난 대화를 이리로 이을지 물었다 — 본문 대신 엔진이 물을 때와 같은 칸으로 보인다. 첫 단추면
     /// [`crate::sessions::Sessions::agreed`].
     Session(Move),
+    /// 이 대화들을 지울지 물었다. 첫 단추면 [`crate::sessions::Sessions::delete_agreed`].
+    Delete(Doomed),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,11 +162,11 @@ impl Item {
         matches!(&self.kind, Kind::Message(m) if m.then == Then::Fetching)
     }
 
-    /// 업데이트의 안내와 물음인가 — 늦게 답해도 되어, 답을 기다리며 일을 세워 둔 물음에 자리를 내준다.
+    /// 업데이트의 안내와 물음, 지난 대화를 지울지의 물음인가 — 늦게 답해도 되어, 답을 기다리며 일을 세워 둔 확인에 자리를 내준다.
     fn yields(&self) -> bool {
         matches!(
             &self.kind,
-            Kind::Message(m) if matches!(m.then, Then::Update(_) | Then::Fetching | Then::Install)
+            Kind::Message(m) if matches!(m.then, Then::Update(_) | Then::Fetching | Then::Install | Then::Delete(_))
         )
     }
 }
@@ -291,8 +294,8 @@ pub struct Dialogs {
 }
 
 impl Dialogs {
-    /// 줄 끝에 세운다. 확인과 대화를 이을지 묻는 것은 업데이트의 안내와 물음보다 앞에 선다 — 닫을 때까지 떠 있는 것이 답을 기다리는
-    /// 물음을 막지 않는다.
+    /// 줄 끝에 세운다. 확인과 대화를 이을지 묻는 것은 늦게 답해도 되는 것([`Item::yields`])보다 앞에 선다 — 닫을 때까지 떠 있는 것이
+    /// 답을 기다리는 물음을 막지 않는다.
     pub fn push(&mut self, kind: Kind) {
         self.seq += 1;
         let waits = match &kind {
@@ -421,6 +424,7 @@ impl Dialogs {
                 detail: None,
                 facts: match &m.then {
                     Then::Session(to) => early::moving(to, s),
+                    Then::Delete(d) => early::deleting(d, s),
                     _ => Vec::new(),
                 },
                 buttons: m
