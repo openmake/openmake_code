@@ -267,7 +267,7 @@ jobs:
         run: |
           rustup target add "$TARGET"
           sudo apt-get install -y -qq --no-install-recommends musl-tools
-          cargo test --locked --no-fail-fast --target "$TARGET" -p omk-cli -p omk-agent -p omk-api -p omk-mcp -p omk-bridge-core -p omk-bridge-conn -p omk-bridge-host
+          cargo test --locked --no-fail-fast --target "$TARGET" -p omk-cli -p omk-desk -p omk-agent -p omk-api -p omk-mcp -p omk-bridge-core -p omk-bridge-conn -p omk-bridge-host
           node tools/licenses.mjs make
           node tools/licenses.mjs check "target/$TARGET/debug/openmake-code"
           node tools/release.mjs check "target/$TARGET/debug/openmake-code"

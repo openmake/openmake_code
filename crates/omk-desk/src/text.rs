@@ -5,18 +5,18 @@ use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
 /// `s.length`.
-pub(crate) fn len16(s: &str) -> usize {
+pub fn len16(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
 /// `s.slice(0, n)` 를 출력한 글 — 대리 쌍 한가운데서 잘리면 Node 처럼 U+FFFD 가 남는다.
-pub(crate) fn head16(s: &str, n: usize) -> String {
+pub fn head16(s: &str, n: usize) -> String {
     let units: Vec<u16> = s.encode_utf16().take(n).collect();
     String::from_utf16_lossy(&units)
 }
 
 /// `s.replace(/\s+/g, ' ')`.
-pub(crate) fn one_line(s: &str) -> String {
+pub fn one_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_space = false;
     for c in s.chars() {
@@ -32,7 +32,7 @@ pub(crate) fn one_line(s: &str) -> String {
 }
 
 /// 풀어 쓴 한글(NFD)을 완성형으로 모은다. 다른 글자는 그대로다.
-pub(crate) fn compose(s: &str) -> String {
+pub fn compose(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last = None;
     for c in s.chars() {
@@ -58,23 +58,23 @@ fn join_jamo(a: char, b: char) -> Option<char> {
 }
 
 /// `s.padEnd(n)`.
-pub(crate) fn pad_end(s: &str, n: usize) -> String {
+pub fn pad_end(s: &str, n: usize) -> String {
     format!("{s}{}", " ".repeat(n.saturating_sub(len16(s))))
 }
 
 /// `s.padStart(n)`.
-pub(crate) fn pad_start(s: &str, n: usize) -> String {
+pub fn pad_start(s: &str, n: usize) -> String {
     format!("{}{s}", " ".repeat(n.saturating_sub(len16(s))))
 }
 
 /// `Math.round(progress ?? 0)`.
-pub(crate) fn percent(progress: Option<f64>) -> String {
+pub fn percent(progress: Option<f64>) -> String {
     // -0 이 `-0` 으로 찍히지 않게 0 을 더한다.
     format!("{}", (progress.unwrap_or(0.0) + 0.5).floor() + 0.0)
 }
 
 /// 작업 시각 `월/일 시:분`(이 PC 의 시간대). 없거나 읽지 못하면 `-`.
-pub(crate) fn when(iso: Option<&str>) -> String {
+pub fn when(iso: Option<&str>) -> String {
     let Some(t) = iso.and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok()) else {
         return "-".to_owned();
     };
