@@ -83,7 +83,7 @@ fn lines(done: &undo::Undone, redo: bool) -> Vec<String> {
 /// `all`이면 세션 전체, 아니면 마지막으로 변경이 있던 질문. 찍을 줄들.
 pub(crate) async fn diff(session: &Session, all: bool) -> Vec<String> {
     let mut lines = Vec::new();
-    for File { path, now } in changes::of(&session.look(), all).await {
+    for File { path, now, outside } in changes::of(&session.look(), all).await {
         let path = visible::line(&path);
         let edit = match now {
             Now::Differs { edit, .. } => edit,
@@ -99,7 +99,12 @@ pub(crate) async fn diff(session: &Session, all: bool) -> Vec<String> {
         };
         let rows = omk_desk::ask::rows(&edit);
         let (added, removed) = omk_desk::ask::count(&rows);
-        lines.push(format!("── {path} (+{added} -{removed})"));
+        let rough = crate::change_confirm::rough(&edit);
+        let outside = match outside {
+            true => " · 그 뒤에 대화 밖에서도 바뀜",
+            false => "",
+        };
+        lines.push(format!("── {path} (+{added} -{removed}{rough}{outside})"));
         let (shown, cut) = crate::change_confirm::preview(&rows);
         if !shown.is_empty() {
             lines.push(shown);

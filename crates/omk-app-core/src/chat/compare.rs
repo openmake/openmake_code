@@ -3,6 +3,7 @@
 //! 이름은 바뀐 기록에 있는 것만 듣는다. 다른 파일의 내용은 이 길로 나가지 않는다.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use omk_agent::{ChangeKind, DiffLine, line_diff};
 use omk_bridge_host::visible;
@@ -15,13 +16,19 @@ use super::changes::{FileState, failed};
 use crate::changed::{self, End};
 use crate::key;
 use crate::l10n::Strings;
-use crate::look::Look;
+use crate::look::{Look, aside};
 
 /// 파일 하나에서 보일 만큼.
 const FILE: Room = Room {
     lines: 2_000,
     chars: 100_000,
 };
+
+/// 한 줄에서 보일 글자. 넘으면 바뀐 자리의 둘레만 보인다.
+const WIDE: usize = 2_000;
+/// 그때 바뀐 자리의 앞에 남기는 글자.
+const LEAD: usize = 200;
+const CUT: char = '⋯';
 
 /// 바뀐 파일의 목록 — 이름과 줄 수만.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -43,6 +50,9 @@ pub struct ChangedFile {
     pub state: FileState,
     pub added: usize,
     pub removed: usize,
+    /// 대화가 바꾼 뒤에 대화 밖에서도 바뀌었다 — 수와 비교에 그 줄도 들어 있다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
 }
 
 /// 파일 하나의 비교.
@@ -68,8 +78,11 @@ pub struct Compared {
     pub added: usize,
     pub removed: usize,
     pub rows: Vec<Line>,
-    /// 길어서 앞부분만 있다.
+    /// 길어서 일부만 있다 — 앞부분이거나, 아주 긴 줄의 바뀐 둘레(`⋯`)다.
     pub cut: bool,
+    /// 너무 많이 달라 줄마다 견주지 못했다 — 바뀌지 않은 줄도 지우고 더한 것으로 있고, 수도 그만큼 많다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rough: bool,
 }
 
 /// `old`·`new` 는 그쪽 파일의 줄 번호(1부터).
@@ -120,41 +133,48 @@ impl Changed {
 
     /// `all` 이면 대화 전체, 아니면 마지막으로 변경이 있던 질문.
     pub async fn read(look: Look, all: bool) -> Changed {
-        let files = changes::of(&look.desk, all).await;
+        let mut files = Vec::new();
+        for span in changes::spans(&look.desk, all) {
+            let sides = changes::read(&look.desk, span).await;
+            files.extend(aside(move || sides.file().map(ChangedFile::from)).await);
+        }
         let store = look.desk.store();
         Changed {
+            accepted: true,
             undo: store.next_undo().is_some(),
             redo: store.next_redo().is_some(),
-            ..Changed::of(files)
+            files,
+            ..Changed::default()
         }
     }
 
     /// 열지 않은 대화의 것. 되돌리기는 열어야 할 수 있다.
     pub fn stored(store: &UndoStore, all: bool) -> Changed {
-        Changed::of(changes::stored(store, all))
-    }
-
-    fn of(files: Vec<File>) -> Changed {
-        let files = files.into_iter().map(|f| {
-            let (state, (added, removed)) = match &f.now {
-                Now::NoRecord => (FileState::NoRecord, (0, 0)),
-                Now::Unread(_) => (FileState::Unread, (0, 0)),
-                Now::Differs { new, deleted, edit } => (
-                    FileState::of(*new, *deleted),
-                    ask::count(&changed::lines(edit).0),
-                ),
-            };
-            ChangedFile {
-                path: visible::name_plain(&f.path),
-                state,
-                added,
-                removed,
-            }
-        });
+        let files = changes::stored(store, all).into_iter();
         Changed {
             accepted: true,
-            files: files.collect(),
+            files: files.map(ChangedFile::from).collect(),
             ..Changed::default()
+        }
+    }
+}
+
+impl From<File> for ChangedFile {
+    fn from(f: File) -> ChangedFile {
+        let (state, (added, removed)) = match &f.now {
+            Now::NoRecord => (FileState::NoRecord, (0, 0)),
+            Now::Unread(_) => (FileState::Unread, (0, 0)),
+            Now::Differs { new, deleted, edit } => (
+                FileState::of(*new, *deleted),
+                ask::count(&changed::lines(edit).0),
+            ),
+        };
+        ChangedFile {
+            path: visible::name_plain(&f.path),
+            state,
+            added,
+            removed,
+            outside: f.outside,
         }
     }
 }
@@ -171,8 +191,11 @@ impl Diff {
     pub async fn read(look: Look, path: String, all: bool) -> Diff {
         let named = |p: &str| visible::name_plain(p) == path;
         let sides = changes::one(&look.desk, all, named).await;
-        let clean = |t: &str| look.desk.tools.clean(t);
-        Diff::of(sides, path, &clean, &look.strings)
+        let compared = move || {
+            let clean = |t: &str| look.desk.tools.clean(t);
+            Diff::of(sides, path, &clean, &look.strings)
+        };
+        aside(compared).await
     }
 
     /// 열지 않은 대화의 것. `path` 는 [`Changed::stored`] 가 준 이름이다.
@@ -236,7 +259,7 @@ pub(super) fn compare(
 pub fn change(what: &ChangeKind, clean: &dyn Fn(&str) -> String, s: &Strings) -> Compared {
     let lines = match what {
         ChangeKind::New(content) => return rows(what, &[], &cleaned(content, clean), s),
-        ChangeKind::Edit(lines) => lines,
+        ChangeKind::Edit(diff) => &diff.lines,
         ChangeKind::Delete(_) | ChangeKind::Unlink => return Compared::default(),
     };
     let side = |own: fn(&DiffLine) -> Option<&str>| {
@@ -336,12 +359,18 @@ fn rows(edit: &ChangeKind, old: &[String], new: &[String], s: &Strings) -> Compa
         *n = n.saturating_sub(1);
     }
     shown.retain(|r| r.mark != Mark::Skipped(0));
+    let narrow = narrowed(&mut shown);
     let (head, cut) = ask::preview(&shown, FILE);
+    let alike = alike(&head);
     let mut out: Vec<Line> = head
         .iter()
         .zip(at)
-        .map(|(r, (old, new))| {
-            let s = visible::code(&r.text);
+        .enumerate()
+        .map(|(i, (r, (old, new)))| {
+            let s = match alike.contains(&i) {
+                true => visible::command_plain(&r.text),
+                false => visible::code(&r.text),
+            };
             match r.mark {
                 Mark::Same => Line::Same { old, new, s },
                 Mark::Added => Line::Add { new, s },
@@ -359,8 +388,74 @@ fn rows(edit: &ChangeKind, old: &[String], new: &[String], s: &Strings) -> Compa
         added,
         removed,
         rows: out,
-        cut,
+        cut: cut || narrow,
+        rough: edit.rough(),
     }
+}
+
+/// 아주 긴 줄은 바뀐 자리의 둘레만 남긴다 — 한 줄로 된 파일에서도 지운 쪽과 더한 쪽이 다 보인다. 줄인 것이 있으면 참.
+fn narrowed(rows: &mut [Row<'_>]) -> bool {
+    // 이어서 바뀐 줄들은 차례대로 짝을 짓는다.
+    let mut from = vec![0; rows.len()];
+    let (mut gone, mut made) = (Vec::new(), Vec::new());
+    for (i, r) in rows.iter().enumerate() {
+        match r.mark {
+            Mark::Removed => gone.push(i),
+            Mark::Added => made.push(i),
+            Mark::Same | Mark::Skipped(_) => {}
+        }
+        let next = rows.get(i + 1).map(|r| r.mark);
+        if !matches!(next, Some(Mark::Removed | Mark::Added)) {
+            for (a, b) in gone.drain(..).zip(made.drain(..)) {
+                let (x, y) = (rows[a].text.chars(), rows[b].text.chars());
+                let same = x.zip(y).take_while(|(x, y)| x == y).count();
+                (from[a], from[b]) = (same, same);
+            }
+        }
+    }
+    let mut any = false;
+    for (r, from) in rows.iter_mut().zip(from) {
+        // 바이트로 먼저 거른다 — 대개의 줄은 짧다.
+        if r.text.len() <= WIDE || r.text.chars().nth(WIDE).is_none() {
+            continue;
+        }
+        let from = from.saturating_sub(LEAD);
+        let mut rest = r.text.chars().skip(from);
+        let mut text = String::new();
+        text.extend((from > 0).then_some(CUT));
+        text.extend(rest.by_ref().take(WIDE));
+        text.extend(rest.next().map(|_| CUT));
+        r.text = text.into();
+        any = true;
+    }
+    any
+}
+
+/// 이어서 바뀐 줄들에서 지운 줄과 더한 줄이 눈으로 같은 것 — 무엇이 달라졌는지 보이게 빈칸까지 드러낼 줄의 자리.
+fn alike(rows: &[Row<'_>]) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let changed = |r: &Row<'_>| matches!(r.mark, Mark::Added | Mark::Removed);
+    let mut at = 0;
+    for part in rows.chunk_by(|a, b| changed(a) == changed(b)) {
+        let mut seen: HashMap<String, Vec<usize>> = HashMap::new();
+        // 한쪽만 있으면 견줄 것이 없다.
+        if changed(&part[0]) && part.iter().any(|r| r.mark != part[0].mark) {
+            for (i, r) in part.iter().enumerate() {
+                seen.entry(visible::look(&r.text)).or_default().push(i);
+            }
+        }
+        for same in seen.into_values() {
+            let first = &part[same[0]];
+            let differs =
+                |f: fn(&Row<'_>, &Row<'_>) -> bool| same.iter().any(|i| f(&part[*i], first));
+            // 가린 값만 다른 두 줄은 드러낼 것이 없다.
+            if differs(|a, b| a.mark != b.mark) && differs(|a, b| a.text != b.text) {
+                out.extend(same.iter().map(|i| at + i));
+            }
+        }
+        at += part.len();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -412,15 +507,77 @@ mod tests {
         assert_eq!(told(&plain("", "a\u{202e}b\n")), ["+1 a\\u{202e}b"]);
     }
 
+    /// 눈으로 같은 두 줄은 무엇이 다른지 보이고, 다른 줄의 들여쓰기는 그대로다.
+    #[test]
+    fn lines_that_look_alike_show_their_difference() {
+        for (old, new, want) in [
+            ("f(a)\n", "f(a)  \n", ["-1 f(a)", "+1 f(a)⟦␣␣⟧"]),
+            ("a b\n", "a\u{a0}b\n", ["-1 a b", "+1 a⟦\\u{a0}⟧b"]),
+            (
+                "a\u{200b}\n",
+                "a\\u{200b}\n",
+                ["-1 a⟦\\u{200b}⟧", "+1 a\\u{200b}"],
+            ),
+            ("a\n", "a\u{3164}\n", ["-1 a", "+1 a\\u{3164}"]),
+            ("  a  b\n", "    a  b\n", ["-1   a  b", "+1     a  b"]),
+        ] {
+            assert_eq!(told(&plain(old, new)), want);
+        }
+        // 이어진 바뀐 줄 가운데 짝이 있는 것만이다.
+        let c = plain("x\n\ta  b\nc  d\n", "x\nc  d \nz  z\n");
+        let want = ["1 1 x", "-2 \ta  b", "-3 c⟦␣␣⟧d", "+2 c⟦␣␣⟧d⟦␣⟧", "+3 z  z"];
+        assert_eq!(told(&c), want);
+    }
+
+    #[test]
+    fn a_long_file_shows_its_two_far_changes() {
+        let old: String = (1..=2_500).map(|n| format!("{n}\n")).collect();
+        let new = old.replacen("2\n", "둘\n", 1).replace("2499\n", "끝\n");
+        let c = plain(&old, &new);
+        assert_eq!((c.added, c.removed, c.cut, c.rough), (2, 2, false, false));
+        let want = [
+            "1 1 1",
+            "-2 2",
+            "+2 둘",
+            "3 3 3",
+            "4 4 4",
+            "5 5 5",
+            "…2490",
+            "2496 2496 2496",
+            "2497 2497 2497",
+            "2498 2498 2498",
+            "-2499 2499",
+            "+2499 끝",
+            "2500 2500 2500",
+        ];
+        assert_eq!(told(&c), want);
+        // 차례를 뒤집으면 줄마다 견주지 못한다.
+        let lines: Vec<String> = (1..=6_000).map(|n| format!("{n}\n")).collect();
+        let back: String = lines.iter().rev().map(String::as_str).collect();
+        let c = plain(&lines.concat(), &back);
+        assert_eq!((c.added, c.removed, c.rough), (6_000, 6_000, true));
+    }
+
     #[test]
     fn a_long_file_is_cut_but_counted() {
         let c = plain("", &"x\n".repeat(5_000));
         assert_eq!((c.added, c.rows.len(), c.cut), (5_000, FILE.lines, true));
-        let c = plain("", &"가".repeat(FILE.chars + 1));
-        assert!(
-            c.cut
-                && matches!(&c.rows[..], [Line::Add { s, .. }] if s.chars().count() == FILE.chars)
-        );
+        // 한 줄로 된 파일은 두 쪽의 바뀐 둘레가 보인다.
+        let long = "가".repeat(150_000);
+        let c = plain(&format!("{long}나{long}"), &format!("{long}다{long}"));
+        let [Line::Del { s: old, .. }, Line::Add { s: new, .. }] = &c.rows[..] else {
+            panic!("{:?}", c.rows.len());
+        };
+        assert!(c.cut && old.contains('나') && new.contains('다'));
+        for s in [old, new] {
+            assert_eq!(s.chars().count(), WIDE + 2);
+            assert!(s.starts_with(CUT) && s.ends_with(CUT));
+        }
+        // 짝이 없으면 앞부분이다. 꼭 맞는 줄은 그대로다.
+        let c = plain("", &format!("{long}\n"));
+        assert!(c.cut && matches!(&c.rows[..], [Line::Add { s, .. }] if s.starts_with('가')));
+        let c = plain("", &format!("{}\n", "가".repeat(WIDE)));
+        assert!(!c.cut);
     }
 
     /// 가린 값만 바뀌어도 바뀐 줄이고, 여러 줄에 걸친 값도 새지 않으며, 번호는 어긋나지 않는다.

@@ -217,6 +217,9 @@ impl Talk for FakeTalk {
     fn undo(&self, redo: bool) {
         self.0.log(format!("talk undo {redo}"));
     }
+    fn refresh(&self) {
+        self.0.log("talk refresh");
+    }
     fn look(&self) -> Option<Look> {
         self.0.lock().look.clone()
     }

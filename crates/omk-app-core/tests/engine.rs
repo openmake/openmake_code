@@ -262,13 +262,13 @@ fn git(at: &std::path::Path, args: &[&str]) {
     assert!(run.status.success(), "{run:?}");
 }
 
-/// 머리는 폴더와 지금 가지, 명령을 가두는지를 말한다. 가지는 질문이 끝날 때 다시 읽어 달라졌으면 알린다.
+/// 머리는 폴더와 지금 가지, 명령을 가두는지를 말한다. 가지는 질문의 앞뒤와 앱이 앞으로 올 때 다시 읽어 달라졌으면 알린다.
 #[test]
 fn the_head_tells_the_folder_and_the_branch() {
     let bed = Bed::new("head");
     let (work, head_file) = (bed.root.join("work"), bed.work(".git/HEAD"));
     git(&work, &["init", "-q", "-b", "topic/one"]);
-    let (url, _) = bed.model((1..=4).map(|_| says("네")).collect());
+    let (url, _) = bed.model((1..=5).map(|_| says("네")).collect());
     let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
     let mut open = bed.open(&url, Start::New);
     open.hide = vec![Secret::new("sk-test-BRANCH").unwrap()];
@@ -317,6 +317,22 @@ fn the_head_tells_the_folder_and_the_branch() {
     // 그대로면 다시 말하지 않는다.
     engine.send("끝".into());
     assert_eq!(branch(&done(&rx)), None);
+    // 앱이 앞으로 오면 묻지 않아도 읽는다.
+    std::fs::write(&head_file, "ref: refs/heads/topic/two\n").unwrap();
+    engine.refresh();
+    let told = Msg::Update(Update::Branch(Some("topic/two".into())));
+    assert_eq!(next(&rx), told);
+    // 질문을 보내면 답을 기다리지 않고 알린다.
+    std::fs::write(&head_file, "ref: refs/heads/topic/six\n").unwrap();
+    engine.send("하나 더".into());
+    let all = done(&rx);
+    assert_eq!(branch(&all), Some(Some("topic/six".into())));
+    let at = |f: fn(&Msg) -> bool| all.iter().position(f).unwrap();
+    assert!(
+        at(|m| matches!(m, Msg::Update(Update::Branch(_))))
+            < at(|m| matches!(m, Msg::Update(Update::Text(_)))),
+        "{all:?}"
+    );
 }
 
 /// 연결은 이미 하는 요청의 결과로만 말한다 — 상태를 알려고 더 묻지 않는다. 키를 거절당했으면 이어졌다고 하지 않는다.
@@ -834,6 +850,12 @@ fn a_comparison_shows_only_what_was_changed() {
     let got = list();
     assert!(got.undo && got.files.len() == 1);
     let f = &got.files[0];
+    assert!(!f.outside);
+    let ours = std::fs::read(bed.work("a.txt")).unwrap();
+    std::fs::write(bed.work("a.txt"), "사람이\n").unwrap();
+    let got = list();
+    assert!(got.files[0].outside);
+    std::fs::write(bed.work("a.txt"), ours).unwrap();
     assert_eq!(
         (&*f.path, f.state, f.added, f.removed),
         ("a.txt", FileState::New, 2, 0)

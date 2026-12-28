@@ -242,10 +242,35 @@ pub fn text(s: &str) -> String {
     s.split('\n').map(line).collect::<Vec<_>>().join("\n")
 }
 
-/// 사용자가 읽는 파일의 글 한 줄(앱의 코드 보기와 비교) — [`line`] 과 같되 탭은 둔다. 들여쓰기와 맞춘 자리가 읽히게 한다. 허용을 묻는 글에는 쓰지
-/// 않는다: 이어진 빈칸과 빈칸처럼 보이는 글자가 드러나지 않는다.
+/// 사용자가 읽는 파일의 글 한 줄(앱의 코드 보기와 비교) — [`line`] 과 같되 탭과 이모지에 딸린 글자는 두고, 자리를 차지하지 않는
+/// 글자는 보인다. 들여쓰기와 맞춘 자리가 읽히게 한다. 허용을 묻는 글에는 쓰지 않는다: 이어진 빈칸과 빈칸처럼 보이는 글자가 드러나지 않는다.
 pub fn code(s: &str) -> String {
-    s.split('\t').map(line).collect::<Vec<_>>().join("\t")
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut emoji = Emoji::default();
+    while let Some(c) = chars.next() {
+        if emoji.part(c, chars.peek().copied()) || c == '\t' {
+            out.push(c);
+        } else if !hidden(c) && blank(c) && !c.is_whitespace() {
+            out.extend(c.escape_unicode());
+        } else {
+            push(&mut out, c);
+        }
+    }
+    out
+}
+
+/// 두 줄의 이 값이 같으면 [`code`] 로 보인 것이 눈으로 같다 — 줄 끝의 빈칸과, 빈칸처럼 보이는 글자의 종류를 가르지 않는다.
+pub fn look(s: &str) -> String {
+    let one = |c: char| {
+        if c.is_whitespace() && c != '\t' {
+            ' '
+        } else {
+            c
+        }
+    };
+    let shown: String = code(s).chars().map(one).collect();
+    shown.trim_end().to_owned()
 }
 
 /// 질문 글 — 둘째 줄부터 앞에 `│` 를 붙인다. 글 안에 CLI 의 안내 줄을 흉내 내도 구별되고, 빈 줄로 앞을 밀어내도 보인다.
@@ -268,8 +293,8 @@ pub fn numbered(shown: &str, lines: usize, show: fn(&str) -> String) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        code, command, command_plain, drawn, exact, hidden, line, name_plain, numbered, question,
-        received, text,
+        code, command, command_plain, drawn, exact, hidden, line, look, name_plain, numbered,
+        question, received, text,
     };
 
     #[test]
@@ -360,6 +385,32 @@ mod tests {
         assert_eq!(code("\tif a  {\t// 가"), "\tif a  {\t// 가");
         assert_eq!(code("a\u{202e}b\r"), "a\\u{202e}b\\r");
         assert!(!code("\u{1b}[2J").contains('\u{1b}'));
+        // 자리를 차지하지 않는 글자는 보이고, 이모지에 딸린 것과 빈칸은 그대로다.
+        for c in ['\u{3164}', '\u{ffa0}', '\u{fe01}', '\u{e0101}', '\u{115f}'] {
+            assert_eq!(code(&format!("a{c}")), format!("a{}", c.escape_unicode()));
+        }
+        for s in ["⚠\u{fe0f}", "👨\u{200d}👩", "a\u{a0}b", "\u{3000}가"] {
+            assert_eq!(code(s), s);
+        }
+    }
+
+    #[test]
+    fn lines_that_look_alike_have_one_look() {
+        for (a, b) in [
+            ("f(a)", "f(a)  "),
+            ("a b", "a\u{a0}b"),
+            ("a\u{200b}", "a\\u{200b}"),
+        ] {
+            assert_eq!(look(a), look(b), "{a:?}");
+        }
+        for (a, b) in [
+            ("a b", "a  b"),
+            ("  a", "    a"),
+            ("\ta", " a"),
+            ("a", "a\u{3164}"),
+        ] {
+            assert_ne!(look(a), look(b), "{a:?}");
+        }
     }
 
     #[test]

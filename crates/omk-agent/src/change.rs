@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use omk_bridge_core::closed::Closed;
 
-use crate::diff::{DiffLine, diff, stat};
+use crate::diff::{Diff, diff, stat};
 use crate::paths::{FILE_MAX_BYTES, Spot, locate_file};
 use crate::spec::{DELETE, EDIT, text};
 use crate::tools::{Cause, Failed, Tools};
@@ -40,11 +40,18 @@ impl Change {
 pub enum ChangeKind {
     /// 새 파일의 내용.
     New(String),
-    Edit(Vec<DiffLine>),
+    Edit(Diff),
     /// 지울 파일의 크기(bytes).
     Delete(u64),
     /// 링크를 지운다 — 가리키는 파일은 그대로다.
     Unlink,
+}
+
+impl ChangeKind {
+    /// 줄마다 견주지 못했다([`Diff::rough`]).
+    pub fn rough(&self) -> bool {
+        matches!(self, ChangeKind::Edit(d) if d.rough)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +165,7 @@ fn fits(len: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// 쓰고 나면 다시 읽지 못할 글은 쓰지 않는다 — 다음 고침도 되돌리기도 할 수 없게 된다([`Tools::text`] 가 거절하는 것과 같다).
+/// 쓰고 나면 다시 읽지 못할 글은 쓰지 않는다 — 다음 고침도 되돌리기도 할 수 없게 된다([`Tools::content`] 가 거절하는 것과 같다).
 fn readable(after: &str) -> Result<(), String> {
     fits(after.len())?;
     if after.contains(UNREADABLE) {
@@ -292,23 +299,44 @@ impl Tools {
 
     /// 있는 파일의 내용. 글이 아니면 거절한다 — 깨진 바이트가 바뀐 채 다시 쓰인다.
     async fn content(&self, spot: &Spot) -> Result<Option<String>, String> {
+        let content = self.taken(spot).await?;
+        if content.as_ref().is_some_and(|c| c.contains(UNREADABLE)) {
+            return Err("UTF-8 글 파일이 아니라 고치지 않습니다".to_owned());
+        }
+        Ok(content)
+    }
+
+    /// 있는 파일을 읽은 그대로 — UTF-8 이 아닌 바이트는 U+FFFD 로 온다.
+    async fn taken(&self, spot: &Spot) -> Result<Option<String>, String> {
         if spot.len.is_none() {
             return Ok(None);
         }
         let r = self
             .send(&json!({"kind": "read", "path": spot.rel}))
             .await?;
-        let content = r.content.unwrap_or_default();
-        if content.contains(UNREADABLE) {
-            return Err("UTF-8 글 파일이 아니라 고치지 않습니다".to_owned());
-        }
-        Ok(Some(content))
+        Ok(Some(r.content.unwrap_or_default()))
+    }
+
+    /// 파일에 정말 그 글로 적혀 있는가 — U+FFFD 가 든 글은 읽은 것만으로 깨진 것과 가를 수 없다.
+    async fn spelled(&self, spot: &Spot, content: &str) -> bool {
+        let (rel, want) = (spot.rel.clone(), content.to_owned());
+        let same = move |root: &str, _: &Closed| {
+            let on_disk = std::fs::read(Path::new(root).join(rel));
+            Ok(on_disk.is_ok_and(|b| b == want.as_bytes()))
+        };
+        self.on_disk(same).await.unwrap_or(false)
     }
 
     /// 파일의 내용(없으면 None) — 경로 검사는 다른 도구와 같다. 글이 아니면 Err.
     pub async fn text(&self, path: &str) -> Result<Option<String>, String> {
         let spot = self.file(path).await?;
-        self.content(&spot).await
+        let content = self.taken(&spot).await?;
+        if let Some(c) = &content
+            && (c.contains('\0') || c.contains('\u{fffd}') && !self.spelled(&spot, c).await)
+        {
+            return Err("UTF-8 글 파일이 아닙니다".to_owned());
+        }
+        Ok(content)
     }
 
     /// 지금 파일의 권한(유닉스의 아홉 비트) — 없거나 링크면 `None`.
@@ -462,9 +490,9 @@ impl Tools {
                 return Ok(format!("{SAME}{}", spot.rel));
             }
             (Some(old), Some(new)) => {
-                let lines = diff(old, new);
-                let done = format!("{EDITED}{})", stat(&lines));
-                (ChangeKind::Edit(lines), done)
+                let diff = diff(old, new);
+                let done = format!("{EDITED}{})", stat(&diff.lines));
+                (ChangeKind::Edit(diff), done)
             }
         };
         let change = Change {

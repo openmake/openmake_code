@@ -372,7 +372,13 @@ impl<S: Shell> Controller<S> {
                     self.shell.chat_changed();
                 }
             }
-            Say::Focused(on) => self.chat.focused = on,
+            Say::Focused(on) => {
+                self.chat.focused = on;
+                // 앱이 뒤에 있는 동안 터미널에서 가지를 바꿨을 수 있다.
+                if on {
+                    self.engine(|e| e.refresh());
+                }
+            }
             Say::Ready(look, by, folder, r) if look == self.chat.look => {
                 self.chat_ready(by, folder, r, Start::New, None);
             }

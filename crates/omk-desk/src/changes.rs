@@ -5,6 +5,7 @@
 use omk_agent::{ChangeKind, line_diff};
 
 use crate::desk::Look;
+use crate::undo::sha;
 use crate::undo_store::{Entry, UndoStore};
 
 /// 한 파일에 한 일을 접은 것.
@@ -59,6 +60,8 @@ pub fn span(entries: &[Entry]) -> Vec<Span> {
 pub struct File {
     pub path: String,
     pub now: Now,
+    /// [`Sides::outside`].
+    pub outside: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +122,7 @@ fn kept(store: &UndoStore, s: Span) -> Sides {
         path: s.path,
         old,
         now,
+        outside: false,
     }
 }
 
@@ -139,11 +143,13 @@ pub struct Sides {
     pub old: Option<Option<String>>,
     /// 읽지 못했으면 그 까닭.
     pub now: Result<Option<String>, String>,
+    /// 대화가 마지막으로 둔 내용과 지금이 다르다 — 그 뒤에 사람이나 명령이 바꿨다. 견준 것에 그 줄도 들어 있다.
+    pub outside: bool,
 }
 
 impl Sides {
-    /// 같으면 보일 것이 없다.
-    fn file(self) -> Option<File> {
+    /// 견준다 — 큰 파일이면 오래 걸린다. 같으면 보일 것이 없다.
+    pub fn file(self) -> Option<File> {
         let now = match self.old {
             None => Some(Now::NoRecord),
             Some(old) => compare(old, self.now),
@@ -151,11 +157,13 @@ impl Sides {
         now.map(|now| File {
             path: self.path,
             now,
+            outside: self.outside,
         })
     }
 }
 
-fn spans(look: &Look, all: bool) -> Vec<Span> {
+/// 바뀐 파일들 — [`of`] 를 하나씩 하려는 쪽이 [`read`] 와 함께 쓴다.
+pub fn spans(look: &Look, all: bool) -> Vec<Span> {
     let entries = {
         let store = look.store();
         if all {
@@ -167,17 +175,29 @@ fn spans(look: &Look, all: bool) -> Vec<Span> {
     span(&entries)
 }
 
-async fn read(look: &Look, s: Span) -> Sides {
+/// 파일 하나의 두 글을 읽는다. 견주지는 않는다.
+pub async fn read(look: &Look, s: Span) -> Sides {
     let old = first(&look.store(), &s);
     // 견줄 것이 없으면 읽지 않는다.
     let now = match &old {
         None => Ok(None),
         Some(_) => look.tools.text(&s.path).await,
     };
+    let outside = match &now {
+        Ok(text) if old.is_some() => {
+            let now = sha(text.as_deref());
+            let store = look.store();
+            store
+                .settled(&s.path)
+                .is_some_and(|was| was != now.as_deref())
+        }
+        _ => false,
+    };
     Sides {
         path: s.path,
         old,
         now,
+        outside,
     }
 }
 

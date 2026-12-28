@@ -147,6 +147,10 @@ pub fn shown(files: Vec<File>, s: &Strings) -> Vec<FileDiff> {
                     // 앞부분만 보이면 파일의 끝은 말하지 않는다.
                     ends.retain(|e| !cut || *e == changed::End::Crlf);
                     d.blocks = blocks(&head, &ends, s);
+                    if edit.rough() {
+                        let text = s.get(key!("confirm.rough")).to_owned();
+                        d.blocks.insert(0, BlockView { mark: "skip", text });
+                    }
                     let used: usize = head.iter().map(|r| r.text.encode_utf16().count()).sum();
                     left = left.saturating_sub(used);
                 }
@@ -259,6 +263,7 @@ mod tests {
     fn file(path: &str, old: &str, new: &str) -> File {
         File {
             path: path.into(),
+            outside: false,
             now: Now::Differs {
                 new: false,
                 deleted: false,
@@ -350,6 +355,7 @@ mod tests {
         assert_eq!(super::why(&Why::Failed("x".into()), &s), "x");
         let unread = File {
             path: "a".into(),
+            outside: false,
             now: Now::Unread("EBUSY: resource busy or locked, open 'a'".into()),
         };
         let told = shown(vec![unread], &s).remove(0).why;

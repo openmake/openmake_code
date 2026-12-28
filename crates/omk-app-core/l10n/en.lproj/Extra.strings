@@ -24,6 +24,7 @@
 "confirm.keptFile" = "File that is not deleted: %@";
 "confirm.bytes" = "Size: %ld bytes";
 "confirm.longChange" = "This is a long change (%ld lines). Scroll to the end to check it.";
+"confirm.rough" = "Too much differs to compare line by line. Lines that did not change are also shown as removed and added.";
 "confirm.sameLines" = "⋯ %ld unchanged lines";
 "confirm.titleMcp" = "The agent wants to call an MCP tool";
 "confirm.server" = "Server: %@";

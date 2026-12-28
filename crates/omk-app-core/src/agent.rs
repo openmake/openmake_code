@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use omk_agent::{
     Began, Cause, Change, ChangeAnswer, Commands, Conversation, Event, Finish, McpAnswer, McpCall,
-    Reach, Reached, Speaker, TodoItem, Told as Once, ToolCall, exit_code,
+    Reach, Reached, Speaker, TodoItem, Told as Once, ToolCall, Tools, exit_code,
 };
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
@@ -126,6 +126,8 @@ pub trait Talk: Send {
     fn stop(&self);
     fn answer(&self, id: u64, answer: Answer);
     fn undo(&self, redo: bool);
+    /// 밖에서 바뀌었을 수 있는 것(지금 가지)을 다시 읽는다. 달라졌으면 [`Update::Branch`] 로 알린다. 막지 않는다.
+    fn refresh(&self);
     /// 열린 대화를 읽는 손잡이. 열린 것이 없으면 `None`. 막지 않는다.
     fn look(&self) -> Option<Look>;
 }
@@ -145,6 +147,9 @@ impl Talk for Engine {
     }
     fn undo(&self, redo: bool) {
         Engine::undo(self, redo);
+    }
+    fn refresh(&self) {
+        Engine::refresh(self);
     }
     fn look(&self) -> Option<Look> {
         Engine::look(self)
@@ -242,6 +247,20 @@ impl Engine {
     /// 열린 대화를 읽는 손잡이 — 질문이 도는 동안에도 준다. 열린 것이 없으면 `None`.
     pub fn look(&self) -> Option<Look> {
         self.look.lock().clone()
+    }
+
+    /// 지금 가지를 다시 읽는다 — 질문이 도는 동안에도 읽는다.
+    pub fn refresh(&self) {
+        let Some(look) = self.look() else { return };
+        let (slot, asks) = (self.look.clone(), self.asks.clone());
+        look.start(|look| async move {
+            let now = branch(&look.desk.tools).await;
+            // 읽는 사이에 다른 대화가 열렸으면 그 대화의 가지가 아니다.
+            let open = slot.lock();
+            if matches!(&*open, Some(l) if Arc::ptr_eq(&l.branch, &look.branch)) {
+                tell_branch(&look, &asks.out, now);
+            }
+        });
     }
 
     /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 바꿀 파일이 있으면 먼저 묻는다. 끝나면 [`End::Undone`].
@@ -1001,11 +1020,14 @@ async fn talk(
         let ended = session.talk.last_finish().map(Finished::from);
         out.send(Msg::Past(said, end, ended));
     }
-    let at = branch(&session).await;
-    let host = desk.away().map_or_else(
-        || "local".to_owned(),
-        |host| visible::line(&session.tools.clean(host)),
-    );
+    let at = branch(&session.tools).await;
+    reader
+        .branch
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone_from(&at);
+    let away = desk.away().map(|h| visible::line(&session.tools.clean(h)));
+    let host = where_it_is(away);
     let link = linked(&desk.reached());
     let lent = Lent(look);
     look.set(Some(reader.clone()));
@@ -1014,7 +1036,7 @@ async fn talk(
         folder: visible::line(desk.folder()),
         name: visible::line(last_name(desk.folder())),
         short: visible::line(&desk.short_folder()),
-        branch: at.clone(),
+        branch: at,
         sandbox: match session.tools.commands() {
             Commands::Confined => Sandbox::On,
             Commands::Loose => Sandbox::Off,
@@ -1042,7 +1064,7 @@ async fn talk(
         &desk,
         &mut session,
         (&notes, &reader, calls),
-        (at, link),
+        link,
         asks,
         rx,
     )
@@ -1110,6 +1132,15 @@ fn line(c: &ToolCall, clean: &dyn Fn(&str) -> String) -> String {
     visible::name_plain(&shown::args(&call))
 }
 
+/// 이 PC 면 `local`. 이름이 `local` 인 다른 PC 는 끝에 점을 찍는다 — DNS 에서 같은 이름을 뜻하고, 이 PC 로 읽히지 않는다.
+fn where_it_is(away: Option<String>) -> String {
+    match away {
+        None => "local".to_owned(),
+        Some(host) if host == "local" => "local.".to_owned(),
+        Some(host) => host,
+    }
+}
+
 /// 경로의 끝 이름 — 뿌리면 그대로다.
 pub(crate) fn last_name(folder: &str) -> &str {
     let last = std::path::Path::new(folder).file_name();
@@ -1117,9 +1148,18 @@ pub(crate) fn last_name(folder: &str) -> &str {
 }
 
 /// 이름은 받은 글이다 — 아는 비밀을 가리고, 숨은 글자와 방향 문자를 드러낸다.
-async fn branch(session: &Session) -> Option<String> {
-    let name = session.tools.branch().await?;
-    Some(visible::line(&session.tools.clean(&name)))
+async fn branch(tools: &Tools) -> Option<String> {
+    let name = tools.branch().await?;
+    Some(visible::line(&tools.clean(&name)))
+}
+
+/// 화면에 알린 것과 다를 때만 다시 알린다.
+fn tell_branch(look: &Look, out: &Out, now: Option<String>) {
+    let mut told = look.branch.lock().unwrap_or_else(PoisonError::into_inner);
+    if *told != now {
+        told.clone_from(&now);
+        out.update(Update::Branch(now));
+    }
 }
 
 fn failed(out: &Out, why: Line) -> Cut {
@@ -1140,12 +1180,12 @@ async fn close(desk: &Desk<'_>) {
     let _ = timeout(CLOSE, guarded(desk.close())).await;
 }
 
-/// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지. `at` 과 `link` 는 화면에 알린 가지와 연결이다 — 달라졌을 때만 다시 알린다.
+/// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지. `link` 는 화면에 알린 연결이다 — 달라졌을 때만 다시 알린다.
 async fn questions(
     desk: &Desk<'_>,
     session: &mut Session,
     (notes, look, calls): (&Told, &Look, u64),
-    (mut at, link): (Option<String>, Linked),
+    link: Linked,
     asks: &Arc<Asks>,
     rx: &mut UnboundedReceiver<Cmd>,
 ) -> Cut {
@@ -1193,6 +1233,7 @@ async fn questions(
         screen.running.clear();
         screen.changed = None;
         screen.ran_command = false;
+        tell_branch(look, out, branch(&session.tools).await);
         let turn = desk.ask(session, &text, Began::at(unix_now()), &mut screen);
         let ended = until(rx, asks, guarded(turn)).await;
         // 까닭보다 먼저 — 키를 거절당했다는 글 옆에 이어졌다고 보이지 않게.
@@ -1210,11 +1251,7 @@ async fn questions(
             Err(Cut::Stop) => (End::Stopped, None),
             Err(cut) => (End::Stopped, Some(cut)),
         };
-        let now = branch(session).await;
-        if now != at {
-            at.clone_from(&now);
-            out.update(Update::Branch(now));
-        }
+        tell_branch(look, out, branch(&session.tools).await);
         out.send(Msg::Done {
             end,
             ran_command: screen.ran_command,
@@ -1287,6 +1324,14 @@ mod tests {
 
     use super::*;
     use crate::l10n::Lang;
+
+    /// 이름이 `local` 인 서버를 이 PC 라고 하지 않는다.
+    #[test]
+    fn a_server_named_local_is_not_this_pc() {
+        assert_eq!(where_it_is(None), "local");
+        assert_eq!(where_it_is(Some("local".into())), "local.");
+        assert_eq!(where_it_is(Some("api.example".into())), "api.example");
+    }
 
     #[test]
     fn terminal_words_do_not_reach_the_app() {

@@ -76,6 +76,8 @@ pub struct Paths {
     pub text: Option<String>,
     pub files: Vec<String>,
     pub more: bool,
+    /// 가려서 뺀 수.
+    pub hidden: usize,
 }
 
 fn why(u: &Unread, s: &Strings) -> String {
@@ -93,7 +95,7 @@ fn why(u: &Unread, s: &Strings) -> String {
 
 /// 이름을 그대로 보여도 되는가. 보이지 않는 글자가 든 이름은 다른 이름으로 속일 수 있고, 바꿔 보이면 그 이름으로 다시 열 수 없다.
 fn plain_name(name: &str) -> bool {
-    visible::drawn(name) == name
+    visible::drawn(name) == name && visible::code(name) == name
 }
 
 impl Tree {
@@ -217,13 +219,15 @@ impl Paths {
 
     pub async fn read(look: Look) -> Paths {
         match look.desk.tools.found().await {
-            Ok(mut got) => {
-                got.files.retain(|f| plain_name(f));
+            Ok(got) => {
+                let (files, odd): (Vec<_>, Vec<_>) =
+                    got.files.into_iter().partition(|f| plain_name(f));
                 Paths {
                     accepted: true,
                     text: None,
-                    files: got.files,
+                    files,
                     more: got.more,
+                    hidden: got.hidden + odd.len(),
                 }
             }
             Err(e) => Paths::refused(why(&e, &look.strings)),

@@ -276,3 +276,33 @@ fn what_was_undone_after_the_last_question_is_known_again() {
     assert_eq!(of(1).len(), 2);
     assert!(again.take_notice().is_none());
 }
+
+/// 되돌린 것은 밖에서 바뀐 것이 아니다 — 지금 있어야 할 내용은 남은 변경의 끝이다.
+#[test]
+fn what_should_be_there_follows_undo_and_redo() {
+    let mut store = UndoStore::in_memory();
+    store.add(1, &record("a", Some("0"), Some("1")));
+    store.add(2, &record("a", Some("1"), Some("2")));
+    store.add(2, &record("new", None, Some("n")));
+    let text = |store: &UndoStore, path: &str| {
+        let sha = store.settled(path)?.map(str::to_owned);
+        Some(sha.map(|sha| store.blob(&sha).unwrap()))
+    };
+    let some = |s: &str| Some(Some(s.to_owned()));
+    assert_eq!(text(&store, "a"), some("2"));
+    all_of(&mut store, 2, true);
+    assert_eq!(
+        (text(&store, "a"), text(&store, "new")),
+        (some("1"), Some(None))
+    );
+    all_of(&mut store, 1, true);
+    assert_eq!(text(&store, "a"), some("0"));
+    all_of(&mut store, 1, false);
+    assert_eq!(text(&store, "a"), some("1"));
+    let lost = ChangeRecord {
+        lost: true,
+        ..record("a", None, None)
+    };
+    store.add(3, &lost);
+    assert_eq!((text(&store, "a"), text(&store, "없음")), (None, None));
+}

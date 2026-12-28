@@ -24,6 +24,7 @@
 "confirm.keptFile" = "지우지 않는 파일: %@";
 "confirm.bytes" = "크기: %ld바이트";
 "confirm.longChange" = "긴 변경입니다(%ld줄). 끝까지 내려 확인하세요.";
+"confirm.rough" = "너무 많이 달라 줄마다 견주지 못했습니다. 바뀌지 않은 줄도 지우고 더한 것으로 보입니다.";
 "confirm.sameLines" = "⋯ 같은 줄 %ld개";
 "confirm.titleMcp" = "에이전트가 MCP 도구를 부르려고 합니다";
 "confirm.server" = "서버: %@";

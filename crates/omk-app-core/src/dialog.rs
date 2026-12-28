@@ -652,6 +652,9 @@ fn change_view(c: &Confirm, change: &Change, s: &Strings) -> DetailView {
     }
     let (rows, ends) = changed::lines(&change.what);
     let mut notes = asked_by(c, s);
+    if change.what.rough() {
+        notes.push(s.get(key!("confirm.rough")).to_owned());
+    }
     if ask::preview(&rows, ask::CHANGE).1 {
         notes.push(of(key!("confirm.longChange"), rows.len().to_string()));
     }
@@ -963,13 +966,16 @@ mod tests {
         Change {
             path: "a.rs".into(),
             real: None,
-            what: ChangeKind::Edit(vec![
-                DiffLine::Skipped(4),
-                DiffLine::Same("s".into()),
-                DiffLine::Removed("\told".into()),
-                DiffLine::Added("new\u{202e}".into()),
-                DiffLine::Added("<b>".into()),
-            ]),
+            what: ChangeKind::Edit(
+                vec![
+                    DiffLine::Skipped(4),
+                    DiffLine::Same("s".into()),
+                    DiffLine::Removed("\told".into()),
+                    DiffLine::Added("new\u{202e}".into()),
+                    DiffLine::Added("<b>".into()),
+                ]
+                .into(),
+            ),
         }
     }
 
@@ -1093,6 +1099,44 @@ mod tests {
         }
     }
 
+    /// 긴 파일의 떨어진 두 곳을 고치면 그 두 곳만 보이고, 줄마다 견주지 못했으면 그렇다고 한다.
+    #[test]
+    fn a_long_file_shows_only_what_changes() {
+        let long = |n: usize| -> Vec<String> { (1..=n).map(|i| format!("{i}줄")).collect() };
+        let notes = |old: &[String], new: &[String]| {
+            let mut d = Dialogs::default();
+            d.push(chat(
+                1,
+                Ask::Change(Change {
+                    path: "a".into(),
+                    real: None,
+                    what: ChangeKind::Edit(omk_agent::line_diff(&old.join("\n"), &new.join("\n"))),
+                }),
+            ));
+            let got = d.view(&ko(), Instant::now()).unwrap().detail.unwrap();
+            let marks: Vec<_> = got.blocks.iter().map(|b| b.mark).collect();
+            (got.notes, marks.join(" "))
+        };
+        let old = long(2_500);
+        let mut new = old.clone();
+        (new[1], new[2_498]) = ("위".into(), "아래".into());
+        assert_eq!(
+            notes(&old, &new),
+            (
+                vec![],
+                "same remove add same skip same remove add same".into()
+            )
+        );
+        let old = long(6_000);
+        let new: Vec<_> = old.iter().rev().cloned().collect();
+        let said = ko().get(key!("confirm.rough")).to_owned();
+        let (notes, marks) = notes(&old, &new);
+        assert_eq!(
+            (&notes[0], notes.len(), marks.as_str()),
+            (&said, 2, "remove add")
+        );
+    }
+
     /// 빈칸의 수나 빈칸처럼 보이는 글자만 다른 이름은 다르게 보이고, 빈칸으로 뒤의 글을 밀지 못한다.
     #[test]
     fn blanks_in_names_and_changes_are_shown() {
@@ -1104,7 +1148,7 @@ mod tests {
         let got = of(Ask::Change(Change {
             path: "a  b.rs".into(),
             real: Some(" c.rs".into()),
-            what: ChangeKind::Edit(vec![DiffLine::Added("ok()   x".into())]),
+            what: ChangeKind::Edit(vec![DiffLine::Added("ok()   x".into())].into()),
         }));
         let got = got.detail.unwrap();
         assert_eq!(got.lines[0], "파일: a⟦␣␣⟧b.rs");

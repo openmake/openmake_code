@@ -463,6 +463,20 @@ impl UndoStore {
         left
     }
 
+    /// 우리가 마지막으로 둔 내용(조각의 이름, 없는 파일이면 안쪽이 `None`) — 되돌린 변경은 치지 않는다. 바꾼 적이 없거나 담지 못했으면
+    /// `None`.
+    pub fn settled(&self, path: &str) -> Option<Option<&str>> {
+        let undone = self.undone();
+        let of = || self.entries.iter().filter(|e| e.path == path);
+        let kept = |e: &&Entry| !undone.get(&e.question).is_some_and(|p| p.contains(path));
+        let (e, sha) = match of().rfind(kept) {
+            Some(e) => (e, &e.after),
+            // 모두 되돌렸다.
+            None => of().next().map(|e| (e, &e.before))?,
+        };
+        (!e.lost).then_some(sha.as_deref())
+    }
+
     /// `/undo`가 되돌릴 질문.
     pub fn next_undo(&self) -> Option<usize> {
         let undone = self.undone();

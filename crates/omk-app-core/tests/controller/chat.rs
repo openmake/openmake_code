@@ -359,6 +359,7 @@ fn a_question_is_noticed_when_the_app_is_behind() {
     a.handle.focused(true);
     a.talk(asks(1));
     assert_eq!(a.count(ASKS), 0);
+    a.fake.wait("talk refresh");
     a.handle.focused(false);
     a.talk(asks(2));
     a.talk(asks(3));

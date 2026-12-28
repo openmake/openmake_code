@@ -200,29 +200,76 @@ fn every_file_is_found_but_the_private_ones() {
             "가.txt",
         ];
         assert_eq!(
-            (got.files, got.more),
-            (want.map(String::from).to_vec(), false)
+            (got.files, got.more, got.hidden),
+            // .env .aws .config/gcloud src/.env.local
+            (want.map(String::from).to_vec(), false, 4)
         );
     });
 }
 
+/// 이름 찾기도 나무와 같은 길로 폴더를 본다.
+#[cfg(unix)]
 #[test]
-fn finding_stops_at_its_limit() {
+fn finding_sees_the_folder_the_way_the_tree_does() {
     let t = folder();
-    std::fs::create_dir_all(t.0.join("w/many")).unwrap();
-    for i in 0..3_998 {
-        std::fs::write(t.0.join(format!("w/many/{i}")), "").unwrap();
-    }
+    std::fs::create_dir(t.0.join("other")).unwrap();
+    std::fs::write(t.0.join("other/b.txt"), "x").unwrap();
     block(async {
         let tools = tools(&t).await;
-        // 한도를 꼭 채운 것은 더 있는지 코어도 모른다 — 하나 적으면 다 온다.
-        std::fs::remove_file(t.0.join("w/many/0")).unwrap();
-        let got = tools.found().await.unwrap();
-        assert_eq!((got.files.len(), got.more), (3_999, false));
-        for i in 4_000..4_010 {
-            std::fs::write(t.0.join(format!("w/many/{i}")), "").unwrap();
-        }
-        let got = tools.found().await.unwrap();
-        assert_eq!((got.files.len(), got.more), (4_000, true));
+        assert!(tools.found().await.is_ok());
+        std::fs::rename(t.0.join("w"), t.0.join("moved")).unwrap();
+        std::os::unix::fs::symlink(t.0.join("other"), t.0.join("w")).unwrap();
+        let tree = tools.listed("", MAX).await.map(|_| ());
+        assert!(tree.is_err());
+        assert_eq!(tools.found().await.map(|_| ()), tree);
     });
+}
+
+/// 만든 파일이 많은 폴더가 있어도 소스가 빠지지 않는다.
+#[test]
+fn a_big_folder_does_not_hide_the_rest() {
+    let t = folder();
+    put(&t, "src/deep/er/main.rs", "x");
+    let many = |dir: &str, n: usize| {
+        let dir = t.0.join("w").join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..n {
+            std::fs::write(dir.join(i.to_string()), "").unwrap();
+        }
+    };
+    many("target/debug", 4_100);
+    block(async {
+        let tools = tools(&t).await;
+        let src = "src/deep/er/main.rs".to_owned();
+        // cargo 의 것이 아니면 여느 폴더다.
+        let got = tools.found().await.unwrap();
+        assert_eq!((got.files.len(), got.more), (4_103, false));
+        assert!(got.files.contains(&src));
+        put(&t, "Cargo.toml", "");
+        put(&t, "src/target/a", "");
+        let got = tools.found().await.unwrap();
+        let want = ["Cargo.toml", "a.txt", "src/b.rs", &src, "src/target/a"];
+        assert_eq!(got.files, want);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_is_told() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = folder();
+    put(&t, "shut/x", "x");
+    let mode = |m| {
+        let m = std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(t.0.join("w/shut"), m).unwrap();
+    };
+    mode(0);
+    // 관리자는 모두 읽는다.
+    if std::fs::read_dir(t.0.join("w/shut")).is_err() {
+        block(async {
+            let got = tools(&t).await.found().await.unwrap();
+            assert_eq!((got.files.len(), got.more), (2, true));
+        });
+    }
+    mode(0o755);
 }

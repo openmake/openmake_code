@@ -114,7 +114,7 @@ fn the_values_have_the_agreed_shape() {
     );
     assert_eq!(
         json!(bed.paths()),
-        json!({"accepted": true, "files": ["a.rs"], "more": false})
+        json!({"accepted": true, "files": ["a.rs"], "more": false, "hidden": 1})
     );
     for (name, body, state) in [
         ("bin", &b"\0"[..], json!("binary")),
@@ -259,14 +259,19 @@ fn names_that_can_deceive_are_not_listed() {
         "가족👨\u{200d}👩.txt",
         "x\u{202e}txt.exe",
         "줄\n바꿈",
+        "a\u{3164}.txt",
     ] {
         bed.put(n, "");
     }
     let t = bed.tree("");
     let names: Vec<_> = t.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["a  b.txt", "가족👨\u{200d}👩.txt"]);
-    assert_eq!(t.hidden, 2);
-    assert_eq!(bed.paths().files, names);
+    assert_eq!(t.hidden, 3);
+    let found = bed.paths();
+    assert_eq!(
+        (found.hidden, found.files),
+        (3, names.iter().map(|n| (*n).to_owned()).collect())
+    );
 }
 
 #[test]

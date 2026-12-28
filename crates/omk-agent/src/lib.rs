@@ -57,7 +57,7 @@ pub use compact::Compacted;
 pub use conversation::{
     Called, Conversation, Ending, FILES_MOVED, Finish, How, Journal, Settled, Speaker, Told,
 };
-pub use diff::{DiffLine, diff as line_diff};
+pub use diff::{Diff as LineDiff, DiffLine, diff as line_diff};
 pub use evidence::{Asked, Began, Clock, Evidence, EvidenceSink};
 pub use extras::ExtraTools;
 pub use frontmatter::{FRONTMATTER_MAX, Frontmatter, split_frontmatter};

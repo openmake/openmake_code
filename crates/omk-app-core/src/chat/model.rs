@@ -119,14 +119,14 @@ pub struct Head {
     pub name: String,
     /// 홈을 `~` 로 줄인 경로.
     pub short: String,
-    /// 지금 가지 — 믿는 git 폴더가 아니거나 가지에 있지 않으면 없다. 질문이 끝날 때마다 다시 읽어 달라졌으면 바꾼다([`Update::Branch`]).
+    /// 지금 가지 — 믿는 git 폴더가 아니거나 가지에 있지 않으면 없다. 질문의 앞뒤와 앱이 앞으로 올 때 다시 읽어 달라졌으면 바꾼다([`Update::Branch`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub sandbox: Sandbox,
     /// 열 때의 값. 부르다 연결이 끊기면 바뀐다([`Update::Tools`]).
     pub tools: Count,
     pub provider: String,
-    /// 모델 서버가 있는 곳 — 이 PC 면 `local`, 아니면 호스트 이름.
+    /// 모델 서버가 있는 곳 — 이 PC 면 `local`, 아니면 호스트 이름. 이름이 `local` 인 다른 PC 는 `local.` 이다.
     pub host: String,
     /// 달라지면 바꾼다([`Update::Link`]).
     pub link: Link,

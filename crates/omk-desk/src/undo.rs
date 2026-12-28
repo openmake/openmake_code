@@ -214,7 +214,7 @@ pub fn left_behind(session: &Session, before: usize) -> usize {
     span(&session.store().left(now, false)).len()
 }
 
-fn sha(content: Option<&str>) -> Option<String> {
+pub(crate) fn sha(content: Option<&str>) -> Option<String> {
     content.map(|c| sha256_hex(c.as_bytes()))
 }
 

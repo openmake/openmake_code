@@ -193,6 +193,9 @@ pub struct Work {
     pub rows: Option<Vec<Line>>,
     /// 길어서 일부만 있다.
     pub cut: bool,
+    /// [`Compared::rough`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rough: bool,
 }
 
 impl Work {
@@ -236,6 +239,7 @@ impl Work {
             id,
             rows: Some(c.rows),
             cut: c.cut,
+            rough: c.rough,
             ..Work::default()
         };
         let got = match got {

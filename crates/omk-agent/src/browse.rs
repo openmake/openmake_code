@@ -1,11 +1,12 @@
 //! 사용자가 작업 폴더를 보는 길 — 폴더 하나의 이름, 파일 하나의 글, 파일 이름 모두. 모델의 도구와 같은 문([`locate`]·닫힌 자리)을 지난다.
 //! 거절한 까닭은 글이 아니라 값으로 준다. 부르는 쪽이 제 화면의 말로 바꾼다.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Instant;
 
 use omk_bridge_core::closed::Closed;
-use omk_bridge_core::code_nav::walk_files;
+use omk_bridge_core::constants::CODE_NAV_EXCLUDED_DIRS;
 use omk_bridge_core::msg::ToolOutput;
 use serde_json::json;
 
@@ -15,6 +16,8 @@ use crate::tools::Tools;
 
 /// 앞의 이만큼에 0 바이트가 있으면 글이 아니다(git 과 같은 가늠).
 const SNIFF: usize = 8 * 1024;
+/// 이름 찾기가 내놓는 파일의 상한. 이름만이라 코드 찾기(`code_nav`)의 것보다 넉넉하다.
+const FOUND_MAX: usize = 50_000;
 
 /// 보이지 않는 까닭.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,8 +63,10 @@ pub enum Body {
 pub struct Found {
     /// 폴더 기준 경로, 이름 차례.
     pub files: Vec<String>,
-    /// 한도나 시간에서 잘렸다.
+    /// 한도나 시간에서 잘렸거나, 읽지 못한 폴더가 있다.
     pub more: bool,
+    /// 가려서 뺀 수. 폴더는 하나로 센다.
+    pub hidden: usize,
 }
 
 fn place(root: &str, path: &str, closed: &Closed) -> Result<Spot, Unread> {
@@ -131,21 +136,14 @@ impl Tools {
         })
     }
 
-    /// 작업 폴더 아래의 파일 이름 모두. 내용은 읽지 않는다. 링크는 따라가지 않고, 코드 찾기가 건너뛰는 폴더(`node_modules` 들)도 뺀다.
+    /// 작업 폴더 아래의 파일 이름 모두. 내용은 읽지 않는다. 링크는 따라가지 않고, 코드 찾기가 건너뛰는 폴더(`node_modules` 들)와 cargo 가
+    /// 만든 `target` 도 뺀다.
     pub async fn found(&self) -> Result<Found, Unread> {
         // 시간에 걸리면 읽은 데까지 준다 — 제한보다 먼저 멈춰야 그것이 온다.
         let until = Instant::now() + self.check_timeout * 4 / 5;
         self.seen(move |root, closed| {
-            let walk = walk_files(root, root, closed, &|| Instant::now() >= until)
-                .map_err(Unread::Failed)?;
-            let mut files = walk.files;
-            // 훑기는 이름만 가린다 — 여러 마디로 된 비밀 자리(`.aws/…`)는 여기서 뺀다.
-            files.retain(|f| !private_path(Path::new(f)));
-            files.sort();
-            Ok(Found {
-                files,
-                more: walk.truncated,
-            })
+            place(root, "", closed)?;
+            Ok(find(root, closed, FOUND_MAX, until))
         })
         .await
     }
@@ -158,6 +156,58 @@ impl Tools {
             .await
             .map_err(Unread::Failed)?
     }
+}
+
+/// 얕은 폴더부터 훑는다 — 깊은 폴더 하나가 한도를 다 써도 위쪽의 파일은 남는다.
+fn find(root: &str, closed: &Closed, max: usize, until: Instant) -> Found {
+    let mut out = Found::default();
+    let mut left = VecDeque::from([String::new()]);
+    'all: while let Some(at) = left.pop_front() {
+        let Ok(read) = std::fs::read_dir(Path::new(root).join(&at)) else {
+            out.more = true;
+            continue;
+        };
+        let mut names: Vec<_> = read
+            .flatten()
+            .filter_map(|e| Some((e.file_name(), e.file_type().ok()?)))
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let crated = names.iter().any(|(n, _)| n == "Cargo.toml");
+        for (name, kind) in names {
+            if Instant::now() >= until {
+                out.more = true;
+                break 'all;
+            }
+            // UTF-8 이 아닌 이름은 그 이름으로 다시 열 수 없다.
+            let Some(name) = name.to_str() else {
+                out.hidden += 1;
+                continue;
+            };
+            let skipped = CODE_NAV_EXCLUDED_DIRS.contains(&name) || crated && name == "target";
+            if kind.is_symlink() || skipped && kind.is_dir() {
+                continue;
+            }
+            let path = match at.as_str() {
+                "" => name.to_owned(),
+                at => format!("{at}/{name}"),
+            };
+            let abs = Path::new(root).join(&path);
+            let shut = abs.to_str().is_none_or(|p| closed.has(p));
+            if shut || private_path(Path::new(&path)) {
+                out.hidden += 1;
+            } else if kind.is_dir() {
+                left.push_back(path);
+            } else if kind.is_file() {
+                if out.files.len() == max {
+                    out.more = true;
+                    break 'all;
+                }
+                out.files.push(path);
+            }
+        }
+    }
+    out.files.sort();
+    out
 }
 
 fn sorted(
