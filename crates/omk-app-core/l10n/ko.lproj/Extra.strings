@@ -242,6 +242,7 @@
 "confirm.endMissing" = "파일 끝에 줄바꿈이 없습니다";
 "confirm.endGone" = "파일 끝의 줄바꿈이 없어집니다";
 "confirm.endAdded" = "파일 끝에 줄바꿈이 생깁니다";
+"confirm.endCrlf" = "보이는 줄은 모두 CRLF(Windows)로 끝납니다";
 
 /* 되돌리기 */
 "undo.ask.title" = "파일을 되돌릴까요?";
@@ -256,6 +257,7 @@
 "undo.why.since" = "그 뒤에 바뀌었습니다";
 "undo.why.between" = "사이에 다른 변경이 있습니다";
 "undo.why.unreadable" = "읽지 못했습니다";
+"undo.why.busy" = "다른 프로그램이 쓰고 있습니다. 그 프로그램에서 닫은 뒤 다시 하세요";
 "undo.why.notKept" = "바꾸기 전 내용이 남아 있지 않습니다";
 "undo.kept.before" = "질문 앞의 내용: %@";
 "undo.kept.between" = "사이에 바뀐 내용: %@";

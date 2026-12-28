@@ -242,6 +242,7 @@
 "confirm.endMissing" = "Kein Zeilenumbruch am Dateiende";
 "confirm.endGone" = "Der Zeilenumbruch am Dateiende wird entfernt";
 "confirm.endAdded" = "Am Dateiende wird ein Zeilenumbruch hinzugefügt";
+"confirm.endCrlf" = "Alle gezeigten Zeilen enden mit CRLF (Windows)";
 
 /* 되돌리기 */
 "undo.ask.title" = "Dateiänderungen rückgängig machen?";
@@ -256,6 +257,7 @@
 "undo.why.since" = "wurde danach geändert";
 "undo.why.between" = "wurde zwischendurch anderweitig geändert";
 "undo.why.unreadable" = "konnte nicht gelesen werden";
+"undo.why.busy" = "wird von einem anderen Programm verwendet. Schließen Sie die Datei dort und versuchen Sie es erneut";
 "undo.why.notKept" = "der frühere Inhalt wurde nicht aufbewahrt";
 "undo.kept.before" = "Inhalt vor der Frage: %@";
 "undo.kept.between" = "Zwischendurch geänderter Inhalt: %@";

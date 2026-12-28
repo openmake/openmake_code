@@ -242,6 +242,7 @@
 "confirm.endMissing" = "文件末尾没有换行符";
 "confirm.endGone" = "文件末尾的换行符将被删除";
 "confirm.endAdded" = "文件末尾将添加换行符";
+"confirm.endCrlf" = "显示的各行均以 CRLF（Windows）结尾";
 
 /* 되돌리기 */
 "undo.ask.title" = "要撤销文件更改吗？";
@@ -256,6 +257,7 @@
 "undo.why.since" = "之后又被更改";
 "undo.why.between" = "期间有其他更改";
 "undo.why.unreadable" = "无法读取";
+"undo.why.busy" = "正被其他程序使用。请在该程序中关闭后重试";
 "undo.why.notKept" = "未保留更改前的内容";
 "undo.kept.before" = "提问前的内容: %@";
 "undo.kept.between" = "期间更改的内容: %@";

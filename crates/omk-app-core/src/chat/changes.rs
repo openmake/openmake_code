@@ -99,7 +99,7 @@ pub fn shown(files: Vec<File>, s: &Strings) -> Vec<FileDiff> {
                 Now::NoRecord => {}
                 Now::Unread(why) => {
                     d.state = FileState::Unread;
-                    d.why = Some(visible::line(&why));
+                    d.why = Some(failed(&why, s));
                 }
                 Now::Differs { new, deleted, edit } => {
                     d.state = match (new, deleted) {
@@ -107,7 +107,7 @@ pub fn shown(files: Vec<File>, s: &Strings) -> Vec<FileDiff> {
                         (true, false) => FileState::New,
                         (false, false) => FileState::Edited,
                     };
-                    let (rows, end) = changed::lines(&edit);
+                    let (rows, mut ends) = changed::lines(&edit);
                     (d.added, d.removed) = ask::count(&rows);
                     let room = Room {
                         chars: FILE.chars.min(left),
@@ -115,7 +115,9 @@ pub fn shown(files: Vec<File>, s: &Strings) -> Vec<FileDiff> {
                     };
                     let (head, cut) = ask::preview(&rows, room);
                     d.cut = cut;
-                    d.blocks = blocks(&head, end.filter(|_| !cut), s);
+                    // 앞부분만 보이면 파일의 끝은 말하지 않는다.
+                    ends.retain(|e| !cut || *e == changed::End::Crlf);
+                    d.blocks = blocks(&head, &ends, s);
                     let used: usize = head.iter().map(|r| r.text.encode_utf16().count()).sum();
                     left = left.saturating_sub(used);
                 }
@@ -125,13 +127,21 @@ pub fn shown(files: Vec<File>, s: &Strings) -> Vec<FileDiff> {
         .collect()
 }
 
+/// 파일을 다루지 못한 까닭. Windows 는 다른 프로그램이 연 파일을 읽거나 바꾸거나 지우지 못하게 한다.
+fn failed(why: &str, s: &Strings) -> String {
+    if why.contains("EBUSY") {
+        return s.get(key!("undo.why.busy")).to_owned();
+    }
+    visible::line(why)
+}
+
 pub fn why(why: &Why, s: &Strings) -> String {
     let k = match why {
         Why::ChangedSince => key!("undo.why.since"),
         Why::ChangedBetween => key!("undo.why.between"),
         Why::Unreadable => key!("undo.why.unreadable"),
         Why::NotKept => key!("undo.why.notKept"),
-        Why::Failed(why) => return visible::line(why),
+        Why::Failed(why) => return failed(why, s),
     };
     s.get(k).to_owned()
 }
@@ -306,6 +316,15 @@ mod tests {
             Some(s.get(key!("undo.why.between")))
         );
         assert!(files[1].kept[0].ends_with("/k/1"));
+        let busy = Why::Failed("EBUSY: resource busy or locked, unlink 'a'".into());
+        assert_eq!(super::why(&busy, &s), s.get(key!("undo.why.busy")));
+        assert_eq!(super::why(&Why::Failed("x".into()), &s), "x");
+        let unread = File {
+            path: "a".into(),
+            now: Now::Unread("EBUSY: resource busy or locked, open 'a'".into()),
+        };
+        let told = shown(vec![unread], &s).remove(0).why;
+        assert_eq!(told.as_deref(), Some(s.get(key!("undo.why.busy"))));
         let text = text.unwrap_or_default();
         assert!(text.contains("full") && text.lines().count() == 2, "{text}");
     }

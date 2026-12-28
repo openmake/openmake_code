@@ -287,6 +287,42 @@ fn a_change_waits_for_the_answer_and_is_told() {
     );
 }
 
+/// 빈칸의 수만 다른 두 이름이 도구 줄·결과·바뀐 파일 목록에서 같아 보이지 않는다.
+#[test]
+fn blanks_in_a_name_are_shown_in_the_conversation() {
+    let bed = Bed::new("blanks");
+    let write = asks(&[call(
+        "c1",
+        "write",
+        json!({"path": "a  b.txt", "content": "1\n"}),
+    )]);
+    let (url, _) = bed.model(vec![write, says("끝")]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("만들어".into());
+    // 도구 줄은 물음보다 먼저 온다.
+    let mut all = until_msg(&rx, |m| matches!(m, Msg::Ask { .. }));
+    let Some(Msg::Ask { id, .. }) = all.last() else {
+        panic!("묻지 않았다")
+    };
+    engine.answer(*id, Answer::Yes);
+    all.extend(done(&rx));
+    let mut seen = 0;
+    for m in all {
+        let Msg::Update(
+            Update::ToolStart { shown: name, .. }
+            | Update::ToolEnd { result: name, .. }
+            | Update::Changed { path: name, .. },
+        ) = m
+        else {
+            continue;
+        };
+        assert!(name.contains("a⟦␣␣⟧b.txt"), "{name}");
+        seen += 1;
+    }
+    assert_eq!(seen, 3);
+    assert!(bed.work("a  b.txt").exists());
+}
+
 #[test]
 fn a_call_that_never_answers_can_be_stopped() {
     let bed = Bed::new("hang");

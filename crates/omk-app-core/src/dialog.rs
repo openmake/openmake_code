@@ -559,8 +559,8 @@ fn command_view(c: &Confirm, e: &Exec, s: &Strings) -> CommandView {
     }
 }
 
-/// 바뀐 줄들을 같은 꼴끼리 묶고, 파일 끝의 줄바꿈에 대해 알릴 것이 있으면 한 줄 붙인다.
-pub(crate) fn blocks(rows: &[ask::Row<'_>], end: Option<End>, s: &Strings) -> Vec<BlockView> {
+/// 바뀐 줄들을 같은 꼴끼리 묶고, 줄 끝에 대해 알릴 것이 있으면 한 줄씩 붙인다.
+pub(crate) fn blocks(rows: &[ask::Row<'_>], ends: &[End], s: &Strings) -> Vec<BlockView> {
     let mut blocks: Vec<BlockView> = Vec::new();
     for r in rows {
         let (mark, text) = match r.mark {
@@ -580,11 +580,12 @@ pub(crate) fn blocks(rows: &[ask::Row<'_>], end: Option<End>, s: &Strings) -> Ve
             _ => blocks.push(BlockView { mark, text }),
         }
     }
-    if let Some(end) = end {
+    for end in ends {
         let key = match end {
             End::Missing => key!("confirm.endMissing"),
             End::Gone => key!("confirm.endGone"),
             End::Added => key!("confirm.endAdded"),
+            End::Crlf => key!("confirm.endCrlf"),
         };
         blocks.push(BlockView {
             mark: "skip",
@@ -607,12 +608,12 @@ fn change_view(c: &Confirm, change: &Change, s: &Strings) -> DetailView {
     if let ChangeKind::Delete(bytes) = change.what {
         lines.push(of(key!("confirm.bytes"), bytes.to_string()));
     }
-    let (rows, end) = changed::lines(&change.what);
+    let (rows, ends) = changed::lines(&change.what);
     let mut notes = asked_by(c, s);
     if ask::preview(&rows, ask::CHANGE).1 {
         notes.push(of(key!("confirm.longChange"), rows.len().to_string()));
     }
-    let blocks = blocks(&rows, end, s);
+    let blocks = blocks(&rows, &ends, s);
     DetailView {
         notes,
         lines,

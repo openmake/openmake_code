@@ -453,6 +453,16 @@ function setDisabled() {
   $('dialog').hidden = state !== 'asking';
 }
 
+/** 폴더를 한 줄로. 길면 앞쪽을 자르고 마지막 이름은 남긴다. 다 적힌 글은 올려 두면 보인다. */
+function folderName(folder) {
+  const at = Math.max(folder.lastIndexOf('/'), folder.lastIndexOf('\\'), 0);
+  const box = el('strong', '');
+  box.title = folder;
+  box.appendChild(el('span', 'cut', folder.slice(0, at)));
+  box.appendChild(el('span', 'cut last', folder.slice(at)));
+  return box;
+}
+
 function show(v) {
   const main = $('main');
   const nearBottom = main.scrollHeight - main.scrollTop - main.clientHeight < 24;
@@ -465,7 +475,7 @@ function show(v) {
     if (v.head.context > 0) {
       text += ' · ' + t('chat.used', Math.round(100 * (v.used || 0) / v.head.context) + '%');
     }
-    head.appendChild(el('strong', '', v.head.folder || ''));
+    head.appendChild(folderName(v.head.folder || ''));
     head.appendChild(el('span', 'note', text));
   }
   const lines = $('lines');

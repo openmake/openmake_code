@@ -537,7 +537,7 @@ impl Screen<'_> {
         Update::Note(self.strings.text(&Text::Key(k, args)))
     }
 
-    /// 화면이 보일 것이 없으면 `None`.
+    /// 화면이 보일 것이 없으면 `None`. 이름의 겹친 빈칸은 확인 창처럼 드러낸다 — 화면은 이어진 빈칸을 하나로 그린다.
     fn owned(&mut self, e: &Event<'_>) -> Option<Update> {
         Some(match e {
             Event::TurnEnd => Update::TurnEnd,
@@ -547,20 +547,20 @@ impl Screen<'_> {
                 self.ran_command |= ["exec", "server"].contains(&c.name.as_str());
                 Update::ToolStart {
                     call: self.calls,
-                    name: visible::line(&c.name),
-                    shown: shown::args(c),
+                    name: visible::name_plain(&c.name),
+                    shown: visible::name_plain(&shown::args(c)),
                 }
             }
             Event::ToolEnd(c, r) => {
                 let at = self.running.iter().rposition(|(id, _)| *id == c.id)?;
                 Update::ToolEnd {
                     call: self.running.remove(at).1,
-                    result: shown::result(c, r).unwrap_or_default(),
+                    result: visible::name_plain(&shown::result(c, r).unwrap_or_default()),
                     ok: r.ok,
                 }
             }
             Event::Changed(c) => Update::Changed {
-                path: visible::line(&c.path),
+                path: visible::name_plain(&c.path),
                 kind: counted(c),
             },
             Event::Used(n) => Update::Used(*n),
@@ -578,7 +578,7 @@ impl Screen<'_> {
                     return None;
                 }
                 Update::Task {
-                    name: visible::line(name),
+                    name: visible::name_plain(name),
                     inner: Box::new(self.owned(inner)?),
                 }
             }

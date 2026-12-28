@@ -242,6 +242,7 @@
 "confirm.endMissing" = "No newline at the end of the file";
 "confirm.endGone" = "The newline at the end of the file is removed";
 "confirm.endAdded" = "A newline is added at the end of the file";
+"confirm.endCrlf" = "Every line shown ends in CRLF (Windows)";
 
 /* 되돌리기 */
 "undo.ask.title" = "Undo the file changes?";
@@ -256,6 +257,7 @@
 "undo.why.since" = "it changed afterwards";
 "undo.why.between" = "something else changed it in between";
 "undo.why.unreadable" = "it could not be read";
+"undo.why.busy" = "another program is using it. Close it there and try again";
 "undo.why.notKept" = "the earlier content was not kept";
 "undo.kept.before" = "Content before the question: %@";
 "undo.kept.between" = "Content changed in between: %@";

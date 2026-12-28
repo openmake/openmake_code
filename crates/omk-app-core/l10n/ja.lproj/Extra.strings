@@ -242,6 +242,7 @@
 "confirm.endMissing" = "ファイルの末尾に改行がありません";
 "confirm.endGone" = "ファイルの末尾の改行がなくなります";
 "confirm.endAdded" = "ファイルの末尾に改行が追加されます";
+"confirm.endCrlf" = "表示されている行はすべて CRLF（Windows）で終わります";
 
 /* 되돌리기 */
 "undo.ask.title" = "ファイルを元に戻しますか？";
@@ -256,6 +257,7 @@
 "undo.why.since" = "その後に変更されています";
 "undo.why.between" = "途中で別の変更がありました";
 "undo.why.unreadable" = "読み取れませんでした";
+"undo.why.busy" = "ほかのプログラムが使用中です。そのプログラムで閉じてから、もう一度お試しください";
 "undo.why.notKept" = "変更前の内容が残っていません";
 "undo.kept.before" = "質問前の内容: %@";
 "undo.kept.between" = "途中で変更された内容: %@";
