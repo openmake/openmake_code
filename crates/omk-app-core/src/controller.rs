@@ -142,6 +142,8 @@ pub trait Backend: Send + Sync + 'static {
     ) -> std::io::Result<Box<dyn Talk>>;
     /// 연결 창의 일 — 망·`providers.json`·보관함.
     fn connect(&self, job: models::Job) -> models::Done;
+    /// 앱이 이미 쥔 연결의 키 — 화면에서 가리는 데만 쓴다. 보관함을 열지 않는다.
+    fn held(&self) -> Vec<Secret>;
     /// 보일 폴더 — 홈은 `~` 다.
     fn short(&self, folder: &str) -> String;
     /// 지난 대화의 일 — `folder` 의 세션 파일을 읽는다. `hide` 는 가릴 값이다.
@@ -1449,6 +1451,10 @@ pub mod real {
             self.models.run(job)
         }
 
+        fn held(&self) -> Vec<Secret> {
+            self.models.held().into_iter().map(|m| m.key).collect()
+        }
+
         fn short(&self, folder: &str) -> String {
             self.context().short(folder)
         }
@@ -1460,12 +1466,10 @@ pub mod real {
             hide: Vec<Secret>,
             job: past::Job,
         ) -> past::Done {
-            let held = self.models.held().into_iter().map(|m| m.key);
-            let secrets = hide.into_iter().chain(held);
             let reader = past::Reader {
                 ctx: &self.context(),
                 folder,
-                secrets: secrets.map(|s| s.expose().to_owned()).collect(),
+                secrets: hide.iter().map(|s| s.expose().to_owned()).collect(),
                 env: &|name| std::env::var(name).ok(),
                 notes: &past::Quiet,
             };

@@ -117,6 +117,7 @@ impl Past {
 #[test]
 fn a_past_chat_opens_in_this_window() {
     let p = Past::new("opens");
+    p.app.fake.lock().held = vec![Secret::new("sk-test-HELD").unwrap()];
     let id = p.here();
     let v = p.list();
     assert_eq!((v.rows.len(), v.rows[0].state), (1, State::Ok));
@@ -124,6 +125,8 @@ fn a_past_chat_opens_in_this_window() {
     p.app.handle.sessions_open(id.clone());
     p.app.handle.sessions_open(id.clone());
     p.app.fake.wait(&format!("talk past {id} false"));
+    // 앱이 쥔 연결의 키도 앞의 글에서 가리게 넘긴다.
+    p.app.fake.wait("talk hides");
     assert_eq!((p.opened(), p.app.chat().state), (1, Chat::Opening));
     let said = vec![
         Said::Question("앞의 질문".into()),

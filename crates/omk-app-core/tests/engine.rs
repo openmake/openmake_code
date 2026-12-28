@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -463,9 +464,18 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     let bed = Bed::new("past");
     let (url, _) = bed.model(vec![
         use_tool("write", json!({"path": "new.txt", "content": "새\n"})),
-        says("만들었습니다. sk-test-SYNTH"),
+        says("만들었습니다. sk-test-SYNTH sk-test-OWN \u{202e}거꾸로"),
     ]);
-    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    // 키 없이 나눈 뒤에 그 연결에 키를 넣었다.
+    let keyed = Arc::new(AtomicBool::new(false));
+    let own = Arc::clone(&keyed);
+    let own = move |_: &Provider| {
+        Ok(own
+            .load(Ordering::SeqCst)
+            .then(|| Secret::new("sk-test-OWN"))
+            .flatten())
+    };
+    let (engine, rx) = bed.start(Arc::new(own));
     engine.open(bed.open(&url, Start::New));
     let Msg::Opened(head) = next(&rx) else {
         panic!("열리지 않았다");
@@ -479,6 +489,7 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     // 이 창에서 새 대화를 열었다가 앞의 것으로 돌아온다.
     engine.open(bed.open(&url, Start::New));
     assert!(matches!(next(&rx), Msg::Opened(h) if h.id.as_ref() != Some(&id)));
+    keyed.store(true, Ordering::SeqCst);
     let mut open = bed.open(&url, Start::Id(id.clone()));
     open.hide = vec![Secret::new("sk-test-SYNTH").unwrap()];
     engine.open(open);
@@ -488,7 +499,8 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     assert!(!end.is_empty());
     assert_eq!(said[0], Said::Question("만들어 줘".into()));
     assert!(
-        matches!(&said[1..], [Said::Answer(a)] if a.starts_with("만들었습니다.") && !a.contains("SYNTH")),
+        matches!(&said[1..], [Said::Answer(a)] if a.starts_with("만들었습니다.") && a.ends_with(" \\u{202e}거꾸로")
+            && !a.contains("SYNTH") && !a.contains("OWN")),
         "{said:?}"
     );
     assert!(matches!(next(&rx), Msg::Opened(h) if h.id.as_ref() == Some(&id)));

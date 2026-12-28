@@ -419,13 +419,13 @@ impl<S: Shell> Controller<S> {
         }
     }
 
-    /// 화면에서 가릴 서버의 키. 키가 없는데 보관함을 보면 까닭 없이 키체인 창이 뜬다.
+    /// 화면에서 가릴 키 — 앱이 쥔 연결의 것과 서버의 것. 서버의 키가 없는데 보관함을 보면 까닭 없이 키체인 창이 뜬다.
     pub(super) fn chat_hide(&mut self) -> Vec<Secret> {
+        let mut all = self.backend.held();
         if self.model.has_key {
-            self.keys.load().into_iter().collect()
-        } else {
-            Vec::new()
+            all.extend(self.keys.load());
         }
+        all
     }
 
     /// 받지 않았으면 그 까닭의 문구.

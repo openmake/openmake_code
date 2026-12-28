@@ -74,6 +74,8 @@ struct World {
     models: Option<Arc<Models>>,
     /// 지난 대화가 있는 `~/.openmake`.
     past: Option<PathBuf>,
+    /// 앱이 쥔 연결의 키.
+    held: Vec<Secret>,
     /// 앱의 언어. 없으면 한국어.
     lang: Option<Lang>,
 }
@@ -189,6 +191,10 @@ impl Talk for FakeTalk {
         self.0
             .log(format!("talk open {} {}", o.folder, o.provider.name));
         if let Start::Id(id) = o.start {
+            let held = self.0.lock().held.clone();
+            if !held.is_empty() && held.iter().all(|k| o.hide.contains(k)) {
+                self.0.log("talk hides");
+            }
             let agreed = o.agreed.is_some();
             self.0.log(format!("talk past {id} {agreed}"));
         }
@@ -311,6 +317,9 @@ impl Backend for FakeOs {
         let models = self.0.lock().models.clone();
         models.map_or(Done::Lost, |m| m.run(job))
     }
+    fn held(&self) -> Vec<Secret> {
+        self.0.lock().held.clone()
+    }
     fn short(&self, folder: &str) -> String {
         format!("짧은 {folder}")
     }
@@ -318,7 +327,7 @@ impl Backend for FakeOs {
         &self,
         folder: &str,
         served: &[String],
-        _: Vec<Secret>,
+        hide: Vec<Secret>,
         job: past::Job,
     ) -> past::Done {
         let dir = self.0.lock().past.clone().unwrap();
@@ -329,7 +338,7 @@ impl Backend for FakeOs {
                 insecure_http: false,
             },
             folder,
-            secrets: Vec::new(),
+            secrets: hide.iter().map(|k| k.expose().to_owned()).collect(),
             env: &|_| None,
             notes: &past::Quiet,
         };

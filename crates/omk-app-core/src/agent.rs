@@ -763,7 +763,10 @@ async fn talk(
         &*notes,
     );
     secrets.extend(open.hide.iter().map(|s| s.expose().to_owned()));
-    let hide = hiding(&args.ctx, &open.folder, secrets.clone(), &env, &Quiet);
+    // 새 답에서는 `Desk` 가 이 연결의 키를 스스로 더해 가린다. 앞의 글은 여기서 더해야 한다.
+    let known = own.iter().map(|k| k.expose().to_owned());
+    let known = secrets.iter().cloned().chain(known).collect();
+    let hide = hiding(&args.ctx, &open.folder, known, &env, &Quiet);
     let past = !matches!(open.start, Start::New);
     let given = Given {
         front: Arc::new(Window {
@@ -810,7 +813,8 @@ async fn talk(
     if past {
         let said = session.talk.said().map(|(who, text)| match who {
             Speaker::User => Said::Question(hide(text)),
-            Speaker::Model => Said::Answer(hide(text)),
+            // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
+            Speaker::Model => Said::Answer(visible::text(&hide(text))),
         });
         let end = args.strings.get(key!("chat.past.end")).to_owned();
         out.send(Msg::Past(said.collect(), end));

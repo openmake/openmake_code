@@ -179,6 +179,8 @@ impl Reader<'_> {
             self.notes,
         ));
         let hide = hiding(self.ctx, store.folder(), secrets, self.env, self.notes);
+        // 숨은 글자가 낀 비밀은 그 글자를 빼면 온전해진다 — 빼고 한 번 더 가린다. 빼기만 먼저 하면 숨은 글자가 든 채로 적힌 비밀을 놓친다.
+        let hide = |s: &str| hide(&visible::stripped(&text::one_line(&hide(s))));
         let finding = search.finding();
         let mut page = Page {
             rows: ahead.into_iter().collect(),

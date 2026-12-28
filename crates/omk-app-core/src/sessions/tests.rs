@@ -16,6 +16,8 @@ struct Pc {
     now: SystemTime,
     /// 고른 연결.
     link: std::cell::RefCell<Provider>,
+    /// 앱이 아는 비밀.
+    secrets: Vec<String>,
 }
 
 impl Drop for Pc {
@@ -42,6 +44,7 @@ fn pc(tag: &str) -> Pc {
         store,
         now: SystemTime::now(),
         link: std::cell::RefCell::new(link("a", "https://a.example.com/v1")),
+        secrets: vec!["sk-test-SYNTH".to_owned()],
     }
 }
 
@@ -74,7 +77,7 @@ impl Pc {
         Reader {
             ctx: &self.ctx,
             folder: folder.to_str().unwrap(),
-            secrets: vec!["sk-test-SYNTH".to_owned()],
+            secrets: self.secrets.clone(),
             env: &|_| None,
             notes: &Quiet,
         }
@@ -219,6 +222,38 @@ fn a_title_is_one_plain_line() {
         title.ends_with(" <b>굵게</b>") && !title.contains("SYNTH"),
         "{title}"
     );
+}
+
+/// 가운데에 숨은 글자가 낀 비밀은 그 글자를 빼면 온전해진다. 숨은 글자가 든 채로 적힌 비밀도 가린다.
+#[test]
+fn a_secret_split_by_hidden_characters_stays_hidden() {
+    let mut p = pc("split");
+    p.secrets = vec!["sk-test-SYNTH".to_owned(), "sk-\u{200b}odd".to_owned()];
+    p.saved(
+        0,
+        &[
+            "키 sk-te\u{200b}st-SYNTH 와 sk-\u{200b}odd 를 써",
+            "답 sk-test-\u{2060}SYNTH 와 sk-\u{200b}odd 끝",
+        ],
+    );
+    let mut s = p.listed();
+    let title = view(&s).rows[0].title.clone();
+    assert!(
+        title.starts_with("키 ") && title.ends_with(" 를 써"),
+        "{title}"
+    );
+    let step = s.find("끝");
+    assert!(matches!(p.drive(&mut s, step), Step::None));
+    let v = view(&s);
+    let hit = v.rows[0].hit.as_ref().unwrap();
+    // 앞의 글은 폭에 맞춰 잘린다. 가린 다음에 자르므로 자른 끝에 비밀의 조각이 남지 않는다.
+    assert!(hit.before.contains(" 와 "), "{}", hit.before);
+    for shown in [&title, &hit.before] {
+        assert!(
+            !shown.contains("SYNTH") && !shown.contains("odd"),
+            "{shown}"
+        );
+    }
 }
 
 #[test]
