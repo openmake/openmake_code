@@ -304,9 +304,9 @@
 "chat.past.title" = "過去の会話";
 "chat.past.find" = "会話を検索";
 "chat.past.loading" = "読み込み中…";
-"chat.past.none" = "このフォルダーでの会話はありません。";
+"chat.past.none" = "このフォルダでの会話はありません。";
 "chat.past.noMatch" = "一致する会話はありません。";
-"chat.past.noFolder" = "フォルダーを選ぶと、そのフォルダーの会話が表示されます。";
+"chat.past.noFolder" = "フォルダを選ぶと、そのフォルダの会話が表示されます。";
 "chat.past.more" = "もっと見る";
 "chat.past.turns" = "質問 %ld件";
 "chat.past.untitled" = "（無題）";
@@ -315,7 +315,6 @@
 "chat.past.busyWhy" = "別のウィンドウで使用中のため開けません。";
 "chat.past.broken" = "破損";
 "chat.past.skipped" = "読み込めなかった会話 %ld件は除かれています。";
-"chat.past.user" = "自分";
 "chat.past.model" = "モデル";
 "chat.past.wait" = "回答が終わったら開けます。";
 "chat.past.asking" = "確認ウィンドウで答えてください。";

@@ -315,7 +315,6 @@
 "chat.past.busyWhy" = "Open in another window.";
 "chat.past.broken" = "Damaged";
 "chat.past.skipped" = "Chats that could not be read: %ld";
-"chat.past.user" = "You";
 "chat.past.model" = "Model";
 "chat.past.wait" = "You can open one after the answer is finished.";
 "chat.past.asking" = "Answer in the confirmation window.";

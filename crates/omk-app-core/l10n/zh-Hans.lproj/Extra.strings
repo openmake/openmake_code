@@ -315,7 +315,6 @@
 "chat.past.busyWhy" = "正在其他窗口中使用，无法打开。";
 "chat.past.broken" = "已损坏";
 "chat.past.skipped" = "有 %ld 个对话无法读取，未列出。";
-"chat.past.user" = "我";
 "chat.past.model" = "模型";
 "chat.past.wait" = "回答结束后可以打开。";
 "chat.past.asking" = "请在确认窗口中回答。";

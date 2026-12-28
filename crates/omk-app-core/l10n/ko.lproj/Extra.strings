@@ -315,7 +315,6 @@
 "chat.past.busyWhy" = "다른 창에서 쓰는 중이라 열 수 없습니다.";
 "chat.past.broken" = "깨짐";
 "chat.past.skipped" = "읽지 못한 대화 %ld개는 빠졌습니다.";
-"chat.past.user" = "나";
 "chat.past.model" = "모델";
 "chat.past.wait" = "답이 끝난 뒤에 열 수 있습니다.";
 "chat.past.asking" = "확인 창에서 답해 주세요.";

@@ -337,7 +337,7 @@ const PAST_BADGE = new Map([
   ['busy', ['badge gray', 'chat.past.busy']],
   ['broken', ['badge gray', 'chat.past.broken']],
 ]);
-const PAST_WHO = new Map([['user', 'chat.past.user'], ['model', 'chat.past.model']]);
+const PAST_WHO = new Map([['user', 'chat.me'], ['model', 'chat.past.model']]);
 
 function pastReady() {
   return !pastAt.opening && (state === 'idle' || state === 'none');

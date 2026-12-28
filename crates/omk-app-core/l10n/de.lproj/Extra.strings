@@ -315,7 +315,6 @@
 "chat.past.busyWhy" = "In einem anderen Fenster geöffnet.";
 "chat.past.broken" = "Beschädigt";
 "chat.past.skipped" = "Nicht lesbare Unterhaltungen: %ld";
-"chat.past.user" = "Sie";
 "chat.past.model" = "Modell";
 "chat.past.wait" = "Sie können eine Unterhaltung öffnen, sobald die Antwort fertig ist.";
 "chat.past.asking" = "Antworten Sie im Bestätigungsfenster.";
