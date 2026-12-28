@@ -593,9 +593,11 @@ impl Live {
     /// 그 글이 든 줄까지 읽는다.
     pub fn until(&mut self, text: &str) {
         loop {
-            let mut l = String::new();
-            let n = self.lines.read_line(&mut l).unwrap();
+            // Ctrl+C 를 받은 터미널은 밀린 출력을 버려, 글자 가운데서 끊길 수 있다.
+            let mut l = Vec::new();
+            let n = self.lines.read_until(b'\n', &mut l).unwrap();
             assert!(n > 0, "'{text}' 전에 끝났다: {:?}", self.seen);
+            let l = String::from_utf8_lossy(&l);
             self.seen.push(l.trim_end_matches(['\r', '\n']).to_owned());
             if l.contains(text) {
                 return;
