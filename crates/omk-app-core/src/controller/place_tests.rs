@@ -84,8 +84,10 @@ fn a_command_cannot_swap_the_downloaded_update() {
     let (home, work) = (t.0.join("home"), t.0.join("work"));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&work).unwrap();
+    let identity = Identity::new(home.to_str(), None).unwrap();
     let real = Real {
-        identity: Identity::new(home.to_str(), None).unwrap(),
+        models: Real::models(&identity),
+        identity,
         version: "0.8.0".into(),
         legacy: None,
     };

@@ -75,6 +75,7 @@ fn start(app: &AppHandle, identity: Identity, strings: Strings) -> Result<(), Fa
     };
     let backend = Real {
         legacy: os::legacy_app(&identity),
+        models: Real::models(&identity),
         identity,
         version,
     };

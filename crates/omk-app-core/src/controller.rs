@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::agent::{self, FindKey, Talk};
+use crate::connect::{self as models, Connect};
 use crate::dialog::{self, Button, Message, Then};
 use crate::host::{HostMsg, Sink, WORKER_THREAD};
 use crate::identity::DEFAULT_SERVER;
@@ -39,6 +40,7 @@ pub const UPDATE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const UPDATE_LOOK: Duration = Duration::from_secs(60 * 60);
 
 mod chat;
+mod connect;
 
 pub use chat::{Ready, Sent};
 
@@ -59,6 +61,10 @@ pub trait Shell: Send + 'static {
     fn show_connect(&self);
     /// 떠 있는 확인 창을 앞으로 가져온다 — 사용자가 찾을 때만 부른다.
     fn raise_dialog(&self);
+    /// 연결 창의 내용이 바뀌었다 — 화면이 [`Handle::connect_view`] 로 다시 읽는다.
+    fn connect_changed(&self);
+    /// 연결을 저장했다 — 연결 창을 닫고 대화 창을 연다.
+    fn connect_saved(&self);
     fn request_notifications(&self);
     fn notify(&self, n: &Notice, title: String, body: String);
     fn remove_notice(&self, id: &str);
@@ -132,6 +138,8 @@ pub trait Backend: Send + Sync + 'static {
         key: Arc<FindKey>,
         sink: agent::Sink,
     ) -> std::io::Result<Box<dyn Talk>>;
+    /// 연결 창의 일 — 망·`providers.json`·보관함.
+    fn connect(&self, job: models::Job) -> models::Done;
     fn web_url(&self, server: &str) -> String;
     fn check_update(&self, server: &str) -> Result<Choice, Text>;
     fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text>;
@@ -275,6 +283,7 @@ enum Msg {
     TasksOpenWeb,
     Loaded(Load, Loaded),
     Chat(chat::Say),
+    Connect(connect::Say),
     WebUrl(String, String, Open),
     /// 앞의 수는 [`Controller::turn`].
     Checked(u64, Result<Choice, Text>),
@@ -432,6 +441,7 @@ struct Controller<S> {
     model: Model,
     tasks: Tasks,
     chat: chat::Chat,
+    connect: Connect,
     hosts: BTreeMap<u64, Box<dyn Link>>,
     /// 이전이 끝나기 전에 고른 폴더 — 끝난 뒤 연결한다. `None` 이면 이전이 끝났다.
     early: Option<Vec<String>>,
@@ -472,6 +482,7 @@ impl<S: Shell> Controller<S> {
             model,
             tasks: Tasks::new(false),
             chat,
+            connect: Connect::default(),
             hosts: BTreeMap::new(),
             early: Some(Vec::new()),
             loading: Vec::new(),
@@ -528,6 +539,7 @@ impl<S: Shell> Controller<S> {
             self.model.set_chatting(self.chat.is_busy());
             let effects = self.model.take_effects();
             if effects.is_empty() {
+                self.connect_settled();
                 return;
             }
             for e in effects {
@@ -601,6 +613,7 @@ impl<S: Shell> Controller<S> {
             }
             Msg::Loaded(l, r) => self.loaded(&l, r),
             Msg::Chat(m) => self.chat_said(m, now),
+            Msg::Connect(m) => self.connect_said(m),
             Msg::WebUrl(server, url, what) => {
                 self.model.set_web_url(&server, &url);
                 self.open_at(&url, &what);
@@ -655,6 +668,7 @@ impl<S: Shell> Controller<S> {
             Effect::Accepted(Then::Update(b)) => self.fetch_update(b),
             Effect::Accepted(Then::Trash(p)) => self.shell.trash(&p),
             Effect::Accepted(Then::Settings) => self.shell.show_settings(),
+            Effect::Accepted(Then::Connect) => self.connect_agreed(),
             Effect::Accepted(Then::Nothing | Then::Fetching) => {}
             Effect::Stopped(After::Quit) => self.exit(),
             Effect::Stopped(After::Update) => self.install(),
@@ -1176,6 +1190,7 @@ pub mod real {
 
     use super::{Backend, Link, Migration, Place, Ready, chat};
     use crate::agent::{self, Args, Engine, FindKey, Talk};
+    use crate::connect::{Done, Job, Models};
     use crate::host::{self, Sink, StartArgs};
     use crate::identity::{Identity, UPDATE_PUBLIC_KEYS};
     use crate::keys::Secret;
@@ -1194,9 +1209,15 @@ pub mod real {
         pub identity: Identity,
         pub version: String,
         pub legacy: Option<Box<dyn LegacyApp>>,
+        /// 모델 연결 — [`Real::models`] 로 만든다.
+        pub models: Models,
     }
 
     impl Real {
+        pub fn models(id: &Identity) -> Models {
+            super::connect::models(id)
+        }
+
         /// 지원 폴더 아래로 받는다. 제품은 묻은 키([`UPDATE_PUBLIC_KEYS`])로만 부른다.
         pub(super) fn fetch_with(
             &self,
@@ -1330,6 +1351,10 @@ pub mod real {
                 key,
             };
             Ok(Box::new(Engine::start(args, sink)?))
+        }
+
+        fn connect(&self, job: Job) -> Done {
+            self.models.run(job)
         }
 
         fn web_url(&self, server: &str) -> String {

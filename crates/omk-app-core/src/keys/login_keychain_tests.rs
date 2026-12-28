@@ -81,6 +81,7 @@ fn an_isolated_run_never_touches_the_login_keychain() {
     if let Some(tmp) = trapped() {
         let identity = Identity::new(tmp.to_str(), std::env::home_dir()).unwrap();
         let backend = Real {
+            models: Real::models(&identity),
             identity: identity.clone(),
             version: "0.0.0".into(),
             legacy: None,

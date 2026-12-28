@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{self, FindKey, Talk};
+use omk_app_core::connect::{Done, Job, Models, SaveForm, View};
 use omk_app_core::controller::{
     self, Backend, Handle, Hooks, Link, Migration, Place, Ready, Saved, ServerCheck, SettingsForm,
     Setup, Shell, check_server,
@@ -14,7 +15,7 @@ use omk_app_core::controller::{
 use omk_app_core::dialog::{ARM, Answer, Button};
 use omk_app_core::host::{HostMsg, Sink};
 use omk_app_core::keys::testing::MemoryStore;
-use omk_app_core::keys::{KeyCache, Secret};
+use omk_app_core::keys::{KeyCache, ProviderKey, Secret};
 use omk_app_core::l10n::{Lang, Strings, Text};
 use omk_app_core::menu::{Item, Menu, Pick};
 use omk_app_core::notice::{Click, Notice};
@@ -60,6 +61,8 @@ struct World {
     /// 놓아도 바로 끝나지 않는 엔진.
     stubborn_talk: bool,
     talk_fails: bool,
+    /// 모델 연결 — 시험이 만든 폴더와 가짜 보관함.
+    models: Option<Arc<Models>>,
 }
 
 #[derive(Clone, Default)]
@@ -135,6 +138,10 @@ impl Shell for Fake {
     }
     fn pick_chat_folder(&self, prompt: String) {
         self.log(format!("pick chat folder {prompt}"));
+    }
+    fn connect_changed(&self) {}
+    fn connect_saved(&self) {
+        self.log("connect_saved");
     }
     fn request_notifications(&self) {
         self.log("notifications");
@@ -270,6 +277,10 @@ impl Backend for FakeOs {
     fn tasks(&self, server: &str, _: &Secret, l: &Load) -> Loaded {
         self.0.log(format!("load {server} {l:?}"));
         Loaded::List(Ok(vec![]))
+    }
+    fn connect(&self, job: Job) -> Done {
+        let models = self.0.lock().models.clone();
+        models.map_or(Done::Lost, |m| m.run(job))
     }
     fn web_url(&self, server: &str) -> String {
         if server.contains("evil") {
@@ -1202,4 +1213,148 @@ fn an_abandoned_command_is_told_in_the_same_words() {
         Some(Strings::new(Lang::Ko).text(&n.body)),
         omk_bridge_core::request_guard::abandoned().error
     );
+}
+
+// ── 모델 연결 ──
+
+/// 모델 하나를 주는 서버 하나와, 그 서버를 볼 연결 창이 열린 앱.
+struct ConnectApp {
+    app: App,
+    dir: std::path::PathBuf,
+    store: MemoryStore,
+    url: String,
+    seen: omk_fake_model::Seen,
+    _server: tokio::runtime::Runtime,
+}
+
+impl Drop for ConnectApp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl ConnectApp {
+    fn new(tag: &str) -> ConnectApp {
+        let dir =
+            std::env::temp_dir().join(format!("omk-app-connect-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let store = MemoryStore::default();
+        let open = store.clone();
+        let models = Models::new(
+            dir.clone(),
+            move |_| Some(ProviderKey::new(Box::new(open.clone()))),
+            |_| None,
+        );
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let reply = omk_fake_model::plain("200 OK", &serde_json::json!({"data": [{"id": "m1"}]}));
+        let (url, seen) = server.block_on(omk_fake_model::serve(vec![reply]));
+        let app = App::new(&[], Some(KEY), |w| w.models = Some(Arc::new(models)));
+        app.handle.connect_visible(true);
+        ConnectApp {
+            app,
+            dir,
+            store,
+            url: format!("{url}/v1"),
+            seen,
+            _server: server,
+        }
+    }
+
+    fn view(&self) -> View {
+        let a = &self.app;
+        a.rt.block_on(a.handle.connect_view()).unwrap()
+    }
+
+    fn until(&self, what: &str, f: impl Fn(&View) -> bool) -> View {
+        self.app.until(what, |_| f(&self.view()));
+        self.view()
+    }
+}
+
+/// 연결해 보기 → 키를 보낼 곳을 확인 → 저장. 화면이 받는 값과 파일에는 키가 없다.
+#[test]
+fn a_connection_is_tried_asked_and_saved() {
+    let c = ConnectApp::new("saved");
+    let key = "sk-synthetic-2";
+    c.app.handle.connect_test(c.url.clone(), key, None);
+    assert_eq!(c.app.title(), "키를 보낼까요?");
+    assert_eq!(c.view().busy, Some("asking"));
+    assert!(c.seen.lock().unwrap().is_empty());
+    c.app.press(Button::Choice(0));
+    let v = c.until("붙어 봄", |v| v.tested.is_some());
+    assert!(c.seen.lock().unwrap()[0].0.contains(key));
+    assert!(!serde_json::to_string(&v).unwrap().contains(key));
+    c.app.handle.connect_save(SaveForm {
+        model: "m1".into(),
+        name: None,
+        context_tokens: None,
+    });
+    let v = c.until("저장", |v| v.busy.is_none() && v.tested.is_none());
+    assert_eq!((v.saved.len(), v.error), (1, None));
+    assert_eq!(
+        (v.saved[0].name.as_str(), v.saved[0].key),
+        ("local", "stored")
+    );
+    // 연결 창을 닫고 대화 창을 열 때다.
+    assert!(c.app.fake.at("connect_saved").is_some());
+    let file = std::fs::read_to_string(c.dir.join("providers.json")).unwrap();
+    assert!(!file.contains(key), "{file}");
+    assert!(c.store.value().unwrap().ends_with(key));
+}
+
+/// 거절하거나, 확인 창이 닫히거나, 연결 창을 닫으면 키는 나가지 않고 물음도 남지 않는다.
+#[test]
+fn a_key_stays_when_the_question_goes_away() {
+    let c = ConnectApp::new("stays");
+    let ask = || {
+        c.app
+            .handle
+            .connect_test(c.url.clone(), "sk-synthetic-3", None);
+        c.until("물음", |v| v.busy == Some("asking"));
+        assert_eq!(c.app.front().as_deref(), Some("키를 보낼까요?"));
+    };
+    ask();
+    c.app.press(Button::Choice(1));
+    assert_eq!(c.view().busy, None);
+    ask();
+    c.app.handle.dialog_closed(None);
+    assert_eq!(c.view().busy, None);
+    ask();
+    c.app.handle.connect_visible(false);
+    assert_eq!((c.view().busy, c.app.front()), (None, None));
+    assert!(c.seen.lock().unwrap().is_empty());
+}
+
+/// 묻는 동안 다른 주소를 고르면 앞의 물음은 사라지고, 그 키는 어디로도 가지 않는다.
+#[test]
+fn a_question_is_dropped_when_another_address_is_tried() {
+    let c = ConnectApp::new("later");
+    let h = &c.app.handle;
+    h.connect_test("https://api.example.com/v1".into(), "sk-synthetic-4", None);
+    c.until("물음", |v| v.busy == Some("asking"));
+    h.connect_test(c.url.clone(), "", None);
+    let v = c.until("붙어 봄", |v| v.tested.is_some());
+    assert!(!v.tested.unwrap().has_key);
+    assert_eq!(c.app.front(), None);
+    let seen = c.seen.lock().unwrap();
+    assert!(seen.iter().all(|(h, _)| !h.contains("authorization")));
+}
+
+#[test]
+fn the_guide_opens_only_our_page() {
+    let c = ConnectApp::new("guide");
+    c.app.handle.connect_guide();
+    c.app.until("설명서", |a| {
+        a.fake.all().iter().any(|l| l.starts_with("open "))
+    });
+    let log = c.app.fake.all();
+    let opened = log.iter().find(|l| l.starts_with("open ")).unwrap();
+    let page = "open https://github.com/openmake/openmake_code/blob/main/crates/omk-cli/README.md#";
+    assert!(opened.starts_with(page) && opened.is_ascii(), "{opened}");
 }

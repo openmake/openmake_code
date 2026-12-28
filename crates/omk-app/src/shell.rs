@@ -229,6 +229,11 @@ impl Shell for TrayShell {
         }
     }
 
+    // 연결 창은 아직 없다 — 창이 생기면 다시 그리게 한다.
+    fn connect_changed(&self) {}
+
+    fn connect_saved(&self) {}
+
     fn request_notifications(&self) {
         os::request_notifications();
     }

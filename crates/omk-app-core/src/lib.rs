@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod chat;
+pub mod connect;
 pub mod controller;
 pub mod dialog;
 pub mod download;

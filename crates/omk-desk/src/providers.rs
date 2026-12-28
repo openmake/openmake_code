@@ -420,6 +420,70 @@ pub fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<Kept, St
     Ok(Kept::Saved(None))
 }
 
+/// 있는 파일의 한 곳만 바꾼다. [`keep`] 과 달리 읽지 못하는 파일은 옮기지 않는다 — 새로 넣을 것이 없어, 옮기면 연결만 사라진다.
+fn change(
+    base: &Path,
+    name: &str,
+    edit: impl FnOnce(&mut Providers) -> Option<()>,
+) -> Result<(), String> {
+    let missing = || format!("{FILE}: 없는 연결입니다 — {name}");
+    if !valid_name(name) {
+        // 이름은 적지 않는다.
+        return Err(format!("{FILE}: 없는 연결입니다"));
+    }
+    if load(base)?.is_none() {
+        return Err(missing());
+    }
+    let _one = lock(base)?;
+    let mut all = load(base)?.unwrap_or_default();
+    edit(&mut all).ok_or_else(missing)?;
+    let text = serialize(&all);
+    parse(&text)?;
+    replace(base, FILE, &text)
+}
+
+/// 기본으로 고르기만 한다.
+pub fn choose(base: &Path, name: &str) -> Result<(), String> {
+    change(base, name, |all| {
+        let name = all.get(name)?.name.clone();
+        all.default = Some(name);
+        Some(())
+    })
+}
+
+/// 연결을 지운다. 고른 것이었으면 고른 것이 없게 된다 — 다른 연결을 대신 고르면 읽은 파일이 뜻하지 않은 곳으로 나간다.
+pub fn forget(base: &Path, name: &str) -> Result<(), String> {
+    change(base, name, |all| {
+        all.get(name)?;
+        all.all.retain(|p| p.name != name);
+        if all.default.as_deref() == Some(name) {
+            all.default = None;
+        }
+        Some(())
+    })
+}
+
+/// 모델만 바꾼다. `context` 를 주면 그 모델에 쓰일 컨텍스트 크기도 바꾼다.
+pub fn set_model(
+    base: &Path,
+    name: &str,
+    model: &str,
+    context: Option<usize>,
+) -> Result<(), String> {
+    change(base, name, |all| {
+        let p = all.all.iter_mut().find(|p| p.name == name)?;
+        p.model = Some(model.to_owned());
+        if let Some(n) = context {
+            // 모델마다 적힌 값이 먼저 쓰인다([`Provider::context_of`]).
+            match p.models.get_mut(model) {
+                Some(own) => *own = n,
+                None => p.context_tokens = Some(n),
+            }
+        }
+        Some(())
+    })
+}
+
 /// 읽지 못하는 파일을 옮기고 `write` 로 새로 쓴다 — 옮긴 이름. 쓰지 못하면(디스크가 찼을 때 등) 제자리에 돌려놓는다. 잠금을 쥐고 부른다.
 fn aside_then(
     base: &Path,
