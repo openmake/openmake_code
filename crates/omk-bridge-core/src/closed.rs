@@ -169,42 +169,48 @@ impl Closed {
 #[cfg(test)]
 mod tests {
     use super::{Closed, fold};
+    use crate::node_path::join;
     use crate::sandbox_profile::SecretLinks;
+
+    /// 이 OS 의 꼴로 쓴 경로 — 제품이 견주는 것은 푼 경로라 Windows 에서는 구분자가 `\` 다.
+    fn os(p: &str) -> String {
+        join(&[p])
+    }
 
     /// 거쳐 가는 링크는 지우지 못하고 그 폴더도 통째로 지우지 못한다. 옆의 것은 지운다.
     #[test]
     fn links_on_the_way_are_not_deleted() {
         let links = SecretLinks {
-            ways: vec!["/h/repo/in/a".into()],
-            tool_ways: vec!["/h/repo/t".into()],
+            ways: vec![os("/h/repo/in/a")],
+            tool_ways: vec![os("/h/repo/t")],
             ..SecretLinks::default()
         };
-        let closed = Closed::new("/h", "/h/repo", &links);
+        let closed = Closed::new(&os("/h"), &os("/h/repo"), &links);
         for p in ["/h/repo/in/a", "/h/repo/in", "/h/repo/t"] {
-            assert!(closed.check_delete(p, None).is_err(), "{p}");
-            assert!(closed.check(p, None).is_ok(), "{p}");
+            assert!(closed.check_delete(&os(p), None).is_err(), "{p}");
+            assert!(closed.check(&os(p), None).is_ok(), "{p}");
         }
-        assert!(closed.check_delete("/h/repo/in/b", None).is_ok());
+        assert!(closed.check_delete(&os("/h/repo/in/b"), None).is_ok());
     }
 
     /// 아직 없던 대상이 다른 표기로 생겨도 닫힌 자리다 — 풀어 쓴 한글과 악센트, 대소문자.
     #[test]
     fn a_place_made_later_under_another_spelling_is_closed() {
         let links = SecretLinks {
-            secrets: vec!["/h/repo/\u{e9}\u{ac00}\u{3c3}".into()],
+            secrets: vec![os("/h/repo/\u{e9}\u{ac00}\u{3c3}")],
             ..SecretLinks::default()
         };
-        let closed = Closed::new("/h", "/h/repo", &links);
+        let closed = Closed::new(&os("/h"), &os("/h/repo"), &links);
         for name in [
             "\u{e9}\u{ac00}\u{3c3}",
             "e\u{301}\u{1100}\u{1161}\u{3c3}",
             "\u{c9}\u{ac00}\u{3a3}",
             "E\u{301}\u{ac00}\u{3c2}",
         ] {
-            assert!(closed.has(&format!("/h/repo/{name}/id")), "{name}");
+            assert!(closed.has(&os(&format!("/h/repo/{name}/id"))), "{name}");
         }
-        assert!(!closed.has("/h/repo/e\u{ac00}\u{3c3}/id"));
-        assert!(!closed.has("/h/repo/\u{e9}\u{ac01}\u{3c3}/id"));
+        assert!(!closed.has(&os("/h/repo/e\u{ac00}\u{3c3}/id")));
+        assert!(!closed.has(&os("/h/repo/\u{e9}\u{ac01}\u{3c3}/id")));
     }
 
     #[test]
