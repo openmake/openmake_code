@@ -454,9 +454,9 @@ fn a_direct_401_points_at_providers_json() {
     assert_eq!(r.err.matches(hint).count(), 1, "{}", r.err);
 }
 
-/// 키가 적힌 연결의 글은 그대로다 — 앱의 키를 말하지 않는다.
+/// 파일의 키를 거절당하면, 앱에 넣은 새 키는 앱에만 있다고 말한다. 키의 값은 말하지 않는다.
 #[test]
-fn a_refused_key_in_the_file_is_not_blamed_on_the_app() {
+fn a_refused_key_in_the_file_is_told_apart_from_the_one_in_the_app() {
     let refused = |status| {
         (
             status,
@@ -477,7 +477,9 @@ fn a_refused_key_in_the_file_is_not_blamed_on_the_app() {
     server.join().unwrap();
     let told = "키가 받아들여지지 않았습니다 — providers.json 의 local 을 확인하세요";
     assert!(r.err.contains(told), "{}", r.err);
-    assert!(!r.err.contains("앱에서"), "{}", r.err);
+    let hint = "앱에 새 키를 넣었다면 그 키는 앱에만 있습니다";
+    assert_eq!(r.err.matches(hint).count(), 1, "{}", r.err);
+    assert!(!r.err.contains("sk-synthetic-9"), "{}", r.err);
 }
 
 #[test]

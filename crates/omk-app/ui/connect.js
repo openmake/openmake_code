@@ -19,7 +19,13 @@ const BUSY = {
 const HAS = {
   none: 'connect.has.none',
   stored: 'connect.has.stored',
-  needed: 'connect.has.needed'
+  needed: 'connect.has.needed',
+  unseen: 'connect.has.unseen'
+};
+// 쓰는 키가 어디 있는가. 보관함을 보지 않아 모르면 오지 않는다 — 그때는 있다고만 한다.
+const FROM = {
+  app: 'connect.has.app',
+  file: 'connect.has.file'
 };
 
 const HELP = { address: 'addressHelp', key: 'keyHelp', context: 'contextHelp' };
@@ -172,6 +178,8 @@ function show() {
       let keyText = '';
       if (item.key === 'env') {
         keyText = t('connect.has.env', item.env || '');
+      } else if (Object.hasOwn(FROM, item.key_from)) {
+        keyText = t(FROM[item.key_from]);
       } else if (Object.hasOwn(HAS, item.key)) {
         keyText = t(HAS[item.key]);
       }

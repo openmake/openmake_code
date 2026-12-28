@@ -176,6 +176,9 @@
 "connect.current" = "In use";
 "connect.has.none" = "No key";
 "connect.has.stored" = "Key stored";
+"connect.has.app" = "Key entered in the app";
+"connect.has.file" = "Key in the file (providers.json)";
+"connect.has.unseen" = "The key is checked when you use this connection";
 "connect.has.env" = "Key: environment variable %@";
 "connect.has.needed" = "Enter this connection's key in the app";
 "connect.enterKey" = "Enter key";

@@ -1190,6 +1190,41 @@ fn where_the_key_comes_from_is_not_guessed() {
     assert_eq!(p.store("a").lock().reads, 0);
 }
 
+/// 환경 변수의 값이 바뀌어도 앱에 넣은 키를 쓰고, 그렇다고 말한다. 앱을 어떻게 켰는지에 따라 변수가 보이기도 안 보이기도 해서, 값을 견주면 켤
+/// 때마다 쓰는 키가 달라진다.
+#[test]
+fn a_key_in_the_app_is_used_whatever_the_variable_holds() {
+    let p = pc("env-later");
+    p.write(&format!(
+        r#"{{"default":"a","providers":{{"a":{{"base_url":"{REMOTE}","model":"m0","api_key_env":"MY_KEY"}}}}}}"#
+    ));
+    // 켤 때마다 새로 읽는 앱이다.
+    let started = |value: Option<&'static str>| {
+        let store = p.store("a");
+        Models::new(
+            p.base.clone(),
+            move |_| Some(ProviderKey::new(Box::new(store.clone()))),
+            move |_| value.map(str::to_owned),
+        )
+    };
+    let used = |m: &Models| {
+        let all = providers::load(&p.base).unwrap().unwrap();
+        let v = m.list().rows.iter().map(SavedView::from).next().unwrap();
+        let k = m.key(all.get("a").unwrap()).value;
+        (k.map(|k| k.expose().to_owned()), v.key, v.key_from)
+    };
+    // Dock 에서 켠 앱에는 변수가 보이지 않는다 — 앱에 넣게 한다.
+    let dock = started(None);
+    assert_eq!(used(&dock), (None, "needed", None));
+    let mut new = new_one(true, Some(KEY));
+    new.known = true;
+    assert!(matches!(dock.run(Job::Save(new)), Done::Changed(Ok(_), _)));
+    for value in [None, Some("sk-old"), Some("sk-new")] {
+        let app = (Some(KEY.to_owned()), "stored", Some("app"));
+        assert_eq!(used(&started(value)), app);
+    }
+}
+
 /// 어디에 잘못 적은 키도 화면과 오류 글에 실리지 않는다.
 #[test]
 fn a_key_in_a_malformed_file_is_not_shown() {
