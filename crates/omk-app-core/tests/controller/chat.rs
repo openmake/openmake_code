@@ -475,6 +475,26 @@ fn a_downloaded_update_that_is_no_longer_published_is_dropped() {
     }
 }
 
+/// 미뤄 둔 설치를 메뉴에서 다시 고르면, 아직 게시된 판인지 먼저 확인한다.
+#[test]
+fn a_put_off_update_is_checked_again_before_it_is_offered() {
+    let a = App::chatting(|w| w.update = Some(Choice::Update(block())));
+    a.handle.pick(Pick::CheckUpdates);
+    a.title();
+    a.press(Button::Choice(0));
+    a.until("받은 뒤의 물음", |a| {
+        a.front().as_deref() == Some(READY)
+    });
+    a.press(Button::Choice(1));
+    assert_eq!(a.update_item(), "새 버전 v0.9.0 설치…");
+    a.fake.lock().update = Some(Choice::Latest);
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("확인의 답", |a| a.front().is_some());
+    assert_ne!(a.front().as_deref(), Some(READY));
+    assert_eq!(a.update_item(), "업데이트 확인…");
+    assert_eq!(a.count("talk dropped") + a.count("exit"), 0);
+}
+
 /// 도는 동안에는 되돌리기도 비교도 듣지 않는다. 되돌리기의 끝은 알리지 않는다.
 #[test]
 fn undoing_waits_for_the_answer_and_ends_quietly() {

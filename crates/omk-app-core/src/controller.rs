@@ -953,10 +953,6 @@ impl<S: Shell> Controller<S> {
 
     /// 업데이트를 확인한다. 사용자가 물은 것(`asked`)은 이미 도는 일이 있어도 말없이 버리지 않는다.
     fn check_update(&mut self, asked: bool) {
-        // 받아 둔 것이 있으면 다시 받지 않는다. 바꿔 넣는 중이면 묻지 않는다.
-        if asked && self.update_file.is_some() && !matches!(self.busy, Busy::Fetching(_)) {
-            return self.ask_install();
-        }
         match &mut self.busy {
             Busy::Idle => {}
             Busy::Checking { asked: a } => {
