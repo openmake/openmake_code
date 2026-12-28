@@ -119,7 +119,7 @@ impl ToolResult {
 
 pub struct Tools {
     core: BridgeCore,
-    check_timeout: Duration,
+    pub(crate) check_timeout: Duration,
     pub(crate) changes: Changes,
     pub(crate) asker: Asker,
     mcp: Option<McpTools>,

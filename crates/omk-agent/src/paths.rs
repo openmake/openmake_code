@@ -12,7 +12,7 @@ use omk_bridge_core::scope::safe_from;
 pub(crate) const FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// 자격증명 목록 밖에서 더 막는 폴더 — CLI 의 API 키와 git 원격의 토큰이 있다. code_nav 의 훑기도 이 둘을 뺀다.
 const PRIVATE_DIRS: [&str; 2] = [".openmake", ".git"];
-const PRIVATE: &str = "자격증명이 있을 수 있는 경로라 다루지 않습니다";
+pub(crate) const PRIVATE: &str = "자격증명이 있을 수 있는 경로라 다루지 않습니다";
 
 /// 확인한 자리.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -6,7 +6,7 @@ mod support;
 
 use std::os::unix::fs::symlink;
 
-use omk_agent::{Access, ChangePolicy, Tools};
+use omk_agent::{Access, ChangePolicy, Tools, Unread};
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::ConfirmAnswer;
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult};
@@ -88,11 +88,13 @@ fn agent_tools_refuse_closed_places_by_where_they_lead() {
             }
             assert!(tools.real_file(p).await.is_err(), "{p}");
             assert!(tools.text(p).await.is_err(), "{p}");
+            assert_eq!(tools.body(p).await, Err(Unread::Private), "{p}");
         }
         for d in ["ssh", "around", "own", "config/gcloud"] {
             assert!(!call("list", json!({"path": d})).await.ok, "{d}");
             assert!(!call("test_detect", json!({"path": d})).await.ok, "{d}");
             assert!(tools.entries(d).await.is_err(), "{d}");
+            assert_eq!(tools.listed(d, 9).await, Err(Unread::Private), "{d}");
         }
         let r = call("write", json!({"path": "ssh/new", "content": "x"})).await;
         assert!(!r.ok && !t.0.join("w/ssh/new").exists(), "{r:?}");
@@ -115,6 +117,15 @@ fn agent_tools_refuse_closed_places_by_where_they_lead() {
             tools.entries("").await.unwrap(),
             ["a.txt", "config/", "open.txt", "src/"]
         );
+        let got = tools.listed("", 9).await.unwrap();
+        let names: Vec<_> = got.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["config", "src", "a.txt", "open.txt"]);
+        let found = tools.found().await.unwrap().files;
+        assert!(
+            !found.iter().any(|f| CLOSED.contains(&f.as_str())),
+            "{found:?}"
+        );
+        assert!(found.contains(&"config/other".into()), "{found:?}");
         for p in OPEN {
             assert!(call("read", json!({"path": p})).await.ok, "{p}");
         }

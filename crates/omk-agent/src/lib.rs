@@ -13,6 +13,7 @@
 
 mod again;
 mod agents;
+mod browse;
 mod change;
 mod chat;
 mod compact;
@@ -44,6 +45,7 @@ mod tools;
 mod undo;
 
 pub use agents::{Access, Asker, Subagent};
+pub use browse::{Body, Entry, Found, Listed, Unread};
 pub use change::{
     Change, ChangeAnswer, ChangeConfirm, ChangeKind, ChangePolicy, ChangeTold, ToldChange,
     told_change,
