@@ -4,7 +4,16 @@
 
 | 모듈 | 하는 일 |
 |---|---|
-| `private_file` | `~/.openmake` 아래의 내 파일 — 심볼릭 링크와 남의 것은 읽지도 쓰지도 않는다 |
+| `private_file` | `~/.openmake` 아래의 내 파일 — 심볼릭 링크와 남의 것은 읽지도 쓰지도 않는다. 여러 창 사이의 잠금 |
+| `config` | `~/.openmake/config.json` 과 PC id — Node 판과 같은 자리·형식 |
+| `agent_config` | `~/.openmake/agent.json` 과 사용자의 `AGENTS.md` |
+| `providers` · `link` | 모델 연결(`providers.json`)을 읽고 고치고, 이번에 쓸 연결을 고른다 |
+| `probe` | 이 PC 의 모델 서버를 찾고(키를 싣지 않는다), 적은 주소에 붙어 본다 |
+| `sessions` | 세션 파일 — 저장하고, 고르고, 잇는다 |
+| `undo_store` | 되돌리기 저장소 — 세션마다 내용 조각과 목록 |
+| `trust` | 허락의 기록 — 폴더·꾸러미마다 무엇을 허락했는지 |
+| `commands` | 사용자 명령 — 폴더의 `*.md` 가 `/이름` 명령이 된다 |
+| `api` | 한도와 REST 오류의 글 |
 | `json_help` | 사람이 고치는 JSON 을 읽고, 틀린 곳을 알린다 |
 | `text` | 길이·자르기·공백·시각 — Node 판과 같은 셈 |
 

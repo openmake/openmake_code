@@ -24,7 +24,7 @@ const NONE_HERE: &str = "이 폴더에 그런 세션이 없습니다";
 
 /// 한 작업 폴더의 세션들.
 #[derive(Clone)]
-pub(crate) struct Store {
+pub struct Store {
     /// `~/.openmake`.
     base: PathBuf,
     /// 심링크를 푼 작업 폴더.
@@ -33,10 +33,10 @@ pub(crate) struct Store {
 }
 
 /// 목록의 한 줄.
-pub(crate) struct Row {
-    pub(crate) id: String,
+pub struct Row {
+    pub id: String,
     /// 읽지 못했으면 까닭.
-    pub(crate) loaded: Result<Loaded, String>,
+    pub loaded: Result<Loaded, String>,
 }
 
 /// 파일 이름이 될 수 있는 id 인가 — 경로를 끼워 넣지 못하게 만든 꼴(UUID)만 받는다.
@@ -96,22 +96,22 @@ fn append(f: &mut Locked, text: &str) -> Result<(), String> {
 }
 
 /// `YYYY-MM-DD`.
-pub(crate) fn day(t: OffsetDateTime) -> String {
+pub fn day(t: OffsetDateTime) -> String {
     format!("{:04}-{:02}-{:02}", t.year(), u8::from(t.month()), t.day())
 }
 
 /// 지금(초, UNIX).
-pub(crate) fn unix_now() -> i64 {
+pub fn unix_now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
 
 /// 지금([`stamp`]).
-pub(crate) fn now() -> String {
+pub fn now() -> String {
     stamp(OffsetDateTime::now_utc())
 }
 
 /// RFC 3339, UTC, 초까지 — 글자 순서가 시간 순서다.
-pub(crate) fn stamp(t: OffsetDateTime) -> String {
+pub fn stamp(t: OffsetDateTime) -> String {
     format!(
         "{}T{:02}:{:02}:{:02}Z",
         day(t),
@@ -123,13 +123,13 @@ pub(crate) fn stamp(t: OffsetDateTime) -> String {
 
 /// 저장된 대화가 마지막으로 붙은 곳(제공자, 주소). 붙은 곳을 적지 않던 판은 OpenMake 로만 이었으므로 기록이 없으면 OpenMake 이고,
 /// 주소는 모르니 비운다.
-pub(crate) fn linked(c: &Conversation) -> (String, String) {
+pub fn linked(c: &Conversation) -> (String, String) {
     let (provider, dest) = c.last_link().unwrap_or((OPENMAKE, ""));
     (provider.to_owned(), dest.to_owned())
 }
 
 impl Store {
-    pub(crate) fn new(base: &Path, folder: &str) -> Result<Store, String> {
+    pub fn new(base: &Path, folder: &str) -> Result<Store, String> {
         let folder =
             realpath::native(folder).map_err(|_| format!("폴더가 존재하지 않습니다: {folder}"))?;
         // 폴더 해시는 기기 id 와 같은 셈이다(sha256 앞 12자). 겹쳐도 파일 첫 줄의 폴더로 가린다.
@@ -143,11 +143,11 @@ impl Store {
     }
 
     /// 심링크를 푼 작업 폴더.
-    pub(crate) fn folder(&self) -> &str {
+    pub fn folder(&self) -> &str {
         &self.folder
     }
 
-    pub(crate) fn dir(&self) -> &Path {
+    pub fn dir(&self) -> &Path {
         &self.dir
     }
 
@@ -195,7 +195,7 @@ impl Store {
     }
 
     /// 새 세션 — 파일은 첫 기록 때 만든다.
-    pub(crate) fn start(&self) -> Result<(String, Journal), String> {
+    pub fn start(&self) -> Result<(String, Journal), String> {
         let id = uuid_v4()?;
         let (store, name) = (self.clone(), id.clone());
         let mut file = None;
@@ -210,7 +210,7 @@ impl Store {
     }
 
     /// 이어 할 세션. 돌려준 `Journal` 을 쥔 동안 다른 창은 이 세션을 열지 못한다.
-    pub(crate) fn resume(&self, id: &str) -> Result<(Loaded, Journal), String> {
+    pub fn resume(&self, id: &str) -> Result<(Loaded, Journal), String> {
         if !valid_id(id) {
             return Err(
                 "세션 id 의 꼴이 아닙니다 — id 없이 `openmake-code agent --resume` 을 쓰면 골라 엽니다".to_owned(),
@@ -273,7 +273,7 @@ impl Store {
     }
 
     /// 세션이 마지막으로 붙은 곳([`linked`]) — 열어 이어 쓰지 않고 읽기만 한다. 읽지 못하는 세션은 [`resume`](Self::resume) 이 까닭을 말한다.
-    pub(crate) fn last_link(&self, id: &str) -> Option<(String, String)> {
+    pub fn last_link(&self, id: &str) -> Option<(String, String)> {
         if !valid_id(id) {
             return None;
         }
@@ -283,14 +283,14 @@ impl Store {
     }
 
     /// 마지막으로 쓴 세션의 id.
-    pub(crate) fn last(&self) -> Result<Option<String>, String> {
+    pub fn last(&self) -> Result<Option<String>, String> {
         // 만들자마자 죽어 빈 파일은 세션이 아니다.
         let empty = |id: &String| fs::metadata(self.file(id)).is_ok_and(|m| m.len() == 0);
         Ok(self.ids()?.into_iter().find(|id| !empty(id)))
     }
 
     /// 최근에 쓴 것부터 하나씩 읽는다 — 모두 쥐면 큰 세션이 많을 때 메모리를 많이 쓴다.
-    pub(crate) fn rows(&self) -> Result<impl Iterator<Item = Row>, String> {
+    pub fn rows(&self) -> Result<impl Iterator<Item = Row>, String> {
         let row = |id: String| Row {
             loaded: open(&self.file(&id), false)
                 .and_then(|f| read(&f))
@@ -301,7 +301,7 @@ impl Store {
     }
 
     /// 깨진 세션도 지운다. 쓰는 중인 것은 지우지 않는다.
-    pub(crate) fn delete(&self, id: &str) -> Result<(), String> {
+    pub fn delete(&self, id: &str) -> Result<(), String> {
         let path = self.file(id);
         if !valid_id(id) || !self.exists()? || fs::symlink_metadata(&path).is_err() {
             return Err(NONE_HERE.to_owned());
@@ -329,7 +329,7 @@ impl Store {
     }
 
     /// 이 폴더의 세션을 모두 지운다 — 지운 수와, 지우지 못한 것(id, 까닭).
-    pub(crate) fn delete_all(&self) -> Result<(usize, Vec<(String, String)>), String> {
+    pub fn delete_all(&self) -> Result<(usize, Vec<(String, String)>), String> {
         let (mut gone, mut kept) = (0, Vec::new());
         for id in self.ids()? {
             match self.delete(&id) {

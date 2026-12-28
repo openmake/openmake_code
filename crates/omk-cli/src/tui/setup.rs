@@ -18,9 +18,10 @@ use super::term::Full;
 use super::text::{Spans, color, dim, fit, styled, width, wrap};
 use crate::context::{Context, Stop};
 use crate::out;
+use crate::probe::{self, Found};
 use crate::providers::{Provider, looks_like_key};
 use crate::run::{SIGINT_EXIT, Signals};
-use crate::setup::{self, Found, Saved, Setup, Step};
+use crate::setup::{self, Saved, Setup, Step};
 
 const MARK: &str = "> ";
 
@@ -275,12 +276,12 @@ fn masked(input: &Input, wide: usize) -> (Vec<String>, (usize, usize)) {
 /// 이 단계가 시키는 일 — 없으면 `None`.
 fn job(setup: &Setup, plain_remote: bool) -> Option<Job> {
     match setup.step() {
-        Step::Scanning => Some(Box::pin(async { Got::Found(setup::scan().await) })),
+        Step::Scanning => Some(Box::pin(async { Got::Found(probe::scan().await) })),
         Step::Testing => {
             let to = setup.to_test(&|name| std::env::var(name).ok());
             Some(Box::pin(async move {
                 Got::Tested(match to {
-                    Ok((url, key)) => setup::test(&url, key.as_deref(), plain_remote).await,
+                    Ok((url, key)) => probe::test(&url, key.as_deref(), plain_remote).await,
                     Err(why) => Err(why),
                 })
             }))

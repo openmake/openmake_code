@@ -6,21 +6,21 @@ use std::path::{Path, PathBuf};
 use omk_agent::{Access, Origin, Place, split_frontmatter};
 use omk_bridge_host::visible;
 
-pub(crate) const FILE_MAX: u64 = 64 * 1024;
+pub const FILE_MAX: u64 = 64 * 1024;
 /// 폴더 하나에서 보는 명령의 수.
 const COMMANDS_MAX: usize = 1_000;
 /// 설명의 상한(글자) — 목록의 한 줄이다.
 const DESCRIPTION_MAX: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Custom {
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) mode: Option<Access>,
-    pub(crate) template: String,
-    pub(crate) origin: Origin,
+pub struct Custom {
+    pub name: String,
+    pub description: String,
+    pub mode: Option<Access>,
+    pub template: String,
+    pub origin: Origin,
     /// 받은 것이면 온 곳.
-    pub(crate) place: Option<Place>,
+    pub place: Option<Place>,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -32,7 +32,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// 폴더의 `*.md` — 깊이 2까지. `builtin`은 내장 명령의 이름들. 둘째는 알릴 글.
-pub(crate) fn load(dir: &Path, origin: Origin, builtin: &[&str]) -> (Vec<Custom>, Vec<String>) {
+pub fn load(dir: &Path, origin: Origin, builtin: &[&str]) -> (Vec<Custom>, Vec<String>) {
     let mut out = Vec::new();
     let mut notices = Vec::new();
     let mut files = Vec::new();
@@ -126,7 +126,7 @@ fn load_one(
     Ok((command, told))
 }
 
-pub(crate) fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     let spaced: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -135,7 +135,7 @@ pub(crate) fn one_line(text: &str) -> String {
 }
 
 /// 일반 파일만 — 링크는 따라가지 않고, FIFO·장치는 열지 않는다(멈출 수 있다). 읽는 동안에도 상한을 센다.
-pub(crate) fn read_text(path: &Path) -> Result<String, String> {
+pub fn read_text(path: &Path) -> Result<String, String> {
     let unreadable = |_| "읽지 못해 쓰지 않습니다".to_owned();
     let meta = std::fs::symlink_metadata(path).map_err(unreadable)?;
     if meta.file_type().is_symlink() {
@@ -155,7 +155,7 @@ pub(crate) fn read_text(path: &Path) -> Result<String, String> {
 }
 
 /// `x.md` 의 이름 `x`. 대문자가 섞인 확장자(`x.MD`)는 이름 그대로다 — 점이 있어 규칙에 어긋난다고 알리게 된다.
-pub(crate) fn md_name(file: &str) -> Option<&str> {
+pub fn md_name(file: &str) -> Option<&str> {
     let odd = || file.to_ascii_lowercase().ends_with(".md").then_some(file);
     file.strip_suffix(".md").or_else(odd)
 }
@@ -185,7 +185,7 @@ fn collect(dir: &Path, group: Option<&str>, out: &mut Vec<(String, PathBuf)>) {
 
 /// 따옴표로 묶인 낱말은 하나로(따옴표는 뗀다). 닫히지 않은 따옴표는 끝까지 한 낱말이다.
 /// 낱말 가운데의 따옴표는 글자다 — `don't` 뒤가 모두 한 낱말이 되지 않는다.
-pub(crate) fn split_args(args: &str) -> Vec<String> {
+pub fn split_args(args: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
@@ -218,7 +218,7 @@ pub(crate) fn split_args(args: &str) -> Vec<String> {
 
 /// `$ARGUMENTS`·`$1`…`$9`. 이스케이프는 없다 — `\$1`의 `$1`도 바뀐다. 가장 큰 번호가 나머지 낱말을 모두 받는다 —
 /// `$ARGUMENTS`가 함께 있으면 전체를 이미 받으므로 그 낱말만이다. 채운 글은 다시 채우지 않는다.
-pub(crate) fn expand(template: &str, args: &str) -> String {
+pub fn expand(template: &str, args: &str) -> String {
     let words = split_args(args);
     let mut max_used = 0;
     let mut scan = template;
@@ -270,7 +270,7 @@ pub(crate) fn expand(template: &str, args: &str) -> String {
 }
 
 /// 템플릿에 `` !`…` ``가 있는가 — 돌리지 않는다고 알리는 데 쓴다.
-pub(crate) fn has_shell(template: &str) -> bool {
+pub fn has_shell(template: &str) -> bool {
     template
         .split_once("!`")
         .is_some_and(|(_, rest)| rest.contains('`'))

@@ -11,54 +11,54 @@ use serde_json::{Value, json};
 use crate::agent_config::inside;
 use crate::private_file;
 
-pub(crate) const FILE: &str = "trust.json";
+pub const FILE: &str = "trust.json";
 const FILE_MAX: u64 = 1 << 20;
 const TREE_FILES_MAX: usize = 2_000;
 /// 폴더까지 센 항목의 상한 — 빈 폴더만 많은 것도 끝없이 훑지 않는다.
-pub(crate) const TREE_ENTRIES_MAX: usize = 2 * TREE_FILES_MAX;
+pub const TREE_ENTRIES_MAX: usize = 2 * TREE_FILES_MAX;
 const TREE_BYTES_MAX: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Text {
+pub enum Text {
     Allow,
     Deny,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct FolderTrust {
-    pub(crate) path: String,
-    pub(crate) text: Option<Text>,
-    pub(crate) perms: Option<String>,
-    pub(crate) decided: String,
+pub struct FolderTrust {
+    pub path: String,
+    pub text: Option<Text>,
+    pub perms: Option<String>,
+    pub decided: String,
     /// 허락한 글의 본문 — 바뀌면 알리기만 한다.
-    pub(crate) body: Option<String>,
-    pub(crate) mcp: BTreeMap<String, String>,
+    pub body: Option<String>,
+    pub mcp: BTreeMap<String, String>,
     /// 쓰지 않기로 한 서버 — 항목이 그대로인 동안 다시 묻지 않는다.
-    pub(crate) refused: BTreeMap<String, String>,
+    pub refused: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct BundleTrust {
-    pub(crate) version: String,
-    pub(crate) digest: String,
-    pub(crate) mcp: BTreeMap<String, String>,
-    pub(crate) refused: BTreeMap<String, String>,
+pub struct BundleTrust {
+    pub version: String,
+    pub digest: String,
+    pub mcp: BTreeMap<String, String>,
+    pub refused: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Trust {
+pub struct Trust {
     folders: BTreeMap<String, FolderTrust>,
     bundles: BTreeMap<String, BundleTrust>,
 }
 
 /// 홈이나 `~/.openmake` 가 작업 폴더 안(또는 같음)인가. 그러면 모델의 명령이 `trust.json` 을 고칠 수 있어, 폴더가 스스로를
 /// 믿게 하지 못하게 읽지도 쓰지도 않는다.
-pub(crate) fn within(base: &Path, home: &str, folder: &str) -> bool {
+pub fn within(base: &Path, home: &str, folder: &str) -> bool {
     inside(Path::new(home), folder) || inside(base, folder)
 }
 
 /// 없으면 빈 것. 읽지 못하면 Err(까닭).
-pub(crate) fn load(base: &Path) -> Result<Trust, String> {
+pub fn load(base: &Path) -> Result<Trust, String> {
     match private_file::read_text(base, FILE, FILE_MAX, true)? {
         None => Ok(Trust::default()),
         Some(text) => parse(&text),
@@ -67,7 +67,7 @@ pub(crate) fn load(base: &Path) -> Result<Trust, String> {
 
 /// 다시 읽어 `change`를 적용하고 바꿔 넣는다(`providers.rs` 의 `update` 와 같은 규칙). 잠그지 않는다 — 두 창이 꼭 겹치면
 /// 한쪽의 답이 빠지고, 빠진 것은 답이 없는 것이라 다음에 다시 묻는다. 없던 허락이 생기지는 않는다.
-pub(crate) fn update(base: &Path, change: impl FnOnce(&mut Trust)) -> Result<(), String> {
+pub fn update(base: &Path, change: impl FnOnce(&mut Trust)) -> Result<(), String> {
     let mut trust = load(base)?;
     change(&mut trust);
     let text = serialize(&trust);
@@ -77,7 +77,7 @@ pub(crate) fn update(base: &Path, change: impl FnOnce(&mut Trust)) -> Result<(),
 }
 
 /// 폴더의 키 — 실제 경로 sha256의 앞 12자.
-pub(crate) fn folder_key(real_path: &str) -> String {
+pub fn folder_key(real_path: &str) -> String {
     sha256_hex(real_path.as_bytes())[..12].to_owned()
 }
 
@@ -101,7 +101,7 @@ impl Trust {
     }
 
     /// 글 확장의 답 — 적힌 `perms`가 다르면 None(다시 묻는다). 빈 값은 허락이 아니다.
-    pub(crate) fn text(&self, path: &str, perms: &str) -> Option<Text> {
+    pub fn text(&self, path: &str, perms: &str) -> Option<Text> {
         if perms.is_empty() {
             return None;
         }
@@ -111,55 +111,55 @@ impl Trust {
             .flatten()
     }
 
-    pub(crate) fn asked_before(&self, path: &str) -> bool {
+    pub fn asked_before(&self, path: &str) -> bool {
         self.folder(path).is_some_and(|f| f.text.is_some())
     }
 
     /// 마지막 답이 허락인가 — 지금 있는 확장의 권한과 견주지 않는다.
-    pub(crate) fn allowed(&self, path: &str) -> bool {
+    pub fn allowed(&self, path: &str) -> bool {
         self.folder(path)
             .is_some_and(|f| f.text == Some(Text::Allow))
     }
 
-    pub(crate) fn set_text(&mut self, path: &str, t: Text, perms: &str, now: &str) {
+    pub fn set_text(&mut self, path: &str, t: Text, perms: &str, now: &str) {
         let folder = self.folder_mut(path);
         folder.text = Some(t);
         folder.perms = Some(perms.to_owned());
         folder.decided = now.to_owned();
     }
 
-    pub(crate) fn body(&self, path: &str) -> Option<&str> {
+    pub fn body(&self, path: &str) -> Option<&str> {
         self.folder(path)?.body.as_deref()
     }
 
-    pub(crate) fn set_body(&mut self, path: &str, body: &str) {
+    pub fn set_body(&mut self, path: &str, body: &str) {
         self.folder_mut(path).body = Some(body.to_owned());
     }
 
-    pub(crate) fn mcp_refused(&self, path: &str, server: &str, digest: &str) -> bool {
+    pub fn mcp_refused(&self, path: &str, server: &str, digest: &str) -> bool {
         let found = self.folder(path).and_then(|f| f.refused.get(server));
         found.is_some_and(|d| d == digest)
     }
 
-    pub(crate) fn refuse_mcp(&mut self, path: &str, server: &str, digest: &str) {
+    pub fn refuse_mcp(&mut self, path: &str, server: &str, digest: &str) {
         let folder = self.folder_mut(path);
         folder.mcp.remove(server);
         folder.refused.insert(server.to_owned(), digest.to_owned());
     }
 
-    pub(crate) fn bundle_mcp_refused(&self, name: &str, server: &str, digest: &str) -> bool {
+    pub fn bundle_mcp_refused(&self, name: &str, server: &str, digest: &str) -> bool {
         let found = self.bundles.get(name).and_then(|b| b.refused.get(server));
         found.is_some_and(|d| d == digest)
     }
 
-    pub(crate) fn refuse_bundle_mcp(&mut self, name: &str, server: &str, digest: &str) {
+    pub fn refuse_bundle_mcp(&mut self, name: &str, server: &str, digest: &str) {
         if let Some(b) = self.bundles.get_mut(name) {
             b.mcp.remove(server);
             b.refused.insert(server.to_owned(), digest.to_owned());
         }
     }
 
-    pub(crate) fn mcp_allowed(&self, path: &str, server: &str, digest: &str) -> bool {
+    pub fn mcp_allowed(&self, path: &str, server: &str, digest: &str) -> bool {
         !digest.is_empty()
             && self
                 .folder(path)
@@ -167,17 +167,17 @@ impl Trust {
                 .is_some_and(|d| d == digest)
     }
 
-    pub(crate) fn allow_mcp(&mut self, path: &str, server: &str, digest: &str) {
+    pub fn allow_mcp(&mut self, path: &str, server: &str, digest: &str) {
         let folder = self.folder_mut(path);
         folder.refused.remove(server);
         folder.mcp.insert(server.to_owned(), digest.to_owned());
     }
 
-    pub(crate) fn bundle(&self, name: &str) -> Option<&BundleTrust> {
+    pub fn bundle(&self, name: &str) -> Option<&BundleTrust> {
         self.bundles.get(name)
     }
 
-    pub(crate) fn bundle_mcp_allowed(&self, name: &str, server: &str, digest: &str) -> bool {
+    pub fn bundle_mcp_allowed(&self, name: &str, server: &str, digest: &str) -> bool {
         !digest.is_empty()
             && self
                 .bundles
@@ -187,37 +187,37 @@ impl Trust {
     }
 
     /// 적히지 않은 꾸러미의 서버는 적지 않는다.
-    pub(crate) fn allow_bundle_mcp(&mut self, name: &str, server: &str, digest: &str) {
+    pub fn allow_bundle_mcp(&mut self, name: &str, server: &str, digest: &str) {
         if let Some(b) = self.bundles.get_mut(name) {
             b.refused.remove(server);
             b.mcp.insert(server.to_owned(), digest.to_owned());
         }
     }
 
-    pub(crate) fn folders(&self) -> impl Iterator<Item = &FolderTrust> {
+    pub fn folders(&self) -> impl Iterator<Item = &FolderTrust> {
         self.folders.values()
     }
 
-    pub(crate) fn bundles(&self) -> impl Iterator<Item = (&String, &BundleTrust)> {
+    pub fn bundles(&self) -> impl Iterator<Item = (&String, &BundleTrust)> {
         self.bundles.iter()
     }
 
     /// 그 폴더의 답을 모두 지운다. 지웠으면 참.
-    pub(crate) fn forget_folder(&mut self, path: &str) -> bool {
+    pub fn forget_folder(&mut self, path: &str) -> bool {
         self.folder(path).is_some() && self.folders.remove(&folder_key(path)).is_some()
     }
 
-    pub(crate) fn forget_bundle(&mut self, name: &str) -> bool {
+    pub fn forget_bundle(&mut self, name: &str) -> bool {
         self.bundles.remove(name).is_some()
     }
 
-    pub(crate) fn set_bundle(&mut self, name: &str, b: BundleTrust) {
+    pub fn set_bundle(&mut self, name: &str, b: BundleTrust) {
         self.bundles.insert(name.to_owned(), b);
     }
 }
 
 /// 키를 정렬하고 공백 없이 다시 쓴 JSON의 sha256.
-pub(crate) fn digest(v: &Value) -> String {
+pub fn digest(v: &Value) -> String {
     sha256_hex(canonical(v).as_bytes())
 }
 
@@ -241,7 +241,7 @@ fn canonical(v: &Value) -> String {
 }
 
 /// 권한 목록의 sha256 — 항목을 정렬해 `<바이트 수>:<항목>`으로 이은 글. 줄바꿈이 든 항목 하나가 항목 둘로 읽히지 않는다.
-pub(crate) fn perms_digest(lines: &[String]) -> String {
+pub fn perms_digest(lines: &[String]) -> String {
     let mut lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     lines.sort_unstable();
     let text: String = lines.iter().map(|l| format!("{}:{l}", l.len())).collect();
@@ -250,7 +250,7 @@ pub(crate) fn perms_digest(lines: &[String]) -> String {
 
 /// 폴더의 모든 파일 — `<상대 경로>\0<내용의 sha256>\n`을 경로순으로 이은 글의 sha256.
 /// 링크·특수 파일·UTF-8이 아닌 이름은 Err. 수와 크기의 상한은 읽는 동안 센다.
-pub(crate) fn tree_digest(dir: &Path) -> Result<String, String> {
+pub fn tree_digest(dir: &Path) -> Result<String, String> {
     let unreadable = |_| "폴더를 읽지 못했습니다".to_owned();
     if !std::fs::symlink_metadata(dir).map_err(unreadable)?.is_dir() {
         return Err("폴더가 아닙니다(링크는 쓰지 않습니다)".to_owned());

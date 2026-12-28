@@ -10,20 +10,20 @@ use serde_json::{Value, json};
 
 use crate::private_file::{append_to, folder_ok, look, private_dir, write_new};
 
-pub(crate) const FILE_MAX: u64 = 8 << 20;
-pub(crate) const TOTAL_MAX: u64 = 256 << 20;
+pub const FILE_MAX: u64 = 8 << 20;
+pub const TOTAL_MAX: u64 = 256 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Entry {
-    pub(crate) question: usize,
-    pub(crate) path: String,
+pub struct Entry {
+    pub question: usize,
+    pub path: String,
     /// 내용 조각의 sha256(16진). 없던 파일이면 None.
-    pub(crate) before: Option<String>,
-    pub(crate) after: Option<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
     /// 바꾸기 전 파일의 권한.
-    pub(crate) mode: Option<u32>,
+    pub mode: Option<u32>,
     /// 바뀌었지만 내용을 담지 못했다 — 되돌릴 수 없다.
-    pub(crate) lost: bool,
+    pub lost: bool,
 }
 
 /// 되돌린(다시 한) 경로 — `None` 이면 그 질문의 모두.
@@ -37,7 +37,7 @@ enum Event {
 }
 
 #[derive(Default)]
-pub(crate) struct UndoStore {
+pub struct UndoStore {
     /// `<id>.undo` 폴더. 저장하지 않는 대화면 None.
     dir: Option<PathBuf>,
     entries: Vec<Entry>,
@@ -57,7 +57,7 @@ pub(crate) struct UndoStore {
 impl UndoStore {
     /// `<세션 폴더>/<id>.undo/`를 연다. 폴더가 없으면 만들지 않는다 — 첫 add 때 만든다. 읽지 못해도 대화는 열려야 한다: 알리고, 이 창에서
     /// 바꾼 것만 되돌린다.
-    pub(crate) fn open(dir: &Path, id: &str) -> UndoStore {
+    pub fn open(dir: &Path, id: &str) -> UndoStore {
         let root = dir.join(format!("{id}.undo"));
         UndoStore::read(&root).unwrap_or_else(|why| UndoStore {
             notices: vec![format!(
@@ -109,7 +109,7 @@ impl UndoStore {
     }
 
     /// 저장하지 않는 대화용.
-    pub(crate) fn in_memory() -> UndoStore {
+    pub fn in_memory() -> UndoStore {
         UndoStore::default()
     }
 
@@ -185,7 +185,7 @@ impl UndoStore {
     }
 
     /// 바뀐 것을 남긴다. 내용을 담지 못해도 바뀐 것은 적는다 — 적지 않으면 `/undo` 가 엉뚱한 앞 질문을 되돌린다.
-    pub(crate) fn add(&mut self, question: usize, r: &ChangeRecord) {
+    pub fn add(&mut self, question: usize, r: &ChangeRecord) {
         let kept = if r.lost {
             Err("글이 아닌 파일이거나 링크입니다".to_owned())
         } else {
@@ -353,7 +353,7 @@ impl UndoStore {
     }
 
     /// 그 질문의 것(쓴 차례).
-    pub(crate) fn of(&self, question: usize) -> Vec<Entry> {
+    pub fn of(&self, question: usize) -> Vec<Entry> {
         if self.dropped.contains(&question) {
             return Vec::new();
         }
@@ -364,11 +364,11 @@ impl UndoStore {
             .collect()
     }
 
-    pub(crate) fn all(&self) -> &[Entry] {
+    pub fn all(&self) -> &[Entry] {
         &self.entries
     }
 
-    pub(crate) fn blob(&self, sha: &str) -> Result<String, String> {
+    pub fn blob(&self, sha: &str) -> Result<String, String> {
         if !valid_sha(sha) {
             return Err("되돌리기 조각의 이름이 올바르지 않습니다".to_owned());
         }
@@ -388,13 +388,13 @@ impl UndoStore {
     }
 
     /// 조각이 있는 자리 — 사용자가 직접 열어 볼 수 있게 알린다. 저장하지 않는 대화면 `None`.
-    pub(crate) fn blob_path(&self, sha: &str) -> Option<PathBuf> {
+    pub fn blob_path(&self, sha: &str) -> Option<PathBuf> {
         let path = self.dir.as_ref()?.join("blobs").join(sha);
         (valid_sha(sha) && path.is_file()).then_some(path)
     }
 
     /// 가장 큰 질문 번호(없으면 0).
-    pub(crate) fn last_question(&self) -> usize {
+    pub fn last_question(&self) -> usize {
         self.entries.iter().map(|e| e.question).max().unwrap_or(0)
     }
 
@@ -431,7 +431,7 @@ impl UndoStore {
     }
 
     /// 그 질문에서 아직 되돌리지 않은(`redo` 면 되돌려 둔) 것.
-    pub(crate) fn left(&self, question: usize, redo: bool) -> Vec<Entry> {
+    pub fn left(&self, question: usize, redo: bool) -> Vec<Entry> {
         let undone = self.undone().remove(&question).unwrap_or_default();
         let mut left = self.of(question);
         left.retain(|e| undone.contains(e.path.as_str()) == redo);
@@ -439,7 +439,7 @@ impl UndoStore {
     }
 
     /// `/undo`가 되돌릴 질문.
-    pub(crate) fn next_undo(&self) -> Option<usize> {
+    pub fn next_undo(&self) -> Option<usize> {
         let undone = self.undone();
         self.entries
             .iter()
@@ -454,7 +454,7 @@ impl UndoStore {
     }
 
     /// `/redo`가 다시 할 질문 — 마지막 change 뒤에 되돌린 것 가운데 가장 이른 것.
-    pub(crate) fn next_redo(&self) -> Option<usize> {
+    pub fn next_redo(&self) -> Option<usize> {
         let last_change = self
             .events
             .iter()
@@ -472,7 +472,7 @@ impl UndoStore {
     }
 
     /// 그 질문의 `paths` 를 되돌렸다(다시 했다). `modes` 는 그러면서 지운 파일의 권한이다.
-    pub(crate) fn mark(
+    pub fn mark(
         &mut self,
         question: usize,
         undone: bool,
@@ -497,12 +497,12 @@ impl UndoStore {
     }
 
     /// 되돌리거나 다시 하며 그 파일을 지울 때의 권한.
-    pub(crate) fn mode(&self, question: usize, path: &str) -> Option<u32> {
+    pub fn mode(&self, question: usize, path: &str) -> Option<u32> {
         self.modes.get(&(question, path.to_owned())).copied()
     }
 
     /// `/undo`(`/redo`)가 이번에 볼 질문 — 없으면 지나간 것을 처음부터 다시 본다. 그 사이 막던 까닭이 없어졌을 수 있다.
-    pub(crate) fn next(&mut self, redo: bool) -> Option<usize> {
+    pub fn next(&mut self, redo: bool) -> Option<usize> {
         let look = |s: &Self| match redo {
             true => s.next_redo(),
             false => s.next_undo(),
@@ -514,7 +514,7 @@ impl UndoStore {
     }
 
     /// 하나도 못 한 질문을 지나간다 — 더 갈 곳이 있는가를 돌려준다. 없으면 처음부터 다시 본다.
-    pub(crate) fn pass(&mut self, question: usize, redo: bool) -> bool {
+    pub fn pass(&mut self, question: usize, redo: bool) -> bool {
         self.passed[usize::from(redo)].insert(question);
         let more = if redo {
             self.next_redo()
@@ -528,7 +528,7 @@ impl UndoStore {
     }
 
     /// 알릴 글 — 한 번 꺼내면 비운다.
-    pub(crate) fn take_notice(&mut self) -> Option<String> {
+    pub fn take_notice(&mut self) -> Option<String> {
         const SHOWN: usize = 5;
         let mut lines = std::mem::take(&mut self.notices);
         let more = lines.len().saturating_sub(SHOWN);
@@ -565,7 +565,7 @@ fn valid_sha(s: &str) -> bool {
 }
 
 /// 세션 폴더에서 주인(`<id>.jsonl`) 없는 `<id>.undo`를 지운다 — 지운 수.
-pub(crate) fn sweep(dir: &Path) -> usize {
+pub fn sweep(dir: &Path) -> usize {
     let mut gone = 0;
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();

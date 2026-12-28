@@ -2,10 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
 
-use omk_agent::ChatClient;
-use omk_api::{ApiKey, OpenAiClient, RequestLimits};
 use omk_bridge_core::platform::Platform;
 use omk_bridge_core::sandbox::sandbox_enabled;
 use omk_bridge_core::server_sandbox::ServerSandbox;
@@ -14,6 +11,7 @@ use omk_bridge_host::visible;
 
 use crate::context::{Context, Stop};
 use crate::out;
+use crate::probe::{Found, origin_of, scan, test};
 use crate::providers::{
     self, ENV_NAME_HERE, Kept, KeySource, Provider, bad_base_url, looks_like_key, valid_env_name,
     valid_name,
@@ -21,25 +19,11 @@ use crate::providers::{
 use crate::sessions::unix_now;
 use crate::tty::{self, Terminal, Tty};
 
-pub(crate) const LOCAL_PORTS: [(u16, &str); 4] = [
-    (11434, "Ollama"),
-    (1234, "LM Studio"),
-    (8080, "llama.cpp"),
-    (8000, "vLLM"),
-];
-
 /// 샌드박스를 알아보는 파일 읽기의 한도.
 const FS_TIMEOUT_MS: u64 = 10_000;
 
 pub(crate) const NO_UPDATE_NOTICE: &str =
     "직접 연결에서는 새 판 알림이 없습니다 — 릴리스 페이지에서 확인하세요.";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Found {
-    pub(crate) label: &'static str,
-    pub(crate) base_url: String,
-    pub(crate) models: Vec<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -458,66 +442,6 @@ impl Setup {
             Step::Quit => {}
         }
         shown
-    }
-}
-
-/// 키가 실제로 갈 곳 — 요청을 만드는 쪽의 해석을 그대로 쓴다. 적은 글을 손으로 가르면 다르게 읽힐 수 있다.
-fn origin_of(base_url: &str) -> String {
-    OpenAiClient::direct(base_url, None, limits(Duration::from_secs(1)), true)
-        .map_or_else(|_| base_url.to_owned(), |c| c.origin())
-}
-
-fn limits(timeout: Duration) -> RequestLimits {
-    RequestLimits {
-        timeout,
-        body_max_bytes: 1 << 20,
-    }
-}
-
-/// 루프백의 LOCAL_PORTS에 `GET /v1/models`, 하나에 1초. **키를 싣지 않는다.**
-pub(crate) async fn scan() -> Vec<Found> {
-    let mut tasks = Vec::new();
-    for (port, label) in LOCAL_PORTS {
-        tasks.push(tokio::spawn(async move {
-            let base_url = format!("http://127.0.0.1:{port}/v1");
-            let http = OpenAiClient::direct(&base_url, None, limits(Duration::from_secs(1)), false)
-                .ok()?;
-            let models = ChatClient::new(http).models().await.ok()?;
-            Some(Found {
-                label,
-                base_url,
-                models: models.into_iter().map(|m| m.id).collect(),
-            })
-        }));
-    }
-    let mut found = Vec::new();
-    for task in tasks {
-        if let Ok(Some(f)) = task.await {
-            found.push(f);
-        }
-    }
-    found
-}
-
-/// 적은 주소·키로 `/models` — 모델 id 들 또는 사용자에게 보일 까닭(값은 없다).
-pub(crate) async fn test(
-    base_url: &str,
-    key: Option<&str>,
-    plain_remote: bool,
-) -> Result<Vec<String>, String> {
-    let key = match key {
-        None => None,
-        Some(k) => Some(ApiKey::new(k).map_err(|_| "키에 쓸 수 없는 글자가 있습니다".to_owned())?),
-    };
-    let http = OpenAiClient::direct(base_url, key, limits(Duration::from_secs(10)), plain_remote)
-        .map_err(|e| e.to_string())?;
-    match ChatClient::new(http).models().await {
-        Ok(models) => Ok(models.into_iter().map(|m| m.id).collect()),
-        Err(e) => match e.status() {
-            Some(404) => Ok(Vec::new()),
-            Some(401 | 403) => Err("키가 받아들여지지 않았습니다".to_owned()),
-            _ => Err(e.to_string()),
-        },
     }
 }
 

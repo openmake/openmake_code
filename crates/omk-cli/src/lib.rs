@@ -5,8 +5,6 @@
 //! 예외는 실험 명령 `agent` 하나다 — 루프가 이 PC 에서 돈다(`omk-agent`).
 
 mod agent;
-mod agent_config;
-mod api;
 mod approval_args;
 mod approval_question;
 mod approval_redact;
@@ -19,8 +17,6 @@ mod bundle;
 mod change_confirm;
 #[cfg(test)]
 mod change_shown_tests;
-mod commands;
-mod config;
 mod confirm;
 mod context;
 mod evidence;
@@ -29,13 +25,11 @@ mod find;
 mod front;
 mod guidance;
 mod insecure_http;
-mod link;
 mod login;
 mod mcp_confirm;
 mod open_url;
 mod out;
 mod pending;
-mod providers;
 mod received;
 mod received_mcp;
 mod register;
@@ -44,20 +38,17 @@ mod rsi;
 mod run;
 mod screen;
 mod server_log;
-mod sessions;
 mod setup;
 mod share;
 #[cfg(test)]
 mod shell_shown_tests;
 mod show;
 mod tasks;
-mod trust;
 mod trust_cmd;
 mod tty;
 mod tui;
 mod unconfined;
 mod undo;
-mod undo_store;
 mod update_notice;
 mod upload;
 mod window;
@@ -67,7 +58,10 @@ use std::time::Duration;
 
 use omk_bridge_conn::runtime::host_runtime;
 use omk_bridge_host::visible;
-use omk_desk::{json_help, private_file, text};
+use omk_desk::{
+    agent_config, api, commands, config, link, private_file, probe, providers, sessions, text,
+    trust, undo_store,
+};
 
 use args::Command;
 use context::{Context, Stop};

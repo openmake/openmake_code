@@ -11,14 +11,14 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// 응답 본문 상한 — 작업 목록·공유 문서에는 길이 상한이 없다.
 const BODY_MAX: usize = 64 * 1024 * 1024;
 
-pub(crate) fn limits() -> RequestLimits {
+pub fn limits() -> RequestLimits {
     RequestLimits {
         timeout: TIMEOUT,
         body_max_bytes: BODY_MAX,
     }
 }
 
-pub(crate) fn reason(e: &ApiError) -> String {
+pub fn reason(e: &ApiError) -> String {
     match (e, e.server()) {
         (ApiError::Network | ApiError::Timeout, _) => "fetch failed".to_owned(),
         (_, Some(s)) => known(s).unwrap_or_else(|| match s.server_message() {
@@ -30,7 +30,7 @@ pub(crate) fn reason(e: &ApiError) -> String {
 }
 
 /// 서버가 까닭 코드로 말한 실패의 글. 옛 서버이거나 모르는 코드면 `None` 이다.
-pub(crate) fn known(s: &ServerError) -> Option<String> {
+pub fn known(s: &ServerError) -> Option<String> {
     let wait = s.retry_after().map(span);
     Some(match (s.reason()?, wait) {
         (Reason::AuthRequired, _) => {
