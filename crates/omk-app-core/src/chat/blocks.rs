@@ -11,6 +11,8 @@ const LANG_MAX: usize = 32;
 const DEPTH_MAX: u8 = 5;
 /// 답 하나를 나누는 수(조각과 [`Run`] 을 합쳐) — 짧은 표시가 이어진 글이 화면에 요소를 수십만 개 만들게 하지 않는다.
 const PIECES_MAX: usize = 10_000;
+/// 답 하나의 코드를 색으로 나누는 수(줄과 토막을 합쳐). 따로 센다 — 색이 뒤에 오는 글의 꾸밈을 밀어내지 않는다.
+const COLORS_MAX: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -314,6 +316,7 @@ impl<'a> Lines<'a> {
 struct Parts {
     out: Vec<Part>,
     left: usize,
+    colors: usize,
 }
 
 impl Parts {
@@ -328,16 +331,16 @@ impl Parts {
         self.add(make(runs));
     }
 
-    /// 코드. 색의 토막도 조각으로 세고, 남은 수를 넘으면 색 없이 둔다.
+    /// 코드. 색의 토막이 남은 수를 넘으면 색 없이 둔다.
     fn add_code(&mut self, lang: &str, text: String, open: bool) {
         let lines = code::of_name(lang)
             .map(|lang| code::paint(Some(lang), &text, View::ALL))
             .filter(|p| !p.plain)
             .map(|p| p.lines);
         let count = lines.iter().flatten().map(|l| 1 + l.len()).sum::<usize>();
-        let lines = lines.filter(|_| count < self.left);
+        let lines = lines.filter(|_| count <= self.colors);
         if lines.is_some() {
-            self.left -= count;
+            self.colors -= count;
         }
         self.add(Part::Code {
             lang: lang.to_owned(),
@@ -366,6 +369,7 @@ pub fn split(text: &str) -> Vec<Part> {
     let mut parts = Parts {
         out: Vec::new(),
         left: PIECES_MAX,
+        colors: COLORS_MAX,
     };
     while parts.left > 0
         && let Some(line) = lines.next_if(|_| true)
@@ -671,9 +675,9 @@ mod tests {
         }
     }
 
-    /// 색의 토막도 요소가 된다. 상한을 넘을 코드는 색 없이 두고, 글은 잃지 않는다.
+    /// 색의 토막도 요소가 된다. 상한을 넘을 코드는 색 없이 두고, 글은 잃지 않는다. 뒤에 오는 글의 꾸밈은 그대로다.
     #[test]
-    fn colors_count_as_pieces() {
+    fn colors_are_limited_on_their_own() {
         let block = |n: usize| format!("```rust\n{}\n```\n", "let a\n".repeat(n).trim_end());
         // 한 줄이 셋(줄 하나와 토막 둘)이다.
         let parts = split(&(block(3_000) + &block(3_000) + &block(100)));
@@ -683,6 +687,10 @@ mod tests {
             .collect();
         assert_eq!(colored, [true, false, true]);
         assert!(matches!(&parts[1], Part::Code { text, .. } if text.lines().count() == 3_000));
+
+        let after = format!("# 제목\n{}{}", "- 가\n".repeat(200), block(1));
+        let parts = split(&(block(3_300) + &after));
+        assert_eq!(parts[1..], split(&after));
     }
 
     fn letters(s: &str) -> usize {
