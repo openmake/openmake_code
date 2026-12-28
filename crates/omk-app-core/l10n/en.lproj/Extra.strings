@@ -117,6 +117,7 @@
 "chat.changed.commands" = "Files changed by commands are not in this list.";
 "chat.side.close" = "Close";
 "chat.side.none" = "No files were changed.";
+"chat.side.several" = "Several files look the same by name, so none was opened.";
 "chat.tool.gone" = "The details are no longer available.";
 "chat.side.redo" = "Redo";
 "chat.undone.undo" = "File changes undone";

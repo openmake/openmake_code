@@ -89,10 +89,28 @@ pub async fn of(look: &Look, all: bool) -> Vec<File> {
     out
 }
 
-/// 바뀐 파일 하나의 두 글 — [`of`] 와 달리 처음과 같아진 파일도 준다. 그 범위에서 바꾼 적이 없는 이름이면 `None`.
-pub async fn one(look: &Look, all: bool, named: impl Fn(&str) -> bool) -> Option<Sides> {
-    let span = spans(look, all).into_iter().find(|s| named(&s.path))?;
-    Some(read(look, span).await)
+/// 이름으로 파일 하나를 고르지 못했다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Miss {
+    /// 그 범위에서 바꾼 적이 없는 이름이다.
+    None,
+    /// 그 이름으로 보이는 파일이 여럿이다 — 어느 것인지 짐작하지 않는다.
+    Several,
+}
+
+fn only(spans: Vec<Span>, named: impl Fn(&str) -> bool) -> Result<Span, Miss> {
+    let mut found = spans.into_iter().filter(|s| named(&s.path));
+    let one = found.next().ok_or(Miss::None)?;
+    match found.next() {
+        Some(_) => Err(Miss::Several),
+        None => Ok(one),
+    }
+}
+
+/// 바뀐 파일 하나의 두 글 — [`of`] 와 달리 처음과 같아진 파일도 준다.
+pub async fn one(look: &Look, all: bool, named: impl Fn(&str) -> bool) -> Result<Sides, Miss> {
+    let span = only(spans(look, all), named)?;
+    Ok(read(look, span).await)
 }
 
 /// [`of`] 와 같되 열지 않은 대화의 것 — 디스크의 파일은 읽지 않고, 저장소에 남은 마지막 내용을 지금으로 본다. 그 뒤에 사람이 고친 것은 없다.
@@ -102,9 +120,12 @@ pub fn stored(store: &UndoStore, all: bool) -> Vec<File> {
 }
 
 /// [`one`] 과 같되 열지 않은 대화의 것([`stored`]).
-pub fn stored_one(store: &UndoStore, all: bool, named: impl Fn(&str) -> bool) -> Option<Sides> {
-    let mut spans = stored_spans(store, all).into_iter();
-    Some(kept(store, spans.find(|s| named(&s.path))?))
+pub fn stored_one(
+    store: &UndoStore,
+    all: bool,
+    named: impl Fn(&str) -> bool,
+) -> Result<Sides, Miss> {
+    Ok(kept(store, only(stored_spans(store, all), named)?))
 }
 
 fn stored_spans(store: &UndoStore, all: bool) -> Vec<Span> {

@@ -432,7 +432,7 @@ impl Reader<'_> {
                 let call = Model::of_past(said).call(block);
                 Got::Tool(Work::stored(&works, block, call, &store, &hide, s))
             }
-            Part::Changed { all } => Got::Changed(Changed::stored(&store, all)),
+            Part::Changed { all } => Got::Changed(Changed::stored(&store, all, &hide)),
             Part::Diff { path, all } => Got::Diff(Diff::stored(&store, path, all, &hide, s)),
         })
     }

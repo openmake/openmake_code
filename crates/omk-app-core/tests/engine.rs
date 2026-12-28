@@ -27,6 +27,7 @@ use omk_desk::desk::Start;
 use omk_desk::early::{Early, From, Move};
 use omk_desk::providers::{KeySource, Provider};
 use omk_desk::sessions::Store;
+use omk_desk::undo_store::UndoStore;
 use omk_fake_model::{Reply, Seen, asks, call, delta, plain, says, serve as model, sse};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -891,6 +892,114 @@ fn a_comparison_shows_only_what_was_changed() {
             );
         }
     }
+}
+
+/// 바뀐 파일은 어디서나 같은 이름으로 보이고, 그 이름으로 비교가 열린다. 같게 보이는 것이 여럿이면 짐작하지 않는다.
+#[test]
+fn a_changed_file_has_one_name_everywhere() {
+    const SHOWN: &str = "k-[REDACTED].txt";
+    let bed = Bed::new("names");
+    let write = |path: &str| use_tool("write", json!({"path": path, "content": "1\n"}));
+    let (url, _) = bed.model(vec![
+        write("k-sk-test-SYNTH.txt"),
+        says("끝"),
+        write("k-sk-test-OTHER.txt"),
+        says("끝"),
+        plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]})),
+    ]);
+    let open = |start| {
+        let mut open = bed.open(&url, start);
+        open.hide = ["sk-test-SYNTH", "sk-test-OTHER"]
+            .map(|v| Secret::new(v).unwrap())
+            .into();
+        open
+    };
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(open(Start::New));
+    let Msg::Opened(head) = next(&rx) else {
+        panic!("열리지 않았다");
+    };
+    let ask = |all: &mut Vec<Msg>| {
+        engine.send("만들어".into());
+        let (id, _) = asked(&rx);
+        engine.answer(id, Answer::Yes);
+        all.extend(done(&rx));
+    };
+    let list = |all| {
+        let read = engine.look().unwrap().run(move |l| Changed::read(l, all));
+        let files = bed.rt.block_on(read).unwrap().files;
+        files.into_iter().map(|f| f.path).collect::<Vec<_>>()
+    };
+    let diff = |all| {
+        let look = engine.look().unwrap();
+        let read = look.run(move |l| Diff::read(l, SHOWN.into(), all));
+        bed.rt.block_on(read).unwrap()
+    };
+    let opened =
+        |d: Diff| matches!(d, Diff::Shown { path, state: FileState::New, .. } if path == SHOWN);
+
+    let mut all = Vec::new();
+    ask(&mut all);
+    let told: Vec<_> = all
+        .iter()
+        .filter_map(|m| match m {
+            Msg::Update(Update::ToolEnd { end, .. }) => Some(end.change.clone().unwrap().path),
+            Msg::Update(Update::Changed { path, .. }) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, [SHOWN, SHOWN]);
+    assert_eq!(list(true), [SHOWN]);
+    assert_eq!(bed.changes(&engine, true).files[0].path, SHOWN);
+    assert!(opened(diff(true)));
+
+    ask(&mut all);
+    assert_eq!(list(true), [SHOWN, SHOWN]);
+    assert!(matches!(diff(true), Diff::Refused { text, .. } if text.contains("여럿")));
+    // 마지막 질문에는 하나뿐이다.
+    assert!(opened(diff(false)));
+
+    // 열지 않고 읽어도 같다.
+    let id = head.id.unwrap();
+    let at = Store::new(
+        &bed.root.join("home/.openmake"),
+        bed.root.join("work").to_str().unwrap(),
+    );
+    let store = UndoStore::open(at.unwrap().dir(), &id);
+    let clean = |t: &str| {
+        t.replace("sk-test-SYNTH", "[REDACTED]")
+            .replace("sk-test-OTHER", "[REDACTED]")
+    };
+    let strings = Strings::new(Lang::Ko);
+    let files = Changed::stored(&store, true, &clean).files;
+    assert_eq!(
+        files.iter().map(|f| &*f.path).collect::<Vec<_>>(),
+        [SHOWN, SHOWN]
+    );
+    let one = |all| Diff::stored(&store, SHOWN.into(), all, &clean, &strings);
+    assert!(matches!(one(true), Diff::Refused { .. }) && opened(one(false)));
+
+    // 다시 연 줄도, 되돌린 것도 같다. 줄은 다시 열어도 편다.
+    engine.open(open(Start::Id(id)));
+    let past = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    let ends = past.iter().find_map(|m| match m {
+        Msg::Past(said, ..) => Some(said.iter().filter_map(|s| match s {
+            Said::Tool { end, .. } => end.as_ref().ok()?.change.clone().map(|c| c.path),
+            _ => None,
+        })),
+        _ => None,
+    });
+    assert_eq!(ends.unwrap().collect::<Vec<_>>(), [SHOWN, SHOWN]);
+    assert!(work(&bed, &engine, 1).rows.is_some());
+    engine.undo(false);
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    let end = until_msg(&rx, |m| matches!(m, Msg::Done { .. }));
+    let undone = end.iter().find_map(|m| match m {
+        Msg::Update(Update::Undone { files, .. }) => Some(files[0].path.clone()),
+        _ => None,
+    });
+    assert_eq!(undone.as_deref(), Some(SHOWN));
 }
 
 /// 줄을 편 내용. 번호는 엔진이 센 호출의 것이다.

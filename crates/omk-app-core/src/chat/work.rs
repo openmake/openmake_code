@@ -11,6 +11,7 @@ use omk_bridge_host::visible;
 use omk_desk::undo_store::{Entry, UndoStore};
 use serde::Serialize;
 
+use super::changes::name;
 use super::compare::{self, Compared, Line};
 use super::model::ToolState;
 use crate::changed;
@@ -320,6 +321,17 @@ pub fn revived(
     (end, detail)
 }
 
+/// 이 이름의 기록. 보이는 이름으로도 찾는데, 그렇게 보이는 파일이 여럿이면 짐작하지 않는다.
+fn recorded_as(entries: &[Entry], path: &str, clean: &dyn Fn(&str) -> String) -> Option<usize> {
+    if let Some(at) = entries.iter().position(|e| e.path == path) {
+        return Some(at);
+    }
+    let shown = name(path, clean);
+    let at = entries.iter().position(|e| name(&e.path, clean) == shown)?;
+    let same = |e: &Entry| e.path == entries[at].path || name(&e.path, clean) != shown;
+    entries.iter().all(same).then_some(at)
+}
+
 /// 결과의 글만 보고 되살린다. `real` 은 적어 둔 실제 파일 이름이다.
 fn guessed(
     tool: &str,
@@ -361,7 +373,7 @@ fn guessed(
             // 아무것도 바꾸지 않은 것은 기록에도 없다.
             let entry = match what {
                 ChangeTold::Same => None,
-                _ => entries.iter().position(|e| e.path == path),
+                _ => recorded_as(entries, &path, clean),
             };
             let entry = entry.map(|at| entries.remove(at));
             let (op, lines) = match &what {
@@ -384,7 +396,7 @@ fn guessed(
                 op,
                 result: first,
                 change: lines.map(|(added, removed)| Touched {
-                    path: visible::name_plain(&path),
+                    path: name(&path, clean),
                     added,
                     removed,
                 }),
@@ -569,6 +581,31 @@ mod tests {
         ] {
             assert_eq!(of("read", "내용", how, None).0.state, want);
         }
+    }
+
+    /// 보이는 이름으로도 기록을 찾는다. 같게 보이는 파일이 여럿이면 찾지 않는다.
+    #[test]
+    fn a_record_is_found_by_the_name_that_is_shown() {
+        let clean = |t: &str| t.replace("one", "*").replace("two", "*");
+        let find = |paths: &[&str], path: &str| {
+            let all: Vec<_> = paths.iter().map(|p| entry(p, false)).collect();
+            recorded_as(&all, path, &clean)
+        };
+        assert_eq!(find(&["b", "k-one", "k-one"], "k-*"), Some(1));
+        assert_eq!(find(&["k-one", "k-two"], "k-*"), None);
+        assert_eq!(find(&["k-one", "k-two"], "k-two"), Some(1));
+        assert_eq!(find(&["b"], "k-*"), None);
+        // 줄의 이름도 같은 길로 보인다.
+        let mut all = vec![entry("k-one", false)];
+        let (e, _) = revived(
+            "edit",
+            "{}",
+            "고쳤습니다(+2 -1): k-one",
+            None,
+            &mut all,
+            &clean,
+        );
+        assert_eq!(e.change.unwrap().path, "k-*");
     }
 
     #[test]

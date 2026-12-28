@@ -678,7 +678,7 @@ impl Screen<'_> {
         let clean = |t: &str| self.look.desk.tools.clean(t);
         let rows = compare::change(&c.what, &clean, self.strings);
         let change = Touched {
-            path: visible::name_plain(c.changed()),
+            path: seen::name(c.changed(), &clean),
             added: rows.added,
             removed: rows.removed,
         };
@@ -1297,7 +1297,7 @@ async fn undo_files(
         }
     }
     let done = guarded(undo::run(session, plan)).await?;
-    let (files, text) = seen::undone(done, redo, s);
+    let (files, text) = seen::undone(done, redo, &|t| session.tools.clean(t), s);
     out.update(Update::Undone { redo, files, text });
     Some((End::Undone, None))
 }

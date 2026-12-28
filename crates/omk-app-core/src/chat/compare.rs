@@ -8,11 +8,11 @@ use std::collections::{HashMap, HashSet};
 use omk_agent::{ChangeKind, DiffLine, line_diff};
 use omk_bridge_host::visible;
 use omk_desk::ask::{self, Mark, Room, Row};
-use omk_desk::changes::{self, File, Now, Sides};
+use omk_desk::changes::{self, File, Miss, Now, Sides};
 use omk_desk::undo_store::UndoStore;
 use serde::Serialize;
 
-use super::changes::{FileState, failed};
+use super::changes::{FileState, failed, name};
 use crate::changed::{self, End};
 use crate::key;
 use crate::l10n::Strings;
@@ -136,7 +136,9 @@ impl Changed {
         let mut files = Vec::new();
         for span in changes::spans(&look.desk, all) {
             let sides = changes::read(&look.desk, span).await;
-            files.extend(aside(move || sides.file().map(ChangedFile::from)).await);
+            let tools = look.desk.tools.clone();
+            let of = move |f| ChangedFile::of(f, &|t| tools.clean(t));
+            files.extend(aside(move || sides.file().map(of)).await);
         }
         let store = look.desk.store();
         Changed {
@@ -149,18 +151,18 @@ impl Changed {
     }
 
     /// 열지 않은 대화의 것. 되돌리기는 열어야 할 수 있다.
-    pub fn stored(store: &UndoStore, all: bool) -> Changed {
+    pub fn stored(store: &UndoStore, all: bool, clean: &dyn Fn(&str) -> String) -> Changed {
         let files = changes::stored(store, all).into_iter();
         Changed {
             accepted: true,
-            files: files.map(ChangedFile::from).collect(),
+            files: files.map(|f| ChangedFile::of(f, clean)).collect(),
             ..Changed::default()
         }
     }
 }
 
-impl From<File> for ChangedFile {
-    fn from(f: File) -> ChangedFile {
+impl ChangedFile {
+    fn of(f: File, clean: &dyn Fn(&str) -> String) -> ChangedFile {
         let (state, (added, removed)) = match &f.now {
             Now::NoRecord => (FileState::NoRecord, (0, 0)),
             Now::Unread(_) => (FileState::Unread, (0, 0)),
@@ -170,7 +172,7 @@ impl From<File> for ChangedFile {
             ),
         };
         ChangedFile {
-            path: visible::name_plain(&f.path),
+            path: name(&f.path, clean),
             state,
             added,
             removed,
@@ -189,7 +191,7 @@ impl Diff {
 
     /// `path` 는 [`Changed`] 가 준 이름이다.
     pub async fn read(look: Look, path: String, all: bool) -> Diff {
-        let named = |p: &str| visible::name_plain(p) == path;
+        let named = |p: &str| name(p, &|t| look.desk.tools.clean(t)) == path;
         let sides = changes::one(&look.desk, all, named).await;
         let compared = move || {
             let clean = |t: &str| look.desk.tools.clean(t);
@@ -206,14 +208,23 @@ impl Diff {
         clean: &dyn Fn(&str) -> String,
         s: &Strings,
     ) -> Diff {
-        let named = |p: &str| visible::name_plain(p) == path;
+        let named = |p: &str| name(p, clean) == path;
         let sides = changes::stored_one(store, all, named);
         Diff::of(sides, path, clean, s)
     }
 
-    fn of(sides: Option<Sides>, path: String, clean: &dyn Fn(&str) -> String, s: &Strings) -> Diff {
-        let Some(sides) = sides else {
-            return Diff::refused(s.get(key!("chat.side.none")).to_owned());
+    fn of(
+        sides: Result<Sides, Miss>,
+        path: String,
+        clean: &dyn Fn(&str) -> String,
+        s: &Strings,
+    ) -> Diff {
+        let sides = match sides {
+            Ok(sides) => sides,
+            Err(Miss::None) => return Diff::refused(s.get(key!("chat.side.none")).to_owned()),
+            Err(Miss::Several) => {
+                return Diff::refused(s.get(key!("chat.side.several")).to_owned());
+            }
         };
         let (state, lines) = match sides {
             Sides { old: None, .. } => (FileState::NoRecord, Compared::default()),

@@ -117,6 +117,7 @@
 "chat.changed.commands" = "명령이 바꾼 파일은 이 목록에 없습니다.";
 "chat.side.close" = "닫기";
 "chat.side.none" = "바뀐 파일이 없습니다.";
+"chat.side.several" = "이름이 똑같이 보이는 파일이 여럿이라 열지 않았습니다.";
 "chat.tool.gone" = "내용이 남아 있지 않습니다.";
 "chat.side.redo" = "다시 하기";
 "chat.undone.undo" = "파일을 되돌렸습니다";
