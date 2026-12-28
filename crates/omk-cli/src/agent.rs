@@ -7,13 +7,12 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use omk_agent::{Began, Redactor};
+use omk_agent::Began;
 use omk_bridge_core::exec::auto_approve_from_env;
 use omk_bridge_host::visible;
 use omk_desk::desk::{self, Desk, Wants, known_secrets};
 use omk_desk::front::Given;
 
-use crate::agent_config::{self, Settings};
 use crate::args::AGENT_USAGE;
 use crate::around::Rounds;
 use crate::config;
@@ -216,36 +215,11 @@ pub(crate) fn find_sessions(
     hide: Hide<'_>,
 ) -> Result<Option<String>, String> {
     let query = Query::parse(words).ok_or(find::NO_WORDS)?;
-    let hits = find::search(store, Some(&query), hide)?;
+    let hits = find::search(store, Some(query), hide)?;
     for line in hits.lines(false, now) {
         out::say(&line);
     }
     Ok(hits.other(now).map(str::to_owned))
-}
-
-/// 대화를 열지 않고 저장된 것을 보일 때 가리는 것 — 아는 비밀과 MCP 설정의 비밀.
-fn hiding(ctx: &Context, folder: &str, secrets: Vec<String>) -> impl Fn(&str) -> String {
-    let secrets = Redactor::new(secrets);
-    let settings = match agent_config::load(&ctx.dir, folder, &var) {
-        Ok((s, _)) => {
-            let broken: Vec<&str> = s.mcp.broken().iter().map(|b| b.name.as_str()).collect();
-            if !broken.is_empty() {
-                out::err(&format!(
-                    "주의: 설정이 틀린 MCP 서버({})에 적힌 비밀은 가리지 못합니다 — ~/.openmake/agent.json 에서 고치거나 빼세요",
-                    visible::line(&broken.join(", "))
-                ));
-            }
-            s
-        }
-        Err(e) => {
-            out::err(&format!(
-                "주의: 설정을 읽지 못해 거기 적힌 비밀은 가리지 못합니다. {}",
-                visible::line(&e)
-            ));
-            Settings::default()
-        }
-    };
-    move |t| settings.mcp.redact(&secrets.hide(t))
 }
 
 /// `agent sessions` — 로그인하지 않아도 된다.
@@ -260,7 +234,7 @@ pub(crate) fn sessions(ctx: &Context, dir: &str, what: &SessionsCommand) -> Resu
             &var,
             &Printed,
         );
-        hiding(ctx, store.folder(), secrets)
+        desk::hiding(ctx, store.folder(), secrets, &var, &Printed)
     };
     match what {
         SessionsCommand::List => show_sessions(&store, None, &hide())?,
@@ -291,6 +265,6 @@ async fn pick_session(
     secrets: Vec<String>,
 ) -> Result<Option<String>, Stop> {
     let store = Store::new(&ctx.dir, &context::resolve(dir)?)?;
-    let hide = hiding(ctx, store.folder(), secrets);
+    let hide = desk::hiding(ctx, store.folder(), secrets, &var, &Printed);
     Ok(find::pick(&mut tty.dialog().await, &store, &hide).await?)
 }

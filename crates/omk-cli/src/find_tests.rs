@@ -45,13 +45,14 @@ fn saved(s: &Store, lines: &[Value]) -> String {
 fn found(s: &Store, words: &str) -> Vec<String> {
     let hide = |t: &str| t.replace("sk-test-SYNTH", "[REDACTED]");
     let q = Query::parse(words).unwrap();
-    search(s, Some(&q), &hide).unwrap().lines(false, None)
+    search(s, Some(q), &hide).unwrap().lines(false, None)
 }
 
 fn hit(words: &str, text: &str) -> Option<String> {
     let said = [(omk_agent::Speaker::User, text)];
     let q = Query::parse(words)?;
-    q.find(said.into_iter(), &str::to_owned).map(|(_, t)| t)
+    q.find(said.into_iter(), &str::to_owned)
+        .map(|(_, t)| omk_bridge_host::visible::drawn(&t))
 }
 
 #[test]

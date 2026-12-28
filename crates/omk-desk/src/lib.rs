@@ -10,6 +10,7 @@ pub mod context;
 pub mod desk;
 pub mod early;
 pub mod extensions;
+pub mod find;
 pub mod front;
 pub mod insecure_http;
 pub mod json_help;

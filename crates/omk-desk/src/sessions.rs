@@ -274,12 +274,22 @@ impl Store {
 
     /// 세션이 마지막으로 붙은 곳([`linked`]) — 열어 이어 쓰지 않고 읽기만 한다. 읽지 못하는 세션은 [`resume`](Self::resume) 이 까닭을 말한다.
     pub fn last_link(&self, id: &str) -> Option<(String, String)> {
-        if !valid_id(id) {
-            return None;
+        self.linked_to(id).ok()
+    }
+
+    /// [`last_link`](Self::last_link) 와 같되, 읽지 못하면 까닭을 준다.
+    pub fn linked_to(&self, id: &str) -> Result<(String, String), String> {
+        if !valid_id(id) || !self.exists()? {
+            return Err(NONE_HERE.to_owned());
         }
-        let bytes = read(&open(&self.file(id), false).ok()?).ok()?;
-        let loaded = self.check(&bytes).ok()?;
-        Some(linked(&loaded.conversation))
+        let bytes = read(&open(&self.file(id), false)?)?;
+        Ok(linked(&self.check(&bytes)?.conversation))
+    }
+
+    /// 어느 창이 쓰는 중인가. 보는 동안만 잠근다 — 파일은 바꾸지 않는다.
+    pub fn is_open(&self, id: &str) -> bool {
+        let locked = |p: &Path| lock(open(p, true)?).map(drop);
+        valid_id(id) && locked(&self.file(id)).is_err_and(|e| e == IN_USE)
     }
 
     /// 마지막으로 쓴 세션의 id.
@@ -290,11 +300,12 @@ impl Store {
     }
 
     /// 최근에 쓴 것부터 하나씩 읽는다 — 모두 쥐면 큰 세션이 많을 때 메모리를 많이 쓴다.
-    pub fn rows(&self) -> Result<impl Iterator<Item = Row>, String> {
-        let row = |id: String| Row {
-            loaded: open(&self.file(&id), false)
+    pub fn rows(&self) -> Result<impl Iterator<Item = Row> + use<>, String> {
+        let store = self.clone();
+        let row = move |id: String| Row {
+            loaded: open(&store.file(&id), false)
                 .and_then(|f| read(&f))
-                .and_then(|b| self.check(&b)),
+                .and_then(|b| store.check(&b)),
             id,
         };
         Ok(self.ids()?.into_iter().map(row))

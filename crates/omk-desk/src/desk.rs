@@ -229,6 +229,22 @@ pub struct Desk<'a> {
     bundle_mcp: Vec<(String, String)>,
 }
 
+/// `last` 와 나눈 대화를 `now` 로 이으면 물을 것. 같은 곳이면 `None`.
+pub fn moving((from, old): (String, String), now: &(String, String)) -> Option<Move> {
+    // 주소를 모르는 OpenMake 의 세션은 지금도 OpenMake 이면 같은 곳으로 본다.
+    if (&from, &old) == (&now.0, &now.1) || (old.is_empty() && from == now.0) {
+        return None;
+    }
+    Some(Move {
+        from: match (from.is_empty(), old.is_empty()) {
+            (true, _) => From::Unknown,
+            (_, true) => From::OpenMake,
+            _ => From::At(old),
+        },
+        to: now.1.clone(),
+    })
+}
+
 /// 세션이 마지막으로 붙은 곳(`last`)과 지금(`now`)이 다르면 알리고 묻는다 — 지금까지의 대화가 그리로 나간다.
 async fn agree_to_move(
     (front, notes): (&dyn Front, &dyn Notes),
@@ -236,18 +252,8 @@ async fn agree_to_move(
     last: Option<(String, String)>,
     now: &(String, String),
 ) -> Result<(), Stop> {
-    // 주소를 모르는 OpenMake 의 세션은 지금도 OpenMake 이면 같은 곳으로 본다.
-    let same = |l: &(String, String)| l == now || (l.1.is_empty() && l.0 == now.0);
-    let Some((from, old)) = last.filter(|l| !same(l)) else {
+    let Some(moving) = last.and_then(|l| moving(l, now)) else {
         return Ok(());
-    };
-    let moving = Move {
-        from: match (from.is_empty(), old.is_empty()) {
-            (true, _) => From::Unknown,
-            (_, true) => From::OpenMake,
-            _ => From::At(old),
-        },
-        to: now.1.clone(),
     };
     if front.can_ask() {
         return match front.early(Early::Move(moving)).await {
@@ -1355,6 +1361,40 @@ fn withdrawn(gone: &Withdrawn) -> Vec<String> {
         ));
     }
     out
+}
+
+/// 대화를 열지 않고 저장된 것을 보일 때 가리는 것 — 아는 비밀과 MCP 설정의 비밀.
+pub fn hiding(
+    ctx: &Context,
+    folder: &str,
+    secrets: Vec<String>,
+    env: &Env,
+    notes: &dyn Notes,
+) -> impl Fn(&str) -> String + use<> {
+    let secrets = Redactor::new(secrets);
+    let settings = match agent_config::load(&ctx.dir, folder, env) {
+        Ok((s, _)) => {
+            let broken: Vec<&str> = s.mcp.broken().iter().map(|b| b.name.as_str()).collect();
+            if !broken.is_empty() {
+                notes.warn("unhidden", &format!(
+                    "주의: 설정이 틀린 MCP 서버({})에 적힌 비밀은 가리지 못합니다 — ~/.openmake/agent.json 에서 고치거나 빼세요",
+                    visible::line(&broken.join(", "))
+                ));
+            }
+            s
+        }
+        Err(e) => {
+            notes.warn(
+                "unhidden",
+                &format!(
+                    "주의: 설정을 읽지 못해 거기 적힌 비밀은 가리지 못합니다. {}",
+                    visible::line(&e)
+                ),
+            );
+            Settings::default()
+        }
+    };
+    move |t| settings.mcp.redact(&secrets.hide(t))
 }
 
 /// 이 PC 가 아는 비밀 — 로그인 키와 모든 제공자의 키, 읽지 못해 옮겨 둔 설정의 키(옛 판이 남긴 것은 여기서 옮긴다). 고르지 않은 제공자의 키도 명령의 출력에 섞일 수 있다.
