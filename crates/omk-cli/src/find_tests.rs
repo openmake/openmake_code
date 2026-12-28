@@ -45,13 +45,14 @@ fn saved(s: &Store, lines: &[Value]) -> String {
 fn found(s: &Store, words: &str) -> Vec<String> {
     let hide = |t: &str| t.replace("sk-test-SYNTH", "[REDACTED]");
     let q = Query::parse(words).unwrap();
-    search(s, Some(&q), &hide).unwrap().lines(false, None)
+    search(s, Some(q), &hide).unwrap().lines(false, None)
 }
 
 fn hit(words: &str, text: &str) -> Option<String> {
     let said = [(omk_agent::Speaker::User, text)];
     let q = Query::parse(words)?;
-    q.find(said.into_iter(), &str::to_owned).map(|(_, t)| t)
+    q.find(said.into_iter(), &str::to_owned)
+        .map(|(_, t)| omk_bridge_host::visible::drawn(&t.whole()))
 }
 
 #[test]
@@ -113,6 +114,27 @@ fn words_that_match_and_words_that_do_not() {
     }
 }
 
+/// 도드라지게 보일 말은 띄어쓰기와 대소문자가 다르게 적힌 그대로다.
+#[test]
+fn the_word_that_matched_is_told_apart() {
+    for (words, text, want) in [
+        (
+            "찾을것",
+            "여기 찾 을것이 있다",
+            ["여기 ", "찾 을것", "이 있다"],
+        ),
+        ("ERROR", "an Error here", ["an ", "Error", " here"]),
+        ("끝", "İİ 끝", ["İİ ", "끝", ""]),
+        ("처음", "처음과", ["", "처음", "과"]),
+        ("\"b c\"", "a b c d", ["a ", "b c", " d"]),
+    ] {
+        let said = [(omk_agent::Speaker::User, text)];
+        let q = Query::parse(words).unwrap();
+        let (_, n) = q.find(said.into_iter(), &str::to_owned).unwrap();
+        assert_eq!([&*n.before, &*n.word, &*n.after], want, "{words} | {text}");
+    }
+}
+
 #[test]
 fn only_the_text_around_the_match_is_shown() {
     let text = format!("{}İ 여기\n찾 을것{}", "가".repeat(100), "나".repeat(100));
@@ -133,7 +155,8 @@ fn only_the_text_around_the_match_is_shown() {
     ];
     let q = Query::parse("하나 둘 셋").unwrap();
     let (who, text) = q.find(said.into_iter(), &str::to_owned).unwrap();
-    assert_eq!((who, text.as_str()), (omk_agent::Speaker::Model, "둘 셋"));
+    let want = (omk_agent::Speaker::Model, "둘 셋".to_owned());
+    assert_eq!((who, text.whole()), want);
 }
 
 #[test]

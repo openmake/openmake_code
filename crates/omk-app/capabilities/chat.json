@@ -8,10 +8,17 @@
     "allow-chat-view",
     "allow-chat-more",
     "allow-chat-send",
+    "allow-chat-changes",
+    "allow-chat-undo",
+    "allow-chat-sessions",
+    "allow-chat-sessions-find",
+    "allow-chat-sessions-more",
+    "allow-chat-sessions-open",
     "allow-chat-stop",
     "allow-chat-new",
     "allow-chat-pick-folder",
     "allow-chat-open-connect",
+    "allow-chat-guide",
     "allow-chat-show-dialog"
   ]
 }

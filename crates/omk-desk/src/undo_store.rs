@@ -36,6 +36,15 @@ enum Event {
     Redone(usize, Paths),
 }
 
+/// 되돌리거나 다시 하며 실제로 바꾼 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    pub redo: bool,
+    /// 그때까지 물은 수.
+    pub asked: usize,
+    pub paths: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct UndoStore {
     /// `<id>.undo` 폴더. 저장하지 않는 대화면 None.
@@ -47,6 +56,8 @@ pub struct UndoStore {
     passed: [BTreeSet<usize>; 2],
     /// 되돌리거나 다시 하며 지운 파일의 그때 권한.
     modes: BTreeMap<(usize, String), u32>,
+    /// 목록에서 읽은 되돌리기 — 모델에 알렸는지는 [`UndoStore::moved_after`] 가 가린다.
+    moved: Vec<Moved>,
     /// 저장하지 않는 대화의 조각.
     memory: BTreeMap<String, String>,
     /// 조각 크기 — 상한 계산용.
@@ -149,16 +160,18 @@ impl UndoStore {
             Some(kind @ ("undone" | "redone")) => {
                 let paths = match v.get("paths") {
                     None => None,
-                    Some(Value::Array(a)) => {
-                        let paths: Option<Vec<String>> =
-                            a.iter().map(|p| p.as_str().map(str::to_owned)).collect();
-                        let Some(paths) = paths else {
-                            return false;
-                        };
-                        Some(paths)
-                    }
-                    Some(_) => return false,
+                    Some(v) => match names(v) {
+                        Some(paths) => Some(paths),
+                        None => return false,
+                    },
                 };
+                let asked = v.get("asked").and_then(Value::as_u64);
+                if let Some(asked) = asked.and_then(|n| usize::try_from(n).ok())
+                    && let Some(paths) = v.get("moved").and_then(names)
+                {
+                    let redo = kind == "redone";
+                    self.moved.push(Moved { redo, asked, paths });
+                }
                 for (path, m) in v
                     .get("modes")
                     .and_then(Value::as_object)
@@ -471,18 +484,28 @@ impl UndoStore {
             .min()
     }
 
-    /// 그 질문의 `paths` 를 되돌렸다(다시 했다). `modes` 는 그러면서 지운 파일의 권한이다.
+    /// `asked` 번 물은 대화에서 마지막 질문 뒤에 한 되돌리기 — 모델은 아직 모른다. 적힌 것만 안다.
+    pub fn moved_after(&self, asked: usize) -> impl Iterator<Item = &Moved> {
+        self.moved.iter().filter(move |m| m.asked >= asked)
+    }
+
+    /// 그 질문의 `paths` 를 되돌렸다(다시 했다). `modes` 는 그러면서 지운 파일의 권한이다. `moved` 는 (그때까지 물은 수, 실제로 바꾼 경로).
     pub fn mark(
         &mut self,
         question: usize,
         undone: bool,
         paths: Vec<String>,
         modes: BTreeMap<String, u32>,
+        (asked, moved): (usize, &[String]),
     ) -> Result<(), String> {
         let kind = if undone { "undone" } else { "redone" };
         let mut line = json!({"type": kind, "question": question, "paths": paths});
         if !modes.is_empty() {
             line["modes"] = json!(modes);
+        }
+        if !moved.is_empty() {
+            line["asked"] = json!(asked);
+            line["moved"] = json!(moved);
         }
         for (path, mode) in modes {
             self.modes.insert((question, path), mode);
@@ -538,6 +561,11 @@ impl UndoStore {
         }
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
+}
+
+fn names(v: &Value) -> Option<Vec<String>> {
+    let all = v.as_array()?.iter();
+    all.map(|p| p.as_str().map(str::to_owned)).collect()
 }
 
 fn mode(v: &Value) -> Option<u32> {

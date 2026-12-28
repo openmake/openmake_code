@@ -424,7 +424,9 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
             Woke::Done(Ok(true)) | Woke::Quit => return Ok(()),
             Woke::Done(Ok(false)) if what == Input::Help => ui.app.keys_help(),
             Woke::Done(Ok(false)) | Woke::Submit(_) => {}
-            Woke::Done(Err(Stop::Error(m) | Stop::Named { text: m, .. })) => {
+            Woke::Done(Err(
+                Stop::Error(m) | Stop::Named(omk_desk::front::Said { text: m, .. }),
+            )) => {
                 out::err(&format!("\x1b[31m오류: {m}\x1b[0m"));
                 repl::tell_left(s, before);
             }

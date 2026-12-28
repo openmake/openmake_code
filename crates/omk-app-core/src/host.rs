@@ -363,6 +363,7 @@ mod tests {
             },
             start: omk_desk::desk::Start::New,
             hide: Vec::new(),
+            agreed: None,
         });
         assert_eq!(
             engine_said.recv_timeout(Duration::from_secs(20)),

@@ -198,6 +198,26 @@ fn on_disk_entry(p: &Path) -> Option<OnDisk> {
     })
 }
 
+/// 그 이름이나 그 위의 폴더가 링크인가.
+fn through_link(root: &Path, rel: &str) -> bool {
+    Path::new(rel)
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .any(|p| on_disk_entry(&root.join(p)).is_some_and(|e| e.link))
+}
+
+/// 되돌릴 권한에서 지금 닫혀 있는 것을 뺀다. 새 파일은 누구나 읽고 주인이 쓰므로, 그것이 없으면 그 뒤에 좁힌 것이다.
+/// 실행 권한은 파일을 다시 만들며 빠지는 것이라 좁힌 것으로 보지 않는다.
+fn narrowed(mode: u32, now: Option<u32>) -> u32 {
+    let mut closed = 0o644 & !now.unwrap_or(0o777);
+    for others in [0o070, 0o007] {
+        if closed & others != 0 {
+            closed |= others;
+        }
+    }
+    mode & !closed
+}
+
 /// 보통 파일의 권한을 바꾼다. 연 것이 본 그 파일일 때만 — 링크를 따라가 다른 파일을 바꾸지 않는다.
 #[cfg(unix)]
 fn set_mode(p: &Path, mode: u32) -> Result<(), String> {
@@ -225,7 +245,7 @@ fn set_mode(_: &Path, _: u32) -> Result<(), String> {
 fn put(root: &str, temp: &str, path: &str, closed: &Closed) -> Result<(), String> {
     let spot = locate_file(root, path, closed)?;
     let to = Path::new(root).join(&spot.rel);
-    if on_disk_entry(&to).is_some() {
+    if on_disk_entry(&to).is_some() || through_link(Path::new(root), &spot.rel) {
         return Err(CHANGED_MEANWHILE.to_owned());
     }
     std::fs::rename(Path::new(root).join(temp), to).map_err(|e| format!("되살리지 못했습니다: {e}"))
@@ -293,6 +313,14 @@ impl Tools {
             .ok()?
     }
 
+    /// 기록한 이름의 자리가 그 뒤에 링크로 바뀌었는가 — 기록은 언제나 링크를 푼 이름이다.
+    pub async fn relinked(&self, path: &str) -> bool {
+        let path = path.to_owned();
+        self.on_disk(move |root, _| Ok(through_link(Path::new(root), &path)))
+            .await
+            .unwrap_or(true)
+    }
+
     /// 묻지 않고 그 모양으로 되돌린다. 사용자가 친 명령(/undo·/redo)만 부른다. `ChangePolicy`를 보지 않고 `log`에도 넘기지 않는다.
     /// `still` 은 지금 내용이 기대한 것인가 — 쓰기 직전에 다시 읽어 묻고, 아니면 건드리지 않는다.
     pub async fn restore(
@@ -301,10 +329,13 @@ impl Tools {
         to: Restored<'_>,
         still: impl Fn(Option<&str>) -> bool,
     ) -> Result<(), String> {
+        if self.relinked(path).await {
+            return Err(CHANGED_MEANWHILE.to_owned());
+        }
         // 쓰기 직전에 경로 검사를 다시 지난다 — 링크가 끼어들면 거절한다.
         let spot = self.file(path).await?;
         let now = self.content(&spot).await?;
-        if !still(now.as_deref()) {
+        if !still(now.as_deref()) || self.relinked(&spot.rel).await {
             return Err(CHANGED_MEANWHILE.to_owned());
         }
         let Some(new) = to.content else {
@@ -317,7 +348,10 @@ impl Tools {
         let mode = to.mode.unwrap_or(0o600);
         if now.is_some() {
             return match to.remade {
-                true => self.fill(&spot.rel, new, mode).await,
+                true => {
+                    let now = self.entry(&spot.rel).await.and_then(|e| e.mode);
+                    self.fill(&spot.rel, new, narrowed(mode, now)).await
+                }
                 false => self.write(&spot.rel, new).await,
             };
         }

@@ -4,19 +4,22 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
-use omk_app_core::chat::model::{Action, ChangeKind, Update};
+use omk_app_core::chat::changes::{FileState, UndoneState};
+use omk_app_core::chat::model::{Action, ChangeKind, Said, Todo, TodoState, Update};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::keys::Secret;
-use omk_app_core::l10n::{Lang, Strings};
+use omk_app_core::l10n::{Lang, Line, Strings};
 use omk_bridge_conn::runtime::named_runtime;
 use omk_desk::context::Context;
 use omk_desk::desk::Start;
-use omk_desk::front::Early;
+use omk_desk::early::{Early, From, Move};
 use omk_desk::providers::{KeySource, Provider};
+use omk_desk::sessions::Store;
 use omk_fake_model::{Reply, Seen, asks, call, delta, plain, says, serve as model, sse};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -28,6 +31,8 @@ use tokio::runtime::Runtime;
 mod children;
 #[path = "engine/limits.rs"]
 mod limits;
+#[path = "engine/overlap.rs"]
+mod overlap;
 
 /// 하나를 기다리는 상한. 바쁜 장비에서도 넘지 않을 만큼 길다.
 const WAIT: Duration = Duration::from_secs(20);
@@ -129,6 +134,7 @@ impl Bed {
             provider: provider(url),
             start,
             hide: Vec::new(),
+            agreed: None,
         }
     }
 
@@ -286,6 +292,42 @@ fn a_change_waits_for_the_answer_and_is_told() {
     );
 }
 
+/// 빈칸의 수만 다른 두 이름이 도구 줄·결과·바뀐 파일 목록에서 같아 보이지 않는다.
+#[test]
+fn blanks_in_a_name_are_shown_in_the_conversation() {
+    let bed = Bed::new("blanks");
+    let write = asks(&[call(
+        "c1",
+        "write",
+        json!({"path": "a  b.txt", "content": "1\n"}),
+    )]);
+    let (url, _) = bed.model(vec![write, says("끝")]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("만들어".into());
+    // 도구 줄은 물음보다 먼저 온다.
+    let mut all = until_msg(&rx, |m| matches!(m, Msg::Ask { .. }));
+    let Some(Msg::Ask { id, .. }) = all.last() else {
+        panic!("묻지 않았다")
+    };
+    engine.answer(*id, Answer::Yes);
+    all.extend(done(&rx));
+    let mut seen = 0;
+    for m in all {
+        let Msg::Update(
+            Update::ToolStart { shown: name, .. }
+            | Update::ToolEnd { result: name, .. }
+            | Update::Changed { path: name, .. },
+        ) = m
+        else {
+            continue;
+        };
+        assert!(name.contains("a⟦␣␣⟧b.txt"), "{name}");
+        seen += 1;
+    }
+    assert_eq!(seen, 3);
+    assert!(bed.work("a  b.txt").exists());
+}
+
 #[test]
 fn a_call_that_never_answers_can_be_stopped() {
     let bed = Bed::new("hang");
@@ -333,7 +375,7 @@ fn stopping_while_opening_leaves_no_reason() {
     engine.open(bed.open(&bed.silent(false), Start::New));
     std::thread::sleep(Duration::from_millis(300));
     engine.stop();
-    assert_eq!(next(&rx), Msg::Failed(String::new()));
+    assert_eq!(next(&rx), Msg::Failed(Line::default()));
     // 엔진은 남아 다음 대화를 연다.
     let (url, _) = bed.model(vec![]);
     engine.open(bed.open(&url, Start::New));
@@ -359,7 +401,7 @@ fn a_failure_tells_why() {
     engine.send("안녕".into());
     let all = done(&rx);
     assert!(
-        matches!(&all[..], [Msg::Update(Update::Error(why, Some(Action::Connect))), Msg::Done { end: End::Failed, .. }] if !why.is_empty()),
+        matches!(&all[..], [Msg::Update(Update::Error(why, Some(Action::Connect))), Msg::Done { end: End::Failed, .. }] if !why.text.is_empty()),
         "{all:?}"
     );
 }
@@ -404,10 +446,447 @@ fn moving_a_conversation_asks_first() {
     let (other, seen) = bed.model(vec![]);
     engine.open(bed.open(&other, Start::Last));
     let (id, ask) = asked(&rx);
-    assert!(matches!(ask, Ask::Early(Early::Move(_))), "{ask:?}");
+    let Ask::Early(Early::Move(asked)) = ask else {
+        panic!("{ask:?}");
+    };
+    assert!(
+        matches!(&asked.from, From::At(old) if old.starts_with(&url)),
+        "{asked:?}"
+    );
+    assert!(asked.to.starts_with(&other), "{asked:?}");
     engine.answer(id, Answer::No);
-    assert!(matches!(next(&rx), Msg::Failed(why) if !why.is_empty()));
+    assert!(matches!(next(&rx), Msg::Failed(why) if why.text.starts_with("대화를 다른 곳으로")));
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// 이어 연 대화에는 앞의 글이 먼저 오고, 바뀐 파일과 되돌리기가 이어진다. 이미 허락한 글은 다시 묻지 않고, 다른 글은 묻는다.
+#[test]
+fn a_past_chat_comes_back_with_what_it_changed() {
+    let bed = Bed::new("past");
+    let (url, _) = bed.model(vec![
+        use_tool("write", json!({"path": "new.txt", "content": "새\n"})),
+        says("만들었습니다. sk-test-SYNTH sk-test-OWN \u{202e}거꾸로"),
+    ]);
+    // 키 없이 나눈 뒤에 그 연결에 키를 넣었다.
+    let keyed = Arc::new(AtomicBool::new(false));
+    let own = Arc::clone(&keyed);
+    let own = move |_: &Provider| {
+        Ok(own
+            .load(Ordering::SeqCst)
+            .then(|| Secret::new("sk-test-OWN"))
+            .flatten())
+    };
+    let (engine, rx) = bed.start(Arc::new(own));
+    engine.open(bed.open(&url, Start::New));
+    let Msg::Opened(head) = next(&rx) else {
+        panic!("열리지 않았다");
+    };
+    let id = head.id.unwrap();
+    engine.send("만들어 줘".into());
+    let (ask, _) = asked(&rx);
+    engine.answer(ask, Answer::Yes);
+    let used = |m: &Msg| match m {
+        Msg::Update(Update::Used(n)) => Some(*n),
+        _ => None,
+    };
+    let was = done(&rx).iter().filter_map(used).max().unwrap();
+
+    // 이 창에서 새 대화를 열었다가 앞의 것으로 돌아온다.
+    engine.open(bed.open(&url, Start::New));
+    assert!(matches!(next(&rx), Msg::Opened(h) if h.id.as_ref() != Some(&id)));
+    keyed.store(true, Ordering::SeqCst);
+    let mut open = bed.open(&url, Start::Id(id.clone()));
+    open.hide = vec![Secret::new("sk-test-SYNTH").unwrap()];
+    engine.open(open);
+    let Msg::Past(said, end) = next(&rx) else {
+        panic!("앞의 글이 먼저 오지 않았다");
+    };
+    assert!(!end.is_empty());
+    assert_eq!(said[0], Said::Question("만들어 줘".into()));
+    assert!(
+        matches!(&said[1..], [Said::Answer(a)] if a.starts_with("만들었습니다.") && a.ends_with(" \\u{202e}거꾸로")
+            && !a.contains("SYNTH") && !a.contains("OWN")),
+        "{said:?}"
+    );
+    assert!(matches!(next(&rx), Msg::Opened(h) if h.id.as_ref() == Some(&id)));
+    // 묻기 전에도 앞의 글이 쓴 양을 안다.
+    let now = used(&next(&rx)).unwrap();
+    assert!(now >= was, "{now} < {was}");
+
+    let (tx, to) = tokio::sync::oneshot::channel();
+    engine.changes(true, tx);
+    let seen = to.blocking_recv().unwrap();
+    assert_eq!((seen.undo, seen.files.len()), (true, 1));
+    assert_eq!(seen.files[0].path, "new.txt");
+    engine.undo(false);
+    let (ask, _) = asked(&rx);
+    engine.answer(ask, Answer::Yes);
+    done(&rx);
+    assert!(!bed.work("new.txt").exists());
+
+    let (other, _) = bed.model(vec![]);
+    let (third, _) = bed.model(vec![]);
+    let to = |url: &str, agreed: Option<Move>| {
+        let mut o = bed.open(url, Start::Id(id.clone()));
+        o.agreed = agreed;
+        engine.open(o);
+    };
+    to(&other, None);
+    let (ask, what) = asked(&rx);
+    let Ask::Early(Early::Move(moves)) = what else {
+        panic!("{what:?}");
+    };
+    engine.answer(ask, Answer::No);
+    assert!(matches!(next(&rx), Msg::Failed(_)));
+    // 허락한 것과 갈 곳이 다르다.
+    to(&third, Some(moves.clone()));
+    let (ask, _) = asked(&rx);
+    engine.answer(ask, Answer::No);
+    assert!(matches!(next(&rx), Msg::Failed(_)));
+    to(&other, Some(moves));
+    assert!(matches!(next(&rx), Msg::Past(..)));
+    assert!(matches!(next(&rx), Msg::Opened(_)));
+}
+
+/// 되돌리기는 묻고, 물은 것만 하고, 다음 질문에 그 사실이 실린다.
+#[test]
+fn undoing_asks_first_and_does_what_was_asked() {
+    let bed = Bed::new("undo");
+    std::fs::write(bed.work("a.txt"), "하나\n").unwrap();
+    let write = |path: &str, text: &str| use_tool("write", json!({"path": path, "content": text}));
+    let (url, seen) = bed.model(vec![
+        use_tool("read", json!({"path": "a.txt"})),
+        write("a.txt", "둘\n"),
+        write("new.txt", "새\n"),
+        says("끝"),
+        says("알겠습니다"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    let read = |name: &str| std::fs::read_to_string(bed.work(name)).ok();
+    let undone = |all: &[Msg]| -> Vec<(String, UndoneState)> {
+        let of = |m: &Msg| match m {
+            Msg::Update(Update::Undone { files, .. }) => Some(files.clone()),
+            _ => None,
+        };
+        let files = all.iter().filter_map(of).flatten();
+        files.map(|f| (f.path, f.state)).collect()
+    };
+    let quiet = |m: &Msg| {
+        matches!(
+            m,
+            Msg::Done {
+                end: End::Undone,
+                ..
+            }
+        )
+    };
+
+    engine.undo(false);
+    let none = until_msg(&rx, quiet);
+    assert!(matches!(none[0], Msg::Update(Update::Note(_))), "{none:?}");
+
+    engine.send("고쳐 줘".into());
+    for _ in 0..2 {
+        let (id, _) = asked(&rx);
+        engine.answer(id, Answer::Yes);
+    }
+    done(&rx);
+    let look = |all| {
+        let (tx, to) = tokio::sync::oneshot::channel();
+        engine.changes(all, tx);
+        to.blocking_recv().unwrap()
+    };
+    let seen_now = look(false);
+    let states: Vec<_> = seen_now
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.state))
+        .collect();
+    assert_eq!(
+        states,
+        [("a.txt", FileState::Edited), ("new.txt", FileState::New)]
+    );
+    assert!(seen_now.accepted && seen_now.undo && !seen_now.redo);
+
+    // 거부하면, 답하지 않고 멈추면 그대로다.
+    engine.undo(false);
+    let (id, ask) = asked(&rx);
+    assert!(
+        matches!(&ask, Ask::Undo { redo: false, earlier: false, steps } if steps.len() == 2),
+        "{ask:?}"
+    );
+    engine.answer(id, Answer::No);
+    assert_eq!(undone(&until_msg(&rx, quiet)), []);
+    engine.undo(false);
+    asked(&rx);
+    engine.stop();
+    let all = until_msg(&rx, |m| {
+        matches!(
+            m,
+            Msg::Done {
+                end: End::Stopped,
+                ..
+            }
+        )
+    });
+    assert!(
+        all.iter().any(|m| matches!(m, Msg::Withdrawn(_))),
+        "{all:?}"
+    );
+    assert_eq!(read("a.txt").as_deref(), Some("둘\n"));
+    assert!(read("new.txt").is_some());
+
+    // 묻는 동안 사람이 고친 파일은 건드리지 않는다.
+    engine.undo(false);
+    let (id, _) = asked(&rx);
+    std::fs::write(bed.work("a.txt"), "사람\n").unwrap();
+    engine.answer(id, Answer::Yes);
+    let told = undone(&until_msg(&rx, quiet));
+    let of = |path: &str, state| (path.to_owned(), state);
+    assert_eq!(
+        told,
+        [
+            of("a.txt", UndoneState::Skipped),
+            of("new.txt", UndoneState::Removed)
+        ]
+    );
+    assert_eq!(read("a.txt").as_deref(), Some("사람\n"));
+    assert_eq!(read("new.txt"), None);
+
+    // 할 수 있는 것이 없으면 묻지 않고 까닭만 말한다.
+    engine.undo(false);
+    let told = until_msg(&rx, quiet);
+    assert!(
+        !told.iter().any(|m| matches!(m, Msg::Ask { .. })),
+        "{told:?}"
+    );
+    assert_eq!(undone(&told), [of("a.txt", UndoneState::Skipped)]);
+
+    engine.undo(true);
+    let (id, ask) = asked(&rx);
+    assert!(matches!(ask, Ask::Undo { redo: true, .. }), "{ask:?}");
+    engine.answer(id, Answer::Yes);
+    assert_eq!(
+        undone(&until_msg(&rx, quiet)),
+        [of("new.txt", UndoneState::Done)]
+    );
+    assert_eq!(read("new.txt").as_deref(), Some("새\n"));
+
+    engine.send("그다음".into());
+    done(&rx);
+    let last = seen.lock().unwrap().last().unwrap().1.to_string();
+    assert!(
+        last.contains("[The user undid the file changes") && last.contains("[The user redid"),
+        "{last}"
+    );
+}
+
+/// 되돌린 뒤 이어 연 대화의 다음 질문에도 그 사실이 실린다 — 한 번만.
+#[test]
+fn an_undo_is_told_after_the_conversation_is_opened_again() {
+    let bed = Bed::new("untold");
+    let list = || plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]}));
+    let (url, seen) = bed.model(vec![
+        use_tool("write", json!({"path": "a.txt", "content": "하나\n"})),
+        says("끝"),
+        list(),
+        says("응"),
+        list(),
+        says("응"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("만들어 줘".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    engine.undo(false);
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    assert!(!bed.work("a.txt").exists());
+    drop(engine);
+    until_msg(&rx, |m| *m == Msg::Closed);
+    for _ in 0..2 {
+        let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+        engine.open(bed.open(&url, Start::Last));
+        until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+        engine.send("이어서".into());
+        done(&rx);
+        let last = seen.lock().unwrap().last().unwrap().1.to_string();
+        let told = "[The user undid the file changes of the previous request: a.txt]";
+        assert_eq!(last.matches(told).count(), 1, "{last}");
+        drop(engine);
+        until_msg(&rx, |m| *m == Msg::Closed);
+    }
+}
+
+/// 업데이트나 종료로 답의 도중에 끊긴 대화도 저장돼 있다 — 이어 열면 한 일을 알고, 되돌릴 수 있다.
+#[test]
+fn a_conversation_cut_in_the_middle_goes_on_when_opened_again() {
+    let bed = Bed::new("cut");
+    let write = |path: &str| use_tool("write", json!({"path": path, "content": "하나\n"}));
+    let (url, seen) = bed.model(vec![
+        write("a.txt"),
+        write("b.txt"),
+        plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]})),
+        says("응"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("둘을 만들어 줘".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    // 둘째의 허락을 묻는 채로 끊는다.
+    asked(&rx);
+    drop(engine);
+    until_msg(&rx, |m| *m == Msg::Closed);
+    assert!(bed.work("a.txt").exists() && !bed.work("b.txt").exists());
+
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::Last));
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    engine.send("이어서".into());
+    done(&rx);
+    let last = seen.lock().unwrap().last().unwrap().1.to_string();
+    for known in ["둘을 만들어 줘", "a.txt", "이어서"] {
+        assert!(last.contains(known), "{known}: {last}");
+    }
+    engine.undo(false);
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    assert!(!bed.work("a.txt").exists());
+    closed(engine, &rx);
+}
+
+/// 마지막 질문의 것을 되돌린 뒤 또 누르면 더 앞의 질문의 것이라고 말한다.
+#[test]
+fn undoing_an_earlier_question_is_told() {
+    let bed = Bed::new("earlier");
+    let write = |path: &str| use_tool("write", json!({"path": path, "content": "x\n"}));
+    let (url, _) = bed.model(vec![write("a"), says("끝"), write("b"), says("끝")]);
+    let (engine, rx) = bed.talking(&url);
+    for q in ["하나", "둘"] {
+        engine.send(q.into());
+        let (id, _) = asked(&rx);
+        engine.answer(id, Answer::Yes);
+        done(&rx);
+    }
+    for (redo, want) in [(false, false), (false, true), (true, true), (true, false)] {
+        engine.undo(redo);
+        let (id, ask) = asked(&rx);
+        assert!(
+            matches!(ask, Ask::Undo { earlier, .. } if earlier == want),
+            "{redo} {want}: {ask:?}"
+        );
+        engine.answer(id, Answer::Yes);
+        done(&rx);
+    }
+}
+
+/// 답만 한 질문이 뒤에 있으면, 대화를 이어 연 뒤에도 더 앞의 질문의 것이라고 말한다.
+#[test]
+fn an_earlier_question_is_told_after_opening_again() {
+    let bed = Bed::new("earlier-again");
+    let (url, _) = bed.model(vec![
+        use_tool("write", json!({"path": "a", "content": "x\n"})),
+        says("끝"),
+        says("답만"),
+    ]);
+    let earlier = |engine: &Engine, rx: &Receiver<Msg>| {
+        engine.undo(false);
+        let (id, ask) = asked(rx);
+        engine.answer(id, Answer::No);
+        done(rx);
+        matches!(ask, Ask::Undo { earlier: true, .. })
+    };
+    let (engine, rx) = bed.talking(&url);
+    engine.send("하나".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    assert!(!earlier(&engine, &rx));
+    engine.send("둘".into());
+    done(&rx);
+    assert!(earlier(&engine, &rx));
+    closed(engine, &rx);
+
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::Last));
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    assert!(earlier(&engine, &rx));
+    closed(engine, &rx);
+}
+
+/// 답한 뒤에 자리가 바뀐 파일은 묻기 전에 뺀다.
+#[cfg(unix)]
+#[test]
+fn a_file_whose_place_has_moved_is_left_alone() {
+    let bed = Bed::new("moved");
+    let (url, _) = bed.model(vec![
+        use_tool("write", json!({"path": "a.txt", "content": "x\n"})),
+        says("끝"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("만들어 줘".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    std::fs::rename(bed.work("a.txt"), bed.work("b.txt")).unwrap();
+    std::os::unix::fs::symlink("b.txt", bed.work("a.txt")).unwrap();
+    engine.undo(false);
+    let all = done(&rx);
+    assert!(!all.iter().any(|m| matches!(m, Msg::Ask { .. })), "{all:?}");
+    let why = Strings::new(Lang::Ko).get("undo.why.since").to_owned();
+    let skipped = |m: &Msg| {
+        matches!(m, Msg::Update(Update::Undone { files, .. }) if files.len() == 1
+        && files[0].state == UndoneState::Skipped && files[0].why.as_deref() == Some(why.as_str()))
+    };
+    assert!(all.iter().any(skipped), "{all:?}");
+    assert_eq!(std::fs::read_to_string(bed.work("b.txt")).unwrap(), "x\n");
+}
+
+/// 할 일 목록은 부를 때마다 통째로 오고, 이어 연 대화에는 마지막 것이 온다.
+#[test]
+fn todos_come_whole_and_again_when_continued() {
+    let bed = Bed::new("todo");
+    let list = |items| use_tool("todo", json!({ "items": items }));
+    let (url, _) = bed.model(vec![
+        list("[~] 읽기\n[ ] 고치기"),
+        list("[x] 읽기\n[~] 고치기"),
+        says("응"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("해 줘".into());
+    let lists = |all: &[Msg]| -> Vec<Vec<Todo>> {
+        let of = |m: &Msg| match m {
+            Msg::Update(Update::Todo(t)) => Some(t.clone()),
+            _ => None,
+        };
+        all.iter().filter_map(of).collect()
+    };
+    let told = lists(&done(&rx));
+    let item = |state, text: &str| Todo {
+        state,
+        text: text.into(),
+    };
+    use TodoState::{Doing, Done, Pending};
+    assert_eq!(
+        told,
+        [
+            vec![item(Doing, "읽기"), item(Pending, "고치기")],
+            vec![item(Done, "읽기"), item(Doing, "고치기")],
+        ]
+    );
+
+    let (again, _) = bed.model(vec![]);
+    let mut open = bed.open(&url, Start::Last);
+    open.provider = provider(&again);
+    engine.open(open);
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    let left = until_msg(&rx, |m| matches!(m, Msg::Update(Update::Todo(_))));
+    assert_eq!(lists(&left), told[1..]);
 }
 
 /// 가두어 실행하는 곳에서만 돌린다. 허용한 명령은 돌고, 멈추면 그 자식까지 끝난다.
@@ -478,4 +957,51 @@ fn a_panic_ends_only_the_engine() {
     assert_eq!(next(&rx), Msg::Closed);
     // 이미 달렸으면 거짓이다.
     assert!(!omk_bridge_core::proc::set_spawn_hook(Arc::new(|_| {})));
+}
+
+/// 깨진 데가 있는 대화를 이어 열면 앱의 말로 알리고, 무엇이 깨졌는지는 제 칸에 인용한다.
+#[test]
+fn what_is_missing_from_a_past_chat_is_told_in_the_words_of_the_app() {
+    let bed = Bed::new("damaged");
+    let (url, _) = bed.model(vec![]);
+    let work = bed.root.join("work");
+    let base = bed.root.join("home/.openmake");
+    let store = Store::new(&base, work.to_str().unwrap()).unwrap();
+    let (id, mut journal) = store.start().unwrap();
+    for line in [
+        json!({"type": "user", "n": 0, "text": "질문"}).to_string(),
+        "{깨진 줄".to_owned(),
+    ] {
+        journal(&line).unwrap();
+    }
+    drop(journal);
+    // 폴더가 열려 있으면 엔진이 읽지 않는다.
+    let undo = store.dir().join(format!("{id}.undo"));
+    omk_desk::private_file::private_dir(&undo).unwrap();
+    std::fs::write(undo.join("index.jsonl"), "깨진 글\n").unwrap();
+
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::Id(id)));
+    let head = loop {
+        match next(&rx) {
+            Msg::Opened(h) => break h,
+            Msg::Ask { id, .. } => engine.answer(id, Answer::Yes),
+            Msg::Failed(why) => panic!("{why:?}"),
+            _ => {}
+        }
+    };
+    let s = Strings::new(Lang::Ko);
+    for (k, what) in [
+        ("said.sessionPartly", "(줄 3)"),
+        ("said.undoPartly", "깨진 줄 1개"),
+    ] {
+        let line = head.lines.iter().find(|l| l.text == s.get(k));
+        let given = &line
+            .unwrap_or_else(|| panic!("{k}: {:?}", head.lines))
+            .given;
+        assert!(
+            matches!(&given[..], [g] if g.text.contains(what) && !g.run),
+            "{given:?}"
+        );
+    }
 }

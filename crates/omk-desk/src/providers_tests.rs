@@ -362,7 +362,7 @@ fn a_file_with_only_wrong_permissions_stays() {
     for mode in [0o644, 0o000] {
         fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
         let why = keep(&d.0, provider("b"), false, 1).unwrap_err();
-        assert!(why.contains("chmod 600"), "{why}");
+        assert!(why.text.contains("chmod 600"), "{why:?}");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(load(&d.0).unwrap().unwrap().all.len(), 1);
     }
@@ -441,7 +441,7 @@ fn a_broken_file_that_cannot_be_moved_stays() {
     put(&file, "{");
     put(&d.0.join("broken"), "x");
     let why = keep(&d.0, provider("a"), false, 1).unwrap_err();
-    assert!(why.contains("폴더가 아닙니다"), "{why}");
+    assert!(why.text.contains("폴더가 아닙니다"), "{why:?}");
     assert_eq!(fs::read_to_string(&file).unwrap(), "{");
     assert_eq!(fs::read_to_string(d.0.join("broken")).unwrap(), "x");
 }

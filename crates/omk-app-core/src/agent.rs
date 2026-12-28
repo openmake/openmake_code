@@ -13,29 +13,32 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use omk_agent::{Began, Change, ChangeAnswer, Event, McpAnswer, McpCall};
+use omk_agent::{Began, Change, ChangeAnswer, Event, McpAnswer, McpCall, Speaker, TodoItem};
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 use omk_bridge_host::visible;
 use omk_desk::ask;
 use omk_desk::context::{Context, Stop};
-use omk_desk::desk::{Desk, Session, Start, Wants, known_secrets};
-use omk_desk::front::{Asked, Early, ExecMore, Front, Given, Level, Note, Notes, Progress};
+use omk_desk::desk::{Desk, Session, Start, Wants, hiding, known_secrets};
+use omk_desk::early::{Early, Move};
+use omk_desk::front::{Asked, ExecMore, Front, Given, Level, Note, Notes, Progress};
 use omk_desk::link::Link;
 use omk_desk::providers::{self, Provider};
-use omk_desk::{config, shown};
+use omk_desk::{changes, config, shown, undo};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::changed;
-use crate::chat::model::{Action, ChangeKind, Head, Update};
+use crate::chat::changes::{self as seen, Changes};
+use crate::chat::model::{Action, ChangeKind, Head, Said, Todo, TodoState, Update};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
 use crate::keys::Secret;
-use crate::l10n::{Strings, Text};
-use crate::{key, spawn};
+use crate::l10n::{Line, Strings, Text};
+use crate::sessions::Quiet;
+use crate::{key, said, spawn};
 
 /// 흘러오는 답을 모으는 시간 — 화면은 받을 때마다 답 전체를 다시 나눈다.
 const GATHER: Duration = Duration::from_millis(50);
@@ -46,9 +49,11 @@ const SHUTDOWN: Duration = Duration::from_secs(2);
 /// 엔진이 알리는 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
+    /// 이어 연 대화의 앞의 글과 그 뒤에 적을 줄. [`Msg::Opened`] 바로 앞에 온다.
+    Past(Vec<Said>, String),
     Opened(Head),
     /// 대화를 열지 못했다. 까닭이 비었으면 사용자가 멈춘 것이다.
-    Failed(String),
+    Failed(Line),
     Update(Update),
     /// 허락을 묻는다. 번호는 앱이 도는 동안 되풀이되지 않는다.
     Ask {
@@ -71,6 +76,8 @@ pub enum Msg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     Finished,
+    /// 질문이 아니라 되돌리기가 끝났다 — 했든 하지 않았든.
+    Undone,
     /// 까닭은 앞서 [`Update::Error`] 로 갔다.
     Failed,
     /// 사용자가 멈췄다.
@@ -96,6 +103,8 @@ pub struct Open {
     pub start: Start,
     /// 명령의 출력에서 더 가릴 값 — 앱이 쥔 서버의 키.
     pub hide: Vec<Secret>,
+    /// 다른 곳으로 이어도 된다고 이미 허락한 것. 같은 것을 물을 때 한 번만 쓴다.
+    pub agreed: Option<Move>,
 }
 
 /// 엔진에 닿는 끈 — 조율 스레드는 이것만 안다(시험은 가짜를 준다). 놓으면 도는 질문을 멈추고 정리한 뒤 끝난다.
@@ -104,6 +113,8 @@ pub trait Talk: Send {
     fn send(&self, text: String);
     fn stop(&self);
     fn answer(&self, id: u64, answer: Answer);
+    fn changes(&self, all: bool, to: oneshot::Sender<Changes>);
+    fn undo(&self, redo: bool);
 }
 
 impl Talk for Engine {
@@ -119,12 +130,20 @@ impl Talk for Engine {
     fn answer(&self, id: u64, answer: Answer) {
         Engine::answer(self, id, answer);
     }
+    fn changes(&self, all: bool, to: oneshot::Sender<Changes>) {
+        Engine::changes(self, all, to);
+    }
+    fn undo(&self, redo: bool) {
+        Engine::undo(self, redo);
+    }
 }
 
 enum Cmd {
     Open(Box<Open>),
     Send(String),
     Stop,
+    Changes(bool, oneshot::Sender<Changes>),
+    Undo(bool),
 }
 
 /// 엔진에 할 일을 보내는 끈. 놓으면 도는 질문을 멈추고 정리한 뒤 끝난다.
@@ -178,6 +197,16 @@ impl Engine {
     pub fn stop(&self) {
         self.asks.cut();
         self.send_cmd(Cmd::Stop);
+    }
+
+    /// 바뀐 파일의 비교(`all` 이면 대화 전체, 아니면 마지막으로 변경이 있던 질문). 질문이 도는 동안에는 답하지 않고 `to` 를 버린다.
+    pub fn changes(&self, all: bool, to: oneshot::Sender<Changes>) {
+        self.send_cmd(Cmd::Changes(all, to));
+    }
+
+    /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 바꿀 파일이 있으면 먼저 묻는다. 끝나면 [`End::Undone`].
+    pub fn undo(&self, redo: bool) {
+        self.send_cmd(Cmd::Undo(redo));
     }
 
     /// 물음에 답한다. 거둔 물음이면 버린다.
@@ -337,6 +366,7 @@ impl Drop for Waiting {
 struct Window {
     asks: Arc<Asks>,
     abandoned: String,
+    agreed: Mutex<Option<Move>>,
 }
 
 impl Window {
@@ -351,6 +381,9 @@ impl Window {
     }
 }
 
+/// 준비하는 동안의 물음이 넘지 않을 크기(칸, 줄).
+const SCREEN: (usize, usize) = (80, 24);
+
 impl Front for Window {
     fn can_ask(&self) -> bool {
         true
@@ -359,11 +392,6 @@ impl Front for Window {
     /// 받은 확장의 허락은 이 앱의 창이 아직 보이지 못한다.
     fn can_grant(&self) -> bool {
         false
-    }
-
-    /// 확인 창은 내려 볼 수 있다. 받은 것의 허락에만 쓰는 값이라 지금은 읽히지 않는다.
-    fn size(&self) -> (usize, usize) {
-        (80, 24)
     }
 
     fn exec(&self, mut req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer> {
@@ -383,7 +411,7 @@ impl Front for Window {
                 sandbox: req.confined && more.bulk.is_some(),
                 kind: req.kind,
                 long: req.long,
-                skill: more.note,
+                skill: more.skill,
             });
             let mut waiting = asks.ask(more.subagent, ask);
             tokio::select! {
@@ -410,12 +438,25 @@ impl Front for Window {
         })
     }
 
-    fn early(&self, what: Early) -> Asked<bool> {
-        self.ask(None, Ask::Early(what), |a| a != Answer::No)
+    /// 내려 볼 수 있는 창이지만, 터미널의 한 화면을 넘는 것은 여기서도 묻지 않는다 — 진짜 내용이 아래로 밀려 보지 못한 채 허락하지 않게.
+    fn early(&self, what: Early) -> Asked<Option<bool>> {
+        // 허락한 것과 다르면 그사이 갈 곳이 달라진 것이다 — 다시 묻는다.
+        if let Early::Move(to) = &what {
+            let mut agreed = self.agreed.lock().unwrap_or_else(PoisonError::into_inner);
+            if agreed.take().as_ref() == Some(to) {
+                return Box::pin(async { Some(true) });
+            }
+        }
+        if what.told(SCREEN).is_none() {
+            return Box::pin(async { None });
+        }
+        self.ask(None, Ask::Early(what), |a| Some(a != Answer::No))
     }
 
     fn abandoned(&self, _: &str) {
-        self.asks.out.update(Update::Note(self.abandoned.clone()));
+        self.asks
+            .out
+            .update(Update::Note(self.abandoned.as_str().into()));
     }
 }
 
@@ -432,36 +473,36 @@ impl Told {
     }
 
     /// 여는 일이 끝났다. 뒤에도 늘 보일 줄을 돌려준다 — 조심할 것과, 묻지 않는 것이 있다는 알림.
-    fn opened(&self) -> Vec<String> {
+    /// 작은 창에서는 앞의 것만 보이므로, 자료가 이 PC 밖으로 나간다는 것을 맨 앞에 둔다. 나머지는 받은 차례대로다.
+    fn opened(&self) -> Vec<Line> {
         let notes = self.opening().take().unwrap_or_default();
-        notes
+        let (leaving, rest): (Vec<_>, Vec<_>) = notes
             .iter()
-            .filter(|n| n.level == Level::Warn || n.name == "auto_edit")
-            .map(|n| self.words(n.name, &n.text))
-            .collect()
-    }
-
-    /// 터미널에서만 맞는 말이 든 글은 앱의 문구로 바꾼다.
-    fn words(&self, name: &str, text: &str) -> String {
-        match name {
-            "auto_edit" => self.strings.get(key!("chat.autoEdit")).to_owned(),
-            "step_limit" => self.strings.get(key!("chat.stepLimit")).to_owned(),
-            "key" => self.strings.get(key!("chat.key.refused")).to_owned(),
-            _ => uncolored(text),
+            .filter(|n| n.level == Level::Warn || n.said.name == "auto_edit")
+            .partition(|n| said::leaves_this_pc(n.said.name));
+        let mut lines = Vec::new();
+        for n in leaving.into_iter().chain(rest) {
+            let line = said::line(&n.said, &self.strings);
+            // 터미널의 글 여럿이 앱에서는 한 말일 수 있다.
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
         }
+        said::needs_cli(&mut lines, &self.strings);
+        lines
     }
 
     /// 멈춘 까닭. 이미 알린 것이면 마지막 알림이 까닭이다.
-    fn reason(&self, why: Stop) -> String {
+    fn reason(&self, why: Stop) -> Line {
         match why {
-            Stop::Error(text) => uncolored(&text),
-            Stop::Named { name, text } => self.words(name, &text),
+            Stop::Error(text) => said::line(&text.into(), &self.strings),
+            Stop::Named(said) => said::line(&said, &self.strings),
             Stop::Exit(_) => {
                 let told = self.opening();
                 let last = told.iter().flatten().rfind(|n| n.level == Level::Warn);
                 match last {
-                    Some(n) => self.words(n.name, &n.text),
-                    None => self.strings.get(key!("chat.failed")).to_owned(),
+                    Some(n) => said::line(&n.said, &self.strings),
+                    None => self.strings.get(key!("chat.failed")).into(),
                 }
             }
         }
@@ -474,28 +515,13 @@ impl Notes for Told {
             kept.push(note);
             return;
         }
-        let text = self.words(note.name, &note.text);
-        self.out.update(Update::Note(text));
+        let line = said::line(&note.said, &self.strings);
+        self.out.update(Update::Note(line));
     }
 
     fn received(&self, text: &str) -> String {
         visible::received(text)
     }
-}
-
-/// 터미널의 색을 뗀다. 받은 글의 제어 문자는 이미 보이는 꼴이라, 남은 `ESC [ … 글자` 는 프로그램이 넣은 것뿐이다.
-fn uncolored(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find("\x1b[") {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i + 2..];
-        rest = tail
-            .find(|c: char| ('@'..='~').contains(&c))
-            .map_or("", |end| &tail[end + 1..]);
-    }
-    out.push_str(rest);
-    out
 }
 
 /// 도는 질문의 진행을 소유한 값으로 바꿔 보낸다.
@@ -511,10 +537,10 @@ struct Screen<'a> {
 impl Screen<'_> {
     fn say(&self, k: &'static str, args: Vec<String>) -> Update {
         let args = args.into_iter().map(Text::Raw).collect();
-        Update::Note(self.strings.text(&Text::Key(k, args)))
+        Update::Note(self.strings.text(&Text::Key(k, args)).into())
     }
 
-    /// 화면이 보일 것이 없으면 `None`.
+    /// 화면이 보일 것이 없으면 `None`. 이름의 겹친 빈칸은 확인 창처럼 드러낸다 — 화면은 이어진 빈칸을 하나로 그린다.
     fn owned(&mut self, e: &Event<'_>) -> Option<Update> {
         Some(match e {
             Event::TurnEnd => Update::TurnEnd,
@@ -524,23 +550,24 @@ impl Screen<'_> {
                 self.ran_command |= ["exec", "server"].contains(&c.name.as_str());
                 Update::ToolStart {
                     call: self.calls,
-                    name: visible::line(&c.name),
-                    shown: shown::args(c),
+                    name: visible::name_plain(&c.name),
+                    shown: visible::name_plain(&shown::args(c)),
                 }
             }
             Event::ToolEnd(c, r) => {
                 let at = self.running.iter().rposition(|(id, _)| *id == c.id)?;
                 Update::ToolEnd {
                     call: self.running.remove(at).1,
-                    result: shown::result(c, r).unwrap_or_default(),
+                    result: visible::name_plain(&shown::result(c, r).unwrap_or_default()),
                     ok: r.ok,
                 }
             }
             Event::Changed(c) => Update::Changed {
-                path: visible::line(&c.path),
+                path: visible::name_plain(&c.path),
                 kind: counted(c),
             },
             Event::Used(n) => Update::Used(*n),
+            Event::Todo(items) => listed(items),
             Event::Waiting(secs) => self.say(key!("chat.waiting"), vec![secs.to_string()]),
             Event::Summarizing => self.say(key!("chat.summarizing"), vec![]),
             Event::Compacted(c) => self.say(
@@ -554,13 +581,25 @@ impl Screen<'_> {
                     return None;
                 }
                 Update::Task {
-                    name: visible::line(name),
+                    name: visible::name_plain(name),
                     inner: Box::new(self.owned(inner)?),
                 }
             }
             _ => return None,
         })
     }
+}
+
+fn listed(items: &[TodoItem]) -> Update {
+    let one = |i: &TodoItem| Todo {
+        state: match i.state {
+            omk_agent::TodoState::Pending => TodoState::Pending,
+            omk_agent::TodoState::Doing => TodoState::Doing,
+            omk_agent::TodoState::Done => TodoState::Done,
+        },
+        text: visible::line(&i.text),
+    };
+    Update::Todo(items.iter().map(one).collect())
 }
 
 /// 바뀐 파일 목록에 보일 수 — 확인 창의 줄 수와 같다.
@@ -632,7 +671,7 @@ async fn first<T>(
                 None => return Err(Cut::End),
                 Some(Cmd::Stop) => return Err(Cut::Stop),
                 Some(Cmd::Open(o)) => return Err(Cut::Open(o)),
-                Some(Cmd::Send(_)) => {}
+                Some(Cmd::Send(_) | Cmd::Changes(..) | Cmd::Undo(_)) => {}
             },
             r = &mut work => return Ok(r),
             _ = tick.tick() => out.gate().flush(),
@@ -668,7 +707,7 @@ async fn serve(args: &Args, rx: &mut UnboundedReceiver<Cmd>, out: &Arc<Out>, ask
                     asks.heard();
                     continue;
                 }
-                Some(Cmd::Send(_)) => continue,
+                Some(Cmd::Send(_) | Cmd::Changes(..) | Cmd::Undo(_)) => continue,
             },
         };
         match talk(args, *open, rx, out, asks).await {
@@ -697,7 +736,7 @@ async fn talk(
     // 기다리는 동안에도 멈추기와 끝내기를 듣는다. 버린 뒤에 온 키는 아무도 받지 않고 지워진다.
     let own = match until(rx, asks, spawn_blocking(move || find(&to))).await {
         Ok(Ok(Ok(own))) => own,
-        Ok(Ok(Err(why))) => return failed(out, why),
+        Ok(Ok(Err(why))) => return failed(out, why.into()),
         // 찾다가 패닉했다.
         Ok(Err(_)) => return Cut::End,
         Err(cut) => return unopened(out, cut),
@@ -711,10 +750,16 @@ async fn talk(
         &*notes,
     );
     secrets.extend(open.hide.iter().map(|s| s.expose().to_owned()));
+    // 새 답에서는 `Desk` 가 이 연결의 키를 스스로 더해 가린다. 앞의 글은 여기서 더해야 한다.
+    let known = own.iter().map(|k| k.expose().to_owned());
+    let known = secrets.iter().cloned().chain(known).collect();
+    let hide = hiding(&args.ctx, &open.folder, known, &env, &Quiet);
+    let past = !matches!(open.start, Start::New);
     let given = Given {
         front: Arc::new(Window {
             asks: Arc::clone(asks),
             abandoned: args.strings.get(key!("chat.abandoned")).to_owned(),
+            agreed: Mutex::new(open.agreed),
         }),
         notes: Arc::clone(&notes) as Arc<dyn Notes>,
         key: Box::new(move |_| Ok(own.as_ref().map(|k| k.expose().to_owned()))),
@@ -752,19 +797,38 @@ async fn talk(
             return unopened(out, cut);
         }
     };
+    if past {
+        let said = session.talk.said().map(|(who, text)| match who {
+            Speaker::User => Said::Question(hide(text)),
+            // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
+            Speaker::Model => Said::Answer(visible::text(&hide(text))),
+        });
+        let end = args.strings.get(key!("chat.past.end")).to_owned();
+        out.send(Msg::Past(said.collect(), end));
+    }
     out.send(Msg::Opened(Head {
         folder: visible::line(&desk.short_folder()),
         provider,
         model: visible::line(&session.opts().model),
         context: session.opts().context_tokens,
         lines: notes.opened(),
+        id: session.id.clone(),
     }));
+    // 앞의 글이 이미 자리를 쓴다. 쓴 양은 답이 도는 동안에만 오므로, 다음 질문까지 0% 로 보이지 않게 먼저 알린다.
+    if past {
+        out.update(Update::Used(desk.usage(&mut session)));
+    }
+    // 이어 연 대화가 남긴 것.
+    let left = session.talk.todos();
+    if !left.is_empty() {
+        out.update(listed(left));
+    }
     let cut = questions(&desk, &mut session, &notes, asks, rx).await;
     close(&desk).await;
     cut
 }
 
-fn failed(out: &Out, why: String) -> Cut {
+fn failed(out: &Out, why: Line) -> Cut {
     out.send(Msg::Failed(why));
     Cut::Stop
 }
@@ -772,7 +836,7 @@ fn failed(out: &Out, why: String) -> Cut {
 /// 여는 동안 버렸다. 다시 여는 것이면 앞의 것은 말없이 버린다.
 fn unopened(out: &Out, cut: Cut) -> Cut {
     if matches!(cut, Cut::Stop) {
-        out.send(Msg::Failed(String::new()));
+        out.send(Msg::Failed(Line::default()));
     }
     cut
 }
@@ -787,7 +851,7 @@ async fn questions(
     desk: &Desk<'_>,
     session: &mut Session,
     notes: &Told,
-    asks: &Asks,
+    asks: &Arc<Asks>,
     rx: &mut UnboundedReceiver<Cmd>,
 ) -> Cut {
     let out = &*notes.out;
@@ -811,6 +875,33 @@ async fn questions(
                 continue;
             }
             Some(Cmd::Send(text)) => text,
+            Some(Cmd::Changes(all, to)) => {
+                let Some(files) = guarded(changes::of(session, all)).await else {
+                    return Cut::End;
+                };
+                let store = session.store();
+                let _ = to.send(Changes {
+                    accepted: true,
+                    text: None,
+                    undo: store.next_undo().is_some(),
+                    redo: store.next_redo().is_some(),
+                    files: seen::shown(files, &notes.strings),
+                });
+                continue;
+            }
+            Some(Cmd::Undo(redo)) => {
+                let Some((end, cut)) = undo_files(session, notes, asks, redo, rx).await else {
+                    return Cut::End;
+                };
+                out.send(Msg::Done {
+                    end,
+                    ran_command: false,
+                });
+                match cut {
+                    Some(cut) => return cut,
+                    None => continue,
+                }
+            }
         };
         screen.running.clear();
         screen.ran_command = false;
@@ -818,13 +909,7 @@ async fn questions(
         let (end, cut) = match until(rx, asks, guarded(turn)).await {
             Ok(Some(Ok(()))) => (End::Finished, None),
             Ok(Some(Err(why))) => {
-                let action = matches!(
-                    &why,
-                    Stop::Named {
-                        name: "link" | "key",
-                        ..
-                    }
-                );
+                let action = matches!(&why, Stop::Named(s) if said::mends_in_connect(s.name));
                 let action = action.then_some(Action::Connect);
                 out.update(Update::Error(notes.reason(why), action));
                 (End::Failed, None)
@@ -844,6 +929,46 @@ async fn questions(
     }
 }
 
+/// 바꿀 파일이 있으면 물은 뒤 그 계획대로 한다. 허락한 뒤에는 멈추지 않는다 — 도중에 버리면 바꾼 파일이 기록되지 않는다. 패닉하면 `None`.
+async fn undo_files(
+    session: &mut Session,
+    notes: &Told,
+    asks: &Arc<Asks>,
+    redo: bool,
+    rx: &mut UnboundedReceiver<Cmd>,
+) -> Option<(End, Option<Cut>)> {
+    let out = &*notes.out;
+    let s = &notes.strings;
+    let Some(plan) = guarded(undo::plan(session, redo)).await? else {
+        let none = match redo {
+            true => key!("undo.none.redo"),
+            false => key!("undo.none"),
+        };
+        out.update(Update::Note(s.get(none).into()));
+        return Some((End::Undone, None));
+    };
+    if plan.writes() {
+        let steps = plan.steps().to_vec();
+        let earlier = plan.earlier();
+        let ask = Ask::Undo {
+            redo,
+            earlier,
+            steps,
+        };
+        let mut waiting = asks.ask(None, ask);
+        match until(rx, asks, waiting.answer()).await {
+            Ok(Answer::Yes) => {}
+            Ok(_) => return Some((End::Undone, None)),
+            Err(Cut::Stop) => return Some((End::Stopped, None)),
+            Err(cut) => return Some((End::Stopped, Some(cut))),
+        }
+    }
+    let done = guarded(undo::run(session, plan)).await?;
+    let (files, text) = seen::undone(done, redo, s);
+    out.update(Update::Undone { redo, files, text });
+    Some((End::Undone, None))
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -855,13 +980,13 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    use omk_desk::front::Said;
+
     use super::*;
     use crate::l10n::Lang;
 
     #[test]
-    fn terminal_colors_and_terminal_words_do_not_reach_the_app() {
-        assert_eq!(uncolored("\x1b[33m주의: a\x1b[0m b"), "주의: a b");
-        assert_eq!(uncolored("a\x1b[1"), "a");
+    fn terminal_words_do_not_reach_the_app() {
         let told = Told {
             out: Arc::new(Out(Mutex::new(Gate {
                 sink: None,
@@ -871,20 +996,103 @@ mod tests {
             opening: Mutex::new(Some(Vec::new())),
         };
         told.info("model", "모델: m");
-        told.warn("remote", "\x1b[33m나갑니다\x1b[0m");
+        let trust = || Said::new("folder_trust", &["까닭"], "trust.json: 까닭");
+        told.warned(trust());
+        told.warned(trust());
+        told.warn("settings", "\x1b[33m받은 글\x1b[0m");
         told.info("auto_edit", "--ask-edit");
-        assert_eq!(told.reason(Stop::Exit(1)), "나갑니다");
-        assert_eq!(
-            told.opened(),
-            [
-                "나갑니다",
-                "File changes are not confirmed, as set in your settings."
-            ]
-        );
-        let limit = Stop::Named {
-            name: "step_limit",
-            text: "--max-steps".into(),
+        assert_eq!(told.reason(Stop::Exit(1)), "받은 글".into());
+        let lines = told.opened();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0].given[0].text, "까닭");
+        assert_eq!(lines[1], "받은 글".into());
+        assert_eq!(lines[2].text, told.strings.get("chat.autoEdit"));
+        let limit = Said::new("step_limit", &[], "--max-steps").into();
+        assert!(!told.reason(limit).text.contains("--"));
+    }
+
+    /// 작은 창에서 굴리지 않고 보이는 것은 앞의 것뿐이다.
+    #[test]
+    fn data_leaving_this_pc_is_told_first() {
+        let told = Told {
+            out: Arc::new(Out(Mutex::new(Gate {
+                sink: None,
+                text: String::new(),
+            }))),
+            strings: Strings::new(Lang::En),
+            opening: Mutex::new(Some(Vec::new())),
         };
-        assert!(!told.reason(limit).contains("--"));
+        for name in [
+            "folder_unasked",
+            "remote",
+            "short_key",
+            "external_subagent",
+            "remote_talk",
+        ] {
+            told.warned(Said::new(name, &["값"], name));
+        }
+        let lines: Vec<_> = told.opened().into_iter().map(|l| l.text).collect();
+        let want = [
+            "said.remote",
+            "said.remoteSubagent",
+            "said.remoteTalk",
+            "said.folderUnasked",
+            "said.needsCli",
+            "said.shortKey",
+        ];
+        assert_eq!(lines, want.map(|k| told.strings.get(k)));
+    }
+
+    #[tokio::test]
+    async fn an_early_question_longer_than_a_screen_is_not_asked() {
+        use omk_desk::early::{Runs, Server};
+        use omk_desk::received_mcp::Source;
+
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let sink: Sink = Box::new(move |m| {
+            if let Msg::Ask { id, .. } = m {
+                seen.lock().unwrap().push(id);
+            }
+        });
+        let window = Window {
+            asks: Arc::new(Asks {
+                waits: Mutex::default(),
+                out: Arc::new(Out(Mutex::new(Gate {
+                    sink: Some(sink),
+                    text: String::new(),
+                }))),
+            }),
+            abandoned: String::new(),
+            agreed: Mutex::default(),
+        };
+        let server = |args: usize| {
+            Early::Mcp(Server {
+                source: Source::Project,
+                name: "s".into(),
+                runs: Runs::Local {
+                    command: vec!["a-long-argument".into(); args],
+                    folder: None,
+                },
+                written: Vec::new(),
+                vars: Vec::new(),
+            })
+        };
+        // 물으면 답을 기다린다 — 기다리지 않고 바로 끝나야 한다.
+        let said = tokio::select! {
+            biased;
+            said = window.early(server(500)) => said,
+            () = std::future::ready(()) => panic!("한 화면을 넘는데 물었다"),
+        };
+        assert_eq!(said, None);
+        assert!(asked.lock().unwrap().is_empty());
+        for (answer, allowed) in [(Answer::Yes, true), (Answer::No, false)] {
+            let answered = async {
+                let id = asked.lock().unwrap().pop().unwrap();
+                window.asks.take(id).unwrap().send(answer).unwrap();
+            };
+            let (said, ()) = tokio::join!(biased; window.early(server(1)), answered);
+            assert_eq!(said, Some(allowed));
+        }
     }
 }

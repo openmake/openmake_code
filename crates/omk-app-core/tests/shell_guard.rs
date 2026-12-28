@@ -85,11 +85,18 @@ const OPEN: [(&str, &[&str]); 5] = [
     (
         "chat",
         &[
+            "allow-chat-guide",
             "allow-chat-more",
             "allow-chat-new",
             "allow-chat-open-connect",
             "allow-chat-pick-folder",
             "allow-chat-send",
+            "allow-chat-sessions",
+            "allow-chat-sessions-find",
+            "allow-chat-sessions-more",
+            "allow-chat-sessions-open",
+            "allow-chat-changes",
+            "allow-chat-undo",
             "allow-chat-show-dialog",
             "allow-chat-stop",
             "allow-chat-view",
@@ -283,13 +290,19 @@ fn typing_is_not_sent_while_composing_and_keys_are_masked() {
 #[test]
 fn a_wrapped_line_is_indented() {
     let js = read("crates/omk-app/ui/dialog.js");
-    assert_eq!(js.matches("pre.append(rows(").count(), 2);
-    assert_eq!(js.matches("el('pre', 'command');").count(), 2);
+    assert_eq!(js.matches("pre.append(rows(").count(), 3);
+    assert_eq!(js.matches("el('pre', 'command');").count(), 3);
     let css = read("crates/omk-app/ui/style.css");
     assert!(css.contains(
         ".dialog .row, .dialog .where { padding-left: 2ch; text-indent: -2ch; direction: ltr; unicode-bidi: bidi-override; }"
     ));
     assert!(css.contains("padding-left: 10ch; text-indent: -10ch;"));
+    // 옆 판의 비교도 같은 함수와 같은 글자 차례로 그린다.
+    let chat = read("crates/omk-app/ui/chat.js");
+    assert_eq!(chat.matches("pre.appendChild(rows(").count(), 1);
+    assert!(css.contains(
+        ".chat .detail .row, .chat .path { direction: ltr; unicode-bidi: bidi-override; }"
+    ));
 }
 
 /// 판은 루트 `Cargo.toml` 한 곳에만 있다 — 앱·CLI·설치 파일이 모두 그것을 읽는다. 릴리스 태그와는 `tools/release.mjs` 가 견준다.

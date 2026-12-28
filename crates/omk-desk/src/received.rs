@@ -8,19 +8,16 @@ use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills};
 
 use crate::agent_config::inside;
 use crate::commands::Custom;
+use crate::early::{Early, Extensions, Listed};
 use crate::extensions::{load_agents, load_commands};
-use crate::front::{Early, Front};
+use crate::front::{Front, Said};
 use crate::kits;
 use crate::received_mcp;
 use crate::sessions;
 use crate::trust::{self, Text, Trust};
-use crate::window::Window;
 
 /// 작업 폴더에서 `skills` 를 찾는 자리 — 앞의 것이 이긴다.
 pub const PROJECT_SKILLS: [&str; 3] = [".agents", ".claude", ".opencode"];
-/// 받은 글이 시키는 일을 묻는지 — 허락 창의 말.
-pub const ASKS: &str = "명령 실행은 그대로 묻습니다. 파일 변경도 --auto-edit 이 아니면 묻습니다.";
-pub const ASKS_COMMANDS: &str = "명령 실행은 그대로 묻습니다. 파일 변경은 묻지 않고 합니다.";
 pub const TOO_MANY: &str = "들어 있는 것이 많아 한 화면에 다 보일 수 없어 묻지 않고 쓰지 않습니다(터미널을 키우면 물을 수 있습니다)";
 const CHANGED: &str = "이 폴더의 확장의 글이 지난번과 달라졌습니다 — 모델에 가는 지시가 바뀐 것입니다. 이름과 권한은 그대로라 다시 묻지 않고 씁니다(그만 쓰려면 openmake-code agent trust forget <폴더> 를 치고 다시 여세요)";
 /// 허락 창에 보이는 모델 이름의 길이.
@@ -170,7 +167,7 @@ pub fn allowed_bundles(
     (home, local_app_data): &(&str, Option<String>),
     folder: &str,
     (skills_on, auto): (bool, bool),
-) -> (Vec<Project>, Vec<String>) {
+) -> (Vec<Project>, Vec<Said>) {
     let store = kits::store(home, local_app_data.as_deref());
     if !store.is_dir() || trust::within(base, home, folder) || inside(&store, folder) {
         return (Vec::new(), Vec::new());
@@ -183,7 +180,7 @@ pub fn allowed_bundles(
                 let names = names.collect::<Vec<_>>().join(", ");
                 let told = format!("자동 승인이 켜져 있어 꾸러미의 글을 쓰지 않습니다: {names}");
                 found.iter_mut().for_each(Project::without_text);
-                return (found, vec![told]);
+                return (found, vec![Said::new("bundle_auto", &[&names], told)]);
             }
             if !skills_on {
                 found.iter_mut().for_each(|b| b.skills.clear());
@@ -192,13 +189,17 @@ pub fn allowed_bundles(
         }
         Err(why) => (
             Vec::new(),
-            vec![format!("꾸러미를 쓰지 않습니다 — trust.json: {why}")],
+            vec![Said::new(
+                "bundle_trust",
+                &[&why],
+                format!("꾸러미를 쓰지 않습니다 — trust.json: {why}"),
+            )],
         ),
     }
 }
 
 /// 허락한 뒤로 바뀌지 않은 꾸러미만. 링크인 폴더와 `.` 으로 시작하는 것은 보지 않는다.
-fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<String>) {
+fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<Said>) {
     let (mut out, mut notices) = (Vec::new(), Vec::new());
     let mut names: Vec<String> = std::fs::read_dir(store)
         .into_iter()
@@ -215,18 +216,21 @@ fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<String>) {
             !b.digest.is_empty() && trust::tree_digest(&dir).is_ok_and(|d| d == b.digest)
         });
         if !unchanged {
-            notices.push(format!(
-                "꾸러미 {name} 의 파일이 바뀌었습니다 — agent bundle add 로 다시 더하세요"
-            ));
+            let told =
+                format!("꾸러미 {name} 의 파일이 바뀌었습니다 — agent bundle add 로 다시 더하세요");
+            notices.push(Said::new("bundle_changed", &[&name], told));
             continue;
         }
         let (mut found, told) = bundle(&dir);
-        notices.extend(told);
+        notices.extend(told.into_iter().map(Said::from));
         let mcp = dir.join("mcp.json");
         if mcp.is_file() {
             match received_mcp::bounded(&mcp) {
                 Ok(text) => found.mcp = Some((name.clone(), text)),
-                Err(why) => notices.push(format!("꾸러미 {name} 의 mcp.json: {why}")),
+                Err(why) => {
+                    let told = format!("꾸러미 {name} 의 mcp.json: {why}");
+                    notices.push(Said::new("bundle_mcp", &[&name, &why], told));
+                }
             }
         }
         found.digest = trust
@@ -277,43 +281,6 @@ fn body(p: &Project) -> String {
     let agents = p.agents.iter();
     let agents = agents.map(|a| format!("agent {} {} {}", a.name, a.description, a.prompt));
     trust::perms_digest(&skills.chain(commands).chain(agents).collect::<Vec<_>>())
-}
-
-/// 허락 창에 무엇이 들었는지 적는다. `asks` 는 이 글들이 시키는 일을 묻는지에 대한 말.
-pub fn describe(w: &mut Window, p: &Project, asks: &str) {
-    w.say(&format!(
-        "허락하면 아래의 글들이 모델에 지시로 전해질 수 있습니다. 권한은 주지 못합니다 — {asks}"
-    ));
-    let skills = p.skills.iter().map(|s| s.id.clone());
-    let commands = p.commands.iter().map(|c| {
-        let plan = match c.mode {
-            Some(Access::ReadOnly) => "(계획 모드)",
-            _ => "",
-        };
-        format!("/{}{plan}", c.name)
-    });
-    let agents = p.agents.iter().map(|a| {
-        let access = match a.access {
-            Access::ReadOnly => "읽기만, ",
-            Access::Full => "모든 도구, ",
-        };
-        let model = a.model.as_ref().map(|m| format!(", 모델 {m}"));
-        format!(
-            "{}({access}단계 {}{})",
-            a.name,
-            a.max_steps,
-            model.unwrap_or_default()
-        )
-    });
-    let rows: [(&str, Vec<String>); 3] = [
-        ("스킬", skills.collect()),
-        ("명령", commands.collect()),
-        ("하위 에이전트", agents.collect()),
-    ];
-    for (kind, names) in rows.iter().filter(|(_, names)| !names.is_empty()) {
-        w.say(kind);
-        w.given(&names.join(", "));
-    }
 }
 
 /// 허락 창에 적힌 그대로 보일 수 있는 모델 이름인가 — 목록의 다른 항목이나 물음처럼 보일 글자가 없고 길지 않다.
@@ -381,8 +348,16 @@ pub async fn allowed_project(
     skills_on: bool,
     (auto, auto_edit): (bool, bool),
     front: &dyn Front,
-) -> (Option<Project>, Vec<String>) {
-    let (found, mut notices) = project(folder, skills_on);
+) -> (Option<Project>, Vec<Said>) {
+    let (found, told) = project(folder, skills_on);
+    let mut notices: Vec<Said> = told.into_iter().map(Said::from).collect();
+    let not_read = |head: &str, why: &str| {
+        Said::new(
+            "folder_trust",
+            &[why],
+            format!("{head}이 폴더의 확장을 쓰지 않습니다 — trust.json: {why}"),
+        )
+    };
     let home_inside = trust::within(base, home, folder);
     let perms = trust::perms_digest(&perms(&found));
     let mut answer = None;
@@ -396,14 +371,7 @@ pub async fn allowed_project(
                 before = t.asked_before(folder);
                 known = t.body(folder).map(str::to_owned);
             }
-            Err(why) => {
-                return (
-                    None,
-                    vec![format!(
-                        "이 폴더의 확장을 쓰지 않습니다 — trust.json: {why}"
-                    )],
-                );
-            }
+            Err(why) => return (None, vec![not_read("", &why)]),
         }
     }
     let told = match decide(
@@ -421,31 +389,37 @@ pub async fn allowed_project(
                     let _ = trust::update(base, |t| t.set_body(folder, &body));
                 }
                 if known.is_some() {
-                    notices.insert(0, CHANGED.to_owned());
+                    notices.insert(0, Said::new("folder_changed", &[], CHANGED));
                 }
             }
             return (Some(found), notices);
         }
-        ProjectUse::Denied => {
-            "이 폴더의 확장은 쓰지 않기로 했습니다(바꾸려면 openmake-code agent trust forget <폴더> 를 치고 다시 여세요)"
-        }
-        ProjectUse::NoTerminal => "이 폴더의 확장을 쓰지 않습니다(대화형에서 허락할 수 있습니다)",
-        ProjectUse::Blocked if home_inside => {
-            "홈이나 ~/.openmake 가 작업 폴더 안에 있어 이 폴더의 확장을 쓰지 않습니다"
-        }
-        ProjectUse::Blocked => "자동 승인이 켜져 있어 이 폴더의 확장을 쓰지 않습니다",
+        ProjectUse::Denied => (
+            "folder_denied",
+            "이 폴더의 확장은 쓰지 않기로 했습니다(바꾸려면 openmake-code agent trust forget <폴더> 를 치고 다시 여세요)",
+        ),
+        ProjectUse::NoTerminal => (
+            "folder_unasked",
+            "이 폴더의 확장을 쓰지 않습니다(대화형에서 허락할 수 있습니다)",
+        ),
+        ProjectUse::Blocked if home_inside => (
+            "folder_home",
+            "홈이나 ~/.openmake 가 작업 폴더 안에 있어 이 폴더의 확장을 쓰지 않습니다",
+        ),
+        ProjectUse::Blocked => (
+            "folder_auto",
+            "자동 승인이 켜져 있어 이 폴더의 확장을 쓰지 않습니다",
+        ),
         ProjectUse::Ask => {
-            let mut w = Window::sized(front.size());
-            if before {
-                w.say("지난번에 답한 뒤로 구성이 바뀌어 다시 묻습니다");
-            }
-            w.say("이 폴더에 확장이 있습니다");
-            w.given(folder);
-            describe(&mut w, &found, if auto_edit { ASKS_COMMANDS } else { ASKS });
-            let Some(what) = w.text() else {
-                return (None, vec![TOO_MANY.to_owned()]);
+            let asked = Early::Project(Extensions {
+                folder: folder.to_owned(),
+                again: before,
+                edits_ask: !auto_edit,
+                listed: Listed::of(&found),
+            });
+            let Some(yes) = front.early(asked).await else {
+                return (None, vec![Said::new("folder_many", &[], TOO_MANY)]);
             };
-            let yes = front.early(Early::Project(what)).await;
             let text = if yes { Text::Allow } else { Text::Deny };
             let saved = trust::update(base, |t| {
                 t.set_text(folder, text, &perms, &sessions::now());
@@ -454,27 +428,20 @@ pub async fn allowed_project(
             match saved {
                 Ok(()) if yes => return (Some(found), notices),
                 Ok(()) => return (None, notices),
-                Err(why) => {
-                    return (
-                        None,
-                        vec![format!(
-                            "답을 적지 못해 이 폴더의 확장을 쓰지 않습니다 — trust.json: {why}"
-                        )],
-                    );
-                }
+                Err(why) => return (None, vec![not_read("답을 적지 못해 ", &why)]),
             }
         }
     };
     // 쓰지 않을 것의 잔 사정은 알리지 않는다.
-    notices.clear();
-    notices.push(told.to_owned());
-    (None, notices)
+    let (name, text) = told;
+    (None, vec![Said::new(name, &[], text)])
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::window::Window;
 
     struct Tmp(std::path::PathBuf);
     impl Drop for Tmp {
@@ -511,7 +478,7 @@ mod tests {
         let mut p = p;
         p.agents[0].name = "a\u{1b}[2Jb".to_owned();
         let mut w = Window::sized((80, 24));
-        describe(&mut w, &p, ASKS);
+        Listed::of(&p).told(&mut w, true);
         let shown = w.text().unwrap();
         assert!(!shown.contains('\u{1b}'), "{shown:?}");
     }
@@ -573,7 +540,7 @@ mod tests {
         );
         assert_eq!(lines()[0], "agent look tools=all steps=30 model=-");
         let mut w = Window::sized((80, 24));
-        describe(&mut w, &project(t.0.to_str().unwrap(), true).0, ASKS);
+        Listed::of(&project(t.0.to_str().unwrap(), true).0).told(&mut w, true);
         let shown = w.text().unwrap();
         assert!(shown.contains("  │ look(모든 도구, 단계 30)"), "{shown}");
         assert!(shown.contains("--auto-edit"), "{shown}");
@@ -586,7 +553,7 @@ mod tests {
             "agent look tools=read_only steps=4000 model=other"
         );
         let mut w = Window::sized((80, 24));
-        describe(&mut w, &project(t.0.to_str().unwrap(), true).0, ASKS);
+        Listed::of(&project(t.0.to_str().unwrap(), true).0).told(&mut w, true);
         let shown = w.text().unwrap();
         for line in [
             "  │ db",

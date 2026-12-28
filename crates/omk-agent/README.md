@@ -19,7 +19,7 @@
 | `guidance.rs` | 서버 지침(RSI)의 구획과 상한, 바꿔 끼우는 자리(`GuidanceSlot`). 받고 고르는 것은 `omk-cli` 의 `guidance.rs` |
 | `conversation.rs` | 대화 기록과, 거기서 만드는 메시지 열. 토큰 수 어림 |
 | `compact.rs`·`compact.md` | 컨텍스트 압축과 요약 프롬프트 |
-| `record.rs` | 세션 파일의 형식(JSONL). 파일을 여닫는 것은 `omk-cli` 의 `sessions.rs` |
+| `record.rs` | 세션 파일의 형식(JSONL). 파일을 여닫는 것은 `omk-desk` 의 `sessions.rs` |
 | `evidence.rs`·`mask.rs` | 실행의 신호를 RSI 증거 이벤트로. 쌓는 것은 `omk-cli` 의 `evidence.rs` |
 
 ## 도구

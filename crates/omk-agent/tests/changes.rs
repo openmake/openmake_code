@@ -675,6 +675,72 @@ fn restore_looks_again_right_before_writing() {
     });
 }
 
+/// 그사이 자리가 바뀌었으면 내용이 같아도 건드리지 않는다.
+#[cfg(unix)]
+#[test]
+fn restore_stops_when_the_place_has_moved() {
+    use std::os::unix::fs::symlink;
+    for whole_folder in [false, true] {
+        for content in [Some("앞\n"), None] {
+            let t = folder();
+            let w = t.0.join("w");
+            for d in ["d", "e"] {
+                std::fs::create_dir(w.join(d)).unwrap();
+                std::fs::write(w.join(d).join("a.txt"), "뒤\n").unwrap();
+            }
+            block(async {
+                let tools = tools(&t).await;
+                assert!(!tools.relinked("d/a.txt").await);
+                if whole_folder {
+                    std::fs::rename(w.join("d"), w.join("old")).unwrap();
+                    symlink("e", w.join("d")).unwrap();
+                } else {
+                    std::fs::remove_file(w.join("d/a.txt")).unwrap();
+                    symlink("../e/a.txt", w.join("d/a.txt")).unwrap();
+                }
+                assert!(tools.relinked("d/a.txt").await);
+                let r = tools
+                    .restore("d/a.txt", to(content), |now| now == Some("뒤\n"))
+                    .await;
+                assert!(r.unwrap_err().contains("바뀌었습니다"));
+            });
+            assert_eq!(text(&t, "e/a.txt"), "뒤\n");
+        }
+    }
+}
+
+/// 다시 만든 파일을 그 뒤에 좁혔으면 되돌려도 다시 열지 않는다. 실행 권한은 되살린다.
+#[cfg(unix)]
+#[test]
+fn restore_does_not_widen_what_was_narrowed() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = folder();
+    let p = t.0.join("w/a.txt");
+    block(async {
+        let tools = tools(&t).await;
+        for (known, now, want) in [
+            (0o644, 0o600, 0o600),
+            (0o755, 0o600, 0o700),
+            (0o755, 0o644, 0o755),
+            (0o664, 0o640, 0o660),
+            (0o664, 0o644, 0o664),
+            (0o600, 0o644, 0o600),
+        ] {
+            let _ = std::fs::remove_file(&p);
+            std::fs::write(&p, "x").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(now)).unwrap();
+            let shape = omk_agent::Restored {
+                mode: Some(known),
+                remade: true,
+                ..to(Some("y"))
+            };
+            tools.restore("a.txt", shape, |_| true).await.unwrap();
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode, text(&t, "a.txt").as_str()), (want, "y"), "{now:o}");
+        }
+    });
+}
+
 /// 지운 파일을 되살릴 때 권한이 넓어지지 않는다.
 #[cfg(unix)]
 #[test]

@@ -12,6 +12,8 @@ use omk_agent::{
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 
 use crate::agent_config::Settings;
+use crate::early::Early;
+use crate::extensions::SkillFile;
 use crate::link::Link;
 use crate::providers::Provider;
 
@@ -23,16 +25,14 @@ pub trait Front: Send + Sync {
     fn can_ask(&self) -> bool;
     /// 받은 확장을 새로 허락받을 수 있는가 — 답은 `trust.json` 에 남으므로, 그 물음을 보이지 못하는 화면은 거짓을 준다.
     fn can_grant(&self) -> bool;
-    /// 한 화면의 폭과 줄 수 — 다 들지 않는 물음은 묻지 않는다([`crate::window::Window`]).
-    fn size(&self) -> (usize, usize);
     /// 물음은 `req.settled` 가 닫히면 스스로 거둔다 — 코어가 따로 띄운 태스크에서 돌아, 질문을 끊어도 남는다.
     /// 나머지 셋([`Front::change`]·[`Front::mcp`]·[`Front::early`])은 돌려준 future 가 버려지면 물음을 거둔다 — 질문을 끊으면
     /// 버려지고, 그 뒤의 답은 갈 곳이 없다.
     fn exec(&self, req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer>;
     fn change(&self, change: Change, subagent: Option<String>) -> Asked<ChangeAnswer>;
     fn mcp(&self, call: McpCall, subagent: Option<String>) -> Asked<McpAnswer>;
-    /// 준비하는 동안의 예/아니오. 물을 수 없으면 거짓이다.
-    fn early(&self, what: Early) -> Asked<bool>;
+    /// 준비하는 동안의 예/아니오. 물을 수 없으면 거짓이고, 한 화면에 다 보일 수 없어 묻지 않았으면 `None` 이다.
+    fn early(&self, what: Early) -> Asked<Option<bool>>;
     /// 허용한 명령을 코어가 실행하지 않았다(기다리는 동안 만료·취소).
     fn abandoned(&self, error: &str);
 }
@@ -42,19 +42,8 @@ pub struct ExecMore {
     /// 일괄 승인의 범위. 내놓지 않으면 `None`.
     pub bulk: Option<&'static str>,
     pub subagent: Option<String>,
-    /// 스킬의 스크립트라는 알림. 경계가 아니다.
-    pub note: Option<String>,
-}
-
-/// 준비하는 동안 묻는 것. 글은 보이는 꼴을 이미 지났다.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Early {
-    /// 세션을 다른 곳으로 잇는다 — 지금까지의 대화가 그리로 나간다.
-    Move(String),
-    /// 이 폴더의 글 확장을 쓴다.
-    Project(String),
-    /// 받은 MCP 서버 하나를 쓴다.
-    Mcp(String),
+    /// 스킬에 딸린 파일을 부르는 명령이면 그 파일. 경계가 아니라 알림이다.
+    pub skill: Option<SkillFile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,14 +52,54 @@ pub enum Level {
     Warn,
 }
 
+/// 하는 말 하나 — 알림이거나 멈춘 까닭이다. 글은 CLI 의 것이라, 다른 화면은 이름으로 제 문구를 고르고 값을 곁에 보인다. 모르는
+/// 이름이면 글을 그대로 보인다. 글을 나눠 읽어 값을 꺼내지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    /// 바뀌지 않는 이름. 따로 부를 일이 없는 말이면 비었다.
+    pub name: &'static str,
+    /// 글에 든 값 — 주소·이름·수. 차례는 이름마다 정해져 있다. 받은 그대로라 보이는 쪽이 숨은 글자를 드러낸다.
+    pub given: Vec<String>,
+    /// 터미널의 글 그대로다 — ANSI 색이 들 수 있다.
+    pub text: String,
+}
+
+impl Said {
+    pub fn new(name: &'static str, given: &[&str], text: impl Into<String>) -> Said {
+        Said {
+            name,
+            given: given.iter().map(|&g| g.to_owned()).collect(),
+            text: text.into(),
+        }
+    }
+
+    /// 글만 바꾼다 — 부르는 쪽이 말머리를 붙일 때.
+    pub fn told(self, text: impl FnOnce(String) -> String) -> Said {
+        Said {
+            text: text(self.text),
+            ..self
+        }
+    }
+}
+
+impl From<String> for Said {
+    fn from(text: String) -> Said {
+        Said::new("", &[], text)
+    }
+}
+
+/// 글만 쓰는 쪽(터미널)의 것.
+impl From<Said> for String {
+    fn from(said: Said) -> String {
+        said.text
+    }
+}
+
 /// 알리는 글 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub level: Level,
-    /// 바뀌지 않는 이름 — 화면이 글 대신 제 문구를 쓰거나 골라 보일 때 본다.
-    pub name: &'static str,
-    /// 터미널의 글 그대로다 — ANSI 색이 들 수 있다.
-    pub text: String,
+    pub said: Said,
 }
 
 pub trait Notes: Send + Sync {
@@ -82,16 +111,19 @@ pub trait Notes: Send + Sync {
     fn info(&self, name: &'static str, text: &str) {
         self.say(Note {
             level: Level::Info,
-            name,
-            text: text.to_owned(),
+            said: Said::new(name, &[], text),
         });
     }
 
     fn warn(&self, name: &'static str, text: &str) {
+        self.warned(Said::new(name, &[], text));
+    }
+
+    /// 값이 든 주의.
+    fn warned(&self, said: Said) {
         self.say(Note {
             level: Level::Warn,
-            name,
-            text: text.to_owned(),
+            said,
         });
     }
 }

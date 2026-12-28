@@ -13,6 +13,8 @@ use crate::private_file;
 
 pub const FILE: &str = "trust.json";
 const FILE_MAX: u64 = 1 << 20;
+/// 읽고 바꿔 쓰는 동안 쥔다. `trust.json` 은 바꿔 넣을 때마다 다른 파일이 되어 그것을 잠글 수 없다.
+const LOCK_FILE: &str = "trust.lock";
 const TREE_FILES_MAX: usize = 2_000;
 /// 폴더까지 센 항목의 상한 — 빈 폴더만 많은 것도 끝없이 훑지 않는다.
 pub const TREE_ENTRIES_MAX: usize = 2 * TREE_FILES_MAX;
@@ -65,14 +67,17 @@ pub fn load(base: &Path) -> Result<Trust, String> {
     }
 }
 
-/// 다시 읽어 `change`를 적용하고 바꿔 넣는다(`providers.rs` 의 `update` 와 같은 규칙). 잠그지 않는다 — 두 창이 꼭 겹치면
-/// 한쪽의 답이 빠지고, 빠진 것은 답이 없는 것이라 다음에 다시 묻는다. 없던 허락이 생기지는 않는다.
+/// 다시 읽어 `change`를 적용하고 바꿔 넣는다(`providers.rs` 의 `update` 와 같은 규칙). 그동안 잠근다 — 앱과 터미널이
+/// 함께 적어도 한쪽의 답이 빠지지 않는다.
 pub fn update(base: &Path, change: impl FnOnce(&mut Trust)) -> Result<(), String> {
+    private_file::private_dir(base)?;
+    let _one = private_file::wait_lock(&base.join(LOCK_FILE))?.ok_or_else(|| {
+        "다른 창이 trust.json 을 저장하고 있습니다. 잠시 뒤에 다시 하세요".to_owned()
+    })?;
     let mut trust = load(base)?;
     change(&mut trust);
     let text = serialize(&trust);
     parse(&text)?;
-    private_file::private_dir(base)?;
     private_file::replace(base, FILE, &text)
 }
 

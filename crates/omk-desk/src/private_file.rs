@@ -5,7 +5,7 @@ use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn failed(what: &str, p: &Path, e: &std::io::Error) -> String {
     format!("{what} ({}): {e}", p.display())
@@ -303,6 +303,20 @@ pub fn lock(p: &Path) -> Result<Option<Lock>, String> {
         Ok(()) => Ok(Some(Lock(f))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(broken(e)),
+    }
+}
+
+const LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// 읽고 바꿔 쓰는 동안 쥘 잠금 — 남이 쥐고 있으면 잠깐 기다린다. 그래도 쥐고 있으면 `None`.
+pub fn wait_lock(p: &Path) -> Result<Option<Lock>, String> {
+    let until = Instant::now() + LOCK_WAIT;
+    loop {
+        let got = lock(p)?;
+        if got.is_some() || Instant::now() >= until {
+            return Ok(got);
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

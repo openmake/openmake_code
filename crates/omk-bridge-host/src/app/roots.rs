@@ -57,6 +57,8 @@ impl Root {
     /// 연결을 끝내고 닫힘 알림까지(최대 한도) 핸들을 쥔다.
     fn retire(self) {
         self.alive.store(false, Ordering::SeqCst);
+        // 확인을 기다리던 요청도 여기서 함께 거둔다.
+        self.core.cancel_pending_execs();
         self.conn.disconnect();
         let (conn, ended) = (self.conn, self.ended);
         tokio::spawn(async move {
@@ -285,12 +287,113 @@ impl App {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use omk_bridge_conn::device_id::DeviceIdentity;
+    use omk_bridge_core::exec::ConfirmAnswer;
+    use omk_bridge_core::msg::{BridgeMsg, Rejected};
     use tokio::sync::mpsc;
 
-    use super::super::{App, Ready};
+    use super::super::{App, Msg, Ready};
     use crate::event::Emit;
     use crate::host::Host;
+
+    /// `url` 로 잇는 앱 — 앱이 제게 보내는 말과, 낸 이벤트의 글자.
+    fn app(
+        tmp: &Path,
+        url: String,
+    ) -> (
+        App,
+        mpsc::UnboundedReceiver<Msg>,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let support = tmp.join("support");
+        std::fs::create_dir_all(&support).unwrap();
+        let identity = DeviceIdentity::load_or_create(&support).unwrap();
+        let host = Host::new(
+            tmp.to_string_lossy().into_owned(),
+            &support,
+            identity,
+            false,
+            Vec::new(),
+        );
+        let (lines_tx, lines) = std::sync::mpsc::channel();
+        let emit = Emit::new(move |e| {
+            let _ = lines_tx.send(format!("{e:?}"));
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut app = App::new(emit, tx, host);
+        app.ready = Some(Ready {
+            bridge_url: url,
+            hostname: "h".into(),
+        });
+        app.key.set("omk_live_unit".into());
+        (app, rx, lines)
+    }
+
+    /// 폴더 연결을 끊으면 확인을 기다리던 명령도 함께 거둔다 — 끊은 바로 뒤에도, 연결이 정리된 뒤에도.
+    #[test]
+    fn disconnecting_a_folder_withdraws_its_waiting_command() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // 받기만 하고 답하지 않는 자리 — 연결이 그사이 스스로 끊기지 않는다.
+        let quiet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", quiet.local_addr().unwrap());
+        for conn_first in [false, true] {
+            let tmp = std::env::temp_dir().join(format!(
+                "omk-helper-retire-{}-{conn_first}",
+                std::process::id()
+            ));
+            let root = tmp.join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let real = omk_bridge_core::realpath::native(&root).unwrap();
+            rt.block_on(async {
+                let (mut app, mut rx, _lines) = app(&tmp, url.clone());
+                app.connect(&real);
+                let core = Arc::clone(&app.roots.0[0].1.core);
+                core.prepare().await;
+                let m = BridgeMsg::from_json(&serde_json::json!({
+                    "kind": "exec", "command": "echo x> ran.txt", "taskId": "t",
+                }));
+                let ticket = core.arrive(&m);
+                let mut run = std::pin::pin!(core.handle_arrived(&m, &ticket));
+                let (gone, reply) = tokio::select! {
+                    r = &mut run => panic!("묻지 않았다: {r:?}"),
+                    asked = async {
+                        loop {
+                            if let Some(Msg::Confirm { req, reply, .. }) = rx.recv().await {
+                                break (req.gone, reply);
+                            }
+                        }
+                    } => asked,
+                };
+                app.disconnect(Some(&real));
+                if conn_first {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                // 런타임이 스레드 하나라, 위에서 쉬지 않았으면 연결 태스크는 아직 돌지 않았다. 그래도 이미 거둔 것이다.
+                let withdrawn = tokio::select! {
+                    biased;
+                    gone = gone.cancelled() => gone,
+                    () = std::future::ready(()) => false,
+                };
+                assert!(withdrawn, "{conn_first}");
+                reply.send(ConfirmAnswer::Yes).unwrap();
+                let r = run.await;
+                assert_eq!(
+                    (r.ok, r.rejected),
+                    (false, Some(Rejected::Expired)),
+                    "{conn_first}"
+                );
+                assert!(!root.join("ran.txt").exists(), "{conn_first}");
+            });
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
 
     /// 리뷰 r1 L-2 — 같은 루트 재연결에서 코어 생성이 실패하면 옛 루트는 표에 남는다(조용히 해제하지 않는다 — 부모는 연결된 줄 안다).
     /// 실패는 폴더 열기 실패로만 알리고 `disconnected`·`idle` 은 내지 않는다.
@@ -301,30 +404,11 @@ mod tests {
             .build()
             .unwrap();
         let tmp = std::env::temp_dir().join(format!("omk-helper-roots-{}", std::process::id()));
-        let (root, support) = (tmp.join("root"), tmp.join("support"));
+        let root = tmp.join("root");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&support).unwrap();
         let real = omk_bridge_core::realpath::native(&root).unwrap();
         rt.block_on(async {
-            let identity = DeviceIdentity::load_or_create(&support).unwrap();
-            let host = Host::new(
-                tmp.to_string_lossy().into_owned(),
-                &support,
-                identity,
-                false,
-                Vec::new(),
-            );
-            let (lines_tx, lines) = std::sync::mpsc::channel();
-            let emit = Emit::new(move |e| {
-                let _ = lines_tx.send(format!("{e:?}"));
-            });
-            let (tx, _rx) = mpsc::unbounded_channel();
-            let mut app = App::new(emit, tx, host);
-            app.ready = Some(Ready {
-                bridge_url: "ws://127.0.0.1:9".into(),
-                hostname: "h".into(),
-            });
-            app.key.set("omk_live_unit".into());
+            let (mut app, _rx, lines) = app(&tmp, "ws://127.0.0.1:9".into());
             app.connect(&real);
             assert_eq!(app.roots.keys(), std::slice::from_ref(&real));
             app.fail_core = Some("ENOENT: 사라짐".into());

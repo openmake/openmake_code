@@ -73,6 +73,14 @@ impl Handle {
 }
 
 impl<S: Shell> Controller<S> {
+    /// 우리 설명서의 한 곳을 연다.
+    pub(super) fn open_guide(&self, page: &str) {
+        // 주소의 한글을 브라우저에 넘기기 전에 바꾼다.
+        if let Ok(url) = Url::parse(page) {
+            self.shell.open_url(url.as_str());
+        }
+    }
+
     pub(super) fn connect_said(&mut self, m: Say) {
         let step = match m {
             Say::View(tx) => {
@@ -80,10 +88,7 @@ impl<S: Shell> Controller<S> {
                 return;
             }
             Say::Guide => {
-                // 주소의 한글을 브라우저에 넘기기 전에 바꾼다.
-                if let Ok(url) = Url::parse(GUIDE) {
-                    self.shell.open_url(url.as_str());
-                }
+                self.open_guide(GUIDE);
                 return;
             }
             Say::Visible(false) => {
@@ -120,7 +125,7 @@ impl<S: Shell> Controller<S> {
 
     /// 할 일을 모두 한 뒤 부른다 — 묻던 창이 허락 없이 사라졌으면 물음도 끝난다.
     pub(super) fn connect_settled(&mut self) {
-        if self.connect.is_asking() && !self.model.dialogs().asks_connect() {
+        if self.connect.is_asking() && !self.model.dialogs().asks(|t| *t == Then::Connect) {
             self.connect.refused();
             self.shell.connect_changed();
         }

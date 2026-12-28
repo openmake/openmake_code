@@ -6,13 +6,14 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use omk_agent::{Conversation, Header, Journal, Loaded, load};
 use omk_bridge_conn::device_id::{root_device_id, uuid_v4};
 use omk_bridge_core::realpath;
 use time::OffsetDateTime;
 
+use crate::front::Said;
 use crate::link::OPENMAKE;
 use crate::private_file::{self, IN_USE, busy, failed, folder_ok, look, private_dir, writer};
 
@@ -21,6 +22,7 @@ const EXT: &str = "jsonl";
 /// 읽는 세션 파일의 상한(bytes).
 const FILE_MAX: u64 = 256 * 1024 * 1024;
 const NONE_HERE: &str = "이 폴더에 그런 세션이 없습니다";
+const ELSEWHERE: &str = "다른 폴더에서 시작한 세션입니다 — 그 폴더에서 이어 하세요(--dir)";
 
 /// 한 작업 폴더의 세션들.
 #[derive(Clone)]
@@ -59,18 +61,30 @@ impl Drop for Locked {
 
 /// Windows 는 여는 방식([`writer`])이 이미 혼자 쓰게 한다.
 #[cfg(windows)]
-fn lock(f: File) -> Result<Locked, String> {
+fn lock(f: File, _: impl FnOnce()) -> Result<Locked, String> {
     Ok(Locked(f))
 }
 
+/// 막혔으면 `wait` 뒤에 한 번만 더 해 본다.
 #[cfg(not(windows))]
-fn lock(f: File) -> Result<Locked, String> {
+fn lock(f: File, wait: impl FnOnce()) -> Result<Locked, String> {
     use std::fs::TryLockError;
-    match f.try_lock() {
+    let mut tried = f.try_lock();
+    if matches!(tried, Err(TryLockError::WouldBlock)) {
+        wait();
+        tried = f.try_lock();
+    }
+    match tried {
         Ok(()) => Ok(Locked(f)),
         Err(TryLockError::WouldBlock) => Err(IN_USE.to_owned()),
         Err(TryLockError::Error(e)) => Err(format!("세션 파일을 잠그지 못했습니다: {e}")),
     }
+}
+
+/// 쓰려는 쪽의 기다림 — 목록이 쓰는 중인지 보는 동안([`Store::is_open`])만 막힌 것이면 이 안에 풀린다. 새 세션은 여기서 막히면 끝까지
+/// 저장되지 않는다.
+fn nap() {
+    std::thread::sleep(Duration::from_millis(10));
 }
 
 /// 있는 세션 파일을 연다.
@@ -128,6 +142,17 @@ pub fn linked(c: &Conversation) -> (String, String) {
     (provider.to_owned(), dest.to_owned())
 }
 
+/// 세션을 열지 못한 까닭에 이름을 단다.
+pub fn unopened(why: String) -> Said {
+    let name = match why.as_str() {
+        IN_USE => "session_busy",
+        ELSEWHERE => "session_elsewhere",
+        NONE_HERE => "session_gone",
+        _ => "session_unopened",
+    };
+    Said::new(name, &[&why], why.as_str())
+}
+
 impl Store {
     pub fn new(base: &Path, folder: &str) -> Result<Store, String> {
         let folder =
@@ -179,7 +204,7 @@ impl Store {
         let f = o
             .open(&path)
             .map_err(|e| failed("세션 파일을 만들지 못했습니다", &path, &e))?;
-        let mut f = lock(f)?;
+        let mut f = lock(f, nap)?;
         let head = Header {
             id: id.to_owned(),
             folder: self.folder.clone(),
@@ -210,7 +235,11 @@ impl Store {
     }
 
     /// 이어 할 세션. 돌려준 `Journal` 을 쥔 동안 다른 창은 이 세션을 열지 못한다.
-    pub fn resume(&self, id: &str) -> Result<(Loaded, Journal), String> {
+    pub fn resume(&self, id: &str) -> Result<(Loaded, Journal), Said> {
+        self.reopen(id).map_err(unopened)
+    }
+
+    fn reopen(&self, id: &str) -> Result<(Loaded, Journal), String> {
         if !valid_id(id) {
             return Err(
                 "세션 id 의 꼴이 아닙니다 — id 없이 `openmake-code agent --resume` 을 쓰면 골라 엽니다".to_owned(),
@@ -219,13 +248,13 @@ impl Store {
         let path = self.file(id);
         if !self.exists()? || look(&path)?.is_none() {
             return Err(if self.elsewhere(id) {
-                "다른 폴더에서 시작한 세션입니다 — 그 폴더에서 이어 하세요(--dir)"
+                ELSEWHERE
             } else {
                 NONE_HERE
             }
             .to_owned());
         }
-        let mut f = lock(open(&path, true)?)?;
+        let mut f = lock(open(&path, true)?, nap)?;
         #[cfg(unix)]
         f.0.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .map_err(|e| failed("권한을 바꾸지 못했습니다", &path, &e))?;
@@ -274,12 +303,22 @@ impl Store {
 
     /// 세션이 마지막으로 붙은 곳([`linked`]) — 열어 이어 쓰지 않고 읽기만 한다. 읽지 못하는 세션은 [`resume`](Self::resume) 이 까닭을 말한다.
     pub fn last_link(&self, id: &str) -> Option<(String, String)> {
-        if !valid_id(id) {
-            return None;
+        self.linked_to(id).ok()
+    }
+
+    /// [`last_link`](Self::last_link) 와 같되, 읽지 못하면 까닭을 준다.
+    pub fn linked_to(&self, id: &str) -> Result<(String, String), String> {
+        if !valid_id(id) || !self.exists()? {
+            return Err(NONE_HERE.to_owned());
         }
-        let bytes = read(&open(&self.file(id), false).ok()?).ok()?;
-        let loaded = self.check(&bytes).ok()?;
-        Some(linked(&loaded.conversation))
+        let bytes = read(&open(&self.file(id), false)?)?;
+        Ok(linked(&self.check(&bytes)?.conversation))
+    }
+
+    /// 어느 창이 쓰는 중인가. 보는 동안만 잠근다 — 파일은 바꾸지 않는다.
+    pub fn is_open(&self, id: &str) -> bool {
+        let locked = |p: &Path| lock(open(p, true)?, || ()).map(drop);
+        valid_id(id) && locked(&self.file(id)).is_err_and(|e| e == IN_USE)
     }
 
     /// 마지막으로 쓴 세션의 id.
@@ -290,11 +329,12 @@ impl Store {
     }
 
     /// 최근에 쓴 것부터 하나씩 읽는다 — 모두 쥐면 큰 세션이 많을 때 메모리를 많이 쓴다.
-    pub fn rows(&self) -> Result<impl Iterator<Item = Row>, String> {
-        let row = |id: String| Row {
-            loaded: open(&self.file(&id), false)
+    pub fn rows(&self) -> Result<impl Iterator<Item = Row> + use<>, String> {
+        let store = self.clone();
+        let row = move |id: String| Row {
+            loaded: open(&store.file(&id), false)
                 .and_then(|f| read(&f))
-                .and_then(|b| self.check(&b)),
+                .and_then(|b| store.check(&b)),
             id,
         };
         Ok(self.ids()?.into_iter().map(row))
@@ -309,7 +349,7 @@ impl Store {
         // 링크이거나 남의 것이면 열지 않고 그 이름만 지운다.
         if look(&path).is_ok() {
             match writer().open(&path) {
-                Ok(f) => drop(lock(f)?),
+                Ok(f) => drop(lock(f, nap)?),
                 Err(e) if busy(&e) => return Err(IN_USE.to_owned()),
                 Err(_) => {}
             }
@@ -380,8 +420,8 @@ mod tests {
         id
     }
 
-    fn why<T>(r: Result<T, String>) -> String {
-        r.err().unwrap()
+    fn why<T>(r: Result<T, impl Into<String>>) -> String {
+        r.err().unwrap().into()
     }
 
     #[test]
@@ -454,6 +494,26 @@ mod tests {
         assert!(why(s.resume(&id)).contains("다른 창"));
         assert!(why(s.delete(&id)).contains("다른 창"));
         drop(old);
+        assert!(s.resume(&id).is_ok());
+    }
+
+    /// 목록이 보느라 잠깐 잠근 것에 막히면 풀리기를 한 번 기다린다. 계속 쥔 것이면 쓰는 중이다.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_short_look_does_not_stop_a_writer() {
+        use super::{Duration, IN_USE, lock, open};
+        let t = tmp("look");
+        let s = store(&t, "a");
+        let id = written(&s);
+        let file = || open(&s.file(&id), true).unwrap();
+        let looking = file();
+        looking.lock().unwrap();
+        assert!(lock(file(), || ()).is_err_and(|e| e == IN_USE));
+        assert!(s.is_open(&id));
+        let from = std::time::Instant::now();
+        assert!(why(s.resume(&id)).contains("다른 창"));
+        assert!(from.elapsed() >= Duration::from_millis(10));
+        assert!(lock(file(), || looking.unlock().unwrap()).is_ok());
         assert!(s.resume(&id).is_ok());
     }
 

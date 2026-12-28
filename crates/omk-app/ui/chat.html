@@ -14,16 +14,57 @@
         <button type="button" id="connect" data-t="chat.connect"></button>
         <button type="button" id="new" data-t="chat.new"></button>
         <button type="button" id="pick" data-t="chat.pickFolder"></button>
+        <button type="button" id="pastOpen" aria-expanded="false" aria-controls="past" data-t="chat.past.open"></button>
+        <button type="button" id="sideOpen" aria-expanded="false" aria-controls="side" hidden data-t="chat.side.open"></button>
       </div>
     </div>
-    <div id="lines"></div>
+    <div id="lines" role="region" data-t-label="chat.notices" hidden></div>
   </header>
-  <main id="main" tabindex="0" data-t-label="chat.log">
-    <button type="button" id="more" hidden data-t="chat.more"></button>
-    <div id="empty"></div>
-    <div id="blocks"></div>
-  </main>
+  <div class="mid">
+    <main id="main" tabindex="0" data-t-label="chat.log">
+      <button type="button" id="more" hidden data-t="chat.more"></button>
+      <div id="empty"></div>
+      <div id="blocks"></div>
+    </main>
+    <aside id="side" tabindex="-1" aria-labelledby="sideTitle" hidden>
+      <div class="row">
+        <h2 id="sideTitle" data-t="chat.side.title"></h2>
+        <button type="button" id="sideClose" data-t="chat.side.close"></button>
+      </div>
+      <fieldset data-t-label="chat.side.scope">
+        <label><input type="radio" name="sideScope" id="sideLast" checked><span data-t="chat.side.last"></span></label>
+        <label><input type="radio" name="sideScope" id="sideAll"><span data-t="chat.side.all"></span></label>
+      </fieldset>
+      <p id="sideNone" class="note" hidden data-t="chat.side.none"></p>
+      <div id="sideFiles"></div>
+      <p id="sideStatus" role="status"></p>
+      <div class="row undo">
+        <button type="button" id="sideUndo" disabled data-t="chat.side.undo"></button>
+        <button type="button" id="sideRedo" disabled data-t="chat.side.redo"></button>
+      </div>
+      <p class="note" data-t="chat.side.commands"></p>
+    </aside>
+    <aside id="past" tabindex="-1" aria-labelledby="pastTitle" hidden>
+      <div class="row">
+        <h2 id="pastTitle" data-t="chat.past.title"></h2>
+        <button type="button" id="pastClose" data-t="chat.side.close"></button>
+      </div>
+      <input type="text" id="pastFind" data-t-label="chat.past.find" data-t-placeholder="chat.past.find">
+      <p id="pastLoading" class="note" hidden data-t="chat.past.loading"></p>
+      <div id="pastList">
+        <ul id="pastRows" role="list"></ul>
+        <p id="pastNone" class="note" hidden></p>
+        <button type="button" id="pastMore" hidden data-t="chat.past.more"></button>
+        <p id="pastSkipped" class="note" hidden></p>
+      </div>
+      <p id="pastStatus" role="status"></p>
+    </aside>
+  </div>
   <footer>
+    <details id="todos" hidden>
+      <summary id="todosSummary"></summary>
+      <ul id="todosList" role="list"></ul>
+    </details>
     <div class="row">
       <span id="status" class="note"></span>
       <button type="button" id="dialog" hidden data-t="chat.showDialog"></button>

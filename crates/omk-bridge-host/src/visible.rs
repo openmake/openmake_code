@@ -37,6 +37,19 @@ pub fn drawn(s: &str) -> String {
     out
 }
 
+/// 보이지 않는 글자를 뺀다 — 알아보기만 하면 되는 글(대화의 제목)에 쓴다. 허용을 묻는 글에는 쓰지 않는다: 뺀 것을 사용자가 알 수 없다.
+pub fn stripped(s: &str) -> String {
+    let mut chars = s.chars().peekable();
+    let mut emoji = Emoji::default();
+    let mut out = String::with_capacity(s.len());
+    while let Some(c) = chars.next() {
+        if emoji.part(c, chars.peek().copied()) || !hidden(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// 받은 저장소·꾸러미가 적은 글 한 줄 — [`line`] 에 더해 이어진 빈칸(`␣`)과 빈칸처럼 보이는 글자도 보인다. 빈칸을 채워 다음 줄을 우리가 한
 /// 말처럼 시작하거나, 뒤의 글을 멀리 밀지 못한다.
 pub fn received(s: &str) -> String {

@@ -40,6 +40,24 @@ fn digest_ignores_key_order() {
     assert_ne!(digest(&a), digest(&json!({"a": 1})));
 }
 
+/// 앱과 터미널이 함께 적어도 어느 답도 빠지지 않는다.
+#[test]
+fn answers_written_at_once_are_all_kept() {
+    let t = tmp("at-once");
+    std::thread::scope(|s| {
+        for who in ["app", "cli", "more"] {
+            let base = &t.0;
+            s.spawn(move || {
+                for i in 0..20 {
+                    let path = format!("/{who}/{i}");
+                    update(base, |trust| trust.set_text(&path, Text::Allow, "p", "now")).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(load(&t.0).unwrap().folders().count(), 60);
+}
+
 /// 다른 창이 적은 것을 지우지 않는다 — 항목마다 다시 읽고 바꾼다.
 #[test]
 fn each_update_keeps_what_others_wrote() {

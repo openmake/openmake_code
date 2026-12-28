@@ -5,7 +5,7 @@ use omk_app_core::chat::model::{Action, Head, State, Update};
 use omk_app_core::controller::Ready;
 use omk_app_core::dialog::Ask;
 use omk_app_core::notice::chat_end;
-use omk_desk::front::Early;
+use omk_desk::early::{Early, From, Move};
 
 use super::*;
 
@@ -13,13 +13,15 @@ const END: &str = "notify chat-end 대화가 끝났습니다";
 const CRASH: &str = "notify chat-end 대화가 오류로 멈췄습니다";
 const ASKS: &str = "notify chat-asks 확인이 필요합니다";
 
+pub(super) const READY: &str = "새 버전 v0.9.0 을 받았습니다";
+
 impl App {
-    fn talk(&self, m: Msg) {
+    pub(super) fn talk(&self, m: Msg) {
         self.fake.lock().talk.as_ref().unwrap()(m);
     }
 
     /// 조율 스레드가 앞서 보낸 것을 모두 처리한 뒤의 값.
-    fn chat(&self) -> omk_app_core::chat::model::View {
+    pub(super) fn chat(&self) -> omk_app_core::chat::model::View {
         self.rt.block_on(self.handle.chat(0)).unwrap()
     }
 
@@ -69,13 +71,14 @@ impl App {
     }
 }
 
-fn head() -> Head {
+pub(super) fn head() -> Head {
     Head {
         folder: "/c".into(),
         provider: "p".into(),
         model: "m".into(),
         context: 100,
         lines: vec!["엔진의 줄".into()],
+        id: None,
     }
 }
 
@@ -90,7 +93,10 @@ fn asks(id: u64) -> Msg {
     Msg::Ask {
         id,
         subagent: None,
-        ask: Ask::Early(Early::Move("https://m.example".into())),
+        ask: Ask::Early(Early::Move(Move {
+            from: From::OpenMake,
+            to: "https://m.example".into(),
+        })),
     }
 }
 
@@ -115,7 +121,7 @@ fn from_the_menu_to_an_answer() {
     a.talk(Msg::Opened(head()));
     let v = a.chat();
     assert_eq!(v.state, State::Idle);
-    assert_eq!(v.head.unwrap().lines, ["엔진의 줄"]);
+    assert_eq!(v.head.unwrap().lines, ["엔진의 줄".into()]);
 
     assert_eq!(a.say("고쳐 줘"), None);
     a.fake.wait("talk send 고쳐 줘");
@@ -181,7 +187,7 @@ fn a_folder_that_is_also_served_is_told() {
     a.talk(Msg::Opened(head()));
     let lines = a.chat().head.unwrap().lines;
     assert_eq!(lines.len(), 2);
-    assert!(lines[1].contains("웹의 작업"), "{lines:?}");
+    assert!(lines[1].text.contains("웹의 작업"), "{lines:?}");
 }
 
 #[test]
@@ -192,10 +198,10 @@ fn an_engine_that_does_not_start_or_dies_is_told() {
     a.fake.wait("show chat");
     let error = |a: &App| match a.chat().blocks.last() {
         Some(Block::Error {
-            text,
+            line,
             action: Some(Action::New),
             ..
-        }) => text.clone(),
+        }) => line.text.clone(),
         b => panic!("{b:?}"),
     };
     assert_eq!(a.chat().state, State::None);
@@ -369,7 +375,15 @@ fn an_update_replaces_the_app_after_the_chat_ends() {
     a.handle.pick(Pick::CheckUpdates);
     assert!(a.title().contains("v0.9.0"));
     a.press(Button::Choice(0));
+    a.until("받은 뒤의 물음", |a| {
+        a.front().as_deref() == Some(READY)
+    });
+    a.press(Button::Choice(0));
     a.fake.wait("talk dropped");
+    // 끝내는 동안 보낸 말은 받지 않는다 — 받으면 답 없이 사라진다.
+    assert!(a.say("하나 더").is_some());
+    let undo = a.rt.block_on(a.handle.chat_undo(false)).unwrap();
+    assert!(!undo.accepted && undo.text.is_some());
     std::thread::sleep(Duration::from_millis(200));
     let installs = |a: &App| a.fake.all().iter().any(|l| l.starts_with("install"));
     assert!(!installs(&a));
@@ -381,4 +395,156 @@ fn an_update_replaces_the_app_after_the_chat_ends() {
     });
     a.handle.chat_new();
     a.until("새 대화", |a| a.count("talk start") == 2);
+}
+
+/// 받는 사이에 시작한 대화도 말없이 끊지 않는다. 미루면 받아 둔 것을 메뉴에서 다시 묻는다.
+#[test]
+fn a_downloaded_update_asks_before_it_ends_the_chat() {
+    let (go, wait) = std::sync::mpsc::channel();
+    let a = App::chatting(|w| {
+        w.update = Some(Choice::Update(block()));
+        w.fetch_wait = Some(wait);
+    });
+    a.handle.pick(Pick::CheckUpdates);
+    a.title();
+    a.press(Button::Choice(0));
+    a.fake.wait("fetch https://a:1 OpenMake-Code-0.9.0.dmg");
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.talk(asks(1));
+    go.send(()).unwrap();
+    // 받는 중이라는 안내는 거두고, 먼저 온 대화의 물음이 앞에 있다.
+    a.until("받음", |a| a.update_item() == "새 버전 v0.9.0 설치…");
+    a.press(Button::Run);
+    a.fake.wait("talk answer 1 Yes");
+    assert_eq!(a.front().as_deref(), Some(READY));
+    a.handle.pick(Pick::CheckUpdates);
+    assert_eq!(a.chat().state, State::Running);
+    a.press(Button::Choice(1));
+    assert_eq!(a.front(), None, "같은 물음이 둘이다");
+    a.talk(done(End::Finished));
+    assert_eq!(a.chat().state, State::Idle);
+    assert_eq!(a.count("talk dropped") + a.count("host1 Quit"), 0);
+
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("다시 물음", |a| a.front().as_deref() == Some(READY));
+    a.press(Button::Choice(0));
+    a.fake.wait("exit");
+    let all = a.fake.all();
+    assert_eq!(all.iter().filter(|l| l.starts_with("fetch")).count(), 1);
+    let order = ["talk dropped", "host1 Quit", "exit"].map(|s| a.fake.at(s).unwrap());
+    assert!(order[0] < order[2] && order[1] < order[2]);
+}
+
+/// 업데이트의 물음이 떠 있어도 뒤에 온 대화의 확인이 먼저 보인다. 답하면 물음이 다시 앞에 온다.
+#[test]
+fn a_confirmation_comes_before_the_update_questions() {
+    let a = App::chatting(|w| w.update = Some(Choice::Update(block())));
+    let confirmed = |id: u64, question: &str| {
+        a.talk(asks(id));
+        a.chat();
+        assert_ne!(a.front().as_deref(), Some(question), "확인이 가려졌다");
+        a.press(Button::Run);
+        a.fake.wait(&format!("talk answer {id} Yes"));
+        assert_eq!(a.front().as_deref(), Some(question));
+    };
+    a.handle.pick(Pick::CheckUpdates);
+    let offer = a.title();
+    assert_eq!(a.say("고쳐 줘"), None);
+    confirmed(1, &offer);
+    a.press(Button::Choice(0));
+    a.until("받은 뒤의 물음", |a| {
+        a.front().as_deref() == Some(READY)
+    });
+    confirmed(2, READY);
+    assert_eq!(a.count("talk dropped"), 0);
+}
+
+/// 받아 둔 사이에 게시를 거두거나 다른 판을 올리면 받아 둔 것은 설치하지 않는다.
+#[test]
+fn a_downloaded_update_that_is_no_longer_published_is_dropped() {
+    let newer = UpdateBlock {
+        version: "0.9.1".into(),
+        sha256: "cd".repeat(32),
+        ..block()
+    };
+    for (now, front, item) in [
+        (Choice::Latest, None, "업데이트 확인…"),
+        (
+            Choice::Update(newer),
+            Some("새 버전 v0.9.1 이 있습니다 (현재 v0.8.0)"),
+            "새 버전 v0.9.1 설치…",
+        ),
+    ] {
+        let every = Duration::from_millis(100);
+        let a = App::with(&[], Some(KEY), Hooks::default(), every, |w| {
+            w.update = Some(Choice::Update(block()));
+        });
+        a.handle.launch();
+        a.handle.chat_folder("/c".into());
+        a.fake.wait("show chat");
+        a.talk(Msg::Opened(head()));
+        a.title();
+        a.press(Button::Choice(0));
+        a.until("받은 뒤의 물음", |a| {
+            a.front().as_deref() == Some(READY)
+        });
+        // 같은 판이 그대로 있으면 물음도 그대로다.
+        let n = a.checks("https://a:1");
+        a.until("거듭 확인", |a| a.checks("https://a:1") >= n + 3);
+        assert_eq!(a.front().as_deref(), Some(READY));
+        a.fake.lock().update = Some(now);
+        a.until("거둠", |a| {
+            a.front().as_deref() == front && a.update_item() == item
+        });
+        assert_eq!(a.count("talk dropped"), 0);
+    }
+}
+
+/// 미뤄 둔 설치를 메뉴에서 다시 고르면, 아직 게시된 판인지 먼저 확인한다.
+#[test]
+fn a_put_off_update_is_checked_again_before_it_is_offered() {
+    let a = App::chatting(|w| w.update = Some(Choice::Update(block())));
+    a.handle.pick(Pick::CheckUpdates);
+    a.title();
+    a.press(Button::Choice(0));
+    a.until("받은 뒤의 물음", |a| {
+        a.front().as_deref() == Some(READY)
+    });
+    a.press(Button::Choice(1));
+    assert_eq!(a.update_item(), "새 버전 v0.9.0 설치…");
+    a.fake.lock().update = Some(Choice::Latest);
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("확인의 답", |a| a.front().is_some());
+    assert_ne!(a.front().as_deref(), Some(READY));
+    assert_eq!(a.update_item(), "업데이트 확인…");
+    assert_eq!(a.count("talk dropped") + a.count("exit"), 0);
+}
+
+/// 도는 동안에는 되돌리기도 비교도 듣지 않는다. 되돌리기의 끝은 알리지 않는다.
+#[test]
+fn undoing_waits_for_the_answer_and_ends_quietly() {
+    let a = App::chatting(|_| {});
+    let changes = |all| a.rt.block_on(a.handle.chat_changes(all)).unwrap();
+    let undo = |redo| a.rt.block_on(a.handle.chat_undo(redo)).unwrap();
+    assert!(changes(true).accepted);
+    a.fake.wait("talk changes true");
+
+    assert_eq!(a.say("고쳐 줘"), None);
+    let no = undo(false);
+    assert!(!no.accepted && no.text.is_some());
+    let no = changes(false);
+    assert!(!no.accepted && no.text.is_some());
+    a.talk(done(End::Stopped));
+    assert_eq!(a.chat().state, State::Idle);
+    assert_eq!(a.count("talk undo false"), 0);
+    assert_eq!(a.count("talk changes false"), 0);
+
+    assert!(undo(false).accepted);
+    a.fake.wait("talk undo false");
+    assert!(a.say("도는 중").is_some());
+    assert!(!undo(true).accepted);
+    a.talk(done(End::Undone));
+    assert_eq!(a.chat().state, State::Idle);
+    // 창이 닫혀 있어도 사용자가 답한 일이다.
+    assert_eq!(a.count(END) + a.count(CRASH), 0);
 }

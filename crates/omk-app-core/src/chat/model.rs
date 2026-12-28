@@ -6,6 +6,8 @@
 use serde::Serialize;
 
 use super::blocks::{self, Part};
+use super::changes::UndoneFile;
+use crate::l10n::Line;
 
 /// 화면에 한 번에 주는 조각의 수.
 const WINDOW: usize = 200;
@@ -47,10 +49,18 @@ pub enum Update {
         path: String,
         kind: ChangeKind,
     },
-    Note(String),
-    Error(String, Option<Action>),
+    Note(Line),
+    Error(Line, Option<Action>),
     /// 지금까지 쓴 컨텍스트(토큰 어림).
     Used(usize),
+    /// 할 일 목록 전체 — 앞의 것을 바꾼다. 이어 연 대화의 마지막 목록은 준비가 끝난 뒤에 온다.
+    Todo(Vec<Todo>),
+    /// 되돌린(다시 한) 결과와 그 아래의 한 줄.
+    Undone {
+        redo: bool,
+        files: Vec<UndoneFile>,
+        text: Option<String>,
+    },
     /// 하위 에이전트의 것. `inner` 는 `Task` 가 아니다.
     Task {
         name: String,
@@ -72,18 +82,32 @@ pub struct Head {
     pub provider: String,
     pub model: String,
     pub context: usize,
-    pub lines: Vec<String>,
+    pub lines: Vec<Line>,
+    /// 이 대화의 세션. 화면은 [`crate::sessions::State::Now`] 로 받는다.
+    #[serde(skip)]
+    pub id: Option<String>,
+}
+
+/// 앞에 나눈 글 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    Question(String),
+    Answer(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum In {
     /// 대화를 연다. 열려 있으면 새 대화다.
     Open,
+    /// 이어 연 대화의 앞의 글과 그 뒤에 적을 줄. 준비가 끝나기 바로 앞에 온다.
+    Past(Vec<Said>, String),
     /// 엔진의 준비가 끝났다.
     Opened(Head),
-    Failed(String),
+    Failed(Line),
     /// 화면이 보낸 질문.
     Send(String),
+    /// 되돌리기(참이면 다시 하기). 쉴 때만 듣고, 끝날 때까지 질문과 같이 도는 것으로 친다.
+    Undo(bool),
     Update(Update),
     /// 허락의 물음(번호)이 떴다.
     Ask(u64),
@@ -104,6 +128,7 @@ pub enum In {
 pub enum Out {
     EngineOpen,
     EngineSend(String),
+    EngineUndo(bool),
     EngineStop,
     /// 보내기를 받지 않았다.
     Rejected,
@@ -142,15 +167,24 @@ pub enum Block {
         files: Vec<FileChange>,
         commands: bool,
     },
+    /// 되돌린(다시 한) 결과.
+    Undone {
+        id: u64,
+        redo: bool,
+        files: Vec<UndoneFile>,
+        text: Option<String>,
+    },
     Note {
         id: u64,
         depth: u8,
-        text: String,
+        #[serde(flatten)]
+        line: Line,
     },
     Error {
         id: u64,
         depth: u8,
-        text: String,
+        #[serde(flatten)]
+        line: Line,
         action: Option<Action>,
     },
 }
@@ -168,7 +202,7 @@ pub enum Action {
 /// 이미 일어난 일인가 — 멈춘 뒤에 와도 사실이라 버리지 않는다. 엔진은 파일을 쓴 뒤에 알린다.
 fn happened(update: &Update) -> bool {
     match update {
-        Update::Changed { .. } | Update::ToolEnd { .. } => true,
+        Update::Changed { .. } | Update::ToolEnd { .. } | Update::Undone { .. } => true,
         Update::Task { inner, .. } => {
             matches!(**inner, Update::Changed { .. } | Update::ToolEnd { .. })
         }
@@ -183,6 +217,7 @@ impl Block {
             | Block::Answer { id, .. }
             | Block::Tool { id, .. }
             | Block::Changed { id, .. }
+            | Block::Undone { id, .. }
             | Block::Note { id, .. }
             | Block::Error { id, .. } => *id,
         }
@@ -195,6 +230,21 @@ pub enum ToolState {
     Running,
     Done,
     Failed,
+}
+
+/// 모델이 적은 할 일 하나.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Todo {
+    pub state: TodoState,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TodoState {
+    Pending,
+    Doing,
+    Done,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -214,6 +264,8 @@ pub struct View {
     pub used: usize,
     pub from: u64,
     pub blocks: Vec<Block>,
+    /// 할 일 목록. 화면이 본 뒤로 그대로면 `None`, 없어졌으면 빈 목록이다.
+    pub todos: Option<Vec<Todo>>,
 }
 
 /// 조각과, 그것이 마지막으로 바뀐 때(`seq`).
@@ -226,6 +278,9 @@ pub struct Model {
     state: State,
     head: Option<Head>,
     used: usize,
+    todos: Vec<Todo>,
+    /// 할 일 목록이 마지막으로 바뀐 때.
+    listed: u64,
     /// 무엇이든 바뀔 때마다 는다.
     seq: u64,
     /// 다음 조각의 번호. 새 대화에서도 이어 간다.
@@ -255,6 +310,8 @@ impl Model {
             state: State::None,
             head: None,
             used: 0,
+            todos: Vec::new(),
+            listed: 0,
             seq: 0,
             next_id: 1,
             kept: Vec::new(),
@@ -264,6 +321,11 @@ impl Model {
             files: Vec::new(),
             running: Vec::new(),
         }
+    }
+
+    /// 열린 대화의 세션.
+    pub fn session(&self) -> Option<&str> {
+        self.head.as_ref()?.id.as_deref()
     }
 
     pub fn state(&self) -> State {
@@ -381,22 +443,29 @@ impl Model {
                 }
             }
             Update::Changed { path, kind } => self.changed(path, kind),
-            Update::Note(text) => {
+            Update::Note(line) => {
                 self.close_answer();
-                self.add(|id| Block::Note { id, depth, text });
+                self.add(|id| Block::Note { id, depth, line });
             }
-            Update::Error(text, action) => {
+            Update::Error(line, action) => {
                 self.close_answer();
                 self.add(|id| Block::Error {
                     id,
                     depth,
-                    text,
+                    line,
                     action,
                 });
             }
             // 하위의 하위는 없다.
             Update::Task { inner, .. } if depth == 0 => self.update(*inner, 1),
-            Update::Task { .. } => {}
+            Update::Undone { redo, files, text } => self.add(|id| Block::Undone {
+                id,
+                redo,
+                files,
+                text,
+            }),
+            // 하위 에이전트의 목록은 이 대화의 것이 아니다.
+            Update::Task { .. } | Update::Todo(_) => {}
         }
     }
 
@@ -463,21 +532,40 @@ impl Model {
                 self.running.clear();
                 self.head = Option::None;
                 self.used = 0;
+                self.todos.clear();
                 self.enter(Opening);
                 self.cleared = self.seq;
+                self.listed = self.seq;
                 vec![Out::EngineOpen]
+            }
+            (Opening, In::Past(said, end)) => {
+                for s in said {
+                    match s {
+                        Said::Question(text) => self.add(|id| Block::Question { id, text }),
+                        Said::Answer(text) => {
+                            self.answer(&text);
+                            self.close_answer();
+                        }
+                    }
+                }
+                self.add(|id| Block::Note {
+                    id,
+                    depth: 0,
+                    line: end.into(),
+                });
+                vec![]
             }
             (Opening, In::Opened(head)) => {
                 self.head = Some(head);
                 self.enter(Idle);
                 self.withdraw()
             }
-            (Opening, In::Failed(text)) => {
+            (Opening, In::Failed(line)) => {
                 self.enter(None);
                 self.add(|id| Block::Error {
                     id,
                     depth: 0,
-                    text,
+                    line,
                     action: Some(Action::Connect),
                 });
                 self.withdraw()
@@ -496,8 +584,21 @@ impl Model {
                 });
                 vec![Out::EngineSend(text)]
             }
-            (_, In::Send(_)) => vec![Out::Rejected],
-            (Running | Asking, In::Update(update)) => {
+            (Idle, In::Undo(redo)) => {
+                self.enter(Running);
+                vec![Out::EngineUndo(redo)]
+            }
+            (_, In::Send(_) | In::Undo(_)) => vec![Out::Rejected],
+            // 이어 연 대화의 목록은 쉬는 동안에 온다.
+            (Idle | Running | Asking | Stopping, In::Update(Update::Todo(todos))) => {
+                self.seq += 1;
+                self.listed = self.seq;
+                self.todos = todos;
+                vec![]
+            }
+            // 이어 연 대화가 이미 쓴 만큼은 쉬는 때에 온다.
+            (Idle, In::Update(update @ Update::Used(_)))
+            | (Running | Asking, In::Update(update)) => {
                 self.update(update, 0);
                 vec![]
             }
@@ -552,7 +653,7 @@ impl Model {
                 self.add(|id| Block::Error {
                     id,
                     depth: 0,
-                    text: String::new(),
+                    line: Line::default(),
                     action: Some(Action::New),
                 });
                 self.withdraw()
@@ -568,8 +669,8 @@ impl Model {
     /// 질문과 상관없는 알림을 대화에 남긴다. 상태는 그대로다. 바로 앞의 것과 같으면 되풀이하지 않는다.
     pub fn remark(&mut self, text: &str) {
         let last = self.view(0).blocks.pop();
-        if !matches!(last, Some(Block::Note { text: t, .. }) if t == text) {
-            self.update(Update::Note(text.to_owned()), 0);
+        if !matches!(last, Some(Block::Note { line, .. }) if line.text == text) {
+            self.update(Update::Note(text.into()), 0);
         }
     }
 
@@ -595,6 +696,7 @@ impl Model {
             used: self.used,
             from,
             blocks: self.blocks(start, self.kept.len()),
+            todos: (since == 0 || self.listed > since).then(|| self.todos.clone()),
         }
     }
 
@@ -623,6 +725,7 @@ mod tests {
             model: "m".into(),
             context: 1000,
             lines: vec![],
+            id: Some("s".into()),
         }
     }
     fn idle() -> Model {
@@ -964,7 +1067,7 @@ mod tests {
                 Block::Error {
                     id: 4,
                     depth: 0,
-                    text: String::new(),
+                    line: Line::default(),
                     action: Some(Action::New),
                 }
             ]
@@ -1016,6 +1119,21 @@ mod tests {
         assert_eq!((v.from, v.blocks.len()), (3, 1));
     }
 
+    /// 이어 연 대화가 이미 쓴 양은 묻기 전에 온다. 쉬는 동안의 다른 조각은 여전히 버린다.
+    #[test]
+    fn a_past_talk_tells_what_it_uses_before_a_question() {
+        let mut m = Model::default();
+        m.step(In::Open);
+        m.step(In::Past(vec![Said::Question("앞".into())], "끝".into()));
+        m.step(In::Opened(head()));
+        let seen = m.view(0).seq;
+        up(&mut m, Update::Used(12));
+        let v = m.view(0);
+        assert!(v.used == 12 && v.seq > seen);
+        up(&mut m, text("늦은 글"));
+        assert_eq!((m.view(0).seq, m.state()), (v.seq, State::Idle));
+    }
+
     #[test]
     fn a_subagent_is_indented_and_its_calls_are_its_own() {
         let mut m = asked();
@@ -1036,7 +1154,7 @@ mod tests {
                 Block::Note {
                     id: 4,
                     depth: 1,
-                    text: "n".into()
+                    line: "n".into()
                 }
             ]
         );
@@ -1058,7 +1176,8 @@ mod tests {
             (Opening, In::Failed(_)) => (State::None, left),
             (Stopping, In::Opened(_) | In::Failed(_)) if !opened => (State::None, vec![]),
             (Idle, In::Send(t)) if t != " " => (Running, vec![Out::EngineSend(t.clone())]),
-            (s, In::Send(_)) => (s, vec![Out::Rejected]),
+            (Idle, In::Undo(r)) => (Running, vec![Out::EngineUndo(*r)]),
+            (s, In::Send(_) | In::Undo(_)) => (s, vec![Out::Rejected]),
             (Opening, In::Ask(n)) => {
                 asks.push(*n);
                 (Opening, vec![])
@@ -1100,6 +1219,7 @@ mod tests {
             In::Failed("x".into()),
             In::Send("a".into()),
             In::Send(" ".into()),
+            In::Undo(true),
             In::Update(text("a")),
             In::Update(start(1)),
             In::Update(task(end(1, true))),
@@ -1160,5 +1280,84 @@ mod tests {
         assert_eq!(v["blocks"][0]["kind"], "question");
         assert_eq!(v["blocks"][1]["kind"], "tool");
         assert_eq!(v["blocks"][1]["state"], "running");
+    }
+
+    #[test]
+    fn todos_are_the_last_list_and_are_given_once() {
+        let list = |texts: &[&str]| {
+            let one = |t: &&str| Todo {
+                state: TodoState::Doing,
+                text: (*t).to_owned(),
+            };
+            texts.iter().map(one).collect::<Vec<_>>()
+        };
+        let todo = |texts: &[&str]| In::Update(Update::Todo(list(texts)));
+        let mut m = Model::new();
+        assert_eq!(m.view(0).todos, Some(vec![]));
+        m.step(In::Open);
+        m.step(In::Opened(head()));
+        // 이어 연 대화의 것.
+        m.step(todo(&["앞"]));
+        let v = m.view(0);
+        assert_eq!(v.todos, Some(list(&["앞"])));
+        assert_eq!(m.view(v.seq).todos, None);
+
+        m.step(In::Send("해 줘".into()));
+        assert_eq!(m.view(v.seq).todos, None);
+        m.step(todo(&["가", "나"]));
+        let next = m.view(v.seq);
+        assert_eq!(next.todos, Some(list(&["가", "나"])));
+        // 목록은 조각이 아니다.
+        assert_eq!(next.blocks.len(), 1);
+        m.step(In::Update(Update::Task {
+            name: "하위".into(),
+            inner: Box::new(Update::Todo(list(&["남의 것"]))),
+        }));
+        assert_eq!(m.view(0).todos, Some(list(&["가", "나"])));
+        // 멈춘 뒤에 와도 세션에는 적힌 것이다.
+        m.step(In::Stop);
+        m.step(todo(&["다"]));
+        assert_eq!(m.view(next.seq).todos, Some(list(&["다"])));
+        m.step(In::Done {
+            ok: true,
+            ran_command: false,
+        });
+        assert_eq!(m.view(0).todos, Some(list(&["다"])));
+
+        let seen = m.view(0).seq;
+        m.step(In::Open);
+        assert_eq!(m.view(seen).todos, Some(vec![]));
+        m.step(todo(&["늦은 것"]));
+        assert_eq!(m.view(0).todos, Some(vec![]));
+    }
+
+    #[test]
+    fn an_undo_runs_alone_and_leaves_what_it_did() {
+        let mut m = asked();
+        assert_eq!(m.step(In::Undo(false)), [Out::Rejected]);
+        m.step(In::Update(changed("a", ChangeKind::Delete)));
+        m.step(done(true));
+        let before = m.view(0);
+        assert_eq!(m.step(In::Undo(false)), [Out::EngineUndo(false)]);
+        assert_eq!(m.step(In::Send("다음".into())), [Out::Rejected]);
+        m.step(In::Ask(9));
+        assert_eq!(m.state(), State::Asking);
+        m.step(In::Answered(9));
+        // 허락한 뒤에 멈춰도 되돌린 것은 사실이다.
+        m.step(In::Stop);
+        m.step(In::Update(Update::Undone {
+            redo: false,
+            files: vec![],
+            text: None,
+        }));
+        m.step(done(true));
+        let v = m.view(before.seq);
+        assert_eq!(v.state, State::Idle);
+        // 앞 질문에서 바뀐 파일을 다시 보이지 않는다.
+        assert!(
+            matches!(v.blocks[..], [Block::Undone { .. }]),
+            "{:?}",
+            v.blocks
+        );
     }
 }

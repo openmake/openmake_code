@@ -13,6 +13,7 @@ use omk_bridge_conn::endpoints::is_plain_remote_http;
 use omk_bridge_host::visible;
 use omk_desk::agent_config::CONTEXT_MIN;
 use omk_desk::desk::CONTEXT_DEFAULT;
+use omk_desk::front::Said;
 use omk_desk::probe::{self, Found, Look, TestError};
 use omk_desk::providers::{self, KeySource, Provider};
 use serde::{Deserialize, Serialize};
@@ -20,10 +21,14 @@ use serde::{Deserialize, Serialize};
 use crate::dialog::{Message, Then};
 use crate::key;
 use crate::keys::{Kept, ModelKey, NotSaved, ProviderKey, ReadResult, Secret};
-use crate::l10n::{Strings, Text};
+use crate::l10n::{Given, Line, Strings, Text, Told};
+use crate::said;
 
 /// `설명서 열기` 가 여는 곳. 화면이 주소를 정하지 않는다.
 pub const GUIDE: &str = "https://github.com/openmake/openmake_code/blob/main/crates/omk-cli/README.md#서버-없이-쓰기직접-연결";
+/// 터미널용 실행 파일을 받는 법.
+pub const CLI_GUIDE: &str =
+    "https://github.com/openmake/openmake_code/blob/main/README.md#터미널-cli";
 
 /// 실제로 붙여 확인한 서버 — `omk-cli/README.md` 의 표와 같다. 나머지는 찾아 주되 확인하지 않았다고 알린다.
 const CHECKED: [&str; 2] = ["Ollama", "llama.cpp"];
@@ -64,7 +69,7 @@ pub struct New {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fault {
     at: At,
-    text: Text,
+    said: Told,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -80,7 +85,10 @@ pub enum At {
 
 impl At {
     fn text(self, text: Text) -> Fault {
-        Fault { at: self, text }
+        Fault {
+            at: self,
+            said: text.into(),
+        }
     }
 
     fn key(self, key: &'static str) -> Fault {
@@ -113,7 +121,7 @@ pub enum Change {
 pub struct Listing {
     rows: Vec<Row>,
     /// 파일을 읽지 못한 까닭.
-    error: Option<Text>,
+    error: Option<Told>,
 }
 
 /// 저장된 연결 하나. 키는 있는지만 있다.
@@ -326,8 +334,11 @@ impl Models {
                     rows: Vec::new(),
                     // 권한만 문제인 파일은 저장할 때도 옮기지 않는다 — 고칠 방법을 그대로 보인다.
                     error: Some(match providers::only_permissions(&self.base) {
-                        Some(how) => Text::Raw(how),
-                        None => Text::with(key!("connect.warning.file"), why),
+                        Some(how) => file(&how),
+                        None => Told {
+                            text: Text::key(key!("connect.warning.file")),
+                            given: vec![Given::Got(Some(key!("said.from.why")), why)],
+                        },
                     }),
                 };
             }
@@ -376,7 +387,7 @@ impl Models {
             Job::Save(new) => self.save(new),
             Job::Use(name) => providers::choose(&self.base, &name)
                 .map(|()| Change::Made)
-                .map_err(raw),
+                .map_err(unsaved),
             Job::Forget(name) => self.forget(&name),
         };
         Done::Changed(r, self.list())
@@ -388,7 +399,7 @@ impl Models {
             Ok(all) => (all.unwrap_or_default(), false),
             // 읽지 못해 있던 연결인지 모른다. 파일도 쓰지 못하니 보관함에 손대기 전에 끝낸다.
             Err(_) => match providers::only_permissions(&self.base) {
-                Some(how) => return Err(raw(how)),
+                Some(how) => return Err(unsaved(how)),
                 None => (providers::Providers::default(), true),
             },
         };
@@ -419,7 +430,9 @@ impl Models {
             Ok(providers::Kept::Saved(moved)) => Ok(Change::Saved(moved)),
             Ok(providers::Kept::Taken) => match self.put_back(&name, &was) {
                 true => Ok(Change::Taken),
-                false => Err(not_back("그 사이 같은 이름의 연결이 생겼습니다".to_owned())),
+                false => Err(not_back(
+                    Text::key(key!("connect.err.madeMeanwhile")).into(),
+                )),
             },
             Err(why) => Err(self.undone(&name, &was, why)),
         }
@@ -437,10 +450,10 @@ impl Models {
     }
 
     /// 파일에 쓰지 못했다 — 키를 되돌리고 알릴 글을 만든다.
-    fn undone(&self, name: &str, was: &ReadResult, why: String) -> Fault {
+    fn undone(&self, name: &str, was: &ReadResult, why: Said) -> Fault {
         match self.put_back(name, was) {
-            true => raw(why),
-            false => not_back(why),
+            true => unsaved(why),
+            false => not_back(file(&why)),
         }
     }
 
@@ -479,7 +492,9 @@ impl Models {
 
     /// 저장된 연결에 받은 키를 넣고 그 연결을 쓴다. CLI 가 읽는 파일의 키 칸은 그대로 둔다.
     fn update(&self, new: &New) -> Result<Change, Fault> {
-        let all = providers::load(&self.base).map_err(raw)?;
+        let all = providers::load(&self.base).map_err(|why| {
+            unsaved(providers::only_permissions(&self.base).unwrap_or_else(|| why.into()))
+        })?;
         let p = all
             .as_ref()
             .and_then(|all| all.get(&new.name))
@@ -493,7 +508,7 @@ impl Models {
         providers::set_model(&self.base, &new.name, &new.model, new.context_tokens).map_err(
             |why| match &was {
                 Some((_, was)) => self.undone(&new.name, was, why),
-                None => raw(why),
+                None => unsaved(why),
             },
         )?;
         Ok(Change::Saved(None))
@@ -501,7 +516,7 @@ impl Models {
 
     /// 연결을 먼저 지운다 — 키만 지워지고 연결이 남으면 까닭 모를 거절이 된다.
     fn forget(&self, name: &str) -> Result<Change, Fault> {
-        providers::forget(&self.base, name).map_err(raw)?;
+        providers::forget(&self.base, name).map_err(unsaved)?;
         self.drop_key(name)?;
         Ok(Change::Made)
     }
@@ -522,14 +537,32 @@ fn beside(k: &KeySource) -> String {
     }
 }
 
-/// 저장하지 못했고 보관함의 키도 앞의 것이 아니다.
-fn not_back(why: String) -> Fault {
-    At::Form.text(Text::with(key!("connect.err.keyNotBack"), why))
+/// 저장하지 못했고 보관함의 키도 앞의 것이 아니다. 까닭은 곁에 둔다.
+fn not_back(why: Told) -> Fault {
+    let mut given = vec![Given::Word(why.text)];
+    given.extend(why.given);
+    Fault {
+        at: At::Form,
+        said: Told {
+            text: Text::key(key!("connect.err.keyNotBack")),
+            given,
+        },
+    }
 }
 
-/// `providers.json` 을 읽고 쓰는 쪽의 글.
-fn raw(why: String) -> Fault {
-    At::Form.text(Text::Raw(why))
+/// `providers.json` 을 읽고 쓰는 쪽의 말. 이름이 없는 까닭은 엔진의 글이라 곁에 둔다.
+fn file(why: &Said) -> Told {
+    said::told(why).unwrap_or_else(|| Told {
+        text: Text::key(key!("connect.err.file")),
+        given: vec![Given::Got(None, why.text.clone())],
+    })
+}
+
+fn unsaved(why: Said) -> Fault {
+    Fault {
+        at: At::Form,
+        said: file(&why),
+    }
 }
 
 /// 이 스레드에서 끝까지 돌린다. 런타임을 만들지 못하면 `None`.
@@ -1052,10 +1085,10 @@ impl Connect {
             }),
             error: self.error.as_ref().map(|e| ErrorView {
                 at: e.at,
-                text: s.text(&e.text),
+                line: s.line(&e.said),
             }),
             note: self.note.as_ref().map(|t| s.text(t)),
-            warning: self.listing.error.as_ref().map(|t| s.text(t)),
+            warning: self.listing.error.as_ref().map(|t| s.line(t)),
             saved: self.listing.rows.iter().map(SavedView::from).collect(),
         }
     }
@@ -1092,7 +1125,7 @@ pub struct View {
     pub error: Option<ErrorView>,
     pub note: Option<String>,
     /// `providers.json` 을 읽지 못한 까닭과, 저장하면 어떻게 되는지.
-    pub warning: Option<String>,
+    pub warning: Option<Line>,
     pub saved: Vec<SavedView>,
 }
 
@@ -1124,7 +1157,8 @@ pub struct ContextView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ErrorView {
     pub at: At,
-    pub text: String,
+    #[serde(flatten)]
+    pub line: Line,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

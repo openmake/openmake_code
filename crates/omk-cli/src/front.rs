@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use omk_agent::{Change, ChangeAnswer, McpAnswer, McpCall};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
-use omk_desk::front::{Asked, Early, ExecMore, Front, Note, Notes};
+use omk_desk::early::Early;
+use omk_desk::front::{Asked, ExecMore, Front, Note, Notes};
 
 use crate::tty::{self, Terminal, Tty};
 use crate::tui::{self, Answer, Ask, Wire};
@@ -43,19 +44,16 @@ impl Front for Screens {
         self.can_ask()
     }
 
-    fn size(&self) -> (usize, usize) {
-        window::size()
-    }
-
     fn exec(&self, req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer> {
         let Screens { tty, full } = self.clone();
         Box::pin(async move {
             let subagent = more.subagent.as_deref();
+            let note = more.skill.map(|s| s.told());
             let Some(wire) = full else {
-                return confirm::ask(&tty, req, more.bulk, subagent, more.note).await;
+                return confirm::ask(&tty, req, more.bulk, subagent, note).await;
             };
             let ask = Ask {
-                what: confirm::whole(&req, subagent, more.note.as_deref()),
+                what: confirm::whole(&req, subagent, note.as_deref()),
                 yes: "실행",
                 all: confirm::offers_all(&req, more.bulk).then_some("이 세션 동안 모두"),
             };
@@ -107,14 +105,14 @@ impl Front for Screens {
         })
     }
 
-    fn early(&self, what: Early) -> Asked<bool> {
+    fn early(&self, what: Early) -> Asked<Option<bool>> {
         let tty = Arc::clone(&self.tty);
         Box::pin(async move {
-            let (what, yes) = match &what {
-                Early::Move(t) => (t, "계속"),
-                Early::Project(t) | Early::Mcp(t) => (t, "사용"),
+            let yes = match what {
+                Early::Move(_) => "계속",
+                Early::Project(_) | Early::Mcp(_) => "사용",
             };
-            early(&tty, what, yes).await
+            Some(early(&tty, &what.told(window::size())?, yes).await)
         })
     }
 
@@ -128,7 +126,7 @@ pub(crate) struct Printed;
 
 impl Notes for Printed {
     fn say(&self, note: Note) {
-        out::err(&note.text);
+        out::err(&note.said.text);
     }
 
     fn received(&self, text: &str) -> String {

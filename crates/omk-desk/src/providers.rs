@@ -7,12 +7,12 @@ use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use omk_bridge_conn::endpoints::normalize_server_address;
 use serde_json::{Map, Value, json};
 
 use crate::agent_config::{CONTEXT_MIN, Fields};
+use crate::front::Said;
 use crate::json_help;
 use crate::private_file::{self, Lock, failed, folder_ok, look, private_dir, read_text, replace};
 
@@ -21,7 +21,6 @@ pub const FILE: &str = "providers.json";
 const LOCK_FILE: &str = "providers.lock";
 /// 읽지 못하는 설정을 옮겨 두는 폴더. 키가 든 채 이름이 매번 달라, 이름으로 막는 비밀 목록에는 이 폴더를 넣는다.
 const BROKEN: &str = "broken";
-const LOCK_WAIT: Duration = Duration::from_secs(3);
 const MAX: u64 = 1 << 20;
 
 /// API 키를 어디서 얻는가.
@@ -399,7 +398,7 @@ pub enum Kept {
 
 /// 제공자를 저장하고 기본으로 삼는다. 파일을 **다시 읽어** 그 위에 더하고, 읽어서 바꿔 넣을 때까지 다른 창을 기다리게 한다. 읽지 못하는
 /// 파일은 `broken/` 으로 옮기고 새로 만들지만, 권한만 문제면 그대로 두고 까닭을 돌려준다.
-pub fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<Kept, String> {
+pub fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<Kept, Said> {
     private_dir(base)?;
     let _one = lock(base)?;
     let mut broken = false;
@@ -422,7 +421,7 @@ pub fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<Kept, St
     parse(&text)?;
     let write = || replace(base, FILE, &text);
     if broken {
-        return aside_then(base, now, write).map(|moved| Kept::Saved(Some(moved)));
+        return Ok(Kept::Saved(Some(aside_then(base, now, write)?)));
     }
     write()?;
     Ok(Kept::Saved(None))
@@ -433,25 +432,38 @@ fn change(
     base: &Path,
     name: &str,
     edit: impl FnOnce(&mut Providers) -> Option<()>,
-) -> Result<(), String> {
-    let missing = || format!("{FILE}: 없는 연결입니다 — {name}");
+) -> Result<(), Said> {
+    let missing = || {
+        Said::new(
+            "file_gone",
+            &[name],
+            format!("{FILE}: 없는 연결입니다 — {name}"),
+        )
+    };
+    // 권한 탓에 읽지 못한 것이면 그 이름을 붙인다.
+    let read = || {
+        load(base).map_err(|why| match only_permissions(base) {
+            Some(said) => said.told(|_| why),
+            None => Said::from(why),
+        })
+    };
     if !valid_name(name) {
         // 이름은 적지 않는다.
-        return Err(format!("{FILE}: 없는 연결입니다"));
+        return Err(format!("{FILE}: 없는 연결입니다").into());
     }
-    if load(base)?.is_none() {
+    if read()?.is_none() {
         return Err(missing());
     }
     let _one = lock(base)?;
-    let mut all = load(base)?.unwrap_or_default();
+    let mut all = read()?.unwrap_or_default();
     edit(&mut all).ok_or_else(missing)?;
     let text = serialize(&all);
     parse(&text)?;
-    replace(base, FILE, &text)
+    Ok(replace(base, FILE, &text)?)
 }
 
 /// 기본으로 고르기만 한다.
-pub fn choose(base: &Path, name: &str) -> Result<(), String> {
+pub fn choose(base: &Path, name: &str) -> Result<(), Said> {
     change(base, name, |all| {
         let name = all.get(name)?.name.clone();
         all.default = Some(name);
@@ -460,7 +472,7 @@ pub fn choose(base: &Path, name: &str) -> Result<(), String> {
 }
 
 /// 연결을 지운다. 고른 것이었으면 고른 것이 없게 된다 — 다른 연결을 대신 고르면 읽은 파일이 뜻하지 않은 곳으로 나간다.
-pub fn forget(base: &Path, name: &str) -> Result<(), String> {
+pub fn forget(base: &Path, name: &str) -> Result<(), Said> {
     change(base, name, |all| {
         all.get(name)?;
         all.all.retain(|p| p.name != name);
@@ -472,12 +484,7 @@ pub fn forget(base: &Path, name: &str) -> Result<(), String> {
 }
 
 /// 모델을 바꾸고 그 연결을 기본으로 고른다 — 한 번에 쓰므로 하나만 바뀌는 일이 없다. `context` 를 주면 그 모델에 쓰일 컨텍스트 크기도 바꾼다.
-pub fn set_model(
-    base: &Path,
-    name: &str,
-    model: &str,
-    context: Option<usize>,
-) -> Result<(), String> {
+pub fn set_model(base: &Path, name: &str, model: &str, context: Option<usize>) -> Result<(), Said> {
     change(base, name, |all| {
         let p = all.all.iter_mut().find(|p| p.name == name)?;
         p.model = Some(model.to_owned());
@@ -518,38 +525,33 @@ fn free(p: &Path) -> bool {
 }
 
 /// 저장하는 동안 쥔다. 다른 창이 쥐고 있으면 잠깐 기다린다.
-fn lock(base: &Path) -> Result<Lock, String> {
-    let until = Instant::now() + LOCK_WAIT;
-    loop {
-        if let Some(l) = private_file::lock(&base.join(LOCK_FILE))? {
-            return Ok(l);
-        }
-        if Instant::now() >= until {
-            return Err(
-                "다른 창이 providers.json 을 저장하고 있습니다. 잠시 뒤에 다시 하세요".to_owned(),
-            );
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+fn lock(base: &Path) -> Result<Lock, Said> {
+    private_file::wait_lock(&base.join(LOCK_FILE))?.ok_or_else(|| {
+        Said::new(
+            "file_busy",
+            &[],
+            "다른 창이 providers.json 을 저장하고 있습니다. 잠시 뒤에 다시 하세요",
+        )
+    })
 }
 
 /// 내용이 아니라 권한 때문에 읽지 않는 파일이면 고칠 방법. 멀쩡할 수 있으니 옮기지 않는다.
 #[cfg(unix)]
-pub fn only_permissions(base: &Path) -> Option<String> {
+pub fn only_permissions(base: &Path) -> Option<Said> {
     let path = base.join(FILE);
     let m = look(&path).ok()??;
     let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
     (m.is_file() && (mode & 0o077 != 0 || mode & 0o400 == 0)).then(|| {
-        format!(
-            "providers.json 의 권한이 맞지 않아 읽지 않았습니다. `chmod 600 {}` 뒤에 다시 하세요",
-            path.display()
-        )
+        let how = format!("chmod 600 {}", path.display());
+        let text =
+            format!("providers.json 의 권한이 맞지 않아 읽지 않았습니다. `{how}` 뒤에 다시 하세요");
+        Said::new("file_private", &[&how], text)
     })
 }
 
 /// Windows 는 파일의 권한을 보지 않는다.
 #[cfg(not(unix))]
-pub fn only_permissions(_: &Path) -> Option<String> {
+pub fn only_permissions(_: &Path) -> Option<Said> {
     None
 }
 

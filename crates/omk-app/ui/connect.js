@@ -77,7 +77,8 @@ function show() {
     return;
   }
   $('warning').hidden = !v.warning;
-  $('warning').textContent = v.warning || '';
+  $('warning').textContent = '';
+  say($('warning'), v.warning || {});
   if (firstDraw) {
     $('add').open = !v.saved || v.saved.length === 0;
     firstDraw = false;
@@ -120,17 +121,18 @@ function show() {
   $('testBtn').disabled = $('address').value.trim() === '' || !!v.busy;
   $('find').disabled = !!v.busy;
   const error = typo || v.error;
-  let status = '';
+  let status = {};
   let bad = false;
   if (v.busy && Object.hasOwn(BUSY, v.busy)) {
-    status = t(BUSY[v.busy]);
+    status = { text: t(BUSY[v.busy]) };
   } else if (error && !['address', 'key', 'name', 'context'].includes(error.at)) {
-    status = error.text || '';
+    status = error;
     bad = true;
   } else if (v.note) {
-    status = v.note;
+    status = { text: v.note };
   }
-  $('status').textContent = status;
+  $('status').textContent = '';
+  say($('status'), status);
   $('status').className = bad ? 'bad' : 'note';
   const errKey = JSON.stringify(error || null);
   const isNewError = errKey !== lastError;

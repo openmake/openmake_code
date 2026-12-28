@@ -26,6 +26,7 @@ use crate::l10n::{Strings, Text};
 use crate::menu::{self, Menu, Pick};
 use crate::model::{After, Effect, Model, Wire};
 use crate::notice::{Click, Notice, task_url};
+use crate::sessions::{self as past, Sessions};
 use crate::settings::SettingsStore;
 use crate::staging::Staged;
 use crate::tasks::{self, Load, Loaded, Tasks};
@@ -41,6 +42,7 @@ const UPDATE_LOOK: Duration = Duration::from_secs(60 * 60);
 
 mod chat;
 mod connect;
+mod sessions;
 
 pub use chat::{Ready, Sent};
 
@@ -140,6 +142,18 @@ pub trait Backend: Send + Sync + 'static {
     ) -> std::io::Result<Box<dyn Talk>>;
     /// 연결 창의 일 — 망·`providers.json`·보관함.
     fn connect(&self, job: models::Job) -> models::Done;
+    /// 앱이 이미 쥔 연결의 키 — 화면에서 가리는 데만 쓴다. 보관함을 열지 않는다.
+    fn held(&self) -> Vec<Secret>;
+    /// 보일 폴더 — 홈은 `~` 다.
+    fn short(&self, folder: &str) -> String;
+    /// 지난 대화의 일 — `folder` 의 세션 파일을 읽는다. `hide` 는 가릴 값이다.
+    fn sessions(
+        &self,
+        folder: &str,
+        served: &[String],
+        hide: Vec<Secret>,
+        job: past::Job,
+    ) -> past::Done;
     fn web_url(&self, server: &str) -> String;
     fn check_update(&self, server: &str) -> Result<Choice, Text>;
     fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text>;
@@ -284,6 +298,7 @@ enum Msg {
     Loaded(Load, Loaded),
     Chat(chat::Say),
     Connect(connect::Say),
+    Sessions(sessions::Say),
     WebUrl(String, String, Open),
     /// 앞의 수는 [`Controller::turn`].
     Checked(u64, Result<Choice, Text>),
@@ -442,6 +457,7 @@ struct Controller<S> {
     tasks: Tasks,
     chat: chat::Chat,
     connect: Connect,
+    sessions: Sessions,
     hosts: BTreeMap<u64, Box<dyn Link>>,
     /// 이전이 끝나기 전에 고른 폴더 — 끝난 뒤 연결한다. `None` 이면 이전이 끝났다.
     early: Option<Vec<String>>,
@@ -457,7 +473,8 @@ struct Controller<S> {
     found: menu::Update,
     /// 이번 실행에서 이미 물은 판. 자동 확인은 같은 판을 다시 묻지 않는다(메뉴에 있다).
     offered: Option<String>,
-    update_file: Option<Staged>,
+    /// 받은 판과 그 파일. 설치하기 전까지 든다.
+    update_file: Option<(String, Staged)>,
     done: bool,
 }
 
@@ -483,6 +500,7 @@ impl<S: Shell> Controller<S> {
             tasks: Tasks::new(false),
             chat,
             connect: Connect::default(),
+            sessions: Sessions::default(),
             hosts: BTreeMap::new(),
             early: Some(Vec::new()),
             loading: Vec::new(),
@@ -540,6 +558,7 @@ impl<S: Shell> Controller<S> {
             let effects = self.model.take_effects();
             if effects.is_empty() {
                 self.connect_settled();
+                self.sessions_settled();
                 return;
             }
             for e in effects {
@@ -614,6 +633,7 @@ impl<S: Shell> Controller<S> {
             Msg::Loaded(l, r) => self.loaded(&l, r),
             Msg::Chat(m) => self.chat_said(m, now),
             Msg::Connect(m) => self.connect_said(m),
+            Msg::Sessions(m) => self.sessions_said(m),
             Msg::WebUrl(server, url, what) => {
                 self.model.set_web_url(&server, &url);
                 self.open_at(&url, &what);
@@ -621,9 +641,7 @@ impl<S: Shell> Controller<S> {
             Msg::Checked(turn, r) if turn == self.turn => self.checked(r),
             Msg::Checked(..) => {}
             Msg::Fetched(turn, Ok(file)) if turn == self.turn => {
-                self.update_file = Some(file);
-                // 바꿔 넣기 전에 호스트를 끈다 — 교체 스크립트가 도는 앱의 번들을 바꾸지 않고, Chrome·자식이 남지 않는다.
-                self.model.stop_all(After::Update, now);
+                self.fetched(file, now);
             }
             Msg::Fetched(turn, Err(t)) if turn == self.turn => {
                 self.update_failed(key!("update.download.title"), t);
@@ -666,9 +684,11 @@ impl<S: Shell> Controller<S> {
                 self.load(l);
             }
             Effect::Accepted(Then::Update(b)) => self.fetch_update(b),
+            Effect::Accepted(Then::Install) => self.replace(Instant::now()),
             Effect::Accepted(Then::Trash(p)) => self.shell.trash(&p),
             Effect::Accepted(Then::Settings) => self.shell.show_settings(),
             Effect::Accepted(Then::Connect) => self.connect_agreed(),
+            Effect::Accepted(Then::Session(_)) => self.sessions_agreed(),
             Effect::Accepted(Then::Nothing | Then::Fetching) => {}
             Effect::Stopped(After::Quit) => self.exit(),
             Effect::Stopped(After::Update) => self.install(),
@@ -991,9 +1011,7 @@ impl<S: Shell> Controller<S> {
         (self.checked_at, self.found, self.offered) = (None, menu::Update::Check, None);
         self.model
             .drop_messages(|t| matches!(t, Then::Update(_) | Then::Fetching | Then::Settings));
-        if let Some(f) = self.update_file.take() {
-            f.discard();
-        }
+        self.discard_update();
         let asked = self.busy == Busy::Checking { asked: true };
         self.begin(Busy::Idle);
         if asked {
@@ -1007,6 +1025,17 @@ impl<S: Shell> Controller<S> {
     fn checked(&mut self, r: Result<Choice, Text>) {
         let asked = self.busy == Busy::Checking { asked: true };
         self.busy = Busy::Idle;
+        // 받아 둔 것이 더는 게시된 것이 아니면 설치하지 않는다.
+        let published = match &r {
+            Ok(Choice::Update(b)) => Some(&b.sha256),
+            _ => None,
+        };
+        if r.is_ok()
+            && let Some((_, f)) = &self.update_file
+            && Some(&f.sha256) != published
+        {
+            self.discard_update();
+        }
         match &r {
             // 확인에 성공한 것으로 치지 않는다 — 게시를 바로잡으면 하루를 기다리지 않고 곧 안다.
             Ok(Choice::Refused(v)) => self.found = menu::Update::Refused(v.clone()),
@@ -1072,6 +1101,12 @@ impl<S: Shell> Controller<S> {
             }
             return;
         }
+        if self.update_file.is_some() {
+            if asked {
+                self.ask_install();
+            }
+            return;
+        }
         if place == Place::Ready && self.hooks.auto_update {
             self.fetch_update(b);
             return;
@@ -1133,9 +1168,59 @@ impl<S: Shell> Controller<S> {
         self.model.show(Message::info(Text::key(title), why));
     }
 
+    /// 다 받았다. 열린 대화가 있으면 바로 바꾸지 않고 묻는다 — 받는 사이에 시작한 답이 끊기거나, 띄워 둔 서버가 말없이 꺼지지 않게.
+    fn fetched(&mut self, file: Staged, now: Instant) {
+        let Busy::Fetching(version) = &self.busy else {
+            return file.discard();
+        };
+        self.update_file = Some((version.clone(), file));
+        if self.chat.is_open() {
+            self.busy = Busy::Idle;
+            self.model.drop_messages(|t| *t == Then::Fetching);
+            self.ask_install();
+        } else {
+            self.replace(now);
+        }
+    }
+
+    fn ask_install(&mut self) {
+        let Some((version, _)) = &self.update_file else {
+            return;
+        };
+        if self.model.dialogs().asks(|t| *t == Then::Install) {
+            return;
+        }
+        let title = Text::with(key!("update.ready.title"), version.clone());
+        self.model.show(Message {
+            title,
+            body: Text::key(key!("update.ready.body")),
+            buttons: vec![
+                Text::key(key!("update.install")),
+                Text::key(key!("update.later")),
+            ],
+            then: Then::Install,
+        });
+    }
+
+    /// 바꿔 넣기 전에 호스트와 대화를 끈다 — 교체 스크립트가 도는 앱의 번들을 바꾸지 않고, Chrome·자식이 남지 않는다.
+    fn replace(&mut self, now: Instant) {
+        if let Some((version, _)) = &self.update_file {
+            let version = version.clone();
+            self.begin(Busy::Fetching(version));
+            self.model.stop_all(After::Update, now);
+        }
+    }
+
+    fn discard_update(&mut self) {
+        if let Some((_, f)) = self.update_file.take() {
+            f.discard();
+            self.model.drop_messages(|t| *t == Then::Install);
+        }
+    }
+
     /// 호스트가 모두 끝난 뒤.
     fn install(&mut self) {
-        let Some(file) = self.update_file.take() else {
+        let Some((_, file)) = self.update_file.take() else {
             // 호스트가 끝나기를 기다리는 사이에 서버를 바꿔 버린 파일이다 — 끈 호스트를 되살린다.
             self.model.resume(Instant::now());
             return;
@@ -1195,6 +1280,7 @@ pub mod real {
     use crate::identity::{Identity, UPDATE_PUBLIC_KEYS};
     use crate::keys::Secret;
     use crate::l10n::{Strings, Text};
+    use crate::sessions as past;
     use crate::staging::{self, Staged};
     use crate::tasks::{self, Load, Loaded};
     use crate::update::{self, Choice, Os, UpdateBlock};
@@ -1363,6 +1449,31 @@ pub mod real {
 
         fn connect(&self, job: Job) -> Done {
             self.models.run(job)
+        }
+
+        fn held(&self) -> Vec<Secret> {
+            self.models.held().into_iter().map(|m| m.key).collect()
+        }
+
+        fn short(&self, folder: &str) -> String {
+            self.context().short(folder)
+        }
+
+        fn sessions(
+            &self,
+            folder: &str,
+            served: &[String],
+            hide: Vec<Secret>,
+            job: past::Job,
+        ) -> past::Done {
+            let reader = past::Reader {
+                ctx: &self.context(),
+                folder,
+                secrets: hide.iter().map(|s| s.expose().to_owned()).collect(),
+                env: &|name| std::env::var(name).ok(),
+                notes: &past::Quiet,
+            };
+            reader.run(job, || self.chat_ready(folder, served))
         }
 
         fn web_url(&self, server: &str) -> String {
