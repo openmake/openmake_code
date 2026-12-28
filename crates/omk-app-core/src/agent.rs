@@ -24,19 +24,21 @@ use omk_desk::early::{Early, Move};
 use omk_desk::front::{Asked, ExecMore, Front, Given, Level, Note, Notes, Progress};
 use omk_desk::link::Link;
 use omk_desk::providers::{self, Provider};
-use omk_desk::{changes, config, shown, undo};
+use omk_desk::{config, shown, undo};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::changed;
-use crate::chat::changes::{self as seen, Changes};
+use crate::chat::changes as seen;
 use crate::chat::model::{Action, ChangeKind, Head, Said, Todo, TodoState, Update};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
 use crate::keys::Secret;
 use crate::l10n::{Line, Strings, Text};
+use crate::look::Look;
 use crate::sessions::Quiet;
 use crate::{key, said, spawn};
 
@@ -113,8 +115,9 @@ pub trait Talk: Send {
     fn send(&self, text: String);
     fn stop(&self);
     fn answer(&self, id: u64, answer: Answer);
-    fn changes(&self, all: bool, to: oneshot::Sender<Changes>);
     fn undo(&self, redo: bool);
+    /// 열린 대화를 읽는 손잡이. 열린 것이 없으면 `None`. 막지 않는다.
+    fn look(&self) -> Option<Look>;
 }
 
 impl Talk for Engine {
@@ -130,11 +133,11 @@ impl Talk for Engine {
     fn answer(&self, id: u64, answer: Answer) {
         Engine::answer(self, id, answer);
     }
-    fn changes(&self, all: bool, to: oneshot::Sender<Changes>) {
-        Engine::changes(self, all, to);
-    }
     fn undo(&self, redo: bool) {
         Engine::undo(self, redo);
+    }
+    fn look(&self) -> Option<Look> {
+        Engine::look(self)
     }
 }
 
@@ -142,7 +145,6 @@ enum Cmd {
     Open(Box<Open>),
     Send(String),
     Stop,
-    Changes(bool, oneshot::Sender<Changes>),
     Undo(bool),
 }
 
@@ -150,6 +152,32 @@ enum Cmd {
 pub struct Engine {
     tx: UnboundedSender<Cmd>,
     asks: Arc<Asks>,
+    look: Arc<Slot>,
+}
+
+/// 열린 대화의 읽기 손잡이. [`Msg::Opened`] 보다 먼저 차고, 대화를 닫기 전에 빈다.
+#[derive(Default)]
+struct Slot(Mutex<Option<Look>>);
+
+impl Slot {
+    fn set(&self, look: Option<Look>) {
+        let old = std::mem::replace(&mut *self.lock(), look);
+        // 잠금을 놓은 뒤에 버린다 — 마지막 손잡이면 도구가 함께 버려진다.
+        drop(old);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Look>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// 대화가 어떻게 끝나든(패닉도) 손잡이를 거둔다.
+struct Lent<'a>(&'a Slot);
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
 }
 
 impl Engine {
@@ -168,19 +196,21 @@ impl Engine {
         let (tx, mut rx) = unbounded_channel();
         let name = format!("{WORKER_THREAD}-agent");
         let kept = Arc::clone(&asks);
+        let look = Arc::<Slot>::default();
+        let lent = Arc::clone(&look);
         std::thread::Builder::new()
             .name(name.clone())
             .spawn(move || {
                 if let Ok(rt) = named_runtime(&name) {
                     // 패닉은 훅이 자리만 찍었다. 받는 쪽은 `Closed` 로 안다.
                     let _ = catch_unwind(AssertUnwindSafe(|| {
-                        rt.block_on(serve(&args, &mut rx, &out, &kept));
+                        rt.block_on(serve(&args, &mut rx, &out, &kept, &lent));
                     }));
                     rt.shutdown_timeout(SHUTDOWN);
                 }
                 out.close();
             })?;
-        Ok(Engine { tx, asks })
+        Ok(Engine { tx, asks, look })
     }
 
     /// 대화를 연다. 열린 것이 있으면 그것을 닫고 연다. 돌아온 뒤에 온 앞 대화의 답은 버린다.
@@ -199,9 +229,9 @@ impl Engine {
         self.send_cmd(Cmd::Stop);
     }
 
-    /// 바뀐 파일의 비교(`all` 이면 대화 전체, 아니면 마지막으로 변경이 있던 질문). 질문이 도는 동안에는 답하지 않고 `to` 를 버린다.
-    pub fn changes(&self, all: bool, to: oneshot::Sender<Changes>) {
-        self.send_cmd(Cmd::Changes(all, to));
+    /// 열린 대화를 읽는 손잡이 — 질문이 도는 동안에도 준다. 열린 것이 없으면 `None`.
+    pub fn look(&self) -> Option<Look> {
+        self.look.lock().clone()
     }
 
     /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 바꿀 파일이 있으면 먼저 묻는다. 끝나면 [`End::Undone`].
@@ -671,7 +701,7 @@ async fn first<T>(
                 None => return Err(Cut::End),
                 Some(Cmd::Stop) => return Err(Cut::Stop),
                 Some(Cmd::Open(o)) => return Err(Cut::Open(o)),
-                Some(Cmd::Send(_) | Cmd::Changes(..) | Cmd::Undo(_)) => {}
+                Some(Cmd::Send(_) | Cmd::Undo(_)) => {}
             },
             r = &mut work => return Ok(r),
             _ = tick.tick() => out.gate().flush(),
@@ -692,7 +722,13 @@ async fn guarded<T>(work: impl Future<Output = T>) -> Option<T> {
     .await
 }
 
-async fn serve(args: &Args, rx: &mut UnboundedReceiver<Cmd>, out: &Arc<Out>, asks: &Arc<Asks>) {
+async fn serve(
+    args: &Args,
+    rx: &mut UnboundedReceiver<Cmd>,
+    out: &Arc<Out>,
+    asks: &Arc<Asks>,
+    look: &Slot,
+) {
     let mut next = None;
     loop {
         let open = match next.take() {
@@ -707,10 +743,10 @@ async fn serve(args: &Args, rx: &mut UnboundedReceiver<Cmd>, out: &Arc<Out>, ask
                     asks.heard();
                     continue;
                 }
-                Some(Cmd::Send(_) | Cmd::Changes(..) | Cmd::Undo(_)) => continue,
+                Some(Cmd::Send(_) | Cmd::Undo(_)) => continue,
             },
         };
-        match talk(args, *open, rx, out, asks).await {
+        match talk(args, *open, rx, out, asks, look).await {
             Cut::Stop => {}
             Cut::Open(open) => next = Some(open),
             Cut::End => return,
@@ -725,6 +761,7 @@ async fn talk(
     rx: &mut UnboundedReceiver<Cmd>,
     out: &Arc<Out>,
     asks: &Arc<Asks>,
+    look: &Slot,
 ) -> Cut {
     let notes = Arc::new(Told {
         out: Arc::clone(out),
@@ -806,6 +843,12 @@ async fn talk(
         let end = args.strings.get(key!("chat.past.end")).to_owned();
         out.send(Msg::Past(said.collect(), end));
     }
+    let lent = Lent(look);
+    look.set(Some(Look::new(
+        session.look(),
+        args.strings.clone(),
+        Handle::current(),
+    )));
     out.send(Msg::Opened(Head {
         folder: visible::line(&desk.short_folder()),
         provider,
@@ -824,6 +867,7 @@ async fn talk(
         out.update(listed(left));
     }
     let cut = questions(&desk, &mut session, &notes, asks, rx).await;
+    drop(lent);
     close(&desk).await;
     cut
 }
@@ -875,20 +919,6 @@ async fn questions(
                 continue;
             }
             Some(Cmd::Send(text)) => text,
-            Some(Cmd::Changes(all, to)) => {
-                let Some(files) = guarded(changes::of(session, all)).await else {
-                    return Cut::End;
-                };
-                let store = session.store();
-                let _ = to.send(Changes {
-                    accepted: true,
-                    text: None,
-                    undo: store.next_undo().is_some(),
-                    redo: store.next_redo().is_some(),
-                    files: seen::shown(files, &notes.strings),
-                });
-                continue;
-            }
             Some(Cmd::Undo(redo)) => {
                 let Some((end, cut)) = undo_files(session, notes, asks, redo, rx).await else {
                     return Cut::End;

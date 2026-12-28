@@ -307,9 +307,29 @@ pub struct Session {
     exposed_told: BTreeSet<u32>,
 }
 
+/// 대화를 붙들지 않고 읽는 손잡이 — 질문이 도는 동안에도 다른 태스크에서 쓴다. 파일은 대화와 같은 [`Tools`] 로만 읽어 경계도 같다.
+#[derive(Clone)]
+pub struct Look {
+    pub tools: Arc<Tools>,
+    pub undo: Arc<Mutex<UndoStore>>,
+}
+
+impl Look {
+    pub fn store(&self) -> MutexGuard<'_, UndoStore> {
+        self.undo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl Session {
     pub fn store(&self) -> MutexGuard<'_, UndoStore> {
         self.undo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn look(&self) -> Look {
+        Look {
+            tools: Arc::clone(&self.tools),
+            undo: Arc::clone(&self.undo),
+        }
     }
 
     pub fn opts(&self) -> &AgentOptions {

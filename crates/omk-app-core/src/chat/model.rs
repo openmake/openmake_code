@@ -332,6 +332,11 @@ impl Model {
         self.state
     }
 
+    /// 열린 대화가 있다 — 여는 중이 아니다. 질문이 도는 중일 수 있다.
+    pub fn is_talking(&self) -> bool {
+        self.head.is_some() && !matches!(self.state, State::None | State::Opening)
+    }
+
     /// 대화를 연 적이 없다 — 보일 것이 없다.
     pub fn is_unused(&self) -> bool {
         self.state == State::None && self.kept.is_empty()

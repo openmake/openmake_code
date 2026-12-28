@@ -83,7 +83,7 @@ fn lines(done: &undo::Undone, redo: bool) -> Vec<String> {
 /// `all`이면 세션 전체, 아니면 마지막으로 변경이 있던 질문. 찍을 줄들.
 pub(crate) async fn diff(session: &Session, all: bool) -> Vec<String> {
     let mut lines = Vec::new();
-    for File { path, now } in changes::of(session, all).await {
+    for File { path, now } in changes::of(&session.look(), all).await {
         let path = visible::line(&path);
         let edit = match now {
             Now::Differs { edit, .. } => edit,

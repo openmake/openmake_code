@@ -71,6 +71,29 @@ fn all_stays_in_the_conversation() {
     assert!(!bed.work("d").exists());
 }
 
+/// 명령이 도는 동안에도 파일을 읽는다.
+#[test]
+fn a_running_command_does_not_hold_the_reading() {
+    let bed = Bed::new("look-exec");
+    let ex = json!({"command": "echo $$ > pid; sleep 60"});
+    let (url, _) = bed.model(vec![
+        use_tool("write", json!({"path": "a", "content": "1\n"})),
+        use_tool("exec", ex),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("돌려".into());
+    for _ in 0..2 {
+        let (id, _) = asked(&rx);
+        engine.answer(id, Answer::Yes);
+    }
+    let running = pid(&bed.work("pid"));
+    let files = bed.changes(&engine, true).files;
+    assert!(files.len() == 1 && files[0].path == "a", "{files:?}");
+    assert!(alive(&running));
+    engine.stop();
+    done(&rx);
+}
+
 /// 끝내라는 신호를 무시하는 명령과 서버도 끝낸다.
 #[test]
 fn quitting_leaves_no_command_behind() {

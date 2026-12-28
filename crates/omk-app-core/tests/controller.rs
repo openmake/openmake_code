@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{self, FindKey, Talk};
-use omk_app_core::chat::changes::Changes;
 use omk_app_core::chat::model::Block;
 use omk_app_core::connect::{Done, Job, Key, KeyState, Models, SaveForm, View};
 use omk_app_core::controller::{
@@ -19,6 +18,7 @@ use omk_app_core::host::{HostMsg, Sink};
 use omk_app_core::keys::testing::MemoryStore;
 use omk_app_core::keys::{KeyCache, ProviderKey, Secret};
 use omk_app_core::l10n::{Lang, Strings, Text};
+use omk_app_core::look::Look;
 use omk_app_core::menu::{Item, Menu, Pick};
 use omk_app_core::notice::{Click, Notice};
 use omk_app_core::sessions as past;
@@ -65,6 +65,8 @@ struct World {
     /// 대화를 열 준비 — 없으면 열 수 있다.
     ready: Option<Ready>,
     talk: Option<agent::Sink>,
+    /// 엔진이 내주는 읽기 손잡이.
+    look: Option<Look>,
     /// 엔진이 키를 찾는 길.
     find: Option<Arc<FindKey>>,
     /// 놓아도 바로 끝나지 않는 엔진.
@@ -208,15 +210,11 @@ impl Talk for FakeTalk {
     fn answer(&self, id: u64, answer: Answer) {
         self.0.log(format!("talk answer {id} {answer:?}"));
     }
-    fn changes(&self, all: bool, to: tokio::sync::oneshot::Sender<Changes>) {
-        self.0.log(format!("talk changes {all}"));
-        let _ = to.send(Changes {
-            accepted: true,
-            ..Changes::default()
-        });
-    }
     fn undo(&self, redo: bool) {
         self.0.log(format!("talk undo {redo}"));
+    }
+    fn look(&self) -> Option<Look> {
+        self.0.lock().look.clone()
     }
 }
 

@@ -1,11 +1,14 @@
 //! 이 PC 의 대화 — 메뉴에서 답까지, 알림, 멈추기, 종료와 업데이트의 차례. 엔진은 가짜다.
 
+use omk_agent::{ChangePolicy, Tools};
 use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::model::{Action, Head, State, Update};
 use omk_app_core::controller::Ready;
 use omk_app_core::dialog::Ask;
 use omk_app_core::notice::chat_end;
+use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_desk::early::{Early, From, Move};
+use omk_desk::undo_store::UndoStore;
 
 use super::*;
 
@@ -520,24 +523,76 @@ fn a_put_off_update_is_checked_again_before_it_is_offered() {
     assert_eq!(a.count("talk dropped") + a.count("exit"), 0);
 }
 
-/// 도는 동안에는 되돌리기도 비교도 듣지 않는다. 되돌리기의 끝은 알리지 않는다.
+/// 임시 폴더를 읽는 손잡이. 읽기는 `on` 에서 돈다.
+fn look(dir: &Path, on: &tokio::runtime::Runtime) -> Look {
+    let core = BridgeCore::new(BridgeCoreOptions {
+        folder: dir.to_str().unwrap().to_owned(),
+        fs_timeout_ms: 5000,
+        on_task_end: None,
+    });
+    let tools = Tools::new(core.unwrap(), 5000, ChangePolicy::Allow);
+    let desk = omk_desk::desk::Look {
+        tools: Arc::new(on.block_on(tools).unwrap()),
+        undo: Arc::new(Mutex::new(UndoStore::in_memory())),
+    };
+    Look::new(desk, Strings::new(Lang::Ko), on.handle().clone())
+}
+
+/// 열린 대화는 도는 동안에도, 묻는 동안에도 읽는다. 열려 있지 않으면 까닭을 말한다.
+#[test]
+fn an_open_chat_is_read_while_it_runs() {
+    let dir = std::env::temp_dir().join(format!("omk-look-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let a = App::new(&["/w"], Some(KEY), |w| w.look = Some(look(&dir, &engine)));
+    let read = || a.rt.block_on(a.handle.chat_changes(true)).unwrap();
+    let refused = || {
+        let got = read();
+        !got.accepted && got.text.is_some_and(|t| !t.is_empty())
+    };
+    assert!(refused());
+    a.handle.launch();
+    a.fake.wait("host1 Connect(\"/w\")");
+    a.handle.chat_folder("/c".into());
+    a.fake.wait("show chat");
+    // 여는 중이다 — 엔진이 앞 대화의 것을 쥐고 있어도 주지 않는다.
+    assert!(refused());
+    a.talk(Msg::Opened(head()));
+    assert!(read().accepted);
+    assert_eq!(a.say("고쳐 줘"), None);
+    assert_eq!(a.chat().state, State::Running);
+    assert!(read().accepted);
+    a.talk(asks(1));
+    assert_eq!(a.chat().state, State::Asking);
+    assert!(read().accepted);
+    a.handle.chat_stop();
+    assert_eq!(a.chat().state, State::Stopping);
+    assert!(read().accepted);
+    a.talk(done(End::Stopped));
+
+    // 조율이 듣기 전에 엔진이 끝났다.
+    engine.shutdown_background();
+    assert!(refused());
+    a.fake.lock().look = None;
+    assert!(refused());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 도는 동안에는 되돌리기를 듣지 않는다. 되돌리기의 끝은 알리지 않는다.
 #[test]
 fn undoing_waits_for_the_answer_and_ends_quietly() {
     let a = App::chatting(|_| {});
-    let changes = |all| a.rt.block_on(a.handle.chat_changes(all)).unwrap();
     let undo = |redo| a.rt.block_on(a.handle.chat_undo(redo)).unwrap();
-    assert!(changes(true).accepted);
-    a.fake.wait("talk changes true");
-
     assert_eq!(a.say("고쳐 줘"), None);
     let no = undo(false);
-    assert!(!no.accepted && no.text.is_some());
-    let no = changes(false);
     assert!(!no.accepted && no.text.is_some());
     a.talk(done(End::Stopped));
     assert_eq!(a.chat().state, State::Idle);
     assert_eq!(a.count("talk undo false"), 0);
-    assert_eq!(a.count("talk changes false"), 0);
 
     assert!(undo(false).accepted);
     a.fake.wait("talk undo false");

@@ -9,11 +9,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
-use omk_app_core::chat::changes::{FileState, UndoneState};
+use omk_app_core::chat::changes::{Changes, FileState, UndoneState};
 use omk_app_core::chat::model::{Action, ChangeKind, Said, Todo, TodoState, Update};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::keys::Secret;
 use omk_app_core::l10n::{Lang, Line, Strings};
+use omk_app_core::look::Lost;
 use omk_bridge_conn::runtime::named_runtime;
 use omk_desk::context::Context;
 use omk_desk::desk::Start;
@@ -126,6 +127,17 @@ impl Bed {
         engine.open(self.open(url, Start::New));
         assert!(matches!(next(&rx), Msg::Opened(_)));
         (engine, rx, go)
+    }
+
+    /// 화면이 읽는 길로 읽은 바뀐 파일.
+    fn changes(&self, engine: &Engine, all: bool) -> Changes {
+        let look = engine.look().expect("읽을 손잡이가 없다");
+        let read = look.run(move |l| Changes::read(l, all));
+        let read = async { tokio::time::timeout(WAIT, read).await };
+        self.rt
+            .block_on(read)
+            .expect("읽기가 끝나지 않는다")
+            .unwrap()
     }
 
     fn open(&self, url: &str, start: Start) -> Open {
@@ -513,9 +525,7 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     let now = used(&next(&rx)).unwrap();
     assert!(now >= was, "{now} < {was}");
 
-    let (tx, to) = tokio::sync::oneshot::channel();
-    engine.changes(true, tx);
-    let seen = to.blocking_recv().unwrap();
+    let seen = bed.changes(&engine, true);
     assert_eq!((seen.undo, seen.files.len()), (true, 1));
     assert_eq!(seen.files[0].path, "new.txt");
     engine.undo(false);
@@ -546,6 +556,77 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     to(&other, Some(moves));
     assert!(matches!(next(&rx), Msg::Past(..)));
     assert!(matches!(next(&rx), Msg::Opened(_)));
+}
+
+/// 묻는 동안에도, 모델이 답하지 않는 동안에도 읽는다. 대화가 바뀌거나 끝나면 앞의 손잡이는 주지 않는다.
+#[test]
+fn reading_does_not_wait_for_the_answer() {
+    let bed = Bed::new("look");
+    let write = |path: &str| use_tool("write", json!({"path": path, "content": "1\n"}));
+    let (url, _) = bed.model(vec![write("a.txt"), write("b.txt"), says("끝")]);
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    assert!(engine.look().is_none());
+    engine.open(bed.open(&url, Start::New));
+    assert!(matches!(next(&rx), Msg::Opened(_)));
+    let paths = |all| -> Vec<String> {
+        let files = bed.changes(&engine, all).files;
+        files.into_iter().map(|f| f.path).collect()
+    };
+    assert_eq!(paths(true), [""; 0]);
+    engine.send("만들어".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    let (id, _) = asked(&rx);
+    assert_eq!(
+        (paths(true), paths(false)),
+        (vec!["a.txt".into()], vec!["a.txt".into()])
+    );
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    assert_eq!(paths(true), ["a.txt", "b.txt"]);
+
+    // 읽다가 패닉해도 대화는 그대로다.
+    let look = engine.look().unwrap();
+    let broken = look.run(|_| async { panic!("시험") });
+    assert_eq!(bed.rt.block_on(broken), Err::<(), _>(Lost::Panicked));
+
+    let silent = bed.silent(true);
+    engine.open(bed.open(&silent, Start::New));
+    assert!(matches!(next(&rx), Msg::Opened(_)));
+    assert_eq!(paths(true), [""; 0]);
+    engine.send("답이 없다".into());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(paths(true), [""; 0]);
+    engine.stop();
+    done(&rx);
+
+    // 여는 동안에는 앞 대화를 읽히지 않는다.
+    let none = bed.silent(false);
+    engine.open(bed.open(&none, Start::New));
+    let from = Instant::now();
+    while engine.look().is_some() {
+        assert!(from.elapsed() < WAIT, "앞 대화의 손잡이가 남았다");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    engine.stop();
+    assert!(matches!(next(&rx), Msg::Failed(_)));
+    assert!(engine.look().is_none());
+}
+
+/// 엔진이 끝나면 돌던 읽기도 끝나고, 부른 쪽은 그것을 안다.
+#[test]
+fn a_reading_ends_with_the_engine() {
+    let bed = Bed::new("look-end");
+    let (url, _) = bed.model(vec![]);
+    let (engine, rx) = bed.talking(&url);
+    let look = engine.look().unwrap();
+    let later = look.clone();
+    let stuck = bed.rt.spawn(look.run(|_| std::future::pending::<()>()));
+    closed(engine, &rx);
+    let stuck = async { tokio::time::timeout(WAIT, stuck).await };
+    assert_eq!(bed.rt.block_on(stuck).unwrap().unwrap(), Err(Lost::Closed));
+    let late = later.run(|l| Changes::read(l, true));
+    assert_eq!(bed.rt.block_on(late), Err(Lost::Closed));
 }
 
 /// 되돌리기는 묻고, 물은 것만 하고, 다음 질문에 그 사실이 실린다.
@@ -591,12 +672,7 @@ fn undoing_asks_first_and_does_what_was_asked() {
         engine.answer(id, Answer::Yes);
     }
     done(&rx);
-    let look = |all| {
-        let (tx, to) = tokio::sync::oneshot::channel();
-        engine.changes(all, tx);
-        to.blocking_recv().unwrap()
-    };
-    let seen_now = look(false);
+    let seen_now = bed.changes(&engine, false);
     let states: Vec<_> = seen_now
         .files
         .iter()

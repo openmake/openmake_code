@@ -1,6 +1,7 @@
 //! 이 PC 의 대화를 조율 스레드에 잇는다 — 화면의 말, 상태기계([`crate::chat::model`]), 엔진([`crate::agent`]), 확인 창의 답.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,6 +23,7 @@ use crate::dialog::{Answer, Message};
 use crate::key;
 use crate::keys::Secret;
 use crate::l10n::{Line, Strings, Text};
+use crate::look::{Look, Lost};
 use crate::notice::{self, CHAT_ASKS, CHAT_END};
 
 /// 대화 창에서 온 말과 엔진·일꾼의 말.
@@ -29,7 +31,8 @@ pub(super) enum Say {
     View(u64, oneshot::Sender<View>),
     More(u64, oneshot::Sender<Vec<Block>>),
     Send(String, oneshot::Sender<Sent>),
-    Changes(bool, oneshot::Sender<Changes>),
+    /// 열린 대화를 읽는 손잡이, 또는 없는 까닭(화면의 언어).
+    Look(oneshot::Sender<Result<Look, String>>),
     Undo(bool, oneshot::Sender<Sent>),
     Stop,
     New,
@@ -146,9 +149,32 @@ impl Handle {
         self.ask(|tx| Msg::Chat(Say::Send(text, tx))).await
     }
 
+    /// 열린 대화에서 하나를 읽는다 — 질문이 도는 동안에도 답한다. 열린 대화가 없거나 그사이 끝나면 `refuse` 가 까닭으로 답을 만든다.
+    pub(super) async fn read<T, F>(
+        &self,
+        refuse: impl FnOnce(String) -> T,
+        read: impl FnOnce(Look) -> F,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        let look = match self.ask(|tx| Msg::Chat(Say::Look(tx))).await? {
+            Ok(look) => look,
+            Err(why) => return Some(refuse(why)),
+        };
+        let closed = look.strings.get(key!("chat.closed")).to_owned();
+        match look.run(read).await {
+            Ok(got) => Some(got),
+            Err(Lost::Closed) => Some(refuse(closed)),
+            Err(Lost::Panicked) => None,
+        }
+    }
+
     /// 바뀐 파일의 비교. `all` 이면 이 대화, 아니면 마지막으로 변경이 있던 질문.
     pub async fn chat_changes(&self, all: bool) -> Option<Changes> {
-        self.ask(|tx| Msg::Chat(Say::Changes(all, tx))).await
+        self.read(Changes::refused, move |look| Changes::read(look, all))
+            .await
     }
 
     /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 확인 창을 거치고, 결과는 대화의 조각으로 온다.
@@ -231,15 +257,13 @@ impl<S: Shell> Controller<S> {
                     text: why.map(|k| self.strings.get(k).to_owned()),
                 });
             }
-            Say::Changes(all, tx) => {
-                if self.chat.model.state() == State::Idle {
-                    self.engine(|e| e.changes(all, tx));
-                } else {
-                    let _ = tx.send(Changes {
-                        text: Some(self.strings.get(key!("chat.notNow")).to_owned()),
-                        ..Changes::default()
-                    });
-                }
+            Say::Look(tx) => {
+                let engine = self.chat.engine.as_ref();
+                let look = engine
+                    .filter(|_| self.chat.model.is_talking())
+                    .and_then(|e| e.look());
+                let none = || self.strings.get(key!("chat.noFolder")).to_owned();
+                let _ = tx.send(look.ok_or_else(none));
             }
             Say::Undo(redo, tx) => {
                 let accepted = self.chat.model.state() == State::Idle && !self.model.is_stopping();

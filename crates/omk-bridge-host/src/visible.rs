@@ -242,6 +242,12 @@ pub fn text(s: &str) -> String {
     s.split('\n').map(line).collect::<Vec<_>>().join("\n")
 }
 
+/// 사용자가 읽는 파일의 글 한 줄(앱의 코드 보기와 비교) — [`line`] 과 같되 탭은 둔다. 들여쓰기와 맞춘 자리가 읽히게 한다. 허용을 묻는 글에는 쓰지
+/// 않는다: 이어진 빈칸과 빈칸처럼 보이는 글자가 드러나지 않는다.
+pub fn code(s: &str) -> String {
+    s.split('\t').map(line).collect::<Vec<_>>().join("\t")
+}
+
 /// 질문 글 — 둘째 줄부터 앞에 `│` 를 붙인다. 글 안에 CLI 의 안내 줄을 흉내 내도 구별되고, 빈 줄로 앞을 밀어내도 보인다.
 pub fn question(s: &str) -> String {
     s.split('\n').map(line).collect::<Vec<_>>().join("\n  │ ")
@@ -262,7 +268,7 @@ pub fn numbered(shown: &str, lines: usize, show: fn(&str) -> String) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        command, command_plain, drawn, exact, hidden, line, name_plain, numbered, question,
+        code, command, command_plain, drawn, exact, hidden, line, name_plain, numbered, question,
         received, text,
     };
 
@@ -347,6 +353,13 @@ mod tests {
             format!("\x1b[7m{}\x1b[27m", "␣".repeat(24))
         );
         assert_eq!(exact("a  b"), "a  b");
+    }
+
+    #[test]
+    fn code_keeps_tabs_and_shows_what_is_hidden() {
+        assert_eq!(code("\tif a  {\t// 가"), "\tif a  {\t// 가");
+        assert_eq!(code("a\u{202e}b\r"), "a\\u{202e}b\\r");
+        assert!(!code("\u{1b}[2J").contains('\u{1b}'));
     }
 
     #[test]

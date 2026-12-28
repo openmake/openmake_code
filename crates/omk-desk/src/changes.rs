@@ -4,7 +4,7 @@
 
 use omk_agent::{ChangeKind, line_diff};
 
-use crate::desk::Session;
+use crate::desk::Look;
 use crate::undo_store::Entry;
 
 /// 한 파일에 한 일을 접은 것.
@@ -78,9 +78,9 @@ pub enum Now {
 }
 
 /// `all` 이면 대화 전체, 아니면 마지막으로 변경이 있던 질문. 처음과 같아진 파일은 없다. 차례는 처음 바뀐 차례다.
-pub async fn of(session: &Session, all: bool) -> Vec<File> {
+pub async fn of(look: &Look, all: bool) -> Vec<File> {
     let entries = {
-        let store = session.store();
+        let store = look.store();
         if all {
             store.all().to_vec()
         } else {
@@ -92,11 +92,11 @@ pub async fn of(session: &Session, all: bool) -> Vec<File> {
         let old = match &s.before {
             _ if s.lost => None,
             None => Some(None),
-            Some(sha) => session.store().blob(sha).ok().map(Some),
+            Some(sha) => look.store().blob(sha).ok().map(Some),
         };
         let now = match old {
             None => Some(Now::NoRecord),
-            Some(old) => compare(old, session.tools.text(&s.path).await),
+            Some(old) => compare(old, look.tools.text(&s.path).await),
         };
         out.extend(now.map(|now| File { path: s.path, now }));
     }

@@ -21,6 +21,7 @@ pub mod host;
 pub mod identity;
 pub mod keys;
 pub mod l10n;
+pub mod look;
 pub mod menu;
 #[cfg(target_os = "macos")]
 pub mod migrate;

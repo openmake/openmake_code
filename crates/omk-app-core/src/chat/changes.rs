@@ -2,7 +2,7 @@
 
 use omk_bridge_host::visible;
 use omk_desk::ask::{self, Room};
-use omk_desk::changes::{File, Now};
+use omk_desk::changes::{self, File, Now};
 use omk_desk::undo::{End, Kept, Moved, Step, Undone, Why};
 use serde::Serialize;
 
@@ -10,6 +10,7 @@ use crate::changed;
 use crate::dialog::{BlockView, blocks};
 use crate::key;
 use crate::l10n::{Strings, Text};
+use crate::look::Look;
 
 /// 파일 하나에서 보일 만큼.
 const FILE: Room = Room {
@@ -31,6 +32,28 @@ pub struct Changes {
     /// 다시 할 질문이 있다.
     pub redo: bool,
     pub files: Vec<FileDiff>,
+}
+
+impl Changes {
+    pub fn refused(text: String) -> Changes {
+        Changes {
+            text: Some(text),
+            ..Changes::default()
+        }
+    }
+
+    /// `all` 이면 대화 전체, 아니면 마지막으로 변경이 있던 질문.
+    pub async fn read(look: Look, all: bool) -> Changes {
+        let files = changes::of(&look.desk, all).await;
+        let store = look.desk.store();
+        Changes {
+            accepted: true,
+            text: None,
+            undo: store.next_undo().is_some(),
+            redo: store.next_redo().is_some(),
+            files: shown(files, &look.strings),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
