@@ -12,7 +12,7 @@
     "security": {
       "csp": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox allow-scripts allow-same-origin allow-forms",
       "freezePrototype": true,
-      "capabilities": ["settings", "dialog", "tasks"]
+      "capabilities": ["settings", "dialog", "tasks", "chat", "connect"]
     }
   },
   "bundle": {

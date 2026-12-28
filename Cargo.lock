@@ -2333,6 +2333,7 @@ dependencies = [
  "omk-api",
  "omk-bridge-conn",
  "omk-bridge-core",
+ "omk-fake-model",
  "omk-mcp",
  "serde_json",
  "tokio",
@@ -2387,10 +2388,13 @@ dependencies = [
  "hyper-util",
  "keyring-core",
  "libc",
+ "omk-agent",
  "omk-api",
  "omk-bridge-conn",
  "omk-bridge-core",
  "omk-bridge-host",
+ "omk-desk",
+ "omk-fake-model",
  "plist",
  "ring",
  "rustix",
@@ -2401,6 +2405,7 @@ dependencies = [
  "tokio-tungstenite",
  "url",
  "windows-native-keyring-store",
+ "zeroize",
 ]
 
 [[package]]
@@ -2489,6 +2494,14 @@ dependencies = [
  "rustix",
  "serde_json",
  "time",
+ "tokio",
+]
+
+[[package]]
+name = "omk-fake-model"
+version = "0.14.4"
+dependencies = [
+ "serde_json",
  "tokio",
 ]
 

@@ -1,0 +1,168 @@
+/**
+ * 이 PC 의 대화 연기 시험 — OpenMake 서버 없이, 가짜 모델 서버에 진짜 앱을 붙여 "폴더 → 연결 → 질문 → 허락 → 답"을 돈다.
+ *
+ *   cargo build -p omk-app --features smoke
+ *   node tools/app-smoke/chat.cjs <omk-app 실행 파일>
+ *
+ * 격리는 smoke.cjs 와 같다. OS 의 폴더 고르기 창과 알림은 보지 않는다 — 폴더는 표준 입력으로 넣고, 알림은 앱이 내라고 한 것까지만 안다.
+ */
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { FIRST_WINDOW_MS, launch, sleep, until } = require('./lib.cjs');
+
+const EXE = process.argv[2];
+const MODEL = 'smoke-model';
+
+/** 가짜 모델 서버 — 정해 둔 답을 차례로 준다. `hold` 면 `release` 까지 답을 끝내지 않는다. */
+async function fakeModel() {
+  const s = { asked: [], replies: [], auth: new Set(), held: 0, release: () => {} };
+  const app = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', async () => {
+      s.auth.add(req.headers.authorization ?? null);
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: MODEL, context_length: 32768 }] }));
+        return;
+      }
+      const reply = req.url === '/v1/chat/completions' && s.replies.shift();
+      if (!reply) { res.writeHead(404); res.end(); return; }
+      s.asked.push(JSON.parse(body));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+      if (reply.call) {
+        const [name, args] = reply.call;
+        send({ role: 'assistant', tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
+        send({}, 'tool_calls');
+      } else {
+        send({ role: 'assistant', content: reply.text });
+        if (reply.hold) {
+          s.held += 1;
+          await new Promise((r) => { s.release = r; res.on('close', r); });
+        }
+        send({}, 'stop');
+      }
+      res.end('data: [DONE]\n\n');
+    });
+  });
+  await new Promise((r) => app.listen(0, '127.0.0.1', r));
+  s.url = `http://127.0.0.1:${app.address().port}/v1`;
+  s.close = () => { app.closeAllConnections(); app.close(); };
+  return s;
+}
+
+const type = (app, label, id, text) => app.eval(label, `(() => { const i = document.getElementById(${JSON.stringify(id)}); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input")); return true; })()`);
+/** 누를 수 있게 되면 누른다. */
+const press = (app, label, selector) => until(`${label} 의 ${selector}`, () => app.eval(label, `(() => { const b = document.querySelector(${JSON.stringify(selector)}); if (!b || b.hidden || b.disabled) return false; b.click(); return true; })()`, 1000));
+
+const passed = [];
+/** 뒤 단계는 앞의 것이 있어야 한다 — 하나가 실패하면 멈춘다. */
+async function step(name, f) {
+  const t = Date.now();
+  await f().catch((e) => { console.log(`실패 ${name}`); throw e; });
+  passed.push(name);
+  console.log(`ok ${name} (${Date.now() - t}ms)`);
+}
+
+(async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'omk-app-chat-')));
+  const home = path.join(root, 'home');
+  const work = path.join(root, 'work');
+  fs.mkdirSync(home);
+  fs.mkdirSync(work);
+  const model = await fakeModel();
+  const app = launch(EXE, home, {});
+  const ask = async (text) => {
+    await type(app, 'chat', 'input', text);
+    await press(app, 'chat', '#send');
+  };
+  const running = () => app.menu.includes('ChatStop');
+  const ended = () => app.out.split('\n').filter((l) => l === 'notify chat-end').length;
+  let ok = false;
+  try {
+    await step('연결이 없으면 폴더를 고른 뒤 연결 창이 뜬다', async () => {
+      await until('메뉴', () => app.menu.includes('Chat'), FIRST_WINDOW_MS);
+      app.folder(work);
+      await until('연결 창', () => app.eval('connect', '!!document.querySelector("#testBtn")', 1000), FIRST_WINDOW_MS);
+    });
+    await step('주소를 넣어 보고 저장하면 그 폴더의 대화가 열린다', async () => {
+      await press(app, 'connect', 'input[name="have"][value="address"]');
+      await type(app, 'connect', 'address', model.url);
+      await press(app, 'connect', '#testBtn');
+      await until('모델', () => app.eval('connect', `[...document.querySelectorAll("#model option")].some((o) => o.value === ${JSON.stringify(MODEL)})`, 1000));
+      await press(app, 'connect', '#save');
+      await app.sees('chat', MODEL, FIRST_WINDOW_MS);
+      assert.deepEqual([...model.auth], [null], '키를 넣지 않았는데 보냈다');
+    });
+    await step('파일을 바꾸기 전에 묻고, 허용하면 바꾸고 답한다', async () => {
+      model.replies.push({ call: ['write', { path: 'made.txt', content: '하나\n둘\n' }] }, { text: '만들었습니다 <img src=x> 끝' });
+      await ask('파일을 만들어 줘');
+      await app.sees('dialog', 'made.txt', FIRST_WINDOW_MS);
+      assert.ok(!fs.existsSync(path.join(work, 'made.txt')), '묻기 전에 만들었다');
+      // 보인 지 0.5초가 안 된 답은 버려진다.
+      await until('허용', async () => {
+        await app.eval('dialog', 'document.querySelector("footer button")?.click()', 1000);
+        return fs.existsSync(path.join(work, 'made.txt'));
+      });
+      const text = await app.sees('chat', '만들었습니다 <img src=x> 끝');
+      assert.ok(text.includes('made.txt') && text.includes('+2'), text);
+      assert.equal(await app.eval('chat', 'document.querySelectorAll("#blocks img").length'), 0, 'HTML 로 해석됐다');
+      assert.equal(fs.readFileSync(path.join(work, 'made.txt'), 'utf8'), '하나\n둘\n');
+      await until('쉼', () => !running());
+    });
+    await step('창을 닫아도 돌고, 메뉴에서 멈춘다', async () => {
+      const before = ended();
+      model.replies.push({ text: '오래 걸리는 답', hold: true });
+      await ask('오래 해 줘');
+      await app.sees('chat', '오래 걸리는 답');
+      app.close('chat');
+      await sleep(500);
+      assert.ok(running(), app.menu);
+      app.pick('ChatStop');
+      await until('멈춤', () => !running());
+      assert.equal(ended(), before, '스스로 멈춘 것을 알렸다');
+    });
+    await step('창을 닫은 채 끝나면 알리고, 다시 열면 그대로 보인다', async () => {
+      const before = ended();
+      app.pick('Chat');
+      model.replies.push({ text: '다 됐습니다', hold: true });
+      await ask('이어서 해 줘');
+      await app.sees('chat', '다 됐습니다');
+      app.close('chat');
+      await sleep(500);
+      model.release();
+      await until('알림', () => ended() === before + 1);
+      app.pick('Chat');
+      const text = await app.sees('chat', '다 됐습니다');
+      assert.ok(text.includes('파일을 만들어 줘') && text.includes('오래 걸리는 답'), text);
+    });
+    await step('도는 중에 종료해도 0 으로 끝난다', async () => {
+      const held = model.held;
+      model.replies.push({ text: '끝나지 않는 답', hold: true });
+      await ask('하나 더');
+      await until('도는 중', () => model.held > held && running());
+      app.pick('Quit');
+      assert.equal(await app.exited(20000), 0);
+      assert.ok(!app.out.includes('panic'), app.out);
+    });
+    ok = true;
+  } finally {
+    if (!ok) console.log(`--- 앱 출력 끝부분\n${app.log.slice(-40).join('\n')}\n창을 못 읽은 수 ${JSON.stringify(app.blind)}`);
+    if (app.code === undefined) app.child.kill('SIGKILL');
+    model.close();
+    await until('앱이 사라짐', () => app.code !== undefined, 5000).catch(() => {});
+    // 웹뷰 도우미는 앱보다 늦게 끝나며 임시 홈에 더 쓸 수 있다.
+    try {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (e) {
+      console.log(`임시 홈을 치우지 못했다(시험의 결과와 무관) — ${root}: ${e.code ?? e}`);
+    }
+  }
+  console.log(`통과 ${passed.length}`);
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });

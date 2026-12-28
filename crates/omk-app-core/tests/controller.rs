@@ -6,23 +6,30 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use omk_app_core::agent::{self, FindKey, Talk};
+use omk_app_core::chat::model::Block;
+use omk_app_core::connect::{Done, Job, Key, KeyState, Models, SaveForm, View};
 use omk_app_core::controller::{
-    self, Backend, Handle, Hooks, Link, Migration, Place, Saved, ServerCheck, SettingsForm, Setup,
-    Shell, check_server,
+    self, Backend, Handle, Hooks, Link, Migration, Place, Ready, Saved, ServerCheck, SettingsForm,
+    Setup, Shell, check_server,
 };
-use omk_app_core::dialog::{ARM, Button};
+use omk_app_core::dialog::{ARM, Answer, Button};
 use omk_app_core::host::{HostMsg, Sink};
 use omk_app_core::keys::testing::MemoryStore;
-use omk_app_core::keys::{KeyCache, Secret};
+use omk_app_core::keys::{KeyCache, ProviderKey, Secret};
 use omk_app_core::l10n::{Lang, Strings, Text};
 use omk_app_core::menu::{Item, Menu, Pick};
-use omk_app_core::notice::Notice;
+use omk_app_core::notice::{Click, Notice};
 use omk_app_core::settings::testing::MemorySettings;
 use omk_app_core::staging::Staged;
 use omk_app_core::tasks::{Load, Loaded};
 use omk_app_core::update::{Choice, Os, UpdateBlock};
 use omk_bridge_host::command::Command;
 use omk_bridge_host::event::Event;
+use omk_desk::providers::{KeySource, Provider};
+
+#[path = "controller/chat.rs"]
+mod chat;
 
 const KEY: &str = "omk_live_secret";
 
@@ -49,6 +56,16 @@ struct World {
     /// 끄라는 말에 바로 끝나지 않는 호스트.
     stubborn: bool,
     handoff: Option<Secret>,
+    /// 대화를 열 준비 — 없으면 열 수 있다.
+    ready: Option<Ready>,
+    talk: Option<agent::Sink>,
+    /// 엔진이 키를 찾는 길.
+    find: Option<Arc<FindKey>>,
+    /// 놓아도 바로 끝나지 않는 엔진.
+    stubborn_talk: bool,
+    talk_fails: bool,
+    /// 모델 연결 — 시험이 만든 폴더와 가짜 보관함.
+    models: Option<Arc<Models>>,
 }
 
 #[derive(Clone, Default)]
@@ -110,6 +127,25 @@ impl Shell for Fake {
         self.log("tasks");
     }
     fn tasks_changed(&self) {}
+    fn show_chat(&self) {
+        self.log("show chat");
+    }
+    fn chat_changed(&self) {
+        self.log("chat changed");
+    }
+    fn show_connect(&self) {
+        self.log("show connect");
+    }
+    fn raise_dialog(&self) {
+        self.log("raise dialog");
+    }
+    fn pick_chat_folder(&self, prompt: String) {
+        self.log(format!("pick chat folder {prompt}"));
+    }
+    fn connect_changed(&self) {}
+    fn connect_saved(&self) {
+        self.log("connect_saved");
+    }
     fn request_notifications(&self) {
         self.log("notifications");
     }
@@ -133,6 +169,36 @@ impl Shell for Fake {
     }
     fn exit(&self) {
         self.log("exit");
+    }
+}
+
+struct FakeTalk(Fake);
+
+impl Talk for FakeTalk {
+    fn open(&self, o: agent::Open) {
+        self.0
+            .log(format!("talk open {} {}", o.folder, o.provider.name));
+    }
+    fn send(&self, text: String) {
+        self.0.log(format!("talk send {text}"));
+    }
+    fn stop(&self) {
+        self.0.log("talk stop");
+    }
+    fn answer(&self, id: u64, answer: Answer) {
+        self.0.log(format!("talk answer {id} {answer:?}"));
+    }
+}
+
+impl Drop for FakeTalk {
+    fn drop(&mut self) {
+        self.0.log("talk dropped");
+        let mut w = self.0.lock();
+        if !w.stubborn_talk
+            && let Some(sink) = w.talk.take()
+        {
+            sink(agent::Msg::Closed);
+        }
     }
 }
 
@@ -177,9 +243,49 @@ impl Backend for FakeOs {
         }
         Ok(Box::new(FakeLink(g, self.0.clone())))
     }
+    fn chat_ready(&self, folder: &str, served: &[String]) -> Ready {
+        let mut w = self.0.lock();
+        w.log.push(format!("ready {folder}"));
+        w.ready.clone().unwrap_or(Ready::Go {
+            provider: Provider {
+                name: "p".into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                key: KeySource::None,
+                model: None,
+                context_tokens: None,
+                models: BTreeMap::new(),
+                usage_in_stream: true,
+            },
+            home: false,
+            shared: served.iter().any(|f| f == folder),
+        })
+    }
+    fn provider_key(&self, p: &Provider) -> Key {
+        let models = self.0.lock().models.clone();
+        models.map_or(KeyState::None.into(), |m| m.key(p))
+    }
+    fn start_chat(
+        &self,
+        _: Strings,
+        find: Arc<FindKey>,
+        sink: agent::Sink,
+    ) -> std::io::Result<Box<dyn Talk>> {
+        let mut w = self.0.lock();
+        w.log.push("talk start".into());
+        if w.talk_fails {
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        w.talk = Some(sink);
+        w.find = Some(find);
+        Ok(Box::new(FakeTalk(self.0.clone())))
+    }
     fn tasks(&self, server: &str, _: &Secret, l: &Load) -> Loaded {
         self.0.log(format!("load {server} {l:?}"));
         Loaded::List(Ok(vec![]))
+    }
+    fn connect(&self, job: Job) -> Done {
+        let models = self.0.lock().models.clone();
+        models.map_or(Done::Lost, |m| m.run(job))
     }
     fn web_url(&self, server: &str) -> String {
         if server.contains("evil") {
@@ -621,7 +727,7 @@ fn links_open_only_web_addresses() {
     let a = App::up();
     a.handle.pick(Pick::Web);
     a.fake.wait("open https://a:1/web");
-    a.handle.notice_clicked(Some("t 1".into()));
+    a.handle.notice_clicked(Click::Web(Some("t 1".into())));
     a.fake.wait("open https://a:1/web/agent-tasks?task=t+1");
     // 아직 저장하지 않은 주소의 키 발급 페이지.
     a.handle.open_api_access("http://c:3".into());
@@ -1112,4 +1218,301 @@ fn an_abandoned_command_is_told_in_the_same_words() {
         Some(Strings::new(Lang::Ko).text(&n.body)),
         omk_bridge_core::request_guard::abandoned().error
     );
+}
+
+// ── 모델 연결 ──
+
+/// 모델 하나를 주는 서버 하나와, 그 서버를 볼 연결 창이 열린 앱.
+struct ConnectApp {
+    app: App,
+    dir: std::path::PathBuf,
+    store: MemoryStore,
+    url: String,
+    seen: omk_fake_model::Seen,
+    _server: tokio::runtime::Runtime,
+}
+
+impl Drop for ConnectApp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl ConnectApp {
+    fn new(tag: &str) -> ConnectApp {
+        ConnectApp::answering(tag, 1)
+    }
+
+    /// 모델 서버가 물음 `times` 번에 답한다. 한 번 붙어 볼 때 넷까지 묻는다(모델 목록, 컨텍스트 크기 셋).
+    fn answering(tag: &str, times: usize) -> ConnectApp {
+        let dir =
+            std::env::temp_dir().join(format!("omk-app-connect-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let store = MemoryStore::default();
+        let open = store.clone();
+        let models = Models::new(
+            dir.clone(),
+            move |_| Some(ProviderKey::new(Box::new(open.clone()))),
+            |_| None,
+        );
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let list = serde_json::json!({"data": [{"id": "m1"}]});
+        let replies = (0..times).map(|_| omk_fake_model::plain("200 OK", &list));
+        let (url, seen) = server.block_on(omk_fake_model::serve(replies.collect()));
+        let app = App::new(&[], Some(KEY), |w| w.models = Some(Arc::new(models)));
+        app.handle.connect_visible(true);
+        ConnectApp {
+            app,
+            dir,
+            store,
+            url: format!("{url}/v1"),
+            seen,
+            _server: server,
+        }
+    }
+
+    fn view(&self) -> View {
+        let a = &self.app;
+        a.rt.block_on(a.handle.connect_view()).unwrap()
+    }
+
+    fn until(&self, what: &str, f: impl Fn(&View) -> bool) -> View {
+        self.app.until(what, |_| f(&self.view()));
+        self.view()
+    }
+}
+
+/// 연결해 보기 → 키를 보낼 곳을 확인 → 저장. 화면이 받는 값과 파일에는 키가 없다.
+#[test]
+fn a_connection_is_tried_asked_and_saved() {
+    let c = ConnectApp::new("saved");
+    let key = "sk-synthetic-2";
+    c.app.handle.connect_test(c.url.clone(), key, None);
+    assert_eq!(c.app.title(), "키를 보낼까요?");
+    assert_eq!(c.view().busy, Some("asking"));
+    assert!(c.seen.lock().unwrap().is_empty());
+    c.app.press(Button::Choice(0));
+    let v = c.until("붙어 봄", |v| v.tested.is_some());
+    assert!(c.seen.lock().unwrap()[0].0.contains(key));
+    assert!(!serde_json::to_string(&v).unwrap().contains(key));
+    c.app.handle.connect_save(SaveForm {
+        model: "m1".into(),
+        name: None,
+        context_tokens: None,
+    });
+    let v = c.until("저장", |v| v.busy.is_none() && v.tested.is_none());
+    assert_eq!((v.saved.len(), v.error), (1, None));
+    assert_eq!(
+        (v.saved[0].name.as_str(), v.saved[0].key),
+        ("local", "stored")
+    );
+    // 연결 창을 닫고 대화 창을 열 때다.
+    assert!(c.app.fake.at("connect_saved").is_some());
+    let file = std::fs::read_to_string(c.dir.join("providers.json")).unwrap();
+    assert!(!file.contains(key), "{file}");
+    assert_eq!(c.store.value().unwrap().lines().nth(1), Some(key));
+}
+
+/// 연결이 없어 연결 창으로 갔다가 저장하면, 고른 폴더에서 그 연결로 대화가 열린다. 열려 있는 대화가 있으면 버리지 않는다.
+#[test]
+fn a_saved_connection_opens_the_conversation() {
+    let c = ConnectApp::answering("opens", 8);
+    let (h, fake) = (&c.app.handle, &c.app.fake);
+    h.launch();
+    fake.lock().ready = Some(Ready::NoProvider);
+    h.chat_folder("/c".into());
+    fake.wait("show connect");
+    assert_eq!(fake.at("show chat"), None);
+    fake.lock().ready = None;
+    let save = || {
+        h.connect_test(c.url.clone(), "", None);
+        c.until("붙어 봄", |v| v.tested.is_some());
+        h.connect_save(SaveForm {
+            model: "m1".into(),
+            name: Some("again".into()),
+            context_tokens: None,
+        });
+    };
+    save();
+    fake.wait("talk open /c p");
+    fake.wait("show chat");
+    assert!(fake.at("connect_saved") < fake.at("show chat"));
+    // 열려 있는 대화가 있으면 그 대화를 보이고, 새 연결은 새 대화부터라고 알린다.
+    let times = |what: &str| fake.all().iter().filter(|l| *l == what).count();
+    save();
+    assert_eq!(c.app.title(), "“again” 연결을 바꿀까요?");
+    c.app.press(Button::Choice(0));
+    c.app.until("다시 저장", |_| times("connect_saved") == 2);
+    c.app.until("다시 보임", |_| times("show chat") == 2);
+    assert_eq!(times("talk open /c p"), 1);
+    // 고르기만 해도 알린다. 같은 말을 잇달아 하지 않는다.
+    h.connect_use("again".into());
+    c.until("고름", |v| v.busy.is_none());
+    let v = c.app.rt.block_on(h.chat(0)).unwrap();
+    assert!(
+        matches!(&v.blocks[..], [Block::Note { text, .. }] if text.contains("새 대화")),
+        "{:?}",
+        v.blocks
+    );
+}
+
+/// 연결 창에서 다른 연결을 고르기만 해도, 열려 있는 대화에 새 연결은 새 대화부터라고 알린다. 지우는 것은 알리지 않는다.
+#[test]
+fn choosing_a_connection_tells_the_open_conversation() {
+    let c = ConnectApp::answering("chosen", 4);
+    let (h, fake) = (&c.app.handle, &c.app.fake);
+    h.launch();
+    h.connect_test(c.url.clone(), "", None);
+    c.until("붙어 봄", |v| v.tested.is_some());
+    h.connect_save(SaveForm {
+        model: "m1".into(),
+        name: Some("one".into()),
+        context_tokens: None,
+    });
+    c.until("저장", |v| v.saved.len() == 1);
+    let notes = || {
+        let v = c.app.rt.block_on(h.chat(0)).unwrap();
+        v.blocks.len()
+    };
+    // 열린 대화가 없으면 알릴 곳이 없다.
+    h.connect_use("one".into());
+    c.until("고름", |v| v.busy.is_none());
+    assert_eq!(notes(), 0);
+    h.chat_folder("/c".into());
+    fake.wait("talk open /c p");
+    let shown = fake.all().iter().filter(|l| *l == "show chat").count();
+    h.connect_use("one".into());
+    c.app.until("알림", |_| notes() == 1);
+    // 창을 앞으로 부르지는 않는다.
+    assert_eq!(
+        fake.all().iter().filter(|l| *l == "show chat").count(),
+        shown
+    );
+}
+
+/// 대화의 엔진도 연결 창과 같은 곳에서 키를 찾는다 — 허락한 주소로만 가고, 보관함은 한 번만 읽고, 읽지 못하면 키 없이 보내지 않는다.
+#[test]
+fn the_conversation_uses_the_same_keys_as_the_connection_window() {
+    let c = ConnectApp::new("same-keys");
+    let key = "sk-synthetic-9";
+    let (h, fake) = (&c.app.handle, &c.app.fake);
+    h.launch();
+    h.connect_test(c.url.clone(), key, None);
+    assert_eq!(c.app.title(), "키를 보낼까요?");
+    c.app.press(Button::Choice(0));
+    c.until("붙어 봄", |v| v.tested.is_some());
+    h.connect_save(SaveForm {
+        model: "m1".into(),
+        name: None,
+        context_tokens: None,
+    });
+    c.app
+        .until("저장", |a| a.fake.at("connect_saved").is_some());
+    h.chat_folder("/c".into());
+    fake.wait("talk start");
+    let find = fake.lock().find.clone().unwrap();
+    let to = |url: &str| Provider {
+        name: "local".into(),
+        base_url: url.into(),
+        key: KeySource::None,
+        model: None,
+        context_tokens: None,
+        models: BTreeMap::new(),
+        usage_in_stream: true,
+    };
+    let reads = c.store.lock().reads;
+    assert_eq!(find(&to(&c.url)), Ok(Secret::new(key)));
+    assert_eq!(find(&to(&c.url)), Ok(Secret::new(key)));
+    assert_eq!(c.store.lock().reads, reads);
+    let needed = Err("이 연결의 키를 앱에 넣으세요".to_owned());
+    assert_eq!(find(&to("https://other.example/v1")), needed);
+    let env = Provider {
+        name: "work".into(),
+        key: KeySource::Env("WORK_LLM_KEY".into()),
+        ..to("https://work.example/v1")
+    };
+    assert_eq!(find(&env), needed);
+}
+
+#[test]
+fn a_key_that_cannot_be_read_stops_the_question() {
+    let c = ConnectApp::new("unread");
+    c.store.lock().refuse_read = true;
+    let (h, fake) = (&c.app.handle, &c.app.fake);
+    h.launch();
+    h.chat_folder("/c".into());
+    fake.wait("talk start");
+    let find = fake.lock().find.clone().unwrap();
+    let p = Provider {
+        name: "local".into(),
+        base_url: c.url.clone(),
+        key: KeySource::None,
+        model: None,
+        context_tokens: None,
+        models: BTreeMap::new(),
+        usage_in_stream: true,
+    };
+    let why = if cfg!(windows) {
+        "자격 증명 관리자에서 이 연결의 키를 읽지 못했습니다"
+    } else {
+        "키체인에서 이 연결의 키를 읽지 못했습니다"
+    };
+    assert_eq!(find(&p), Err(why.to_owned()));
+}
+
+/// 거절하거나, 확인 창이 닫히거나, 연결 창을 닫으면 키는 나가지 않고 물음도 남지 않는다.
+#[test]
+fn a_key_stays_when_the_question_goes_away() {
+    let c = ConnectApp::new("stays");
+    let ask = || {
+        c.app
+            .handle
+            .connect_test(c.url.clone(), "sk-synthetic-3", None);
+        c.until("물음", |v| v.busy == Some("asking"));
+        assert_eq!(c.app.front().as_deref(), Some("키를 보낼까요?"));
+    };
+    ask();
+    c.app.press(Button::Choice(1));
+    assert_eq!(c.view().busy, None);
+    ask();
+    c.app.handle.dialog_closed(None);
+    assert_eq!(c.view().busy, None);
+    ask();
+    c.app.handle.connect_visible(false);
+    assert_eq!((c.view().busy, c.app.front()), (None, None));
+    assert!(c.seen.lock().unwrap().is_empty());
+}
+
+/// 묻는 동안 다른 주소를 고르면 앞의 물음은 사라지고, 그 키는 어디로도 가지 않는다.
+#[test]
+fn a_question_is_dropped_when_another_address_is_tried() {
+    let c = ConnectApp::new("later");
+    let h = &c.app.handle;
+    h.connect_test("https://api.example.com/v1".into(), "sk-synthetic-4", None);
+    c.until("물음", |v| v.busy == Some("asking"));
+    h.connect_test(c.url.clone(), "", None);
+    let v = c.until("붙어 봄", |v| v.tested.is_some());
+    assert!(!v.tested.unwrap().has_key);
+    assert_eq!(c.app.front(), None);
+    let seen = c.seen.lock().unwrap();
+    assert!(seen.iter().all(|(h, _)| !h.contains("authorization")));
+}
+
+#[test]
+fn the_guide_opens_only_our_page() {
+    let c = ConnectApp::new("guide");
+    c.app.handle.connect_guide();
+    c.app.until("설명서", |a| {
+        a.fake.all().iter().any(|l| l.starts_with("open "))
+    });
+    let log = c.app.fake.all();
+    let opened = log.iter().find(|l| l.starts_with("open ")).unwrap();
+    let page = "open https://github.com/openmake/openmake_code/blob/main/crates/omk-cli/README.md#";
+    assert!(opened.starts_with(page) && opened.is_ascii(), "{opened}");
 }

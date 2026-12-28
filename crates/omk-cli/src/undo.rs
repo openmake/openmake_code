@@ -338,16 +338,10 @@ pub(crate) async fn diff(session: &Session, all: bool) -> Vec<String> {
             continue;
         }
         let diff_lines = omk_agent::line_diff(&old.unwrap_or_default(), &now.unwrap_or_default());
-        let added = diff_lines
-            .iter()
-            .filter(|l| matches!(l, omk_agent::DiffLine::Added(_)))
-            .count();
-        let removed = diff_lines
-            .iter()
-            .filter(|l| matches!(l, omk_agent::DiffLine::Removed(_)))
-            .count();
+        let edit = omk_agent::ChangeKind::Edit(diff_lines);
+        let rows = omk_desk::ask::rows(&edit);
+        let (added, removed) = omk_desk::ask::count(&rows);
         lines.push(format!("── {} (+{added} -{removed})", visible::line(&path)));
-        let rows = crate::change_confirm::rows(&omk_agent::ChangeKind::Edit(diff_lines));
         let (shown, cut) = crate::change_confirm::preview(&rows);
         if !shown.is_empty() {
             lines.push(shown);

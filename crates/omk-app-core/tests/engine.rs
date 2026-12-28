@@ -1,0 +1,481 @@
+//! 엔진을 가짜 모델 서버에 붙여 본다. 홈과 작업 폴더는 임시 폴더다. 엔진이 다는 패닉 훅은 프로세스에 하나라 여기서는 실패의 글 대신 자리만 찍힌다.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
+use omk_app_core::chat::model::{Action, ChangeKind, Update};
+use omk_app_core::dialog::{Answer, Ask};
+use omk_app_core::keys::Secret;
+use omk_app_core::l10n::{Lang, Strings};
+use omk_bridge_conn::runtime::named_runtime;
+use omk_desk::context::Context;
+use omk_desk::desk::Start;
+use omk_desk::front::Early;
+use omk_desk::providers::{KeySource, Provider};
+use omk_fake_model::{Reply, Seen, asks, call, delta, plain, says, serve as model, sse};
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Runtime;
+
+#[cfg(target_os = "macos")]
+#[path = "engine/children.rs"]
+mod children;
+#[path = "engine/limits.rs"]
+mod limits;
+
+/// 하나를 기다리는 상한. 바쁜 장비에서도 넘지 않을 만큼 길다.
+const WAIT: Duration = Duration::from_secs(20);
+
+struct Bed {
+    root: PathBuf,
+    rt: Runtime,
+}
+
+impl Drop for Bed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Bed {
+    fn new(tag: &str) -> Bed {
+        let root = std::env::temp_dir().join(format!("omk-engine-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home/.openmake")).unwrap();
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        Bed {
+            root,
+            rt: named_runtime("omk-app-work-test").unwrap(),
+        }
+    }
+
+    fn work(&self, name: &str) -> PathBuf {
+        self.root.join("work").join(name)
+    }
+
+    /// 모델 목록 뒤에 이 답들을 차례로 주는 서버.
+    fn model(&self, replies: Vec<Reply>) -> (String, Seen) {
+        let list = plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]}));
+        self.rt
+            .block_on(model([vec![list], replies].into_iter().flatten().collect()))
+    }
+
+    /// 모델 목록은 주고 그 뒤로는 받기만 하고 답하지 않는 서버. `list` 가 거짓이면 목록도 주지 않는다.
+    fn silent(&self, list: bool) -> String {
+        let l = self.rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        self.rt.spawn(async move {
+            let mut held: Vec<TcpStream> = Vec::new();
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                if list && held.is_empty() {
+                    let body = r#"{"object":"list","data":[{"id":"m"}]}"#;
+                    let head =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+                    let all = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    s.write_all(all.as_bytes()).await.unwrap();
+                }
+                held.push(s);
+            }
+        });
+        url
+    }
+
+    fn start(&self, key: Arc<FindKey>) -> (Engine, Receiver<Msg>) {
+        let (tx, rx) = channel();
+        let sink = Box::new(move |m| tx.send(m).unwrap_or(()));
+        (self.start_to(key, sink), rx)
+    }
+
+    fn start_to(&self, key: Arc<FindKey>, sink: Sink) -> Engine {
+        let home = self.root.join("home");
+        let args = Args {
+            ctx: Context {
+                dir: home.join(".openmake"),
+                home: home.to_str().unwrap().to_owned(),
+                insecure_http: false,
+            },
+            strings: Strings::new(Lang::Ko),
+            key,
+        };
+        Engine::start(args, sink).unwrap()
+    }
+
+    /// 열린 대화. `at` 인 것을 보낸 엔진의 스레드를 끈으로 놓아줄 때까지 그 자리에 붙들어 둔다 — 느린 PC 에서만 나오는 차례를 만든다.
+    fn held(&self, url: &str, at: fn(&Msg) -> bool) -> (Engine, Receiver<Msg>, Sender<()>) {
+        let ((tx, rx), (go, wait)) = (channel(), channel());
+        let sink = Box::new(move |m| {
+            let hold = at(&m);
+            tx.send(m).unwrap_or(());
+            if hold {
+                let _ = wait.recv_timeout(WAIT);
+            }
+        });
+        let engine = self.start_to(Arc::new(|_| Ok(None)), sink);
+        engine.open(self.open(url, Start::New));
+        assert!(matches!(next(&rx), Msg::Opened(_)));
+        (engine, rx, go)
+    }
+
+    fn open(&self, url: &str, start: Start) -> Open {
+        Open {
+            folder: self.root.join("work").to_str().unwrap().to_owned(),
+            provider: provider(url),
+            start,
+            hide: Vec::new(),
+        }
+    }
+
+    /// 열린 대화까지.
+    fn talking(&self, url: &str) -> (Engine, Receiver<Msg>) {
+        let (engine, rx) = self.start(Arc::new(|_| Ok(None)));
+        engine.open(self.open(url, Start::New));
+        assert!(matches!(next(&rx), Msg::Opened(_)));
+        (engine, rx)
+    }
+}
+
+fn provider(url: &str) -> Provider {
+    Provider {
+        name: "local".into(),
+        base_url: format!("{url}/v1"),
+        key: KeySource::None,
+        model: Some("m".into()),
+        context_tokens: Some(32_768),
+        models: BTreeMap::new(),
+        usage_in_stream: true,
+    }
+}
+
+fn next(rx: &Receiver<Msg>) -> Msg {
+    rx.recv_timeout(WAIT).expect("엔진이 말이 없다")
+}
+
+/// `last` 가 참인 것까지.
+fn until_msg(rx: &Receiver<Msg>, last: impl Fn(&Msg) -> bool) -> Vec<Msg> {
+    let mut all = Vec::new();
+    loop {
+        let m = next(rx);
+        let end = last(&m);
+        all.push(m);
+        if end {
+            return all;
+        }
+        assert!(!matches!(all.last(), Some(Msg::Closed)), "{all:?}");
+    }
+}
+
+fn done(rx: &Receiver<Msg>) -> Vec<Msg> {
+    until_msg(rx, |m| matches!(m, Msg::Done { .. }))
+}
+
+fn asked(rx: &Receiver<Msg>) -> (u64, Ask) {
+    match until_msg(rx, |m| matches!(m, Msg::Ask { .. })).pop() {
+        Some(Msg::Ask { id, ask, .. }) => (id, ask),
+        _ => unreachable!(),
+    }
+}
+
+/// 끈을 놓은 뒤 `Closed` 까지. 그 뒤로는 아무것도 오지 않아야 한다.
+fn closed(engine: Engine, rx: &Receiver<Msg>) -> Vec<Msg> {
+    let from = Instant::now();
+    drop(engine);
+    let all = until_msg(rx, |m| *m == Msg::Closed);
+    assert!(from.elapsed() < Duration::from_secs(12));
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    all
+}
+
+fn stopped(ran_command: bool) -> Msg {
+    Msg::Done {
+        end: End::Stopped,
+        ran_command,
+    }
+}
+
+fn use_tool(name: &str, args: Value) -> Reply {
+    asks(&[call("c1", name, args)])
+}
+
+#[test]
+fn an_answer_comes_in_gathered_pieces() {
+    let bed = Bed::new("text");
+    let mut events: Vec<Value> = (0..200)
+        .map(|n| delta(json!({"content": format!("{n} ")}), None))
+        .collect();
+    events.push(delta(json!({}), Some("stop")));
+    let (url, _) = bed.model(vec![sse(&events, true, 64)]);
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::New));
+    let Msg::Opened(head) = next(&rx) else {
+        panic!("열리지 않았다")
+    };
+    assert_eq!(
+        (&*head.provider, &*head.model, head.context),
+        ("local", "m", 32_768)
+    );
+    engine.send("안녕".into());
+    let all = done(&rx);
+    let texts: Vec<&str> = all
+        .iter()
+        .filter_map(|m| match m {
+            Msg::Update(Update::Text(t)) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    let want: String = (0..200).map(|n| format!("{n} ")).collect();
+    assert_eq!(texts.concat(), want);
+    assert!(texts.len() < 100, "모으지 않았다: {}", texts.len());
+    // 모은 글이 턴의 끝보다 늦게 오지 않는다.
+    let at = |f: fn(&Msg) -> bool| all.iter().rposition(f).unwrap();
+    assert!(
+        at(|m| matches!(m, Msg::Update(Update::Text(_))))
+            < at(|m| *m == Msg::Update(Update::TurnEnd))
+    );
+    assert_eq!(
+        all.last(),
+        Some(&Msg::Done {
+            end: End::Finished,
+            ran_command: false
+        })
+    );
+    assert_eq!(closed(engine, &rx), [Msg::Closed]);
+}
+
+#[test]
+fn a_change_waits_for_the_answer_and_is_told() {
+    let bed = Bed::new("change");
+    let write = |id: &str| {
+        asks(&[call(
+            id,
+            "write",
+            json!({"path": "a.txt", "content": "1\n2\n"}),
+        )])
+    };
+    let (url, _) = bed.model(vec![write("c1"), write("c1"), says("끝")]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("만들어".into());
+
+    let (first, ask) = asked(&rx);
+    assert!(matches!(ask, Ask::Change(_)), "{ask:?}");
+    engine.answer(first, Answer::No);
+    let (second, _) = asked(&rx);
+    assert_ne!(first, second);
+    assert!(!bed.work("a.txt").exists());
+    // 끝난 물음의 답은 다음 물음에 가지 않는다.
+    engine.answer(first, Answer::Yes);
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    engine.answer(second, Answer::Yes);
+
+    let all = done(&rx);
+    let changed = Msg::Update(Update::Changed {
+        path: "a.txt".into(),
+        kind: ChangeKind::New { lines: 2 },
+    });
+    assert!(all.contains(&changed), "{all:?}");
+    assert!(!all.iter().any(|m| matches!(m, Msg::Withdrawn(_))));
+    assert_eq!(
+        std::fs::read_to_string(bed.work("a.txt")).unwrap(),
+        "1\n2\n"
+    );
+}
+
+#[test]
+fn a_call_that_never_answers_can_be_stopped() {
+    let bed = Bed::new("hang");
+    let (engine, rx) = bed.talking(&bed.silent(true));
+    engine.send("안녕".into());
+    std::thread::sleep(Duration::from_millis(300));
+    let from = Instant::now();
+    engine.stop();
+    assert_eq!(done(&rx), [stopped(false)]);
+    assert!(from.elapsed() < Duration::from_secs(5));
+    // 멈춘 뒤에도 대화는 열려 있다. 도는 질문을 둔 채 끈을 놓아도 끝난다.
+    engine.send("다시".into());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(closed(engine, &rx), [stopped(false), Msg::Closed]);
+}
+
+/// 파일 변경은 질문과 함께 버려지고, 명령 실행은 코어의 태스크에서 묻는다 — 둘 다 멈추면 물음을 거둔다.
+#[test]
+fn stopping_withdraws_what_was_asked() {
+    for (tool, args, ran) in [
+        ("write", json!({"path": "a", "content": "x"}), false),
+        ("exec", json!({"command": "echo hi"}), true),
+    ] {
+        let bed = Bed::new(&format!("withdraw-{tool}"));
+        let (url, _) = bed.model(vec![use_tool(tool, args), says("끝")]);
+        let (engine, rx) = bed.talking(&url);
+        engine.send("해".into());
+        let (id, _) = asked(&rx);
+        engine.stop();
+        let mut left = vec![Msg::Withdrawn(id), stopped(ran)];
+        while !left.is_empty() {
+            let m = next(&rx);
+            left.retain(|l| *l != m);
+        }
+        engine.answer(id, Answer::Yes);
+        assert_eq!(closed(engine, &rx), [Msg::Closed], "{tool}");
+        assert!(!bed.work("a").exists());
+    }
+}
+
+#[test]
+fn stopping_while_opening_leaves_no_reason() {
+    let bed = Bed::new("opening");
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&bed.silent(false), Start::New));
+    std::thread::sleep(Duration::from_millis(300));
+    engine.stop();
+    assert_eq!(next(&rx), Msg::Failed(String::new()));
+    // 엔진은 남아 다음 대화를 연다.
+    let (url, _) = bed.model(vec![]);
+    engine.open(bed.open(&url, Start::New));
+    assert!(matches!(next(&rx), Msg::Opened(_)));
+    // 열린 것을 두고 다시 열면 앞의 것을 닫고 연다.
+    let (url, _) = bed.model(vec![]);
+    engine.open(bed.open(&url, Start::New));
+    assert!(matches!(next(&rx), Msg::Opened(_)));
+    assert_eq!(closed(engine, &rx), [Msg::Closed]);
+}
+
+#[test]
+fn a_failure_tells_why() {
+    let bed = Bed::new("why");
+    let (engine, rx) = bed.start(Arc::new(|_| Err("키를 읽지 못했습니다".into())));
+    engine.open(bed.open("http://127.0.0.1:9", Start::New));
+    assert_eq!(next(&rx), Msg::Failed("키를 읽지 못했습니다".into()));
+
+    let bed = Bed::new("why-turn");
+    let refused = plain("401 Unauthorized", &json!({"error": {"message": "no"}}));
+    let (url, _) = bed.model(vec![refused]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("안녕".into());
+    let all = done(&rx);
+    assert!(
+        matches!(&all[..], [Msg::Update(Update::Error(why, Some(Action::Connect))), Msg::Done { end: End::Failed, .. }] if !why.is_empty()),
+        "{all:?}"
+    );
+}
+
+/// 키를 거절당하면 앱의 글로 알린다 — 파일 이름이나 터미널 명령은 앱에서 할 일이 아니다. 여는 때에도, 묻는 도중에도 같다.
+#[test]
+fn a_refused_key_is_told_in_the_apps_words() {
+    let why = "이 연결의 키를 받지 않았습니다. 키를 다시 넣어 주세요";
+    for status in ["401 Unauthorized", "403 Forbidden"] {
+        let refused = || plain(status, &json!({"error": {"message": "no"}}));
+        for key in [None, Secret::new("sk-synthetic")] {
+            let bed = Bed::new("key-turn");
+            let (url, _) = bed.model(vec![refused()]);
+            let given = key.clone();
+            let (engine, rx) = bed.start(Arc::new(move |_| Ok(given.clone())));
+            engine.open(bed.open(&url, Start::New));
+            assert!(matches!(next(&rx), Msg::Opened(_)));
+            engine.send("안녕".into());
+            let told = Msg::Update(Update::Error(why.into(), Some(Action::Connect)));
+            assert_eq!(done(&rx)[0], told, "{status}");
+
+            let bed = Bed::new("key-open");
+            // 모델 목록부터 거절한다.
+            let (url, _) = bed.rt.block_on(model(vec![refused()]));
+            let (engine, rx) = bed.start(Arc::new(move |_| Ok(key.clone())));
+            let mut open = bed.open(&url, Start::New);
+            open.provider.model = None;
+            engine.open(open);
+            assert_eq!(next(&rx), Msg::Failed(why.into()), "{status}");
+        }
+    }
+}
+
+/// 저장한 대화를 다른 곳으로 이으면 먼저 묻고, 거부하면 그곳에 아무것도 보내지 않는다.
+#[test]
+fn moving_a_conversation_asks_first() {
+    let bed = Bed::new("move");
+    let (url, _) = bed.model(vec![says("응")]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("안녕".into());
+    done(&rx);
+    let (other, seen) = bed.model(vec![]);
+    engine.open(bed.open(&other, Start::Last));
+    let (id, ask) = asked(&rx);
+    assert!(matches!(ask, Ask::Early(Early::Move(_))), "{ask:?}");
+    engine.answer(id, Answer::No);
+    assert!(matches!(next(&rx), Msg::Failed(why) if !why.is_empty()));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// 가두어 실행하는 곳에서만 돌린다. 허용한 명령은 돌고, 멈추면 그 자식까지 끝난다.
+#[cfg(target_os = "macos")]
+#[test]
+fn stopping_ends_the_running_command() {
+    let bed = Bed::new("child");
+    let command = "sleep 300 & echo $! > pid; wait";
+    let (url, _) = bed.model(vec![use_tool("exec", json!({"command": command}))]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("돌려".into());
+    let (id, ask) = asked(&rx);
+    assert!(matches!(&ask, Ask::Exec(e) if e.sandbox && e.command == command && ask.offers_all()));
+    engine.answer(id, Answer::Yes);
+
+    let from = Instant::now();
+    let pid = loop {
+        let text = std::fs::read_to_string(bed.work("pid")).unwrap_or_default();
+        if text.ends_with('\n') {
+            break text.trim().to_owned();
+        }
+        assert!(from.elapsed() < WAIT, "명령이 돌지 않았다");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let alive = || {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    };
+    assert!(alive());
+    engine.stop();
+    assert_eq!(done(&rx).last(), Some(&stopped(true)));
+    let from = Instant::now();
+    while alive() {
+        assert!(from.elapsed() < WAIT, "자식이 남았다");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 서버에 이은 호스트가 없어도 훅 둘이 달린다. 패닉한 글은 찍히지 않고, 엔진은 `Closed` 로 끝난다.
+#[test]
+fn a_panic_ends_only_the_engine() {
+    const CHILD: &str = "OMK_APP_ENGINE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_panic_ends_only_the_engine", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("panic at ") && !err.contains("SECRET"),
+            "{err}"
+        );
+        return;
+    }
+    let bed = Bed::new("panic");
+    let (_engine, rx) = {
+        let (engine, rx) = bed.start(Arc::new(|_| panic!("SECRET")));
+        engine.open(bed.open("http://127.0.0.1:9", Start::New));
+        (engine, rx)
+    };
+    assert_eq!(next(&rx), Msg::Closed);
+    // 이미 달렸으면 거짓이다.
+    assert!(!omk_bridge_core::proc::set_spawn_hook(Arc::new(|_| {})));
+}

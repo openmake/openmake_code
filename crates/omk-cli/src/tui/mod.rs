@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use omk_agent::{Access, Event, Message, Tools, usage};
+use omk_agent::{Access, Event, Message, Tools};
 use omk_bridge_host::visible;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep_until;
@@ -30,11 +30,12 @@ use crate::context::Stop;
 use crate::link::Link;
 use crate::repl::{self, Input};
 use crate::run::{SIGINT_EXIT, Signals};
-use crate::screen::{note, shown_call, todo_line, tool_line};
+use crate::screen::{note, todo_line, tool_line};
 use crate::{change_confirm, out, tty};
 use app::{Act, App, Status};
 use omk_desk::desk::{Desk, Session};
 use omk_desk::front::Progress;
+use omk_desk::shown;
 use term::{Full, Keys};
 
 /// 글이 쏟아질 때 다시 그리는 간격.
@@ -124,7 +125,7 @@ impl Feed {
     fn progress(&self, e: &Event<'_>, indent: usize) {
         match e {
             Event::ToolStart(c) => {
-                let line = format!("\x1b[2m· {}\x1b[0m", shown_call(c));
+                let line = format!("\x1b[2m· {}\x1b[0m", shown::call(c));
                 self.send(Msg::ToolStart(line, indent));
             }
             Event::ToolEnd(c, r) => self.send(Msg::ToolEnd(tool_line(c, r))),
@@ -297,14 +298,14 @@ impl Ui {
 
 fn status(desk: &Desk<'_>, s: &mut Session) -> Status {
     Status {
-        model: match &desk.link {
-            Link::Direct(p) => format!("{} ({})", s.opts.model, p.name),
-            Link::OpenMake(_) => s.opts.model.clone(),
+        model: match desk.link() {
+            Link::Direct(p) => format!("{} ({})", s.opts().model, p.name),
+            Link::OpenMake(_) => s.opts().model.clone(),
         },
         folder: desk.short_folder(),
-        plan: s.opts.access == Access::ReadOnly,
-        used: usage(&desk.client, &s.tools, &s.opts, &mut s.talk),
-        limit: s.opts.context_tokens,
+        plan: s.opts().access == Access::ReadOnly,
+        used: desk.usage(s),
+        limit: s.opts().context_tokens,
         session: s.id.clone().filter(|_| s.talk.is_saving()),
         servers: String::new(),
     }
@@ -341,7 +342,7 @@ fn show_past<'m>(app: &mut App, past: impl Iterator<Item = &'m Message>) {
                     app.talk.end_answer();
                 }
                 for c in tool_calls {
-                    let line = format!("\x1b[2m· {}\x1b[0m", shown_call(c));
+                    let line = format!("\x1b[2m· {}\x1b[0m", shown::call(c));
                     app.talk.say(&line, 0);
                 }
             }
@@ -383,14 +384,14 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
         ui.app.talk.say(&l, 0);
     }
     ui.app.custom_commands = desk
-        .gathered
+        .gathered()
         .commands
         .iter()
         .map(|c| (c.name.clone(), c.description.clone()))
         .collect();
     show_past(&mut ui.app, s.talk.history());
     out::err(repl::WELCOME);
-    if s.opts.access == Access::ReadOnly {
+    if s.opts().access == Access::ReadOnly {
         out::err(repl::PLANNING);
     }
     let mut feed = Feed(wire);
@@ -423,7 +424,7 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
             Woke::Done(Ok(true)) | Woke::Quit => return Ok(()),
             Woke::Done(Ok(false)) if what == Input::Help => ui.app.keys_help(),
             Woke::Done(Ok(false)) | Woke::Submit(_) => {}
-            Woke::Done(Err(Stop::Error(m))) => {
+            Woke::Done(Err(Stop::Error(m) | Stop::Named { text: m, .. })) => {
                 out::err(&format!("\x1b[31m오류: {m}\x1b[0m"));
                 repl::tell_left(s, before);
             }

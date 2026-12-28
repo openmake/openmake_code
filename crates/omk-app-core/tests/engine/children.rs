@@ -1,0 +1,251 @@
+//! 명령과 도구 서버를 실제로 띄워 본다(macOS) — 허락한 것만 돌고, 끝나면 남지 않는다.
+
+use std::path::Path;
+
+use super::*;
+
+fn alive(pid: &str) -> bool {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+}
+
+fn pid(p: &Path) -> String {
+    let from = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(p).unwrap_or_default();
+        if text.ends_with('\n') {
+            return text.trim().to_owned();
+        }
+        assert!(from.elapsed() < WAIT, "명령이 돌지 않았다");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// "모두"는 이 대화의 가둔 명령까지다. 계속 도는 명령·파일 변경·다른 대화는 다시 묻는다.
+#[test]
+fn all_stays_in_the_conversation() {
+    let bed = Bed::new("limits-all");
+    let ex = |c: &str| use_tool("exec", json!({"command": c}));
+    let (url, _) = bed.model(vec![
+        ex("touch a"),
+        ex("touch b"),
+        use_tool(
+            "server",
+            json!({"action": "start", "name": "s", "command": "sleep 60"}),
+        ),
+        use_tool("write", json!({"path": "c", "content": "1"})),
+        says("끝"),
+        plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]})),
+        ex("touch d"),
+        says("끝"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("돌려".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::All);
+    let (id, ask) = asked(&rx);
+    assert!(bed.work("a").exists() && bed.work("b").exists());
+    assert!(
+        matches!(&ask, Ask::Exec(e) if e.long && !ask.offers_all()),
+        "{ask:?}"
+    );
+    engine.answer(id, Answer::No);
+    let (id, ask) = asked(&rx);
+    assert!(matches!(ask, Ask::Change(_)), "{ask:?}");
+    engine.answer(id, Answer::No);
+    done(&rx);
+    engine.open(bed.open(&url, Start::New));
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    engine.send("돌려".into());
+    let (id, ask) = asked(&rx);
+    assert!(
+        matches!(&ask, Ask::Exec(e) if e.command == "touch d"),
+        "{ask:?}"
+    );
+    engine.answer(id, Answer::No);
+    done(&rx);
+    assert!(!bed.work("d").exists());
+}
+
+/// 끝내라는 신호를 무시하는 명령과 서버도 끝낸다.
+#[test]
+fn quitting_leaves_no_command_behind() {
+    let bed = Bed::new("limits-quit");
+    let stubborn = "trap '' TERM HUP INT; (trap '' TERM HUP INT; echo $BASHPID$PPID >/dev/null; exec sleep 300) & echo $! > p1; wait";
+    let (url, _) = bed.model(vec![
+        use_tool(
+            "server",
+            json!({"action": "start", "name": "s", "command": "trap '' TERM; sleep 300 & echo $! > p2; wait"}),
+        ),
+        use_tool("exec", json!({"command": stubborn})),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("돌려".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    let (id, ask) = asked(&rx);
+    assert!(matches!(&ask, Ask::Exec(e) if !e.long), "{ask:?}");
+    engine.answer(id, Answer::Yes);
+    let (p1, p2) = (pid(&bed.work("p1")), pid(&bed.work("p2")));
+    assert!(alive(&p1) && alive(&p2));
+    let from = Instant::now();
+    drop(engine);
+    until_msg(&rx, |m| *m == Msg::Closed);
+    let took = from.elapsed();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!alive(&p1) && !alive(&p2));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+/// MCP 서버 흉내 — TERM 을 무시하고, `mute` 면 첫 인사에도 답하지 않는다.
+const STUB: &str = r#"
+import sys, json, signal, time
+for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT): signal.signal(s, signal.SIG_IGN)
+if "mute" in sys.argv: time.sleep(300)
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    k = m["method"]
+    if k == "initialize": r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}
+    elif k == "tools/list": r = {"tools": [{"name": n, "description": n, "inputSchema": {"type": "object"}} for n in ("one", "two")]}
+    elif k != "tools/call":
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}}), flush=True); continue
+    else:
+        open(__file__ + "." + m["params"]["name"], "w").close()
+        r = {"content": [{"type": "text", "text": "called " + m["params"]["name"]}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+time.sleep(300)
+"#;
+
+fn with_mcp(bed: &Bed, mode: &str) -> PathBuf {
+    let stub = bed.root.join("home/.openmake/stub.py");
+    std::fs::write(&stub, STUB).unwrap();
+    let set = json!({"mcp": {"servers": {"s": {
+        "type": "local", "command": ["/usr/bin/python3", stub.to_str().unwrap(), mode], "sandbox": false
+    }}}});
+    let file = bed.root.join("home/.openmake/agent.json");
+    std::fs::write(&file, set.to_string()).unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    stub
+}
+
+fn running(p: &Path) -> usize {
+    let out = std::process::Command::new("/usr/bin/pgrep")
+        .args(["-f", p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().count()
+}
+
+/// 도구 호출의 허락 — 거부하면 부르지 않고, "모두"는 그 도구만이고, 멈춘 뒤의 허락은 버린다. 신호를 무시하는 서버도 끝낸다.
+#[test]
+fn a_tool_call_waits_for_its_own_answer() {
+    let bed = Bed::new("limits-mcp");
+    let stub = with_mcp(&bed, "talk");
+    let use_it = |n: &str| use_tool(n, json!({"k": "v"}));
+    let (url, seen) = bed.model(vec![
+        use_it("s__one"),
+        use_it("s__one"),
+        use_it("s__two"),
+        use_it("s__two"),
+        says("끝"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("불러".into());
+    let (id, ask) = asked(&rx);
+    assert!(
+        matches!(&ask, Ask::Mcp(c) if c.tool.contains("one")),
+        "{ask:?}"
+    );
+    engine.answer(id, Answer::All);
+    let (id, ask) = asked(&rx);
+    assert!(
+        matches!(&ask, Ask::Mcp(c) if c.tool.contains("two")),
+        "{ask:?}"
+    );
+    engine.answer(id, Answer::No);
+    let (id, _) = asked(&rx);
+    engine.stop();
+    engine.answer(id, Answer::Yes);
+    done(&rx);
+    let sent = format!("{:?}", seen.lock().unwrap());
+    assert!(sent.contains("called one") && !sent.contains("called two"));
+    let called = |n: &str| stub.with_extension(format!("py.{n}")).exists();
+    assert!(called("one") && !called("two"));
+    assert!(running(&stub) > 0);
+    let from = Instant::now();
+    drop(engine);
+    until_msg(&rx, |m| *m == Msg::Closed);
+    assert_eq!(running(&stub), 0);
+    assert!(from.elapsed() < Duration::from_secs(10));
+}
+
+/// 묻고 답을 보기 바로 전에 멈추기와 허락이 함께 와도 도구를 부르지 않는다.
+#[test]
+fn a_tool_is_not_called_when_the_answer_overtakes_stopping() {
+    let bed = Bed::new("limits-mcp-overtake");
+    let stub = with_mcp(&bed, "talk");
+    let (url, _) = bed.model(vec![use_tool("s__one", json!({"k": "v"})), says("끝")]);
+    let (engine, rx, go) = bed.held(&url, |m| matches!(m, Msg::Ask { .. }));
+    engine.send("불러".into());
+    let (id, _) = asked(&rx);
+    engine.stop();
+    engine.answer(id, Answer::Yes);
+    go.send(()).unwrap();
+    assert_eq!(done(&rx), [Msg::Withdrawn(id), stopped(false)]);
+    engine.send("또".into());
+    done(&rx);
+    assert!(!stub.with_extension("py.one").exists());
+}
+
+/// 인사하지 않는 서버를 여는 동안에도 끝난다. 그 서버도 남기지 않는다.
+#[test]
+fn quitting_does_not_wait_for_a_silent_server() {
+    let bed = Bed::new("limits-mute");
+    let stub = with_mcp(&bed, "mute");
+    let (url, _) = bed.model(vec![says("끝")]);
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::New));
+    let from = Instant::now();
+    while running(&stub) == 0 && from.elapsed() < WAIT {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(running(&stub) > 0);
+    let from = Instant::now();
+    drop(engine);
+    until_msg(&rx, |m| *m == Msg::Closed);
+    assert_eq!(running(&stub), 0);
+    assert!(from.elapsed() < Duration::from_secs(10));
+}
+
+/// 자동 승인과 샌드박스 끄기의 환경 변수는 앱의 대화에 듣지 않는다. 환경 변수를 준 채로 이 시험을 다시 띄워 본다.
+#[test]
+fn the_environment_does_not_answer() {
+    if std::env::var_os("OMK_BRIDGE_AUTO_APPROVE").is_none() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "children::the_environment_does_not_answer"])
+            .env("OMK_BRIDGE_AUTO_APPROVE", "1")
+            .env("OMK_BRIDGE_SANDBOX", "0")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let bed = Bed::new("limits-env");
+    let (url, _) = bed.model(vec![
+        use_tool("exec", json!({"command": "touch e"})),
+        says("끝"),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    engine.send("돌려".into());
+    let (id, ask) = asked(&rx);
+    assert!(matches!(&ask, Ask::Exec(e) if e.sandbox), "{ask:?}");
+    engine.answer(id, Answer::No);
+    done(&rx);
+    assert!(!bed.work("e").exists());
+}

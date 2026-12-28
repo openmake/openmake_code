@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use omk_agent::{Access, McpGrant};
 
-use super::{Rsi, load, parse, user_guide};
+use std::path::Path;
+
+use super::{Rsi, Settings, user_guide};
 
 struct Tmp(PathBuf);
 impl Drop for Tmp {
@@ -27,6 +29,26 @@ fn put(p: &std::path::Path, text: &str) {
     fs::write(p, text).unwrap();
     #[cfg(unix)]
     fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+fn parse(text: &str) -> Result<Settings, String> {
+    super::parse(text, &|_| None)
+}
+
+fn load(base: &Path, folder: &str) -> Result<(Settings, Option<String>), String> {
+    super::load(base, folder, &|_| None)
+}
+
+/// 내 서버의 `{env:이름}` 도 받은 환경으로 푼다 — 프로세스의 환경을 보지 않는다.
+#[test]
+fn my_servers_take_the_given_environment() {
+    let text = r#"{"mcp":{"servers":{"s":{"type":"remote","url":"https://mcp.example.com/","headers":{"X-Key":"{env:PATH}"}}}}}"#;
+    let given = |name: &str| (name == "PATH").then(|| "given-value-0123".to_owned());
+    let s = super::parse(text, &given).unwrap();
+    assert_eq!(s.mcp.redact("given-value-0123"), "[REDACTED]");
+    // 없는 이름이면 그 서버만 쓰지 못한다.
+    let s = parse(text).unwrap();
+    assert_eq!((s.mcp.servers().len(), s.mcp.broken().len()), (0, 1));
 }
 
 #[test]

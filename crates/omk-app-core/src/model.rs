@@ -13,7 +13,9 @@ use omk_bridge_conn::endpoints::{is_plain_remote_http, normalize_server_address}
 use omk_bridge_host::command::Command;
 use omk_bridge_host::event::Event;
 
-use crate::dialog::{Answer, Button, Confirm, Dialogs, Kind, Message, Outcome, Then};
+use crate::dialog::{
+    Answer, Ask, Asker, Button, Confirm, Dialogs, Exec, Kind, Message, Outcome, Then,
+};
 use crate::identity::DEFAULT_SERVER;
 use crate::key;
 use crate::l10n::Text;
@@ -41,6 +43,10 @@ pub enum Effect {
         allow_insecure_http: bool,
     },
     Send(u64, Command),
+    /// 대화가 물은 것의 답 — 물은 번호와 함께.
+    ChatAnswer(u64, Answer),
+    /// 대화의 엔진을 끝낸다. 끝나면 [`Model::chat_ended`].
+    StopChat,
     SaveFolders(Vec<String>),
     /// 메뉴를 다시 그린다.
     Menu,
@@ -52,7 +58,7 @@ pub enum Effect {
     TasksSignal,
     /// 안내 창에서 첫 단추를 눌렀다.
     Accepted(Then),
-    /// 기다리던 호스트들이 끝났다(또는 상한을 넘겼다).
+    /// 기다리던 호스트들과 대화의 엔진이 끝났다(또는 상한을 넘겼다).
     Stopped(After),
 }
 
@@ -97,6 +103,9 @@ pub struct Model {
     /// 종료가 시작됐다 — 되돌리지 않는다.
     quit: bool,
     dialogs: Dialogs,
+    /// 대화의 엔진이 떠 있다.
+    chat_live: bool,
+    chatting: bool,
     update: menu::Update,
     notices: u64,
     effects: Vec<Effect>,
@@ -126,6 +135,8 @@ impl Model {
             closed: false,
             quit: false,
             dialogs: Dialogs::default(),
+            chat_live: false,
+            chatting: false,
             update: menu::Update::default(),
             notices: 0,
             effects: Vec::new(),
@@ -202,7 +213,16 @@ impl Model {
             browser_enabled: self.browser_enabled,
             user_control: self.user_control,
             insecure: self.wire() == Wire::Allowed,
+            chatting: self.chatting,
             update: &self.update,
+        }
+    }
+
+    /// 대화가 여는 중이거나 도는 중인가 — 메뉴에 드러낸다.
+    pub fn set_chatting(&mut self, on: bool) {
+        if self.chatting != on {
+            self.chatting = on;
+            self.redraw();
         }
     }
 
@@ -269,7 +289,7 @@ impl Model {
         self.folders.clear();
         self.save_folders();
         self.forget_all();
-        self.withdraw(|_| true);
+        self.withdraw(|a| matches!(a, Asker::Host { .. }));
     }
 
     fn save_folders(&mut self) {
@@ -281,7 +301,7 @@ impl Model {
         self.connected.retain(|f| f != folder);
         self.root_status.remove(folder);
         self.auth_closed.remove(folder);
-        self.withdraw(|c| c.folder == folder);
+        self.withdraw(|a| matches!(a, Asker::Host { folder: f, .. } if f == folder));
         self.redraw();
     }
 
@@ -353,7 +373,7 @@ impl Model {
     /// 호스트가 끝났다. 지금 호스트가 스스로 끝났을 때만 상태를 지운다.
     pub fn host_exited(&mut self, generation: u64, now: Instant) {
         self.live.remove(&generation);
-        self.withdraw(|c| c.generation == generation);
+        self.withdraw(|a| of_host(a, generation));
         if self.host == Some(generation) {
             self.host = None;
             if !self.connected.is_empty() {
@@ -370,7 +390,7 @@ impl Model {
         if let Some(g) = self.host.take() {
             self.push(Effect::Send(g, Command::Quit));
             // 호스트가 종료 때 전부 거부한다 — 창만 거둔다.
-            self.withdraw(|c| c.generation == g);
+            self.withdraw(|a| of_host(a, g));
         }
         self.auto_approve = 0;
         self.user_control = false;
@@ -388,7 +408,7 @@ impl Model {
         self.tick(now);
     }
 
-    /// 모든 호스트를 끄고 끝나기를 기다린다. 업데이트를 기다리는 중에 종료가 오면 종료가 이긴다.
+    /// 모든 호스트와 대화의 엔진을 끄고 끝나기를 기다린다. 업데이트를 기다리는 중에 종료가 오면 종료가 이긴다.
     pub fn stop_all(&mut self, after: After, now: Instant) {
         if self.quit {
             return;
@@ -398,9 +418,17 @@ impl Model {
         let deadline = self.stopping.map_or(now + STOP_LIMIT, |(_, d)| d);
         self.stopping = Some((after, deadline));
         self.stop_host();
+        if self.chat_live {
+            self.push(Effect::StopChat);
+        }
         if after == After::Quit {
             self.quit = true;
-            self.dialogs.clear();
+            // 호스트는 끝나며 스스로 거절한다. 대화는 답을 기다린다.
+            for asker in self.dialogs.clear() {
+                if matches!(asker, Asker::Chat(_)) {
+                    self.reply(asker, Answer::No);
+                }
+            }
             self.push(Effect::Dialog);
         }
         self.tick(now);
@@ -426,7 +454,7 @@ impl Model {
     /// 기다리던 것이 끝났거나 상한을 넘겼는지 본다.
     pub fn tick(&mut self, now: Instant) {
         if let Some((after, deadline)) = self.stopping
-            && (self.live.is_empty() || now >= deadline)
+            && (self.live.is_empty() && !self.chat_live || now >= deadline)
         {
             self.stopping = None;
             self.push(Effect::Stopped(after));
@@ -532,11 +560,7 @@ impl Model {
             return false;
         };
         match o {
-            Outcome::Confirm {
-                generation,
-                id,
-                answer,
-            } => self.reply(generation, id, answer),
+            Outcome::Confirm { asker, answer } => self.reply(asker, answer),
             Outcome::Accepted(t) => self.push(Effect::Accepted(t)),
             Outcome::Dismissed => {}
         }
@@ -544,19 +568,24 @@ impl Model {
         true
     }
 
-    fn reply(&mut self, generation: u64, id: u64, answer: Answer) {
-        if self.live.contains(&generation) {
-            let answer = answer.into();
-            self.push(Effect::Send(generation, Command::Confirm { id, answer }));
+    /// 물은 쪽에만 답한다.
+    fn reply(&mut self, asker: Asker, answer: Answer) {
+        match asker {
+            Asker::Host { generation, id, .. } if self.live.contains(&generation) => {
+                let answer = answer.into();
+                self.push(Effect::Send(generation, Command::Confirm { id, answer }));
+            }
+            Asker::Host { .. } => {}
+            Asker::Chat(id) => self.push(Effect::ChatAnswer(id, answer)),
         }
     }
 
-    /// 보일 까닭이 없어진 확인을 거두고, 아직 도는 호스트에는 거부로 답한다.
-    fn withdraw(&mut self, gone: impl Fn(&Confirm) -> bool) {
+    /// 보일 까닭이 없어진 확인을 거두고, 아직 도는 호스트와 대화에는 거부로 답한다.
+    fn withdraw(&mut self, gone: impl Fn(&Asker) -> bool) {
         let before = self.dialogs.front_id();
-        for c in self.dialogs.withdraw(gone) {
-            if self.host == Some(c.generation) {
-                self.reply(c.generation, c.id, Answer::No);
+        for asker in self.dialogs.withdraw(gone) {
+            if !matches!(&asker, Asker::Host { generation, .. } if self.host != Some(*generation)) {
+                self.reply(asker, Answer::No);
             }
         }
         if self.dialogs.front_id() != before {
@@ -593,21 +622,25 @@ impl Model {
                 folder,
                 sandbox,
                 kind,
+                long,
             } => {
-                let before = self.dialogs.front_id();
-                self.dialogs.push(Kind::Confirm(Confirm {
-                    generation,
-                    id,
-                    command,
-                    task_id,
-                    base,
-                    folder,
-                    sandbox,
-                    kind,
-                }));
-                if self.dialogs.front_id() != before {
-                    self.push(Effect::Dialog);
-                }
+                self.ask(Confirm {
+                    asker: Asker::Host {
+                        generation,
+                        id,
+                        folder,
+                    },
+                    subagent: None,
+                    ask: Ask::Exec(Exec {
+                        command,
+                        task_id,
+                        base,
+                        sandbox,
+                        kind,
+                        long,
+                        skill: None,
+                    }),
+                });
             }
             Event::AutoApprove { count } => {
                 self.auto_approve = count;
@@ -653,12 +686,64 @@ impl Model {
 
     /// 묻던 명령을 기다리는 쪽이 없다 — 창을 거둔다. 호스트가 이미 답을 정했으므로 보낼 것이 없다. 작업이 끝났다는 알림은 따로 간다.
     pub fn confirm_withdrawn(&mut self, generation: u64, id: u64) {
+        self.gave_up(
+            |a| matches!(a, Asker::Host { generation: g, id: i, .. } if (*g, *i) == (generation, id)),
+        );
+    }
+
+    /// 물은 쪽이 스스로 거뒀다 — 답할 곳이 없다.
+    fn gave_up(&mut self, gone: impl Fn(&Asker) -> bool) {
         let before = self.dialogs.front_id();
-        self.dialogs
-            .withdraw(|c| c.generation == generation && c.id == id);
+        self.dialogs.withdraw(gone);
         if self.dialogs.front_id() != before {
             self.push(Effect::Dialog);
         }
+    }
+
+    fn ask(&mut self, c: Confirm) {
+        let before = self.dialogs.front_id();
+        self.dialogs.push(Kind::Confirm(c));
+        if self.dialogs.front_id() != before {
+            self.push(Effect::Dialog);
+        }
+    }
+
+    /// 대화의 엔진을 띄웠다 — 종료와 업데이트가 이것이 끝나기를 기다린다.
+    pub fn chat_started(&mut self) {
+        self.chat_live = true;
+    }
+
+    pub fn chat_ended(&mut self, now: Instant) {
+        self.chat_live = false;
+        self.tick(now);
+    }
+
+    /// 종료나 업데이트의 교체를 위해 모두 끄는 중이다 — 새 대화를 열지 않는다.
+    pub fn is_stopping(&self) -> bool {
+        self.quit || self.stopping.is_some()
+    }
+
+    /// 이 PC 의 대화가 묻는다. 번호는 앱이 도는 동안 되풀이되지 않아야 한다. 답은 [`Effect::ChatAnswer`] 로 간다.
+    pub fn chat_asks(&mut self, id: u64, subagent: Option<String>, ask: Ask) {
+        let asker = Asker::Chat(id);
+        if self.quit {
+            return self.reply(asker, Answer::No);
+        }
+        self.ask(Confirm {
+            asker,
+            subagent,
+            ask,
+        });
+    }
+
+    /// 대화가 물음을 거뒀다 — 멈췄거나 기다리는 쪽이 사라졌다.
+    pub fn chat_withdrew(&mut self, id: u64) {
+        self.gave_up(|a| *a == Asker::Chat(id));
+    }
+
+    /// 대화를 끝낸다 — 남은 물음에 거부로 답한다.
+    pub fn deny_chat(&mut self) {
+        self.withdraw(|a| matches!(a, Asker::Chat(_)));
     }
 
     /// 새로 뜬 확인 창 앞에 안내 창을 끼우지 않는다 — 다음 명령을 보던 사람이 엉뚱한 창을 누르게 된다.
@@ -706,6 +791,10 @@ impl Model {
     }
 }
 
+fn of_host(a: &Asker, g: u64) -> bool {
+    matches!(a, Asker::Host { generation, .. } if *generation == g)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -716,7 +805,9 @@ mod tests {
     use omk_bridge_host::event::Event;
 
     use super::{After, Effect, Model, STOP_LIMIT, Wire};
-    use crate::dialog::{ARM, Button, Message};
+    use omk_desk::front::Early;
+
+    use crate::dialog::{ARM, Answer, Ask, Button, Message};
     use crate::l10n::{Lang, Strings, Text};
     use crate::settings::Settings;
 
@@ -726,6 +817,7 @@ mod tests {
             folders: folders.iter().map(|f| (*f).to_owned()).collect(),
             browser_enabled: false,
             insecure_server: String::new(),
+            chat_folder: String::new(),
         };
         Model::new(s, true)
     }
@@ -1075,6 +1167,62 @@ mod tests {
         assert_eq!(m.dialogs.front_id(), None);
         let e = m.take_effects();
         assert!(matches!(e[..], [Effect::Dialog]), "{e:?}");
+    }
+
+    /// 서버에 이은 폴더의 일은 대화의 물음에 미치지 않고, 대화의 일은 폴더의 물음에 미치지 않는다. 번호가 같아도 그렇다.
+    #[test]
+    fn the_chat_and_the_host_do_not_withdraw_each_other() {
+        let mut m = up(&["/a"]);
+        let t = Instant::now();
+        let move_to =
+            |m: &mut Model, id| m.chat_asks(id, None, Ask::Early(Early::Move("m".into())));
+        ask(&mut m, 1, 1, "/a");
+        move_to(&mut m, 1);
+        move_to(&mut m, 2);
+        m.take_effects();
+
+        m.disconnect("/a", |a, b| a == b);
+        let e = m.take_effects();
+        assert_eq!(sent(&e, 1).len(), 2, "{e:?}");
+        assert!(!e.iter().any(|e| matches!(e, Effect::ChatAnswer(..))));
+        m.confirm_withdrawn(1, 1);
+        m.disconnect_all();
+        m.host_exited(1, t);
+        let id = m.dialogs().view(&Strings::new(Lang::Ko), t).unwrap().id;
+        m.take_effects();
+        assert!(m.answer(id, Button::Run, t + ARM));
+        let e = m.take_effects();
+        assert_eq!(e, [Effect::ChatAnswer(1, Answer::Yes), Effect::Dialog]);
+
+        // 스스로 거둔 물음에는 답하지 않는다. 끝내는 대화의 것에는 거부로 답한다.
+        m.chat_withdrew(2);
+        assert_eq!(m.take_effects(), [Effect::Dialog]);
+        let mut m = up(&["/a"]);
+        ask(&mut m, 1, 3, "/a");
+        move_to(&mut m, 3);
+        m.take_effects();
+        m.deny_chat();
+        assert_eq!(m.take_effects(), [Effect::ChatAnswer(3, Answer::No)]);
+        assert!(!m.dialogs().is_empty());
+    }
+
+    #[test]
+    fn quitting_denies_what_the_chat_asked() {
+        let mut m = up(&["/a"]);
+        let asks = |m: &mut Model, id| m.chat_asks(id, None, Ask::Early(Early::Move("m".into())));
+        asks(&mut m, 1);
+        ask(&mut m, 1, 7, "/a");
+        asks(&mut m, 2);
+        m.take_effects();
+        m.stop_all(After::Quit, Instant::now());
+        let e = m.take_effects();
+        let denied = |id| Effect::ChatAnswer(id, Answer::No);
+        assert!(e.contains(&denied(1)) && e.contains(&denied(2)), "{e:?}");
+        assert!(m.dialogs().is_empty());
+        // 끝나는 중에 온 물음은 창을 띄우지 않는다.
+        asks(&mut m, 3);
+        assert_eq!(m.take_effects(), [denied(3)]);
+        assert!(m.dialogs().is_empty());
     }
 
     #[test]

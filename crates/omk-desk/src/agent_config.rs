@@ -186,7 +186,7 @@ impl Fields {
             None => Ok(()),
             Some(k) => Err(format!(
                 "모르는 키입니다: {:?} — {}",
-                self.name(k),
+                self.name(&crate::providers::shown_name(k)),
                 self.instead(k)
             )),
         }
@@ -320,10 +320,13 @@ fn tool_switches(mut f: Fields) -> Result<ToolSwitches, String> {
     Ok(switches)
 }
 
-fn parse(text: &str) -> Result<Settings, String> {
+fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Settings, String> {
     let mut f = Fields::new(SHOWN, json_help::read(text)?)?;
     let mcp = match f.take("mcp") {
-        Some(m) => McpConfig::parse(&json!({"mcp": m}).to_string()).map_err(|e| e.to_string())?,
+        Some(m) => {
+            let text = json!({"mcp": m}).to_string();
+            McpConfig::parse_with(&text, env).map_err(|e| e.to_string())?
+        }
         None => McpConfig::default(),
     };
     let mut permissions = f.inner("permissions")?;
@@ -355,7 +358,12 @@ pub fn inside(base: &Path, folder: &str) -> bool {
 }
 
 /// 설정과 알릴 것. 파일이 없으면 기본값, 있는데 쓸 수 없으면 오류다 — 설정이 빠진 채 도는 것을 모르지 않게.
-pub fn load(base: &Path, folder: &str) -> Result<(Settings, Option<String>), String> {
+/// `{env:이름}` 은 `env` 로 푼다.
+pub fn load(
+    base: &Path,
+    folder: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(Settings, Option<String>), String> {
     if inside(base, folder) {
         let there = base.join(FILE).symlink_metadata().is_ok();
         let notice = there.then(|| {
@@ -365,7 +373,7 @@ pub fn load(base: &Path, folder: &str) -> Result<(Settings, Option<String>), Str
     }
     let text = read_text(base, FILE, FILE_MAX, true);
     let settings = match text.map_err(|e| format!("설정 파일 — {e}"))? {
-        Some(t) => parse(&t).map_err(|e| format!("설정 파일 {SHOWN} — {e}"))?,
+        Some(t) => parse(&t, env).map_err(|e| format!("설정 파일 {SHOWN} — {e}"))?,
         None => Settings::default(),
     };
     Ok((settings, None))

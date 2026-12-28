@@ -1,0 +1,384 @@
+//! 이 PC 의 대화 — 메뉴에서 답까지, 알림, 멈추기, 종료와 업데이트의 차례. 엔진은 가짜다.
+
+use omk_app_core::agent::{End, Msg};
+use omk_app_core::chat::model::{Action, Head, State, Update};
+use omk_app_core::controller::Ready;
+use omk_app_core::dialog::Ask;
+use omk_app_core::notice::chat_end;
+use omk_desk::front::Early;
+
+use super::*;
+
+const END: &str = "notify chat-end 대화가 끝났습니다";
+const CRASH: &str = "notify chat-end 대화가 오류로 멈췄습니다";
+const ASKS: &str = "notify chat-asks 확인이 필요합니다";
+
+impl App {
+    fn talk(&self, m: Msg) {
+        self.fake.lock().talk.as_ref().unwrap()(m);
+    }
+
+    /// 조율 스레드가 앞서 보낸 것을 모두 처리한 뒤의 값.
+    fn chat(&self) -> omk_app_core::chat::model::View {
+        self.rt.block_on(self.handle.chat(0)).unwrap()
+    }
+
+    fn say(&self, text: &str) -> Option<String> {
+        self.rt
+            .block_on(self.handle.chat_send(text.into()))
+            .unwrap()
+            .text
+    }
+
+    fn count(&self, what: &str) -> usize {
+        self.chat();
+        self.fake.all().iter().filter(|l| *l == what).count()
+    }
+
+    /// 폴더 `/c` 에 열려 있고 쉬는 대화.
+    fn chatting(edit: impl FnOnce(&mut World)) -> App {
+        let a = App::new(&["/w"], Some(KEY), edit);
+        a.handle.launch();
+        a.fake.wait("host1 Connect(\"/w\")");
+        a.handle.chat_folder("/c".into());
+        a.fake.wait("show chat");
+        a.talk(Msg::Opened(head()));
+        assert_eq!(a.chat().state, State::Idle);
+        a
+    }
+
+    /// 메뉴에 있는 대화의 항목.
+    fn chat_items(&self) -> (String, Vec<Pick>) {
+        self.chat();
+        let w = self.fake.lock();
+        let items = w.menu.iter().flat_map(|m| &m.items);
+        let mut found = items.filter_map(|i| match i {
+            Item::Button(t, Pick::Chat) => Some((t.clone(), vec![Pick::Chat])),
+            Item::Submenu(t, sub) if t.contains("대화") => {
+                let picks = sub.iter().filter_map(|i| match i {
+                    Item::Button(_, p) => Some(p.clone()),
+                    _ => None,
+                });
+                Some((t.clone(), picks.collect()))
+            }
+            _ => None,
+        });
+        let one = found.next().unwrap();
+        assert_eq!(found.next(), None);
+        one
+    }
+}
+
+fn head() -> Head {
+    Head {
+        folder: "/c".into(),
+        provider: "p".into(),
+        model: "m".into(),
+        context: 100,
+        lines: vec!["엔진의 줄".into()],
+    }
+}
+
+fn done(end: End) -> Msg {
+    Msg::Done {
+        end,
+        ran_command: false,
+    }
+}
+
+fn asks(id: u64) -> Msg {
+    Msg::Ask {
+        id,
+        subagent: None,
+        ask: Ask::Early(Early::Move("https://m.example".into())),
+    }
+}
+
+#[test]
+fn from_the_menu_to_an_answer() {
+    let a = App::new(&["/w"], Some(KEY), |_| {});
+    // 이전이 끝나기 전에 고른 것은 끝난 뒤에 연다.
+    a.handle.pick(Pick::Chat);
+    assert_eq!(a.fake.at("show chat"), None);
+    a.handle.launch();
+    a.fake.wait(
+        "pick chat folder 대화할 폴더 선택 — 이 PC의 대화는 이 폴더와 하위 폴더의 파일을 읽고 고칩니다",
+    );
+
+    a.handle.chat_folder("/c".into());
+    a.fake.wait("talk open /c p");
+    a.fake.wait("show chat");
+    assert_eq!(a.settings.get().chat_folder, "/c");
+    assert_eq!(a.settings.get().folders, ["/w"]);
+    assert_eq!(a.chat().state, State::Opening);
+    assert!(a.say("먼저").is_some());
+    a.talk(Msg::Opened(head()));
+    let v = a.chat();
+    assert_eq!(v.state, State::Idle);
+    assert_eq!(v.head.unwrap().lines, ["엔진의 줄"]);
+
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.fake.wait("talk send 고쳐 줘");
+    a.talk(Msg::Update(Update::Text("보겠습니다".into())));
+    a.talk(asks(7));
+    a.fake.wait("dialog true");
+    assert_eq!(a.chat().state, State::Asking);
+    a.press(Button::Run);
+    a.fake.wait("talk answer 7 Yes");
+    assert_eq!(a.chat().state, State::Running);
+    a.talk(done(End::Finished));
+    let v = a.chat();
+    assert_eq!(v.state, State::Idle);
+    assert!(matches!(&v.blocks[0], Block::Question { text, .. } if text == "고쳐 줘"));
+    assert!(a.rt.block_on(a.handle.chat_more(v.from + 1)).unwrap() == v.blocks[..1]);
+
+    // 열려 있으면 메뉴는 그 창을 보일 뿐이다.
+    a.handle.pick(Pick::Chat);
+    assert_eq!(a.count("show chat"), 2);
+    assert_eq!(a.count("ready /c"), 1);
+    // 새 대화는 같은 폴더에서 같은 엔진으로 연다.
+    a.handle.chat_new();
+    a.until("새 대화", |a| a.count("talk open /c p") == 2);
+    assert_eq!(a.count("talk start"), 1);
+    assert!(a.chat().blocks.is_empty());
+}
+
+#[test]
+fn what_is_missing_is_asked_first() {
+    let a = App::new(&["/w"], Some(KEY), |w| w.ready = Some(Ready::NoProvider));
+    a.settings.0.lock().unwrap().chat_folder = "/old".into();
+    a.handle.launch();
+    a.fake.wait("host1 Connect(\"/w\")");
+    a.handle.chat_folder("/c".into());
+    a.fake.wait("show connect");
+    // 고른 폴더는 남는다 — 연결을 만든 뒤 다시 고르지 않는다.
+    assert_eq!(a.settings.get().chat_folder, "/c");
+
+    a.fake.lock().ready = Some(Ready::Private);
+    a.handle.chat_folder("/c/.git".into());
+    assert_eq!(a.title(), "대화 폴더");
+    assert_eq!(a.settings.get().chat_folder, "/c");
+
+    // 지난번 폴더가 없어졌으면 다시 고르게 한다.
+    a.fake.lock().ready = Some(Ready::NoFolder);
+    a.handle.pick(Pick::Chat);
+    a.until("폴더 고르기", |a| {
+        a.fake
+            .all()
+            .iter()
+            .any(|l| l.starts_with("pick chat folder"))
+    });
+    assert_eq!(a.count("ready /c"), 2);
+    assert_eq!(a.count("talk start"), 0);
+    assert_eq!(a.count("show chat"), 0);
+}
+
+#[test]
+fn a_folder_that_is_also_served_is_told() {
+    let a = App::up();
+    a.handle.chat_folder("/w".into());
+    a.fake.wait("talk open /w p");
+    a.talk(Msg::Opened(head()));
+    let lines = a.chat().head.unwrap().lines;
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].contains("웹의 작업"), "{lines:?}");
+}
+
+#[test]
+fn an_engine_that_does_not_start_or_dies_is_told() {
+    let a = App::new(&[], None, |w| w.talk_fails = true);
+    a.handle.launch();
+    a.handle.chat_folder("/c".into());
+    a.fake.wait("show chat");
+    let error = |a: &App| match a.chat().blocks.last() {
+        Some(Block::Error {
+            text,
+            action: Some(Action::New),
+            ..
+        }) => text.clone(),
+        b => panic!("{b:?}"),
+    };
+    assert_eq!(a.chat().state, State::None);
+    assert!(error(&a).contains("새 대화를 여세요"));
+    // 까닭이 남아 있는 창을 보인다. 다시 여는 것은 창에서 한다.
+    a.handle.pick(Pick::Chat);
+    assert_eq!(a.count("ready /c"), 1);
+
+    a.fake.lock().talk_fails = false;
+    a.handle.chat_new();
+    a.fake.wait("talk open /c p");
+    a.talk(Msg::Opened(head()));
+    assert_eq!(a.say("해 줘"), None);
+    a.talk(asks(1));
+    a.fake.wait("dialog true");
+    a.talk(Msg::Closed);
+    assert_eq!(a.chat().state, State::None);
+    assert!(error(&a).contains("새 대화를 여세요"));
+    assert_eq!(a.front(), None);
+    assert_eq!(a.count(CRASH), 1);
+    // 다음 대화는 새 엔진이 연다.
+    a.handle.chat_new();
+    a.until("새 엔진", |a| a.count("talk start") == 3);
+}
+
+#[test]
+fn the_end_is_noticed_only_when_nobody_is_looking() {
+    let a = App::chatting(|_| {});
+    let ends = |end| {
+        assert_eq!(a.say("해 줘"), None);
+        a.talk(done(end));
+        (a.count(END), a.count(CRASH))
+    };
+    a.handle.focused(true);
+    assert_eq!(ends(End::Finished), (1, 0));
+    a.handle.chat_visible(true);
+    a.fake.wait("unnotify chat-end");
+    assert_eq!(ends(End::Finished), (1, 0));
+    assert_eq!(ends(End::Failed), (1, 0));
+    a.handle.focused(false);
+    assert_eq!(ends(End::Failed), (1, 1));
+    // 스스로 멈춘 것은 알리지 않는다.
+    assert_eq!(ends(End::Stopped), (1, 1));
+    a.handle.focused(true);
+    a.handle.chat_visible(false);
+    assert_eq!(ends(End::Finished), (2, 1));
+
+    let shown = a.count("show chat");
+    a.handle.notice_clicked(chat_end(true).click);
+    assert_eq!(a.count("show chat"), shown + 1);
+    assert_eq!(a.count("raise dialog"), 0);
+}
+
+#[test]
+fn a_question_is_noticed_when_the_app_is_behind() {
+    let a = App::chatting(|_| {});
+    assert_eq!(a.say("해 줘"), None);
+    a.handle.focused(true);
+    a.talk(asks(1));
+    assert_eq!(a.count(ASKS), 0);
+    a.handle.focused(false);
+    a.talk(asks(2));
+    a.talk(asks(3));
+    assert_eq!(a.count(ASKS), 1);
+    a.handle.notice_clicked(Click::Chat);
+    assert_eq!(a.count("raise dialog"), 1);
+
+    a.talk(Msg::Withdrawn(2));
+    a.press(Button::Deny);
+    a.fake.wait("talk answer 1 No");
+    assert_eq!(a.count("unnotify chat-asks"), 0);
+    a.press(Button::Deny);
+    a.fake.wait("unnotify chat-asks");
+}
+
+#[test]
+fn a_running_chat_is_stopped_from_the_menu() {
+    let a = App::chatting(|_| {});
+    assert_eq!(
+        a.chat_items(),
+        ("대화 (미리 보기)…".into(), vec![Pick::Chat])
+    );
+    assert_eq!(a.say("해 줘"), None);
+    a.talk(asks(1));
+    a.fake.wait("dialog true");
+    let running = ("대화 — 도는 중".into(), vec![Pick::Chat, Pick::ChatStop]);
+    assert_eq!(a.chat_items(), running);
+
+    // 도는 동안에는 다른 대화를 열지 않는다.
+    a.handle.chat_new();
+    a.handle.chat_folder("/d".into());
+    a.handle.pick(Pick::ChatStop);
+    a.fake.wait("talk stop");
+    assert_eq!(a.chat().state, State::Stopping);
+    assert_eq!(a.front(), None);
+    // 멈추는 사이에 온 물음에는 거부로 답한다.
+    a.talk(asks(2));
+    a.fake.wait("talk answer 2 No");
+    assert_eq!(a.front(), None);
+    a.talk(done(End::Stopped));
+    assert_eq!(a.chat_items().1, [Pick::Chat]);
+    assert_eq!(a.count("talk open /c p"), 1);
+    assert_eq!(a.count("ready /d"), 0);
+    assert_eq!(a.settings.get().chat_folder, "/c");
+}
+
+#[test]
+fn what_is_not_sent_says_why() {
+    let a = App::chatting(|_| {});
+    assert!(a.say(" /undo 지금").unwrap().contains("단추"));
+    assert!(a.say(&"가".repeat(400_000)).unwrap().contains("깁니다"));
+    assert!(a.say("  \n").is_some());
+    assert_eq!(a.chat().state, State::Idle);
+    // 경로로 시작하는 말은 명령이 아니다.
+    assert_eq!(a.say("/etc/hosts 를 설명해 줘"), None);
+    assert!(a.say("하나 더").is_some());
+    let sent = a.fake.all();
+    assert_eq!(
+        sent.iter().filter(|l| l.starts_with("talk send")).count(),
+        1
+    );
+}
+
+#[test]
+fn the_chat_and_a_task_ask_one_after_the_other() {
+    let a = App::chatting(|_| {});
+    a.fake.emit(1, HostMsg::Event(Event::connected("/w")));
+    assert_eq!(a.say("해 줘"), None);
+    a.fake.emit(
+        1,
+        HostMsg::Event(Event::confirm(5, "ls", Some("t"), "/w", "/w", true)),
+    );
+    a.fake.wait("dialog true");
+    a.talk(asks(5));
+    a.chat();
+    a.press(Button::Deny);
+    a.fake.wait("host1 Confirm(5, No)");
+    assert_eq!(a.count("talk answer 5 No"), 0);
+    a.press(Button::Run);
+    a.fake.wait("talk answer 5 Yes");
+    assert_eq!(a.front(), None);
+}
+
+#[test]
+fn quitting_waits_for_the_chat() {
+    let a = App::chatting(|w| w.stubborn_talk = true);
+    assert_eq!(a.say("해 줘"), None);
+    a.talk(asks(1));
+    a.fake.wait("dialog true");
+    a.handle.quit();
+    a.fake.wait("talk dropped");
+    a.fake.wait("host1 Quit");
+    // 정리하는 동안에는 열지 않는다.
+    a.handle.chat_folder("/d".into());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(a.count("ready /d"), 0);
+    assert!(a.fake.at("exit").is_none());
+    a.talk(Msg::Closed);
+    a.fake.wait("exit");
+    assert_eq!(a.fake.at(CRASH), None);
+    assert!(a.fake.at("talk dropped") < a.fake.at("exit"));
+}
+
+#[test]
+fn an_update_replaces_the_app_after_the_chat_ends() {
+    let a = App::chatting(|w| {
+        w.stubborn_talk = true;
+        w.update = Some(Choice::Update(block()));
+        w.install_fails = Some(std::io::ErrorKind::NotFound);
+    });
+    a.handle.pick(Pick::CheckUpdates);
+    assert!(a.title().contains("v0.9.0"));
+    a.press(Button::Choice(0));
+    a.fake.wait("talk dropped");
+    std::thread::sleep(Duration::from_millis(200));
+    let installs = |a: &App| a.fake.all().iter().any(|l| l.starts_with("install"));
+    assert!(!installs(&a));
+    a.talk(Msg::Closed);
+    a.until("바꿔 넣기", installs);
+    // 바꾸지 못해 앱을 계속 쓴다 — 대화도 다시 열 수 있다.
+    a.until("되살림", |a| {
+        a.fake.at("host2 Connect(\"/w\")").is_some()
+    });
+    a.handle.chat_new();
+    a.until("새 대화", |a| a.count("talk start") == 2);
+}

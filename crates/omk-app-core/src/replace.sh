@@ -1,9 +1,12 @@
 #!/bin/bash
 # macOS 앱 바꿔 넣기 — 앱이 끝난 뒤에도 도는 떨어진 프로세스. 0.7.2 의 순서(옆에 복사 → 바꿔치기 → 실패면 되돌림)와 같다.
-# 값은 모두 환경(OMK_*)으로 받는다. API key 는 표준 입력 한 줄로만 받고 찍지 않는다(set -x·echo 금지).
+# 값은 모두 환경(OMK_*)으로 받는다. 키는 표준 입력으로만 받고 찍지 않는다(set -x·echo 금지).
 exec >>"$OMK_LOG" 2>&1
 set -u
-IFS= read -r -t 5 OMK_KEY || OMK_KEY=""
+# 물려받은 같은 이름의 변수가 있으면 넣은 값이 자식의 환경으로 나간다.
+unset OMK_KEY
+# 0 까지 다 받지 못하면(앱이 쓰다 죽었다) 쓰지 않는다.
+IFS= read -r -d '' -t 5 OMK_KEY || OMK_KEY=""
 
 fail() {
   echo "FAIL: $1"

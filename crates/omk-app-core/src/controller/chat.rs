@@ -1,0 +1,611 @@
+//! 이 PC 의 대화를 조율 스레드에 잇는다 — 화면의 말, 상태기계([`crate::chat::model`]), 엔진([`crate::agent`]), 확인 창의 답.
+
+use std::collections::BTreeSet;
+use std::path::{Component, Path};
+use std::sync::Arc;
+use std::time::Instant;
+
+use omk_desk::commands::COMMANDS;
+use omk_desk::context::realpath;
+use omk_desk::desk::Start;
+use omk_desk::providers::{self, Provider};
+use serde::Serialize;
+use tokio::sync::oneshot;
+
+use super::{Controller, Handle, Msg, Shell};
+use crate::agent::{self, End, FindKey, Open, Talk};
+use crate::chat::model::{Block, In, Model, Out, SEND_MAX, State, View};
+use crate::connect::{Key, KeyState};
+use crate::dialog::{Answer, Message};
+use crate::key;
+use crate::keys::Secret;
+use crate::l10n::{Strings, Text};
+use crate::notice::{self, CHAT_ASKS, CHAT_END};
+
+/// 대화 창에서 온 말과 엔진·일꾼의 말.
+pub(super) enum Say {
+    View(u64, oneshot::Sender<View>),
+    More(u64, oneshot::Sender<Vec<Block>>),
+    Send(String, oneshot::Sender<Sent>),
+    Stop,
+    New,
+    PickFolder,
+    Folder(String),
+    OpenConnect,
+    ShowDialog,
+    Visible(bool),
+    Focused(bool),
+    /// 앞의 수는 [`Chat::look`].
+    Ready(u64, String, Ready),
+    /// 앞의 수는 [`Chat::engine_no`].
+    Engine(u64, agent::Msg),
+}
+
+/// 질문을 받았는가.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Sent {
+    pub accepted: bool,
+    /// 받지 않은 까닭. 화면의 언어로 되어 있다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// 대화를 열 준비.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ready {
+    /// 폴더가 없다.
+    NoFolder,
+    /// `.openmake`·`.git` 의 안이라 파일 도구가 듣지 않는다.
+    Private,
+    /// 고른 연결이 없다. 연결의 파일을 읽지 못한 것도 이것이다 — 까닭은 연결 창이 보인다.
+    NoProvider,
+    Go {
+        provider: Provider,
+        /// 홈 폴더 전체다.
+        home: bool,
+        /// 서버에도 이어 둔 폴더다.
+        shared: bool,
+    },
+}
+
+pub(super) struct Chat {
+    model: Model,
+    engine: Option<Box<dyn Talk>>,
+    /// 지금 엔진의 번호 — 끝낸 엔진의 늦은 말을 버린다.
+    engine_no: u64,
+    /// 마지막으로 시작한 준비 확인의 번호. 그 전 것의 답은 버린다.
+    look: u64,
+    /// 지난번 폴더. 비면 없다.
+    folder: String,
+    /// 엔진에 넘길 다음 대화와, 그 머리에 더할 줄.
+    next: Option<(Open, Vec<String>)>,
+    lines: Vec<String>,
+    /// 답을 기다리는 물음.
+    asks: BTreeSet<u64>,
+    /// 물음이 있다고 알림을 냈다.
+    noticed: bool,
+    visible: bool,
+    /// 이 앱의 창이 앞에 있다.
+    focused: bool,
+    /// 첫 실행 이전이 끝나기 전에 메뉴에서 골랐다.
+    early: bool,
+}
+
+impl Chat {
+    pub(super) fn new(folder: String) -> Chat {
+        Chat {
+            model: Model::new(),
+            engine: None,
+            engine_no: 0,
+            look: 0,
+            folder,
+            next: None,
+            lines: Vec::new(),
+            asks: BTreeSet::new(),
+            noticed: false,
+            visible: false,
+            focused: false,
+            early: false,
+        }
+    }
+
+    /// 여는 중이거나 도는 중이다.
+    pub(super) fn is_busy(&self) -> bool {
+        !matches!(self.model.state(), State::None | State::Idle)
+    }
+
+    /// 창을 보고 있지 않다 — 창이 닫혔거나 앱이 앞에 있지 않다.
+    fn is_away(&self) -> bool {
+        !self.visible || !self.focused
+    }
+}
+
+/// 바뀐 것은 [`Shell::chat_changed`] 로 알린다. 화면은 [`Handle::chat`] 으로 다시 읽는다.
+impl Handle {
+    /// `since` 는 앞서 받은 값의 `seq`. 처음이면 0.
+    pub async fn chat(&self, since: u64) -> Option<View> {
+        self.ask(|tx| Msg::Chat(Say::View(since, tx))).await
+    }
+
+    /// 번호가 `before` 보다 작은 옛 조각.
+    pub async fn chat_more(&self, before: u64) -> Option<Vec<Block>> {
+        self.ask(|tx| Msg::Chat(Say::More(before, tx))).await
+    }
+
+    pub async fn chat_send(&self, text: String) -> Option<Sent> {
+        self.ask(|tx| Msg::Chat(Say::Send(text, tx))).await
+    }
+
+    pub fn chat_stop(&self) {
+        self.send(Msg::Chat(Say::Stop));
+    }
+
+    /// 같은 폴더에서 새 대화를 연다.
+    pub fn chat_new(&self) {
+        self.send(Msg::Chat(Say::New));
+    }
+
+    /// 폴더 고르기 창을 띄운다 — 고르면 [`Handle::chat_folder`].
+    pub fn chat_pick_folder(&self) {
+        self.send(Msg::Chat(Say::PickFolder));
+    }
+
+    pub fn chat_folder(&self, path: String) {
+        self.send(Msg::Chat(Say::Folder(path)));
+    }
+
+    pub fn chat_open_connect(&self) {
+        self.send(Msg::Chat(Say::OpenConnect));
+    }
+
+    /// 확인 창을 앞으로 가져온다.
+    pub fn chat_show_dialog(&self) {
+        self.send(Msg::Chat(Say::ShowDialog));
+    }
+
+    /// 대화 창이 열렸거나 닫혔다.
+    pub fn chat_visible(&self, visible: bool) {
+        self.send(Msg::Chat(Say::Visible(visible)));
+    }
+
+    /// 이 앱의 창 가운데 하나가 앞에 있는가.
+    pub fn focused(&self, focused: bool) {
+        self.send(Msg::Chat(Say::Focused(focused)));
+    }
+}
+
+/// 엔진에 넘길 키, 또는 보낼 수 없는 까닭. 키가 있어야 하는데 없으면 키 없이 보내지 않는다.
+fn to_send(strings: &Strings, k: Key) -> Result<Option<Secret>, String> {
+    match k.state {
+        KeyState::None => Ok(None),
+        KeyState::Stored | KeyState::File | KeyState::Env { .. } => Ok(k.value),
+        KeyState::EnvMissing { .. } | KeyState::Elsewhere | KeyState::Unseen => {
+            Err(strings.get(key!("connect.has.needed")).to_owned())
+        }
+        KeyState::Failed => Err(strings.get(key!("chat.key.failed")).to_owned()),
+    }
+}
+
+impl<S: Shell> Controller<S> {
+    pub(super) fn chat_said(&mut self, m: Say, now: Instant) {
+        match m {
+            Say::View(since, tx) => {
+                let mut v = self.chat.model.view(since);
+                self.explain(&mut v.blocks);
+                let _ = tx.send(v);
+            }
+            Say::More(before, tx) => {
+                let mut blocks = self.chat.model.more(before);
+                self.explain(&mut blocks);
+                let _ = tx.send(blocks);
+            }
+            Say::Send(text, tx) => {
+                let why = self.chat_send(text);
+                let _ = tx.send(Sent {
+                    accepted: why.is_none(),
+                    text: why.map(|k| self.strings.get(k).to_owned()),
+                });
+            }
+            Say::Stop => self.chat_step(In::Stop),
+            Say::New => self.chat_look(self.chat.folder.clone()),
+            Say::PickFolder => self.chat_pick_folder(),
+            Say::Folder(f) => self.chat_look(f),
+            Say::OpenConnect => self.shell.show_connect(),
+            Say::ShowDialog => self.raise_dialog(),
+            Say::Visible(on) => {
+                self.chat.visible = on;
+                if on {
+                    self.shell.remove_notice(CHAT_END);
+                    self.shell.chat_changed();
+                }
+            }
+            Say::Focused(on) => self.chat.focused = on,
+            Say::Ready(look, folder, r) if look == self.chat.look => self.chat_ready(folder, r),
+            Say::Ready(..) => {}
+            Say::Engine(no, m) if no == self.chat.engine_no => self.chat_heard(m, now),
+            // 끝낸 엔진이 정리하며 한 말이다.
+            Say::Engine(..) => {}
+        }
+    }
+
+    /// 메뉴에서 — 연 적이 있으면 그것을 보이고(끝났으면 까닭이 거기 있다), 없으면 지난번 폴더와 고른 연결로 연다.
+    pub(super) fn chat_open(&mut self) {
+        if self.early.is_some() {
+            self.chat.early = true;
+        } else if self.chat.model.is_unused() {
+            self.chat_look(self.chat.folder.clone());
+        } else {
+            self.shell.show_chat();
+        }
+    }
+
+    /// 연결을 저장했다 — 고른 폴더에서 그 연결로 대화를 연다. 열려 있는 대화는 버리지 않는다. 그 대화는 열 때의
+    /// 주소와 키를 끝까지 쓰므로, 새 연결은 새 대화부터라고 알린다.
+    pub(super) fn chat_connected(&mut self) {
+        if self.early.is_some() {
+            return self.chat_open();
+        }
+        if self.chat.model.state() == State::None {
+            return self.chat_look(self.chat.folder.clone());
+        }
+        self.chat_keeps_connection();
+        self.shell.show_chat();
+    }
+
+    /// 쓸 연결이 바뀌었다 — 열린 대화가 있으면 그 대화는 앞의 것을 그대로 쓴다고 알린다.
+    pub(super) fn chat_keeps_connection(&mut self) {
+        if self.chat.model.state() != State::None {
+            let text = self.strings.get(key!("chat.connection.later"));
+            self.chat.model.remark(text);
+            self.shell.chat_changed();
+        }
+    }
+
+    /// 첫 실행 이전이 끝났다.
+    pub(super) fn chat_migrated(&mut self) {
+        if std::mem::take(&mut self.chat.early) {
+            self.chat_open();
+        }
+    }
+
+    /// 대화의 알림을 눌렀다.
+    pub(super) fn chat_clicked(&mut self) {
+        self.shell.show_chat();
+        self.raise_dialog();
+    }
+
+    pub(super) fn chat_stop(&mut self) {
+        self.chat_step(In::Stop);
+    }
+
+    /// 확인 창의 답.
+    pub(super) fn chat_answered(&mut self, id: u64, a: Answer) {
+        if let Some(e) = &self.chat.engine {
+            e.answer(id, a);
+        }
+        self.chat.asks.remove(&id);
+        self.chat_step(In::Answered(id));
+    }
+
+    /// 종료나 업데이트의 교체 — 끈을 놓으면 엔진이 정리하고 `Closed` 를 보낸다.
+    pub(super) fn chat_close(&mut self) {
+        self.chat.engine = None;
+    }
+
+    fn raise_dialog(&mut self) {
+        if !self.model.dialogs().is_empty() {
+            self.shell.raise_dialog();
+        }
+    }
+
+    fn chat_pick_folder(&self) {
+        self.shell
+            .pick_chat_folder(self.strings.get(key!("panel.chat")).to_owned());
+    }
+
+    /// 여는 데 드는 것을 일꾼이 본다. 도는 동안에는 열지 않는다.
+    fn chat_look(&mut self, folder: String) {
+        if self.chat.is_busy() || self.model.is_stopping() {
+            return;
+        }
+        if folder.is_empty() {
+            return self.chat_pick_folder();
+        }
+        self.chat.look += 1;
+        let look = self.chat.look;
+        let served = self.model.saved_folders().to_vec();
+        self.work(move |b| {
+            let r = b.chat_ready(&folder, &served);
+            Msg::Chat(Say::Ready(look, folder, r))
+        });
+    }
+
+    fn chat_ready(&mut self, folder: String, r: Ready) {
+        if self.chat.is_busy() || self.model.is_stopping() {
+            return;
+        }
+        let (provider, home, shared) = match r {
+            Ready::NoFolder => return self.chat_pick_folder(),
+            Ready::Private => {
+                return self.model.show(Message::info(
+                    Text::key(key!("chat.folder.title")),
+                    Text::key(key!("chat.folder.private")),
+                ));
+            }
+            Ready::NoProvider => {
+                self.keep_chat_folder(folder);
+                return self.shell.show_connect();
+            }
+            Ready::Go {
+                provider,
+                home,
+                shared,
+            } => (provider, home, shared),
+        };
+        let mut lines = Vec::new();
+        if home {
+            lines.push(self.strings.get(key!("chat.folder.home")).to_owned());
+        }
+        if shared {
+            lines.push(self.strings.get(key!("chat.folder.shared")).to_owned());
+        }
+        // 키가 없는데 보관함을 보면 까닭 없이 키체인 창이 뜬다.
+        let hide = if self.model.has_key {
+            self.keys.load().into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let open = Open {
+            folder: folder.clone(),
+            provider,
+            start: Start::New,
+            hide,
+        };
+        self.keep_chat_folder(folder);
+        self.chat.next = Some((open, lines));
+        self.chat_step(In::Open);
+        self.shell.show_chat();
+    }
+
+    fn keep_chat_folder(&mut self, folder: String) {
+        if folder != self.chat.folder {
+            self.settings.save_chat_folder(&folder);
+            self.chat.folder = folder;
+        }
+    }
+
+    /// 받지 않았으면 그 까닭의 문구.
+    fn chat_send(&mut self, text: String) -> Option<&'static str> {
+        let first = text.split_whitespace().next().unwrap_or("");
+        if COMMANDS.iter().any(|(name, _)| *name == first) {
+            return Some(key!("chat.notSent.command"));
+        }
+        if text.len() > SEND_MAX {
+            return Some(key!("chat.notSent.long"));
+        }
+        if self.chat.model.state() != State::Idle || text.trim().is_empty() {
+            return Some(key!("chat.notSent.now"));
+        }
+        self.chat_step(In::Send(text));
+        None
+    }
+
+    fn chat_step(&mut self, i: In) {
+        for o in self.chat.model.step(i) {
+            match o {
+                Out::EngineOpen => self.engine_open(),
+                Out::EngineSend(text) => self.engine(|e| e.send(text)),
+                Out::EngineStop => self.engine(|e| e.stop()),
+                Out::Refuse(id) => self.engine(|e| e.answer(id, Answer::No)),
+                Out::WithdrawAll => {
+                    self.chat.asks.clear();
+                    self.model.deny_chat();
+                }
+                // 알림은 엔진의 말로 가른다 — 상태기계는 사용자가 멈춘 것을 모른다.
+                Out::Rejected | Out::Ended { .. } => {}
+            }
+        }
+        if self.chat.asks.is_empty() && std::mem::take(&mut self.chat.noticed) {
+            self.shell.remove_notice(CHAT_ASKS);
+        }
+        if self.chat.visible {
+            self.shell.chat_changed();
+        }
+    }
+
+    fn engine(&self, f: impl FnOnce(&dyn Talk)) {
+        if let Some(e) = &self.chat.engine {
+            f(e.as_ref());
+        }
+    }
+
+    fn engine_open(&mut self) {
+        let Some((open, lines)) = self.chat.next.take() else {
+            return;
+        };
+        self.chat.lines = lines;
+        if self.chat.engine.is_none() && !self.engine_start() {
+            return self.chat_step(In::Closed);
+        }
+        self.engine(|e| e.open(open));
+    }
+
+    fn engine_start(&mut self) -> bool {
+        self.chat.engine_no += 1;
+        let (no, tx) = (self.chat.engine_no, self.tx.clone());
+        let sink: agent::Sink = Box::new(move |m| {
+            let _ = tx.send(Msg::Chat(Say::Engine(no, m)));
+        });
+        let backend = Arc::clone(&self.backend);
+        let strings = self.strings.clone();
+        let key: Arc<FindKey> = Arc::new(move |p| to_send(&strings, backend.provider_key(p)));
+        match self.backend.start_chat(self.strings.clone(), key, sink) {
+            Ok(e) => {
+                self.chat.engine = Some(e);
+                self.model.chat_started();
+                true
+            }
+            Err(e) => {
+                eprintln!("chat: {}", e.kind());
+                false
+            }
+        }
+    }
+
+    fn chat_heard(&mut self, m: agent::Msg, now: Instant) {
+        match m {
+            agent::Msg::Opened(mut head) => {
+                head.lines.append(&mut self.chat.lines);
+                self.chat_step(In::Opened(head));
+            }
+            agent::Msg::Failed(why) => self.chat_step(In::Failed(why)),
+            agent::Msg::Update(u) => self.chat_step(In::Update(u)),
+            agent::Msg::Ask { id, subagent, ask } => {
+                let takes = matches!(
+                    self.chat.model.state(),
+                    State::Opening | State::Running | State::Asking
+                );
+                if takes {
+                    self.chat.asks.insert(id);
+                }
+                self.chat_step(In::Ask(id));
+                if !takes {
+                    return;
+                }
+                self.model.chat_asks(id, subagent, ask);
+                if !self.chat.focused && !self.chat.noticed && !self.model.is_stopping() {
+                    self.chat.noticed = true;
+                    self.notify(&notice::chat_asks());
+                }
+            }
+            agent::Msg::Withdrawn(id) => {
+                self.chat.asks.remove(&id);
+                self.model.chat_withdrew(id);
+                self.chat_step(In::Withdrawn(id));
+            }
+            agent::Msg::Done { end, ran_command } => {
+                self.chat_step(In::Done {
+                    ok: end != End::Failed,
+                    ran_command,
+                });
+                if end != End::Stopped {
+                    self.chat_over(end == End::Finished);
+                }
+            }
+            agent::Msg::Closed => {
+                let cut = matches!(self.chat.model.state(), State::Running | State::Asking);
+                self.chat.engine = None;
+                self.chat_step(In::Closed);
+                if cut {
+                    self.chat_over(false);
+                }
+                self.model.chat_ended(now);
+            }
+        }
+    }
+
+    /// 질문이 끝났다 — 보고 있지 않을 때만 알린다.
+    fn chat_over(&self, ok: bool) {
+        if self.chat.is_away() && !self.model.is_stopping() {
+            self.notify(&notice::chat_end(ok));
+        }
+    }
+
+    /// 엔진이 까닭 없이 끝난 자리에 글을 넣는다.
+    fn explain(&self, blocks: &mut [Block]) {
+        for b in blocks {
+            if let Block::Error { text, .. } = b
+                && text.is_empty()
+            {
+                self.strings.get(key!("chat.closed")).clone_into(text);
+            }
+        }
+    }
+}
+
+/// 여는 데 드는 것을 본다. `base` 는 `~/.openmake`. 실제 화면이 없는 OS 에서는 시험만 부른다.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(super) fn ready(
+    base: &Path,
+    home: &str,
+    folder: &str,
+    is_served: impl FnOnce() -> bool,
+) -> Ready {
+    let Some(real) = realpath(folder).ok().filter(|f| Path::new(f).is_dir()) else {
+        return Ready::NoFolder;
+    };
+    let private = |c: Component<'_>| {
+        let name = c.as_os_str();
+        name.eq_ignore_ascii_case(".openmake") || name.eq_ignore_ascii_case(".git")
+    };
+    if Path::new(&real).components().any(private) {
+        return Ready::Private;
+    }
+    let chosen = providers::load(base).ok().flatten().and_then(|all| {
+        let name = all.default.as_deref()?;
+        all.get(name).cloned()
+    });
+    match chosen {
+        None => Ready::NoProvider,
+        Some(provider) => Ready::Go {
+            provider,
+            home: realpath(home).is_ok_and(|h| h == real),
+            shared: is_served(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{Ready, ready};
+
+    #[test]
+    fn a_chat_opens_only_in_a_folder_the_tools_can_use() {
+        let root = std::env::temp_dir().join(format!("omk-chat-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join(".openmake");
+        for d in ["work/.git/hooks", "work/.github", ".openmake/x"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("file"), "").unwrap();
+        let home = root.to_str().unwrap();
+        let look = |f: &str| ready(&base, home, root.join(f).to_str().unwrap(), || true);
+
+        assert_eq!(look("none"), Ready::NoFolder);
+        assert_eq!(look("file"), Ready::NoFolder);
+        assert_eq!(look("work/.git/hooks"), Ready::Private);
+        assert_eq!(look(".openmake/x"), Ready::Private);
+        assert_eq!(look("work"), Ready::NoProvider);
+
+        let file = base.join("providers.json");
+        let write = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            // 남이 읽을 수 있는 파일은 읽지 않는다.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600)).unwrap();
+            }
+        };
+        write("{ 깨진 파일");
+        assert_eq!(look("work"), Ready::NoProvider);
+        write(
+            r#"{"version":1,"default":"b","providers":{
+                "a":{"base_url":"http://127.0.0.1:1/v1"},
+                "b":{"base_url":"http://127.0.0.1:2/v1"}}}"#,
+        );
+        for (folder, whole) in [("work", false), ("work/.github", false), ("", true)] {
+            let Ready::Go {
+                provider,
+                home,
+                shared,
+            } = look(folder)
+            else {
+                panic!("{folder}: {:?}", look(folder));
+            };
+            assert_eq!((provider.name.as_str(), home, shared), ("b", whole, true));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

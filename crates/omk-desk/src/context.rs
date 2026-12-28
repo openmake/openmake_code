@@ -13,6 +13,8 @@ pub enum Stop {
     Exit(u8),
     /// `오류: …` 로 알리고 1(Node 판의 `main().catch`).
     Error(String),
+    /// [`Stop::Error`] 와 같다. 글에 터미널에서만 맞는 말이 들어, 다른 화면은 `name` 을 보고 제 문구를 쓴다.
+    Named { name: &'static str, text: String },
 }
 
 impl From<String> for Stop {

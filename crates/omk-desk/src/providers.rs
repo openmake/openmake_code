@@ -146,6 +146,14 @@ pub fn valid_name(n: &str) -> bool {
 pub const ENV_NAME_HERE: &str =
     "환경 변수의 이름을 적는 자리입니다 — 키는 환경 변수에 두고 그 이름을 적으세요";
 
+/// 오류 글에 적을 이름 — 이름의 자리에 키를 적었으면 가린다.
+pub fn shown_name(n: &str) -> String {
+    match looks_like_key(n) {
+        true => "[REDACTED]".to_owned(),
+        false => omk_agent::model_name(n),
+    }
+}
+
 /// 변수 이름의 글자만으로 된 키인가 — 알려진 머리말이 붙었거나, `_` 로 나눈 한 토막이 길고 숫자가 섞였다.
 pub fn looks_like_key(n: &str) -> bool {
     const HEADS: [&str; 10] = [
@@ -222,7 +230,7 @@ fn valid_base_url(url: &str) -> bool {
 }
 
 fn provider(name: String, v: Value) -> Result<Provider, String> {
-    let at = format!("{FILE}.providers.{name}");
+    let at = format!("{FILE}.providers.{}", shown_name(&name));
     let mut f = Fields::new(&at, v)?;
     let base_url = f
         .text("base_url")?
@@ -418,6 +426,71 @@ pub fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<Kept, St
     }
     write()?;
     Ok(Kept::Saved(None))
+}
+
+/// 있는 파일의 한 곳만 바꾼다. [`keep`] 과 달리 읽지 못하는 파일은 옮기지 않는다 — 새로 넣을 것이 없어, 옮기면 연결만 사라진다.
+fn change(
+    base: &Path,
+    name: &str,
+    edit: impl FnOnce(&mut Providers) -> Option<()>,
+) -> Result<(), String> {
+    let missing = || format!("{FILE}: 없는 연결입니다 — {name}");
+    if !valid_name(name) {
+        // 이름은 적지 않는다.
+        return Err(format!("{FILE}: 없는 연결입니다"));
+    }
+    if load(base)?.is_none() {
+        return Err(missing());
+    }
+    let _one = lock(base)?;
+    let mut all = load(base)?.unwrap_or_default();
+    edit(&mut all).ok_or_else(missing)?;
+    let text = serialize(&all);
+    parse(&text)?;
+    replace(base, FILE, &text)
+}
+
+/// 기본으로 고르기만 한다.
+pub fn choose(base: &Path, name: &str) -> Result<(), String> {
+    change(base, name, |all| {
+        let name = all.get(name)?.name.clone();
+        all.default = Some(name);
+        Some(())
+    })
+}
+
+/// 연결을 지운다. 고른 것이었으면 고른 것이 없게 된다 — 다른 연결을 대신 고르면 읽은 파일이 뜻하지 않은 곳으로 나간다.
+pub fn forget(base: &Path, name: &str) -> Result<(), String> {
+    change(base, name, |all| {
+        all.get(name)?;
+        all.all.retain(|p| p.name != name);
+        if all.default.as_deref() == Some(name) {
+            all.default = None;
+        }
+        Some(())
+    })
+}
+
+/// 모델을 바꾸고 그 연결을 기본으로 고른다 — 한 번에 쓰므로 하나만 바뀌는 일이 없다. `context` 를 주면 그 모델에 쓰일 컨텍스트 크기도 바꾼다.
+pub fn set_model(
+    base: &Path,
+    name: &str,
+    model: &str,
+    context: Option<usize>,
+) -> Result<(), String> {
+    change(base, name, |all| {
+        let p = all.all.iter_mut().find(|p| p.name == name)?;
+        p.model = Some(model.to_owned());
+        if let Some(n) = context {
+            // 모델마다 적힌 값이 먼저 쓰인다([`Provider::context_of`]).
+            match p.models.get_mut(model) {
+                Some(own) => *own = n,
+                None => p.context_tokens = Some(n),
+            }
+        }
+        all.default = Some(name.to_owned());
+        Some(())
+    })
 }
 
 /// 읽지 못하는 파일을 옮기고 `write` 로 새로 쓴다 — 옮긴 이름. 쓰지 못하면(디스크가 찼을 때 등) 제자리에 돌려놓는다. 잠금을 쥐고 부른다.

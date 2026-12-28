@@ -19,6 +19,7 @@ pub const API_KEY_ENV: &str = "OMK_COMPANION_API_KEY";
 pub const BROWSER_ENV: &str = "OMK_COMPANION_BROWSER";
 /// 호스트 이름 조회 한도 — 넘으면 `localhost`.
 pub const HOSTNAME_TIMEOUT_MS: u64 = 2000;
+const SANDBOX_ENV: &str = "OMK_BRIDGE_SANDBOX";
 #[cfg(not(windows))]
 const HOSTNAME_BIN: &str = "/bin/hostname";
 const HOSTNAME_FALLBACK: &str = "localhost";
@@ -164,7 +165,7 @@ impl Host {
         Host {
             env,
             platform,
-            sandbox_enabled: sandbox_enabled(platform, var("OMK_BRIDGE_SANDBOX").as_deref()),
+            sandbox_enabled: sandbox_enabled(platform, var(SANDBOX_ENV).as_deref()),
             auto_approve_all: auto_approve_from_env(var("OMK_BRIDGE_AUTO_APPROVE").as_deref()),
             fs_timeout_ms: fs_timeout_from_env(var("OMK_BRIDGE_FS_TIMEOUT_MS").as_deref()),
             tool_timeouts: ToolTimeouts {
@@ -182,6 +183,19 @@ impl Host {
     /// 자동 승인을 환경이 아니라 부르는 쪽이 정한다 — 앱은 물려받은 환경 변수로 묻지 않고 실행하지 않는다.
     pub fn with_auto_approve(mut self, on: bool) -> Host {
         self.auto_approve_all = on;
+        self
+    }
+
+    /// 셸 명령을 가둘지를 환경이 아니라 부르는 쪽이 정한다. macOS 와 Linux 에서만 뜻이 있다 — Windows 에는 가둘 방법이 없다.
+    pub fn with_sandbox(mut self, on: bool) -> Host {
+        let off = (!on).then_some("0");
+        self.sandbox_enabled = sandbox_enabled(self.platform, off);
+        // Linux 의 bwrap 은 코어가 이 표에서 본다.
+        self.env
+            .retain(|(k, v)| k != SANDBOX_ENV || (v == "0") == off.is_some());
+        if off.is_some() && !self.env.iter().any(|(k, _)| k == SANDBOX_ENV) {
+            self.env.push((SANDBOX_ENV.to_owned(), "0".to_owned()));
+        }
         self
     }
 
@@ -242,7 +256,7 @@ mod tests {
     use omk_bridge_conn::device_id::DeviceIdentity;
     use omk_bridge_core::exec_env::build_exec_env;
 
-    use super::{API_KEY_ENV, Host};
+    use super::{API_KEY_ENV, Host, Platform, SANDBOX_ENV};
 
     /// PR-3.2 D-229 ① — 호스트 환경에 키 이름이 있어도 exec 자식 환경(코어 허용 목록)에는 없다.
     #[test]
@@ -279,6 +293,32 @@ mod tests {
             host.auto_approve_all = from_env;
             host = host.with_auto_approve(asked);
             assert_eq!(host.auto_approve_all, asked);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 부르는 쪽이 정한 값이 물려받은 환경을 이긴다 — macOS 는 호스트의 값으로, Linux 는 코어에 넘기는 표로 가른다.
+    #[test]
+    fn the_caller_decides_the_sandbox() {
+        let tmp = std::env::temp_dir().join(format!("omk-host-box-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let off = (SANDBOX_ENV.to_owned(), "0".to_owned());
+        for from_env in [
+            vec![],
+            vec![off.clone()],
+            vec![(off.0.clone(), "1".to_owned())],
+        ] {
+            for asked in [true, false] {
+                let identity = DeviceIdentity::load_or_create(&tmp).unwrap();
+                let host = Host::new("/tmp".into(), &tmp, identity, false, from_env.clone());
+                let host = host.with_sandbox(asked);
+                assert_eq!(host.env.contains(&off), !asked, "{from_env:?}");
+                assert!(host.env.len() <= 1, "{:?}", host.env);
+                assert_eq!(
+                    host.sandbox_enabled,
+                    asked && host.platform == Platform::Darwin
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }

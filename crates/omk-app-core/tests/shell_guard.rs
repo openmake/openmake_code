@@ -26,6 +26,24 @@ fn code(p: &str) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+/// 키를 새 판에 넘기는 것은 macOS 뿐이다. Windows 의 보관함은 판이 바뀌어도 창 없이 읽히므로, 넘기면 키가 지나는 길만 늘어난다.
+#[test]
+fn only_macos_hands_keys_to_the_next_version() {
+    let lib = code("crates/omk-app-core/src/lib.rs");
+    assert!(lib.contains("#[cfg(target_os = \"macos\")]\npub mod handoff;"));
+    let c = code("crates/omk-app-core/src/controller.rs");
+    let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
+    for windows in [
+        "#[cfg(windows)] fn handoff(&self) -> Option<Secret> { None }",
+        "#[cfg(windows)] fn install(&self, file: &Staged, _: Option<&Secret>, _: &Strings) -> std::io::Result<()> { update::launch_installer(file) }",
+    ] {
+        assert!(c.contains(windows), "{windows}");
+    }
+    let migrate = c.split("#[cfg(windows)] fn migrate(").nth(1).unwrap();
+    let migrate = migrate.split(" fn ").next().unwrap();
+    assert!(!migrate.contains("self.models"), "{migrate}");
+}
+
 /// OS 보관함을 여는 코드는 `keys.rs` 에만 있다 — 거기서 격리 실행을 가른다(`keys::store`). 다른 곳에서 열면 격리 시험이 사용자의
 /// 보관함을 건드린다.
 #[test]
@@ -63,7 +81,34 @@ fn only_keys_rs_opens_the_os_key_store() {
 }
 
 /// 표가 바뀌면 PR 에서 눈에 띄게 여기 글자로 둔다.
-const OPEN: [(&str, &[&str]); 3] = [
+const OPEN: [(&str, &[&str]); 5] = [
+    (
+        "chat",
+        &[
+            "allow-chat-more",
+            "allow-chat-new",
+            "allow-chat-open-connect",
+            "allow-chat-pick-folder",
+            "allow-chat-send",
+            "allow-chat-show-dialog",
+            "allow-chat-stop",
+            "allow-chat-view",
+            "allow-strings",
+        ],
+    ),
+    (
+        "connect",
+        &[
+            "allow-connect-find",
+            "allow-connect-forget",
+            "allow-connect-guide",
+            "allow-connect-save",
+            "allow-connect-test",
+            "allow-connect-use",
+            "allow-connect-view",
+            "allow-strings",
+        ],
+    ),
     (
         "dialog",
         &[
@@ -185,7 +230,7 @@ fn pages_load_nothing_from_outside_and_cannot_run_inline_code() {
     );
     assert_eq!(
         sec["capabilities"],
-        serde_json::json!(["settings", "dialog", "tasks"])
+        serde_json::json!(["settings", "dialog", "tasks", "chat", "connect"])
     );
     assert_eq!(conf["app"]["windows"], serde_json::json!([]));
     assert_eq!(conf["identifier"], omk_app_core::identity::BUNDLE_ID);
@@ -195,20 +240,56 @@ fn pages_load_nothing_from_outside_and_cannot_run_inline_code() {
         let text = std::fs::read_to_string(&p).unwrap();
         // 받은 값을 HTML 로 읽는 길과 바깥 주소.
         for bad in [
-            "innerHTML =",
+            ".innerHTML",
             "outerHTML",
             "insertAdjacentHTML",
+            "setHTMLUnsafe",
+            "createContextualFragment",
+            "DOMParser",
+            "srcdoc",
             "document.write",
             "eval(",
             "new Function",
+            "javascript:",
             "http://",
             "https://",
             " onclick=",
             " style=\"",
+            ".style.",
+            "cssText",
+            // 받은 것을 웹뷰에 남기거나 다른 길로 내보내지 않는다.
+            "localStorage",
+            "sessionStorage",
+            "indexedDB",
+            "XMLHttpRequest",
+            "WebSocket",
+            "fetch(",
         ] {
             assert!(!text.contains(bad), "{}: {bad}", p.display());
         }
     }
+}
+
+/// 한글을 조합하는 중의 Enter 는 보내기가 아니다. 두 웹뷰가 조합을 끝내는 Enter 를 다르게 알릴 수 있어 둘 다 본다. 키는 가려서 받는다.
+#[test]
+fn typing_is_not_sent_while_composing_and_keys_are_masked() {
+    let chat = read("crates/omk-app/ui/chat.js");
+    assert!(chat.contains("e.isComposing || e.keyCode === 229"));
+    let connect = read("crates/omk-app/ui/connect.html");
+    assert!(connect.contains("<input type=\"password\" id=\"key\""));
+}
+
+/// 확인 창은 한 덩이를 줄마다 나눠 그리고 접힌 줄을 들여 쓴다. 실제 폭에서의 꼴은 연기 시험(`tools/app-smoke/smoke.cjs`)이 잰다.
+#[test]
+fn a_wrapped_line_is_indented() {
+    let js = read("crates/omk-app/ui/dialog.js");
+    assert_eq!(js.matches("pre.append(rows(").count(), 2);
+    assert_eq!(js.matches("el('pre', 'command');").count(), 2);
+    let css = read("crates/omk-app/ui/style.css");
+    assert!(css.contains(
+        ".dialog .row, .dialog .where { padding-left: 2ch; text-indent: -2ch; direction: ltr; unicode-bidi: bidi-override; }"
+    ));
+    assert!(css.contains("padding-left: 10ch; text-indent: -10ch;"));
 }
 
 /// 판은 루트 `Cargo.toml` 한 곳에만 있다 — 앱·CLI·설치 파일이 모두 그것을 읽는다. 릴리스 태그와는 `tools/release.mjs` 가 견준다.

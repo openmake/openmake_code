@@ -2,24 +2,24 @@
 //! (그때는 이 창을 부르지 않는다).
 
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmKind, ConfirmRequest};
-use omk_bridge_core::platform::Platform;
 use omk_bridge_host::visible;
+use omk_desk::ask::{self, Line, Place, Regain, What};
 use tokio::sync::oneshot;
 
 use crate::out;
-use crate::text::{head16, len16};
+use crate::text::len16;
 use crate::tty::{self, Dialog, Terminal, Tty};
 
 /// 먼저 보이는 명령 글자 수 — 넘으면 전체 보기(v)를 안내한다.
-pub(crate) const PREVIEW_CHARS: usize = 800;
+pub(crate) const PREVIEW_CHARS: usize = ask::COMMAND.chars;
 
-/// 확인 창 제목 — 코어가 알려 주는 종류로만 정한다(본문은 서버가 정할 수 있는 글이다).
-fn title(kind: ConfirmKind, long: bool) -> &'static str {
-    match kind {
-        ConfirmKind::Exec if long => "에이전트가 계속 도는 서버를 띄우려 합니다",
-        ConfirmKind::Exec => "에이전트가 셸 명령을 실행하려 합니다",
-        ConfirmKind::Tool => "에이전트가 개발 도구를 실행하려 합니다",
-        ConfirmKind::Upload => "에이전트가 이 PC 의 파일을 웹사이트에 올리려 합니다",
+/// 확인 창 제목.
+fn title(what: What) -> &'static str {
+    match what {
+        What::Server => "에이전트가 계속 도는 서버를 띄우려 합니다",
+        What::Command => "에이전트가 셸 명령을 실행하려 합니다",
+        What::Tool => "에이전트가 개발 도구를 실행하려 합니다",
+        What::Upload => "에이전트가 이 PC 의 파일을 웹사이트에 올리려 합니다",
     }
 }
 
@@ -43,10 +43,10 @@ pub(crate) fn command(shown: &str, lines: usize, label: &str) -> String {
     )
 }
 
-/// 선택지 줄과 일괄 승인(a) 여부. `bulk` 는 일괄 승인이 미치는 범위의 이름(`이 작업`·`이 세션`)이고, 받지 않으면 `None` 이다. a 는 작업이 있고 코어가 받을 때(`bulk` — exec 샌드박스가 켜진 macOS)만 안내한다. 받지 않는 환경
-/// (Windows·Linux·`OMK_BRIDGE_SANDBOX=0`)에서는 매번 확인한다.
-fn choices(task: Option<&str>, cut: bool, bulk: Option<&str>) -> (String, bool) {
-    let all = bulk.filter(|_| task.is_some_and(|t| !t.is_empty()));
+/// 선택지 줄과 일괄 승인(a) 여부. `bulk` 는 일괄 승인이 미치는 범위의 이름(`이 작업`·`이 세션`)이고, 코어가 받지 않으면
+/// `None` 이다.
+fn choices(task: Option<&str>, long: bool, cut: bool, bulk: Option<&str>) -> (String, bool) {
+    let all = bulk.filter(|_| ask::offers_all(task, long, true));
     let line = match all {
         Some(span) => format!("y=실행 / a={span} 동안 모두 / n=거부"),
         None => "y=실행 / n=거부".to_owned(),
@@ -75,13 +75,13 @@ pub(crate) fn from(subagent: Option<&str>) -> String {
 
 /// 이 PC 에서 허용한 것을 가두지 못할 때 제목 바로 아래에 보이는 줄. 막을 수 없는 것을 막는 것처럼 보이지 않게, 허용하면 무엇을 읽을 수 있는지
 /// 그대로 적는다. 격리를 되찾는 방법은 그것이 맞는 곳에서만 알린다.
-fn unconfined_notice(platform: Platform, opted_out: bool) -> String {
-    let how = if opted_out {
-        " OMK_BRIDGE_SANDBOX=0 을 지우면 다시 가둡니다."
-    } else if platform == Platform::Linux {
-        " bubblewrap(bwrap)이 설치돼 있고 사용자 네임스페이스가 허용된 PC 면 가둡니다(README)."
-    } else {
-        ""
+fn unconfined_notice(how: Regain) -> String {
+    let how = match how {
+        Regain::Unset => " OMK_BRIDGE_SANDBOX=0 을 지우면 다시 가둡니다.",
+        Regain::Bubblewrap => {
+            " bubblewrap(bwrap)이 설치돼 있고 사용자 네임스페이스가 허용된 PC 면 가둡니다(README)."
+        }
+        Regain::Never => "",
     };
     format!(
         "  \x1b[31m격리 없이 실행됩니다\x1b[0m — 허용하면 내 권한 그대로 돌아 로그인 토큰·대화 기록·SSH 키도 읽을 수 있습니다.{how}"
@@ -90,28 +90,29 @@ fn unconfined_notice(platform: Platform, opted_out: bool) -> String {
 
 /// 무엇을 묻는지와 어느 폴더인지 — 한 줄. 가두지 못하면 그 아래 한 줄 더.
 fn head(req: &ConfirmRequest, subagent: Option<&str>, note: Option<&str>) -> String {
-    let mut out = format!(
-        "\x1b[33m⚠ {}{}\x1b[0m (폴더: {})",
-        from(subagent),
-        title(req.kind, req.long),
-        visible::line(&req.base)
-    );
-    if req.long {
-        out.push_str("\n  끝낼 때까지 돌며 포트를 엽니다. 네트워크는 막지 않습니다.");
-    }
-    // 스킬 줄은 알림이지 경계가 아니다.
-    if let Some(note) = note {
-        out.push_str(&format!("\n\x1b[33m{}\x1b[0m", visible::line(note)));
-    }
-    if !req.confined {
-        let opted_out = std::env::var("OMK_BRIDGE_SANDBOX").is_ok_and(|v| v == "0");
-        out.push('\n');
-        out.push_str(&unconfined_notice(
-            omk_bridge_host::host::platform(),
-            opted_out,
-        ));
-    }
-    out
+    let place = Place {
+        platform: omk_bridge_host::host::platform(),
+        opted_out: std::env::var("OMK_BRIDGE_SANDBOX").is_ok_and(|v| v == "0"),
+    };
+    let said = ask::lines(req, subagent, note, place).into_iter();
+    let said = said.map(|line| match line {
+        Line::Title {
+            subagent,
+            what,
+            folder,
+        } => format!(
+            "\x1b[33m⚠ {}{}\x1b[0m (폴더: {})",
+            from(subagent),
+            title(what),
+            visible::line(folder)
+        ),
+        Line::KeepsRunning => {
+            "  끝낼 때까지 돌며 포트를 엽니다. 네트워크는 막지 않습니다.".to_owned()
+        }
+        Line::Skill(note) => format!("\x1b[33m{}\x1b[0m", visible::line(note)),
+        Line::Unconfined(how) => unconfined_notice(how),
+    });
+    said.collect::<Vec<_>>().join("\n")
 }
 
 /// 전체 화면의 확인 창에 보일 글 — 자르지 않은 전문이다.
@@ -124,9 +125,8 @@ pub(crate) fn whole(req: &ConfirmRequest, subagent: Option<&str>, note: Option<&
     )
 }
 
-/// 일괄 승인을 내놓아도 되는가 — [`choices`] 와 같은 판정이다.
 pub(crate) fn offers_all(req: &ConfirmRequest, bulk: Option<&str>) -> bool {
-    choices(req.task_id.as_deref(), false, bulk.filter(|_| !req.long)).1
+    ask::offers_all(req.task_id.as_deref(), req.long, bulk.is_some())
 }
 
 pub(crate) async fn ask(
@@ -177,20 +177,20 @@ async fn ask_on(
     note: Option<&str>,
 ) -> ConfirmAnswer {
     // 긴 명령은 앞부분만 보이되 잘렸음을 알리고, 전문을 본 뒤 정하게 한다 — 뒤쪽을 못 본 채 허용하지 않게.
-    let len = len16(&req.command);
-    let cut = len > PREVIEW_CHARS;
+    let (head_of, cut) = ask::head(&req.command, ask::COMMAND);
     let lines = req.command.split('\n').count();
     let label = label(req.kind);
     let shown = if cut {
         format!(
-            "{}\n  \x1b[33m… 전체 {len}자 중 {PREVIEW_CHARS}자만 표시 (v=전체 보기)\x1b[0m",
-            command(&head16(&req.command, PREVIEW_CHARS), lines, label)
+            "{}\n  \x1b[33m… 전체 {}자 중 {PREVIEW_CHARS}자만 표시 (v=전체 보기)\x1b[0m",
+            command(&head_of, lines, label),
+            len16(&req.command)
         )
     } else {
         command(&req.command, lines, label)
     };
     term.say(&format!("\n{}\n  {shown}", head(req, subagent, note)));
-    let (line, allow_all) = choices(req.task_id.as_deref(), cut, bulk.filter(|_| !req.long));
+    let (line, allow_all) = choices(req.task_id.as_deref(), req.long, cut, bulk);
     loop {
         // 입력이 끝났으면 답할 사람이 없다 — 거부.
         let Some(a) = term.ask(&format!("  {line}: ")).await else {
@@ -213,7 +213,9 @@ mod tests {
 
     use tokio::sync::oneshot;
 
-    use super::{answer, ask_on, choices, command, hold, offers_all, unconfined_notice, whole};
+    use super::{
+        Place, answer, ask, ask_on, choices, command, hold, offers_all, unconfined_notice, whole,
+    };
     use crate::pending::testing::{FakeTerm, run};
     use crate::tty::Tty;
     use omk_bridge_core::pending_exec::Gone;
@@ -252,7 +254,7 @@ mod tests {
     #[test]
     fn bulk_choice_needs_a_task_and_a_sandbox() {
         assert_eq!(
-            choices(Some("t"), false, Some("이 작업")),
+            choices(Some("t"), false, false, Some("이 작업")),
             ("y=실행 / a=이 작업 동안 모두 / n=거부".into(), true)
         );
         for (task, bulk) in [
@@ -261,7 +263,7 @@ mod tests {
             (Some(""), Some("이 작업")),
         ] {
             assert_eq!(
-                choices(task, true, bulk),
+                choices(task, false, true, bulk),
                 ("y=실행 / n=거부 / v=전체 보기".into(), false),
                 "{task:?} {bulk:?}"
             );
@@ -481,11 +483,15 @@ mod tests {
 
     #[test]
     fn the_notice_says_how_to_get_the_sandbox_back_only_where_that_is_true() {
-        assert!(
-            unconfined_notice(Platform::Darwin, true).contains("OMK_BRIDGE_SANDBOX=0 을 지우면")
-        );
-        assert!(unconfined_notice(Platform::Linux, false).contains("bubblewrap"));
-        let windows = unconfined_notice(Platform::Win32, false);
+        let notice = |platform, opted_out| {
+            unconfined_notice(ask::regain(Place {
+                platform,
+                opted_out,
+            }))
+        };
+        assert!(notice(Platform::Darwin, true).contains("OMK_BRIDGE_SANDBOX=0 을 지우면"));
+        assert!(notice(Platform::Linux, false).contains("bubblewrap"));
+        let windows = notice(Platform::Win32, false);
         assert!(!windows.contains("bubblewrap") && !windows.contains("OMK_BRIDGE_SANDBOX"));
     }
 

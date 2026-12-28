@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use omk_agent::{
-    Access, AgentError, AgentOptions, Asker, Began, ChangePolicy, ChatClient, Conversation,
-    McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Redactor, Tools, Withdrawn,
-    external_provider, find_model, instructions, overhead, run,
+    Access, AgentError, AgentOptions, Asker, Began, ChangePolicy, ChatClient, Compacted,
+    Conversation, Event, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Redactor,
+    Tools, Withdrawn, compact, external_provider, find_model, instructions, overhead, run, usage,
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn, KeptSandbox};
@@ -38,7 +38,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 const RESPONSE_MAX: usize = 16 * 1024 * 1024;
 const MAX_STEPS: usize = 50;
 /// 서버가 모델의 컨텍스트 크기를 주지 않을 때 — openmake_llm 의 기본값(`DEFAULT_NUM_CTX`)과 같다.
-const CONTEXT_DEFAULT: usize = 32_768;
+pub const CONTEXT_DEFAULT: usize = 32_768;
 const NOT_A_TERMINAL: &str = "표준 입력이 터미널이 아니라 물을 수 없어 파일 변경을 거절했습니다(--auto-edit 를 주면 묻지 않고 고칩니다)";
 const NO_ONE_TO_ASK_MCP: &str = "표준 입력이 터미널이 아니라 물을 수 없어 MCP 도구를 거절했습니다(설정의 permissions.mcp 에서 allow 로 둔 것만 부릅니다)";
 /// `/mcp` 와 시작 알림에 보이는 서버 글의 길이(UTF-16 단위).
@@ -98,9 +98,26 @@ fn without_port(url: &str) -> bool {
     host.is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]")
 }
 
+/// 키를 거절당했을 때의 글. `keyed` 는 키를 보냈는가다.
+///
+/// 앱이 만든 연결은 `providers.json` 에 키 칸이 없다 — 파일을 보라고만 하면 거기서 틀린 것을 찾지 못한다. 앱이 만들었는지는 파일로 알 수 없어
+/// "앱에서 만든 연결이면"이라고 적는다. 앱처럼 파일 밖의 키를 준 쪽에는 붙이지 않는다.
+fn key_refused(p: &providers::Provider, keyed: bool) -> String {
+    let said = format!(
+        "키가 받아들여지지 않았습니다 — providers.json 의 {} 을 확인하세요",
+        p.name
+    );
+    if keyed || p.key != providers::KeySource::None {
+        return said;
+    }
+    format!(
+        "{said}\n이 연결에는 키가 적혀 있지 않습니다. 앱에서 만든 연결이면 키는 앱에만 있습니다 — openmake-code agent setup 으로 넣으세요"
+    )
+}
+
 /// 모델 서버의 오류를 연결에 맞는 글로 — 로그인·스코프 안내는 OpenMake 연결에서만 한다. 직접 연결은 서버마다 `code` 가 달라 상태 코드로만
 /// 가른다.
-fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
+fn link_reason(link: &Link, e: &ApiError, model: Option<&str>, keyed: bool) -> String {
     let Link::Direct(p) = link else {
         return reason(e);
     };
@@ -125,10 +142,7 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
         );
     }
     match e.status() {
-        Some(401 | 403) => format!(
-            "키가 받아들여지지 않았습니다 — providers.json 의 {} 을 확인하세요",
-            p.name
-        ),
+        Some(401 | 403) => key_refused(p, keyed),
         Some(404) => {
             let model = model.map_or(String::new(), |m| format!(", 모델 {}", visible::line(m)));
             let v1 = match p.base_url.contains("/v1") {
@@ -144,6 +158,16 @@ fn link_reason(link: &Link, e: &ApiError, model: Option<&str>) -> String {
             "{said} — 컨텍스트를 넘었다면 providers.json 의 context_tokens 를 서버의 실제 크기로 적으세요"
         ),
         _ => said,
+    }
+}
+
+/// 모델 서버의 오류로 멈춘다. 이름은 직접 연결이 키를 거절당했으면 `key`, 나머지는 `link` 다 — 글은 CLI 의 것이라 다른 화면은 이름을 보고 제
+/// 문구를 쓴다.
+fn link_stop(link: &Link, e: &ApiError, model: Option<&str>, keyed: bool) -> Stop {
+    let refused = link.is_direct() && matches!(e.status(), Some(401 | 403));
+    Stop::Named {
+        name: if refused { "key" } else { "link" },
+        text: link_reason(link, e, model, keyed),
     }
 }
 
@@ -163,7 +187,7 @@ fn remote_notice(base_url: &str, going: bool) -> String {
 /// 에이전트를 돌리는 데 드는 것 한 벌.
 pub struct Desk<'a> {
     /// 무엇으로 붙었는가.
-    pub link: Link,
+    link: Link,
     /// 원격 목적지 알림을 이미 찍었는가.
     told_remote: AtomicBool,
     ctx: &'a Context,
@@ -173,17 +197,21 @@ pub struct Desk<'a> {
     env: Box<Env>,
     /// 명령을 묻지 않고 허용하는가.
     auto_approve: bool,
+    /// 셸 명령과 로컬 MCP 서버를 가두는가.
+    confine: bool,
     around: Option<Box<dyn Around>>,
     /// 가두지 못한다고 이미 알렸는가 — `/clear` 로 도구를 다시 만들어도 되풀이하지 않는다.
     told_unconfined: AtomicBool,
     folder: String,
     /// 이 폴더의 샌드박스로 정한 것 — `/clear` 뒤에도 잇는다.
     sandbox: KeptSandbox,
-    pub client: ChatClient,
+    client: ChatClient,
     pub models: Vec<Model>,
+    /// 키를 보내는가 — 거절당했을 때의 글이 달라진다.
+    keyed: bool,
     args: Wants,
     settings: Settings,
-    pub mcp: Arc<McpServers>,
+    mcp: Arc<McpServers>,
     pub store: Store,
     /// 이을 세션이 마지막으로 붙은 곳 — 지금과 다르면 옮겨도 되는지 이미 물었다.
     last_link: Option<(String, String)>,
@@ -195,7 +223,7 @@ pub struct Desk<'a> {
     /// 도구가 결과를 자르기 전에 가릴 값.
     secrets: Redactor,
     /// 사용자 확장 — 확인 창의 닫힘도 쥔다.
-    pub gathered: Arc<Gathered>,
+    gathered: Arc<Gathered>,
     /// 허락된 꾸러미의 `mcp.json` — 서버마다 따로 묻는다.
     bundle_mcp: Vec<(String, String)>,
 }
@@ -246,7 +274,7 @@ pub struct Session {
     pub talk: Conversation,
     /// 전체 화면은 턴이 도는 동안에도 파일 이름을 여기서 찾는다.
     pub tools: Arc<Tools>,
-    pub opts: AgentOptions,
+    opts: AgentOptions,
     pub undo: Arc<Mutex<UndoStore>>,
     /// 지금 질문의 번호 — 변경 기록의 닫힘이 읽는다.
     pub question: Arc<AtomicUsize>,
@@ -261,6 +289,10 @@ pub struct Session {
 impl Session {
     pub fn store(&self) -> MutexGuard<'_, UndoStore> {
         self.undo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn opts(&self) -> &AgentOptions {
+        &self.opts
     }
 
     pub fn set_access(&mut self, access: Access) {
@@ -278,7 +310,7 @@ impl<'a> Desk<'a> {
         dir: &str,
         args: Wants,
         link: Link,
-        secrets: Vec<String>,
+        mut secrets: Vec<String>,
     ) -> Result<Desk<'a>, Stop> {
         let Given {
             front,
@@ -286,6 +318,7 @@ impl<'a> Desk<'a> {
             key,
             env,
             auto_approve,
+            sandbox,
             mut around,
         } = given;
         let url = match &link {
@@ -297,7 +330,7 @@ impl<'a> Desk<'a> {
             return Err(Stop::Exit(1));
         }
         let folder = context::realpath(dir)?;
-        let (settings, notice) = agent_config::load(&ctx.dir, &folder)?;
+        let (settings, notice) = agent_config::load(&ctx.dir, &folder, &*env)?;
         if let Some(n) = notice {
             notes.warn("settings", &format!("주의: {n}"));
         }
@@ -312,29 +345,28 @@ impl<'a> Desk<'a> {
             timeout: CALL_TIMEOUT,
             body_max_bytes: RESPONSE_MAX,
         };
+        let own = match &link {
+            Link::OpenMake(cfg) => Some(cfg.api_key.clone()),
+            Link::Direct(p) => key(p)?,
+        };
+        if let Some(k) = &own {
+            warn_short(&*notes, k);
+        }
+        let keyed = own.is_some();
+        // 부르는 쪽이 `secrets` 에 넣었는지에 기대지 않는다.
+        secrets.extend(own.clone());
         let secrets = Redactor::new(secrets);
         let client = match &link {
-            Link::OpenMake(cfg) => {
-                warn_short(&*notes, &cfg.api_key);
-                ApiKey::new(cfg.api_key.as_str())
-                    .and_then(|k| OpenAiClient::new(&cfg.server_url, k, limits, ctx.insecure_http))
-                    .map(ChatClient::new)
-                    .map_err(|e| reason(&e))?
-            }
-            Link::Direct(p) => {
-                let key = key(p)?;
-                if let Some(k) = &key {
-                    warn_short(&*notes, k);
-                }
-                let key = key
-                    .map(|k| ApiKey::new(&k))
-                    .transpose()
-                    .map_err(|e| reason(&e))?;
-                OpenAiClient::direct(&p.base_url, key, limits, ctx.insecure_http)
-                    .map(|http| ChatClient::new(http).usage_in_stream(p.usage_in_stream))
-                    .map_err(|e| reason(&e))?
-            }
+            Link::OpenMake(cfg) => ApiKey::new(cfg.api_key.as_str())
+                .and_then(|k| OpenAiClient::new(&cfg.server_url, k, limits, ctx.insecure_http))
+                .map(ChatClient::new),
+            Link::Direct(p) => own
+                .map(|k| ApiKey::new(&k))
+                .transpose()
+                .and_then(|k| OpenAiClient::direct(&p.base_url, k, limits, ctx.insecure_http))
+                .map(|http| ChatClient::new(http).usage_in_stream(p.usage_in_stream)),
         }
+        .map_err(|e| reason(&e))?
         .redacting(secrets.clone());
         let determined = args
             .model
@@ -369,7 +401,7 @@ impl<'a> Desk<'a> {
                 Vec::new()
             }
             Err(e) => {
-                return Err(link_reason(&link, &e, determined).into());
+                return Err(link_stop(&link, &e, determined, keyed));
             }
         };
         if let Some(a) = &mut around {
@@ -421,12 +453,14 @@ impl<'a> Desk<'a> {
             store,
             last_link,
             link,
+            keyed,
             told_remote: AtomicBool::new(false),
             ctx,
             front,
             notes,
             env,
             auto_approve,
+            confine: sandbox,
             around,
             told_unconfined: AtomicBool::new(false),
             folder,
@@ -437,6 +471,57 @@ impl<'a> Desk<'a> {
             settings,
             mcp: Arc::default(),
         })
+    }
+
+    /// 무엇으로 붙었는가.
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    /// 허락받은 것까지 모은 확장.
+    pub fn gathered(&self) -> &Gathered {
+        &self.gathered
+    }
+
+    pub fn mcp_status(&self) -> Vec<McpStatus> {
+        self.mcp.status()
+    }
+
+    /// 다음 질문에 보낼 컨텍스트가 몇 토큰인가.
+    pub fn usage(&self, s: &mut Session) -> usize {
+        usage(&self.client, &s.tools, &s.opts, &mut s.talk)
+    }
+
+    /// 앞의 대화를 줄인다. 줄일 것이 없으면 `None`.
+    pub async fn compact(
+        &self,
+        s: &mut Session,
+        on_event: &mut (dyn FnMut(Event<'_>) + Send),
+    ) -> Result<Option<Compacted>, Stop> {
+        compact(&self.client, &s.tools, &s.opts, &mut s.talk, on_event)
+            .await
+            .map_err(|e| self.stop(e, &s.opts.model))
+    }
+
+    /// 도는 대화의 모델을 바꾼다.
+    pub async fn change_model(&self, s: &mut Session, id: &str) -> Result<(), String> {
+        self.choose(&mut s.opts, Some(id), s.talk.questions() > 0)
+            .await?;
+        s.talk.forget_usage();
+        Ok(())
+    }
+
+    /// 새 대화로 갈아 끼운다. 되지 않으면 하던 대화가 그대로다.
+    pub async fn renew(&self, s: &mut Session) -> Result<(), Stop> {
+        // 새 id 와 새 저장소를 먼저 만들고 도구를 만든다 — 변경이 새 세션의 저장소에 간다.
+        let (id, talk) = self.fresh()?;
+        let (undo, question) = self.undo_of(id.as_deref());
+        let tools = self.tools(Arc::clone(&undo), Arc::clone(&question)).await?;
+        s.opts.instructions = self.guide(&tools).await;
+        (s.id, s.talk, s.tools) = (id, talk, tools);
+        (s.undo, s.question) = (undo, question);
+        s.undone_note = None;
+        Ok(())
     }
 
     /// 스킬 도구가 켜져 있는가 — 꺼져 있으면 스킬을 찾지 않았다.
@@ -500,17 +585,24 @@ impl<'a> Desk<'a> {
     }
 
     /// 턴이 끝난 까닭 — 연결에 맞는 안내를 붙인다.
-    pub fn stop(&self, e: AgentError, model: &str) -> Stop {
+    fn stop(&self, e: AgentError, model: &str) -> Stop {
         Stop::Error(match e {
-            AgentError::Api(e) => link_reason(&self.link, &e, Some(model)),
-            e @ AgentError::StepLimit(_) => format!("{e} — 더 돌리려면 --max-steps 를 늘리세요"),
+            AgentError::Api(e) => {
+                return link_stop(&self.link, &e, Some(model), self.keyed);
+            }
+            e @ AgentError::StepLimit(_) => {
+                return Stop::Named {
+                    name: "step_limit",
+                    text: format!("{e} — 더 돌리려면 --max-steps 를 늘리세요"),
+                };
+            }
             e @ AgentError::SameFailure { .. } => visible::line(&e.to_string()),
         })
     }
 
     /// 쓸 모델을 정하고 알린다. OpenMake 연결에서는 외부 모델을 고르지 않는다 — 파일 내용이 밖으로 나가는 것은 사용자가 id로 정한다.
     /// `going`은 이미 나눈 대화가 있는가다.
-    pub async fn choose(
+    async fn choose(
         &self,
         opts: &mut AgentOptions,
         id: Option<&str>,
@@ -768,11 +860,13 @@ impl<'a> Desk<'a> {
     }
 
     fn host(&self) -> Result<Host, String> {
-        Ok(host(self.ctx)?.with_auto_approve(self.auto_approve))
+        Ok(host(self.ctx)?
+            .with_auto_approve(self.auto_approve)
+            .with_sandbox(self.confine))
     }
 
     /// 도구 한 벌 — "모두 허용"의 상태는 여기 있어 새로 만들면 풀린다.
-    pub async fn tools(
+    async fn tools(
         &self,
         undo: Arc<Mutex<UndoStore>>,
         question: Arc<AtomicUsize>,
@@ -898,7 +992,7 @@ impl<'a> Desk<'a> {
     }
 
     /// 지침 파일을 읽어 시스템 프롬프트에 붙일 글로 만든다. 쓰지 못하는 것은 알리고 넘어간다.
-    pub async fn guide(&self, tools: &Tools) -> String {
+    async fn guide(&self, tools: &Tools) -> String {
         let mut found = Vec::new();
         for g in [
             agent_config::user_guide(&self.ctx.dir, &self.folder),
@@ -1013,7 +1107,7 @@ impl<'a> Desk<'a> {
     }
 
     /// 그 세션의 되돌리기 저장소와 질문 번호 — 저장하지 않는 대화면 메모리에만 둔다.
-    pub fn undo_of(&self, id: Option<&str>) -> (Arc<Mutex<UndoStore>>, Arc<AtomicUsize>) {
+    fn undo_of(&self, id: Option<&str>) -> (Arc<Mutex<UndoStore>>, Arc<AtomicUsize>) {
         let mut store = match id {
             Some(id) => UndoStore::open(self.store.dir(), id),
             None => UndoStore::in_memory(),
@@ -1029,7 +1123,7 @@ impl<'a> Desk<'a> {
     }
 
     /// 저장하는 빈 대화.
-    pub fn fresh(&self) -> Result<(Option<String>, Conversation), String> {
+    fn fresh(&self) -> Result<(Option<String>, Conversation), String> {
         let (id, journal) = self.store.start()?;
         let mut talk = Conversation::default();
         talk.save_to(journal);
@@ -1325,7 +1419,35 @@ mod extra_tools_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::without_port;
+    use super::{key_refused, without_port};
+    use crate::providers::{KeySource, Provider};
+
+    /// 키 칸이 없고 다른 데서 받은 키도 없을 때만 한 줄이 붙는다. 나머지는 전과 한 글자도 다르지 않다.
+    #[test]
+    fn only_a_connection_without_a_key_is_told_where_the_key_is() {
+        let said = |key: KeySource, keyed| {
+            let p = Provider {
+                name: "local".to_owned(),
+                base_url: "https://api.example.com/v1".to_owned(),
+                key,
+                model: None,
+                context_tokens: None,
+                models: std::collections::BTreeMap::new(),
+                usage_in_stream: true,
+            };
+            key_refused(&p, keyed)
+        };
+        let before = "키가 받아들여지지 않았습니다 — providers.json 의 local 을 확인하세요";
+        assert_eq!(said(KeySource::Value("k".to_owned()), false), before);
+        assert_eq!(said(KeySource::Env("MY_KEY".to_owned()), false), before);
+        assert_eq!(said(KeySource::None, true), before);
+        let without = said(KeySource::None, false);
+        let added = without.strip_prefix(before).unwrap_or_default();
+        assert_eq!(
+            added,
+            "\n이 연결에는 키가 적혀 있지 않습니다. 앱에서 만든 연결이면 키는 앱에만 있습니다 — openmake-code agent setup 으로 넣으세요"
+        );
+    }
 
     #[test]
     fn a_local_address_without_a_port_is_noticed() {

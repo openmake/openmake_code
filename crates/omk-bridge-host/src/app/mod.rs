@@ -209,7 +209,7 @@ impl App {
             folder,
             self.host.sandbox_enabled,
         );
-        self.emit.emit(ask.asking(req.kind));
+        self.emit.emit(ask.asking(req.kind, req.long));
         if self.emit.withdraws() {
             let tx = self.tx.clone();
             tokio::spawn(async move {

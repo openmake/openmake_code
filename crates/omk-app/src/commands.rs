@@ -1,11 +1,16 @@
 //! 화면(JS)이 부를 수 있는 명령의 전부 — 이름은 `build.rs`, 어느 창이 무엇을 부르는지는 `capabilities/` 에 있다. 경로·명령·주소를 받아
-//! 실행하는 것은 없다. 주소를 받는 둘은 설정에 넣는 중인 서버 주소이고 Rust 가 다시 읽어 판정한다.
+//! 실행하는 것은 없다. 주소를 받는 셋은 설정에 넣는 중인 서버 주소와 붙어 볼 모델
+//! 서버의 주소이고 Rust 가 다시 읽어 판정한다. 폴더의 경로는 받지 않는다 — OS 의 고르기 창에서만 온다.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::Ordering;
 
-use omk_app_core::controller::{Saved, ServerCheck, SettingsForm, SettingsView, check_server};
+use omk_app_core::chat::model as chat;
+use omk_app_core::connect;
+use omk_app_core::controller::{
+    Saved, Sent, ServerCheck, SettingsForm, SettingsView, check_server,
+};
 use omk_app_core::dialog::{self, Button};
 use omk_app_core::menu::Pick;
 use omk_app_core::tasks;
@@ -28,6 +33,12 @@ pub fn handler(now: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
         "dialog_current" => reply(invoke, dialog_current),
         "dialog_answer" => reply(invoke, dialog_answer),
         "tasks_view" => reply(invoke, tasks_view),
+        "chat_view" => reply(invoke, chat_view),
+        "chat_more" => reply(invoke, chat_more),
+        "chat_send" => reply(invoke, chat_send),
+        "connect_view" => reply(invoke, connect_view),
+        "connect_test" => reply(invoke, connect_test),
+        "connect_save" => reply(invoke, connect_save),
         _ => now(invoke),
     }
 }
@@ -151,4 +162,101 @@ pub fn tasks_open_web(app: State<'_, App>) {
 #[tauri::command]
 pub fn tasks_open_settings(app: State<'_, App>) {
     app.handle.pick(Pick::Settings);
+}
+
+#[derive(Deserialize)]
+struct Since {
+    since: u64,
+}
+
+async fn chat_view(view: Webview, a: Since) -> Reply<chat::View> {
+    view.state::<App>().handle.chat(a.since).await.ok_or(())
+}
+
+#[derive(Deserialize)]
+struct Before {
+    before: u64,
+}
+
+async fn chat_more(view: Webview, a: Before) -> Reply<Vec<chat::Block>> {
+    let app = view.state::<App>();
+    app.handle.chat_more(a.before).await.ok_or(())
+}
+
+#[derive(Deserialize)]
+struct Question {
+    text: String,
+}
+
+async fn chat_send(view: Webview, a: Question) -> Reply<Sent> {
+    view.state::<App>().handle.chat_send(a.text).await.ok_or(())
+}
+
+#[tauri::command]
+pub fn chat_stop(app: State<'_, App>) {
+    app.handle.chat_stop();
+}
+
+#[tauri::command]
+pub fn chat_new(app: State<'_, App>) {
+    app.handle.chat_new();
+}
+
+#[tauri::command]
+pub fn chat_pick_folder(app: State<'_, App>) {
+    app.handle.chat_pick_folder();
+}
+
+#[tauri::command]
+pub fn chat_open_connect(app: State<'_, App>) {
+    app.handle.chat_open_connect();
+}
+
+#[tauri::command]
+pub fn chat_show_dialog(app: State<'_, App>) {
+    app.handle.chat_show_dialog();
+}
+
+async fn connect_view(view: Webview, _: IgnoredAny) -> Reply<connect::View> {
+    view.state::<App>().handle.connect_view().await.ok_or(())
+}
+
+/// 이름을 화면이 적은 그대로 읽으려고 여기 둔다 — `#[tauri::command]` 는 `base_url` 을 `baseUrl` 로 바꿔 찾는다.
+#[derive(Deserialize)]
+struct Try {
+    base_url: String,
+    key: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn connect_test(view: Webview, a: Try) -> Reply<()> {
+    let app = view.state::<App>();
+    app.handle.connect_test(a.base_url, &a.key, a.name);
+    Ok(())
+}
+
+async fn connect_save(view: Webview, a: connect::SaveForm) -> Reply<()> {
+    view.state::<App>().handle.connect_save(a);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn connect_find(app: State<'_, App>) {
+    app.handle.connect_find();
+}
+
+#[tauri::command]
+pub fn connect_guide(app: State<'_, App>) {
+    app.handle.connect_guide();
+}
+
+#[tauri::command]
+pub fn connect_use(app: State<'_, App>, name: String) {
+    app.handle.connect_use(name);
+}
+
+#[tauri::command]
+pub fn connect_forget(app: State<'_, App>, name: String) {
+    app.handle.connect_forget(name);
 }

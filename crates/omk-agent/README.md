@@ -1,8 +1,8 @@
 # omk-agent
 
-이 PC 에서 도는 코딩 에이전트 루프(실험, 4단계). 모델은 openmake_llm 의 OpenAI 호환 엔드포인트로 부르고, 도구는 `BridgeCore` 를 거친다. 사용자가 설정한 MCP 서버의 도구만 `omk-mcp` 로
+이 PC 에서 도는 코딩 에이전트 루프(미리 보기). 모델은 openmake_llm 의 OpenAI 호환 엔드포인트로 부르고, 도구는 `BridgeCore` 를 거친다. 사용자가 설정한 MCP 서버의 도구만 `omk-mcp` 로
 부른다.
-쓰는 곳은 `openmake-code agent` 하나다(`crates/omk-cli/README.md`).
+쓰는 곳은 `openmake-code agent`(`crates/omk-cli/README.md`)와 앱의 대화(`crates/omk-app/README.md`)다. 둘 다 `omk-desk` 를 거친다.
 
 | 파일 | 하는 일 |
 |---|---|

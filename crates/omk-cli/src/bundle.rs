@@ -30,7 +30,6 @@ const TOP: [&str; 5] = ["bundle.json", "skills", "commands", "agents", "mcp.json
 const INCOMING: &str = ".incoming-";
 const LEFT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const SKIPPED_SHOWN: usize = 5;
-/// 더할 때는 어떻게 쓸지 모른다.
 pub(crate) struct Manifest {
     pub(crate) name: String,
     pub(crate) version: String,
@@ -247,6 +246,7 @@ async fn offer(
     ));
     w.given(&now.version);
     w.given(&short(&now.description));
+    // 더할 때는 어떻게 쓸지 모른다 — 묻는 쪽의 글을 보인다.
     received::describe(&mut w, &found, received::ASKS);
     if servers > 0 {
         w.say(&format!(

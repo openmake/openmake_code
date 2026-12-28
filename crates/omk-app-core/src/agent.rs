@@ -1,0 +1,890 @@
+//! 이 PC 의 대화를 앱 프로세스 안의 스레드 하나에서 돌린다 — 앱과는 채널 하나로 잇는다. 한 번에 대화 하나다.
+//!
+//! - 받는 쪽에는 일어난 차례대로 간다. 끝은 언제나 [`Msg::Closed`] 하나이고 그 뒤로는 아무것도 가지 않는다.
+//! - 멈추기는 도는 질문의 future 를 버리는 것이다 — 모델 호출은 끊기고, 돌던 명령은 코어가 그룹째 끝낸다.
+//! - 스레드와 런타임 일꾼의 이름이 [`WORKER_THREAD`] 로 시작한다. 여기서 난 패닉은 앱도 브리지 호스트도 내리지 않는다.
+
+use std::collections::BTreeMap;
+use std::future::{Future, pending, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use omk_agent::{Began, Change, ChangeAnswer, Event, McpAnswer, McpCall};
+use omk_bridge_conn::runtime::named_runtime;
+use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
+use omk_bridge_host::visible;
+use omk_desk::ask;
+use omk_desk::context::{Context, Stop};
+use omk_desk::desk::{Desk, Session, Start, Wants, known_secrets};
+use omk_desk::front::{Asked, Early, ExecMore, Front, Given, Level, Note, Notes, Progress};
+use omk_desk::link::Link;
+use omk_desk::providers::{self, Provider};
+use omk_desk::{config, shown};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
+use tokio::time::{MissedTickBehavior, interval, timeout};
+
+use crate::changed;
+use crate::chat::model::{Action, ChangeKind, Head, Update};
+use crate::dialog::{Answer, Ask, Exec};
+use crate::host::{WORKER_THREAD, install_panic_hook};
+use crate::keys::Secret;
+use crate::l10n::{Strings, Text};
+use crate::{key, spawn};
+
+/// 흘러오는 답을 모으는 시간 — 화면은 받을 때마다 답 전체를 다시 나눈다.
+const GATHER: Duration = Duration::from_millis(50);
+/// 대화를 닫는 상한과 그 뒤 런타임을 내리는 상한. 더해도 앱이 기다리는 시간(12초)보다 짧다.
+const CLOSE: Duration = Duration::from_secs(8);
+const SHUTDOWN: Duration = Duration::from_secs(2);
+
+/// 엔진이 알리는 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Msg {
+    Opened(Head),
+    /// 대화를 열지 못했다. 까닭이 비었으면 사용자가 멈춘 것이다.
+    Failed(String),
+    Update(Update),
+    /// 허락을 묻는다. 번호는 앱이 도는 동안 되풀이되지 않는다.
+    Ask {
+        id: u64,
+        subagent: Option<String>,
+        ask: Ask,
+    },
+    /// 묻던 까닭이 사라졌다 — 답할 곳이 없다.
+    Withdrawn(u64),
+    /// 질문 하나가 끝났다.
+    Done {
+        end: End,
+        /// 이 질문에서 명령을 부른 적이 있다.
+        ran_command: bool,
+    },
+    /// 스레드가 끝났다. 언제나 마지막이다.
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Finished,
+    /// 까닭은 앞서 [`Update::Error`] 로 갔다.
+    Failed,
+    /// 사용자가 멈췄다.
+    Stopped,
+}
+
+/// 받는 쪽 — 막지 않아야 한다(엔진의 스레드들에서 불린다).
+pub type Sink = Box<dyn Fn(Msg) + Send>;
+/// 제공자의 키를 찾는다. 키체인 창이 뜨면 답할 때까지 막히므로 따로 둔 스레드에서 부른다.
+pub type FindKey = dyn Fn(&Provider) -> Result<Option<Secret>, String> + Send + Sync;
+
+pub struct Args {
+    pub ctx: Context,
+    pub strings: Strings,
+    pub key: Arc<FindKey>,
+}
+
+/// 여는 대화 하나.
+#[derive(Debug)]
+pub struct Open {
+    pub folder: String,
+    pub provider: Provider,
+    pub start: Start,
+    /// 명령의 출력에서 더 가릴 값 — 앱이 쥔 서버의 키.
+    pub hide: Vec<Secret>,
+}
+
+/// 엔진에 닿는 끈 — 조율 스레드는 이것만 안다(시험은 가짜를 준다). 놓으면 도는 질문을 멈추고 정리한 뒤 끝난다.
+pub trait Talk: Send {
+    fn open(&self, open: Open);
+    fn send(&self, text: String);
+    fn stop(&self);
+    fn answer(&self, id: u64, answer: Answer);
+}
+
+impl Talk for Engine {
+    fn open(&self, open: Open) {
+        Engine::open(self, open);
+    }
+    fn send(&self, text: String) {
+        Engine::send(self, text);
+    }
+    fn stop(&self) {
+        Engine::stop(self);
+    }
+    fn answer(&self, id: u64, answer: Answer) {
+        Engine::answer(self, id, answer);
+    }
+}
+
+enum Cmd {
+    Open(Box<Open>),
+    Send(String),
+    Stop,
+}
+
+/// 엔진에 할 일을 보내는 끈. 놓으면 도는 질문을 멈추고 정리한 뒤 끝난다.
+pub struct Engine {
+    tx: UnboundedSender<Cmd>,
+    asks: Arc<Asks>,
+}
+
+impl Engine {
+    pub fn start(args: Args, sink: Sink) -> std::io::Result<Engine> {
+        // 서버에 잇지 않고 쓰면 호스트가 뜨지 않는다 — 훅은 먼저 뜨는 쪽이 단다.
+        install_panic_hook();
+        spawn::install();
+        let out = Arc::new(Out(Mutex::new(Gate {
+            sink: Some(sink),
+            text: String::new(),
+        })));
+        let asks = Arc::new(Asks {
+            waits: Mutex::default(),
+            out: Arc::clone(&out),
+        });
+        let (tx, mut rx) = unbounded_channel();
+        let name = format!("{WORKER_THREAD}-agent");
+        let kept = Arc::clone(&asks);
+        std::thread::Builder::new()
+            .name(name.clone())
+            .spawn(move || {
+                if let Ok(rt) = named_runtime(&name) {
+                    // 패닉은 훅이 자리만 찍었다. 받는 쪽은 `Closed` 로 안다.
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        rt.block_on(serve(&args, &mut rx, &out, &kept));
+                    }));
+                    rt.shutdown_timeout(SHUTDOWN);
+                }
+                out.close();
+            })?;
+        Ok(Engine { tx, asks })
+    }
+
+    /// 대화를 연다. 열린 것이 있으면 그것을 닫고 연다. 돌아온 뒤에 온 앞 대화의 답은 버린다.
+    pub fn open(&self, open: Open) {
+        self.asks.cut();
+        self.send_cmd(Cmd::Open(Box::new(open)));
+    }
+
+    pub fn send(&self, text: String) {
+        self.send_cmd(Cmd::Send(text));
+    }
+
+    /// 여는 일이나 도는 질문을 멈춘다. 쉬고 있으면 아무 일도 없다. 돌아온 뒤에 온 답은 버린다.
+    pub fn stop(&self) {
+        self.asks.cut();
+        self.send_cmd(Cmd::Stop);
+    }
+
+    /// 물음에 답한다. 거둔 물음이면 버린다.
+    pub fn answer(&self, id: u64, answer: Answer) {
+        if let Some(tx) = self.asks.take(id) {
+            let _ = tx.send(answer);
+        }
+    }
+
+    fn send_cmd(&self, c: Cmd) {
+        // 닫힌 엔진이면 `Closed` 가 이미 갔다.
+        let _ = self.tx.send(c);
+    }
+}
+
+/// 받는 쪽으로 가는 하나뿐인 길 — 모은 글이 뒤의 것보다 늦게 가지 않는다.
+struct Out(Mutex<Gate>);
+
+struct Gate {
+    /// 닫으면 없다 — 버려진 태스크의 늦은 말이 끝 뒤에 가지 않는다.
+    sink: Option<Sink>,
+    text: String,
+}
+
+impl Out {
+    fn gate(&self) -> MutexGuard<'_, Gate> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send(&self, m: Msg) {
+        let mut g = self.gate();
+        g.flush();
+        if let Some(s) = &g.sink {
+            s(m);
+        }
+    }
+
+    fn update(&self, u: Update) {
+        self.send(Msg::Update(u));
+    }
+
+    fn text(&self, t: &str) {
+        self.gate().text.push_str(t);
+    }
+
+    fn close(&self) {
+        self.send(Msg::Closed);
+        self.gate().sink = None;
+    }
+}
+
+impl Gate {
+    fn flush(&mut self) {
+        if self.text.is_empty() {
+            return;
+        }
+        let text = visible::text(&std::mem::take(&mut self.text));
+        if let Some(s) = &self.sink {
+            s(Msg::Update(Update::Text(text)));
+        }
+    }
+}
+
+/// 답을 기다리는 물음들.
+struct Asks {
+    waits: Mutex<Waits>,
+    out: Arc<Out>,
+}
+
+#[derive(Default)]
+struct Waits {
+    /// 끈이 없는 것은 답을 받지 않는다 — 기다리던 쪽이 버려지며 물음을 거둔다.
+    by: BTreeMap<u64, Option<oneshot::Sender<Answer>>>,
+    /// 불렀으나 엔진이 아직 듣지 못한 멈추기와 열기. 있는 동안에는 답을 받지도 새로 묻지도 않는다.
+    cuts: usize,
+}
+
+/// 물음의 번호 — 엔진을 다시 띄워도 이어 센다. 늦은 답이 다음 엔진의 물음에 가지 않는다.
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+impl Asks {
+    fn waits(&self) -> MutexGuard<'_, Waits> {
+        self.waits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, id: u64) -> Option<oneshot::Sender<Answer>> {
+        let mut w = self.waits();
+        let tx = w.by.get_mut(&id)?.take()?;
+        w.by.remove(&id);
+        Some(tx)
+    }
+
+    /// 멈추기나 열기를 불렀다. 명령을 보내는 것만으로는 늦다 — 엔진이 그것을 듣기 전에 답을 먼저 볼 수 있다.
+    fn cut(&self) {
+        let mut w = self.waits();
+        w.cuts += 1;
+        for tx in w.by.values_mut() {
+            *tx = None;
+        }
+    }
+
+    /// 그 하나를 엔진이 들었다. 하던 일을 버린 뒤에 부른다 — 먼저 부르면 버려지기 전의 일이 다시 묻는다.
+    fn heard(&self) {
+        let mut w = self.waits();
+        w.cuts = w.cuts.saturating_sub(1);
+    }
+
+    fn ask(self: &Arc<Self>, subagent: Option<String>, ask: Ask) -> Waiting {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (tx, answer) = oneshot::channel();
+        let open = {
+            let mut w = self.waits();
+            let open = w.cuts == 0;
+            if open {
+                w.by.insert(id, Some(tx));
+            }
+            open
+        };
+        if open {
+            self.out.send(Msg::Ask { id, subagent, ask });
+        }
+        Waiting {
+            id,
+            answer,
+            asks: Arc::clone(self),
+        }
+    }
+}
+
+/// 떠 있는 물음 하나. 답을 받지 못한 채 버려지면 물음을 거둔다.
+struct Waiting {
+    id: u64,
+    answer: oneshot::Receiver<Answer>,
+    asks: Arc<Asks>,
+}
+
+impl Waiting {
+    async fn answer(&mut self) -> Answer {
+        match (&mut self.answer).await {
+            Ok(a) => a,
+            // 멈추기나 열기가 끈을 놓았다. 곧 통째로 버려진다 — 거부로 돌려주면 사용자가 거절한 것으로 대화에 적힌다.
+            Err(_) => pending().await,
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let left = self.asks.waits().by.remove(&self.id);
+        if left.is_some() {
+            self.asks.out.send(Msg::Withdrawn(self.id));
+        }
+    }
+}
+
+/// 묻는 자리 — 물음은 모두 앱의 확인 창으로 간다.
+struct Window {
+    asks: Arc<Asks>,
+    abandoned: String,
+}
+
+impl Window {
+    fn ask<T: 'static>(
+        &self,
+        subagent: Option<String>,
+        ask: Ask,
+        read: fn(Answer) -> T,
+    ) -> Asked<T> {
+        let asks = Arc::clone(&self.asks);
+        Box::pin(async move { read(asks.ask(subagent, ask).answer().await) })
+    }
+}
+
+impl Front for Window {
+    fn can_ask(&self) -> bool {
+        true
+    }
+
+    /// 받은 확장의 허락은 이 앱의 창이 아직 보이지 못한다.
+    fn can_grant(&self) -> bool {
+        false
+    }
+
+    /// 확인 창은 내려 볼 수 있다. 받은 것의 허락에만 쓰는 값이라 지금은 읽히지 않는다.
+    fn size(&self) -> (usize, usize) {
+        (80, 24)
+    }
+
+    fn exec(&self, mut req: ConfirmRequest, more: ExecMore) -> Asked<ConfirmAnswer> {
+        let asks = Arc::clone(&self.asks);
+        Box::pin(async move {
+            // 이 태스크는 질문을 멈춰도 남는다 — 이미 끝난 것이면 창을 띄우지 않는다.
+            if !matches!(
+                req.settled.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ) {
+                return ConfirmAnswer::No;
+            }
+            let ask = Ask::Exec(Exec {
+                command: req.command,
+                task_id: req.task_id,
+                base: req.base,
+                sandbox: req.confined && more.bulk.is_some(),
+                kind: req.kind,
+                long: req.long,
+                skill: more.note,
+            });
+            let mut waiting = asks.ask(more.subagent, ask);
+            tokio::select! {
+                biased;
+                _ = &mut req.settled => ConfirmAnswer::No,
+                a = waiting.answer() => a.into(),
+            }
+        })
+    }
+
+    fn change(&self, change: Change, subagent: Option<String>) -> Asked<ChangeAnswer> {
+        self.ask(subagent, Ask::Change(change), |a| match a {
+            Answer::Yes => ChangeAnswer::Yes,
+            Answer::All => ChangeAnswer::All,
+            Answer::No => ChangeAnswer::No,
+        })
+    }
+
+    fn mcp(&self, call: McpCall, subagent: Option<String>) -> Asked<McpAnswer> {
+        self.ask(subagent, Ask::Mcp(call), |a| match a {
+            Answer::Yes => McpAnswer::Yes,
+            Answer::All => McpAnswer::Always,
+            Answer::No => McpAnswer::No,
+        })
+    }
+
+    fn early(&self, what: Early) -> Asked<bool> {
+        self.ask(None, Ask::Early(what), |a| a != Answer::No)
+    }
+
+    fn abandoned(&self, _: &str) {
+        self.asks.out.update(Update::Note(self.abandoned.clone()));
+    }
+}
+
+/// 알리는 자리. 여는 동안의 것은 모아 두었다가 머리에 싣는다.
+struct Told {
+    out: Arc<Out>,
+    strings: Strings,
+    opening: Mutex<Option<Vec<Note>>>,
+}
+
+impl Told {
+    fn opening(&self) -> MutexGuard<'_, Option<Vec<Note>>> {
+        self.opening.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 여는 일이 끝났다. 뒤에도 늘 보일 줄을 돌려준다 — 조심할 것과, 묻지 않는 것이 있다는 알림.
+    fn opened(&self) -> Vec<String> {
+        let notes = self.opening().take().unwrap_or_default();
+        notes
+            .iter()
+            .filter(|n| n.level == Level::Warn || n.name == "auto_edit")
+            .map(|n| self.words(n.name, &n.text))
+            .collect()
+    }
+
+    /// 터미널에서만 맞는 말이 든 글은 앱의 문구로 바꾼다.
+    fn words(&self, name: &str, text: &str) -> String {
+        match name {
+            "auto_edit" => self.strings.get(key!("chat.autoEdit")).to_owned(),
+            "step_limit" => self.strings.get(key!("chat.stepLimit")).to_owned(),
+            "key" => self.strings.get(key!("chat.key.refused")).to_owned(),
+            _ => uncolored(text),
+        }
+    }
+
+    /// 멈춘 까닭. 이미 알린 것이면 마지막 알림이 까닭이다.
+    fn reason(&self, why: Stop) -> String {
+        match why {
+            Stop::Error(text) => uncolored(&text),
+            Stop::Named { name, text } => self.words(name, &text),
+            Stop::Exit(_) => {
+                let told = self.opening();
+                let last = told.iter().flatten().rfind(|n| n.level == Level::Warn);
+                match last {
+                    Some(n) => self.words(n.name, &n.text),
+                    None => self.strings.get(key!("chat.failed")).to_owned(),
+                }
+            }
+        }
+    }
+}
+
+impl Notes for Told {
+    fn say(&self, note: Note) {
+        if let Some(kept) = self.opening().as_mut() {
+            kept.push(note);
+            return;
+        }
+        let text = self.words(note.name, &note.text);
+        self.out.update(Update::Note(text));
+    }
+
+    fn received(&self, text: &str) -> String {
+        visible::received(text)
+    }
+}
+
+/// 터미널의 색을 뗀다. 받은 글의 제어 문자는 이미 보이는 꼴이라, 남은 `ESC [ … 글자` 는 프로그램이 넣은 것뿐이다.
+fn uncolored(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("\x1b[") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 2..];
+        rest = tail
+            .find(|c: char| ('@'..='~').contains(&c))
+            .map_or("", |end| &tail[end + 1..]);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 도는 질문의 진행을 소유한 값으로 바꿔 보낸다.
+struct Screen<'a> {
+    out: &'a Out,
+    strings: &'a Strings,
+    /// 도구 호출의 번호 — 모델이 준 id 는 겹칠 수 있다.
+    calls: u64,
+    running: Vec<(String, u64)>,
+    ran_command: bool,
+}
+
+impl Screen<'_> {
+    fn say(&self, k: &'static str, args: Vec<String>) -> Update {
+        let args = args.into_iter().map(Text::Raw).collect();
+        Update::Note(self.strings.text(&Text::Key(k, args)))
+    }
+
+    /// 화면이 보일 것이 없으면 `None`.
+    fn owned(&mut self, e: &Event<'_>) -> Option<Update> {
+        Some(match e {
+            Event::TurnEnd => Update::TurnEnd,
+            Event::ToolStart(c) => {
+                self.calls += 1;
+                self.running.push((c.id.clone(), self.calls));
+                self.ran_command |= ["exec", "server"].contains(&c.name.as_str());
+                Update::ToolStart {
+                    call: self.calls,
+                    name: visible::line(&c.name),
+                    shown: shown::args(c),
+                }
+            }
+            Event::ToolEnd(c, r) => {
+                let at = self.running.iter().rposition(|(id, _)| *id == c.id)?;
+                Update::ToolEnd {
+                    call: self.running.remove(at).1,
+                    result: shown::result(c, r).unwrap_or_default(),
+                    ok: r.ok,
+                }
+            }
+            Event::Changed(c) => Update::Changed {
+                path: visible::line(&c.path),
+                kind: counted(c),
+            },
+            Event::Used(n) => Update::Used(*n),
+            Event::Waiting(secs) => self.say(key!("chat.waiting"), vec![secs.to_string()]),
+            Event::Summarizing => self.say(key!("chat.summarizing"), vec![]),
+            Event::Compacted(c) => self.say(
+                key!("chat.compacted"),
+                vec![c.before.to_string(), c.after.to_string()],
+            ),
+            Event::NotSaved(why) => self.say(key!("chat.notSaved"), vec![visible::line(why)]),
+            Event::Task(name, inner) => {
+                // 하위 에이전트의 글과 쓴 양은 부모가 받는다.
+                if matches!(inner, Event::Text(_) | Event::TurnEnd | Event::Used(_)) {
+                    return None;
+                }
+                Update::Task {
+                    name: visible::line(name),
+                    inner: Box::new(self.owned(inner)?),
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// 바뀐 파일 목록에 보일 수 — 확인 창의 줄 수와 같다.
+pub(crate) fn counted(c: &Change) -> ChangeKind {
+    use omk_agent::ChangeKind as Kind;
+    let n = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    match &c.what {
+        Kind::New(_) => ChangeKind::New {
+            lines: n(changed::lines(&c.what).0.len()),
+        },
+        Kind::Edit(_) => {
+            let (added, removed) = ask::count(&changed::lines(&c.what).0);
+            ChangeKind::Edit {
+                added: n(added),
+                removed: n(removed),
+            }
+        }
+        Kind::Delete(_) => ChangeKind::Delete,
+        Kind::Unlink => ChangeKind::Unlink,
+    }
+}
+
+impl Progress for Screen<'_> {
+    fn show(&mut self, e: &Event<'_>) {
+        if let Event::Text(t) = e {
+            self.out.text(t);
+        } else if let Some(u) = self.owned(e) {
+            self.out.update(u);
+        }
+    }
+
+    fn close_line(&mut self) {}
+}
+
+/// 하던 일을 버리게 한 것.
+enum Cut {
+    Stop,
+    Open(Box<Open>),
+    /// 끈을 놓았다.
+    End,
+}
+
+/// 일이 끝나거나 버릴 때까지. 그동안 모인 글을 내보낸다. 도는 동안 온 질문은 받지 않는다.
+async fn until<T>(
+    rx: &mut UnboundedReceiver<Cmd>,
+    asks: &Asks,
+    work: impl Future<Output = T>,
+) -> Result<T, Cut> {
+    let got = first(rx, &asks.out, work).await;
+    if matches!(got, Err(Cut::Stop | Cut::Open(_))) {
+        asks.heard();
+    }
+    got
+}
+
+/// [`until`] 의 몸 — 돌아왔을 때 `work` 는 이미 버려져 있다.
+async fn first<T>(
+    rx: &mut UnboundedReceiver<Cmd>,
+    out: &Out,
+    work: impl Future<Output = T>,
+) -> Result<T, Cut> {
+    let mut work = pin!(work);
+    let mut tick = interval(GATHER);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            c = rx.recv() => match c {
+                None => return Err(Cut::End),
+                Some(Cmd::Stop) => return Err(Cut::Stop),
+                Some(Cmd::Open(o)) => return Err(Cut::Open(o)),
+                Some(Cmd::Send(_)) => {}
+            },
+            r = &mut work => return Ok(r),
+            _ = tick.tick() => out.gate().flush(),
+        }
+    }
+}
+
+/// 패닉을 값으로 — 도는 질문이 패닉해도 띄운 것을 닫을 수 있게.
+async fn guarded<T>(work: impl Future<Output = T>) -> Option<T> {
+    let mut work = pin!(work);
+    poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(Poll::Ready(v)) => Poll::Ready(Some(v)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(_) => Poll::Ready(None),
+        },
+    )
+    .await
+}
+
+async fn serve(args: &Args, rx: &mut UnboundedReceiver<Cmd>, out: &Arc<Out>, asks: &Arc<Asks>) {
+    let mut next = None;
+    loop {
+        let open = match next.take() {
+            Some(open) => open,
+            None => match rx.recv().await {
+                None => return,
+                Some(Cmd::Open(open)) => {
+                    asks.heard();
+                    open
+                }
+                Some(Cmd::Stop) => {
+                    asks.heard();
+                    continue;
+                }
+                Some(Cmd::Send(_)) => continue,
+            },
+        };
+        match talk(args, *open, rx, out, asks).await {
+            Cut::Stop => {}
+            Cut::Open(open) => next = Some(open),
+            Cut::End => return,
+        }
+    }
+}
+
+/// 대화 하나 — 열고, 질문을 차례로 돌리고, 닫는다. [`Cut::Stop`] 은 열지 못한 것이다.
+async fn talk(
+    args: &Args,
+    open: Open,
+    rx: &mut UnboundedReceiver<Cmd>,
+    out: &Arc<Out>,
+    asks: &Arc<Asks>,
+) -> Cut {
+    let notes = Arc::new(Told {
+        out: Arc::clone(out),
+        strings: args.strings.clone(),
+        opening: Mutex::new(Some(Vec::new())),
+    });
+    let find = Arc::clone(&args.key);
+    let to = open.provider.clone();
+    // 기다리는 동안에도 멈추기와 끝내기를 듣는다. 버린 뒤에 온 키는 아무도 받지 않고 지워진다.
+    let own = match until(rx, asks, spawn_blocking(move || find(&to))).await {
+        Ok(Ok(Ok(own))) => own,
+        Ok(Ok(Err(why))) => return failed(out, why),
+        // 찾다가 패닉했다.
+        Ok(Err(_)) => return Cut::End,
+        Err(cut) => return unopened(out, cut),
+    };
+    let env = |name: &str| std::env::var(name).ok();
+    let mut secrets = known_secrets(
+        &args.ctx,
+        &providers::load(&args.ctx.dir),
+        config::load(&args.ctx.dir).as_ref(),
+        &env,
+        &*notes,
+    );
+    secrets.extend(open.hide.iter().map(|s| s.expose().to_owned()));
+    let given = Given {
+        front: Arc::new(Window {
+            asks: Arc::clone(asks),
+            abandoned: args.strings.get(key!("chat.abandoned")).to_owned(),
+        }),
+        notes: Arc::clone(&notes) as Arc<dyn Notes>,
+        key: Box::new(move |_| Ok(own.as_ref().map(|k| k.expose().to_owned()))),
+        env: Box::new(env),
+        // 앱의 대화는 언제나 묻고 언제나 가둔다 — 환경 변수로 바뀌지 않는다.
+        auto_approve: false,
+        sandbox: true,
+        around: None,
+    };
+    let provider = visible::line(&open.provider.name);
+    let wants = Wants {
+        start: open.start,
+        ..Wants::default()
+    };
+    let link = Link::Direct(open.provider);
+    let made = Desk::new(&args.ctx, given, &open.folder, wants, link, secrets);
+    let mut desk = match until(rx, asks, made).await {
+        Ok(Ok(desk)) => desk,
+        Ok(Err(why)) => return failed(out, notes.reason(why)),
+        Err(cut) => return unopened(out, cut),
+    };
+    let begun = until(rx, asks, guarded(desk.begin(true))).await;
+    let mut session = match begun {
+        Ok(Some(Ok(session))) => session,
+        Ok(Some(Err(why))) => {
+            close(&desk).await;
+            return failed(out, notes.reason(why));
+        }
+        Ok(None) => {
+            close(&desk).await;
+            return Cut::End;
+        }
+        Err(cut) => {
+            close(&desk).await;
+            return unopened(out, cut);
+        }
+    };
+    out.send(Msg::Opened(Head {
+        folder: visible::line(&desk.short_folder()),
+        provider,
+        model: visible::line(&session.opts().model),
+        context: session.opts().context_tokens,
+        lines: notes.opened(),
+    }));
+    let cut = questions(&desk, &mut session, &notes, asks, rx).await;
+    close(&desk).await;
+    cut
+}
+
+fn failed(out: &Out, why: String) -> Cut {
+    out.send(Msg::Failed(why));
+    Cut::Stop
+}
+
+/// 여는 동안 버렸다. 다시 여는 것이면 앞의 것은 말없이 버린다.
+fn unopened(out: &Out, cut: Cut) -> Cut {
+    if matches!(cut, Cut::Stop) {
+        out.send(Msg::Failed(String::new()));
+    }
+    cut
+}
+
+/// 띄운 서버와 명령을 닫는다. 닫히지 않는 것은 런타임과 함께 버린다.
+async fn close(desk: &Desk<'_>) {
+    let _ = timeout(CLOSE, guarded(desk.close())).await;
+}
+
+/// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지.
+async fn questions(
+    desk: &Desk<'_>,
+    session: &mut Session,
+    notes: &Told,
+    asks: &Asks,
+    rx: &mut UnboundedReceiver<Cmd>,
+) -> Cut {
+    let out = &*notes.out;
+    let mut screen = Screen {
+        out,
+        strings: &notes.strings,
+        calls: 0,
+        running: Vec::new(),
+        ran_command: false,
+    };
+    loop {
+        let text = match rx.recv().await {
+            None => return Cut::End,
+            Some(Cmd::Open(open)) => {
+                asks.heard();
+                return Cut::Open(open);
+            }
+            // 멈추기와 끝이 엇갈렸다.
+            Some(Cmd::Stop) => {
+                asks.heard();
+                continue;
+            }
+            Some(Cmd::Send(text)) => text,
+        };
+        screen.running.clear();
+        screen.ran_command = false;
+        let turn = desk.ask(session, &text, Began::at(unix_now()), &mut screen);
+        let (end, cut) = match until(rx, asks, guarded(turn)).await {
+            Ok(Some(Ok(()))) => (End::Finished, None),
+            Ok(Some(Err(why))) => {
+                let action = matches!(
+                    &why,
+                    Stop::Named {
+                        name: "link" | "key",
+                        ..
+                    }
+                );
+                let action = action.then_some(Action::Connect);
+                out.update(Update::Error(notes.reason(why), action));
+                (End::Failed, None)
+            }
+            // 대화가 어떤 꼴로 남았는지 모른다 — 스레드를 끝내고 `Closed` 로 알린다.
+            Ok(None) => return Cut::End,
+            Err(Cut::Stop) => (End::Stopped, None),
+            Err(cut) => (End::Stopped, Some(cut)),
+        };
+        out.send(Msg::Done {
+            end,
+            ran_command: screen.ran_command,
+        });
+        if let Some(cut) = cut {
+            return cut;
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::l10n::Lang;
+
+    #[test]
+    fn terminal_colors_and_terminal_words_do_not_reach_the_app() {
+        assert_eq!(uncolored("\x1b[33m주의: a\x1b[0m b"), "주의: a b");
+        assert_eq!(uncolored("a\x1b[1"), "a");
+        let told = Told {
+            out: Arc::new(Out(Mutex::new(Gate {
+                sink: None,
+                text: String::new(),
+            }))),
+            strings: Strings::new(Lang::En),
+            opening: Mutex::new(Some(Vec::new())),
+        };
+        told.info("model", "모델: m");
+        told.warn("remote", "\x1b[33m나갑니다\x1b[0m");
+        told.info("auto_edit", "--ask-edit");
+        assert_eq!(told.reason(Stop::Exit(1)), "나갑니다");
+        assert_eq!(
+            told.opened(),
+            [
+                "나갑니다",
+                "File changes are not confirmed, as set in your settings."
+            ]
+        );
+        let limit = Stop::Named {
+            name: "step_limit",
+            text: "--max-steps".into(),
+        };
+        assert!(!told.reason(limit).contains("--"));
+    }
+}

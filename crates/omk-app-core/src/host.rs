@@ -315,4 +315,66 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(3)).is_err());
         let _ = std::fs::remove_dir_all(&h);
     }
+
+    /// 대화 엔진의 스레드와 그 런타임 일꾼의 패닉은 도는 호스트를 내리지 않는다.
+    #[test]
+    fn a_panic_in_the_chat_engine_leaves_the_host() {
+        if !alone("a_panic_in_the_chat_engine_leaves_the_host") {
+            return;
+        }
+        let h = home("engine");
+        let (tx, rx) = mpsc::channel();
+        let host = start_with(
+            args(&h),
+            &Secret::new("k").unwrap(),
+            Box::new(move |m| tx.send(m).unwrap_or(())),
+            |a, e, t, r| serve::serve(a, e, t, r, |_| {}),
+        )
+        .unwrap();
+        let (tx, engine_said) = mpsc::channel();
+        let engine = crate::agent::Engine::start(
+            crate::agent::Args {
+                ctx: omk_desk::context::Context {
+                    home: h.to_str().unwrap().into(),
+                    dir: h.join(".openmake"),
+                    insecure_http: false,
+                },
+                strings: crate::l10n::Strings::new(crate::l10n::Lang::Ko),
+                key: std::sync::Arc::new(|_| {
+                    // 이 태스크는 런타임의 일꾼이 돌린다.
+                    drop(tokio::spawn(async { panic!("일꾼") }));
+                    std::thread::sleep(Duration::from_millis(300));
+                    panic!("엔진")
+                }),
+            },
+            Box::new(move |m| tx.send(m).unwrap_or(())),
+        )
+        .unwrap();
+        engine.open(crate::agent::Open {
+            folder: h.to_str().unwrap().into(),
+            provider: omk_desk::providers::Provider {
+                name: "local".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                key: omk_desk::providers::KeySource::None,
+                model: Some("m".into()),
+                context_tokens: None,
+                models: std::collections::BTreeMap::new(),
+                usage_in_stream: true,
+            },
+            start: omk_desk::desk::Start::New,
+            hide: Vec::new(),
+        });
+        assert_eq!(
+            engine_said.recv_timeout(Duration::from_secs(20)),
+            Ok(crate::agent::Msg::Closed)
+        );
+        // 호스트는 돌고 있다가, 끈을 놓을 때 정상으로 끝난다.
+        assert!(!matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(HostMsg::Exited(_))
+        ));
+        drop(host);
+        assert_eq!(until_exit(&rx).last(), Some(&HostMsg::Exited(0)));
+        let _ = std::fs::remove_dir_all(&h);
+    }
 }

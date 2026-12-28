@@ -4,8 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::{
-    Kept, KeySource, MAX, Provider, Providers, aside_then, gather, keep, load, looks_like_key,
-    parse, set_aside, spilled,
+    Kept, KeySource, MAX, Provider, Providers, aside_then, choose, forget, gather, keep, load,
+    looks_like_key, parse, set_aside, set_model, spilled,
 };
 
 const MARKER: &str = "omk_test_SYNTH_secret";
@@ -278,6 +278,76 @@ fn saving_at_once_loses_nothing() {
         }
     });
     assert_eq!(load(&d.0).unwrap().unwrap().all.len(), 8);
+}
+
+/// 고르기·지우기·모델 바꾸기는 그 밖의 칸과 다른 연결을 그대로 둔다.
+#[test]
+fn a_change_touches_only_what_it_names() {
+    let d = tmp("change");
+    let mut a = provider("a");
+    a.key = KeySource::Value(MARKER.to_owned());
+    a.model = Some("m1".to_owned());
+    a.context_tokens = Some(8192);
+    a.models = BTreeMap::from([("m1".to_owned(), 16384)]);
+    a.usage_in_stream = false;
+    let mut b = provider("b");
+    b.key = KeySource::Env("MY_KEY".to_owned());
+    keep(&d.0, a.clone(), false, 1).unwrap();
+    keep(&d.0, b.clone(), false, 1).unwrap();
+    let now = || load(&d.0).unwrap().unwrap();
+    let of = |default: Option<&str>, all: &[&Provider]| Providers {
+        default: default.map(str::to_owned),
+        all: all.iter().map(|p| (*p).clone()).collect(),
+    };
+
+    assert_eq!(choose(&d.0, "a"), Ok(()));
+    assert_eq!(now(), of(Some("a"), &[&a, &b]));
+    // 모델을 바꾼 연결이 고른 것이 된다.
+    assert_eq!(choose(&d.0, "b"), Ok(()));
+    assert_eq!(set_model(&d.0, "a", "m2", None), Ok(()));
+    a.model = Some("m2".to_owned());
+    assert_eq!(now(), of(Some("a"), &[&a, &b]));
+    // 컨텍스트 크기는 그 모델에 쓰이는 자리에 적힌다.
+    for model in ["m2", "own"] {
+        a.models.insert("own".to_owned(), 5000);
+        assert_eq!(keep(&d.0, a.clone(), true, 0).map(drop), Ok(()));
+        assert_eq!(set_model(&d.0, "a", model, Some(9000)), Ok(()));
+        let all = now();
+        let got = all.get("a").unwrap();
+        assert_eq!(got.context_of(model), Some(9000));
+        assert_eq!(got.models["own"], if model == "own" { 9000 } else { 5000 });
+    }
+    assert_eq!(keep(&d.0, a.clone(), true, 0).map(drop), Ok(()));
+    // 빈 모델처럼 다시 읽지 못할 것은 쓰지 않는다.
+    assert!(set_model(&d.0, "a", "", None).is_err());
+    for name in ["c", "", "../a", "openmake"] {
+        assert!(choose(&d.0, name).is_err(), "{name}");
+        assert!(forget(&d.0, name).is_err(), "{name}");
+        assert!(set_model(&d.0, name, "m", None).is_err(), "{name}");
+    }
+    assert_eq!(now(), of(Some("a"), &[&a, &b]));
+
+    assert_eq!(forget(&d.0, "b"), Ok(()));
+    assert_eq!(now(), of(Some("a"), &[&a]));
+    // 고른 것을 지워도 다른 것을 대신 고르지 않는다.
+    keep(&d.0, b.clone(), false, 1).unwrap();
+    assert_eq!(forget(&d.0, "b"), Ok(()));
+    assert_eq!(now(), of(None, &[&a]));
+}
+
+/// 바꿀 것만 있을 때는 깨진 파일을 옮기지도, 없는 파일을 만들지도 않는다.
+#[test]
+fn a_change_leaves_a_broken_or_missing_file_alone() {
+    let d = tmp("change-broken");
+    let file = d.0.join("providers.json");
+    assert!(choose(&d.0, "a").is_err());
+    assert_eq!(fs::read_dir(&d.0).unwrap().count(), 0);
+    put(&file, "{");
+    assert!(choose(&d.0, "a").is_err());
+    assert!(forget(&d.0, "a").is_err());
+    assert!(set_model(&d.0, "a", "m", None).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+    assert!(!d.0.join("broken").exists());
 }
 
 /// 권한만 넓은 파일은 멀쩡할 수 있다 — 옮기지 않고 고칠 방법을 말한다.

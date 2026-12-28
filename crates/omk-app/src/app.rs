@@ -12,7 +12,7 @@ use omk_app_core::keys::{self, KeyCache};
 use omk_app_core::l10n::{Lang, Strings};
 use omk_app_core::model::STOP_LIMIT;
 use omk_app_core::settings::os_settings;
-use tauri::{AppHandle, Manager, RunEvent};
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 use crate::shell::TrayShell;
 use crate::{commands, os, tray};
@@ -43,8 +43,18 @@ pub fn run() -> Result<(), Failure> {
             commands::tasks_select,
             commands::tasks_open_web,
             commands::tasks_open_settings,
+            commands::chat_stop,
+            commands::chat_new,
+            commands::chat_pick_folder,
+            commands::chat_open_connect,
+            commands::chat_show_dialog,
+            commands::connect_find,
+            commands::connect_guide,
+            commands::connect_use,
+            commands::connect_forget,
         ]))
         .on_menu_event(tray::on_pick)
+        .on_window_event(|w, e| on_focus(w.app_handle(), e))
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -75,6 +85,7 @@ fn start(app: &AppHandle, identity: Identity, strings: Strings) -> Result<(), Fa
     };
     let backend = Real {
         legacy: os::legacy_app(&identity),
+        models: Real::models(&identity),
         identity,
         version,
     };
@@ -90,6 +101,21 @@ fn start(app: &AppHandle, identity: Identity, strings: Strings) -> Result<(), Fa
     crate::smoke::listen(app.clone());
     handle.launch();
     Ok(())
+}
+
+/// 이 앱의 창 가운데 하나라도 앞에 있는지 알린다 — 보고 있으면 알림을 내지 않는다. 한 창에서 다른 창으로 옮기면 앞의 것이 먼저 초점을 잃는다.
+fn on_focus(app: &AppHandle, e: &WindowEvent) {
+    let on = match e {
+        WindowEvent::Focused(true) => true,
+        WindowEvent::Focused(false) | WindowEvent::Destroyed => app
+            .webview_windows()
+            .values()
+            .any(|w| w.is_focused().unwrap_or(false)),
+        _ => return,
+    };
+    if let Some(s) = app.try_state::<App>() {
+        s.handle.focused(on);
+    }
 }
 
 /// 앱 루프가 끝난다. 조율 스레드가 시킨 종료면 이미 정리됐고, OS 가 끝내는 것(로그아웃·⌘Q)이면 여기서 정리를 기다린다 — 먼저 끝나면

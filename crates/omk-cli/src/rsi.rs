@@ -50,7 +50,7 @@ fn uploads(w: &Waiting, now: i64) -> String {
 /// 이 폴더의 상태를 찍는다. 로그인하지 않아도 된다.
 pub(crate) fn status(ctx: &Context, dir: &str) -> Result<u8, Stop> {
     let folder = context::realpath(&context::resolve(dir)?)?;
-    let (settings, notice) = agent_config::load(&ctx.dir, &folder)?;
+    let (settings, notice) = agent_config::load(&ctx.dir, &folder, &crate::agent::var)?;
     if let Some(n) = notice {
         out::err(&format!("주의: {n}"));
     }

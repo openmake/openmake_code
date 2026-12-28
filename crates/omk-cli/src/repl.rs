@@ -3,10 +3,9 @@
 //! Ctrl+C 는 도는 턴만 멈춘다. 입력을 기다리는 중에는 두 번 잇달아 눌러야 끝난다. 입력은 확인 창과 같은 터미널 차례(`tty`)를 쓰므로, 턴이
 //! 도는 동안 친 글은 다음 질문이 되지 않는다.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use omk_agent::{Access, Began, Event, Received, compact};
+use omk_agent::{Access, Began, Event, Received};
 use omk_bridge_host::visible;
 
 use crate::agent::{find_sessions, show_sessions};
@@ -143,7 +142,7 @@ fn server_line(s: &omk_agent::ServerStatus) -> String {
 fn show_models(desk: &Desk<'_>, now: &str) {
     for m in &desk.models {
         let mark = if m.id == now { "*" } else { " " };
-        let by = if desk.link.is_direct() || m.is_own() {
+        let by = if desk.link().is_direct() || m.is_own() {
             ""
         } else {
             "  (외부)"
@@ -160,7 +159,7 @@ struct Scoped<'a> {
 
 impl<'a> Scoped<'a> {
     fn enter(s: &'a mut Session, mode: Option<Access>) -> Scoped<'a> {
-        let before = s.opts.access;
+        let before = s.opts().access;
         let scoped = Scoped { s, before };
         scoped.s.set_access(mode.unwrap_or(before));
         scoped
@@ -204,9 +203,9 @@ pub(crate) async fn handle(
             };
             match what.and_then(open) {
                 Ok(t) => {
-                    let copied = match t {
-                        open_url::Target::Copy(_) => " (읽기만 되는 복사본)",
-                        _ => "",
+                    let copied = match t.is_copy() {
+                        true => " (읽기만 되는 복사본)",
+                        false => "",
                     };
                     out::say(&format!("열었습니다: {}{copied}", visible::line(&name)));
                 }
@@ -219,10 +218,10 @@ pub(crate) async fn handle(
         Input::Skills => {
             if !desk.skills_on() {
                 out::say("스킬 도구가 꺼져 있습니다 — agent.json 의 tools.skill 로 켭니다");
-            } else if desk.gathered.skills.is_empty() {
+            } else if desk.gathered().skills.is_empty() {
                 out::say("스킬이 없습니다 — ~/.agents/skills 나 ~/.claude/skills 에 둡니다");
             }
-            for skill in &desk.gathered.skills {
+            for skill in &desk.gathered().skills {
                 let origin = match skill.origin {
                     omk_agent::Origin::User => "사용자",
                     omk_agent::Origin::Bundle => "꾸러미",
@@ -240,7 +239,7 @@ pub(crate) async fn handle(
                 .split_once(char::is_whitespace)
                 .map_or((w, ""), |(a, b)| (a, b.trim_start()));
             let name = word.strip_prefix('/').unwrap_or(word);
-            match desk.gathered.commands.iter().find(|c| c.name == name) {
+            match desk.gathered().commands.iter().find(|c| c.name == name) {
                 Some(command) => {
                     if crate::commands::has_shell(&command.template) {
                         out::err("이 명령의 !`…` 는 실행하지 않고 글자 그대로 둡니다");
@@ -253,7 +252,7 @@ pub(crate) async fn handle(
                     });
                     s.talk.set_received(from);
                     let scoped = Scoped::enter(s, command.mode);
-                    if scoped.s.opts.access == Access::Full && scoped.before == Access::ReadOnly {
+                    if scoped.s.opts().access == Access::Full && scoped.before == Access::ReadOnly {
                         out::err(
                             "이 명령은 계획 모드 밖에서 돕니다 — 이 질문만 고치고 실행할 수 있습니다.",
                         );
@@ -267,11 +266,9 @@ pub(crate) async fn handle(
                 )),
             }
         }
-        Input::Model(None) => show_models(desk, &s.opts.model),
+        Input::Model(None) => show_models(desk, &s.opts().model),
         Input::Model(Some(id)) => {
-            desk.choose(&mut s.opts, Some(id), s.talk.questions() > 0)
-                .await?;
-            s.talk.forget_usage();
+            desk.change_model(s, id).await?;
         }
         Input::Plan | Input::Build => {
             let plan = parse(line) == Input::Plan;
@@ -283,7 +280,7 @@ pub(crate) async fn handle(
             });
         }
         Input::Mcp => {
-            let all = desk.mcp.status();
+            let all = desk.mcp_status();
             if all.is_empty() {
                 out::say("설정된 MCP 서버가 없습니다(~/.openmake/agent.json 의 mcp.servers).");
             }
@@ -292,14 +289,7 @@ pub(crate) async fn handle(
             }
         }
         Input::Clear => {
-            // 새 id와 새 저장소를 먼저 만들고 도구를 만든다 — 변경이 새 세션의 저장소에 간다.
-            let (id, talk) = desk.fresh()?;
-            let (kept, question) = desk.undo_of(id.as_deref());
-            let tools = desk.tools(Arc::clone(&kept), Arc::clone(&question)).await?;
-            s.opts.instructions = desk.guide(&tools).await;
-            (s.id, s.talk, s.tools) = (id, talk, tools);
-            (s.undo, s.question) = (kept, question);
-            s.undone_note = None;
+            desk.renew(s).await?;
             out::err("새 세션을 시작합니다.");
         }
         what @ (Input::Undo | Input::Redo) => {
@@ -339,8 +329,7 @@ pub(crate) async fn handle(
         }
         Input::Compact => {
             let mut show = |e: Event<'_>| screen.show(&e);
-            let done = compact(&desk.client, &s.tools, &s.opts, &mut s.talk, &mut show).await;
-            if done.map_err(|e| desk.stop(e, &s.opts.model))?.is_none() {
+            if desk.compact(s, &mut show).await?.is_none() {
                 out::err("줄일 것이 없습니다 — 최근 턴은 그대로 둡니다.");
             }
         }
@@ -372,12 +361,12 @@ pub(crate) async fn repl(desk: &Desk<'_>, tty: &Tty, mut s: Session) -> Result<u
     let mut signals = Signals::new();
     let mut screen = Screen::live();
     out::err(WELCOME);
-    if s.opts.access == Access::ReadOnly {
+    if s.opts().access == Access::ReadOnly {
         out::err(PLANNING);
     }
     let mut once = false;
     loop {
-        let prompt = match s.opts.access {
+        let prompt = match s.opts().access {
             Access::ReadOnly => PLAN_PROMPT,
             Access::Full => PROMPT,
         };
@@ -418,7 +407,7 @@ pub(crate) async fn repl(desk: &Desk<'_>, tty: &Tty, mut s: Session) -> Result<u
         match done {
             Ok(true) => break,
             Ok(false) => {}
-            Err(Stop::Error(m)) => {
+            Err(Stop::Error(m) | Stop::Named { text: m, .. }) => {
                 out::err(&format!("\x1b[31m오류: {m}\x1b[0m"));
                 tell_left(&s, before);
             }
