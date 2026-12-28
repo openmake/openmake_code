@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
 use omk_app_core::chat::changes::{FileState, UndoneState};
-use omk_app_core::chat::model::{Action, ChangeKind, Todo, TodoState, Update};
+use omk_app_core::chat::model::{Action, ChangeKind, Said, Todo, TodoState, Update};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::keys::Secret;
 use omk_app_core::l10n::{Lang, Strings};
 use omk_bridge_conn::runtime::named_runtime;
 use omk_desk::context::Context;
 use omk_desk::desk::Start;
-use omk_desk::early::{Early, From};
+use omk_desk::early::{Early, From, Move};
 use omk_desk::providers::{KeySource, Provider};
 use omk_fake_model::{Reply, Seen, asks, call, delta, plain, says, serve as model, sse};
 use serde_json::{Value, json};
@@ -132,6 +132,7 @@ impl Bed {
             provider: provider(url),
             start,
             hide: Vec::new(),
+            agreed: None,
         }
     }
 
@@ -454,6 +455,77 @@ fn moving_a_conversation_asks_first() {
     engine.answer(id, Answer::No);
     assert!(matches!(next(&rx), Msg::Failed(why) if !why.is_empty()));
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// 이어 연 대화에는 앞의 글이 먼저 오고, 바뀐 파일과 되돌리기가 이어진다. 이미 허락한 글은 다시 묻지 않고, 다른 글은 묻는다.
+#[test]
+fn a_past_chat_comes_back_with_what_it_changed() {
+    let bed = Bed::new("past");
+    let (url, _) = bed.model(vec![
+        use_tool("write", json!({"path": "new.txt", "content": "새\n"})),
+        says("만들었습니다. sk-test-SYNTH"),
+    ]);
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::New));
+    let Msg::Opened(head) = next(&rx) else {
+        panic!("열리지 않았다");
+    };
+    let id = head.id.unwrap();
+    engine.send("만들어 줘".into());
+    let (ask, _) = asked(&rx);
+    engine.answer(ask, Answer::Yes);
+    done(&rx);
+
+    // 이 창에서 새 대화를 열었다가 앞의 것으로 돌아온다.
+    engine.open(bed.open(&url, Start::New));
+    assert!(matches!(next(&rx), Msg::Opened(h) if h.id.as_ref() != Some(&id)));
+    let mut open = bed.open(&url, Start::Id(id.clone()));
+    open.hide = vec![Secret::new("sk-test-SYNTH").unwrap()];
+    engine.open(open);
+    let Msg::Past(said, end) = next(&rx) else {
+        panic!("앞의 글이 먼저 오지 않았다");
+    };
+    assert!(!end.is_empty());
+    assert_eq!(said[0], Said::Question("만들어 줘".into()));
+    assert!(
+        matches!(&said[1..], [Said::Answer(a)] if a.starts_with("만들었습니다.") && !a.contains("SYNTH")),
+        "{said:?}"
+    );
+    assert!(matches!(next(&rx), Msg::Opened(h) if h.id.as_ref() == Some(&id)));
+
+    let (tx, to) = tokio::sync::oneshot::channel();
+    engine.changes(true, tx);
+    let seen = to.blocking_recv().unwrap();
+    assert_eq!((seen.undo, seen.files.len()), (true, 1));
+    assert_eq!(seen.files[0].path, "new.txt");
+    engine.undo(false);
+    let (ask, _) = asked(&rx);
+    engine.answer(ask, Answer::Yes);
+    done(&rx);
+    assert!(!bed.work("new.txt").exists());
+
+    let (other, _) = bed.model(vec![]);
+    let (third, _) = bed.model(vec![]);
+    let to = |url: &str, agreed: Option<Move>| {
+        let mut o = bed.open(url, Start::Id(id.clone()));
+        o.agreed = agreed;
+        engine.open(o);
+    };
+    to(&other, None);
+    let (ask, what) = asked(&rx);
+    let Ask::Early(Early::Move(moves)) = what else {
+        panic!("{what:?}");
+    };
+    engine.answer(ask, Answer::No);
+    assert!(matches!(next(&rx), Msg::Failed(_)));
+    // 허락한 것과 갈 곳이 다르다.
+    to(&third, Some(moves.clone()));
+    let (ask, _) = asked(&rx);
+    engine.answer(ask, Answer::No);
+    assert!(matches!(next(&rx), Msg::Failed(_)));
+    to(&other, Some(moves));
+    assert!(matches!(next(&rx), Msg::Past(..)));
+    assert!(matches!(next(&rx), Msg::Opened(_)));
 }
 
 /// 되돌리기는 묻고, 물은 것만 하고, 다음 질문에 그 사실이 실린다.

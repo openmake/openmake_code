@@ -120,7 +120,7 @@ impl<S: Shell> Controller<S> {
 
     /// 할 일을 모두 한 뒤 부른다 — 묻던 창이 허락 없이 사라졌으면 물음도 끝난다.
     pub(super) fn connect_settled(&mut self) {
-        if self.connect.is_asking() && !self.model.dialogs().asks_connect() {
+        if self.connect.is_asking() && !self.model.dialogs().asks(|t| *t == Then::Connect) {
             self.connect.refused();
             self.shell.connect_changed();
         }

@@ -26,6 +26,7 @@ use crate::l10n::{Strings, Text};
 use crate::menu::{self, Menu, Pick};
 use crate::model::{After, Effect, Model, Wire};
 use crate::notice::{Click, Notice, task_url};
+use crate::sessions::{self as past, Sessions};
 use crate::settings::SettingsStore;
 use crate::staging::Staged;
 use crate::tasks::{self, Load, Loaded, Tasks};
@@ -41,6 +42,7 @@ const UPDATE_LOOK: Duration = Duration::from_secs(60 * 60);
 
 mod chat;
 mod connect;
+mod sessions;
 
 pub use chat::{Ready, Sent};
 
@@ -140,6 +142,16 @@ pub trait Backend: Send + Sync + 'static {
     ) -> std::io::Result<Box<dyn Talk>>;
     /// 연결 창의 일 — 망·`providers.json`·보관함.
     fn connect(&self, job: models::Job) -> models::Done;
+    /// 보일 폴더 — 홈은 `~` 다.
+    fn short(&self, folder: &str) -> String;
+    /// 지난 대화의 일 — `folder` 의 세션 파일을 읽는다. `hide` 는 가릴 값이다.
+    fn sessions(
+        &self,
+        folder: &str,
+        served: &[String],
+        hide: Vec<Secret>,
+        job: past::Job,
+    ) -> past::Done;
     fn web_url(&self, server: &str) -> String;
     fn check_update(&self, server: &str) -> Result<Choice, Text>;
     fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text>;
@@ -284,6 +296,7 @@ enum Msg {
     Loaded(Load, Loaded),
     Chat(chat::Say),
     Connect(connect::Say),
+    Sessions(sessions::Say),
     WebUrl(String, String, Open),
     /// 앞의 수는 [`Controller::turn`].
     Checked(u64, Result<Choice, Text>),
@@ -442,6 +455,7 @@ struct Controller<S> {
     tasks: Tasks,
     chat: chat::Chat,
     connect: Connect,
+    sessions: Sessions,
     hosts: BTreeMap<u64, Box<dyn Link>>,
     /// 이전이 끝나기 전에 고른 폴더 — 끝난 뒤 연결한다. `None` 이면 이전이 끝났다.
     early: Option<Vec<String>>,
@@ -484,6 +498,7 @@ impl<S: Shell> Controller<S> {
             tasks: Tasks::new(false),
             chat,
             connect: Connect::default(),
+            sessions: Sessions::default(),
             hosts: BTreeMap::new(),
             early: Some(Vec::new()),
             loading: Vec::new(),
@@ -541,6 +556,7 @@ impl<S: Shell> Controller<S> {
             let effects = self.model.take_effects();
             if effects.is_empty() {
                 self.connect_settled();
+                self.sessions_settled();
                 return;
             }
             for e in effects {
@@ -615,6 +631,7 @@ impl<S: Shell> Controller<S> {
             Msg::Loaded(l, r) => self.loaded(&l, r),
             Msg::Chat(m) => self.chat_said(m, now),
             Msg::Connect(m) => self.connect_said(m),
+            Msg::Sessions(m) => self.sessions_said(m),
             Msg::WebUrl(server, url, what) => {
                 self.model.set_web_url(&server, &url);
                 self.open_at(&url, &what);
@@ -669,6 +686,7 @@ impl<S: Shell> Controller<S> {
             Effect::Accepted(Then::Trash(p)) => self.shell.trash(&p),
             Effect::Accepted(Then::Settings) => self.shell.show_settings(),
             Effect::Accepted(Then::Connect) => self.connect_agreed(),
+            Effect::Accepted(Then::Session(_)) => self.sessions_agreed(),
             Effect::Accepted(Then::Nothing | Then::Fetching) => {}
             Effect::Stopped(After::Quit) => self.exit(),
             Effect::Stopped(After::Update) => self.install(),
@@ -1167,7 +1185,7 @@ impl<S: Shell> Controller<S> {
         let Some((version, _)) = &self.update_file else {
             return;
         };
-        if self.model.dialogs().asks_install() {
+        if self.model.dialogs().asks(|t| *t == Then::Install) {
             return;
         }
         let title = Text::with(key!("update.ready.title"), version.clone());
@@ -1260,6 +1278,7 @@ pub mod real {
     use crate::identity::{Identity, UPDATE_PUBLIC_KEYS};
     use crate::keys::Secret;
     use crate::l10n::{Strings, Text};
+    use crate::sessions as past;
     use crate::staging::{self, Staged};
     use crate::tasks::{self, Load, Loaded};
     use crate::update::{self, Choice, Os, UpdateBlock};
@@ -1428,6 +1447,29 @@ pub mod real {
 
         fn connect(&self, job: Job) -> Done {
             self.models.run(job)
+        }
+
+        fn short(&self, folder: &str) -> String {
+            self.context().short(folder)
+        }
+
+        fn sessions(
+            &self,
+            folder: &str,
+            served: &[String],
+            hide: Vec<Secret>,
+            job: past::Job,
+        ) -> past::Done {
+            let held = self.models.held().into_iter().map(|m| m.key);
+            let secrets = hide.into_iter().chain(held);
+            let reader = past::Reader {
+                ctx: &self.context(),
+                folder,
+                secrets: secrets.map(|s| s.expose().to_owned()).collect(),
+                env: &|name| std::env::var(name).ok(),
+                notes: &past::Quiet,
+            };
+            reader.run(job, || self.chat_ready(folder, served))
         }
 
         fn web_url(&self, server: &str) -> String {

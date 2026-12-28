@@ -12,7 +12,7 @@ use omk_agent::{Change, ChangeKind, McpCall};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmKind};
 use omk_bridge_host::visible;
 use omk_desk::ask::{self, Mark};
-use omk_desk::early::Early;
+use omk_desk::early::{Early, Move};
 use omk_desk::undo::Step;
 use serde::Serialize;
 
@@ -113,6 +113,9 @@ pub enum Then {
     Install,
     /// 연결 창이 물었다. 첫 단추면 [`crate::connect::Connect::agreed`].
     Connect,
+    /// 지난 대화를 이리로 이을지 물었다 — 본문 대신 엔진이 물을 때와 같은 칸으로 보인다. 첫 단추면
+    /// [`crate::sessions::Sessions::agreed`].
+    Session(Move),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,18 +322,11 @@ impl Dialogs {
         self.queue.iter().any(Item::is_fetching)
     }
 
-    /// 받아 둔 업데이트를 설치할지 묻는 창이 줄에 있는가.
-    pub fn asks_install(&self) -> bool {
+    /// 이런 물음이 줄에 있는가.
+    pub fn asks(&self, what: impl Fn(&Then) -> bool) -> bool {
         self.queue
             .iter()
-            .any(|i| matches!(&i.kind, Kind::Message(m) if m.then == Then::Install))
-    }
-
-    /// 연결 창의 물음이 줄에 있는가.
-    pub fn asks_connect(&self) -> bool {
-        self.queue
-            .iter()
-            .any(|i| matches!(&i.kind, Kind::Message(m) if m.then == Then::Connect))
+            .any(|i| matches!(&i.kind, Kind::Message(m) if what(&m.then)))
     }
 
     /// 뜻이 없어진 안내·물음을 거둔다.
@@ -409,7 +405,10 @@ impl Dialogs {
                 body: s.text(&m.body),
                 command: None,
                 detail: None,
-                facts: Vec::new(),
+                facts: match &m.then {
+                    Then::Session(to) => early::moving(to, s),
+                    _ => Vec::new(),
+                },
                 buttons: m
                     .buttons
                     .iter()
@@ -679,7 +678,7 @@ fn call_view(c: &Confirm, call: &McpCall, s: &Strings) -> DetailView {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use omk_agent::DiffLine;
-    use omk_desk::early::{Agent, Extensions, From, Listed, Move, Runs, Server};
+    use omk_desk::early::{Agent, Extensions, From, Listed, Runs, Server};
     use omk_desk::received_mcp::Source;
 
     use super::*;

@@ -3,24 +3,19 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-use omk_desk::front::Note;
+use omk_desk::early::From;
+use omk_desk::providers::{KeySource, Provider};
 use serde_json::json;
 
 use super::*;
-
-struct Quiet;
-impl Notes for Quiet {
-    fn say(&self, _: Note) {}
-    fn received(&self, text: &str) -> String {
-        text.to_owned()
-    }
-}
 
 struct Pc {
     root: PathBuf,
     ctx: Context,
     store: Store,
     now: SystemTime,
+    /// 고른 연결.
+    link: std::cell::RefCell<Provider>,
 }
 
 impl Drop for Pc {
@@ -46,6 +41,7 @@ fn pc(tag: &str) -> Pc {
         ctx,
         store,
         now: SystemTime::now(),
+        link: std::cell::RefCell::new(link("a", "https://a.example.com/v1")),
     }
 }
 
@@ -82,7 +78,20 @@ impl Pc {
             env: &|_| None,
             notes: &Quiet,
         }
-        .run(job)
+        .run(job, || self.ready())
+    }
+
+    fn ready(&self) -> Ready {
+        Ready::Go {
+            provider: self.link.borrow().clone(),
+            home: false,
+            shared: false,
+        }
+    }
+
+    /// 고른 연결을 바꾼다.
+    fn choose(&self, name: &str, url: &str) {
+        *self.link.borrow_mut() = link(name, url);
     }
 
     /// 일을 끝까지 돌린다. 일이 아닌 할 일이 나오면 그것을 준다.
@@ -95,20 +104,32 @@ impl Pc {
 
     fn listed(&self) -> Sessions {
         let mut s = Sessions::default();
-        let step = s.shown();
-        assert!(s.view().loading);
+        let step = s.find("");
+        assert!(view(&s).loading);
         assert!(matches!(self.drive(&mut s, step), Step::None));
-        assert!(!s.view().loading);
+        assert!(!view(&s).loading);
         s
     }
 }
 
-fn dest(name: &str, url: &str) -> Dest {
-    (name.to_owned(), url.to_owned())
+fn link(name: &str, url: &str) -> Provider {
+    Provider {
+        name: name.to_owned(),
+        base_url: url.to_owned(),
+        key: KeySource::None,
+        model: None,
+        context_tokens: None,
+        models: std::collections::BTreeMap::new(),
+        usage_in_stream: true,
+    }
+}
+
+fn view(s: &Sessions) -> View {
+    s.view("~/work", None)
 }
 
 fn ids(s: &Sessions) -> Vec<String> {
-    s.view().rows.into_iter().map(|r| r.id).collect()
+    view(s).rows.into_iter().map(|r| r.id).collect()
 }
 
 /// 마지막에 쓴 것부터 50개씩. 더 보는 사이에 다른 대화가 맨 앞에 와도 빠지거나 겹치지 않는다.
@@ -117,21 +138,21 @@ fn fifty_at_a_time_from_the_last_used() {
     let p = pc("pages");
     let s = p.listed();
     assert_eq!(
-        (s.view().rows.len(), s.view().more, s.view().error),
+        (view(&s).rows.len(), view(&s).more, view(&s).error),
         (0, false, None)
     );
 
     let all: Vec<String> = (0..101).map(|n| p.saved(n + 10, &["질문", "답"])).collect();
     let mut s = p.listed();
     assert_eq!(ids(&s), all[..50]);
-    assert!(s.view().more);
+    assert!(view(&s).more);
     p.saved(0, &["새로 쓴 것"]);
     for (upto, more) in [(100, true), (101, false)] {
         let step = s.more();
         // 읽는 동안 또 눌러도 한 번만 읽는다.
         assert!(matches!(s.more(), Step::None));
         assert!(matches!(p.drive(&mut s, step), Step::None));
-        assert_eq!((ids(&s), s.view().more), (all[..upto].to_vec(), more));
+        assert_eq!((ids(&s), view(&s).more), (all[..upto].to_vec(), more));
     }
     assert!(matches!(s.more(), Step::None));
 
@@ -139,7 +160,7 @@ fn fifty_at_a_time_from_the_last_used() {
     let p = pc("exact");
     (0..50).for_each(|n| drop(p.saved(n, &["질문"])));
     assert_eq!(
-        (p.listed().view().rows.len(), p.listed().view().more),
+        (view(&p.listed()).rows.len(), view(&p.listed()).more),
         (50, false)
     );
 }
@@ -153,7 +174,7 @@ fn each_row_says_whether_it_can_be_opened() {
     let (busy, mut journal) = p.store.start().unwrap();
     journal(r#"{"type":"user","n":0,"text":"쓰는 중"}"#).unwrap();
 
-    let rows = p.listed().view().rows;
+    let rows = view(&p.listed()).rows;
     let row = |id: &str| rows.iter().find(|r| r.id == id).unwrap();
     assert_eq!(rows.len(), 3);
     let r = row(&ok);
@@ -173,7 +194,7 @@ fn each_row_says_whether_it_can_be_opened() {
     journal(r#"{"type":"assistant","n":1,"text":"답","tool_calls":[]}"#).unwrap();
     assert!(p.store.resume(&busy).is_err());
     drop(journal);
-    let rows = p.listed().view().rows;
+    let rows = view(&p.listed()).rows;
     assert_eq!(rows.iter().find(|r| r.id == busy).unwrap().state, State::Ok);
     assert!(p.store.resume(&busy).is_ok());
 }
@@ -193,7 +214,7 @@ fn a_title_is_one_plain_line() {
     );
     let p = pc("title");
     p.saved(0, &["키는 sk-test-SYNTH\n<b>굵게</b>\u{202e}"]);
-    let title = &p.listed().view().rows[0].title;
+    let title = &view(&p.listed()).rows[0].title;
     assert!(
         title.ends_with(" <b>굵게</b>") && !title.contains("SYNTH"),
         "{title}"
@@ -209,11 +230,11 @@ fn finding_follows_the_rules_of_the_cli() {
     let broken = p.saved(5, &["로그인 오류"]);
     fs::write(p.path(&broken), "x\n").unwrap();
     let mut s = p.listed();
-    assert_eq!(s.view().rows.len(), 4);
+    assert_eq!(view(&s).rows.len(), 4);
     let mut find = |words: &str| {
         let step = s.find(words);
         assert!(matches!(p.drive(&mut s, step), Step::None));
-        s.view()
+        view(&s)
     };
     let v = find(" 로그인 오류 ");
     let got: Vec<_> = v.rows.iter().map(|r| r.id.clone()).collect();
@@ -223,8 +244,8 @@ fn finding_follows_the_rules_of_the_cli() {
     );
     let hit = v.rows[0].hit.as_ref().unwrap();
     assert_eq!(
-        (hit.who, hit.text.as_str()),
-        ("model", "로그 인 화면의 오류입니다")
+        (hit.who, [&*hit.before, &*hit.word, &*hit.after]),
+        ("model", ["", "로그 인", " 화면의 오류입니다"])
     );
     assert_eq!(v.rows[1].hit.as_ref().unwrap().who, "user");
     assert_eq!(find("SYNTH").rows.len(), 0);
@@ -243,106 +264,103 @@ fn a_late_page_is_dropped() {
     let p = pc("late");
     p.saved(1, &["하나"]);
     let mut s = Sessions::default();
-    let Step::Work(first, job) = s.shown() else {
+    let Step::Work(first, job) = s.find("") else {
         panic!("읽지 않았다");
     };
     let late = p.run(job);
     let step = s.find("없는 말");
     assert!(matches!(s.done(first, late), Step::None));
-    assert!(s.view().loading && s.view().rows.is_empty());
+    assert!(view(&s).loading && view(&s).rows.is_empty());
     assert!(matches!(p.drive(&mut s, step), Step::None));
-    assert!(!s.view().loading && s.view().rows.is_empty());
+    assert!(!view(&s).loading && view(&s).rows.is_empty());
 }
 
 /// 다른 곳으로 잇게 되면 먼저 묻는다. 묻고 거절하는 동안 세션 파일은 그대로다.
 #[test]
 fn another_place_is_asked_about_before_anything_is_opened() {
     let p = pc("open");
-    let here = dest("a", "https://a.example.com/v1");
-    let there = dest("b", "https://b.example.com/v1");
     let id = {
         let (id, mut journal) = p.store.start().unwrap();
         for line in [
-            json!({"type": "link", "provider": here.0, "dest": here.1}),
+            json!({"type": "link", "provider": "a", "dest": "https://a.example.com/v1"}),
             json!({"type": "user", "n": 0, "text": "하나"}),
         ] {
             journal(&line.to_string()).unwrap();
         }
         id
     };
-    let before = (
-        fs::read(p.path(&id)).unwrap(),
-        fs::metadata(p.path(&id)).unwrap().modified().unwrap(),
-    );
+    let kept = || {
+        let changed = fs::metadata(p.path(&id)).unwrap().modified().unwrap();
+        (fs::read(p.path(&id)).unwrap(), changed)
+    };
+    let before = kept();
     let mut s = p.listed();
 
-    let step = s.open(&id, here.clone());
-    let Step::Open {
-        id: opened,
-        agreed: None,
-    } = p.drive(&mut s, step)
-    else {
+    let step = s.open(&id);
+    let Step::Open(o) = p.drive(&mut s, step) else {
         panic!("같은 곳인데 물었다");
     };
-    assert_eq!(opened, id);
+    assert_eq!((&o.id, o.agreed, o.ready), (&id, None, p.ready()));
 
-    let mut ask = |now: &Dest| {
-        let step = s.open(&id, now.clone());
-        let Step::Ask(notice) = p.drive(&mut s, step) else {
+    p.choose("b", "https://b.example.com/v1");
+    let ask = |s: &mut Sessions| {
+        let step = s.open(&id);
+        let Step::Ask(moves) = p.drive(s, step) else {
             panic!("묻지 않았다");
         };
         assert!(s.is_asking());
-        notice
+        let v = view(s);
+        assert_eq!((v.opening.as_ref(), v.asking), (Some(&id), true));
+        moves
     };
-    let notice = ask(&there);
-    let from = omk_desk::early::From::At("https://a.example.com/v1".into());
-    assert_eq!(
-        (&notice.from, &*notice.to),
-        (&from, "https://b.example.com/v1")
-    );
+    let moves = ask(&mut s);
+    let from = From::At("https://a.example.com/v1".into());
+    let there = "https://b.example.com/v1";
+    assert_eq!((&moves.from, &*moves.to), (&from, there));
     s.refused();
-    assert!(!s.is_asking());
-    assert!(matches!(s.agreed(there.clone()), Step::None));
-    let after = (
-        fs::read(p.path(&id)).unwrap(),
-        fs::metadata(p.path(&id)).unwrap().modified().unwrap(),
-    );
-    assert_eq!(before, after);
+    assert!(!s.is_asking() && view(&s).opening.is_none());
+    assert!(matches!(s.agreed(), Step::None));
+    assert_eq!(before, kept());
 
-    let step = s.open(&id, there.clone());
-    let _ = p.drive(&mut s, step);
-    let Step::Open {
-        agreed: Some(said), ..
-    } = s.agreed(there.clone())
-    else {
+    ask(&mut s);
+    let step = s.agreed();
+    // 답한 뒤 다시 보는 동안의 두 번째 답은 아무것도 아니다.
+    assert!(matches!(s.agreed(), Step::None));
+    let Step::Open(o) = p.drive(&mut s, step) else {
         panic!("허락했는데 열지 않았다");
     };
-    assert_eq!(said, notice);
+    assert_eq!((o.agreed, o.ready), (Some(moves), p.ready()));
 
     // 묻는 사이에 고른 연결이 바뀌면 그 허락을 쓰지 않는다.
-    let step = s.open(&id, there.clone());
-    let _ = p.drive(&mut s, step);
-    let step = s.agreed(dest("c", "https://c.example.com"));
+    ask(&mut s);
+    p.choose("c", "https://c.example.com");
+    let step = s.agreed();
     let Step::Ask(again) = p.drive(&mut s, step) else {
         panic!("바뀐 곳을 묻지 않았다");
     };
     assert_eq!(again.to, "https://c.example.com");
+
+    // 묻는 사이에 지워졌으면 열지 않고 까닭을 말한다.
+    fs::remove_file(p.path(&id)).unwrap();
+    let step = s.agreed();
+    assert!(matches!(p.drive(&mut s, step), Step::None));
+    assert!(view(&s).error.is_some() && view(&s).opening.is_none());
 }
 
+/// 쓰는 중이거나 깨졌거나 이 폴더에 없는 것은 묻지 않고 까닭을 말한다.
 #[test]
 fn a_conversation_that_cannot_be_opened_says_why() {
     let p = pc("why");
-    let now = dest("a", "https://a.example.com");
     let broken = p.saved(2, &["질문"]);
     fs::write(p.path(&broken), "깨진 글\n").unwrap();
     let (busy, mut journal) = p.store.start().unwrap();
     journal(r#"{"type":"user","n":0,"text":"쓰는 중"}"#).unwrap();
     let mut s = p.listed();
     let mut why = |id: &str| {
-        let step = s.open(id, now.clone());
+        let step = s.open(id);
         assert!(matches!(p.drive(&mut s, step), Step::None));
         assert!(!s.is_asking());
-        s.view().error.unwrap()
+        view(&s).error.unwrap()
     };
     assert_eq!(why(&busy), IN_USE);
     let none = why("../../etc/passwd");
@@ -356,9 +374,10 @@ fn an_opening_taken_back_stays_taken_back() {
     let p = pc("back");
     let id = p.saved(0, &["질문"]);
     let mut s = p.listed();
-    for back in [Sessions::refused, |s: &mut Sessions| drop(s.shown())] {
+    for back in [Sessions::refused, |s: &mut Sessions| drop(s.moved())] {
         for url in ["https://a.example.com", "https://b.example.com"] {
-            let Step::Work(turn, job) = s.open(&id, dest("a", url)) else {
+            p.choose("a", url);
+            let Step::Work(turn, job) = s.open(&id) else {
                 panic!("보지 않았다");
             };
             let late = p.run(job);
@@ -369,22 +388,36 @@ fn an_opening_taken_back_stays_taken_back() {
     }
 }
 
+/// 이 창의 대화는 쓰는 중이나 깨진 것이 아니라 지금 것이다.
+#[test]
+fn the_conversation_here_is_told_apart() {
+    let p = pc("now");
+    let (id, mut journal) = p.store.start().unwrap();
+    journal(r#"{"type":"user","n":0,"text":"여기"}"#).unwrap();
+    let s = p.listed();
+    let state = |now| s.view("", now).rows[0].state;
+    assert_eq!(
+        (state(None), state(Some("다른 것")), state(Some(&id))),
+        (State::Busy, State::Busy, State::Now)
+    );
+}
+
 /// 화면으로 가는 값의 꼴.
 #[test]
 fn what_the_screen_gets() {
     let p = pc("json");
     let id = p.saved(0, &["질문"]);
-    let mut v = serde_json::to_value(p.listed().view()).unwrap();
+    let mut v = serde_json::to_value(view(&p.listed())).unwrap();
     v["rows"][0]["when"] = json!("12/29 00:43");
     assert_eq!(
         v,
-        json!({"words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
+        json!({"folder": "~/work", "opening": null, "asking": false, "opened": 0, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
             {"id": id, "title": "질문", "when": "12/29 00:43", "turns": 1, "state": "ok", "why": null, "hit": null}
         ]})
     );
     assert_eq!(
-        serde_json::to_value([State::Busy, State::Broken]).unwrap(),
-        json!(["busy", "broken"])
+        serde_json::to_value([State::Now, State::Busy, State::Broken]).unwrap(),
+        json!(["now", "busy", "broken"])
     );
 }
 
@@ -407,11 +440,11 @@ fn a_thousand_conversations() {
         eprintln!(
             "TIME {what}: {:?} ({}개)",
             at.elapsed(),
-            s.view().rows.len()
+            view(&s).rows.len()
         );
     };
     eprintln!("TIME 파일 하나 {size} 바이트");
-    timed("첫 50개", Sessions::shown);
+    timed("첫 50개", |s| s.find(""));
     timed("더 보기", Sessions::more);
     timed("맞는 것이 없는 찾기(모두 읽음)", |s| {
         s.find("없는말")

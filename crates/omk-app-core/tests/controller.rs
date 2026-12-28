@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -21,16 +21,21 @@ use omk_app_core::keys::{KeyCache, ProviderKey, Secret};
 use omk_app_core::l10n::{Lang, Strings, Text};
 use omk_app_core::menu::{Item, Menu, Pick};
 use omk_app_core::notice::{Click, Notice};
+use omk_app_core::sessions as past;
 use omk_app_core::settings::testing::MemorySettings;
 use omk_app_core::staging::Staged;
 use omk_app_core::tasks::{Load, Loaded};
 use omk_app_core::update::{Choice, Os, UpdateBlock};
 use omk_bridge_host::command::Command;
 use omk_bridge_host::event::Event;
+use omk_desk::context::Context;
+use omk_desk::desk::Start;
 use omk_desk::providers::{KeySource, Provider};
 
 #[path = "controller/chat.rs"]
 mod chat;
+#[path = "controller/sessions.rs"]
+mod sessions;
 
 const KEY: &str = "omk_live_secret";
 
@@ -67,6 +72,10 @@ struct World {
     talk_fails: bool,
     /// 모델 연결 — 시험이 만든 폴더와 가짜 보관함.
     models: Option<Arc<Models>>,
+    /// 지난 대화가 있는 `~/.openmake`.
+    past: Option<PathBuf>,
+    /// 앱의 언어. 없으면 한국어.
+    lang: Option<Lang>,
 }
 
 #[derive(Clone, Default)]
@@ -179,6 +188,10 @@ impl Talk for FakeTalk {
     fn open(&self, o: agent::Open) {
         self.0
             .log(format!("talk open {} {}", o.folder, o.provider.name));
+        if let Start::Id(id) = o.start {
+            let agreed = o.agreed.is_some();
+            self.0.log(format!("talk past {id} {agreed}"));
+        }
     }
     fn send(&self, text: String) {
         self.0.log(format!("talk send {text}"));
@@ -298,6 +311,30 @@ impl Backend for FakeOs {
         let models = self.0.lock().models.clone();
         models.map_or(Done::Lost, |m| m.run(job))
     }
+    fn short(&self, folder: &str) -> String {
+        format!("짧은 {folder}")
+    }
+    fn sessions(
+        &self,
+        folder: &str,
+        served: &[String],
+        _: Vec<Secret>,
+        job: past::Job,
+    ) -> past::Done {
+        let dir = self.0.lock().past.clone().unwrap();
+        let reader = past::Reader {
+            ctx: &Context {
+                home: dir.to_str().unwrap().to_owned(),
+                dir,
+                insecure_http: false,
+            },
+            folder,
+            secrets: Vec::new(),
+            env: &|_| None,
+            notes: &past::Quiet,
+        };
+        reader.run(job, || self.chat_ready(folder, served))
+    }
     fn web_url(&self, server: &str) -> String {
         if server.contains("evil") {
             "file:///etc".to_owned()
@@ -379,6 +416,7 @@ impl App {
     ) -> App {
         let fake = Fake::default();
         edit(&mut fake.lock());
+        let lang = fake.lock().lang.unwrap_or(Lang::Ko);
         let store = key.map_or_else(MemoryStore::default, MemoryStore::with);
         let settings = MemorySettings::default();
         {
@@ -389,7 +427,7 @@ impl App {
         let setup = Setup {
             settings: Box::new(settings.clone()),
             keys: KeyCache::new(Box::new(store.clone())),
-            strings: Strings::new(Lang::Ko),
+            strings: Strings::new(lang),
             version: "0.8.0".into(),
             hooks,
             update_delay: Duration::from_millis(300),

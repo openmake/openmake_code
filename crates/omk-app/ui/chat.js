@@ -8,6 +8,17 @@ let sending = false;
 let firstDraw = true;
 let follow = true;
 let told = 0; // 되돌린 결과를 읽어 준 마지막 조각
+let pastAt = null; // 지난 대화의 마지막 값
+let pastDrawn = '';
+let pastOpened = null; // 판을 연 뒤 처음 받은 `opened` — 늘면 이 판에서 연 것이다
+let pastWords = null; // 마지막으로 찾은 말. 실패했으면 비워 다시 찾을 수 있게 한다
+let pastFolder = null;
+let pastFail = ''; // 부름의 실패 — 사람이 다시 부를 때 지운다
+let pastLost = false; // 목록을 읽지 못했다 — 다시 읽히면 지운다
+let pastTimer = null;
+let pastTurn = 0; // 판을 열 때마다 는다 — 그 앞의 부름의 답은 버린다
+let pastBusy = false;
+let pastAgain = false;
 let sideBy = null;
 let sideTurn = 0; // 범위나 대화가 바뀌면 는다 — 그 앞의 부름의 답은 버린다
 let sideBusy = false;
@@ -317,11 +328,290 @@ function sideReset() {
 
 /** 좁은 창에서는 판이 대화를 덮는다. 덮인 것에 초점이 가지 않게 한다. */
 function sideCover() {
-  $('main').inert = !$('side').hidden && NARROW.matches;
+  $('main').inert = !($('side').hidden && $('past').hidden) && NARROW.matches;
+}
+
+const PAST_BADGE = new Map([
+  ['now', ['badge accent', 'chat.past.now']],
+  ['busy', ['badge gray', 'chat.past.busy']],
+  ['broken', ['badge gray', 'chat.past.broken']],
+]);
+const PAST_WHO = new Map([['user', 'chat.past.user'], ['model', 'chat.past.model']]);
+
+function pastReady() {
+  return !pastAt.opening && (state === 'idle' || state === 'none');
+}
+
+function pastRow(r, ready) {
+  const line = el('button');
+  line.type = 'button';
+  line.dataset.id = r.id;
+  line.tabIndex = -1;
+  // `disabled` 면 초점이 가지 않아 까닭이 읽히지 않는다.
+  if (r.state !== 'ok' || !ready) {
+    line.setAttribute('aria-disabled', 'true');
+  }
+  line.appendChild(el('span', r.title ? 'what' : 'what note', r.title || t('chat.past.untitled')));
+  const meta = el('span', 'meta note');
+  const badge = PAST_BADGE.get(r.state);
+  if (badge) {
+    meta.appendChild(el('span', badge[0], t(badge[1])));
+  }
+  if (r.state !== 'broken') {
+    meta.append(el('span', '', r.when), el('span', '', t('chat.past.turns', r.turns)));
+  }
+  line.appendChild(meta);
+  if (r.hit) {
+    const hit = el('span', 'hit note');
+    if (PAST_WHO.has(r.hit.who)) {
+      hit.append(el('span', '', t(PAST_WHO.get(r.hit.who))), ' · ');
+    }
+    hit.append(r.hit.before, el('mark', '', r.hit.word), r.hit.after);
+    line.appendChild(hit);
+  }
+  const why = r.state === 'busy' ? t('chat.past.busyWhy') : r.why;
+  if (why) {
+    line.appendChild(el('span', 'why note', why));
+  }
+  line.addEventListener('click', function () { pastPick(r); });
+  const item = el('li');
+  item.appendChild(line);
+  return item;
+}
+
+function pastLines() {
+  return Array.from($('pastRows').querySelectorAll('button'));
+}
+
+/** Tab 으로 닿는 줄은 하나다 — 초점이 갔던 줄, 없으면 첫 줄. */
+function pastReach(line) {
+  const lines = pastLines();
+  const to = lines.includes(line) ? line : lines[0];
+  lines.forEach(function (l) { l.tabIndex = l === to ? 0 : -1; });
+}
+
+/** 답이 흐르는 동안에도 불린다 — 보일 것이 그대로면 줄을 다시 만들지 않는다. */
+function pastDraw() {
+  const v = pastAt;
+  const ready = pastReady();
+  const looks = JSON.stringify([v.rows, ready]);
+  if (looks !== pastDrawn) {
+    pastDrawn = looks;
+    const top = $('pastList').scrollTop;
+    const held = $('pastRows').contains(document.activeElement) ? document.activeElement.dataset.id : null;
+    const reach = pastLines().find(function (l) { return l.tabIndex === 0; });
+    $('pastRows').replaceChildren(...v.rows.map(function (r) { return pastRow(r, ready); }));
+    const same = function (id) { return pastLines().find(function (l) { return l.dataset.id === id; }); };
+    pastReach(reach && same(reach.dataset.id));
+    $('pastList').scrollTop = top;
+    if (held !== null) {
+      (same(held) || $('pastFind')).focus({ preventScroll: true });
+    }
+  }
+  let none = '';
+  if (!v.folder) {
+    none = t('chat.past.noFolder');
+  } else if (v.rows.length === 0 && v.loading) {
+    none = t('chat.past.loading');
+  } else if (v.rows.length === 0 && !v.error) {
+    none = t(v.words ? 'chat.past.noMatch' : 'chat.past.none');
+  }
+  $('pastNone').textContent = none;
+  $('pastNone').hidden = !none;
+  $('pastLoading').hidden = !(v.rows.length && v.loading);
+  $('pastSkipped').textContent = v.skipped ? t('chat.past.skipped', v.skipped) : '';
+  $('pastSkipped').hidden = !v.skipped;
+  pastButton();
+  pastSay();
+}
+
+/** 막힌 단추에 초점을 두면 잃는다 — 읽는 동안에는 막힌 것으로만 읽히고, 더 없으면 마지막 줄로 간다. */
+function pastButton() {
+  const more = $('pastMore');
+  if (pastAt.loading) {
+    more.setAttribute('aria-disabled', 'true');
+    return;
+  }
+  more.removeAttribute('aria-disabled');
+  if (!pastAt.more && document.activeElement === more) {
+    (pastLines().pop() || $('pastFind')).focus();
+  }
+  more.hidden = !pastAt.more;
+}
+
+function pastSay() {
+  const v = pastAt;
+  let text = pastFail || (pastLost ? t('chat.past.failed') : '');
+  if (!text && v && v.asking) {
+    text = t('chat.past.asking');
+  } else if (!text && v && v.opening) {
+    text = t('chat.past.opening');
+  } else if (!text && v && v.error) {
+    text = v.error;
+  } else if (!text && state !== 'idle' && state !== 'none') {
+    text = t('chat.past.wait');
+  }
+  if ($('pastStatus').textContent !== text) {
+    $('pastStatus').textContent = text; // 같은 글을 다시 넣으면 다시 읽힌다
+  }
+}
+
+async function pastLoad() {
+  if ($('past').hidden) {
+    return;
+  }
+  if (pastBusy) {
+    pastAgain = true;
+    return;
+  }
+  pastBusy = true;
+  try {
+    do {
+      pastAgain = false;
+      const turn = pastTurn;
+      const got = await invoke('chat_sessions');
+      if (turn !== pastTurn) {
+        pastAgain = true; // 그 사이 닫았다 열었다
+        continue;
+      }
+      pastLost = false;
+      pastTake(got);
+    } while (pastAgain && !$('past').hidden);
+  } catch (e) {
+    pastLost = true;
+    pastSay();
+  } finally {
+    pastBusy = false;
+  }
+}
+
+function pastTake(got) {
+  if (pastOpened !== null && got.opened > pastOpened) {
+    pastPut(false);
+    $('input').focus();
+    return;
+  }
+  pastOpened = got.opened;
+  if (pastFolder !== null && pastFolder !== got.folder) {
+    clearTimeout(pastTimer);
+    $('pastFind').value = got.words;
+    pastWords = got.words;
+  }
+  pastFolder = got.folder;
+  pastAt = got;
+  pastDraw();
+}
+
+/** 결과는 값으로만 온다. 부르지 못했으면 그 글을 다음에 사람이 부를 때까지 둔다. */
+async function pastCall(command, args, fail) {
+  pastFail = '';
+  try {
+    await invoke(command, args);
+  } catch (e) {
+    pastFail = fail;
+    pastSay();
+    return false;
+  }
+  pastLoad();
+  return true;
+}
+
+async function pastSearch() {
+  clearTimeout(pastTimer);
+  const text = $('pastFind').value;
+  if (text === pastWords) {
+    return;
+  }
+  pastWords = text;
+  if (!(await pastCall('chat_sessions_find', { text }, t('chat.past.failed'))) && pastWords === text) {
+    pastWords = null;
+  }
+}
+
+function pastNext() {
+  if (!$('pastMore').hasAttribute('aria-disabled')) {
+    $('pastMore').setAttribute('aria-disabled', 'true');
+    pastCall('chat_sessions_more', {}, t('chat.past.failed')).then(function (ok) {
+      if (!ok) {
+        $('pastMore').removeAttribute('aria-disabled');
+      }
+    });
+  }
+}
+
+async function pastPick(r) {
+  if (r.state !== 'ok' || !pastReady()) {
+    return;
+  }
+  pastAt = { ...pastAt, opening: r.id, error: null }; // 두 번 누르지 못하게 답을 기다리지 않고 막는다
+  pastFail = '';
+  pastDraw();
+  if (!(await pastCall('chat_sessions_open', { id: r.id }, t('chat.past.openFailed')))) {
+    pastAt = { ...pastAt, opening: null };
+    pastDraw();
+  }
+}
+
+function pastKey(e) {
+  if (e.isComposing || e.keyCode === 229) {
+    return;
+  }
+  // 판 안의 Esc 는 판만 닫는다. 대화를 멈추지 않는다.
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    hidePast();
+    return;
+  }
+  const lines = pastLines();
+  const i = lines.indexOf(e.target);
+  let to = null;
+  if (e.target === $('pastFind')) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      pastSearch();
+    }
+    to = e.key === 'ArrowDown' ? lines[0] : null;
+  } else if (i >= 0) {
+    to = {
+      ArrowDown: lines[i + 1],
+      ArrowUp: lines[i - 1] || $('pastFind'),
+      Home: lines[0],
+      End: lines[lines.length - 1],
+    }[e.key];
+  }
+  if (to) {
+    e.preventDefault();
+    to.focus();
+  }
+}
+
+function pastPut(open) {
+  clearTimeout(pastTimer);
+  $('past').hidden = !open;
+  $('pastOpen').setAttribute('aria-expanded', String(open));
+  sideCover();
+}
+
+function showPast() {
+  $('side').hidden = true;
+  $('sideOpen').setAttribute('aria-expanded', 'false');
+  pastTurn++;
+  pastOpened = null;
+  pastPut(true);
+  $('pastFind').focus();
+  pastWords = null;
+  pastSearch();
+}
+
+function hidePast() {
+  pastPut(false);
+  $('pastOpen').focus();
 }
 
 function showSide(by) {
   sideBy = by;
+  pastPut(false);
   $('side').hidden = false;
   $('sideOpen').setAttribute('aria-expanded', 'true');
   sideCover();
@@ -552,6 +842,7 @@ function show(v) {
       $('say').textContent = undoneTitle(end);
     }
   }
+  pastLoad();
   firstDraw = false;
   if (nearBottom || follow) {
     main.scrollTop = main.scrollHeight;
@@ -660,6 +951,29 @@ $('sideOpen').addEventListener('click', function () {
   }
 });
 $('sideClose').addEventListener('click', hideSide);
+$('pastOpen').addEventListener('click', function () {
+  if ($('past').hidden) {
+    showPast();
+  } else {
+    hidePast();
+  }
+});
+$('pastClose').addEventListener('click', hidePast);
+$('pastMore').addEventListener('click', pastNext);
+$('pastFind').addEventListener('input', function (e) {
+  clearTimeout(pastTimer);
+  if (!e.isComposing) {
+    pastTimer = setTimeout(pastSearch, 300);
+  }
+});
+$('pastFind').addEventListener('compositionend', function () {
+  clearTimeout(pastTimer);
+  pastTimer = setTimeout(pastSearch, 300);
+});
+$('past').addEventListener('keydown', pastKey);
+$('pastRows').addEventListener('focusin', function (e) {
+  pastReach(e.target);
+});
 $('sideUndo').addEventListener('click', function () { runUndo(false); });
 $('sideRedo').addEventListener('click', function () { runUndo(true); });
 document.querySelectorAll('input[name="sideScope"]').forEach(function (radio) {

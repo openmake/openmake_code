@@ -13,14 +13,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use omk_agent::{Began, Change, ChangeAnswer, Event, McpAnswer, McpCall, TodoItem};
+use omk_agent::{Began, Change, ChangeAnswer, Event, McpAnswer, McpCall, Speaker, TodoItem};
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 use omk_bridge_host::visible;
 use omk_desk::ask;
 use omk_desk::context::{Context, Stop};
-use omk_desk::desk::{Desk, Session, Start, Wants, known_secrets};
-use omk_desk::early::Early;
+use omk_desk::desk::{Desk, Session, Start, Wants, hiding, known_secrets};
+use omk_desk::early::{Early, Move};
 use omk_desk::front::{Asked, ExecMore, Front, Given, Level, Note, Notes, Progress};
 use omk_desk::link::Link;
 use omk_desk::providers::{self, Provider};
@@ -32,11 +32,12 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::changed;
 use crate::chat::changes::{self as seen, Changes};
-use crate::chat::model::{Action, ChangeKind, Head, Todo, TodoState, Update};
+use crate::chat::model::{Action, ChangeKind, Head, Said, Todo, TodoState, Update};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
 use crate::keys::Secret;
 use crate::l10n::{Strings, Text};
+use crate::sessions::Quiet;
 use crate::{key, spawn};
 
 /// 흘러오는 답을 모으는 시간 — 화면은 받을 때마다 답 전체를 다시 나눈다.
@@ -48,6 +49,8 @@ const SHUTDOWN: Duration = Duration::from_secs(2);
 /// 엔진이 알리는 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
+    /// 이어 연 대화의 앞의 글과 그 뒤에 적을 줄. [`Msg::Opened`] 바로 앞에 온다.
+    Past(Vec<Said>, String),
     Opened(Head),
     /// 대화를 열지 못했다. 까닭이 비었으면 사용자가 멈춘 것이다.
     Failed(String),
@@ -100,6 +103,8 @@ pub struct Open {
     pub start: Start,
     /// 명령의 출력에서 더 가릴 값 — 앱이 쥔 서버의 키.
     pub hide: Vec<Secret>,
+    /// 다른 곳으로 이어도 된다고 이미 허락한 것. 같은 것을 물을 때 한 번만 쓴다.
+    pub agreed: Option<Move>,
 }
 
 /// 엔진에 닿는 끈 — 조율 스레드는 이것만 안다(시험은 가짜를 준다). 놓으면 도는 질문을 멈추고 정리한 뒤 끝난다.
@@ -361,6 +366,7 @@ impl Drop for Waiting {
 struct Window {
     asks: Arc<Asks>,
     abandoned: String,
+    agreed: Mutex<Option<Move>>,
 }
 
 impl Window {
@@ -434,6 +440,13 @@ impl Front for Window {
 
     /// 내려 볼 수 있는 창이지만, 터미널의 한 화면을 넘는 것은 여기서도 묻지 않는다 — 진짜 내용이 아래로 밀려 보지 못한 채 허락하지 않게.
     fn early(&self, what: Early) -> Asked<Option<bool>> {
+        // 허락한 것과 다르면 그사이 갈 곳이 달라진 것이다 — 다시 묻는다.
+        if let Early::Move(to) = &what {
+            let mut agreed = self.agreed.lock().unwrap_or_else(PoisonError::into_inner);
+            if agreed.take().as_ref() == Some(to) {
+                return Box::pin(async { Some(true) });
+            }
+        }
         if what.told(SCREEN).is_none() {
             return Box::pin(async { None });
         }
@@ -750,10 +763,13 @@ async fn talk(
         &*notes,
     );
     secrets.extend(open.hide.iter().map(|s| s.expose().to_owned()));
+    let hide = hiding(&args.ctx, &open.folder, secrets.clone(), &env, &Quiet);
+    let past = !matches!(open.start, Start::New);
     let given = Given {
         front: Arc::new(Window {
             asks: Arc::clone(asks),
             abandoned: args.strings.get(key!("chat.abandoned")).to_owned(),
+            agreed: Mutex::new(open.agreed),
         }),
         notes: Arc::clone(&notes) as Arc<dyn Notes>,
         key: Box::new(move |_| Ok(own.as_ref().map(|k| k.expose().to_owned()))),
@@ -791,12 +807,21 @@ async fn talk(
             return unopened(out, cut);
         }
     };
+    if past {
+        let said = session.talk.said().map(|(who, text)| match who {
+            Speaker::User => Said::Question(hide(text)),
+            Speaker::Model => Said::Answer(hide(text)),
+        });
+        let end = args.strings.get(key!("chat.past.end")).to_owned();
+        out.send(Msg::Past(said.collect(), end));
+    }
     out.send(Msg::Opened(Head {
         folder: visible::line(&desk.short_folder()),
         provider,
         model: visible::line(&session.opts().model),
         context: session.opts().context_tokens,
         lines: notes.opened(),
+        id: session.id.clone(),
     }));
     // 이어 연 대화가 남긴 것.
     let left = session.talk.todos();
@@ -1020,6 +1045,7 @@ mod tests {
                 }))),
             }),
             abandoned: String::new(),
+            agreed: Mutex::default(),
         };
         let server = |args: usize| {
             Early::Mcp(Server {

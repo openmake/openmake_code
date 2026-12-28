@@ -61,20 +61,23 @@ impl Facts<'_> {
 pub fn facts(what: &Early, s: &Strings) -> Vec<FactView> {
     let mut f = Facts { s, out: Vec::new() };
     match what {
-        Early::Move(m) => moving(m, &mut f),
+        Early::Move(m) => return moving(m, s),
         Early::Project(p) => extensions(p, &mut f),
         Early::Mcp(m) => server(m, &mut f),
     }
     f.out
 }
 
-fn moving(m: &Move, f: &mut Facts) {
+/// 대화를 다른 곳으로 이을 때.
+pub fn moving(m: &Move, s: &Strings) -> Vec<FactView> {
+    let mut f = Facts { s, out: Vec::new() };
     match &m.from {
         From::Unknown => f.say(key!("early.fromUnknown")),
         From::OpenMake => f.say(key!("early.fromOpenMake")),
         From::At(old) => f.given(key!("early.from"), std::slice::from_ref(old)),
     }
     f.warn(key!("early.to"), std::slice::from_ref(&m.to));
+    f.out
 }
 
 fn extensions(p: &Extensions, f: &mut Facts) {

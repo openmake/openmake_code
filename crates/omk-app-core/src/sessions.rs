@@ -9,11 +9,13 @@ use omk_desk::context::Context;
 use omk_desk::desk::{hiding, known_secrets, moving};
 use omk_desk::early::Move;
 use omk_desk::find::{Item, NO_WORDS, QUESTION_SHOWN, Query, Search};
-use omk_desk::front::{Env, Notes};
+use omk_desk::front::{Env, Note, Notes};
 use omk_desk::private_file::IN_USE;
 use omk_desk::sessions::Store;
 use omk_desk::{config, providers, text};
 use serde::Serialize;
+
+use crate::controller::Ready;
 
 /// 한 번에 주는 대화의 수.
 pub const PAGE: usize = 50;
@@ -24,7 +26,9 @@ const WORDS_MAX: usize = 200;
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Ok,
-    /// 이 앱이나 CLI 의 창이 쓰는 중이다.
+    /// 이 창의 대화다.
+    Now,
+    /// 다른 창이 쓰는 중이다.
     Busy,
     Broken,
 }
@@ -34,7 +38,10 @@ pub enum State {
 pub struct Hit {
     /// `user` 나 `model`.
     pub who: &'static str,
-    pub text: String,
+    pub before: String,
+    /// 맞은 말.
+    pub word: String,
+    pub after: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -54,6 +61,8 @@ pub struct Row {
 /// 화면으로 가는 값.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct View {
+    /// 비면 고른 폴더가 없다.
+    pub folder: String,
     /// 찾은 말. 비어 있으면 모두다.
     pub words: String,
     pub rows: Vec<Row>,
@@ -62,6 +71,12 @@ pub struct View {
     pub loading: bool,
     /// 찾을 때 읽지 못해 건너뛴 것의 수.
     pub skipped: usize,
+    /// 여는 중인 대화.
+    pub opening: Option<String>,
+    /// 그것을 확인 창에 묻고 있다.
+    pub asking: bool,
+    /// 이 판에서 연 횟수 — 늘었으면 화면이 판을 닫는다.
+    pub opened: u64,
     pub error: Option<String>,
 }
 
@@ -79,25 +94,27 @@ pub struct Page {
     rest: Option<Rest>,
 }
 
-/// 연결의 이름과 주소(`Link::dest`).
-pub type Dest = (String, String);
-
 /// 일꾼이 할 일.
 pub enum Job {
     /// 처음부터. 말이 없으면 모두다.
     List(Option<Query>),
-    More(Rest),
+    More(Box<Rest>),
     /// 이어 열어도 되는가 — 읽기만 한다.
-    Look {
-        id: String,
-        now: Dest,
-    },
+    Look(String),
+}
+
+/// 이어 열 수 있는 대화.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Looked {
+    /// 지금 고른 연결과 폴더의 준비.
+    pub ready: Ready,
+    /// 그 연결로 이으면 물을 것. 같은 곳이면 `None`.
+    pub moves: Option<Move>,
 }
 
 pub enum Done {
     Page(Result<Page, String>),
-    /// 지금 연결로 이으면 물을 글. 같은 곳이면 `None`.
-    Looked(Result<Option<Move>, String>),
+    Looked(Result<Looked, String>),
 }
 
 /// 일꾼 스레드에서 이 폴더의 세션 파일을 읽는다.
@@ -110,15 +127,35 @@ pub struct Reader<'a> {
     pub notes: &'a dyn Notes,
 }
 
+/// 목록을 읽는 동안의 알림은 보일 자리가 없다 — 대화를 열 때 같은 것이 다시 온다.
+pub struct Quiet;
+
+impl Notes for Quiet {
+    fn say(&self, _: Note) {}
+
+    fn received(&self, text: &str) -> String {
+        visible::line(text)
+    }
+}
+
 impl Reader<'_> {
-    pub fn run(self, job: Job) -> Done {
+    /// `ready` 는 대화를 열 준비를 본다 — 이어 열 것을 볼 때만 부른다.
+    pub fn run(self, job: Job, ready: impl FnOnce() -> Ready) -> Done {
         let store = Store::new(&self.ctx.dir, self.folder);
         match job {
-            Job::Look { id, now } => Done::Looked(store.and_then(|s| {
+            Job::Look(id) => Done::Looked(store.and_then(|s| {
                 if s.is_open(&id) {
                     return Err(IN_USE.to_owned());
                 }
-                Ok(moving(s.linked_to(&id)?, &now))
+                let from = s.linked_to(&id)?;
+                let ready = ready();
+                let moves = match &ready {
+                    Ready::Go { provider: p, .. } => {
+                        moving(from, &(p.name.clone(), p.base_url.clone()))
+                    }
+                    _ => None,
+                };
+                Ok(Looked { ready, moves })
             })),
             Job::List(query) => Done::Page(store.and_then(|s| {
                 let search = Search::new(&s, query)?;
@@ -172,12 +209,14 @@ fn row(store: &Store, item: Item) -> Row {
             turns: f.about.turns,
             state: State::Ok,
             why: None,
-            hit: f.hit.map(|(who, text)| Hit {
+            hit: f.hit.map(|(who, near)| Hit {
                 who: match who {
                     Speaker::User => "user",
                     Speaker::Model => "model",
                 },
-                text: one_line(&text),
+                before: visible::stripped(&near.before),
+                word: visible::stripped(&near.word),
+                after: visible::stripped(&near.after),
             }),
             id: f.id,
         },
@@ -227,22 +266,28 @@ pub enum Step {
     None,
     /// 일꾼에게 맡기고 결과를 같은 번호로 [`Sessions::done`] 에 준다.
     Work(u64, Job),
-    /// 확인 창에 묻는다 — 답은 [`Sessions::agreed`] 나 [`Sessions::refused`].
+    /// 확인 창에 이것을 묻는다 — 답은 [`Sessions::agreed`] 나 [`Sessions::refused`].
     Ask(Move),
-    /// 이 대화를 연다. `agreed` 는 사용자가 이미 허락한 것이다 — `Desk` 가 같은 것을 물으면 다시 묻지 않고, 다르면(그사이 붙은 곳이
-    /// 바뀌었다) 묻는다.
-    Open {
-        id: String,
-        agreed: Option<Move>,
-    },
+    /// 이 대화를 연다.
+    Open(Opened),
+}
+
+/// 여는 대화. `agreed` 는 사용자가 이미 허락한 것이다 — 엔진이 같은 것을 물으면 다시 묻지 않고, 다르면(그사이 붙은 곳이
+/// 바뀌었다) 묻는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub id: String,
+    pub ready: Ready,
+    pub agreed: Option<Move>,
 }
 
 /// 이어 열려는 대화.
 struct Opening {
     id: String,
-    now: Dest,
-    /// 확인 창에 물은 글.
+    /// 확인 창에 묻고 있는 글.
     asked: Option<Move>,
+    /// 허락한 것.
+    agreed: Option<Move>,
 }
 
 /// 목록의 상태.
@@ -254,6 +299,8 @@ pub struct Sessions {
     skipped: usize,
     error: Option<String>,
     opening: Option<Opening>,
+    opened: u64,
+    listed: bool,
     turn: u64,
     /// 기다리는 목록과 열기의 번호 — 0 은 없다. 다른 번호로 온 결과는 버린다.
     list_turn: u64,
@@ -263,8 +310,8 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    /// 목록이 열렸거나 폴더가 바뀌었다 — 가진 것을 버리고 처음부터 읽는다.
-    pub fn shown(&mut self) -> Step {
+    /// 폴더가 바뀌었다 — 가진 것을 버리고 처음부터 읽는다.
+    pub fn moved(&mut self) -> Step {
         *self = Sessions {
             turn: self.turn,
             ..Sessions::default()
@@ -289,6 +336,7 @@ impl Sessions {
     fn list(&mut self, query: Option<Query>) -> Step {
         self.rest = None;
         self.fresh = true;
+        self.listed = true;
         self.list_turn = self.next_turn();
         Step::Work(self.list_turn, Job::List(query))
     }
@@ -304,43 +352,54 @@ impl Sessions {
             return Step::None;
         };
         self.list_turn = self.next_turn();
-        Step::Work(self.list_turn, Job::More(rest))
+        Step::Work(self.list_turn, Job::More(Box::new(rest)))
     }
 
-    /// `now` 는 지금 고른 연결이다. 앞서 열려던 것은 거둔다.
-    pub fn open(&mut self, id: &str, now: Dest) -> Step {
+    /// 앞서 열려던 것은 거둔다.
+    pub fn open(&mut self, id: &str) -> Step {
         self.error = None;
-        self.opening = Some(Opening {
+        self.look(Opening {
             id: id.to_owned(),
-            now: now.clone(),
             asked: None,
-        });
-        self.open_turn = self.next_turn();
-        let id = id.to_owned();
-        Step::Work(self.open_turn, Job::Look { id, now })
+            agreed: None,
+        })
     }
 
-    /// 묻고 있는가 — 다른 것을 열거나 목록을 닫으면 부르는 쪽이 그 확인 창을 거둔다.
+    fn look(&mut self, o: Opening) -> Step {
+        let id = o.id.clone();
+        self.opening = Some(o);
+        self.open_turn = self.next_turn();
+        Step::Work(self.open_turn, Job::Look(id))
+    }
+
+    /// [`Step::Open`] 대로 대화를 열었다.
+    pub fn opened(&mut self) {
+        self.opened += 1;
+    }
+
+    /// 지금은 열 수 없다.
+    pub fn cannot_open(&mut self, why: &str) {
+        self.opening = None;
+        self.error = Some(why.to_owned());
+    }
+
+    /// 묻고 있는가 — 다른 것을 열면 부르는 쪽이 그 확인 창을 거둔다.
     pub fn is_asking(&self) -> bool {
         self.opening.as_ref().is_some_and(|o| o.asked.is_some())
     }
 
-    /// 확인 창에서 허락했다. 묻는 사이에 고른 연결이 바뀌었으면 그 연결로 다시 본다.
-    pub fn agreed(&mut self, now: Dest) -> Step {
+    /// 확인 창에서 허락했다. 묻는 사이에 고른 연결이나 그 대화가 달라졌을 수 있어 다시 보고 연다.
+    pub fn agreed(&mut self) -> Step {
         match self.opening.take() {
             Some(Opening {
                 id,
-                now: asked_for,
-                asked: Some(notice),
-            }) => {
-                if asked_for != now {
-                    return self.open(&id, now);
-                }
-                Step::Open {
-                    id,
-                    agreed: Some(notice),
-                }
-            }
+                asked: Some(moves),
+                ..
+            }) => self.look(Opening {
+                id,
+                asked: None,
+                agreed: Some(moves),
+            }),
             other => {
                 self.opening = other;
                 Step::None
@@ -383,20 +442,26 @@ impl Sessions {
         }
     }
 
-    fn looked(&mut self, r: Result<Option<Move>, String>) -> Step {
-        let Some(mut o) = self.opening.take() else {
+    fn looked(&mut self, r: Result<Looked, String>) -> Step {
+        let Some(o) = self.opening.take() else {
             return Step::None;
         };
         match r {
-            Ok(None) => Step::Open {
-                id: o.id,
-                agreed: None,
-            },
-            Ok(Some(notice)) => {
-                o.asked = Some(notice.clone());
-                self.opening = Some(o);
-                Step::Ask(notice)
+            Ok(Looked {
+                moves: Some(moves), ..
+            }) if o.agreed.as_ref() != Some(&moves) => {
+                self.opening = Some(Opening {
+                    id: o.id,
+                    asked: Some(moves.clone()),
+                    agreed: None,
+                });
+                Step::Ask(moves)
             }
+            Ok(l) => Step::Open(Opened {
+                id: o.id,
+                ready: l.ready,
+                agreed: l.moves,
+            }),
             Err(e) => {
                 self.error = Some(visible::line(&e));
                 Step::None
@@ -404,13 +469,27 @@ impl Sessions {
         }
     }
 
-    pub fn view(&self) -> View {
+    /// 목록을 읽은 적이 있다.
+    pub fn is_listed(&self) -> bool {
+        self.listed
+    }
+
+    /// `now` 는 이 창의 대화다.
+    pub fn view(&self, folder: &str, now: Option<&str>) -> View {
+        let mut rows = self.rows.clone();
+        for r in rows.iter_mut().filter(|r| Some(&*r.id) == now) {
+            (r.state, r.why) = (State::Now, None);
+        }
         View {
+            folder: folder.to_owned(),
             words: self.words.clone(),
-            rows: self.rows.clone(),
+            rows,
             more: self.rest.is_some(),
             loading: self.list_turn != 0,
             skipped: self.skipped,
+            opening: self.opening.as_ref().map(|o| o.id.clone()),
+            asking: self.is_asking(),
+            opened: self.opened,
             error: self.error.clone(),
         }
     }

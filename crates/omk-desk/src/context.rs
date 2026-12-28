@@ -38,6 +38,15 @@ pub struct Context {
 }
 
 impl Context {
+    /// 보일 경로 — 홈은 `~` 로 줄인다.
+    pub fn short(&self, path: &str) -> String {
+        match path.strip_prefix(&self.home) {
+            Some("") => "~".to_owned(),
+            Some(rest) if rest.starts_with(std::path::is_separator) => format!("~{rest}"),
+            _ => path.to_owned(),
+        }
+    }
+
     pub fn new(insecure_http: bool) -> Result<Context, Stop> {
         let home = std::env::home_dir()
             .and_then(|h| h.to_str().map(str::to_owned))

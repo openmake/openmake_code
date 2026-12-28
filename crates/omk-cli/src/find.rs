@@ -71,7 +71,9 @@ pub(crate) fn search(store: &Store, query: Option<Query>, hide: Hide<'_>) -> Res
         hits.found.push(Found {
             line: about(&f.about),
             id: f.id,
-            hit: f.hit.map(|(who, text)| (who, visible::drawn(&text))),
+            hit: f
+                .hit
+                .map(|(who, text)| (who, visible::drawn(&text.whole()))),
         });
     }
     Ok(hits)

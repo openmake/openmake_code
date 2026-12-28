@@ -16,12 +16,12 @@ const ASKS: &str = "notify chat-asks 확인이 필요합니다";
 const READY: &str = "새 버전 v0.9.0 을 받았습니다";
 
 impl App {
-    fn talk(&self, m: Msg) {
+    pub(super) fn talk(&self, m: Msg) {
         self.fake.lock().talk.as_ref().unwrap()(m);
     }
 
     /// 조율 스레드가 앞서 보낸 것을 모두 처리한 뒤의 값.
-    fn chat(&self) -> omk_app_core::chat::model::View {
+    pub(super) fn chat(&self) -> omk_app_core::chat::model::View {
         self.rt.block_on(self.handle.chat(0)).unwrap()
     }
 
@@ -71,13 +71,14 @@ impl App {
     }
 }
 
-fn head() -> Head {
+pub(super) fn head() -> Head {
     Head {
         folder: "/c".into(),
         provider: "p".into(),
         model: "m".into(),
         context: 100,
         lines: vec!["엔진의 줄".into()],
+        id: None,
     }
 }
 

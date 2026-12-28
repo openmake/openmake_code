@@ -534,15 +534,7 @@ impl<'a> Desk<'a> {
 
     /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
     pub fn short_folder(&self) -> String {
-        self.short(&self.folder)
-    }
-
-    fn short(&self, path: &str) -> String {
-        match path.strip_prefix(&self.ctx.home) {
-            Some("") => "~".to_owned(),
-            Some(rest) if rest.starts_with(std::path::is_separator) => format!("~{rest}"),
-            _ => path.to_owned(),
-        }
+        self.ctx.short(&self.folder)
     }
 
     fn context_of(&self, model: &str) -> usize {
@@ -817,7 +809,7 @@ impl<'a> Desk<'a> {
             if let Some(dir) = launch.new_data_dir(s) {
                 self.notes.info(
                     "mcp_isolated",
-                    &first_isolated(s.name(), &self.short(&dir), s.received()),
+                    &first_isolated(s.name(), &self.ctx.short(&dir), s.received()),
                 );
             }
         }

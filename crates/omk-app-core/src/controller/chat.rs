@@ -8,6 +8,7 @@ use std::time::Instant;
 use omk_desk::commands::COMMANDS;
 use omk_desk::context::realpath;
 use omk_desk::desk::Start;
+use omk_desk::early::Move;
 use omk_desk::providers::{self, Provider};
 use serde::Serialize;
 use tokio::sync::oneshot;
@@ -72,14 +73,14 @@ pub enum Ready {
 }
 
 pub(super) struct Chat {
-    model: Model,
+    pub(super) model: Model,
     engine: Option<Box<dyn Talk>>,
     /// 지금 엔진의 번호 — 끝낸 엔진의 늦은 말을 버린다.
     engine_no: u64,
     /// 마지막으로 시작한 준비 확인의 번호. 그 전 것의 답은 버린다.
     look: u64,
     /// 지난번 폴더. 비면 없다.
-    folder: String,
+    pub(super) folder: String,
     /// 엔진에 넘길 다음 대화와, 그 머리에 더할 줄.
     next: Option<(Open, Vec<String>)>,
     lines: Vec<String>,
@@ -259,7 +260,9 @@ impl<S: Shell> Controller<S> {
                 }
             }
             Say::Focused(on) => self.chat.focused = on,
-            Say::Ready(look, folder, r) if look == self.chat.look => self.chat_ready(folder, r),
+            Say::Ready(look, folder, r) if look == self.chat.look => {
+                self.chat_ready(folder, r, Start::New, None);
+            }
             Say::Ready(..) => {}
             Say::Engine(no, m) if no == self.chat.engine_no => self.chat_heard(m, now),
             // 끝낸 엔진이 정리하며 한 말이다.
@@ -359,7 +362,14 @@ impl<S: Shell> Controller<S> {
         });
     }
 
-    fn chat_ready(&mut self, folder: String, r: Ready) {
+    /// `agreed` 는 [`Open::agreed`].
+    pub(super) fn chat_ready(
+        &mut self,
+        folder: String,
+        r: Ready,
+        start: Start,
+        agreed: Option<Move>,
+    ) {
         if self.chat.is_busy() || self.model.is_stopping() {
             return;
         }
@@ -388,17 +398,12 @@ impl<S: Shell> Controller<S> {
         if shared {
             lines.push(self.strings.get(key!("chat.folder.shared")).to_owned());
         }
-        // 키가 없는데 보관함을 보면 까닭 없이 키체인 창이 뜬다.
-        let hide = if self.model.has_key {
-            self.keys.load().into_iter().collect()
-        } else {
-            Vec::new()
-        };
         let open = Open {
             folder: folder.clone(),
             provider,
-            start: Start::New,
-            hide,
+            start,
+            hide: self.chat_hide(),
+            agreed,
         };
         self.keep_chat_folder(folder);
         self.chat.next = Some((open, lines));
@@ -410,6 +415,16 @@ impl<S: Shell> Controller<S> {
         if folder != self.chat.folder {
             self.settings.save_chat_folder(&folder);
             self.chat.folder = folder;
+            self.sessions_moved();
+        }
+    }
+
+    /// 화면에서 가릴 서버의 키. 키가 없는데 보관함을 보면 까닭 없이 키체인 창이 뜬다.
+    pub(super) fn chat_hide(&mut self) -> Vec<Secret> {
+        if self.model.has_key {
+            self.keys.load().into_iter().collect()
+        } else {
+            Vec::new()
         }
     }
 
@@ -497,6 +512,7 @@ impl<S: Shell> Controller<S> {
 
     fn chat_heard(&mut self, m: agent::Msg, now: Instant) {
         match m {
+            agent::Msg::Past(said, end) => self.chat_step(In::Past(said, end)),
             agent::Msg::Opened(mut head) => {
                 head.lines.append(&mut self.chat.lines);
                 self.chat_step(In::Opened(head));

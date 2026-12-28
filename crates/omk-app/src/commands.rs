@@ -14,6 +14,7 @@ use omk_app_core::controller::{
 };
 use omk_app_core::dialog::{self, Button};
 use omk_app_core::menu::Pick;
+use omk_app_core::sessions;
 use omk_app_core::tasks;
 use serde::de::{DeserializeOwned, Error, IgnoredAny};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,7 @@ pub fn handler(now: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
         "chat_send" => reply(invoke, chat_send),
         "chat_changes" => reply(invoke, chat_changes),
         "chat_undo" => reply(invoke, chat_undo),
+        "chat_sessions" => reply(invoke, chat_sessions),
         "connect_view" => reply(invoke, connect_view),
         "connect_test" => reply(invoke, connect_test),
         "connect_save" => reply(invoke, connect_save),
@@ -213,6 +215,25 @@ struct Way {
 /// 부르기만 한다. 바꾸기 전의 물음은 확인 창이 하고, 결과는 대화의 조각으로 온다.
 async fn chat_undo(view: Webview, a: Way) -> Reply<Sent> {
     view.state::<App>().handle.chat_undo(a.redo).await.ok_or(())
+}
+
+async fn chat_sessions(view: Webview, _: IgnoredAny) -> Reply<sessions::View> {
+    view.state::<App>().handle.sessions_view().await.ok_or(())
+}
+
+#[tauri::command]
+pub fn chat_sessions_find(app: State<'_, App>, text: String) {
+    app.handle.sessions_find(text);
+}
+
+#[tauri::command]
+pub fn chat_sessions_more(app: State<'_, App>) {
+    app.handle.sessions_more();
+}
+
+#[tauri::command]
+pub fn chat_sessions_open(app: State<'_, App>, id: String) {
+    app.handle.sessions_open(id);
 }
 
 #[tauri::command]

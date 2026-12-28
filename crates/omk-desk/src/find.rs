@@ -69,7 +69,7 @@ impl Query {
         &self,
         said: impl Iterator<Item = (Speaker, &'a str)>,
         hide: Hide<'_>,
-    ) -> Option<(Speaker, String)> {
+    ) -> Option<(Speaker, Near)> {
         let mut found = vec![false; self.0.len()];
         let mut best: Option<(usize, Speaker, String, &Term)> = None;
         for (who, text) in said {
@@ -95,29 +95,60 @@ impl Query {
     }
 }
 
+/// 찾은 말과 그 앞뒤 — 한 줄이고, 이어 붙이면 보일 글이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Near {
+    pub before: String,
+    pub word: String,
+    pub after: String,
+}
+
+impl Near {
+    pub fn whole(&self) -> String {
+        [&*self.before, &*self.word, &*self.after].concat()
+    }
+}
+
 /// `term` 이 처음 나오는 자리의 앞뒤.
-fn around(text: &str, term: &Term) -> String {
+fn around(text: &str, term: &Term) -> Near {
     let target = fold(text, term.exact).find(&term.text).unwrap_or(0);
+    let past = target + term.text.len();
     // 견준 글의 자리를 원래 글의 자리로 — 소문자는 길이가 다를 수 있다.
     let mut folded = 0;
-    let at = text.char_indices().find(|(_, c)| {
-        if term.exact || *c != ' ' {
+    let (mut at, mut end) = (None, text.len());
+    for (i, c) in text.char_indices() {
+        if term.exact || c != ' ' {
             folded += c.to_lowercase().map(char::len_utf8).sum::<usize>();
         }
-        folded > target
-    });
-    let at = at.map_or(0, |(i, _)| i);
+        if folded > target && at.is_none() {
+            at = Some(i);
+        }
+        if folded >= past {
+            end = i + c.len_utf8();
+            break;
+        }
+    }
+    let at = at.unwrap_or(0);
     let from = text[..at].char_indices().rev().take(BEFORE).last();
     let from = from.map_or(at, |(i, _)| i);
     let to = text[at..].char_indices().nth(AFTER);
     let to = to.map_or(text.len(), |(i, _)| at + i);
+    let end = end.min(to);
+    let before = text[from..at].trim_start();
+    let after = text[end..to].trim_end();
+    let mut word = &text[at..end];
+    if before.is_empty() {
+        word = word.trim_start();
+    }
+    if after.is_empty() {
+        word = word.trim_end();
+    }
     let more = |cut: bool| if cut { "…" } else { "" };
-    format!(
-        "{}{}{}",
-        more(from > 0),
-        text[from..to].trim(),
-        more(to < text.len())
-    )
+    Near {
+        before: format!("{}{before}", more(from > 0)),
+        word: word.to_owned(),
+        after: format!("{after}{}", more(to < text.len())),
+    }
 }
 
 /// 대화 하나를 알아보게 하는 것.
@@ -142,7 +173,7 @@ pub struct Found {
     pub id: String,
     pub about: About,
     /// 맞은 자리의 앞뒤 글 — 보이지 않는 글자가 남아 있다.
-    pub hit: Option<(Speaker, String)>,
+    pub hit: Option<(Speaker, Near)>,
 }
 
 pub enum Item {

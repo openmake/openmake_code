@@ -82,12 +82,24 @@ pub struct Head {
     pub model: String,
     pub context: usize,
     pub lines: Vec<String>,
+    /// 이 대화의 세션. 화면은 [`crate::sessions::State::Now`] 로 받는다.
+    #[serde(skip)]
+    pub id: Option<String>,
+}
+
+/// 앞에 나눈 글 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    Question(String),
+    Answer(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum In {
     /// 대화를 연다. 열려 있으면 새 대화다.
     Open,
+    /// 이어 연 대화의 앞의 글과 그 뒤에 적을 줄. 준비가 끝나기 바로 앞에 온다.
+    Past(Vec<Said>, String),
     /// 엔진의 준비가 끝났다.
     Opened(Head),
     Failed(String),
@@ -308,6 +320,11 @@ impl Model {
         }
     }
 
+    /// 열린 대화의 세션.
+    pub fn session(&self) -> Option<&str> {
+        self.head.as_ref()?.id.as_deref()
+    }
+
     pub fn state(&self) -> State {
         self.state
     }
@@ -518,6 +535,23 @@ impl Model {
                 self.listed = self.seq;
                 vec![Out::EngineOpen]
             }
+            (Opening, In::Past(said, end)) => {
+                for s in said {
+                    match s {
+                        Said::Question(text) => self.add(|id| Block::Question { id, text }),
+                        Said::Answer(text) => {
+                            self.answer(&text);
+                            self.close_answer();
+                        }
+                    }
+                }
+                self.add(|id| Block::Note {
+                    id,
+                    depth: 0,
+                    text: end,
+                });
+                vec![]
+            }
             (Opening, In::Opened(head)) => {
                 self.head = Some(head);
                 self.enter(Idle);
@@ -686,6 +720,7 @@ mod tests {
             model: "m".into(),
             context: 1000,
             lines: vec![],
+            id: Some("s".into()),
         }
     }
     fn idle() -> Model {
