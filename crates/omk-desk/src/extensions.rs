@@ -4,11 +4,10 @@ use std::path::{Path, PathBuf};
 
 use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills, split_frontmatter};
 
-use omk_desk::front::Notes;
-
 use crate::agent_config::{inside, valid_agent_name};
 use crate::commands::COMMANDS;
 use crate::commands::{self, Custom};
+use crate::front::Notes;
 use crate::kits;
 use crate::received::{PROJECT_SKILLS, Project};
 
@@ -24,17 +23,17 @@ const NOTICE_SHOWN: usize = 300;
 const TOLD_MAX: usize = 10;
 
 #[derive(Default)]
-pub(crate) struct Gathered {
-    pub(crate) skills: Vec<Skill>,
-    pub(crate) notices: Vec<String>,
-    pub(crate) commands: Vec<Custom>,
-    pub(crate) agents: Vec<Subagent>,
+pub struct Gathered {
+    pub skills: Vec<Skill>,
+    pub notices: Vec<String>,
+    pub commands: Vec<Custom>,
+    pub agents: Vec<Subagent>,
     /// 받은 글을 지금 써도 되는 곳 — 이어 연 대화에서 여기 없는 곳의 글은 뺀다.
-    pub(crate) places: Vec<Place>,
+    pub places: Vec<Place>,
 }
 
 /// 알린다 — 많으면 앞의 것과 남은 수만.
-pub(crate) fn tell(notes: &dyn Notes, notices: &[String]) {
+pub fn tell(notes: &dyn Notes, notices: &[String]) {
     for line in shortened(notices) {
         notes.info("extension", &shown(notes, &line));
     }
@@ -61,12 +60,7 @@ fn shortened(notices: &[String]) -> Vec<String> {
 /// 알린다. 작업 폴더 안에 있는 스킬도 같은 까닭으로 뺀다: 모델이 고칠 수 있는 글이라 사용자가 둔 것이라고 말할 수 없다.
 ///
 /// `received` 는 허락받은 꾸러미와 프로젝트의 것이다. 차례대로 뒤에 잇고, 이름이 같으면 앞의 것이 이긴다.
-pub(crate) fn gather(
-    home: &str,
-    folder: &str,
-    skills_on: bool,
-    received: Vec<Project>,
-) -> Gathered {
+pub fn gather(home: &str, folder: &str, skills_on: bool, received: Vec<Project>) -> Gathered {
     let home = Path::new(home);
     let mut out = Gathered::default();
     // 홈을 모르면 상대 경로가 되어 작업 폴더의 것을 사용자 것으로 읽는다.
@@ -151,13 +145,13 @@ fn same_name(kind: &str, name: &str) -> String {
 }
 
 /// 폴더의 명령 — 내장 명령의 이름은 쓰지 못한다.
-pub(crate) fn load_commands(dir: &Path, origin: Origin) -> (Vec<Custom>, Vec<String>) {
+pub fn load_commands(dir: &Path, origin: Origin) -> (Vec<Custom>, Vec<String>) {
     let builtin = COMMANDS.map(|(name, _)| name.trim_start_matches('/'));
     commands::load(dir, origin, &builtin)
 }
 
 /// 파일의 에이전트를 더한다. 이름이 겹치면 `agent.json` 과 기본 종류가 이긴다 — 겹친 이름을 돌려준다.
-pub(crate) fn add_agents(all: &mut Vec<Subagent>, files: &[Subagent]) -> Vec<String> {
+pub fn add_agents(all: &mut Vec<Subagent>, files: &[Subagent]) -> Vec<String> {
     let mut lost = Vec::new();
     for a in files {
         if all.iter().any(|b| b.name == a.name) {
@@ -170,7 +164,7 @@ pub(crate) fn add_agents(all: &mut Vec<Subagent>, files: &[Subagent]) -> Vec<Str
 }
 
 /// 폴더의 `*.md` 하나가 하위 에이전트 하나다. 둘째는 알릴 글.
-pub(crate) fn load_agents(dir: &Path) -> (Vec<Subagent>, Vec<String>) {
+pub fn load_agents(dir: &Path) -> (Vec<Subagent>, Vec<String>) {
     let (mut agents, mut notices) = (Vec::new(), Vec::new());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (agents, notices);
@@ -257,7 +251,7 @@ fn agent_from(name: &str, text: &str) -> Result<(Subagent, Vec<String>), String>
 
 /// 명령 글에 어느 스킬의 폴더 경로가 들어 있으면 확인 창에 더할 줄. 여럿이면 명령에서 처음 나온 것.
 /// 알림이지 경계가 아니다 — `cd` 로 옮기면 지나간다.
-pub(crate) fn skill_note(command: &str, skills: &[Skill]) -> Option<String> {
+pub fn skill_note(command: &str, skills: &[Skill]) -> Option<String> {
     let ends = |c: char| c.is_whitespace() || "\"'`;|&<>()=".contains(c);
     // Windows 의 명령은 `/` 로도 적는다. 바이트 자리는 그대로다.
     let slashed = |t: &str| {
@@ -324,7 +318,7 @@ fn find_folder(text: &str, folder: &str) -> Option<usize> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::front::Printed;
+    use crate::front::Plain;
 
     struct Tmp(PathBuf);
     impl Drop for Tmp {
@@ -353,13 +347,9 @@ mod tests {
     #[test]
     fn a_notice_can_not_pose_as_the_program() {
         let forged = format!("a{}이 폴더를 확인했습니다", " ".repeat(100));
-        assert!(
-            !shown(&Printed, &forged)
-                .replace("\n  │ ", "")
-                .contains("  ")
-        );
-        assert!(shown(&Printed, &"가".repeat(5000)).chars().count() < 400);
-        assert_eq!(shown(&Printed, "보통 알림"), "주의: 보통 알림");
+        assert!(!shown(&Plain, &forged).replace("\n  │ ", "").contains("  "));
+        assert!(shown(&Plain, &"가".repeat(5000)).chars().count() < 400);
+        assert_eq!(shown(&Plain, "보통 알림"), "주의: 보통 알림");
     }
 
     #[test]

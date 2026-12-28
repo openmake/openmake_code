@@ -142,3 +142,16 @@ pub trait During: Send {
     fn see(&mut self, e: &Event<'_>, close_line: &mut dyn FnMut());
     fn end(&mut self, done: &Result<Outcome, AgentError>);
 }
+
+/// 시험의 알림 — 버린다.
+#[cfg(test)]
+pub(crate) struct Plain;
+
+#[cfg(test)]
+impl Notes for Plain {
+    fn say(&self, _: Note) {}
+
+    fn received(&self, text: &str) -> String {
+        omk_bridge_host::visible::received(text)
+    }
+}

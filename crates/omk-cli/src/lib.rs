@@ -21,7 +21,6 @@ mod change_shown_tests;
 mod confirm;
 mod context;
 mod evidence;
-mod extensions;
 mod find;
 mod front;
 mod guidance;
@@ -30,8 +29,6 @@ mod login;
 mod mcp_confirm;
 mod out;
 mod pending;
-mod received;
-mod received_mcp;
 mod register;
 mod repl;
 mod rsi;
@@ -57,8 +54,8 @@ use std::time::Duration;
 use omk_bridge_conn::runtime::host_runtime;
 use omk_bridge_host::visible;
 use omk_desk::{
-    agent_config, api, commands, config, kits, link, open_url, private_file, probe, providers,
-    server_log, sessions, text, trust, unconfined, undo_store,
+    agent_config, api, commands, config, extensions, link, open_url, private_file, probe,
+    providers, received, received_mcp, server_log, sessions, text, trust, unconfined, undo_store,
 };
 
 use args::Command;
