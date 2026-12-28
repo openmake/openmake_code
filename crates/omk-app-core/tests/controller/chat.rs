@@ -13,6 +13,8 @@ const END: &str = "notify chat-end 대화가 끝났습니다";
 const CRASH: &str = "notify chat-end 대화가 오류로 멈췄습니다";
 const ASKS: &str = "notify chat-asks 확인이 필요합니다";
 
+const READY: &str = "새 버전 v0.9.0 을 받았습니다";
+
 impl App {
     fn talk(&self, m: Msg) {
         self.fake.lock().talk.as_ref().unwrap()(m);
@@ -372,7 +374,15 @@ fn an_update_replaces_the_app_after_the_chat_ends() {
     a.handle.pick(Pick::CheckUpdates);
     assert!(a.title().contains("v0.9.0"));
     a.press(Button::Choice(0));
+    a.until("받은 뒤의 물음", |a| {
+        a.front().as_deref() == Some(READY)
+    });
+    a.press(Button::Choice(0));
     a.fake.wait("talk dropped");
+    // 끝내는 동안 보낸 말은 받지 않는다 — 받으면 답 없이 사라진다.
+    assert!(a.say("하나 더").is_some());
+    let undo = a.rt.block_on(a.handle.chat_undo(false)).unwrap();
+    assert!(!undo.accepted && undo.text.is_some());
     std::thread::sleep(Duration::from_millis(200));
     let installs = |a: &App| a.fake.all().iter().any(|l| l.starts_with("install"));
     assert!(!installs(&a));
@@ -384,6 +394,85 @@ fn an_update_replaces_the_app_after_the_chat_ends() {
     });
     a.handle.chat_new();
     a.until("새 대화", |a| a.count("talk start") == 2);
+}
+
+/// 받는 사이에 시작한 대화도 말없이 끊지 않는다. 미루면 받아 둔 것을 메뉴에서 다시 묻는다.
+#[test]
+fn a_downloaded_update_asks_before_it_ends_the_chat() {
+    let (go, wait) = std::sync::mpsc::channel();
+    let a = App::chatting(|w| {
+        w.update = Some(Choice::Update(block()));
+        w.fetch_wait = Some(wait);
+    });
+    a.handle.pick(Pick::CheckUpdates);
+    a.title();
+    a.press(Button::Choice(0));
+    a.fake.wait("fetch https://a:1 OpenMake-Code-0.9.0.dmg");
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.talk(asks(1));
+    go.send(()).unwrap();
+    // 받는 중이라는 안내는 거두고, 먼저 온 대화의 물음이 앞에 있다.
+    a.until("받음", |a| a.update_item() == "새 버전 v0.9.0 설치…");
+    a.press(Button::Run);
+    a.fake.wait("talk answer 1 Yes");
+    assert_eq!(a.front().as_deref(), Some(READY));
+    a.handle.pick(Pick::CheckUpdates);
+    assert_eq!(a.chat().state, State::Running);
+    a.press(Button::Choice(1));
+    assert_eq!(a.front(), None, "같은 물음이 둘이다");
+    a.talk(done(End::Finished));
+    assert_eq!(a.chat().state, State::Idle);
+    assert_eq!(a.count("talk dropped") + a.count("host1 Quit"), 0);
+
+    a.handle.pick(Pick::CheckUpdates);
+    a.until("다시 물음", |a| a.front().as_deref() == Some(READY));
+    a.press(Button::Choice(0));
+    a.fake.wait("exit");
+    let all = a.fake.all();
+    assert_eq!(all.iter().filter(|l| l.starts_with("fetch")).count(), 1);
+    let order = ["talk dropped", "host1 Quit", "exit"].map(|s| a.fake.at(s).unwrap());
+    assert!(order[0] < order[2] && order[1] < order[2]);
+}
+
+/// 받아 둔 사이에 게시를 거두거나 다른 판을 올리면 받아 둔 것은 설치하지 않는다.
+#[test]
+fn a_downloaded_update_that_is_no_longer_published_is_dropped() {
+    let newer = UpdateBlock {
+        version: "0.9.1".into(),
+        sha256: "cd".repeat(32),
+        ..block()
+    };
+    for (now, front, item) in [
+        (Choice::Latest, None, "업데이트 확인…"),
+        (
+            Choice::Update(newer),
+            Some("새 버전 v0.9.1 이 있습니다 (현재 v0.8.0)"),
+            "새 버전 v0.9.1 설치…",
+        ),
+    ] {
+        let every = Duration::from_millis(100);
+        let a = App::with(&[], Some(KEY), Hooks::default(), every, |w| {
+            w.update = Some(Choice::Update(block()));
+        });
+        a.handle.launch();
+        a.handle.chat_folder("/c".into());
+        a.fake.wait("show chat");
+        a.talk(Msg::Opened(head()));
+        a.title();
+        a.press(Button::Choice(0));
+        a.until("받은 뒤의 물음", |a| {
+            a.front().as_deref() == Some(READY)
+        });
+        // 같은 판이 그대로 있으면 물음도 그대로다.
+        let n = a.checks("https://a:1");
+        a.until("거듭 확인", |a| a.checks("https://a:1") >= n + 3);
+        assert_eq!(a.front().as_deref(), Some(READY));
+        a.fake.lock().update = Some(now);
+        a.until("거둠", |a| {
+            a.front().as_deref() == front && a.update_item() == item
+        });
+        assert_eq!(a.count("talk dropped"), 0);
+    }
 }
 
 /// 도는 동안에는 되돌리기도 비교도 듣지 않는다. 되돌리기의 끝은 알리지 않는다.

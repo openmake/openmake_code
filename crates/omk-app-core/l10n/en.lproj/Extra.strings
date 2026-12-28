@@ -89,7 +89,9 @@
 "menu.fetchingUpdate" = "Downloading Version v%@…";
 "menu.refusedUpdate" = "Version v%@: Signature Not Verified…";
 "update.fetching.title" = "Downloading version v%@";
-"update.fetching.body" = "The app will quit and reopen when the download finishes. You can close this window.";
+"update.fetching.body" = "The app will quit and reopen when the download finishes. If a chat is open, it asks first. You can close this window.";
+"update.ready.title" = "Version v%@ is ready to install";
+"update.ready.body" = "Installing now quits the app. A running chat stops, and servers started by the chat shut down. The chat so far is saved.";
 "update.download.title" = "Could not download the update";
 "update.noServer.body" = "The server address is still the default (%@), so the app asked this computer and could not connect. Enter your server address in Settings.";
 

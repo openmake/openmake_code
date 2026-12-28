@@ -89,7 +89,9 @@
 "menu.fetchingUpdate" = "Version v%@ wird geladen …";
 "menu.refusedUpdate" = "Version v%@: Signatur nicht bestätigt …";
 "update.fetching.title" = "Version v%@ wird geladen";
-"update.fetching.body" = "Nach dem Download wird die App kurz beendet und wieder geöffnet. Sie können dieses Fenster schließen.";
+"update.fetching.body" = "Nach dem Download wird die App kurz beendet und wieder geöffnet. Ist eine Unterhaltung offen, wird vorher gefragt. Sie können dieses Fenster schließen.";
+"update.ready.title" = "Version v%@ ist zur Installation bereit";
+"update.ready.body" = "Wenn Sie jetzt installieren, wird die App beendet. Eine laufende Unterhaltung wird angehalten, und von ihr gestartete Server werden beendet. Die bisherige Unterhaltung ist gespeichert.";
 "update.download.title" = "Das Update konnte nicht geladen werden";
 "update.noServer.body" = "Als Serveradresse ist noch der Standardwert (%@) eingestellt. Die App hat daher diesen Computer gefragt und keine Verbindung bekommen. Geben Sie Ihre Serveradresse in den Einstellungen ein.";
 

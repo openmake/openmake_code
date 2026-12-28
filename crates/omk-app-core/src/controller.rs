@@ -457,7 +457,8 @@ struct Controller<S> {
     found: menu::Update,
     /// 이번 실행에서 이미 물은 판. 자동 확인은 같은 판을 다시 묻지 않는다(메뉴에 있다).
     offered: Option<String>,
-    update_file: Option<Staged>,
+    /// 받은 판과 그 파일. 설치하기 전까지 든다.
+    update_file: Option<(String, Staged)>,
     done: bool,
 }
 
@@ -621,9 +622,7 @@ impl<S: Shell> Controller<S> {
             Msg::Checked(turn, r) if turn == self.turn => self.checked(r),
             Msg::Checked(..) => {}
             Msg::Fetched(turn, Ok(file)) if turn == self.turn => {
-                self.update_file = Some(file);
-                // 바꿔 넣기 전에 호스트를 끈다 — 교체 스크립트가 도는 앱의 번들을 바꾸지 않고, Chrome·자식이 남지 않는다.
-                self.model.stop_all(After::Update, now);
+                self.fetched(file, now);
             }
             Msg::Fetched(turn, Err(t)) if turn == self.turn => {
                 self.update_failed(key!("update.download.title"), t);
@@ -666,6 +665,7 @@ impl<S: Shell> Controller<S> {
                 self.load(l);
             }
             Effect::Accepted(Then::Update(b)) => self.fetch_update(b),
+            Effect::Accepted(Then::Install) => self.replace(Instant::now()),
             Effect::Accepted(Then::Trash(p)) => self.shell.trash(&p),
             Effect::Accepted(Then::Settings) => self.shell.show_settings(),
             Effect::Accepted(Then::Connect) => self.connect_agreed(),
@@ -953,6 +953,10 @@ impl<S: Shell> Controller<S> {
 
     /// 업데이트를 확인한다. 사용자가 물은 것(`asked`)은 이미 도는 일이 있어도 말없이 버리지 않는다.
     fn check_update(&mut self, asked: bool) {
+        // 받아 둔 것이 있으면 다시 받지 않는다. 바꿔 넣는 중이면 묻지 않는다.
+        if asked && self.update_file.is_some() && !matches!(self.busy, Busy::Fetching(_)) {
+            return self.ask_install();
+        }
         match &mut self.busy {
             Busy::Idle => {}
             Busy::Checking { asked: a } => {
@@ -991,9 +995,7 @@ impl<S: Shell> Controller<S> {
         (self.checked_at, self.found, self.offered) = (None, menu::Update::Check, None);
         self.model
             .drop_messages(|t| matches!(t, Then::Update(_) | Then::Fetching | Then::Settings));
-        if let Some(f) = self.update_file.take() {
-            f.discard();
-        }
+        self.discard_update();
         let asked = self.busy == Busy::Checking { asked: true };
         self.begin(Busy::Idle);
         if asked {
@@ -1007,6 +1009,17 @@ impl<S: Shell> Controller<S> {
     fn checked(&mut self, r: Result<Choice, Text>) {
         let asked = self.busy == Busy::Checking { asked: true };
         self.busy = Busy::Idle;
+        // 받아 둔 것이 더는 게시된 것이 아니면 설치하지 않는다.
+        let published = match &r {
+            Ok(Choice::Update(b)) => Some(&b.sha256),
+            _ => None,
+        };
+        if r.is_ok()
+            && let Some((_, f)) = &self.update_file
+            && Some(&f.sha256) != published
+        {
+            self.discard_update();
+        }
         match &r {
             // 확인에 성공한 것으로 치지 않는다 — 게시를 바로잡으면 하루를 기다리지 않고 곧 안다.
             Ok(Choice::Refused(v)) => self.found = menu::Update::Refused(v.clone()),
@@ -1072,6 +1085,12 @@ impl<S: Shell> Controller<S> {
             }
             return;
         }
+        if self.update_file.is_some() {
+            if asked {
+                self.ask_install();
+            }
+            return;
+        }
         if place == Place::Ready && self.hooks.auto_update {
             self.fetch_update(b);
             return;
@@ -1133,9 +1152,59 @@ impl<S: Shell> Controller<S> {
         self.model.show(Message::info(Text::key(title), why));
     }
 
+    /// 다 받았다. 열린 대화가 있으면 바로 바꾸지 않고 묻는다 — 받는 사이에 시작한 답이 끊기거나, 띄워 둔 서버가 말없이 꺼지지 않게.
+    fn fetched(&mut self, file: Staged, now: Instant) {
+        let Busy::Fetching(version) = &self.busy else {
+            return file.discard();
+        };
+        self.update_file = Some((version.clone(), file));
+        if self.chat.is_open() {
+            self.busy = Busy::Idle;
+            self.model.drop_messages(|t| *t == Then::Fetching);
+            self.ask_install();
+        } else {
+            self.replace(now);
+        }
+    }
+
+    fn ask_install(&mut self) {
+        let Some((version, _)) = &self.update_file else {
+            return;
+        };
+        if self.model.dialogs().asks_install() {
+            return;
+        }
+        let title = Text::with(key!("update.ready.title"), version.clone());
+        self.model.show(Message {
+            title,
+            body: Text::key(key!("update.ready.body")),
+            buttons: vec![
+                Text::key(key!("update.install")),
+                Text::key(key!("update.later")),
+            ],
+            then: Then::Install,
+        });
+    }
+
+    /// 바꿔 넣기 전에 호스트와 대화를 끈다 — 교체 스크립트가 도는 앱의 번들을 바꾸지 않고, Chrome·자식이 남지 않는다.
+    fn replace(&mut self, now: Instant) {
+        if let Some((version, _)) = &self.update_file {
+            let version = version.clone();
+            self.begin(Busy::Fetching(version));
+            self.model.stop_all(After::Update, now);
+        }
+    }
+
+    fn discard_update(&mut self) {
+        if let Some((_, f)) = self.update_file.take() {
+            f.discard();
+            self.model.drop_messages(|t| *t == Then::Install);
+        }
+    }
+
     /// 호스트가 모두 끝난 뒤.
     fn install(&mut self) {
-        let Some(file) = self.update_file.take() else {
+        let Some((_, file)) = self.update_file.take() else {
             // 호스트가 끝나기를 기다리는 사이에 서버를 바꿔 버린 파일이다 — 끈 호스트를 되살린다.
             self.model.resume(Instant::now());
             return;

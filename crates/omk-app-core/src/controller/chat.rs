@@ -117,6 +117,11 @@ impl Chat {
         !matches!(self.model.state(), State::None | State::Idle)
     }
 
+    /// 열린 대화가 있다 — 쉬고 있어도 띄워 둔 서버가 있을 수 있다.
+    pub(super) fn is_open(&self) -> bool {
+        self.model.state() != State::None
+    }
+
     /// 창을 보고 있지 않다 — 창이 닫혔거나 앱이 앞에 있지 않다.
     fn is_away(&self) -> bool {
         !self.visible || !self.focused
@@ -230,13 +235,15 @@ impl<S: Shell> Controller<S> {
                 }
             }
             Say::Undo(redo, tx) => {
-                let accepted = self.chat.model.state() == State::Idle;
+                let accepted = self.chat.model.state() == State::Idle && !self.model.is_stopping();
                 let why = (!accepted).then(|| self.strings.get(key!("chat.notNow")).to_owned());
                 let _ = tx.send(Sent {
                     accepted,
                     text: why,
                 });
-                self.chat_step(In::Undo(redo));
+                if accepted {
+                    self.chat_step(In::Undo(redo));
+                }
             }
             Say::Stop => self.chat_step(In::Stop),
             Say::New => self.chat_look(self.chat.folder.clone()),
@@ -415,7 +422,10 @@ impl<S: Shell> Controller<S> {
         if text.len() > SEND_MAX {
             return Some(key!("chat.notSent.long"));
         }
-        if self.chat.model.state() != State::Idle || text.trim().is_empty() {
+        if self.chat.model.state() != State::Idle
+            || self.model.is_stopping()
+            || text.trim().is_empty()
+        {
             return Some(key!("chat.notSent.now"));
         }
         self.chat_step(In::Send(text));

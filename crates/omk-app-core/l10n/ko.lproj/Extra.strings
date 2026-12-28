@@ -89,7 +89,9 @@
 "menu.fetchingUpdate" = "새 버전 v%@ 받는 중…";
 "menu.refusedUpdate" = "새 버전 v%@ 의 서명을 확인하지 못함…";
 "update.fetching.title" = "새 버전 v%@ 을 받고 있습니다";
-"update.fetching.body" = "다 받으면 앱이 잠시 종료됐다가 다시 열립니다. 이 창은 닫아도 됩니다.";
+"update.fetching.body" = "다 받으면 앱이 잠시 종료됐다가 다시 열립니다. 열린 대화가 있으면 먼저 묻습니다. 이 창은 닫아도 됩니다.";
+"update.ready.title" = "새 버전 v%@ 을 받았습니다";
+"update.ready.body" = "지금 설치하면 앱이 종료됩니다. 돌고 있는 대화는 멈추고, 대화가 띄워 둔 서버는 꺼집니다. 지금까지의 대화는 저장돼 있습니다.";
 "update.download.title" = "업데이트를 받지 못했습니다";
 "update.noServer.body" = "서버 주소가 기본값(%@)이라 이 컴퓨터에 물었지만 연결하지 못했습니다. 설정에서 서버 주소를 넣으세요.";
 

@@ -109,6 +109,8 @@ pub enum Then {
     Settings,
     /// 업데이트를 받는 중이라는 안내 — 받기가 실패하면 [`Dialogs::drop_messages`] 로 거둔다.
     Fetching,
+    /// 첫 단추면 받아 둔 업데이트를 설치한다 — 열린 대화가 있어 바로 하지 않았다.
+    Install,
     /// 연결 창이 물었다. 첫 단추면 [`crate::connect::Connect::agreed`].
     Connect,
 }
@@ -315,6 +317,13 @@ impl Dialogs {
     /// 받는 중이라는 안내가 줄에 있는가.
     pub fn tells_fetching(&self) -> bool {
         self.queue.iter().any(Item::is_fetching)
+    }
+
+    /// 받아 둔 업데이트를 설치할지 묻는 창이 줄에 있는가.
+    pub fn asks_install(&self) -> bool {
+        self.queue
+            .iter()
+            .any(|i| matches!(&i.kind, Kind::Message(m) if m.then == Then::Install))
     }
 
     /// 연결 창의 물음이 줄에 있는가.
