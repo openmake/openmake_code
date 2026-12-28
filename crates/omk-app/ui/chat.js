@@ -184,7 +184,7 @@ function sideDetail(f) {
     const pre = el('pre', '');
     pre.tabIndex = 0; // 옆으로 미는 것을 글쇠로도
     f.blocks.forEach(function (b) {
-      pre.appendChild(el('div', SIDE_MARK.includes(b.mark) ? b.mark : 'same', b.text || ''));
+      pre.appendChild(rows(SIDE_MARK.includes(b.mark) ? b.mark : 'same', b.text || ''));
     });
     box.appendChild(pre);
   }

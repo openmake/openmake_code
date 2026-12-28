@@ -32,3 +32,21 @@ function el(tag, className, text) {
 }
 
 const $ = (id) => document.getElementById(id);
+
+/**
+ * 줄마다 하나로 나눠 그린다. 폭에 맞춰 접힌 줄은 들여 쓰여 새 줄로 보이지 않는다. 번호가 붙은 줄은 번호의 자리보다 더 들어간다.
+ * 그대로인 줄의 표(`· `)는 눈으로만 가리는 것이라 화면 읽기가 읽지 않는다.
+ */
+function rows(mark, text, numbered) {
+  const box = el('div', mark);
+  for (const l of text.split('\n')) {
+    const row = el('div', numbered ? 'row numbered' : 'row', mark === 'same' ? '' : l);
+    if (mark === 'same') {
+      const sign = el('span', 'sign', l.slice(0, 2));
+      sign.ariaHidden = 'true';
+      row.append(sign, l.slice(2));
+    }
+    box.append(row);
+  }
+  return box;
+}

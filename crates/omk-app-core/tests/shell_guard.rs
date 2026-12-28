@@ -292,6 +292,12 @@ fn a_wrapped_line_is_indented() {
         ".dialog .row, .dialog .where { padding-left: 2ch; text-indent: -2ch; direction: ltr; unicode-bidi: bidi-override; }"
     ));
     assert!(css.contains("padding-left: 10ch; text-indent: -10ch;"));
+    // 옆 판의 비교도 같은 함수와 같은 글자 차례로 그린다.
+    let chat = read("crates/omk-app/ui/chat.js");
+    assert_eq!(chat.matches("pre.appendChild(rows(").count(), 1);
+    assert!(css.contains(
+        ".chat .detail .row, .chat .path { direction: ltr; unicode-bidi: bidi-override; }"
+    ));
 }
 
 /// 판은 루트 `Cargo.toml` 한 곳에만 있다 — 앱·CLI·설치 파일이 모두 그것을 읽는다. 릴리스 태그와는 `tools/release.mjs` 가 견준다.
