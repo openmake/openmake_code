@@ -8,6 +8,7 @@
 //! - [`settings`]·[`keys`] 0.7.2(macOS)·Electron 앱(Windows)과 같은 자리의 설정과 OS 보관함, [`migrate`]·[`handoff`] macOS 첫 실행 이전과
 //!   업데이트 때의 키 넘겨받기, [`update`]·[`download`] 자체 업데이트, [`l10n`] 5개 언어.
 
+pub mod agent;
 pub mod chat;
 pub mod controller;
 pub mod dialog;

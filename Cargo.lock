@@ -2394,6 +2394,7 @@ dependencies = [
  "omk-bridge-core",
  "omk-bridge-host",
  "omk-desk",
+ "omk-fake-model",
  "plist",
  "ring",
  "rustix",

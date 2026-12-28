@@ -64,3 +64,12 @@
 "update.fetching.body" = "Nach dem Download wird die App kurz beendet und wieder geöffnet. Sie können dieses Fenster schließen.";
 "update.download.title" = "Das Update konnte nicht geladen werden";
 "update.noServer.body" = "Als Serveradresse ist noch der Standardwert (%@) eingestellt. Die App hat daher diesen Computer gefragt und keine Verbindung bekommen. Geben Sie Ihre Serveradresse in den Einstellungen ein.";
+
+"chat.abandoned" = "Der erlaubte Befehl wurde nicht ausgeführt. Diese Frage endete, während er wartete.";
+"chat.autoEdit" = "Dateiänderungen werden laut Ihren Einstellungen nicht bestätigt.";
+"chat.compacted" = "Kontext verkleinert (etwa %ld → %ld Token).";
+"chat.failed" = "Die Unterhaltung konnte nicht gestartet werden.";
+"chat.notSaved" = "Diese Unterhaltung wird nicht mehr gespeichert: %@";
+"chat.stepLimit" = "Angehalten, weil das Modell viele Male aufgerufen wurde, ohne fertig zu werden. Schreiben Sie weiter, um fortzufahren.";
+"chat.summarizing" = "Der frühere Teil der Unterhaltung wird zusammengefasst…";
+"chat.waiting" = "Zu viele Anfragen. Neuer Versuch in %ld Sekunden…";

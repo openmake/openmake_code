@@ -64,3 +64,12 @@
 "update.fetching.body" = "다 받으면 앱이 잠시 종료됐다가 다시 열립니다. 이 창은 닫아도 됩니다.";
 "update.download.title" = "업데이트를 받지 못했습니다";
 "update.noServer.body" = "서버 주소가 기본값(%@)이라 이 컴퓨터에 물었지만 연결하지 못했습니다. 설정에서 서버 주소를 넣으세요.";
+
+"chat.abandoned" = "허용한 명령이 실행되지 않았습니다. 기다리는 동안 이 질문이 끝났습니다.";
+"chat.autoEdit" = "설정에 따라 파일 변경을 묻지 않습니다.";
+"chat.compacted" = "컨텍스트를 줄였습니다(약 %ld → %ld 토큰).";
+"chat.failed" = "대화를 시작하지 못했습니다.";
+"chat.notSaved" = "이 대화는 이제 저장되지 않습니다: %@";
+"chat.stepLimit" = "모델을 여러 번 불렀지만 끝나지 않아 멈췄습니다. 이어서 말하면 계속합니다.";
+"chat.summarizing" = "대화의 앞부분을 요약하는 중…";
+"chat.waiting" = "요청이 너무 잦아 %ld초 기다렸다가 다시 부릅니다…";

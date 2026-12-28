@@ -64,3 +64,12 @@
 "update.fetching.body" = "The app will quit and reopen when the download finishes. You can close this window.";
 "update.download.title" = "Could not download the update";
 "update.noServer.body" = "The server address is still the default (%@), so the app asked this computer and could not connect. Enter your server address in Settings.";
+
+"chat.abandoned" = "The command you allowed did not run. This question ended while it was waiting.";
+"chat.autoEdit" = "File changes are not confirmed, as set in your settings.";
+"chat.compacted" = "Context reduced (about %ld → %ld tokens).";
+"chat.failed" = "The conversation could not be started.";
+"chat.notSaved" = "This conversation is no longer being saved: %@";
+"chat.stepLimit" = "Stopped because the model was called many times without finishing. Send another message to continue.";
+"chat.summarizing" = "Summarizing the earlier part of the conversation…";
+"chat.waiting" = "Too many requests. Trying again in %ld seconds…";

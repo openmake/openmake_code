@@ -15,11 +15,20 @@ pub const HOST_MAX_BLOCKING_THREADS: usize = 64;
 pub const HOST_WORKER_THREADS: usize = 2;
 
 pub fn host_runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(HOST_WORKER_THREADS)
+    builder().build()
+}
+
+/// 같은 런타임에 스레드의 이름을 준다 — 한 프로세스에 런타임이 여럿일 때 패닉한 스레드가 누구의 것인지 가른다.
+pub fn named_runtime(name: &str) -> std::io::Result<tokio::runtime::Runtime> {
+    builder().thread_name(name).build()
+}
+
+fn builder() -> tokio::runtime::Builder {
+    let mut b = tokio::runtime::Builder::new_multi_thread();
+    b.worker_threads(HOST_WORKER_THREADS)
         .max_blocking_threads(HOST_MAX_BLOCKING_THREADS)
-        .enable_all()
-        .build()
+        .enable_all();
+    b
 }
 
 /// trace 로그에 핸드셰이크 요청 전문(Authorization 헤더 포함)과 프레임 내용을 찍는 의존 크레이트의 로그 대상.
