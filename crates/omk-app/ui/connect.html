@@ -1,0 +1,71 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="style.css">
+  <script src="common.js" defer></script>
+  <script src="connect.js" defer></script>
+</head>
+<body class="connect">
+  <p id="warning" class="warn" hidden></p>
+  <details id="add">
+    <summary data-t="connect.add"></summary>
+    <fieldset>
+      <legend data-t="connect.ask"></legend>
+      <label class="choice"><input type="radio" name="have" value="local" checked> <span data-t="connect.have.local"></span></label>
+      <label class="choice"><input type="radio" name="have" value="address"> <span data-t="connect.have.address"></span></label>
+      <label class="choice"><input type="radio" name="have" value="nothing"> <span data-t="connect.have.nothing"></span></label>
+    </fieldset>
+    <section id="local">
+      <button type="button" id="find" data-t="connect.find"></button>
+      <div id="found" role="radiogroup" data-t-label="connect.found" hidden></div>
+      <p id="foundNone" class="note" data-t="connect.found.none" hidden></p>
+    </section>
+    <section id="addressBox" hidden>
+      <label for="address" data-t="connect.address"></label>
+      <input type="text" id="address" spellcheck="false" autocapitalize="off" autocorrect="off" aria-describedby="addressHelp">
+      <p id="addressHelp" class="note" data-t="connect.address.help"></p>
+      <p id="addressError" class="bad" hidden></p>
+      <label for="key" data-t="connect.key"></label>
+      <input type="password" id="key" autocomplete="off" spellcheck="false" aria-describedby="keyHelp">
+      <p id="keyHelp" class="note" data-t="connect.key.help"></p>
+      <p id="keyError" class="bad" hidden></p>
+      <button type="button" id="testBtn" data-t="connect.test"></button>
+    </section>
+    <section id="nothing" hidden>
+      <p data-t="connect.nothing.intro"></p>
+      <ol>
+        <li data-t="connect.nothing.server"></li>
+        <li data-t="connect.nothing.service"></li>
+      </ol>
+      <button type="button" id="guide" data-t="connect.guide"></button>
+    </section>
+    <section id="modelBox" hidden>
+      <p class="good" data-t="connect.tested"></p>
+      <label for="model" data-t="connect.model"></label>
+      <select id="model"></select>
+      <input type="text" id="modelText" spellcheck="false" autocapitalize="off" autocorrect="off" data-t-label="connect.model" aria-describedby="modelType" hidden>
+      <p id="modelType" class="note" data-t="connect.model.type" hidden></p>
+      <details id="more">
+        <summary data-t="connect.more"></summary>
+        <label for="name" data-t="connect.name"></label>
+        <input type="text" id="name" spellcheck="false" autocapitalize="off" autocorrect="off">
+        <p id="nameError" class="bad" hidden></p>
+        <label for="context" data-t="connect.context"></label>
+        <input type="text" id="context" inputmode="numeric" aria-describedby="contextHelp">
+        <p id="contextHelp" class="note"></p>
+        <p id="contextError" class="bad" hidden></p>
+      </details>
+    </section>
+    <div class="row">
+      <span id="status" role="status"></span>
+      <button type="button" id="save" class="primary" data-t="connect.save"></button>
+    </div>
+  </details>
+  <section id="savedBox">
+    <h2 data-t="connect.saved"></h2>
+    <div id="saved"></div>
+    <p id="savedNone" class="note" data-t="connect.saved.none" hidden></p>
+  </section>
+</body>
+</html>

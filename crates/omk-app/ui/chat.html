@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="style.css">
+  <script src="common.js" defer></script>
+  <script src="chat.js" defer></script>
+</head>
+<body class="chat">
+  <header>
+    <div class="top">
+      <div id="head"></div>
+      <div class="acts">
+        <button type="button" id="connect" data-t="chat.connect"></button>
+        <button type="button" id="new" data-t="chat.new"></button>
+        <button type="button" id="pick" data-t="chat.pickFolder"></button>
+      </div>
+    </div>
+    <div id="lines"></div>
+  </header>
+  <main id="main" tabindex="0" data-t-label="chat.log">
+    <button type="button" id="more" hidden data-t="chat.more"></button>
+    <div id="empty"></div>
+    <div id="blocks"></div>
+  </main>
+  <footer>
+    <div class="row">
+      <span id="status" class="note"></span>
+      <button type="button" id="dialog" hidden data-t="chat.showDialog"></button>
+      <button type="button" id="bottom" hidden data-t="chat.bottom"></button>
+    </div>
+    <p id="reject" class="warn" role="status"></p>
+    <textarea id="input" rows="2" data-t-label="chat.input" data-t-placeholder="chat.input"></textarea>
+    <div class="row">
+      <span class="note hint" data-t="chat.hint"></span>
+      <button type="button" id="stop" data-t="chat.stop"></button>
+      <button type="button" id="send" class="primary" data-t="chat.send"></button>
+    </div>
+  </footer>
+  <p id="say" aria-live="polite"></p>
+</body>
+</html>

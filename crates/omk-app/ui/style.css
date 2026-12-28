@@ -92,3 +92,100 @@ input[type=text], input[type=password] {
 #detail ol { list-style: none; margin: 0; padding: 0; }
 #detail li { border-top: 1px solid var(--line); padding: 6px 0; }
 #detail li pre { max-height: 420px; overflow: auto; }
+
+.chat { display: flex; flex-direction: column; height: 100vh; min-width: 560px; min-height: 420px; overflow-x: hidden; }
+.chat header, .chat footer { padding: 10px 16px; }
+.chat header { border-bottom: 1px solid var(--line); }
+.chat footer { border-top: 1px solid var(--line); }
+.chat .top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.chat #head { flex: 1 1 320px; min-width: 0; overflow-wrap: anywhere; }
+.chat #head strong { display: block; font-size: 14px; }
+.chat #head .note { display: block; }
+.chat .acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.chat #lines { font-size: 12px; overflow-wrap: anywhere; }
+.chat #lines .warn:first-child { margin-top: 6px; }
+
+/* 글줄은 가운데 760px 까지. 입력 칸도 같은 자리에 맞춘다. */
+.chat main { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px; user-select: text; }
+.chat main > *, .chat footer > * { max-width: 760px; margin-inline: auto; }
+.chat #more { display: block; }
+.chat .block { margin: 6px 0; overflow-wrap: anywhere; white-space: pre-line; }
+.chat #blocks > .block { margin: 14px 0; }
+.chat .who { font-size: 11px; color: var(--dim); }
+.chat #blocks > .depth1 { margin-inline-start: 24px; }
+.chat .d0 { margin-left: 0; }
+.chat .d1 { margin-left: 1em; }
+.chat .d2 { margin-left: 2em; }
+.chat .d3 { margin-left: 3em; }
+.chat .d4 { margin-left: 4em; }
+.chat .d5 { margin-left: 5em; }
+
+.chat .ask { display: flex; flex-direction: column; align-items: flex-end; }
+.chat .ask .say { max-width: 85%; padding: 8px 12px; border-radius: 12px; background: color-mix(in srgb, var(--accent) 14%, var(--back)); }
+
+.chat h2, .chat h3 { font-size: 14px; }
+.chat h3 { font-size: 13px; }
+.chat h2.block, .chat h3.block { margin-top: 14px; }
+.chat p code, .chat h2 code, .chat h3 code, .chat blockquote code { font: 12px/1.5 ui-monospace, "SF Mono", Consolas, monospace; padding: 1px 4px; border-radius: 4px; background: color-mix(in srgb, var(--text) 9%, transparent); }
+.chat .code { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); overflow: hidden; }
+.chat .code .note { padding: 4px 12px; border-bottom: 1px solid var(--line); font-size: 11px; }
+.chat pre { overflow-x: auto; white-space: pre; margin: 0; padding: 8px 12px; }
+.chat blockquote { border-inline-start: 3px solid var(--line); padding-inline-start: 10px; }
+.chat hr { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
+
+/* 도구 줄: 이어지면 왼쪽 줄 하나로 묶여 보인다. */
+.chat .tool { display: flex; align-items: baseline; gap: 8px; padding: 2px 0 2px 10px; border-inline-start: 2px solid var(--line); font-size: 12px; }
+.chat #blocks > .tool + .tool { margin-top: -14px; }
+.chat .tool .mark { flex: none; width: 1em; text-align: center; }
+.chat .tool .name, .chat .tool .target, .chat .path { font: 12px/1.5 ui-monospace, "SF Mono", Consolas, monospace; min-width: 0; }
+.chat .tool .name { flex: 0 1 auto; max-width: 40%; font-weight: 700; }
+.chat .tool .target { flex: 1 1 0; color: var(--dim); }
+.chat .tool .result { flex: 0 1 auto; max-width: 45%; text-align: end; }
+
+.chat .changed { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 10px 12px; }
+.chat .changed .title { font-weight: 600; margin-bottom: 4px; }
+.chat .file { display: flex; align-items: baseline; gap: 8px; padding: 3px 0; }
+.chat .file .path { flex: 0 1 auto; margin-inline-end: auto; }
+.chat .file .good, .chat .file .bad { flex: none; font-variant-numeric: tabular-nums; }
+.chat .file .badge { flex: none; }
+.chat .changed .tips { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+
+.chat .error { border-inline-start: 3px solid var(--bad); padding-inline-start: 10px; }
+.chat .error button { display: block; margin-top: 6px; }
+
+.chat #empty { min-height: 100%; display: grid; place-content: center; justify-items: center; gap: 8px; text-align: center; }
+.chat #empty:empty { display: none; }
+.chat #empty .example { max-width: 100%; border-radius: 14px; }
+
+.chat footer .row { flex-wrap: wrap; gap: 6px 8px; }
+.chat footer p { margin-block: 4px 0; }
+.chat footer p:empty { margin: 0; }
+.chat .hint { margin-inline-end: auto; }
+.chat textarea { font: inherit; color: inherit; display: block; padding: 6px 8px; margin-block: 6px 8px; resize: none; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; field-sizing: content; min-height: calc(3em + 14px); max-height: 40vh; width: 100%; }
+.chat textarea::placeholder { color: var(--dim); opacity: 1; }
+.chat #send { background: var(--accent); color: var(--panel); }
+.chat #say { clip-path: inset(50%); position: absolute; width: 1px; height: 1px; overflow: hidden; }
+
+.connect { padding: 14px 18px; overflow-wrap: anywhere; }
+.connect fieldset { border: 0; margin: 10px 0; padding: 0; }
+.connect summary, .connect legend { font-weight: 600; padding: 0; }
+.connect #add > summary { font-size: 14px; }
+.connect select { width: 100%; font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+.connect label { display: block; margin: 10px 0 4px; font-weight: 600; }
+.connect button { margin: 4px 0; }
+.connect .row { flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
+.connect #save { margin-inline-start: auto; }
+
+/* 고르는 것 하나가 카드 하나. 고른 것은 라디오와 테두리로 함께 보인다. */
+.connect .choice { display: flex; align-items: flex-start; gap: 10px; margin: 8px 0; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-weight: 400; }
+.connect .choice:has(input:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.connect .choice input { flex: none; margin: 3px 0 0; accent-color: var(--accent); }
+.connect .text { min-width: 0; }
+.connect .text > * { display: block; }
+.connect .choice .warn { font-size: 12px; }
+
+.connect #savedBox { margin-top: 18px; border-top: 1px solid var(--line); }
+.connect #saved .row { justify-content: flex-start; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.connect #saved .text { flex: 1 1 190px; }
+.connect .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-inline-start: auto; }
+.connect #more { margin-top: 10px; }
