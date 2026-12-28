@@ -19,8 +19,9 @@ use omk_desk::{config, providers, text};
 use serde::Serialize;
 
 use crate::agent::{last_name, todos, told};
-use crate::chat::model::{Block, Head, Model, Said, Todo};
-use crate::chat::work::Works;
+use crate::chat::compare::{Changed, Diff};
+use crate::chat::model::{Block, Finished, Head, Model, Todo};
+use crate::chat::work::{Work, Works};
 use crate::controller::Ready;
 use crate::l10n::{Given, Line, Strings, Text, Told};
 use crate::{key, said};
@@ -125,6 +126,9 @@ pub struct Shown {
     /// `blocks` 의 맨 앞보다 옛 것이 더 있다.
     pub more: bool,
     pub todos: Vec<Todo>,
+    /// 마지막으로 맡긴 일의 끝([`crate::chat::model::View::ended`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Finished>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Line>,
 }
@@ -141,7 +145,7 @@ pub struct Then {
     /// [`Head::host`] 와 같다. 적힌 주소가 없으면 자리째 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// 열려 있는 대화만 안다 — 세션 파일에는 모델이 없다.
+    /// 마지막 질문에 답한 모델. 적어 두지 않은 옛 파일이면 자리째 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
@@ -167,6 +171,7 @@ impl Shown {
             blocks: leaf.blocks,
             more: leaf.more,
             todos: m.todos().to_vec(),
+            ended: m.ended(),
             error: None,
         }
     }
@@ -179,6 +184,7 @@ impl Shown {
             blocks: vec![],
             more: false,
             todos: vec![],
+            ended: None,
             error: Some(why),
         }
     }
@@ -203,6 +209,37 @@ pub enum Job {
     Look(String),
     /// 열지 않고 읽는다. 번호가 이보다 작은 조각의 한 쪽이고, 없으면 맨 끝의 것이다.
     Read(String, Option<u64>),
+    /// 열지 않은 대화에서 하나를 펴 본다.
+    Open(String, Part, Strings),
+}
+
+/// 펴 볼 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// 도구의 줄 — 조각의 번호.
+    Tool(u64),
+    /// 바뀐 파일의 이름과 줄 수.
+    Changed { all: bool },
+    /// 바뀐 파일 하나의 비교.
+    Diff { path: String, all: bool },
+}
+
+/// [`Part`] 의 답 — 같은 이름끼리 짝이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Got {
+    Tool(Work),
+    Changed(Changed),
+    Diff(Diff),
+}
+
+impl Got {
+    pub fn refused(part: &Part, why: String) -> Got {
+        match part {
+            Part::Tool(id) => Got::Tool(Work::refused(*id, why)),
+            Part::Changed { .. } => Got::Changed(Changed::refused(why)),
+            Part::Diff { .. } => Got::Diff(Diff::refused(why)),
+        }
+    }
 }
 
 /// 이어 열 수 있는 대화.
@@ -221,6 +258,7 @@ pub enum Done {
     Page(Result<Page, Told>),
     Looked(Result<Looked, Told>),
     Read(Result<Shown, Told>),
+    Open(Result<Got, Told>),
 }
 
 /// 앱이 아는 까닭은 앱의 말로 하고, 모르는 것은 엔진의 글을 인용한다.
@@ -301,6 +339,12 @@ impl Reader<'_> {
                 });
                 Done::Read(read.map_err(not_opened))
             }
+            Job::Open(id, part, strings) => {
+                let got = all
+                    .find(&id)
+                    .and_then(|s| self.open(&s, &id, part, &strings));
+                Done::Open(got.map_err(not_opened))
+            }
             Job::List { query, all: true } => {
                 let search = Search::everywhere(&all, query);
                 let page = search.map(|s| self.page(None, None, s));
@@ -352,13 +396,7 @@ impl Reader<'_> {
             false => line(&host),
         });
         let changed = UndoStore::open(at.dir(), &id);
-        let (mut said, _) = told(talk, &changed, &Works::default(), &hide, &hide);
-        // 줄을 펴는 명령은 열린 대화의 것만 안다. 번호가 겹치므로 여기서는 펼 것이 있다고 하지 않는다.
-        for s in &mut said {
-            if let Said::Tool { end: Some(end), .. } = s {
-                end.detail = false;
-            }
-        }
+        let (said, _) = told(talk, &changed, &Works::default(), &hide, &hide);
         let leaf = Model::of_past(said).leaf(before);
         let mut todos = todos(talk.todos());
         for t in &mut todos {
@@ -372,13 +410,31 @@ impl Reader<'_> {
                 place: self.place(at),
                 provider: line(&provider),
                 host,
-                model: None,
+                model: talk.last_model().map(line),
             }),
             blocks: leaf.blocks,
             more: leaf.more,
             todos,
+            ended: talk.last_finish().map(Finished::from),
             error: None,
         }
+    }
+
+    /// 그 세션의 파일과 되돌리기 저장소만 읽는다 — 작업 폴더의 파일은 보지 않는다.
+    fn open(mut self, at: &Store, id: &str, part: Part, s: &Strings) -> Result<Got, String> {
+        let hide = self.hide(&self.every());
+        let store = UndoStore::open(at.dir(), id);
+        Ok(match part {
+            Part::Tool(block) => {
+                let works = Works::default();
+                let talk = at.read(id)?.conversation;
+                let (said, _) = told(&talk, &store, &works, &hide, &hide);
+                let call = Model::of_past(said).call(block);
+                Got::Tool(Work::stored(&works, block, call, &store, &hide, s))
+            }
+            Part::Changed { all } => Got::Changed(Changed::stored(&store, all)),
+            Part::Diff { path, all } => Got::Diff(Diff::stored(&store, path, all, &hide, s)),
+        })
     }
 
     fn place(&self, at: &Store) -> Place {

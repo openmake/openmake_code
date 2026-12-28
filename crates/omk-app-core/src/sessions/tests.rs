@@ -495,11 +495,12 @@ fn every_folder_in_one_list() {
     let (far, mut journal) = store.start().unwrap();
     for line in [
         json!({"type": "link", "provider": "a", "dest": "https://a.example.com:8443/v1"}),
-        json!({"type": "user", "n": 0, "text": "저기 sk-test-SYNTH"}),
+        json!({"type": "user", "n": 0, "text": "저기 sk-test-SYNTH", "model": "m-sk-test-SYNTH"}),
         json!({"type": "assistant", "n": 1, "text": "답 sk-test-SYNTH\u{202e}", "tool_calls": [
             {"id": "c1", "name": "exec", "arguments": "{\"command\":\"echo sk-test-SYNTH\"}"}
         ]}),
         json!({"type": "tool", "n": 2, "call_id": "c1", "content": "종료 코드: 0\nsk-test-SYNTH"}),
+        json!({"type": "end", "how": "stopped"}),
         json!({"type": "todo", "items": [{"state": "doing", "text": "할 일 sk-test-SYNTH"}]}),
     ] {
         journal(&line.to_string()).unwrap();
@@ -544,7 +545,9 @@ fn every_folder_in_one_list() {
         (&v["head"]["short"], &v["head"]["host"], &v["head"]["gone"]),
         (&json!("~/blog"), &json!("a.example.com"), &json!(true))
     );
-    assert_eq!((v["head"].get("model"), v.get("error")), (None, None));
+    let model = v["head"]["model"].as_str().unwrap();
+    assert!(model.starts_with("m-"), "{model}");
+    assert_eq!((&v["ended"], v.get("error")), (&json!("stopped"), None));
     assert_eq!(
         (shown.blocks.len(), shown.more, shown.todos.len()),
         (3, false, 1)
@@ -553,7 +556,18 @@ fn every_folder_in_one_list() {
     assert_eq!(v["blocks"][2]["name"], "exec", "{text}");
     assert!(v["blocks"][2]["shown"].as_str().unwrap().contains("echo"));
     assert_eq!(v["blocks"][2]["code"], 0);
-    assert_eq!(v["blocks"][2]["detail"], false);
+    assert_eq!(v["blocks"][2]["detail"], true);
+    // 펴 본 것에서도 비밀을 가린다.
+    let part = Part::Tool(v["blocks"][2]["id"].as_u64().unwrap());
+    let open = |id: &str, part| p.run(Job::Open(id.to_owned(), part, Strings::new(Lang::Ko)));
+    let Done::Open(Ok(Got::Tool(work))) = open(&far, part.clone()) else {
+        panic!("펴지 못했다");
+    };
+    let output = work.output.unwrap();
+    assert!(
+        output.starts_with("종료 코드: 0") && !output.contains("SYNTH"),
+        "{output}"
+    );
 
     let step = s.open(&far);
     assert!(matches!(p.drive(&mut s, step), Step::None));
@@ -562,6 +576,7 @@ fn every_folder_in_one_list() {
     assert!(v.rows[0].folder.as_ref().unwrap().gone);
     for none in ["../../etc/passwd", "00000000-0000-4000-8000-000000000000"] {
         assert!(read(none, None).is_err());
+        assert!(matches!(open(none, part.clone()), Done::Open(Err(_))));
     }
 }
 

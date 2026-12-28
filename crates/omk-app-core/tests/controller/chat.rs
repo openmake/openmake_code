@@ -709,35 +709,45 @@ fn a_line_is_opened_from_its_own_chat() {
         look.works.add(1, detail);
         look
     };
-    let a = App::chatting(|w| w.look = Some(with("앞 대화")));
-    assert_eq!(a.say("해 줘"), None);
-    a.talk(Msg::Update(Update::ToolStart {
-        call: 1,
-        op: Op::Read,
-        name: "read".into(),
-        shown: "a.txt".into(),
-        since: 0,
-    }));
-    let blocks = a.chat().blocks;
-    let id = blocks.iter().find_map(|b| match b {
-        Block::Tool { id, .. } => Some(*id),
-        _ => None,
-    });
-    a.talk(done(End::Finished));
-    let mut read = std::pin::pin!(a.handle.chat_tool(id.unwrap()));
-    // 한 번만 민다 — 첫 물음은 이미 줄에 섰다.
-    let once = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx)));
-    let first = match a.rt.block_on(once) {
-        Poll::Ready(got) => Some(got),
-        Poll::Pending => None,
-    };
-    a.fake.lock().look = Some(with("새 대화"));
-    a.handle.chat_new();
-    a.until("새 대화", |a| a.count("talk open /c p") == 2);
-    a.talk(Msg::Opened(head()));
-    assert_eq!(a.chat().state, State::Idle);
-    let got = first.unwrap_or_else(|| a.rt.block_on(read)).unwrap();
-    assert_eq!(got.output.as_deref(), Some("앞 대화"));
+    // 화면이 어느 대화인지 말해도, 말하지 않아도 같다.
+    for named in [false, true] {
+        let a = App::chatting(|w| w.look = Some(with("앞 대화")));
+        a.handle.chat_new();
+        a.until("대화", |a| a.count("talk open /c p") == 2);
+        a.talk(Msg::Opened(Head {
+            id: Some("s1".into()),
+            ..head()
+        }));
+        let session = named.then(|| "s1".to_owned());
+        assert_eq!(a.say("해 줘"), None);
+        a.talk(Msg::Update(Update::ToolStart {
+            call: 1,
+            op: Op::Read,
+            name: "read".into(),
+            shown: "a.txt".into(),
+            since: 0,
+        }));
+        let blocks = a.chat().blocks;
+        let id = blocks.iter().find_map(|b| match b {
+            Block::Tool { id, .. } => Some(*id),
+            _ => None,
+        });
+        a.talk(done(End::Finished));
+        let mut read = std::pin::pin!(a.handle.chat_tool(id.unwrap(), session));
+        // 한 번만 민다 — 첫 물음은 이미 줄에 섰다.
+        let once = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx)));
+        let first = match a.rt.block_on(once) {
+            Poll::Ready(got) => Some(got),
+            Poll::Pending => None,
+        };
+        a.fake.lock().look = Some(with("새 대화"));
+        a.handle.chat_new();
+        a.until("새 대화", |a| a.count("talk open /c p") == 3);
+        a.talk(Msg::Opened(head()));
+        assert_eq!(a.chat().state, State::Idle);
+        let got = first.unwrap_or_else(|| a.rt.block_on(read)).unwrap();
+        assert_eq!(got.output.as_deref(), Some("앞 대화"));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

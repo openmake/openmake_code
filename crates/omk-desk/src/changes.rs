@@ -5,7 +5,7 @@
 use omk_agent::{ChangeKind, line_diff};
 
 use crate::desk::Look;
-use crate::undo_store::Entry;
+use crate::undo_store::{Entry, UndoStore};
 
 /// 한 파일에 한 일을 접은 것.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -92,6 +92,45 @@ pub async fn one(look: &Look, all: bool, named: impl Fn(&str) -> bool) -> Option
     Some(read(look, span).await)
 }
 
+/// [`of`] 와 같되 열지 않은 대화의 것 — 디스크의 파일은 읽지 않고, 저장소에 남은 마지막 내용을 지금으로 본다. 그 뒤에 사람이 고친 것은 없다.
+pub fn stored(store: &UndoStore, all: bool) -> Vec<File> {
+    let spans = stored_spans(store, all).into_iter();
+    spans.filter_map(|s| kept(store, s).file()).collect()
+}
+
+/// [`one`] 과 같되 열지 않은 대화의 것([`stored`]).
+pub fn stored_one(store: &UndoStore, all: bool, named: impl Fn(&str) -> bool) -> Option<Sides> {
+    let mut spans = stored_spans(store, all).into_iter();
+    Some(kept(store, spans.find(|s| named(&s.path))?))
+}
+
+fn stored_spans(store: &UndoStore, all: bool) -> Vec<Span> {
+    let question = (!all).then(|| store.last_question());
+    span(&store.standing(question))
+}
+
+fn kept(store: &UndoStore, s: Span) -> Sides {
+    let old = first(store, &s);
+    let now = match &s.after {
+        Some(sha) if old.is_some() => store.blob(sha).map(Some),
+        _ => Ok(None),
+    };
+    Sides {
+        path: s.path,
+        old,
+        now,
+    }
+}
+
+/// 바꾸기 전 내용. 남아 있지 않으면 `None`.
+fn first(store: &UndoStore, s: &Span) -> Option<Option<String>> {
+    match &s.before {
+        _ if s.lost => None,
+        None => Some(None),
+        Some(sha) => store.blob(sha).ok().map(Some),
+    }
+}
+
 /// 한 파일의 바꾸기 전과 지금. 없는 파일은 안쪽이 `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sides {
@@ -129,11 +168,7 @@ fn spans(look: &Look, all: bool) -> Vec<Span> {
 }
 
 async fn read(look: &Look, s: Span) -> Sides {
-    let old = match &s.before {
-        _ if s.lost => None,
-        None => Some(None),
-        Some(sha) => look.store().blob(sha).ok().map(Some),
-    };
+    let old = first(&look.store(), &s);
     // 견줄 것이 없으면 읽지 않는다.
     let now = match &old {
         None => Ok(None),

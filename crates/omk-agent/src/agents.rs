@@ -1,6 +1,7 @@
 //! 누가 무엇을 쓸 수 있는가 — 도구 범위([`Access`]), 하위 에이전트의 종류([`Subagent`])와 `task` 도구, 시스템 프롬프트 고르기.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
@@ -86,7 +87,26 @@ impl Subagent {
 /// 지금 허용을 묻는 것이 하위 에이전트인가 — 확인 창을 만드는 쪽과 [`Tools`](crate::Tools) 가 하나를 나눠 갖는다. 셸 확인은 코어가 부르므로
 /// 물음에 실어 보낼 자리가 없다. 도구는 한 번에 하나씩 돌아 값이 섞이지 않는다.
 #[derive(Clone, Default)]
-pub struct Asker(Arc<Mutex<Option<String>>>);
+pub struct Asker(Arc<Mutex<Option<String>>>, Arc<Mutex<Waits>>);
+
+/// 지금까지 사용자에게 물은 것.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Waits {
+    pub(crate) asked: usize,
+    /// 답을 기다린 시간.
+    pub(crate) took: Duration,
+}
+
+/// 묻는 동안 쥐는 것 — 버리면 기다린 시간을 더한다.
+pub struct Waiting(Asker, Instant);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut waits = self.0.1.lock().unwrap_or_else(PoisonError::into_inner);
+        waits.asked += 1;
+        waits.took += self.1.elapsed();
+    }
+}
 
 impl Asker {
     /// 하위 에이전트의 이름 — 부모가 묻는 것이면 `None`.
@@ -95,6 +115,15 @@ impl Asker {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// 이제 사용자에게 묻는다. 답을 받을 때까지 쥔다. 물을 수 없어 스스로 거절하는 때에는 부르지 않는다.
+    pub fn waiting(&self) -> Waiting {
+        Waiting(self.clone(), Instant::now())
+    }
+
+    pub(crate) fn waits(&self) -> Waits {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set(&self, who: Option<String>) {

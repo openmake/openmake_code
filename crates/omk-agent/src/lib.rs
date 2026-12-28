@@ -54,7 +54,9 @@ pub use chat::{
     ChatClient, Completion, Message, Model, Reach, Reached, ToolCall, external_provider, find_model,
 };
 pub use compact::Compacted;
-pub use conversation::{Called, Conversation, FILES_MOVED, Journal, Speaker, Told};
+pub use conversation::{
+    Called, Conversation, Ending, FILES_MOVED, Finish, How, Journal, Settled, Speaker, Told,
+};
 pub use diff::{DiffLine, diff as line_diff};
 pub use evidence::{Asked, Began, Clock, Evidence, EvidenceSink};
 pub use extras::ExtraTools;
@@ -74,5 +76,5 @@ pub use server::{ServerEvent, ServerHook, ServerStatus};
 pub use server_url::{FoundUrl, find_urls, is_exposed};
 pub use skill::{Origin, Skill, scan_skills};
 pub use todo::{TodoItem, TodoState};
-pub use tools::{Cause, Commands, ToolResult, Tools, exit_code};
+pub use tools::{Cause, Commands, ToolResult, Tools, exit_code, was_rejected};
 pub use undo::{ChangeLog, ChangeRecord, Restored};

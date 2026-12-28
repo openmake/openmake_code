@@ -12,7 +12,9 @@ use omk_agent::ChangeTold;
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
 use omk_app_core::chat::changes::{Changes, FileState, UndoneState};
 use omk_app_core::chat::compare::{Changed, Diff, Line as Row};
-use omk_app_core::chat::model::{Action, ChangeKind, Link, Said, Sandbox, Todo, TodoState, Update};
+use omk_app_core::chat::model::{
+    Action, ChangeKind, Finished, Link, Said, Sandbox, Todo, TodoState, ToolState, Update,
+};
 use omk_app_core::chat::work::{Detail, Ended, Op, Work};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::files::{Page, Paths, Tree};
@@ -41,6 +43,8 @@ mod kit;
 mod limits;
 #[path = "engine/overlap.rs"]
 mod overlap;
+#[path = "engine/settled.rs"]
+mod settled;
 
 /// 하나를 기다리는 상한. 바쁜 장비에서도 넘지 않을 만큼 길다.
 const WAIT: Duration = Duration::from_secs(20);
@@ -686,10 +690,11 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     let mut open = bed.open(&url, Start::Id(id.clone()));
     open.hide = vec![Secret::new("sk-test-SYNTH").unwrap()];
     engine.open(open);
-    let Msg::Past(said, end) = next(&rx) else {
+    let Msg::Past(said, end, ended) = next(&rx) else {
         panic!("앞의 글이 먼저 오지 않았다");
     };
     assert!(!end.is_empty());
+    assert_eq!(ended, Some(Finished::Done));
     assert_eq!(said[0], Said::Question("만들어 줘".into()));
     assert!(
         matches!(&said[1..], [Said::Tool { .. }, Said::Answer(a)] if a.starts_with("만들었습니다.") && a.ends_with(" \\u{202e}거꾸로")
@@ -967,7 +972,7 @@ fn a_past_chat_shows_what_was_done() {
         engine.open(hiding(Start::Id(id.clone()), values));
         let all = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
         let said = all.into_iter().find_map(|m| match m {
-            Msg::Past(said, _) => Some(said),
+            Msg::Past(said, ..) => Some(said),
             _ => None,
         });
         said.unwrap()
@@ -1005,8 +1010,8 @@ fn a_past_chat_shows_what_was_done() {
         .collect();
     for (was, now) in untimed.iter().zip(&past) {
         assert_eq!(
-            (was.ok, &was.result, &was.change, was.detail),
-            (now.ok, &now.result, &now.change, now.detail)
+            (was.state, &was.result, &was.change, was.detail),
+            (now.state, &now.result, &now.change, now.detail)
         );
     }
     assert_eq!(tools[0].2.op, Some(Op::Make));
@@ -1110,7 +1115,7 @@ fn a_running_line_reads_like_the_line_opened_again() {
     engine.open(hidden(Start::Id(head.id.unwrap())));
     let past = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
     let past = past.into_iter().find_map(|m| match m {
-        Msg::Past(said, _) => Some(said),
+        Msg::Past(said, ..) => Some(said),
         _ => None,
     });
     let again: Vec<String> = past

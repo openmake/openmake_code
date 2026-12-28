@@ -14,10 +14,10 @@ use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
 use serde_json::{Map, Value, json};
 
 use crate::agents::{Access, Asker};
-use crate::change::{ChangePolicy, Changes};
+use crate::change::{CHANGE_REJECTED, ChangePolicy, Changes};
 use crate::chat::ToolCall;
 use crate::extras::{ExtraTools, Extras};
-use crate::mcp::{McpPolicy, McpServers, McpTools};
+use crate::mcp::{CALL_REJECTED, McpPolicy, McpServers, McpTools};
 use crate::paths::{locate, locate_file, private_root};
 use crate::read::window;
 use crate::received::Received;
@@ -37,6 +37,8 @@ const SESSION: &str = "local-agent";
 pub enum Cause {
     /// 허용받지 못했다. 물을 수 없어 거절한 것도 같다.
     Denied,
+    /// 사용자가 확인에서 거부했다.
+    Rejected,
     TimedOut,
     /// 없는 도구, 틀린 인자, 잘린 호출 — 실행하지 않았다.
     BadCall,
@@ -48,6 +50,11 @@ pub enum Cause {
     /// `edit` 의 `old` 가 여러 곳에 있다.
     EditAmbiguous,
     Other,
+}
+
+/// 어떻게 끝났는지 적지 않은 옛 세션 파일의 결과가, 사용자가 확인에서 거부한 것인가.
+pub fn was_rejected(text: &str) -> bool {
+    [REJECTED, CHANGE_REJECTED, CALL_REJECTED].contains(&text)
 }
 
 /// 도구 안에서 오가는 실패 — 갈래를 적지 않은 글은 [`Cause::Other`] 다.

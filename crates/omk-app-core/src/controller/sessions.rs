@@ -6,11 +6,13 @@ use tokio::sync::oneshot;
 
 use super::chat::By;
 use super::{Controller, Handle, Msg, Ready, Shell};
+use crate::chat::model::STORED;
 use crate::chat::model::State;
 use crate::dialog::{Message, Then};
 use crate::key;
 use crate::l10n::{Text, Told};
-use crate::sessions::{Done, Job, Opened, Shown, Step, View};
+use crate::look::Look;
+use crate::sessions::{Done, Got, Job, Opened, Part, Shown, Step, View};
 
 /// 대화 창의 판에서 온 말과 일꾼의 결과.
 pub(super) enum Say {
@@ -20,10 +22,21 @@ pub(super) enum Say {
     Open(String),
     Read(String, Option<u64>, oneshot::Sender<Shown>),
     Shown(String, Box<Result<Shown, Told>>, oneshot::Sender<Shown>),
+    /// 그 세션에서 하나를 펴 본다. 없으면 이 창에 열린 것에서다.
+    Part(Option<String>, Part, oneshot::Sender<Found>),
+    Got(Part, Box<Result<Got, Told>>, oneshot::Sender<Found>),
     Done(u64, Box<Done>),
 }
 
 /// 결과는 모두 [`Handle::sessions_view`] 의 값으로 온다 — 바뀌면 [`Shell::chat_changed`] 가 불린다.
+/// 펴 볼 것이 어디에 있나.
+pub(super) enum Found {
+    /// 이 창에 열린 대화 — 읽는 손잡이와 그 조각의 호출 번호. 따로 물으면 그사이 열린 다른 대화의 것과 섞인다. 읽을 수 없으면 까닭(화면의 언어).
+    Here(Result<(Look, Option<u64>), String>),
+    /// 열지 않은 대화의 파일에서 읽은 것.
+    Stored(Got),
+}
+
 impl Handle {
     pub async fn sessions_view(&self) -> Option<View> {
         self.ask(|tx| Msg::Sessions(Say::View(tx))).await
@@ -42,6 +55,12 @@ impl Handle {
 
     pub fn sessions_more(&self) {
         self.send(Msg::Sessions(Say::More));
+    }
+
+    /// `session` 에서 하나를 펴 본다. 말하지 않았으면 이 창에 열린 대화다.
+    pub(super) async fn session_part(&self, session: Option<String>, part: Part) -> Option<Found> {
+        self.ask(|tx| Msg::Sessions(Say::Part(session, part, tx)))
+            .await
     }
 
     /// 이어 연다. 다른 폴더의 것이면 그 폴더로 옮겨 간다. 앞의 대화가 다른 곳으로 가게 되면 확인 창에서 먼저 묻는다.
@@ -65,6 +84,12 @@ impl<S: Shell> Controller<S> {
             Say::Find(_, false) if self.chat.folder().is_empty() => return,
             Say::Find(text, all) => self.sessions.find(&text, all),
             Say::Read(id, before, tx) => return self.session_read(id, before, tx),
+            Say::Part(id, part, tx) => return self.session_part(id, part, tx),
+            Say::Got(part, r, tx) => {
+                let got = r.unwrap_or_else(|why| Got::refused(&part, self.strings.line(&why).text));
+                let _ = tx.send(Found::Stored(got));
+                return;
+            }
             Say::Shown(id, r, tx) => {
                 let shown = r.unwrap_or_else(|why| Shown::refused(id, self.strings.line(&why)));
                 let _ = tx.send(shown);
@@ -85,9 +110,37 @@ impl<S: Shell> Controller<S> {
         self.sessions_step(step);
     }
 
+    /// 이 창에 열려 있는 세션인가.
+    fn is_here(&self, id: &str) -> bool {
+        self.chat.model.is_talking() && self.chat.session() == Some(id)
+    }
+
+    fn session_part(&mut self, id: Option<String>, part: Part, tx: oneshot::Sender<Found>) {
+        // 열기 전에 보던 화면이 그때의 번호로 물을 수 있다 — 그 번호는 파일의 것이다.
+        let stored = matches!(part, Part::Tool(block) if block >= STORED);
+        let Some(id) = id.filter(|id| stored || !self.is_here(id)) else {
+            let call = match part {
+                Part::Tool(block) => self.chat.model.call(block),
+                _ => None,
+            };
+            let _ = tx.send(Found::Here(self.chat_reader().map(|look| (look, call))));
+            return;
+        };
+        let folder = self.chat.folder().to_owned();
+        let (hide, strings) = (self.chat_hide(), self.strings.clone());
+        self.work(move |b| {
+            let job = Job::Open(id, part.clone(), strings);
+            let r = match b.sessions(&folder, &[], hide, job) {
+                Done::Open(r) => r,
+                _ => Err(Text::key(key!("chat.past.openFailed")).into()),
+            };
+            Msg::Sessions(Say::Got(part, Box::new(r), tx))
+        });
+    }
+
     fn session_read(&mut self, id: String, before: Option<u64>, tx: oneshot::Sender<Shown>) {
         // 이 창의 대화는 쥐고 있는 것이 가장 새 것이다. Windows 는 쓰는 중인 파일을 읽지도 못한다.
-        if self.chat.session() == Some(&id)
+        if self.is_here(&id)
             && let Some(head) = self.chat.model.head()
         {
             let mut shown = Shown::live(id, head, &self.chat.model, before);

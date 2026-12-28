@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 
 use crate::chat::{Message, ToolCall};
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, Finish, How, Settled};
 use crate::received::Received;
 use crate::todo::{ITEMS_MAX, TEXT_MAX, TodoItem, TodoState};
 
@@ -49,8 +49,19 @@ pub struct Loaded {
     pub notices: Vec<String>,
 }
 
-/// `from` 은 받은 글이 온 곳이다. 옛 판은 이 칸을 쓰지 않는다고 알리고 줄은 그대로 읽는다.
-pub(crate) fn message(n: usize, m: &Message, from: Option<&Received>) -> String {
+/// 기록에 덧붙여 적는 것. 다시 연 대화를 보일 때만 쓰고 모델에는 보내지 않는다.
+#[derive(Default)]
+pub(crate) struct Beside<'a> {
+    /// 받은 글이 온 곳.
+    pub(crate) from: Option<&'a Received>,
+    /// 이 질문에 답하는 모델.
+    pub(crate) model: Option<&'a str>,
+    /// 도구가 어떻게 끝났나.
+    pub(crate) settled: Option<&'a Settled>,
+}
+
+/// `beside` 의 칸을 모르는 옛 판은 쓰지 않는다고 알리고 줄은 그대로 읽는다.
+pub(crate) fn message(n: usize, m: &Message, beside: &Beside<'_>) -> String {
     let mut v = match m {
         // 시스템 프롬프트는 기록하지 않는다 — 언제나 이 판의 것을 쓴다.
         Message::System(t) | Message::User(t) => json!({"type": "user", "n": n, "text": t}),
@@ -65,10 +76,49 @@ pub(crate) fn message(n: usize, m: &Message, from: Option<&Received>) -> String 
             json!({"type": "tool", "n": n, "call_id": call_id, "content": content})
         }
     };
-    if let Some(from) = from {
+    if let Some(from) = beside.from {
         v["origin"] = from.json();
     }
+    if let Some(model) = beside.model {
+        v["model"] = json!(model);
+    }
+    if let Some(Settled { how, ms, path }) = beside.settled {
+        v["outcome"] = json!(match how {
+            How::Done => "done",
+            How::Failed => "failed",
+            How::Denied => "denied",
+        });
+        if let Some(ms) = ms {
+            v["ms"] = json!(ms);
+        }
+        if let Some(path) = path {
+            v["path"] = json!(path);
+        }
+    }
     v.to_string()
+}
+
+/// 질문 하나의 끝. 옛 판은 모르는 종류라고 알리고 건너뛴다.
+pub(crate) fn end(how: Finish) -> String {
+    let how = match how {
+        Finish::Done => "done",
+        Finish::Stopped => "stopped",
+        Finish::Failed => "failed",
+    };
+    json!({"type": "end", "how": how}).to_string()
+}
+
+/// 도구의 끝. 적혀 있지 않거나 모르는 말이면 `None` — 짐작하지 않는다.
+fn settled(f: &mut Fields) -> Option<Settled> {
+    let ms = f.0.remove("ms").as_ref().and_then(Value::as_u64);
+    let path = f.text("path");
+    let how = match f.text("outcome")?.as_str() {
+        "done" => How::Done,
+        "failed" => How::Failed,
+        "denied" => How::Denied,
+        _ => return None,
+    };
+    Some(Settled { how, ms, path })
 }
 
 pub(crate) fn trim(before: usize) -> String {
@@ -210,9 +260,9 @@ fn calls(v: Value, notes: &mut Notes) -> Option<Vec<ToolCall>> {
 }
 
 /// 하위 에이전트의 기록에서 보일 것 — 부른 것과 그 결과. 다른 종류이거나 꼴이 다르면 보이지 않을 뿐이라 알리지 않는다.
-fn inner(entry: Map<String, Value>) -> Option<Message> {
+fn inner(entry: Map<String, Value>) -> Option<(Message, Option<Settled>)> {
     let mut f = Fields(entry);
-    match f.text("type")?.as_str() {
+    let m = match f.text("type")?.as_str() {
         "assistant" => Some(Message::Assistant {
             text: String::new(),
             tool_calls: calls(f.0.remove("tool_calls")?, &mut Notes::default())?,
@@ -222,7 +272,8 @@ fn inner(entry: Map<String, Value>) -> Option<Message> {
             content: f.text("content")?,
         }),
         _ => None,
-    }
+    };
+    Some((m?, settled(&mut f)))
 }
 
 /// 붙은 곳을 적은 줄의 표.
@@ -285,9 +336,19 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
             let Value::Object(entry) = f.0.remove("entry")? else {
                 return None;
             };
-            if let Some(m) = inner(entry) {
-                c.restore_task(turn, call_id, m);
+            if let Some((m, settled)) = inner(entry) {
+                c.restore_task(turn, call_id, m, settled);
             }
+            true
+        }
+        "end" => {
+            // 모르는 말이면 끝을 모르는 것으로 둔다.
+            c.restore_end(match f.text("how")?.as_str() {
+                "done" => Some(Finish::Done),
+                "stopped" => Some(Finish::Stopped),
+                "failed" => Some(Finish::Failed),
+                _ => None,
+            });
             true
         }
         "user" | "assistant" | "tool" => {
@@ -305,7 +366,15 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
                 },
             };
             notes.lost += lost;
+            let is_question = matches!(m, Message::User(_));
+            let is_result = matches!(m, Message::Tool { .. });
             c.restore(n, m);
+            if is_question {
+                c.restore_model(f.text("model"));
+            }
+            if is_result && let Some(settled) = settled(&mut f) {
+                c.restore_settled(n, settled);
+            }
             if let Some(from) = f.0.remove("origin") {
                 c.restore_received(n, Received::parse(&from));
             }

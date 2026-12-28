@@ -14,8 +14,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use omk_agent::{
-    Began, Change, ChangeAnswer, Commands, Conversation, Event, McpAnswer, McpCall, Reach, Reached,
-    Speaker, TodoItem, Told as Once, ToolCall, exit_code,
+    Began, Cause, Change, ChangeAnswer, Commands, Conversation, Event, Finish, McpAnswer, McpCall,
+    Reach, Reached, Speaker, TodoItem, Told as Once, ToolCall, exit_code,
 };
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
@@ -39,7 +39,8 @@ use crate::changed;
 use crate::chat::changes as seen;
 use crate::chat::compare;
 use crate::chat::model::{
-    Action, ChangeKind, Head, Link as Linked, Said, Sandbox, Todo, TodoState, Update,
+    Action, ChangeKind, Finished, Head, Link as Linked, Said, Sandbox, Todo, TodoState, ToolState,
+    Update,
 };
 use crate::chat::tools::Count;
 use crate::chat::work::{self, Detail, Ended, Op, Touched, Works};
@@ -60,8 +61,8 @@ const SHUTDOWN: Duration = Duration::from_secs(2);
 /// 엔진이 알리는 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
-    /// 이어 연 대화의 앞의 글과 그 뒤에 적을 줄. [`Msg::Opened`] 바로 앞에 온다.
-    Past(Vec<Said>, String),
+    /// 이어 연 대화의 앞의 글과 그 뒤에 적을 줄, 마지막 질문의 끝. [`Msg::Opened`] 바로 앞에 온다.
+    Past(Vec<Said>, String, Option<Finished>),
     Opened(Head),
     /// 대화를 열지 못했다. 까닭이 비었으면 사용자가 멈춘 것이다.
     Failed(Line),
@@ -633,7 +634,11 @@ impl Screen<'_> {
             some => some,
         };
         let end = Ended {
-            ok: got.ok,
+            state: match got.cause {
+                _ if got.ok => ToolState::Done,
+                Some(Cause::Rejected) => ToolState::Denied,
+                _ => ToolState::Failed,
+            },
             op,
             result: visible::name_plain(&shown::result(c, got).unwrap_or_default()),
             ms: u64::try_from(took.as_millis()).ok(),
@@ -653,10 +658,8 @@ impl Screen<'_> {
         use omk_agent::ChangeKind as Kind;
         let clean = |t: &str| self.look.desk.tools.clean(t);
         let rows = compare::change(&c.what, &clean, self.strings);
-        // 바뀐 기록에 적히는 이름 — 링크를 지운 것만 링크의 이름이다.
-        let real = c.real.as_ref().filter(|_| c.what != Kind::Unlink);
         let change = Touched {
-            path: visible::name_plain(real.unwrap_or(&c.path)),
+            path: visible::name_plain(c.changed()),
             added: rows.added,
             removed: rows.removed,
         };
@@ -995,7 +998,8 @@ async fn talk(
             &clean,
         );
         let end = args.strings.get(key!("chat.past.end")).to_owned();
-        out.send(Msg::Past(said, end));
+        let ended = session.talk.last_finish().map(Finished::from);
+        out.send(Msg::Past(said, end, ended));
     }
     let at = branch(&session).await;
     let host = desk.away().map_or_else(
@@ -1071,11 +1075,17 @@ pub(crate) fn told(
             calls += 1;
             let (name, arguments) = (&c.call.name, &c.call.arguments);
             let end = c.result.map(|text| {
-                let (end, detail) = work::revived(name, arguments, text, &mut entries, clean);
+                let (end, detail) =
+                    work::revived(name, arguments, text, c.settled, &mut entries, clean);
                 if let Some(detail) = detail {
                     works.add(calls, detail);
                 }
                 end
+            });
+            let end = end.ok_or(match c.finish {
+                Some(Finish::Stopped) => ToolState::Stopped,
+                Some(Finish::Failed) => ToolState::Failed,
+                _ => ToolState::Unknown,
             });
             Said::Tool {
                 call: calls,

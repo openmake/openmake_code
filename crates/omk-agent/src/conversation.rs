@@ -48,14 +48,14 @@ pub enum Speaker {
 }
 
 /// 다시 연 대화에서 보일 것 하나 — 있었던 차례대로다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told<'a> {
     Said(Speaker, &'a str),
     Called(Called<'a>),
 }
 
 /// 지난 도구 호출.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Called<'a> {
     /// 몇 번째 질문에서인가(1부터).
     pub question: usize,
@@ -64,17 +64,84 @@ pub struct Called<'a> {
     pub call: &'a ToolCall,
     /// 답을 받기 전에 멈췄으면 `None`.
     pub result: Option<&'a str>,
+    /// 적어 두지 않은 옛 파일이면 `None`.
+    pub settled: Option<Settled>,
+    /// 이 호출이 든 질문의 끝. 적혀 있지 않으면 `None`.
+    pub finish: Option<Finish>,
 }
 
+/// 도구 하나가 어떻게 끝났나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    pub how: How,
+    /// 걸린 시간(밀리초). 사용자의 답을 기다린 때는 뺀다.
+    pub ms: Option<u64>,
+    /// 바꾼 파일의 실제 이름 — 링크를 거치거나 대소문자가 다르면 결과의 글에 적힌 부른 이름과 다르다.
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    Done,
+    Failed,
+    /// 사용자가 확인에서 거부했다.
+    Denied,
+}
+
+/// 질문 하나가 어떻게 끝났나.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finish {
+    Done,
+    /// 사용자가 멈췄다.
+    Stopped,
+    Failed,
+}
+
+/// 도는 질문 하나의 끝을 적는다 — 버려져도 적으므로, 멈춘 질문도 파일에 멈춘 것으로 남는다.
+pub struct Ending {
+    journal: Arc<Mutex<Option<Journal>>>,
+    how: Option<Finish>,
+}
+
+impl Ending {
+    pub fn set(&mut self, how: Finish) {
+        self.how = Some(how);
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let how = self.how.unwrap_or(match std::thread::panicking() {
+            true => Finish::Failed,
+            false => Finish::Stopped,
+        });
+        let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(j) = &mut *journal
+            && let Err(e) = j(&record::end(how))
+        {
+            // 반쯤 쓴 줄 뒤에 잇지 않는다. 까닭은 다음에 쓸 때 알린다.
+            *journal = Some(Box::new(move |_| Err(e.clone())));
+        }
+    }
+}
+
+/// 하위 에이전트의 기록 하나 — 도구의 결과면 어떻게 끝났는지와 함께.
+type Inner = (Message, Option<Settled>);
+
 /// 부른 턴 뒤에 이어진 결과에서 그 호출의 것을 찾는다.
-fn result_of<'a>(after: impl Iterator<Item = &'a Message>, id: &str) -> Option<&'a str> {
+fn result_of<'a>(
+    after: impl Iterator<Item = (&'a Message, Option<Settled>)>,
+    id: &str,
+) -> (Option<&'a str>, Option<Settled>) {
     after
-        .map_while(|m| match m {
-            Message::Tool { call_id, content } => Some((call_id, content)),
+        .map_while(|(m, settled)| match m {
+            Message::Tool { call_id, content } => Some((call_id, content, settled)),
             _ => None,
         })
-        .find(|(call_id, _)| *call_id == id)
-        .map(|(_, content)| content.as_str())
+        .find(|(call_id, ..)| *call_id == id)
+        .map_or((None, None), |(_, content, settled)| {
+            (Some(content.as_str()), settled)
+        })
 }
 
 /// 하위 에이전트의 대화가 어디에 딸린 것인가.
@@ -109,7 +176,13 @@ pub struct Conversation {
     /// 그 가운데 이 창에서 뺀 것.
     withdrawn: BTreeSet<usize>,
     /// 세션 파일에서 읽은 하위 에이전트의 기록 — (맡긴 턴, 맡긴 호출)마다. 보이기만 하고 모델에는 보내지 않는다.
-    tasks: BTreeMap<(usize, String), Vec<Message>>,
+    tasks: BTreeMap<(usize, String), Vec<Inner>>,
+    /// 도구의 결과마다 어떻게 끝났나. 적어 두지 않은 옛 파일의 것은 없다.
+    settled: BTreeMap<usize, Settled>,
+    /// 마지막 질문에 답한 모델.
+    model: Option<String>,
+    /// 파일에 적힌 질문마다의 끝.
+    finishes: BTreeMap<usize, Finish>,
 }
 
 impl Default for Conversation {
@@ -130,6 +203,9 @@ impl Default for Conversation {
             next_received: None,
             withdrawn: BTreeSet::new(),
             tasks: BTreeMap::new(),
+            settled: BTreeMap::new(),
+            model: None,
+            finishes: BTreeMap::new(),
         }
     }
 }
@@ -267,25 +343,34 @@ impl Conversation {
                 continue;
             };
             for call in tool_calls {
-                let after = self.log[n + 1..].iter().flatten();
+                let after = (n + 1..self.log.len())
+                    .filter_map(|i| Some((self.log[i].as_ref()?, self.settled.get(&i).cloned())));
+                let finish = self.finishes.get(&question).copied();
+                let (result, settled) = result_of(after, &call.id);
                 out.push(Told::Called(Called {
                     question,
                     inner: false,
                     call,
-                    result: result_of(after, &call.id),
+                    result,
+                    settled,
+                    finish,
                 }));
                 let inner = self.tasks.get(&(n, call.id.clone()));
                 let inner = inner.map_or(&[][..], Vec::as_slice);
-                for (i, m) in inner.iter().enumerate() {
+                for (i, (m, _)) in inner.iter().enumerate() {
                     let Message::Assistant { tool_calls, .. } = m else {
                         continue;
                     };
                     out.extend(tool_calls.iter().map(|call| {
+                        let after = inner[i + 1..].iter().map(|(m, s)| (m, s.clone()));
+                        let (result, settled) = result_of(after, &call.id);
                         Told::Called(Called {
                             question,
                             inner: true,
                             call,
-                            result: result_of(inner[i + 1..].iter(), &call.id),
+                            result,
+                            settled,
+                            finish,
                         })
                     }));
                 }
@@ -294,8 +379,46 @@ impl Conversation {
         out
     }
 
-    pub(crate) fn restore_task(&mut self, turn: usize, call_id: String, m: Message) {
-        self.tasks.entry((turn, call_id)).or_default().push(m);
+    pub(crate) fn restore_task(
+        &mut self,
+        turn: usize,
+        call_id: String,
+        m: Message,
+        settled: Option<Settled>,
+    ) {
+        let task = self.tasks.entry((turn, call_id)).or_default();
+        task.push((m, settled));
+    }
+
+    pub(crate) fn restore_settled(&mut self, n: usize, settled: Settled) {
+        self.settled.insert(n, settled);
+    }
+
+    pub(crate) fn restore_model(&mut self, model: Option<String>) {
+        self.model = model;
+    }
+
+    pub(crate) fn restore_end(&mut self, how: Option<Finish>) {
+        let question = self.questions();
+        self.finishes.extend(how.map(|how| (question, how)));
+    }
+
+    /// 마지막 질문에 답한 모델. 옛 판이 쓴 질문이면 모른다.
+    pub fn last_model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// 파일에 적힌 마지막 질문의 끝. 도는 중이거나 도중에 꺼졌거나 옛 판이 썼으면 모른다.
+    pub fn last_finish(&self) -> Option<Finish> {
+        self.finishes.get(&self.questions()).copied()
+    }
+
+    /// 이제 도는 질문의 끝을 적을 것. 버리면 적힌다.
+    pub fn ending(&self) -> Ending {
+        Ending {
+            journal: Arc::clone(&self.journal),
+            how: None,
+        }
     }
 
     /// 줄이지 않은 원문 — 시간 순서. 세션 파일에서 잃은 자리는 건너뛴다.
@@ -412,17 +535,29 @@ impl Conversation {
         }
     }
 
-    /// 질문을 더한다. 사용자가 친 명령 줄도 질문처럼 `hide` 로 가린다.
-    pub(crate) fn push_question(&mut self, question: &str, hide: impl Fn(&str) -> String) {
+    /// `model` 이 답할 질문을 더한다. 사용자가 친 명령 줄도 질문처럼 `hide` 로 가린다.
+    pub(crate) fn push_question(
+        &mut self,
+        question: &str,
+        model: &str,
+        hide: impl Fn(&str) -> String,
+    ) {
         let from = self.next_received.take().map(|r| Received {
             typed: r.typed.map(|t| hide(&t)),
             ..r
         });
+        self.model = Some(hide(model));
         self.push_from(Message::User(hide(question)), from);
     }
 
     pub(crate) fn push(&mut self, m: Message) {
         self.push_from(m, None);
+    }
+
+    /// 도구의 결과를 더한다.
+    pub(crate) fn push_result(&mut self, m: Message, from: Option<Received>, settled: Settled) {
+        self.settled.insert(self.log.len(), settled);
+        self.push_from(m, from);
     }
 
     /// `from` 은 받은 글이 온 곳이다 — 세션 파일에만 적고 모델에는 보내지 않는다.
@@ -433,7 +568,14 @@ impl Conversation {
             self.save(&record::link(&provider, &dest));
             self.link = Some((provider, dest));
         }
-        self.save(&record::message(self.log.len(), &m, from.as_ref()));
+        let is_question = matches!(m, Message::User(_));
+        let beside = record::Beside {
+            from: from.as_ref(),
+            model: self.model.as_deref().filter(|_| is_question),
+            settled: self.settled.get(&self.log.len()),
+        };
+        let line = record::message(self.log.len(), &m, &beside);
+        self.save(&line);
         if let Some(from) = from {
             self.received.insert(self.log.len(), from);
         }
@@ -874,7 +1016,7 @@ mod tests {
         }));
         c.set_received(from(Place::Folder("/w".into()), Some("/look KEY")));
         c.keep_note("[되돌림]");
-        c.push_question("폴더 명령 KEY", |t| t.replace("KEY", "가림"));
+        c.push_question("폴더 명령 KEY", "m", |t| t.replace("KEY", "가림"));
         c.push(turn("", &["a", "b", "c"]));
         c.push_from(
             result("a", &"폴더 스킬 ".repeat(50)),
@@ -883,7 +1025,7 @@ mod tests {
         c.push_from(result("b", "꾸러미 스킬"), from(kit(), None));
         c.push(result("c", "내 스킬"));
         c.push(turn("답", &[]));
-        c.push_question("내 질문", str::to_owned);
+        c.push_question("내 질문", "m", str::to_owned);
         (c, lines)
     }
 

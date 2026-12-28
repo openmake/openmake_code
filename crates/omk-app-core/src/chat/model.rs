@@ -3,6 +3,7 @@
 //!
 //! 글은 이미 보이는 꼴을 지났다. 엔진의 타입에 기대지 않는다 — 바꿔 주는 일은 엔진을 돌리는 쪽이 한다.
 
+use omk_agent::{Finish, How};
 use serde::Serialize;
 
 use super::blocks::{self, Part};
@@ -142,14 +143,14 @@ pub struct Head {
 pub enum Said {
     Question(String),
     Answer(String),
-    /// 그때 부른 도구. `end` 가 없으면 끝나기 전에 멈춘 것이다.
+    /// 그때 부른 도구. 결과가 없으면 `end` 는 어떻게 된 것인지만 안다.
     Tool {
         call: u64,
         depth: u8,
         op: Op,
         name: String,
         shown: String,
-        end: Option<Ended>,
+        end: Result<Ended, ToolState>,
     },
 }
 
@@ -157,8 +158,8 @@ pub enum Said {
 pub enum In {
     /// 대화를 연다. 열려 있으면 새 대화다.
     Open,
-    /// 이어 연 대화의 앞의 글과 그 뒤에 적을 줄. 준비가 끝나기 바로 앞에 온다.
-    Past(Vec<Said>, String),
+    /// 이어 연 대화의 앞의 글과 그 뒤에 적을 줄, 마지막 질문의 끝. 준비가 끝나기 바로 앞에 온다.
+    Past(Vec<Said>, String, Option<Finished>),
     /// 엔진의 준비가 끝났다.
     Opened(Head),
     Failed(Line),
@@ -172,9 +173,9 @@ pub enum In {
     Answered(u64),
     Withdrawn(u64),
     Stop,
-    /// 질문 하나가 끝났다.
+    /// 질문이나 되돌리기 하나가 끝났다.
     Done {
-        ok: bool,
+        end: Finished,
         ran_command: bool,
     },
     /// 엔진 스레드가 끝났다.
@@ -223,7 +224,7 @@ pub enum Block {
         /// MCP 도구면 서버와 도구의 이름.
         #[serde(skip_serializing_if = "Option::is_none")]
         mcp: Option<Mcp>,
-        /// 걸린 시간. 확인 창의 답을 기다린 때는 뺀다. 다시 연 대화에는 없다.
+        /// 걸린 시간. 확인 창의 답을 기다린 때는 뺀다. 옛 세션 파일의 것은 없다.
         #[serde(skip_serializing_if = "Option::is_none")]
         ms: Option<u64>,
         /// 명령의 종료 코드.
@@ -304,12 +305,49 @@ impl Block {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolState {
     Running,
     Done,
+    #[default]
     Failed,
+    /// 사용자가 확인에서 거부했다. 앱이 스스로 막은 것은 실패다.
+    Denied,
+    /// 사용자가 멈춰서 끝을 듣지 못했다.
+    Stopped,
+    /// 다시 연 대화의 옛 파일이 어떻게 끝났는지 말하지 않는다.
+    Unknown,
+}
+
+impl From<How> for ToolState {
+    fn from(how: How) -> ToolState {
+        match how {
+            How::Done => ToolState::Done,
+            How::Failed => ToolState::Failed,
+            How::Denied => ToolState::Denied,
+        }
+    }
+}
+
+/// 맡긴 일이 어떻게 끝났나.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Finished {
+    Done,
+    /// 사용자가 멈췄다.
+    Stopped,
+    Failed,
+}
+
+impl From<Finish> for Finished {
+    fn from(how: Finish) -> Finished {
+        match how {
+            Finish::Done => Finished::Done,
+            Finish::Stopped => Finished::Stopped,
+            Finish::Failed => Finished::Failed,
+        }
+    }
 }
 
 /// 모델이 적은 할 일 하나.
@@ -354,6 +392,9 @@ pub struct View {
     /// 여는 데 드는 것 가운데 골라 둔 것. `head` 가 있으면 자리째 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup: Option<Setup>,
+    /// 마지막으로 맡긴 일의 끝. 도는 중이거나, 맡긴 일이 없거나, 옛 세션 파일이라 모르면 자리째 없다. 되돌리기는 바꾸지 않는다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Finished>,
 }
 
 /// 처음 화면의 두 단계 — 고른 연결과 지난번 폴더. 고르지 않은 것은 `null` 이다.
@@ -395,6 +436,9 @@ pub struct Now {
     pub since: u64,
 }
 
+/// 열지 않은 대화의 조각은 여기서부터 센다 — 열린 대화의 번호와 겹치면 다른 대화의 내용을 펴 보이게 된다. JavaScript 의 수로도 정확하다.
+pub const STORED: u64 = 1 << 40;
+
 /// 조각과, 그것이 마지막으로 바뀐 때(`seq`).
 struct Kept {
     block: Block,
@@ -423,6 +467,9 @@ pub struct Model {
     files: Vec<FileChange>,
     /// 도는 도구의 (번호, 깊이), `kept` 의 자리, 시작한 때.
     running: Vec<((u64, u8), usize, u64)>,
+    ended: Option<Finished>,
+    /// 도는 것이 질문이 아니라 되돌리기다.
+    undoing: bool,
 }
 
 impl Default for Model {
@@ -447,14 +494,19 @@ impl Model {
             waiting: Vec::new(),
             files: Vec::new(),
             running: Vec::new(),
+            ended: None,
+            undoing: false,
         }
     }
 
-    /// 저장해 둔 대화를 보기만 할 때의 것 — 조각은 이어 연 대화와 같다.
+    /// 저장해 둔 대화를 보기만 할 때의 것 — 조각은 이어 연 대화와 같고, 번호는 [`STORED`] 부터다.
     pub fn of_past(said: Vec<Said>) -> Model {
-        let mut m = Model::new();
+        let mut m = Model {
+            next_id: STORED,
+            ..Model::new()
+        };
         m.step(In::Open);
-        m.step(In::Past(said, String::new()));
+        m.step(In::Past(said, String::new(), None));
         // 이어 여는 자리가 아니니 여기까지라는 줄은 없다.
         m.kept.pop();
         m
@@ -535,8 +587,8 @@ impl Model {
         })
     }
 
-    /// 도구 하나를 끝난 것으로 바꾼다. 끝을 듣지 못했으면 `None`.
-    fn end_tool(&mut self, at: usize, end: Option<Ended>) {
+    /// 도구 하나를 끝난 것으로 바꾼다. 끝을 듣지 못했으면 어떻게 된 것인지만 안다.
+    fn end_tool(&mut self, at: usize, end: Result<Ended, ToolState>) {
         if let Some(Kept {
             block:
                 Block::Tool {
@@ -552,16 +604,15 @@ impl Model {
             seq,
         }) = self.kept.get_mut(at)
         {
-            let told = end.is_some();
-            let end = end.unwrap_or_default();
+            let told = end.is_ok();
+            let end = end.unwrap_or_else(|state| Ended {
+                state,
+                ..Ended::default()
+            });
             *result = told.then_some(end.result);
             *op = end.op.unwrap_or(*op);
             (*ms, *code, *change, *detail) = (end.ms, end.code, end.change, end.detail);
-            *state = if end.ok {
-                ToolState::Done
-            } else {
-                ToolState::Failed
-            };
+            *state = end.state;
             self.seq += 1;
             *seq = self.seq;
         }
@@ -589,10 +640,10 @@ impl Model {
     }
 
     /// 질문이 끝나면 열린 것이 남지 않게 한다. 멈춘 도구는 끝을 알리지 않으므로, 두면 계속 도는 것으로 보인다.
-    fn settle(&mut self) {
+    fn settle(&mut self, left: ToolState) {
         self.close_answer();
         for (_, at, _) in std::mem::take(&mut self.running) {
-            self.end_tool(at, None);
+            self.end_tool(at, Err(left));
         }
     }
 
@@ -639,7 +690,7 @@ impl Model {
                 let found = self.running.iter().rposition(|(k, ..)| *k == (call, depth));
                 if let Some(found) = found {
                     let (_, at, _) = self.running.remove(found);
-                    self.end_tool(at, Some(end));
+                    self.end_tool(at, Ok(end));
                 }
             }
             Update::Changed { path, kind } => self.changed(path, kind),
@@ -733,12 +784,14 @@ impl Model {
                 self.head = Option::None;
                 self.used = 0;
                 self.todos.clear();
+                self.ended = Option::None;
                 self.enter(Opening);
                 self.cleared = self.seq;
                 self.listed = self.seq;
                 vec![Out::EngineOpen]
             }
-            (Opening, In::Past(said, end)) => {
+            (Opening, In::Past(said, end, ended)) => {
+                self.ended = ended;
                 for s in said {
                     match s {
                         Said::Question(text) => self.add(|id| Block::Question { id, text }),
@@ -788,6 +841,8 @@ impl Model {
             }
             (Idle, In::Send(text)) if !text.trim().is_empty() && text.len() <= SEND_MAX => {
                 self.files.clear();
+                self.undoing = false;
+                self.ended = Option::None;
                 self.enter(Running);
                 self.add(|id| Block::Question {
                     id,
@@ -796,6 +851,7 @@ impl Model {
                 vec![Out::EngineSend(text)]
             }
             (Idle, In::Undo(redo)) => {
+                self.undoing = true;
                 self.enter(Running);
                 vec![Out::EngineUndo(redo)]
             }
@@ -847,16 +903,25 @@ impl Model {
                 vec![Out::EngineStop, Out::WithdrawAll]
             }
             (None | Idle | Stopping, In::Ask(n)) => vec![Out::Refuse(n)],
-            (Running | Asking | Stopping, In::Done { ok, ran_command }) if self.head.is_some() => {
-                self.settle();
+            (Running | Asking | Stopping, In::Done { end, ran_command }) if self.head.is_some() => {
+                self.settle(match end {
+                    Finished::Stopped => ToolState::Stopped,
+                    _ => ToolState::Failed,
+                });
+                self.finish(end);
                 self.enter(Idle);
                 self.show_changed(ran_command);
                 let mut out = self.withdraw();
-                out.push(Out::Ended { ok });
+                out.push(Out::Ended {
+                    ok: end != Finished::Failed,
+                });
                 out
             }
             (Opening | Running | Asking | Stopping, In::Closed) => {
-                self.settle();
+                self.settle(ToolState::Failed);
+                if self.head.is_some() {
+                    self.finish(Finished::Failed);
+                }
                 self.enter(None);
                 // 명령을 실행했는지 듣지 못했다 — 실행했다고 본다.
                 self.show_changed(true);
@@ -875,6 +940,18 @@ impl Model {
             }
             _ => vec![],
         }
+    }
+
+    fn finish(&mut self, end: Finished) {
+        if !std::mem::take(&mut self.undoing) {
+            self.ended = Some(end);
+        }
+    }
+
+    /// 마지막으로 맡긴 일의 끝 — 쉬고 있을 때만 말한다.
+    pub fn ended(&self) -> Option<Finished> {
+        let rests = matches!(self.state, State::Idle | State::None);
+        self.ended.filter(|_| rests)
     }
 
     /// 질문과 상관없는 알림을 대화에 남긴다. 상태는 그대로다. 바로 앞의 것과 같으면 되풀이하지 않는다.
@@ -911,6 +988,7 @@ impl Model {
             todos: (since == 0 || self.listed > since).then(|| self.todos.clone()),
             live: self.live(),
             setup: None,
+            ended: self.ended(),
         }
     }
 
@@ -1030,7 +1108,10 @@ mod tests {
         Update::ToolEnd {
             call,
             end: Ended {
-                ok,
+                state: match ok {
+                    true => ToolState::Done,
+                    false => ToolState::Failed,
+                },
                 result: "고쳤습니다(+1 −0)".into(),
                 ..Ended::default()
             },
@@ -1050,7 +1131,10 @@ mod tests {
     }
     fn done(ok: bool) -> In {
         In::Done {
-            ok,
+            end: match ok {
+                true => Finished::Done,
+                false => Finished::Failed,
+            },
             ran_command: true,
         }
     }
@@ -1276,10 +1360,88 @@ mod tests {
         // 끝을 듣지 못한 것도 질문과 함께 끝난다.
         m.step(In::Stop);
         m.step(In::Done {
-            ok: false,
+            end: Finished::Stopped,
             ran_command: false,
         });
         assert_eq!(now(&m), serde_json::json!([]));
+    }
+
+    /// 맡긴 일의 끝은 쉬고 있을 때만 말하고, 되돌리기는 그것을 바꾸지 않는다.
+    #[test]
+    fn how_the_last_question_ended_is_told() {
+        let end = |end| In::Done {
+            end,
+            ran_command: false,
+        };
+        let told = |m: &Model| {
+            serde_json::to_value(m.view(0))
+                .unwrap()
+                .get("ended")
+                .cloned()
+        };
+        for (how, word) in [
+            (Finished::Done, "done"),
+            (Finished::Stopped, "stopped"),
+            (Finished::Failed, "failed"),
+        ] {
+            let mut m = asked();
+            assert_eq!(told(&m), None);
+            m.step(end(how));
+            assert_eq!(told(&m), Some(word.into()));
+            for undone in [Finished::Done, Finished::Stopped, Finished::Failed] {
+                m.step(In::Undo(false));
+                assert_eq!(told(&m), None);
+                m.step(end(undone));
+                assert_eq!(told(&m), Some(word.into()));
+            }
+            // 되돌리다 엔진이 죽어도 맡긴 일의 끝은 그대로다.
+            m.step(In::Undo(false));
+            m.step(In::Closed);
+            assert_eq!(told(&m), Some(word.into()));
+            m.step(In::Open);
+            assert_eq!(told(&m), None);
+            m.step(In::Past(vec![], String::new(), Some(how)));
+            m.step(In::Opened(head()));
+            assert_eq!(told(&m), Some(word.into()));
+            m.step(In::Send("또".into()));
+            assert_eq!(told(&m), None);
+            m.step(In::Closed);
+            assert_eq!(told(&m), Some("failed".into()));
+        }
+    }
+
+    /// 끝을 듣지 못한 도구는 멈췄으면 멈춘 것이고, 엔진이 죽었으면 실패다.
+    #[test]
+    fn a_tool_that_was_stopped_did_not_fail() {
+        for (last, want) in [
+            (
+                In::Done {
+                    end: Finished::Stopped,
+                    ran_command: false,
+                },
+                ToolState::Stopped,
+            ),
+            (In::Closed, ToolState::Failed),
+        ] {
+            let mut m = asked();
+            up(&mut m, start(1));
+            m.step(In::Stop);
+            m.step(last);
+            assert_eq!(blocks(&m)[1], tool(2, 0, None, want));
+        }
+        let words = [ToolState::Denied, ToolState::Stopped, ToolState::Unknown];
+        assert_eq!(
+            serde_json::to_value(words).unwrap(),
+            serde_json::json!(["denied", "stopped", "unknown"])
+        );
+    }
+
+    /// 열지 않은 대화의 번호는 열린 대화의 것과 겹치지 않는다.
+    #[test]
+    fn a_stored_row_has_a_number_of_its_own() {
+        let m = Model::of_past(vec![Said::Question("하나".into())]);
+        assert!(m.view(0).blocks.iter().all(|b| b.id() >= STORED));
+        assert!(asked().view(0).blocks.iter().all(|b| b.id() < STORED));
     }
 
     /// 멈춘 질문의 요청이 알려 준 연결도 보인다.
@@ -1509,7 +1671,11 @@ mod tests {
     fn a_past_talk_tells_what_it_uses_before_a_question() {
         let mut m = Model::default();
         m.step(In::Open);
-        m.step(In::Past(vec![Said::Question("앞".into())], "끝".into()));
+        m.step(In::Past(
+            vec![Said::Question("앞".into())],
+            "끝".into(),
+            None,
+        ));
         m.step(In::Opened(head()));
         let seen = m.view(0).seq;
         up(&mut m, Update::Used(12));
@@ -1583,8 +1749,9 @@ mod tests {
             (Opening | Running | Asking, In::Stop) => {
                 (Stopping, vec![Out::EngineStop, Out::WithdrawAll])
             }
-            (Running | Asking | Stopping, In::Done { ok, .. }) if opened => {
-                (Idle, [left, vec![Out::Ended { ok: *ok }]].concat())
+            (Running | Asking | Stopping, In::Done { end, .. }) if opened => {
+                let ok = *end != Finished::Failed;
+                (Idle, [left, vec![Out::Ended { ok }]].concat())
             }
             (_, In::Closed) => (State::None, left),
             (s, _) => (s, vec![]),
@@ -1671,7 +1838,7 @@ mod tests {
             assert_eq!(v["blocks"][1].get(key), None, "{key}");
         }
         let full = Ended {
-            ok: true,
+            state: ToolState::Done,
             op: Some(Op::Make),
             result: String::new(),
             ms: Some(12),
@@ -1694,7 +1861,7 @@ mod tests {
         assert_eq!((&v["change"], &v["detail"]), (&change, &true.into()));
     }
 
-    /// 앞의 글과 한 일은 있었던 차례로 서고, 줄마다 제 호출을 안다. 끝나기 전에 멈춘 것은 실패로 남는다.
+    /// 앞의 글과 한 일은 있었던 차례로 서고, 줄마다 제 호출을 안다. 끝나기 전에 멈춘 것은 멈춘 것으로 남는다.
     #[test]
     fn what_was_done_before_comes_back_in_order() {
         let tool = |call, depth, end| Said::Tool {
@@ -1706,7 +1873,7 @@ mod tests {
             end,
         };
         let ok = Ended {
-            ok: true,
+            state: ToolState::Done,
             code: Some(0),
             ..Ended::default()
         };
@@ -1714,11 +1881,11 @@ mod tests {
         m.step(In::Open);
         let said = vec![
             Said::Question("하나".into()),
-            tool(1, 0, Some(ok)),
-            tool(2, 1, None),
+            tool(1, 0, Ok(ok)),
+            tool(2, 1, Err(ToolState::Stopped)),
             Said::Answer("답".into()),
         ];
-        m.step(In::Past(said, "여기까지".into()));
+        m.step(In::Past(said, "여기까지".into(), None));
         m.step(In::Opened(head()));
         let v = serde_json::to_value(m.view(0)).unwrap();
         let of = |k: &str| {
@@ -1730,7 +1897,7 @@ mod tests {
             of("kind")[..4],
             ["\"question\"", "\"tool\"", "\"tool\"", "\"answer\""]
         );
-        assert_eq!(of("state")[1..3], ["\"done\"", "\"failed\""]);
+        assert_eq!(of("state")[1..3], ["\"done\"", "\"stopped\""]);
         assert_eq!(of("depth")[1..3], ["0", "1"]);
         assert_eq!(
             (1..=5).map(|id| m.call(id)).collect::<Vec<_>>(),
@@ -1780,7 +1947,7 @@ mod tests {
         m.step(todo(&["다"]));
         assert_eq!(m.view(next.seq).todos, Some(list(&["다"])));
         m.step(In::Done {
-            ok: true,
+            end: Finished::Done,
             ran_command: false,
         });
         assert_eq!(m.view(0).todos, Some(list(&["다"])));

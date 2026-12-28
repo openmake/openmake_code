@@ -25,6 +25,17 @@ pub struct Change {
     pub what: ChangeKind,
 }
 
+impl Change {
+    /// 바뀐 파일의 이름 — 되돌리기의 기록에 적히는 것과 같다. 링크를 지운 것만 링크의 이름이다.
+    pub fn changed(&self) -> &str {
+        let real = self
+            .real
+            .as_ref()
+            .filter(|_| self.what != ChangeKind::Unlink);
+        real.unwrap_or(&self.path)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeKind {
     /// 새 파일의 내용.
@@ -43,6 +54,9 @@ pub enum ChangeAnswer {
     All,
     No,
 }
+
+/// 확인에서 거부한 변경의 결과 — 이 글자와 같은가로 가린다.
+pub(crate) const CHANGE_REJECTED: &str = "사용자가 파일 변경을 거절했습니다";
 
 pub type ChangeConfirm =
     Box<dyn Fn(Change) -> Pin<Box<dyn Future<Output = ChangeAnswer> + Send>> + Send + Sync>;
@@ -86,10 +100,7 @@ impl Changes {
                 self.all.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            ChangeAnswer::No => Err(Failed::new(
-                Cause::Denied,
-                "사용자가 파일 변경을 거절했습니다",
-            )),
+            ChangeAnswer::No => Err(Failed::new(Cause::Denied, CHANGE_REJECTED)),
         }
     }
 }

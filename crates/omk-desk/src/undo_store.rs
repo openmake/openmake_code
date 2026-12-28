@@ -377,6 +377,18 @@ impl UndoStore {
             .collect()
     }
 
+    /// 되돌려 두지 않은 것(쓴 차례). `question` 이 없으면 모든 질문의 것이다.
+    pub fn standing(&self, question: Option<usize>) -> Vec<Entry> {
+        let undone = self.undone();
+        let stands = |e: &&Entry| {
+            question.is_none_or(|q| q == e.question)
+                && !undone
+                    .get(&e.question)
+                    .is_some_and(|paths| paths.contains(e.path.as_str()))
+        };
+        self.entries.iter().filter(stands).cloned().collect()
+    }
+
     pub fn all(&self) -> &[Entry] {
         &self.entries
     }

@@ -35,6 +35,9 @@ pub enum McpAnswer {
     No,
 }
 
+/// 확인에서 거부한 호출의 결과 — 이 글자와 같은가로 가린다.
+pub(crate) const CALL_REJECTED: &str = "사용자가 이 MCP 도구 호출을 거절했습니다";
+
 pub type McpConfirm =
     Box<dyn Fn(McpCall) -> Pin<Box<dyn Future<Output = McpAnswer> + Send>> + Send + Sync>;
 
@@ -449,7 +452,7 @@ impl McpTools {
                 self.always().insert(tool.qualified_name().to_owned());
                 Ok(())
             }
-            McpAnswer::No => Err(denied("사용자가 이 MCP 도구 호출을 거절했습니다")),
+            McpAnswer::No => Err(denied(CALL_REJECTED)),
         }
     }
 

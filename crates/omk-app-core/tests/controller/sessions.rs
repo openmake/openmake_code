@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use omk_app_core::agent::Msg;
-use omk_app_core::chat::model::{Said, State as Chat};
+use omk_app_core::chat::compare::Diff;
+use omk_app_core::chat::model::{Finished, Said, State as Chat};
 use omk_app_core::sessions::{State, View};
 use omk_desk::sessions::Store;
 
@@ -135,7 +136,8 @@ fn a_past_chat_opens_in_this_window() {
         Said::Answer("앞의 답".into()),
         Said::Question("둘째".into()),
     ];
-    p.app.talk(Msg::Past(said, "여기까지".into()));
+    p.app
+        .talk(Msg::Past(said, "여기까지".into(), Some(Finished::Stopped)));
     p.app.talk(Msg::Opened(omk_app_core::chat::model::Head {
         id: Some(id.clone()),
         ..head()
@@ -164,10 +166,60 @@ fn a_past_chat_opens_in_this_window() {
     );
     assert!(blocks[1].to_string().contains("앞의 답"));
     assert_eq!(blocks[1]["open"], false);
+    assert_eq!(p.app.chat().ended, Some(Finished::Stopped));
     // 지금 대화는 다시 열지 않는다.
     p.app.handle.sessions_open(id);
     assert_eq!(p.view().error, Some(NOT_NOW.into()));
     assert_eq!(p.opened(), 1);
+}
+
+/// 열지 않은 대화의 줄은 그 대화의 것으로 편다. 번호가 열린 대화의 것이면 펴지 않고, 없는 대화는 까닭을 말한다.
+#[test]
+fn a_row_of_another_chat_is_opened_from_that_chat() {
+    let p = Past::new("parts");
+    let (id, mut journal) = p.store.start().unwrap();
+    let call = serde_json::json!({"id": "c", "name": "read", "arguments": "{}"});
+    for line in [
+        serde_json::json!({"type": "user", "n": 0, "text": "질문"}),
+        serde_json::json!({"type": "assistant", "n": 1, "text": "", "tool_calls": [call]}),
+        serde_json::json!({"type": "tool", "n": 2, "call_id": "c", "content": "저장된 내용"}),
+    ] {
+        journal(&line.to_string()).unwrap();
+    }
+    drop(journal);
+    let (h, rt) = (&p.app.handle, &p.app.rt);
+    let look = rt.block_on(h.session_look(id.clone(), None)).unwrap();
+    let row = serde_json::to_value(&look.blocks[1]).unwrap();
+    assert_eq!(
+        (&row["state"], &row["detail"]),
+        (&"unknown".into(), &true.into())
+    );
+    let number = row["id"].as_u64().unwrap();
+    let tool = |n, session: &str| rt.block_on(h.chat_tool(n, Some(session.into()))).unwrap();
+    assert_eq!(tool(number, &id).output.as_deref(), Some("저장된 내용"));
+    // 열린 대화의 번호로는 다른 대화의 것을 주지 않는다.
+    for n in [1, 2] {
+        assert!(!tool(n, &id).accepted);
+    }
+    let changed = rt.block_on(h.chat_changed(true, Some(id.clone()))).unwrap();
+    assert!(changed.accepted && !changed.undo && !changed.redo && changed.files.is_empty());
+    fs::remove_file(p.store.dir().join(format!("{id}.jsonl"))).unwrap();
+    for none in [
+        &*id,
+        "../../etc/passwd",
+        "00000000-0000-4000-8000-000000000000",
+    ] {
+        let got = tool(number, none);
+        assert!(!got.accepted && !got.text.unwrap().is_empty());
+        let session = Some(none.to_owned());
+        assert!(
+            !rt.block_on(h.chat_changed(true, session.clone()))
+                .unwrap()
+                .accepted
+        );
+        let diff = rt.block_on(h.chat_diff("a".into(), true, session)).unwrap();
+        assert!(matches!(diff, Diff::Refused { .. }));
+    }
 }
 
 /// 업데이트의 안내와 물음이 떠 있어도 이을지 먼저 묻는다. 답하면 그것이 다시 앞에 온다.

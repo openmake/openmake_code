@@ -7,7 +7,8 @@ use std::borrow::Cow;
 use omk_agent::{ChangeKind, DiffLine, line_diff};
 use omk_bridge_host::visible;
 use omk_desk::ask::{self, Mark, Room, Row};
-use omk_desk::changes::{self, Now, Sides};
+use omk_desk::changes::{self, File, Now, Sides};
+use omk_desk::undo_store::UndoStore;
 use serde::Serialize;
 
 use super::changes::{FileState, failed};
@@ -120,6 +121,20 @@ impl Changed {
     /// `all` 이면 대화 전체, 아니면 마지막으로 변경이 있던 질문.
     pub async fn read(look: Look, all: bool) -> Changed {
         let files = changes::of(&look.desk, all).await;
+        let store = look.desk.store();
+        Changed {
+            undo: store.next_undo().is_some(),
+            redo: store.next_redo().is_some(),
+            ..Changed::of(files)
+        }
+    }
+
+    /// 열지 않은 대화의 것. 되돌리기는 열어야 할 수 있다.
+    pub fn stored(store: &UndoStore, all: bool) -> Changed {
+        Changed::of(changes::stored(store, all))
+    }
+
+    fn of(files: Vec<File>) -> Changed {
         let files = files.into_iter().map(|f| {
             let (state, (added, removed)) = match &f.now {
                 Now::NoRecord => (FileState::NoRecord, (0, 0)),
@@ -136,14 +151,10 @@ impl Changed {
                 removed,
             }
         });
-        let files = files.collect();
-        let store = look.desk.store();
         Changed {
             accepted: true,
-            text: None,
-            undo: store.next_undo().is_some(),
-            redo: store.next_redo().is_some(),
-            files,
+            files: files.collect(),
+            ..Changed::default()
         }
     }
 }
@@ -158,9 +169,27 @@ impl Diff {
 
     /// `path` 는 [`Changed`] 가 준 이름이다.
     pub async fn read(look: Look, path: String, all: bool) -> Diff {
-        let s = &look.strings;
         let named = |p: &str| visible::name_plain(p) == path;
-        let Some(sides) = changes::one(&look.desk, all, named).await else {
+        let sides = changes::one(&look.desk, all, named).await;
+        let clean = |t: &str| look.desk.tools.clean(t);
+        Diff::of(sides, path, &clean, &look.strings)
+    }
+
+    /// 열지 않은 대화의 것. `path` 는 [`Changed::stored`] 가 준 이름이다.
+    pub fn stored(
+        store: &UndoStore,
+        path: String,
+        all: bool,
+        clean: &dyn Fn(&str) -> String,
+        s: &Strings,
+    ) -> Diff {
+        let named = |p: &str| visible::name_plain(p) == path;
+        let sides = changes::stored_one(store, all, named);
+        Diff::of(sides, path, clean, s)
+    }
+
+    fn of(sides: Option<Sides>, path: String, clean: &dyn Fn(&str) -> String, s: &Strings) -> Diff {
+        let Some(sides) = sides else {
             return Diff::refused(s.get(key!("chat.side.none")).to_owned());
         };
         let (state, lines) = match sides {
@@ -180,8 +209,7 @@ impl Diff {
             } => {
                 let state = FileState::of(old.is_none(), now.is_none());
                 let (old, now) = (old.unwrap_or_default(), now.unwrap_or_default());
-                let clean = |t: &str| look.desk.tools.clean(t);
-                (state, compare(&old, &now, &clean, s))
+                (state, compare(&old, &now, clean, s))
             }
         };
         Diff::Shown {

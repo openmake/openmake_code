@@ -17,11 +17,12 @@ use omk_desk::providers::{self, Provider};
 use serde::Serialize;
 use tokio::sync::oneshot;
 
+use super::sessions::Found;
 use super::{Controller, Handle, Msg, Shell};
 use crate::agent::{self, End, FindKey, Open, Talk, last_name};
 use crate::chat::changes::Changes;
 use crate::chat::compare::{Changed, Diff};
-use crate::chat::model::{Block, In, Model, Out, SEND_MAX, Setup, State, View};
+use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State, View};
 use crate::chat::tools::ToolList;
 use crate::chat::work::Work;
 use crate::connect::{CLI_GUIDE, Key, KeyState};
@@ -31,6 +32,7 @@ use crate::keys::Secret;
 use crate::l10n::{Line, Strings, Text};
 use crate::look::{Look, Lost};
 use crate::notice::{self, CHAT_ASKS, CHAT_END};
+use crate::sessions::{Got, Part};
 
 /// 대화 창에서 온 말과 엔진·일꾼의 말.
 pub(super) enum Say {
@@ -39,8 +41,6 @@ pub(super) enum Say {
     Send(String, oneshot::Sender<Sent>),
     /// 열린 대화를 읽는 손잡이, 또는 없는 까닭(화면의 언어).
     Look(oneshot::Sender<Result<Look, String>>),
-    /// 같은 손잡이와 그 조각의 호출 번호. 따로 물으면 그사이 열린 다른 대화의 것과 섞인다.
-    Call(u64, oneshot::Sender<Result<(Look, Option<u64>), String>>),
     Undo(bool, oneshot::Sender<Sent>),
     Stop,
     New,
@@ -204,20 +204,29 @@ impl Handle {
         }
     }
 
-    /// 바뀐 파일의 이름과 줄 수. `all` 이면 이 대화, 아니면 마지막으로 변경이 있던 질문.
-    pub async fn chat_changed(&self, all: bool) -> Option<Changed> {
-        self.read(Changed::refused, move |look| Changed::read(look, all))
-            .await
+    /// 바뀐 파일의 이름과 줄 수. `all` 이면 이 대화, 아니면 마지막으로 변경이 있던 질문. `session` 은 열지 않은 대화다.
+    pub async fn chat_changed(&self, all: bool, session: Option<String>) -> Option<Changed> {
+        let refuse = Changed::refused;
+        match self.session_part(session, Part::Changed { all }).await? {
+            Found::Stored(Got::Changed(got)) => Some(got),
+            Found::Stored(_) => None,
+            Found::Here(Ok((look, _))) => {
+                Self::read_by(look, refuse, move |look| Changed::read(look, all)).await
+            }
+            Found::Here(Err(why)) => Some(refuse(why)),
+        }
     }
 
-    /// 도구의 줄을 편 내용. `id` 는 조각의 번호다.
-    pub async fn chat_tool(&self, id: u64) -> Option<Work> {
+    /// 도구의 줄을 편 내용. `id` 는 조각의 번호다. `session` 은 열지 않은 대화이고, 번호는 그것을 볼 때 받은 것이다.
+    pub async fn chat_tool(&self, id: u64, session: Option<String>) -> Option<Work> {
         let refuse = move |why| Work::refused(id, why);
-        match self.ask(|tx| Msg::Chat(Say::Call(id, tx))).await? {
-            Ok((look, call)) => {
+        match self.session_part(session, Part::Tool(id)).await? {
+            Found::Stored(Got::Tool(got)) => Some(got),
+            Found::Stored(_) => None,
+            Found::Here(Ok((look, call))) => {
                 Self::read_by(look, refuse, move |look| Work::read(look, id, call)).await
             }
-            Err(why) => Some(refuse(why)),
+            Found::Here(Err(why)) => Some(refuse(why)),
         }
     }
 
@@ -227,9 +236,25 @@ impl Handle {
     }
 
     /// 바뀐 파일 하나의 비교. `path` 는 [`Handle::chat_changed`] 가 준 이름이다.
-    pub async fn chat_diff(&self, path: String, all: bool) -> Option<Diff> {
-        self.read(Diff::refused, move |look| Diff::read(look, path, all))
-            .await
+    pub async fn chat_diff(
+        &self,
+        path: String,
+        all: bool,
+        session: Option<String>,
+    ) -> Option<Diff> {
+        let part = Part::Diff {
+            path: path.clone(),
+            all,
+        };
+        let refuse = Diff::refused;
+        match self.session_part(session, part).await? {
+            Found::Stored(Got::Diff(got)) => Some(got),
+            Found::Stored(_) => None,
+            Found::Here(Ok((look, _))) => {
+                Self::read_by(look, refuse, move |look| Diff::read(look, path, all)).await
+            }
+            Found::Here(Err(why)) => Some(refuse(why)),
+        }
     }
 
     /// 바뀐 파일의 비교. `all` 이면 이 대화, 아니면 마지막으로 변경이 있던 질문.
@@ -319,10 +344,6 @@ impl<S: Shell> Controller<S> {
                     text: why.map(|k| self.strings.get(k).to_owned()),
                 });
             }
-            Say::Call(block, tx) => {
-                let call = self.chat.model.call(block);
-                let _ = tx.send(self.chat_reader().map(|look| (look, call)));
-            }
             Say::Look(tx) => {
                 let _ = tx.send(self.chat_reader());
             }
@@ -363,7 +384,7 @@ impl<S: Shell> Controller<S> {
     }
 
     /// 열린 대화를 읽는 손잡이, 또는 없는 까닭.
-    fn chat_reader(&self) -> Result<Look, String> {
+    pub(super) fn chat_reader(&self) -> Result<Look, String> {
         let engine = self.chat.engine.as_ref();
         let look = engine
             .filter(|_| self.chat.model.is_talking())
@@ -654,7 +675,7 @@ impl<S: Shell> Controller<S> {
 
     fn chat_heard(&mut self, m: agent::Msg, now: Instant) {
         match m {
-            agent::Msg::Past(said, end) => self.chat_step(In::Past(said, end)),
+            agent::Msg::Past(said, end, ended) => self.chat_step(In::Past(said, end, ended)),
             agent::Msg::Opened(mut head) => {
                 head.lines.append(&mut self.chat.lines);
                 self.chat_step(In::Opened(head));
@@ -686,7 +707,11 @@ impl<S: Shell> Controller<S> {
             }
             agent::Msg::Done { end, ran_command } => {
                 self.chat_step(In::Done {
-                    ok: end != End::Failed,
+                    end: match end {
+                        End::Finished | End::Undone => Finished::Done,
+                        End::Stopped => Finished::Stopped,
+                        End::Failed => Finished::Failed,
+                    },
                     ran_command,
                 });
                 // 되돌리기는 사용자가 보고 답한 것이라 끝을 알리지 않는다.

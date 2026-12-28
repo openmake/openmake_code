@@ -128,20 +128,24 @@ fn the_output_of_a_command_comes_back() {
     );
 
     engine.open(bed.open(&url, Start::Id(head.id.unwrap())));
-    let Msg::Past(said, _) = next(&rx) else {
+    let Msg::Past(said, ..) = next(&rx) else {
         panic!("앞의 글이 먼저 오지 않았다");
     };
     assert!(matches!(next(&rx), Msg::Opened(_)));
     let ends: Vec<_> = said
         .iter()
         .filter_map(|s| match s {
-            Said::Tool {
-                op, end: Some(e), ..
-            } => Some((*op, e.ok, e.code)),
+            Said::Tool { op, end: Ok(e), .. } => Some((*op, e.state, e.code)),
             _ => None,
         })
         .collect();
-    assert_eq!(ends, [(Op::Cmd, false, Some(3)), (Op::Cmd, true, Some(0))]);
+    assert_eq!(
+        ends,
+        [
+            (Op::Cmd, ToolState::Failed, Some(3)),
+            (Op::Cmd, ToolState::Done, Some(0))
+        ]
+    );
     assert_eq!([work(&bed, &engine, 1), work(&bed, &engine, 2)], was);
 }
 

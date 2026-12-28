@@ -222,9 +222,16 @@ async fn chat_changes(view: Webview, a: Range) -> Reply<Changes> {
     app.handle.chat_changes(a.all).await.ok_or(())
 }
 
-async fn chat_changed(view: Webview, a: Range) -> Reply<Changed> {
+#[derive(Deserialize)]
+struct Which {
+    all: bool,
+    session: Option<String>,
+}
+
+async fn chat_changed(view: Webview, a: Which) -> Reply<Changed> {
     let app = view.state::<App>();
-    app.handle.chat_changed(a.all).await.ok_or(())
+    let got = app.handle.chat_changed(a.all, a.session).await;
+    got.ok_or(())
 }
 
 async fn chat_tools(view: Webview, _: IgnoredAny) -> Reply<ToolList> {
@@ -237,21 +244,24 @@ async fn chat_tools(view: Webview, _: IgnoredAny) -> Reply<ToolList> {
 struct Compare {
     path: String,
     all: bool,
+    session: Option<String>,
 }
 
 async fn chat_diff(view: Webview, a: Compare) -> Reply<Diff> {
     let app = view.state::<App>();
-    app.handle.chat_diff(a.path, a.all).await.ok_or(())
+    let got = app.handle.chat_diff(a.path, a.all, a.session).await;
+    got.ok_or(())
 }
 
 #[derive(Deserialize)]
 struct Row {
     id: u64,
+    session: Option<String>,
 }
 
 async fn chat_tool(view: Webview, a: Row) -> Reply<Work> {
     let app = view.state::<App>();
-    app.handle.chat_tool(a.id).await.ok_or(())
+    app.handle.chat_tool(a.id, a.session).await.ok_or(())
 }
 
 #[derive(Deserialize)]

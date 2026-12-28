@@ -6,13 +6,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use omk_agent::{ChangeKind, ChangeTold, ToldChange, exit_code};
+use omk_agent::{ChangeKind, ChangeTold, Settled, ToldChange, exit_code, was_rejected};
 use omk_bridge_host::visible;
-use omk_desk::desk;
-use omk_desk::undo_store::Entry;
+use omk_desk::undo_store::{Entry, UndoStore};
 use serde::Serialize;
 
 use super::compare::{self, Compared, Line};
+use super::model::ToolState;
 use crate::changed;
 use crate::key;
 use crate::l10n::Strings;
@@ -91,7 +91,7 @@ pub struct Touched {
 /// 끝난 도구가 줄에 더하는 것.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ended {
-    pub ok: bool,
+    pub state: ToolState,
     /// 종류가 달라졌으면 그것.
     pub op: Option<Op>,
     pub result: String,
@@ -207,6 +207,30 @@ impl Work {
     /// `id` 는 조각의 번호, `call` 은 그 줄의 호출이다. 버렸거나 남지 않은 것은 그렇다고 말한다.
     pub async fn read(look: Look, id: u64, call: Option<u64>) -> Work {
         let s = &look.strings;
+        let got = call.and_then(|c| look.works.get(c));
+        let clean = |t: &str| look.desk.tools.clean(t);
+        Work::of(got, id, &look.desk.store(), &clean, s)
+    }
+
+    /// 열지 않은 대화의 것 — `works` 와 `store` 는 그 세션의 것이다.
+    pub fn stored(
+        works: &Works,
+        id: u64,
+        call: Option<u64>,
+        store: &UndoStore,
+        clean: &dyn Fn(&str) -> String,
+        s: &Strings,
+    ) -> Work {
+        Work::of(call.and_then(|c| works.get(c)), id, store, clean, s)
+    }
+
+    fn of(
+        got: Option<Detail>,
+        id: u64,
+        store: &UndoStore,
+        clean: &dyn Fn(&str) -> String,
+        s: &Strings,
+    ) -> Work {
         let shown = |c: Compared| Work {
             accepted: true,
             id,
@@ -214,7 +238,6 @@ impl Work {
             cut: c.cut,
             ..Work::default()
         };
-        let got = call.and_then(|c| look.works.get(c));
         let got = match got {
             Some(Detail::Output { text, cut }) => Some(Work {
                 accepted: true,
@@ -228,7 +251,7 @@ impl Work {
                 before,
                 after,
                 told,
-            }) => recorded(&look.desk, before, after, &told, s).map(shown),
+            }) => recorded(store, before, after, &told, clean, s).map(shown),
             Some(Detail::Gone) | None => None,
         };
         got.unwrap_or_else(|| Work::refused(id, s.get(key!("chat.tool.gone")).to_owned()))
@@ -237,18 +260,18 @@ impl Work {
 
 /// 저장소의 앞뒤 내용을 견준다. 조각이 없거나 결과에 적힌 수와 다르면 `None`.
 fn recorded(
-    desk: &desk::Look,
+    store: &UndoStore,
     before: Option<String>,
     after: Option<String>,
     told: &ChangeTold,
+    clean: &dyn Fn(&str) -> String,
     s: &Strings,
 ) -> Option<Compared> {
     let blob = |sha: Option<String>| match sha {
-        Some(sha) => desk.store().blob(&sha).ok().map(Some),
+        Some(sha) => store.blob(&sha).ok().map(Some),
         None => Some(None),
     };
     let (old, new) = (blob(before)?, blob(after)?);
-    let clean = |t: &str| desk.tools.clean(t);
     let fits = match told {
         ChangeTold::Made { bytes } => {
             old.is_none() && new.as_ref().is_some_and(|n| n.len() == *bytes)
@@ -266,16 +289,39 @@ fn recorded(
             return None;
         }
     }
-    Some(compare::compare(&old, &new, &clean, s))
+    Some(compare::compare(&old, &new, clean, s))
 }
 
 /// 세션 파일에 남은 호출 하나를 끝난 줄로 되살린다. `entries` 는 그 질문에서 바뀐 파일의 기록 가운데 아직 짝을 찾지 못한 것이다.
 ///
-/// 파일에는 성공했는지가 적혀 있지 않다. 명령은 종료 코드로, 파일 변경은 결과의 글로 가르고, 나머지는 끝난 것으로 둔다 — 실패의 까닭은 펴면 보인다.
+/// 어떻게 끝났는지는 `settled` 를 따른다. 옛 파일에는 없다 — 명령은 종료 코드로, 파일 변경은 결과의 글로 가르고, 나머지는 모른다고 한다.
 pub fn revived(
     tool: &str,
     arguments: &str,
     text: &str,
+    settled: Option<Settled>,
+    entries: &mut Vec<Entry>,
+    clean: &dyn Fn(&str) -> String,
+) -> (Ended, Option<Detail>) {
+    let real = settled.as_ref().and_then(|s| s.path.as_deref());
+    let (mut end, detail) = guessed(tool, arguments, text, real, entries, clean);
+    match settled {
+        Some(Settled { how, ms, .. }) => {
+            end.state = how.into();
+            end.ms = ms;
+        }
+        None if was_rejected(text) => end.state = ToolState::Denied,
+        None => {}
+    }
+    (end, detail)
+}
+
+/// 결과의 글만 보고 되살린다. `real` 은 적어 둔 실제 파일 이름이다.
+fn guessed(
+    tool: &str,
+    arguments: &str,
+    text: &str,
+    real: Option<&str>,
     entries: &mut Vec<Entry>,
     clean: &dyn Fn(&str) -> String,
 ) -> (Ended, Option<Detail>) {
@@ -286,7 +332,10 @@ pub fn revived(
             let code = exit_code(text);
             let detail = output();
             let e = Ended {
-                ok: code == Some(0),
+                state: match code {
+                    Some(0) => ToolState::Done,
+                    _ => ToolState::Failed,
+                },
                 result: first,
                 code,
                 detail: detail.is_some(),
@@ -304,6 +353,7 @@ pub fn revived(
                 };
                 return (e, detail);
             };
+            let path = real.map_or(path, str::to_owned);
             // 아무것도 바꾸지 않은 것은 기록에도 없다.
             let entry = match what {
                 ChangeTold::Same => None,
@@ -326,7 +376,7 @@ pub fn revived(
                 _ => Some(Detail::Gone),
             };
             let e = Ended {
-                ok: true,
+                state: ToolState::Done,
                 op,
                 result: first,
                 change: lines.map(|(added, removed)| Touched {
@@ -342,7 +392,7 @@ pub fn revived(
         op => {
             let detail = output();
             let e = Ended {
-                ok: true,
+                state: ToolState::Unknown,
                 // 살아 있는 줄과 같다 — 읽은 내용은 줄에 적지 않는다.
                 result: if op == Op::Server {
                     first
@@ -366,6 +416,9 @@ fn made(arguments: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+    use omk_agent::How;
+
     use super::*;
 
     fn same(t: &str) -> String {
@@ -428,17 +481,22 @@ mod tests {
     #[test]
     fn a_past_call_is_read_from_what_it_told() {
         let mut entries = vec![entry("b", false), entry("a", false), entry("c", true)];
-        let mut of = |tool: &str, text: &str| revived(tool, "{}", text, &mut entries, &same);
+        let mut of = |tool: &str, text: &str| revived(tool, "{}", text, None, &mut entries, &same);
         let (e, d) = of("exec", "종료 코드: 3\n--- stdout ---\n1");
-        assert!(!e.ok && e.code == Some(3) && e.result == "종료 코드: 3" && d.is_some());
+        assert!(
+            e.state == ToolState::Failed
+                && e.code == Some(3)
+                && e.result == "종료 코드: 3"
+                && d.is_some()
+        );
         let (e, _) = of("exec", "사용자가 거절했습니다");
-        assert_eq!((e.ok, e.code), (false, None));
-        assert!(of("exec", "종료 코드: 0").0.ok);
+        assert_eq!((e.state, e.code), (ToolState::Failed, None));
+        assert_eq!(of("exec", "종료 코드: 0").0.state, ToolState::Done);
 
         let (e, d) = of("edit", "고쳤습니다(+2 -1): a");
         let change = e.change.map(|c| (c.path, c.added, c.removed));
         assert_eq!(change, Some(("a".into(), 2, 1)));
-        assert!(e.ok && matches!(d, Some(Detail::Record { .. })));
+        assert!(e.state == ToolState::Done && matches!(d, Some(Detail::Record { .. })));
         // 기록 하나를 두 번 쓰지 않는다. 담지 못한 것과 기록이 없는 것은 되살릴 수 없다.
         for text in [
             "고쳤습니다(+2 -1): a",
@@ -446,24 +504,67 @@ mod tests {
             "고쳤습니다(+1 -1): z",
         ] {
             let (e, d) = of("edit", text);
-            assert!(e.ok && e.detail && d == Some(Detail::Gone), "{text}");
+            assert!(
+                e.state == ToolState::Done && e.detail && d == Some(Detail::Gone),
+                "{text}"
+            );
         }
         let (e, d) = of("write", "이미 같은 내용입니다: b");
-        assert!(e.ok && e.change.is_none() && matches!(d, Some(Detail::Output { .. })));
+        assert!(e.state == ToolState::Done && e.change.is_none());
+        assert!(matches!(d, Some(Detail::Output { .. })));
         let (e, _) = of("write", "파일이 없습니다: b");
-        assert!(!e.ok && e.change.is_none());
+        assert!(e.state == ToolState::Failed && e.change.is_none());
         let (e, d) = of("read", "내용");
-        assert!(e.ok && e.result.is_empty() && d.is_some());
+        assert!(e.state == ToolState::Unknown && e.result.is_empty() && d.is_some());
+        // 사람이 거부한 것은 옛 파일에서도 글로 안다.
+        for text in [
+            "사용자가 명령 실행을 거부했습니다",
+            "사용자가 파일 변경을 거절했습니다",
+            "사용자가 이 MCP 도구 호출을 거절했습니다",
+        ] {
+            assert_eq!(of("notes__find", text).0.state, ToolState::Denied);
+        }
 
         let args = r#"{"path":"n","content":"1\n2\n"}"#;
         let (e, _) = revived(
             "write",
             args,
             "새로 만들었습니다(4 bytes): n",
+            None,
             &mut Vec::new(),
             &same,
         );
         assert_eq!((e.op, e.change.map(|c| c.added)), (Some(Op::Make), Some(2)));
+    }
+
+    /// 적어 둔 끝과 실제 파일 이름은 결과의 글보다 앞선다.
+    #[test]
+    fn what_was_written_down_is_believed() {
+        let mut entries = vec![entry("dir/a", false)];
+        let mut of = |tool: &str, text: &str, how, path: Option<&str>| {
+            let settled = Settled {
+                how,
+                ms: Some(7),
+                path: path.map(str::to_owned),
+            };
+            revived(tool, "{}", text, Some(settled), &mut entries, &same)
+        };
+        let (e, d) = of(
+            "edit",
+            "고쳤습니다(+2 -1): link/a",
+            How::Done,
+            Some("dir/a"),
+        );
+        assert_eq!((e.state, e.ms), (ToolState::Done, Some(7)));
+        assert_eq!(e.change.unwrap().path, "dir/a");
+        assert!(matches!(d, Some(Detail::Record { .. })));
+        for (how, want) in [
+            (How::Done, ToolState::Done),
+            (How::Failed, ToolState::Failed),
+            (How::Denied, ToolState::Denied),
+        ] {
+            assert_eq!(of("read", "내용", how, None).0.state, want);
+        }
     }
 
     #[test]

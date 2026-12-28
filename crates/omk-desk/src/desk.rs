@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use omk_agent::{
     Access, AgentError, AgentOptions, Asker, Began, ChangePolicy, ChatClient, Compacted,
-    Conversation, Event, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Reached,
-    Redactor, Tools, Withdrawn, compact, external_provider, find_model, instructions, overhead,
-    run, usage,
+    Conversation, Event, Finish, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model,
+    Reached, Redactor, Tools, Withdrawn, compact, external_provider, find_model, instructions,
+    overhead, run, usage,
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn, KeptSandbox};
@@ -972,7 +972,8 @@ impl<'a> Desk<'a> {
         );
         let ask: ConfirmFn = Box::new(move |req| {
             let skill = extensions::skill_file(&req.command, &gathered.skills);
-            let ((front, notes), who) = (t.clone(), who.subagent());
+            let ((front, notes), asker) = (t.clone(), who.clone());
+            let who = who.subagent();
             Box::pin(async move {
                 if !front.can_ask() {
                     notes.warn(
@@ -986,6 +987,7 @@ impl<'a> Desk<'a> {
                     subagent: who,
                     skill,
                 };
+                let _waiting = asker.waiting();
                 front.exec(req, more).await
             })
         });
@@ -998,7 +1000,13 @@ impl<'a> Desk<'a> {
             ChangePolicy::Allow
         } else if self.front.can_ask() {
             let (front, who) = (Arc::clone(&self.front), asker.clone());
-            ChangePolicy::Ask(Box::new(move |c| front.change(c, who.subagent())))
+            ChangePolicy::Ask(Box::new(move |c| {
+                let (asked, waiting) = (front.change(c, who.subagent()), who.waiting());
+                Box::pin(async move {
+                    let _waiting = waiting;
+                    asked.await
+                })
+            }))
         } else {
             ChangePolicy::Refuse(NOT_A_TERMINAL.to_owned())
         };
@@ -1006,7 +1014,13 @@ impl<'a> Desk<'a> {
             allow: self.settings.mcp_allow.clone(),
             ask: if self.front.can_ask() {
                 let (front, who) = (Arc::clone(&self.front), asker.clone());
-                Ok(Box::new(move |c| front.mcp(c, who.subagent())))
+                Ok(Box::new(move |c| {
+                    let (asked, waiting) = (front.mcp(c, who.subagent()), who.waiting());
+                    Box::pin(async move {
+                        let _waiting = waiting;
+                        asked.await
+                    })
+                }))
             } else {
                 Err(NO_ONE_TO_ASK_MCP.to_owned())
             },
@@ -1256,6 +1270,8 @@ impl<'a> Desk<'a> {
             }
             None => question.to_owned(),
         };
+        // 도중에 버려지면 멈춘 것으로 적힌다.
+        let mut ending = s.talk.ending();
         let done = run(
             &self.client,
             &s.tools,
@@ -1270,6 +1286,13 @@ impl<'a> Desk<'a> {
             },
         )
         .await;
+        let answered = matches!(&done, Ok(d) if !d.answer.trim().is_empty());
+        ending.set(if answered {
+            Finish::Done
+        } else {
+            Finish::Failed
+        });
+        drop(ending);
         if let Some(r) = &mut round {
             r.end(&done);
         }
