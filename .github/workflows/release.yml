@@ -5,7 +5,7 @@
 # PR·브랜치 push 에서는 돌지 않는다. 사용자에게 가는 업데이트는 여기서 나가지 않는다 — 만든 릴리스를 최신(latest)으로 하지 않고, 두 OS 의
 # 업데이트를 본 뒤 사람이 연다. 서버 게시와 여는 법은 docs/releasing.md.
 # 서명: macOS 는 ad-hoc, Windows 는 없음. 무결성은 sha256 으로 본다. 업데이트 서명(SIGNATURES.json)은 secret
-# OMK_UPDATE_SIGNING_KEY 로 만든다 — README "업데이트 서명".
+# OMK_UPDATE_SIGNING_KEY 로 만든다 — docs/releasing.md "업데이트 서명".
 # 파일 이름·검사는 tools/release.mjs 가 정한다(시험은 tools/release.test.mjs).
 # ==============================================================
 

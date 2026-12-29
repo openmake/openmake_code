@@ -140,7 +140,7 @@ secret 을 넣거나 바꾼 뒤에는 릴리스를 시험 실행해 `release-fil
 
 ## 되돌리기
 
-서버의 게시와 최신 릴리스를 함께 되돌린다. 이미 새 판을 받은 앱은 내려가지 않는다 — 앱은 높은 판으로만 간다. 그 사람들은 이전 판을 손으로 깐다.
+서버의 게시와 최신 릴리스를 함께 되돌린다. **아직 받지 않은 사람**에게만 듣는다 — 앱은 높은 판으로만 올라가므로, 이미 받은 사람은 [손으로 되돌린다](#이미-받은-사람).
 
 최신 릴리스는 이전 판을 다시 latest 로 한다. 나쁜 릴리스를 지우는 것만으로 맡기지 않는다 — 그때 무엇이 latest 가 될지는 GitHub 이 정한다.
 
@@ -167,7 +167,9 @@ cp "$DESKTOP_UPDATE_DIR/OpenMake-Code-0.7.2-arm64.dmg" /tmp/ && bash scripts/pub
 cp "$DESKTOP_UPDATE_DIR/OpenMake-Companion-Setup-0.1.11.exe" /tmp/ && bash scripts/publish-desktop-windows.sh /tmp/OpenMake-Companion-Setup-0.1.11.exe
 ```
 
-되돌리면 **아직 받지 않은 사람**에게만 듣는다. 앱은 높은 판으로만 올라가므로 이미 받은 사람은 손으로 되돌린다. 새 앱은 저장 형식을 바꾸지 않아 설정·폴더·기기 id 가 이어진다.
+### 이미 받은 사람
+
+이전 판을 손으로 깐다. 새 앱은 저장 형식을 바꾸지 않아 설정·폴더·기기 id 가 이어진다.
 
 - macOS: 앱을 끝내고 이전 dmg 의 `OpenMake Code.app` 으로 응용 프로그램 폴더의 것을 덮어쓴다. 키체인 접근을 한 번 물을 수 있다.
 - Windows: 설정의 설치된 앱에서 `OpenMake Code` 를 제거한 뒤 이전 설치 파일을 돌린다. 둘을 함께 두면 같은 기기 id 로 다툰다.
