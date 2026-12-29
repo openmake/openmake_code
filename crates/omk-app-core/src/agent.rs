@@ -11,9 +11,12 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use omk_agent::{Began, Change, ChangeAnswer, Event, McpAnswer, McpCall, Speaker, TodoItem};
+use omk_agent::{
+    Began, Cause, Change, ChangeAnswer, Commands, Conversation, Event, Finish, McpAnswer, McpCall,
+    Reach, Reached, Speaker, TodoItem, Told as Once, ToolCall, Tools, exit_code,
+};
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 use omk_bridge_host::visible;
@@ -24,19 +27,28 @@ use omk_desk::early::{Early, Move};
 use omk_desk::front::{Asked, ExecMore, Front, Given, Level, Note, Notes, Progress};
 use omk_desk::link::Link;
 use omk_desk::providers::{self, Provider};
-use omk_desk::{changes, config, shown, undo};
+use omk_desk::undo_store::UndoStore;
+use omk_desk::{config, shown, undo};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::changed;
-use crate::chat::changes::{self as seen, Changes};
-use crate::chat::model::{Action, ChangeKind, Head, Said, Todo, TodoState, Update};
+use crate::chat::changes as seen;
+use crate::chat::compare;
+use crate::chat::model::{
+    Action, ChangeKind, Finished, Head, Link as Linked, Said, Sandbox, Todo, TodoState, ToolState,
+    Update,
+};
+use crate::chat::tools::Count;
+use crate::chat::work::{self, Blobs, Detail, Ended, Op, Tally, Touched, Works};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
 use crate::keys::Secret;
 use crate::l10n::{Line, Strings, Text};
+use crate::look::Look;
 use crate::sessions::Quiet;
 use crate::{key, said, spawn};
 
@@ -49,8 +61,8 @@ const SHUTDOWN: Duration = Duration::from_secs(2);
 /// 엔진이 알리는 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
-    /// 이어 연 대화의 앞의 글과 그 뒤에 적을 줄. [`Msg::Opened`] 바로 앞에 온다.
-    Past(Vec<Said>, String),
+    /// 이어 연 대화의 앞의 글과 그 뒤에 적을 줄, 마지막 질문의 끝. [`Msg::Opened`] 바로 앞에 온다.
+    Past(Vec<Said>, String, Option<Finished>),
     Opened(Head),
     /// 대화를 열지 못했다. 까닭이 비었으면 사용자가 멈춘 것이다.
     Failed(Line),
@@ -113,8 +125,11 @@ pub trait Talk: Send {
     fn send(&self, text: String);
     fn stop(&self);
     fn answer(&self, id: u64, answer: Answer);
-    fn changes(&self, all: bool, to: oneshot::Sender<Changes>);
     fn undo(&self, redo: bool);
+    /// 밖에서 바뀌었을 수 있는 것(지금 가지)을 다시 읽는다. 달라졌으면 [`Update::Branch`] 로 알린다. 막지 않는다.
+    fn refresh(&self);
+    /// 열린 대화를 읽는 손잡이. 열린 것이 없으면 `None`. 막지 않는다.
+    fn look(&self) -> Option<Look>;
 }
 
 impl Talk for Engine {
@@ -130,11 +145,14 @@ impl Talk for Engine {
     fn answer(&self, id: u64, answer: Answer) {
         Engine::answer(self, id, answer);
     }
-    fn changes(&self, all: bool, to: oneshot::Sender<Changes>) {
-        Engine::changes(self, all, to);
-    }
     fn undo(&self, redo: bool) {
         Engine::undo(self, redo);
+    }
+    fn refresh(&self) {
+        Engine::refresh(self);
+    }
+    fn look(&self) -> Option<Look> {
+        Engine::look(self)
     }
 }
 
@@ -142,7 +160,6 @@ enum Cmd {
     Open(Box<Open>),
     Send(String),
     Stop,
-    Changes(bool, oneshot::Sender<Changes>),
     Undo(bool),
 }
 
@@ -150,6 +167,32 @@ enum Cmd {
 pub struct Engine {
     tx: UnboundedSender<Cmd>,
     asks: Arc<Asks>,
+    look: Arc<Slot>,
+}
+
+/// 열린 대화의 읽기 손잡이. [`Msg::Opened`] 보다 먼저 차고, 대화를 닫기 전에 빈다.
+#[derive(Default)]
+struct Slot(Mutex<Option<Look>>);
+
+impl Slot {
+    fn set(&self, look: Option<Look>) {
+        let old = std::mem::replace(&mut *self.lock(), look);
+        // 잠금을 놓은 뒤에 버린다 — 마지막 손잡이면 도구가 함께 버려진다.
+        drop(old);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Look>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// 대화가 어떻게 끝나든(패닉도) 손잡이를 거둔다.
+struct Lent<'a>(&'a Slot);
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
 }
 
 impl Engine {
@@ -168,19 +211,21 @@ impl Engine {
         let (tx, mut rx) = unbounded_channel();
         let name = format!("{WORKER_THREAD}-agent");
         let kept = Arc::clone(&asks);
+        let look = Arc::<Slot>::default();
+        let lent = Arc::clone(&look);
         std::thread::Builder::new()
             .name(name.clone())
             .spawn(move || {
                 if let Ok(rt) = named_runtime(&name) {
                     // 패닉은 훅이 자리만 찍었다. 받는 쪽은 `Closed` 로 안다.
                     let _ = catch_unwind(AssertUnwindSafe(|| {
-                        rt.block_on(serve(&args, &mut rx, &out, &kept));
+                        rt.block_on(serve(&args, &mut rx, &out, &kept, &lent));
                     }));
                     rt.shutdown_timeout(SHUTDOWN);
                 }
                 out.close();
             })?;
-        Ok(Engine { tx, asks })
+        Ok(Engine { tx, asks, look })
     }
 
     /// 대화를 연다. 열린 것이 있으면 그것을 닫고 연다. 돌아온 뒤에 온 앞 대화의 답은 버린다.
@@ -199,9 +244,23 @@ impl Engine {
         self.send_cmd(Cmd::Stop);
     }
 
-    /// 바뀐 파일의 비교(`all` 이면 대화 전체, 아니면 마지막으로 변경이 있던 질문). 질문이 도는 동안에는 답하지 않고 `to` 를 버린다.
-    pub fn changes(&self, all: bool, to: oneshot::Sender<Changes>) {
-        self.send_cmd(Cmd::Changes(all, to));
+    /// 열린 대화를 읽는 손잡이 — 질문이 도는 동안에도 준다. 열린 것이 없으면 `None`.
+    pub fn look(&self) -> Option<Look> {
+        self.look.lock().clone()
+    }
+
+    /// 지금 가지를 다시 읽는다 — 질문이 도는 동안에도 읽는다.
+    pub fn refresh(&self) {
+        let Some(look) = self.look() else { return };
+        let (slot, asks) = (self.look.clone(), self.asks.clone());
+        look.start(|look| async move {
+            let now = branch(&look.desk.tools).await;
+            // 읽는 사이에 다른 대화가 열렸으면 그 대화의 가지가 아니다.
+            let open = slot.lock();
+            if matches!(&*open, Some(l) if Arc::ptr_eq(&l.branch, &look.branch)) {
+                tell_branch(&look, &asks.out, now);
+            }
+        });
     }
 
     /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 바꿀 파일이 있으면 먼저 묻는다. 끝나면 [`End::Undone`].
@@ -282,6 +341,20 @@ struct Waits {
     by: BTreeMap<u64, Option<oneshot::Sender<Answer>>>,
     /// 불렀으나 엔진이 아직 듣지 못한 멈추기와 열기. 있는 동안에는 답을 받지도 새로 묻지도 않는다.
     cuts: usize,
+    /// 물음이 하나라도 떠 있기 시작한 때와, 그렇게 보낸 시간의 합.
+    since: Option<Instant>,
+    waited: Duration,
+}
+
+impl Waits {
+    /// 물음이 생기거나 없어진 뒤에 부른다.
+    fn count(&mut self) {
+        if !self.by.is_empty() {
+            self.since.get_or_insert_with(Instant::now);
+        } else if let Some(from) = self.since.take() {
+            self.waited += from.elapsed();
+        }
+    }
 }
 
 /// 물음의 번호 — 엔진을 다시 띄워도 이어 센다. 늦은 답이 다음 엔진의 물음에 가지 않는다.
@@ -296,6 +369,7 @@ impl Asks {
         let mut w = self.waits();
         let tx = w.by.get_mut(&id)?.take()?;
         w.by.remove(&id);
+        w.count();
         Some(tx)
     }
 
@@ -314,6 +388,12 @@ impl Asks {
         w.cuts = w.cuts.saturating_sub(1);
     }
 
+    /// 지금까지 사용자의 답을 기다린 시간.
+    fn waited(&self) -> Duration {
+        let w = self.waits();
+        w.waited + w.since.map_or(Duration::ZERO, |s| s.elapsed())
+    }
+
     fn ask(self: &Arc<Self>, subagent: Option<String>, ask: Ask) -> Waiting {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (tx, answer) = oneshot::channel();
@@ -322,6 +402,7 @@ impl Asks {
             let open = w.cuts == 0;
             if open {
                 w.by.insert(id, Some(tx));
+                w.count();
             }
             open
         };
@@ -355,7 +436,12 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        let left = self.asks.waits().by.remove(&self.id);
+        let left = {
+            let mut w = self.asks.waits();
+            let left = w.by.remove(&self.id);
+            w.count();
+            left
+        };
         if left.is_some() {
             self.asks.out.send(Msg::Withdrawn(self.id));
         }
@@ -528,13 +614,96 @@ impl Notes for Told {
 struct Screen<'a> {
     out: &'a Out,
     strings: &'a Strings,
-    /// 도구 호출의 번호 — 모델이 준 id 는 겹칠 수 있다.
+    asks: &'a Asks,
+    look: &'a Look,
+    /// 도구 호출의 번호 — 모델이 준 id 는 겹칠 수 있다. 앞에 나눈 글의 것에 이어 센다.
     calls: u64,
-    running: Vec<(String, u64)>,
+    running: Vec<Running>,
+    /// 방금 끝난 호출이 바꾼 것. 바로 뒤에 그 끝이 온다.
+    changed: Option<(Op, Touched, Detail)>,
     ran_command: bool,
+    reached: Reached,
+    /// 화면에 알린 연결.
+    link: Linked,
+    /// 화면에 알린 MCP 서버의 수. 상태는 부를 때만 달라진다.
+    counted: Count,
+}
+
+struct Running {
+    id: String,
+    call: u64,
+    from: Instant,
+    /// 그때까지 사용자의 답을 기다린 시간.
+    waited: Duration,
 }
 
 impl Screen<'_> {
+    /// 고친 줄은 확인 창과 같은 것이고, 그 밖은 모델이 받은 글이다.
+    fn ended(&mut self, r: Running, c: &ToolCall, got: &omk_agent::ToolResult) -> Ended {
+        let waited = self.asks.waited().saturating_sub(r.waited);
+        let took = r.from.elapsed().saturating_sub(waited);
+        let (op, change, detail) = match self.changed.take() {
+            Some((op, change, detail)) => (Some(op), Some(change), Some(detail)),
+            None => (None, None, None),
+        };
+        let clean = |t: &str| self.look.desk.tools.clean(t);
+        let detail = match detail {
+            // 지운 것에는 줄이 없다.
+            None | Some(Detail::Gone) => Detail::output(&got.text, &clean),
+            some => some,
+        };
+        let end = Ended {
+            state: match got.cause {
+                _ if got.ok => ToolState::Done,
+                Some(Cause::Rejected) => ToolState::Denied,
+                _ => ToolState::Failed,
+            },
+            op,
+            result: visible::name_plain(&shown::result(c, got).unwrap_or_default()),
+            count: (got.ok)
+                .then(|| Tally::told(&c.name, &c.arguments, &got.text))
+                .flatten(),
+            ms: u64::try_from(took.as_millis()).ok(),
+            code: (Op::of(&c.name) == Op::Cmd)
+                .then(|| exit_code(&got.text))
+                .flatten(),
+            change,
+            detail: detail.is_some(),
+        };
+        if let Some(detail) = detail {
+            self.look.works.add(r.call, detail);
+        }
+        end
+    }
+
+    fn touched(&self, c: &Change) -> (Op, Touched, Detail) {
+        use omk_agent::ChangeKind as Kind;
+        let clean = |t: &str| self.look.desk.tools.clean(t);
+        let rows = compare::change(&c.what, &clean, self.strings);
+        let change = Touched {
+            path: visible::name_plain(c.changed()),
+            added: rows.added,
+            removed: rows.removed,
+        };
+        // 기록은 이 알림보다 먼저 남는다. 기록하지 못했으면 앞의 것이 남아 있다.
+        let last = self.look.desk.store().all().last().cloned();
+        let of = last.filter(|e| e.path == c.changed()).and_then(Blobs::of);
+        match c.what {
+            Kind::New(_) => (Op::Make, change, Detail::Rows(rows, of)),
+            Kind::Edit(_) => (Op::Edit, change, Detail::Rows(rows, of)),
+            Kind::Delete(_) | Kind::Unlink => (Op::Delete, change, Detail::Gone),
+        }
+    }
+
+    /// 연결이 달라졌으면 알린다.
+    fn tell_link(&mut self) {
+        let now = linked(&self.reached);
+        if now != self.link {
+            self.link = now;
+            self.out.update(Update::Link(now));
+        }
+    }
+
     fn say(&self, k: &'static str, args: Vec<String>) -> Update {
         let args = args.into_iter().map(Text::Raw).collect();
         Update::Note(self.strings.text(&Text::Key(k, args)).into())
@@ -546,26 +715,38 @@ impl Screen<'_> {
             Event::TurnEnd => Update::TurnEnd,
             Event::ToolStart(c) => {
                 self.calls += 1;
-                self.running.push((c.id.clone(), self.calls));
+                self.running.push(Running {
+                    id: c.id.clone(),
+                    call: self.calls,
+                    from: Instant::now(),
+                    waited: self.asks.waited(),
+                });
                 self.ran_command |= ["exec", "server"].contains(&c.name.as_str());
                 Update::ToolStart {
                     call: self.calls,
+                    op: Op::of(&c.name),
                     name: visible::name_plain(&c.name),
-                    shown: visible::name_plain(&shown::args(c)),
+                    shown: line(c, &|t| self.look.desk.tools.clean(t)),
+                    since: now_ms(),
                 }
             }
             Event::ToolEnd(c, r) => {
-                let at = self.running.iter().rposition(|(id, _)| *id == c.id)?;
+                let at = self.running.iter().rposition(|r| r.id == c.id)?;
+                let running = self.running.remove(at);
                 Update::ToolEnd {
-                    call: self.running.remove(at).1,
-                    result: visible::name_plain(&shown::result(c, r).unwrap_or_default()),
-                    ok: r.ok,
+                    call: running.call,
+                    end: self.ended(running, c, r),
                 }
             }
-            Event::Changed(c) => Update::Changed {
-                path: visible::name_plain(&c.path),
-                kind: counted(c),
-            },
+            Event::Changed(c) => {
+                let touched = self.touched(c);
+                let path = touched.1.path.clone();
+                self.changed = Some(touched);
+                Update::Changed {
+                    path,
+                    kind: counted(c),
+                }
+            }
             Event::Used(n) => Update::Used(*n),
             Event::Todo(items) => listed(items),
             Event::Waiting(secs) => self.say(key!("chat.waiting"), vec![secs.to_string()]),
@@ -590,7 +771,20 @@ impl Screen<'_> {
     }
 }
 
+fn linked(reached: &Reached) -> Linked {
+    match reached.now() {
+        Reach::Unknown => Linked::Unknown,
+        Reach::Ok => Linked::Ok,
+        Reach::Refused => Linked::Refused,
+        Reach::Down => Linked::Down,
+    }
+}
+
 fn listed(items: &[TodoItem]) -> Update {
+    Update::Todo(todos(items))
+}
+
+pub(crate) fn todos(items: &[TodoItem]) -> Vec<Todo> {
     let one = |i: &TodoItem| Todo {
         state: match i.state {
             omk_agent::TodoState::Pending => TodoState::Pending,
@@ -599,7 +793,7 @@ fn listed(items: &[TodoItem]) -> Update {
         },
         text: visible::line(&i.text),
     };
-    Update::Todo(items.iter().map(one).collect())
+    items.iter().map(one).collect()
 }
 
 /// 바뀐 파일 목록에 보일 수 — 확인 창의 줄 수와 같다.
@@ -624,10 +818,22 @@ pub(crate) fn counted(c: &Change) -> ChangeKind {
 
 impl Progress for Screen<'_> {
     fn show(&mut self, e: &Event<'_>) {
+        self.tell_link();
         if let Event::Text(t) = e {
             self.out.text(t);
         } else if let Some(u) = self.owned(e) {
             self.out.update(u);
+        }
+        let ended = match e {
+            Event::Task(_, inner) => inner,
+            e => e,
+        };
+        if matches!(ended, Event::ToolEnd(..)) {
+            let now = Count::of(&self.look.desk);
+            if now != self.counted {
+                self.counted = now;
+                self.out.update(Update::Tools(now));
+            }
         }
     }
 
@@ -671,7 +877,7 @@ async fn first<T>(
                 None => return Err(Cut::End),
                 Some(Cmd::Stop) => return Err(Cut::Stop),
                 Some(Cmd::Open(o)) => return Err(Cut::Open(o)),
-                Some(Cmd::Send(_) | Cmd::Changes(..) | Cmd::Undo(_)) => {}
+                Some(Cmd::Send(_) | Cmd::Undo(_)) => {}
             },
             r = &mut work => return Ok(r),
             _ = tick.tick() => out.gate().flush(),
@@ -692,7 +898,13 @@ async fn guarded<T>(work: impl Future<Output = T>) -> Option<T> {
     .await
 }
 
-async fn serve(args: &Args, rx: &mut UnboundedReceiver<Cmd>, out: &Arc<Out>, asks: &Arc<Asks>) {
+async fn serve(
+    args: &Args,
+    rx: &mut UnboundedReceiver<Cmd>,
+    out: &Arc<Out>,
+    asks: &Arc<Asks>,
+    look: &Slot,
+) {
     let mut next = None;
     loop {
         let open = match next.take() {
@@ -707,10 +919,10 @@ async fn serve(args: &Args, rx: &mut UnboundedReceiver<Cmd>, out: &Arc<Out>, ask
                     asks.heard();
                     continue;
                 }
-                Some(Cmd::Send(_) | Cmd::Changes(..) | Cmd::Undo(_)) => continue,
+                Some(Cmd::Send(_) | Cmd::Undo(_)) => continue,
             },
         };
-        match talk(args, *open, rx, out, asks).await {
+        match talk(args, *open, rx, out, asks, look).await {
             Cut::Stop => {}
             Cut::Open(open) => next = Some(open),
             Cut::End => return,
@@ -725,6 +937,7 @@ async fn talk(
     rx: &mut UnboundedReceiver<Cmd>,
     out: &Arc<Out>,
     asks: &Arc<Asks>,
+    look: &Slot,
 ) -> Cut {
     let notes = Arc::new(Told {
         out: Arc::clone(out),
@@ -797,18 +1010,48 @@ async fn talk(
             return unopened(out, cut);
         }
     };
+    let reader = Look::new(session.look(), args.strings.clone(), Handle::current());
+    let mut calls = 0;
     if past {
-        let said = session.talk.said().map(|(who, text)| match who {
-            Speaker::User => Said::Question(hide(text)),
-            // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
-            Speaker::Model => Said::Answer(visible::text(&hide(text))),
-        });
+        let said;
+        let clean = |t: &str| reader.desk.tools.clean(&hide(t));
+        (said, calls) = told(
+            &session.talk,
+            &session.store(),
+            &reader.works,
+            &hide,
+            &clean,
+        );
         let end = args.strings.get(key!("chat.past.end")).to_owned();
-        out.send(Msg::Past(said.collect(), end));
+        let ended = session.talk.last_finish().map(Finished::from);
+        out.send(Msg::Past(said, end, ended));
     }
+    let at = branch(&session.tools).await;
+    reader
+        .branch
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone_from(&at);
+    let away = desk.away().map(|h| visible::line(&session.tools.clean(h)));
+    let host = where_it_is(away);
+    let link = linked(&desk.reached());
+    let lent = Lent(look);
+    look.set(Some(reader.clone()));
+    let counted = Count::of(&reader.desk);
     out.send(Msg::Opened(Head {
-        folder: visible::line(&desk.short_folder()),
+        folder: visible::line(desk.folder()),
+        name: visible::line(last_name(desk.folder())),
+        short: visible::line(&desk.short_folder()),
+        branch: at,
+        sandbox: match session.tools.commands() {
+            Commands::Confined => Sandbox::On,
+            Commands::Loose => Sandbox::Off,
+            Commands::Refused => Sandbox::None,
+        },
+        tools: counted,
         provider,
+        host,
+        link,
         model: visible::line(&session.opts().model),
         context: session.opts().context_tokens,
         lines: notes.opened(),
@@ -823,9 +1066,117 @@ async fn talk(
     if !left.is_empty() {
         out.update(listed(left));
     }
-    let cut = questions(&desk, &mut session, &notes, asks, rx).await;
+    let cut = questions(
+        &desk,
+        &mut session,
+        (&notes, &reader, calls),
+        link,
+        asks,
+        rx,
+    )
+    .await;
+    drop(lent);
     close(&desk).await;
     cut
+}
+
+/// 저장된 대화의 앞의 글과 한 일. 내용은 살아 있는 대화와 같은 한도로 `works` 에 담고, 쓴 호출의 수를 함께 돌려준다. 읽기만 하므로 열지 않은 대화에도 쓴다.
+///
+/// `hide` 는 글에, `clean` 은 도구의 인자와 결과에 건다. 저장할 때 이미 가렸으나, 그 뒤에 알게 된 비밀은 여기서 가려진다.
+pub(crate) fn told(
+    talk: &Conversation,
+    store: &UndoStore,
+    works: &Works,
+    hide: &dyn Fn(&str) -> String,
+    clean: &dyn Fn(&str) -> String,
+) -> (Vec<Said>, u64) {
+    let (mut calls, mut question, mut entries) = (0, 0, Vec::new());
+    let one = |t: Once<'_>| match t {
+        Once::Said(Speaker::User, text) => Said::Question(hide(text)),
+        // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
+        Once::Said(Speaker::Model, text) => Said::Answer(visible::text(&hide(text))),
+        Once::Called(c) => {
+            if c.question != question {
+                question = c.question;
+                entries = store.of(question);
+            }
+            calls += 1;
+            let (name, arguments) = (&c.call.name, &c.call.arguments);
+            let end = c.result.map(|text| {
+                let (end, detail) =
+                    work::revived(name, arguments, text, c.settled, &mut entries, clean);
+                if let Some(detail) = detail {
+                    works.add(calls, detail);
+                }
+                end
+            });
+            let end = end.ok_or(match c.finish {
+                Some(Finish::Stopped) => ToolState::Stopped,
+                Some(Finish::Failed) => ToolState::Failed,
+                _ => ToolState::Unknown,
+            });
+            Said::Tool {
+                call: calls,
+                depth: u8::from(c.inner),
+                op: Op::of(name),
+                name: visible::name_plain(name),
+                shown: line(c.call, clean),
+                end,
+            }
+        }
+    };
+    let said = talk.told().into_iter().map(one).collect();
+    (said, calls)
+}
+
+/// 도구의 줄에 보일 인자 — 도는 중에도, 다시 열어도 같은 글이다.
+fn line(c: &ToolCall, clean: &dyn Fn(&str) -> String) -> String {
+    let call = ToolCall {
+        arguments: clean(&c.arguments),
+        ..c.clone()
+    };
+    let args = shown::args(&call);
+    // `grep`·`files` 는 모델이 고르는 말이다. 무엇을 찾는지만 보인다.
+    let args = match Op::of(&c.name) {
+        Op::Find => match args.split_once(' ').unwrap_or((&args, "")) {
+            // 폴더 전체의 파일을 찾는 것이다. 찾는 말이 `.` 인 `grep` 과 다르다.
+            ("files", ".") => "",
+            ("grep" | "files", rest) => rest,
+            _ => &args,
+        },
+        _ => &args,
+    };
+    visible::name_plain(args)
+}
+
+/// 이 PC 면 `local`. 이름이 `local` 인 다른 PC 는 끝에 점을 찍는다 — DNS 에서 같은 이름을 뜻하고, 이 PC 로 읽히지 않는다.
+pub(crate) fn where_it_is(away: Option<String>) -> String {
+    match away {
+        None => "local".to_owned(),
+        Some(host) if host == "local" => "local.".to_owned(),
+        Some(host) => host,
+    }
+}
+
+/// 경로의 끝 이름 — 뿌리면 그대로다.
+pub(crate) fn last_name(folder: &str) -> &str {
+    let last = std::path::Path::new(folder).file_name();
+    last.and_then(|n| n.to_str()).unwrap_or(folder)
+}
+
+/// 이름은 받은 글이다 — 아는 비밀을 가리고, 숨은 글자와 방향 문자를 드러낸다.
+async fn branch(tools: &Tools) -> Option<String> {
+    let name = tools.branch().await?;
+    Some(visible::line(&tools.clean(&name)))
+}
+
+/// 화면에 알린 것과 다를 때만 다시 알린다.
+fn tell_branch(look: &Look, out: &Out, now: Option<String>) {
+    let mut told = look.branch.lock().unwrap_or_else(PoisonError::into_inner);
+    if *told != now {
+        told.clone_from(&now);
+        out.update(Update::Branch(now));
+    }
 }
 
 fn failed(out: &Out, why: Line) -> Cut {
@@ -846,11 +1197,12 @@ async fn close(desk: &Desk<'_>) {
     let _ = timeout(CLOSE, guarded(desk.close())).await;
 }
 
-/// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지.
+/// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지. `link` 는 화면에 알린 연결이다 — 달라졌을 때만 다시 알린다.
 async fn questions(
     desk: &Desk<'_>,
     session: &mut Session,
-    notes: &Told,
+    (notes, look, calls): (&Told, &Look, u64),
+    link: Linked,
     asks: &Arc<Asks>,
     rx: &mut UnboundedReceiver<Cmd>,
 ) -> Cut {
@@ -858,9 +1210,15 @@ async fn questions(
     let mut screen = Screen {
         out,
         strings: &notes.strings,
-        calls: 0,
+        asks,
+        look,
+        calls,
         running: Vec::new(),
+        changed: None,
         ran_command: false,
+        reached: desk.reached(),
+        link,
+        counted: Count::of(&look.desk),
     };
     loop {
         let text = match rx.recv().await {
@@ -875,20 +1233,6 @@ async fn questions(
                 continue;
             }
             Some(Cmd::Send(text)) => text,
-            Some(Cmd::Changes(all, to)) => {
-                let Some(files) = guarded(changes::of(session, all)).await else {
-                    return Cut::End;
-                };
-                let store = session.store();
-                let _ = to.send(Changes {
-                    accepted: true,
-                    text: None,
-                    undo: store.next_undo().is_some(),
-                    redo: store.next_redo().is_some(),
-                    files: seen::shown(files, &notes.strings),
-                });
-                continue;
-            }
             Some(Cmd::Undo(redo)) => {
                 let Some((end, cut)) = undo_files(session, notes, asks, redo, rx).await else {
                     return Cut::End;
@@ -904,9 +1248,14 @@ async fn questions(
             }
         };
         screen.running.clear();
+        screen.changed = None;
         screen.ran_command = false;
+        tell_branch(look, out, branch(&session.tools).await);
         let turn = desk.ask(session, &text, Began::at(unix_now()), &mut screen);
-        let (end, cut) = match until(rx, asks, guarded(turn)).await {
+        let ended = until(rx, asks, guarded(turn)).await;
+        // 까닭보다 먼저 — 키를 거절당했다는 글 옆에 이어졌다고 보이지 않게.
+        screen.tell_link();
+        let (end, cut) = match ended {
             Ok(Some(Ok(()))) => (End::Finished, None),
             Ok(Some(Err(why))) => {
                 let action = matches!(&why, Stop::Named(s) if said::mends_in_connect(s.name));
@@ -919,6 +1268,7 @@ async fn questions(
             Err(Cut::Stop) => (End::Stopped, None),
             Err(cut) => (End::Stopped, Some(cut)),
         };
+        tell_branch(look, out, branch(&session.tools).await);
         out.send(Msg::Done {
             end,
             ran_command: screen.ran_command,
@@ -969,6 +1319,13 @@ async fn undo_files(
     Some((End::Undone, None))
 }
 
+/// 화면의 시계와 견줄 지금.
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+    now.and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or_default()
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -984,6 +1341,14 @@ mod tests {
 
     use super::*;
     use crate::l10n::Lang;
+
+    /// 이름이 `local` 인 서버를 이 PC 라고 하지 않는다.
+    #[test]
+    fn a_server_named_local_is_not_this_pc() {
+        assert_eq!(where_it_is(None), "local");
+        assert_eq!(where_it_is(Some("local".into())), "local.");
+        assert_eq!(where_it_is(Some("api.example".into())), "api.example");
+    }
 
     #[test]
     fn terminal_words_do_not_reach_the_app() {

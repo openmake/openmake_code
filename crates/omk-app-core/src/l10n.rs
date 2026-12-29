@@ -1,4 +1,4 @@
-//! 5개 언어 문구 — `l10n/<언어>.lproj` 의 표 둘을 실행 파일에 묻는다. `Localizable.strings` 는 0.7.2 의 표 그대로이고 새 키는
+//! 화면의 문구(ko·en) — `l10n/<언어>.lproj` 의 표 둘을 실행 파일에 묻는다. `Localizable.strings` 는 0.7.2 의 표 그대로이고 새 키는
 //! `Extra.strings` 에만 둔다. 키는 코드에서 [`key!`](crate::key) 로만 적는다 — `tests/l10n.rs` 가 그것을 모아 표와 대조한다.
 
 use std::collections::BTreeMap;
@@ -37,7 +37,10 @@ impl Lang {
         }
     }
 
-    /// OS 의 언어 목록(앞이 먼저)에서 가진 언어 — 하나도 없으면 한국어(개발 언어).
+    /// 화면이 말하는 언어. 나머지의 표는 남겨 두지만 새 문구를 넣지 않는다 — 없는 문구는 영어로 읽힌다([`Strings::for_os`]).
+    pub const SPOKEN: [Lang; 2] = [Lang::Ko, Lang::En];
+
+    /// OS 의 언어 목록(앞이 먼저)에서 화면이 말하는 언어 — 하나도 없으면 영어.
     pub fn pick<S: AsRef<str>>(preferred: impl IntoIterator<Item = S>) -> Lang {
         preferred
             .into_iter()
@@ -46,13 +49,10 @@ impl Lang {
                 match p.split(['-', '_']).next()? {
                     "ko" => Some(Lang::Ko),
                     "en" => Some(Lang::En),
-                    "ja" => Some(Lang::Ja),
-                    "zh" => Some(Lang::ZhHans),
-                    "de" => Some(Lang::De),
                     _ => None,
                 }
             })
-            .unwrap_or(Lang::Ko)
+            .unwrap_or(Lang::En)
     }
 
     fn sources(self) -> [&'static str; 2] {
@@ -170,8 +170,13 @@ impl Strings {
 
     /// Windows 에서는 `<키>.windows` 가 있으면 그것이 `<키>` 의 문구다(Finder·키체인·샌드박스처럼 OS 마다 다른 말).
     pub fn for_os(lang: Lang, windows: bool) -> Strings {
-        let mut table: BTreeMap<String, String> =
-            lang.sources().into_iter().flat_map(parse).collect();
+        let own = lang.sources().into_iter().flat_map(parse);
+        let mut table: BTreeMap<String, String> = if Lang::SPOKEN.contains(&lang) {
+            own.collect()
+        } else {
+            let en = Lang::En.sources().into_iter().flat_map(parse);
+            en.chain(own).collect()
+        };
         if windows {
             let own: Vec<(String, String)> = table
                 .iter()
@@ -304,12 +309,13 @@ mod tests {
 
     #[test]
     fn language_follows_the_order_of_the_os_list() {
-        assert_eq!(Lang::pick(["fr-FR", "de-AT", "en-US"]), Lang::De);
-        assert_eq!(Lang::pick(["zh-Hant-TW"]), Lang::ZhHans);
+        assert_eq!(Lang::pick(["ko-KR", "en-US"]), Lang::Ko);
+        assert_eq!(Lang::pick(["fr-FR", "de-AT", "ko-KR", "en-US"]), Lang::Ko);
         assert_eq!(Lang::pick(["en_US.UTF-8"]), Lang::En);
-        assert_eq!(Lang::pick(["ja"]), Lang::Ja);
-        assert_eq!(Lang::pick(["fr", "eng"]), Lang::Ko);
-        assert_eq!(Lang::pick(Vec::<String>::new()), Lang::Ko);
+        for other in ["zh-Hant-TW", "ja", "de-DE", "fr", "eng", "kok"] {
+            assert_eq!(Lang::pick([other]), Lang::En, "{other}");
+        }
+        assert_eq!(Lang::pick(Vec::<String>::new()), Lang::En);
     }
 
     #[test]

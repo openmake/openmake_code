@@ -13,6 +13,7 @@
 
 mod again;
 mod agents;
+mod browse;
 mod change;
 mod chat;
 mod compact;
@@ -40,15 +41,24 @@ mod skill;
 mod spec;
 mod sse;
 mod todo;
+mod told_count;
 mod tools;
 mod undo;
 
 pub use agents::{Access, Asker, Subagent};
-pub use change::{Change, ChangeAnswer, ChangeConfirm, ChangeKind, ChangePolicy};
-pub use chat::{ChatClient, Completion, Message, Model, ToolCall, external_provider, find_model};
+pub use browse::{Body, Entry, Found, Listed, Unread};
+pub use change::{
+    Change, ChangeAnswer, ChangeConfirm, ChangeKind, ChangePolicy, ChangeTold, ToldChange,
+    told_change,
+};
+pub use chat::{
+    ChatClient, Completion, Message, Model, Reach, Reached, ToolCall, external_provider, find_model,
+};
 pub use compact::Compacted;
-pub use conversation::{Conversation, FILES_MOVED, Journal, Speaker};
-pub use diff::{DiffLine, diff as line_diff};
+pub use conversation::{
+    Called, Conversation, Ending, FILES_MOVED, Finish, How, Journal, Settled, Speaker, Told,
+};
+pub use diff::{Diff as LineDiff, DiffLine, diff as line_diff};
 pub use evidence::{Asked, Began, Clock, Evidence, EvidenceSink};
 pub use extras::ExtraTools;
 pub use frontmatter::{FRONTMATTER_MAX, Frontmatter, split_frontmatter};
@@ -57,6 +67,7 @@ pub use guide::{GUIDE_MAX_BYTES, Guide, instructions};
 pub use mask::{Mask, model_name};
 pub use mcp::{
     McpAnswer, McpCall, McpConfirm, McpGrant, McpPolicy, McpServers, McpState, McpStatus,
+    McpTrouble,
 };
 pub use received::{Place, Received, Withdrawn};
 pub use record::{Header, Loaded, load};
@@ -66,5 +77,6 @@ pub use server::{ServerEvent, ServerHook, ServerStatus};
 pub use server_url::{FoundUrl, find_urls, is_exposed};
 pub use skill::{Origin, Skill, scan_skills};
 pub use todo::{TodoItem, TodoState};
-pub use tools::{Cause, ToolResult, Tools};
+pub use told_count::{ToldCount, told_count};
+pub use tools::{Cause, Commands, ToolResult, Tools, exit_code, was_rejected};
 pub use undo::{ChangeLog, ChangeRecord, Restored};

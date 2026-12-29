@@ -1,1084 +1,556 @@
-// 대화 창 — Rust 가 준 조각을 그리기만 한다. 받은 글은 el() 로 글자로만 넣는다.
-let seq = 0;
-let blocks = [];
-let busy = false;
-let again = false;
-let state = 'none';
-let sending = false;
-let firstDraw = true;
-let follow = true;
-let told = 0; // 되돌린 결과를 읽어 준 마지막 조각
-let heard = 0; // 여기까지의 오류는 읽어 주었다
-let pastAt = null; // 지난 대화의 마지막 값
-let pastDrawn = '';
-let pastOpened = null; // 판을 연 뒤 처음 받은 `opened` — 늘면 이 판에서 연 것이다
-let pastWords = null; // 마지막으로 찾은 말. 실패했으면 비워 다시 찾을 수 있게 한다
-let pastFolder = null;
-let pastFail = ''; // 부름의 실패 — 사람이 다시 부를 때 지운다
-let pastTold = ''; // 판에 적어 둔 말
-let pastLost = false; // 목록을 읽지 못했다 — 다시 읽히면 지운다
-let pastTimer = null;
-let pastTurn = 0; // 판을 열 때마다 는다 — 그 앞의 부름의 답은 버린다
-let pastBusy = false;
-let pastAgain = false;
-let sideBy = null;
-let sideTurn = 0; // 범위나 대화가 바뀌면 는다 — 그 앞의 부름의 답은 버린다
-let sideBusy = false;
-let sideAgain = false;
-let sideAsking = false;
-let sideCan = { undo: false, redo: false };
-const sideExpanded = new Set();
-let shownLines = '[]';
-let unsaid = ''; // 아직 읽어 주지 않은 여는 알림
-
-const STATE = {
-  opening: 'chat.state.opening',
-  running: 'chat.state.running',
-  asking: 'chat.state.asking',
-  stopping: 'chat.state.stopping'
+"use strict";
+// 대화 창 — 엔진이 준 값을 그리기만 한다. 받은 글은 textContent 로만 넣는다.
+// 보는 탭(viewing)과 엔진이 열어 둔 세션(liveId)은 다를 수 있다. 엔진은 한 번에 하나만 연다.
+const S = {
+  seq: 0, view: null, viewing: undefined, liveId: null, liveState: "none",
+  restored: null, liveBlocks: [], liveMore: false, liveHead: null, liveEnded: null, liveTodos: null, lastHead: null,
+  opening: undefined, openFrom: null, openSeen: false, openAsk: false, openQuit: false, openWas: "none", dead: null, deadTo: 0, titles: new Map(), hidden: null, looked: new Map(), lookTurn: 0,
+  blocks: [], head: null, ended: null, running: [], todos: null, busy: false, again: false,
+  follow: true, scopeAll: false, diffMode: "unified", sending: false, cardAns: -1,
+  sessions: [], pastData: null, pastOpen: false, pastFind: "", overflowOpen: false, closeAsk: null, popNode: null,
+  narrowPane: "flow", whereOpen: null, toolsData: null, doneTabs: new Map(),
+  changed: null, changedTurn: 0, toolCache: new Map(), diffCache: new Map(), diffTurn: 0,
+  rowNodes: new Map(), rowHash: new Map(), flowSession: undefined,
+  lastCardKey: "", lastTabsKey: "", lastTopKey: "", lastRightKey: "", lastPastKey: "", keep: new Map()
 };
-const TOOL = {
-  running: 'chat.tool.running',
-  done: 'chat.tool.done',
-  failed: 'chat.tool.failed'
+// 줄의 종류와 그 이름. `mcp` 의 이름은 서버가 준다.
+const OPS = {
+  read: "chat.ide.op.read", list: "chat.ide.op.list", find: "chat.ide.op.find", edit: "chat.ide.op.edit",
+  make: "chat.ide.op.make", delete: "chat.ide.op.delete", cmd: "chat.ide.op.cmd", server: "chat.ide.op.server",
+  check: "chat.ide.op.check", agent: "chat.ide.op.agent", todo: "chat.ide.op.todo", skill: "chat.ide.op.skill",
+  mcp: "chat.ide.op.other", other: "chat.ide.op.other"
 };
-const MARK = { running: '…', done: '✓', failed: '✗' };
-const LOOK = { question: 'ask', tool: 'tool', changed: 'changed', undone: 'changed', error: 'error' };
-const TODO = {
-  pending: 'chat.todo.pending',
-  doing: 'chat.todo.doing',
-  done: 'chat.todo.done'
-};
-const TODO_MARK = { pending: '○', doing: '▶', done: '✓' };
-const SIDE_MARK = ['add', 'remove', 'same', 'skip'];
-const NARROW = matchMedia('(max-width: 859px)'); // style.css 의 것과 같은 너비
-
-/** 실패는 앱이 끝나는 중일 때뿐이다. 결과는 다음 `redraw` 로 보이므로 여기서 할 일이 없다. */
+/** 엔진이 한 번에 주는 조각의 수(`chat::model`) — 처음과, 앞의 것을 더 부를 때. */
+const WINDOW = 200, MORE = 100;
+const BUSY = ["opening", "running", "asking", "stopping"];
 function quiet() {}
-
-function button(label, go) {
-  const b = el('button', '', label);
-  b.type = 'button';
-  b.addEventListener('click', go);
+function btn(label, cls, fn) {
+  const b = el("button", cls || "", label);
+  b.type = "button";
+  if (fn) b.addEventListener("click", fn);
   return b;
 }
-
-function runs(parent, list) {
-  (list || []).forEach(function (r) {
-    const node = el(r.bold ? 'strong' : r.code ? 'code' : 'span', '', r.bold && r.code ? '' : r.s || '');
-    if (r.bold && r.code) {
-      node.appendChild(el('code', '', r.s || ''));
+function curBlocks() { return S.blocks; }
+// 세션마다 따로 남는 것 — 쓰던 글, 펴 둔 줄, 굴린 자리.
+function keepOf(id) {
+  const key = id || "new";
+  if (!S.keep.has(key)) S.keep.set(key, { draft: "", reject: "", lookBad: false, openRows: new Set(), openGroups: new Set(), closedFiles: new Set(), openFiles: new Set(),
+    hlFile: null, scroll: 0, follow: true, answerOpen: false, todosOpen: false });
+  return S.keep.get(key);
+}
+function curKeep() { return keepOf(S.viewing); }
+for (const name of ["draft", "reject", "openRows", "openGroups", "closedFiles", "openFiles", "hlFile", "answerOpen"]) {
+  Object.defineProperty(S, name, { get() { return curKeep()[name]; }, set(v) { curKeep()[name] = v; } });
+}
+/** 이 탭을 여는 중인데 엔진은 아직 앞 세션을 열어 두었다(여는 것을 먼저 묻는 동안이 그렇다). 앞 세션의 것을 이 탭에 보이지 않는다. */
+function pending() { return S.opening !== undefined && S.opening === S.viewing && S.liveId === S.openFrom && S.liveState !== "opening"; }
+/** 보는 탭이 엔진이 연 세션인가. 새 탭(null)은 열린 세션이 없을 때만 그렇다. */
+function isLive() { return !pending() && ((S.opening !== undefined && S.opening === S.viewing) || S.viewing === S.liveId); }
+function curState() { return pending() ? "opening" : isLive() ? S.liveState : "idle"; }
+/** 지금 열리거나 일하는 세션. 여는 동안에는 엔진이 아직 이름을 주지 않는다. */
+function busyId() { return S.opening !== undefined ? S.opening : S.liveId; }
+/** 여는 동안 확인 창이 떠 있다. 폴더와 서버는 `waits` 로, 이어 여는 것은 목록의 `asking` 으로 온다. */
+function openWaits() { return S.openAsk || !!(S.view && S.view.waits); }
+/** 열린 세션이 없고 고르지 않은 것이 있으면 그 말. */
+function lacks() {
+  const s = !S.liveId && S.view && S.view.setup;
+  return !s ? "" : !s.model ? "chat.ide.needModel" : !s.name ? "chat.ide.needFolder" : "";
+}
+/** 저장하지 못한 세션에는 번호가 없다. 그때 번호를 주면 엔진이 거절하므로 뺀다. */
+function sessionOf(id, args) { return S.liveId ? Object.assign({ session: id }, args) : args; }
+/**
+ * 열린 세션이 띄워 둔 서버가 있는가. 서버의 줄은 도구의 답 첫 줄이다(`이름: running (pid …)`, `stopped 이름`).
+ * 다시 연 세션의 옛 줄은 `unknown` 이고, 그 서버는 이미 없다.
+ */
+function serversUp() {
+  const up = new Set();
+  for (const b of S.liveId ? S.liveBlocks : []) {
+    if (b.kind !== "tool" || b.op !== "server" || b.state !== "done") continue;
+    const said = /^(?:stopped (\S+)|(\S+): (running \(pid )?)/.exec(b.result || "");
+    if (said && said[3]) up.add(said[2]); else if (said) up.delete(said[1] || said[2]);
+  }
+  return up.size > 0;
+}
+/** 보고 있는 세션의 일이다. 그사이 다른 세션이 열렸으면 엔진이 번호를 보고 거절한다. */
+function act(name, args) {
+  const k = curKeep();
+  return invoke(name, sessionOf(S.viewing, args)).then((got) => {
+    // 받아들여졌으면 앞의 거절은 지난 일이다.
+    const why = got && got.accepted === false ? got.text || t("chat.sendFailed") : "";
+    if (k.reject !== why) { k.reject = why; renderComposer(); }
+  }).catch(quiet);
+}
+function stop() {
+  if (S.opening !== undefined) S.openQuit = true;
+  return invoke("chat_stop", S.liveState === "opening" ? {} : sessionOf(S.liveId, {})).catch(quiet);
+}
+function liveBusy() { return BUSY.includes(S.liveState); }
+function lastGroup(blocks) {
+  for (let i = blocks.length - 1; i >= 0; i--) if (blocks[i].kind === "question") return blocks.slice(i);
+  return blocks;
+}
+/** 마지막으로 시킨 일이 되돌려져 있으면 그 조각. 다시 했으면 없다. */
+function undoneNow() {
+  const u = [...lastGroup(curBlocks())].reverse().find((b) => b.kind === "undone");
+  return u && !u.redo && (u.files || []).some((f) => f.state !== "skipped") ? u : null;
+}
+/** 엔진의 "이번 일"은 마지막으로 파일이 바뀐 일이다. 아무것도 바꾸지 않은 일에 앞 일의 파일을 보이지 않게, 이번 일이 파일에 손댔는지 본다. */
+function touchedNow() {
+  return lastGroup(curBlocks()).some((b) => b.kind === "changed" ||
+    (b.kind === "tool" && b.state !== "denied" && ["edit", "make", "delete", "agent"].includes(b.op)));
+}
+/** 지금 고른 범위의 바뀐 파일. */
+function changedNow() { return S.changed && (S.scopeAll || touchedNow()) ? (S.changed.files || []).slice() : []; }
+function counts(blocks) {
+  const files = new Set();
+  let cmds = 0, fails = 0, fixed = 0, denied = 0;
+  for (const b of lastGroup(blocks)) {
+    if (b.kind === "tool") {
+      if (b.change && b.change.path && b.state !== "failed" && b.state !== "denied") files.add(b.change.path);
+      if ((b.op === "cmd" || b.op === "server") && b.state !== "denied") cmds++;
+      if (b.state === "failed") { if (fixedLater(b)) fixed++; else fails++; }
+      if (b.state === "denied") denied++;
     }
-    parent.appendChild(node);
-  });
+    if (b.kind === "changed") for (const f of b.files || []) files.add(f.path);
+  }
+  return { files: files.size, cmds, fails, fixed, denied };
 }
-
-function partNode(p) {
-  if (!p || typeof p.t !== 'string') {
-    return null;
-  }
-  if (p.t === 'p') {
-    const n = el('p', 'block');
-    runs(n, p.runs);
-    return n;
-  }
-  if (p.t === 'h') {
-    const n = el(p.level <= 2 ? 'h2' : 'h3', 'block');
-    runs(n, p.runs);
-    return n;
-  }
-  if (p.t === 'li') {
-    const n = el('p', 'block d' + Math.min(5, Math.max(0, p.depth || 0)));
-    n.appendChild(el('span', '', (p.mark || '') + ' '));
-    runs(n, p.runs);
-    return n;
-  }
-  if (p.t === 'quote') {
-    const n = el('blockquote', 'block');
-    runs(n, p.runs);
-    return n;
-  }
-  if (p.t === 'code') {
-    const wrap = el('div', 'block code');
-    if (p.lang) {
-      wrap.appendChild(el('div', 'note', p.lang));
-    }
-    wrap.appendChild(el('pre', '', p.text || ''));
-    return wrap;
-  }
-  if (p.t === 'rule') {
-    return el('hr', '');
-  }
-  return null;
+// 명령의 쉬운 풀이. 낱말만 보면 `rm -rf test` 도 시험이 되므로, 명령 전체가 이 가운데 하나일 때만 말한다.
+const EASY = [
+  [/^((npm|pnpm|yarn) run |pnpm |yarn )typecheck$|^(npx )?tsc( --noEmit)?$|^cargo check$/, "chat.ide.easyTypecheck"],
+  [/^(npm|pnpm|yarn)( run)? test$|^cargo test$|^(python3? -m )?pytest$|^go test \.\/\.\.\.$/, "chat.ide.easyTest"],
+  [/^((npm|pnpm|yarn) run |pnpm |yarn )build$|^cargo build( --release)?$|^go build \.\/\.\.\.$/, "chat.ide.easyBuild"],
+  [/^npm (install|ci)$|^(pnpm|yarn) install$/, "chat.ide.easyInstall"],
+  [/^((npm|pnpm|yarn) run |pnpm |yarn )lint$|^cargo clippy$/, "chat.ide.easyLint"],
+  [/^cargo fmt$/, "chat.ide.easyFormat"],
+  [/^git (status|diff)$/, "chat.ide.easyGit"]
+];
+function easyOf(b) {
+  if (b.op !== "cmd" || b.state !== "done") return "";
+  const hit = EASY.find(([is]) => is.test(b.shown || ""));
+  return hit ? t(hit[1]) : "";
 }
-
-function blockNode(b) {
-  const look = Object.hasOwn(LOOK, b.kind) ? ' ' + LOOK[b.kind] : '';
-  const wrap = el('div', 'block' + look + (b.depth === 1 ? ' depth1' : ''));
-  wrap.dataset.id = String(b.id);
-  if (b.depth === 1) {
-    wrap.setAttribute('role', 'group');
-    wrap.setAttribute('aria-label', t('chat.subagent'));
-  }
-  if (b.kind === 'question') {
-    wrap.appendChild(el('div', 'who', t('chat.me')));
-    wrap.appendChild(el('div', 'say', b.text || ''));
-  } else if (b.kind === 'answer') {
-    wrap.appendChild(el('div', 'who', t('chat.answer')));
-    (b.parts || []).forEach(function (p) {
-      const n = partNode(p);
-      if (n) {
-        wrap.appendChild(n);
-      }
-    });
-  } else if (b.kind === 'tool') {
-    const failed = b.state === 'failed';
-    let text = '';
-    if (b.result) {
-      text = b.result + (failed ? ' ' + t('chat.tool.failed') : '');
-    } else if (failed) {
-      text = t('chat.tool.unfinished');
-    } else if (Object.hasOwn(TOOL, b.state)) {
-      text = t(TOOL[b.state]);
-    }
-    // 상태 글자는 눈에만 보인다. 같은 뜻이 끝의 글에 있다.
-    const mark = el('span', 'mark' + (failed ? ' bad' : ''), Object.hasOwn(MARK, b.state) ? MARK[b.state] : '');
-    mark.setAttribute('aria-hidden', 'true');
-    wrap.appendChild(mark);
-    wrap.appendChild(el('span', 'name', b.name || ''));
-    wrap.appendChild(el('span', 'target', b.shown || ''));
-    wrap.appendChild(el('span', 'result' + (failed ? ' bad' : ''), text));
-  } else if (b.kind === 'changed') {
-    wrap.appendChild(el('div', 'title', t('chat.changed', (b.files || []).length)));
-    (b.files || []).forEach(function (f) {
-      const row = el('div', 'file');
-      row.appendChild(el('span', 'path', f.path || ''));
-      if (f.new) {
-        row.appendChild(el('span', 'badge green', t('chat.file.new')));
-      }
-      if (f.deleted) {
-        row.appendChild(el('span', 'badge gray', t('chat.file.deleted')));
-      } else {
-        row.appendChild(el('span', 'good', '+' + (f.added || 0)));
-        row.appendChild(el('span', 'bad', '−' + (f.removed || 0)));
-      }
-      wrap.appendChild(row);
-    });
-    const tips = el('div', 'tips');
-    if (b.commands) {
-      tips.appendChild(el('div', 'note', t('chat.changed.commands')));
-    }
-    const view = button(t('chat.side.view'), function () { sideView(b.id, view); });
-    tips.appendChild(view);
-    wrap.appendChild(tips);
-  } else if (b.kind === 'undone') {
-    undoneFill(wrap, b);
-  } else if (b.kind === 'note') {
-    wrap.appendChild(say(el('div', 'note'), b));
-  } else if (b.kind === 'error') {
-    wrap.appendChild(el('strong', 'bad', t('chat.error') + ' '));
-    say(wrap, b);
-    if (b.action === 'connect') {
-      wrap.appendChild(button(t('chat.connect'), function () { invoke('chat_open_connect').catch(quiet); }));
-    } else if (b.action === 'new') {
-      const btn = button(t('chat.new'), function () { invoke('chat_new').catch(quiet); });
-      btn.dataset.act = 'new';
-      wrap.appendChild(btn);
-    }
-  } else {
-    return null;
-  }
-  return wrap;
+/** 엔진이 부른 그대로 — 도구의 이름과 인자. 줄에는 사람이 읽는 말이 있으므로 여기서만 보인다. */
+function rawOf(b) { return [b.name, b.shown].filter((x, i, all) => x && all.indexOf(x) === i).join(" "); }
+/** 이 줄이 무엇에 한 일인가. 기본 도구의 이름은 모델의 말이라 그대로 보이지 않는다. */
+function whatOf(b) {
+  if (b.op === "todo") return t(b.state === "done" ? "chat.ide.todoDone" : "chat.ide.todoList");
+  if (b.name === "test_detect") return t("chat.ide.findTests");
+  if ((b.op === "find" && !b.shown) || (b.op === "list" && (!b.shown || b.shown === "."))) return t("chat.ide.wholeFolder");
+  return b.shown || (b.mcp && b.mcp.tool) || b.name || "";
 }
-
-// ── 옆 판: 바뀐 파일 ──
-/** 비교 하나를 편 것. 길 수 있어 펼 때 만든다. */
-function sideDetail(f) {
-  const box = el('div', 'detail');
-  if ((f.blocks || []).length > 0) {
-    const pre = el('pre', '');
-    pre.tabIndex = 0; // 옆으로 미는 것을 글쇠로도
-    f.blocks.forEach(function (b) {
-      pre.appendChild(rows(SIDE_MARK.includes(b.mark) ? b.mark : 'same', b.text || ''));
-    });
-    box.appendChild(pre);
-  }
-  if (f.cut) {
-    box.appendChild(el('div', 'note', t('chat.side.cut')));
-  }
-  return box;
+/** 읽은 줄이나 찾은 곳의 수. 엔진이 셀 수 있을 때만 준다. */
+function countOf(c) {
+  const [one, many] = (c && {
+    lines: ["chat.ide.countLinesOne", "chat.ide.countLines"],
+    places: ["chat.ide.countPlacesOne", "chat.ide.countPlaces"],
+    items: ["chat.ide.countItemsOne", "chat.ide.countItems"],
+  }[c.of]) || [];
+  return many ? t(c.n === 1 ? one : many, c.n) : "";
 }
-
-function sideFile(f) {
-  const item = el('div', 'item');
-  item.dataset.path = f.path || '';
-  const none = f.state === 'norecord' || f.state === 'unread';
-  const opens = !none && ((f.blocks || []).length > 0 || f.cut);
-  const row = el(opens ? 'button' : 'div', 'file');
-  const mark = el('span', 'mark', opens ? '▸' : '');
-  mark.setAttribute('aria-hidden', 'true');
-  row.appendChild(mark);
-  row.appendChild(el('span', 'path', f.path || ''));
-  if (f.state === 'new') {
-    row.appendChild(el('span', 'badge green', t('chat.file.new')));
-  } else if (f.state === 'deleted') {
-    row.appendChild(el('span', 'badge gray', t('chat.file.deleted')));
-  }
-  if (!none) {
-    row.appendChild(el('span', 'good', '+' + (f.added || 0)));
-    row.appendChild(el('span', 'bad', '−' + (f.removed || 0)));
-  }
-  item.appendChild(row);
-  // 비교가 없는 까닭은 눌러 보지 않아도 보인다.
-  if (f.state === 'norecord') {
-    item.appendChild(el('div', 'why note', t('chat.side.noRecord')));
-  } else if (f.state === 'unread') {
-    item.appendChild(el('div', 'why warn', f.why || ''));
-  }
-  if (opens) {
-    row.type = 'button';
-    let detail = null;
-    const put = function (open) {
-      row.setAttribute('aria-expanded', String(open));
-      if (open && !detail) {
-        detail = sideDetail(f);
-        item.appendChild(detail);
-      } else if (detail) {
-        detail.hidden = !open;
-      }
-    };
-    put(sideExpanded.has(f.path));
-    row.addEventListener('click', function () {
-      const open = !sideExpanded.has(f.path);
-      if (open) {
-        sideExpanded.add(f.path);
-      } else {
-        sideExpanded.delete(f.path);
-      }
-      put(open);
-    });
-  }
-  return item;
+function opTag(b) {
+  return el("span", "toolTag " + (OPS[b.op] ? b.op : "other"), b.mcp && b.mcp.server ? b.mcp.server : t(OPS[b.op] || OPS.other));
 }
-
-function sideFill(got) {
-  if (!got.accepted) {
-    $('sideStatus').textContent = got.text || ''; // 앞의 목록은 그대로 둔다
-    return;
-  }
-  const box = $('sideFiles');
-  const held = box.contains(document.activeElement) ? document.activeElement.closest('[data-path]').dataset.path : null;
-  const files = got.files || [];
-  sideCan = { undo: !!got.undo, redo: !!got.redo };
-  $('sideStatus').textContent = '';
-  $('sideNone').hidden = files.length !== 0;
-  box.replaceChildren(...files.map(sideFile));
-  sideButtons();
-  if (held !== null) {
-    const item = Array.from(box.children).find(function (e) { return e.dataset.path === held; });
-    const row = item && item.querySelector('button');
-    (row || $('side')).focus();
-  }
+/** 확인 창이 묻는 도구. 하위 에이전트가 물으면 그 줄도 도는 중이라, 가장 늦게 시작한 것이 묻는 것이다. */
+function asked() { return S.running[S.running.length - 1]; }
+function asksFor(b) { return S.liveState === "asking" && !!asked() && asked().id === b.id; }
+/** 까닭은 글이거나 엔진의 말(`{text, given}`)이다. */
+function asLine(why) { return typeof why === "string" ? { text: why } : why; }
+/** 칸을 다시 그려도 초점은 같은 자리에 남는다. */
+function keepFocus(host, paint) {
+  const list = () => [...host.querySelectorAll("button,input,[tabindex]")];
+  const at = host.contains(document.activeElement) ? list().indexOf(document.activeElement) : -1;
+  paint();
+  if (at < 0 || host.contains(document.activeElement)) return;
+  const next = list();
+  const to = next.length ? next[Math.min(at, next.length - 1)] : $("input");
+  if (to) to.focus({ preventScroll: true });
 }
-
-/** 쉬는 동안에만 읽는다. 한 번에 하나만 부르고, 그 사이 또 필요해지면 한 번 더 읽는다. */
-async function sideLoad() {
-  if ($('side').hidden) {
-    return;
-  }
-  if (state !== 'idle') {
-    // 앞의 목록은 그대로 두되, 지금 것이 아니라고 적는다.
-    $('sideStatus').textContent = t(state === 'none' ? 'chat.say.closed' : 'chat.side.later');
-    return;
-  }
-  if (sideBusy) {
-    sideAgain = true;
-    return;
-  }
-  sideBusy = true;
+function renderAll() {
+  renderTabs();
+  renderTop();
+  renderCard();
+  renderNarrow();
+  renderFlow();
+  renderComposer();
+  renderChanges();
+}
+async function draw() {
+  if (S.busy) { S.again = true; return; }
+  S.busy = true;
   try {
     do {
-      sideAgain = false;
-      const turn = sideTurn;
-      const got = await invoke('chat_changes', { all: $('sideAll').checked });
-      if (turn !== sideTurn) {
-        sideAgain = true; // 그 사이 범위나 대화가 바뀌었다 — 옛 답이다
-      } else if (got) {
-        sideFill(got);
-      }
-    } while (sideAgain && !$('side').hidden && state === 'idle');
-  } catch {
-    $('sideStatus').textContent = t('chat.side.failed');
-  } finally {
-    sideBusy = false;
-  }
-}
-
-function sideButtons() {
-  const ready = state === 'idle' && !sideAsking;
-  $('sideUndo').disabled = !(ready && sideCan.undo);
-  $('sideRedo').disabled = !(ready && sideCan.redo);
-}
-
-/** 새 대화다. 앞 대화의 것을 보이지 않고, 도는 중인 부름의 답도 버린다. */
-function sideReset() {
-  sideTurn++;
-  sideCan = { undo: false, redo: false };
-  sideExpanded.clear();
-  $('sideFiles').textContent = '';
-  $('sideStatus').textContent = '';
-  $('sideNone').hidden = true;
-}
-
-/** 좁은 창에서는 판이 대화를 덮는다. 덮인 것에 초점이 가지 않게 한다. */
-function sideCover() {
-  $('main').inert = !($('side').hidden && $('past').hidden) && NARROW.matches;
-}
-
-const PAST_BADGE = new Map([
-  ['now', ['badge accent', 'chat.past.now']],
-  ['busy', ['badge gray', 'chat.past.busy']],
-  ['broken', ['badge gray', 'chat.past.broken']],
-]);
-const PAST_WHO = new Map([['user', 'chat.me'], ['model', 'chat.past.model']]);
-
-function pastReady() {
-  return !pastAt.opening && (state === 'idle' || state === 'none');
-}
-
-function pastRow(r, ready) {
-  const line = el('button');
-  line.type = 'button';
-  line.dataset.id = r.id;
-  line.tabIndex = -1;
-  // `disabled` 면 초점이 가지 않아 까닭이 읽히지 않는다.
-  if (r.state !== 'ok' || !ready) {
-    line.setAttribute('aria-disabled', 'true');
-  }
-  line.appendChild(el('span', r.title ? 'what' : 'what note', r.title || t('chat.past.untitled')));
-  const meta = el('span', 'meta note');
-  const badge = PAST_BADGE.get(r.state);
-  if (badge) {
-    meta.appendChild(el('span', badge[0], t(badge[1])));
-  }
-  if (r.state !== 'broken') {
-    meta.append(el('span', '', r.when), el('span', '', t('chat.past.turns', r.turns)));
-  }
-  line.appendChild(meta);
-  if (r.hit) {
-    const hit = el('span', 'hit note');
-    if (PAST_WHO.has(r.hit.who)) {
-      hit.append(el('span', '', t(PAST_WHO.get(r.hit.who))), ' · ');
-    }
-    hit.append(r.hit.before, el('mark', '', r.hit.word), r.hit.after);
-    line.appendChild(hit);
-  }
-  if (r.state === 'busy') {
-    line.appendChild(el('span', 'why note', t('chat.past.busyWhy')));
-  } else if (r.why) {
-    // 엔진의 글이다. 줄이 단추라 안에 초점이 설 칸을 두지 않는다 — `say` 를 쓰지 않는다.
-    line.append(el('span', 'from', t('said.from.why')), el('span', 'given', r.why));
-  }
-  line.addEventListener('click', function () { pastPick(r); });
-  const item = el('li');
-  item.appendChild(line);
-  return item;
-}
-
-function pastLines() {
-  return Array.from($('pastRows').querySelectorAll('button'));
-}
-
-/** Tab 으로 닿는 줄은 하나다 — 초점이 갔던 줄, 없으면 첫 줄. */
-function pastReach(line) {
-  const lines = pastLines();
-  const to = lines.includes(line) ? line : lines[0];
-  lines.forEach(function (l) { l.tabIndex = l === to ? 0 : -1; });
-}
-
-/** 답이 흐르는 동안에도 불린다 — 보일 것이 그대로면 줄을 다시 만들지 않는다. */
-function pastDraw() {
-  const v = pastAt;
-  const ready = pastReady();
-  const looks = JSON.stringify([v.rows, ready]);
-  if (looks !== pastDrawn) {
-    pastDrawn = looks;
-    const top = $('pastList').scrollTop;
-    const held = $('pastRows').contains(document.activeElement) ? document.activeElement.dataset.id : null;
-    const reach = pastLines().find(function (l) { return l.tabIndex === 0; });
-    $('pastRows').replaceChildren(...v.rows.map(function (r) { return pastRow(r, ready); }));
-    const same = function (id) { return pastLines().find(function (l) { return l.dataset.id === id; }); };
-    pastReach(reach && same(reach.dataset.id));
-    $('pastList').scrollTop = top;
-    if (held !== null) {
-      (same(held) || $('pastFind')).focus({ preventScroll: true });
-    }
-  }
-  let none = '';
-  if (!v.folder) {
-    none = t('chat.past.noFolder');
-  } else if (v.rows.length === 0 && v.loading) {
-    none = t('chat.past.loading');
-  } else if (v.rows.length === 0 && !v.error) {
-    none = t(v.words ? 'chat.past.noMatch' : 'chat.past.none');
-  }
-  $('pastNone').textContent = none;
-  $('pastNone').hidden = !none;
-  $('pastLoading').hidden = !(v.rows.length && v.loading);
-  $('pastSkipped').textContent = v.skipped ? t('chat.past.skipped', v.skipped) : '';
-  $('pastSkipped').hidden = !v.skipped;
-  pastButton();
-  pastSay();
-}
-
-/** 막힌 단추에 초점을 두면 잃는다 — 읽는 동안에는 막힌 것으로만 읽히고, 더 없으면 마지막 줄로 간다. */
-function pastButton() {
-  const more = $('pastMore');
-  if (pastAt.loading) {
-    more.setAttribute('aria-disabled', 'true');
-    return;
-  }
-  more.removeAttribute('aria-disabled');
-  if (!pastAt.more && document.activeElement === more) {
-    (pastLines().pop() || $('pastFind')).focus();
-  }
-  more.hidden = !pastAt.more;
-}
-
-function pastSay() {
-  const v = pastAt;
-  let text = pastFail || (pastLost ? t('chat.past.failed') : '');
-  if (!text && v && v.asking) {
-    text = t('chat.past.asking');
-  } else if (!text && v && v.opening) {
-    text = t('chat.past.opening');
-  } else if (!text && v && v.error) {
-    text = v.error;
-  } else if (!text && state !== 'idle' && state !== 'none') {
-    text = t('chat.past.wait');
-  }
-  const line = typeof text === 'string' ? { text } : text;
-  const now = JSON.stringify(line);
-  if (pastTold !== now) { // 같은 글을 다시 넣으면 다시 읽힌다
-    pastTold = now;
-    const box = $('pastStatus');
-    box.textContent = '';
-    if (line.text) {
-      say(box, line);
-    }
-  }
-}
-
-async function pastLoad() {
-  if ($('past').hidden) {
-    return;
-  }
-  if (pastBusy) {
-    pastAgain = true;
-    return;
-  }
-  pastBusy = true;
-  try {
-    do {
-      pastAgain = false;
-      const turn = pastTurn;
-      const got = await invoke('chat_sessions');
-      if (turn !== pastTurn) {
-        pastAgain = true; // 그 사이 닫았다 열었다
-        continue;
-      }
-      pastLost = false;
-      pastTake(got);
-    } while (pastAgain && !$('past').hidden);
+      S.again = false;
+      const v = await invoke("chat_view", { since: S.seq });
+      S.seq = v.seq;
+      acceptView(v);
+    } while (S.again);
   } catch (e) {
-    pastLost = true;
-    pastSay();
-  } finally {
-    pastBusy = false;
-  }
+    setTimeout(draw, 1000);
+  } finally { S.busy = false; }
 }
-
-function pastTake(got) {
-  if (pastOpened !== null && got.opened > pastOpened) {
-    pastPut(false);
-    $('input').focus();
-    return;
+function acceptView(v) {
+  const oldLive = S.liveId, oldState = S.liveState, wasLive = isLive(), first = S.view === null;
+  S.view = v;
+  S.liveState = v.state || "none";
+  S.liveId = v.live ? v.live.id : null;
+  if (S.opening !== undefined && S.liveState === "opening") S.openSeen = true;
+  if (S.opening !== undefined && openWaits()) S.openQuit = true;
+  // 막던 일이 끝났으면 막혔다는 말도 지난 일이다.
+  if (!liveBusy() || S.liveId !== oldLive) for (const k of S.keep.values()) {
+    if (k.blocked && k.reject === k.blocked) k.reject = "";
+    k.blocked = "";
   }
-  pastOpened = got.opened;
-  if (pastFolder !== null && pastFolder !== got.folder) {
-    clearTimeout(pastTimer);
-    $('pastFind').value = got.words;
-    pastWords = got.words;
+  const got = v.blocks || [];
+  // 아무것도 시키지 않은 세션은 디스크에 남지 않는다. 다른 세션으로 넘어가면 그 탭도 거두되, 쓰다 둔 글이 있으면 둔다.
+  const bare = oldLive && oldLive !== S.liveId && oldState !== "opening" && S.liveHead && !S.liveMore &&
+    !S.liveBlocks.some((b) => b.kind === "question") && !S.titles.has(oldLive) &&
+    !((S.keep.get(oldLive) || {}).draft || "").trim();
+  // `from` 앞의 것은 그대로고 뒤는 새로 받은 것이다. 1 이면 모두 바뀐다.
+  S.liveBlocks = S.liveBlocks.filter((b) => b.id < v.from).concat(got);
+  // 번호는 앱이 켜진 동안 이어 센다. 새 세션도 1 에서 시작하지 않으므로, 한 쪽을 다 채워 왔을 때만 앞의 것이 있을 수 있다.
+  if (S.liveBlocks.length === got.length) S.liveMore = got.length >= WINDOW;
+  if (S.follow && isLive() && S.liveBlocks.length > 600) { S.liveBlocks = S.liveBlocks.slice(-400); S.liveMore = true; }
+  S.liveHead = v.head || null;
+  if (v.head) S.lastHead = v.head;
+  S.liveEnded = v.ended || null;
+  if (v.todos !== null && v.todos !== undefined) S.liveTodos = v.todos;
+  if (oldLive !== S.liveId) {
+    S.toolCache.clear();
+    S.diffCache.clear();
+    if (oldLive) S.looked.delete(oldLive);
+    S.hidden = null;
   }
-  pastFolder = got.folder;
-  pastAt = got;
-  pastDraw();
+  if (S.dead && S.dead.id === S.liveId) S.dead = null;
+  // 저절로 끝난 세션은 디스크에 남아 있다. 보던 탭을 그대로 두고 까닭만 덧붙여, 거기서 이어서 열 수 있게 한다.
+  const died = S.opening === undefined && !!oldLive && !S.liveId && S.liveState === "none" && S.liveBlocks.some((b) => b.kind === "question");
+  if (died) {
+    S.dead = { id: oldLive, why: [...S.liveBlocks].reverse().find((b) => b.kind === "error") || null };
+    S.deadTo = S.liveBlocks[S.liveBlocks.length - 1].id;
+    if (S.viewing !== oldLive) S.doneTabs.set(oldLive, "fail");
+  }
+  const landed = S.opening === null && S.liveId && S.liveId !== S.openFrom;
+  // 새 탭을 보는 동안 폴더나 연결을 골라 열린 세션도 그 탭의 것이다.
+  const named = S.opening === undefined && S.viewing === null && S.liveId && S.liveId !== oldLive;
+  if (landed || named) {
+    // 새 탭이 제 이름을 얻었다. 쓰던 글도 함께 옮긴다.
+    setTabs(openTabs().map((x) => (x === "new" ? S.liveId : x)));
+    S.keep.set(S.liveId, keepOf(null));
+    // 고르라던 것을 골라 열린 것이다.
+    keepOf(S.liveId).reject = "";
+    S.keep.delete("new");
+    if (S.viewing === null) S.viewing = S.liveId;
+    if (landed) S.opening = S.liveId;
+  }
+  if (S.viewing === undefined) S.viewing = S.liveId;
+  // 메뉴나 연결 창에서 열린 세션이 바뀌면, 그것을 보고 있던 화면도 따라간다. 다른 탭을 보고 있었으면 그대로 둔다.
+  else if (S.opening === undefined && wasLive && !died && oldLive !== S.liveId) S.viewing = S.liveId;
+  if (bare && S.viewing !== oldLive) setTabs(openTabs().filter((x) => x !== oldLive));
+  if (S.liveId && S.viewing !== S.liveId && oldLive === S.liveId && oldState !== "idle" && oldState !== "opening" &&
+      S.liveState === "idle") S.doneTabs.set(S.liveId, S.liveEnded === "failed" ? "fail" : S.liveEnded === "stopped" ? "stop" : "done");
+  let touched = false;
+  for (const b of got) {
+    if (b.kind === "tool" && b.change && b.change.path) { touched = true; staleDiff(b.change.path); }
+    if (b.kind === "changed" || b.kind === "undone") { touched = true; for (const f of b.files || []) staleDiff(f.path); }
+  }
+  applyView();
+  renderAll();
+  if (isLive() && (first || touched || oldLive !== S.liveId || (oldState !== "idle" && S.liveState === "idle"))) loadChanged();
+  if (S.whereOpen === "tools" && wasLive && JSON.stringify(S.toolsFor) !== JSON.stringify(v.head && v.head.tools)) loadTools();
+  if (first) S.restored = new Set(openTabs().filter((x) => x !== "new"));
+  const newer = first || oldLive !== S.liveId || (oldState !== S.liveState && S.liveState === "idle");
+  // 펴 놓고 보는 중이면 더 본 줄이 접히니 다시 찾지 않는다.
+  if (newer && !(S.pastOpen && S.pastData)) findSessions();
+  else if (newer || S.pastOpen || (S.pastData && S.pastData.loading)) loadSessions();
+  if (S.viewing && !isLive() && !S.looked.has(S.viewing)) look(S.viewing);
+  if (S.follow && isLive()) { if (oldState !== "idle" && oldState !== "opening" && S.liveState === "idle") toTask(); else toEnd(); }
 }
-
-/** 결과는 값으로만 온다. 부르지 못했으면 그 글을 다음에 사람이 부를 때까지 둔다. */
-async function pastCall(command, args, fail) {
-  pastFail = '';
+/** 앞의 것이 더 있는가. 열지 않은 세션의 조각 번호는 1 부터가 아니라 엔진이 주는 `more` 로만 안다. */
+function hasEarlier() {
+  if (!isLive()) return !!(S.looked.get(S.viewing) || {}).more;
+  return S.liveMore;
+}
+/** 보는 탭의 값을 고른다. */
+function applyView() {
+  const seen = S.looked.get(S.viewing);
+  S.running = [];
+  S.todos = null;
+  if (isLive()) {
+    S.blocks = S.viewing === null && S.deadTo ? S.liveBlocks.filter((b) => b.id > S.deadTo) : S.liveBlocks; S.head = S.liveHead; S.ended = S.liveEnded;
+    S.running = (S.view && S.view.running) || [];
+    S.todos = S.liveTodos;
+  } else if (S.viewing === null) { S.blocks = []; S.head = S.liveHead || S.lastHead; S.ended = null; }
+  else { S.blocks = seen ? seen.blocks : []; S.head = seen ? seen.head : null; S.ended = seen ? seen.ended : null; }
+}
+/** 열지 않고 읽기만 한다. */
+async function look(id) {
+  const turn = ++S.lookTurn;
+  let v;
+  try { v = await invoke("chat_session_look", { id }); } catch (e) { v = { accepted: false }; }
+  if (turn !== S.lookTurn) return;
+  if (v.accepted && S.dead && S.dead.id === id) {
+    if (S.dead.why) v.blocks = (v.blocks || []).concat([Object.assign({}, S.dead.why, { id: 2 ** 52 })]);
+    v.ended = "failed";
+  }
+  if (v.accepted) S.looked.set(id, { blocks: v.blocks || [], head: v.head || null, ended: v.ended || null, more: !!v.more });
+  if (S.viewing !== id || isLive()) return;
+  if (!v.accepted) { S.reject = v.error || v.text || t("chat.ide.unread"); curKeep().lookBad = true; renderComposer(); return; }
+  if (curKeep().lookBad) { S.reject = ""; curKeep().lookBad = false; }
+  applyView();
+  renderAll();
+  toKept();
+  loadChanged();
+}
+function toEnd() { const f = $("flow"); f.scrollTop = f.scrollHeight; }
+/** 끝난 일은 시킨 말부터 보인다. */
+function toTask() {
+  const q = [...curBlocks()].reverse().find((b) => b.kind === "question");
+  const node = q && S.rowNodes.get(q.id);
+  const f = $("flow");
+  if (node) f.scrollTop += node.getBoundingClientRect().top - f.getBoundingClientRect().top - 8;
+}
+function toKept() {
+  const k = curKeep();
+  S.follow = k.follow;
+  if (!k.follow) $("flow").scrollTop = k.scroll;
+  else if (curState() === "idle") toTask();
+  else toEnd();
+  offerEnd();
+}
+/** 끝을 보고 있지 않으면 끝으로 가는 단추를 둔다. 단추의 줄 때문에 대화가 거의 안 남는 작은 창에는 두지 않는다. */
+function offerEnd() {
+  const b = $("toBottom");
+  b.hidden = S.follow;
+  if (!b.hidden && $("flow").clientHeight < 80) b.hidden = true;
+}
+function goTab(id) {
+  if (S.viewing === id) return;
+  S.viewing = id;
+  S.doneTabs.delete(id);
+  S.closeAsk = null;
+  S.changed = null;
+  S.changedTurn++;
+  if (id && id === S.hidden) S.hidden = null;
+  if (id && !openTabs().includes(id)) setTabs(openTabs().concat([id]));
+  applyView();
+  renderAll();
+  toKept();
+  if (!isLive() && id && !S.looked.has(id)) look(id); else loadChanged();
+}
+// 세션의 번호만 이 PC 에 남는다. 제목이나 나눈 글은 남기지 않는다.
+let tabsCache = null;
+function openTabs() {
+  if (!tabsCache) {
+    try { tabsCache = JSON.parse(localStorage.getItem("omk.tabs") || "[]").filter((x) => typeof x === "string" && /^[\w-]{1,64}$/.test(x)); }
+    catch (e) { tabsCache = []; }
+  }
+  return tabsCache;
+}
+function setTabs(list) {
+  tabsCache = [...new Set(list)];
+  try { localStorage.setItem("omk.tabs", JSON.stringify(tabsCache.filter((x) => x !== "new"))); } catch (e) { quiet(); }
+}
+/** 엔진은 찾으라고 할 때만 디스크를 다시 읽고, 다 읽으면 redraw 로 알린다. 탭은 다른 폴더의 세션일 수 있어 모든 폴더에서 찾는다. */
+async function findSessions() {
+  try { await invoke("chat_sessions_find", { text: S.pastFind, all: true }); } catch (e) { return; }
+  loadSessions();
+}
+async function loadSessions() {
   try {
-    await invoke(command, args);
-  } catch (e) {
-    pastFail = fail;
-    pastSay();
-    return false;
-  }
-  pastLoad();
+    const v = await invoke("chat_sessions");
+    S.sessions = v.rows || [];
+    // 찾는 동안에는 맞는 세션만 온다. 탭의 이름은 앞서 안 것을 쓴다.
+    for (const r of S.sessions) if (r.title) S.titles.set(r.id, r.title);
+    S.pastData = v;
+    // 지난번에 열어 둔 탭 가운데 그사이 지워진 세션만 거둔다. 이번에 연 탭은 목록에 없어도 건드리지 않는다.
+    if (S.restored && !v.more && !v.loading && !v.error && !S.pastFind) {
+      const ids = new Set(S.sessions.map((r) => r.id));
+      const left = openTabs().filter((x) => !S.restored.has(x) || ids.has(x) || x === S.liveId || x === S.viewing);
+      S.restored = null;
+      if (left.length !== openTabs().length) setTabs(left);
+    }
+  } catch (e) { return; }
+  renderTabs();
+  if (S.pastOpen) renderPast();
+}
+function sessionTitle(id) {
+  if (!id) return t("chat.ide.newSession");
+  if (S.titles.has(id)) return S.titles.get(id);
+  const from = id === S.liveId ? S.liveBlocks : (S.looked.get(id) || { blocks: [] }).blocks;
+  const q = from.find((b) => b.kind === "question");
+  if (q) return (q.text || "").split("\n")[0].slice(0, 60);
+  return id === S.liveId ? t("chat.ide.newSession") : t("chat.ide.untitled");
+}
+/** 열린 것을 닫는다. 닫을 것이 있었으면 참. */
+function closePops() {
+  if (!S.whereOpen && !S.pastOpen && !S.overflowOpen && S.closeAsk === null) return false;
+  S.whereOpen = null; S.overflowOpen = false; S.closeAsk = null;
+  if (S.pastOpen) togglePast();
+  renderTop();
+  renderTabs();
   return true;
 }
-
-async function pastSearch() {
-  clearTimeout(pastTimer);
-  const text = $('pastFind').value;
-  if (text === pastWords) {
-    return;
+// 상태 줄
+function wherePop(host, key, label, name, sub, dotCls, rows, actLabel, actFn, note) {
+  host.textContent = "";
+  const b = el("button");
+  b.type = "button";
+  b.setAttribute("aria-expanded", String(S.whereOpen === key));
+  b.appendChild(el("span", "lb", label));
+  if (dotCls) b.appendChild(el("span", "st " + dotCls));
+  b.appendChild(el("span", "", name || ""));
+  if (sub) b.appendChild(el("small", "", sub));
+  b.addEventListener("click", () => { S.whereOpen = S.whereOpen === key ? null : key; if (key === "tools" && S.whereOpen) { S.toolsData = null; loadTools(); } S.lastTopKey = ""; renderTop(); });
+  host.appendChild(b);
+  const pop = el("div", "pop" + (S.whereOpen === key ? " on" : ""));
+  if (rows && rows.length) {
+    const dl = el("dl");
+    for (const [k, val] of rows) { dl.appendChild(el("dt", "", k)); dl.appendChild(el("dd", "", val)); }
+    pop.appendChild(dl);
   }
-  pastWords = text;
-  if (!(await pastCall('chat_sessions_find', { text }, t('chat.past.failed'))) && pastWords === text) {
-    pastWords = null;
-  }
+  if (note) pop.appendChild(el("p", "", note));
+  if (actLabel) pop.appendChild(btn(actLabel, "", actFn));
+  host.appendChild(pop);
 }
-
-function pastNext() {
-  if (!$('pastMore').hasAttribute('aria-disabled')) {
-    $('pastMore').setAttribute('aria-disabled', 'true');
-    pastCall('chat_sessions_more', {}, t('chat.past.failed')).then(function (ok) {
-      if (!ok) {
-        $('pastMore').removeAttribute('aria-disabled');
-      }
+function renderTop() {
+  const h = S.head;
+  const used = isLive() && S.view ? S.view.used || 0 : 0;
+  const key = JSON.stringify([h, S.whereOpen, S.viewing, S.toolsData, used, liveBusy()]);
+  if (key === S.lastTopKey) return;
+  S.lastTopKey = key;
+  keepFocus($("top"), () => paintTop(h, used));
+}
+function paintTop(h, usedNow) {
+  const folder = $("whereFolder"), model = $("whereModel"), tools = $("whereTools"),
+        ctx = $("whereCtx"), box = $("whereBox");
+  if (!h) { [folder, model, tools, ctx, box].forEach((x) => { x.textContent = ""; }); return; }
+  wherePop(folder, "folder", t("chat.ide.folder"), h.name || "", (h.short || "") + (h.branch ? " · " + h.branch : ""),
+    "", [[t("chat.ide.folder"), h.short || ""], [t("chat.ide.branch"), h.branch || ""]],
+    t("chat.ide.otherFolder"), () => invoke("chat_pick_folder").catch(quiet), t(liveBusy() ? "chat.ide.folderBusy" : "chat.ide.branchNote"));
+  // 일하는 중에 고르면 엔진이 듣지 않는다.
+  if (liveBusy()) { const other = folder.querySelector(".pop .btn, .pop button"); if (other) other.disabled = true; }
+  const link = h.link || "unknown";
+  const dot = link === "ok" ? "ok" : link === "unknown" ? "unknown" : "down";
+  const place = h.host === "local" ? t("chat.ide.thisPc") : h.host || "";
+  wherePop(model, "model", t("chat.ide.model"), h.model || "", place, dot,
+    [[t("chat.ide.model"), h.model || ""], [t("chat.ide.place"), place],
+     [t("chat.ide.linkState"), link === "ok" ? t("connect.tested") : link === "unknown" ? t("chat.ide.linkUnknown") : t("chat.ide.linkDown")]],
+    t("chat.ide.changeModel"), () => invoke("chat_open_connect").catch(quiet), "");
+  if (h.tools) {
+    // 바깥 도구가 하나도 없어도 자리를 비우지 않는다. 열지 않은 세션은 무엇을 쓰는지 모르므로 `tools` 가 오지 않는다.
+    const n = h.tools;
+    wherePop(tools, "tools", t("chat.ide.tools"), n.on || n.bad ? t("chat.ide.toolsOn", n.on || 0, n.bad || 0) : t("chat.ide.toolsBase"), "", "", [], null, null, "");
+    if (S.whereOpen === "tools" && S.toolsData) fillToolsPop(tools);
+  } else tools.textContent = "";
+  if (h.context > 0 && isLive()) {
+    const used = Math.round(100 * usedNow / h.context) + "%";
+    wherePop(ctx, "ctx", t("chat.ide.context"), used, "", "", [], null, null, t("chat.ide.contextNote", used));
+  } else ctx.textContent = "";
+  if (h.sandbox) {
+    const note = h.sandbox === "on" ? t("chat.ide.sandboxOn") : h.sandbox === "off" ? t("chat.ide.sandboxOff") : t("chat.ide.sandboxNone");
+    wherePop(box, "box", t("chat.ide.sandbox"), t(h.sandbox === "on" ? "chat.ide.boxOn" : h.sandbox === "off" ? "chat.ide.boxOff" : "chat.ide.boxNone"), "", h.sandbox === "on" ? "ok" : "mid", [], null, null, note);
+  } else box.textContent = "";
+}
+async function loadTools() {
+  S.toolsFor = S.liveHead && S.liveHead.tools;
+  try { S.toolsData = await invoke("chat_tools", {}); S.lastTopKey = ""; renderTop(); }
+  catch (e) { quiet(); }
+}
+function fillToolsPop(host) {
+  const pop = host.querySelector(".pop");
+  if (!pop || pop.dataset.filled) return;
+  pop.dataset.filled = "1";
+  pop.classList.add("toolsPop");
+  const d = S.toolsData;
+  if (d.accepted === false) { pop.appendChild(el("p", "", d.text || t("chat.ide.unread"))); return; }
+  pop.appendChild(el("h3", "", t("chat.ide.basicTools")));
+  pop.appendChild(el("p", "", (d.builtin || []).map((k) => t(k)).join(" · ")));
+  pop.appendChild(el("h3", "", t("chat.ide.connectedTools")));
+  pop.appendChild(el("p", "", t("chat.ide.mcpNote")));
+  if (!(d.mcp || []).length) pop.appendChild(el("p", "", t("chat.ide.noMcp")));
+  for (const m of d.mcp || []) {
+    const line = btn("", "toolLine", () => {
+      const names = line.nextSibling;
+      if (names && names.classList.contains("toolNames")) names.hidden = !names.hidden;
     });
-  }
-}
-
-async function pastPick(r) {
-  if (r.state !== 'ok' || !pastReady()) {
-    return;
-  }
-  pastAt = { ...pastAt, opening: r.id, error: null }; // 두 번 누르지 못하게 답을 기다리지 않고 막는다
-  pastFail = '';
-  pastDraw();
-  if (!(await pastCall('chat_sessions_open', { id: r.id }, t('chat.past.openFailed')))) {
-    pastAt = { ...pastAt, opening: null };
-    pastDraw();
-  }
-}
-
-function pastKey(e) {
-  if (e.isComposing || e.keyCode === 229) {
-    return;
-  }
-  // 판 안의 Esc 는 판만 닫는다. 대화를 멈추지 않는다.
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    e.stopPropagation();
-    hidePast();
-    return;
-  }
-  const lines = pastLines();
-  const i = lines.indexOf(e.target);
-  let to = null;
-  if (e.target === $('pastFind')) {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      pastSearch();
+    line.appendChild(el("span", m.state === "on" ? "dotOn" : "dotOff", m.state === "on" ? "●" : "○"));
+    line.appendChild(el("span", "", m.name || ""));
+    line.appendChild(el("span", "", (m.tools || []).length + ""));
+    pop.appendChild(line);
+    const names = el("div", "toolNames", (m.tools || []).join(" · ") + (m.more ? " …" : ""));
+    names.hidden = true;
+    pop.appendChild(names);
+    if (m.why) {
+      const why = say(el("div", "toolNames"), m.why);
+      if (m.why.guide) why.appendChild(btn(t("connect.guide"), "btn", () => invoke("chat_guide").catch(quiet)));
+      pop.appendChild(why);
     }
-    to = e.key === 'ArrowDown' ? lines[0] : null;
-  } else if (i >= 0) {
-    to = {
-      ArrowDown: lines[i + 1],
-      ArrowUp: lines[i - 1] || $('pastFind'),
-      Home: lines[0],
-      End: lines[lines.length - 1],
-    }[e.key];
   }
-  if (to) {
-    e.preventDefault();
-    to.focus();
-  }
+  pop.appendChild(el("h3", "", t("chat.ide.skills")));
+  pop.appendChild(el("p", "", t("chat.ide.skillNote")));
+  pop.appendChild(el("p", "", (d.skills || []).map((x) => x.name).join(" · ")));
 }
-
-function pastPut(open) {
-  clearTimeout(pastTimer);
-  $('past').hidden = !open;
-  $('pastOpen').setAttribute('aria-expanded', String(open));
-  sideCover();
+function renderNarrow() {
+  document.body.dataset.pane = S.narrowPane;
+  keepFocus($("narrowToggle"), () => paintNarrow($("narrowToggle")));
 }
-
-function showPast() {
-  $('side').hidden = true;
-  $('sideOpen').setAttribute('aria-expanded', 'false');
-  pastTurn++;
-  pastOpened = null;
-  pastPut(true);
-  $('pastFind').focus();
-  pastWords = null;
-  pastSearch();
-}
-
-function hidePast() {
-  pastPut(false);
-  $('pastOpen').focus();
-}
-
-function showSide(by) {
-  sideBy = by;
-  pastPut(false);
-  $('side').hidden = false;
-  $('sideOpen').setAttribute('aria-expanded', 'true');
-  sideCover();
-  $('side').focus();
-  sideLoad();
-}
-
-function hideSide() {
-  $('side').hidden = true;
-  $('sideOpen').setAttribute('aria-expanded', 'false');
-  sideCover();
-  // 연 단추는 그 사이 다시 그려져 없어졌을 수 있다.
-  (sideBy && sideBy.isConnected ? sideBy : $('sideOpen')).focus();
-}
-
-/** 조각의 [변경 보기]. 마지막 것이 아니면 '이번 질문'에는 다른 질문의 것이 보이므로 대화 전체로 연다. */
-function sideView(id, by) {
-  const last = blocks.findLast(function (b) { return b.kind === 'changed'; });
-  $(last && last.id === id ? 'sideLast' : 'sideAll').checked = true;
-  sideTurn++;
-  showSide(by);
-}
-
-/** 묻는 것은 앱의 확인 창이 한다. 결과는 나중에 `undone` 조각으로 온다. */
-async function runUndo(redo) {
-  sideAsking = true;
-  $('side').focus(); // 막힌 단추에 초점을 두면 잃는다
-  sideButtons();
-  try {
-    const got = await invoke('chat_undo', { redo: redo });
-    if (got) {
-      $('sideStatus').textContent = got.accepted ? '' : got.text || '';
-    }
-  } catch {
-    $('sideStatus').textContent = t('chat.side.undoFailed');
-  } finally {
-    sideAsking = false;
-    sideButtons();
-  }
-}
-
-function undoneTitle(b) {
-  const did = (b.files || []).some(function (f) { return f.state !== 'skipped'; });
-  return t(!did ? 'chat.undone.nothing' : b.redo ? 'chat.undone.redo' : 'chat.undone.undo');
-}
-
-function undoneFill(wrap, b) {
-  wrap.appendChild(el('div', 'title', undoneTitle(b)));
-  (b.files || []).forEach(function (f) {
-    const row = el('div', 'file');
-    row.appendChild(el('span', 'path', f.path || ''));
-    if (f.state === 'removed') {
-      row.appendChild(el('span', 'badge gray', t('chat.file.deleted')));
-    }
-    wrap.appendChild(row);
-    if (f.state === 'skipped') {
-      wrap.appendChild(el('div', 'why warn', t('chat.undone.skipped', f.why || '')));
-    }
-    (f.kept || []).forEach(function (line) {
-      wrap.appendChild(el('div', 'why note kept', line));
-    });
+function paintNarrow(host) {
+  host.textContent = "";
+  [["flow", t("chat.ide.did", lastGroup(curBlocks()).filter((b) => b.kind === "tool").length)],
+   ["changes", t("chat.ide.changes", changedNow().length)]].forEach(([v, label]) => {
+    const b = btn(label, "", () => { S.narrowPane = v; renderNarrow(); });
+    b.setAttribute("aria-pressed", String(S.narrowPane === v));
+    host.appendChild(b);
   });
-  if (b.text) {
-    const tips = el('div', 'tips');
-    tips.appendChild(el('div', 'note', b.text));
-    wrap.appendChild(tips);
-  }
 }
-
-/** 할 일. `null` 은 그대로라는 뜻이다. 펴고 접은 것은 건드리지 않는다. */
-function todosShow(todos) {
-  if (!todos) {
-    return;
-  }
-  $('todos').hidden = todos.length === 0;
-  const done = todos.filter(function (x) { return x.state === 'done'; }).length;
-  const doing = todos.find(function (x) { return x.state === 'doing'; });
-  $('todosSummary').textContent = t('chat.todos', done, todos.length) + (doing ? ' — ' + doing.text : '');
-  $('todosList').replaceChildren(...todos.map(function (x) {
-    const known = Object.hasOwn(TODO, x.state) ? x.state : 'pending';
-    const item = el('li', known);
-    const mark = el('span', 'mark', TODO_MARK[known]);
-    mark.setAttribute('aria-hidden', 'true');
-    item.appendChild(mark);
-    item.appendChild(el('span', 'sr', t(TODO[known]) + ' '));
-    item.appendChild(el('span', '', x.text || ''));
-    return item;
-  }));
-}
-
-/** 빈 대화의 안내. 같은 것을 다시 만들지 않는다 — 단추에 둔 초점을 잃지 않게. */
-function showEmpty(kind) {
-  const empty = $('empty');
-  if (empty.dataset.kind === kind) {
-    return;
-  }
-  empty.dataset.kind = kind;
-  empty.textContent = '';
-  if (kind === 'none') {
-    empty.appendChild(el('p', '', t('chat.noFolder')));
-    const btn = button(t('chat.pickFolder'), function () { invoke('chat_pick_folder').catch(quiet); });
-    btn.dataset.act = 'new';
-    empty.appendChild(btn);
-  } else if (kind === 'ready') {
-    empty.appendChild(el('p', '', t('chat.empty')));
-    [t('chat.example.explain'), t('chat.example.test'), t('chat.example.docs')].forEach(function (text) {
-      const btn = button(text, function () { fill(text); });
-      btn.className = 'example';
-      empty.appendChild(btn);
-    });
-  }
-}
-
-/** 예를 입력 칸에 넣기만 한다. 보내지 않고, 이미 적은 글이 있으면 지우지 않고 뒤에 잇는다. */
-function fill(text) {
-  const input = $('input');
-  input.value = input.value.trim() === '' ? text : input.value + '\n' + text;
-  $('reject').textContent = '';
-  input.focus();
-}
-
-function setDisabled() {
-  $('send').disabled = state !== 'idle';
-  $('stop').disabled = !(state === 'opening' || state === 'running' || state === 'asking');
-  const noNew = state === 'opening' || state === 'running' || state === 'asking' || state === 'stopping';
-  $('new').disabled = noNew;
-  $('pick').disabled = noNew;
-  document.querySelectorAll('[data-act="new"]').forEach(function (b) { b.disabled = noNew; });
-  $('dialog').hidden = state !== 'asking';
-}
-
-/** 폴더를 한 줄로. 길면 앞쪽을 자르고 마지막 이름은 남긴다. 다 적힌 글은 올려 두면 보인다. */
-function folderName(folder) {
-  const at = Math.max(folder.lastIndexOf('/'), folder.lastIndexOf('\\'), 0);
-  const box = el('strong', '');
-  box.title = folder;
-  box.appendChild(el('span', 'cut', folder.slice(0, at)));
-  box.appendChild(el('span', 'cut last', folder.slice(at)));
-  return box;
-}
-
-/** 여는 알림. 바뀐 때만 다시 그린다 — 답이 흐르는 동안에도 적힌 명령을 골라 복사할 수 있게. */
-function showLines(list) {
-  const now = JSON.stringify(list);
-  if (now === shownLines) return;
-  shownLines = now;
-  const lines = $('lines');
-  lines.textContent = '';
-  lines.scrollTop = 0;
-  list.forEach(function (line) {
-    const box = say(el('div', 'warn'), line);
-    if (line.guide) {
-      box.appendChild(button(t('connect.guide'), function () { invoke('chat_guide').catch(quiet); }));
-    }
-    lines.appendChild(box);
-  });
-  lines.hidden = list.length === 0;
-  tabStop(lines); // 높이가 그대로인 채 글만 늘 수 있다
-  unsaid = list.length ? spoken(list[0]) : ''; // 자료가 나간다는 알림이 맨 앞이다
-}
-
-/** 읽어 줄 글. 받은 글은 길 수 있어 앞만 읽는다 — 나머지는 화면에 있다. */
-function spoken(line) {
-  const given = (line.given || []).filter(function (g) { return !g.run; }).map(function (g) {
-    return (g.from ? g.from + ': ' : '') + Array.from(g.text).slice(0, 200).join('');
-  });
-  return [line.text || ''].concat(given).join(' ');
-}
-
-/** 마지막 질문이 실패로 끝났으면 그 오류. 이미 읽은 것은 아니다 — 되돌리기는 새 질문 없이 끝난다. */
-function failure() {
-  for (let i = blocks.length - 1; i >= 0 && blocks[i].kind !== 'question'; i -= 1) {
-    if (blocks[i].kind === 'error') return blocks[i].id > heard ? blocks[i] : null;
-  }
-  return null;
-}
-
-/** 상태가 바뀔 때 읽어 줄 글. 눈에 보이는 것은 바뀌지 않는다. */
-function announce(oldState) {
-  const changed = state !== oldState;
-  let words = [];
-  if (changed && state === 'asking') {
-    words.push(t('chat.say.asking'));
-  } else if (changed && !firstDraw && (state === 'none' || (state === 'idle' && oldState !== 'opening' && oldState !== 'none'))) {
-    const why = failure();
-    if (why) {
-      words.push(state === 'idle' ? t('chat.say.failed') : t('chat.error'), spoken(why));
-    } else {
-      words.push(t(state === 'idle' ? 'chat.say.done' : 'chat.say.closed'));
-    }
-  }
-  if (state === 'idle' && unsaid) {
-    words.push(unsaid);
-    unsaid = '';
-  }
-  const end = blocks[blocks.length - 1];
-  if (state === 'idle' && end && end.kind === 'undone' && end.id !== told) {
-    told = end.id;
-    if (!firstDraw) words = [undoneTitle(end)];
-  }
-  if (end && (state === 'idle' || state === 'none')) heard = end.id;
-  // 같은 글이 다시 와도 읽히게, 바뀌었는데 할 말이 없으면 비워 둔다.
-  if (changed || words.length) $('say').textContent = words.join(' ');
-}
-
-reach.observe($('lines'));
-
-function show(v) {
-  const main = $('main');
-  const nearBottom = main.scrollHeight - main.scrollTop - main.clientHeight < 24;
-  const oldState = state;
-  state = v.state || 'none';
-  const head = $('head');
-  head.textContent = '';
-  if (v.head) {
-    let text = (v.head.provider || '') + ' / ' + (v.head.model || '');
-    if (v.head.context > 0) {
-      text += ' · ' + t('chat.used', Math.round(100 * (v.used || 0) / v.head.context) + '%');
-    }
-    head.appendChild(folderName(v.head.folder || ''));
-    head.appendChild(el('span', 'note', text));
-  }
-  showLines((v.head && v.head.lines) || []);
-  // 가진 것이 하나도 이어지지 않으면 새 대화다. `from` 이 1 인 것만으로는 모른다 — 많이 뒤처졌을 때도 1 이다.
-  const last = blocks.length ? blocks[blocks.length - 1].id : 0;
-  const got = v.blocks || [];
-  const fresh = !v.head || (v.from === 1 && last > 0 && !got.some(function (b) { return b.id <= last; }));
-  const files = got.some(function (b) { return b.id > last && (b.kind === 'changed' || b.kind === 'undone'); });
-  blocks = blocks.filter(function (b) { return b.id < v.from; });
-  const box = $('blocks');
-  Array.from(box.children).forEach(function (child) {
-    if (Number(child.dataset.id) >= v.from) {
-      child.remove();
-    }
-  });
-  (v.blocks || []).forEach(function (b) {
-    blocks.push(b);
-    const node = blockNode(b);
-    if (node) {
-      box.appendChild(node);
-    }
-  });
-  let trimmed = false;
-  if (follow && blocks.length > 400) {
-    blocks = blocks.slice(blocks.length - 200);
-    trimmed = true;
-    const keep = {};
-    blocks.forEach(function (b) { keep[b.id] = true; });
-    Array.from(box.children).forEach(function (child) {
-      if (!keep[child.dataset.id]) {
-        child.remove();
-      }
-    });
-  }
-  if (trimmed || (v.blocks || []).length >= 200) {
-    $('more').hidden = false;
-  } else if (v.from === 1) {
-    $('more').hidden = true; // 다 버렸다 — 앞의 것도 없다
-  }
-  showEmpty(blocks.length > 0 ? '' : v.head ? 'ready' : 'none');
-  $('status').textContent = Object.hasOwn(STATE, state) ? t(STATE[state]) : '';
-  setDisabled();
-  $('sideOpen').hidden = !v.head;
-  todosShow(v.todos);
-  if (fresh) {
-    sideReset();
-    heard = 0;
-  }
-  sideButtons();
-  // 되돌리기는 화면이 도는 상태를 보기 전에 끝날 수 있다 — 새 조각으로도 안다.
-  if (state !== oldState || fresh || files) {
-    sideLoad();
-  }
-  announce(oldState);
-  pastLoad();
-  firstDraw = false;
-  if (nearBottom || follow) {
-    main.scrollTop = main.scrollHeight;
-    $('bottom').hidden = true;
-  } else {
-    $('bottom').hidden = false;
-  }
-}
-
-async function draw() {
-  if (busy) {
-    again = true;
-    return;
-  }
-  busy = true;
-  try {
-    do {
-      again = false;
-      const v = await invoke('chat_view', { since: seq });
-      seq = v.seq;
-      show(v);
-    } while (again);
-  } catch {
-    // 실패한 사이에 온 알림이 마지막이었을 수 있다 — 다음 알림을 기다리지 않는다.
-    setTimeout(draw, 1000);
-  } finally {
-    busy = false;
-  }
-}
-
-async function send() {
-  const input = $('input');
-  const text = input.value;
-  if (sending || state !== 'idle' || text.trim() === '') {
-    return;
-  }
-  sending = true;
-  try {
-    const result = await invoke('chat_send', { text: text });
-    if (result && result.accepted) {
-      if (input.value === text) {
-        input.value = '';
-      }
-      $('reject').textContent = '';
-      follow = true;
-      const main = $('main');
-      main.scrollTop = main.scrollHeight;
-    } else {
-      $('reject').textContent = result && result.text ? result.text : '';
-    }
-  } catch {
-    $('reject').textContent = t('chat.sendFailed');
-  } finally {
-    sending = false;
-    input.focus();
-  }
-}
-
-$('send').addEventListener('click', send);
-$('stop').addEventListener('click', function () { invoke('chat_stop').catch(quiet); });
-$('new').addEventListener('click', function () { invoke('chat_new').catch(quiet); });
-$('pick').addEventListener('click', function () { invoke('chat_pick_folder').catch(quiet); });
-$('connect').addEventListener('click', function () { invoke('chat_open_connect').catch(quiet); });
-$('dialog').addEventListener('click', function () { invoke('chat_show_dialog').catch(quiet); });
-$('bottom').addEventListener('click', function () {
-  const main = $('main');
-  main.scrollTop = main.scrollHeight;
-  follow = true;
-  $('bottom').hidden = true;
-});
-$('more').addEventListener('click', async function () {
-  if (blocks.length === 0) {
-    return;
-  }
-  const before = blocks[0].id;
-  const older = await invoke('chat_more', { before: before }).catch(quiet);
-  if (!older) {
-    return;
-  }
-  if (!blocks.length || blocks[0].id !== before) {
-    return;
-  }
-  if (older.length === 0) {
-    $('more').hidden = true;
-    return;
-  }
-  const main = $('main');
-  const oldHeight = main.scrollHeight;
-  const box = $('blocks');
-  const first = box.firstChild;
-  older.forEach(function (b) {
-    const node = blockNode(b);
-    if (node) {
-      box.insertBefore(node, first);
-    }
-  });
-  blocks = older.concat(blocks);
-  setDisabled();
-  main.scrollTop += main.scrollHeight - oldHeight;
-});
-$('sideOpen').addEventListener('click', function () {
-  if ($('side').hidden) {
-    showSide($('sideOpen'));
-  } else {
-    hideSide();
-  }
-});
-$('sideClose').addEventListener('click', hideSide);
-$('pastOpen').addEventListener('click', function () {
-  if ($('past').hidden) {
-    showPast();
-  } else {
-    hidePast();
-  }
-});
-$('pastClose').addEventListener('click', hidePast);
-$('pastMore').addEventListener('click', pastNext);
-$('pastFind').addEventListener('input', function (e) {
-  clearTimeout(pastTimer);
-  if (!e.isComposing) {
-    pastTimer = setTimeout(pastSearch, 300);
-  }
-});
-$('pastFind').addEventListener('compositionend', function () {
-  clearTimeout(pastTimer);
-  pastTimer = setTimeout(pastSearch, 300);
-});
-$('past').addEventListener('keydown', pastKey);
-$('pastRows').addEventListener('focusin', function (e) {
-  pastReach(e.target);
-});
-$('sideUndo').addEventListener('click', function () { runUndo(false); });
-$('sideRedo').addEventListener('click', function () { runUndo(true); });
-document.querySelectorAll('input[name="sideScope"]').forEach(function (radio) {
-  radio.addEventListener('change', function () {
-    sideTurn++;
-    sideLoad();
-  });
-});
-// 판 안의 Esc 는 판만 닫는다. 대화를 멈추지 않는다.
-$('side').addEventListener('keydown', function (e) {
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    e.stopPropagation();
-    hideSide();
-  }
-});
-NARROW.addEventListener('change', sideCover);
-// 판·할 일·창 크기로 대화의 자리가 바뀌어도 맨 아래를 따라간다.
-new ResizeObserver(function () {
-  if (follow) {
-    $('main').scrollTop = $('main').scrollHeight;
-  }
-}).observe($('main'));
-$('input').addEventListener('input', function () {
-  $('reject').textContent = '';
-});
-// Esc 는 초점이 어디에 있든 멈춘다. 누른 채 있는 Enter 는 막기만 한다 — 비운 칸에 빈 줄이 차지 않는다.
-document.addEventListener('keydown', function (e) {
-  if (e.isComposing || e.keyCode === 229) {
-    return;
-  }
-  if (e.key === 'Enter' && !e.shiftKey && e.target === $('input')) {
-    e.preventDefault();
-    if (!e.repeat) {
-      send();
-    }
-  } else if (e.key === 'Escape' && !e.repeat && !$('stop').disabled) {
-    invoke('chat_stop').catch(quiet);
-  }
-});
-$('main').addEventListener('scroll', function () {
-  const main = $('main');
-  follow = main.scrollHeight - main.scrollTop - main.clientHeight < 24;
-  $('bottom').hidden = follow;
-});
-
-(async () => {
+document.addEventListener("DOMContentLoaded", async () => {
   await localize();
-  addEventListener('redraw', draw);
+  addEventListener("redraw", draw);
+  $("flow").addEventListener("scroll", () => {
+    const f = $("flow");
+    S.follow = f.scrollHeight - f.scrollTop - f.clientHeight < 24;
+    Object.assign(curKeep(), { scroll: f.scrollTop, follow: S.follow });
+    offerEnd();
+  });
+  // 카드가 커지거나 창이 작아지면 남는 자리가 달라진다.
+  new ResizeObserver(offerEnd).observe($("flow"));
+  $("toBottom").addEventListener("click", () => {
+    const f = $("flow"); f.scrollTop = f.scrollHeight; S.follow = true; $("toBottom").hidden = true; curKeep().follow = true;
+  });
+  const grip = $("gripR");
+  grip.addEventListener("dblclick", () => { $("right").style.removeProperty("flex"); $("center").style.removeProperty("flex"); });
+  grip.addEventListener("pointerdown", (e) => {
+    e.preventDefault(); grip.setPointerCapture(e.pointerId);
+    const startX = e.clientX, size = $("right").offsetWidth;
+    const move = (ev) => {
+      const total = $("main").offsetWidth;
+      const pct = Math.max(25, Math.min(75, (size - (ev.clientX - startX)) / total * 100));
+      $("right").style.setProperty("flex", pct + " 1 0");
+      $("center").style.setProperty("flex", (100 - pct) + " 1 0");
+    };
+    const up = () => { grip.removeEventListener("pointermove", move); grip.removeEventListener("pointerup", up); };
+    grip.addEventListener("pointermove", move); grip.addEventListener("pointerup", up);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if ((e.metaKey || e.ctrlKey) && /^[1-9]$/.test(e.key)) {
+      const id = tabIds()[Number(e.key) - 1];
+      if (id !== undefined) { e.preventDefault(); goTab(id); }
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); newTab(); return; }
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "o") {
+      e.preventDefault(); togglePast(); return;
+    }
+    if (e.key === "Escape" && !e.defaultPrevented) {
+      if (closePops()) return;
+      if (isLive() && ["running", "asking", "opening"].includes(curState()) && !e.repeat) stop();
+    }
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (!e.target.closest("#pastPop,#pastBtn,#overflowBtn,.where,.askClose,.tab .x")) closePops();
+  });
+  addEventListener("resize", renderTabs);
+  initComposer();
   await draw();
-})();
+});

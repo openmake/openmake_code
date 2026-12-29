@@ -247,6 +247,27 @@ fn a_file_that_became_a_link_while_asking_is_left_alone() {
     });
 }
 
+/// 글자로 적힌 U+FFFD 는 글이고, 깨진 바이트는 아니다.
+#[test]
+fn a_file_that_spells_the_replacement_character_is_text() {
+    let t = folder();
+    let put = |name: &str, bytes: &[u8]| std::fs::write(t.0.join("w").join(name), bytes).unwrap();
+    put("ok.txt", "a\u{fffd}b\n".as_bytes());
+    put("broken.txt", b"a\xffb\n");
+    put("both.txt", b"\xef\xbf\xbd\xff\n");
+    put("nul.txt", b"a\0b\n");
+    block(async {
+        let tools = Tools::new(core(&t), 5000, ChangePolicy::Allow)
+            .await
+            .unwrap();
+        assert_eq!(tools.text("ok.txt").await, Ok(Some("a\u{fffd}b\n".into())));
+        assert_eq!(tools.text("없음").await, Ok(None));
+        for name in ["broken.txt", "both.txt", "nul.txt"] {
+            assert!(tools.text(name).await.is_err(), "{name}");
+        }
+    });
+}
+
 /// 쓰고 나면 다시 읽지 못할 글은 쓰지 않는다 — 다음 고침도 되돌리기도 막힌다.
 #[test]
 fn what_could_not_be_read_back_is_not_written() {

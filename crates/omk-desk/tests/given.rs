@@ -258,7 +258,7 @@ fn what_changed_is_read_from_the_disk() {
         lost: false,
     };
     let (all, last) = open(&root, &app, async |s| {
-        assert_eq!(changes::of(s, true).await, []);
+        assert_eq!(changes::of(&s.look(), true).await, []);
         let lost = ChangeRecord {
             lost: true,
             ..change("lost", None, None)
@@ -280,7 +280,10 @@ fn what_changed_is_read_from_the_disk() {
         }
         // 우리가 쓴 뒤에 사라진 파일도 지워진 것이다.
         std::fs::remove_file(work.join("gone")).unwrap();
-        (changes::of(s, true).await, changes::of(s, false).await)
+        (
+            changes::of(&s.look(), true).await,
+            changes::of(&s.look(), false).await,
+        )
     });
     let shown = |files: &[changes::File]| -> Vec<String> {
         let one = |f: &changes::File| match &f.now {

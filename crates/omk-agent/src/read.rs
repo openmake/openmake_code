@@ -20,6 +20,30 @@ fn count(args: &Map<String, Value>, name: &str) -> Result<Option<usize>, String>
         .ok_or_else(|| format!("{name} 은 1 이상의 정수여야 합니다"))
 }
 
+/// 결과의 끝에 붙은 안내.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Notice {
+    /// 읽은 첫 줄과 끝 줄.
+    Range(usize, usize),
+    /// 줄 하나가 넘쳐 앞부분만 보냈다.
+    Half,
+}
+
+impl Notice {
+    /// 꼴만 본다 — 파일에 적힌 같은 글일 수도 있다.
+    pub(crate) fn of(told: &str) -> Option<Notice> {
+        let last = told.rsplit('\n').next().unwrap_or_default();
+        let said = last.strip_prefix("…(")?.strip_suffix(')')?;
+        if let Some((n, _)) = said.split_once("번째 줄이 길어 ") {
+            return n.parse::<usize>().ok().map(|_| Notice::Half);
+        }
+        let (_, said) = said.strip_prefix("전체 ")?.split_once("줄 중 ")?;
+        let (range, _) = said.split_once("줄 — 이어서 읽으려면 ")?;
+        let (first, end) = range.split_once('–')?;
+        Some(Notice::Range(first.parse().ok()?, end.parse().ok()?))
+    }
+}
+
 pub(crate) fn window(content: &str, args: &Map<String, Value>) -> Result<String, String> {
     let (offset, limit) = (count(args, OFFSET)?, count(args, LIMIT)?);
     let numbered = args.get(LINE_NUMBERS) == Some(&Value::Bool(true));

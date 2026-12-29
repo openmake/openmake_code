@@ -9,14 +9,15 @@ use omk_bridge_core::closed::Closed;
 use omk_bridge_core::core::BridgeCore;
 use omk_bridge_core::diagnostics::Unchecked;
 use omk_bridge_core::exec::REJECTED;
+use omk_bridge_core::git_trust;
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
 use serde_json::{Map, Value, json};
 
 use crate::agents::{Access, Asker};
-use crate::change::{ChangePolicy, Changes};
+use crate::change::{CHANGE_REJECTED, ChangePolicy, Changes};
 use crate::chat::ToolCall;
 use crate::extras::{ExtraTools, Extras};
-use crate::mcp::{McpPolicy, McpServers, McpTools};
+use crate::mcp::{CALL_REJECTED, McpPolicy, McpServers, McpTools};
 use crate::paths::{locate, locate_file, private_root};
 use crate::read::window;
 use crate::received::Received;
@@ -36,6 +37,8 @@ const SESSION: &str = "local-agent";
 pub enum Cause {
     /// 허용받지 못했다. 물을 수 없어 거절한 것도 같다.
     Denied,
+    /// 사용자가 확인에서 거부했다.
+    Rejected,
     TimedOut,
     /// 없는 도구, 틀린 인자, 잘린 호출 — 실행하지 않았다.
     BadCall,
@@ -47,6 +50,11 @@ pub enum Cause {
     /// `edit` 의 `old` 가 여러 곳에 있다.
     EditAmbiguous,
     Other,
+}
+
+/// 어떻게 끝났는지 적지 않은 옛 세션 파일의 결과가, 사용자가 확인에서 거부한 것인가.
+pub fn was_rejected(text: &str) -> bool {
+    [REJECTED, CHANGE_REJECTED, CALL_REJECTED].contains(&text)
 }
 
 /// 도구 안에서 오가는 실패 — 갈래를 적지 않은 글은 [`Cause::Other`] 다.
@@ -118,7 +126,7 @@ impl ToolResult {
 
 pub struct Tools {
     core: BridgeCore,
-    check_timeout: Duration,
+    pub(crate) check_timeout: Duration,
     pub(crate) changes: Changes,
     pub(crate) asker: Asker,
     mcp: Option<McpTools>,
@@ -126,14 +134,24 @@ pub struct Tools {
     secrets: Redactor,
 }
 
+/// 앞부분만 보냈다는 말의 앞과 끝.
+const CUT: (&str, &str) = (
+    "…(결과가 길어 ",
+    " bytes 중 앞부분만 보냄 — 범위를 좁혀 다시 부를 것)",
+);
+
+/// 앞부분만 남은 결과인가.
+pub(crate) fn is_cut(told: &str) -> bool {
+    let last = told.rsplit('\n').next().unwrap_or_default();
+    last.starts_with(CUT.0) && last.ends_with(CUT.1)
+}
+
 /// 앞부분만 남긴다.
 fn cut(mut text: String) -> String {
     if text.len() > RESULT_MAX_BYTES {
         let total = text.len();
         text.truncate(text.floor_char_boundary(RESULT_MAX_BYTES));
-        text.push_str(&format!(
-            "\n…(결과가 길어 {total} bytes 중 앞부분만 보냄 — 범위를 좁혀 다시 부를 것)"
-        ));
+        text.push_str(&format!("\n{}{total}{}", CUT.0, CUT.1));
     }
     text
 }
@@ -153,8 +171,22 @@ pub(crate) fn cut_middle(text: &str, max: usize) -> String {
     )
 }
 
+/// 결과가 하나도 없다는 말과, 일부만 나왔다는 말.
+pub(crate) const NOT_FOUND: &str = "(결과 없음)";
+pub(crate) const EMPTY_FOLDER: &str = "(빈 폴더)";
+pub(crate) const PARTLY: &str = "(상한에 걸려 일부만 나옴)";
+
+const SKIPPED: (&str, &str) = ("(자격증명 항목 ", "개 건너뜀)");
+
 fn skipped_text(n: usize) -> String {
-    format!("(자격증명 항목 {n}개 건너뜀)")
+    format!("{}{n}{}", SKIPPED.0, SKIPPED.1)
+}
+
+pub(crate) fn is_skipped(line: &str) -> bool {
+    let n = line
+        .strip_prefix(SKIPPED.0)
+        .and_then(|l| l.strip_suffix(SKIPPED.1));
+    n.is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
 fn nav_text(r: &CodeNavResult) -> String {
@@ -174,14 +206,14 @@ fn nav_text(r: &CodeNavResult) -> String {
         }
     };
     if lines.is_empty() {
-        lines.push("(결과 없음)".to_owned());
+        lines.push(NOT_FOUND.to_owned());
     }
     // 알림은 앞에 둔다 — 뒤에 두면 크기 상한에 잘린다.
     if skipped > 0 {
         lines.insert(0, skipped_text(skipped));
     }
     if truncated {
-        lines.insert(0, "(상한에 걸려 일부만 나옴)".to_owned());
+        lines.insert(0, PARTLY.to_owned());
     }
     lines.join("\n")
 }
@@ -249,10 +281,17 @@ fn without_half_line(text: &str) -> &str {
     &text[..end]
 }
 
+const EXIT: &str = "종료 코드: ";
+
+/// `exec` 의 결과 글에 적힌 종료 코드. 돌지 않은 명령(거절)의 글에는 없다.
+pub fn exit_code(text: &str) -> Option<i32> {
+    text.lines().next()?.strip_prefix(EXIT)?.trim().parse().ok()
+}
+
 /// 명령 결과 — 종료 코드가 0 이 아니면 실패다.
 fn exec_result(r: &BridgeResult, clean: &dyn Fn(&str) -> String) -> ToolResult {
     let code = r.exit_code.unwrap_or(1);
-    let mut text = format!("종료 코드: {code}");
+    let mut text = format!("{EXIT}{code}");
     for (name, out) in [("stdout", &r.stdout), ("stderr", &r.stderr)] {
         if let Some(out) = out.as_deref().filter(|o| !o.is_empty()) {
             let out = match r.truncated == Some(true) && name == "stdout" {
@@ -275,6 +314,17 @@ fn exec_result(r: &BridgeResult, clean: &dyn Fn(&str) -> String) -> ToolResult {
         text,
         cause: (code != 0).then_some(cause),
     }
+}
+
+/// 셸 명령을 다루는 길.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Commands {
+    /// 가둔 채 돌린다.
+    Confined,
+    /// 가두지 못한다 — 명령마다 묻는다.
+    Loose,
+    /// 돌리지 않는다.
+    Refused,
 }
 
 impl Tools {
@@ -315,6 +365,23 @@ impl Tools {
         self.core.notice()
     }
 
+    /// 이 폴더에서 셸 명령을 어떻게 다루는가.
+    pub fn commands(&self) -> Commands {
+        match self.core.confines_commands() {
+            _ if self.refuses_commands() => Commands::Refused,
+            None => Commands::Refused,
+            Some(true) => Commands::Confined,
+            Some(false) => Commands::Loose,
+        }
+    }
+
+    /// 지금 가지의 이름 — 연결할 때 믿기로 한 git 폴더에서만 읽는다. 받은 글이다.
+    pub async fn branch(&self) -> Option<String> {
+        let dir = self.core.git_dir()?;
+        let read = self.on_disk(move |_, _| Ok(git_trust::branch(&dir)));
+        read.await.ok()?
+    }
+
     /// 이 폴더에서 샌드박스가 뜨지 않아 셸 명령을 거절하고 있는가(Linux).
     pub fn refuses_commands(&self) -> bool {
         self.core.blocked().is_some()
@@ -330,6 +397,16 @@ impl Tools {
     pub fn with_mcp(mut self, servers: Arc<McpServers>, policy: McpPolicy) -> Tools {
         self.mcp = Some(McpTools::new(servers, policy));
         self
+    }
+
+    /// 붙여 둔 MCP 서버.
+    pub fn mcp(&self) -> Option<&McpServers> {
+        self.mcp.as_ref().map(|m| &*m.servers)
+    }
+
+    /// 켜 둔 곁 도구. 스킬은 모델에 보일 것이 있을 때만 참이다.
+    pub fn extras(&self) -> ExtraTools {
+        self.extras.shown()
     }
 
     /// 켜서 쓰는 도구(todo 등)를 낸다.
@@ -492,7 +569,7 @@ impl Tools {
                 lines.insert(0, skipped_text(*n));
             }
             if lines.is_empty() {
-                "(빈 폴더)".to_owned()
+                EMPTY_FOLDER.to_owned()
             } else {
                 lines.join("\n")
             }

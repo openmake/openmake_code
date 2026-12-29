@@ -1,12 +1,12 @@
 //! 연기 시험의 손과 눈 — 표준 입력 한 줄에 하나. `pick <Pick JSON>` 은 트레이 메뉴와 같은 길로 고르고, `eval <번호> <창> <JS>` 는 그
 //! 창에서 돌려 결과를 `eval <번호> <JSON>` 으로 찍는다(창이 없으면 `none`). `close <창>` 은 제목 줄의 닫기와 같은 물음을 낸다.
-//! `folder <경로>` 는 OS 의 폴더 고르기 창에서 대화할 폴더를 고른 것과 같다(그 창은 자동으로 누를 수 없다). `state` 는 지금 있는 창과 주 스레드가 도는지를 찍는다 — 창이 안
-//! 뜬 것과 떴는데 못 읽은 것을 가른다. 화면이 부르는 명령·권한·CSP 는 배포 빌드 그대로다. 격리 실행에서만 듣는다.
+//! `folder <경로>` 는 OS 의 폴더 고르기 창에서 대화할 폴더를 고른 것과 같다(그 창은 자동으로 누를 수 없다). `size <창> <폭> <높이>` 와 `theme <창> <light|dark>` 는
+//! 사람이 창을 끌고 OS 의 밝기를 바꾼 것과 같다. `state` 는 지금 있는 창과 주 스레드가 도는지를 찍는다 — 창이 안 뜬 것과 떴는데 못 읽은 것을 가른다. 화면이 부르는 명령·권한·CSP 는 배포 빌드 그대로다. 격리 실행에서만 듣는다.
 
 use std::io::BufRead;
 
 use omk_app_core::identity::ISOLATED_HOME_ENV;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, LogicalSize, Manager, Theme};
 
 use crate::app::App;
 
@@ -34,11 +34,37 @@ pub fn listen(app: AppHandle) {
                     }
                 }
                 Some(("folder", path)) => app.state::<App>().handle.chat_folder(path.to_owned()),
+                Some(("size", rest)) => size(&app, rest),
+                Some(("theme", rest)) => theme(&app, rest),
                 None if line == "state" => state(&app),
                 _ => println!("bad {line}"),
             }
         }
     });
+}
+
+fn size(app: &AppHandle, rest: &str) {
+    let mut p = rest.split(' ');
+    let w = p.next().and_then(|l| app.get_webview_window(l));
+    let mut side = || p.next().and_then(|n| n.parse::<f64>().ok());
+    match (w, side(), side()) {
+        (Some(w), Some(wide), Some(high)) => {
+            println!("size {:?}", w.set_size(LogicalSize::new(wide, high)));
+        }
+        _ => println!("bad size {rest}"),
+    }
+}
+
+fn theme(app: &AppHandle, rest: &str) {
+    let (label, name) = rest.split_once(' ').unwrap_or_default();
+    let look = match name {
+        "light" => Theme::Light,
+        _ => Theme::Dark,
+    };
+    match app.get_webview_window(label) {
+        Some(w) => println!("theme {:?}", w.set_theme(Some(look))),
+        None => println!("bad theme {rest}"),
+    }
 }
 
 fn eval(app: &AppHandle, id: String, label: &str, js: &str) {

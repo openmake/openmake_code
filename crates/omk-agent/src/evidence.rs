@@ -134,7 +134,7 @@ fn program(command: &str) -> &'static str {
 /// 갈래의 낱말 — 거절은 이벤트의 종류로 나타나므로 여기 오지 않는다.
 fn reason(cause: Cause) -> &'static str {
     match cause {
-        Cause::Denied => "denied",
+        Cause::Denied | Cause::Rejected => "denied",
         Cause::TimedOut => "timeout",
         Cause::BadCall => "bad_call",
         Cause::Exit(_) => "exit_code",
@@ -271,7 +271,7 @@ impl Asked<'_> {
     fn tool_end(&mut self, agent: Option<&str>, model: &str, c: &ToolCall, r: &ToolResult) {
         self.calls += 1;
         let Some(cause) = r.cause else { return };
-        let denied = cause == Cause::Denied;
+        let denied = matches!(cause, Cause::Denied | Cause::Rejected);
         if denied {
             self.denied += 1;
         } else {

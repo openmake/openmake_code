@@ -368,10 +368,13 @@ fn an_unasked_change_is_folded_below_its_tool() {
     let change = Change {
         path: "a.txt".into(),
         real: None,
-        what: ChangeKind::Edit(vec![
-            DiffLine::Removed("옛 줄".into()),
-            DiffLine::Added("새 줄".into()),
-        ]),
+        what: ChangeKind::Edit(
+            vec![
+                DiffLine::Removed("옛 줄".into()),
+                DiffLine::Added("새 줄".into()),
+            ]
+            .into(),
+        ),
     };
     let send = |f: &mut Fake| {
         let (summary, lines) = change_confirm::folded(&change).unwrap();
@@ -407,7 +410,7 @@ fn a_long_change_is_scrolled_and_says_what_is_left() {
     let change = Change {
         path: "a\r.txt".into(),
         real: None,
-        what: ChangeKind::Edit(lines),
+        what: ChangeKind::Edit(lines.into()),
     };
     let mut f = Fake::new(50, 12);
     let _answer = f.asked(&change_confirm::described(&change, Some("general")));

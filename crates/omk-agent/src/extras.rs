@@ -75,6 +75,13 @@ impl Extras {
         out
     }
 
+    pub(crate) fn shown(&self) -> ExtraTools {
+        ExtraTools {
+            skill: self.has(skill::SKILL),
+            ..self.on
+        }
+    }
+
     /// 켜진 도구의 이름인가. skill은 모델에 보일 스킬이 있을 때만이다.
     pub(crate) fn has(&self, name: &str) -> bool {
         (self.on.todo && name == todo::TODO)

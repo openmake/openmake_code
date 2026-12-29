@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use omk_bridge_core::closed::Closed;
 
-use crate::diff::{DiffLine, diff, stat};
+use crate::diff::{Diff, diff, stat};
 use crate::paths::{FILE_MAX_BYTES, Spot, locate_file};
 use crate::spec::{DELETE, EDIT, text};
 use crate::tools::{Cause, Failed, Tools};
@@ -25,15 +25,33 @@ pub struct Change {
     pub what: ChangeKind,
 }
 
+impl Change {
+    /// 바뀐 파일의 이름 — 되돌리기의 기록에 적히는 것과 같다. 링크를 지운 것만 링크의 이름이다.
+    pub fn changed(&self) -> &str {
+        let real = self
+            .real
+            .as_ref()
+            .filter(|_| self.what != ChangeKind::Unlink);
+        real.unwrap_or(&self.path)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeKind {
     /// 새 파일의 내용.
     New(String),
-    Edit(Vec<DiffLine>),
+    Edit(Diff),
     /// 지울 파일의 크기(bytes).
     Delete(u64),
     /// 링크를 지운다 — 가리키는 파일은 그대로다.
     Unlink,
+}
+
+impl ChangeKind {
+    /// 줄마다 견주지 못했다([`Diff::rough`]).
+    pub fn rough(&self) -> bool {
+        matches!(self, ChangeKind::Edit(d) if d.rough)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +61,9 @@ pub enum ChangeAnswer {
     All,
     No,
 }
+
+/// 확인에서 거부한 변경의 결과 — 이 글자와 같은가로 가린다.
+pub(crate) const CHANGE_REJECTED: &str = "사용자가 파일 변경을 거절했습니다";
 
 pub type ChangeConfirm =
     Box<dyn Fn(Change) -> Pin<Box<dyn Future<Output = ChangeAnswer> + Send>> + Send + Sync>;
@@ -86,10 +107,7 @@ impl Changes {
                 self.all.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            ChangeAnswer::No => Err(Failed::new(
-                Cause::Denied,
-                "사용자가 파일 변경을 거절했습니다",
-            )),
+            ChangeAnswer::No => Err(Failed::new(Cause::Denied, CHANGE_REJECTED)),
         }
     }
 }
@@ -147,7 +165,7 @@ fn fits(len: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// 쓰고 나면 다시 읽지 못할 글은 쓰지 않는다 — 다음 고침도 되돌리기도 할 수 없게 된다([`Tools::text`] 가 거절하는 것과 같다).
+/// 쓰고 나면 다시 읽지 못할 글은 쓰지 않는다 — 다음 고침도 되돌리기도 할 수 없게 된다([`Tools::content`] 가 거절하는 것과 같다).
 fn readable(after: &str) -> Result<(), String> {
     fits(after.len())?;
     if after.contains(UNREADABLE) {
@@ -281,23 +299,44 @@ impl Tools {
 
     /// 있는 파일의 내용. 글이 아니면 거절한다 — 깨진 바이트가 바뀐 채 다시 쓰인다.
     async fn content(&self, spot: &Spot) -> Result<Option<String>, String> {
+        let content = self.taken(spot).await?;
+        if content.as_ref().is_some_and(|c| c.contains(UNREADABLE)) {
+            return Err("UTF-8 글 파일이 아니라 고치지 않습니다".to_owned());
+        }
+        Ok(content)
+    }
+
+    /// 있는 파일을 읽은 그대로 — UTF-8 이 아닌 바이트는 U+FFFD 로 온다.
+    async fn taken(&self, spot: &Spot) -> Result<Option<String>, String> {
         if spot.len.is_none() {
             return Ok(None);
         }
         let r = self
             .send(&json!({"kind": "read", "path": spot.rel}))
             .await?;
-        let content = r.content.unwrap_or_default();
-        if content.contains(UNREADABLE) {
-            return Err("UTF-8 글 파일이 아니라 고치지 않습니다".to_owned());
-        }
-        Ok(Some(content))
+        Ok(Some(r.content.unwrap_or_default()))
+    }
+
+    /// 파일에 정말 그 글로 적혀 있는가 — U+FFFD 가 든 글은 읽은 것만으로 깨진 것과 가를 수 없다.
+    async fn spelled(&self, spot: &Spot, content: &str) -> bool {
+        let (rel, want) = (spot.rel.clone(), content.to_owned());
+        let same = move |root: &str, _: &Closed| {
+            let on_disk = std::fs::read(Path::new(root).join(rel));
+            Ok(on_disk.is_ok_and(|b| b == want.as_bytes()))
+        };
+        self.on_disk(same).await.unwrap_or(false)
     }
 
     /// 파일의 내용(없으면 None) — 경로 검사는 다른 도구와 같다. 글이 아니면 Err.
     pub async fn text(&self, path: &str) -> Result<Option<String>, String> {
         let spot = self.file(path).await?;
-        self.content(&spot).await
+        let content = self.taken(&spot).await?;
+        if let Some(c) = &content
+            && (c.contains('\0') || c.contains('\u{fffd}') && !self.spelled(&spot, c).await)
+        {
+            return Err("UTF-8 글 파일이 아닙니다".to_owned());
+        }
+        Ok(content)
     }
 
     /// 지금 파일의 권한(유닉스의 아홉 비트) — 없거나 링크면 `None`.
@@ -438,24 +477,22 @@ impl Tools {
         };
         let link = name == DELETE && self.entry(&spot.rel).await.is_some_and(|e| e.link);
         let (what, done) = match (&before, &after) {
-            (_, None) if link && spot.len.is_some() => {
-                (ChangeKind::Unlink, "지웠습니다".to_owned())
-            }
+            (_, None) if link && spot.len.is_some() => (ChangeKind::Unlink, DELETED.to_owned()),
             (_, None) => {
                 let len = spot.len.ok_or_else(missing)?;
-                (ChangeKind::Delete(len), "지웠습니다".to_owned())
+                (ChangeKind::Delete(len), DELETED.to_owned())
             }
             (None, Some(new)) => (
                 ChangeKind::New(new.clone()),
-                format!("새로 만들었습니다({} bytes)", new.len()),
+                format!("{MADE}{} bytes)", new.len()),
             ),
             (Some(old), Some(new)) if old == new => {
-                return Ok(format!("이미 같은 내용입니다: {}", spot.rel));
+                return Ok(format!("{SAME}{}", spot.rel));
             }
             (Some(old), Some(new)) => {
-                let lines = diff(old, new);
-                let done = format!("고쳤습니다({})", stat(&lines));
-                (ChangeKind::Edit(lines), done)
+                let diff = diff(old, new);
+                let done = format!("{EDITED}{})", stat(&diff.lines));
+                (ChangeKind::Edit(diff), done)
             }
         };
         let change = Change {
@@ -513,6 +550,83 @@ impl Tools {
             });
         }
         Ok(format!("{done}: {}", spot.rel))
+    }
+}
+
+const MADE: &str = "새로 만들었습니다(";
+const EDITED: &str = "고쳤습니다(";
+const DELETED: &str = "지웠습니다";
+const SAME: &str = "이미 같은 내용입니다: ";
+
+/// 결과 글에 적힌 변경.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToldChange {
+    pub path: String,
+    pub what: ChangeTold,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeTold {
+    Made {
+        bytes: usize,
+    },
+    Edited {
+        added: usize,
+        removed: usize,
+    },
+    Deleted,
+    /// 이미 그 내용이라 바꾸지 않았다.
+    Same,
+}
+
+/// 파일을 바꾸는 도구의 결과 글을 다시 읽는다. 바꾸지 못한 까닭이면 `None`.
+pub fn told_change(text: &str) -> Option<ToldChange> {
+    let of = |path: &str, what| {
+        Some(ToldChange {
+            path: path.to_owned(),
+            what,
+        })
+    };
+    if let Some(path) = text.strip_prefix(SAME) {
+        return of(path, ChangeTold::Same);
+    }
+    if let Some(rest) = text.strip_prefix(MADE) {
+        let (bytes, path) = rest.split_once(" bytes): ")?;
+        let bytes = bytes.parse().ok()?;
+        return of(path, ChangeTold::Made { bytes });
+    }
+    if let Some(rest) = text.strip_prefix(EDITED) {
+        let (stat, path) = rest.split_once("): ")?;
+        let (added, removed) = stat.strip_prefix('+')?.split_once(" -")?;
+        let (added, removed) = (added.parse().ok()?, removed.parse().ok()?);
+        return of(path, ChangeTold::Edited { added, removed });
+    }
+    let path = text.strip_prefix(DELETED)?.strip_prefix(": ")?;
+    of(path, ChangeTold::Deleted)
+}
+
+#[cfg(test)]
+mod told_tests {
+    use super::*;
+
+    #[test]
+    fn a_result_is_read_back() {
+        let of = |t: &str| told_change(t).map(|t| (t.path, t.what));
+        let made = ChangeTold::Made { bytes: 12 };
+        let edited = ChangeTold::Edited {
+            added: 1,
+            removed: 20,
+        };
+        for (text, want) in [
+            (format!("{MADE}12 bytes): a): b"), Some(made)),
+            (format!("{EDITED}+1 -20): a): b"), Some(edited)),
+            (format!("{DELETED}: a): b"), Some(ChangeTold::Deleted)),
+            (format!("{SAME}a): b"), Some(ChangeTold::Same)),
+            ("파일이 없습니다: a".to_owned(), None),
+            (format!("{EDITED}+x -1): a"), None),
+        ] {
+            assert_eq!(of(&text), want.map(|w| ("a): b".to_owned(), w)), "{text}");
+        }
     }
 }
 

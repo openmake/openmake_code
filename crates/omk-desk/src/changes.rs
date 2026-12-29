@@ -4,8 +4,9 @@
 
 use omk_agent::{ChangeKind, line_diff};
 
-use crate::desk::Session;
-use crate::undo_store::Entry;
+use crate::desk::Look;
+use crate::undo::sha;
+use crate::undo_store::{Entry, UndoStore};
 
 /// 한 파일에 한 일을 접은 것.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -59,6 +60,8 @@ pub fn span(entries: &[Entry]) -> Vec<Span> {
 pub struct File {
     pub path: String,
     pub now: Now,
+    /// [`Sides::outside`].
+    pub outside: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,29 +81,124 @@ pub enum Now {
 }
 
 /// `all` 이면 대화 전체, 아니면 마지막으로 변경이 있던 질문. 처음과 같아진 파일은 없다. 차례는 처음 바뀐 차례다.
-pub async fn of(session: &Session, all: bool) -> Vec<File> {
+pub async fn of(look: &Look, all: bool) -> Vec<File> {
+    let mut out = Vec::new();
+    for s in spans(look, all) {
+        out.extend(read(look, s).await.file());
+    }
+    out
+}
+
+/// 바뀐 파일 하나의 두 글 — [`of`] 와 달리 처음과 같아진 파일도 준다. 그 범위에서 바꾼 적이 없는 이름이면 `None`.
+pub async fn one(look: &Look, all: bool, named: impl Fn(&str) -> bool) -> Option<Sides> {
+    let span = spans(look, all).into_iter().find(|s| named(&s.path))?;
+    Some(read(look, span).await)
+}
+
+/// [`of`] 와 같되 열지 않은 대화의 것 — 디스크의 파일은 읽지 않고, 저장소에 남은 마지막 내용을 지금으로 본다. 그 뒤에 사람이 고친 것은 없다.
+pub fn stored(store: &UndoStore, all: bool) -> Vec<File> {
+    let spans = stored_spans(store, all).into_iter();
+    spans.filter_map(|s| kept(store, s).file()).collect()
+}
+
+/// [`one`] 과 같되 열지 않은 대화의 것([`stored`]).
+pub fn stored_one(store: &UndoStore, all: bool, named: impl Fn(&str) -> bool) -> Option<Sides> {
+    let mut spans = stored_spans(store, all).into_iter();
+    Some(kept(store, spans.find(|s| named(&s.path))?))
+}
+
+fn stored_spans(store: &UndoStore, all: bool) -> Vec<Span> {
+    let question = (!all).then(|| store.last_question());
+    span(&store.standing(question))
+}
+
+fn kept(store: &UndoStore, s: Span) -> Sides {
+    let old = first(store, &s);
+    let now = match &s.after {
+        Some(sha) if old.is_some() => store.blob(sha).map(Some),
+        _ => Ok(None),
+    };
+    Sides {
+        path: s.path,
+        old,
+        now,
+        outside: false,
+    }
+}
+
+/// 바꾸기 전 내용. 남아 있지 않으면 `None`.
+fn first(store: &UndoStore, s: &Span) -> Option<Option<String>> {
+    match &s.before {
+        _ if s.lost => None,
+        None => Some(None),
+        Some(sha) => store.blob(sha).ok().map(Some),
+    }
+}
+
+/// 한 파일의 바꾸기 전과 지금. 없는 파일은 안쪽이 `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sides {
+    pub path: String,
+    /// 바꾸기 전 내용이 남아 있지 않으면 바깥이 `None`.
+    pub old: Option<Option<String>>,
+    /// 읽지 못했으면 그 까닭.
+    pub now: Result<Option<String>, String>,
+    /// 대화가 마지막으로 둔 내용과 지금이 다르다 — 그 뒤에 사람이나 명령이 바꿨다. 견준 것에 그 줄도 들어 있다.
+    pub outside: bool,
+}
+
+impl Sides {
+    /// 견준다 — 큰 파일이면 오래 걸린다. 같으면 보일 것이 없다.
+    pub fn file(self) -> Option<File> {
+        let now = match self.old {
+            None => Some(Now::NoRecord),
+            Some(old) => compare(old, self.now),
+        };
+        now.map(|now| File {
+            path: self.path,
+            now,
+            outside: self.outside,
+        })
+    }
+}
+
+/// 바뀐 파일들 — [`of`] 를 하나씩 하려는 쪽이 [`read`] 와 함께 쓴다.
+pub fn spans(look: &Look, all: bool) -> Vec<Span> {
     let entries = {
-        let store = session.store();
+        let store = look.store();
         if all {
             store.all().to_vec()
         } else {
             store.of(store.last_question())
         }
     };
-    let mut out = Vec::new();
-    for s in span(&entries) {
-        let old = match &s.before {
-            _ if s.lost => None,
-            None => Some(None),
-            Some(sha) => session.store().blob(sha).ok().map(Some),
-        };
-        let now = match old {
-            None => Some(Now::NoRecord),
-            Some(old) => compare(old, session.tools.text(&s.path).await),
-        };
-        out.extend(now.map(|now| File { path: s.path, now }));
+    span(&entries)
+}
+
+/// 파일 하나의 두 글을 읽는다. 견주지는 않는다.
+pub async fn read(look: &Look, s: Span) -> Sides {
+    let old = first(&look.store(), &s);
+    // 견줄 것이 없으면 읽지 않는다.
+    let now = match &old {
+        None => Ok(None),
+        Some(_) => look.tools.text(&s.path).await,
+    };
+    let outside = match &now {
+        Ok(text) if old.is_some() => {
+            let now = sha(text.as_deref());
+            let store = look.store();
+            store
+                .settled(&s.path)
+                .is_some_and(|was| was != now.as_deref())
+        }
+        _ => false,
+    };
+    Sides {
+        path: s.path,
+        old,
+        now,
+        outside,
     }
-    out
 }
 
 /// 없는 파일은 `None`. 같으면 보일 것이 없다.

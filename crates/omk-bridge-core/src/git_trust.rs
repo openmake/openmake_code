@@ -101,6 +101,17 @@ pub fn read_regular_file(p: &str, max: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&std::fs::read(p).ok()?).into_owned())
 }
 
+/// `HEAD` 는 한 줄이다 — 이보다 크면 읽지 않는다.
+const HEAD_MAX_BYTES: u64 = 4096;
+
+/// 믿는 git 폴더([`detect_git`] 이 정한 것)의 지금 가지 — git 을 띄우지 않고 `HEAD` 만 읽는다. 가지에 있지 않거나(커밋을 직접 꺼냄)
+/// 읽지 못하면 `None`. `.invalid` 는 reftable 저장소가 `HEAD` 에 적어 두는 자리표시다.
+pub fn branch(git_dir: &str) -> Option<String> {
+    let head = read_regular_file(&join(&[git_dir, "HEAD"]), HEAD_MAX_BYTES)?;
+    let name = head.strip_prefix("ref: refs/heads/")?.trim_end();
+    (!name.is_empty() && name != ".invalid").then(|| name.to_owned())
+}
+
 /// gitfile(`gitdir: <경로>`)이 가리키는 곳의 realpath — 상대 경로는 gitfile 이 있는 폴더 기준. 코어가 직접 읽어 해석한다:
 /// 일반 파일·크기 상한 안·`gitdir: ` 로 시작하는 한 줄만 받는다(리뷰 N2·N3). git(`read_gitfile_gently`)처럼 끝의 `\r`·`\n` 은
 /// 모두 떼고, `file` 이 심링크면 따라가 그 대상(일반 파일)을 읽는다 — 상대 경로는 대상이 아니라 `file` 자리 기준이다(git 실측,
@@ -489,7 +500,40 @@ pub fn assert_git_path_allowed(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::within;
+
+    /// 가지에 있을 때의 이름만 준다. 링크와 큰 파일은 읽지 않는다.
+    #[test]
+    fn branch_reads_only_a_plain_head() {
+        let dir = std::env::temp_dir().join(format!("omk-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (at, head) = (dir.to_str().unwrap(), dir.join("HEAD"));
+        assert_eq!(super::branch(at), None);
+        let long = format!("ref: refs/heads/{}\n", "a".repeat(5000));
+        for (text, want) in [
+            ("ref: refs/heads/main\n", Some("main")),
+            ("ref: refs/heads/topic/한글", Some("topic/한글")),
+            ("ref: refs/heads/\n", None),
+            ("ref: refs/heads/.invalid\n", None),
+            ("ref: refs/remotes/origin/main\n", None),
+            ("9a93f3a2e1c0d5b4a39281706f5e4d3c2b1a0918\n", None),
+            ("SECRET\n", None),
+            (&long, None),
+        ] {
+            std::fs::write(&head, text).unwrap();
+            assert_eq!(super::branch(at).as_deref(), want, "{text:.60}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.join("else"), "ref: refs/heads/main\n").unwrap();
+            std::fs::remove_file(&head).unwrap();
+            std::os::unix::fs::symlink("else", &head).unwrap();
+            assert_eq!(super::branch(at), None);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn within_is_segment_based() {

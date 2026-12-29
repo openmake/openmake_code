@@ -527,9 +527,9 @@ impl Model {
         if self.quit {
             return;
         }
-        let first = self.dialogs.is_empty();
+        let before = self.dialogs.front_id();
         self.dialogs.push(Kind::Message(m));
-        if first {
+        if self.dialogs.front_id() != before {
             self.push(Effect::Dialog);
         }
     }

@@ -377,6 +377,18 @@ impl UndoStore {
             .collect()
     }
 
+    /// 되돌려 두지 않은 것(쓴 차례). `question` 이 없으면 모든 질문의 것이다.
+    pub fn standing(&self, question: Option<usize>) -> Vec<Entry> {
+        let undone = self.undone();
+        let stands = |e: &&Entry| {
+            question.is_none_or(|q| q == e.question)
+                && !undone
+                    .get(&e.question)
+                    .is_some_and(|paths| paths.contains(e.path.as_str()))
+        };
+        self.entries.iter().filter(stands).cloned().collect()
+    }
+
     pub fn all(&self) -> &[Entry] {
         &self.entries
     }
@@ -449,6 +461,20 @@ impl UndoStore {
         let mut left = self.of(question);
         left.retain(|e| undone.contains(e.path.as_str()) == redo);
         left
+    }
+
+    /// 우리가 마지막으로 둔 내용(조각의 이름, 없는 파일이면 안쪽이 `None`) — 되돌린 변경은 치지 않는다. 바꾼 적이 없거나 담지 못했으면
+    /// `None`.
+    pub fn settled(&self, path: &str) -> Option<Option<&str>> {
+        let undone = self.undone();
+        let of = || self.entries.iter().filter(|e| e.path == path);
+        let kept = |e: &&Entry| !undone.get(&e.question).is_some_and(|p| p.contains(path));
+        let (e, sha) = match of().rfind(kept) {
+            Some(e) => (e, &e.after),
+            // 모두 되돌렸다.
+            None => of().next().map(|e| (e, &e.before))?,
+        };
+        (!e.lost).then_some(sha.as_deref())
     }
 
     /// `/undo`가 되돌릴 질문.

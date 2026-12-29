@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use omk_api::ApiError;
 use serde_json::Value;
@@ -14,7 +15,7 @@ use crate::agents::{self, Access, Subagent};
 use crate::change::Change;
 use crate::chat::{ChatClient, Message, ToolCall, is_object};
 use crate::compact::{self, Compacted};
-use crate::conversation::{Conversation, text_tokens};
+use crate::conversation::{Conversation, How, Settled, text_tokens};
 use crate::extras::MAIN_ONLY;
 use crate::guidance::{Guidance, GuidanceSlot};
 use crate::spec::TASK;
@@ -381,7 +382,7 @@ async fn turns(
     if let Some(g) = &guidance {
         on_event(Event::Guided(g));
     }
-    talk.push_question(question, |t| me.hide(t));
+    talk.push_question(question, &opts.model, |t| me.hide(t));
     let mut failures = Failures::default();
     for turn in 1..=opts.max_steps {
         // 도는 동안에도 서버가 끄거나 바꿀 수 있다.
@@ -449,6 +450,7 @@ async fn turns(
             let _ = me.tools.take_change();
             let _ = me.tools.take_todos();
             on_event(Event::ToolStart(call));
+            let (began, before) = (Instant::now(), me.tools.asker.waits());
             let mut same = 0;
             let result = if cut_off {
                 ToolResult::failed(
@@ -477,12 +479,16 @@ async fn turns(
                         .call(me.access(), &call.name, &call.arguments)
                         .await
                 };
+                if r.cause == Some(Cause::Denied) && me.tools.asker.waits().asked > before.asked {
+                    r.cause = Some(Cause::Rejected);
+                }
                 r.text = me.hide(&r.text);
                 same = failures.note(call, r.ok);
                 r
             };
-            if let Some(change) = me.tools.take_change() {
-                on_event(Event::Changed(&change));
+            let change = me.tools.take_change();
+            if let Some(change) = &change {
+                on_event(Event::Changed(change));
             }
             if let Some(mut items) = me.tools.take_todos() {
                 // 세션 파일에 남고 압축 뒤의 요청에 다시 실린다 — 다른 도구 결과처럼 가린다.
@@ -492,13 +498,24 @@ async fn turns(
                 on_event(Event::Todo(&items));
                 talk.set_todos(items);
             }
+            let waited = me.tools.asker.waits().took.saturating_sub(before.took);
+            let took = began.elapsed().saturating_sub(waited);
+            let settled = Settled {
+                how: match result.cause {
+                    _ if result.ok => How::Done,
+                    Some(Cause::Rejected) => How::Denied,
+                    _ => How::Failed,
+                },
+                ms: u64::try_from(took.as_millis()).ok(),
+                path: change.map(|c| me.hide(c.changed())),
+            };
             on_event(Event::ToolEnd(call, &result));
             let from = me.tools.received(call).filter(|_| result.ok);
             let m = Message::Tool {
                 call_id: call.id.clone(),
                 content: result.text,
             };
-            talk.push_from(m, from);
+            talk.push_result(m, from, settled);
             if same >= SAME_FAILURES_MAX {
                 return Err(AgentError::SameFailure {
                     tool: call.name.clone(),

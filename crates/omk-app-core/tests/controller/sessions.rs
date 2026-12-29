@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use omk_app_core::agent::Msg;
-use omk_app_core::chat::model::{Said, State as Chat};
+use omk_app_core::chat::compare::Diff;
+use omk_app_core::chat::model::{Finished, Said, State as Chat};
 use omk_app_core::sessions::{State, View};
 use omk_desk::sessions::Store;
 
@@ -94,7 +95,7 @@ impl Past {
     }
 
     fn list(&self) -> View {
-        self.app.handle.sessions_find(String::new());
+        self.app.handle.sessions_find(String::new(), false);
         self.until("목록", |v| !v.loading)
     }
 
@@ -135,7 +136,8 @@ fn a_past_chat_opens_in_this_window() {
         Said::Answer("앞의 답".into()),
         Said::Question("둘째".into()),
     ];
-    p.app.talk(Msg::Past(said, "여기까지".into()));
+    p.app
+        .talk(Msg::Past(said, "여기까지".into(), Some(Finished::Stopped)));
     p.app.talk(Msg::Opened(omk_app_core::chat::model::Head {
         id: Some(id.clone()),
         ..head()
@@ -164,10 +166,60 @@ fn a_past_chat_opens_in_this_window() {
     );
     assert!(blocks[1].to_string().contains("앞의 답"));
     assert_eq!(blocks[1]["open"], false);
+    assert_eq!(p.app.chat().ended, Some(Finished::Stopped));
     // 지금 대화는 다시 열지 않는다.
     p.app.handle.sessions_open(id);
     assert_eq!(p.view().error, Some(NOT_NOW.into()));
     assert_eq!(p.opened(), 1);
+}
+
+/// 열지 않은 대화의 줄은 그 대화의 것으로 편다. 번호가 열린 대화의 것이면 펴지 않고, 없는 대화는 까닭을 말한다.
+#[test]
+fn a_row_of_another_chat_is_opened_from_that_chat() {
+    let p = Past::new("parts");
+    let (id, mut journal) = p.store.start().unwrap();
+    let call = serde_json::json!({"id": "c", "name": "read", "arguments": "{}"});
+    for line in [
+        serde_json::json!({"type": "user", "n": 0, "text": "질문"}),
+        serde_json::json!({"type": "assistant", "n": 1, "text": "", "tool_calls": [call]}),
+        serde_json::json!({"type": "tool", "n": 2, "call_id": "c", "content": "저장된 내용"}),
+    ] {
+        journal(&line.to_string()).unwrap();
+    }
+    drop(journal);
+    let (h, rt) = (&p.app.handle, &p.app.rt);
+    let look = rt.block_on(h.session_look(id.clone(), None)).unwrap();
+    let row = serde_json::to_value(&look.blocks[1]).unwrap();
+    assert_eq!(
+        (&row["state"], &row["detail"]),
+        (&"unknown".into(), &true.into())
+    );
+    let number = row["id"].as_u64().unwrap();
+    let tool = |n, session: &str| rt.block_on(h.chat_tool(n, Some(session.into()))).unwrap();
+    assert_eq!(tool(number, &id).output.as_deref(), Some("저장된 내용"));
+    // 열린 대화의 번호로는 다른 대화의 것을 주지 않는다.
+    for n in [1, 2] {
+        assert!(!tool(n, &id).accepted);
+    }
+    let changed = rt.block_on(h.chat_changed(true, Some(id.clone()))).unwrap();
+    assert!(changed.accepted && !changed.undo && !changed.redo && changed.files.is_empty());
+    fs::remove_file(p.store.dir().join(format!("{id}.jsonl"))).unwrap();
+    for none in [
+        &*id,
+        "../../etc/passwd",
+        "00000000-0000-4000-8000-000000000000",
+    ] {
+        let got = tool(number, none);
+        assert!(!got.accepted && !got.text.unwrap().is_empty());
+        let session = Some(none.to_owned());
+        assert!(
+            !rt.block_on(h.chat_changed(true, session.clone()))
+                .unwrap()
+                .accepted
+        );
+        let diff = rt.block_on(h.chat_diff("a".into(), true, session)).unwrap();
+        assert!(matches!(diff, Diff::Refused { .. }));
+    }
 }
 
 /// 업데이트의 안내와 물음이 떠 있어도 이을지 먼저 묻는다. 답하면 그것이 다시 앞에 온다.
@@ -177,10 +229,13 @@ fn going_elsewhere_is_asked_before_the_update_questions() {
     let a = &p.app;
     a.fake.lock().update = Some(Choice::Update(block()));
     let id = p.elsewhere();
+    let drawn = || a.fake.all().iter().filter(|l| *l == "dialog true").count();
     let asked = |question: &str| {
+        let before = drawn();
         a.handle.sessions_open(id.clone());
         p.until("물음", |v| v.asking);
         assert_eq!(a.title(), "이 대화를 다른 연결로 이어 갈까요?");
+        assert!(drawn() > before, "앞에 선 물음을 창에 다시 그리지 않았다");
         a.press(Button::Choice(1));
         p.until("거둠", |v| v.opening.is_none());
         assert_eq!(a.front().as_deref(), Some(question));
@@ -270,7 +325,7 @@ fn what_changed_while_asking_is_seen_again() {
     p.until("물음", |v| v.asking);
     p.app
         .rt
-        .block_on(p.app.handle.chat_send("먼저".into()))
+        .block_on(p.app.handle.chat_send("먼저".into(), None))
         .unwrap();
     p.app.title();
     p.app.press(Button::Choice(0));
@@ -293,7 +348,100 @@ fn what_changed_while_asking_is_seen_again() {
     assert_eq!((p.opened(), p.app.chat().state), (0, Chat::Idle));
 }
 
-/// 다른 폴더의 것, 없는 것, 다른 창이 쓰는 것은 열지 않는다.
+/// 다른 폴더의 대화는 그 폴더에서 연다 — 폴더를 새로 고를 때처럼 그 폴더를 보고, 다른 곳으로 가면 묻는다. 거절하면 옮기지 않는다.
+#[test]
+fn a_past_chat_of_another_folder_opens_there() {
+    let p = Past::new("moves");
+    let other = p.root.join("other");
+    let there = Store::new(&p.root.join("base"), other.to_str().unwrap()).unwrap();
+    let id = Past::saved_in(&there, "https://old.example.com/v1");
+    let work = p.view().folder;
+    p.app.handle.sessions_find(String::new(), true);
+    let v = p.until("모든 폴더", |v| !v.loading && v.all);
+    assert_eq!(v.rows[0].folder.as_ref().unwrap().name, "other");
+
+    p.app.handle.sessions_open(id.clone());
+    p.until("물음", |v| v.asking);
+    p.app.fake.wait(&format!("ready {}", there.folder()));
+    p.app.press(Button::Choice(1));
+    let v = p.until("거둠", |v| v.opening.is_none());
+    assert_eq!((v.folder, p.opened()), (work.clone(), 0));
+    assert_eq!(p.app.chat().state, Chat::Idle);
+
+    p.app.handle.sessions_open(id.clone());
+    p.until("물음", |v| v.asking);
+    p.app.press(Button::Choice(0));
+    p.app.fake.wait(&format!("talk past {id} true"));
+    let v = p.view();
+    assert_eq!(v.folder, format!("짧은 {}", there.folder()));
+    // 모든 폴더의 목록은 폴더를 옮겨도 남는다.
+    assert_eq!((v.opened, v.all, v.rows.len()), (1, true, 1));
+
+    // 폴더가 없어진 것은 옮기지도 묻지도 않는다.
+    p.app.talk(Msg::Opened(head()));
+    let gone = p.root.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let lost = Store::new(&p.root.join("base"), gone.to_str().unwrap()).unwrap();
+    let lost = Past::saved_in(&lost, "https://old.example.com/v1");
+    fs::remove_dir(&gone).unwrap();
+    p.app.handle.sessions_open(lost);
+    let v = p.until("거절", |v| v.opening.is_none());
+    let s = Strings::new(Lang::Ko);
+    assert_eq!(v.error.unwrap().text, s.get("said.sessionFolderGone"));
+    assert_eq!(v.folder, format!("짧은 {}", there.folder()));
+    assert_eq!(p.app.front(), None);
+}
+
+/// 한 대화가 일하거나 묻는 동안에도 다른 대화를 읽는다. 열려 있는 대화는 그대로다.
+#[test]
+fn another_chat_is_read_while_one_works() {
+    let p = Past::new("reads");
+    let id = p.elsewhere();
+    let look = |id: &str| {
+        let h = &p.app.handle;
+        p.app
+            .rt
+            .block_on(h.session_look(id.to_owned(), None))
+            .unwrap()
+    };
+    let now = p.here();
+    p.app.talk(Msg::Closed);
+    p.app
+        .handle
+        .chat_folder(p.root.join("work").to_str().unwrap().into());
+    p.app.until("여는 중", |a| a.chat().state == Chat::Opening);
+    p.app.talk(Msg::Opened(omk_app_core::chat::model::Head {
+        id: Some(now.clone()),
+        ..head()
+    }));
+    p.app
+        .rt
+        .block_on(p.app.handle.chat_send("일해".into(), None))
+        .unwrap();
+    let before = p.app.chat();
+    assert_eq!(before.state, Chat::Running);
+    let live = before.live.clone().unwrap();
+    assert_eq!((&live.id, live.state), (&now, Chat::Running));
+
+    let shown = look(&id);
+    assert!(shown.accepted && shown.error.is_none());
+    assert_eq!((shown.blocks.len(), &*shown.id), (1, &*id));
+    let then = shown.head.unwrap();
+    assert_eq!(
+        (then.host.as_deref(), then.model),
+        (Some("old.example.com"), None)
+    );
+    // 이 창의 대화는 쥐고 있는 것으로 답한다.
+    let mine = look(&now).head.unwrap();
+    assert_eq!(mine.model.as_deref(), Some("m"));
+    let none = look("../../base/config");
+    assert!(!none.accepted && none.error.is_some() && none.blocks.is_empty());
+    assert_eq!(p.app.chat(), before);
+    // 일하는 동안에는 옮겨 열지 않는다.
+    assert_eq!(p.refused(&id), NOT_NOW);
+}
+
+/// 없는 것과 다른 창이 쓰는 것은 열지 않는다.
 #[test]
 fn what_is_not_here_is_not_opened() {
     let p = Past::new("not-here");
@@ -305,9 +453,8 @@ fn what_is_not_here_is_not_opened() {
     assert_eq!(p.list().rows[0].state, State::Busy);
     let s = Strings::new(Lang::Ko);
     assert_eq!(p.refused(&busy), s.get("said.sessionBusy"));
-    let none = p.refused(&far);
+    let none = p.refused("00000000-0000-4000-8000-000000000000");
     assert_eq!(none, s.get("said.sessionGone"));
-    assert_eq!(p.refused("00000000-0000-4000-8000-000000000000"), none);
     assert_eq!(p.refused("../../base/config"), none);
     assert_eq!(p.app.chat().state, Chat::Idle);
 

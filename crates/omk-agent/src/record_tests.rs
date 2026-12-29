@@ -3,10 +3,12 @@
 
 use std::sync::{Arc, Mutex};
 
+use serde_json::json;
+
 use crate::chat::{Message, ToolCall};
 use crate::conversation::Conversation;
 use crate::received::{Place, Received, Withdrawn};
-use crate::record::{Loaded, load};
+use crate::record::{Header, Loaded, load};
 
 const HEAD: &str = r#"{"type":"session","version":1,"id":"i","folder":"/w","created":"t"}"#;
 /// 받은 글에만 있는 말.
@@ -50,7 +52,7 @@ fn written(p: &mut Pick) -> Vec<Vec<u8>> {
         } else {
             "질문 \",\\\"origin\\\":"
         };
-        c.push_question(&format!("{text} {q}"), str::to_owned);
+        c.push_question(&format!("{text} {q}"), "m", str::to_owned);
         for turn in 0..p.below(3) {
             // 같은 id 를 다시 쓰는 서버도 있다.
             let ids: Vec<String> = (0..1 + p.below(3)).map(|i| format!("c{i}")).collect();
@@ -210,7 +212,7 @@ fn a_damaged_file_never_breaks_the_request_or_brings_back_withdrawn_text() {
             to.lock().unwrap().push(l.as_bytes().to_vec());
             Ok(())
         }));
-        c.push_question("이어서", str::to_owned);
+        c.push_question("이어서", "m", str::to_owned);
         let summed = p.below(2) == 0;
         if summed {
             c.summarize(c.len() - 1, "새 요약".into());
@@ -276,4 +278,148 @@ fn a_result_nobody_asked_for_is_told() {
     assert!(opened(&[Q0, asked, stray]).notices.is_empty());
     let late = stray.replace(":2,", ":3,");
     assert_eq!(opened(&[Q0, asked, next, &late]).notices, got.notices);
+}
+
+/// 하위 에이전트의 호출은 맡긴 호출 바로 뒤에 온다. 결과가 없는 호출은 멈춘 것이다. 모델에 보낼 것에는 더하지 않는다.
+#[test]
+fn what_was_done_is_told_in_order() {
+    use crate::conversation::Told;
+    let call = |id: &str, name: &str| json!({"id": id, "name": name, "arguments": "{}"});
+    let task = |entry: serde_json::Value| json!({"type": "task", "turn": 1, "call_id": "t", "agent": "a", "entry": entry});
+    let head = Header {
+        id: "i".into(),
+        folder: "/w".into(),
+        created: "2026-12-29T00:00:00Z".into(),
+    };
+    let lines = [
+        json!({"type": "user", "n": 0, "text": "하나"}),
+        json!({"type": "assistant", "n": 1, "text": "맡긴다", "tool_calls": [call("t", "task"), call("c", "read")]}),
+        task(json!({"type": "user", "n": 0, "text": "하위의 질문"})),
+        task(
+            json!({"type": "assistant", "n": 1, "text": "하위의 말", "tool_calls": [call("c", "list")]}),
+        ),
+        task(json!({"type": "tool", "n": 2, "call_id": "c", "content": "안"})),
+        json!({"type": "tool", "n": 2, "call_id": "t", "content": "맡긴 결과"}),
+        json!({"type": "tool", "n": 3, "call_id": "c", "content": "밖"}),
+        json!({"type": "user", "n": 4, "text": "둘"}),
+        json!({"type": "assistant", "n": 5, "text": "", "tool_calls": [call("c", "exec")]}),
+    ];
+    let mut bytes = head.line();
+    for l in &lines {
+        bytes.push_str(&format!("\n{l}"));
+    }
+    let loaded = load(bytes.as_bytes()).unwrap();
+    assert!(loaded.notices.is_empty());
+    let told: Vec<String> = loaded
+        .conversation
+        .told()
+        .iter()
+        .map(|t| match t {
+            Told::Said(_, text) => (*text).to_owned(),
+            Told::Called(c) => format!("{} {} {} {:?}", c.question, c.inner, c.call.name, c.result),
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "하나",
+            "맡긴다",
+            "1 false task Some(\"맡긴 결과\")",
+            "1 true list Some(\"안\")",
+            "1 false read Some(\"밖\")",
+            "둘",
+            "2 false exec None",
+        ]
+    );
+    // 첫 줄은 시스템 프롬프트다.
+    let sent = format!("{:?}", &loaded.conversation.messages()[1..]);
+    assert!(!sent.contains("list") && !sent.contains("하위의"), "{sent}");
+}
+
+/// 어떻게 끝났는지는 적은 대로 다시 읽고, 적지 않은 옛 줄과 모르는 말은 모른다고 한다.
+#[test]
+fn how_things_ended_is_read_back() {
+    use crate::conversation::{Finish, How, Settled, Told};
+    let lines = Arc::new(Mutex::new(vec![HEAD.to_owned()]));
+    let to = Arc::clone(&lines);
+    let mut c = Conversation::default();
+    c.save_to(Box::new(move |l| {
+        to.lock().unwrap().push(l.to_owned());
+        Ok(())
+    }));
+    let settled = Settled {
+        how: How::Denied,
+        ms: Some(12),
+        path: Some("dir/a".into()),
+    };
+    let call = |id: &str| Message::Assistant {
+        text: String::new(),
+        tool_calls: vec![ToolCall {
+            id: id.into(),
+            name: "edit".into(),
+            arguments: "{}".into(),
+        }],
+    };
+    let result = Message::Tool {
+        call_id: "a".into(),
+        content: "결과".into(),
+    };
+    c.push_question("하나", "모델 KEY", |t| t.replace("KEY", "***"));
+    let mut ending = c.ending();
+    c.push(call("a"));
+    c.push_result(result.clone(), None, settled.clone());
+    ending.set(Finish::Done);
+    drop(ending);
+    c.push_question("둘", "m2", str::to_owned);
+    // 도는 중에 버려졌다.
+    let ending = c.ending();
+    c.push(call("b"));
+    drop(ending);
+    drop(c);
+
+    let read = |lines: &[String]| load(lines.join("\n").as_bytes()).unwrap();
+    let ends = |c: &Conversation| -> Vec<_> {
+        let of = |t: Told<'_>| match t {
+            Told::Called(c) => Some((c.settled, c.finish)),
+            Told::Said(..) => None,
+        };
+        c.told().into_iter().filter_map(of).collect()
+    };
+    let lines = lines.lock().unwrap().clone();
+    let l = read(&lines);
+    assert!(l.notices.is_empty(), "{:?}", l.notices);
+    assert_eq!(
+        ends(&l.conversation),
+        [
+            (Some(settled), Some(Finish::Done)),
+            (None, Some(Finish::Stopped))
+        ]
+    );
+    assert_eq!(l.conversation.last_model(), Some("m2"));
+    assert_eq!(l.conversation.last_finish(), Some(Finish::Stopped));
+    // 첫 질문까지만 있으면 그 모델이고, 가린 채로 적혀 있다.
+    let first = read(&lines[..2]).conversation;
+    assert_eq!(
+        (first.last_model(), first.last_finish()),
+        (Some("모델 ***"), None)
+    );
+
+    let strip = |l: &String| {
+        let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+        let o = v.as_object_mut().unwrap();
+        for k in ["outcome", "ms", "path", "model"] {
+            o.remove(k);
+        }
+        v.to_string()
+    };
+    let old: Vec<_> = lines
+        .iter()
+        .filter(|l| !l.contains(r#""type":"end""#))
+        .map(strip)
+        .collect();
+    let old = read(&old).conversation;
+    assert_eq!(ends(&old), [(None, None), (None, None)]);
+    assert_eq!((old.last_model(), old.last_finish()), (None, None));
+    let odd: Vec<_> = lines.iter().map(|l| l.replace("denied", "later")).collect();
+    assert_eq!(ends(&read(&odd).conversation)[0].0, None);
 }

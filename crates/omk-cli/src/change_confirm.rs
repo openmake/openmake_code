@@ -32,8 +32,17 @@ pub(crate) fn folded(c: &Change) -> Option<(String, Vec<String>)> {
     if let Some(left) = all.len().checked_sub(FOLDED_LINES + 1) {
         lines.push(format!("  \x1b[2m… {}줄 더 있음 (/diff)\x1b[0m", left + 1));
     }
-    let summary = format!("\x1b[2m  +{added} -{removed} (Ctrl+O 로 펼치고 접기)\x1b[0m");
+    let rough = rough(&c.what);
+    let summary = format!("\x1b[2m  +{added} -{removed}{rough} (Ctrl+O 로 펼치고 접기)\x1b[0m");
     Some((summary, lines))
+}
+
+/// 줄마다 견주지 못했으면 수의 뒤에 붙일 말.
+pub(crate) fn rough(what: &ChangeKind) -> &'static str {
+    match what.rough() {
+        true => " · 너무 많이 달라 줄마다 견주지 못함 — 바뀌지 않은 줄도 섞여 있음",
+        false => "",
+    }
 }
 
 fn whole(rows: &[Row<'_>]) -> String {
@@ -54,7 +63,7 @@ fn title(c: &Change, subagent: Option<&str>) -> String {
             s.lines().count(),
             s.len()
         ),
-        ChangeKind::Edit(_) => "파일을 고치려 합니다\x1b[0m".to_owned(),
+        ChangeKind::Edit(_) => format!("파일을 고치려 합니다\x1b[0m{}", rough(&c.what)),
         ChangeKind::Delete(n) => format!("파일을 지우려 합니다\x1b[0m ({n} bytes)"),
         ChangeKind::Unlink => "링크를 지우려 합니다\x1b[0m (링크만)".to_owned(),
     };
@@ -178,7 +187,7 @@ mod tests {
             DiffLine::Removed("a\r".into()),
             DiffLine::Added("b\x1b[2K\u{202e}".into()),
         ];
-        let mut c = change("x\n  y\x1b[8m", ChangeKind::Edit(lines));
+        let mut c = change("x\n  y\x1b[8m", ChangeKind::Edit(lines.into()));
         c.real = Some("z\r".into());
         let (_, t) = asked(&c, &["n"]);
         assert_eq!(

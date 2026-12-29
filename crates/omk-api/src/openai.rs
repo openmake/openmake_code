@@ -58,6 +58,12 @@ fn plain_http_allowed(u: &Url) -> bool {
 }
 
 /// 주소를 읽고 평문 http 규칙을 건다 — 두 방언이 함께 쓴다.
+/// 저장해 둔 주소의 호스트와, 그것이 이 PC 인가. 주소가 아니면 `None`.
+pub fn host_of(base_url: &str) -> Option<(String, bool)> {
+    let base = parse_base(base_url).ok()?;
+    Some((base.host_str()?.to_owned(), plain_http_allowed(&base)))
+}
+
 fn checked_base(url: &str, plain_remote: bool) -> Result<Url, ApiError> {
     let base = parse_base(url)?;
     if base.scheme() != "https" && !plain_remote && !plain_http_allowed(&base) {
@@ -108,6 +114,11 @@ impl OpenAiClient {
     /// `scheme://호스트[:포트]` — 키를 보내기 전의 확인 글에 쓴다.
     pub fn origin(&self) -> String {
         self.base.origin().ascii_serialization()
+    }
+
+    /// 주소의 호스트만 — 사용자 정보와 포트, 경로는 뺀다.
+    pub fn host(&self) -> &str {
+        self.base.host_str().unwrap_or_default()
     }
 
     /// `plain_http_allowed` 와 같은 판정.

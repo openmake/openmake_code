@@ -1,10 +1,14 @@
 //! 이 PC 의 대화를 조율 스레드에 잇는다 — 화면의 말, 상태기계([`crate::chat::model`]), 엔진([`crate::agent`]), 확인 창의 답.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Instant;
 
+use omk_agent::Redactor;
+use omk_api::host_of;
+use omk_bridge_host::visible;
 use omk_desk::commands::COMMANDS;
 use omk_desk::context::realpath;
 use omk_desk::desk::Start;
@@ -13,25 +17,32 @@ use omk_desk::providers::{self, Provider};
 use serde::Serialize;
 use tokio::sync::oneshot;
 
+use super::sessions::Found;
 use super::{Controller, Handle, Msg, Shell};
-use crate::agent::{self, End, FindKey, Open, Talk};
-use crate::chat::changes::Changes;
-use crate::chat::model::{Block, In, Model, Out, SEND_MAX, State, View};
+use crate::agent::{self, End, FindKey, Open, Talk, last_name, where_it_is};
+use crate::chat::compare::{Changed, Diff};
+use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State, View};
+use crate::chat::tools::ToolList;
+use crate::chat::work::Work;
 use crate::connect::{CLI_GUIDE, Key, KeyState};
 use crate::dialog::{Answer, Message};
 use crate::key;
 use crate::keys::Secret;
 use crate::l10n::{Line, Strings, Text};
+use crate::look::{Look, Lost};
 use crate::notice::{self, CHAT_ASKS, CHAT_END};
+use crate::sessions::{Got, Part};
 
 /// 대화 창에서 온 말과 엔진·일꾼의 말.
 pub(super) enum Say {
     View(u64, oneshot::Sender<View>),
     More(u64, oneshot::Sender<Vec<Block>>),
-    Send(String, oneshot::Sender<Sent>),
-    Changes(bool, oneshot::Sender<Changes>),
-    Undo(bool, oneshot::Sender<Sent>),
-    Stop,
+    /// 뒤의 글은 화면이 보고 있는 세션이다. 열린 세션과 다르면 하지 않는다. 없으면 가리지 않는다([`Say::Undo`]·[`Say::Stop`] 도 같다).
+    Send(String, Option<String>, oneshot::Sender<Sent>),
+    /// 열린 대화를 읽는 손잡이, 또는 없는 까닭(화면의 언어).
+    Look(oneshot::Sender<Result<Look, String>>),
+    Undo(bool, Option<String>, oneshot::Sender<Sent>),
+    Stop(Option<String>),
     New,
     PickFolder,
     Folder(String),
@@ -41,9 +52,20 @@ pub(super) enum Say {
     Visible(bool),
     Focused(bool),
     /// 앞의 수는 [`Chat::look`].
-    Ready(u64, String, Ready),
+    Ready(u64, By, String, Ready),
     /// 앞의 수는 [`Chat::engine_no`].
     Engine(u64, agent::Msg),
+}
+
+/// 대화를 열려는 까닭 — 모자란 것이 있을 때 무엇을 보일지가 다르다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum By {
+    /// 창을 열거나 연결을 저장했다. 모자란 것은 대화 창의 처음 화면이 보인다.
+    Window,
+    /// 폴더를 골랐다. 폴더가 없으면 다시 고르게 하고, 연결이 없으면 처음 화면을 보인다.
+    Folder,
+    /// 새 대화나 지난 대화를 골랐다. 모자란 것을 고르는 창을 바로 띄운다.
+    Chat,
 }
 
 /// 질문을 받았는가.
@@ -82,6 +104,8 @@ pub(super) struct Chat {
     look: u64,
     /// 지난번 폴더. 비면 없다.
     pub(super) folder: String,
+    /// 그 폴더가 없어졌다 — 고른 것으로 보이지 않는다.
+    lost: bool,
     /// 엔진에 넘길 다음 대화와, 그 머리에 더할 줄.
     next: Option<(Open, Vec<Line>)>,
     lines: Vec<Line>,
@@ -104,6 +128,7 @@ impl Chat {
             engine_no: 0,
             look: 0,
             folder,
+            lost: false,
             next: None,
             lines: Vec::new(),
             asks: BTreeSet::new(),
@@ -124,6 +149,11 @@ impl Chat {
         self.model.state() != State::None
     }
 
+    /// 화면이 말한 세션이 지금 열린 것이 아니다. 화면이 말하지 않았으면 가리지 않는다.
+    fn is_other(&self, session: Option<&str>) -> bool {
+        session.is_some() && self.session() != session
+    }
+
     /// 창을 보고 있지 않다 — 창이 닫혔거나 앱이 앞에 있지 않다.
     fn is_away(&self) -> bool {
         !self.visible || !self.focused
@@ -142,22 +172,105 @@ impl Handle {
         self.ask(|tx| Msg::Chat(Say::More(before, tx))).await
     }
 
-    pub async fn chat_send(&self, text: String) -> Option<Sent> {
-        self.ask(|tx| Msg::Chat(Say::Send(text, tx))).await
+    /// `session` 을 주면 그 세션이 열려 있을 때만 보낸다.
+    pub async fn chat_send(&self, text: String, session: Option<String>) -> Option<Sent> {
+        self.ask(|tx| Msg::Chat(Say::Send(text, session, tx))).await
     }
 
-    /// 바뀐 파일의 비교. `all` 이면 이 대화, 아니면 마지막으로 변경이 있던 질문.
-    pub async fn chat_changes(&self, all: bool) -> Option<Changes> {
-        self.ask(|tx| Msg::Chat(Say::Changes(all, tx))).await
+    /// 열린 대화에서 하나를 읽는다 — 질문이 도는 동안에도 답한다. 열린 대화가 없거나 그사이 끝나면 `refuse` 가 까닭으로 답을 만든다.
+    pub(super) async fn read<T, F>(
+        &self,
+        refuse: impl FnOnce(String) -> T,
+        read: impl FnOnce(Look) -> F,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        match self.ask(|tx| Msg::Chat(Say::Look(tx))).await? {
+            Ok(look) => Self::read_by(look, refuse, read).await,
+            Err(why) => Some(refuse(why)),
+        }
     }
 
-    /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 확인 창을 거치고, 결과는 대화의 조각으로 온다.
-    pub async fn chat_undo(&self, redo: bool) -> Option<Sent> {
-        self.ask(|tx| Msg::Chat(Say::Undo(redo, tx))).await
+    async fn read_by<T, F>(
+        look: Look,
+        refuse: impl FnOnce(String) -> T,
+        read: impl FnOnce(Look) -> F,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        let closed = look.strings.get(key!("chat.closed")).to_owned();
+        match look.run(read).await {
+            Ok(got) => Some(got),
+            Err(Lost::Closed) => Some(refuse(closed)),
+            Err(Lost::Panicked) => None,
+        }
     }
 
-    pub fn chat_stop(&self) {
-        self.send(Msg::Chat(Say::Stop));
+    /// 바뀐 파일의 이름과 줄 수. `all` 이면 이 대화, 아니면 마지막으로 변경이 있던 질문. `session` 은 열지 않은 대화다.
+    pub async fn chat_changed(&self, all: bool, session: Option<String>) -> Option<Changed> {
+        let refuse = Changed::refused;
+        match self.session_part(session, Part::Changed { all }).await? {
+            Found::Stored(Got::Changed(got)) => Some(got),
+            Found::Stored(_) => None,
+            Found::Here(Ok((look, _))) => {
+                Self::read_by(look, refuse, move |look| Changed::read(look, all)).await
+            }
+            Found::Here(Err(why)) => Some(refuse(why)),
+        }
+    }
+
+    /// 도구의 줄을 편 내용. `id` 는 조각의 번호다. `session` 은 열지 않은 대화이고, 번호는 그것을 볼 때 받은 것이다.
+    pub async fn chat_tool(&self, id: u64, session: Option<String>) -> Option<Work> {
+        let refuse = move |why| Work::refused(id, why);
+        match self.session_part(session, Part::Tool(id)).await? {
+            Found::Stored(Got::Tool(got)) => Some(got),
+            Found::Stored(_) => None,
+            Found::Here(Ok((look, call))) => {
+                Self::read_by(look, refuse, move |look| Work::read(look, id, call)).await
+            }
+            Found::Here(Err(why)) => Some(refuse(why)),
+        }
+    }
+
+    /// 이 대화가 지금 쓸 수 있는 도구.
+    pub async fn chat_tools(&self) -> Option<ToolList> {
+        self.read(ToolList::refused, ToolList::read).await
+    }
+
+    /// 바뀐 파일 하나의 비교. `path` 는 [`Handle::chat_changed`] 가 준 이름이다.
+    pub async fn chat_diff(
+        &self,
+        path: String,
+        all: bool,
+        session: Option<String>,
+    ) -> Option<Diff> {
+        let part = Part::Diff {
+            path: path.clone(),
+            all,
+        };
+        let refuse = Diff::refused;
+        match self.session_part(session, part).await? {
+            Found::Stored(Got::Diff(got)) => Some(got),
+            Found::Stored(_) => None,
+            Found::Here(Ok((look, _))) => {
+                Self::read_by(look, refuse, move |look| Diff::read(look, path, all)).await
+            }
+            Found::Here(Err(why)) => Some(refuse(why)),
+        }
+    }
+
+    /// 마지막 질문이 바꾼 파일을 되돌린다(`redo` 면 다시 한다). 확인 창을 거치고, 결과는 대화의 조각으로 온다. `session` 을 주면 그 세션이 열려 있을 때만 한다.
+    pub async fn chat_undo(&self, redo: bool, session: Option<String>) -> Option<Sent> {
+        self.ask(|tx| Msg::Chat(Say::Undo(redo, session, tx))).await
+    }
+
+    /// `session` 을 주면 그 세션이 열려 있을 때만 멈춘다. 여는 중에는 세션이 아직 없으니 주지 않고 부른다.
+    pub fn chat_stop(&self, session: Option<String>) {
+        self.send(Msg::Chat(Say::Stop(session)));
     }
 
     /// 같은 폴더에서 새 대화를 연다.
@@ -217,6 +330,7 @@ impl<S: Shell> Controller<S> {
             Say::View(since, tx) => {
                 let mut v = self.chat.model.view(since);
                 self.explain(&mut v.blocks);
+                v.setup = v.head.is_none().then(|| self.chat_setup());
                 let _ = tx.send(v);
             }
             Say::More(before, tx) => {
@@ -224,38 +338,28 @@ impl<S: Shell> Controller<S> {
                 self.explain(&mut blocks);
                 let _ = tx.send(blocks);
             }
-            Say::Send(text, tx) => {
-                let why = self.chat_send(text);
+            Say::Send(text, session, tx) => {
+                let why = self.chat_send(text, session.as_deref());
                 let _ = tx.send(Sent {
                     accepted: why.is_none(),
                     text: why.map(|k| self.strings.get(k).to_owned()),
                 });
             }
-            Say::Changes(all, tx) => {
-                if self.chat.model.state() == State::Idle {
-                    self.engine(|e| e.changes(all, tx));
-                } else {
-                    let _ = tx.send(Changes {
-                        text: Some(self.strings.get(key!("chat.notNow")).to_owned()),
-                        ..Changes::default()
-                    });
-                }
+            Say::Look(tx) => {
+                let _ = tx.send(self.chat_reader());
             }
-            Say::Undo(redo, tx) => {
-                let accepted = self.chat.model.state() == State::Idle && !self.model.is_stopping();
-                let why = (!accepted).then(|| self.strings.get(key!("chat.notNow")).to_owned());
+            Say::Undo(redo, session, tx) => {
+                let why = self.chat_undo(redo, session.as_deref());
                 let _ = tx.send(Sent {
-                    accepted,
-                    text: why,
+                    accepted: why.is_none(),
+                    text: why.map(|k| self.strings.get(k).to_owned()),
                 });
-                if accepted {
-                    self.chat_step(In::Undo(redo));
-                }
             }
-            Say::Stop => self.chat_step(In::Stop),
-            Say::New => self.chat_look(self.chat.folder.clone()),
+            Say::Stop(session) if self.chat.is_other(session.as_deref()) => {}
+            Say::Stop(_) => self.chat_stop(),
+            Say::New => self.chat_look(By::Chat, self.chat.folder.clone()),
             Say::PickFolder => self.chat_pick_folder(),
-            Say::Folder(f) => self.chat_look(f),
+            Say::Folder(f) => self.chat_look(By::Folder, f),
             Say::OpenConnect => self.shell.show_connect(),
             Say::Guide => self.open_guide(CLI_GUIDE),
             Say::ShowDialog => self.raise_dialog(),
@@ -266,9 +370,15 @@ impl<S: Shell> Controller<S> {
                     self.shell.chat_changed();
                 }
             }
-            Say::Focused(on) => self.chat.focused = on,
-            Say::Ready(look, folder, r) if look == self.chat.look => {
-                self.chat_ready(folder, r, Start::New, None);
+            Say::Focused(on) => {
+                self.chat.focused = on;
+                // 앱이 뒤에 있는 동안 터미널에서 가지를 바꿨을 수 있다.
+                if on {
+                    self.engine(|e| e.refresh());
+                }
+            }
+            Say::Ready(look, by, folder, r) if look == self.chat.look => {
+                self.chat_ready(by, folder, r, Start::New, None);
             }
             Say::Ready(..) => {}
             Say::Engine(no, m) if no == self.chat.engine_no => self.chat_heard(m, now),
@@ -277,12 +387,44 @@ impl<S: Shell> Controller<S> {
         }
     }
 
-    /// 메뉴에서 — 연 적이 있으면 그것을 보이고(끝났으면 까닭이 거기 있다), 없으면 지난번 폴더와 고른 연결로 연다.
+    /// 열린 대화를 읽는 손잡이, 또는 없는 까닭.
+    pub(super) fn chat_reader(&self) -> Result<Look, String> {
+        let engine = self.chat.engine.as_ref();
+        let look = engine
+            .filter(|_| self.chat.model.is_talking())
+            .and_then(|e| e.look());
+        look.ok_or_else(|| self.strings.get(key!("chat.noFolder")).to_owned())
+    }
+
+    /// 처음 화면에 보일 것 — 부를 때마다 지금 값을 읽는다.
+    fn chat_setup(&self) -> Setup {
+        let held = self.backend.held();
+        let held = Redactor::new(held.iter().map(|k| k.expose().to_owned()));
+        let line = |s: &str| visible::line(&held.hide(s));
+        let chosen = self.backend.chosen();
+        let folder = Some(self.chat.folder.as_str()).filter(|f| !f.is_empty() && !self.chat.lost);
+        Setup {
+            model: chosen.as_ref().and_then(|p| p.model.as_deref()).map(line),
+            host: chosen
+                .and_then(|p| host_of(&p.base_url))
+                .map(|(host, here)| where_it_is((!here).then(|| line(&host)))),
+            name: folder.map(|f| visible::line(last_name(f))),
+            short: folder.map(|f| visible::line(&self.backend.short(f))),
+        }
+    }
+
+    /// 처음 화면이 있는 대화 창을 보인다.
+    fn chat_first(&self) {
+        self.shell.chat_changed();
+        self.shell.show_chat();
+    }
+
+    /// 메뉴에서 — 연 적이 있으면 그것을 보이고(끝났으면 까닭이 거기 있다), 없으면 지난번 폴더와 고른 연결로 연다. 둘 가운데 없는 것이 있으면 처음 화면을 보인다.
     pub(super) fn chat_open(&mut self) {
         if self.early.is_some() {
             self.chat.early = true;
         } else if self.chat.model.is_unused() {
-            self.chat_look(self.chat.folder.clone());
+            self.chat_look(By::Window, self.chat.folder.clone());
         } else {
             self.shell.show_chat();
         }
@@ -295,7 +437,7 @@ impl<S: Shell> Controller<S> {
             return self.chat_open();
         }
         if self.chat.model.state() == State::None {
-            return self.chat_look(self.chat.folder.clone());
+            return self.chat_look(By::Window, self.chat.folder.clone());
         }
         self.chat_keeps_connection();
         self.shell.show_chat();
@@ -353,25 +495,29 @@ impl<S: Shell> Controller<S> {
     }
 
     /// 여는 데 드는 것을 일꾼이 본다. 도는 동안에는 열지 않는다.
-    fn chat_look(&mut self, folder: String) {
+    fn chat_look(&mut self, by: By, folder: String) {
         if self.chat.is_busy() || self.model.is_stopping() {
             return;
         }
         if folder.is_empty() {
-            return self.chat_pick_folder();
+            return match by {
+                By::Window => self.chat_first(),
+                By::Folder | By::Chat => self.chat_pick_folder(),
+            };
         }
         self.chat.look += 1;
         let look = self.chat.look;
         let served = self.model.saved_folders().to_vec();
         self.work(move |b| {
             let r = b.chat_ready(&folder, &served);
-            Msg::Chat(Say::Ready(look, folder, r))
+            Msg::Chat(Say::Ready(look, by, folder, r))
         });
     }
 
     /// `agreed` 는 [`Open::agreed`].
     pub(super) fn chat_ready(
         &mut self,
+        by: By,
         folder: String,
         r: Ready,
         start: Start,
@@ -381,7 +527,14 @@ impl<S: Shell> Controller<S> {
             return;
         }
         let (provider, home, shared) = match r {
-            Ready::NoFolder => return self.chat_pick_folder(),
+            Ready::NoFolder => {
+                self.chat.lost |= folder == self.chat.folder;
+                self.shell.chat_changed();
+                return match by {
+                    By::Window => self.chat_first(),
+                    By::Folder | By::Chat => self.chat_pick_folder(),
+                };
+            }
             Ready::Private => {
                 return self.model.show(Message::info(
                     Text::key(key!("chat.folder.title")),
@@ -390,7 +543,10 @@ impl<S: Shell> Controller<S> {
             }
             Ready::NoProvider => {
                 self.keep_chat_folder(folder);
-                return self.shell.show_connect();
+                return match by {
+                    By::Window | By::Folder => self.chat_first(),
+                    By::Chat => self.shell.show_connect(),
+                };
             }
             Ready::Go {
                 provider,
@@ -419,6 +575,7 @@ impl<S: Shell> Controller<S> {
     }
 
     fn keep_chat_folder(&mut self, folder: String) {
+        self.chat.lost = false;
         if folder != self.chat.folder {
             self.settings.save_chat_folder(&folder);
             self.chat.folder = folder;
@@ -436,7 +593,22 @@ impl<S: Shell> Controller<S> {
     }
 
     /// 받지 않았으면 그 까닭의 문구.
-    fn chat_send(&mut self, text: String) -> Option<&'static str> {
+    fn chat_undo(&mut self, redo: bool, session: Option<&str>) -> Option<&'static str> {
+        if self.chat.model.is_talking() && self.chat.is_other(session) {
+            return Some(key!("chat.otherSession"));
+        }
+        if self.chat.model.state() != State::Idle || self.model.is_stopping() {
+            return Some(key!("chat.notNow"));
+        }
+        self.chat_step(In::Undo(redo));
+        None
+    }
+
+    /// 받지 않았으면 그 까닭의 문구.
+    fn chat_send(&mut self, text: String, session: Option<&str>) -> Option<&'static str> {
+        if self.chat.model.is_talking() && self.chat.is_other(session) {
+            return Some(key!("chat.otherSession"));
+        }
         let first = text.split_whitespace().next().unwrap_or("");
         if COMMANDS.iter().any(|(name, _)| *name == first) {
             return Some(key!("chat.notSent.command"));
@@ -519,7 +691,7 @@ impl<S: Shell> Controller<S> {
 
     fn chat_heard(&mut self, m: agent::Msg, now: Instant) {
         match m {
-            agent::Msg::Past(said, end) => self.chat_step(In::Past(said, end)),
+            agent::Msg::Past(said, end, ended) => self.chat_step(In::Past(said, end, ended)),
             agent::Msg::Opened(mut head) => {
                 head.lines.append(&mut self.chat.lines);
                 self.chat_step(In::Opened(head));
@@ -551,7 +723,11 @@ impl<S: Shell> Controller<S> {
             }
             agent::Msg::Done { end, ran_command } => {
                 self.chat_step(In::Done {
-                    ok: end != End::Failed,
+                    end: match end {
+                        End::Finished | End::Undone => Finished::Done,
+                        End::Stopped => Finished::Stopped,
+                        End::Failed => Finished::Failed,
+                    },
                     ran_command,
                 });
                 // 되돌리기는 사용자가 보고 답한 것이라 끝을 알리지 않는다.
@@ -579,7 +755,7 @@ impl<S: Shell> Controller<S> {
     }
 
     /// 엔진이 까닭 없이 끝난 자리에 글을 넣는다.
-    fn explain(&self, blocks: &mut [Block]) {
+    pub(super) fn explain(&self, blocks: &mut [Block]) {
         for b in blocks {
             if let Block::Error { line, .. } = b
                 && line.text.is_empty()
@@ -590,6 +766,13 @@ impl<S: Shell> Controller<S> {
             }
         }
     }
+}
+
+/// 고른 연결.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(super) fn chosen(base: &Path) -> Option<Provider> {
+    let all = providers::load(base).ok().flatten()?;
+    all.get(all.default.as_deref()?).cloned()
 }
 
 /// 여는 데 드는 것을 본다. `base` 는 `~/.openmake`. 실제 화면이 없는 OS 에서는 시험만 부른다.
@@ -610,11 +793,7 @@ pub(super) fn ready(
     if Path::new(&real).components().any(private) {
         return Ready::Private;
     }
-    let chosen = providers::load(base).ok().flatten().and_then(|all| {
-        let name = all.default.as_deref()?;
-        all.get(name).cloned()
-    });
-    match chosen {
+    match chosen(base) {
         None => Ready::NoProvider,
         Some(provider) => Ready::Go {
             provider,

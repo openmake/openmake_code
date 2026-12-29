@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use omk_agent::{
     Access, AgentError, AgentOptions, Asker, Began, ChangePolicy, ChatClient, Compacted,
-    Conversation, Event, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model, Redactor,
-    Tools, Withdrawn, compact, external_provider, find_model, instructions, overhead, run, usage,
+    Conversation, Event, Finish, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model,
+    Reached, Redactor, Tools, Withdrawn, compact, external_provider, find_model, instructions,
+    overhead, run, usage,
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn, KeptSandbox};
@@ -225,6 +226,8 @@ pub struct Desk<'a> {
     args: Wants,
     settings: Settings,
     mcp: Arc<McpServers>,
+    /// 띄우지 않은 MCP 서버.
+    unused: Vec<UnusedServer>,
     pub store: Store,
     /// 이을 세션이 마지막으로 붙은 곳 — 지금과 다르면 옮겨도 되는지 이미 물었다.
     last_link: Option<(String, String)>,
@@ -305,11 +308,47 @@ pub struct Session {
     pub undo_told: bool,
     /// 같은 망에 열렸다고 이미 알린 서버의 pid.
     exposed_told: BTreeSet<u32>,
+    unused: Arc<[UnusedServer]>,
+}
+
+/// 대화를 붙들지 않고 읽는 손잡이 — 질문이 도는 동안에도 다른 태스크에서 쓴다. 파일은 대화와 같은 [`Tools`] 로만 읽어 경계도 같다.
+#[derive(Clone)]
+pub struct Look {
+    pub tools: Arc<Tools>,
+    pub undo: Arc<Mutex<UndoStore>>,
+    /// 띄우지 않은 MCP 서버. 띄운 것과 띄우다 실패한 것은 `tools` 에 있다.
+    pub unused: Arc<[UnusedServer]>,
+    /// 하위 에이전트를 부를 수 있다.
+    pub subagents: bool,
+}
+
+/// 띄우지 않은 MCP 서버 하나와 그 까닭. 이름은 받은 글이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusedServer {
+    pub name: String,
+    /// 허락하지 않아서인가. 아니면 띄울 수 없어서다.
+    pub refused: bool,
+    pub why: Said,
+}
+
+impl Look {
+    pub fn store(&self) -> MutexGuard<'_, UndoStore> {
+        self.undo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Session {
     pub fn store(&self) -> MutexGuard<'_, UndoStore> {
         self.undo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn look(&self) -> Look {
+        Look {
+            tools: Arc::clone(&self.tools),
+            undo: Arc::clone(&self.undo),
+            unused: Arc::clone(&self.unused),
+            subagents: !self.opts.subagents.is_empty(),
+        }
     }
 
     pub fn opts(&self) -> &AgentOptions {
@@ -493,6 +532,7 @@ impl<'a> Desk<'a> {
             args,
             settings,
             mcp: Arc::default(),
+            unused: Vec::new(),
         })
     }
 
@@ -550,6 +590,21 @@ impl<'a> Desk<'a> {
     /// 스킬 도구가 켜져 있는가 — 꺼져 있으면 스킬을 찾지 않았다.
     pub fn skills_on(&self) -> bool {
         extra_tools(self.settings.tools, self.link.is_direct()).skill
+    }
+
+    /// 모델 서버가 있는 곳 — 이 PC 면 `None`, 아니면 호스트 이름.
+    pub fn away(&self) -> Option<&str> {
+        (!self.client.is_local()).then(|| self.client.host())
+    }
+
+    /// 모델 서버에 닿는가.
+    pub fn reached(&self) -> Reached {
+        self.client.reached()
+    }
+
+    /// 작업 폴더의 전체 경로.
+    pub fn folder(&self) -> &str {
+        &self.folder
     }
 
     /// 상태 줄에 보일 폴더 — 홈은 `~` 로 줄인다.
@@ -777,7 +832,11 @@ impl<'a> Desk<'a> {
         );
         let isolation = self.isolation(received.has_local()).await;
         let confined = matches!(isolation, Isolation::On(_));
-        let (more, told) = received_mcp::allowed(
+        let received_mcp::Allowed {
+            config: more,
+            notices: told,
+            unused,
+        } = received_mcp::allowed(
             received,
             &self.settings.mcp,
             &self.ctx.dir,
@@ -790,6 +849,7 @@ impl<'a> Desk<'a> {
             let shown = |t| self.notes.received(&format!("주의: {t}"));
             self.notes.warned(t.told(shown));
         }
+        self.unused = unused;
         self.settings.mcp = std::mem::take(&mut self.settings.mcp).merged(more);
         let mcp = &self.settings.mcp;
         if mcp.servers().is_empty() && mcp.broken().is_empty() && mcp.notes().is_empty() {
@@ -825,8 +885,15 @@ impl<'a> Desk<'a> {
             Ok(l) => l.with_isolation(isolation),
             Err(e) => {
                 let text = format!("주의: MCP 서버를 쓰지 않습니다 — {e}");
-                self.notes
-                    .warned(Said::new("mcp_off", &[&e.to_string()], text));
+                let why = Said::new("mcp_off", &[&e.to_string()], text);
+                let servers = self.settings.mcp.servers().iter();
+                let left = servers.filter(|s| s.enabled()).map(|s| UnusedServer {
+                    name: s.name().to_owned(),
+                    refused: false,
+                    why: why.clone(),
+                });
+                self.unused.extend(left);
+                self.notes.warned(why);
                 return;
             }
         };
@@ -905,7 +972,8 @@ impl<'a> Desk<'a> {
         );
         let ask: ConfirmFn = Box::new(move |req| {
             let skill = extensions::skill_file(&req.command, &gathered.skills);
-            let ((front, notes), who) = (t.clone(), who.subagent());
+            let ((front, notes), asker) = (t.clone(), who.clone());
+            let who = who.subagent();
             Box::pin(async move {
                 if !front.can_ask() {
                     notes.warn(
@@ -919,6 +987,7 @@ impl<'a> Desk<'a> {
                     subagent: who,
                     skill,
                 };
+                let _waiting = asker.waiting();
                 front.exec(req, more).await
             })
         });
@@ -931,7 +1000,13 @@ impl<'a> Desk<'a> {
             ChangePolicy::Allow
         } else if self.front.can_ask() {
             let (front, who) = (Arc::clone(&self.front), asker.clone());
-            ChangePolicy::Ask(Box::new(move |c| front.change(c, who.subagent())))
+            ChangePolicy::Ask(Box::new(move |c| {
+                let (asked, waiting) = (front.change(c, who.subagent()), who.waiting());
+                Box::pin(async move {
+                    let _waiting = waiting;
+                    asked.await
+                })
+            }))
         } else {
             ChangePolicy::Refuse(NOT_A_TERMINAL.to_owned())
         };
@@ -939,7 +1014,13 @@ impl<'a> Desk<'a> {
             allow: self.settings.mcp_allow.clone(),
             ask: if self.front.can_ask() {
                 let (front, who) = (Arc::clone(&self.front), asker.clone());
-                Ok(Box::new(move |c| front.mcp(c, who.subagent())))
+                Ok(Box::new(move |c| {
+                    let (asked, waiting) = (front.mcp(c, who.subagent()), who.waiting());
+                    Box::pin(async move {
+                        let _waiting = waiting;
+                        asked.await
+                    })
+                }))
             } else {
                 Err(NO_ONE_TO_ASK_MCP.to_owned())
             },
@@ -1114,6 +1195,7 @@ impl<'a> Desk<'a> {
             question,
             undo_told: false,
             exposed_told: BTreeSet::new(),
+            unused: self.unused.clone().into(),
         })
     }
 
@@ -1188,6 +1270,8 @@ impl<'a> Desk<'a> {
             }
             None => question.to_owned(),
         };
+        // 도중에 버려지면 멈춘 것으로 적힌다.
+        let mut ending = s.talk.ending();
         let done = run(
             &self.client,
             &s.tools,
@@ -1202,6 +1286,13 @@ impl<'a> Desk<'a> {
             },
         )
         .await;
+        let answered = matches!(&done, Ok(d) if !d.answer.trim().is_empty());
+        ending.set(if answered {
+            Finish::Done
+        } else {
+            Finish::Failed
+        });
+        drop(ending);
         if let Some(r) = &mut round {
             r.end(&done);
         }
@@ -1306,7 +1397,7 @@ pub fn mcp_line(notes: &dyn Notes, s: &McpStatus) -> String {
     let short = |t: &str| visible::line(&text::head16(t, MCP_SHOWN));
     match &s.state {
         McpState::Off => format!("MCP {}: 꺼짐(설정)", s.name),
-        McpState::Failed { why, stderr } => {
+        McpState::Failed { why, stderr, .. } => {
             let mut out = format!(
                 "\x1b[33m{}\x1b[0m",
                 notes.received(&format!(

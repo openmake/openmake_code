@@ -6,20 +6,23 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::Ordering;
 
-use omk_app_core::chat::changes::Changes;
+use omk_app_core::chat::compare::{Changed, Diff};
 use omk_app_core::chat::model as chat;
+use omk_app_core::chat::tools::ToolList;
+use omk_app_core::chat::work::Work;
 use omk_app_core::connect;
 use omk_app_core::controller::{
     Saved, Sent, ServerCheck, SettingsForm, SettingsView, check_server,
 };
 use omk_app_core::dialog::{self, Button};
+use omk_app_core::files::Paths;
 use omk_app_core::menu::Pick;
 use omk_app_core::sessions;
 use omk_app_core::tasks;
 use serde::de::{DeserializeOwned, Error, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Invoke, InvokeBody, InvokeError};
-use tauri::{Manager, State, Webview, async_runtime};
+use tauri::{AppHandle, Manager, State, Webview, async_runtime};
 
 use crate::app::App;
 
@@ -38,9 +41,14 @@ pub fn handler(now: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
         "chat_view" => reply(invoke, chat_view),
         "chat_more" => reply(invoke, chat_more),
         "chat_send" => reply(invoke, chat_send),
-        "chat_changes" => reply(invoke, chat_changes),
+        "chat_changed" => reply(invoke, chat_changed),
+        "chat_diff" => reply(invoke, chat_diff),
+        "chat_tool" => reply(invoke, chat_tool),
+        "chat_tools" => reply(invoke, chat_tools),
+        "files_find" => reply(invoke, files_find),
         "chat_undo" => reply(invoke, chat_undo),
         "chat_sessions" => reply(invoke, chat_sessions),
+        "chat_session_look" => reply(invoke, chat_session_look),
         "connect_view" => reply(invoke, connect_view),
         "connect_test" => reply(invoke, connect_test),
         "connect_save" => reply(invoke, connect_save),
@@ -80,13 +88,16 @@ where
 #[derive(Serialize)]
 pub struct Table {
     lang: &'static str,
+    /// 앱의 판 번호.
+    version: String,
     table: BTreeMap<String, String>,
 }
 
 #[tauri::command]
-pub fn strings(app: State<'_, App>) -> Table {
+pub fn strings(app: State<'_, App>, handle: AppHandle) -> Table {
     Table {
         lang: app.strings.lang.tag(),
+        version: handle.package_info().version.to_string(),
         table: app.strings.table().clone(),
     }
 }
@@ -191,30 +202,70 @@ async fn chat_more(view: Webview, a: Before) -> Reply<Vec<chat::Block>> {
 #[derive(Deserialize)]
 struct Question {
     text: String,
+    session: Option<String>,
 }
 
 async fn chat_send(view: Webview, a: Question) -> Reply<Sent> {
-    view.state::<App>().handle.chat_send(a.text).await.ok_or(())
+    let app = view.state::<App>();
+    app.handle.chat_send(a.text, a.session).await.ok_or(())
 }
 
 #[derive(Deserialize)]
-struct Range {
+struct Which {
     all: bool,
+    session: Option<String>,
 }
 
-async fn chat_changes(view: Webview, a: Range) -> Reply<Changes> {
+async fn chat_changed(view: Webview, a: Which) -> Reply<Changed> {
     let app = view.state::<App>();
-    app.handle.chat_changes(a.all).await.ok_or(())
+    let got = app.handle.chat_changed(a.all, a.session).await;
+    got.ok_or(())
+}
+
+async fn chat_tools(view: Webview, _: IgnoredAny) -> Reply<ToolList> {
+    let app = view.state::<App>();
+    app.handle.chat_tools().await.ok_or(())
+}
+
+/// `path` 는 바뀐 파일의 목록에 있는 이름만 듣는다.
+#[derive(Deserialize)]
+struct Compare {
+    path: String,
+    all: bool,
+    session: Option<String>,
+}
+
+async fn chat_diff(view: Webview, a: Compare) -> Reply<Diff> {
+    let app = view.state::<App>();
+    let got = app.handle.chat_diff(a.path, a.all, a.session).await;
+    got.ok_or(())
+}
+
+#[derive(Deserialize)]
+struct Row {
+    id: u64,
+    session: Option<String>,
+}
+
+async fn chat_tool(view: Webview, a: Row) -> Reply<Work> {
+    let app = view.state::<App>();
+    app.handle.chat_tool(a.id, a.session).await.ok_or(())
+}
+
+async fn files_find(view: Webview, _: IgnoredAny) -> Reply<Paths> {
+    view.state::<App>().handle.files_find().await.ok_or(())
 }
 
 #[derive(Deserialize)]
 struct Way {
     redo: bool,
+    session: Option<String>,
 }
 
 /// 부르기만 한다. 바꾸기 전의 물음은 확인 창이 하고, 결과는 대화의 조각으로 온다.
 async fn chat_undo(view: Webview, a: Way) -> Reply<Sent> {
-    view.state::<App>().handle.chat_undo(a.redo).await.ok_or(())
+    let app = view.state::<App>();
+    app.handle.chat_undo(a.redo, a.session).await.ok_or(())
 }
 
 async fn chat_sessions(view: Webview, _: IgnoredAny) -> Reply<sessions::View> {
@@ -222,8 +273,19 @@ async fn chat_sessions(view: Webview, _: IgnoredAny) -> Reply<sessions::View> {
 }
 
 #[tauri::command]
-pub fn chat_sessions_find(app: State<'_, App>, text: String) {
-    app.handle.sessions_find(text);
+pub fn chat_sessions_find(app: State<'_, App>, text: String, all: Option<bool>) {
+    app.handle.sessions_find(text, all.unwrap_or(false));
+}
+
+#[derive(Deserialize)]
+struct Look {
+    id: String,
+    before: Option<u64>,
+}
+
+async fn chat_session_look(view: Webview, a: Look) -> Reply<sessions::Shown> {
+    let handle = &view.state::<App>().handle;
+    handle.session_look(a.id, a.before).await.ok_or(())
 }
 
 #[tauri::command]
@@ -237,8 +299,8 @@ pub fn chat_sessions_open(app: State<'_, App>, id: String) {
 }
 
 #[tauri::command]
-pub fn chat_stop(app: State<'_, App>) {
-    app.handle.chat_stop();
+pub fn chat_stop(app: State<'_, App>, session: Option<String>) {
+    app.handle.chat_stop(session);
 }
 
 #[tauri::command]

@@ -466,6 +466,14 @@ impl ExecState {
         kind == ConfirmKind::Exec && bwrap
     }
 
+    /// 셸 명령을 가두는가. 켜졌는데 프로파일이 없으면 `None`(명령은 fail-closed 로 거절된다).
+    pub(crate) fn confines_commands(&self) -> Option<bool> {
+        if self.host.sandbox_enabled && self.exec_profile().is_none() {
+            return None;
+        }
+        Some(self.confines(ConfirmKind::Exec))
+    }
+
     /// 명령을 거절하는 까닭 — 가둘 수 있는 PC 인데 이 폴더에서만 샌드박스가 뜨지 않거나, 지킬 git 자리가 연결한 뒤 바뀌었다.
     pub(crate) fn blocked(&self) -> Option<String> {
         #[cfg(unix)]

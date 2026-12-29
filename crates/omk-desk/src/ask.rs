@@ -122,7 +122,8 @@ pub fn rows(what: &ChangeKind) -> Vec<Row<'_>> {
     };
     match what {
         ChangeKind::New(content) => content.split('\n').map(|l| row(Mark::Added, l)).collect(),
-        ChangeKind::Edit(lines) => lines
+        ChangeKind::Edit(diff) => diff
+            .lines
             .iter()
             .map(|l| match l {
                 DiffLine::Same(s) => row(Mark::Same, s.as_str()),
@@ -302,13 +303,16 @@ mod tests {
                 (Mark::Added, String::new()),
             ]
         );
-        let edit = ChangeKind::Edit(vec![
-            DiffLine::Skipped(3),
-            DiffLine::Same("s".into()),
-            DiffLine::Removed("r".into()),
-            DiffLine::Added("a".into()),
-            DiffLine::Added("b".into()),
-        ]);
+        let edit = ChangeKind::Edit(
+            vec![
+                DiffLine::Skipped(3),
+                DiffLine::Same("s".into()),
+                DiffLine::Removed("r".into()),
+                DiffLine::Added("a".into()),
+                DiffLine::Added("b".into()),
+            ]
+            .into(),
+        );
         assert_eq!(
             shown(&edit),
             [

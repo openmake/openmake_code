@@ -129,6 +129,7 @@ pub fn told(said: &Said) -> Option<Told> {
         "session_busy" => (Text::key(key!("said.sessionBusy")), vec![]),
         "session_elsewhere" => (Text::key(key!("said.sessionElsewhere")), vec![]),
         "session_gone" => (Text::key(key!("said.sessionGone")), vec![]),
+        "session_folder_gone" => (Text::key(key!("said.sessionFolderGone")), vec![]),
         "session" => (Text::key(key!("said.sessionPartly")), all().collect()),
         "undo" => (Text::key(key!("said.undoPartly")), all().collect()),
         "session_unopened" => (Text::key(key!("said.sessionUnopened")), all().collect()),

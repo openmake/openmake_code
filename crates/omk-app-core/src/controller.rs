@@ -42,6 +42,7 @@ const UPDATE_LOOK: Duration = Duration::from_secs(60 * 60);
 
 mod chat;
 mod connect;
+mod files;
 mod sessions;
 
 pub use chat::{Ready, Sent};
@@ -131,6 +132,8 @@ pub trait Backend: Send + Sync + 'static {
     fn tasks(&self, server: &str, key: &Secret, l: &Load) -> Loaded;
     /// `folder` 에서 대화를 열 수 있는가. `served` 는 서버에 이어 둔 폴더들.
     fn chat_ready(&self, folder: &str, served: &[String]) -> Ready;
+    /// 고른 연결.
+    fn chosen(&self) -> Option<Provider>;
     /// 그 연결에 보낼 키. 연결 창과 같은 [`models::Models`] 가 찾는다 — 보관함을 여는 곳이 둘이면 키체인 창도 두 번 뜬다.
     fn provider_key(&self, p: &Provider) -> models::Key;
     /// 대화의 엔진을 띄운다.
@@ -146,7 +149,7 @@ pub trait Backend: Send + Sync + 'static {
     fn held(&self) -> Vec<Secret>;
     /// 보일 폴더 — 홈은 `~` 다.
     fn short(&self, folder: &str) -> String;
-    /// 지난 대화의 일 — `folder` 의 세션 파일을 읽는다. `hide` 는 가릴 값이다.
+    /// 지난 대화의 일 — 세션 파일을 읽는다. `folder` 는 고른 폴더다. `hide` 는 가릴 값이다.
     fn sessions(
         &self,
         folder: &str,
@@ -1429,6 +1432,10 @@ pub mod real {
             })
         }
 
+        fn chosen(&self) -> Option<Provider> {
+            chat::chosen(&self.context().dir)
+        }
+
         fn provider_key(&self, p: &Provider) -> Key {
             self.models.key(p)
         }
@@ -1473,7 +1480,7 @@ pub mod real {
                 env: &|name| std::env::var(name).ok(),
                 notes: &past::Quiet,
             };
-            reader.run(job, || self.chat_ready(folder, served))
+            reader.run(job, |folder| self.chat_ready(folder, served))
         }
 
         fn web_url(&self, server: &str) -> String {

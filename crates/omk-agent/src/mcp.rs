@@ -35,6 +35,9 @@ pub enum McpAnswer {
     No,
 }
 
+/// 확인에서 거부한 호출의 결과 — 이 글자와 같은가로 가린다.
+pub(crate) const CALL_REJECTED: &str = "사용자가 이 MCP 도구 호출을 거절했습니다";
+
 pub type McpConfirm =
     Box<dyn Fn(McpCall) -> Pin<Box<dyn Future<Output = McpAnswer> + Send>> + Send + Sync>;
 
@@ -65,11 +68,43 @@ pub struct McpStatus {
     pub state: McpState,
 }
 
+/// 쓰지 못하는 까닭의 종류 — 서버가 준 글도, 설정의 값(주소·명령·경로)도 들지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTrouble {
+    /// 설정에 적힌 것이 틀렸다.
+    Setting,
+    NoProgram,
+    NotStarted,
+    Unreachable,
+    Slow,
+    /// 서버가 끝났거나 연결을 닫았다.
+    Ended,
+    /// HTTP 로 거절했다.
+    Refused(u16),
+    /// 답이 규격에 맞지 않거나 오류다.
+    Answer,
+}
+
+impl McpTrouble {
+    fn of(e: &McpError) -> McpTrouble {
+        match e {
+            McpError::Spawn(std::io::ErrorKind::NotFound) => McpTrouble::NoProgram,
+            McpError::Spawn(_) | McpError::Cwd(_) | McpError::Sandbox(_) => McpTrouble::NotStarted,
+            McpError::Network => McpTrouble::Unreachable,
+            McpError::Timeout => McpTrouble::Slow,
+            McpError::Closed => McpTrouble::Ended,
+            McpError::HttpStatus(n) | McpError::Redirect(n) => McpTrouble::Refused(*n),
+            _ => McpTrouble::Answer,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpState {
     /// 설정에서 꺼 두었다.
     Off,
     Failed {
+        trouble: McpTrouble,
         why: String,
         /// 서버의 표준 오류 끝부분(설정의 비밀은 가렸다). 사용자에게만 보인다.
         stderr: String,
@@ -93,7 +128,11 @@ struct Up {
 
 enum State {
     Off,
-    Failed { why: String, stderr: String },
+    Failed {
+        trouble: McpTrouble,
+        why: String,
+        stderr: String,
+    },
     Up(Up),
 }
 
@@ -135,7 +174,8 @@ async fn open(config: &ServerConfig, launch: &LaunchContext) -> (State, bool) {
     if !config.enabled() {
         return (State::Off, true);
     }
-    let failed = |why: String, stderr| State::Failed {
+    let failed = |trouble, why: String, stderr| State::Failed {
+        trouble,
         why: config.redact(&why),
         stderr,
     };
@@ -143,7 +183,10 @@ async fn open(config: &ServerConfig, launch: &LaunchContext) -> (State, bool) {
         Ok(c) => c,
         Err(e) => {
             let ran = !matches!(e.error, McpError::Spawn(_));
-            return (failed(e.error.to_string(), e.stderr), ran);
+            return (
+                failed(McpTrouble::of(&e.error), e.error.to_string(), e.stderr),
+                ran,
+            );
         }
     };
     let state = match client.list_tools().await {
@@ -159,7 +202,8 @@ async fn open(config: &ServerConfig, launch: &LaunchContext) -> (State, bool) {
         }),
         Err(e) => {
             client.close().await;
-            failed(format!("도구 목록을 읽지 못했습니다: {e}"), String::new())
+            let why = format!("도구 목록을 읽지 못했습니다: {e}");
+            failed(McpTrouble::of(&e), why, String::new())
         }
     };
     (state, true)
@@ -193,7 +237,12 @@ impl McpServers {
     pub fn status(&self) -> Vec<McpStatus> {
         let state = |s: &State| match s {
             State::Off => McpState::Off,
-            State::Failed { why, stderr } => McpState::Failed {
+            State::Failed {
+                trouble,
+                why,
+                stderr,
+            } => McpState::Failed {
+                trouble: *trouble,
                 why: why.clone(),
                 stderr: stderr.clone(),
             },
@@ -215,11 +264,21 @@ impl McpServers {
             isolated: None,
             received: false,
             state: McpState::Failed {
+                trouble: McpTrouble::Setting,
                 why: b.why.clone(),
                 stderr: String::new(),
             },
         }));
         out
+    }
+
+    /// 서버가 가진 도구의 이름 — 서버가 준 글이다. 붙지 못한 서버면 비었다.
+    pub fn tool_names(&self, server: &str) -> Vec<&str> {
+        let mut all = self.servers.iter().filter(|s| s.config.name() == server);
+        match all.next().map(|s| &s.state) {
+            Some(State::Up(u)) => u.tools.iter().map(Tool::name).collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// 서버가 가진 도구인가 — 설정의 오타를 알리는 데 쓴다. 붙지 못한 서버면 알 수 없어 `None`.
@@ -393,7 +452,7 @@ impl McpTools {
                 self.always().insert(tool.qualified_name().to_owned());
                 Ok(())
             }
-            McpAnswer::No => Err(denied("사용자가 이 MCP 도구 호출을 거절했습니다")),
+            McpAnswer::No => Err(denied(CALL_REJECTED)),
         }
     }
 
