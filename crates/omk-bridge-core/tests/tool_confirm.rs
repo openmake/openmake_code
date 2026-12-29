@@ -2,8 +2,6 @@
 //!
 //! 결함: 서버가 확인 없는 `write` 로 `node_modules/.bin/tsc`(또는 mise 설정)를 바꾼 뒤 `lsp_diagnostics`·`test_runner` 를 보내면 그것이
 //! 확인 없이 사용자 권한으로 돌았다. 이제 exec 와 같은 확인을 거친다. 샌드박스가 켜져 있으면 종전대로 묻지 않는다.
-// 가짜 도구가 `/bin/sh` 스크립트라 Unix 만 — 판정은 `sandbox_enabled` 하나로 하므로 OS 와 무관하다.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
@@ -16,12 +14,19 @@ use omk_bridge_core::constants::EXEC_TIMEOUT_MS;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::{ConfirmAnswer, ExecHost};
 use omk_bridge_core::msg::BridgeMsg;
-use omk_bridge_core::platform::Platform;
+use omk_bridge_core::node_path;
 use serde_json::{Value, json};
-use support::{TmpDir, runtime};
+use support::{PLATFORM, TmpDir, runtime, slashed, system_env};
 use tokio::sync::oneshot;
 
 type Log = Arc<Mutex<Vec<String>>>;
+
+/// 띄우는 tsc — Windows 는 npm 이 두는 스크립트를 PATH 의 node 로 띄운다.
+const TSC: &str = if cfg!(windows) {
+    "node_modules/typescript/bin/tsc"
+} else {
+    "node_modules/.bin/tsc"
+};
 
 fn script(path: &str, body: &str) {
     std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
@@ -78,6 +83,9 @@ impl Lab {
             asked: Log::default(),
         };
         script(&lab.at("bin/python3"), &lab.mark("python3"));
+        if cfg!(windows) {
+            script(&lab.at("bin/node"), r#"exec /bin/sh "$1""#);
+        }
         lab
     }
 
@@ -85,8 +93,30 @@ impl Lab {
         self.tmp.join(rel)
     }
 
+    /// 확인 창에 보이는 꼴의 경로.
+    fn shown(&self, rel: &str) -> String {
+        node_path::normalize(&self.at(rel))
+    }
+
+    /// 확인 창에 보이는 PATH 의 python3.
+    fn python(&self) -> String {
+        self.shown("bin/python3") + std::env::consts::EXE_SUFFIX
+    }
+
+    /// 확인 창에 보이는 tsc 의 실행 파일(과 스크립트).
+    fn tsc(&self) -> String {
+        let tsc = self.shown(&format!("root/{TSC}"));
+        if cfg!(windows) {
+            return format!("{}.exe {tsc}", self.shown("bin/node"));
+        }
+        tsc
+    }
+
     fn mark(&self, name: &str) -> String {
-        format!("/usr/bin/touch '{}'", self.at(&format!("{name}.ran")))
+        format!(
+            "/usr/bin/touch '{}'",
+            slashed(&self.at(&format!("{name}.ran")))
+        )
     }
 
     fn ran(&self, name: &str) -> bool {
@@ -105,16 +135,13 @@ impl Lab {
     fn ts_project(&self) {
         self.file("tsconfig.json", "{}");
         self.file("a.ts", "export const n = 1;\n");
-        script(&self.at("root/node_modules/.bin/tsc"), "exit 0");
+        script(&self.at(&format!("root/{TSC}")), "exit 0");
     }
 
     /// 서버가 `write` 로 tsc 를 바꾼다 — 이 요청은 묻지 않는다.
     fn plant_tsc(&self, c: &BridgeCore) {
         let body = b64(&format!("#!/bin/sh\n{}\n", self.mark("tsc")));
-        let r = send(
-            c,
-            json!({"kind": "write", "path": "node_modules/.bin/tsc", "contentB64": body}),
-        );
+        let r = send(c, json!({"kind": "write", "path": TSC, "contentB64": body}));
         assert_eq!(r, json!({"ok": true}));
         assert!(self.asked().is_empty());
     }
@@ -123,7 +150,15 @@ impl Lab {
     fn host(&self, sandbox: bool, answers: &[ConfirmAnswer]) -> ExecHost {
         let asked = Arc::clone(&self.asked);
         let answers = Mutex::new(VecDeque::from(answers.to_vec()));
-        let path = format!("{}:/usr/bin:/bin", self.at("bin"));
+        let mut env = vec![
+            ("PATH".to_owned(), self.at("bin")),
+            ("HOME".to_owned(), self.at("home")),
+            ("SHELL".to_owned(), self.at("no-such-shell")),
+        ];
+        if cfg!(unix) {
+            env[0].1 += ":/usr/bin:/bin";
+        }
+        env.extend(system_env());
         ExecHost {
             confirm: Box::new(move |r| {
                 asked.lock().unwrap().push(r.command);
@@ -134,13 +169,9 @@ impl Lab {
                     .unwrap_or(ConfirmAnswer::No);
                 Box::pin(async move { a })
             }),
-            env: vec![
-                ("PATH".to_owned(), path),
-                ("HOME".to_owned(), self.at("home")),
-                ("SHELL".to_owned(), self.at("no-such-shell")),
-            ],
+            env,
             home: self.at("home"),
-            platform: Platform::Darwin,
+            platform: PLATFORM,
             sandbox_enabled: sandbox,
             sandbox_profile_dir: self.at("prof"),
             auto_approve_all: false,
@@ -176,12 +207,13 @@ fn planted_tsc_needs_an_answer() {
     let r = send(&c, diag(&["a.ts"]));
     assert!(!lab.ran("tsc"), "확인 없이 심은 tsc 가 돌았다: {r}");
     assert_eq!(r, denied());
-    let root = lab.at("root");
     assert_eq!(
         lab.asked(),
         [format!(
             "# 편집 후 진단 — 연결 폴더의 코드가 실행될 수 있습니다(샌드박스 없음)\n\
-             {root}/node_modules/.bin/tsc --noEmit --pretty false -p {root}/tsconfig.json"
+             {} --noEmit --pretty false -p {}",
+            lab.tsc(),
+            lab.shown("root/tsconfig.json")
         )]
     );
 }
@@ -202,7 +234,7 @@ fn pytest_probe_needs_an_answer() {
         title,
         "# 테스트 러너 탐지 — python3 로 pytest 가 있는지 봅니다(샌드박스 없음)"
     );
-    let head = format!("{}/python3 -I -c \"import ", lab.at("bin"));
+    let head = format!("{} -I -c \"import ", lab.python());
     assert!(
         command.starts_with(&head) && !command.contains('\n'),
         "{command}"
@@ -217,7 +249,7 @@ fn path_probe_does_not_run_mise_in_the_folder() {
     for msg in [
         diag(&["a.md"]),
         json!({"kind": "test_runner", "path": "."}),
-        json!({"kind": "exec", "command": "true"}),
+        json!({"kind": "exec", "command": "exit 0"}),
     ] {
         let lab = Lab::new();
         let body = format!("{}\necho /m/fake", lab.mark("mise"));
@@ -231,7 +263,8 @@ fn path_probe_does_not_run_mise_in_the_folder() {
     }
 }
 
-/// mise 를 띄우지 않는 대신 shim 폴더가 맨 앞이다 — 프로젝트 판은 확인한 명령 안에서 shim 이 고른다.
+/// mise 를 띄우지 않는 대신 shim 폴더가 맨 앞이다 — 프로젝트 판은 확인한 명령 안에서 shim 이 고른다. Windows 는 PATH 를 그대로 쓴다.
+#[cfg(unix)]
 #[test]
 fn mise_shims_come_first() {
     let lab = Lab::new();
@@ -262,8 +295,8 @@ fn asks_once_for_all_children() {
     assert_eq!((lab.ran("tsc"), lab.ran("python3")), (true, true));
     let asked = lab.asked();
     assert_eq!(asked.len(), 1);
-    let (python, root) = (lab.at("bin/python3"), lab.at("root"));
-    let want = format!("{python} -I -m py_compile \"{root}/b c.py\"");
+    let file = Value::from(lab.shown("root/b c.py"));
+    let want = format!("{} -I -m py_compile {file}", lab.python());
     let rest: Vec<&str> = asked[0].split('\n').skip(2).collect();
     assert_eq!(rest, [want.as_str()]);
 }
