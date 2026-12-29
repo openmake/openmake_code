@@ -9,7 +9,7 @@ use serde::Serialize;
 use super::blocks::{self, Part};
 use super::changes::UndoneFile;
 use super::tools::Count;
-use super::work::{Ended, Mcp, Op, Touched};
+use super::work::{Ended, Mcp, Op, Tally, Touched};
 use crate::l10n::Line;
 
 /// 화면에 한 번에 주는 조각의 수.
@@ -223,6 +223,9 @@ pub enum Block {
         name: String,
         shown: String,
         result: Option<String>,
+        /// 읽은 줄이나 찾은 곳의 수.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        count: Option<Tally>,
         state: ToolState,
         op: Op,
         /// MCP 도구면 서버와 도구의 이름.
@@ -582,6 +585,7 @@ impl Model {
             name,
             shown,
             result: None,
+            count: None,
             state: ToolState::Running,
             mcp,
             op,
@@ -607,6 +611,7 @@ impl Model {
             block:
                 Block::Tool {
                     result,
+                    count,
                     state,
                     op,
                     ms,
@@ -624,6 +629,7 @@ impl Model {
                 ..Ended::default()
             });
             *result = told.then_some(end.result);
+            *count = end.count;
             *op = end.op.unwrap_or(*op);
             (*ms, *code, *change, *detail) = (end.ms, end.code, end.change, end.detail);
             *state = end.state;
@@ -1185,6 +1191,7 @@ mod tests {
             name: "write".into(),
             shown: "a.txt".into(),
             result: result.map(Into::into),
+            count: None,
             state,
             op: Op::Edit,
             mcp: None,
@@ -1911,6 +1918,7 @@ mod tests {
             state: ToolState::Done,
             op: Some(Op::Make),
             result: String::new(),
+            count: None,
             ms: Some(12),
             code: Some(0),
             change: Some(Touched {

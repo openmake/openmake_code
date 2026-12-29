@@ -26,7 +26,7 @@ async function open(t, how = '', kept = {}, now = 0) {
   const document = documentOf(HTML);
   const on = {};
   const timers = [];
-  let seen;
+  const seen = [];
   // 날짜를 보는 시험만 시계를 옮긴다.
   const ahead = now ? now - Date.now() : 0;
   const Clock = class extends Date { constructor(...a) { if (a.length) super(...a); else super(Date.now() + ahead); } };
@@ -41,7 +41,7 @@ async function open(t, how = '', kept = {}, now = 0) {
     addEventListener: (type, f) => { (on[type] ??= []).push(f); },
     dispatchEvent: (e) => (on[e.type] ?? []).forEach((f) => f(e)),
     localStorage: { getItem: (k) => kept[k] ?? null, setItem: (k, v) => { kept[k] = v; } },
-    ResizeObserver: class { constructor(f) { seen = f; } observe() {} },
+    ResizeObserver: class { constructor(f) { seen.push(f); } observe() {} },
     CSS: { escape: (s) => s.replace(/["\\]/g, '\\$&') },
   };
   context.window = context;
@@ -59,7 +59,7 @@ async function open(t, how = '', kept = {}, now = 0) {
     SIM: context.SIM,
     text: (s) => $(s)?.textContent ?? '',
     run: (code) => vm.runInContext(code, context),
-    resized: (box) => seen([{ target: box }]),
+    resized: (box) => seen.forEach((f) => f([{ target: box }])),
     /** 그 뒤로 부른 명령. */
     called: (name) => context.SIM.calls.filter(([n]) => n === name).map(([, a]) => a ?? {}),
     type: (text) => { const i = $('#input'); i.value = text; i.selectionStart = text.length; i.fire('input'); },
@@ -109,9 +109,14 @@ test('다른 세션이 일하면 막고, 쓴 글을 남긴다', async (t) => {
   assert.equal(c.$('.blocked').hidden, false);
   assert.ok(c.$('#send').disabled);
   assert.equal(c.$('#input').value, '다음에 할 일');
+  // 카드의 단추로 보내면 막힌 까닭을 한 번 더 말한다.
+  c.run('sendText(S.draft)');
+  assert.notEqual(c.text('#reject'), '');
+  assert.equal(c.called('chat_send').length, 1);
   c.SIM.answer(true);
   await until('끝남', () => c.E.state === 'idle');
   await until('풀림', () => c.$('.blocked').hidden && !c.$('#send').disabled);
+  await until('막혔다는 말이 사라짐', () => c.text('#reject') === '');
   assert.equal(c.$('#input').value, '다음에 할 일');
 });
 
@@ -463,6 +468,41 @@ test('넘치는 칸에만 Tab 이 선다', async (t) => {
   assert.equal(box.getAttribute('tabindex'), null);
 });
 
+test('끝을 보고 있지 않으면 끝으로 가는 단추를 두되, 대화가 거의 안 남는 작은 창에는 두지 않는다', async (t) => {
+  const c = await open(t);
+  const [flow, down] = [c.$('#flow'), c.$('#toBottom')];
+  const scroll = (top) => { flow.scrollTop = top; flow.fire('scroll'); };
+  Object.assign(flow, { scrollHeight: 900, clientHeight: 300 });
+  scroll(100);
+  assert.equal(down.hidden, false);
+  // 카드가 커져 자리가 없어지면 거두고, 다시 생기면 둔다.
+  flow.clientHeight = 60;
+  c.resized(flow);
+  assert.equal(down.hidden, true);
+  flow.clientHeight = 300;
+  c.resized(flow);
+  assert.equal(down.hidden, false);
+  down.click();
+  assert.equal(down.hidden, true);
+  assert.equal(flow.scrollTop, 900);
+  // 보내면 끝을 따라가므로 단추도 거둔다.
+  scroll(100);
+  assert.equal(down.hidden, false);
+  c.ask('짧게');
+  await until('보냄', () => c.called('chat_send').length === 1 && c.$('#input').value === '');
+  assert.equal(down.hidden, true);
+});
+
+test('모든 창이 막대의 밝기와 코드의 글꼴, 안내 글의 색을 브라우저에 맡기지 않는다', () => {
+  for (const f of ['chat.css', 'windows.css']) {
+    const root = /^:root\{[^}]*/m.exec(read(UI + f))[0];
+    assert.match(root, /color-scheme:light dark/, f);
+    assert.match(root, /--mono:[^;]*"Apple SD Gothic Neo","Malgun Gothic",monospace/, f);
+    assert.match(read(UI + f), /^code\{font-family:var\(--mono\)/m, f);
+    assert.match(read(UI + f), /^::placeholder\{color:var\(--tx3\);opacity:1\}/m, f);
+  }
+});
+
 test('허락은 이 창에서 하지 않는다 — 확인 창을 앞으로 부르기만 한다', async (t) => {
   const c = await open(t);
   c.ask('허락 하나');
@@ -598,3 +638,107 @@ test('창을 다시 열어도 탭이 남고, 남기는 것은 세션의 번호�
 });
 
 function $new(c) { return c.$('#newTab'); }
+
+test('비교의 줄에 답의 코드와 같은 색을 입히고, 글은 그대로다', async (t) => {
+  const c = await open(t);
+  c.ask('고쳐 줘 짧게');
+  await c.ended('done');
+  const cells = () => c.all('#right .file-diff .tok-str');
+  await until('색', () => cells().length);
+  const same = () => {
+    assert.ok(cells().every((x) => x.textContent === '"/"'));
+    assert.ok(c.all('#right .file-diff tr.del td').some((x) => x.textContent === '  location.href = "/";'));
+  };
+  same();
+  c.button(TABLE['chat.ide.split'], '#right').click();
+  await until('두 단', () => c.$('#right .split') && cells().length);
+  same();
+  // 도구의 줄을 펴도 같다. 모르는 종류에는 색이 없다.
+  c.all('#flow .row').find((r) => r.textContent.includes('redirect.ts')).querySelector('.hd').click();
+  await until('편 줄', () => c.$('#flow .body .tok-fn'));
+  assert.ok(c.all('#flow .body tr.add td').some((x) => x.textContent === 'go(next)'));
+  assert.equal(c.run('tokNode({ s: "x", k: "on\\" evil" }).className'), '');
+});
+
+test('읽고 찾은 수를 말하고, 기본 도구는 사람이 읽는 말로 보인다', async (t) => {
+  const c = await open(t);
+  c.ask('찾기 짧게');
+  await c.ended('done');
+  const rows = c.all('#flow .row').filter((r) => r.querySelector('.toolTag')).map((r) => ({
+    tag: r.querySelector('.toolTag').textContent, what: r.querySelector('.what').textContent,
+    title: r.querySelector('.what').title, res: r.querySelector('.res').textContent,
+  }));
+  const of = (title) => rows.find((r) => r.title === title);
+  const T = (k) => TABLE[`chat.ide.${k}`];
+  assert.deepEqual(rows.find((r) => r.res === '212줄')?.tag, T('op.read'));
+  assert.deepEqual(of('todo'), { tag: T('op.todo'), what: T('todoDone'), title: 'todo', res: TABLE['chat.tool.done'] });
+  assert.deepEqual(of('skill review'), { tag: T('op.skill'), what: 'review', title: 'skill review', res: TABLE['chat.tool.done'] });
+  assert.deepEqual(of('list'), { tag: T('op.list'), what: T('wholeFolder'), title: 'list', res: '1개' });
+  assert.deepEqual(of('code_nav afterLogin'), { tag: T('op.find'), what: 'afterLogin', title: 'code_nav afterLogin', res: '3곳' });
+  assert.deepEqual(of('test_detect'), { tag: T('op.check'), what: T('findTests'), title: 'test_detect', res: TABLE['chat.tool.done'] });
+  // 찾는 말이 `.` 하나인 것은 폴더가 아니다.
+  assert.equal(c.run('whatOf({ op: "find", name: "code_nav", shown: "." })'), '.');
+  // 끝나지 않은 것은 고쳤다고 하지 않는다. 서버의 이름은 그대로 이름표다.
+  assert.equal(c.run('whatOf({ op: "todo", name: "todo", state: "failed" })'), T('todoList'));
+  // 이름표의 종류는 class 로도 쓰인다. 다른 것의 꾸밈이 이름표에 걸리지 않는다.
+  const css = read(UI + 'chat.css');
+  for (const op of c.run('Object.keys(OPS).join(" ")').split(' ')) assert.ok(!new RegExp(`(?<![\\w.\\])-])\\.${op}(?![\\w-])`).test(css), `.${op}`);
+  assert.ok(rows.some((r) => r.tag === 'github'));
+  // 영어는 하나와 여럿의 말이 다르다.
+  c.run('table["chat.ide.countLines"] = "%ld lines"; table["chat.ide.countLinesOne"] = "%ld line"');
+  assert.deepEqual([1, 0, 2].map((n) => c.run(`countOf({ of: "lines", n: ${n} })`)), ['1 line', '0 lines', '2 lines']);
+});
+
+test('거절의 글은 풀리면 사라진다', async (t) => {
+  const c = await open(t, 'setup=model&start=');
+  c.type('로그인 고쳐 줘');
+  c.key('Enter', { on: c.$('#input') });
+  await until('폴더', () => c.text('#reject') === TABLE['chat.ide.needFolder']);
+  c.run('invoke("chat_pick_folder")');
+  await until('열림', () => c.E.id && c.run('S.viewing') === c.E.id);
+  assert.equal(c.text('#reject'), '');
+  assert.equal(c.$('#input').value, '로그인 고쳐 줘');
+  // 거절된 되돌리기를 다시 해서 되면 앞의 까닭도 지난 일이다.
+  c.run('S.reject = "되돌리지 못했습니다"; renderComposer()');
+  assert.equal(c.text('#reject'), '되돌리지 못했습니다');
+  c.run('window.INVOKED = act("chat_changed", { all: false })');
+  await until('비움', () => c.text('#reject') === '');
+});
+
+test('사람이 그만둔 것을 열지 못했다고 하지 않는다', async (t) => {
+  for (const [how, quit] of [
+    ['waits=1&start=', (c) => c.SIM.answer(false)],
+    ['waits=1&start=', (c) => c.run('stop()')],
+  ]) {
+    const c = await open(t, how);
+    c.ask('만들어 줘');
+    await until('묻는 중', () => c.button(TABLE['chat.showDialog'], '#statusCard'));
+    quit(c);
+    await until('까닭', () => c.text('#reject') === TABLE['chat.ide.notOpened']);
+    assert.equal(c.$('#input').value, '만들어 줘');
+    assert.equal(c.called('chat_send').length, 0);
+  }
+  // 묻는 것이 없는 동안에 멈춘 것도 그렇다.
+  const slow = await open(t, 'slow=2&start=');
+  slow.ask('만들어 줘');
+  await until('여는 중', () => slow.run('S.liveState') === 'opening');
+  slow.run('stop()');
+  await until('까닭', () => slow.text('#reject') === TABLE['chat.ide.notOpened']);
+  const c = await open(t, 'ask=1');
+  await c.past('할 일 목록 정렬');
+  await until('읽음', () => c.text('#statusCard').includes('정렬 기준을 고정했습니다.'));
+  c.ask('이어서');
+  await until('묻는 중', () => c.button(TABLE['chat.showDialog'], '#statusCard'));
+  c.SIM.answer(false);
+  await until('까닭', () => c.text('#reject') === TABLE['chat.ide.notOpened']);
+});
+
+test('저장하지 못해 번호가 없는 세션에서도 첫 글이 간다', async (t) => {
+  const c = await open(t, 'noid=1&start=');
+  c.ask('만들어 줘 짧게');
+  await until('보냄', () => c.called('chat_send').length === 1);
+  assert.deepEqual({ ...c.called('chat_send')[0] }, { text: '만들어 줘 짧게' });
+  await c.ended('done');
+  assert.equal(c.text('#reject'), '');
+  assert.equal(c.$('#input').value, '');
+});

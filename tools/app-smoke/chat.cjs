@@ -237,6 +237,45 @@ async function step(name, f) {
       await plain('chat');
       await until('쉼', () => !running());
     });
+    await step('"맨 아래로"는 어느 폭에서도 줄의 이름과 결과를 가리지 않고, 누르면 끝으로 간다', async () => {
+      const long = 'src/an_unusually_long_file_name_that_reaches_the_middle_of_the_row.rs';
+      fs.writeFileSync(path.join(work, long), '// 하나\n');
+      model.replies.push(...Array.from({ length: 12 }, () => ({ call: ['read', { path: long }] })), { text: '여러 번 읽었습니다' });
+      await ask('여러 번 읽어 줘');
+      await app.sees('chat', '여러 번 읽었습니다');
+      await until('쉼', () => !running());
+      const seen = () => app.eval('chat', `(() => {
+        const box = (e) => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+        const over = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        const [flow, b, ask] = ["flow", "toBottom", "composer"].map((id) => document.getElementById(id));
+        const [f, me] = [box(flow), box(b)];
+        const cut = (e) => { const r = box(e); return [r[0], Math.max(r[1], f[1]), r[2], Math.min(r[3], f[3])]; };
+        const rows = [...flow.querySelectorAll(".row .hd > *")].filter((e) => over(cut(e), f));
+        return { wide: innerWidth, shown: !b.hidden && me[3] > me[1], rows: rows.length, over: rows.filter((e) => over(cut(e), me)).map((e) => e.textContent),
+          apart: !over(me, f) && !over(me, box(ask)), off: Math.abs((me[0] + me[2]) / 2 - (f[0] + f[2]) / 2), end: flow.scrollHeight - flow.scrollTop - flow.clientHeight, max: flow.scrollHeight - flow.clientHeight };
+      })()`);
+      for (const [w, h] of [[1280, 600], [900, 600], [390, 700]]) {
+        app.size('chat', w, h);
+        await until(`폭 ${w}`, async () => (await seen())?.wide === w);
+        // 줄이 단추의 자리를 지나가게 조금씩 굴린다. 끝에서 시작해야 첫 자리에서도 굴린 것이 된다.
+        let rows = 0;
+        const { max } = await seen();
+        assert.ok(max > 100, `폭 ${w}: 굴릴 것이 없다`);
+        await app.eval('chat', `document.getElementById("flow").scrollTop = ${max}`);
+        for (let at = max - 60; at > 0; at -= Math.max(30, max / 12)) {
+          await app.eval('chat', `document.getElementById("flow").scrollTop = ${at}`);
+          const v = await until('맨 아래로', async () => { const x = await seen(); return x?.shown && x; });
+          assert.deepEqual(v.over, [], `폭 ${w}, 자리 ${at}`);
+          assert.ok(v.apart && v.off < 1, JSON.stringify(v));
+          rows += v.rows;
+        }
+        assert.ok(rows > 0, `폭 ${w}: 본 줄이 없다`);
+        await app.eval('chat', 'document.getElementById("toBottom").click()');
+        await until('끝', async () => { const x = await seen(); return !x.shown && x.end < 2; });
+      }
+      app.size('chat', 1280, 800);
+      await until('처음 크기', async () => (await seen())?.wide === 1280);
+    });
     await step('창을 닫아도 돌고, 메뉴에서 멈춘다', async () => {
       const before = ended();
       model.replies.push({ text: '오래 걸리는 답', hold: true });
@@ -344,6 +383,11 @@ async function step(name, f) {
       const what = await app.sees('dialog', 'https://old.example.com/v1', FIRST_WINDOW_MS);
       assert.ok(what.includes(model.url), what);
       assert.equal(model.asked.length, asked, '묻기 전에 보냈다');
+      // 묻는 창이 뒤에 가려져도 대화 창에서 부를 수 있다. 묻는 동안 그대로 있다.
+      const offered = () => app.eval('chat', `[...document.querySelectorAll("#statusCard button")].some((b) => b.textContent === ${words('chat.showDialog')})`);
+      await until('확인 창 보기', offered);
+      await sleep(3000);
+      assert.ok(await offered(), '묻는 동안 확인 창 보기가 사라졌다');
       await allow('이어 열림', () => model.asked.length > asked);
       await app.sees('chat', '이어서 답합니다');
       const sent = JSON.stringify(model.asked.at(-1));

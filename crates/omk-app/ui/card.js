@@ -10,6 +10,11 @@ function answerParts(block, limit) {
   }
   return wrap;
 }
+/** 코드의 토막 하나. 모르는 종류에는 색이 없다. */
+function tokNode(seg) {
+  const k = ["com", "str", "num", "kw", "fn"].includes(seg.k) ? seg.k : "";
+  return el("span", k ? "tok-" + k : "", seg.s || "");
+}
 function partNode(p) {
   if (!p || typeof p.t !== "string") return null;
   if (p.t === "code") {
@@ -18,10 +23,7 @@ function partNode(p) {
     if (p.lines) {
       const pre = el("pre");
       for (const line of p.lines) {
-        for (const seg of line) {
-          const k = ["com", "str", "num", "kw", "fn"].includes(seg.k) ? seg.k : "";
-          pre.appendChild(el("span", k ? "tok-" + k : "", seg.s || ""));
-        }
+        for (const seg of line) pre.appendChild(tokNode(seg));
         pre.appendChild(document.createTextNode("\n"));
       }
       wrap.appendChild(pre);
@@ -83,7 +85,7 @@ function renderCard() {
 /** 도는 도구의 `name` 은 도구의 이름(`exec`)이다. 무엇에 쓰는지는 그 조각이 안다. */
 function nameOf(r) {
   const b = S.liveBlocks.find((x) => x.id === r.id) || r;
-  return b.shown || b.name || "";
+  return whatOf(b);
 }
 function paintCard(host, k, blocks, c) {
   const last = undoneNow();
@@ -129,7 +131,7 @@ function paintCard(host, k, blocks, c) {
     if (S.todos && S.todos.length && curKeep().todosOpen) {
       const box = el("div", "todoBox");
       for (const x of S.todos) {
-        const row = el("div", "todo " + (x.state || ""));
+        const row = el("div", "todoRow " + (x.state || ""));
         row.append(el("span", "ic", x.state === "done" ? "✓" : x.state === "doing" ? "▶" : "○"),
           el("span", "", x.text || ""));
         box.appendChild(row);

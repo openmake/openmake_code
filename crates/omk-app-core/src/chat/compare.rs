@@ -14,6 +14,7 @@ use serde::Serialize;
 
 use super::changes::{FileState, failed, name};
 use crate::changed::{self, End};
+use crate::code::{self, Kind, Lang, Span, View};
 use crate::key;
 use crate::l10n::Strings;
 use crate::look::{Look, aside};
@@ -85,7 +86,7 @@ pub struct Compared {
     pub rough: bool,
 }
 
-/// `old`·`new` 는 그쪽 파일의 줄 번호(1부터).
+/// `old`·`new` 는 그쪽 파일의 줄 번호(1부터). `code` 는 색을 입힌 토막이다 — 이으면 `s` 와 같고, 입힐 색이 없으면 없다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum Line {
@@ -93,26 +94,39 @@ pub enum Line {
         old: usize,
         new: usize,
         s: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<code::Line>,
     },
     Add {
         new: usize,
         s: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<code::Line>,
     },
     Del {
         old: usize,
         s: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<code::Line>,
     },
     /// 같아서 건너뛴 줄의 수.
-    Skip {
-        n: usize,
-    },
+    Skip { n: usize },
     /// 줄이 아니라 알리는 말 — 줄 끝 문자, 읽지 못한 까닭.
-    Note {
-        s: String,
-    },
+    Note { s: String },
 }
 
 impl Line {
+    /// 이 줄이 있는 쪽과 그 번호, 글, 색을 넣을 자리.
+    fn on(&mut self, side: Side) -> Option<(usize, &str, &mut Option<code::Line>)> {
+        match (self, side) {
+            (Line::Same { new, s, code, .. } | Line::Add { new, s, code }, Side::New) => {
+                Some((*new, s, code))
+            }
+            (Line::Del { old, s, code }, Side::Old) => Some((*old, s, code)),
+            _ => None,
+        }
+    }
+
     pub(super) fn text(&self) -> &str {
         match self {
             Line::Same { s, .. } | Line::Add { s, .. } | Line::Del { s, .. } | Line::Note { s } => {
@@ -243,7 +257,8 @@ impl Diff {
             } => {
                 let state = FileState::of(old.is_none(), now.is_none());
                 let (old, now) = (old.unwrap_or_default(), now.unwrap_or_default());
-                (state, compare(&old, &now, clean, s))
+                let lang = code::of_path(&path);
+                (state, compare(&old, &now, lang, clean, s))
             }
         };
         Diff::Shown {
@@ -259,11 +274,100 @@ impl Diff {
 pub(super) fn compare(
     old: &str,
     new: &str,
+    lang: Option<Lang>,
     clean: &dyn Fn(&str) -> String,
     s: &Strings,
 ) -> Compared {
     let edit = ChangeKind::Edit(line_diff(old, new));
-    rows(&edit, &cleaned(old, clean), &cleaned(new, clean), s)
+    let (old, new) = (cleaned(old, clean), cleaned(new, clean));
+    let mut got = rows(&edit, &old, &new, s);
+    paint(&mut got.rows, lang, &old, &new);
+    got
+}
+
+/// 이미 있는 줄들에 색을 입힌다. `old`·`new` 는 앞뒤 글 전체다 — 바뀐 곳만으로는 여러 줄의 주석과 문자열을 모른다.
+pub(super) fn painted(
+    got: &mut Compared,
+    old: &str,
+    new: &str,
+    lang: Option<Lang>,
+    clean: &dyn Fn(&str) -> String,
+) {
+    if lang.is_some() {
+        paint(
+            &mut got.rows,
+            lang,
+            &cleaned(old, clean),
+            &cleaned(new, clean),
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Old,
+    New,
+}
+
+fn paint(rows: &mut [Line], lang: Option<Lang>, old: &[String], new: &[String]) {
+    if lang.is_none() {
+        return;
+    }
+    for (side, lines) in [(Side::Old, old), (Side::New, new)] {
+        paint_side(rows, side, lang, lines);
+    }
+}
+
+/// 한쪽의 줄들. 보이는 줄에는 화면의 글을 그대로 칠한다 — 빈칸까지 드러낸 줄도 토막을 이으면 그 글이다. 앞뒤 글과 맞지 않는 줄과
+/// 줄여서 보인 줄에는 색이 없다.
+fn paint_side(rows: &mut [Line], side: Side, lang: Option<Lang>, lines: &[String]) {
+    // 어느 쪽이든 한도를 넘으면 앞부분에도 색이 없다. 파일을 보일 때와 같다.
+    if lines.iter().map(|l| l.len() + 1).sum::<usize>() > code::COLOR_MAX {
+        return;
+    }
+    let mut shown: HashMap<usize, &mut Option<code::Line>> = HashMap::new();
+    let mut text: HashMap<usize, String> = HashMap::new();
+    let (mut first, mut last) = (usize::MAX, 0);
+    for (n, s, code) in rows.iter_mut().filter_map(|r| r.on(side)) {
+        let Some(own) = n.checked_sub(1).and_then(|i| lines.get(i)) else {
+            continue;
+        };
+        let bare = own.strip_suffix('\r').unwrap_or(own);
+        let is = |own: &str| visible::code(own) == s || visible::command_plain(own) == s;
+        if is(own) || is(bare) {
+            text.insert(n, s.to_owned());
+            shown.insert(n, code);
+            (first, last) = (first.min(n), last.max(n));
+        }
+    }
+    if shown.is_empty() {
+        return;
+    }
+    // 앞의 줄들도 읽어야 여러 줄의 주석과 문자열을 안다. 뒤의 줄은 읽지 않아도 된다.
+    let mut all = String::new();
+    for (n, line) in (1..).zip(lines.iter().take(last)) {
+        if n > 1 {
+            all.push('\n');
+        }
+        match text.get(&n) {
+            Some(s) => all.push_str(s),
+            None => all.push_str(&visible::code(line)),
+        }
+    }
+    let view = View {
+        from: first - 1,
+        ..View::ALL
+    };
+    let got = code::paint(lang, &all, view);
+    for (n, line) in (first..).zip(got.lines) {
+        let Some(code) = shown.remove(&n) else {
+            continue;
+        };
+        let whole = |s: &String| *s == line.iter().map(|x: &Span| x.s.as_str()).collect::<String>();
+        if line.iter().any(|x| x.k != Kind::Plain) && text.get(&n).is_some_and(whole) {
+            *code = Some(line);
+        }
+    }
 }
 
 /// 도구가 한 변경 하나. 고친 것은 바뀐 곳의 앞뒤만 있으므로 이어진 줄끼리 가린다. 지운 것에는 줄이 없다.
@@ -383,9 +487,14 @@ fn rows(edit: &ChangeKind, old: &[String], new: &[String], s: &Strings) -> Compa
                 false => visible::code(&r.text),
             };
             match r.mark {
-                Mark::Same => Line::Same { old, new, s },
-                Mark::Added => Line::Add { new, s },
-                Mark::Removed => Line::Del { old, s },
+                Mark::Same => Line::Same {
+                    old,
+                    new,
+                    s,
+                    code: None,
+                },
+                Mark::Added => Line::Add { new, s, code: None },
+                Mark::Removed => Line::Del { old, s, code: None },
                 Mark::Skipped(n) => Line::Skip { n },
             }
         })
@@ -471,18 +580,19 @@ fn alike(rows: &[Row<'_>]) -> HashSet<usize> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::l10n::Lang;
+    use crate::l10n::Lang as Speech;
 
     fn plain(old: &str, new: &str) -> Compared {
-        compare(old, new, &str::to_owned, &Strings::new(Lang::En))
+        compare(old, new, None, &str::to_owned, &Strings::new(Speech::En))
     }
 
     fn told(c: &Compared) -> Vec<String> {
         let one = |l: &Line| match l {
-            Line::Same { old, new, s } => format!("{old} {new} {s}"),
-            Line::Add { new, s } => format!("+{new} {s}"),
-            Line::Del { old, s } => format!("-{old} {s}"),
+            Line::Same { old, new, s, .. } => format!("{old} {new} {s}"),
+            Line::Add { new, s, .. } => format!("+{new} {s}"),
+            Line::Del { old, s, .. } => format!("-{old} {s}"),
             Line::Skip { n } => format!("…{n}"),
             Line::Note { .. } => "!".to_owned(),
         };
@@ -599,11 +709,11 @@ mod tests {
             t.replace("sk-one", "[REDACTED]")
                 .replace("sk-two", "[REDACTED]")
         };
-        let s = Strings::new(Lang::En);
-        let c = compare("a\nk=sk-one\n", "a\nk=sk-two\n", &hide, &s);
+        let s = Strings::new(Speech::En);
+        let c = compare("a\nk=sk-one\n", "a\nk=sk-two\n", None, &hide, &s);
         assert_eq!((c.added, c.removed), (1, 1));
         assert_eq!(told(&c), ["1 1 a", "-2 k=[REDACTED]", "+2 k=[REDACTED]"]);
-        let c = compare("a\nz\n", "a\nb KEY-1\nKEY-2\nKEY-3 c\nz\n", &hide, &s);
+        let c = compare("a\nz\n", "a\nb KEY-1\nKEY-2\nKEY-3 c\nz\n", None, &hide, &s);
         assert_eq!(
             told(&c),
             [
@@ -621,11 +731,11 @@ mod tests {
     fn a_folded_change_reads_the_same() {
         let old: String = (1..=30).map(|n| format!("{n}\n")).collect();
         let new = old.replacen("5\n", "K1\nK2\n", 1);
-        let s = Strings::new(Lang::En);
+        let s = Strings::new(Speech::En);
         let hide = |t: &str| t.replace("K1\nK2", "[REDACTED]");
         let what = ChangeKind::Edit(line_diff(&old, &new));
         let got = change(&what, &hide, &s);
-        assert_eq!(got, compare(&old, &new, &hide, &s));
+        assert_eq!(got, compare(&old, &new, None, &hide, &s));
         assert!(!format!("{got:?}").contains("K1"));
         let what = ChangeKind::New("a\nK1\nK2".into());
         assert_eq!(
@@ -656,5 +766,141 @@ mod tests {
             serde_json::to_value(Diff::refused("x".into())).ok(),
             Some(no)
         );
+    }
+
+    /// 토막을 이으면 줄의 글과 같다. 색이 있는 토막만 `번호 종류:글` 로 준다.
+    fn inked(c: &Compared) -> Vec<String> {
+        let mut out = Vec::new();
+        for l in &c.rows {
+            let (Line::Same {
+                new: n, s, code, ..
+            }
+            | Line::Add { new: n, s, code }
+            | Line::Del { old: n, s, code }) = l
+            else {
+                continue;
+            };
+            let Some(code) = code else { continue };
+            assert_eq!(&code.iter().map(|x| x.s.as_str()).collect::<String>(), s);
+            for x in code.iter().filter(|x| x.k != Kind::Plain) {
+                let k = serde_json::to_value(x.k).unwrap();
+                out.push(format!("{n} {}:{}", k.as_str().unwrap(), x.s));
+            }
+        }
+        out
+    }
+
+    fn rust(old: &str, new: &str, clean: &dyn Fn(&str) -> String) -> Compared {
+        compare(old, new, Some(Lang::Rust), clean, &Strings::new(Speech::En))
+    }
+
+    #[test]
+    fn the_whole_file_decides_the_colours() {
+        let same = &str::to_owned;
+        // 주석이 보이지 않는 줄에서 시작해도 안다. 지운 쪽과 더한 쪽은 따로 읽는다.
+        let body = "가\n".repeat(20);
+        let old = format!("/*\n{body}fn a\n*/\nlet x = 1;\n");
+        let new = format!("/*\n{body}fn b\n*/\nlet x = 1;\n");
+        let got = inked(&rust(&old, &new, same));
+        for want in ["22 com:fn a", "22 com:fn b", "24 kw:let", "24 num:1"] {
+            assert!(got.contains(&want.to_owned()), "{want}: {got:?}");
+        }
+        assert!(!got.iter().any(|x| x.contains("kw:fn")), "{got:?}");
+        let got = inked(&rust("/*\nfn a\n", "fn a\nfn b\n", same));
+        assert!(got.contains(&"1 com:/*".to_owned()), "{got:?}");
+        assert!(got.contains(&"2 kw:fn".to_owned()), "{got:?}");
+        // 색이 있든 없든 글과 번호는 같다.
+        assert_eq!(told(&rust(&old, &new, same)), told(&plain(&old, &new)));
+        assert!(inked(&plain(&old, &new)).is_empty());
+    }
+
+    #[test]
+    fn what_is_painted_is_what_is_shown() {
+        let same = &str::to_owned;
+        // 빈칸만 다른 줄은 드러낸 글을 칠한다.
+        let c = rust("let a = 1;\n", "let a = 1; \n", same);
+        assert!(told(&c).iter().any(|l| l.contains('␣')), "{:?}", told(&c));
+        assert_eq!(inked(&c), ["1 kw:let", "1 num:1", "1 kw:let", "1 num:1"]);
+        // 숨은 글자와 CRLF.
+        let c = rust("let a = 1;\r\n", "let a = \"\u{202e}\";\r\n", same);
+        assert!(
+            inked(&c)
+                .iter()
+                .any(|x| x.starts_with("1 str:\"") && !x.contains('\u{202e}'))
+        );
+        // 가린 값은 토막에도 없다. 값이 여러 줄이어도 뒤의 줄 번호가 밀리지 않는다.
+        let hide = |t: &str| {
+            t.replace("KEY-1\nKEY-2", "[REDACTED]")
+                .replace("sk-one", "[REDACTED]")
+        };
+        let c = rust(
+            "let z = 0;\n",
+            "let a = \"KEY-1\nKEY-2\";\nlet k = \"sk-one\";\nlet z = 0;\n",
+            &hide,
+        );
+        let all = serde_json::to_string(&c).unwrap();
+        assert!(!all.contains("KEY-") && !all.contains("sk-one"), "{all}");
+        assert!(inked(&c).contains(&"4 num:0".to_owned()), "{:?}", inked(&c));
+        // 줄여서 보인 줄에는 색이 없다.
+        let long = format!("let a = \"{}\";", "x".repeat(WIDE));
+        let c = rust("", &format!("{long}\nlet b = 2;\n"), same);
+        assert_eq!(inked(&c), ["2 kw:let", "2 num:2"]);
+    }
+
+    #[test]
+    fn a_file_over_the_limit_has_no_colours() {
+        let same = &str::to_owned;
+        let line = "let a = 1;\n";
+        let big = line.repeat(code::COLOR_MAX / line.len() + 1);
+        assert!(inked(&rust(&big, &format!("let b = 2;\n{big}"), same)).is_empty());
+        let fits = line.repeat(code::COLOR_MAX / line.len() - 1);
+        assert!(!inked(&rust(&fits, &format!("let b = 2;\n{fits}"), same)).is_empty());
+    }
+
+    /// 도는 중의 것은 바뀐 곳만 안다. 앞뒤 글이 그 줄과 맞지 않으면 색을 입히지 않는다.
+    #[test]
+    fn lines_already_shown_are_painted_from_the_whole() {
+        let s = Strings::new(Speech::En);
+        let same = &str::to_owned;
+        let body = "가\n".repeat(20);
+        let (old, new) = (format!("/*\n{body}fn a\n"), format!("/*\n{body}fn b\n"));
+        let mut c = change(&ChangeKind::Edit(line_diff(&old, &new)), same, &s);
+        assert!(inked(&c).is_empty());
+        let before = told(&c);
+        painted(&mut c, &old, &new, Some(Lang::Rust), same);
+        assert!(
+            inked(&c).contains(&"22 com:fn b".to_owned()),
+            "{:?}",
+            inked(&c)
+        );
+        assert_eq!(told(&c), before);
+        let mut c = change(&ChangeKind::Edit(line_diff("fn a\n", "fn b\n")), same, &s);
+        painted(&mut c, "", "let other = 1;\n", Some(Lang::Rust), same);
+        assert!(inked(&c).is_empty());
+    }
+
+    /// 재어 볼 때만: `cargo test -p omk-app-core --lib how_long -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "시간을 재기만 한다"]
+    fn how_long_painting_takes() {
+        let same = &str::to_owned;
+        for (name, line, lines) in [
+            ("50000줄", "let a=1;", 50_000),
+            ("512KB", "    let value = call(\"text\", 12); // 말", 11_000),
+            ("1MB", "    let value = call(\"text\", 12); // 말", 25_000),
+        ] {
+            let old = format!("{line}\n").repeat(lines);
+            let new = format!("{old}fn last() {{}}\n");
+            for lang in [None, Some(Lang::Rust)] {
+                let from = std::time::Instant::now();
+                let c = compare(&old, &new, lang, same, &Strings::new(Speech::En));
+                eprintln!(
+                    "{name} {} bytes {lang:?} {:?} 색 {}",
+                    old.len(),
+                    from.elapsed(),
+                    inked(&c).len()
+                );
+            }
+        }
     }
 }

@@ -68,7 +68,7 @@ function splitDiff(rows) {
         const no = side === "l" ? c.old : c.new;
         tr.append(el("td", "ln", no == null ? "" : String(no)),
           el("td", "sign", c.t === "add" ? "+" : c.t === "del" ? "−" : ""),
-          el("td", "", c.s || ""));
+          codeCell(c));
       }
       body.appendChild(tr);
     }

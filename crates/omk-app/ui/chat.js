@@ -4,7 +4,7 @@
 const S = {
   seq: 0, view: null, viewing: undefined, liveId: null, liveState: "none",
   restored: null, liveBlocks: [], liveMore: false, liveHead: null, liveEnded: null, liveTodos: null, lastHead: null,
-  opening: undefined, openFrom: null, openSeen: false, openAsk: false, dead: null, deadTo: 0, titles: new Map(), hidden: null, looked: new Map(), lookTurn: 0,
+  opening: undefined, openFrom: null, openSeen: false, openAsk: false, openQuit: false, openWas: "none", dead: null, deadTo: 0, titles: new Map(), hidden: null, looked: new Map(), lookTurn: 0,
   blocks: [], head: null, ended: null, running: [], todos: null, busy: false, again: false,
   follow: true, scopeAll: false, diffMode: "unified", sending: false, cardAns: -1,
   sessions: [], pastData: null, pastOpen: false, pastFind: "", overflowOpen: false, closeAsk: null, popNode: null,
@@ -17,7 +17,8 @@ const S = {
 const OPS = {
   read: "chat.ide.op.read", list: "chat.ide.op.list", find: "chat.ide.op.find", edit: "chat.ide.op.edit",
   make: "chat.ide.op.make", delete: "chat.ide.op.delete", cmd: "chat.ide.op.cmd", server: "chat.ide.op.server",
-  check: "chat.ide.op.check", agent: "chat.ide.op.agent", mcp: "chat.ide.op.other", other: "chat.ide.op.other"
+  check: "chat.ide.op.check", agent: "chat.ide.op.agent", todo: "chat.ide.op.todo", skill: "chat.ide.op.skill",
+  mcp: "chat.ide.op.other", other: "chat.ide.op.other"
 };
 /** 엔진이 한 번에 주는 조각의 수(`chat::model`) — 처음과, 앞의 것을 더 부를 때. */
 const WINDOW = 200, MORE = 100;
@@ -74,10 +75,15 @@ function serversUp() {
 function act(name, args) {
   const k = curKeep();
   return invoke(name, sessionOf(S.viewing, args)).then((got) => {
-    if (got && got.accepted === false) { k.reject = got.text || t("chat.sendFailed"); renderComposer(); }
+    // 받아들여졌으면 앞의 거절은 지난 일이다.
+    const why = got && got.accepted === false ? got.text || t("chat.sendFailed") : "";
+    if (k.reject !== why) { k.reject = why; renderComposer(); }
   }).catch(quiet);
 }
-function stop() { return invoke("chat_stop", S.liveState === "opening" ? {} : sessionOf(S.liveId, {})).catch(quiet); }
+function stop() {
+  if (S.opening !== undefined) S.openQuit = true;
+  return invoke("chat_stop", S.liveState === "opening" ? {} : sessionOf(S.liveId, {})).catch(quiet);
+}
 function liveBusy() { return BUSY.includes(S.liveState); }
 function lastGroup(blocks) {
   for (let i = blocks.length - 1; i >= 0; i--) if (blocks[i].kind === "question") return blocks.slice(i);
@@ -123,6 +129,24 @@ function easyOf(b) {
   if (b.op !== "cmd" || b.state !== "done") return "";
   const hit = EASY.find(([is]) => is.test(b.shown || ""));
   return hit ? t(hit[1]) : "";
+}
+/** 엔진이 부른 그대로 — 도구의 이름과 인자. 줄에는 사람이 읽는 말이 있으므로 여기서만 보인다. */
+function rawOf(b) { return [b.name, b.shown].filter((x, i, all) => x && all.indexOf(x) === i).join(" "); }
+/** 이 줄이 무엇에 한 일인가. 기본 도구의 이름은 모델의 말이라 그대로 보이지 않는다. */
+function whatOf(b) {
+  if (b.op === "todo") return t(b.state === "done" ? "chat.ide.todoDone" : "chat.ide.todoList");
+  if (b.name === "test_detect") return t("chat.ide.findTests");
+  if ((b.op === "find" && !b.shown) || (b.op === "list" && (!b.shown || b.shown === "."))) return t("chat.ide.wholeFolder");
+  return b.shown || (b.mcp && b.mcp.tool) || b.name || "";
+}
+/** 읽은 줄이나 찾은 곳의 수. 엔진이 셀 수 있을 때만 준다. */
+function countOf(c) {
+  const [one, many] = (c && {
+    lines: ["chat.ide.countLinesOne", "chat.ide.countLines"],
+    places: ["chat.ide.countPlacesOne", "chat.ide.countPlaces"],
+    items: ["chat.ide.countItemsOne", "chat.ide.countItems"],
+  }[c.of]) || [];
+  return many ? t(c.n === 1 ? one : many, c.n) : "";
 }
 function opTag(b) {
   return el("span", "toolTag " + (OPS[b.op] ? b.op : "other"), b.mcp && b.mcp.server ? b.mcp.server : t(OPS[b.op] || OPS.other));
@@ -171,6 +195,12 @@ function acceptView(v) {
   S.liveState = v.state || "none";
   S.liveId = v.live ? v.live.id : null;
   if (S.opening !== undefined && S.liveState === "opening") S.openSeen = true;
+  if (S.opening !== undefined && openWaits()) S.openQuit = true;
+  // 막던 일이 끝났으면 막혔다는 말도 지난 일이다.
+  if (!liveBusy() || S.liveId !== oldLive) for (const k of S.keep.values()) {
+    if (k.blocked && k.reject === k.blocked) k.reject = "";
+    k.blocked = "";
+  }
   const got = v.blocks || [];
   // 아무것도 시키지 않은 세션은 디스크에 남지 않는다. 다른 세션으로 넘어가면 그 탭도 거두되, 쓰다 둔 글이 있으면 둔다.
   const bare = oldLive && oldLive !== S.liveId && oldState !== "opening" && S.liveHead && !S.liveMore &&
@@ -206,6 +236,8 @@ function acceptView(v) {
     // 새 탭이 제 이름을 얻었다. 쓰던 글도 함께 옮긴다.
     setTabs(openTabs().map((x) => (x === "new" ? S.liveId : x)));
     S.keep.set(S.liveId, keepOf(null));
+    // 고르라던 것을 골라 열린 것이다.
+    keepOf(S.liveId).reject = "";
     S.keep.delete("new");
     if (S.viewing === null) S.viewing = S.liveId;
     if (landed) S.opening = S.liveId;
@@ -283,7 +315,13 @@ function toKept() {
   if (!k.follow) $("flow").scrollTop = k.scroll;
   else if (curState() === "idle") toTask();
   else toEnd();
-  $("toBottom").hidden = S.follow;
+  offerEnd();
+}
+/** 끝을 보고 있지 않으면 끝으로 가는 단추를 둔다. 단추의 줄 때문에 대화가 거의 안 남는 작은 창에는 두지 않는다. */
+function offerEnd() {
+  const b = $("toBottom");
+  b.hidden = S.follow;
+  if (!b.hidden && $("flow").clientHeight < 80) b.hidden = true;
 }
 function goTab(id) {
   if (S.viewing === id) return;
@@ -472,8 +510,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     const f = $("flow");
     S.follow = f.scrollHeight - f.scrollTop - f.clientHeight < 24;
     Object.assign(curKeep(), { scroll: f.scrollTop, follow: S.follow });
-    $("toBottom").hidden = S.follow;
+    offerEnd();
   });
+  // 카드가 커지거나 창이 작아지면 남는 자리가 달라진다.
+  new ResizeObserver(offerEnd).observe($("flow"));
   $("toBottom").addEventListener("click", () => {
     const f = $("flow"); f.scrollTop = f.scrollHeight; S.follow = true; $("toBottom").hidden = true; curKeep().follow = true;
   });

@@ -41,6 +41,7 @@ mod skill;
 mod spec;
 mod sse;
 mod todo;
+mod told_count;
 mod tools;
 mod undo;
 
@@ -76,5 +77,6 @@ pub use server::{ServerEvent, ServerHook, ServerStatus};
 pub use server_url::{FoundUrl, find_urls, is_exposed};
 pub use skill::{Origin, Skill, scan_skills};
 pub use todo::{TodoItem, TodoState};
+pub use told_count::{ToldCount, told_count};
 pub use tools::{Cause, Commands, ToolResult, Tools, exit_code, was_rejected};
 pub use undo::{ChangeLog, ChangeRecord, Restored};

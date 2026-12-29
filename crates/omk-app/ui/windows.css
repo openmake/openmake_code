@@ -1,7 +1,11 @@
 /* 확인·연결·설정·작업 창 — 대화 화면(chat.css)과 같은 변수·모양 */
-:root{--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+/* 스크롤 막대와 고르는 칸도 화면의 밝기를 따른다. 고정폭 글꼴에는 한글이 없으므로 한글 글꼴을 따로 적는다. */
+:root{color-scheme:light dark;--mono:ui-monospace,"SF Mono",Menlo,Consolas,"Apple SD Gothic Neo","Malgun Gothic",monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
 --bg:#0d1117;--panel:#0d1117;--panel2:#161b22;--panel3:#161b22;--line:#262c36;--line2:#3a424e;--tx:#e6edf3;--tx2:#b4bdc9;--tx3:#8b95a3;--acc:#2f81f7;--acc-tx:#fff;--acc-soft:#12233d;--ok:#56d364;--bad:#ff7b72;--warn:#e3b341;--info:#79c0ff;--add-bg:#12261e;--add-tx:#56d364;--del-bg:#2b1719;--del-tx:#ff7b72;--code:#0d1117;--sel:#1b2430;--shadow:0 16px 40px rgba(0,0,0,.6)}
 @media (prefers-color-scheme: light){:root{--bg:#fff;--panel:#fff;--panel2:#fff;--panel3:#f4f6f8;--line:#d8dee4;--line2:#afb8c1;--tx:#1f2328;--tx2:#48515b;--tx3:#667079;--acc:#0969da;--acc-tx:#fff;--acc-soft:#ddf0ff;--ok:#1a7f37;--bad:#cf222e;--warn:#8a6200;--info:#0969da;--add-bg:#e6f8eb;--add-tx:#116329;--del-bg:#ffebe9;--del-tx:#a40e26;--code:#fff;--sel:#eaf1f9;--shadow:0 12px 32px rgba(31,35,40,.2)}}
+/* 글꼴과 안내 글의 색을 적지 않으면 브라우저의 것이 된다. */
+code{font-family:var(--mono);font-size:.93em}
+::placeholder{color:var(--tx3);opacity:1}
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
 html,body{height:100%}

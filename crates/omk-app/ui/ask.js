@@ -12,7 +12,8 @@ async function opened(target, k) {
   let quietFor = 0;
   for (let left = 600; left > 0;) {
     await new Promise((r) => setTimeout(r, 100));
-    const there = target === null ? S.liveId && S.liveId !== S.openFrom : S.liveId === target;
+    // 저장하지 못하는 세션에는 번호가 없다. 여는 것을 보았거나 앞에 열린 것이 없었으면, 쉬는 상태가 열렸다는 말이다.
+    const there = target !== null ? S.liveId === target : S.liveId ? S.liveId !== S.openFrom : S.openSeen || S.openWas === "none";
     if (there && S.liveState === "idle") return true;
     if (S.liveState === "none" && S.openSeen) return false;
     // 폴더를 믿는지, 서버를 켤지도 여는 동안 묻는다. 멈추기가 있어 갇히지 않는다.
@@ -30,10 +31,12 @@ async function opened(target, k) {
   }
   return false;
 }
-function openAsks(yes) { if (S.openAsk !== yes) { S.openAsk = yes; renderAll(); } }
+function openAsks(yes) { if (yes) S.openQuit = true; if (S.openAsk !== yes) { S.openAsk = yes; renderAll(); } }
 async function openFor(target, k) {
   S.openFrom = S.liveId;
   S.openSeen = false;
+  S.openQuit = false;
+  S.openWas = S.liveState;
   k.reject = "";
   S.opening = target;
   applyView();
@@ -44,7 +47,8 @@ async function openFor(target, k) {
     draw();
     if (await opened(target, k)) return true;
     const err = [...S.liveBlocks].reverse().find((b) => b.kind === "error");
-    if (!k.reject) k.reject = S.openSeen && err ? { text: err.text, given: err.given } : t((target === null && lacks()) || "chat.ide.openTimeout");
+    // 까닭을 듣지 못했고 묻거나 멈춘 적이 있으면, 못 연 것이 아니라 사람이 그만둔 것이다.
+    if (!k.reject) k.reject = S.openSeen && err ? { text: err.text, given: err.given } : t((target === null && lacks()) || (S.openQuit ? "chat.ide.notOpened" : "chat.ide.openTimeout"));
     return false;
   } finally {
     S.opening = undefined;
@@ -56,7 +60,7 @@ async function openFor(target, k) {
 async function sendText(text) {
   if (S.sending || !text.trim()) return;
   const target = S.viewing;
-  if (!isLive() && liveBusy()) { S.reject = t("chat.ide.blocked", sessionTitle(S.liveId)); renderComposer(); return; }
+  if (!isLive() && liveBusy()) { S.reject = curKeep().blocked = t("chat.ide.blocked", sessionTitle(S.liveId)); renderComposer(); return; }
   // 고르고 나서 저절로 보내지는 않는다. 글은 칸에 남는다.
   if (target === null && lacks()) { S.reject = t(lacks()); renderComposer(); return; }
   // 새 탭의 것은 세션이 열리면 그 번호로 옮겨 가므로 여기서 잡아 둔다.
@@ -75,7 +79,7 @@ async function sendText(text) {
       if (k.draft === text) k.draft = "";
       k.answerOpen = false;
       k.follow = true;
-      if (S.viewing === to) S.follow = true;
+      if (S.viewing === to) { S.follow = true; offerEnd(); }
     } else why = (result && result.text) || t("chat.sendFailed");
   } catch (e) {
     why = t("chat.sendFailed");
