@@ -102,7 +102,7 @@ function paintTabs(host, tabs, maxVisible) {
       const pop = el("div", "tabPop");
       pop.appendChild(el("h3", "", t("chat.ide.openSessions")));
       for (const id of hidden) {
-        const row = btn("", "pastRow", () => { S.overflowOpen = false; goTab(id); });
+        const row = btn("", "pastRow", () => { S.overflowOpen = false; goTab(id); focusTab(); });
         const mark = tabMark(id);
         if (mark.textContent) row.appendChild(mark);
         row.appendChild(el("span", "pt", sessionTitle(id)));
@@ -256,6 +256,10 @@ function paintPast(host, pd) {
 }
 /** 지우는 중인지와 지운 결과. 묻는 것은 확인 창이 한다. */
 function paintDeleted(host, pd) {
+  // 목록만 바뀌었으면 그대로 둔다. 다시 넣으면 화면 읽기가 같은 말을 다시 읽는다.
+  const key = JSON.stringify([pd.deleting, pd.asking, pd.deleted]);
+  if (host.dataset.key === key) return;
+  host.dataset.key = key;
   host.textContent = "";
   if (pd.deleting) {
     host.appendChild(el("p", "note", t(pd.asking ? "chat.state.asking" : "chat.past.deleting")));
@@ -284,16 +288,14 @@ function pastLine(r, pd) {
   // 지울 수 없는 것도 누를 수 있게 두고, 누르면 까닭을 말한다.
   const del = btn(t("chat.delete.go"), "pastDel", () => {
     S.pastWhy = why && S.pastWhy !== r.id ? r.id : null;
-    if (why) renderPast(); else invoke("chat_sessions_delete", { id: r.id }).then(loadSessions).catch(quiet);
+    if (why) { renderPast(); $("liveNow").textContent = S.pastWhy ? t(why) : ""; } else invoke("chat_sessions_delete", { id: r.id }).then(loadSessions).catch(quiet);
   });
   del.setAttribute("aria-label", (r.title || t("chat.ide.untitled")) + " " + t("chat.delete.go"));
   if (why) { del.setAttribute("aria-disabled", "true"); del.title = t(why); }
   del.disabled = !!pd.deleting;
   line.appendChild(del);
   if (why && S.pastWhy === r.id) {
-    const said = el("p", "note", t(why));
-    said.setAttribute("role", "status");
-    line.appendChild(said);
+    line.appendChild(el("p", "note", t(why)));
   }
   return line;
 }

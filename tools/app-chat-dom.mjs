@@ -64,7 +64,9 @@ export class Element extends Node {
     return !e.defaultPrevented;
   }
   click() { if (!this.disabled) this.fire('click'); }
-  focus() { this.ownerDocument.activeElement = this; }
+  focus() { if (!this.disabled) this.ownerDocument.activeElement = this; }
+  /** 접힌 칸(`.pop`)은 `.on` 이 붙어야 보인다. 모양은 모르므로 이것만 안다. */
+  checkVisibility() { const pop = this.closest('.pop'); return !this.closest('[hidden]') && (!pop || pop.classList.contains('on')); }
   setSelectionRange(at) { this.selectionStart = at; }
   scrollIntoView() {}
   getBoundingClientRect() { return { top: 0 }; }

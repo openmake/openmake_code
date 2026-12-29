@@ -1071,7 +1071,7 @@ test('파일 목록에서 고르는 것이 읽히고, 닫으면 여느 입력 �
   assert.deepEqual(attrs.slice(0, 3).map((k) => input.getAttribute(k)), ['combobox', 'true', 'atList']);
   const now = () => c.document.getElementById(input.getAttribute('aria-activedescendant'));
   const rows = list().children;
-  assert.ok(rows.length > 1 && rows.every((r) => r.getAttribute('role') === 'option' && r.tabIndex === -1));
+  assert.ok(rows.length > 1 && rows.every((r) => r.getAttribute('role') === 'option' && r.getAttribute('tabindex') === '-1'));
   assert.equal(now(), rows[0]);
   c.key('ArrowDown', { on: input });
   assert.equal(now(), rows[1]);
@@ -1081,6 +1081,8 @@ test('파일 목록에서 고르는 것이 읽히고, 닫으면 여느 입력 �
   c.key('Enter', { on: input, keyCode: 229 });
   assert.equal(input.value, '고쳐 줘 @s');
   // 줄어든 목록의 첫째는 새로 읽힌다.
+  c.key('ArrowUp', { on: input });
+  assert.equal(now(), rows[0]);
   const old = input.getAttribute('aria-activedescendant');
   c.type('고쳐 줘 @sess');
   await until('줄어듦', () => list().children.length < rows.length);
@@ -1141,6 +1143,7 @@ test('일하는 세션을 Delete 로 닫으면 먼저 묻고, 그만두면 탭�
   await until('묻는 중', () => c.E.state === 'asking' && c.run('S.liveState') === 'asking');
   const on = () => c.$('#tabList [role="tab"][aria-selected="true"]');
   assert.ok(on().getAttribute('aria-label').endsWith(`, ${TABLE['chat.state.asking']}`));
+  assert.equal(c.$('#tabList .st.wait').getAttribute('aria-hidden'), 'true');
   const ask = () => c.$('#tabs [role="alertdialog"]');
   for (const leave of [() => c.key('Escape'), () => c.document.activeElement.click()]) {
     on().focus();
@@ -1248,4 +1251,76 @@ test('초점의 테는 바탕과 3 이상 차이 난다 — 강조색 단추에�
   }
   // 안쪽에 두르는 창에서는 강조색으로 채운 단추의 테가 글자의 색이다.
   assert.match(css, /\.btn\.primary:focus-visible,#send:focus-visible\{outline-color:var\(--acc-tx\)\}/);
+});
+
+test('다시 그려도 초점이 같은 단추에 남고, 막히거나 없어지면 그 곁에 선다', async (t) => {
+  const c = await open(t, 'start=');
+  const at = () => c.document.activeElement;
+  const line = (title) => c.all('#pastPop .pastLine').find((r) => r.textContent.includes(title));
+  c.$('#pastBtn').click();
+  await until('목록', () => line('할 일 목록') && line('긴 세션'));
+  const said = heard(c, '.pastSaid');
+  line('할 일 목록').querySelector('.pastDel').focus();
+  at().click();
+  // 막힌 동안에는 그 줄에 있고, 위에 생긴 단추로 밀리지 않는다.
+  await until('물음', () => c.E.deleting === 'asked' && c.text('.pastSaid').includes(TABLE['chat.state.asking']));
+  assert.equal(at(), line('할 일 목록').querySelector('.pastRow'));
+  c.SIM.answer(true);
+  await until('지움', () => c.text('.pastSaid') === TABLE['chat.past.deleted'].replace('%ld', '1'));
+  assert.ok(line('긴 세션').contains(at()), at().textContent);
+  // 목록만 바뀌면 지운 결과를 다시 말하지 않는다.
+  const kept = c.$('.pastSaid').children[0];
+  c.run('S.pastData = { ...S.pastData, skipped: 3 }; renderPast();');
+  assert.equal(c.$('.pastSaid').children[0], kept);
+  assert.equal(said.length, 0);
+  c.key('Escape');
+  assert.equal(at(), c.$('#pastBtn'));
+});
+
+test('상태 줄의 창을 닫거나 앞의 것이 사라져도 초점이 사라지지 않는다', async (t) => {
+  const c = await open(t);
+  await until('열림', () => c.E.id && c.run('S.viewing') === c.E.id);
+  Object.assign(c.E, { update: { version: '0.16.0' }, servers: ['web'] });
+  c.run('dispatchEvent(new Event("redraw"))');
+  await until('새 버전', () => c.$('#whereUpdate button') && c.$('#whereServers button'));
+  const at = () => c.document.activeElement;
+  c.$('#whereUpdate button').focus();
+  at().click();
+  c.$('#whereUpdate .pop button').focus();
+  c.key('Escape');
+  assert.equal(at(), c.$('#whereUpdate button'));
+  c.$('#whereBox button').focus();
+  c.E.servers = [];
+  c.run('dispatchEvent(new Event("redraw"))');
+  await until('사라짐', () => !c.$('#whereServers button'));
+  assert.equal(at(), c.$('#whereBox button'));
+});
+
+test('넘친 탭의 목록을 닫으면 여는 단추로, 고르면 그 탭으로 간다', async (t) => {
+  const c = await open(t);
+  await until('열림', () => c.E.id && c.run('S.viewing') === c.E.id && c.run('S.restored === null'));
+  c.run('window.innerWidth = 500; setTabs([S.liveId, "z1", "z2"]); S.lastTabsKey = ""; renderTabs();');
+  const at = () => c.document.activeElement;
+  for (const [end, there] of [[() => c.key('Escape'), () => c.$('#overflowBtn')], [() => at().click(), () => c.$('#tab-z1')]]) {
+    c.$('#overflowBtn').focus();
+    at().click();
+    c.all('.tabPop button')[0].focus();
+    end();
+    assert.ok(!c.$('.tabPop'));
+    assert.equal(at(), there());
+  }
+});
+
+test('지울 수 없는 까닭은 누를 때 곧바로 말한다', async (t) => {
+  const c = await open(t);
+  await until('열림', () => c.E.id && c.run('S.viewing') === c.E.id);
+  c.$('#pastBtn').click();
+  await until('목록', () => c.all('.pastDel').length);
+  c.run('S.sessions[0].state = "busy"; S.lastPastKey = ""; renderPast();');
+  const now = heard(c, '#liveNow');
+  c.all('.pastDel')[0].click();
+  assert.deepEqual(now, [TABLE['chat.past.busyWhy']]);
+  c.all('.pastDel')[0].click();
+  assert.equal(c.text('#liveNow'), '');
+  assert.equal(c.called('chat_sessions_delete').length, 0);
 });

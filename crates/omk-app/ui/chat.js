@@ -145,14 +145,21 @@ function asked() { return S.running[S.running.length - 1]; }
 function asksFor(b) { return S.liveState === "asking" && !!asked() && asked().id === b.id; }
 /** 까닭은 글이거나 엔진의 말(`{text, given}`)이다. */
 function asLine(why) { return typeof why === "string" ? { text: why } : why; }
-/** 칸을 다시 그려도 초점은 같은 자리에 남는다. */
+/**
+ * 칸을 다시 그려도 초점은 같은 것에 남는다. 그것이 없어졌으면 그 자리에 온 것에 선다.
+ * 막히거나 숨었으면 앞의 것으로 간다 — 접힌 칸 안에 있었으면 그 칸을 여는 단추다.
+ */
 function keepFocus(host, paint) {
   const list = () => [...host.querySelectorAll("button,input,[tabindex]")];
-  const at = host.contains(document.activeElement) ? list().indexOf(document.activeElement) : -1;
+  const name = (e) => e.id || e.getAttribute("aria-label") || e.textContent || e.placeholder;
+  const held = document.activeElement, at = host.contains(held) ? list().indexOf(held) : -1;
+  const was = at < 0 ? "" : name(held);
   paint();
   if (at < 0 || host.contains(document.activeElement)) return;
-  const next = list();
-  const to = next.length ? next[Math.min(at, next.length - 1)] : $("input");
+  const next = list(), can = (e) => !e.disabled && e.checkVisibility();
+  const same = !next[at] || name(next[at]) !== was ? next.findIndex((e) => name(e) === was) : at;
+  const from = same < 0 ? Math.min(at, next.length - 1) : same;
+  const to = next.slice(0, from + 1).reverse().find(can) || next.slice(from + 1).find(can) || $("input");
   if (to) to.focus({ preventScroll: true });
 }
 function renderAll() {
@@ -395,11 +402,13 @@ function closePops() {
   if (!S.whereOpen && !S.pastOpen && !S.overflowOpen && S.closeAsk === null) return false;
   const asked = document.querySelector("#tabs .askClose");
   const held = !!asked && asked.contains(document.activeElement);
+  const inList = !!document.activeElement.closest("#tabs .tabPop");
   S.whereOpen = null; S.overflowOpen = false; S.closeAsk = null;
   if (S.pastOpen) togglePast();
   renderTop();
   renderTabs();
   if (held) focusTab();
+  if (inList) $("overflowBtn").focus();
   return true;
 }
 // 상태 줄
