@@ -161,6 +161,8 @@ pub(crate) fn started(arguments: &str, result: &str) -> bool {
         if result.starts_with(&format!("{name}: running (pid ")))
 }
 
+/// 떠 있는 것이 스스로 끝났는지 보는 틈.
+const WATCH_STEP: Duration = Duration::from_secs(1);
 /// `stop` 이 정리할 틈으로 주는 시간.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 /// 가릴 값을 지운 글 — 자르기 전에 부른다. 잘린 키는 키로 보이지 않는다.
@@ -274,6 +276,8 @@ impl Running {
 pub(crate) struct Servers {
     list: tokio::sync::Mutex<Vec<Running>>,
     pub(crate) hook: std::sync::OnceLock<ServerHook>,
+    /// 띄우거나 끝냈다 — [`Servers::changed`] 를 깨운다.
+    moved: tokio::sync::Notify,
 }
 
 fn done(text: String) -> ToolResult {
@@ -400,12 +404,36 @@ impl Servers {
             !drop_it
         });
         list.push(new);
+        self.moved.notify_one();
         Ok(done(text))
     }
 
     pub(crate) async fn status(&self) -> Vec<ServerStatus> {
         let mut list = self.list.lock().await;
         list.iter_mut().map(Running::status).collect()
+    }
+
+    /// 지금 떠 있는 것의 이름. 먼저 띄운 것이 앞에 온다.
+    pub(crate) async fn up(&self) -> Vec<String> {
+        let mut list = self.list.lock().await;
+        let up = list.iter_mut().filter_map(|r| r.runs().then_some(&r.name));
+        up.cloned().collect()
+    }
+
+    /// 떠 있는 것이 `seen` 과 달라지면 그 이름들. 기다리는 쪽은 하나여야 한다. 떠 있는 것이 없으면 띄울 때까지 깨지 않는다.
+    pub(crate) async fn changed(&self, seen: &[String]) -> Vec<String> {
+        loop {
+            let up = self.up().await;
+            if up != seen {
+                return up;
+            }
+            let moved = self.moved.notified();
+            if up.is_empty() {
+                moved.await;
+            } else {
+                let _ = tokio::time::timeout(WATCH_STEP, moved).await;
+            }
+        }
     }
 
     pub(crate) async fn stop(&self, name: &str) -> Result<(), String> {
@@ -416,6 +444,7 @@ impl Servers {
             };
             list.remove(at)
         };
+        self.moved.notify_one();
         found.child.stop(STOP_GRACE).await;
         Ok(())
     }
@@ -423,6 +452,7 @@ impl Servers {
     /// 모두 한꺼번에 끝낸다.
     pub(crate) async fn close(&self) {
         let all = std::mem::take(&mut *self.list.lock().await);
+        self.moved.notify_one();
         let mut ending = tokio::task::JoinSet::new();
         for mut r in all {
             ending.spawn(async move { r.child.stop(STOP_GRACE).await });

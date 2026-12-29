@@ -51,6 +51,11 @@ pub enum UndoneState {
     Skipped,
 }
 
+/// 화면에 보이는 파일 이름. 도구의 줄, 바뀐 것 조각, 목록, 비교, 되돌린 것이 모두 이 이름을 쓰고, 화면은 이 이름으로 비교를 연다.
+pub(crate) fn name(path: &str, clean: &dyn Fn(&str) -> String) -> String {
+    visible::name_plain(&clean(path))
+}
+
 /// 파일을 다루지 못한 까닭. Windows 는 다른 프로그램이 연 파일을 읽거나 바꾸거나 지우지 못하게 한다.
 pub(super) fn failed(why: &str, s: &Strings) -> String {
     if why.contains("EBUSY") {
@@ -97,7 +102,12 @@ pub fn asked(steps: &[Step], redo: bool, s: &Strings) -> Vec<String> {
 }
 
 /// 한 일과 그 아래의 한 줄.
-pub fn undone(done: Undone, redo: bool, s: &Strings) -> (Vec<UndoneFile>, Option<String>) {
+pub fn undone(
+    done: Undone,
+    redo: bool,
+    clean: &dyn Fn(&str) -> String,
+    s: &Strings,
+) -> (Vec<UndoneFile>, Option<String>) {
     let kept = |(what, at): (Kept, std::path::PathBuf)| {
         let k = match what {
             Kept::Before => key!("undo.kept.before"),
@@ -107,7 +117,7 @@ pub fn undone(done: Undone, redo: bool, s: &Strings) -> (Vec<UndoneFile>, Option
     };
     let one = |m| match m {
         Moved::Put { path, removed } => UndoneFile {
-            path: visible::name_plain(&path),
+            path: name(&path, clean),
             state: match removed {
                 true => UndoneState::Removed,
                 false => UndoneState::Done,
@@ -120,7 +130,7 @@ pub fn undone(done: Undone, redo: bool, s: &Strings) -> (Vec<UndoneFile>, Option
             why: w,
             kept: at,
         } => UndoneFile {
-            path: visible::name_plain(&path),
+            path: name(&path, clean),
             state: UndoneState::Skipped,
             why: Some(why(&w, s)),
             kept: at.into_iter().map(kept).collect(),
@@ -167,7 +177,7 @@ mod tests {
             not_recorded: Some("full".into()),
             end: End::Part,
         };
-        let (files, text) = undone(done, false, &s);
+        let (files, text) = undone(done, false, &str::to_owned, &s);
         assert_eq!(files[0].state, UndoneState::Removed);
         assert_eq!(files[1].state, UndoneState::Skipped);
         assert_eq!(

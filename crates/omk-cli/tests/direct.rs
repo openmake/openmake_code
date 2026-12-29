@@ -314,6 +314,23 @@ fn a_missing_env_key_names_only_the_variable() {
     assert!(err.contains("DIRECT_MISSING_XYZ_123"), "{err}");
 }
 
+/// `api_key` 에 적은 `{env:…}` 는 키로 보내지 않고, 이름을 적을 자리를 알린다.
+#[test]
+fn an_env_reference_is_not_sent_as_the_key() {
+    let (url, server) = serve(vec![says("답")]);
+    let pc = Pc::new();
+    providers(
+        &pc,
+        &format!(
+            r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/v1","model":"m","context_tokens":32768,"api_key":"{{env:HOME}}"}}}}}}"#
+        ),
+    );
+    let r = pc.run(&["agent", "질문"]);
+    assert_eq!(r.code, Some(1), "{}", r.out);
+    assert!(r.err.contains("api_key_env"), "{}", r.err);
+    assert!(!server.is_finished(), "모델 서버를 불렀다");
+}
+
 #[test]
 fn a_server_without_models_still_runs_when_the_model_is_set() {
     let (url, server) = serve(vec![
@@ -454,9 +471,9 @@ fn a_direct_401_points_at_providers_json() {
     assert_eq!(r.err.matches(hint).count(), 1, "{}", r.err);
 }
 
-/// 키가 적힌 연결의 글은 그대로다 — 앱의 키를 말하지 않는다.
+/// 파일의 키를 거절당하면, 앱에 넣은 새 키는 앱에만 있다고 말한다. 키의 값은 말하지 않는다.
 #[test]
-fn a_refused_key_in_the_file_is_not_blamed_on_the_app() {
+fn a_refused_key_in_the_file_is_told_apart_from_the_one_in_the_app() {
     let refused = |status| {
         (
             status,
@@ -477,7 +494,9 @@ fn a_refused_key_in_the_file_is_not_blamed_on_the_app() {
     server.join().unwrap();
     let told = "키가 받아들여지지 않았습니다 — providers.json 의 local 을 확인하세요";
     assert!(r.err.contains(told), "{}", r.err);
-    assert!(!r.err.contains("앱에서"), "{}", r.err);
+    let hint = "앱에 새 키를 넣었다면 그 키는 앱에만 있습니다";
+    assert_eq!(r.err.matches(hint).count(), 1, "{}", r.err);
+    assert!(!r.err.contains("sk-synthetic-9"), "{}", r.err);
 }
 
 #[test]

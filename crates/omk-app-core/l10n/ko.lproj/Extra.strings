@@ -127,6 +127,7 @@
 "chat.changed.commands" = "명령이 바꾼 파일은 이 목록에 없습니다.";
 "chat.side.close" = "닫기";
 "chat.side.none" = "바뀐 파일이 없습니다.";
+"chat.side.several" = "이름이 똑같이 보이는 파일이 여럿이라 열지 않았습니다.";
 "chat.tool.gone" = "내용이 남아 있지 않습니다.";
 "chat.side.redo" = "다시 하기";
 "chat.undone.undo" = "파일을 되돌렸습니다";
@@ -185,6 +186,9 @@
 "connect.current" = "쓰는 중";
 "connect.has.none" = "키 없음";
 "connect.has.stored" = "키 있음";
+"connect.has.app" = "앱에 넣은 키";
+"connect.has.file" = "파일의 키(providers.json)";
+"connect.has.unseen" = "키는 이 연결을 쓸 때 확인합니다";
 "connect.has.env" = "키: 환경 변수 %@";
 "connect.has.needed" = "이 연결의 키를 앱에 넣으세요";
 "connect.enterKey" = "키 넣기";
@@ -285,6 +289,7 @@
 "undo.end.notRecorded" = "파일은 바꿨지만 기록하지 못했습니다: %@";
 "chat.notNow" = "답이 끝난 뒤에 할 수 있습니다.";
 "chat.otherSession" = "다른 세션이 열려 있어 하지 않았습니다.";
+"chat.servers.gone" = "앞 세션이 띄운 서버를 껐습니다: %@";
 "chat.past.loading" = "읽는 중…";
 "chat.past.noMatch" = "맞는 세션이 없습니다.";
 "chat.past.noWords" = "찾을 말을 넣어 주세요.";
