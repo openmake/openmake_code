@@ -43,7 +43,7 @@ use crate::chat::model::{
     Update,
 };
 use crate::chat::tools::Count;
-use crate::chat::work::{self, Detail, Ended, Op, Touched, Works};
+use crate::chat::work::{self, Blobs, Detail, Ended, Op, Tally, Touched, Works};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
 use crate::keys::Secret;
@@ -660,6 +660,9 @@ impl Screen<'_> {
             },
             op,
             result: visible::name_plain(&shown::result(c, got).unwrap_or_default()),
+            count: (got.ok)
+                .then(|| Tally::told(&c.name, &c.arguments, &got.text))
+                .flatten(),
             ms: u64::try_from(took.as_millis()).ok(),
             code: (Op::of(&c.name) == Op::Cmd)
                 .then(|| exit_code(&got.text))
@@ -682,9 +685,12 @@ impl Screen<'_> {
             added: rows.added,
             removed: rows.removed,
         };
+        // 기록은 이 알림보다 먼저 남는다. 기록하지 못했으면 앞의 것이 남아 있다.
+        let last = self.look.desk.store().all().last().cloned();
+        let of = last.filter(|e| e.path == c.changed()).and_then(Blobs::of);
         match c.what {
-            Kind::New(_) => (Op::Make, change, Detail::Rows(rows)),
-            Kind::Edit(_) => (Op::Edit, change, Detail::Rows(rows)),
+            Kind::New(_) => (Op::Make, change, Detail::Rows(rows, of)),
+            Kind::Edit(_) => (Op::Edit, change, Detail::Rows(rows, of)),
             Kind::Delete(_) | Kind::Unlink => (Op::Delete, change, Detail::Gone),
         }
     }
@@ -1129,7 +1135,16 @@ fn line(c: &ToolCall, clean: &dyn Fn(&str) -> String) -> String {
         arguments: clean(&c.arguments),
         ..c.clone()
     };
-    visible::name_plain(&shown::args(&call))
+    let args = shown::args(&call);
+    // `grep`·`files` 는 모델이 고르는 말이다. 무엇을 찾는지만 보인다.
+    let args = match Op::of(&c.name) {
+        Op::Find => match args.split_once(' ').unwrap_or((&args, "")) {
+            ("grep" | "files", rest) => rest,
+            _ => &args,
+        },
+        _ => &args,
+    };
+    visible::name_plain(args)
 }
 
 /// 이 PC 면 `local`. 이름이 `local` 인 다른 PC 는 끝에 점을 찍는다 — DNS 에서 같은 이름을 뜻하고, 이 PC 로 읽히지 않는다.

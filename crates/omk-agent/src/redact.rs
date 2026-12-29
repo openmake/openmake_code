@@ -4,7 +4,7 @@ use std::fmt;
 
 use omk_api::REDACT_MIN_BYTES;
 
-const REDACTED: &str = "[REDACTED]";
+pub(crate) const REDACTED: &str = "[REDACTED]";
 
 /// 가릴 값들 — 앞뒤 공백을 뗀 것을 긴 것부터, 같은 값은 한 번만. `Debug`는 개수만 보인다.
 #[derive(Clone, Default)]

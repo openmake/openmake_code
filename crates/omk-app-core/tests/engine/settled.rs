@@ -165,3 +165,87 @@ fn a_change_through_a_link_is_found_again() {
     let work = work(&bed, &engine, 2);
     assert!(work.accepted && work.rows.is_some(), "{work:?}");
 }
+
+/// 읽고 찾은 수와 고친 줄의 색은 도는 중에도, 다시 열어도 같다. 색은 보이지 않는 줄까지 읽어서 정한다.
+#[test]
+fn counts_and_colours_are_the_same_when_opened_again() {
+    use omk_app_core::chat::work::{Of, Tally};
+    use omk_app_core::code::Kind;
+
+    let bed = Bed::new("settled-told");
+    let body = format!("/*\n{}fn a\n*/\nlet x = 1;\n", "가\n".repeat(12));
+    std::fs::write(bed.work("a.rs"), body).unwrap();
+    let (url, _) = bed.model(vec![
+        use_tool("read", json!({"path": "a.rs"})),
+        use_tool("read", json!({"path": "a.rs", "offset": 3, "limit": 4})),
+        use_tool("list", json!({})),
+        use_tool("code_nav", json!({"op": "grep", "pattern": "가"})),
+        use_tool(
+            "code_nav",
+            json!({"op": "grep", "pattern": "가", "maxResults": 2}),
+        ),
+        use_tool(
+            "edit",
+            json!({"path": "a.rs", "old": "fn a", "new": "fn b"}),
+        ),
+        // 실패한 까닭의 줄 수는 읽은 줄이 아니다.
+        use_tool("read", json!({"path": "none.rs"})),
+        says("끝"),
+    ]);
+    let (engine, rx, id) = talk(&bed, &url);
+    engine.send("해 봐".into());
+    let mut all = until_msg(&rx, |m| matches!(m, Msg::Ask { .. }));
+    let Some(Msg::Ask { id: ask, .. }) = all.last() else {
+        unreachable!()
+    };
+    engine.answer(*ask, Answer::Yes);
+    all.extend(done(&rx));
+    let shown: Vec<_> = all
+        .iter()
+        .filter_map(|m| match m {
+            Msg::Update(Update::ToolStart { shown, .. }) => Some(shown.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown[2..5], ["", "가", "가"]);
+    let live: Vec<_> = all
+        .iter()
+        .filter_map(|m| match m {
+            Msg::Update(Update::ToolEnd { end, .. }) => Some(end.count),
+            _ => None,
+        })
+        .collect();
+    let count = |of, n| Some(Tally { of, n });
+    assert_eq!(
+        live,
+        [
+            count(Of::Lines, 16),
+            count(Of::Lines, 4),
+            count(Of::Items, 1),
+            count(Of::Places, 12),
+            // 상한에 걸려 모두 몇 곳인지 모른다.
+            None,
+            None,
+            None,
+        ]
+    );
+    let was = work(&bed, &engine, 6);
+    let painted = |w: &Work, text: &str| {
+        let rows = w.rows.iter().flatten();
+        let code = rows.filter_map(|r| match r {
+            Row::Same { s, code, .. } | Row::Add { s, code, .. } | Row::Del { s, code, .. } => {
+                (s == text).then_some(code.as_ref())
+            }
+            _ => None,
+        });
+        code.flatten().flatten().map(|x| x.k).collect::<Vec<_>>()
+    };
+    assert_eq!(painted(&was, "fn a"), [Kind::Comment], "{was:?}");
+    assert_eq!(painted(&was, "fn b"), [Kind::Comment]);
+    assert_eq!(painted(&was, "let x = 1;")[0], Kind::Word);
+
+    let (ends, _) = again(&bed, (&engine, &rx), &url, &id);
+    let past: Vec<_> = ends.iter().map(|e| e.as_ref().unwrap().count).collect();
+    assert_eq!(past, live);
+    assert_eq!(work(&bed, &engine, 6), was);
+}

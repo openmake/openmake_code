@@ -1,5 +1,12 @@
 "use strict";
 // 한 일 — 도구를 한 번 쓸 때마다 한 줄, 묶거나 숨기지 않는다.
+/** 비교의 한 칸. 토막은 이으면 `s` 와 같다. */
+function codeCell(r) {
+  if (!r.code) return el("td", "", r.s || "");
+  const td = el("td");
+  td.append(...r.code.map(tokNode));
+  return td;
+}
 function diffRowsNode(rows) {
   const tb = el("table", "code");
   const body = el("tbody");
@@ -21,7 +28,7 @@ function diffRowsNode(rows) {
       tr.append(el("td", "ln", r.old == null ? "" : String(r.old)),
         el("td", "ln", r.new == null ? "" : String(r.new)),
         el("td", "sign", r.t === "add" ? "+" : r.t === "del" ? "−" : ""),
-        el("td", "", r.s || ""));
+        codeCell(r));
     }
     body.appendChild(tr);
   }
@@ -61,14 +68,14 @@ function toolRow(b, num) {
   hd.appendChild(opTag(b));
   const whatWrap = el("span", "whatWrap");
   const what = el("span", "what");
-  const target = b.shown || b.name || "";
-  const path = b.change && b.change.path ? b.change.path : ["read", "edit", "make", "delete"].includes(b.op) && !/\s/.test(target) ? target : "";
+  const target = whatOf(b);
+  const path = b.change && b.change.path ? b.change.path : ["read", "edit", "make", "delete"].includes(b.op) && b.shown && !/\s/.test(b.shown) ? b.shown : "";
   if (path) {
     const cut = path.lastIndexOf("/") + 1;
     what.append(el("span", "dir", path.slice(0, cut)), path.slice(cut));
   } else what.textContent = (b.op === "cmd" || b.op === "server" ? "$ " : "") + target;
   whatWrap.appendChild(what);
-  what.title = target;
+  what.title = rawOf(b);
   const ez = easyOf(b);
   if (ez) whatWrap.appendChild(el("span", "easy", ez));
   hd.appendChild(whatWrap);
@@ -78,7 +85,7 @@ function toolRow(b, num) {
   else if (b.state === "failed") res.textContent = fixedLater(b) ? t("chat.ide.failLater") : t("chat.tool.failed") + (b.code != null ? " " + b.code : "");
   else if (b.state === "running") res.textContent = t(asksFor(b) ? "chat.ide.stWait" : "chat.tool.running");
   else if (b.change) res.append(el("span", "plus", "+" + (b.change.added || 0)), " ", el("span", "minus", "−" + (b.change.removed || 0)));
-  else if (b.state === "done") res.textContent = b.result || t("chat.tool.done");
+  else if (b.state === "done") res.textContent = b.result || countOf(b.count) || t("chat.tool.done");
   // `unknown`(옛 기록)은 성공이라고도 실패라고도 하지 않는다.
   hd.appendChild(res);
   if (b.detail) hd.appendChild(el("span", "chev", open ? "▾" : "▸"));

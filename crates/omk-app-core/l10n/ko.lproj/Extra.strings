@@ -510,3 +510,15 @@
 "chat.ide.easyFormat" = "코드의 모양을 맞췄습니다";
 "chat.ide.easyGit" = "바뀐 것을 살펴봤습니다";
 "chat.ide.stopsServer" = "보내면 '%@' 세션이 띄운 서버가 꺼집니다.";
+"chat.ide.op.todo" = "할 일";
+"chat.ide.op.skill" = "스킬";
+"chat.ide.todoDone" = "할 일 목록을 고쳤습니다";
+"chat.ide.todoList" = "할 일 목록";
+"chat.ide.findTests" = "시험 도구 찾기";
+"chat.ide.wholeFolder" = "작업 폴더";
+"chat.ide.countLines" = "%ld줄";
+"chat.ide.countLinesOne" = "%ld줄";
+"chat.ide.countPlaces" = "%ld곳";
+"chat.ide.countPlacesOne" = "%ld곳";
+"chat.ide.countItems" = "%ld개";
+"chat.ide.countItemsOne" = "%ld개";

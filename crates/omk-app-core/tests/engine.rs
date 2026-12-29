@@ -15,7 +15,7 @@ use omk_app_core::chat::compare::{Changed, Diff, Line as Row};
 use omk_app_core::chat::model::{
     Action, ChangeKind, Finished, Link, Said, Sandbox, Todo, TodoState, ToolState, Update,
 };
-use omk_app_core::chat::work::{Detail, Ended, Op, Work};
+use omk_app_core::chat::work::{Blobs, Detail, Ended, Op, Work};
 use omk_app_core::dialog::{Answer, Ask};
 use omk_app_core::files::{Page, Paths, Tree};
 use omk_app_core::keys::Secret;
@@ -864,7 +864,11 @@ fn a_comparison_shows_only_what_was_changed() {
         panic!("비교가 없다");
     };
     assert_eq!(state, FileState::New);
-    let add = |new, s: &str| Row::Add { new, s: s.into() };
+    let add = |new, s: &str| Row::Add {
+        new,
+        s: s.into(),
+        code: None,
+    };
     assert_eq!(lines.rows, [add(1, "하나"), add(2, "[REDACTED]")]);
     for path in ["same.txt", ".env", "../밖.txt", "", "/etc/hosts"] {
         assert!(matches!(diff(path), Diff::Refused { .. }), "{path}");
@@ -963,7 +967,11 @@ fn a_past_chat_shows_what_was_done() {
     );
     let works = |engine: &Engine| (1..=5).map(|c| work(&bed, engine, c)).collect::<Vec<_>>();
     let was = works(&engine);
-    let add = |new, s: &str| Row::Add { new, s: s.into() };
+    let add = |new, s: &str| Row::Add {
+        new,
+        s: s.into(),
+        code: None,
+    };
     let made = vec![add(1, "하나"), add(2, "둘"), add(3, "[REDACTED]")];
     assert_eq!(was[0].rows.as_ref(), Some(&made));
     let output = was[1].output.as_deref().unwrap();
@@ -975,6 +983,7 @@ fn a_past_chat_shows_what_was_done() {
         old,
         new,
         s: s.into(),
+        code: None,
     };
     let edited = vec![
         same(1, 1, "하나"),
@@ -983,6 +992,7 @@ fn a_past_chat_shows_what_was_done() {
         Row::Del {
             old: 3,
             s: "[REDACTED]".into(),
+            code: None,
         },
     ];
     assert_eq!(was[2].rows.as_ref(), Some(&edited));
@@ -1043,15 +1053,8 @@ fn a_past_chat_shows_what_was_done() {
         let read = engine.look().unwrap().run(move |l| async move {
             let e = l.desk.store().of(1).pop().unwrap();
             let told = ChangeTold::Edited { added, removed: 1 };
-            let (before, after) = (e.before, e.after);
-            l.works.add(
-                50,
-                Detail::Record {
-                    before,
-                    after,
-                    told,
-                },
-            );
+            let of = Blobs::of(e).unwrap();
+            l.works.add(50, Detail::Record { of, told });
             Work::read(l, 50, Some(50)).await
         });
         bed.rt.block_on(read).unwrap()

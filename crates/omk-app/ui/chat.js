@@ -17,7 +17,8 @@ const S = {
 const OPS = {
   read: "chat.ide.op.read", list: "chat.ide.op.list", find: "chat.ide.op.find", edit: "chat.ide.op.edit",
   make: "chat.ide.op.make", delete: "chat.ide.op.delete", cmd: "chat.ide.op.cmd", server: "chat.ide.op.server",
-  check: "chat.ide.op.check", agent: "chat.ide.op.agent", mcp: "chat.ide.op.other", other: "chat.ide.op.other"
+  check: "chat.ide.op.check", agent: "chat.ide.op.agent", todo: "chat.ide.op.todo", skill: "chat.ide.op.skill",
+  mcp: "chat.ide.op.other", other: "chat.ide.op.other"
 };
 /** 엔진이 한 번에 주는 조각의 수(`chat::model`) — 처음과, 앞의 것을 더 부를 때. */
 const WINDOW = 200, MORE = 100;
@@ -123,6 +124,24 @@ function easyOf(b) {
   if (b.op !== "cmd" || b.state !== "done") return "";
   const hit = EASY.find(([is]) => is.test(b.shown || ""));
   return hit ? t(hit[1]) : "";
+}
+/** 엔진이 부른 그대로 — 도구의 이름과 인자. 줄에는 사람이 읽는 말이 있으므로 여기서만 보인다. */
+function rawOf(b) { return [b.name, b.shown].filter((x, i, all) => x && all.indexOf(x) === i).join(" "); }
+/** 이 줄이 무엇에 한 일인가. 기본 도구의 이름은 모델의 말이라 그대로 보이지 않는다. */
+function whatOf(b) {
+  if (b.op === "todo") return t(b.state === "done" ? "chat.ide.todoDone" : "chat.ide.todoList");
+  if (b.name === "test_detect") return t("chat.ide.findTests");
+  if ((b.op === "list" || b.op === "find") && (!b.shown || b.shown === ".")) return t("chat.ide.wholeFolder");
+  return b.shown || (b.mcp && b.mcp.tool) || b.name || "";
+}
+/** 읽은 줄이나 찾은 곳의 수. 엔진이 셀 수 있을 때만 준다. */
+function countOf(c) {
+  const [one, many] = (c && {
+    lines: ["chat.ide.countLinesOne", "chat.ide.countLines"],
+    places: ["chat.ide.countPlacesOne", "chat.ide.countPlaces"],
+    items: ["chat.ide.countItemsOne", "chat.ide.countItems"],
+  }[c.of]) || [];
+  return many ? t(c.n === 1 ? one : many, c.n) : "";
 }
 function opTag(b) {
   return el("span", "toolTag " + (OPS[b.op] ? b.op : "other"), b.mcp && b.mcp.server ? b.mcp.server : t(OPS[b.op] || OPS.other));

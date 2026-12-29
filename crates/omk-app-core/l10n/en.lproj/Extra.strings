@@ -510,3 +510,15 @@
 "chat.ide.easyFormat" = "Formatted the code";
 "chat.ide.easyGit" = "Checked what changed";
 "chat.ide.stopsServer" = "Sending this will stop the server started by '%@'.";
+"chat.ide.op.todo" = "To-do";
+"chat.ide.op.skill" = "Skill";
+"chat.ide.todoDone" = "Updated the to-do list";
+"chat.ide.todoList" = "To-do list";
+"chat.ide.findTests" = "Find the test tool";
+"chat.ide.wholeFolder" = "Working folder";
+"chat.ide.countLines" = "%ld lines";
+"chat.ide.countLinesOne" = "%ld line";
+"chat.ide.countPlaces" = "%ld places";
+"chat.ide.countPlacesOne" = "%ld place";
+"chat.ide.countItems" = "%ld items";
+"chat.ide.countItemsOne" = "%ld item";

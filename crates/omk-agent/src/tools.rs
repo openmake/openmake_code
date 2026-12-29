@@ -134,14 +134,24 @@ pub struct Tools {
     secrets: Redactor,
 }
 
+/// 앞부분만 보냈다는 말의 앞과 끝.
+const CUT: (&str, &str) = (
+    "…(결과가 길어 ",
+    " bytes 중 앞부분만 보냄 — 범위를 좁혀 다시 부를 것)",
+);
+
+/// 앞부분만 남은 결과인가.
+pub(crate) fn is_cut(told: &str) -> bool {
+    let last = told.rsplit('\n').next().unwrap_or_default();
+    last.starts_with(CUT.0) && last.ends_with(CUT.1)
+}
+
 /// 앞부분만 남긴다.
 fn cut(mut text: String) -> String {
     if text.len() > RESULT_MAX_BYTES {
         let total = text.len();
         text.truncate(text.floor_char_boundary(RESULT_MAX_BYTES));
-        text.push_str(&format!(
-            "\n…(결과가 길어 {total} bytes 중 앞부분만 보냄 — 범위를 좁혀 다시 부를 것)"
-        ));
+        text.push_str(&format!("\n{}{total}{}", CUT.0, CUT.1));
     }
     text
 }
@@ -161,8 +171,22 @@ pub(crate) fn cut_middle(text: &str, max: usize) -> String {
     )
 }
 
+/// 결과가 하나도 없다는 말과, 일부만 나왔다는 말.
+pub(crate) const NOT_FOUND: &str = "(결과 없음)";
+pub(crate) const EMPTY_FOLDER: &str = "(빈 폴더)";
+pub(crate) const PARTLY: &str = "(상한에 걸려 일부만 나옴)";
+
+const SKIPPED: (&str, &str) = ("(자격증명 항목 ", "개 건너뜀)");
+
 fn skipped_text(n: usize) -> String {
-    format!("(자격증명 항목 {n}개 건너뜀)")
+    format!("{}{n}{}", SKIPPED.0, SKIPPED.1)
+}
+
+pub(crate) fn is_skipped(line: &str) -> bool {
+    let n = line
+        .strip_prefix(SKIPPED.0)
+        .and_then(|l| l.strip_suffix(SKIPPED.1));
+    n.is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
 fn nav_text(r: &CodeNavResult) -> String {
@@ -182,14 +206,14 @@ fn nav_text(r: &CodeNavResult) -> String {
         }
     };
     if lines.is_empty() {
-        lines.push("(결과 없음)".to_owned());
+        lines.push(NOT_FOUND.to_owned());
     }
     // 알림은 앞에 둔다 — 뒤에 두면 크기 상한에 잘린다.
     if skipped > 0 {
         lines.insert(0, skipped_text(skipped));
     }
     if truncated {
-        lines.insert(0, "(상한에 걸려 일부만 나옴)".to_owned());
+        lines.insert(0, PARTLY.to_owned());
     }
     lines.join("\n")
 }
@@ -545,7 +569,7 @@ impl Tools {
                 lines.insert(0, skipped_text(*n));
             }
             if lines.is_empty() {
-                "(빈 폴더)".to_owned()
+                EMPTY_FOLDER.to_owned()
             } else {
                 lines.join("\n")
             }

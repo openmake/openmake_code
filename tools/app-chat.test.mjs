@@ -598,3 +598,51 @@ test('창을 다시 열어도 탭이 남고, 남기는 것은 세션의 번호�
 });
 
 function $new(c) { return c.$('#newTab'); }
+
+test('비교의 줄에 답의 코드와 같은 색을 입히고, 글은 그대로다', async (t) => {
+  const c = await open(t);
+  c.ask('고쳐 줘 짧게');
+  await c.ended('done');
+  const cells = () => c.all('#right .file-diff .tok-str');
+  await until('색', () => cells().length);
+  const same = () => {
+    assert.ok(cells().every((x) => x.textContent === '"/"'));
+    assert.ok(c.all('#right .file-diff tr.del td').some((x) => x.textContent === '  location.href = "/";'));
+  };
+  same();
+  c.button(TABLE['chat.ide.split'], '#right').click();
+  await until('두 단', () => c.$('#right .split') && cells().length);
+  same();
+  // 도구의 줄을 펴도 같다. 모르는 종류에는 색이 없다.
+  c.all('#flow .row').find((r) => r.textContent.includes('redirect.ts')).querySelector('.hd').click();
+  await until('편 줄', () => c.$('#flow .body .tok-fn'));
+  assert.ok(c.all('#flow .body tr.add td').some((x) => x.textContent === 'go(next)'));
+  assert.equal(c.run('tokNode({ s: "x", k: "on\\" evil" }).className'), '');
+});
+
+test('읽고 찾은 수를 말하고, 기본 도구는 사람이 읽는 말로 보인다', async (t) => {
+  const c = await open(t);
+  c.ask('찾기 짧게');
+  await c.ended('done');
+  const rows = c.all('#flow .row').filter((r) => r.querySelector('.toolTag')).map((r) => ({
+    tag: r.querySelector('.toolTag').textContent, what: r.querySelector('.what').textContent,
+    title: r.querySelector('.what').title, res: r.querySelector('.res').textContent,
+  }));
+  const of = (title) => rows.find((r) => r.title === title);
+  const T = (k) => TABLE[`chat.ide.${k}`];
+  assert.deepEqual(rows.find((r) => r.res === '212줄')?.tag, T('op.read'));
+  assert.deepEqual(of('todo'), { tag: T('op.todo'), what: T('todoDone'), title: 'todo', res: TABLE['chat.tool.done'] });
+  assert.deepEqual(of('skill review'), { tag: T('op.skill'), what: 'review', title: 'skill review', res: TABLE['chat.tool.done'] });
+  assert.deepEqual(of('list'), { tag: T('op.list'), what: T('wholeFolder'), title: 'list', res: '1개' });
+  assert.deepEqual(of('code_nav afterLogin'), { tag: T('op.find'), what: 'afterLogin', title: 'code_nav afterLogin', res: '3곳' });
+  assert.deepEqual(of('test_detect'), { tag: T('op.check'), what: T('findTests'), title: 'test_detect', res: TABLE['chat.tool.done'] });
+  // 끝나지 않은 것은 고쳤다고 하지 않는다. 서버의 이름은 그대로 이름표다.
+  assert.equal(c.run('whatOf({ op: "todo", name: "todo", state: "failed" })'), T('todoList'));
+  // 이름표의 종류는 class 로도 쓰인다. 다른 것의 꾸밈이 이름표에 걸리지 않는다.
+  const css = read(UI + 'chat.css');
+  for (const op of c.run('Object.keys(OPS).join(" ")').split(' ')) assert.ok(!new RegExp(`(?<![\\w.\\])-])\\.${op}(?![\\w-])`).test(css), `.${op}`);
+  assert.ok(rows.some((r) => r.tag === 'github'));
+  // 영어는 하나와 여럿의 말이 다르다.
+  c.run('table["chat.ide.countLines"] = "%ld lines"; table["chat.ide.countLinesOne"] = "%ld line"');
+  assert.deepEqual([1, 0, 2].map((n) => c.run(`countOf({ of: "lines", n: ${n} })`)), ['1 line', '0 lines', '2 lines']);
+});

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use omk_agent::{ChangeKind, ChangeTold, Settled, ToldChange, exit_code, was_rejected};
+use omk_agent::{ChangeKind, ChangeTold, Settled, ToldChange, ToldCount, exit_code, was_rejected};
 use omk_bridge_host::visible;
 use omk_desk::undo_store::{Entry, UndoStore};
 use serde::Serialize;
@@ -14,9 +14,10 @@ use serde::Serialize;
 use super::compare::{self, Compared, Line};
 use super::model::ToolState;
 use crate::changed;
+use crate::code::{self, Lang};
 use crate::key;
 use crate::l10n::Strings;
-use crate::look::Look;
+use crate::look::{Look, aside};
 
 /// 출력 하나에서 보일 만큼(bytes). 넘으면 가운데를 뺀다.
 const OUTPUT: usize = 64 * 1024;
@@ -39,6 +40,8 @@ pub enum Op {
     Server,
     Check,
     Agent,
+    Todo,
+    Skill,
     Mcp,
     Other,
 }
@@ -56,6 +59,8 @@ impl Op {
             "server" => Op::Server,
             "diagnostics" | "test_detect" => Op::Check,
             "task" => Op::Agent,
+            "todo" => Op::Todo,
+            "skill" => Op::Skill,
             t if t.contains("__") => Op::Mcp,
             _ => Op::Other,
         }
@@ -88,6 +93,33 @@ pub struct Touched {
     pub removed: usize,
 }
 
+/// 읽거나 찾은 결과에서 센 수. 셀 수 없었으면 없다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Tally {
+    pub of: Of,
+    pub n: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Of {
+    Lines,
+    Places,
+    Items,
+}
+
+impl Tally {
+    /// 도는 중에도 다시 열어도 같은 글에서 센다.
+    pub fn told(tool: &str, arguments: &str, text: &str) -> Option<Tally> {
+        let (of, n) = match omk_agent::told_count(tool, arguments, text)? {
+            ToldCount::Lines(n) => (Of::Lines, n),
+            ToldCount::Places(n) => (Of::Places, n),
+            ToldCount::Items(n) => (Of::Items, n),
+        };
+        Some(Tally { of, n })
+    }
+}
+
 /// 끝난 도구가 줄에 더하는 것.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ended {
@@ -95,6 +127,7 @@ pub struct Ended {
     /// 종류가 달라졌으면 그것.
     pub op: Option<Op>,
     pub result: String,
+    pub count: Option<Tally>,
     pub ms: Option<u64>,
     pub code: Option<i32>,
     pub change: Option<Touched>,
@@ -108,15 +141,43 @@ pub enum Detail {
         text: String,
         cut: bool,
     },
-    Rows(Compared),
-    /// 되돌리기 저장소에서 읽을 것 — 조각의 이름과, 결과에 적힌 변경.
+    /// 고친 줄. 색은 펼 때 저장소의 앞뒤 내용에서 읽는다 — 저장소에 없으면 색이 없다.
+    Rows(Compared, Option<Blobs>),
+    /// 되돌리기 저장소에서 읽을 것과, 결과에 적힌 변경.
     Record {
-        before: Option<String>,
-        after: Option<String>,
+        of: Blobs,
         told: ChangeTold,
     },
     /// 있었으나 되살릴 수 없다.
     Gone,
+}
+
+/// 되돌리기 저장소에 있는 파일 하나의 앞뒤 — 조각의 이름과, 색을 고를 언어.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blobs {
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub lang: Option<Lang>,
+}
+
+impl Blobs {
+    /// 내용을 담지 못한 것이면 `None`.
+    pub fn of(e: Entry) -> Option<Blobs> {
+        (!e.lost).then(|| Blobs {
+            lang: code::of_path(&e.path),
+            before: e.before,
+            after: e.after,
+        })
+    }
+
+    /// 앞뒤의 내용. 없던 파일이면 그쪽이 `None` 이고, 읽지 못하면 통째로 `None` 이다.
+    fn read(self, store: &UndoStore) -> Option<(Option<String>, Option<String>)> {
+        let blob = |sha: Option<String>| match sha {
+            Some(sha) => store.blob(&sha).ok().map(Some),
+            None => Some(None),
+        };
+        Some((blob(self.before)?, blob(self.after)?))
+    }
 }
 
 impl Detail {
@@ -140,7 +201,7 @@ impl Detail {
     fn size(&self) -> usize {
         match self {
             Detail::Output { text, .. } => text.len(),
-            Detail::Rows(c) => c.rows.iter().map(|r| ROW + r.text().len()).sum(),
+            Detail::Rows(c, _) => c.rows.iter().map(|r| ROW + r.text().len()).sum(),
             Detail::Record { .. } | Detail::Gone => ROW,
         }
     }
@@ -209,10 +270,13 @@ impl Work {
 
     /// `id` 는 조각의 번호, `call` 은 그 줄의 호출이다. 버렸거나 남지 않은 것은 그렇다고 말한다.
     pub async fn read(look: Look, id: u64, call: Option<u64>) -> Work {
-        let s = &look.strings;
-        let got = call.and_then(|c| look.works.get(c));
-        let clean = |t: &str| look.desk.tools.clean(t);
-        Work::of(got, id, &look.desk.store(), &clean, s)
+        // 큰 파일은 견주고 칠하는 데 오래 걸린다.
+        let made = move || {
+            let got = call.and_then(|c| look.works.get(c));
+            let clean = |t: &str| look.desk.tools.clean(t);
+            Work::of(got, id, &look.desk.store(), &clean, &look.strings)
+        };
+        aside(made).await
     }
 
     /// 열지 않은 대화의 것 — `works` 와 `store` 는 그 세션의 것이다.
@@ -250,12 +314,16 @@ impl Work {
                 cut,
                 ..Work::default()
             }),
-            Some(Detail::Rows(c)) => Some(shown(c)),
-            Some(Detail::Record {
-                before,
-                after,
-                told,
-            }) => recorded(store, before, after, &told, clean, s).map(shown),
+            Some(Detail::Rows(mut c, of)) => {
+                let lang = of.as_ref().and_then(|o| o.lang);
+                if let Some((old, new)) = of.filter(|_| lang.is_some()).and_then(|o| o.read(store))
+                {
+                    let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
+                    compare::painted(&mut c, &old, &new, lang, clean);
+                }
+                Some(shown(c))
+            }
+            Some(Detail::Record { of, told }) => recorded(store, of, &told, clean, s).map(shown),
             Some(Detail::Gone) | None => None,
         };
         got.unwrap_or_else(|| Work::refused(id, s.get(key!("chat.tool.gone")).to_owned()))
@@ -265,17 +333,13 @@ impl Work {
 /// 저장소의 앞뒤 내용을 견준다. 조각이 없거나 결과에 적힌 수와 다르면 `None`.
 fn recorded(
     store: &UndoStore,
-    before: Option<String>,
-    after: Option<String>,
+    of: Blobs,
     told: &ChangeTold,
     clean: &dyn Fn(&str) -> String,
     s: &Strings,
 ) -> Option<Compared> {
-    let blob = |sha: Option<String>| match sha {
-        Some(sha) => store.blob(&sha).ok().map(Some),
-        None => Some(None),
-    };
-    let (old, new) = (blob(before)?, blob(after)?);
+    let lang = of.lang;
+    let (old, new) = of.read(store)?;
     let fits = match told {
         ChangeTold::Made { bytes } => {
             old.is_none() && new.as_ref().is_some_and(|n| n.len() == *bytes)
@@ -293,7 +357,7 @@ fn recorded(
             return None;
         }
     }
-    Some(compare::compare(&old, &new, clean, s))
+    Some(compare::compare(&old, &new, lang, clean, s))
 }
 
 /// 세션 파일에 남은 호출 하나를 끝난 줄로 되살린다. `entries` 는 그 질문에서 바뀐 파일의 기록 가운데 아직 짝을 찾지 못한 것이다.
@@ -316,6 +380,10 @@ pub fn revived(
         }
         None if was_rejected(text) => end.state = ToolState::Denied,
         None => {}
+    }
+    // 어떻게 끝났는지 모르는 것의 글은 결과가 아니라 까닭일 수 있다.
+    if end.state == ToolState::Done {
+        end.count = Tally::told(tool, arguments, text);
     }
     (end, detail)
 }
@@ -372,10 +440,9 @@ fn guessed(
             };
             let detail = match (what, entry) {
                 (ChangeTold::Deleted | ChangeTold::Same, _) => output(),
-                (told, Some(e)) if !e.lost => Some(Detail::Record {
-                    before: e.before,
-                    after: e.after,
-                    told,
+                (told, Some(e)) => Some(match Blobs::of(e) {
+                    Some(of) => Detail::Record { of, told },
+                    None => Detail::Gone,
                 }),
                 _ => Some(Detail::Gone),
             };
@@ -520,6 +587,7 @@ mod tests {
         assert!(e.state == ToolState::Failed && e.change.is_none());
         let (e, d) = of("read", "내용");
         assert!(e.state == ToolState::Unknown && e.result.is_empty() && d.is_some());
+        assert_eq!(e.count, None);
         // 사람이 거부한 것은 옛 파일에서도 글로 안다.
         for text in [
             "사용자가 명령 실행을 거부했습니다",
@@ -567,7 +635,14 @@ mod tests {
             (How::Failed, ToolState::Failed),
             (How::Denied, ToolState::Denied),
         ] {
-            assert_eq!(of("read", "내용", how, None).0.state, want);
+            let (e, _) = of("read", "내용", how, None);
+            assert_eq!(e.state, want);
+            // 끝난 것만 센다. 못 읽은 까닭은 읽은 줄이 아니다.
+            let count = (want == ToolState::Done).then_some(Tally {
+                of: Of::Lines,
+                n: 1,
+            });
+            assert_eq!(e.count, count);
         }
     }
 
