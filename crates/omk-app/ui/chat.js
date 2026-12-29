@@ -10,7 +10,7 @@ const S = {
   sessions: [], pastData: null, pastOpen: false, pastFind: "", overflowOpen: false, closeAsk: null, popNode: null,
   narrowPane: "flow", whereOpen: null, toolsData: null, doneTabs: new Map(),
   changed: null, changedTurn: 0, toolCache: new Map(), diffCache: new Map(), diffTurn: 0, slid: [],
-  at: undefined, writing: false, rowNodes: new Map(), rowHash: new Map(), flowSession: undefined,
+  at: undefined, tall: undefined, frame: "", due: false, unfolded: new Set(), writing: false, rowNodes: new Map(), rowHash: new Map(), flowSession: undefined,
   told: "", lastCardKey: "", lastTabsKey: "", lastTopKey: "", lastRightKey: "", lastPastKey: "", pastWhy: null, fileNodes: new Map(), keep: new Map()
 };
 // 줄의 종류와 그 이름. `mcp` 의 이름은 서버가 준다.
@@ -183,14 +183,16 @@ async function draw() {
       // 쓰는 중인지만 알린다. 쓰던 글은 보낼 때까지 이 창에만 있다.
       S.writing = isWriting();
       const v = await invoke("chat_view", { since: S.seq, writing: S.writing });
+      const same = v.seq === S.seq;
       S.seq = v.seq;
-      acceptView(v);
+      acceptView(v, same);
     } while (S.again);
   } catch (e) {
     setTimeout(draw, 1000);
   } finally { S.busy = false; }
 }
-function acceptView(v) {
+/** `same` 이면 새로 온 것이 없다 — 쓰는 중인지만 알리고 받은 답이다. */
+function acceptView(v, same) {
   // 굴렸는데 스크롤의 알림이 아직 오지 않았으면, 다시 그리기 전에 적는다. 적지 않으면 끝으로 되돌린다.
   if (S.at !== undefined) flowMoved();
   const oldLive = S.liveId, oldState = S.liveState, wasLive = isLive(), first = S.view === null;
@@ -266,7 +268,7 @@ function acceptView(v) {
   if (newer && !(S.pastOpen && S.pastData)) findSessions();
   else if (newer || S.pastOpen || (S.pastData && (S.pastData.loading || S.pastData.deleting))) loadSessions();
   if (unread()) look(S.viewing);
-  if (S.follow && isLive()) { if (oldState !== "idle" && oldState !== "opening" && S.liveState === "idle") { toTask(); seeEnd(); } else toEnd(); }
+  if (S.follow && isLive()) { if (oldState !== "idle" && oldState !== "opening" && S.liveState === "idle") { toTask(); seeEnd(); } else if (!same || oldState !== S.liveState) toEnd(); }
 }
 /** 앞의 것이 더 있는가. 열지 않은 세션의 조각 번호는 1 부터가 아니라 엔진이 주는 `more` 로만 안다. */
 function hasEarlier() {
@@ -304,24 +306,31 @@ async function look(id) {
   toKept();
   loadChanged();
 }
-function toEnd() { const f = $("flow"); f.scrollTop = f.scrollHeight; S.at = f.scrollTop; }
+function frame() { return innerWidth + "x" + innerHeight; }
+/** 지금 자리와, 그 자리를 잰 칸의 높이와 창의 크기를 적는다. */
+function mark() { const f = $("flow"); S.at = f.scrollTop; S.tall = f.clientHeight; S.frame = frame(); }
+function toEnd() { const f = $("flow"); f.scrollTop = f.scrollHeight; mark(); }
 /** 끝난 일은 시킨 말부터 보인다. */
 function toTask() {
   const q = [...curBlocks()].reverse().find((b) => b.kind === "question");
   const node = q && S.rowNodes.get(q.id);
   const f = $("flow");
   if (node) f.scrollTop += node.getBoundingClientRect().top - f.getBoundingClientRect().top - 8;
-  S.at = f.scrollTop;
+  mark();
+  // 가려진 동안에는 옮겨지지 않는다. 다시 보일 때 옮긴다.
+  S.due = !S.tall;
 }
 /** 끝을 보고 있는지 다시 잰다. 자리를 옮긴 뒤 바로 부른다 — 스크롤의 알림은 늦게 와서, 그 사이에 다시 그리면 끝으로 되돌아간다. */
 function seeEnd() {
   const f = $("flow");
   // 좁은 창에서 "바뀐 파일"을 보는 동안에는 대화의 자리가 없고, 아직 읽지 않은 세션은 비어 있다. 그 자리를 이 탭의 자리로 적지 않는다.
+  if (!f.clientHeight) S.tall = 0;
   if (!f.clientHeight || unread()) { offerEnd(); return; }
-  // 단추가 차지한 줄(위아래 여백 5px 씩)은 빼고 잰다. 단추가 가린 만큼을 끝이 아닌 것으로 세면, 창을 도로 키워도 단추가 남는다.
-  const b = $("toBottom"), own = b.hidden ? 0 : b.offsetHeight + 10;
+  // 단추가 차지한 줄(위아래 여백까지)은 빼고 잰다. 단추가 가린 만큼을 끝이 아닌 것으로 세면, 창을 도로 키워도 단추가 남는다.
+  const b = $("toBottom"), gap = b.hidden ? null : getComputedStyle(b);
+  const own = gap ? b.offsetHeight + parseFloat(gap.marginTop) + parseFloat(gap.marginBottom) : 0;
   S.follow = f.scrollHeight - f.scrollTop - f.clientHeight - own < 24;
-  S.at = f.scrollTop;
+  mark();
   Object.assign(curKeep(), { scroll: f.scrollTop, follow: S.follow });
   offerEnd();
 }
@@ -331,7 +340,7 @@ function toKept() {
   if (!k.follow) $("flow").scrollTop = k.scroll;
   else if (curState() === "idle") { toTask(); seeEnd(); }
   else toEnd();
-  S.at = $("flow").scrollTop;
+  mark();
   offerEnd();
 }
 /** 카드나 입력 칸을 다시 그리는 사이에 그것이 잠깐 작아지면, 대화의 칸이 커져 브라우저가 자리를 위로 옮긴다. 다 그린 뒤 앞의 자리로 돌려놓는다. */
@@ -340,11 +349,33 @@ function keepPlace(paint) {
   paint();
   if (f.scrollTop !== top) f.scrollTop = top;
 }
-/** 적어 둔 자리와 다를 때만 굴린 것이다. 칸이 커져 브라우저가 옮긴 자리의 알림은 늦게 와서, 그때 다시 재면 그사이 작아진 칸에서 끝을 놓친다. */
-function flowMoved() { if ($("flow").scrollTop !== S.at) seeEnd(); }
-/** 대화의 칸이 커지거나 작아졌다. 일하는 중에 끝을 보고 있었으면 끝에 남고, 아니면 끝이 보이는지 다시 잰다. */
-function flowSized() {
-  if (S.follow && isLive() && curState() !== "idle") { toEnd(); offerEnd(); } else seeEnd();
+/** 대화의 칸이 가려졌다가 다시 보인다. */
+function shown() { return S.tall === 0 && $("flow").clientHeight > 0; }
+/**
+ * 적어 둔 자리와 다를 때만 굴린 것이다. 칸이 커져 브라우저가 옮긴 자리의 알림은 늦게 와서, 그때 다시 재면 그사이 작아진 칸에서 끝을 놓친다.
+ * 끝을 보던 칸의 높이까지 달라졌으면 그것도 굴린 것이 아니다 — Chromium 은 칸이 도로 작아지면 앞서 작았을 때의 자리로 스스로 옮긴다.
+ * 그 사이에 사람이 위로 굴렸을 수도 있다. 창의 크기가 그대로면 브라우저는 적어 둔 자리나 끝보다 위로 옮기지 않으므로, 더 위에 있으면 굴린 것이다.
+ */
+function flowMoved() {
+  const f = $("flow"), at = f.scrollTop;
+  if (shown()) { flowSized(); return; }
+  if (at === S.at) return;
+  const up = S.frame === frame() && at < Math.min(S.at, f.scrollHeight - f.clientHeight) - 1;
+  if (S.follow && f.clientHeight !== S.tall && !up) flowSized(); else seeEnd();
+}
+/** 쉬는 중에 브라우저가 옮긴 자리인가 — 적어 둔 자리보다 아래로 갔거나, 커진 칸의 끝까지 밀렸다. 그 밖에 위로 간 것은 사람이 굴린 것이다. */
+function pushed() {
+  const f = $("flow"), at = f.scrollTop;
+  return at > S.at || (at < S.at && at >= f.scrollHeight - f.clientHeight - 1);
+}
+/** 대화의 칸이 커지거나 작아졌다. 일하는 중에 끝을 보고 있었으면 끝에 남고, 아니면 끝이 보이는지 다시 잰다. `was` 는 카드를 다시 그리기 앞에 본 [`pushed`] 다. */
+function flowSized(was) {
+  // 가려진 동안 탭을 바꾸거나 일이 끝났으면 자리를 옮기지 못했다. 지금 자리는 앞 탭의 것일 수 있다. 끝을 보다가 가리기만 했으면 끝에 둔다.
+  if (shown()) { if (S.follow && !S.due) { toEnd(); offerEnd(); } else toKept(); return; }
+  if (S.follow && isLive() && curState() !== "idle") { toEnd(); offerEnd(); return; }
+  // 쉬는 중에는 내용이 그대로다. 브라우저가 옮긴 것은 적어 둔 자리로 돌려놓고 잰다.
+  if (curState() === "idle" && (was || pushed()) && !unread()) $("flow").scrollTop = S.at;
+  seeEnd();
 }
 /** 끝을 보고 있지 않으면 끝으로 가는 단추를 둔다. 단추의 줄 때문에 대화가 거의 안 남는 작은 창에는 두지 않는다. */
 function offerEnd() {
@@ -571,9 +602,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   addEventListener("redraw", draw);
   $("flow").addEventListener("scroll", flowMoved);
   // 카드가 커지거나 창이 작아지면 남는 자리가 달라진다.
-  new ResizeObserver(flowSized).observe($("flow"));
-  // 창이 커졌다 바로 작아지면 칸의 크기는 그대로라 위의 알림이 없고, 그사이 브라우저가 옮긴 자리의 알림만 온다. 이것은 그보다 먼저 온다.
-  addEventListener("resize", flowSized);
+  new ResizeObserver(() => flowSized()).observe($("flow"));
   $("toBottom").addEventListener("click", () => {
     toEnd(); S.follow = true; $("toBottom").hidden = true; curKeep().follow = true;
   });
@@ -627,7 +656,13 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   addEventListener("resize", renderTabs);
   // 폭이 바뀌면 글줄이 다시 접힌다. 자른 자리도 다시 잰다.
-  addEventListener("resize", () => { if (document.querySelector("#statusCard .ansClip")) { S.lastCardKey = ""; renderCard(); } });
+  // 창이 커졌다 바로 작아지면 대화의 칸은 그대로라 크기의 알림이 없고, 그사이 브라우저가 옮긴 자리의 알림만 온다. 이것은 그보다 먼저 온다.
+  // 커진 창에서 카드가 아직 작으면 대화의 칸이 더 커져 자리가 밀린다. 밀렸는지는 카드를 그리기 앞에, 끝이 보이는지는 그린 뒤에 본다.
+  addEventListener("resize", () => {
+    const was = pushed();
+    if (document.querySelector("#statusCard .ansClip")) { S.lastCardKey = ""; renderCard(); }
+    flowSized(was);
+  });
   initComposer();
   await draw();
 });

@@ -90,9 +90,9 @@ function toolRow(b, num) {
   hd.appendChild(res);
   if (b.detail) hd.appendChild(el("span", "chev", open ? "▾" : "▸"));
   hd.addEventListener("click", () => {
-    if (S.openRows.has(b.id)) S.openRows.delete(b.id); else S.openRows.add(b.id);
+    if (S.openRows.has(b.id)) S.openRows.delete(b.id); else unfold(b.id);
     if (b.change && b.change.path) S.hlFile = b.change.path;
-    renderFlow();
+    refold();
     if (b.change && b.change.path) {
       renderChanges();
       const target2 = document.querySelector('.file-diff[data-path="' + CSS.escape(b.change.path) + '"]');
@@ -104,7 +104,8 @@ function toolRow(b, num) {
     const body = el("div", "body");
     body.appendChild(el("p", "note", "…"));
     wrap.appendChild(body);
-    toolDetail(b, body);
+    // 내용은 늦게 온다. 사람이 편 줄이면 그때 끝이 보이는지 다시 잰다. 저절로 다시 그린 줄에서 재면 흐르는 답을 놓친다.
+    toolDetail(b, body).then(() => { if (S.rowNodes.get(b.id) === wrap && S.unfolded.delete(b.id)) seeEnd(); });
   }
   return wrap;
 }
@@ -206,11 +207,11 @@ function renderFlow() {
     fh.appendChild(btn(t("chat.ide.expandAll"), "", () => {
       for (const b of curBlocks()) {
         if (b.kind === "question") S.openGroups.add(b.id);
-        if (b.kind === "tool" && b.detail) S.openRows.add(b.id);
+        if (b.kind === "tool" && b.detail && !S.openRows.has(b.id)) unfold(b.id);
       }
-      renderFlow();
+      refold();
     }));
-    fh.appendChild(btn(t("chat.ide.collapseAll"), "", () => { S.openRows.clear(); S.openGroups.clear(); renderFlow(); }));
+    fh.appendChild(btn(t("chat.ide.collapseAll"), "", () => { S.openRows.clear(); S.openGroups.clear(); refold(); }));
     return fh;
   });
   groups.forEach((g, gi) => {
@@ -221,7 +222,7 @@ function renderFlow() {
     if (folds && !S.openGroups.has(gid)) {
       const c = counts(g.items);
       wanted.push(nodeFor("g" + gid, "g:" + c.files + ":" + c.cmds, () => {
-        const head = btn("", "groupHead", () => { S.openGroups.add(gid); renderFlow(); });
+        const head = btn("", "groupHead", () => { S.openGroups.add(gid); refold(); });
         head.setAttribute("aria-expanded", "false");
         head.append(el("span", "chev", "▸"), el("span", "gq", g.q ? (g.q.text || "").split("\n")[0].slice(0, 80) : ""),
           el("span", "gs", t("chat.ide.groupSummary", c.files, c.cmds)));
@@ -230,7 +231,7 @@ function renderFlow() {
       return;
     }
     if (folds) wanted.push(nodeFor("f" + gid, "f", () => {
-      const fold = btn("", "groupHead", () => { S.openGroups.delete(gid); renderFlow(); });
+      const fold = btn("", "groupHead", () => { S.openGroups.delete(gid); refold(); });
       fold.setAttribute("aria-expanded", "true");
       fold.append(el("span", "chev", "▾"), el("span", "gq", t("chat.ide.foldTask")));
       return fold;
@@ -255,6 +256,9 @@ function renderFlow() {
     for (const [node, at] of S.slid.splice(0)) [...node.querySelectorAll(".tbl")].forEach((b, i) => { if (at[i]) b.scrollLeft = at[i]; });
   });
 }
+/** 줄을 펴거나 접었다. 내용의 길이만 달라져 아무 알림도 없으니, 끝이 보이는지 여기서 다시 잰다. */
+function refold() { renderFlow(); seeEnd(); }
+function unfold(id) { S.openRows.add(id); S.unfolded.add(id); }
 function nodeFor(id, hash, make) {
   if (S.rowHash.get(id) === hash && S.rowNodes.has(id)) return S.rowNodes.get(id);
   const node = make();
