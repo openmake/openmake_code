@@ -1249,6 +1249,8 @@ test('초점의 테는 바탕과 3 이상 차이 난다 — 강조색 단추에�
     for (const on of ['bg', 'panel', 'panel2', 'panel3', 'sel', 'acc-soft', 'code', 'add-bg', 'del-bg']) assert.ok(far(v.acc, v[on]) >= 3, `${on} ${far(v.acc, v[on]).toFixed(2)}`);
     assert.ok(far(v['acc-tx'], v.acc) >= 3, 'acc');
   }
+  // 입력 칸의 테는 바깥 상자가 그린다. 새 모양의 여느 테가 덮지 않는다.
+  assert.ok(css.includes('html[data-look="dev"] #composer .box:focus-within{border-color:var(--acc)}'));
   // 안쪽에 두르는 창에서는 강조색으로 채운 단추의 테가 글자의 색이다.
   assert.match(css, /\.btn\.primary:focus-visible,#send:focus-visible\{outline-color:var\(--acc-tx\)\}/);
 });
