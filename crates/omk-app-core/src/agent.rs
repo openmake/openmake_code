@@ -1087,7 +1087,7 @@ async fn talk(
         cut = asked => cut,
         never = watch_servers(&tools, out) => match never {},
     };
-    let up = tools.servers_up().await;
+    let up = shown(&tools, &tools.servers_up().await);
     drop(lent);
     // 닫지 못했으면 껐다고 하지 않는다.
     if close(&desk).await && matches!(cut, Cut::Open(_)) {
@@ -1101,8 +1101,13 @@ async fn watch_servers(tools: &Tools, out: &Out) -> Infallible {
     let mut up = Vec::new();
     loop {
         up = tools.servers_changed(&up).await;
-        out.update(Update::Servers(up.clone()));
+        out.update(Update::Servers(shown(tools, &up)));
     }
+}
+
+/// 화면에 보일 서버의 이름. 도구의 줄과 같게 보인다.
+fn shown(tools: &Tools, names: &[String]) -> Vec<String> {
+    names.iter().map(|n| tools.clean(n)).collect()
 }
 
 /// 앞 세션과 함께 꺼진 서버를 한 번 말한다. 세션 파일에는 남지 않는다.

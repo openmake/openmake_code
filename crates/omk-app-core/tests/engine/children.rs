@@ -424,3 +424,43 @@ fn servers_are_told_as_they_come_and_go() {
     until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
     assert!(!closed(engine, &rx).iter().any(gone));
 }
+
+/// 떠 있는 서버의 이름도 도구의 줄과 같게 보인다 — 떠 있을 때도, 꺼졌다고 말할 때도.
+#[test]
+fn server_names_are_shown_like_the_tool_lines() {
+    const NAME: &str = "sk-test-synth";
+    let bed = Bed::new("servers-shown");
+    let command = "echo http://localhost:5173/; until [ -e one.end ]; do sleep 0.1; done";
+    let (url, _) = bed.model(vec![
+        use_tool(
+            "server",
+            json!({"action": "start", "name": NAME, "command": command}),
+        ),
+        says("끝"),
+        plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]})),
+    ]);
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    let mut open = bed.open(&url, Start::New);
+    open.hide = vec![Secret::new(NAME).unwrap()];
+    engine.open(open);
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    engine.send("띄워".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    let up = done(&rx).into_iter().rev().find_map(|m| match m {
+        Msg::Update(Update::Servers(up)) => Some(up),
+        _ => None,
+    });
+    let up = up.unwrap();
+    assert!(up.len() == 1 && !up[0].contains(NAME), "{up:?}");
+
+    engine.open(bed.open(&url, Start::New));
+    let all = until_msg(&rx, |m| matches!(m, Msg::Update(Update::ServersGone(_))));
+    let Some(Msg::Update(Update::ServersGone(line))) = all.last() else {
+        panic!("{all:?}");
+    };
+    assert!(
+        line.text.ends_with(&up[0]) && !line.text.contains(NAME),
+        "{line:?}"
+    );
+}
