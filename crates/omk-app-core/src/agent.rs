@@ -1139,6 +1139,8 @@ fn line(c: &ToolCall, clean: &dyn Fn(&str) -> String) -> String {
     // `grep`·`files` 는 모델이 고르는 말이다. 무엇을 찾는지만 보인다.
     let args = match Op::of(&c.name) {
         Op::Find => match args.split_once(' ').unwrap_or((&args, "")) {
+            // 폴더 전체의 파일을 찾는 것이다. 찾는 말이 `.` 인 `grep` 과 다르다.
+            ("files", ".") => "",
             ("grep" | "files", rest) => rest,
             _ => &args,
         },

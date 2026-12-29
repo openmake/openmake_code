@@ -1,5 +1,9 @@
 
-:root{--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic",sans-serif}
+/* 스크롤 막대와 고르는 칸도 화면의 밝기를 따른다. 고정폭 글꼴에는 한글이 없으므로 한글 글꼴을 따로 적는다. */
+:root{color-scheme:light dark;--mono:ui-monospace,"SF Mono",Menlo,Consolas,"Apple SD Gothic Neo","Malgun Gothic",monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic",sans-serif}
+/* 글꼴과 안내 글의 색을 적지 않으면 브라우저의 것이 된다. */
+code{font-family:var(--mono);font-size:.93em}
+::placeholder{color:var(--tx3);opacity:1}
 html[data-theme="light"]{--bg:#f7f5f0;--panel:#fdfcf9;--panel2:#fff;--panel3:#f1eee6;--line:#e6e1d5;--line2:#d4cdbd;--tx:#2a2721;--tx2:#57534a;--tx3:#7d786c;--acc:#b06a00;--acc-tx:#fff;--acc-soft:#f8ecd7;--ok:#1c7a44;--bad:#b3261e;--warn:#8a6200;--info:#1463b8;--add-bg:#e6f3ea;--add-tx:#14663a;--del-bg:#fbeae7;--del-tx:#93251c;--code:#fbfaf6;--sel:#f3ead9;--kw:#7c3aed;--str:#1c7a44;--num:#b06a00;--com:#8a8578;--shadow:0 18px 50px rgba(80,70,50,.22)}
 html[data-theme="dark"]{--bg:#1b1a18;--panel:#22211f;--panel2:#292824;--panel3:#322f2b;--line:#3a372f;--line2:#4d483d;--tx:#efede8;--tx2:#c4c0b6;--tx3:#a09a8d;--acc:#e8a33d;--acc-tx:#1a1408;--acc-soft:#3d3220;--ok:#6fce93;--bad:#f28b80;--warn:#e8c15a;--info:#82bdf0;--add-bg:#20382a;--add-tx:#9fe2b4;--del-bg:#3d2725;--del-tx:#f4b0a6;--code:#1d1c1a;--sel:#3a3325;--kw:#c4a6f5;--str:#9fe2b4;--num:#e8c15a;--com:#a09a8d;--shadow:0 18px 50px rgba(0,0,0,.5)}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -196,7 +200,7 @@ html[data-look="dev"] .toolTag.github{color:#bc8cff;border-color:color-mix(in sr
 html[data-look="dev"] .say{padding:9px 6px;max-width:none;color:var(--tx2);border-bottom:1px solid var(--line)}
 html[data-look="dev"] .answer{max-width:none;margin-top:14px}html[data-look="dev"] .answer h3{font-size:13.5px}
 html[data-look="dev"] .summary,html[data-look="dev"] .alert{border-radius:5px;padding:10px 12px;border:1px solid var(--line);margin-top:14px}
-html[data-look="dev"] .btn{border-radius:5px;padding:5px 11px;border:1px solid var(--line2);font-weight:500}
+html[data-look="dev"] .btn,html[data-look="dev"] .where .pop button{border-radius:5px;padding:5px 11px;border:1px solid var(--line2);font-weight:500}
 html[data-look="dev"] #composer{padding:6px 16px 12px;border-top:1px solid var(--line)}
 html[data-look="dev"] #composer .box{border-radius:6px;padding:7px 9px;box-shadow:none;border-color:var(--line2)}
 html[data-look="dev"] #input{font:13px/1.5 var(--sans);min-height:20px}
@@ -281,7 +285,8 @@ html[data-look="dev"] table.code,html[data-look="dev"] .out{font-size:13px}
 #statusCard .line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 #statusCard .btn{min-height:28px}
 #statusCard .err{color:var(--bad);font-weight:600}
-#toBottom{position:absolute;right:18px;bottom:120px;z-index:15;padding:7px 13px;border:1px solid var(--line2);border-radius:99px;background:var(--panel2);box-shadow:var(--shadow);min-height:28px}
+/* 대화 위에 띄우지 않는다. 띄우면 폭에 따라 줄의 이름이나 결과를 가린다. */
+#toBottom{flex:0 0 auto;align-self:center;margin:5px 0;padding:7px 13px;border:1px solid var(--line2);border-radius:99px;background:var(--panel2);box-shadow:var(--shadow);min-height:28px}
 #center{position:relative}
 .tab .x{min-width:28px;min-height:28px}
 button{min-height:28px}
@@ -322,7 +327,7 @@ html[data-look="dev"][data-theme="light"]{--tx3:#57606a;--ok:#116329}
 #narrowToggle{display:none}
 @media (max-width:700px){
  #main{flex-direction:column}
- #center{flex:1 1 auto!important;width:100%}
+ #center{flex:1 1 auto!important;width:100%;min-height:0}
  #right{flex:1 1 auto!important;width:100%;border-left:0}
  .grip{display:none}
  #narrowToggle{display:flex;gap:8px;padding:8px 12px 0}
@@ -377,7 +382,7 @@ body[data-first="0"] #composer,body[data-first="1"] #composer{display:none}
 .groupHead .gq{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .groupHead .gs{color:var(--tx3);font-size:12.5px;white-space:nowrap}
 body:not([data-first=""]) #right,body:not([data-first=""]) #gripR,body[data-first="0"] #top,body[data-first="1"] #top{display:none}
-.setup .step.later{opacity:.75;border-style:solid}
+.setup .step.later{opacity:.85;border-style:solid}
 .earlier{display:block;margin:4px auto 10px;padding:5px 12px;min-height:28px;border:1px solid var(--line2);border-radius:5px;color:var(--tx2)}
 .earlier:hover{background:var(--panel3);color:var(--tx)}
 html[data-look="dev"] .btn.primary,html[data-look="dev"] .btn.primary:hover{background:#1f6feb;border-color:#1f6feb;color:#fff}

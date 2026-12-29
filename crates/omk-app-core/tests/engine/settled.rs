@@ -190,6 +190,8 @@ fn counts_and_colours_are_the_same_when_opened_again() {
         ),
         // 실패한 까닭의 줄 수는 읽은 줄이 아니다.
         use_tool("read", json!({"path": "none.rs"})),
+        use_tool("code_nav", json!({"op": "files", "path": "."})),
+        use_tool("code_nav", json!({"op": "grep", "pattern": "."})),
         says("끝"),
     ]);
     let (engine, rx, id) = talk(&bed, &url);
@@ -208,6 +210,8 @@ fn counts_and_colours_are_the_same_when_opened_again() {
         })
         .collect();
     assert_eq!(shown[2..5], ["", "가", "가"]);
+    // 폴더 전체를 찾은 것과 `.` 을 찾은 것은 다르다.
+    assert_eq!(shown[7..], ["", "."]);
     let live: Vec<_> = all
         .iter()
         .filter_map(|m| match m {
@@ -227,6 +231,8 @@ fn counts_and_colours_are_the_same_when_opened_again() {
             None,
             None,
             None,
+            count(Of::Items, 1),
+            count(Of::Places, 16),
         ]
     );
     let was = work(&bed, &engine, 6);

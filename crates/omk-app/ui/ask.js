@@ -60,7 +60,7 @@ async function openFor(target, k) {
 async function sendText(text) {
   if (S.sending || !text.trim()) return;
   const target = S.viewing;
-  if (!isLive() && liveBusy()) { S.reject = t("chat.ide.blocked", sessionTitle(S.liveId)); renderComposer(); return; }
+  if (!isLive() && liveBusy()) { S.reject = curKeep().blocked = t("chat.ide.blocked", sessionTitle(S.liveId)); renderComposer(); return; }
   // 고르고 나서 저절로 보내지는 않는다. 글은 칸에 남는다.
   if (target === null && lacks()) { S.reject = t(lacks()); renderComposer(); return; }
   // 새 탭의 것은 세션이 열리면 그 번호로 옮겨 가므로 여기서 잡아 둔다.
@@ -79,7 +79,7 @@ async function sendText(text) {
       if (k.draft === text) k.draft = "";
       k.answerOpen = false;
       k.follow = true;
-      if (S.viewing === to) S.follow = true;
+      if (S.viewing === to) { S.follow = true; offerEnd(); }
     } else why = (result && result.text) || t("chat.sendFailed");
   } catch (e) {
     why = t("chat.sendFailed");

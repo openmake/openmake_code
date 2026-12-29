@@ -136,7 +136,7 @@ function rawOf(b) { return [b.name, b.shown].filter((x, i, all) => x && all.inde
 function whatOf(b) {
   if (b.op === "todo") return t(b.state === "done" ? "chat.ide.todoDone" : "chat.ide.todoList");
   if (b.name === "test_detect") return t("chat.ide.findTests");
-  if ((b.op === "list" || b.op === "find") && (!b.shown || b.shown === ".")) return t("chat.ide.wholeFolder");
+  if ((b.op === "find" && !b.shown) || (b.op === "list" && (!b.shown || b.shown === "."))) return t("chat.ide.wholeFolder");
   return b.shown || (b.mcp && b.mcp.tool) || b.name || "";
 }
 /** 읽은 줄이나 찾은 곳의 수. 엔진이 셀 수 있을 때만 준다. */
@@ -196,6 +196,11 @@ function acceptView(v) {
   S.liveId = v.live ? v.live.id : null;
   if (S.opening !== undefined && S.liveState === "opening") S.openSeen = true;
   if (S.opening !== undefined && openWaits()) S.openQuit = true;
+  // 막던 일이 끝났으면 막혔다는 말도 지난 일이다.
+  if (!liveBusy() || S.liveId !== oldLive) for (const k of S.keep.values()) {
+    if (k.blocked && k.reject === k.blocked) k.reject = "";
+    k.blocked = "";
+  }
   const got = v.blocks || [];
   // 아무것도 시키지 않은 세션은 디스크에 남지 않는다. 다른 세션으로 넘어가면 그 탭도 거두되, 쓰다 둔 글이 있으면 둔다.
   const bare = oldLive && oldLive !== S.liveId && oldState !== "opening" && S.liveHead && !S.liveMore &&
@@ -310,7 +315,13 @@ function toKept() {
   if (!k.follow) $("flow").scrollTop = k.scroll;
   else if (curState() === "idle") toTask();
   else toEnd();
-  $("toBottom").hidden = S.follow;
+  offerEnd();
+}
+/** 끝을 보고 있지 않으면 끝으로 가는 단추를 둔다. 단추의 줄 때문에 대화가 거의 안 남는 작은 창에는 두지 않는다. */
+function offerEnd() {
+  const b = $("toBottom");
+  b.hidden = S.follow;
+  if (!b.hidden && $("flow").clientHeight < 80) b.hidden = true;
 }
 function goTab(id) {
   if (S.viewing === id) return;
@@ -499,8 +510,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     const f = $("flow");
     S.follow = f.scrollHeight - f.scrollTop - f.clientHeight < 24;
     Object.assign(curKeep(), { scroll: f.scrollTop, follow: S.follow });
-    $("toBottom").hidden = S.follow;
+    offerEnd();
   });
+  // 카드가 커지거나 창이 작아지면 남는 자리가 달라진다.
+  new ResizeObserver(offerEnd).observe($("flow"));
   $("toBottom").addEventListener("click", () => {
     const f = $("flow"); f.scrollTop = f.scrollHeight; S.follow = true; $("toBottom").hidden = true; curKeep().follow = true;
   });
