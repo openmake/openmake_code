@@ -4,7 +4,7 @@
 const S = {
   seq: 0, view: null, viewing: undefined, liveId: null, liveState: "none",
   restored: null, liveBlocks: [], liveMore: false, liveHead: null, liveEnded: null, liveTodos: null, lastHead: null,
-  opening: undefined, openFrom: null, openSeen: false, openAsk: false, dead: null, deadTo: 0, titles: new Map(), hidden: null, looked: new Map(), lookTurn: 0,
+  opening: undefined, openFrom: null, openSeen: false, openAsk: false, openQuit: false, openWas: "none", dead: null, deadTo: 0, titles: new Map(), hidden: null, looked: new Map(), lookTurn: 0,
   blocks: [], head: null, ended: null, running: [], todos: null, busy: false, again: false,
   follow: true, scopeAll: false, diffMode: "unified", sending: false, cardAns: -1,
   sessions: [], pastData: null, pastOpen: false, pastFind: "", overflowOpen: false, closeAsk: null, popNode: null,
@@ -75,10 +75,15 @@ function serversUp() {
 function act(name, args) {
   const k = curKeep();
   return invoke(name, sessionOf(S.viewing, args)).then((got) => {
-    if (got && got.accepted === false) { k.reject = got.text || t("chat.sendFailed"); renderComposer(); }
+    // 받아들여졌으면 앞의 거절은 지난 일이다.
+    const why = got && got.accepted === false ? got.text || t("chat.sendFailed") : "";
+    if (k.reject !== why) { k.reject = why; renderComposer(); }
   }).catch(quiet);
 }
-function stop() { return invoke("chat_stop", S.liveState === "opening" ? {} : sessionOf(S.liveId, {})).catch(quiet); }
+function stop() {
+  if (S.opening !== undefined) S.openQuit = true;
+  return invoke("chat_stop", S.liveState === "opening" ? {} : sessionOf(S.liveId, {})).catch(quiet);
+}
 function liveBusy() { return BUSY.includes(S.liveState); }
 function lastGroup(blocks) {
   for (let i = blocks.length - 1; i >= 0; i--) if (blocks[i].kind === "question") return blocks.slice(i);
@@ -190,6 +195,7 @@ function acceptView(v) {
   S.liveState = v.state || "none";
   S.liveId = v.live ? v.live.id : null;
   if (S.opening !== undefined && S.liveState === "opening") S.openSeen = true;
+  if (S.opening !== undefined && openWaits()) S.openQuit = true;
   const got = v.blocks || [];
   // 아무것도 시키지 않은 세션은 디스크에 남지 않는다. 다른 세션으로 넘어가면 그 탭도 거두되, 쓰다 둔 글이 있으면 둔다.
   const bare = oldLive && oldLive !== S.liveId && oldState !== "opening" && S.liveHead && !S.liveMore &&
@@ -225,6 +231,8 @@ function acceptView(v) {
     // 새 탭이 제 이름을 얻었다. 쓰던 글도 함께 옮긴다.
     setTabs(openTabs().map((x) => (x === "new" ? S.liveId : x)));
     S.keep.set(S.liveId, keepOf(null));
+    // 고르라던 것을 골라 열린 것이다.
+    keepOf(S.liveId).reject = "";
     S.keep.delete("new");
     if (S.viewing === null) S.viewing = S.liveId;
     if (landed) S.opening = S.liveId;

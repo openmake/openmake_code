@@ -522,3 +522,4 @@
 "chat.ide.countPlacesOne" = "%ld place";
 "chat.ide.countItems" = "%ld items";
 "chat.ide.countItemsOne" = "%ld item";
+"chat.ide.notOpened" = "Not opened. Your text is still here.";

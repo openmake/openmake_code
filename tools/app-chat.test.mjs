@@ -646,3 +646,57 @@ test('읽고 찾은 수를 말하고, 기본 도구는 사람이 읽는 말로 �
   c.run('table["chat.ide.countLines"] = "%ld lines"; table["chat.ide.countLinesOne"] = "%ld line"');
   assert.deepEqual([1, 0, 2].map((n) => c.run(`countOf({ of: "lines", n: ${n} })`)), ['1 line', '0 lines', '2 lines']);
 });
+
+test('거절의 글은 풀리면 사라진다', async (t) => {
+  const c = await open(t, 'setup=model&start=');
+  c.type('로그인 고쳐 줘');
+  c.key('Enter', { on: c.$('#input') });
+  await until('폴더', () => c.text('#reject') === TABLE['chat.ide.needFolder']);
+  c.run('invoke("chat_pick_folder")');
+  await until('열림', () => c.E.id && c.run('S.viewing') === c.E.id);
+  assert.equal(c.text('#reject'), '');
+  assert.equal(c.$('#input').value, '로그인 고쳐 줘');
+  // 거절된 되돌리기를 다시 해서 되면 앞의 까닭도 지난 일이다.
+  c.run('S.reject = "되돌리지 못했습니다"; renderComposer()');
+  assert.equal(c.text('#reject'), '되돌리지 못했습니다');
+  c.run('window.INVOKED = act("chat_changed", { all: false })');
+  await until('비움', () => c.text('#reject') === '');
+});
+
+test('사람이 그만둔 것을 열지 못했다고 하지 않는다', async (t) => {
+  for (const [how, quit] of [
+    ['waits=1&start=', (c) => c.SIM.answer(false)],
+    ['waits=1&start=', (c) => c.run('stop()')],
+  ]) {
+    const c = await open(t, how);
+    c.ask('만들어 줘');
+    await until('묻는 중', () => c.button(TABLE['chat.showDialog'], '#statusCard'));
+    quit(c);
+    await until('까닭', () => c.text('#reject') === TABLE['chat.ide.notOpened']);
+    assert.equal(c.$('#input').value, '만들어 줘');
+    assert.equal(c.called('chat_send').length, 0);
+  }
+  // 묻는 것이 없는 동안에 멈춘 것도 그렇다.
+  const slow = await open(t, 'slow=2&start=');
+  slow.ask('만들어 줘');
+  await until('여는 중', () => slow.run('S.liveState') === 'opening');
+  slow.run('stop()');
+  await until('까닭', () => slow.text('#reject') === TABLE['chat.ide.notOpened']);
+  const c = await open(t, 'ask=1');
+  await c.past('할 일 목록 정렬');
+  await until('읽음', () => c.text('#statusCard').includes('정렬 기준을 고정했습니다.'));
+  c.ask('이어서');
+  await until('묻는 중', () => c.button(TABLE['chat.showDialog'], '#statusCard'));
+  c.SIM.answer(false);
+  await until('까닭', () => c.text('#reject') === TABLE['chat.ide.notOpened']);
+});
+
+test('저장하지 못해 번호가 없는 세션에서도 첫 글이 간다', async (t) => {
+  const c = await open(t, 'noid=1&start=');
+  c.ask('만들어 줘 짧게');
+  await until('보냄', () => c.called('chat_send').length === 1);
+  assert.deepEqual({ ...c.called('chat_send')[0] }, { text: '만들어 줘 짧게' });
+  await c.ended('done');
+  assert.equal(c.text('#reject'), '');
+  assert.equal(c.$('#input').value, '');
+});

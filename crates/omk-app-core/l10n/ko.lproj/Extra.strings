@@ -522,3 +522,4 @@
 "chat.ide.countPlacesOne" = "%ld곳";
 "chat.ide.countItems" = "%ld개";
 "chat.ide.countItemsOne" = "%ld개";
+"chat.ide.notOpened" = "열지 않았습니다. 글은 그대로 있습니다.";

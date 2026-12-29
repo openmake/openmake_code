@@ -344,6 +344,11 @@ async function step(name, f) {
       const what = await app.sees('dialog', 'https://old.example.com/v1', FIRST_WINDOW_MS);
       assert.ok(what.includes(model.url), what);
       assert.equal(model.asked.length, asked, '묻기 전에 보냈다');
+      // 묻는 창이 뒤에 가려져도 대화 창에서 부를 수 있다. 묻는 동안 그대로 있다.
+      const offered = () => app.eval('chat', `[...document.querySelectorAll("#statusCard button")].some((b) => b.textContent === ${words('chat.showDialog')})`);
+      await until('확인 창 보기', offered);
+      await sleep(3000);
+      assert.ok(await offered(), '묻는 동안 확인 창 보기가 사라졌다');
       await allow('이어 열림', () => model.asked.length > asked);
       await app.sees('chat', '이어서 답합니다');
       const sent = JSON.stringify(model.asked.at(-1));
