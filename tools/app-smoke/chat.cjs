@@ -272,10 +272,14 @@ async function step(name, f) {
         app.size('chat', w, h);
         await until(`폭 ${w}`, async () => (await seen())?.wide === w);
         // 줄이 단추의 자리를 지나가게 조금씩 굴린다. 끝에서 시작해야 첫 자리에서도 굴린 것이 된다.
+        // 단추도 한 줄을 차지해, 보일 때와 숨을 때 끝의 자리가 다르다. 끝에 서서 단추가 숨은 뒤에 잰다.
         let rows = 0;
-        const { max } = await seen();
+        const { max } = await until('끝에 섬', async () => {
+          await app.eval('chat', 'document.getElementById("flow").scrollTop = 1e6');
+          const x = await seen();
+          return x && !x.shown && x.end < 2 && x;
+        });
         assert.ok(max > 100, `폭 ${w}: 굴릴 것이 없다`);
-        await app.eval('chat', `document.getElementById("flow").scrollTop = ${max}`);
         for (let at = max - 60; at > 0; at -= Math.max(30, max / 12)) {
           await app.eval('chat', `document.getElementById("flow").scrollTop = ${at}`);
           const v = await until('맨 아래로', async () => { const x = await seen(); return x?.shown && x; });
