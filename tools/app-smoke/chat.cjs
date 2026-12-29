@@ -345,8 +345,9 @@ async function step(name, f) {
         assert.ok(!x.shown && x.end < 2, `높이 ${h} ${JSON.stringify(x)}`);
       }
       // 키웠다가 그려지기 전에 도로 줄인다.
+      const { tall } = await seen();
       app.size('chat', 1280, 800);
-      await sees('커짐', (x) => x.tall > 700);
+      await sees('커짐', (x) => x.tall > tall);
       await size(600);
       const quick = await seen();
       assert.ok(!quick.shown && quick.end < 2, JSON.stringify(quick));
