@@ -13,6 +13,8 @@ const DEPTH_MAX: u8 = 5;
 const PIECES_MAX: usize = 10_000;
 /// 답 하나의 코드를 색으로 나누는 수(줄과 토막을 합쳐). 따로 센다 — 색이 뒤에 오는 글의 꾸밈을 밀어내지 않는다.
 const COLORS_MAX: usize = 10_000;
+/// 표로 그리는 칸의 수. 넘으면 글로 둔다.
+const COLS_MAX: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -44,6 +46,30 @@ pub enum Part {
         lines: Option<Vec<Line>>,
     },
     Rule,
+    /// 줄의 칸은 언제나 `head` 만큼이다 — 모자란 칸은 비어 있다.
+    Table {
+        align: Vec<Align>,
+        head: Vec<Vec<Run>>,
+        rows: Vec<Row>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Align {
+    /// 적지 않았다.
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Row {
+    pub cells: Vec<Vec<Run>>,
+    /// 칸이 머리보다 많아 나누지 않은 줄. 적힌 그대로가 `cells` 의 하나에 있고, 화면은 줄 전체에 걸쳐 그린다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -274,6 +300,19 @@ fn list_item(line: &str) -> Option<(u8, String, &str)> {
     Some((depth, rest.get(..=digits)?.to_owned(), body.trim()))
 }
 
+/// 체크 목록(`- [x] 글`)의 칸을 표시로 옮긴다. 번호는 남긴다.
+fn checked(mark: String, body: &str) -> (String, &str) {
+    let found = [("[ ] ", "☐"), ("[x] ", "☑"), ("[X] ", "☑")];
+    let found = found
+        .iter()
+        .find_map(|(p, m)| Some((m, body.strip_prefix(p)?.trim_start())));
+    match found {
+        Some((m, body)) if mark == "•" => ((*m).to_owned(), body),
+        Some((m, body)) => (format!("{mark} {m}"), body),
+        None => (mark, body),
+    }
+}
+
 fn heading(line: &str) -> Option<(u8, &str)> {
     let rest = line.trim_start_matches('#');
     let level = u8::try_from(line.len() - rest.len()).ok()?;
@@ -289,6 +328,50 @@ fn starts_block(line: &str) -> bool {
         || heading(line).is_some()
         || is_rule(line)
         || list_item(line).is_some()
+}
+
+/// 표의 한 줄을 칸으로 나눈다. 양 끝의 `|` 는 칸을 만들지 않고, `\|` 는 나누지 않는다(코드 안이어도 같다 — GFM 의 규칙).
+fn cells(line: &str) -> Vec<&str> {
+    let blank = [' ', '\t'];
+    let line = line.trim_matches(blank);
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (at, _) in line.match_indices('|') {
+        if !line.get(..at).is_some_and(|s| s.ends_with('\\')) {
+            out.push(line.get(from..at).unwrap_or_default().trim_matches(blank));
+            from = at + 1;
+        }
+    }
+    let last = line.get(from..).unwrap_or_default();
+    if out.is_empty() || !last.is_empty() {
+        out.push(last.trim_matches(blank));
+    }
+    out
+}
+
+fn has_bar(line: &str) -> bool {
+    line.trim_start_matches([' ', '\t']).starts_with('|')
+}
+
+/// 표의 가름줄(`| :--- | ---: |`)이면 칸마다의 정렬.
+fn aligns(line: &str) -> Option<Vec<Align>> {
+    // 여느 글은 첫 글자들에서 끝난다.
+    if !line.contains('|') || !line.chars().all(|c| "|-: \t".contains(c)) {
+        return None;
+    }
+    let one = |cell: &str| {
+        let (left, rest) = cell.strip_prefix(':').map_or((false, cell), |r| (true, r));
+        let (right, dashes) = rest.strip_suffix(':').map_or((false, rest), |r| (true, r));
+        let ok = !dashes.is_empty() && dashes.bytes().all(|b| b == b'-');
+        ok.then_some(match (left, right) {
+            (false, false) => Align::None,
+            (true, false) => Align::Left,
+            (true, true) => Align::Center,
+            (false, true) => Align::Right,
+        })
+    };
+    cells(line).into_iter().map(one).collect()
 }
 
 /// 아직 읽지 않은 글을 줄로 읽는다. 상한을 넘으면 나머지를 그대로 내야 해서 [`str::lines`] 를 쓰지 않는다.
@@ -309,6 +392,19 @@ impl<'a> Lines<'a> {
             self.rest = rest;
             line
         })
+    }
+
+    /// `head` 의 다음 줄이 그 표의 가름줄이면 읽는다. 줄이 끝나야 읽는다 — 흘러오는 중의 가름줄은 칸의 수가 아직 바뀐다.
+    fn next_aligns(&mut self, head: &str) -> Option<Vec<Align>> {
+        if !head.contains('|') || !self.rest.contains('\n') {
+            return None;
+        }
+        let found = self.rest.lines().next().and_then(aligns)?;
+        if found.len() > COLS_MAX || found.len() != cells(head).len() {
+            return None;
+        }
+        self.next_if(|_| true);
+        Some(found)
     }
 }
 
@@ -348,6 +444,50 @@ impl Parts {
             open,
             lines,
         });
+    }
+
+    /// 표의 칸 하나.
+    fn cell(&mut self, text: &str) -> Vec<Run> {
+        let mut runs = runs_of(&text.replace("\\|", "|"), self.left);
+        // 칸 안에서 줄을 바꾸는 길은 이것뿐이라 모델이 자주 쓴다.
+        for r in runs.iter_mut().filter(|r| !r.code) {
+            for br in ["<br>", "<br/>", "<br />"] {
+                r.s = r.s.replace(br, "\n");
+            }
+        }
+        self.left = self.left.saturating_sub(1 + runs.len());
+        runs
+    }
+
+    /// `head` 와 가름줄 아래의 줄들을 표로 읽는다.
+    fn add_table(&mut self, head: &str, align: Vec<Align>, lines: &mut Lines<'_>) {
+        let bar = has_bar(head);
+        let head: Vec<_> = cells(head).into_iter().map(|c| self.cell(c)).collect();
+        let mut rows = Vec::new();
+        // 머리가 `|` 로 시작하면 줄도 그래야 한다 — 표에 붙여 쓴 글이 칸으로 들어가지 않고, 흘러오는 줄이 첫 글자부터 표의 줄이다.
+        // 상한에 닿으면 남은 줄은 글로 남는다.
+        while self.left > 0
+            && let Some(line) = lines.next_if(|l| !starts_block(l) && (!bar || has_bar(l)))
+        {
+            self.left = self.left.saturating_sub(1);
+            let found = cells(line);
+            let whole = found.len() > head.len();
+            let cells = if whole {
+                let mut runs = Vec::new();
+                push_run(&mut runs, line.trim(), false, false);
+                self.left = self.left.saturating_sub(2);
+                vec![runs]
+            } else {
+                // 모자란 칸도 화면의 요소다.
+                let short = head.len() - found.len();
+                let mut cells: Vec<_> = found.into_iter().map(|c| self.cell(c)).collect();
+                self.left = self.left.saturating_sub(short);
+                cells.resize_with(head.len(), Vec::new);
+                cells
+            };
+            rows.push(Row { cells, whole });
+        }
+        self.add(Part::Table { align, head, rows });
     }
 
     /// 꾸밈을 찾지 않는 문단.
@@ -393,6 +533,7 @@ pub fn split(text: &str) -> Vec<Part> {
         } else if is_rule(line) {
             parts.add(Part::Rule);
         } else if let Some((depth, mark, body)) = list_item(line) {
+            let (mark, body) = checked(mark, body);
             if !body.is_empty() {
                 parts.add_runs(body, |runs| Part::Li { depth, mark, runs });
             }
@@ -406,11 +547,24 @@ pub fn split(text: &str) -> Vec<Part> {
                 parts.add_runs(&body, |runs| Part::Quote { runs });
             }
         } else {
-            let mut body = vec![line];
-            while let Some(line) = lines.next_if(|l| !starts_block(l)) {
+            // 표의 머리는 가름줄을 보아야 안다. 문단의 끝 줄이 머리일 수도 있다.
+            let mut body = Vec::new();
+            let mut next = Some(line);
+            let mut table = None;
+            while let Some(line) = next {
+                if let Some(align) = lines.next_aligns(line) {
+                    table = Some((line, align));
+                    break;
+                }
                 body.push(line);
+                next = lines.next_if(|l| !starts_block(l));
             }
-            parts.add_runs(&body.join("\n"), |runs| Part::P { runs });
+            if !body.is_empty() {
+                parts.add_runs(&body.join("\n"), |runs| Part::P { runs });
+            }
+            if let Some((head, align)) = table {
+                parts.add_table(head, align, &mut lines);
+            }
         }
     }
     let rest = lines.rest.replace("\r\n", "\n");
@@ -615,6 +769,10 @@ mod tests {
             json(split("**`a`**\n---\n```c\nx")),
             r#"[{"t":"p","runs":[{"s":"a","bold":true,"code":true}]},{"t":"rule"},{"t":"code","lang":"c","text":"x","open":true}]"#
         );
+        assert_eq!(
+            json(split("|a|b|\n|-|:-|\n|1|\n|1|2|3|")),
+            r#"[{"t":"table","align":["none","left"],"head":[[{"s":"a"}],[{"s":"b"}]],"rows":[{"cells":[[{"s":"1"}],[]]},{"cells":[[{"s":"|1|2|3|"}]],"whole":true}]}]"#
+        );
     }
 
     /// 요소를 끝없이 만들게 하는 글 — 넘으면 나머지는 글자 그대로 한 문단이다.
@@ -702,8 +860,192 @@ mod tests {
             | Part::H { runs, .. }
             | Part::Li { runs, .. }
             | Part::Quote { runs } => runs,
-            Part::Code { .. } | Part::Rule => &[],
+            Part::Code { .. } | Part::Rule | Part::Table { .. } => &[],
         }
+    }
+    /// 표의 칸을 적힌 차례로.
+    fn cells_of(part: &Part) -> Vec<&Vec<Run>> {
+        match part {
+            Part::Table { head, rows, .. } => {
+                let rows = rows.iter().flat_map(|r| &r.cells);
+                head.iter().chain(rows).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+    fn table(align: &[Align], head: &[&str], rows: &[&[&str]]) -> Part {
+        let line = |cells: &[&str]| -> Vec<Vec<Run>> {
+            let one = |s: &&str| match *s {
+                "" => vec![],
+                s => vec![run(s)],
+            };
+            cells.iter().map(one).collect()
+        };
+        let row = |cells: &&[&str]| Row {
+            cells: line(cells),
+            whole: cells.len() != head.len(),
+        };
+        Part::Table {
+            align: align.to_vec(),
+            head: line(head),
+            rows: rows.iter().map(row).collect(),
+        }
+    }
+
+    #[test]
+    fn tables() {
+        use Align::{Center, Left, None as No, Right};
+        let two = [No, No];
+        for (text, want) in [
+            (
+                "| 파일 | 줄 |\n| --- | --- |\n| a.js | 9 |\n",
+                vec![table(&two, &["파일", "줄"], &[&["a.js", "9"]])],
+            ),
+            // 문단의 끝 줄이 머리이고, 표에 붙여 쓴 글은 칸이 아니다.
+            (
+                "바꾼 것:\n|가|나|\n|-|-|\n|1|2|\n끝 a | b",
+                vec![
+                    p(vec![run("바꾼 것:")]),
+                    table(&two, &["가", "나"], &[&["1", "2"]]),
+                    p(vec![run("끝 a | b")]),
+                ],
+            ),
+            (
+                "|a|b|c|d|\n|:--|:-:|--:|---|\n",
+                vec![table(
+                    &[Left, Center, Right, No],
+                    &["a", "b", "c", "d"],
+                    &[],
+                )],
+            ),
+            // 양 끝의 막대가 없는 것. 들여 쓴 것과 `\r\n` 도 같다.
+            (
+                "a | b\n--- | ---\n1 | 2\n3\n\n뒤",
+                vec![
+                    table(&two, &["a", "b"], &[&["1", "2"], &["3", ""]]),
+                    p(vec![run("뒤")]),
+                ],
+            ),
+            (
+                "  | a | b |\r\n  |---|---|\r\n  | 1 | 2 |\r\n",
+                vec![table(&two, &["a", "b"], &[&["1", "2"]])],
+            ),
+            // 모자란 칸은 비고, 넘는 줄은 적힌 그대로다.
+            (
+                "|a|b|\n|-|-|\n|1|\n|1|2|3|\n||2|\n|",
+                vec![table(
+                    &two,
+                    &["a", "b"],
+                    &[&["1", ""], &["|1|2|3|"], &["", "2"], &["", ""]],
+                )],
+            ),
+            (
+                "|a|b|\n|-|-|\n|x \\| y|`2`<br>3|\n---\n",
+                vec![
+                    Part::Table {
+                        align: two.to_vec(),
+                        head: vec![vec![run("a")], vec![run("b")]],
+                        rows: vec![Row {
+                            cells: vec![vec![run("x | y")], vec![c("2"), run("\n3")]],
+                            whole: false,
+                        }],
+                    },
+                    Part::Rule,
+                ],
+            ),
+            (
+                "|a|\n|-|\n|**`p\\|q`** `<br>`|",
+                vec![Part::Table {
+                    align: vec![No],
+                    head: vec![vec![run("a")]],
+                    rows: vec![Row {
+                        cells: vec![vec![bc("p|q"), run(" "), c("<br>")]],
+                        whole: false,
+                    }],
+                }],
+            ),
+        ] {
+            assert_eq!(split(text), want, "{text:?}");
+        }
+        // 가름줄이 없거나, 칸의 수가 다르거나, 끝나지 않았거나, 칸이 너무 많으면 글이다.
+        let wide = format!("{}\n{}\n", "|a".repeat(65), "|-".repeat(65));
+        for text in [
+            "| a | b |\n| 1 | 2 |",
+            "| a | b |\n| --- |\n",
+            "| a | b |\n| --- | --- |",
+            "| a | b |\n| --- | :: |\n",
+            "| a | b |\n| --- |  |\n",
+            "a\n---|\n",
+            &wide,
+        ] {
+            assert_eq!(split(text), vec![p(vec![run(text.trim_end())])]);
+        }
+    }
+
+    /// 흘러오는 답 — 표가 된 것은 끝까지 표이고, 보인 줄이 사라지거나 글로 돌아가지 않는다.
+    #[test]
+    fn a_table_does_not_change_its_shape_while_it_arrives() {
+        let text = "앞\n| 파일 | 줄 | 뜻 |\n| :--- | ---: | --- |\n| `a|b` | **1** |\n| x \\| y | 2 | 셋 |\n|\n| 1 | 2 | 3 | 4 |\n\n뒤";
+        let mut last = None;
+        for (at, _) in text.char_indices().skip(1) {
+            let parts = split(&text[..at]);
+            let rows = parts.iter().find_map(|p| match p {
+                Part::Table { rows, .. } => Some(rows.len()),
+                _ => None,
+            });
+            assert!(rows >= last, "{:?}", &text[..at]);
+            // 표가 선 뒤에는 앞의 문단과 표뿐이다 — 반쪽 줄이 표 밖에 섰다가 들어오지 않는다.
+            if rows.is_some() && at < text.len() - "뒤".len() {
+                assert_eq!(parts.len(), 2, "{:?}", &text[..at]);
+            }
+            last = rows;
+        }
+        assert_eq!(last, Some(4));
+    }
+
+    #[test]
+    fn check_lists() {
+        for (text, want) in [
+            ("- [ ] 가", li(0, "☐", "가")),
+            ("  * [X] 가", li(1, "☑", "가")),
+            ("2. [x] 가", li(0, "2. ☑", "가")),
+            ("- [x]가", li(0, "•", "[x]가")),
+            ("- [가] 나", li(0, "•", "[가] 나")),
+        ] {
+            assert_eq!(split(text), vec![want], "{text:?}");
+        }
+    }
+
+    /// 큰 표도 상한 안에서만 요소를 만들고, 나머지 줄은 글자 그대로 남는다.
+    #[test]
+    fn a_long_table_makes_only_so_many_cells() {
+        let began = std::time::Instant::now();
+        for (cols, row) in [
+            (5, "| 가 | `나` | **다** | 라 | 1 |\n"),
+            (64, "|\n"),
+            (2, "| 가 | 나 | 다 |\n"),
+        ] {
+            let text = format!(
+                "{}\n{}\n{}",
+                "|머리".repeat(cols),
+                "|-".repeat(cols),
+                row.repeat(10_000)
+            );
+            let parts = split(&text);
+            let Part::Table { rows, .. } = &parts[0] else {
+                panic!("{:?}", parts[0]);
+            };
+            let made = cells_of(&parts[0]);
+            let made = rows.len() + made.iter().map(|c| 1 + c.len()).sum::<usize>();
+            assert!(
+                (PIECES_MAX - 200..PIECES_MAX + 200).contains(&made),
+                "{made}"
+            );
+            assert_eq!(parts.len(), 2);
+            let left = runs(&parts[1])[0].s.lines().count();
+            assert_eq!(rows.len() + left, 10_000);
+        }
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
     }
 
     /// 짧은 글의 모든 조합에서 패닉이 없고, 꾸밈의 표시 밖의 글자를 잃지 않는다.
@@ -722,6 +1064,10 @@ mod tests {
                 .map(|part| match part {
                     Part::Code { lang, text, .. } => kept(lang) + kept(text),
                     Part::Rule => 0,
+                    Part::Table { .. } => {
+                        let runs = cells_of(part).into_iter().flatten();
+                        runs.map(|r| kept(&r.s)).sum()
+                    }
                     Part::P { runs }
                     | Part::H { runs, .. }
                     | Part::Li { runs, .. }
@@ -738,6 +1084,44 @@ mod tests {
         }
     }
 
+    /// 표의 모든 짧은 조합 — 칸을 이으면 적힌 차례의 글자가 모두 있고, 줄의 칸은 머리와 같은 수다.
+    #[test]
+    fn a_table_keeps_every_letter_in_order() {
+        let pieces = [
+            "|", "\\|", "`", "**", "\n", " ", "가", "나", "\u{0}", "\u{202e}", "-", "\n|",
+        ];
+        let kept = |s: &str| -> String {
+            let want = "가나\u{0}\u{202e}";
+            s.chars().filter(|c| want.contains(*c)).collect()
+        };
+        for n in 0..pieces.len().pow(5) {
+            let tail: String = (0..5)
+                .map(|k| pieces[n / pieces.len().pow(k) % pieces.len()])
+                .collect();
+            let text = format!("|가|나|\n|-|-|\n|{tail}");
+            let parts = split(&text);
+            let Part::Table { rows, .. } = &parts[0] else {
+                panic!("{text:?}");
+            };
+            assert!(
+                rows.iter()
+                    .all(|r| r.cells.len() == if r.whole { 1 } else { 2 }),
+                "{text:?}"
+            );
+            let shown: String = parts
+                .iter()
+                .map(|p| match p {
+                    Part::Code { lang, text, .. } => kept(lang) + &kept(text),
+                    p => {
+                        let runs = cells_of(p).into_iter().flatten().chain(runs(p));
+                        runs.map(|r| kept(&r.s)).collect()
+                    }
+                })
+                .collect();
+            assert_eq!(shown, kept(&text), "{text:?}");
+        }
+    }
+
     /// 걸리는 시간이 길이에 비례한다 — 닫는 짝을 찾으려고 되풀이해 훑으면 여기서 몇 분이 걸린다.
     #[test]
     fn long_text_is_read_once() {
@@ -748,8 +1132,27 @@ mod tests {
             vec![p(vec![run(&"a".repeat(MIB))])]
         );
         for unit in [
-            "`` ", "` `` ", "**", "** ", "**a ", "**a`` ", "*", "`a` ", "**`a", "> ", "- **a\n",
-            "#", "```\n", "~~~\n", "- - ", "가`",
+            "`` ",
+            "` `` ",
+            "**",
+            "** ",
+            "**a ",
+            "**a`` ",
+            "*",
+            "`a` ",
+            "**`a",
+            "> ",
+            "- **a\n",
+            "#",
+            "```\n",
+            "~~~\n",
+            "- - ",
+            "가`",
+            "|",
+            "|-",
+            "|-\n",
+            "|a|\n|-|\n",
+            "\\|",
         ] {
             split(&unit.repeat(MIB / unit.len()));
             split(&format!("** ` {}", unit.repeat(MIB / unit.len())));
