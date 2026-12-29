@@ -85,7 +85,7 @@
     setFile("src/auth/session.ts", 16, 7); bump();
     if (!(await run("cmd", "npm run typecheck", 300, { state: "done", code: 0, result: "끝남" }))) return stopped();
     const a = add({ kind: "answer", parts: [p("")] });
-    const say = text.includes("짧게") ? "고쳤습니다." : "로그인한 뒤 원래 보던 페이지로 돌아갑니다. 바깥 주소는 버리고 홈으로 갑니다. ".repeat(6);
+    const say = text.includes("짧게") ? "고쳤습니다." : "로그인한 뒤 원래 보던 페이지로 돌아갑니다. 바깥 주소는 버리고 홈으로 갑니다. ".repeat(text.includes("길게") ? 60 : 6);
     for (let i = 4; i <= say.length + 3 && on(); i += 4) { a.parts = [p(say.slice(0, i))]; touch(a); await wait(12 * slow); }
     if (!text.includes("짧게")) {
       a.parts = [{ t: "h", level: 2, runs: [{ s: "무엇이 바뀌었나" }] }, p(say), { t: "li", mark: "1.", depth: 0, runs: [{ s: "돌아갈 주소를 " }, { s: "next", code: true }, { s: " 로 넘깁니다." }] },

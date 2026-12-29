@@ -366,14 +366,16 @@ test('줄마다 견주지 못했거나 일부만인 비교와 밖에서 바뀐 �
 
 test('답이 흐르는 동안 줄·입력 칸·비교의 요소가 그대로다', async (t) => {
   const c = await open(t, 'slow=0.3');
-  c.ask('고쳐 줘');
+  c.ask('길게 고쳐 줘');
   await until('답이 흐름', () => c.E.blocks.at(-1)?.kind === 'answer' && c.$('#flow .answerParts'));
-  await until('비교', () => c.all('#right table').length === 2);
+  // 막 바뀐 파일의 표는 새 비교가 오면 한 번 다시 그린다. 그것까지 온 뒤부터 본다.
+  await until('비교', () => c.all('#right table').length === 2 && c.run('S.diffCache.size === 2 && [...S.diffCache.values()].every((e) => !e.stale)'));
   const held = [...c.all('#flow .row').slice(0, -1), c.$('#input'), ...c.all('#right table')];
   const length = c.text('#flow .answerParts').length;
   c.type('치던 글');
   c.$('#input').focus();
   await until('더 흐름', () => c.text('#flow .answerParts').length > length + 40);
+  assert.ok(!c.E.ended, '답이 끝난 뒤에 보았다');
   assert.ok(held.every((e) => e.isConnected), '다시 만든 것이 있다');
   assert.ok(c.document.activeElement === c.$('#input') && c.$('#input').value === '치던 글');
   await c.ended('done');
