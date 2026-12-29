@@ -1501,6 +1501,38 @@ fn a_custom_command_changes_the_scope_for_one_question() {
     assert!(can_edit(&seen[4]));
 }
 
+/// 명령의 알림 셋은 이 차례로 이어서 나오고, 채운 글이 그대로 모델에 간다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_command_says_its_notices_in_order() {
+    let (url, server) = serve(vec![listed(&[("m", "local")]), says("끝")]);
+    let pc = direct_pc(&url);
+    put(
+        &pc,
+        ".openmake/commands/fix.md",
+        "---\nagent: build\n---\n!`date` 뒤에 $1 을 고쳐\n",
+    );
+    let mut t = pc.terminal(&["agent", "--no-tui", "--plan"]);
+    t.answer("계획> ", "/fix 대문");
+    t.until("끝");
+    t.answer("계획> ", "/plan 고쳐");
+    t.until("모르는 명령입니다: /plan 고쳐 — /help 로 볼 수 있습니다");
+    t.answer("계획> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    let notices = "/fix 대문\n이 명령의 !`…` 는 실행하지 않고 글자 그대로 둡니다\n!`date` 뒤에 대문 을 고쳐\n이 명령은 계획 모드 밖에서 돕니다 — 이 질문만 고치고 실행할 수 있습니다.\n";
+    assert!(r.out.contains(notices), "{}", r.out);
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let body: serde_json::Value =
+        serde_json::from_str(&seen[1][seen[1].find('{').unwrap()..]).unwrap();
+    let last = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        last["content"].as_str().unwrap(),
+        "!`date` 뒤에 대문 을 고쳐"
+    );
+}
+
 /// `{env:…}` 로 쓴 MCP 설정에는 비밀이 없다 — 모델이 본 글을 그대로 써도 사용자의 파일이 같다.
 #[test]
 fn an_mcp_setting_does_not_spoil_what_is_read_and_written() {

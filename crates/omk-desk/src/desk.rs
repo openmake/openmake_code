@@ -1257,6 +1257,19 @@ impl<'a> Desk<'a> {
         began: Began,
         screen: &mut dyn Progress,
     ) -> Result<(), Stop> {
+        // 앞의 질문이 대화에 적히기 전에 멈추면 표시가 남는다.
+        s.talk.set_received(None);
+        self.put(s, question, began, screen).await
+    }
+
+    /// 받은 글의 표시를 정한 뒤에 묻는다 — [`Desk::ask`] 와 `ask_called` 의 몸이다.
+    pub(crate) async fn put(
+        &self,
+        s: &mut Session,
+        question: &str,
+        began: Began,
+        screen: &mut dyn Progress,
+    ) -> Result<(), Stop> {
         // 도중에 버려지면 `round` 도 버려지며 중단으로 남는다.
         let mut round = match &self.around {
             Some(a) => {
