@@ -8,6 +8,7 @@ let pendingName = null;
 let lastFound = '';
 let lastSaved = '';
 let lastError = '';
+let lastStatus = '';
 let typo = null; // 보내기 전에 여기서 알 수 있는 잘못. 꼴은 v.error 와 같다
 
 const BUSY = {
@@ -78,6 +79,13 @@ function modelValue() {
   return $('model').value;
 }
 
+/** 저장할 수 없는 까닭 — 단추 곁에서 다음에 할 일을 말한다. */
+function saveWhy(mode, tested) {
+  if (!tested) return t(mode === 'local' ? 'connect.save.pick' : 'connect.save.test');
+  if (modelValue()) return '';
+  return t((v.tested.models || []).length ? 'connect.model.choose' : 'connect.save.type');
+}
+
 function show() {
   if (!v) {
     return;
@@ -85,6 +93,7 @@ function show() {
   $('warning').hidden = !v.warning;
   $('warning').textContent = '';
   say($('warning'), v.warning || {});
+  const began = firstDraw;
   if (firstDraw) {
     $('add').open = !v.saved || v.saved.length === 0;
     firstDraw = false;
@@ -121,6 +130,7 @@ function show() {
   $('found').hidden = !v.found || v.found.length === 0;
   $('foundNone').hidden = !(Array.isArray(v.found) && v.found.length === 0);
   const canSave = !!v.tested && !stale && (!v.busy || v.busy === 'saving') && mode !== 'nothing';
+  const came = canSave && $('modelBox').hidden && !began;
   $('modelBox').hidden = !canSave;
   $('save').hidden = mode === 'nothing';
   $('save').disabled = !canSave || !modelValue() || !!v.busy;
@@ -136,10 +146,17 @@ function show() {
     bad = true;
   } else if (v.note) {
     status = { text: v.note };
+  } else if (!v.busy && mode !== 'nothing') {
+    status = { text: saveWhy(mode, canSave) };
   }
-  $('status').textContent = '';
-  say($('status'), status);
-  $('status').className = bad ? 'bad' : 'note';
+  // 같은 말을 다시 넣지 않는다 — 글자를 칠 때마다 화면 읽기가 되풀이해 읽는다.
+  const statusKey = JSON.stringify([status, bad]);
+  if (statusKey !== lastStatus) {
+    lastStatus = statusKey;
+    $('status').textContent = '';
+    say($('status'), status);
+    $('status').className = bad ? 'bad' : 'note';
+  }
   const errKey = JSON.stringify(error || null);
   const isNewError = errKey !== lastError;
   lastError = errKey;
@@ -236,6 +253,10 @@ function show() {
     b.disabled = !!v.busy;
   });
   $('savedNone').hidden = !(!v.saved || v.saved.length === 0);
+  // 붙어 본 뒤에 나온 칸은 아래에 가린다. 다 그린 뒤에 내려야 자리가 맞는다.
+  if (came) {
+    $('modelBox').scrollIntoView({ block: 'nearest' });
+  }
 }
 
 async function draw() {

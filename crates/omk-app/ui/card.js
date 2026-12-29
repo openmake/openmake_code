@@ -79,6 +79,21 @@ function answerBox(parts) {
   box.append(el("div", "who", t("chat.ide.agentSaid")), parts);
   return box;
 }
+/** 줄인 답을 글줄 사이에서 자른다. 자를 자리에 걸친 줄이 있으면 그 줄의 위로 올린다. */
+function clipLines(wrap) {
+  const top = wrap.getBoundingClientRect().top;
+  // 글자만 잰다. 요소까지 재면 문단이나 코드가 통째로 한 줄이 된다.
+  const texts = document.createTreeWalker(wrap, 4);
+  const one = document.createRange();
+  const lines = [];
+  while (texts.nextNode()) {
+    one.selectNodeContents(texts.currentNode);
+    lines.push(...[...one.getClientRects()].filter((r) => r.width && r.height));
+  }
+  let cut = top + wrap.clientHeight;
+  for (let r; (r = lines.find((x) => x.top < cut - 0.5 && x.bottom > cut + 0.5 && x.top > top + 1));) cut = r.top;
+  wrap.style.setProperty("max-height", Math.floor(cut - top) + "px");
+}
 function lastAnswer(blocks) {
   const g = lastGroup(blocks);
   for (let i = g.length - 1; i >= 0; i--) if (g[i].kind === "answer") return g[i];
@@ -188,10 +203,13 @@ function paintCard(host, k, blocks, c) {
     if (ans) {
       const wrap = answerParts(ans, 0);
       if (!S.answerOpen) wrap.classList.add("ansClip");
-      host.appendChild(answerBox(wrap));
+      const box = answerBox(wrap);
+      host.appendChild(box);
       S.cardAns = ans.id;
       if (!S.answerOpen && wrap.scrollHeight > wrap.clientHeight + 4) {
-        acts.appendChild(btn(t("chat.ide.answerAll"), "btn", () => { S.answerOpen = true; S.lastCardKey = ""; renderCard(); }));
+        // 펴는 것은 펴질 글의 이름 줄에 둔다 — 아래의 단추 줄이 두 줄이 되지 않는다.
+        box.children[0].appendChild(btn(t("chat.ide.answerAll"), "btn", () => { S.answerOpen = true; S.lastCardKey = ""; renderCard(); }));
+        clipLines(wrap);
       }
     }
     body([c.files && c.cmds ? t("chat.ide.sumBoth", c.files, c.cmds) : c.files ? t("chat.ide.sumFiles", c.files) : c.cmds ? t("chat.ide.sumCmds", c.cmds) : t("chat.ide.sumNone"),
@@ -210,7 +228,10 @@ function paintCard(host, k, blocks, c) {
     if (!over || S.viewing) body(t(k !== "offline" ? "chat.ide.errWhy" : S.head.link === "refused" ? "chat.ide.refusedWhy" : "chat.ide.offWhy"));
     if (k === "offline") acts.appendChild(btn(t("chat.ide.checkConn"), "btn primary", () => invoke("chat_open_connect").catch(quiet)));
     // 이어 갈 세션이 없는 새 탭에서 "다시 해 줘"만 새 세션으로 보내지 않는다.
-    else if (!over || S.viewing) acts.appendChild(btn(t("chat.ide.retry"), "btn primary", () => sendText(t("chat.ide.retryText"))));
+    else if (!over || S.viewing) {
+      acts.appendChild(btn(t("chat.ide.retry"), "btn primary", () => sendText(t("chat.ide.retryText"))));
+      acts.appendChild(btn(t("chat.ide.openConn"), "btn", () => invoke("chat_open_connect").catch(quiet)));
+    }
     if (over) acts.appendChild(btn(t("chat.ide.newSession"), "btn", () => newTab()));
   } else if (k === "undone") {
     const files = last.files || [];

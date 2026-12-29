@@ -367,6 +367,13 @@ html[data-look="dev"][data-theme="light"]{--tx3:#57606a;--ok:#116329}
 
 .tok-com{color:var(--com)}.tok-str{color:var(--str)}.tok-num{color:var(--num)}.tok-kw{color:var(--kw)}.tok-fn{color:var(--info)}
 #statusCard .ansClip{max-height:calc(8 * 1.6em);overflow:hidden}
+#statusCard .said>.who{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#statusCard .said>.who .btn{font-size:12.5px;padding:2px 9px}
+/* 좁거나 낮은 창에서는 끝난 카드가 대화의 자리를 덜 차지한다. */
+@media (max-width:1000px),(max-height:740px){
+ #statusCard .ansClip{max-height:calc(5 * 1.6em)}
+ #statusCard .acts{gap:6px}#statusCard .acts .btn{font-size:13px;padding:4px 9px}
+}
 body[data-first="0"] #composer,body[data-first="1"] #composer{display:none}
 .setup .step.on{border-color:var(--acc)}.setup .step.later{border-style:dashed}
 .setup .step p{margin-bottom:8px;color:var(--tx2)}
