@@ -734,6 +734,9 @@ impl<S: Shell> Controller<S> {
                 if !matches!(end, End::Stopped | End::Undone) {
                     self.chat_over(end == End::Finished);
                 }
+                if end == End::Finished {
+                    self.offer_daily(self.chat.is_away());
+                }
             }
             agent::Msg::Closed => {
                 let cut = matches!(self.chat.model.state(), State::Running | State::Asking);

@@ -4,7 +4,7 @@
 //! Windows 에서는 소유자와 권한을 보지 않는다 — 사용자 폴더의 ACL 을 물려받는다.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -16,12 +16,14 @@ use time::OffsetDateTime;
 use crate::front::Said;
 use crate::link::OPENMAKE;
 use crate::private_file::{self, IN_USE, busy, failed, folder_ok, look, private_dir, writer};
+use crate::undo_store;
 
 const DIR_NAME: &str = "sessions";
 const EXT: &str = "jsonl";
 /// 읽는 세션 파일의 상한(bytes).
 const FILE_MAX: u64 = 256 * 1024 * 1024;
-const NONE_HERE: &str = "이 폴더에 그런 세션이 없습니다";
+/// 이 폴더에 없는 세션 — 지운 것도 이렇다.
+pub const NONE_HERE: &str = "이 폴더에 그런 세션이 없습니다";
 const ELSEWHERE: &str = "다른 폴더에서 시작한 세션입니다 — 그 폴더에서 이어 하세요(--dir)";
 
 const FOLDER_GONE: &str = "이 대화를 나눈 폴더가 없어졌습니다";
@@ -30,7 +32,7 @@ const OTHER_FOLDER: &str = "다른 폴더에서 시작한 세션입니다";
 const HEAD_MAX: u64 = 64 * 1024;
 
 /// 한 작업 폴더의 세션들.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Store {
     /// `~/.openmake`.
     base: PathBuf,
@@ -42,6 +44,8 @@ pub struct Store {
 /// 목록의 한 줄.
 pub struct Row {
     pub id: String,
+    /// 든 곳. 모든 폴더의 것을 볼 때 읽지 못한 것이면 작업 폴더를 몰라 [`Store::folder`] 가 비어 있다 — 지울 수는 있다.
+    pub at: Store,
     /// 읽지 못했으면 까닭.
     pub loaded: Result<Loaded, String>,
 }
@@ -88,12 +92,21 @@ fn lock(f: File, wait: impl FnOnce()) -> Result<Locked, String> {
 
 /// 이어 쓸 세션 파일을 열어 쥔다. Windows 는 잠그기 전에 여는 데서 막혀, 거기서도 한 번 기다린다.
 fn hold(p: &Path, wait: impl FnOnce()) -> Result<Locked, String> {
-    match open(p, true) {
+    let f = match open(p, true) {
         Err(e) if e == IN_USE => {
             wait();
             lock(open(p, true)?, || ())
         }
         f => lock(f?, wait),
+    };
+    still(f?, p)
+}
+
+/// 쥔 것이 아직 그 자리에 있는가. 연 뒤 잠그기 전에 다른 창이 지웠으면 이름 없는 파일이다 — 거기에 쓴 기록은 사라진다.
+fn still(f: Locked, p: &Path) -> Result<Locked, String> {
+    match look(p)? {
+        Some(_) => Ok(f),
+        None => Err(NONE_HERE.to_owned()),
     }
 }
 
@@ -228,17 +241,20 @@ impl Everywhere {
         }
         found.sort_by(|a, b| b.cmp(a));
         let base = self.base.clone();
-        Ok(found.into_iter().map(move |(_, id, dir)| Row {
-            loaded: open(&file_in(&dir, &id), false)
+        Ok(found.into_iter().map(move |(_, id, dir)| {
+            let read = open(&file_in(&dir, &id), false)
                 .and_then(|f| read(&f))
-                .and_then(|bytes| load(&bytes))
-                .and_then(|l| {
-                    let store = Store::recorded(&base, l.header.folder.clone());
-                    (store.dir == dir)
-                        .then_some(l)
-                        .ok_or_else(|| OTHER_FOLDER.to_owned())
-                }),
-            id,
+                .and_then(|bytes| load(&bytes));
+            let mut at = Store::within(&base, dir);
+            let loaded = read.and_then(|l| {
+                let store = Store::recorded(&base, l.header.folder.clone());
+                if store.dir != at.dir {
+                    return Err(OTHER_FOLDER.to_owned());
+                }
+                at = store;
+                Ok(l)
+            });
+            Row { id, at, loaded }
         }))
     }
 
@@ -275,14 +291,8 @@ impl Everywhere {
 
     /// 어느 창이 쓰는 중인가([`Store::is_open`]). 읽지 못한 것도 본다.
     pub fn is_open(&self, id: &str) -> bool {
-        self.dir_of(id).is_ok_and(|dir| {
-            let store = Store {
-                base: self.base.clone(),
-                folder: String::new(),
-                dir,
-            };
-            store.is_open(id)
-        })
+        self.dir_of(id)
+            .is_ok_and(|dir| Store::within(&self.base, dir).is_open(id))
     }
 }
 
@@ -295,6 +305,15 @@ impl Store {
         let folder =
             realpath::native(folder).map_err(|_| format!("폴더가 존재하지 않습니다: {folder}"))?;
         Ok(Store::recorded(base, folder))
+    }
+
+    /// 세션 폴더만 안다.
+    fn within(base: &Path, dir: PathBuf) -> Store {
+        Store {
+            base: base.to_owned(),
+            folder: String::new(),
+            dir,
+        }
     }
 
     /// 세션 파일에 적힌 폴더([`Header::folder`])의 것 — 폴더가 없어졌어도 된다.
@@ -361,7 +380,7 @@ impl Store {
         let f = o
             .open(&path)
             .map_err(|e| failed("세션 파일을 만들지 못했습니다", &path, &e))?;
-        let mut f = lock(f, nap)?;
+        let mut f = still(lock(f, nap)?, &path)?;
         let head = Header {
             id: id.to_owned(),
             folder: self.folder.clone(),
@@ -439,7 +458,7 @@ impl Store {
     }
 
     /// 최근에 쓴 것부터.
-    fn ids(&self) -> Result<Vec<String>, String> {
+    pub fn ids(&self) -> Result<Vec<String>, String> {
         if !self.exists()? {
             return Ok(Vec::new());
         }
@@ -486,17 +505,27 @@ impl Store {
                 .and_then(|f| read(&f))
                 .and_then(|b| store.check(&b)),
             id,
+            at: store.clone(),
         };
         Ok(self.ids()?.into_iter().map(row))
     }
 
-    /// 깨진 세션도 지운다. 쓰는 중인 것은 지우지 않는다.
+    /// 깨진 세션도 지운다. 쓰는 중인 것은 지우지 않는다. 되돌리기에 쓰는 앞의 내용(`<id>.undo`)을 먼저 지운다 — 그것이 남았는데 세션이
+    /// 없으면 다시 지울 길이 없다.
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let path = self.file(id);
-        if !valid_id(id) || !self.exists()? || fs::symlink_metadata(&path).is_err() {
-            return Err(NONE_HERE.to_owned());
+        let none = || NONE_HERE.to_owned();
+        if !valid_id(id) || !self.exists()? {
+            return Err(none());
         }
-        // 링크이거나 남의 것이면 열지 않고 그 이름만 지운다.
+        // 볼 수 없는 것은 없는 것이 아니다.
+        fs::symlink_metadata(&path).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => none(),
+            _ => failed("세션 파일을 보지 못했습니다", &path, &e),
+        })?;
+        // 다 지울 때까지 쥔다 — 놓은 사이에 다른 창이 열면 그 창의 기록이 사라진 파일에 쌓인다. 링크이거나 남의 것이면 열지 않고 그 이름만
+        // 지운다.
+        let mut held = None;
         if look(&path).is_ok() {
             let mut opened = writer().open(&path);
             if opened.as_ref().is_err_and(busy) {
@@ -504,29 +533,49 @@ impl Store {
                 opened = writer().open(&path);
             }
             match opened {
-                Ok(f) => drop(lock(f, nap)?),
+                Ok(f) => held = Some(lock(f, nap)?),
                 Err(e) if busy(&e) => return Err(IN_USE.to_owned()),
-                Err(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => return Err(none()),
+                Err(e) => {
+                    return Err(failed(
+                        "쓰는 중인지 알 수 없어 지우지 않았습니다",
+                        &path,
+                        &e,
+                    ));
+                }
             }
+        }
+        let undo = self.dir.join(format!("{id}.undo"));
+        remove_all(&undo)
+            .map_err(|e| failed("되돌리기에 쓰는 앞의 내용을 지우지 못했습니다", &undo, &e))?;
+        // Windows 는 쥔 파일을 지우지 못한다. 놓은 사이에 다른 창이 열면 아래가 막힌다.
+        if cfg!(windows) {
+            held = None;
         }
         fs::remove_file(&path).map_err(|e| {
             if busy(&e) {
                 IN_USE.to_owned()
+            } else if e.kind() == ErrorKind::NotFound {
+                none()
             } else {
                 failed("지우지 못했습니다", &path, &e)
             }
         })?;
-        let undo = self.dir.join(format!("{id}.undo"));
-        if fs::symlink_metadata(&undo).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
-            let _ = fs::remove_dir_all(&undo);
-        }
+        drop(held);
         Ok(())
     }
 
     /// 이 폴더의 세션을 모두 지운다 — 지운 수와, 지우지 못한 것(id, 까닭).
     pub fn delete_all(&self) -> Result<(usize, Vec<(String, String)>), String> {
+        let done = self.delete_these(self.ids()?);
+        self.sweep();
+        Ok(done)
+    }
+
+    /// 이것들만 지운다. 돌려주는 것은 [`delete_all`](Self::delete_all) 과 같다.
+    pub fn delete_these(&self, ids: Vec<String>) -> (usize, Vec<(String, String)>) {
         let (mut gone, mut kept) = (0, Vec::new());
-        for id in self.ids()? {
+        for id in ids {
             match self.delete(&id) {
                 Ok(()) => gone += 1,
                 Err(e) => kept.push((id, e)),
@@ -534,7 +583,29 @@ impl Store {
         }
         // 남은 것이 있으면 실패한다 — 그대로 둔다.
         let _ = fs::remove_dir(&self.dir);
-        Ok((gone, kept))
+        (gone, kept)
+    }
+
+    /// 대화 없이 남은 되돌리기의 내용을 지운다.
+    pub fn sweep(&self) {
+        if self.exists() == Ok(true) {
+            undo_store::sweep(&self.dir);
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+}
+
+/// 폴더째 지운다. 링크면 그 이름만 지운다. 없으면 할 일이 없다.
+fn remove_all(p: &Path) -> std::io::Result<()> {
+    let done = match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(p),
+        // Windows 의 폴더 링크는 폴더를 지우듯 지운다.
+        Ok(_) => fs::remove_file(p).or_else(|e| fs::remove_dir(p).map_err(|_| e)),
+        Err(e) => Err(e),
+    };
+    match done {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        done => done,
     }
 }
 
@@ -793,9 +864,148 @@ mod tests {
         fs::write(s.file(&y), "깨짐").unwrap();
         assert_eq!(s.rows().unwrap().filter(|r| r.loaded.is_err()).count(), 1);
         s.delete(&x).unwrap();
-        assert!(s.delete(&x).is_err());
+        assert_eq!(why(s.delete(&x)), NONE_HERE);
+        // 대화 없이 남은 되돌리기의 내용도 함께 지운다.
+        let (orphan, undo) = with_undo(&s);
+        fs::remove_file(s.file(&orphan)).unwrap();
         assert_eq!(s.delete_all().unwrap().0, 1);
-        assert!(!s.dir.exists());
+        assert!(!undo.exists() && !s.dir.exists());
+    }
+
+    /// 작업 폴더가 없어졌거나 읽지 못하는 것도 모든 폴더의 목록에서 지운다. 다른 폴더의 것은 그대로다.
+    #[test]
+    fn a_session_is_deleted_where_it_was_listed() {
+        let t = tmp("listed");
+        let all = Everywhere::new(&t.0.join(".openmake"));
+        let (a, b) = (store(&t, "a"), store(&t, "b"));
+        let ((lost, undo), broken, other) = (with_undo(&a), written(&b), written(&b));
+        fs::write(b.file(&broken), "깨짐").unwrap();
+        fs::remove_dir(t.0.join("a")).unwrap();
+        for r in all.rows().unwrap().filter(|r| r.id != other) {
+            assert_eq!(r.at.dir() == a.dir(), r.id == lost);
+            r.at.delete(&r.id).unwrap();
+        }
+        assert!(!undo.exists() && !a.file(&lost).exists());
+        assert!(!b.file(&broken).exists() && b.file(&other).exists());
+    }
+
+    /// 쓰는 중이면 되돌리기의 내용도 그대로다.
+    #[test]
+    fn a_session_in_use_keeps_its_undo() {
+        let t = tmp("undo-in-use");
+        let s = store(&t, "a");
+        let (id, undo) = with_undo(&s);
+        let kept = s.resume(&id).unwrap();
+        assert!(why(s.delete(&id)).contains("다른 창"));
+        assert!(s.file(&id).exists() && undo.join("blobs/b").exists());
+        drop(kept);
+        s.delete(&id).unwrap();
+        assert!(!s.file(&id).exists() && !undo.exists());
+    }
+
+    /// 볼 수 없는 것을 없다고 하지 않고, 쓰는 중인지 알 수 없는 것을 지우지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_checked_is_not_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("unseen");
+        let s = store(&t, "a");
+        let id = written(&s);
+        let mode = |p: &std::path::Path, m| {
+            fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(&s.dir, 0o400);
+        let unseen = why(s.delete(&id));
+        mode(&s.dir, 0o700);
+        assert!(unseen.contains("보지 못했습니다"), "{unseen}");
+        let kept = s.resume(&id).unwrap();
+        mode(&s.file(&id), 0o400);
+        assert!(why(s.delete(&id)).contains("쓰는 중인지"));
+        drop(kept);
+        mode(&s.file(&id), 0o600);
+        s.delete(&id).unwrap();
+    }
+
+    /// 쥐기를 기다리는 사이에 지워진 것은 열지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_deleted_while_waiting_is_not_held() {
+        let t = tmp("hold-gone");
+        let s = store(&t, "a");
+        let file = s.file(&written(&s));
+        let looking = super::peek(&file).unwrap();
+        let held = super::hold(&file, || {
+            fs::remove_file(&file).unwrap();
+            drop(looking);
+        });
+        assert!(held.is_err_and(|e| e == NONE_HERE));
+    }
+
+    /// 되돌리기에 쓰는 앞의 내용이 있는 대화.
+    fn with_undo(s: &Store) -> (String, PathBuf) {
+        let id = written(s);
+        let undo = s.dir.join(format!("{id}.undo"));
+        fs::create_dir_all(undo.join("blobs")).unwrap();
+        fs::write(undo.join("blobs/b"), "앞의 내용").unwrap();
+        (id, undo)
+    }
+
+    /// 앞의 내용이 남았는데 "지웠습니다"라고 하지 않는다 — 대화가 남아야 다시 지울 수 있다.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_stays_when_its_undo_cannot_be_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("undo-stuck");
+        let s = store(&t, "a");
+        let (id, undo) = with_undo(&s);
+        let mode = |m| fs::set_permissions(undo.join("blobs"), fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let one = s.delete(&id);
+        let all = s.delete_all().unwrap();
+        mode(0o700).unwrap();
+        assert!(why(one).contains("되돌리기"));
+        assert_eq!((all.0, all.1.len()), (0, 1));
+        assert!(s.file(&id).exists() && undo.join("blobs/b").exists());
+        s.delete(&id).unwrap();
+        assert!(!undo.exists());
+    }
+
+    /// 지우는 동안 다른 창이 열면, 그 창의 기록이 사라진 파일에 쌓인다.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_being_deleted_is_not_opened() {
+        let t = tmp("undo-race");
+        let s = store(&t, "a");
+        for _ in 0..40 {
+            let (id, _) = with_undo(&s);
+            let (go, other) = (std::sync::Barrier::new(2), s.clone());
+            std::thread::scope(|scope| {
+                let opened = scope.spawn(|| {
+                    go.wait();
+                    (0..200).find_map(|_| other.resume(&id).ok())
+                });
+                go.wait();
+                let gone = s.delete(&id).is_ok();
+                let opened = opened.join().unwrap();
+                assert!(!(gone && opened.is_some()), "지운 대화를 열었다");
+            });
+            let _ = s.delete(&id);
+        }
+    }
+
+    /// 링크는 그 이름만 지운다.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_undo_is_unlinked() {
+        let t = tmp("undo-link");
+        let s = store(&t, "a");
+        let (id, undo) = with_undo(&s);
+        let away = t.0.join("away");
+        fs::rename(&undo, &away).unwrap();
+        std::os::unix::fs::symlink(&away, &undo).unwrap();
+        s.delete(&id).unwrap();
+        assert!(fs::symlink_metadata(&undo).is_err());
+        assert!(away.join("blobs/b").exists());
     }
 
     #[cfg(unix)]

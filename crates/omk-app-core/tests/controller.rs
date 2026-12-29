@@ -22,10 +22,11 @@ use omk_app_core::look::Look;
 use omk_app_core::menu::{Item, Menu, Pick};
 use omk_app_core::notice::{Click, Notice};
 use omk_app_core::sessions as past;
+use omk_app_core::settings::Settings;
 use omk_app_core::settings::testing::MemorySettings;
 use omk_app_core::staging::Staged;
 use omk_app_core::tasks::{Load, Loaded};
-use omk_app_core::update::{Choice, Os, UpdateBlock};
+use omk_app_core::update::{Choice, Feed, Os, UpdateBlock};
 use omk_bridge_host::command::Command;
 use omk_bridge_host::event::Event;
 use omk_desk::context::Context;
@@ -36,6 +37,8 @@ use omk_desk::providers::{KeySource, Provider};
 mod chat;
 #[path = "controller/sessions.rs"]
 mod sessions;
+#[path = "controller/updates.rs"]
+mod updates;
 
 const KEY: &str = "omk_live_secret";
 
@@ -82,6 +85,8 @@ struct World {
     past: Option<PathBuf>,
     /// 앱이 쥔 연결의 키.
     held: Vec<Secret>,
+    /// 저장된 설정. 없으면 서버 주소와 폴더만 있다.
+    saved: Option<Settings>,
     /// 앱의 언어. 없으면 한국어.
     lang: Option<Lang>,
 }
@@ -140,6 +145,9 @@ impl Shell for Fake {
     }
     fn show_settings(&self) {
         self.log("settings");
+    }
+    fn settings_changed(&self) {
+        self.log("settings changed");
     }
     fn show_tasks(&self) {
         self.log("tasks");
@@ -234,6 +242,14 @@ impl Drop for FakeTalk {
         {
             sink(agent::Msg::Closed);
         }
+    }
+}
+
+/// 새 판을 물은 곳.
+fn asked(from: &Feed) -> &str {
+    match from {
+        Feed::Server(s) => s,
+        Feed::Releases => "releases",
     }
 }
 
@@ -359,8 +375,8 @@ impl Backend for FakeOs {
             format!("{server}/web")
         }
     }
-    fn check_update(&self, server: &str) -> Result<Choice, Text> {
-        self.0.log(format!("check {server}"));
+    fn check_update(&self, from: &Feed) -> Result<Choice, Text> {
+        self.0.log(format!("check {}", asked(from)));
         let wait = self.0.lock().check_wait.take();
         if let Some(w) = wait {
             let _ = w.recv();
@@ -373,8 +389,8 @@ impl Backend for FakeOs {
             None => Ok(w.update.clone().unwrap_or(Choice::None)),
         }
     }
-    fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text> {
-        self.0.log(format!("fetch {server} {}", b.file));
+    fn fetch_update(&self, from: &Feed, b: &UpdateBlock) -> Result<Staged, Text> {
+        self.0.log(format!("fetch {} {}", asked(from), b.file));
         let wait = self.0.lock().fetch_wait.take();
         if let Some(w) = wait {
             let _ = w.recv();
@@ -441,6 +457,9 @@ impl App {
             s.server = "https://a:1".into();
             s.folders = folders.iter().map(|f| (*f).to_owned()).collect();
             s.chat_folder.clone_from(&fake.lock().last_folder);
+            if let Some(saved) = fake.lock().saved.take() {
+                *s = saved;
+            }
         }
         let setup = Setup {
             settings: Box::new(settings.clone()),
@@ -479,6 +498,7 @@ impl App {
             key: key.into(),
             clear_key,
             browser_enabled: false,
+            update_check: None,
             allow_insecure: false,
         };
         self.rt.block_on(self.handle.save(f)).unwrap()
@@ -491,6 +511,7 @@ impl App {
             key: String::new(),
             clear_key: false,
             browser_enabled: false,
+            update_check: None,
             allow_insecure: true,
         };
         self.rt.block_on(self.handle.save(f)).unwrap()
@@ -696,7 +717,7 @@ fn saving_settings_restarts_the_host_and_never_shows_the_key() {
     assert_eq!(
         shown,
         serde_json::json!({"result": "saved", "keyStored": true,
-            "view": {"server": "https://a:1", "browserEnabled": false, "hasKey": true, "insecureAllowed": false}})
+            "view": {"server": "https://a:1", "browserEnabled": false, "hasKey": true, "insecureAllowed": false, "updateCheck": false}})
     );
     assert!(a.fake.at("host1 Quit").is_none());
     a.save("https://b.example/path", " omk_live_new ", false);

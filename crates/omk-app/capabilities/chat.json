@@ -19,6 +19,8 @@
     "allow-chat-sessions-more",
     "allow-chat-sessions-open",
     "allow-chat-session-look",
+    "allow-chat-sessions-delete",
+    "allow-chat-sessions-delete-all",
     "allow-chat-stop",
     "allow-chat-new",
     "allow-chat-pick-folder",

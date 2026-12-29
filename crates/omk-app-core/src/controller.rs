@@ -30,7 +30,7 @@ use crate::sessions::{self as past, Sessions};
 use crate::settings::SettingsStore;
 use crate::staging::Staged;
 use crate::tasks::{self, Load, Loaded, Tasks};
-use crate::update::{Choice, UpdateBlock, unsigned};
+use crate::update::{Choice, Feed, UpdateBlock, unsigned};
 
 /// 기동 뒤(또는 서버를 바꾼 뒤) 업데이트를 물어보기까지.
 pub const UPDATE_DELAY: Duration = Duration::from_secs(5);
@@ -44,6 +44,7 @@ mod chat;
 mod connect;
 mod files;
 mod sessions;
+mod updates;
 
 pub use chat::{Ready, Sent};
 
@@ -53,6 +54,8 @@ pub trait Shell: Send + 'static {
     /// 보일 창이 있으면 연다(내용은 화면이 [`Handle::dialog`] 로 가져간다), 없으면 닫는다.
     fn dialog(&self, open: bool);
     fn show_settings(&self);
+    /// 설정 창 밖에서 설정이 바뀌었다 — 화면이 [`Handle::settings`] 로 다시 읽는다.
+    fn settings_changed(&self);
     fn show_tasks(&self);
     /// 작업 창의 내용이 바뀌었다 — 화면이 [`Handle::tasks`] 로 다시 읽는다.
     fn tasks_changed(&self);
@@ -149,7 +152,7 @@ pub trait Backend: Send + Sync + 'static {
     fn held(&self) -> Vec<Secret>;
     /// 보일 폴더 — 홈은 `~` 다.
     fn short(&self, folder: &str) -> String;
-    /// 지난 대화의 일 — 세션 파일을 읽는다. `folder` 는 고른 폴더다. `hide` 는 가릴 값이다.
+    /// 지난 대화의 일 — 세션 파일을 읽거나 지운다. `folder` 는 고른 폴더다. `hide` 는 가릴 값이다.
     fn sessions(
         &self,
         folder: &str,
@@ -158,8 +161,8 @@ pub trait Backend: Send + Sync + 'static {
         job: past::Job,
     ) -> past::Done;
     fn web_url(&self, server: &str) -> String;
-    fn check_update(&self, server: &str) -> Result<Choice, Text>;
-    fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text>;
+    fn check_update(&self, from: &Feed) -> Result<Choice, Text>;
+    fn fetch_update(&self, from: &Feed, b: &UpdateBlock) -> Result<Staged, Text>;
     fn place(&self) -> Place;
     /// 받은 파일을 다시 맞춰 보고 바꿔 넣기를 시작한다. 성공하면 앱이 곧 끝난다. 내용이 바뀌었으면 `InvalidData`.
     fn install(&self, file: &Staged, key: Option<&Secret>, s: &Strings) -> std::io::Result<()>;
@@ -215,6 +218,8 @@ pub struct SettingsView {
     pub has_key: bool,
     /// `server` 에 암호화 없이 붙는 것을 허용했다.
     pub insecure_allowed: bool,
+    /// 서버 없이 쓸 때 하루에 한 번 공개 릴리스에서 새 판을 확인한다.
+    pub update_check: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -228,6 +233,8 @@ pub struct SettingsForm {
     pub browser_enabled: bool,
     /// `server` 가 암호화 없는 원격 주소여도 붙는다 — 이 주소에만 듣는다.
     pub allow_insecure: bool,
+    /// 사용자가 이 창에서 고르지 않았으면 `None` — 창을 연 뒤에 다른 곳에서 답한 것을 옛 값으로 덮지 않는다.
+    pub update_check: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -467,8 +474,9 @@ struct Controller<S> {
     /// 도는 읽기와, 그 사이 다시 물었는지 — 같은 것을 겹쳐 보내면 늦게 온 옛 답이 새 답을 덮는다.
     loading: Vec<(Load, bool)>,
     update_at: Option<Instant>,
-    /// 마지막으로 확인에 성공한 때.
+    /// 마지막으로 서버에서 확인에 성공한 때.
     checked_at: Option<SystemTime>,
+    daily: updates::Daily,
     busy: Busy,
     /// 확인·받기의 번호. 서버가 바뀌면 올려서, 그 전에 시작한 일의 결과를 버린다.
     turn: u64,
@@ -487,6 +495,7 @@ impl<S: Shell> Controller<S> {
         // 키는 이전 뒤에 읽는다 — 먼저 읽으면 넘겨받은 키를 저장하기 전에 키체인 창이 뜬다.
         let saved = settings.load();
         let chat = chat::Chat::new(saved.chat_folder.clone());
+        let daily = updates::Daily::new(&saved);
         let model = Model::new(saved, false);
         Controller {
             shell,
@@ -509,6 +518,7 @@ impl<S: Shell> Controller<S> {
             loading: Vec::new(),
             update_at: None,
             checked_at: None,
+            daily,
             busy: Busy::Idle,
             turn: 0,
             found: menu::Update::Check,
@@ -539,7 +549,7 @@ impl<S: Shell> Controller<S> {
             let now = Instant::now();
             if self.update_at.is_some_and(|t| now >= t) {
                 self.update_at = Some(now + self.update_every.min(UPDATE_LOOK));
-                if due(self.checked_at, SystemTime::now(), self.update_every) {
+                if self.update_due(SystemTime::now()) {
                     self.check_update(false);
                 }
             }
@@ -691,7 +701,10 @@ impl<S: Shell> Controller<S> {
             Effect::Accepted(Then::Trash(p)) => self.shell.trash(&p),
             Effect::Accepted(Then::Settings) => self.shell.show_settings(),
             Effect::Accepted(Then::Connect) => self.connect_agreed(),
+            Effect::Accepted(Then::Daily) => self.daily_answered(true),
+            Effect::Declined(_) => self.daily_answered(false),
             Effect::Accepted(Then::Session(_)) => self.sessions_agreed(),
+            Effect::Accepted(Then::Delete(d)) => self.sessions_delete_agreed(d),
             Effect::Accepted(Then::Nothing | Then::Fetching) => {}
             Effect::Stopped(After::Quit) => self.exit(),
             Effect::Stopped(After::Update) => self.install(),
@@ -748,6 +761,9 @@ impl<S: Shell> Controller<S> {
 
     fn migrated(&mut self, m: Migration, now: Instant) {
         self.after_migration(m, now);
+        if self.daily.waited() {
+            self.check_update(true);
+        }
         // 대화는 옛 앱도 서버도 쓰지 않는다 — 이전이 막혔어도 연다.
         self.chat_migrated();
     }
@@ -888,6 +904,7 @@ impl<S: Shell> Controller<S> {
             browser_enabled: self.model.browser_enabled,
             has_key: self.model.has_key,
             insecure_allowed: self.model.wire() == Wire::Allowed,
+            update_check: self.daily.is_allowed(),
         }
     }
 
@@ -900,6 +917,7 @@ impl<S: Shell> Controller<S> {
             None if f.clear_key => Some(None),
             None => None,
         };
+        let from = self.feed();
         let (mut key_changed, mut key_stored) = (false, true);
         if let Some(new) = new {
             key_changed = new != self.keys.load();
@@ -909,7 +927,6 @@ impl<S: Shell> Controller<S> {
         self.settings.save_server(&server);
         self.settings.save_browser(f.browser_enabled);
         let insecure = f.allow_insecure && is_plain_remote_http(&server);
-        let moved = server != self.model.server();
         self.settings
             .save_insecure_server(if insecure { &server } else { "" });
         if self
@@ -920,7 +937,10 @@ impl<S: Shell> Controller<S> {
             self.load(l);
             self.shell.tasks_changed();
         }
-        if moved {
+        // 묻는 곳을 바꾸기 앞에 — 서버를 빼면서 허락했으면 묻던 것을 잇는다.
+        self.save_daily(f.update_check, now);
+        // 서버의 주소뿐 아니라 키를 넣거나 지워도 묻는 곳이 바뀐다.
+        if self.feed() != from {
             self.forget_updates(now);
         }
         Saved::Saved {
@@ -990,14 +1010,17 @@ impl<S: Shell> Controller<S> {
                 return;
             }
         }
-        if self.model.dialogs().offers_update() {
+        if self.model.dialogs().offers_update() || self.daily.waits(self.early.is_some()) {
             return;
         }
+        let from = self.feed();
+        if from == Feed::Releases {
+            self.asks_releases();
+        }
         let turn = self.begin(Busy::Checking { asked });
-        let server = self.model.server().to_owned();
         let lost = Msg::Checked(turn, Err(Text::key(key!("update.launch"))));
         self.work_or(Some(lost), move |b| {
-            Msg::Checked(turn, b.check_update(&server))
+            Msg::Checked(turn, b.check_update(&from))
         });
     }
 
@@ -1008,18 +1031,30 @@ impl<S: Shell> Controller<S> {
         self.turn
     }
 
-    /// 서버가 바뀌었다 — 확인해 둔 판, 묻는 창, 받고 있는 파일은 옛 서버의 것이라 모두 버린다. 새 서버에는 기동 때처럼 곧 묻고, 사용자가
-    /// 묻던 중이면 바로 묻는다.
+    /// 묻는 곳이 바뀌었다 — 확인해 둔 판, 묻는 창, 받고 있는 파일은 옛 곳의 것이라 모두 버린다. 새 서버에는 기동 때처럼 곧 묻고, 사용자가
+    /// 묻던 중이면 바로 묻는다. 공개 릴리스에는 날마다의 확인을 허락했을 때만 그렇게 하고, 아니면 그만두었다고 답한다.
     fn forget_updates(&mut self, now: Instant) {
         (self.checked_at, self.found, self.offered) = (None, menu::Update::Check, None);
-        self.model
-            .drop_messages(|t| matches!(t, Then::Update(_) | Then::Fetching | Then::Settings));
+        self.model.drop_messages(|t| {
+            matches!(
+                t,
+                Then::Update(_) | Then::Fetching | Then::Settings | Then::Daily
+            )
+        });
         self.discard_update();
         let asked = self.busy == Busy::Checking { asked: true };
         self.begin(Busy::Idle);
-        if asked {
+        if asked && (self.feed() != Feed::Releases || self.daily.is_allowed()) {
             self.check_update(true);
-        } else if self.update_at.is_some() {
+            return;
+        }
+        if asked {
+            self.model.show(Message::info(
+                Text::key(key!("update.failed.title")),
+                Text::key(key!("update.serverLeft")),
+            ));
+        }
+        if self.update_at.is_some() {
             self.update_at = Some(now + self.update_delay);
         }
     }
@@ -1049,16 +1084,25 @@ impl<S: Shell> Controller<S> {
                 }
             }
             // 닿지 못한 것은 아는 것을 바꾸지 않는다.
+            Err(t) if *t == Text::key(key!("update.github.network")) => self.missed_releases(),
             Err(_) => {}
         }
         let v = || Text::Raw(self.version.clone());
         let (title, body) = match r {
-            // 기본 주소(이 PC)에 답하는 서버가 없다 — 대개 서버 주소를 넣지 않은 것이라 설정으로 이끈다.
+            // 기본 주소(이 PC)에 답하는 서버가 없다. 키가 없는데도 서버에 물은 것은 보관함을 읽지 못해서다([`Controller::feed`]) — 서버 없이 쓰는
+            // 사람일 수 있으니 주소를 넣으라고 하지 않는다. 키가 있으면 대개 서버 주소를 넣지 않은 것이라 설정으로 이끈다.
             Err(t)
                 if asked
+                    && self.feed() != Feed::Releases
                     && self.model.server() == DEFAULT_SERVER
                     && t == Text::key(key!("update.network")) =>
             {
+                if !self.model.has_key {
+                    let body = Text::key(key!("update.keyUnread"));
+                    let title = Text::key(key!("update.failed.title"));
+                    self.model.show(Message::info(title, body));
+                    return;
+                }
                 self.model.show(Message {
                     title: Text::key(key!("update.failed.title")),
                     body: Text::with(key!("update.noServer.body"), DEFAULT_SERVER.to_owned()),
@@ -1147,10 +1191,10 @@ impl<S: Shell> Controller<S> {
         }
         let turn = self.begin(Busy::Fetching(b.version.clone()));
         self.tell_fetching(b.version.clone());
-        let server = self.model.server().to_owned();
+        let from = self.feed();
         let lost = Msg::Fetched(turn, Err(Text::key(key!("update.launch"))));
         self.work_or(Some(lost), move |be| {
-            Msg::Fetched(turn, be.fetch_update(&server, &b))
+            Msg::Fetched(turn, be.fetch_update(&from, &b))
         });
     }
 
@@ -1286,7 +1330,7 @@ pub mod real {
     use crate::sessions as past;
     use crate::staging::{self, Staged};
     use crate::tasks::{self, Load, Loaded};
-    use crate::update::{self, Choice, Os, UpdateBlock};
+    use crate::update::{self, Choice, Feed, Os, Releases, UpdateBlock};
 
     /// 도는 옛 앱(0.4.x)을 보고 끝내 달라고 하는 일 — AppKit 이 필요해 앱 크레이트가 준다. 격리 실행에서는 주지 않는다.
     pub trait LegacyApp: Send + Sync {
@@ -1300,6 +1344,8 @@ pub mod real {
         pub legacy: Option<Box<dyn LegacyApp>>,
         /// 모델 연결 — [`Real::models`] 로 만든다.
         pub models: Models,
+        /// 서버를 쓰지 않을 때 새 판을 받는 곳. 제품은 [`Releases::public`] 이다.
+        pub releases: Releases,
     }
 
     impl Real {
@@ -1310,12 +1356,15 @@ pub mod real {
         /// 지원 폴더 아래로 받는다. 제품은 묻은 키([`UPDATE_PUBLIC_KEYS`])로만 부른다.
         pub(super) fn fetch_with(
             &self,
-            server: &str,
+            from: &Feed,
             b: &UpdateBlock,
             keys: &[&str],
         ) -> Result<Staged, Text> {
             let root = staging::root(&self.identity.support_dir());
-            self.update(update::fetch(server, b, &root, keys))
+            match from {
+                Feed::Server(s) => self.update(update::fetch(s, b, &root, keys)),
+                Feed::Releases => self.update(self.releases.fetch(b, &root, keys)),
+            }
         }
 
         fn update<T>(&self, f: impl Future<Output = Result<T, Text>>) -> Result<T, Text> {
@@ -1487,12 +1536,15 @@ pub mod real {
             host::web_url(server)
         }
 
-        fn check_update(&self, server: &str) -> Result<Choice, Text> {
-            self.update(update::check(server, &self.version, Os::HERE))
+        fn check_update(&self, from: &Feed) -> Result<Choice, Text> {
+            match from {
+                Feed::Server(s) => self.update(update::check(s, &self.version, Os::HERE)),
+                Feed::Releases => self.update(self.releases.check(&self.version, Os::HERE)),
+            }
         }
 
-        fn fetch_update(&self, server: &str, b: &UpdateBlock) -> Result<Staged, Text> {
-            self.fetch_with(server, b, UPDATE_PUBLIC_KEYS)
+        fn fetch_update(&self, from: &Feed, b: &UpdateBlock) -> Result<Staged, Text> {
+            self.fetch_with(from, b, UPDATE_PUBLIC_KEYS)
         }
 
         #[cfg(target_os = "macos")]

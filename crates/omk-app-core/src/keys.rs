@@ -66,6 +66,8 @@ pub struct KeyCache {
     store: Box<dyn KeyStore>,
     /// `None` = 아직 안 읽음, `Some(None)` = 읽었으나 없음·실패.
     cached: Option<Option<Secret>>,
+    /// 읽지 못했다 — 키가 없는 것과 다르다.
+    failed: bool,
 }
 
 impl KeyCache {
@@ -73,12 +75,15 @@ impl KeyCache {
         KeyCache {
             store,
             cached: None,
+            failed: false,
         }
     }
 
     pub fn load(&mut self) -> Option<Secret> {
         if self.cached.is_none() {
-            self.cached = Some(match self.store.read() {
+            let read = self.store.read();
+            self.failed = read == ReadResult::Failed;
+            self.cached = Some(match read {
                 ReadResult::Value(v) => Some(v),
                 _ => None,
             });
@@ -86,9 +91,15 @@ impl KeyCache {
         self.cached.clone().flatten()
     }
 
+    /// 보관함에 키가 없는 것을 확인했는가 — 아직 읽지 않았거나 읽지 못했으면 거짓이다.
+    pub fn is_none(&self) -> bool {
+        self.cached == Some(None) && !self.failed
+    }
+
     /// 저장 — `None` 이면 지운다. 실패해도 이번 실행은 새 값을 쓴다. 저장(삭제)했으면 참.
     pub fn save(&mut self, key: Option<&Secret>) -> bool {
         self.cached = Some(key.cloned());
+        self.failed = false;
         match key {
             Some(k) => self.store.save(k).is_ok(),
             None => self.store.delete(),

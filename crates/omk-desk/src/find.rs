@@ -174,6 +174,8 @@ pub fn about(l: &Loaded, hide: Hide<'_>) -> About {
 /// 찾은 대화 하나.
 pub struct Found {
     pub id: String,
+    /// 든 곳.
+    pub at: Store,
     pub about: About,
     /// 맞은 자리의 앞뒤 글 — 보이지 않는 글자가 남아 있다.
     pub hit: Option<(Speaker, Near)>,
@@ -181,8 +183,8 @@ pub struct Found {
 
 pub enum Item {
     Found(Found),
-    /// 읽지 못한 것(id, 까닭) — 찾는 말과 맞는지 모른다.
-    Broken(String, String),
+    /// 읽지 못한 것(id, 든 곳, 까닭) — 찾는 말과 맞는지 모른다.
+    Broken(String, Store, String),
 }
 
 /// 최근에 쓴 것부터 하나씩 읽으며 찾는다. 멈췄다 이어서 읽어도 처음 본 차례 그대로다.
@@ -218,7 +220,7 @@ impl Search {
         for r in self.rows.by_ref() {
             let l = match &r.loaded {
                 Ok(l) => l,
-                Err(e) => return Some(Item::Broken(r.id, e.clone())),
+                Err(e) => return Some(Item::Broken(r.id, r.at, e.clone())),
             };
             let hit = match &self.query {
                 Some(q) => match q.find(l.conversation.said(), hide) {
@@ -230,6 +232,7 @@ impl Search {
             return Some(Item::Found(Found {
                 about: about(l, hide),
                 id: r.id,
+                at: r.at,
                 hit,
             }));
         }

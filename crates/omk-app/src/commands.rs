@@ -298,6 +298,17 @@ pub fn chat_sessions_open(app: State<'_, App>, id: String) {
     app.handle.sessions_open(id);
 }
 
+/// 부르기만 한다. 지우기 전의 물음은 확인 창이 하고, 결과는 [`chat_sessions`] 의 값으로 온다.
+#[tauri::command]
+pub fn chat_sessions_delete(app: State<'_, App>, id: String) {
+    app.handle.sessions_delete(id);
+}
+
+#[tauri::command]
+pub fn chat_sessions_delete_all(app: State<'_, App>) {
+    app.handle.sessions_delete_all();
+}
+
 #[tauri::command]
 pub fn chat_stop(app: State<'_, App>, session: Option<String>) {
     app.handle.chat_stop(session);

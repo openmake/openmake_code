@@ -58,6 +58,8 @@ pub enum Effect {
     TasksSignal,
     /// 안내 창에서 첫 단추를 눌렀다.
     Accepted(Then),
+    /// 거절을 적어 두는 물음에서 거절했다.
+    Declined(Then),
     /// 기다리던 호스트들과 대화의 엔진이 끝났다(또는 상한을 넘겼다).
     Stopped(After),
 }
@@ -562,6 +564,7 @@ impl Model {
         match o {
             Outcome::Confirm { asker, answer } => self.reply(asker, answer),
             Outcome::Accepted(t) => self.push(Effect::Accepted(t)),
+            Outcome::Declined(t) => self.push(Effect::Declined(t)),
             Outcome::Dismissed => {}
         }
         self.push(Effect::Dialog);
@@ -823,8 +826,7 @@ mod tests {
             server: "http://a:1".into(),
             folders: folders.iter().map(|f| (*f).to_owned()).collect(),
             browser_enabled: false,
-            insecure_server: String::new(),
-            chat_folder: String::new(),
+            ..Settings::default()
         };
         Model::new(s, true)
     }

@@ -22,6 +22,7 @@ use crate::chat::changes;
 use crate::identity::APP_NAME;
 use crate::key;
 use crate::l10n::{Given, Line, Strings, Text, Told};
+use crate::sessions::Doomed;
 use crate::update::UpdateBlock;
 
 mod early;
@@ -112,11 +113,15 @@ pub enum Then {
     Fetching,
     /// 첫 단추면 받아 둔 업데이트를 설치한다 — 열린 대화가 있어 바로 하지 않았다.
     Install,
+    /// 하루에 한 번 공개 릴리스에서 새 판을 확인해도 되는지 물었다. 다른 물음과 달리 거절도 알린다([`Outcome::Declined`]).
+    Daily,
     /// 연결 창이 물었다. 첫 단추면 [`crate::connect::Connect::agreed`].
     Connect,
     /// 지난 대화를 이리로 이을지 물었다 — 본문 대신 엔진이 물을 때와 같은 칸으로 보인다. 첫 단추면
     /// [`crate::sessions::Sessions::agreed`].
     Session(Move),
+    /// 이 대화들을 지울지 물었다. 첫 단추면 [`crate::sessions::Sessions::delete_agreed`].
+    Delete(Doomed),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,11 +164,11 @@ impl Item {
         matches!(&self.kind, Kind::Message(m) if m.then == Then::Fetching)
     }
 
-    /// 업데이트의 안내와 물음인가 — 늦게 답해도 되어, 답을 기다리며 일을 세워 둔 물음에 자리를 내준다.
+    /// 업데이트의 안내와 물음, 지난 대화를 지울지의 물음인가 — 늦게 답해도 되어, 답을 기다리며 일을 세워 둔 확인에 자리를 내준다.
     fn yields(&self) -> bool {
         matches!(
             &self.kind,
-            Kind::Message(m) if matches!(m.then, Then::Update(_) | Then::Fetching | Then::Install)
+            Kind::Message(m) if matches!(m.then, Then::Update(_) | Then::Fetching | Then::Install | Then::Daily | Then::Delete(_))
         )
     }
 }
@@ -201,7 +206,16 @@ pub enum Outcome {
     },
     /// 첫 단추를 눌렀다.
     Accepted(Then),
+    /// 거절했거나 닫았다 — 거절을 적어 두는 물음([`Then::Daily`])만.
+    Declined(Then),
     Dismissed,
+}
+
+fn dismissed(m: &Message) -> Outcome {
+    match m.then {
+        Then::Daily => Outcome::Declined(Then::Daily),
+        _ => Outcome::Dismissed,
+    }
 }
 
 /// [`ConfirmAnswer`] 의 비교할 수 있는 꼴.
@@ -291,8 +305,8 @@ pub struct Dialogs {
 }
 
 impl Dialogs {
-    /// 줄 끝에 세운다. 확인과 대화를 이을지 묻는 것은 업데이트의 안내와 물음보다 앞에 선다 — 닫을 때까지 떠 있는 것이 답을 기다리는
-    /// 물음을 막지 않는다.
+    /// 줄 끝에 세운다. 확인과 대화를 이을지 묻는 것은 늦게 답해도 되는 것([`Item::yields`])보다 앞에 선다 — 닫을 때까지 떠 있는 것이
+    /// 답을 기다리는 물음을 막지 않는다.
     pub fn push(&mut self, kind: Kind) {
         self.seq += 1;
         let waits = match &kind {
@@ -421,6 +435,7 @@ impl Dialogs {
                 detail: None,
                 facts: match &m.then {
                     Then::Session(to) => early::moving(to, s),
+                    Then::Delete(d) => early::deleting(d, s),
                     _ => Vec::new(),
                 },
                 buttons: m
@@ -462,8 +477,8 @@ impl Dialogs {
             (Kind::Message(m), Button::Choice(0)) if m.buttons.len() > 1 => {
                 Outcome::Accepted(m.then.clone())
             }
-            (Kind::Message(m), Button::Choice(n)) if n < m.buttons.len() => Outcome::Dismissed,
-            (Kind::Message(_), Button::Close) => Outcome::Dismissed,
+            (Kind::Message(m), Button::Choice(n)) if n < m.buttons.len() => dismissed(m),
+            (Kind::Message(m), Button::Close) => dismissed(m),
             (Kind::Message(_), _) => return None,
         };
         self.queue.pop_front();

@@ -15,7 +15,7 @@ test = false
 
 [features]
 # 연기 시험(tools/app-smoke)만 켠다 — 표준 입력으로 메뉴를 고르고 화면을 읽는다. 배포 빌드에는 넣지 않는다.
-smoke = []
+smoke = ["omk-app-core/smoke"]
 
 [build-dependencies]
 tauri-build = { version = "2.8.1", default-features = false , features = [] }

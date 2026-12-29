@@ -217,6 +217,10 @@ impl Shell for TrayShell {
         self.state().handle.tasks_visible(true);
     }
 
+    fn settings_changed(&self) {
+        self.redraw(SETTINGS);
+    }
+
     fn tasks_changed(&self) {
         self.redraw(TASKS);
     }

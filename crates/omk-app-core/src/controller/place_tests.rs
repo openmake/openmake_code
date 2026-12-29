@@ -11,7 +11,7 @@ use omk_bridge_core::sandbox::{ReadInputs, sandbox_profiles};
 use super::real::Real;
 use crate::identity::Identity;
 use crate::staging::{Staged, fresh, root};
-use crate::update::{Os, UpdateBlock};
+use crate::update::{Feed, Os, Releases, UpdateBlock};
 
 /// `new app` 의 sha256.
 const SHA: &str = "3e251d279782d6b3aff8badc87bbb7c56ab11550d8441c03ae951d1c9d759274";
@@ -90,6 +90,7 @@ fn a_command_cannot_swap_the_downloaded_update() {
         identity,
         version: "0.8.0".into(),
         legacy: None,
+        releases: Releases::public(),
     };
     let block = UpdateBlock {
         os: Os::Mac,
@@ -99,7 +100,9 @@ fn a_command_cannot_swap_the_downloaded_update() {
         file: "OpenMake-Code-9.0.0-arm64.dmg".into(),
         sha256: SHA.into(),
     };
-    let got = real.fetch_with(&serve(), &block, &[]).unwrap();
+    let got = real
+        .fetch_with(&Feed::Server(serve()), &block, &[])
+        .unwrap();
     assert!(got.path.starts_with(root(&real.identity.support_dir())));
     attack(&home, &work, &got.path);
     assert_eq!(std::fs::read_to_string(&got.path).unwrap(), "new app");
