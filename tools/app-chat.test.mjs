@@ -463,16 +463,16 @@ test('답 안의 표는 이름 붙은 머리와 칸으로 그리고, 받은 글�
   await c.ended('done');
   const bad = '<img src=x onerror=alert(1)>';
   const table = {
-    t: 'table', align: ['none', 'right', 'center'], head: [[{ s: '파일' }], [{ s: '줄' }], [{ s: bad }]],
+    t: 'table', align: ['right', 'none', 'center'], head: [[{ s: '파일' }], [{ s: '줄' }], [{ s: bad }]],
     rows: [{ cells: [[{ s: 'a.js', code: true }], [{ s: '9', bold: true }], []] }, { cells: [[{ s: `|1|2|3|${bad}|` }]], whole: true }],
   };
   const show = (parts) => c.run(`{ const b = S.liveBlocks.find((x) => x.id === 900); const parts = ${JSON.stringify(parts)}; if (b) b.parts = parts; else S.liveBlocks.push({ id: 900, kind: 'answer', parts }, { id: 901, kind: 'answer', parts: [] }); applyView(); renderAll(); }`);
   show([table]);
   const box = c.$('#flow .tbl');
   const cells = (tag) => box.querySelectorAll(tag);
-  assert.deepEqual(cells('th').map((e) => [e.getAttribute('scope'), e.className, e.textContent]), [['col', '', '파일'], ['col', 'right', '줄'], ['col', 'center', bad]]);
+  assert.deepEqual(cells('th').map((e) => [e.getAttribute('scope'), e.className, e.textContent]), [['col', 'right', '파일'], ['col', '', '줄'], ['col', 'center', bad]]);
   assert.deepEqual(cells('td').map((e) => [e.className, e.colSpan, e.textContent]),
-    [['', undefined, 'a.js'], ['right', undefined, '9'], ['center', undefined, ''], ['', 3, `|1|2|3|${bad}|`]]);
+    [['right', undefined, 'a.js'], ['', undefined, '9'], ['center', undefined, ''], ['', 3, `|1|2|3|${bad}|`]]);
   assert.ok(cells('code').length === 1 && cells('strong').length === 1 && !c.all('img').length);
   // 답이 더 와서 줄을 새로 그려도 옆으로 밀어 둔 자리에 있다.
   box.scrollLeft = 120;
@@ -528,6 +528,10 @@ test('넘치는 칸에만 Tab 이 선다', async (t) => {
   box.clientHeight = 690;
   c.resized(box);
   assert.equal(box.getAttribute('tabindex'), null);
+  // 옆으로만 넘치는 표도 같다.
+  Object.assign(box, { scrollWidth: 900, clientWidth: 600 });
+  c.resized(box);
+  assert.equal(box.tabIndex, 0);
 });
 
 test('끝을 보고 있지 않으면 끝으로 가는 단추를 두되, 대화가 거의 안 남는 작은 창에는 두지 않는다', async (t) => {
