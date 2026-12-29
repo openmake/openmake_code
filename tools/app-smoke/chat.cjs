@@ -254,7 +254,8 @@ async function step(name, f) {
         return { wide: innerWidth, shown: !b.hidden && me[3] > me[1], rows: rows.length, over: rows.filter((e) => over(cut(e), me)).map((e) => e.textContent),
           apart: !over(me, f) && !over(me, box(ask)), off: Math.abs((me[0] + me[2]) / 2 - (f[0] + f[2]) / 2), end: flow.scrollHeight - flow.scrollTop - flow.clientHeight, max: flow.scrollHeight - flow.clientHeight };
       })()`);
-      for (const [w, h] of [[1280, 600], [900, 600], [390, 700]]) {
+      // 창은 900×600 보다 작아지지 않는다. 그보다 작은 크기를 코드로 달라고 하면 macOS 27 은 주고 26 은 주지 않는다.
+      for (const [w, h] of [[1280, 600], [900, 600]]) {
         app.size('chat', w, h);
         await until(`폭 ${w}`, async () => (await seen())?.wide === w);
         // 줄이 단추의 자리를 지나가게 조금씩 굴린다. 끝에서 시작해야 첫 자리에서도 굴린 것이 된다.
