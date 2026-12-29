@@ -128,6 +128,17 @@ function seed(home, url, folder) {
   }
 }
 
+/** 앱이 저장한 설정 하나. 적히지 않았거나 읽지 못했으면 `null` 이다. */
+function saved(home, name) {
+  try {
+    if (WIN) return JSON.parse(fs.readFileSync(winSettings(home), 'utf8'))[name] ?? null;
+    const domain = path.join(home, 'Library', 'Preferences', 'cc.openmake.code.isolated');
+    return execFileSync('/usr/bin/defaults', ['read', domain, name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return null;
+  }
+}
+
 /** 앞의 시험이 남긴 설정을 지운다. 홈이 시험마다 새것이 아닌 Windows 에만 남는다. */
 function unseed(home) {
   if (WIN) fs.rmSync(winSettings(home), { force: true });
@@ -145,7 +156,7 @@ function launch(exe, home, env) {
   let seq = 0;
   const born = Date.now();
   const note = (l) => { a.out += `${l}\n`; if (!l.startsWith('eval ')) a.log.push(`+${((Date.now() - born) / 1000).toFixed(1)}s ${l.slice(0, 400)}`); };
-  child.on('exit', (code, signal) => { a.code = code ?? signal; });
+  child.on('exit', (code, signal) => { a.code = code ?? signal; note(`앱이 끝남 ${a.code}`); });
   readline.createInterface({ input: child.stderr }).on('line', (l) => note(`[stderr] ${l}`));
   readline.createInterface({ input: child.stdout }).on('line', (l) => {
     note(l);
@@ -197,4 +208,4 @@ function launch(exe, home, env) {
   return a;
 }
 
-module.exports = { FIRST_WINDOW_MS, KEY, WIN, fakeReleases, fakeServer, l10n, launch, seed, sleep, unseed, until };
+module.exports = { FIRST_WINDOW_MS, KEY, WIN, fakeReleases, fakeServer, l10n, launch, saved, seed, sleep, unseed, until };

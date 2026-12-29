@@ -183,10 +183,14 @@ pub fn tasks_open_settings(app: State<'_, App>) {
 #[derive(Deserialize)]
 struct Since {
     since: u64,
+    #[serde(default)]
+    writing: bool,
 }
 
 async fn chat_view(view: Webview, a: Since) -> Reply<chat::View> {
-    view.state::<App>().handle.chat(a.since).await.ok_or(())
+    let handle = &view.state::<App>().handle;
+    handle.writing(a.writing);
+    handle.chat(a.since).await.ok_or(())
 }
 
 #[derive(Deserialize)]

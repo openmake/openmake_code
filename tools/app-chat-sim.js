@@ -113,7 +113,7 @@
       if (!yes) return;
       await wait(40);
       ids.forEach((id) => past.delete(id));
-      E.deleting = null; E.deleted = { folder: "~/work/todo-web", ids, gone: ids.length, missing: 0, busy, failed: 0, why: null }; bump();
+      E.deleting = null; E.gone = ids; E.deleted = { folder: "~/work/todo-web", gone: ids.length, missing: 0, busy, failed: 0, why: null }; bump();
       await wait(40); listed = rowsNow(); bump();
     };
   };
@@ -132,7 +132,7 @@
     chat_new: () => { if (chosen() && (E.state === "none" || E.state === "idle")) open(null); return null; },
     chat_stop: ({ session }) => { if ((session == null || session === E.id) && ["running", "asking", "opening"].includes(E.state)) { const was = E.state; E.state = was === "opening" ? "none" : "stopping"; if (E.answer) { E.answer(null); E.answer = null; } bump(); } return null; },
     // 목록은 부를 때(`chat_sessions_find`)만 다시 읽는다.
-    chat_sessions: () => ({ rows: listed, folder: "todo-web", words: find, opened: 0, more: false, loading: false, skipped: q.get("skipped") ? 2 : 0, asking: !!E.asking || E.deleting === "asked", deleting: !!E.deleting, deleted: E.deleted || null, error: E.why || null }),
+    chat_sessions: () => ({ rows: listed, folder: "todo-web", words: find, opened: 0, more: false, loading: false, skipped: q.get("skipped") ? 2 : 0, asking: !!E.asking || E.deleting === "asked", deleting: !!E.deleting, deleted: E.deleted || null, gone: E.gone || [], error: E.why || null }),
     chat_sessions_find: ({ text }) => { find = text; E.why = null; E.deleted = null; listed = rowsNow(); bump(); return null; },
     chat_sessions_more: () => null,
     chat_sessions_delete: ({ id }) => { doom([id], 0); return null; },

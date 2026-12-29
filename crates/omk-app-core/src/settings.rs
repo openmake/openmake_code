@@ -22,6 +22,8 @@ pub struct Settings {
     pub update_check: Option<bool>,
     /// 공개 릴리스에 마지막으로 물은 때(1970 년부터의 초). 답을 받지 못했어도 적는다.
     pub update_asked_at: Option<u64>,
+    /// 공개 릴리스에서 찾은 새 판의 이름 — 앱을 다시 켜도 메뉴에 남는다.
+    pub update_found: Option<String>,
 }
 
 pub trait SettingsStore: Send {
@@ -34,6 +36,7 @@ pub trait SettingsStore: Send {
     fn save_chat_folder(&mut self, folder: &str);
     fn save_update_check(&mut self, allowed: bool);
     fn save_update_asked_at(&mut self, seconds: u64);
+    fn save_update_found(&mut self, version: Option<&str>);
 }
 
 /// 허용한 http 서버의 자리 — 옛 앱은 모르는 칸이라 무시한다.
@@ -44,6 +47,8 @@ const CHAT_FOLDER: &str = "chatFolder";
 const UPDATE_CHECK: &str = "updateCheck";
 /// 공개 릴리스에 마지막으로 물은 때 — 두 OS 모두 숫자의 글로 둔다.
 const UPDATE_ASKED_AT: &str = "updateAskedAt";
+/// 공개 릴리스에서 찾은 새 판 — 없으면 빈 글이다.
+const UPDATE_FOUND: &str = "updateFound";
 
 /// Electron 앱의 `settings.json`. 모르는 칸은 그대로 둔다.
 pub struct JsonSettings {
@@ -115,6 +120,11 @@ impl SettingsStore for JsonSettings {
                 .get(UPDATE_ASKED_AT)
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse().ok()),
+            update_found: raw
+                .get(UPDATE_FOUND)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
         }
     }
 
@@ -145,6 +155,10 @@ impl SettingsStore for JsonSettings {
     fn save_update_asked_at(&mut self, seconds: u64) {
         self.patch(UPDATE_ASKED_AT, json!(seconds.to_string()));
     }
+
+    fn save_update_found(&mut self, version: Option<&str>) {
+        self.patch(UPDATE_FOUND, json!(version.unwrap_or("")));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -158,6 +172,7 @@ mod mac {
 
     use super::{
         CHAT_FOLDER, INSECURE_SERVER, Settings, SettingsStore, UPDATE_ASKED_AT, UPDATE_CHECK,
+        UPDATE_FOUND,
     };
 
     const DEFAULTS: &str = "/usr/bin/defaults";
@@ -258,6 +273,9 @@ mod mac {
             chat_folder: string(d, CHAT_FOLDER).unwrap_or("").to_owned(),
             update_check: d.get(UPDATE_CHECK).and_then(Value::as_boolean),
             update_asked_at: string(d, UPDATE_ASKED_AT).and_then(|s| s.parse().ok()),
+            update_found: string(d, UPDATE_FOUND)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
         }
     }
 
@@ -295,6 +313,13 @@ mod mac {
 
         fn save_update_asked_at(&mut self, seconds: u64) {
             self.write(UPDATE_ASKED_AT, &Value::String(seconds.to_string()));
+        }
+
+        fn save_update_found(&mut self, version: Option<&str>) {
+            self.write(
+                UPDATE_FOUND,
+                &Value::String(version.unwrap_or("").to_owned()),
+            );
         }
     }
 }
@@ -358,6 +383,9 @@ pub mod testing {
         fn save_update_asked_at(&mut self, seconds: u64) {
             self.edit(|s| s.update_asked_at = Some(seconds));
         }
+        fn save_update_found(&mut self, version: Option<&str>) {
+            self.edit(|s| s.update_found = version.map(str::to_owned));
+        }
     }
 }
 
@@ -408,10 +436,14 @@ mod tests {
             (now.update_check, now.update_asked_at),
             (Some(true), Some(1_800_000_000))
         );
+        s.save_update_found(Some("0.9.0"));
+        assert_eq!(s.load().update_found.as_deref(), Some("0.9.0"));
+        s.save_update_found(None);
+        assert_eq!(s.load().update_found, None);
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(
             raw,
-            serde_json::json!({"server": "https://omk.example/", "browserEnabled": false, "folders": ["D:\\b"], "later": 1, "insecureHttpServer": "http://omk.example", "chatFolder": "/w/대화", "updateCheck": true, "updateAskedAt": "1800000000"})
+            serde_json::json!({"server": "https://omk.example/", "browserEnabled": false, "folders": ["D:\\b"], "later": 1, "insecureHttpServer": "http://omk.example", "chatFolder": "/w/대화", "updateCheck": true, "updateAskedAt": "1800000000", "updateFound": ""})
         );
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -459,6 +491,7 @@ mod tests {
         d.save_chat_folder("/w/대화");
         d.save_update_check(false);
         d.save_update_asked_at(1_800_000_000);
+        d.save_update_found(Some("0.9.0"));
         let raw = d.export();
         assert_eq!(raw.get("browserEnabled"), Some(&Value::Boolean(true)));
         assert!(!raw.contains_key("lastFolder") && !raw.contains_key("backend"));
@@ -472,10 +505,13 @@ mod tests {
                 chat_folder: "/w/대화".into(),
                 update_check: Some(false),
                 update_asked_at: Some(1_800_000_000),
+                update_found: Some("0.9.0".into()),
             }
         );
         d.save_folders(&[]);
         d.save_insecure_server("");
+        d.save_update_found(None);
+        assert_eq!(d.load().update_found, None);
         assert_eq!(d.load().folders, Vec::<String>::new());
         assert_eq!(d.load().insecure_server, "");
         d.delete_domain();

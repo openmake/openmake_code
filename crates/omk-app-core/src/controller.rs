@@ -764,6 +764,7 @@ impl<S: Shell> Controller<S> {
 
     fn migrated(&mut self, m: Migration, now: Instant) {
         self.after_migration(m, now);
+        self.restore_found();
         if self.daily.waited() {
             self.check_update(true);
         }
@@ -1038,6 +1039,7 @@ impl<S: Shell> Controller<S> {
     /// 묻던 중이면 바로 묻는다. 공개 릴리스에는 날마다의 확인을 허락했을 때만 그렇게 하고, 아니면 그만두었다고 답한다.
     fn forget_updates(&mut self, now: Instant) {
         (self.checked_at, self.found, self.offered) = (None, menu::Update::Check, None);
+        self.note_found(None);
         self.model.drop_messages(|t| {
             matches!(
                 t,
@@ -1087,8 +1089,16 @@ impl<S: Shell> Controller<S> {
                 }
             }
             // 닿지 못한 것은 아는 것을 바꾸지 않는다.
-            Err(t) if *t == Text::key(key!("update.github.network")) => self.missed_releases(),
             Err(_) => {}
+        }
+        if self.feed() == Feed::Releases {
+            match &r {
+                Err(t) if *t == Text::key(key!("update.github.network")) => self.missed_releases(),
+                _ => self.answered_releases(),
+            }
+            if matches!(r, Ok(Choice::None | Choice::Latest | Choice::Refused(_))) {
+                self.note_found(None);
+            }
         }
         let v = || Text::Raw(self.version.clone());
         let (title, body) = match r {
@@ -1144,6 +1154,9 @@ impl<S: Shell> Controller<S> {
             Place::Ready => menu::Update::Available(b.version.clone()),
             _ => menu::Update::Check,
         };
+        if self.feed() == Feed::Releases && place == Place::Ready {
+            self.note_found(Some(&b.version));
+        }
         if place == Place::NoBundle {
             if asked {
                 let why = Text::key(key!("update.noBundle"));

@@ -13,7 +13,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { FIRST_WINDOW_MS, WIN, fakeReleases, launch, sleep, until } = require('./lib.cjs');
+const { FIRST_WINDOW_MS, WIN, fakeReleases, launch, saved, sleep, until } = require('./lib.cjs');
 
 const EXE = process.argv[2];
 const MODEL = 'smoke-model';
@@ -154,7 +154,16 @@ async function step(name, f) {
       await until('확인하지 않는다는 설정', () => app.eval('settings', 'document.querySelector("#updates")?.checked === false && document.querySelector("#server").value !== ""', 1000), FIRST_WINDOW_MS);
       await app.eval('settings', 'document.querySelector("#updates").click()');
       await pressIt(app, 'settings', '저장', 'document.querySelector("button[type=submit]")');
-      await until('새 판을 물음', () => releases.asked.length > 0);
+      // 묻지 않았으면 어디서 끊겼는지를 함께 말한다 — 앱이 끝났나, 저장되지 않았나, 저장하고도 묻지 않았나.
+      await until('새 판을 물음', () => releases.asked.length > 0).catch(async (e) => {
+        const at = {
+          ended: app.code ?? null,
+          updateCheck: saved(home, 'updateCheck'),
+          updateAskedAt: saved(home, 'updateAskedAt'),
+          window: app.code === undefined ? await app.eval('settings', 'JSON.stringify({ checked: updates.checked, picked, said: document.querySelector("#saved").textContent })') : null,
+        };
+        throw new Error(`${e.message} ${JSON.stringify(at)}`, { cause: e });
+      });
       assert.deepEqual(releases.asked, ['/releases/latest/download/SIGNATURES.json']);
       assert.equal(await app.eval('settings', 'document.querySelector("#updates").checked'), true);
       app.close('settings');
@@ -293,6 +302,70 @@ async function step(name, f) {
       }
       app.size('chat', 1280, 800);
       await until('처음 크기', async () => (await seen())?.wide === 1280);
+    });
+    await step('창의 높이를 줄이면 쉬는 중에는 "맨 아래로"가 보이고, 일하는 중에는 끝에 남는다', async () => {
+      const seen = () => app.eval('chat', `(() => { const f = document.getElementById("flow"); return { tall: innerHeight, shown: !document.getElementById("toBottom").hidden,
+        at: f.scrollTop, end: f.scrollHeight - f.scrollTop - f.clientHeight, max: f.scrollHeight - f.clientHeight, flips: window.flips }; })()`);
+      // 기다리다 끝나면 마지막으로 본 값을 함께 말한다.
+      const sees = async (what, ok) => {
+        let last;
+        return until(what, async () => { last = await seen(); return last && (await ok(last)) && last; }).catch((e) => { throw new Error(`${e.message} ${JSON.stringify(last)}`, { cause: e }); });
+      };
+      const frames = async (n) => {
+        await app.eval('chat', `window.drawn = 0; (function next() { if (++window.drawn < ${n}) requestAnimationFrame(next); })()`);
+        await until(`${n}번 그림`, () => app.eval('chat', `window.drawn >= ${n}`));
+      };
+      // 화면의 높이는 제목 줄만큼 작을 수 있어, 달라진 것만 본다. 창이 바뀌면 카드도 다시 그려지므로 다 그린 뒤에 잰다.
+      const size = async (h) => { const was = (await seen()).tall; app.size('chat', 1280, h); await sees(`높이 ${h}`, (x) => x.tall !== was); await frames(5); };
+      await frames(5);
+      const bottom = await sees('끝에 섬', async (x) => {
+        if (!x.shown && x.end < 2) return true;
+        await app.eval('chat', 'document.getElementById("flow").scrollTop = 1e6');
+        return false;
+      });
+      assert.ok(bottom.max > 100, `굴릴 것이 없다 ${JSON.stringify(bottom)}`);
+      await frames(5);
+      // 단추가 한 줄을 차지해 대화의 칸이 다시 작아진다. 그래도 한 번만 바뀐다.
+      await app.eval('chat', `window.flips = 0; new MutationObserver((l) => { window.flips += l.length; }).observe(document.getElementById("toBottom"), { attributeFilter: ["hidden"] });`);
+      const { at } = await seen();
+      await size(600);
+      await sees('줄인 뒤의 단추', (x) => x.shown && x.end >= 24);
+      await frames(20);
+      const small = await seen();
+      assert.deepEqual([small.shown, small.at, small.flips], [true, at, 1], JSON.stringify(small));
+      await size(800);
+      const back = await seen();
+      assert.ok(!back.shown && back.end < 24, JSON.stringify(back));
+      model.replies.push({ text: '창을 줄이는 동안의 답', hold: true });
+      await ask('창을 줄여 볼게');
+      await app.sees('chat', '창을 줄이는 동안의 답');
+      for (const h of [600, 800, 600]) {
+        await size(h);
+        const x = await seen();
+        assert.ok(!x.shown && x.end < 2, `높이 ${h} ${JSON.stringify(x)}`);
+      }
+      // 키웠다가 그려지기 전에 도로 줄인다.
+      const { tall } = await seen();
+      app.size('chat', 1280, 800);
+      await sees('커짐', (x) => x.tall > tall);
+      await size(600);
+      const quick = await seen();
+      assert.ok(!quick.shown && quick.end < 2, JSON.stringify(quick));
+      // 여러 줄을 쓰면 글자마다 입력 칸의 높이를 다시 잰다.
+      for (const text of ['하나\\n둘\\n셋\\n넷', '하나\\n둘\\n셋\\n넷다']) {
+        await app.eval('chat', `{ const i = document.getElementById("input"); i.value = "${text}"; i.dispatchEvent(new Event("input", { bubbles: true })); }`);
+        await frames(5);
+        const x = await seen();
+        assert.ok(!x.shown && x.end < 2, JSON.stringify(x));
+      }
+      await app.eval('chat', '{ const i = document.getElementById("input"); i.value = ""; i.dispatchEvent(new Event("input", { bubbles: true })); }');
+      // 위로 굴려 읽는 동안에는 새 소식이 와도 그 자리다.
+      await app.eval('chat', 'document.getElementById("flow").scrollTop = 40; dispatchEvent(new Event("redraw"))');
+      assert.equal((await sees('굴린 뒤의 단추', (x) => x.shown)).at, 40);
+      model.release();
+      await until('쉼', () => !running());
+      assert.equal((await seen()).at, 40);
+      await size(800);
     });
     await step('창을 닫아도 돌고, 메뉴에서 멈춘다', async () => {
       const before = ended();

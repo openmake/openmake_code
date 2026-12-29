@@ -152,7 +152,7 @@ fn block(b: &Value, file: &str, os: Os) -> Option<UpdateBlock> {
 }
 
 /// 숫자 판 비교 — 모자란 자리는 0.
-fn is_newer(a: &str, b: &str) -> bool {
+pub(crate) fn is_newer(a: &str, b: &str) -> bool {
     let parts = |s: &str| {
         let mut v: Vec<u64> = s.split('.').map(|p| p.parse().unwrap_or(0)).collect();
         while v.last() == Some(&0) {

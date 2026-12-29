@@ -127,7 +127,7 @@ function renderCard() {
   if (key === S.lastCardKey) return;
   S.lastCardKey = key;
   S.cardAns = -1;
-  keepFocus(host, () => paintCard(host, k, blocks, c));
+  keepPlace(() => keepFocus(host, () => paintCard(host, k, blocks, c)));
 }
 /** 도는 도구의 `name` 은 도구의 이름(`exec`)이다. 무엇에 쓰는지는 그 조각이 안다. */
 function nameOf(r) {
