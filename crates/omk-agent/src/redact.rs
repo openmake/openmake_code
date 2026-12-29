@@ -3,6 +3,7 @@
 use std::fmt;
 
 use omk_api::REDACT_MIN_BYTES;
+use omk_bridge_conn::find_text::find;
 
 pub(crate) const REDACTED: &str = "[REDACTED]";
 
@@ -34,22 +35,22 @@ impl Redactor {
             return text.to_owned();
         }
         // 값마다 다음에 나올 자리 — 지나친 것만 다시 찾아, 값이 많이 나와도 글의 길이에 비례한다.
-        let mut next: Vec<Option<usize>> = self.0.iter().map(|v| text.find(v.as_str())).collect();
+        let mut next: Vec<_> = self.0.iter().map(|v| find(text, v)).collect();
         let mut out = String::with_capacity(text.len());
         let mut at = 0;
         // 가장 먼저 나오는 값 — 같은 자리면 긴 것(목록의 앞)이다.
-        while let Some((start, i)) = next
+        while let Some(found) = next
             .iter()
-            .enumerate()
-            .filter_map(|(i, n)| n.map(|n| (n, i)))
-            .min()
+            .flatten()
+            .min_by_key(|found| found.start)
+            .cloned()
         {
-            out.push_str(&text[at..start]);
+            out.push_str(&text[at..found.start]);
             out.push_str(REDACTED);
-            at = start + self.0[i].len();
+            at = found.end;
             for (n, v) in next.iter_mut().zip(&self.0) {
-                if n.is_some_and(|n| n < at) {
-                    *n = text[at..].find(v.as_str()).map(|found| at + found);
+                if n.as_ref().is_some_and(|n| n.start < at) {
+                    *n = find(&text[at..], v).map(|n| at + n.start..at + n.end);
                 }
             }
         }
@@ -77,6 +78,15 @@ mod tests {
         );
         assert_eq!(format!("{r:?}"), "Redactor(2)");
         assert!(!format!("{r:?}").contains("SYNTH"));
+    }
+
+    #[test]
+    fn a_table_cell_reads_like_any_other_text() {
+        let r = Redactor::new(["12|SYNTHabc".to_owned(), "SYNTHabc".to_owned()]);
+        assert_eq!(
+            r.hide("| 12\\|SYNTHabc | SYNTHabc | 12|SYNTHabc | 12\\|SYNTH |"),
+            "| [REDACTED] | [REDACTED] | [REDACTED] | 12\\|SYNTH |"
+        );
     }
 
     #[test]
