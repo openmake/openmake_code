@@ -114,7 +114,8 @@ pub struct Deleted {
     /// 지운 폴더의 [`Place::short`] — 지우는 사이에 고른 폴더가 바뀔 수 있다. 모르면 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
-    /// 이제 없는 대화 — 화면은 이것의 탭을 닫는다.
+    /// 이제 없는 대화 — 화면에는 [`View::gone`] 으로 준다.
+    #[serde(skip)]
     pub ids: Vec<String>,
     pub gone: usize,
     /// 다른 창이 먼저 지워 이미 없던 것.
@@ -152,6 +153,8 @@ pub struct View {
     pub opened: u64,
     /// 마지막으로 지운 결과.
     pub deleted: Option<Deleted>,
+    /// 마지막으로 지운 대화들 — 화면은 이것의 탭을 닫는다. `deleted` 는 새로 찾으면 없어지므로 따로 늘 준다.
+    pub gone: Vec<String>,
     pub error: Option<Line>,
 }
 
@@ -709,6 +712,8 @@ pub struct Sessions {
     opened: u64,
     deleting: Option<Deleting>,
     deleted: Option<Deleted>,
+    /// 마지막으로 지운 대화들의 번호 — 다음에 지울 때까지 남는다.
+    gone: Vec<String>,
     listed: bool,
     turn: u64,
     /// 기다리는 목록과 열기, 지우기의 번호 — 0 은 없다. 다른 번호로 온 결과는 버린다.
@@ -735,6 +740,7 @@ impl Sessions {
             opened: self.opened,
             deleting,
             delete_turn,
+            gone: std::mem::take(&mut self.gone),
             ..Sessions::default()
         };
         self.list(None)
@@ -954,7 +960,10 @@ impl Sessions {
             Done::Deleted(r) if turn == self.delete_turn => {
                 (self.delete_turn, self.deleting) = (0, None);
                 match r {
-                    Ok(d) => self.deleted = Some(d),
+                    Ok(d) => {
+                        self.gone = d.ids.clone();
+                        self.deleted = Some(d);
+                    }
                     Err(e) => self.error = Some(e),
                 }
                 self.again()
@@ -1039,6 +1048,7 @@ impl Sessions {
             asking: self.is_asking() || self.is_asking_delete(),
             opened: self.opened,
             deleted: self.deleted.clone(),
+            gone: self.gone.clone(),
             error: self.error.as_ref().map(|e| s.line(e)),
         }
     }

@@ -143,9 +143,11 @@ fn after_the_user_agrees_github_is_asked_once_a_day() {
     let before = seconds(SystemTime::now());
     a.press(Button::Choice(0));
     a.fake.wait("check releases");
+    a.until("답을 받음", |a| {
+        a.settings.get().update_asked_at.unwrap() >= before
+    });
     let saved = a.settings.get();
     assert_eq!(saved.update_check, Some(true));
-    assert!(saved.update_asked_at.unwrap() >= before);
     assert_eq!(a.front(), None, "자동 확인의 실패는 알리지 않는다");
     // 다시 켜도 그날은 묻지 않는다.
     let b = App::serverless(saved.clone(), |_| {});
@@ -203,6 +205,7 @@ fn entering_a_server_drops_what_github_said() {
     a.set("", KEY, false);
     assert_eq!(a.front(), None);
     assert!(!a.update_item().contains("0.9.0"));
+    assert_eq!(a.settings.get().update_found, None);
     a.fake.wait("check http://localhost:52416");
     assert_eq!(a.checks("releases"), 1);
     // 허락을 묻던 창도 거둔다.
@@ -400,4 +403,141 @@ fn a_new_version_found_while_working_does_not_open_a_window() {
     // 일이 끝난 뒤의 확인은 묻는다.
     a.talk(done(End::Finished));
     a.until("물음", |a| a.front().as_deref() == Some(FOUND));
+}
+
+/// 기동 때의 자동 확인이 나갈 때를 넘긴다 — 뒤에 켠 앱이 물을 때까지 기다린다.
+fn after_the_first_look() {
+    let due = Settings {
+        update_check: Some(true),
+        ..Settings::default()
+    };
+    App::serverless(due, |_| {}).fake.wait("check releases");
+}
+
+/// "나중에" 한 새 판은 앱을 다시 켜도 GitHub 에 묻지 않고 메뉴와 대화 창에 남는다.
+#[test]
+fn a_version_put_off_is_still_there_after_restarting() {
+    let allowed = Settings {
+        update_check: Some(true),
+        ..Settings::default()
+    };
+    let a = App::serverless(allowed, |w| w.update = Some(newer("0.9.0")));
+    assert_eq!(a.title(), FOUND);
+    a.press(Button::Choice(1));
+    let saved = a.settings.get();
+    assert_eq!(saved.update_found.as_deref(), Some("0.9.0"));
+    let b = App::serverless(saved, |w| w.update = Some(newer("0.9.1")));
+    b.until("메뉴에 남음", |b| b.update_item().contains("0.9.0"));
+    let told = NewVersion {
+        version: "0.9.0".into(),
+        fetching: false,
+    };
+    assert_eq!(b.chat().update, Some(told));
+    after_the_first_look();
+    assert_eq!((b.asked(), b.front()), (vec![], None));
+    // 적힌 이름만 믿고 받지 않는다 — 누르면 다시 확인하고, 그때의 판을 묻는다.
+    b.handle.pick(Pick::CheckUpdates);
+    assert_eq!(b.title(), "새 버전 v0.9.1 이 있습니다 (현재 v0.8.0)");
+    assert_eq!(b.checks("releases"), 1);
+    assert!(!b.fake.all().iter().any(|l| l.starts_with("fetch")));
+    assert_eq!(b.settings.get().update_found.as_deref(), Some("0.9.1"));
+}
+
+#[test]
+fn what_is_not_a_newer_version_is_not_shown_after_restarting() {
+    let long = format!("0.9.{}", "1".repeat(17));
+    for odd in [
+        "0.8.0", "0.7.9", "v0.9.0", "0.9.0-rc", "0.9.0\n", "９.0", "1..2", ".9", ".", " ", &long,
+    ] {
+        let saved = Settings {
+            update_found: Some(odd.into()),
+            ..Settings::default()
+        };
+        let a = App::serverless(saved, |_| {});
+        a.until("지움", |a| a.settings.get().update_found.is_none());
+        assert_eq!(a.chat().update, None, "{odd}");
+    }
+}
+
+/// 서버를 쓰면 GitHub 에서 찾아 둔 것을 말하지 않는다. 바꿔 넣을 수 없는 자리에서도 설치를 약속하지 않는다.
+#[test]
+fn a_noted_version_is_only_for_a_serverless_app_that_can_be_replaced() {
+    let noted = |server: &str| Settings {
+        server: server.into(),
+        update_found: Some("0.9.0".into()),
+        ..Settings::default()
+    };
+    let a = App::serverless(noted("https://a:1"), |w| {
+        w.check_fails = Some(Text::key("update.network"));
+    });
+    a.fake.wait("check https://a:1");
+    let b = App::serverless(noted(""), |w| w.place = Some(Place::ReadOnly));
+    after_the_first_look();
+    for x in [a, b] {
+        assert_eq!(x.chat().update, None);
+        assert_eq!(x.settings.get(), noted(&x.settings.get().server));
+    }
+}
+
+#[test]
+fn github_taking_a_version_back_clears_what_was_noted() {
+    for said in [
+        Choice::None,
+        Choice::Latest,
+        Choice::Refused("0.9.0".into()),
+    ] {
+        let saved = Settings {
+            update_found: Some("0.9.0".into()),
+            ..Settings::default()
+        };
+        let a = App::serverless(saved, |w| w.update = Some(said));
+        a.until("메뉴에 남음", |a| a.chat().update.is_some());
+        a.handle.pick(Pick::CheckUpdates);
+        a.until("지움", |a| a.settings.get().update_found.is_none());
+        assert_eq!(a.chat().update, None);
+    }
+}
+
+/// 답이 오기 전에 앱을 껐다 켜면 한 시간 뒤에 다시 묻는다. 답을 받은 날에는 더 묻지 않는다.
+#[test]
+fn quitting_before_github_answers_does_not_lose_the_day() {
+    let (go, wait) = std::sync::mpsc::channel();
+    let allowed = Settings {
+        update_check: Some(true),
+        ..Settings::default()
+    };
+    let before = seconds(SystemTime::now());
+    let a = App::serverless(allowed, |w| w.check_wait = Some(wait));
+    a.fake.wait("check releases");
+    let early = a.settings.get();
+    let at = early.update_asked_at.unwrap();
+    let hour_left = before - (DAY - HOUR).as_secs();
+    assert!(
+        (hour_left..hour_left + 60).contains(&at),
+        "{at} {hour_left}"
+    );
+    go.send(()).unwrap();
+    a.until("온전한 때", |a| {
+        a.settings.get().update_asked_at.unwrap() >= before
+    });
+    let hour_later = Settings {
+        update_asked_at: Some(at - HOUR.as_secs()),
+        ..early
+    };
+    App::serverless(hour_later, |_| {})
+        .fake
+        .wait("check releases");
+}
+
+/// 쓰던 글이 있으면 날마다 확인할지 묻지 않고 다음 답까지 미룬다.
+#[test]
+fn writing_holds_the_daily_question() {
+    let a = App::serverless(Settings::default(), |_| {});
+    a.handle.focused(true);
+    a.handle.writing(true);
+    a.answered(End::Finished);
+    assert_eq!(a.front(), None);
+    a.handle.writing(false);
+    a.answered(End::Finished);
+    assert_eq!(a.front().as_deref(), Some(DAILY));
 }

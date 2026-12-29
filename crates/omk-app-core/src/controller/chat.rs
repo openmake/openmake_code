@@ -52,6 +52,7 @@ pub(super) enum Say {
     ShowDialog,
     Visible(bool),
     Focused(bool),
+    Writing(bool),
     /// 앞의 수는 [`Chat::look`].
     Ready(u64, By, String, Ready),
     /// 앞의 수는 [`Chat::engine_no`].
@@ -163,6 +164,11 @@ impl Chat {
 
 /// 바뀐 것은 [`Shell::chat_changed`] 로 알린다. 화면은 [`Handle::chat`] 으로 다시 읽는다.
 impl Handle {
+    /// 칸에 쓰던 글이 있는지만 받는다 — 글은 받지 않는다. 쓰는 중에는 묻는 창이 끼어들지 않는다.
+    pub fn writing(&self, on: bool) {
+        self.send(Msg::Chat(Say::Writing(on)));
+    }
+
     /// `since` 는 앞서 받은 값의 `seq`. 처음이면 0.
     pub async fn chat(&self, since: u64) -> Option<View> {
         self.ask(|tx| Msg::Chat(Say::View(since, tx))).await
@@ -382,6 +388,7 @@ impl<S: Shell> Controller<S> {
                     self.shell.chat_changed();
                 }
             }
+            Say::Writing(on) => self.daily.set_writing(on),
             Say::Focused(on) => {
                 self.chat.focused = on;
                 // 앱이 뒤에 있는 동안 터미널에서 가지를 바꿨을 수 있다.

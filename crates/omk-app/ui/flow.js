@@ -157,7 +157,7 @@ function renderFlow() {
     const fresh = el("div", "col"); fresh.id = "flowCol"; host.appendChild(fresh);
   }
   const col = $("flowCol");
-  const waiting = curState() === "opening" || (S.viewing && !isLive() && !S.looked.has(S.viewing));
+  const waiting = curState() === "opening" || unread();
   // 앞 세션의 서버를 껐다는 한 줄은 아무것도 시키지 않은 세션에도 온다. 처음 화면은 그대로 두고 아래에 적는다.
   const setup = !waiting && blocks.every((b) => b.kind === "note");
   document.body.dataset.first = setup ? String(setupStep()) : "";

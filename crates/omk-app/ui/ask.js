@@ -82,7 +82,8 @@ async function sendText(text) {
       if (k.draft === text) k.draft = "";
       k.answerOpen = false;
       k.follow = true;
-      if (S.viewing === to) { S.follow = true; offerEnd(); }
+      // 칸이 비며 대화의 자리가 커지면 끝이 보이는지 다시 잰다. 먼저 끝으로 옮겨야 그대로 따라간다.
+      if (S.viewing === to) { S.follow = true; toEnd(); offerEnd(); }
     } else why = (result && result.text) || t("chat.sendFailed");
   } catch (e) {
     why = t("chat.sendFailed");
@@ -108,6 +109,7 @@ function initComposer() {
     S.reject = "";
     renderComposer();
     fitInput(ta);
+    if (isWriting() !== S.writing) draw();
     updateAt(ta, box);
   });
   ta.addEventListener("keydown", (e) => {

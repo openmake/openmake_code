@@ -294,6 +294,44 @@ async function step(name, f) {
       app.size('chat', 1280, 800);
       await until('처음 크기', async () => (await seen())?.wide === 1280);
     });
+    await step('창의 높이를 줄이면 쉬는 중에는 "맨 아래로"가 보이고, 일하는 중에는 끝에 남는다', async () => {
+      const seen = () => app.eval('chat', `(() => { const f = document.getElementById("flow"); return { tall: innerHeight, shown: !document.getElementById("toBottom").hidden,
+        at: f.scrollTop, end: f.scrollHeight - f.scrollTop - f.clientHeight, max: f.scrollHeight - f.clientHeight, flips: window.flips }; })()`);
+      const size = async (h) => { app.size('chat', 1280, h); await until(`높이 ${h}`, async () => (await seen())?.tall === h); };
+      const bottom = () => until('끝에 섬', async () => {
+        await app.eval('chat', 'document.getElementById("flow").scrollTop = 1e6');
+        const x = await seen();
+        return x && !x.shown && x.end < 2 && x;
+      });
+      assert.ok((await bottom()).max > 100, '굴릴 것이 없다');
+      // 단추가 한 줄을 차지해 대화의 칸이 다시 작아진다. 그래도 한 번만 바뀐다.
+      await app.eval('chat', `window.flips = 0; new MutationObserver((l) => { window.flips += l.length; }).observe(document.getElementById("toBottom"), { attributeFilter: ["hidden"] });`);
+      const { at } = await seen();
+      await size(600);
+      await until('단추', async () => { const x = await seen(); return x.shown && x.end >= 24; });
+      // 화면이 스무 번 더 그려지는 동안 그대로다.
+      await app.eval('chat', 'window.drawn = 0; (function next() { if (++window.drawn < 20) requestAnimationFrame(next); })()');
+      await until('스무 번 그림', () => app.eval('chat', 'window.drawn >= 20'));
+      const small = await seen();
+      assert.deepEqual([small.shown, small.at, small.flips], [true, at, 1], JSON.stringify(small));
+      await size(800);
+      await until('다시 끝', async () => { const x = await seen(); return !x.shown && x.end < 24; });
+      model.replies.push({ text: '창을 줄이는 동안의 답', hold: true });
+      await ask('창을 줄여 볼게');
+      await app.sees('chat', '창을 줄이는 동안의 답');
+      for (const h of [600, 800, 600]) {
+        await size(h);
+        await until(`높이 ${h}에서 끝에 남음`, async () => { const x = await seen(); return !x.shown && x.end < 2; });
+      }
+      // 위로 굴려 읽는 동안에는 새 소식이 와도 그 자리다.
+      await app.eval('chat', 'document.getElementById("flow").scrollTop = 40; dispatchEvent(new Event("redraw"))');
+      await until('단추', async () => (await seen()).shown);
+      assert.equal((await seen()).at, 40);
+      model.release();
+      await until('쉼', () => !running());
+      assert.equal((await seen()).at, 40);
+      await size(800);
+    });
     await step('창을 닫아도 돌고, 메뉴에서 멈춘다', async () => {
       const before = ended();
       model.replies.push({ text: '오래 걸리는 답', hold: true });

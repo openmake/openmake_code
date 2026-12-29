@@ -924,10 +924,33 @@ test('지운 결과를 읽기 전에 새로 찾아도 탭을 거둔다', async (
   await until('읽음', () => c.run('S.looked.has("sort")'));
   c.run('invoke("chat_sessions_delete", { id: "sort" }).then(loadSessions)');
   await until('물음', () => c.run('!!S.pastData.deleting'));
-  // 다 지웠는데 화면은 아직 모른다. 찾으면 엔진은 결과를 버린다.
-  Object.assign(c.E, { deleting: null, deleted: { ids: ['sort'], gone: 1, missing: 0, busy: 0, failed: 0, why: null } });
-  c.run('findSessions()');
+  // 다 지웠는데 화면은 아직 모른다. 그사이 새로 찾아 엔진은 결과를 버렸고, 지운 번호만 남아 있다.
+  Object.assign(c.E, { deleting: null, deleted: null, gone: ['sort'] });
+  c.run('loadSessions()');
   await until('탭을 거둠', () => !c.run('openTabs().includes("sort")'));
+  assert.ok(!c.run('S.sessions.some((r) => r.id === "sort")'));
+});
+
+test('쓰는 중인지는 엔진에 알리되, 쓰던 글은 보낼 때까지 보내지 않는다', async (t) => {
+  const c = await open(t);
+  await until('쉼', () => !c.run('S.busy'));
+  const last = () => c.called('chat_view').at(-1).writing;
+  assert.equal(last(), false);
+  // 답이 흐르지 않아 다시 그릴 일이 없을 때도 곧 알린다.
+  c.type('비밀 이야기');
+  await until('쓰는 중', () => last() === true);
+  await until('쉼', () => !c.run('S.busy'));
+  const n = c.called('chat_view').length;
+  c.type('비밀 이야기 더');
+  assert.equal(c.called('chat_view').length, n, '글자마다 다시 읽는다');
+  c.type('  ');
+  await until('다 지움', () => last() === false);
+  c.type('비밀 이야기');
+  await until('쓰는 중', () => last() === true);
+  assert.ok(!JSON.stringify(c.SIM.calls).includes('비밀'), '쓰던 글을 보냈다');
+  c.key('Enter', { on: c.$('#input') });
+  await c.ended('done');
+  await until('보내고 빔', () => last() === false);
 });
 
 test('열려 있거나 다른 창이 쓰는 세션은 지우지 않고 까닭을 말한다', async (t) => {
@@ -1091,6 +1114,153 @@ test('줄인 답은 글줄 사이에서 자르고, 펴는 단추는 답의 이�
   assert.notEqual(c.$('#statusCard .ansClip'), before, '폭이 바뀌었는데 자른 자리를 다시 재지 않는다');
   c.button(TABLE['chat.ide.answerAll'], '#statusCard .who').click();
   assert.ok(!c.$('#statusCard .ansClip'), '펴지지 않았다');
+});
+
+/** 일하는 중인 세션 하나. 대화의 높이는 `flow.scrollHeight`, 보이는 높이는 `flow.clientHeight` 로 정하고, 자리는 진짜 창처럼 끝을 넘지 않는다. */
+async function working(t) {
+  const c = await open(t);
+  c.ask('허락 하나');
+  await until('묻는 중', () => c.run('S.liveState') === 'asking' && !c.run('S.busy'));
+  const flow = c.$('#flow');
+  let top = 0;
+  const within = (v) => Math.max(0, Math.min(v, flow.scrollHeight - flow.clientHeight));
+  Object.defineProperty(flow, 'scrollTop', { get: () => (top = within(top)), set: (v) => { top = within(v); } });
+  Object.assign(flow, { scrollHeight: 1000, clientHeight: 300 });
+  c.run('toEnd()');
+  const again = async () => { c.E.seq++; await c.run('draw()'); };
+  return { c, flow, down: c.$('#toBottom'), again, scroll: (v) => { flow.scrollTop = v; flow.fire('scroll'); } };
+}
+
+test('창을 줄이면 일하는 중에는 끝에 남고, 쉬는 중에는 끝으로 가는 단추를 둔다', async (t) => {
+  const { c, flow, down, scroll } = await working(t);
+  flow.clientHeight = 200;
+  c.resized(flow);
+  assert.deepEqual([flow.scrollTop, down.hidden], [800, true]);
+  // 위를 읽고 있으면 옮기지 않는다.
+  scroll(300);
+  flow.clientHeight = 150;
+  c.resized(flow);
+  assert.deepEqual([flow.scrollTop, down.hidden], [300, false]);
+  c.SIM.answer(true);
+  await until('쉼', () => c.run('S.liveState') === 'idle' && !c.run('S.busy'));
+  scroll(850);
+  assert.equal(down.hidden, true);
+  flow.clientHeight = 100;
+  c.resized(flow);
+  assert.deepEqual([flow.scrollTop, down.hidden], [850, false]);
+});
+
+test('끝으로 가는 단추가 한 줄을 차지해도 생겼다 없어졌다 하지 않는다', async (t) => {
+  const { c, flow, down } = await working(t);
+  c.SIM.answer(true);
+  await until('쉼', () => c.run('S.liveState') === 'idle' && !c.run('S.busy'));
+  let room = 300;
+  Object.defineProperty(flow, 'clientHeight', { get: () => room - (down.hidden ? 0 : 40) });
+  for (const [size, at] of [[300, 0], [300, 660], [300, 700], [260, 700], [110, 700], [320, 700], [320, 650]]) {
+    room = size;
+    flow.scrollTop = at;
+    const seen = [];
+    // 칸의 크기가 달라질 때마다 알림이 온다. 더 달라지지 않을 때까지 돌린다.
+    for (let was = -1; was !== flow.clientHeight && seen.length < 9;) { was = flow.clientHeight; c.resized(flow); seen.push(down.hidden); }
+    assert.ok(seen.length <= 3, `크기 ${size}, 자리 ${at}: ${seen}`);
+  }
+});
+
+test('굴린 알림보다 새 소식이 먼저 와도 끝으로 되돌리지 않고, 굴리지 않았으면 끝을 따라간다', async (t) => {
+  const { flow, down, again, c } = await working(t);
+  flow.scrollHeight = 1400;
+  await again();
+  assert.equal(flow.scrollTop, 1100, '끝을 따라가지 않는다');
+  // 칸이 커지거나 내용이 줄어 브라우저가 자리를 옮긴 것은 굴린 것이 아니다.
+  flow.clientHeight = 500;
+  assert.equal(flow.scrollTop, 900);
+  await again();
+  flow.scrollHeight = 1200;
+  await again();
+  flow.scrollHeight = 1500;
+  await again();
+  assert.deepEqual([flow.scrollTop, down.hidden], [1000, true]);
+  // 스크롤의 알림은 아직 오지 않았다.
+  flow.scrollTop = 400;
+  flow.scrollHeight = 1800;
+  await again();
+  assert.deepEqual([flow.scrollTop, down.hidden], [400, false]);
+  down.click();
+  flow.scrollHeight = 2000;
+  await again();
+  assert.equal(flow.scrollTop, 1500);
+  c.SIM.answer(true);
+});
+
+test('탭을 바꾸거나 대화를 가려도 굴려 둔 자리를 잃지 않는다', async (t) => {
+  const { c, flow, again, scroll } = await working(t);
+  const live = c.E.id;
+  scroll(300);
+  // 좁은 창에서 "바뀐 파일"을 보면 대화의 칸은 크기가 없다. 다시 보이면 브라우저가 앞의 자리로 돌려놓는다.
+  Object.assign(flow, { clientHeight: 0, scrollHeight: 0 });
+  c.resized(flow);
+  await again();
+  Object.assign(flow, { clientHeight: 300, scrollHeight: 1000, scrollTop: 300 });
+  c.resized(flow);
+  await again();
+  assert.equal(flow.scrollTop, 300);
+  // 아직 읽지 않은 세션은 비어 있다. 그동안 온 알림이 자리를 덮어쓰지 않는다.
+  c.run('Object.assign(keepOf("sort"), { scroll: 200, follow: false })');
+  const look = c.SIM.api.chat_session_look;
+  let go;
+  c.SIM.api.chat_session_look = async (a) => { await new Promise((r) => { go = r; }); return look(a); };
+  c.run('goTab("sort")');
+  flow.scrollHeight = 300;
+  flow.fire('scroll');
+  c.resized(flow);
+  await again();
+  await until('읽는 중', () => go);
+  flow.scrollHeight = 1000;
+  go();
+  await until('읽음', () => c.run('S.looked.has("sort")'));
+  assert.equal(flow.scrollTop, 200);
+  assert.equal(c.run(`keepOf("${live}").scroll`), 300);
+  c.run(`goTab("${live}")`);
+  assert.equal(flow.scrollTop, 300);
+  c.SIM.answer(true);
+});
+
+test('다른 탭을 보는 사이에 끝난 세션으로 돌아와 글을 쳐도 보던 자리에 있다', async (t) => {
+  const { c, flow, down, again } = await working(t);
+  const live = c.E.id;
+  c.run('newTab()');
+  c.SIM.answer(true);
+  await until('쉼', () => c.run('S.liveState') === 'idle' && !c.run('S.busy'));
+  flow.scrollTop = 0;
+  // 시킨 말이 맨 위라 옮길 것이 없고, 그래서 스크롤의 알림도 오지 않는다.
+  c.run(`goTab("${live}")`);
+  assert.deepEqual([flow.scrollTop, down.hidden], [0, false]);
+  c.type('다음 일');
+  await again();
+  assert.equal(flow.scrollTop, 0);
+});
+
+test('보낸 뒤 칸이 비며 대화의 자리가 커져도 새 답을 따라간다', async (t) => {
+  const c = await open(t);
+  c.ask('하나 짧게');
+  await c.ended('done');
+  const flow = c.$('#flow');
+  Object.assign(flow, { scrollHeight: 1000, clientHeight: 300, scrollTop: 100 });
+  flow.fire('scroll');
+  const view = c.SIM.api.chat_view;
+  let held = [];
+  c.ask('허락 둘');
+  c.SIM.api.chat_view = async (a) => { await new Promise((r) => held.push(r)); return view(a); };
+  await until('칸이 빔', () => c.$('#input').value === '');
+  flow.clientHeight = 340;
+  c.resized(flow);
+  c.SIM.api.chat_view = view;
+  held.forEach((f) => f());
+  flow.scrollHeight = 1200;
+  await until('묻는 중', () => c.run('S.liveState') === 'asking' && !c.run('S.busy'));
+  assert.ok(flow.scrollTop >= 860, String(flow.scrollTop));
+  assert.ok(c.run('S.follow') && c.$('#toBottom').hidden);
+  c.SIM.answer(true);
 });
 
 test('끝난 일은 시킨 말부터 보이고, 바로 다시 그려도 그 자리에 있다', async (t) => {

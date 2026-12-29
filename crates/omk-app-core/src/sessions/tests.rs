@@ -574,9 +574,10 @@ fn the_end_of_a_deletion_is_told_after_moving() {
     assert!(matches!(p.drive(&mut s, step), Step::None));
     let v = view(&s);
     assert!(!v.deleting);
+    assert_eq!(v.gone, [id]);
     assert_eq!(
         serde_json::to_value(v.deleted).unwrap(),
-        json!({"folder": short("work"), "ids": [id], "gone": 0, "missing": 1, "busy": 0, "failed": 0, "why": null})
+        json!({"folder": short("work"), "gone": 0, "missing": 1, "busy": 0, "failed": 0, "why": null})
     );
 }
 
@@ -647,7 +648,7 @@ fn what_the_screen_gets() {
     v["rows"][0]["when"] = json!("12/29 00:43");
     assert_eq!(
         v,
-        json!({"folder": "~/work", "opening": null, "deleting": false, "asking": false, "opened": 0, "deleted": null, "all": false, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
+        json!({"folder": "~/work", "opening": null, "deleting": false, "asking": false, "opened": 0, "deleted": null, "gone": [], "all": false, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
             {"id": id, "folder": {"name": "work", "short": short("work")}, "title": "질문", "when": "12/29 00:43", "turns": 1, "state": "ok", "why": null, "hit": null}
         ]})
     );

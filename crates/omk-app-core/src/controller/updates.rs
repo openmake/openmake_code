@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{Controller, Shell, UPDATE_LOOK, due};
+use super::{Controller, Place, Shell, UPDATE_LOOK, due};
 use crate::chat::model::NewVersion;
 use crate::dialog::{Message, Then};
 use crate::identity::DEFAULT_SERVER;
@@ -13,7 +13,10 @@ use crate::key;
 use crate::l10n::Text;
 use crate::menu::Update;
 use crate::settings::Settings;
-use crate::update::Feed;
+use crate::update::{Feed, is_newer};
+
+/// 설정에 적힌 새 판의 이름은 이보다 길지 않다.
+const VERSION_MAX: usize = 20;
 
 /// 공개 릴리스를 날마다 확인하는 일.
 #[derive(Debug, Default)]
@@ -26,6 +29,10 @@ pub(super) struct Daily {
     offered: bool,
     /// 이전이 끝나기 전에 메뉴에서 물었다.
     early: bool,
+    /// 설정에 적힌 새 판 — 공개 릴리스에서 찾은 것만 적는다.
+    noted: Option<String>,
+    /// 대화 창의 칸에 쓰던 글이 있다.
+    writing: bool,
 }
 
 impl Daily {
@@ -35,6 +42,7 @@ impl Daily {
             asked_at: s
                 .update_asked_at
                 .and_then(|n| UNIX_EPOCH.checked_add(Duration::from_secs(n))),
+            noted: s.update_found.clone(),
             ..Daily::default()
         }
     }
@@ -51,6 +59,10 @@ impl Daily {
 
     pub(super) fn is_allowed(&self) -> bool {
         self.allowed == Some(true)
+    }
+
+    pub(super) fn set_writing(&mut self, on: bool) {
+        self.writing = on;
     }
 }
 
@@ -90,18 +102,58 @@ impl<S: Shell> Controller<S> {
         }
     }
 
-    /// 공개 릴리스에 묻기 바로 앞 — 답이 무엇이든 하루를 기다리므로 먼저 적는다.
+    /// 공개 릴리스에 묻기 바로 앞. 답이 오기 전에 앱을 끄면 그날의 확인을 건너뛰지 않게, 디스크에는 닿지 못했을 때처럼 당겨 적는다.
     pub(super) fn asks_releases(&mut self) {
+        let now = SystemTime::now();
+        self.asked_releases(self.soon_again(now));
+        self.daily.asked_at = Some(now);
+    }
+
+    /// 공개 릴리스에 묻던 것이 끝났다. 닿기만 했으면 답이 무엇이든 하루를 기다린다.
+    pub(super) fn answered_releases(&mut self) {
         self.asked_releases(SystemTime::now());
+    }
+
+    /// 공개 릴리스에서 찾은 판을 설정에 남기거나(`None` 이면) 지운다. 적힌 것과 같으면 쓰지 않는다.
+    pub(super) fn note_found(&mut self, version: Option<&str>) {
+        if self.daily.noted.as_deref() != version {
+            self.daily.noted = version.map(str::to_owned);
+            self.settings.save_update_found(version);
+        }
+    }
+
+    /// 지난번에 찾아 둔 판을 GitHub 에 묻지 않고 메뉴에 되살린다. 받을 때는 다시 확인하므로 이름만 믿고 받는 일은 없다.
+    ///
+    /// 서버를 쓰면(또는 쓰는지 모르면) 그대로 둔다.
+    pub(super) fn restore_found(&mut self) {
+        if self.feed() != Feed::Releases {
+            return;
+        }
+        let Some(v) = self.daily.noted.clone() else {
+            return;
+        };
+        let plain = v.len() <= VERSION_MAX
+            && v.split('.')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        if !plain || !is_newer(&v, &self.version) {
+            self.note_found(None);
+        } else if self.backend.place() == Place::Ready {
+            self.found = Update::Available(v);
+        }
     }
 
     /// 공개 릴리스에 닿지 못했다. 하루를 기다리면 늘 인터넷 없이 켜는 사람은 새 판을 끝내 모른다.
     pub(super) fn missed_releases(&mut self) {
         let now = SystemTime::now();
-        let early = self.update_every.saturating_sub(UPDATE_LOOK);
-        self.asked_releases(now.checked_sub(early).unwrap_or(now));
+        self.asked_releases(self.soon_again(now));
         // 물을 때를 보는 것이 조금 일러 한 번을 거르지 않게 함께 센다.
         self.update_at = Some(Instant::now() + self.update_every.min(UPDATE_LOOK));
+    }
+
+    /// [`UPDATE_LOOK`] 뒤에 다시 물을 만큼 당긴 때.
+    fn soon_again(&self, now: SystemTime) -> SystemTime {
+        let early = self.update_every.saturating_sub(UPDATE_LOOK);
+        now.checked_sub(early).unwrap_or(now)
     }
 
     fn asked_releases(&mut self, at: SystemTime) {
@@ -111,9 +163,10 @@ impl<S: Shell> Controller<S> {
         }
     }
 
-    /// 답을 하나 마쳤다. 서버 없이 쓰는 사람이 창을 보고 있으면 날마다 확인해도 되는지 한 번 묻는다. 다른 일을 하는 중이면 다음 답까지 미룬다.
+    /// 답을 하나 마쳤다. 서버 없이 쓰는 사람이 창을 보고 있으면 날마다 확인해도 되는지 한 번 묻는다. 다른 일을 하거나 글을 쓰는 중이면 다음 답까지 미룬다.
     pub(super) fn offer_daily(&mut self, away: bool) {
         if away
+            || self.daily.writing
             || self.daily.offered
             || self.daily.allowed.is_some()
             || self.model.is_stopping()

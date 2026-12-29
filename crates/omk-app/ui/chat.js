@@ -10,7 +10,7 @@ const S = {
   sessions: [], pastData: null, pastOpen: false, pastFind: "", overflowOpen: false, closeAsk: null, popNode: null,
   narrowPane: "flow", whereOpen: null, toolsData: null, doneTabs: new Map(),
   changed: null, changedTurn: 0, toolCache: new Map(), diffCache: new Map(), diffTurn: 0, slid: [],
-  rowNodes: new Map(), rowHash: new Map(), flowSession: undefined,
+  at: undefined, writing: false, rowNodes: new Map(), rowHash: new Map(), flowSession: undefined,
   told: "", lastCardKey: "", lastTabsKey: "", lastTopKey: "", lastRightKey: "", lastPastKey: "", pastWhy: null, fileNodes: new Map(), keep: new Map()
 };
 // 줄의 종류와 그 이름. `mcp` 의 이름은 서버가 준다.
@@ -46,6 +46,8 @@ for (const name of ["draft", "reject", "openRows", "openGroups", "closedFiles", 
 function pending() { return S.opening !== undefined && S.opening === S.viewing && S.liveId === S.openFrom && S.liveState !== "opening"; }
 /** 보는 탭이 엔진이 연 세션인가. 새 탭(null)은 열린 세션이 없을 때만 그렇다. */
 function isLive() { return !pending() && ((S.opening !== undefined && S.opening === S.viewing) || S.viewing === S.liveId); }
+/** 보는 탭의 기록을 아직 읽지 않았다. */
+function unread() { return !!S.viewing && !isLive() && !S.looked.has(S.viewing); }
 function curState() { return pending() ? "opening" : isLive() ? S.liveState : "idle"; }
 /** 지금 열리거나 일하는 세션. 여는 동안에는 엔진이 아직 이름을 주지 않는다. */
 function busyId() { return S.opening !== undefined ? S.opening : S.liveId; }
@@ -171,13 +173,16 @@ function renderAll() {
   renderComposer();
   renderChanges();
 }
+function isWriting() { return $("input").value.trim() !== ""; }
 async function draw() {
   if (S.busy) { S.again = true; return; }
   S.busy = true;
   try {
     do {
       S.again = false;
-      const v = await invoke("chat_view", { since: S.seq });
+      // 쓰는 중인지만 알린다. 쓰던 글은 보낼 때까지 이 창에만 있다.
+      S.writing = isWriting();
+      const v = await invoke("chat_view", { since: S.seq, writing: S.writing });
       S.seq = v.seq;
       acceptView(v);
     } while (S.again);
@@ -186,6 +191,8 @@ async function draw() {
   } finally { S.busy = false; }
 }
 function acceptView(v) {
+  // 굴렸는데 스크롤의 알림이 아직 오지 않았다. 다시 그리기 전에 적지 않으면 끝으로 되돌린다.
+  if (S.at !== undefined && $("flow").scrollTop !== S.at) seeEnd();
   const oldLive = S.liveId, oldState = S.liveState, wasLive = isLive(), first = S.view === null;
   S.view = v;
   S.liveState = v.state || "none";
@@ -258,7 +265,7 @@ function acceptView(v) {
   // 펴 놓고 보는 중이면 더 본 줄이 접히니 다시 찾지 않는다.
   if (newer && !(S.pastOpen && S.pastData)) findSessions();
   else if (newer || S.pastOpen || (S.pastData && (S.pastData.loading || S.pastData.deleting))) loadSessions();
-  if (S.viewing && !isLive() && !S.looked.has(S.viewing)) look(S.viewing);
+  if (unread()) look(S.viewing);
   if (S.follow && isLive()) { if (oldState !== "idle" && oldState !== "opening" && S.liveState === "idle") { toTask(); seeEnd(); } else toEnd(); }
 }
 /** 앞의 것이 더 있는가. 열지 않은 세션의 조각 번호는 1 부터가 아니라 엔진이 주는 `more` 로만 안다. */
@@ -297,18 +304,22 @@ async function look(id) {
   toKept();
   loadChanged();
 }
-function toEnd() { const f = $("flow"); f.scrollTop = f.scrollHeight; }
+function toEnd() { const f = $("flow"); f.scrollTop = f.scrollHeight; S.at = f.scrollTop; }
 /** 끝난 일은 시킨 말부터 보인다. */
 function toTask() {
   const q = [...curBlocks()].reverse().find((b) => b.kind === "question");
   const node = q && S.rowNodes.get(q.id);
   const f = $("flow");
   if (node) f.scrollTop += node.getBoundingClientRect().top - f.getBoundingClientRect().top - 8;
+  S.at = f.scrollTop;
 }
 /** 끝을 보고 있는지 다시 잰다. 자리를 옮긴 뒤 바로 부른다 — 스크롤의 알림은 늦게 와서, 그 사이에 다시 그리면 끝으로 되돌아간다. */
 function seeEnd() {
   const f = $("flow");
+  // 좁은 창에서 "바뀐 파일"을 보는 동안에는 대화의 자리가 없고, 아직 읽지 않은 세션은 비어 있다. 그 자리를 이 탭의 자리로 적지 않는다.
+  if (!f.clientHeight || unread()) { offerEnd(); return; }
   S.follow = f.scrollHeight - f.scrollTop - f.clientHeight < 24;
+  S.at = f.scrollTop;
   Object.assign(curKeep(), { scroll: f.scrollTop, follow: S.follow });
   offerEnd();
 }
@@ -316,9 +327,14 @@ function toKept() {
   const k = curKeep();
   S.follow = k.follow;
   if (!k.follow) $("flow").scrollTop = k.scroll;
-  else if (curState() === "idle") toTask();
+  else if (curState() === "idle") { toTask(); seeEnd(); }
   else toEnd();
+  S.at = $("flow").scrollTop;
   offerEnd();
+}
+/** 대화의 칸이 커지거나 작아졌다. 일하는 중에 끝을 보고 있었으면 끝에 남고, 아니면 끝이 보이는지 다시 잰다. */
+function flowSized() {
+  if (S.follow && isLive() && curState() !== "idle") { toEnd(); offerEnd(); } else seeEnd();
 }
 /** 끝을 보고 있지 않으면 끝으로 가는 단추를 둔다. 단추의 줄 때문에 대화가 거의 안 남는 작은 창에는 두지 않는다. */
 function offerEnd() {
@@ -364,7 +380,7 @@ async function loadSessions() {
   try {
     const v = await invoke("chat_sessions");
     // 지운 뒤 목록을 다시 읽을 때까지는 지운 세션이 남아 온다.
-    const gone = (v.deleted && v.deleted.ids) || [];
+    const gone = v.gone || [];
     S.sessions = (v.rows || []).filter((r) => !gone.includes(r.id));
     gone.forEach(forget);
     // 찾는 동안에는 맞는 세션만 온다. 탭의 이름은 앞서 안 것을 쓴다.
@@ -545,9 +561,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   addEventListener("redraw", draw);
   $("flow").addEventListener("scroll", seeEnd);
   // 카드가 커지거나 창이 작아지면 남는 자리가 달라진다.
-  new ResizeObserver(offerEnd).observe($("flow"));
+  new ResizeObserver(flowSized).observe($("flow"));
   $("toBottom").addEventListener("click", () => {
-    const f = $("flow"); f.scrollTop = f.scrollHeight; S.follow = true; $("toBottom").hidden = true; curKeep().follow = true;
+    toEnd(); S.follow = true; $("toBottom").hidden = true; curKeep().follow = true;
   });
   const grip = $("gripR");
   // 값은 오른쪽 칸의 폭(%)이다. 끌거나 창이 바뀌어도 맞춘다.

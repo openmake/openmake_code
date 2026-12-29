@@ -703,3 +703,23 @@ fn what_could_not_be_deleted_says_why() {
     p.ask_delete(&id);
     assert_eq!(p.agree(), gone(1));
 }
+
+/// 새로 찾거나 폴더를 옮기면 지운 결과는 없어진다. 지운 대화의 번호는 남아, 결과를 읽지 못한 화면도 탭을 닫는다.
+#[test]
+fn deleted_ids_survive_a_find() {
+    let p = Past::new("delete-gone");
+    let id = p.here();
+    p.list();
+    p.ask_delete(&id);
+    assert_eq!(p.agree(), gone(1));
+    assert_eq!(p.view().gone, vec![id.clone()]);
+    p.app.handle.sessions_find("없는말".into(), true);
+    let v = p.until("찾기", |v| !v.loading);
+    assert_eq!((v.deleted, &v.gone), (None, &vec![id.clone()]));
+    // 지울 것이 없는 지우기는 앞의 것을 지우지 않는다.
+    p.app.handle.sessions_find(String::new(), false);
+    p.until("찾기", |v| !v.loading);
+    p.app.handle.sessions_delete_all();
+    let v = p.until("지울 것이 없음", |v| v.deleted.is_some());
+    assert_eq!(v.gone, [id]);
+}
