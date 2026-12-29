@@ -11,6 +11,8 @@ let composerEls = null;
  */
 async function opened(target, k) {
   let quietFor = 0;
+  // 이어서 몇 번이나 묻지도 열지도 않고 있었나.
+  let nothing = 0;
   for (let left = 600; left > 0;) {
     await new Promise((r) => setTimeout(r, 100));
     // 저장하지 못하는 세션에는 번호가 없다. 여는 것을 보았거나 앞에 열린 것이 없었으면, 쉬는 상태가 열렸다는 말이다.
@@ -19,14 +21,14 @@ async function opened(target, k) {
     if (S.liveState === "none" && S.openSeen) return false;
     // 폴더를 믿는지, 서버를 켤지도 여는 동안 묻는다. 멈추기가 있어 갇히지 않는다.
     if (S.liveState === "opening" || S.liveState === "asking") { quietFor = 0; openAsks(false); continue; }
-    if (++quietFor % 10 !== 3) { left--; continue; }
+    if (++quietFor % 10 !== 3) { if (!S.openAsk) left--; continue; }
     if (target === null) { if (quietFor >= 30) return false; continue; }
     const v = await invoke("chat_sessions").catch(() => null);
     openAsks(!!(v && v.asking));
-    if (!v || v.asking) continue;
-    if (v.opening) { left -= 10; continue; }
-    // 막 열기 시작했으면 아직 상태가 오지 않았을 수 있다. 한 번 더 본다.
-    if (!v.error && quietFor < 20) continue;
+    if (!v) continue;
+    // 다 묻고 막 열기 시작했으면 "여는 중"은 `chat_view` 로 따로 오고 있다. 그 사이를 그만둔 것으로 알지 않게 한 번은 더 본다.
+    if (v.asking || v.opening) { nothing = 1; if (v.opening) left -= 10; continue; }
+    if (!v.error && ++nothing < 3) continue;
     if (v.error) k.reject = v.error;
     return false;
   }

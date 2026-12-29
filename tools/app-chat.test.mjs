@@ -802,6 +802,65 @@ test('사람이 그만둔 것을 열지 못했다고 하지 않는다', async (t
   await until('까닭', () => c.text('#reject') === TABLE['chat.ide.notOpened']);
 });
 
+/** 다른 연결로 이어 가도 되는지 묻는 데까지. */
+async function askedToMove(t) {
+  const c = await open(t, 'ask=1');
+  await c.past('할 일 목록 정렬');
+  await until('읽음', () => c.text('#statusCard').includes('정렬 기준을 고정했습니다.'));
+  c.ask('이어서 짧게');
+  await until('묻는 중', () => c.button(TABLE['chat.showDialog'], '#statusCard'));
+  return c;
+}
+/** 목록이 "묻지 않는다"고 먼저 답하고, 대화의 상태는 그보다 늦게 온다. `before` 는 목록이 그렇게 답하기 바로 앞에 부른다. */
+function lateState(c, before) {
+  const { chat_view: view, chat_sessions: list } = c.SIM.api;
+  c.SIM.api.chat_view = async (a) => { const v = view(a); await new Promise((r) => setTimeout(r, 60)); return v; };
+  c.SIM.api.chat_sessions = () => { before(); return list(); };
+}
+
+test('한참 묻다가 허락해도 보낸 글이 간다 — "여는 중"이 목록의 답보다 늦게 와도', async (t) => {
+  const c = await askedToMove(t);
+  await new Promise((r) => setTimeout(r, 2500));
+  let once = false;
+  lateState(c, () => { if (!once) { once = true; c.SIM.answer(true); } });
+  await until('보냄', () => c.called('chat_send').length === 1);
+  assert.deepEqual({ ...c.called('chat_send')[0] }, { text: '이어서 짧게', session: 'sort' });
+  await c.ended('done');
+  assert.equal(c.text('#reject'), '');
+  assert.equal(c.$('#input').value, '');
+});
+
+test('여는 준비가 길어도 보낸 글이 간다', async (t) => {
+  const c = await askedToMove(t);
+  const list = c.SIM.api.chat_sessions;
+  // 진짜 엔진은 허락한 뒤에 한 번 더 보고 연다. 그동안 목록은 `opening` 이라고 한다.
+  c.SIM.api.chat_sessions = () => ({ ...list(), asking: false, opening: 'sort' });
+  await new Promise((r) => setTimeout(r, 2500));
+  c.SIM.api.chat_sessions = list;
+  let once = false;
+  lateState(c, () => { if (!once) { once = true; c.SIM.answer(true); } });
+  await until('보냄', () => c.called('chat_send').length === 1);
+  await c.ended('done');
+});
+
+test('묻는 동안은 시간을 세지 않는다', async (t) => {
+  // 0.1초씩 자는 것만 100배로 빨리 돌린다 — 2분이 1초 남짓이다.
+  const c = await open(t, 'ask=1');
+  c.run('{ const real = setTimeout; setTimeout = (f, ms) => real(f, ms === 100 ? 1 : ms); }');
+  await c.past('할 일 목록 정렬');
+  await until('읽음', () => c.text('#statusCard').includes('정렬 기준을 고정했습니다.'));
+  c.ask('이어서 짧게');
+  await until('묻는 중', () => c.button(TABLE['chat.showDialog'], '#statusCard'));
+  const asked = c.called('chat_sessions').length;
+  // 목록은 열 번에 한 번 묻는다 — 120번이면 2분이다.
+  await until('2분', () => c.called('chat_sessions').length > asked + 120, 20000);
+  assert.ok(c.button(TABLE['chat.showDialog'], '#statusCard'), '묻는 동안 확인 창 보기가 사라졌다');
+  assert.equal(c.text('#reject'), '');
+  c.SIM.answer(true);
+  await until('보냄', () => c.called('chat_send').length === 1);
+  await c.ended('done');
+});
+
 test('저장하지 못해 번호가 없는 세션에서도 첫 글이 간다', async (t) => {
   const c = await open(t, 'noid=1&start=');
   c.ask('만들어 줘 짧게');
