@@ -263,7 +263,7 @@ function acceptView(v) {
   if (newer && !(S.pastOpen && S.pastData)) findSessions();
   else if (newer || S.pastOpen || (S.pastData && S.pastData.loading)) loadSessions();
   if (S.viewing && !isLive() && !S.looked.has(S.viewing)) look(S.viewing);
-  if (S.follow && isLive()) { if (oldState !== "idle" && oldState !== "opening" && S.liveState === "idle") toTask(); else toEnd(); }
+  if (S.follow && isLive()) { if (oldState !== "idle" && oldState !== "opening" && S.liveState === "idle") { toTask(); seeEnd(); } else toEnd(); }
 }
 /** 앞의 것이 더 있는가. 열지 않은 세션의 조각 번호는 1 부터가 아니라 엔진이 주는 `more` 로만 안다. */
 function hasEarlier() {
@@ -308,6 +308,13 @@ function toTask() {
   const node = q && S.rowNodes.get(q.id);
   const f = $("flow");
   if (node) f.scrollTop += node.getBoundingClientRect().top - f.getBoundingClientRect().top - 8;
+}
+/** 끝을 보고 있는지 다시 잰다. 자리를 옮긴 뒤 바로 부른다 — 스크롤의 알림은 늦게 와서, 그 사이에 다시 그리면 끝으로 되돌아간다. */
+function seeEnd() {
+  const f = $("flow");
+  S.follow = f.scrollHeight - f.scrollTop - f.clientHeight < 24;
+  Object.assign(curKeep(), { scroll: f.scrollTop, follow: S.follow });
+  offerEnd();
 }
 function toKept() {
   const k = curKeep();
@@ -506,12 +513,7 @@ function paintNarrow(host) {
 document.addEventListener("DOMContentLoaded", async () => {
   await localize();
   addEventListener("redraw", draw);
-  $("flow").addEventListener("scroll", () => {
-    const f = $("flow");
-    S.follow = f.scrollHeight - f.scrollTop - f.clientHeight < 24;
-    Object.assign(curKeep(), { scroll: f.scrollTop, follow: S.follow });
-    offerEnd();
-  });
+  $("flow").addEventListener("scroll", seeEnd);
   // 카드가 커지거나 창이 작아지면 남는 자리가 달라진다.
   new ResizeObserver(offerEnd).observe($("flow"));
   $("toBottom").addEventListener("click", () => {
@@ -551,6 +553,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!e.target.closest("#pastPop,#pastBtn,#overflowBtn,.where,.askClose,.tab .x")) closePops();
   });
   addEventListener("resize", renderTabs);
+  // 폭이 바뀌면 글줄이 다시 접힌다. 자른 자리도 다시 잰다.
+  addEventListener("resize", () => { if (document.querySelector("#statusCard .ansClip")) { S.lastCardKey = ""; renderCard(); } });
   initComposer();
   await draw();
 });

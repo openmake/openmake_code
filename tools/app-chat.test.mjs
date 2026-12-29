@@ -742,3 +742,62 @@ test('저장하지 못해 번호가 없는 세션에서도 첫 글이 간다', a
   assert.equal(c.text('#reject'), '');
   assert.equal(c.$('#input').value, '');
 });
+
+test('모델이 답하지 못한 카드에서 연결 창을 연다', async (t) => {
+  const c = await open(t);
+  c.ask('오류');
+  await c.ended('failed');
+  const b = await until('단추', () => c.button(TABLE['chat.ide.openConn'], '#statusCard'));
+  assert.equal(c.called('chat_open_connect').length, 0);
+  b.click();
+  assert.equal(c.called('chat_open_connect').length, 1);
+  assert.equal(c.all('#statusCard .acts .btn')[0].textContent, TABLE['chat.ide.retry'], '먼저 누를 것은 다시 시도다');
+});
+
+test('줄인 답은 글줄 사이에서 자르고, 펴는 단추는 답의 이름 줄에 있다', async (t) => {
+  const c = await open(t);
+  // 20 높이의 줄이 25 마다 있고, 칸은 88 까지 보인다 — 넷째 줄(75~95)이 걸친다.
+  const line = (top) => ({ top, bottom: top + 20, width: 50, height: 20 });
+  const cut = (rects, clientHeight) => {
+    let at = -1;
+    c.document.createTreeWalker = (_, what) => ({ nextNode: () => what === 4 && ++at < rects.length, get currentNode() { return rects[at]; } });
+    c.document.createRange = () => ({ selectNodeContents(n) { this.n = n; }, getClientRects() { return [this.n]; } });
+    const wrap = { style: { setProperty(k, v) { this[k] = v; } }, clientHeight, getBoundingClientRect: () => ({ top: 0 }) };
+    c.run('clipLines')(wrap);
+    return wrap.style['max-height'];
+  };
+  assert.equal(cut([0, 25, 50, 75, 100].map(line), 88), '75px');
+  assert.equal(cut([0, 25, 50, 75].map(line), 97), '97px', '걸친 줄이 없으면 그대로다');
+  // 한 줄 안에서 높이가 다른 조각: 큰 것의 위로 올리면 작은 것도 함께 가린다.
+  assert.equal(cut([line(0), line(25), { ...line(50), top: 48 }, line(50)], 60), '48px');
+  assert.equal(cut([{ ...line(0), bottom: 200 }], 88), '88px', '첫 줄까지 가리지는 않는다');
+
+  c.ask('하나');
+  await c.ended('done');
+  assert.ok(!c.button(TABLE['chat.ide.answerAll'], '#statusCard'), '다 보이는데 펴는 단추가 있다');
+  const make = c.document.createElement;
+  c.document.createElement = (tag) => { const e = make(tag); if (tag === 'div') Object.assign(e, { scrollHeight: 300, clientHeight: 88 }); return e; };
+  c.run('S.lastCardKey = ""; renderCard()');
+  const before = c.$('#statusCard .ansClip');
+  c.run('dispatchEvent({ type: "resize" })');
+  assert.notEqual(c.$('#statusCard .ansClip'), before, '폭이 바뀌었는데 자른 자리를 다시 재지 않는다');
+  c.button(TABLE['chat.ide.answerAll'], '#statusCard .who').click();
+  assert.ok(!c.$('#statusCard .ansClip'), '펴지지 않았다');
+});
+
+test('끝난 일은 시킨 말부터 보이고, 바로 다시 그려도 그 자리에 있다', async (t) => {
+  const c = await open(t);
+  const make = c.document.createElement;
+  // 줄은 모두 보이는 자리보다 500 위에 있다.
+  c.document.createElement = (tag) => { const e = make(tag); e.getBoundingClientRect = () => ({ top: -500 }); return e; };
+  const flow = c.$('#flow');
+  Object.assign(flow, { scrollHeight: 1000, clientHeight: 100 });
+  c.ask('하나');
+  await c.ended('done');
+  await until('올라감', () => flow.scrollTop === 492);
+  // 스크롤의 알림은 아직 오지 않았다.
+  c.E.seq++;
+  await c.run('draw()');
+  assert.equal(flow.scrollTop, 492);
+  assert.ok(!c.$('#toBottom').hidden);
+});

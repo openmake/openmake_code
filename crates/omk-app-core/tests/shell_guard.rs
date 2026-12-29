@@ -254,6 +254,7 @@ fn pages_load_nothing_from_outside_and_cannot_run_inline_code() {
         ("chat.js", ".style.setProperty(\"flex\", "),
         ("chat.js", ".style.removeProperty(\"flex\")"),
         ("ask.js", ".style.setProperty(\"height\", "),
+        ("card.js", ".style.setProperty(\"max-height\", "),
         // 주소처럼 생긴 이름일 뿐 아무것도 받아 오지 않는다.
         ("flow.js", "\"http://www.w3.org/2000/svg\""),
     ];

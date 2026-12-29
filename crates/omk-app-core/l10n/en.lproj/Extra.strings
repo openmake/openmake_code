@@ -162,6 +162,9 @@
 "connect.context.known" = "The server reports %@. Leave this empty to use it.";
 "connect.context.unknown" = "Could not be detected, so %@ is used. Enter the server's real value if you know it.";
 "connect.save" = "Save and use";
+"connect.save.pick" = "Look for a server and choose it first.";
+"connect.save.test" = "Try to connect first.";
+"connect.save.type" = "Type the model name.";
 "connect.nothing.intro" = "You need a model to chat. There are two ways.";
 "connect.nothing.server" = "Install a model server on this computer. Tested servers: Ollama, llama.cpp. Then come back to “A model server on this computer”.";
 "connect.nothing.service" = "Sign up with a model service to get an address and a key. Then come back to “An address and a key I was given”.";
@@ -370,6 +373,7 @@
 "chat.ide.changeModel" = "Change model";
 "chat.ide.changes" = "Changes %ld";
 "chat.ide.checkConn" = "Check connection";
+"chat.ide.openConn" = "Open model connection";
 "chat.ide.collapseAll" = "Collapse all";
 "chat.ide.connectedTools" = "Connected tools (MCP)";
 "chat.ide.context" = "Context";

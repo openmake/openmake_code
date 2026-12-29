@@ -162,6 +162,9 @@
 "connect.context.known" = "서버에서 알아낸 값은 %@ 입니다. 비워 두면 이 값을 씁니다.";
 "connect.context.unknown" = "알아내지 못해 %@ 로 씁니다. 서버의 실제 값을 알면 적으세요.";
 "connect.save" = "저장하고 쓰기";
+"connect.save.pick" = "먼저 서버를 찾아 고르세요.";
+"connect.save.test" = "먼저 연결해 보세요.";
+"connect.save.type" = "모델 이름을 적으세요.";
 "connect.nothing.intro" = "대화하려면 모델이 필요합니다. 길은 둘입니다.";
 "connect.nothing.server" = "이 PC에 모델 서버를 깝니다. 확인한 서버: Ollama, llama.cpp. 깐 뒤 “이 PC에 모델 서버가 있다”로 돌아옵니다.";
 "connect.nothing.service" = "모델 서비스에 가입해 주소와 키를 받습니다. 받은 뒤 “받은 주소와 키가 있다”로 돌아옵니다.";
@@ -370,6 +373,7 @@
 "chat.ide.changeModel" = "모델 바꾸기";
 "chat.ide.changes" = "바뀐 것 %ld";
 "chat.ide.checkConn" = "연결 확인";
+"chat.ide.openConn" = "모델 연결 열기";
 "chat.ide.collapseAll" = "모두 접기";
 "chat.ide.connectedTools" = "연결한 도구(MCP)";
 "chat.ide.context" = "컨텍스트";
