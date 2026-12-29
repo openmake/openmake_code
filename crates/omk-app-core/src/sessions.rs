@@ -988,6 +988,8 @@ impl Sessions {
         }
         match r {
             Ok(p) => {
+                // 지우기 앞에 읽기 시작한 쪽은 버려지므로, 여기 온 줄은 지운 뒤에 읽은 것이다.
+                self.gone.retain(|id| !p.rows.iter().any(|r| &r.id == id));
                 self.rows.extend(p.rows);
                 self.skipped += p.skipped;
                 self.rest = p.rest;

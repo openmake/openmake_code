@@ -723,3 +723,28 @@ fn deleted_ids_survive_a_find() {
     let v = p.until("지울 것이 없음", |v| v.deleted.is_some());
     assert_eq!(v.gone, [id]);
 }
+
+/// 백업에서 되살린 세션은 다시 찾으면 목록에 돌아온다.
+#[test]
+fn a_restored_session_comes_back() {
+    let p = Past::new("delete-restored");
+    let (id, _other) = (p.here(), p.here());
+    let saved = fs::read(p.path(&id)).unwrap();
+    p.list();
+    p.ask_delete(&id);
+    assert_eq!(p.agree(), gone(1));
+    let v = p.view();
+    assert_eq!(v.gone, vec![id.clone()]);
+    assert!(v.rows.iter().all(|r| r.id != id));
+    // 되살리지 않고 다시 찾아도 그대로다.
+    p.app.handle.sessions_find(String::new(), true);
+    let v = p.until("찾기", |v| !v.loading);
+    assert_eq!(v.gone, vec![id.clone()]);
+    // 파일을 되살리고 찾으면 돌아온다.
+    fs::write(p.path(&id), saved).unwrap();
+    p.app.handle.sessions_find(String::new(), true);
+    let v = p.until("되살림", |v| {
+        !v.loading && v.rows.iter().any(|r| r.id == id)
+    });
+    assert_eq!(v.gone, Vec::<String>::new());
+}
