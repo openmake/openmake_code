@@ -145,7 +145,7 @@ tr.skip td{color:var(--tx3);text-align:center;font-size:12px}
 }
 
 .toolTag{flex:0 0 58px;text-align:center;font-size:11.5px;font-weight:700;color:var(--tx3);background:var(--panel3);border-radius:99px;padding:2px 0}
-.row .whatWrap{min-width:0;overflow:hidden}
+.row .whatWrap{min-width:0;overflow:hidden}.row .whatWrap>.what{display:block}
 .row .easy{display:block;color:var(--tx3);font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #nowLine{display:flex;flex-direction:column;gap:6px;margin:0 0 10px}#nowLine .nowRow{display:flex;align-items:center;gap:10px;padding:9px 14px;border-radius:12px;background:var(--sel);font-size:14px;min-width:0}#nowLine .nm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#nowLine .secs{margin-left:auto;color:var(--tx2);font-variant-numeric:tabular-nums}#nowLine .toolTag{background:var(--panel2)}
 .dotOn{color:#2e8b57}.dotOff{color:var(--tx3)}
@@ -423,3 +423,6 @@ body[data-first="3"] #center{justify-content:center}
 /* 떠 있는 서버의 이름은 길 수 있다. 새 판은 줄의 끝에 둔다. */
 html[data-where="under"] #center>#top #whereServers>button small{display:inline;font-size:11.5px;max-width:180px;overflow:hidden;text-overflow:ellipsis}
 #whereUpdate:not(:empty){margin-left:auto}html[data-where="under"] #center>#top #whereUpdate>button{color:var(--info)}html[data-where="under"] #center>#top #whereUpdate .pop{left:auto;right:0}
+/* 처음 화면에 남는 알림 한 줄은 입력 칸과 폭을 맞춘다. */
+html[data-look="dev"] body[data-first="3"] #flow .row{max-width:620px;width:100%;margin:0 auto;border-bottom:0}
+html[data-look="dev"] .btn:disabled,html[data-look="dev"] .where .pop button:disabled{background:none;color:var(--tx3);opacity:.6;cursor:default}

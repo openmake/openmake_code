@@ -938,6 +938,7 @@ fn a_new_version_without_our_signature_shows_in_the_menu_only() {
     let n = a.checks("https://a:1");
     a.until("거듭 확인", |a| a.checks("https://a:1") >= n + 3);
     assert_eq!(a.front(), None);
+    assert_eq!(a.chat().update, None, "대화 창에서 권했다");
     a.handle.pick(Pick::CheckUpdates);
     a.until("답", |a| a.front().is_some());
     let v = a.rt.block_on(a.handle.dialog()).unwrap();
