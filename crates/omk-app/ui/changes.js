@@ -86,18 +86,32 @@ function paintDiff(got, host) {
   if (got.cut) host.appendChild(el("div", "cut", t("chat.ide.cutDiff")));
   host.appendChild(S.diffMode === "split" ? splitDiff(got.rows) : diffRowsNode(got.rows));
 }
-async function fileDiff(f, host) {
+/** 비교를 담은 칸. 앞에 그린 것과 같으면 그 칸을 그대로 옮겨 쓴다. */
+function fileDiff(f, was) {
   const cacheKey = (S.viewing || "") + ":" + S.scopeAll + ":" + f.path;
   const kept = S.diffCache.get(cacheKey);
-  if (kept) paintDiff(kept.got, host);
-  if (kept && !kept.stale) return;
+  let drawn = was.get(cacheKey);
+  if (!drawn || !kept || drawn.got !== kept.got || drawn.mode !== S.diffMode) {
+    drawn = { host: el("div"), got: kept && kept.got, mode: S.diffMode, asked: 0 };
+    if (kept) paintDiff(kept.got, drawn.host);
+    else drawn.host.appendChild(el("p", "note", "…"));
+  }
+  S.diffDrawn.set(cacheKey, drawn);
+  if (!kept || kept.stale) askDiff(f, cacheKey, drawn);
+  return drawn.host;
+}
+async function askDiff(f, cacheKey, drawn) {
+  const mine = ++drawn.asked;
   const args = { path: f.path, all: S.scopeAll };
   if (!isLive() && S.viewing) args.session = S.viewing;
   const turn = S.diffTurn;
   let got;
   try { got = await invoke("chat_diff", args); } catch (e) { got = { accepted: false }; }
   if (got.accepted) S.diffCache.set(cacheKey, { got, stale: turn !== S.diffTurn });
-  if (host.isConnected) paintDiff(got, host);
+  // 그 사이에 다시 물었으면 그 답이 그린다.
+  if (mine !== drawn.asked || !drawn.host.isConnected) return;
+  drawn.got = got;
+  paintDiff(got, drawn.host);
 }
 /** 되돌린 뒤와 열두 번째 뒤의 파일은 처음에 접혀 있다. */
 function fileClosed(f, i, undone) { return undone || i >= 12 ? !S.openFiles.has(f.path) : S.closedFiles.has(f.path); }
@@ -137,6 +151,8 @@ function paintChanges(host, files, lastUndone) {
   host.appendChild(head);
   const diffs = el("div");
   diffs.id = "diffs";
+  const was = S.diffDrawn;
+  S.diffDrawn = new Map();
   if (!files.length && S.changed) diffs.appendChild(el("p", "noChanges", t("chat.ide.noChanges")));
   files.forEach((f, i) => {
     const wrap = el("section", "file-diff" + (S.hlFile === f.path ? " hl" : ""));
@@ -175,12 +191,7 @@ function paintChanges(host, files, lastUndone) {
     if (undoneFile && undoneFile.why) fb.appendChild(el("div", "fileEasy", undoneFile.why));
     if (f.outside) fb.appendChild(el("div", "fileEasy", t("chat.ide.outside")));
     if (!closed && f.gone) fb.appendChild(el("p", "note", t("chat.ide.backAsWas")));
-    else if (!closed) {
-      const body = el("div");
-      body.appendChild(el("p", "note", "…"));
-      fb.appendChild(body);
-      fileDiff(f, body);
-    }
+    else if (!closed) fb.appendChild(fileDiff(f, was));
     wrap.appendChild(fb);
     diffs.appendChild(wrap);
   });
