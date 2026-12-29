@@ -1049,6 +1049,12 @@ test('끝난 일은 시킨 말부터 보이고, 바로 다시 그려도 그 자�
   assert.ok(!c.$('#toBottom').hidden);
 });
 
+/** 같은 요소인가. `assert.equal` 에 요소를 주면 틀렸을 때 화면 전체를 글로 펴느라 끝나지 않는다. */
+function same(a, b) {
+  const name = (e) => (e ? `${e.tagName}#${e.id} ${e.textContent.slice(0, 40)}` : String(e));
+  assert.ok(a === b, `${name(a)} ≠ ${name(b)}`);
+}
+
 /** 한 요소의 글이 바뀐 차례. 화면 읽기가 듣는 것이다. */
 function heard(c, id) {
   const box = c.$(id), said = [];
@@ -1072,9 +1078,9 @@ test('파일 목록에서 고르는 것이 읽히고, 닫으면 여느 입력 �
   const now = () => c.document.getElementById(input.getAttribute('aria-activedescendant'));
   const rows = list().children;
   assert.ok(rows.length > 1 && rows.every((r) => r.getAttribute('role') === 'option' && r.getAttribute('tabindex') === '-1'));
-  assert.equal(now(), rows[0]);
+  same(now(), rows[0]);
   c.key('ArrowDown', { on: input });
-  assert.equal(now(), rows[1]);
+  same(now(), rows[1]);
   assert.deepEqual(rows.map((r) => r.getAttribute('aria-selected')).slice(0, 2), ['false', 'true']);
   // 조합하는 중의 Enter 는 고르지 않는다.
   c.key('Enter', { on: input, isComposing: true });
@@ -1082,11 +1088,11 @@ test('파일 목록에서 고르는 것이 읽히고, 닫으면 여느 입력 �
   assert.equal(input.value, '고쳐 줘 @s');
   // 줄어든 목록의 첫째는 새로 읽힌다.
   c.key('ArrowUp', { on: input });
-  assert.equal(now(), rows[0]);
+  same(now(), rows[0]);
   const old = input.getAttribute('aria-activedescendant');
   c.type('고쳐 줘 @sess');
   await until('줄어듦', () => list().children.length < rows.length);
-  assert.equal(now(), list().children[0]);
+  same(now(), list().children[0]);
   assert.notEqual(input.getAttribute('aria-activedescendant'), old);
   c.type('고쳐 줘 @없는파일');
   await until('없음', () => list().hidden && plain());
@@ -1111,14 +1117,14 @@ test('탭 줄에는 탭만 있고, 화살표로 옮기고 Delete 로 닫는다',
   const read = c.all('[role="tablist"] button, [role="tablist"] [role="img"]').filter((e) => e.getAttribute('role') !== 'tab' && e.getAttribute('aria-hidden') !== 'true');
   assert.equal(read.length, 0);
   assert.ok(!c.$('[role="tablist"]').contains($new(c)));
-  assert.deepEqual(c.all('#tabList button').filter((b) => b.getAttribute('tabindex') !== '-1'), [on()]);
+  assert.equal(c.all('#tabList button').filter((b) => b.getAttribute('tabindex') !== '-1').map((b) => b.id).join(), on().id);
   assert.equal(c.$('#main').getAttribute('aria-labelledby'), on().id);
   assert.equal(on().getAttribute('aria-setsize'), '2');
   on().focus();
   const first = on().id;
   c.key('ArrowRight');
   assert.notEqual(on().id, first);
-  assert.equal(c.document.activeElement, on());
+  same(c.document.activeElement, on());
   assert.equal(c.$('#main').getAttribute('aria-labelledby'), on().id);
   c.key('ArrowLeft');
   assert.equal(on().id, first);
@@ -1131,10 +1137,10 @@ test('탭 줄에는 탭만 있고, 화살표로 옮기고 Delete 로 닫는다',
   on().focus();
   c.key('Backspace');
   assert.equal(tabs().length, 2);
-  assert.equal(c.document.activeElement, on());
+  same(c.document.activeElement, on());
   c.key('Delete');
   assert.equal(tabs().length, 1);
-  assert.equal(c.document.activeElement, on());
+  same(c.document.activeElement, on());
 });
 
 test('일하는 세션을 Delete 로 닫으면 먼저 묻고, 그만두면 탭으로 돌아온다', async (t) => {
@@ -1153,7 +1159,7 @@ test('일하는 세션을 Delete 로 닫으면 먼저 묻고, 그만두면 탭�
     assert.equal(c.document.activeElement.textContent, TABLE['chat.ide.cancel']);
     leave();
     assert.ok(!ask());
-    assert.equal(c.document.activeElement, on());
+    same(c.document.activeElement, on());
   }
   assert.equal(c.called('chat_stop').length, 0);
   on().focus();
@@ -1220,6 +1226,10 @@ test('허락이 필요하면 무엇인지와 함께 곧바로 한 번 말한다'
   c.run('S.view.running = [{ id: 9001, op: "cmd", name: "exec", shown: "둘째 명령" }]; applyView(); renderCard();');
   assert.equal(now.length, 2);
   assert.ok(now[1].endsWith('둘째 명령'));
+  // 다른 탭을 보는 동안 온 새 물음도 말한다.
+  $new(c).click();
+  c.run('S.view.running = [{ id: 9002, op: "cmd", name: "exec", shown: "셋째 명령" }]; applyView(); renderCard();');
+  assert.equal(now.length, 3);
 });
 
 test('실패의 까닭은 카드를 다시 그려도 한 번만 말한다', async (t) => {
@@ -1266,17 +1276,17 @@ test('다시 그려도 초점이 같은 단추에 남고, 막히거나 없어지
   at().click();
   // 막힌 동안에는 그 줄에 있고, 위에 생긴 단추로 밀리지 않는다.
   await until('물음', () => c.E.deleting === 'asked' && c.text('.pastSaid').includes(TABLE['chat.state.asking']));
-  assert.equal(at(), line('할 일 목록').querySelector('.pastRow'));
+  same(at(), line('할 일 목록').querySelector('.pastRow'));
   c.SIM.answer(true);
   await until('지움', () => c.text('.pastSaid') === TABLE['chat.past.deleted'].replace('%ld', '1'));
   assert.ok(line('긴 세션').contains(at()), at().textContent);
   // 목록만 바뀌면 지운 결과를 다시 말하지 않는다.
   const kept = c.$('.pastSaid').children[0];
   c.run('S.pastData = { ...S.pastData, skipped: 3 }; renderPast();');
-  assert.equal(c.$('.pastSaid').children[0], kept);
+  same(c.$('.pastSaid').children[0], kept);
   assert.equal(said.length, 0);
   c.key('Escape');
-  assert.equal(at(), c.$('#pastBtn'));
+  same(at(), c.$('#pastBtn'));
 });
 
 test('상태 줄의 창을 닫거나 앞의 것이 사라져도 초점이 사라지지 않는다', async (t) => {
@@ -1290,12 +1300,12 @@ test('상태 줄의 창을 닫거나 앞의 것이 사라져도 초점이 사라
   at().click();
   c.$('#whereUpdate .pop button').focus();
   c.key('Escape');
-  assert.equal(at(), c.$('#whereUpdate button'));
+  same(at(), c.$('#whereUpdate button'));
   c.$('#whereBox button').focus();
   c.E.servers = [];
   c.run('dispatchEvent(new Event("redraw"))');
   await until('사라짐', () => !c.$('#whereServers button'));
-  assert.equal(at(), c.$('#whereBox button'));
+  same(at(), c.$('#whereBox button'));
 });
 
 test('넘친 탭의 목록을 닫으면 여는 단추로, 고르면 그 탭으로 간다', async (t) => {
@@ -1309,7 +1319,7 @@ test('넘친 탭의 목록을 닫으면 여는 단추로, 고르면 그 탭으�
     c.all('.tabPop button')[0].focus();
     end();
     assert.ok(!c.$('.tabPop'));
-    assert.equal(at(), there());
+    same(at(), there());
   }
 });
 
