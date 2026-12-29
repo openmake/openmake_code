@@ -674,7 +674,7 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     let bed = Bed::new("past");
     let (url, _) = bed.model(vec![
         use_tool("write", json!({"path": "new.txt", "content": "새\n"})),
-        says("만들었습니다. sk-test-SYNTH sk-test-OWN \u{202e}거꾸로"),
+        says("만들었습니다.\t| sk-test-SYNTH | sk-test-OWN | \u{202e}거꾸로"),
     ]);
     // 키 없이 나눈 뒤에 그 연결에 키를 넣었다.
     let keyed = Arc::new(AtomicBool::new(false));
@@ -698,7 +698,15 @@ fn a_past_chat_comes_back_with_what_it_changed() {
         Msg::Update(Update::Used(n)) => Some(*n),
         _ => None,
     };
-    let was = done(&rx).iter().filter_map(used).max().unwrap();
+    let told = done(&rx);
+    let was = told.iter().filter_map(used).max().unwrap();
+    // 탭은 탭으로 온다 — 답의 코드가 깨지지 않는다.
+    let text = |m: &Msg| match m {
+        Msg::Update(Update::Text(t)) => Some(t.clone()),
+        _ => None,
+    };
+    let text: String = told.iter().filter_map(text).collect();
+    assert!(text.starts_with("만들었습니다.\t| ") && text.ends_with(" \\u{202e}거꾸로"));
 
     // 이 창에서 새 대화를 열었다가 앞의 것으로 돌아온다.
     engine.open(bed.open(&url, Start::New));
@@ -714,7 +722,7 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     assert_eq!(ended, Some(Finished::Done));
     assert_eq!(said[0], Said::Question("만들어 줘".into()));
     assert!(
-        matches!(&said[1..], [Said::Tool { .. }, Said::Answer(a)] if a.starts_with("만들었습니다.") && a.ends_with(" \\u{202e}거꾸로")
+        matches!(&said[1..], [Said::Tool { .. }, Said::Answer(a)] if a.starts_with("만들었습니다.\t| ") && a.ends_with(" \\u{202e}거꾸로")
             && !a.contains("SYNTH") && !a.contains("OWN")),
         "{said:?}"
     );

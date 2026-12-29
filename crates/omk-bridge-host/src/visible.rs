@@ -260,6 +260,12 @@ pub fn code(s: &str) -> String {
     out
 }
 
+/// 사용자가 읽는 여러 줄의 글(앱의 답) — 줄마다 [`code`] 다. 코드의 탭과 이모지가 깨지지 않는다.
+pub fn page(s: &str) -> String {
+    let s = s.replace("\r\n", "\n");
+    s.split('\n').map(code).collect::<Vec<_>>().join("\n")
+}
+
 /// 두 줄의 이 값이 같으면 [`code`] 로 보인 것이 눈으로 같다 — 줄 끝의 빈칸과, 빈칸처럼 보이는 글자의 종류를 가르지 않는다.
 pub fn look(s: &str) -> String {
     let one = |c: char| {
@@ -293,7 +299,7 @@ pub fn numbered(shown: &str, lines: usize, show: fn(&str) -> String) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        code, command, command_plain, drawn, exact, hidden, line, look, name_plain, numbered,
+        code, command, command_plain, drawn, exact, hidden, line, look, name_plain, numbered, page,
         question, received, text,
     };
 
@@ -378,6 +384,14 @@ mod tests {
             format!("\x1b[7m{}\x1b[27m", "␣".repeat(24))
         );
         assert_eq!(exact("a  b"), "a  b");
+    }
+
+    #[test]
+    fn a_page_keeps_its_lines() {
+        assert_eq!(
+            page("\ta\r\n👩\u{200d}💻 ⚠\u{fe0f}\n\u{202e}b\rc\x1b\n"),
+            "\ta\n👩\u{200d}💻 ⚠\u{fe0f}\n\\u{202e}b\\rc\\x1b\n"
+        );
     }
 
     #[test]
