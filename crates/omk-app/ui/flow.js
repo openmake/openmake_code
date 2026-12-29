@@ -216,7 +216,9 @@ function renderFlow() {
   groups.forEach((g, gi) => {
     const last = gi === groups.length - 1;
     const gid = g.q ? g.q.id : 0;
-    if (!last && !S.openGroups.has(gid)) {
+    // 첫 일보다 먼저 온 알림은 시킨 일이 아니다. 접으면 이름 없는 줄만 남는다.
+    const folds = !last && (g.q || g.items.some((b) => b.kind !== "note"));
+    if (folds && !S.openGroups.has(gid)) {
       const c = counts(g.items);
       wanted.push(nodeFor("g" + gid, "g:" + c.files + ":" + c.cmds, () => {
         const head = btn("", "groupHead", () => { S.openGroups.add(gid); renderFlow(); });
@@ -227,7 +229,7 @@ function renderFlow() {
       }));
       return;
     }
-    if (!last) wanted.push(nodeFor("f" + gid, "f", () => {
+    if (folds) wanted.push(nodeFor("f" + gid, "f", () => {
       const fold = btn("", "groupHead", () => { S.openGroups.delete(gid); renderFlow(); });
       fold.setAttribute("aria-expanded", "true");
       fold.append(el("span", "chev", "▾"), el("span", "gq", t("chat.ide.foldTask")));

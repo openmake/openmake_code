@@ -957,6 +957,9 @@ test('앞 세션의 서버를 껐다는 한 줄이 있어도 처음 화면이 �
   c.ask('하나 짧게');
   await c.ended('done');
   assert.ok(!c.$('#flow .brand'));
+  // 일을 시켜도 그 줄은 이름 없는 앞 일로 접히지 않고 그대로 남는다.
+  assert.equal(c.all('#flow .groupHead').length, 0);
+  assert.ok(c.text('#flow').includes('껐습니다: web'));
 });
 
 test('파일 하나가 바뀌면 그 파일만 다시 그린다', async (t) => {
