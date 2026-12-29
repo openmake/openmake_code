@@ -23,7 +23,17 @@ function newTab() {
   const input = S.pastOpen ? null : $("input");
   if (input) input.focus();
 }
+/** 닫은 탭에 쓰던 글은 다시 열 때까지 둔다. 아무것도 시키지 않은 세션은 다시 열 수 없으므로 새 탭으로 옮긴다. */
+function keepDraft(id) {
+  const { draft } = keepOf(id);
+  S.keep.delete(id || "new");
+  if (!draft.trim()) return;
+  const bare = id && id === S.liveId && !S.liveMore && !S.titles.has(id) && !S.liveBlocks.some((b) => b.kind === "question");
+  const to = keepOf(bare ? null : id);
+  to.draft = to.draft.trim() ? to.draft + "\n" + draft : draft;
+}
 function closeTab(id) {
+  keepDraft(id);
   const ids = tabIds();
   const at = ids.indexOf(id);
   const rest = ids.filter((x) => x !== id);
@@ -32,7 +42,6 @@ function closeTab(id) {
   if (S.viewing !== id) renderTabs();
   else if (rest.length) goTab(rest[Math.min(at, rest.length - 1)]);
   else if (id !== null) newTab();
-  S.keep.delete(id || "new");
   renderAll();
 }
 /** 키보드로 탭을 옮기거나 닫은 뒤 초점이 설 곳. */

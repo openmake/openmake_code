@@ -1202,6 +1202,47 @@ test('탭 줄에는 탭만 있고, 화살표로 옮기고 Delete 로 닫는다',
   same(c.document.activeElement, on());
 });
 
+test('탭을 닫아도 쓰던 글은 다시 열면 돌아온다', async (t) => {
+  const c = await open(t);
+  const on = () => c.$('#tabList [role="tab"][aria-selected="true"]');
+  const input = () => c.$('#input').value;
+  // 지우는 키로 닫든 × 로 닫든 같다.
+  for (const close of [() => { on().focus(); c.key('Backspace'); }, () => on().parentNode.querySelector('.x').click()]) {
+    await c.past('할 일 목록 정렬');
+    await until('지난 세션', () => c.run('S.viewing') === 'sort');
+    c.type('쓰던 글');
+    close();
+    assert.ok(!c.run('openTabs().includes("sort")'), '닫히지 않았다');
+    assert.notEqual(input(), '쓰던 글', '다른 탭에 나왔다');
+    await c.past('할 일 목록 정렬');
+    assert.equal(input(), '쓰던 글');
+    c.type('');
+    close();
+    assert.ok(!c.run('S.keep.has("sort")'), '쓴 것이 없으면 남길 것도 없다');
+  }
+  // 새 탭도 같다.
+  $new(c).click();
+  c.type('새 글');
+  on().focus();
+  c.key('Backspace');
+  assert.notEqual(input(), '새 글');
+  $new(c).click();
+  assert.equal(input(), '새 글');
+});
+
+test('아무것도 시키지 않은 세션을 닫으면 쓰던 글은 새 탭에 남는다', async (t) => {
+  const c = await open(t);
+  const live = c.run('S.liveId');
+  assert.ok(live && !c.run('S.liveBlocks.some((b) => b.kind === "question") || S.titles.has(S.liveId)'), '시험의 앞이 다르다');
+  $new(c).click();
+  c.type('앞의 글');
+  c.run(`goTab(${JSON.stringify(live)})`);
+  c.type('뒤의 글');
+  c.run(`closeTab(${JSON.stringify(live)})`);
+  if (c.run('S.viewing') !== null) $new(c).click();
+  assert.equal(c.$('#input').value, '앞의 글\n뒤의 글');
+});
+
 test('일하는 세션을 Delete 로 닫으면 먼저 묻고, 그만두면 탭으로 돌아온다', async (t) => {
   const c = await open(t);
   c.ask('허락 하나');
