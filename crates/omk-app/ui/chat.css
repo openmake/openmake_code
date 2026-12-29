@@ -11,6 +11,8 @@ html,body{height:100%}
 body{font:15px/1.6 var(--sans);background:var(--bg);color:var(--tx);display:flex;flex-direction:column;overflow:hidden}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 button:focus-visible,input:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
+/* 강조색으로 채운 단추에서는 글자의 색으로 두른다. */
+.btn.primary:focus-visible,#send:focus-visible{outline-color:var(--acc-tx)}
 .mono{font-family:var(--mono)}.sp{flex:1}
 #app{flex:1;display:flex;flex-direction:column;min-height:0}
 #top{flex:0 0 auto;height:52px;display:flex;align-items:center;gap:12px;padding:0 18px}
@@ -217,8 +219,10 @@ html[data-look="dev"] .fileEasy{padding:7px 12px 3px;font-size:12px}
 @media (max-width:900px){html[data-look="dev"] .row .body{margin-left:0}}
 
 #tabs{flex:0 0 auto;display:flex;align-items:stretch;gap:0;padding:6px 8px 0;background:var(--panel3);border-bottom:1px solid var(--line);position:relative;min-height:40px}
+/* 탭만 담는 칸. 자라고 줄고 멈추는 폭은 탭들이 `#tabs` 에 바로 있을 때와 같다. */
+#tabList{display:flex;min-width:calc(110px*var(--n,1));max-width:calc(230px*var(--n,1));flex:var(--n,1) 1 calc(180px*var(--n,1))}
 .tab{display:flex;align-items:center;gap:7px;min-width:110px;max-width:230px;flex:1 1 180px;padding:7px 8px 7px 12px;border:1px solid transparent;border-bottom:0;border-radius:7px 7px 0 0;color:var(--tx2);position:relative}
-.tab[aria-selected="true"]{background:var(--panel);color:var(--tx);border-color:var(--line);box-shadow:0 1px 0 var(--panel)}
+.tab.on{background:var(--panel);color:var(--tx);border-color:var(--line);box-shadow:0 1px 0 var(--panel)}
 .tab .tt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;font-size:12.5px}
 .tab .st{flex:0 0 14px;text-align:center;font-size:11px}
 .tab .st.work{color:var(--acc)}
@@ -228,8 +232,8 @@ html[data-look="dev"] .fileEasy{padding:7px 12px 3px;font-size:12px}
 .tab .st.done{color:var(--ok);font-weight:800}
 .tab .x{flex:0 0 auto;color:var(--tx3);padding:1px 5px;border-radius:4px}
 .tab .x:hover{background:var(--panel3);color:var(--tx)}
-.tab .askClose{position:absolute;top:38px;left:0;z-index:45;background:var(--panel2);border:1px solid var(--line2);border-radius:7px;box-shadow:var(--shadow);padding:11px 13px;width:230px;font-size:12.5px}
-.tab .askClose button{margin:8px 6px 0 0;padding:4px 10px;border:1px solid var(--line2);border-radius:5px}
+#tabs .askClose{position:absolute;top:45px;left:0;z-index:45;background:var(--panel2);border:1px solid var(--line2);border-radius:7px;box-shadow:var(--shadow);padding:11px 13px;width:230px;font-size:12.5px}
+#tabs .askClose button{margin:8px 6px 0 0;padding:4px 10px;border:1px solid var(--line2);border-radius:5px}
 #newTab,#pastBtn,#overflowBtn{align-self:center;padding:6px 11px;border-radius:6px;color:var(--tx2);font-weight:600;white-space:nowrap}
 #newTab:hover,#pastBtn:hover,#overflowBtn:hover{background:var(--panel);color:var(--tx)}
 #pastPop{position:absolute;right:8px;top:44px;z-index:46;width:min(430px,94vw);background:var(--panel2);border:1px solid var(--line2);border-radius:8px;box-shadow:var(--shadow);padding:12px}
@@ -239,8 +243,8 @@ html[data-look="dev"] .fileEasy{padding:7px 12px 3px;font-size:12px}
 #pastPop .pastRow:hover{background:var(--sel)}
 #pastPop .pastRow .pt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pastPop .pastRow small{color:var(--tx3);white-space:nowrap}
-#center{flex:52 1 0;min-width:0}
-#right{flex:48 1 0!important;min-width:0}
+#center{flex:calc(100 - var(--right,48)) 1 0;min-width:0}
+#right{flex:var(--right,48) 1 0!important;min-width:0}
 #right.off{display:flex}
 .grip{flex:0 0 5px}
 html[data-look="dev"] .row .hd{min-height:30px;align-items:center;padding-top:3px;padding-bottom:3px}
@@ -260,7 +264,7 @@ html[data-look="dev"] .where>button small{font-family:var(--mono)}
 .noChanges{padding:26px 16px;color:var(--tx3)}
 @media (max-width:900px){
  #left{display:none}
- #center{flex:50 1 0}#right{flex:50 1 0!important;position:static;width:auto;box-shadow:none}
+ #center{flex:calc(100 - var(--right,50)) 1 0}#right{flex:var(--right,50) 1 0!important;position:static;width:auto;box-shadow:none}
  .where>button small{display:none}
  html[data-look="dev"] .where>button .lb{display:inline!important}html[data-look="dev"] .where>button{padding:0 9px}
  #flow{padding:10px}#composer{padding:6px 10px 10px}

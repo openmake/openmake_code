@@ -682,7 +682,7 @@ test('실패와 멈춤을 끝났다고 하지 않는다', async (t) => {
   const c = await open(t);
   c.ask('오류');
   await c.ended('failed');
-  await until('실패', () => c.text('#live') === TABLE['chat.ide.stErr']);
+  await until('실패', () => c.text('#live') === `${TABLE['chat.ide.stErr']} 모델 서버가 500 을 답했습니다.`);
   assert.ok(c.text('#statusCard').includes('모델 서버가 500 을 답했습니다.'));
   c.ask('허락 하나');
   await until('묻는 중', () => c.E.state === 'asking' && c.$('#stop'));
@@ -1047,4 +1047,205 @@ test('끝난 일은 시킨 말부터 보이고, 바로 다시 그려도 그 자�
   await c.run('draw()');
   assert.equal(flow.scrollTop, 492);
   assert.ok(!c.$('#toBottom').hidden);
+});
+
+/** 한 요소의 글이 바뀐 차례. 화면 읽기가 듣는 것이다. */
+function heard(c, id) {
+  const box = c.$(id), said = [];
+  const own = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box), 'textContent');
+  Object.defineProperty(box, 'textContent', { get() { return own.get.call(this); }, set(v) { own.set.call(this, v); if (v) said.push(v); } });
+  return said;
+}
+
+test('파일 목록에서 고르는 것이 읽히고, 닫으면 여느 입력 칸이다', async (t) => {
+  const c = await open(t);
+  await until('열림', () => c.E.id && c.run('S.viewing') === c.E.id);
+  const input = c.$('#input'), list = () => c.$('#atList');
+  const attrs = ['role', 'aria-expanded', 'aria-controls', 'aria-activedescendant'];
+  const plain = () => attrs.every((k) => input.getAttribute(k) === null);
+  assert.ok(plain());
+  c.type('고쳐 줘 @s');
+  await until('목록', () => list() && !list().hidden);
+  assert.equal(list().getAttribute('role'), 'listbox');
+  assert.equal(list().getAttribute('aria-label'), TABLE['chat.ide.atFiles']);
+  assert.deepEqual(attrs.slice(0, 3).map((k) => input.getAttribute(k)), ['combobox', 'true', 'atList']);
+  const now = () => c.document.getElementById(input.getAttribute('aria-activedescendant'));
+  const rows = list().children;
+  assert.ok(rows.length > 1 && rows.every((r) => r.getAttribute('role') === 'option' && r.tabIndex === -1));
+  assert.equal(now(), rows[0]);
+  c.key('ArrowDown', { on: input });
+  assert.equal(now(), rows[1]);
+  assert.deepEqual(rows.map((r) => r.getAttribute('aria-selected')).slice(0, 2), ['false', 'true']);
+  // 조합하는 중의 Enter 는 고르지 않는다.
+  c.key('Enter', { on: input, isComposing: true });
+  c.key('Enter', { on: input, keyCode: 229 });
+  assert.equal(input.value, '고쳐 줘 @s');
+  // 줄어든 목록의 첫째는 새로 읽힌다.
+  const old = input.getAttribute('aria-activedescendant');
+  c.type('고쳐 줘 @sess');
+  await until('줄어듦', () => list().children.length < rows.length);
+  assert.equal(now(), list().children[0]);
+  assert.notEqual(input.getAttribute('aria-activedescendant'), old);
+  c.type('고쳐 줘 @없는파일');
+  await until('없음', () => list().hidden && plain());
+  c.type('고쳐 줘 @sess');
+  await until('다시', () => !list().hidden);
+  c.key('Escape', { on: input });
+  assert.ok(list().hidden && plain());
+  c.type('고쳐 줘 @sess');
+  await until('또', () => !list().hidden);
+  c.key('Enter', { on: input });
+  assert.ok(input.value.endsWith('@src/auth/session.ts ') && plain());
+});
+
+test('탭 줄에는 탭만 있고, 화살표로 옮기고 Delete 로 닫는다', async (t) => {
+  const c = await open(t, '', { 'omk.tabs': JSON.stringify(['sort']) });
+  await until('두 탭', () => c.all('#tabList .tab').length === 2 && c.E.id);
+  const list = c.$('[role="tablist"]');
+  const tabs = () => c.all('#tabList [role="tab"]');
+  const on = () => c.$('#tabList [role="tab"][aria-selected="true"]');
+  assert.equal(list.getAttribute('aria-label'), TABLE['chat.ide.sessions']);
+  // 읽히는 것 가운데 탭이 아닌 것이 없고, Tab 으로는 고른 탭 하나에만 선다.
+  const read = c.all('[role="tablist"] button, [role="tablist"] [role="img"]').filter((e) => e.getAttribute('role') !== 'tab' && e.getAttribute('aria-hidden') !== 'true');
+  assert.equal(read.length, 0);
+  assert.ok(!c.$('[role="tablist"]').contains($new(c)));
+  assert.deepEqual(c.all('#tabList button').filter((b) => b.getAttribute('tabindex') !== '-1'), [on()]);
+  assert.equal(c.$('#main').getAttribute('aria-labelledby'), on().id);
+  assert.equal(on().getAttribute('aria-setsize'), '2');
+  on().focus();
+  const first = on().id;
+  c.key('ArrowRight');
+  assert.notEqual(on().id, first);
+  assert.equal(c.document.activeElement, on());
+  assert.equal(c.$('#main').getAttribute('aria-labelledby'), on().id);
+  c.key('ArrowLeft');
+  assert.equal(on().id, first);
+  // 누르고 있어도 더 닫지 않는다. 맥 자판의 delete 는 Backspace 다.
+  c.key('ArrowRight');
+  c.key('Delete', { repeat: true });
+  assert.equal(tabs().length, 2);
+  $new(c).click();
+  assert.equal(tabs().length, 3);
+  on().focus();
+  c.key('Backspace');
+  assert.equal(tabs().length, 2);
+  assert.equal(c.document.activeElement, on());
+  c.key('Delete');
+  assert.equal(tabs().length, 1);
+  assert.equal(c.document.activeElement, on());
+});
+
+test('일하는 세션을 Delete 로 닫으면 먼저 묻고, 그만두면 탭으로 돌아온다', async (t) => {
+  const c = await open(t);
+  c.ask('허락 하나');
+  await until('묻는 중', () => c.E.state === 'asking' && c.run('S.liveState') === 'asking');
+  const on = () => c.$('#tabList [role="tab"][aria-selected="true"]');
+  assert.ok(on().getAttribute('aria-label').endsWith(`, ${TABLE['chat.state.asking']}`));
+  const ask = () => c.$('#tabs [role="alertdialog"]');
+  for (const leave of [() => c.key('Escape'), () => c.document.activeElement.click()]) {
+    on().focus();
+    c.key('Delete');
+    assert.ok(ask() && !c.$('[role="tablist"]').contains(ask()));
+    // 이어서 누른 Enter 로 멈추지 않게, 초점은 그만두기에 선다.
+    assert.equal(c.document.activeElement.textContent, TABLE['chat.ide.cancel']);
+    leave();
+    assert.ok(!ask());
+    assert.equal(c.document.activeElement, on());
+  }
+  assert.equal(c.called('chat_stop').length, 0);
+  on().focus();
+  c.key('Delete');
+  c.button(TABLE['chat.ide.stopCloseYes'], '#tabs').click();
+  assert.equal(c.called('chat_stop').length, 1);
+  assert.ok(!ask());
+});
+
+test('두 칸의 폭을 키보드로도 바꾸고, 지금의 폭을 말한다', async (t) => {
+  const c = await open(t);
+  const grip = c.$('#gripR');
+  const now = () => Number(grip.getAttribute('aria-valuenow'));
+  const css = () => c.$('#main').style.set.get('--right');
+  assert.deepEqual(['role', 'tabindex', 'aria-controls', 'aria-valuemin', 'aria-valuemax'].map((k) => grip.getAttribute(k)), ['separator', '0', 'right', '25', '75']);
+  c.$('#center').offsetWidth = 600;
+  c.$('#right').offsetWidth = 400;
+  c.resized(c.$('#right'));
+  assert.equal(now(), 40);
+  // 막대가 왼쪽으로 가면 오른쪽 칸이 넓어진다.
+  for (const [key, to] of [['ArrowLeft', 45], ['ArrowRight', 40], ['Home', 25], ['ArrowRight', 25], ['End', 75], ['ArrowLeft', 75]]) {
+    assert.equal(c.key(key, { on: grip }), false, key);
+    assert.deepEqual([now(), css()], [to, String(to)], key);
+  }
+  assert.equal(c.key('Tab', { on: grip }), true);
+  assert.equal(c.key('ArrowRight', { on: grip, metaKey: true }), true);
+  assert.equal(now(), 75);
+  grip.fire('dblclick');
+  assert.equal(css(), undefined);
+  assert.equal(now(), 40);
+});
+
+test('상태가 바뀌면 한 번만 말하고, 흐르는 답과 도구는 읽지 않는다', async (t) => {
+  const c = await open(t);
+  await until('열림', () => c.E.id && c.run('S.viewing') === c.E.id);
+  const [soft, now] = [heard(c, '#live'), heard(c, '#liveNow')];
+  c.ask('짧게');
+  await c.ended('done');
+  await until('끝', () => soft.at(-1) === TABLE['chat.ide.stDone']);
+  assert.deepEqual(soft.filter((x) => x === TABLE['chat.ide.stWork']).length, 1, soft.join());
+  assert.equal(soft.filter((x) => x === TABLE['chat.ide.stDone']).length, 1);
+  assert.deepEqual(now, []);
+  for (const e of c.all('#flow, #flow [aria-live], #flow [role="alert"], #flow [role="status"], #flow [role="log"], #statusCard [role="alert"]')) assert.equal(e.id, 'flow');
+  assert.equal(c.$('#flow').getAttribute('role'), 'region');
+  assert.equal(c.$('#live').getAttribute('role'), 'status');
+  assert.equal(c.$('#liveNow').getAttribute('role'), 'alert');
+});
+
+test('허락이 필요하면 무엇인지와 함께 곧바로 한 번 말한다', async (t) => {
+  const c = await open(t);
+  await until('열림', () => c.E.id && c.run('S.viewing') === c.E.id);
+  const [soft, now] = [heard(c, '#live'), heard(c, '#liveNow')];
+  c.ask('허락 하나');
+  await until('묻는 중', () => c.run('S.liveState') === 'asking' && now.length);
+  assert.equal(now.length, 1);
+  assert.ok(now[0].startsWith(`${TABLE['chat.ide.stWait']}: `) && now[0].includes(c.text('#statusCard .cmd1')), now[0]);
+  assert.ok(!soft.includes(TABLE['chat.ide.stWait']));
+  // 다시 그리거나 다른 탭을 보아도 되풀이하지 않는다.
+  c.run('S.lastCardKey = ""; renderCard();');
+  $new(c).click();
+  c.all('#tabList [role="tab"]')[0].click();
+  assert.equal(now.length, 1);
+  // 쉬지 않고 이어진 물음은 새 물음이다.
+  c.run('S.view.running = [{ id: 9001, op: "cmd", name: "exec", shown: "둘째 명령" }]; applyView(); renderCard();');
+  assert.equal(now.length, 2);
+  assert.ok(now[1].endsWith('둘째 명령'));
+});
+
+test('실패의 까닭은 카드를 다시 그려도 한 번만 말한다', async (t) => {
+  const c = await open(t);
+  await until('열림', () => c.E.id && c.run('S.viewing') === c.E.id);
+  const soft = heard(c, '#live');
+  c.ask('오류');
+  await c.ended('failed');
+  await until('실패', () => soft.some((x) => x.includes('500')));
+  c.run('S.lastCardKey = ""; renderCard(); S.lastCardKey = ""; renderCard();');
+  assert.equal(soft.filter((x) => x.startsWith(TABLE['chat.ide.stErr'])).length, 1, soft.join(' / '));
+  assert.equal(c.all('#statusCard [role="alert"], #flow [role="alert"]').length, 0);
+});
+
+test('초점의 테는 바탕과 3 이상 차이 난다 — 강조색 단추에서도', () => {
+  const css = read(`${UI}chat.css`), other = read(`${UI}windows.css`);
+  const lum = (hex) => {
+    const h = hex.length === 4 ? [...hex.slice(1)].map((x) => x + x) : hex.slice(1).match(/../g);
+    const [r, g, b] = h.map((x) => parseInt(x, 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const far = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+  // 색을 적은 줄마다 본다. 어두움과 밝음이 한 줄씩이다.
+  const sets = [css, other].map((s) => [...s.matchAll(/--bg:#[^}]*--acc:[^}]*/g)].map((m) => Object.fromEntries([...m[0].matchAll(/--([\w-]+):(#[0-9a-f]{3,6})\b/g)].map((x) => [x[1], x[2]]))));
+  assert.ok(sets[0].length >= 4 && sets[1].length === 2);
+  for (const v of sets.flat()) {
+    for (const on of ['bg', 'panel', 'panel2', 'panel3', 'sel', 'acc-soft', 'code', 'add-bg', 'del-bg']) assert.ok(far(v.acc, v[on]) >= 3, `${on} ${far(v.acc, v[on]).toFixed(2)}`);
+    assert.ok(far(v['acc-tx'], v.acc) >= 3, 'acc');
+  }
+  // 안쪽에 두르는 창에서는 강조색으로 채운 단추의 테가 글자의 색이다.
+  assert.match(css, /\.btn\.primary:focus-visible,#send:focus-visible\{outline-color:var\(--acc-tx\)\}/);
 });

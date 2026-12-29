@@ -430,6 +430,7 @@
 "chat.ide.folderGone" = "Folder is gone";
 "chat.ide.groupSummary" = "Task · %ld files · %ld commands";
 "chat.ide.inputPh" = "Describe the task. @ adds a file";
+"chat.ide.atFiles" = "Files to add";
 "chat.ide.keptChanged" = "Changed since, left as is";
 "chat.ide.linkDown" = "Not connected";
 "chat.ide.linkUnknown" = "Not checked";

@@ -350,8 +350,8 @@ async function step(name, f) {
       assert.ok(!JSON.stringify(model.asked.at(-1)).includes(FIRST), '앞 세션의 글을 실었다');
       const second = await live();
       assert.notEqual(second, firstId);
-      await until('탭 둘', async () => { const got = await tabs(); return got?.length === 2 && got[0].startsWith(FIRST) && got[1] === SECOND; });
-      assert.equal(await at(), SECOND);
+      await until('탭 둘', async () => { const got = await tabs(); return got?.length === 2 && got[0].startsWith(FIRST) && got[1].startsWith(SECOND); });
+      assert.ok((await at()).startsWith(SECOND));
 
       await press(app, 'chat', 'chat.ide.pastSessions');
       await until('지난 세션에 둘 다', () => see(app, 'chat', `!!${row(FIRST)} && !!${row(SECOND)}`));

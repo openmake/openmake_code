@@ -35,6 +35,33 @@ function closeTab(id) {
   S.keep.delete(id || "new");
   renderAll();
 }
+/** 키보드로 탭을 옮기거나 닫은 뒤 초점이 설 곳. */
+function focusTab() {
+  const now = document.querySelector('#tabs [role="tab"][aria-selected="true"]');
+  if (now) now.focus();
+}
+/** 일하는 세션은 먼저 묻는다. */
+function askCloseTab(id) {
+  if (tabStatus(id) !== "work" && tabStatus(id) !== "wait") { closeTab(id); return; }
+  S.closeAsk = S.closeAsk === id ? null : id;
+  renderTabs();
+  const no = document.querySelector("#tabs .askClose .no");
+  if (no) no.focus();
+}
+function closeNode(id) {
+  const ask = el("div", "askClose");
+  ask.setAttribute("role", "alertdialog");
+  ask.setAttribute("aria-label", sessionTitle(id) + " " + t("chat.ide.stopClose"));
+  ask.appendChild(el("span", "", t("chat.ide.stopClose")));
+  ask.appendChild(btn(t("chat.ide.stopCloseYes"), "", () => {
+    stop();
+    S.closeAsk = null;
+    closeTab(id);
+    if (document.activeElement !== $("input")) focusTab();
+  }));
+  ask.appendChild(btn(t("chat.ide.cancel"), "no", () => { S.closeAsk = null; renderTabs(); focusTab(); }));
+  return ask;
+}
 function renderTabs() {
   const tabs = tabIds();
   const maxVisible = Math.max(1, Math.floor((window.innerWidth - 260) / 190));
@@ -43,6 +70,7 @@ function renderTabs() {
   if (key === S.lastTabsKey) return;
   S.lastTabsKey = key;
   keepFocus($("tabs"), () => paintTabs($("tabs"), tabs, maxVisible));
+  $("main").setAttribute("aria-labelledby", tabNodeId(S.viewing));
 }
 function paintTabs(host, tabs, maxVisible) {
   // 지난 세션을 찾는 칸은 그대로 둔다. 다시 만들면 치던 글이 끊긴다.
@@ -51,7 +79,19 @@ function paintTabs(host, tabs, maxVisible) {
   let visible = tabs.slice(0, maxVisible);
   if (!visible.includes(S.viewing) && tabs.includes(S.viewing)) visible = visible.slice(0, maxVisible - 1).concat([S.viewing]);
   const hidden = tabs.filter((id) => !visible.includes(id));
-  for (const id of visible) put(tabNode(id, tabs));
+  // 이 안에는 탭만 있다. 새 세션과 닫을지 묻는 칸은 밖에 둔다.
+  const list = el("div");
+  list.id = "tabList";
+  list.setAttribute("role", "tablist");
+  list.setAttribute("aria-label", t("chat.ide.sessions"));
+  list.style.setProperty("--n", visible.length);
+  for (const id of visible) list.appendChild(tabNode(id, tabs));
+  put(list);
+  if (S.closeAsk !== null && visible.includes(S.closeAsk)) {
+    const ask = closeNode(S.closeAsk);
+    put(ask);
+    ask.style.setProperty("left", list.children[visible.indexOf(S.closeAsk)].offsetLeft + 1 + "px");
+  }
   if (hidden.length) {
     const ov = btn("+" + hidden.length + " ⌄", "", () => { S.overflowOpen = !S.overflowOpen; if (S.pastOpen) togglePast(); renderTabs(); });
     ov.id = "overflowBtn";
@@ -92,40 +132,45 @@ function tabMark(id) {
   }
   return mark;
 }
+function tabNodeId(id) { return "tab-" + (id || "new"); }
 function tabNode(id, tabs) {
-  const tab = el("div", "tab");
-  tab.appendChild(tabMark(id));
+  const tab = el("div", "tab" + (S.viewing === id ? " on" : ""));
+  tab.setAttribute("role", "presentation");
+  // 표와 닫기는 탭의 이름과 Delete 가 대신한다. 탭 줄 안에 탭이 아닌 것이 읽히지 않는다.
+  const mark = tabMark(id);
+  mark.setAttribute("aria-hidden", "true");
+  tab.appendChild(mark);
   const title = btn(sessionTitle(id), "tt", () => goTab(id));
   title.title = sessionTitle(id);
   title.setAttribute("role", "tab");
   title.setAttribute("aria-selected", String(S.viewing === id));
   title.tabIndex = S.viewing === id ? 0 : -1;
-  tab.setAttribute("aria-selected", String(S.viewing === id));
+  title.id = tabNodeId(id);
+  title.setAttribute("aria-controls", "main");
+  title.setAttribute("aria-label", [sessionTitle(id), mark.title].filter(Boolean).join(", "));
+  title.setAttribute("aria-posinset", tabs.indexOf(id) + 1);
+  title.setAttribute("aria-setsize", tabs.length);
+  title.setAttribute("aria-keyshortcuts", "Delete");
   title.addEventListener("keydown", (e) => {
+    // 맥 자판의 delete 는 Backspace 로 온다. 누르고 있어도 한 번에 하나만 닫는다.
+    if (e.key === "Delete" || e.key === "Backspace") {
+      e.preventDefault();
+      if (e.repeat) return;
+      askCloseTab(id);
+      if (S.closeAsk === null && document.activeElement !== $("input")) focusTab();
+      return;
+    }
     if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
     e.preventDefault();
     goTab(tabs[(tabs.indexOf(id) + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length]);
-    const now = document.querySelector('#tabs [role="tab"][aria-selected="true"]');
-    if (now) now.focus();
+    focusTab();
   });
   tab.appendChild(title);
-  const x = btn("×", "x", () => {
-    if (tabStatus(id) === "work" || tabStatus(id) === "wait") { S.closeAsk = S.closeAsk === id ? null : id; renderTabs(); }
-    else closeTab(id);
-  });
+  const x = btn("×", "x", () => askCloseTab(id));
+  x.tabIndex = -1;
+  x.setAttribute("aria-hidden", "true");
   x.setAttribute("aria-label", sessionTitle(id) + " " + t("chat.side.close"));
   tab.appendChild(x);
-  if (S.closeAsk !== null && S.closeAsk === id) {
-    const ask = el("div", "askClose");
-    ask.appendChild(el("span", "", t("chat.ide.stopClose")));
-    ask.appendChild(btn(t("chat.ide.stopCloseYes"), "", () => {
-      stop();
-      S.closeAsk = null;
-      closeTab(id);
-    }));
-    ask.appendChild(btn(t("chat.ide.cancel"), "", () => { S.closeAsk = null; renderTabs(); }));
-    tab.appendChild(ask);
-  }
   return tab;
 }
 function togglePast() {

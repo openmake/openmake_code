@@ -11,7 +11,7 @@ const S = {
   narrowPane: "flow", whereOpen: null, toolsData: null, doneTabs: new Map(),
   changed: null, changedTurn: 0, toolCache: new Map(), diffCache: new Map(), diffTurn: 0, slid: [],
   rowNodes: new Map(), rowHash: new Map(), flowSession: undefined,
-  lastCardKey: "", lastTabsKey: "", lastTopKey: "", lastRightKey: "", lastPastKey: "", pastWhy: null, fileNodes: new Map(), keep: new Map()
+  told: "", lastCardKey: "", lastTabsKey: "", lastTopKey: "", lastRightKey: "", lastPastKey: "", pastWhy: null, fileNodes: new Map(), keep: new Map()
 };
 // 줄의 종류와 그 이름. `mcp` 의 이름은 서버가 준다.
 const OPS = {
@@ -393,10 +393,13 @@ function sessionTitle(id) {
 /** 열린 것을 닫는다. 닫을 것이 있었으면 참. */
 function closePops() {
   if (!S.whereOpen && !S.pastOpen && !S.overflowOpen && S.closeAsk === null) return false;
+  const asked = document.querySelector("#tabs .askClose");
+  const held = !!asked && asked.contains(document.activeElement);
   S.whereOpen = null; S.overflowOpen = false; S.closeAsk = null;
   if (S.pastOpen) togglePast();
   renderTop();
   renderTabs();
+  if (held) focusTab();
   return true;
 }
 // 상태 줄
@@ -538,15 +541,30 @@ document.addEventListener("DOMContentLoaded", async () => {
     const f = $("flow"); f.scrollTop = f.scrollHeight; S.follow = true; $("toBottom").hidden = true; curKeep().follow = true;
   });
   const grip = $("gripR");
-  grip.addEventListener("dblclick", () => { $("right").style.removeProperty("flex"); $("center").style.removeProperty("flex"); });
+  // 값은 오른쪽 칸의 폭(%)이다. 끌거나 창이 바뀌어도 맞춘다.
+  const gripAt = () => {
+    const [left, right] = [$("center").offsetWidth, $("right").offsetWidth];
+    if (left && right) grip.setAttribute("aria-valuenow", Math.round(100 * right / (left + right)));
+  };
+  const gripTo = (pct) => {
+    const now = Math.max(25, Math.min(75, pct));
+    $("main").style.setProperty("--right", String(now));
+    grip.setAttribute("aria-valuenow", Math.round(now));
+  };
+  new ResizeObserver(gripAt).observe($("right"));
+  grip.addEventListener("dblclick", () => { $("main").style.removeProperty("--right"); gripAt(); });
+  grip.addEventListener("keydown", (e) => {
+    const now = Number(grip.getAttribute("aria-valuenow"));
+    const to = { ArrowLeft: now + 5, ArrowRight: now - 5, Home: 25, End: 75 }[e.key];
+    if (to === undefined || e.metaKey || e.ctrlKey || e.altKey) return;
+    e.preventDefault();
+    gripTo(to);
+  });
   grip.addEventListener("pointerdown", (e) => {
     e.preventDefault(); grip.setPointerCapture(e.pointerId);
     const startX = e.clientX, size = $("right").offsetWidth;
     const move = (ev) => {
-      const total = $("main").offsetWidth;
-      const pct = Math.max(25, Math.min(75, (size - (ev.clientX - startX)) / total * 100));
-      $("right").style.setProperty("flex", pct + " 1 0");
-      $("center").style.setProperty("flex", (100 - pct) + " 1 0");
+      gripTo((size - (ev.clientX - startX)) / ($("center").offsetWidth + $("right").offsetWidth) * 100);
     };
     const up = () => { grip.removeEventListener("pointermove", move); grip.removeEventListener("pointerup", up); };
     grip.addEventListener("pointermove", move); grip.addEventListener("pointerup", up);

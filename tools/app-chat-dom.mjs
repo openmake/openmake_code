@@ -30,7 +30,7 @@ export class Element extends Node {
       get: (_, k) => this.attrs.get(`data-${kebab(String(k))}`),
       set: (_, k, v) => { this.attrs.set(`data-${kebab(k)}`, String(v)); return true; },
     });
-    this.style = { setProperty() {}, removeProperty() {} };
+    this.style = { set: new Map(), setProperty(k, v) { this.set.set(k, String(v)); }, removeProperty(k) { this.set.delete(k); } };
     if (tag === 'textarea' || tag === 'input') this.value = '';
   }
   get children() { return this.childNodes.filter((c) => c instanceof Element); }

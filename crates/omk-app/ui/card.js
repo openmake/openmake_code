@@ -122,7 +122,7 @@ function renderCard() {
   else if (S.ended === "failed") k = S.head && (S.head.link === "down" || S.head.link === "refused") ? "offline" : "error";
   else if (S.ended === "done") k = c.denied ? "denied" : "done";
   else if (lastAnswer(blocks)) k = "past";
-  const key = JSON.stringify([S.viewing, k, S.running.map((r) => r.id),
+  const key = JSON.stringify([S.viewing, k, ((S.view && S.view.running) || []).map((r) => r.id),
     blocks.length, last ? last.id : 0, S.answerOpen, S.todos, curKeep().todosOpen, c, S.liveState, S.changed && [S.changed.undo, S.changed.redo], openWaits(), S.head && S.head.link]);
   if (key === S.lastCardKey) return;
   S.lastCardKey = key;
@@ -137,7 +137,7 @@ function nameOf(r) {
 function paintCard(host, k, blocks, c) {
   const last = undoneNow();
   host.textContent = "";
-  if (!k) { host.hidden = true; $("live").textContent = ""; return; }
+  if (!k) { host.hidden = true; tellState("", ""); return; }
   host.hidden = false;
   host.dataset.st = k;
   const headText = t({ work: S.liveState === "stopping" ? "chat.state.stopping" : "chat.ide.stWork", open: "chat.state.opening", past: "chat.ide.stPast", wait: "chat.ide.stWait", done: "chat.ide.stDone",
@@ -223,7 +223,7 @@ function paintCard(host, k, blocks, c) {
     undoBtn();
   } else if (k === "error" || k === "offline") {
     const err = [...lastGroup(blocks)].reverse().find((b) => b.kind === "error");
-    if (err) { S.cardAns = err.id; const box = el("p", "sub"); box.setAttribute("role", "alert"); say(box, err); host.appendChild(box); }
+    if (err) { S.cardAns = err.id; const box = el("p", "sub"); say(box, err); host.appendChild(box); }
     const over = !!err && err.action === "new";
     if (!over || S.viewing) body(t(k !== "offline" ? "chat.ide.errWhy" : S.head.link === "refused" ? "chat.ide.refusedWhy" : "chat.ide.offWhy"));
     if (k === "offline") acts.appendChild(btn(t("chat.ide.checkConn"), "btn primary", () => invoke("chat_open_connect").catch(quiet)));
@@ -242,8 +242,26 @@ function paintCard(host, k, blocks, c) {
     }
   }
   if (acts.children.length) host.appendChild(acts);
-  const live = $("live");
-  if (live.textContent !== headText) live.textContent = headText;
+  tellState(k, headText);
+}
+/**
+ * 상태가 바뀌면 화면 읽기에 한 번 말한다. 카드를 다시 그려도, 답이 흐르는 동안에도 같은 말은 되풀이하지 않는다.
+ * 사람을 기다리는 것만 하던 말을 끊고 말한다. 같은 말이어도 새 물음이면 다시 말한다.
+ */
+function tellState(k, headText) {
+  const line = (b) => [b.text, ...(b.given || []).flatMap((g) => [g.from, g.text])].filter(Boolean).join(" ").slice(0, 300);
+  const [live, now] = [$("live"), $("liveNow")];
+  const waits = k === "wait" || (k === "open" && openWaits());
+  const last = S.view && (S.view.running || []).slice(-1)[0];
+  const what = !waits ? "" : k === "open" ? t("chat.ide.openAsks") : last ? nameOf(last).slice(0, 300) : "";
+  const asks = waits ? k + (last ? last.id : "") : "";
+  if (S.told !== asks) {
+    S.told = asks;
+    now.textContent = waits ? [headText, what].filter(Boolean).join(": ") : "";
+  }
+  const err = ["error", "offline", "work"].includes(k) && [...lastGroup(curBlocks())].reverse().find((b) => b.kind === "error");
+  const said = waits ? "" : [headText, err ? line(err) : ""].filter(Boolean).join(" ");
+  if (live.textContent !== said) live.textContent = said;
 }
 setInterval(() => {
   document.querySelectorAll("#statusCard .secs").forEach((s) => {

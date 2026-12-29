@@ -137,7 +137,7 @@ function blockRow(b, num) {
     wrap.appendChild(say(el("div", "note"), b));
   } else if (b.kind === "error") {
     const box = el("div", "errorBox");
-    box.setAttribute("role", "alert");
+    // 새로 난 것은 `tellState` 가 말한다. 지난 세션의 것을 열 때마다 알리지 않는다.
     box.appendChild(el("strong", "bad", t("chat.error") + " "));
     say(box, b);
     if (b.action === "connect") box.appendChild(btn(t("chat.connect"), "btn", () => invoke("chat_open_connect").catch(quiet)));
