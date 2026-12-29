@@ -15,7 +15,7 @@ const reach = new ResizeObserver(function (seen) {
   for (const s of seen) tabStop(s.target);
 });
 function tabStop(box) {
-  if (box.scrollHeight > box.clientHeight) box.tabIndex = 0;
+  if (box.scrollHeight > box.clientHeight || box.scrollWidth > box.clientWidth) box.tabIndex = 0;
   else box.removeAttribute('tabindex');
 }
 
