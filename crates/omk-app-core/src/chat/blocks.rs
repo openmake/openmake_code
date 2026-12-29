@@ -283,10 +283,11 @@ fn is_rule(line: &str) -> bool {
 
 /// 목록 항목의 깊이와 표시와 글.
 fn list_item(line: &str) -> Option<(u8, String, &str)> {
-    let rest = line.trim_start_matches(' ');
-    let depth = u8::try_from((line.len() - rest.len()) / 2)
-        .unwrap_or(DEPTH_MAX)
-        .min(DEPTH_MAX);
+    let rest = line.trim_start_matches([' ', '\t']);
+    // 탭 하나는 한 단이다.
+    let indent = line.bytes().take(line.len() - rest.len());
+    let indent: usize = indent.map(|b| if b == b'\t' { 2 } else { 1 }).sum();
+    let depth = u8::try_from(indent / 2).unwrap_or(DEPTH_MAX).min(DEPTH_MAX);
     if let Some(body) = rest.strip_prefix(['-', '*', '+']) {
         return body
             .starts_with(' ')
@@ -1009,6 +1010,8 @@ mod tests {
             ("- [ ] 가", li(0, "☐", "가")),
             ("  * [X] 가", li(1, "☑", "가")),
             ("2. [x] 가", li(0, "2. ☑", "가")),
+            ("\t- [ ] 가", li(1, "☐", "가")),
+            ("\t\t3. 가", li(2, "3.", "가")),
             ("- [x]가", li(0, "•", "[x]가")),
             ("- [가] 나", li(0, "•", "[가] 나")),
         ] {
