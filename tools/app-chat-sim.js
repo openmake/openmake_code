@@ -165,7 +165,7 @@
     chat_open_connect: () => { E.setup.model = "qwen3-coder-30b"; picked(); return null; },
     chat_show_dialog: () => null, chat_guide: () => null
   };
-  window.SIM = { E, calls, open, die, answer: (y) => { const a = E.answer; E.answer = null; if (a) a(y); }, start: () => open(null), past };
+  window.SIM = { api, E, calls, open, die, answer: (y) => { const a = E.answer; E.answer = null; if (a) a(y); }, start: () => open(null), past };
   window.__TAURI__ = { core: { invoke: async (c, a) => { calls.push([c, a]); if (!api[c]) throw new Error("허락하지 않은 명령 " + c); return JSON.parse(JSON.stringify((await api[c](a || {})) ?? null)); } } };
   if (q.get("start")) open(null);
 })();

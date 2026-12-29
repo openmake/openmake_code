@@ -9,7 +9,7 @@ const S = {
   follow: true, scopeAll: false, diffMode: "unified", sending: false, cardAns: -1,
   sessions: [], pastData: null, pastOpen: false, pastFind: "", overflowOpen: false, closeAsk: null, popNode: null,
   narrowPane: "flow", whereOpen: null, toolsData: null, doneTabs: new Map(),
-  changed: null, changedTurn: 0, toolCache: new Map(), diffCache: new Map(), diffTurn: 0,
+  changed: null, changedTurn: 0, toolCache: new Map(), diffCache: new Map(), diffTurn: 0, slid: [],
   rowNodes: new Map(), rowHash: new Map(), flowSession: undefined,
   lastCardKey: "", lastTabsKey: "", lastTopKey: "", lastRightKey: "", lastPastKey: "", pastWhy: null, fileNodes: new Map(), keep: new Map()
 };

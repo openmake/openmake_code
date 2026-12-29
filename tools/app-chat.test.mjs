@@ -457,6 +457,71 @@ test('읽지 못한 세션은 까닭을 인용하고, 모르는 도구도 이름
   assert.equal(c.all('#flow .toolTag').map((x) => x.textContent).join(), [TABLE['chat.ide.op.other'], TABLE['chat.ide.op.other']].join());
 });
 
+test('답 안의 표는 이름 붙은 머리와 칸으로 그리고, 받은 글은 거기서도 글자다', async (t) => {
+  const c = await open(t);
+  c.ask('해 줘');
+  await c.ended('done');
+  const bad = '<img src=x onerror=alert(1)>';
+  const table = {
+    t: 'table', align: ['right', 'none', 'center'], head: [[{ s: '파일' }], [{ s: '줄' }], [{ s: bad }]],
+    rows: [{ cells: [[{ s: 'a.js', code: true }], [{ s: '9', bold: true }], []] }, { cells: [[{ s: `|1|2|3|${bad}|` }]], whole: true }],
+  };
+  const show = (parts) => c.run(`{ const b = S.liveBlocks.find((x) => x.id === 900); const parts = ${JSON.stringify(parts)}; if (b) b.parts = parts; else S.liveBlocks.push({ id: 900, kind: 'answer', parts }, { id: 901, kind: 'answer', parts: [] }); applyView(); renderAll(); }`);
+  show([table]);
+  const box = c.$('#flow .tbl');
+  const cells = (tag) => box.querySelectorAll(tag);
+  assert.deepEqual(cells('th').map((e) => [e.getAttribute('scope'), e.className, e.textContent]), [['col', 'right', '파일'], ['col', '', '줄'], ['col', 'center', bad]]);
+  assert.deepEqual(cells('td').map((e) => [e.className, e.colSpan, e.textContent]),
+    [['right', undefined, 'a.js'], ['', undefined, '9'], ['center', undefined, ''], ['', 3, `|1|2|3|${bad}|`]]);
+  assert.ok(cells('code').length === 1 && cells('strong').length === 1 && !c.all('img').length);
+  // 답이 더 와서 줄을 새로 그려도 옆으로 밀어 둔 자리에 있다.
+  box.scrollLeft = 120;
+  show([table, { t: 'p', runs: [{ s: '뒤' }] }]);
+  assert.ok(!box.isConnected && c.$('#flow .tbl').scrollLeft === 120);
+});
+
+test('파일 하나가 바뀌면 그 파일의 비교만 새로 그린다', async (t) => {
+  const c = await open(t);
+  c.ask('해 줘');
+  await c.ended('done');
+  await until('비교', () => c.all('#right table').length === 2 && c.run('[...S.diffCache.values()].every((e) => !e.stale)'));
+  const paths = c.all('#right .file-diff').map((e) => e.dataset.path);
+  const tables = () => c.all('#right .fbody table');
+  const before = tables();
+  c.run(`{ const f = S.changed.files.find((x) => x.path === '${paths[0]}'); f.added += 1; staleDiff(f.path); renderChanges(); }`);
+  // 새것이 올 때까지는 앞의 것이 그대로 있다.
+  assert.ok(tables().every((e, i) => e === before[i]));
+  await until('새 비교', () => !before[0].isConnected && tables().length === 2);
+  assert.ok(tables()[1] === before[1]);
+  // 보는 꼴을 바꾸면 모두 새로 그리고, 닫은 파일의 것은 들고 있지 않는다.
+  c.button(TABLE['chat.ide.split'], '#right').click();
+  assert.ok(!before[1].isConnected && c.all('#right .split').length === 2);
+  c.all('#right .fhead')[1].click();
+  assert.equal(c.run('[...S.fileNodes.values()].filter((h) => h.body).length'), 1);
+});
+
+test('먼저 물은 비교가 늦게 와도 나중 것을 덮지 않는다', async (t) => {
+  const c = await open(t);
+  c.ask('해 줘');
+  await c.ended('done');
+  await until('비교', () => c.all('#right table').length === 2 && c.run('[...S.diffCache.values()].every((e) => !e.stale)'));
+  const path = c.$('#right .file-diff').dataset.path;
+  const waits = [];
+  c.SIM.api.chat_diff = () => new Promise((r) => waits.push((s) => r({ accepted: true, path, state: 'edited', rows: [{ t: 'add', new: 1, s }] })));
+  const change = () => c.run(`{ S.changed.files.find((f) => f.path === '${path}').added += 1; staleDiff('${path}'); renderChanges(); }`);
+  change();
+  change();
+  await until('두 번 물음', () => waits.length === 2);
+  waits[1]('나중 것');
+  await until('나중 것', () => c.text('#right .fbody').includes('나중 것'));
+  waits[0]('먼저 것');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(c.text('#right .fbody').includes('나중 것') && !c.text('#right .fbody').includes('먼저 것'));
+  // 받아 둔 것도 덮지 않는다: 다시 그려도 나중 것이다.
+  c.run('S.diffMode = "split"; renderChanges()');
+  assert.ok(c.text('#right .fbody').includes('나중 것') && !c.text('#right .fbody').includes('먼저 것'));
+});
+
 test('넘치는 칸에만 Tab 이 선다', async (t) => {
   const c = await open(t);
   const box = c.document.createElement('span');
@@ -466,6 +531,10 @@ test('넘치는 칸에만 Tab 이 선다', async (t) => {
   box.clientHeight = 690;
   c.resized(box);
   assert.equal(box.getAttribute('tabindex'), null);
+  // 옆으로만 넘치는 표도 같다.
+  Object.assign(box, { scrollWidth: 900, clientWidth: 600 });
+  c.resized(box);
+  assert.equal(box.tabIndex, 0);
 });
 
 test('끝을 보고 있지 않으면 끝으로 가는 단추를 두되, 대화가 거의 안 남는 작은 창에는 두지 않는다', async (t) => {

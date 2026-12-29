@@ -95,7 +95,7 @@ function diffStands(f, body) {
 async function fileDiff(f, host) {
   const cacheKey = diffKey(f);
   const kept = S.diffCache.get(cacheKey);
-  if (kept) { paintDiff(kept.got, host); host.drawn = kept.got; }
+  if (kept && host.drawn !== kept.got) { paintDiff(kept.got, host); host.drawn = kept.got; }
   if (kept && !kept.stale) return;
   const args = { path: f.path, all: S.scopeAll };
   if (!isLive() && S.viewing) args.session = S.viewing;
@@ -103,8 +103,11 @@ async function fileDiff(f, host) {
   let got;
   host.asking = turn;
   try { got = await invoke("chat_diff", args); } catch (e) { got = { accepted: false }; }
+  // 늦게 온 앞의 답이 그 사이에 받은 나중 것을 덮지 않는다.
+  const late = turn !== S.diffTurn, now = S.diffCache.get(cacheKey);
+  if (got.accepted && !(late && now && !now.stale)) S.diffCache.set(cacheKey, { got, stale: late });
+  if (host.asking !== turn) return;
   host.asking = null;
-  if (got.accepted) S.diffCache.set(cacheKey, { got, stale: turn !== S.diffTurn });
   if (host.isConnected) { paintDiff(got, host); host.drawn = got; }
 }
 /** 되돌린 뒤와 열두 번째 뒤의 파일은 처음에 접혀 있다. */
@@ -155,7 +158,11 @@ function paintChanges(host, files, lastUndone) {
     const closed = fileClosed(f, i, lastUndone);
     const hash = JSON.stringify([S.viewing, S.scopeAll, S.diffMode, f, undoneFile, closed, !!lastUndone || i >= 12]);
     let had = were.get(f.path);
-    if (!had || had.hash !== hash || (had.body && !diffStands(f, had.body))) had = { hash, ...fileNode(f, i, closed, undoneFile, lastUndone) };
+    if (!had || had.hash !== hash || (had.body && !diffStands(f, had.body))) {
+      // 새 비교가 올 때까지 앞에 그린 것을 보인다.
+      const look = [S.viewing, S.scopeAll, S.diffMode].join(":");
+      had = { hash, look, ...fileNode(f, i, closed, undoneFile, lastUndone, had && had.look === look ? had.body : null) };
+    }
     had.node.className = "file-diff" + (S.hlFile === f.path ? " hl" : "");
     S.fileNodes.set(f.path, had);
     nodes.push(had.node);
@@ -166,7 +173,7 @@ function paintChanges(host, files, lastUndone) {
   if (!diffs.parentNode) host.appendChild(diffs);
 }
 /** 파일 하나. `body` 는 비교를 그리는 칸이고, 접혀 있으면 없다. */
-function fileNode(f, i, closed, undoneFile, lastUndone) {
+function fileNode(f, i, closed, undoneFile, lastUndone, was) {
   let body = null;
   const wrap = el("section", "file-diff");
   wrap.dataset.path = f.path;
@@ -203,8 +210,8 @@ function fileNode(f, i, closed, undoneFile, lastUndone) {
   if (f.outside) fb.appendChild(el("div", "fileEasy", t("chat.ide.outside")));
   if (!closed && f.gone) fb.appendChild(el("p", "note", t("chat.ide.backAsWas")));
   else if (!closed) {
-    body = el("div");
-    body.appendChild(el("p", "note", "…"));
+    body = was || el("div");
+    if (!was) body.appendChild(el("p", "note", "…"));
     fb.appendChild(body);
     fileDiff(f, body);
   }

@@ -15,6 +15,42 @@ function tokNode(seg) {
   const k = ["com", "str", "num", "kw", "fn"].includes(seg.k) ? seg.k : "";
   return el("span", k ? "tok-" + k : "", seg.s || "");
 }
+/** 글의 토막들을 글자로 넣는다. */
+function putRuns(n, runs) {
+  for (const r of runs || []) {
+    const node = el(r.bold ? "strong" : r.code ? "code" : "span", "", r.bold && r.code ? "" : r.s || "");
+    if (r.bold && r.code) node.appendChild(el("code", "", r.s || ""));
+    n.appendChild(node);
+  }
+  return n;
+}
+/** 표. 넓으면 제 칸 안에서 옆으로 민다. */
+function tableNode(p) {
+  const cell = (tag, runs, i) => {
+    const a = (p.align || [])[i];
+    return putRuns(el(tag, a === "center" || a === "right" ? a : ""), runs);
+  };
+  const table = el("table");
+  const top = el("tr");
+  (p.head || []).forEach((runs, i) => {
+    const th = cell("th", runs, i);
+    th.setAttribute("scope", "col");
+    top.appendChild(th);
+  });
+  const head = el("thead"), body = el("tbody");
+  head.appendChild(top);
+  for (const r of p.rows || []) {
+    const tr = el("tr");
+    (r.cells || []).forEach((runs, i) => tr.appendChild(cell("td", runs, r.whole ? -1 : i)));
+    if (r.whole && tr.children[0]) tr.children[0].colSpan = (p.head || []).length;
+    body.appendChild(tr);
+  }
+  table.append(head, body);
+  const wrap = el("div", "block tbl");
+  wrap.appendChild(table);
+  reach.observe(wrap);
+  return wrap;
+}
 function partNode(p) {
   if (!p || typeof p.t !== "string") return null;
   if (p.t === "code") {
@@ -31,15 +67,11 @@ function partNode(p) {
     return wrap;
   }
   if (p.t === "rule") return el("hr");
+  if (p.t === "table") return tableNode(p);
   const tag = p.t === "h" ? (p.level <= 2 ? "h2" : "h3") : p.t === "quote" ? "blockquote" : "p";
   const n = el(tag, "block" + (p.t === "li" ? " d" + Math.min(5, Math.max(0, p.depth || 0)) : ""));
   if (p.t === "li") n.appendChild(el("span", "", (p.mark || "") + " "));
-  for (const r of p.runs || []) {
-    const node = el(r.bold ? "strong" : r.code ? "code" : "span", "", r.bold && r.code ? "" : r.s || "");
-    if (r.bold && r.code) node.appendChild(el("code", "", r.s || ""));
-    n.appendChild(node);
-  }
-  return n;
+  return putRuns(n, p.runs);
 }
 /** 에이전트의 글은 이름을 단 칸에 넣는다. 앱이 하는 말과 섞여 보이지 않는다. */
 function answerBox(parts) {

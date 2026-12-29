@@ -323,7 +323,7 @@ impl Gate {
         if self.text.is_empty() {
             return;
         }
-        let text = visible::text(&std::mem::take(&mut self.text));
+        let text = visible::page(&std::mem::take(&mut self.text));
         if let Some(s) = &self.sink {
             s(Msg::Update(Update::Text(text)));
         }
@@ -1129,7 +1129,7 @@ pub(crate) fn told(
     let one = |t: Once<'_>| match t {
         Once::Said(Speaker::User, text) => Said::Question(hide(text)),
         // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
-        Once::Said(Speaker::Model, text) => Said::Answer(visible::text(&hide(text))),
+        Once::Said(Speaker::Model, text) => Said::Answer(visible::page(&hide(text))),
         Once::Called(c) => {
             if c.question != question {
                 question = c.question;

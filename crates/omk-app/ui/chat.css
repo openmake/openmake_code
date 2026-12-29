@@ -349,6 +349,13 @@ html[data-look="dev"][data-theme="light"]{--tx3:#57606a;--ok:#116329}
 .said .answerParts h2,.said .answerParts h3{font-size:13.5px;font-weight:600;color:var(--tx2)}
 .said .answerParts pre{background:var(--panel);border:1px solid var(--line)}
 .answerParts blockquote{border-left:3px solid var(--line2);padding-left:10px;color:var(--tx2)}
+.answerParts .d1{margin-left:18px}.answerParts .d2{margin-left:36px}.answerParts .d3{margin-left:54px}.answerParts .d4{margin-left:72px}.answerParts .d5{margin-left:90px}
+/* 아래의 빈 자리는 떠서 그려지는 막대의 것이다. */
+.tbl{overflow-x:auto;margin:6px 0 0;padding-bottom:10px}
+.tbl table{border-collapse:collapse;font-size:13px;line-height:1.5}
+.tbl th,.tbl td{padding:4px 10px;border:1px solid var(--line2);text-align:left;vertical-align:top;white-space:pre-wrap;word-break:keep-all}
+.tbl th{font-weight:600;background:var(--panel)}
+.tbl .right{text-align:right}.tbl .center{text-align:center}
 .answerParts pre{font-family:var(--mono);font-size:13px;overflow:auto;background:var(--code);padding:9px 11px;border-radius:5px}
 .groupHead{width:100%;text-align:left;padding:8px 10px;border:1px solid var(--line);border-radius:6px;margin:10px 0;color:var(--tx2);min-height:28px}
 .atList{position:absolute;left:12px;right:12px;bottom:calc(100% + 6px);z-index:30;background:var(--panel2);border:1px solid var(--line2);border-radius:7px;box-shadow:var(--shadow);max-height:240px;overflow:auto}

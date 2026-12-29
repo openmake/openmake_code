@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 
 use crate::read::Notice;
 use crate::redact::REDACTED;
-use crate::spec::{CODE_NAV, LIST, OFFSET, READ, text};
-use crate::tools::{EMPTY_FOLDER, NOT_FOUND, PARTLY, is_cut, is_skipped};
+use crate::spec::{CODE_NAV, LIMIT, LINE_NUMBERS, LIST, OFFSET, READ, text};
+use crate::tools::{EMPTY_FOLDER, NOT_FOUND, PARTLY, RESULT_MAX_BYTES, is_cut, is_skipped};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToldCount {
@@ -62,7 +62,15 @@ fn lines(args: &Map<String, Value>, told: &str) -> Option<usize> {
             let read = all.saturating_sub(1);
             let next = first.checked_add(read).zip(end.checked_add(1));
             let ours = u64::try_from(first) == Ok(from) && next.is_some_and(|(a, b)| a == b);
-            Some(if ours { read } else { all })
+            if !ours {
+                return Some(all);
+            }
+            // 줄 수까지 맞는 글이 파일에 적혀 있을 수도 있다. 자를 까닭이 있었을 때만 안내로 본다 — 줄 번호를 붙인 줄은 `…` 로 시작하지 않는다.
+            let limit = args.get(LIMIT).and_then(Value::as_u64);
+            let cut = args.get(LINE_NUMBERS) == Some(&Value::Bool(true))
+                || limit.is_some_and(|n| u64::try_from(read) == Ok(n))
+                || told.len() > RESULT_MAX_BYTES / 2;
+            cut.then_some(read)
         }
     }
 }
@@ -125,6 +133,24 @@ mod tests {
         assert_eq!(of_read(odd, json!({})), Some(Lines(2)));
         let inside = format!("{odd}\nb\n");
         assert_eq!(of_read(&inside, json!({})), Some(Lines(3)));
+        // 줄 수까지 맞으면 글만으로는 가릴 수 없다. 틀린 수 대신 세지 않는다.
+        let same = "a\nb\n…(전체 9줄 중 1–2줄 — 이어서 읽으려면 offset=3)";
+        for args in [
+            json!({}),
+            json!({"limit": 5}),
+            json!({"line_numbers": false}),
+        ] {
+            assert_eq!(of_read(same, args.clone()), None, "{args}");
+        }
+        assert_eq!(of_read(same, json!({"line_numbers": true})), Some(Lines(3)));
+        assert_eq!(of_read(same, json!({"limit": 2})), Some(Lines(2)));
+        // 다음 줄이 아주 길어 일찍 잘린 것도 같은 꼴이다.
+        let wide = format!("a\nb\n{}\nc\n", "x".repeat(RESULT_MAX_BYTES));
+        assert_eq!(of_read(&wide, json!({})), None);
+        assert_eq!(
+            of_read(&wide, json!({"line_numbers": true})),
+            Some(Lines(2))
+        );
     }
 
     #[test]

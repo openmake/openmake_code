@@ -250,11 +250,15 @@ function renderFlow() {
   keepFocus(col, () => {
     for (const child of [...col.children]) if (!keep.has(child)) child.remove();
     nodes.forEach((node, i) => { if (col.children[i] !== node) col.insertBefore(node, col.children[i] || null); });
+    for (const [node, at] of S.slid.splice(0)) [...node.querySelectorAll(".tbl")].forEach((b, i) => { if (at[i]) b.scrollLeft = at[i]; });
   });
 }
 function nodeFor(id, hash, make) {
   if (S.rowHash.get(id) === hash && S.rowNodes.has(id)) return S.rowNodes.get(id);
   const node = make();
+  const old = S.rowNodes.get(id);
+  // 흐르는 답은 줄을 새로 만든다. 옆으로 밀어 둔 표는 그 자리에 둔다.
+  if (old && node) S.slid.push([node, [...old.querySelectorAll(".tbl")].map((b) => b.scrollLeft)]);
   S.rowHash.set(id, hash);
   if (node) S.rowNodes.set(id, node); else S.rowNodes.delete(id);
   return node;
