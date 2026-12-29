@@ -142,8 +142,10 @@ function initComposer() {
   composerEls = { note, rej, box, ta, sendBtn, blocked: false, working: false, freed: 0 };
 }
 function fitInput(ta) {
-  ta.style.setProperty("height", "auto");
-  ta.style.setProperty("height", Math.min(ta.scrollHeight, 140) + "px");
+  keepPlace(() => {
+    ta.style.setProperty("height", "auto");
+    ta.style.setProperty("height", Math.min(ta.scrollHeight, 140) + "px");
+  });
 }
 function renderComposer() {
   if (!composerEls) return;

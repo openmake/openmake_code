@@ -191,8 +191,8 @@ async function draw() {
   } finally { S.busy = false; }
 }
 function acceptView(v) {
-  // 굴렸는데 스크롤의 알림이 아직 오지 않았다. 다시 그리기 전에 적지 않으면 끝으로 되돌린다.
-  if (S.at !== undefined && $("flow").scrollTop !== S.at) seeEnd();
+  // 굴렸는데 스크롤의 알림이 아직 오지 않았으면, 다시 그리기 전에 적는다. 적지 않으면 끝으로 되돌린다.
+  if (S.at !== undefined) flowMoved();
   const oldLive = S.liveId, oldState = S.liveState, wasLive = isLive(), first = S.view === null;
   S.view = v;
   S.liveState = v.state || "none";
@@ -318,7 +318,9 @@ function seeEnd() {
   const f = $("flow");
   // 좁은 창에서 "바뀐 파일"을 보는 동안에는 대화의 자리가 없고, 아직 읽지 않은 세션은 비어 있다. 그 자리를 이 탭의 자리로 적지 않는다.
   if (!f.clientHeight || unread()) { offerEnd(); return; }
-  S.follow = f.scrollHeight - f.scrollTop - f.clientHeight < 24;
+  // 단추가 차지한 줄(위아래 여백 5px 씩)은 빼고 잰다. 단추가 가린 만큼을 끝이 아닌 것으로 세면, 창을 도로 키워도 단추가 남는다.
+  const b = $("toBottom"), own = b.hidden ? 0 : b.offsetHeight + 10;
+  S.follow = f.scrollHeight - f.scrollTop - f.clientHeight - own < 24;
   S.at = f.scrollTop;
   Object.assign(curKeep(), { scroll: f.scrollTop, follow: S.follow });
   offerEnd();
@@ -332,6 +334,14 @@ function toKept() {
   S.at = $("flow").scrollTop;
   offerEnd();
 }
+/** 카드나 입력 칸을 다시 그리는 사이에 그것이 잠깐 작아지면, 대화의 칸이 커져 브라우저가 자리를 위로 옮긴다. 다 그린 뒤 앞의 자리로 돌려놓는다. */
+function keepPlace(paint) {
+  const f = $("flow"), top = f.scrollTop;
+  paint();
+  if (f.scrollTop !== top) f.scrollTop = top;
+}
+/** 적어 둔 자리와 다를 때만 굴린 것이다. 칸이 커져 브라우저가 옮긴 자리의 알림은 늦게 와서, 그때 다시 재면 그사이 작아진 칸에서 끝을 놓친다. */
+function flowMoved() { if ($("flow").scrollTop !== S.at) seeEnd(); }
 /** 대화의 칸이 커지거나 작아졌다. 일하는 중에 끝을 보고 있었으면 끝에 남고, 아니면 끝이 보이는지 다시 잰다. */
 function flowSized() {
   if (S.follow && isLive() && curState() !== "idle") { toEnd(); offerEnd(); } else seeEnd();
@@ -559,9 +569,11 @@ function paintNarrow(host) {
 document.addEventListener("DOMContentLoaded", async () => {
   await localize();
   addEventListener("redraw", draw);
-  $("flow").addEventListener("scroll", seeEnd);
+  $("flow").addEventListener("scroll", flowMoved);
   // 카드가 커지거나 창이 작아지면 남는 자리가 달라진다.
   new ResizeObserver(flowSized).observe($("flow"));
+  // 창이 커졌다 바로 작아지면 칸의 크기는 그대로라 위의 알림이 없고, 그사이 브라우저가 옮긴 자리의 알림만 온다. 이것은 그보다 먼저 온다.
+  addEventListener("resize", flowSized);
   $("toBottom").addEventListener("click", () => {
     toEnd(); S.follow = true; $("toBottom").hidden = true; curKeep().follow = true;
   });

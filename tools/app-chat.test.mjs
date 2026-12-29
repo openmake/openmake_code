@@ -1136,6 +1136,33 @@ test('창을 줄이면 일하는 중에는 끝에 남고, 쉬는 중에는 끝�
   flow.clientHeight = 200;
   c.resized(flow);
   assert.deepEqual([flow.scrollTop, down.hidden], [800, true]);
+  // 칸이 커지면 브라우저가 자리를 옮긴다. 그 알림은 늦게 와서, 다시 작아진 뒤에 올 수도 있다.
+  flow.clientHeight = 400;
+  c.resized(flow);
+  flow.clientHeight = 200;
+  flow.fire('scroll');
+  c.resized(flow);
+  assert.deepEqual([flow.scrollTop, down.hidden], [800, true]);
+  // 커졌다가 그려지기 전에 도로 작아지면 칸의 크기는 달라지지 않고, 옮긴 자리의 알림만 온다.
+  flow.clientHeight = 400;
+  assert.equal(flow.scrollTop, 600);
+  flow.clientHeight = 200;
+  c.run('dispatchEvent(new Event("resize"))');
+  flow.fire('scroll');
+  assert.deepEqual([flow.scrollTop, down.hidden], [800, true]);
+  // 입력 칸의 높이를 다시 재는 동안에도 칸이 잠깐 커진다.
+  const box = c.$('#input');
+  Object.defineProperty(box, 'scrollHeight', { get: () => { flow.clientHeight = 260; return flow.scrollTop && 80; } });
+  const set = box.style.setProperty;
+  box.style.setProperty = function (k, v) { set.call(this, k, v); if (v !== 'auto') flow.clientHeight = 200; };
+  c.type('여러\n줄');
+  flow.fire('scroll');
+  assert.deepEqual([flow.scrollTop, down.hidden], [800, true]);
+  // 카드를 다시 그리는 동안에도 그렇다.
+  c.document.midway = () => { flow.clientHeight = 260; assert.equal(flow.scrollTop, 740); flow.clientHeight = 200; };
+  c.run('{ const paint = paintCard; paintCard = (...a) => { document.midway(); paint(...a); }; S.lastCardKey = ""; renderCard(); paintCard = paint; }');
+  flow.fire('scroll');
+  assert.deepEqual([flow.scrollTop, down.hidden], [800, true]);
   // 위를 읽고 있으면 옮기지 않는다.
   scroll(300);
   flow.clientHeight = 150;
@@ -1155,6 +1182,7 @@ test('끝으로 가는 단추가 한 줄을 차지해도 생겼다 없어졌다 
   c.SIM.answer(true);
   await until('쉼', () => c.run('S.liveState') === 'idle' && !c.run('S.busy'));
   let room = 300;
+  down.offsetHeight = 30;
   Object.defineProperty(flow, 'clientHeight', { get: () => room - (down.hidden ? 0 : 40) });
   for (const [size, at] of [[300, 0], [300, 660], [300, 700], [260, 700], [110, 700], [320, 700], [320, 650]]) {
     room = size;
@@ -1163,6 +1191,16 @@ test('끝으로 가는 단추가 한 줄을 차지해도 생겼다 없어졌다 
     // 칸의 크기가 달라질 때마다 알림이 온다. 더 달라지지 않을 때까지 돌린다.
     for (let was = -1; was !== flow.clientHeight && seen.length < 9;) { was = flow.clientHeight; c.resized(flow); seen.push(down.hidden); }
     assert.ok(seen.length <= 3, `크기 ${size}, 자리 ${at}: ${seen}`);
+  }
+  // 줄였다가 도로 키우면 단추도 도로 없어진다.
+  room = 300;
+  flow.scrollTop = 1000;
+  c.resized(flow);
+  c.resized(flow);
+  for (const [size, hidden] of [[200, false], [300, true]]) {
+    room = size;
+    c.resized(flow);
+    assert.deepEqual([flow.scrollTop, down.hidden], [700, hidden], `크기 ${size}`);
   }
 });
 

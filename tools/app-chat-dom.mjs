@@ -25,7 +25,7 @@ class Text extends Node {
 export class Element extends Node {
   constructor(doc, tag) {
     super(doc);
-    Object.assign(this, { tagName: tag, attrs: new Map(), on: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 0, offsetWidth: 0, selectionStart: 0 });
+    Object.assign(this, { tagName: tag, attrs: new Map(), on: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 0, offsetWidth: 0, offsetHeight: 0, selectionStart: 0 });
     this.dataset = new Proxy({}, {
       get: (_, k) => this.attrs.get(`data-${kebab(String(k))}`),
       set: (_, k, v) => { this.attrs.set(`data-${kebab(k)}`, String(v)); return true; },
