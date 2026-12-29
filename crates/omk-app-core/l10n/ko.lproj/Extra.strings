@@ -310,7 +310,7 @@
 "chat.delete.go" = "지우기";
 "chat.delete.goAll" = "%ld개 지우기";
 "chat.delete.cancel" = "취소";
-"chat.past.deleteAll" = "모두 지우기";
+"chat.past.deleteAll" = "이 폴더의 세션 모두 지우기";
 "chat.past.nowWhy" = "새 세션을 시작한 뒤 지울 수 있습니다.";
 "chat.past.busyWhy" = "다른 창에서 쓰는 중이라 지울 수 없습니다.";
 "chat.past.deleting" = "지우는 중…";
@@ -558,3 +558,8 @@
 "chat.ide.countItems" = "%ld개";
 "chat.ide.countItemsOne" = "%ld개";
 "chat.ide.notOpened" = "열지 않았습니다. 글은 그대로 있습니다.";
+"chat.ide.servers" = "서버";
+"chat.ide.serversNote" = "다른 세션을 열거나 앱을 끝내면 꺼집니다.";
+"chat.ide.update" = "새 버전 v%@";
+"chat.ide.updateNow" = "지금 업데이트";
+"chat.ide.updateNote" = "받기 전에 확인 창이 묻습니다. 열린 세션이 있으면 설치하기 전에 한 번 더 묻습니다.";

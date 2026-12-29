@@ -86,7 +86,7 @@ pub fn deleting(d: &Doomed, s: &Strings) -> Vec<FactView> {
     let mut f = Facts { s, out: Vec::new() };
     if let Some(one) = &d.one {
         if one.title.is_empty() {
-            f.say(key!("chat.past.untitled"));
+            f.say(key!("chat.ide.untitled"));
         } else {
             f.given(
                 key!("chat.delete.question"),

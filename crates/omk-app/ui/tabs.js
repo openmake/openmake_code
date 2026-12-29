@@ -19,7 +19,8 @@ function tabIds() {
 function newTab() {
   if (!openTabs().includes("new")) setTabs(openTabs().concat(["new"]));
   if (S.viewing === null) renderTabs(); else goTab(null);
-  const input = $("input");
+  // 지난 세션을 보며 지우는 중이면 거기 둔다.
+  const input = S.pastOpen ? null : $("input");
   if (input) input.focus();
 }
 function closeTab(id) {
@@ -129,6 +130,7 @@ function tabNode(id, tabs) {
 }
 function togglePast() {
   S.pastOpen = !S.pastOpen;
+  S.pastWhy = null;
   if (S.pastOpen) {
     S.overflowOpen = false;
     S.popNode = pastPop();
@@ -165,7 +167,9 @@ function pastPop() {
   };
   find.addEventListener("input", (e) => { if (!e.isComposing) go(); });
   find.addEventListener("compositionend", go);
-  pop.append(find, el("div", "pastRows"));
+  const said = el("div", "pastSaid");
+  said.setAttribute("role", "status");
+  pop.append(find, said, el("div", "pastRows"), el("div", "pastFoot"));
   return pop;
 }
 /** 엔진은 `1/5 00:43` 꼴로 준다(0 을 채우지 않는다). 새것부터 오므로 한 번 지난 날로 내려가면 다시 오늘로 올라오지 않는다. */
@@ -178,11 +182,15 @@ function renderPast() {
   const host = S.popNode && S.popNode.querySelector(".pastRows");
   if (!host) return;
   const pd = S.pastData || {};
-  const key = JSON.stringify([pd, S.pastFind, dayOf(0)]);
+  const key = JSON.stringify([pd, S.pastFind, dayOf(0), S.pastWhy]);
   if (key === S.lastPastKey) return;
   S.lastPastKey = key;
   const top = host.scrollTop;
-  keepFocus(host, () => paintPast(host, pd));
+  keepFocus(S.popNode, () => {
+    paintDeleted(S.popNode.querySelector(".pastSaid"), pd);
+    paintPast(host, pd);
+    paintDeleteAll(S.popNode.querySelector(".pastFoot"), pd);
+  });
   host.scrollTop = top;
 }
 function paintPast(host, pd) {
@@ -193,13 +201,56 @@ function paintPast(host, pd) {
     const on = (r.when || "").split(" ")[0];
     const day = on === dayOf(0) ? 0 : on === dayOf(1) ? 1 : 2;
     if (day > at) { at = day; host.appendChild(el("h3", "", t(heads[day]))); }
-    host.appendChild(pastRow(r));
+    host.appendChild(pastLine(r, pd));
   }
   if (pd.error) host.appendChild(say(el("p", "note"), pd.error));
   else if (pd.loading) host.appendChild(el("p", "note", t("chat.past.loading")));
   else if (!S.sessions.length) host.appendChild(el("p", "note", t(S.pastFind ? "chat.past.noMatch" : "chat.ide.pastNone")));
   if (pd.skipped) host.appendChild(el("p", "note", t("chat.past.skipped", pd.skipped)));
   if (pd.more) host.appendChild(btn(t("chat.past.more"), "btn", () => invoke("chat_sessions_more").then(loadSessions).catch(quiet)));
+}
+/** 지우는 중인지와 지운 결과. 묻는 것은 확인 창이 한다. */
+function paintDeleted(host, pd) {
+  host.textContent = "";
+  if (pd.deleting) {
+    host.appendChild(el("p", "note", t(pd.asking ? "chat.state.asking" : "chat.past.deleting")));
+    if (pd.asking) host.appendChild(btn(t("chat.showDialog"), "btn", () => invoke("chat_show_dialog").catch(quiet)));
+    return;
+  }
+  const d = pd.deleted;
+  if (!d) return;
+  const told = [["chat.past.deleted", d.gone], ["chat.past.wasGone", d.missing], ["chat.past.keptBusy", d.busy], ["chat.past.notDeleted", d.failed]].filter(([, n]) => n);
+  for (const [key, n] of told) host.appendChild(el("p", "note", t(key, n)));
+  if (!told.length) host.appendChild(el("p", "note", t("chat.past.nothing")));
+  if (d.why) host.appendChild(say(el("p", "note"), { given: [{ from: t("said.from.why"), text: d.why }] }));
+}
+/** 모든 폴더의 세션이 보여도 지우는 것은 고른 폴더의 것이라 그 폴더를 함께 적는다. 찾는 중에는 찾은 것만 지운다고 읽히므로 두지 않는다. */
+function paintDeleteAll(host, pd) {
+  host.textContent = "";
+  if (!pd.folder || pd.words || S.pastFind || !S.sessions.length) return;
+  const all = btn(t("chat.past.deleteAll"), "btn", () => { S.pastWhy = null; invoke("chat_sessions_delete_all").then(loadSessions).catch(quiet); });
+  all.disabled = !!pd.deleting;
+  host.append(all, el("small", "", pd.folder));
+}
+function pastLine(r, pd) {
+  const line = el("div", "pastLine");
+  line.appendChild(pastRow(r));
+  const why = r.state === "now" ? "chat.past.nowWhy" : r.state === "busy" ? "chat.past.busyWhy" : "";
+  // 지울 수 없는 것도 누를 수 있게 두고, 누르면 까닭을 말한다.
+  const del = btn(t("chat.delete.go"), "pastDel", () => {
+    S.pastWhy = why && S.pastWhy !== r.id ? r.id : null;
+    if (why) renderPast(); else invoke("chat_sessions_delete", { id: r.id }).then(loadSessions).catch(quiet);
+  });
+  del.setAttribute("aria-label", (r.title || t("chat.ide.untitled")) + " " + t("chat.delete.go"));
+  if (why) { del.setAttribute("aria-disabled", "true"); del.title = t(why); }
+  del.disabled = !!pd.deleting;
+  line.appendChild(del);
+  if (why && S.pastWhy === r.id) {
+    const said = el("p", "note", t(why));
+    said.setAttribute("role", "status");
+    line.appendChild(said);
+  }
+  return line;
 }
 function pastRow(r) {
   const row = btn("", "pastRow", () => {

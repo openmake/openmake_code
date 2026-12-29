@@ -86,18 +86,26 @@ function paintDiff(got, host) {
   if (got.cut) host.appendChild(el("div", "cut", t("chat.ide.cutDiff")));
   host.appendChild(S.diffMode === "split" ? splitDiff(got.rows) : diffRowsNode(got.rows));
 }
+function diffKey(f) { return (S.viewing || "") + ":" + S.scopeAll + ":" + f.path; }
+/** `body` 에 그린 비교가 지금 것인가. 받아 오는 중인 것도 그대로 둔다. */
+function diffStands(f, body) {
+  const e = S.diffCache.get(diffKey(f));
+  return body.asking === S.diffTurn || (!!e && !e.stale && body.drawn === e.got);
+}
 async function fileDiff(f, host) {
-  const cacheKey = (S.viewing || "") + ":" + S.scopeAll + ":" + f.path;
+  const cacheKey = diffKey(f);
   const kept = S.diffCache.get(cacheKey);
-  if (kept) paintDiff(kept.got, host);
+  if (kept) { paintDiff(kept.got, host); host.drawn = kept.got; }
   if (kept && !kept.stale) return;
   const args = { path: f.path, all: S.scopeAll };
   if (!isLive() && S.viewing) args.session = S.viewing;
   const turn = S.diffTurn;
   let got;
+  host.asking = turn;
   try { got = await invoke("chat_diff", args); } catch (e) { got = { accepted: false }; }
+  host.asking = null;
   if (got.accepted) S.diffCache.set(cacheKey, { got, stale: turn !== S.diffTurn });
-  if (host.isConnected) paintDiff(got, host);
+  if (host.isConnected) { paintDiff(got, host); host.drawn = got; }
 }
 /** 되돌린 뒤와 열두 번째 뒤의 파일은 처음에 접혀 있다. */
 function fileClosed(f, i, undone) { return undone || i >= 12 ? !S.openFiles.has(f.path) : S.closedFiles.has(f.path); }
@@ -116,7 +124,9 @@ function renderChanges() {
   $("diffs").scrollTop = scroll;
 }
 function paintChanges(host, files, lastUndone) {
-  host.textContent = "";
+  const diffs = $("diffs") || el("div");
+  diffs.id = "diffs";
+  for (const c of [...host.children]) if (c !== diffs) c.remove();
   const head = el("div", "head");
   head.appendChild(el("h2", "", lastUndone ? t("chat.ide.undoHead") : t("chat.ide.changes", files.length)));
   const segScope = el("div", "seg");
@@ -134,56 +144,70 @@ function paintChanges(host, files, lastUndone) {
   });
   head.appendChild(segMode);
   head.appendChild(el("span", "sp"));
-  host.appendChild(head);
-  const diffs = el("div");
-  diffs.id = "diffs";
-  if (!files.length && S.changed) diffs.appendChild(el("p", "noChanges", t("chat.ide.noChanges")));
+  host.insertBefore(head, host.firstChild);
+  const nodes = [];
+  if (!files.length && S.changed) nodes.push(el("p", "noChanges", t("chat.ide.noChanges")));
+  const were = S.fileNodes;
+  S.fileNodes = new Map();
   files.forEach((f, i) => {
-    const wrap = el("section", "file-diff" + (S.hlFile === f.path ? " hl" : ""));
-    wrap.dataset.path = f.path;
-    const fh = el("button", "fhead");
-    fh.type = "button";
-    const closed = fileClosed(f, i, lastUndone);
-    fh.setAttribute("aria-expanded", String(!closed));
-    fh.appendChild(el("span", "", closed ? "▸" : "▾"));
-    const pathSpan = el("span", "path");
-    const base = f.path.split("/").pop();
-    pathSpan.appendChild(el("span", "dir", f.path.slice(0, f.path.length - base.length)));
-    pathSpan.appendChild(document.createTextNode(base));
-    fh.appendChild(pathSpan);
+    // 비교의 줄은 많다. 바뀌지 않은 파일은 그려 둔 것을 그대로 쓴다.
     const undoneFile = lastUndone ? (lastUndone.files || []).find((x) => x.path === f.path) : null;
-    if (undoneFile) fh.appendChild(el("span", "badge" + (undoneFile.state === "skipped" ? " keep" : ""),
-      undoneFile.state === "skipped" ? t("chat.ide.keptChanged") : t("chat.ide.reverted")));
-    else if (f.state === "new") fh.appendChild(el("span", "badge green", t("chat.file.new")));
-    if (f.state === "deleted") fh.appendChild(el("span", "badge gray", t("chat.ide.deleted")));
-    const n = el("span", "n");
-    if (!f.gone) n.append(el("span", "plus", "+" + (f.added || 0)), " ", el("span", "minus", "−" + (f.removed || 0)));
-    fh.appendChild(n);
-    fh.addEventListener("click", () => {
-      S.hlFile = f.path;
-      const set = lastUndone || i >= 12 ? S.openFiles : S.closedFiles;
-      if (set.has(f.path)) set.delete(f.path); else set.add(f.path);
-      renderFlow();
-      renderChanges();
-      const tool = curBlocks().find((b) => b.kind === "tool" && b.change && b.change.path === f.path);
-      const node = tool && document.querySelector('.row[data-id="' + tool.id + '"]');
-      if (node) node.scrollIntoView({ block: "center" });
-    });
-    wrap.appendChild(fh);
-    const fb = el("div", "fbody");
-    fb.hidden = closed;
-    if (undoneFile && undoneFile.why) fb.appendChild(el("div", "fileEasy", undoneFile.why));
-    if (f.outside) fb.appendChild(el("div", "fileEasy", t("chat.ide.outside")));
-    if (!closed && f.gone) fb.appendChild(el("p", "note", t("chat.ide.backAsWas")));
-    else if (!closed) {
-      const body = el("div");
-      body.appendChild(el("p", "note", "…"));
-      fb.appendChild(body);
-      fileDiff(f, body);
-    }
-    wrap.appendChild(fb);
-    diffs.appendChild(wrap);
+    const closed = fileClosed(f, i, lastUndone);
+    const hash = JSON.stringify([S.viewing, S.scopeAll, S.diffMode, f, undoneFile, closed, !!lastUndone || i >= 12]);
+    let had = were.get(f.path);
+    if (!had || had.hash !== hash || (had.body && !diffStands(f, had.body))) had = { hash, ...fileNode(f, i, closed, undoneFile, lastUndone) };
+    had.node.className = "file-diff" + (S.hlFile === f.path ? " hl" : "");
+    S.fileNodes.set(f.path, had);
+    nodes.push(had.node);
   });
-  if (files.length && lastGroup(curBlocks()).some((b) => b.kind === "changed" && b.commands)) diffs.appendChild(el("p", "noChanges", t("chat.changed.commands")));
-  host.appendChild(diffs);
+  if (files.length && lastGroup(curBlocks()).some((b) => b.kind === "changed" && b.commands)) nodes.push(el("p", "noChanges", t("chat.changed.commands")));
+  for (const c of [...diffs.children]) if (!nodes.includes(c)) c.remove();
+  nodes.forEach((n, i) => { if (diffs.children[i] !== n) diffs.insertBefore(n, diffs.children[i] || null); });
+  if (!diffs.parentNode) host.appendChild(diffs);
+}
+/** 파일 하나. `body` 는 비교를 그리는 칸이고, 접혀 있으면 없다. */
+function fileNode(f, i, closed, undoneFile, lastUndone) {
+  let body = null;
+  const wrap = el("section", "file-diff");
+  wrap.dataset.path = f.path;
+  const fh = el("button", "fhead");
+  fh.type = "button";
+  fh.setAttribute("aria-expanded", String(!closed));
+  fh.appendChild(el("span", "", closed ? "▸" : "▾"));
+  const pathSpan = el("span", "path");
+  const base = f.path.split("/").pop();
+  pathSpan.appendChild(el("span", "dir", f.path.slice(0, f.path.length - base.length)));
+  pathSpan.appendChild(document.createTextNode(base));
+  fh.appendChild(pathSpan);
+  if (undoneFile) fh.appendChild(el("span", "badge" + (undoneFile.state === "skipped" ? " keep" : ""),
+    undoneFile.state === "skipped" ? t("chat.ide.keptChanged") : t("chat.ide.reverted")));
+  else if (f.state === "new") fh.appendChild(el("span", "badge green", t("chat.file.new")));
+  if (f.state === "deleted") fh.appendChild(el("span", "badge gray", t("chat.ide.deleted")));
+  const n = el("span", "n");
+  if (!f.gone) n.append(el("span", "plus", "+" + (f.added || 0)), " ", el("span", "minus", "−" + (f.removed || 0)));
+  fh.appendChild(n);
+  fh.addEventListener("click", () => {
+    S.hlFile = f.path;
+    const set = lastUndone || i >= 12 ? S.openFiles : S.closedFiles;
+    if (set.has(f.path)) set.delete(f.path); else set.add(f.path);
+    renderFlow();
+    renderChanges();
+    const tool = curBlocks().find((b) => b.kind === "tool" && b.change && b.change.path === f.path);
+    const node = tool && document.querySelector('.row[data-id="' + tool.id + '"]');
+    if (node) node.scrollIntoView({ block: "center" });
+  });
+  wrap.appendChild(fh);
+  const fb = el("div", "fbody");
+  fb.hidden = closed;
+  if (undoneFile && undoneFile.why) fb.appendChild(el("div", "fileEasy", undoneFile.why));
+  if (f.outside) fb.appendChild(el("div", "fileEasy", t("chat.ide.outside")));
+  if (!closed && f.gone) fb.appendChild(el("p", "note", t("chat.ide.backAsWas")));
+  else if (!closed) {
+    body = el("div");
+    body.appendChild(el("p", "note", "…"));
+    fb.appendChild(body);
+    fileDiff(f, body);
+  }
+  wrap.appendChild(fb);
+  return { node: wrap, body };
 }

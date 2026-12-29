@@ -13,7 +13,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { FIRST_WINDOW_MS, launch, sleep, until } = require('./lib.cjs');
+const { FIRST_WINDOW_MS, WIN, fakeReleases, launch, sleep, until } = require('./lib.cjs');
 
 const EXE = process.argv[2];
 const MODEL = 'smoke-model';
@@ -98,7 +98,8 @@ async function step(name, f) {
   fs.mkdirSync(home);
   fs.mkdirSync(work);
   const model = await fakeModel();
-  let app = launch(EXE, home, {});
+  const releases = await fakeReleases();
+  let app = launch(EXE, home, { OMK_SMOKE_RELEASES: releases.url });
   const ask = async (text) => {
     await type(app, 'chat', 'chat.ide.inputPh', text);
     // 멈추기에서 바뀐 바로 뒤(0.6초)의 누름은 화면이 버린다.
@@ -145,6 +146,18 @@ async function step(name, f) {
       const text = await app.sees('chat', path.basename(work));
       assert.ok(text.includes(MODEL), text);
       assert.equal(model.asked.length, 0, '시키지 않았는데 물었다');
+    });
+    // 첫 답 앞에 정해 둔다 — 그러지 않으면 답이 끝난 뒤에 앱이 묻는 창이 확인 창과 섞인다.
+    await step('서버 없이 쓰면 설정에서 허락한 뒤에만 새 판을 묻는다', async () => {
+      assert.deepEqual(releases.asked, [], '허락하기 전에 물었다');
+      app.pick('Settings');
+      await until('확인하지 않는다는 설정', () => app.eval('settings', 'document.querySelector("#updates")?.checked === false && document.querySelector("#server").value !== ""', 1000), FIRST_WINDOW_MS);
+      await app.eval('settings', 'document.querySelector("#updates").click()');
+      await pressIt(app, 'settings', '저장', 'document.querySelector("button[type=submit]")');
+      await until('새 판을 물음', () => releases.asked.length > 0);
+      assert.deepEqual(releases.asked, ['/releases/latest/download/SIGNATURES.json']);
+      assert.equal(await app.eval('settings', 'document.querySelector("#updates").checked'), true);
+      app.close('settings');
     });
     await step('파일을 바꾸기 전에 묻고, 허용하면 바꾸고 답한다', async () => {
       model.replies.push({ call: ['write', { path: 'made.txt', content: '하나\n둘\n' }] }, { text: `만들었습니다 ${BAD} 끝` });
@@ -394,6 +407,19 @@ async function step(name, f) {
       assert.ok(sent.includes(MOVED) && sent.includes('다른 곳의 답'), '앞의 글이 실리지 않았다');
       await until('쉼', () => !running());
     });
+    await step('띄운 서버를 상태 줄이 말하고, 새 세션을 열면 껐다고 말하면서도 처음 화면이 보인다', async () => {
+      const command = WIN ? 'ping -n 600 127.0.0.1' : 'sleep 600';
+      model.replies.push({ call: ['server', { action: 'start', name: 'web', command }] }, { text: '서버를 띄웠습니다' });
+      await ask('서버를 띄워 줘');
+      await app.sees('dialog', command, FIRST_WINDOW_MS);
+      const up = (want) => until(`서버 ${want}`, async () => (await see(app, 'chat', 'document.querySelector("#whereServers").textContent')).includes(want));
+      await allow('띄움', () => shows('서버를 띄웠습니다'));
+      await up('web');
+      await until('쉼', () => !running());
+      await app.invoke('chat', 'chat_new', {});
+      await until('새 세션', () => shows('web'));
+      await until('처음 화면', () => see(app, 'chat', '!!document.querySelector("#flow .brand") && document.querySelector("#flow").innerText.includes("web") && !document.querySelector("#whereServers").textContent'));
+    });
     await step('도는 중에 종료해도 0 으로 끝난다', async () => {
       const held = model.held;
       model.replies.push({ text: '끝나지 않는 답', hold: true });
@@ -404,7 +430,7 @@ async function step(name, f) {
       assert.ok(!app.out.includes('panic'), app.out);
     });
     await step('다시 켜도 탭과 지난 세션이 남아 있고, 이어서 시킬 수 있다', async () => {
-      app = launch(EXE, home, {});
+      app = launch(EXE, home, { OMK_SMOKE_RELEASES: releases.url });
       await until('메뉴', () => app.menu.includes('Chat'), FIRST_WINDOW_MS);
       app.pick('Chat');
       await until('남은 탭', async () => { const got = await tabs(); return [FIRST, SECOND, MOVED].every((x) => got?.some((y) => y.startsWith(x))); }, FIRST_WINDOW_MS);
@@ -418,6 +444,21 @@ async function step(name, f) {
       assert.ok(JSON.stringify(model.asked.at(-1)).includes(FIRST), '앞의 글이 실리지 않았다');
       assert.equal(await live(), firstId);
       await until('쉼', () => !running());
+    });
+    await step('지난 세션을 하나 지운다 — 확인 창이 묻고, 탭도 닫힌다. 열린 것은 까닭을 말한다', async () => {
+      const before = files().length;
+      await press(app, 'chat', 'chat.ide.pastSessions');
+      const del = (title) => `all("#pastPop .pastDel").find((e) => name(e).startsWith(${JSON.stringify(title)}))`;
+      await until('열린 세션의 까닭', () => see(app, 'chat', `(() => { const b = ${del(FIRST)}; if (!b) return false; if (!document.querySelector("#pastPop .pastLine>.note")) b.click(); return document.querySelector("#pastPop .pastLine>.note")?.textContent === ${words('chat.past.nowWhy')}; })()`));
+      await pressIt(app, 'chat', '지우기', del(MOVED));
+      const what = await app.sees('dialog', MOVED, FIRST_WINDOW_MS);
+      assert.ok(what.includes(await see(app, 'chat', words('chat.delete.one'))), what);
+      assert.equal(files().length, before, '묻기 전에 지웠다');
+      await allow('지움', () => files().length === before - 1);
+      assert.ok(!files().some((f) => f.includes(elsewhere)));
+      await until('탭도 닫힘', async () => { const got = await tabs(); return got && !got.some((x) => x.startsWith(MOVED)) && got.some((x) => x.startsWith(FIRST)); });
+      await until('지웠다는 말', () => see(app, 'chat', `document.querySelector("#pastPop .pastSaid")?.textContent.includes(${words(['chat.past.deleted', 1])})`));
+      assert.equal(releases.asked.length, 1, '하루에 한 번보다 자주 물었다');
       app.pick('Quit');
       assert.equal(await app.exited(20000), 0);
     });
@@ -426,6 +467,7 @@ async function step(name, f) {
     if (!ok) console.log(`--- 앱 출력 끝부분\n${app.log.slice(-40).join('\n')}\n창을 못 읽은 수 ${JSON.stringify(app.blind)}`);
     if (app.code === undefined) app.child.kill('SIGKILL');
     model.close();
+    releases.close();
     await until('앱이 사라짐', () => app.code !== undefined, 5000).catch(() => {});
     // 웹뷰 도우미는 앱보다 늦게 끝나며 임시 홈에 더 쓸 수 있다.
     try {

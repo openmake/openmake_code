@@ -104,6 +104,7 @@ const OPEN: [(&str, &[&str]); 5] = [
             "allow-chat-tools",
             "allow-files-find",
             "allow-chat-undo",
+            "allow-chat-update",
             "allow-chat-show-dialog",
             "allow-chat-stop",
             "allow-chat-view",

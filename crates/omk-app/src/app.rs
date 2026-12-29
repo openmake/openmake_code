@@ -54,6 +54,7 @@ pub fn run() -> Result<(), Failure> {
             commands::chat_pick_folder,
             commands::chat_open_connect,
             commands::chat_guide,
+            commands::chat_update,
             commands::chat_show_dialog,
             commands::connect_find,
             commands::connect_guide,

@@ -401,3 +401,11 @@ html[data-look="dev"] .btn.primary,html[data-look="dev"] .btn.primary:hover{back
 .toolNames .btn{margin-left:8px}
 body[data-first="3"] #center{justify-content:center}
 .brand{display:block;width:min(580px,88%);margin:0 auto 32px;fill:var(--tx)}.brand .tail{fill:var(--acc)}.mark-b{fill:#3b8fd0}.mark-k{fill:#26292e}.mark-g{fill:#93bf4f}.mark-w{fill:#fff}
+/* 지난 세션의 줄 — 여는 단추와 지우는 단추가 나란하다. */
+#pastPop .pastLine{display:flex;flex-wrap:wrap;align-items:flex-start}#pastPop .pastLine>.pastRow{flex:1 1 0;width:auto;min-width:0}#pastPop .pastLine>.note{flex:1 0 100%;padding:0 8px 8px}
+#pastPop .pastDel{flex:0 0 auto;padding:9px 8px;border-radius:5px;font-size:12.5px;color:var(--tx3)}#pastPop .pastDel:hover{background:var(--sel);color:var(--tx)}#pastPop .pastDel[aria-disabled="true"],#pastPop .pastDel:disabled{opacity:.6}
+#pastPop .pastSaid:empty,#pastPop .pastFoot:empty{display:none}#pastPop .pastSaid{padding:0 8px 6px}
+#pastPop .pastFoot{display:flex;align-items:center;gap:10px;margin-top:8px;padding:10px 8px 0;border-top:1px solid var(--line)}#pastPop .pastFoot small{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx3)}
+/* 떠 있는 서버의 이름은 길 수 있다. 새 판은 줄의 끝에 둔다. */
+html[data-where="under"] #center>#top #whereServers>button small{display:inline;font-size:11.5px;max-width:180px;overflow:hidden;text-overflow:ellipsis}
+#whereUpdate:not(:empty){margin-left:auto}html[data-where="under"] #center>#top #whereUpdate>button{color:var(--info)}html[data-where="under"] #center>#top #whereUpdate .pop{left:auto;right:0}

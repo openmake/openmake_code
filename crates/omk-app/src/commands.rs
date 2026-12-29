@@ -335,6 +335,11 @@ pub fn chat_guide(app: State<'_, App>) {
 }
 
 #[tauri::command]
+pub fn chat_update(app: State<'_, App>) {
+    app.handle.chat_update();
+}
+
+#[tauri::command]
 pub fn chat_show_dialog(app: State<'_, App>) {
     app.handle.chat_show_dialog();
 }

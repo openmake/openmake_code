@@ -148,7 +148,7 @@ function renderComposer() {
   const asks = S.liveState === "asking" || (S.opening !== undefined || S.liveState === "opening") && openWaits();
   composerEls.blocked = blocked;
   // 엔진은 한 번에 한 세션만 연다. 다른 세션에 보내면 앞 세션이 닫히고 그 서버도 꺼진다.
-  const stops = !blocked && !isLive() && !!S.draft.trim() && serversUp();
+  const stops = !blocked && !isLive() && !!S.draft.trim() && serversUp().length > 0;
   note.hidden = !blocked && !stops;
   if (stops) note.textContent = t("chat.ide.stopsServer", sessionTitle(S.liveId));
   if (blocked) {

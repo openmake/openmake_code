@@ -469,7 +469,7 @@ fn what_is_not_here_is_not_opened() {
     );
 }
 
-const FIRST: &str = "이 대화를 지울까요?";
+const FIRST: &str = "이 세션을 지울까요?";
 
 impl Past {
     fn path(&self, id: &str) -> PathBuf {
@@ -579,7 +579,7 @@ fn deleting_all_takes_only_what_was_counted() {
     p.list();
     p.app.handle.sessions_delete_all();
     p.until("물음", |v| v.asking);
-    assert_eq!(p.app.title(), "이 폴더의 대화 2개를 지울까요?");
+    assert_eq!(p.app.title(), "이 폴더의 세션 2개를 지울까요?");
     let v = p.app.rt.block_on(p.app.handle.dialog()).unwrap();
     assert_eq!(v.buttons[0].label, "2개 지우기");
     assert!(v.facts[0].given[0].ends_with("work"), "{:?}", v.facts);
@@ -599,14 +599,14 @@ fn the_chat_here_is_not_deleted() {
     p.opened_here(&now);
     p.app.press(Button::Choice(0));
     let refused = || p.quiet().error.unwrap().text;
-    assert_eq!(refused(), "새 대화를 시작한 뒤 지울 수 있습니다.");
+    assert_eq!(refused(), "새 세션을 시작한 뒤 지울 수 있습니다.");
     p.app.handle.sessions_find(String::new(), false);
     assert_eq!(p.quiet().error, None);
     p.app.handle.sessions_delete(now.clone());
-    assert_eq!(refused(), "새 대화를 시작한 뒤 지울 수 있습니다.");
+    assert_eq!(refused(), "새 세션을 시작한 뒤 지울 수 있습니다.");
     p.app.handle.sessions_delete_all();
     p.until("물음", |v| v.asking);
-    assert_eq!(p.app.title(), "이 폴더의 대화 1개를 지울까요?");
+    assert_eq!(p.app.title(), "이 폴더의 세션 1개를 지울까요?");
     assert_eq!(p.agree(), gone(1));
     assert!(p.path(&now).exists() && !p.path(&other).exists());
 }

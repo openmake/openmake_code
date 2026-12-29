@@ -9,15 +9,7 @@ use omk_app_core::l10n::{Lang, Strings};
 
 /// 0.7.2 에서 온 표에 남겨 둔, 이 앱이 쓰지 않는 문구. 표를 그대로 두려고 지우지 않는다.
 /// 지난 대화를 지우는 것은 화면이 아직 부르지 않는다 — 붙이면 여기서 뺀다.
-const UNUSED: &[&str] = &[
-    "chat.past.deleteAll",
-    "chat.past.deleted",
-    "chat.past.deleting",
-    "chat.past.keptBusy",
-    "chat.past.notDeleted",
-    "chat.past.nothing",
-    "chat.past.wasGone",
-];
+const UNUSED: &[&str] = &[];
 
 /// 문구가 아니라 웹뷰에 탭의 번호를 두는 칸의 이름.
 const TABS: &str = "omk.tabs";
@@ -133,7 +125,7 @@ fn a_word_not_yet_translated_is_said_in_english() {
         let s = Strings::for_os(lang, false);
         assert_eq!(s.get("chat.delete.one"), en.get("chat.delete.one"));
         // 옮긴 것은 그 언어 그대로다.
-        assert_ne!(s.get("chat.past.busyWhy"), en.get("chat.past.busyWhy"));
+        assert_ne!(s.get("chat.past.busy"), en.get("chat.past.busy"));
     }
 }
 

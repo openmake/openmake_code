@@ -6,10 +6,12 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Controller, Shell, UPDATE_LOOK, due};
+use crate::chat::model::NewVersion;
 use crate::dialog::{Message, Then};
 use crate::identity::DEFAULT_SERVER;
 use crate::key;
 use crate::l10n::Text;
+use crate::menu::Update;
 use crate::settings::Settings;
 use crate::update::Feed;
 
@@ -63,6 +65,19 @@ impl<S: Shell> Controller<S> {
         } else {
             Feed::Server(server.to_owned())
         }
+    }
+
+    /// 대화 창이 말할 새 판. 서명을 확인하지 못한 것은 설치할 수 없어 메뉴에서만 말한다.
+    pub(super) fn new_version(&self) -> Option<NewVersion> {
+        let (version, fetching) = match self.model.update() {
+            Update::Available(v) => (v, false),
+            Update::Fetching(v) => (v, true),
+            Update::Check | Update::Refused(_) => return None,
+        };
+        Some(NewVersion {
+            version: version.clone(),
+            fetching,
+        })
     }
 
     /// 자동 확인을 할 때인가.

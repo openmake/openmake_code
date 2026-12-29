@@ -310,7 +310,7 @@
 "chat.delete.go" = "Delete";
 "chat.delete.goAll" = "Delete (%ld)";
 "chat.delete.cancel" = "Cancel";
-"chat.past.deleteAll" = "Delete all";
+"chat.past.deleteAll" = "Delete all sessions in this folder";
 "chat.past.nowWhy" = "You can delete it after starting a new session.";
 "chat.past.busyWhy" = "In use in another window, so it can’t be deleted.";
 "chat.past.deleting" = "Deleting…";
@@ -558,3 +558,8 @@
 "chat.ide.countItems" = "%ld items";
 "chat.ide.countItemsOne" = "%ld item";
 "chat.ide.notOpened" = "Not opened. Your text is still here.";
+"chat.ide.servers" = "Servers";
+"chat.ide.serversNote" = "They stop when you open another session or quit the app.";
+"chat.ide.update" = "Version v%@ available";
+"chat.ide.updateNow" = "Update now";
+"chat.ide.updateNote" = "A window asks before the download starts. If a session is open, it asks again before installing.";

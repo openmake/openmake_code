@@ -406,9 +406,20 @@ pub struct View {
     /// 여는 데 드는 것 가운데 골라 둔 것. `head` 가 있으면 자리째 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup: Option<Setup>,
+    /// 이 앱의 새 판. 아는 것이 없으면 자리째 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<NewVersion>,
     /// 마지막으로 맡긴 일의 끝. 도는 중이거나, 맡긴 일이 없거나, 옛 세션 파일이라 모르면 자리째 없다. 되돌리기는 바꾸지 않는다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<Finished>,
+}
+
+/// 확인해 둔 새 판.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NewVersion {
+    pub version: String,
+    /// 받고 있다.
+    pub fetching: bool,
 }
 
 /// 처음 화면의 두 단계 — 고른 연결과 지난번 폴더. 고르지 않은 것은 `null` 이다.
@@ -1022,6 +1033,7 @@ impl Model {
             todos: (since == 0 || self.listed > since).then(|| self.todos.clone()),
             live: self.live(),
             setup: None,
+            update: None,
             ended: self.ended(),
         }
     }

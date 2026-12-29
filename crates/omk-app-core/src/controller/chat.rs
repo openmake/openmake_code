@@ -48,6 +48,7 @@ pub(super) enum Say {
     Folder(String),
     OpenConnect,
     Guide,
+    Update,
     ShowDialog,
     Visible(bool),
     Focused(bool),
@@ -296,6 +297,11 @@ impl Handle {
         self.send(Msg::Chat(Say::Guide));
     }
 
+    /// 메뉴의 업데이트와 같다 — 받기 전에 확인 창이 묻는다.
+    pub fn chat_update(&self) {
+        self.send(Msg::Chat(Say::Update));
+    }
+
     /// 확인 창을 앞으로 가져온다.
     pub fn chat_show_dialog(&self) {
         self.send(Msg::Chat(Say::ShowDialog));
@@ -331,6 +337,7 @@ impl<S: Shell> Controller<S> {
                 let mut v = self.chat.model.view(since);
                 self.explain(&mut v.blocks);
                 v.setup = v.head.is_none().then(|| self.chat_setup());
+                v.update = self.new_version();
                 let _ = tx.send(v);
             }
             Say::More(before, tx) => {
@@ -362,6 +369,11 @@ impl<S: Shell> Controller<S> {
             Say::Folder(f) => self.chat_look(By::Folder, f),
             Say::OpenConnect => self.shell.show_connect(),
             Say::Guide => self.open_guide(CLI_GUIDE),
+            Say::Update => {
+                // 이미 묻고 있으면 다시 묻지 않으므로, 그 창을 앞으로 가져온다.
+                self.raise_dialog();
+                self.check_update(true);
+            }
             Say::ShowDialog => self.raise_dialog(),
             Say::Visible(on) => {
                 self.chat.visible = on;

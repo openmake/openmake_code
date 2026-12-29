@@ -228,11 +228,18 @@ impl Model {
         }
     }
 
-    pub fn set_update(&mut self, u: menu::Update) {
-        if self.update != u {
+    /// 바뀌었으면 참.
+    pub fn set_update(&mut self, u: menu::Update) -> bool {
+        let changed = self.update != u;
+        if changed {
             self.update = u;
             self.redraw();
         }
+        changed
+    }
+
+    pub fn update(&self) -> &menu::Update {
+        &self.update
     }
 
     pub fn saved_folders(&self) -> &[String] {

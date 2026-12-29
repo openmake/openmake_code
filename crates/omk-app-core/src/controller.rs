@@ -563,10 +563,13 @@ impl<S: Shell> Controller<S> {
     /// 쌓인 할 일을 모두 실행한다.
     fn settle(&mut self) {
         loop {
-            self.model.set_update(match &self.busy {
+            let found = match &self.busy {
                 Busy::Fetching(v) => menu::Update::Fetching(v.clone()),
                 _ => self.found.clone(),
-            });
+            };
+            if self.model.set_update(found) {
+                self.shell.chat_changed();
+            }
             self.model.set_chatting(self.chat.is_busy());
             let effects = self.model.take_effects();
             if effects.is_empty() {
@@ -1156,6 +1159,10 @@ impl<S: Shell> Controller<S> {
         }
         if place == Place::Ready && self.hooks.auto_update {
             self.fetch_update(b);
+            return;
+        }
+        // 일하는 중에는 창으로 끼어들지 않는다 — 메뉴와 대화 창이 이미 말한다.
+        if !asked && self.chat.is_busy() {
             return;
         }
         let seen = self.offered.replace(b.version.clone());

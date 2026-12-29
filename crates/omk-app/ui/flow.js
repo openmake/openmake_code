@@ -158,13 +158,15 @@ function renderFlow() {
   }
   const col = $("flowCol");
   const waiting = curState() === "opening" || (S.viewing && !isLive() && !S.looked.has(S.viewing));
-  const setup = !blocks.length && !waiting;
+  // 앞 세션의 서버를 껐다는 한 줄은 아무것도 시키지 않은 세션에도 온다. 처음 화면은 그대로 두고 아래에 적는다.
+  const setup = !waiting && blocks.every((b) => b.kind === "note");
   document.body.dataset.first = setup ? String(setupStep()) : "";
   if (setup) {
-    if (S.rowHash.get("setup") === setupKey()) return;
+    const key = setupKey() + JSON.stringify(blocks);
+    if (S.rowHash.get("setup") === key) return;
     S.rowNodes.clear(); S.rowHash.clear();
-    S.rowHash.set("setup", setupKey());
-    keepFocus(col, () => { col.textContent = ""; renderSetup(col); });
+    S.rowHash.set("setup", key);
+    keepFocus(col, () => { col.textContent = ""; renderSetup(col); for (const b of blocks) col.appendChild(blockRow(b, 0)); });
     return;
   }
   if (S.rowHash.has("setup")) { col.textContent = ""; S.rowNodes.clear(); S.rowHash.clear(); }

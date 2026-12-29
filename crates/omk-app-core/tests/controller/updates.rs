@@ -3,6 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use omk_app_core::agent::{End, Msg};
+use omk_app_core::chat::model::NewVersion;
 use omk_app_core::identity::DEFAULT_SERVER;
 
 use super::chat::{done, head};
@@ -343,4 +344,60 @@ fn the_daily_check_can_be_changed_in_the_settings() {
     a.handle.focused(true);
     a.answered(End::Finished);
     assert_eq!((a.front(), a.checks("releases")), (None, 1));
+}
+
+/// 대화 창은 창을 띄우지 않고 새 판을 말하고, 누르면 메뉴처럼 먼저 묻는다.
+#[test]
+fn the_chat_window_tells_the_new_version_and_asks_before_fetching() {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let a = App::with(&[], Some(KEY), Hooks::default(), HOUR, |w| {
+        w.update = Some(newer("0.9.0"));
+        w.fetch_wait = Some(wait);
+        w.fetch_fails = Some(Text::key("update.network"));
+    });
+    assert_eq!(a.chat().update, None);
+    a.handle.launch();
+    assert_eq!(a.title(), FOUND);
+    let told = |fetching| {
+        Some(NewVersion {
+            version: "0.9.0".into(),
+            fetching,
+        })
+    };
+    assert_eq!(a.chat().update, told(false));
+    assert!(a.fake.at("chat changed").is_some(), "화면에 알리지 않았다");
+    // 이미 묻고 있으면 그 창을 앞으로 가져온다.
+    a.handle.chat_update();
+    a.fake.wait("raise dialog");
+    a.press(Button::Choice(1));
+    assert_eq!((a.front(), a.chat().update), (None, told(false)));
+    a.handle.chat_update();
+    a.until("다시 물음", |a| a.front().is_some());
+    assert_eq!(a.title(), FOUND);
+    assert!(!a.fake.all().iter().any(|l| l.starts_with("fetch")));
+    a.press(Button::Choice(0));
+    a.fake.wait("fetch https://a:1 OpenMake-Code-0.9.0.dmg");
+    assert_eq!(a.chat().update, told(true));
+    go.send(()).unwrap();
+    a.until("받지 못함", |a| a.chat().update == told(false));
+}
+
+#[test]
+fn a_new_version_found_while_working_does_not_open_a_window() {
+    let every = Duration::from_millis(100);
+    let a = App::with(&[], Some(KEY), Hooks::default(), every, |_| {});
+    a.handle.launch();
+    a.handle.chat_folder("/c".into());
+    a.fake.wait("show chat");
+    a.talk(Msg::Opened(head()));
+    let sent = a.rt.block_on(a.handle.chat_send("질문".into(), None));
+    assert_eq!(sent.unwrap().text, None);
+    a.fake.lock().update = Some(newer("0.9.0"));
+    a.until("새 판을 앎", |a| a.chat().update.is_some());
+    let n = a.checks("https://a:1");
+    a.until("거듭 확인", |a| a.checks("https://a:1") >= n + 3);
+    assert_eq!(a.front(), None, "일하는 중에 창을 띄웠다");
+    // 일이 끝난 뒤의 확인은 묻는다.
+    a.talk(done(End::Finished));
+    a.until("물음", |a| a.front().as_deref() == Some(FOUND));
 }

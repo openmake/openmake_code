@@ -26,6 +26,7 @@
     "allow-chat-pick-folder",
     "allow-chat-open-connect",
     "allow-chat-guide",
+    "allow-chat-update",
     "allow-chat-show-dialog"
   ]
 }

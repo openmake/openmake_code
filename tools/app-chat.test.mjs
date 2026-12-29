@@ -298,18 +298,18 @@ test('띄워 둔 서버가 있으면 다른 세션에 보내기 전에 꺼진다
   const c = await open(t);
   c.ask('첫째 짧게');
   await c.ended('done');
-  const row = (result, state = 'done') => c.run(`S.liveBlocks.push(${JSON.stringify({ id: 9000, kind: 'tool', op: 'server', state, result })})`);
-  row('web: running (pid 12)', 'unknown');
+  const up = async (names) => {
+    c.E.servers = names;
+    c.run('dispatchEvent(new Event("redraw"))');
+    await until('서버', () => c.run('serversUp().length') === names.length);
+    c.type('둘째 짧게');
+  };
   $new(c).click();
-  c.type('둘째 짧게');
-  assert.ok(c.$('.blocked').hidden, '다시 연 세션의 옛 서버를 떠 있다고 했다');
-  row('web: running (pid 12)');
-  c.type('둘째 짧게');
+  await up(['web']);
   assert.equal(c.text('.blocked'), TABLE['chat.ide.stopsServer'].replace('%@', '첫째 짧게'));
-  row('stopped web');
-  c.type('둘째 짧게');
+  await up([]);
   assert.ok(c.$('.blocked').hidden);
-  row('web: running (pid 13)');
+  await up(['web']);
   c.key('Enter', { on: c.$('#input') });
   await until('보냄', () => c.called('chat_send').length === 2);
   await c.ended('done');
@@ -741,4 +741,179 @@ test('저장하지 못해 번호가 없는 세션에서도 첫 글이 간다', a
   await c.ended('done');
   assert.equal(c.text('#reject'), '');
   assert.equal(c.$('#input').value, '');
+});
+
+test('지난 세션을 하나 지운다 — 묻는 것은 확인 창이고, 지우면 탭과 그려 둔 기록도 거둔다', async (t) => {
+  const c = await open(t, 'start=');
+  await c.past('할 일 목록');
+  await until('읽음', () => c.run('S.looked.has("sort")') && c.all('#flow .row').length > 5);
+  c.type('쓰다 둔 글');
+  c.$('#pastBtn').click();
+  const line = (title) => c.all('#pastPop .pastLine').find((r) => r.textContent.includes(title));
+  const del = (title) => line(title).querySelector('.pastDel');
+  await until('목록', () => line('할 일 목록'));
+  assert.equal(del('할 일 목록').getAttribute('aria-label'), `할 일 목록 정렬이 풀려요 ${TABLE['chat.delete.go']}`);
+  del('할 일 목록').click();
+  await until('물음', () => c.E.deleting === 'asked' && c.text('.pastSaid').includes(TABLE['chat.state.asking']));
+  assert.ok(del('긴 세션').disabled, '묻는 동안 다른 것을 지울 수 있다');
+  c.button(TABLE['chat.showDialog'], '.pastSaid').click();
+  assert.equal(c.called('chat_show_dialog').length, 1);
+  // 거절하면 그대로다.
+  c.SIM.answer(false);
+  await until('거절', () => !del('긴 세션').disabled);
+  assert.equal(c.text('.pastSaid'), '');
+  assert.ok(c.run('openTabs().includes("sort")'));
+  del('할 일 목록').click();
+  await until('물음', () => c.E.deleting === 'asked');
+  c.SIM.answer(true);
+  await until('지움', () => c.text('.pastSaid') === TABLE['chat.past.deleted'].replace('%ld', '1'));
+  assert.equal([...c.called('chat_sessions_delete')].map((a) => a.id).join(), 'sort,sort');
+  assert.ok(!line('할 일 목록'));
+  assert.ok(!c.run('openTabs().includes("sort") || S.viewing === "sort" || S.looked.has("sort") || S.titles.has("sort") || S.keep.has("sort")'));
+  assert.ok(![...c.run('[...S.toolCache.keys(), ...S.diffCache.keys()].join()').split(',')].some((k) => k.startsWith('sort:')));
+  assert.ok(!Object.values(c.kept).join().includes('sort'), '탭의 목록에 남았다');
+  assert.ok(c.run('S.pastOpen'), '목록이 닫혔다');
+});
+
+test('목록을 닫은 사이 지워져도 탭을 거둔다', async (t) => {
+  const c = await open(t, 'start=');
+  await c.past('할 일 목록');
+  c.$('#pastBtn').click();
+  const line = () => c.all('#pastPop .pastLine').find((r) => r.textContent.includes('할 일 목록'));
+  (await until('목록', line)).querySelector('.pastDel').click();
+  await until('물음', () => c.run('!!S.pastData.deleting'));
+  c.$('#pastBtn').click();
+  c.SIM.answer(true);
+  await until('탭을 거둠', () => !c.run('openTabs().includes("sort")'));
+  assert.notEqual(c.run('S.viewing'), 'sort');
+});
+
+test('지운 결과를 읽기 전에 새로 찾아도 탭을 거둔다', async (t) => {
+  const c = await open(t, 'start=');
+  await c.past('할 일 목록');
+  await until('읽음', () => c.run('S.looked.has("sort")'));
+  c.run('invoke("chat_sessions_delete", { id: "sort" }).then(loadSessions)');
+  await until('물음', () => c.run('!!S.pastData.deleting'));
+  // 다 지웠는데 화면은 아직 모른다. 찾으면 엔진은 결과를 버린다.
+  Object.assign(c.E, { deleting: null, deleted: { ids: ['sort'], gone: 1, missing: 0, busy: 0, failed: 0, why: null } });
+  c.run('findSessions()');
+  await until('탭을 거둠', () => !c.run('openTabs().includes("sort")'));
+});
+
+test('열려 있거나 다른 창이 쓰는 세션은 지우지 않고 까닭을 말한다', async (t) => {
+  const c = await open(t);
+  c.ask('지금 세션 짧게');
+  await c.ended('done');
+  c.SIM.past.get('long').busy = true;
+  c.$('#pastBtn').click();
+  const line = (title) => c.all('#pastPop .pastLine').find((r) => r.textContent.includes(title));
+  for (const [title, key] of [['지금 세션', 'chat.past.nowWhy'], ['긴 세션', 'chat.past.busyWhy']]) {
+    const del = await until(title, () => line(title)?.querySelector('.pastDel[aria-disabled="true"]'));
+    del.click();
+    assert.equal(line(title).querySelector('p').textContent, TABLE[key]);
+    assert.equal(c.all('#pastPop .pastLine p').length, 1, '앞의 까닭이 남았다');
+  }
+  // 깨진 세션은 열 수 없어도 지울 수 있다.
+  assert.equal(line('폴더가 없어진').querySelector('.pastDel').getAttribute('aria-disabled'), null);
+  assert.equal(c.called('chat_sessions_delete').length, 0);
+});
+
+test('모두 지우기는 고른 폴더를 함께 말하고, 찾는 중에는 없다', async (t) => {
+  const c = await open(t, 'start=');
+  c.SIM.past.get('long').busy = true;
+  c.$('#pastBtn').click();
+  const all = () => c.button(TABLE['chat.past.deleteAll'], '#pastPop');
+  await until('단추', all);
+  assert.ok(c.text('.pastFoot').includes('todo-web'));
+  const find = c.$('#pastPop input');
+  find.value = '긴'; find.fire('input');
+  await until('찾음', () => c.all('#pastPop .pastLine').length === 1);
+  assert.ok(!all());
+  find.value = ''; find.fire('input');
+  (await until('다시', all)).click();
+  await until('물음', () => c.E.deleting === 'asked');
+  c.SIM.answer(true);
+  const said = [['chat.past.deleted', 1], ['chat.past.keptBusy', 1]].map(([k, n]) => TABLE[k].replace('%ld', n)).join('');
+  await until('지움', () => c.text('.pastSaid') === said);
+});
+
+test('새 판은 상태 줄의 끝에서 말하고, 일하는 중에는 누를 수 없다', async (t) => {
+  const c = await open(t);
+  assert.equal(c.text('#whereUpdate'), '');
+  c.E.update = { version: '0.16.0', fetching: false };
+  c.run('dispatchEvent(new Event("redraw"))');
+  const top = () => c.$('#whereUpdate').querySelector('button');
+  await until('알림', () => top()?.textContent === TABLE['chat.ide.update'].replace('%@', '0.16.0'));
+  assert.equal(c.called('chat_update').length, 0);
+  top().click();
+  const now = () => c.button(TABLE['chat.ide.updateNow'], '#whereUpdate');
+  now().click();
+  assert.equal(c.called('chat_update').length, 1);
+  assert.equal(c.run('S.whereOpen'), null);
+  c.ask('허락 하나');
+  await until('묻는 중', () => c.E.state === 'asking' && now().disabled);
+  assert.ok(c.text('#whereUpdate').includes(TABLE['chat.notNow']));
+  c.SIM.answer(true);
+  await c.ended('done');
+  await until('다시', () => !now().disabled);
+  c.E.update = { version: '0.16.0', fetching: true };
+  c.run('dispatchEvent(new Event("redraw"))');
+  await until('받는 중', () => top().textContent === TABLE['menu.fetchingUpdate'].replace('%@', '0.16.0'));
+  assert.ok(!now());
+});
+
+test('떠 있는 서버의 수와 이름을 도구 곁에 보인다', async (t) => {
+  const c = await open(t);
+  const say = (names) => { c.E.servers = names; c.run('dispatchEvent(new Event("redraw"))'); };
+  assert.equal(c.text('#whereServers'), '');
+  say(['web', 'api']);
+  await until('보임', () => c.$('#whereServers').querySelector('button')?.textContent === `${TABLE['chat.ide.servers']}2web, api`);
+  assert.equal(c.$('#whereServers').previousElementSibling?.id ?? 'whereTools', 'whereTools');
+  // 다른 탭의 세션은 서버를 띄우지 않았다.
+  $new(c).click();
+  assert.equal(c.text('#whereServers'), '');
+  c.run('goTab(S.liveId)');
+  say([]);
+  await until('사라짐', () => c.text('#whereServers') === '');
+});
+
+test('앞 세션의 서버를 껐다는 한 줄이 있어도 처음 화면이 보인다', async (t) => {
+  const c = await open(t);
+  assert.ok(c.$('#flow .brand'));
+  c.E.blocks.push({ id: c.E.next++, kind: 'note', depth: 0, text: '앞 세션이 띄운 서버를 껐습니다: web' });
+  c.run('S.seq = 0; draw()');
+  await until('한 줄', () => c.text('#flow').includes('껐습니다: web'));
+  assert.ok(c.$('#flow .brand'), '이름이 사라졌다');
+  assert.equal(c.document.body.dataset.first, '3');
+  c.ask('하나 짧게');
+  await c.ended('done');
+  assert.ok(!c.$('#flow .brand'));
+});
+
+test('파일 하나가 바뀌면 그 파일만 다시 그린다', async (t) => {
+  const c = await open(t);
+  c.ask('하나 짧게');
+  await c.ended('done');
+  const file = (path) => c.all('#diffs .file-diff').find((x) => x.dataset.path === path);
+  const drawn = (path) => file(path)?.querySelector('table');
+  const [a, b] = ['src/auth/session.ts', 'src/auth/redirect.ts'];
+  await until('비교', () => drawn(a) && drawn(b) && !c.run('[...S.diffCache.values()].some((e) => e.stale)'));
+  await c.run('loadChanged()');
+  const [wasA, wasB] = [file(a), file(b)];
+  const [tableA, tableB] = [drawn(a), drawn(b)];
+  const asked = c.called('chat_diff').length;
+  c.run(`staleDiff(${JSON.stringify(a)}); renderChanges();`);
+  assert.ok(file(b) === wasB && drawn(b) === tableB, '바뀌지 않은 파일을 다시 그렸다');
+  assert.ok(file(a) !== wasA, '바뀐 파일을 그대로 두었다');
+  await until('새 비교', () => drawn(a) !== tableA && c.called('chat_diff').length === asked + 1);
+  assert.deepEqual(c.called('chat_diff').at(-1).path, a);
+  // 접는 것도 그 파일뿐이고, 나란히 보기는 모두 바꾼다.
+  await until('다 받음', () => !c.run('[...S.diffCache.values()].some((e) => e.stale)'));
+  c.run('renderChanges()');
+  file(a).querySelector('.fhead').click();
+  assert.ok(file(b) === wasB);
+  assert.ok(file(a).querySelector('.fbody').hidden);
+  c.button(TABLE['chat.ide.split'], '#right').click();
+  await until('나란히', () => file(b).querySelector('.split'));
+  assert.deepEqual(c.all('#diffs .file-diff').map((x) => x.dataset.path), [a, b]);
 });

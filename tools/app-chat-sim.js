@@ -104,7 +104,19 @@
   past.set("gone", { blocks: [], ended: null, title: "폴더가 없어진 세션", when: mmdd(12) + " 09:00", state: "broken" });
   let find = "", listed = [];
   const rowsNow = () => [...(E.id && E.blocks.length ? [[E.id, { title: (E.blocks.find((b) => b.kind === "question") || {}).text, when: mmdd(0) + " 07:20" }]] : []), ...[...past].sort((a, b) => !!a[1].when - !!b[1].when)]
-      .filter(([, v]) => !find || (v.title || "").includes(find)).map(([id, v]) => ({ id, title: v.title || "", when: v.when || mmdd(0) + " 07:10", turns: 1, state: v.state || "ok", why: v.state ? "openmake-code" : null, folder: { name: v.state ? "old" : "todo-web", short: "~/work/todo-web", gone: !!v.state }, hit: find ? { who: "user", before: "…", word: find, after: "…" } : undefined }));
+      .filter(([, v]) => !find || (v.title || "").includes(find)).map(([id, v]) => ({ id, title: v.title || "", when: v.when || mmdd(0) + " 07:10", turns: 1, state: id === E.id ? "now" : v.busy ? "busy" : v.state || "ok", why: v.state ? "openmake-code" : null, folder: { name: v.state ? "old" : "todo-web", short: "~/work/todo-web", gone: !!v.state }, hit: find ? { who: "user", before: "…", word: find, after: "…" } : undefined }));
+  // 답은 확인 창(`answer`)이 하고, 지우고 나면 목록을 다시 읽는다. 결과는 새로 찾을 때까지 남는다.
+  const doom = (ids, busy) => {
+    E.deleted = null; E.deleting = "asked"; bump();
+    E.answer = async (yes) => {
+      E.deleting = yes ? "working" : null; bump();
+      if (!yes) return;
+      await wait(40);
+      ids.forEach((id) => past.delete(id));
+      E.deleting = null; E.deleted = { folder: "~/work/todo-web", ids, gone: ids.length, missing: 0, busy, failed: 0, why: null }; bump();
+      await wait(40); listed = rowsNow(); bump();
+    };
+  };
   const api = {
     strings: () => ({ table: window.TABLE || {}, lang: "ko", version: "0.0.0" }),
     chat_view: ({ since }) => {
@@ -113,16 +125,20 @@
       const fresh = all ? win : win.filter((b) => (dirty.get(b.id) || 0) > since);
       const from = all ? 1 : fresh.length ? fresh[0].id : E.next;
       return { seq: E.seq, state: E.state, waits: E.waits || undefined, head: E.head, setup: E.head ? undefined : E.setup, from, blocks: win.filter((b) => b.id >= from || all), used: E.used,
-        running: E.running, todos: all || (E.listed || 0) > since ? E.todos : null, ended: E.ended, live: E.id && !q.get("noid") && E.state !== "none" ? { id: E.id, state: E.state } : undefined };
+        running: E.running, servers: E.servers && E.servers.length ? E.servers : undefined, update: E.update, todos: all || (E.listed || 0) > since ? E.todos : null, ended: E.ended, live: E.id && !q.get("noid") && E.state !== "none" ? { id: E.id, state: E.state } : undefined };
     },
     chat_more: ({ before }) => E.blocks.filter((b) => b.id < before).slice(-100),
     chat_send: ({ text, session }) => { if (E.state !== "idle" || (session != null && (q.get("noid") || session !== E.id))) return { accepted: false, text: "지금은 보낼 수 없습니다." }; work(text); return { accepted: true }; },
     chat_new: () => { if (chosen() && (E.state === "none" || E.state === "idle")) open(null); return null; },
     chat_stop: ({ session }) => { if ((session == null || session === E.id) && ["running", "asking", "opening"].includes(E.state)) { const was = E.state; E.state = was === "opening" ? "none" : "stopping"; if (E.answer) { E.answer(null); E.answer = null; } bump(); } return null; },
     // 목록은 부를 때(`chat_sessions_find`)만 다시 읽는다.
-    chat_sessions: () => ({ rows: listed, folder: "todo-web", words: find, opened: 0, more: false, loading: false, skipped: q.get("skipped") ? 2 : 0, asking: !!E.asking, error: E.why || null }),
-    chat_sessions_find: ({ text }) => { find = text; E.why = null; listed = rowsNow(); bump(); return null; },
+    chat_sessions: () => ({ rows: listed, folder: "todo-web", words: find, opened: 0, more: false, loading: false, skipped: q.get("skipped") ? 2 : 0, asking: !!E.asking || E.deleting === "asked", deleting: !!E.deleting, deleted: E.deleted || null, error: E.why || null }),
+    chat_sessions_find: ({ text }) => { find = text; E.why = null; E.deleted = null; listed = rowsNow(); bump(); return null; },
     chat_sessions_more: () => null,
+    chat_sessions_delete: ({ id }) => { doom([id], 0); return null; },
+    // 고른 폴더의 것만 센다. 쓰는 중인 것은 남긴다.
+    chat_sessions_delete_all: () => { if (!find) { const all = [...past].filter(([id, v]) => id !== E.id && !v.state); const busy = all.filter(([, v]) => v.busy); doom(all.filter(([, v]) => !v.busy).map(([id]) => id), busy.length); } return null; },
+    chat_update: () => null,
     // 열기 전에 그만두면 대화의 상태는 그대로고 까닭은 목록으로 온다. `refuse` 는 폴더가 없어진 세션이다.
     chat_sessions_open: ({ id }) => {
       E.why = null;
