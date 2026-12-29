@@ -18,6 +18,10 @@ pub struct Settings {
     pub insecure_server: String,
     /// 이 PC 의 대화가 마지막으로 쓴 폴더 — 비면 없다. 서버에 잇는 `folders` 와는 따로다.
     pub chat_folder: String,
+    /// 서버 없이 쓸 때 하루에 한 번 공개 릴리스에서 새 판을 확인해도 되는가 — `None` 이면 아직 답하지 않았다.
+    pub update_check: Option<bool>,
+    /// 공개 릴리스에 마지막으로 물은 때(1970 년부터의 초). 답을 받지 못했어도 적는다.
+    pub update_asked_at: Option<u64>,
 }
 
 pub trait SettingsStore: Send {
@@ -28,12 +32,18 @@ pub trait SettingsStore: Send {
     /// 빈 글이면 허용을 거둔다.
     fn save_insecure_server(&mut self, server: &str);
     fn save_chat_folder(&mut self, folder: &str);
+    fn save_update_check(&mut self, allowed: bool);
+    fn save_update_asked_at(&mut self, seconds: u64);
 }
 
 /// 허용한 http 서버의 자리 — 옛 앱은 모르는 칸이라 무시한다.
 const INSECURE_SERVER: &str = "insecureHttpServer";
 /// 지난번 대화 폴더의 자리.
 const CHAT_FOLDER: &str = "chatFolder";
+/// 공개 릴리스를 날마다 확인해도 되는지.
+const UPDATE_CHECK: &str = "updateCheck";
+/// 공개 릴리스에 마지막으로 물은 때 — 두 OS 모두 숫자의 글로 둔다.
+const UPDATE_ASKED_AT: &str = "updateAskedAt";
 
 /// Electron 앱의 `settings.json`. 모르는 칸은 그대로 둔다.
 pub struct JsonSettings {
@@ -100,6 +110,11 @@ impl SettingsStore for JsonSettings {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
+            update_check: raw.get(UPDATE_CHECK).and_then(Value::as_bool),
+            update_asked_at: raw
+                .get(UPDATE_ASKED_AT)
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok()),
         }
     }
 
@@ -122,6 +137,14 @@ impl SettingsStore for JsonSettings {
     fn save_chat_folder(&mut self, folder: &str) {
         self.patch(CHAT_FOLDER, json!(folder));
     }
+
+    fn save_update_check(&mut self, allowed: bool) {
+        self.patch(UPDATE_CHECK, json!(allowed));
+    }
+
+    fn save_update_asked_at(&mut self, seconds: u64) {
+        self.patch(UPDATE_ASKED_AT, json!(seconds.to_string()));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -133,7 +156,9 @@ mod mac {
 
     use plist::{Dictionary, Value};
 
-    use super::{CHAT_FOLDER, INSECURE_SERVER, Settings, SettingsStore};
+    use super::{
+        CHAT_FOLDER, INSECURE_SERVER, Settings, SettingsStore, UPDATE_ASKED_AT, UPDATE_CHECK,
+    };
 
     const DEFAULTS: &str = "/usr/bin/defaults";
     /// 0.7.2 이전 설정의 "로컬" 선택지가 가리키던 주소.
@@ -231,6 +256,8 @@ mod mac {
             }),
             insecure_server: string(d, INSECURE_SERVER).unwrap_or("").to_owned(),
             chat_folder: string(d, CHAT_FOLDER).unwrap_or("").to_owned(),
+            update_check: d.get(UPDATE_CHECK).and_then(Value::as_boolean),
+            update_asked_at: string(d, UPDATE_ASKED_AT).and_then(|s| s.parse().ok()),
         }
     }
 
@@ -260,6 +287,14 @@ mod mac {
 
         fn save_chat_folder(&mut self, folder: &str) {
             self.write(CHAT_FOLDER, &Value::String(folder.to_owned()));
+        }
+
+        fn save_update_check(&mut self, allowed: bool) {
+            self.write(UPDATE_CHECK, &Value::Boolean(allowed));
+        }
+
+        fn save_update_asked_at(&mut self, seconds: u64) {
+            self.write(UPDATE_ASKED_AT, &Value::String(seconds.to_string()));
         }
     }
 }
@@ -317,6 +352,12 @@ pub mod testing {
         fn save_chat_folder(&mut self, folder: &str) {
             self.edit(|s| s.chat_folder = folder.to_owned());
         }
+        fn save_update_check(&mut self, allowed: bool) {
+            self.edit(|s| s.update_check = Some(allowed));
+        }
+        fn save_update_asked_at(&mut self, seconds: u64) {
+            self.edit(|s| s.update_asked_at = Some(seconds));
+        }
     }
 }
 
@@ -351,6 +392,7 @@ mod tests {
                 browser_enabled: true,
                 insecure_server: String::new(),
                 chat_folder: String::new(),
+                ..Settings::default()
             }
         );
         s.save_folders(&["D:\\b".into()]);
@@ -359,10 +401,17 @@ mod tests {
         assert_eq!(s.load().insecure_server, "http://omk.example");
         s.save_chat_folder("/w/대화");
         assert_eq!(s.load().chat_folder, "/w/대화");
+        s.save_update_check(true);
+        s.save_update_asked_at(1_800_000_000);
+        let now = s.load();
+        assert_eq!(
+            (now.update_check, now.update_asked_at),
+            (Some(true), Some(1_800_000_000))
+        );
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(
             raw,
-            serde_json::json!({"server": "https://omk.example/", "browserEnabled": false, "folders": ["D:\\b"], "later": 1, "insecureHttpServer": "http://omk.example", "chatFolder": "/w/대화"})
+            serde_json::json!({"server": "https://omk.example/", "browserEnabled": false, "folders": ["D:\\b"], "later": 1, "insecureHttpServer": "http://omk.example", "chatFolder": "/w/대화", "updateCheck": true, "updateAskedAt": "1800000000"})
         );
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -399,6 +448,7 @@ mod tests {
                 browser_enabled: false,
                 insecure_server: String::new(),
                 chat_folder: String::new(),
+                ..Settings::default()
             }
         );
         let folders = vec!["/tmp/a (b), \"c\"".to_owned(), "/tmp/한글 -폴더".to_owned()];
@@ -407,6 +457,8 @@ mod tests {
         d.save_browser(true);
         d.save_insecure_server("http://omk.example");
         d.save_chat_folder("/w/대화");
+        d.save_update_check(false);
+        d.save_update_asked_at(1_800_000_000);
         let raw = d.export();
         assert_eq!(raw.get("browserEnabled"), Some(&Value::Boolean(true)));
         assert!(!raw.contains_key("lastFolder") && !raw.contains_key("backend"));
@@ -418,6 +470,8 @@ mod tests {
                 browser_enabled: true,
                 insecure_server: "http://omk.example".into(),
                 chat_folder: "/w/대화".into(),
+                update_check: Some(false),
+                update_asked_at: Some(1_800_000_000),
             }
         );
         d.save_folders(&[]);

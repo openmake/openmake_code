@@ -449,7 +449,7 @@ impl Setup {
 /// 그만두면 아무 파일도 바뀌지 않는다.
 pub(crate) async fn begin(ctx: &Context) -> Result<Setup, Stop> {
     let taken = match providers::load(&ctx.dir) {
-        Ok(Some(p)) => p.all.iter().map(|p| p.name.clone()).collect(),
+        Ok(Some(p)) => p.names().map(str::to_owned).collect(),
         Ok(None) => Vec::new(),
         Err(_) => {
             if let Some(why) = providers::only_permissions(&ctx.dir) {

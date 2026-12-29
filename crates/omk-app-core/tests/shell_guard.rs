@@ -92,6 +92,8 @@ const OPEN: [(&str, &[&str]); 5] = [
             "allow-chat-pick-folder",
             "allow-chat-send",
             "allow-chat-sessions",
+            "allow-chat-sessions-delete",
+            "allow-chat-sessions-delete-all",
             "allow-chat-sessions-find",
             "allow-chat-sessions-more",
             "allow-chat-sessions-open",
@@ -102,6 +104,7 @@ const OPEN: [(&str, &[&str]); 5] = [
             "allow-chat-tools",
             "allow-files-find",
             "allow-chat-undo",
+            "allow-chat-update",
             "allow-chat-show-dialog",
             "allow-chat-stop",
             "allow-chat-view",
@@ -247,13 +250,16 @@ fn pages_load_nothing_from_outside_and_cannot_run_inline_code() {
     assert_eq!(conf["app"]["windows"], serde_json::json!([]));
     assert_eq!(conf["identifier"], omk_app_core::identity::BUNDLE_ID);
     assert_eq!(conf["productName"], omk_app_core::identity::APP_NAME);
-    // 막는 것 가운데 화면이 쓰는 꼴 — 열어 둔 탭의 번호, 우리가 셈한 폭과 높이, SVG 의 이름. 그 밖의 쓰임은 그대로 걸린다.
+    // 막는 것 가운데 화면이 쓰는 꼴 — 열어 둔 탭의 번호, 우리가 셈한 폭·높이·자리와 탭의 수, SVG 의 이름. 그 밖의 쓰임은 그대로 걸린다.
     let ours = [
         ("chat.js", "localStorage.getItem(\"omk.tabs\")"),
         ("chat.js", "localStorage.setItem(\"omk.tabs\", "),
-        ("chat.js", ".style.setProperty(\"flex\", "),
-        ("chat.js", ".style.removeProperty(\"flex\")"),
+        ("chat.js", ".style.setProperty(\"--right\", String(now))"),
+        ("chat.js", ".style.removeProperty(\"--right\")"),
+        ("tabs.js", ".style.setProperty(\"--n\", visible.length)"),
+        ("tabs.js", ".style.setProperty(\"left\", list."),
         ("ask.js", ".style.setProperty(\"height\", "),
+        ("card.js", ".style.setProperty(\"max-height\", "),
         // 주소처럼 생긴 이름일 뿐 아무것도 받아 오지 않는다.
         ("flow.js", "\"http://www.w3.org/2000/svg\""),
     ];

@@ -93,6 +93,16 @@
 "update.fetching.body" = "The app will quit and reopen when the download finishes. If a session is open, it asks first. You can close this window.";
 "update.ready.title" = "Version v%@ is ready to install";
 "update.ready.body" = "Installing now quits the app. A running session stops, and servers started by the session shut down. The session so far is saved.";
+"update.daily.title" = "Check GitHub for a new version once a day?";
+"update.daily.body" = "GitHub will see this computer’s IP address. Your conversations and keys are not sent. You can change this in Settings at any time.";
+"update.daily.yes" = "Check daily";
+"update.daily.no" = "Don’t check";
+"update.github.network" = "Could not connect to GitHub";
+"update.github.moved" = "Did not follow the address GitHub gave (it is not https, or it was redirected too many times)";
+"update.serverLeft" = "The server setting changed during the check, so the check was stopped. Check again to ask GitHub.";
+"update.keyUnread" = "The saved key could not be read, so the app cannot tell whether you use a server and did not ask GitHub. Restart the app and check again.";
+"settings.updates.daily" = "Without a server, check GitHub for a new version once a day";
+"settings.updates.help" = "When checking, GitHub sees this computer’s IP address. Your conversations and keys are not sent. If you enter a server address or an API key, only that server is checked.";
 "update.download.title" = "Could not download the update";
 "update.noServer.body" = "The server address is still the default (%@), so the app asked this computer and could not connect. Enter your server address in Settings.";
 
@@ -117,6 +127,7 @@
 "chat.changed.commands" = "Files changed by commands are not in this list.";
 "chat.side.close" = "Close";
 "chat.side.none" = "No files were changed.";
+"chat.side.several" = "Several files look the same by name, so none was opened.";
 "chat.tool.gone" = "The details are no longer available.";
 "chat.side.redo" = "Redo";
 "chat.undone.undo" = "File changes undone";
@@ -162,6 +173,9 @@
 "connect.context.known" = "The server reports %@. Leave this empty to use it.";
 "connect.context.unknown" = "Could not be detected, so %@ is used. Enter the server's real value if you know it.";
 "connect.save" = "Save and use";
+"connect.save.pick" = "Look for a server and choose it first.";
+"connect.save.test" = "Try to connect first.";
+"connect.save.type" = "Type the model name.";
 "connect.nothing.intro" = "You need a model to chat. There are two ways.";
 "connect.nothing.server" = "Install a model server on this computer. Tested servers: Ollama, llama.cpp. Then come back to “A model server on this computer”.";
 "connect.nothing.service" = "Sign up with a model service to get an address and a key. Then come back to “An address and a key I was given”.";
@@ -175,6 +189,9 @@
 "connect.current" = "In use";
 "connect.has.none" = "No key";
 "connect.has.stored" = "Key stored";
+"connect.has.app" = "Key entered in the app";
+"connect.has.file" = "Key in the file (providers.json)";
+"connect.has.unseen" = "The key is checked when you use this connection";
 "connect.has.env" = "Key: environment variable %@";
 "connect.has.needed" = "Enter this connection's key in the app";
 "connect.enterKey" = "Enter key";
@@ -211,6 +228,7 @@
 "connect.ask.cancel" = "Cancel";
 "connect.moved" = "The unreadable connection file was moved to ~/.openmake/%@";
 "connect.moved.title" = "The unreadable connection file was moved";
+"connect.unusable" = "This connection can’t be used. Fix the file, or delete the connection and add it again.";
 "connect.warning.file" = "Couldn’t read the connection file. Saving moves the current file aside and writes a new one.";
 "connect.note.saved" = "Saved.";
 "connect.err.address" = "This address can’t be used — start with http:// or https:// and leave out spaces, ?, # and @. Remove /chat/completions from the end";
@@ -275,6 +293,7 @@
 "undo.end.notRecorded" = "The files were changed, but this could not be recorded: %@";
 "chat.notNow" = "You can do this after the answer is finished.";
 "chat.otherSession" = "Another session is open, so nothing was done.";
+"chat.servers.gone" = "Servers started by the previous session were stopped: %@";
 "chat.past.loading" = "Loading…";
 "chat.past.noMatch" = "No matching sessions.";
 "chat.past.noWords" = "Enter something to search for.";
@@ -285,6 +304,26 @@
 "chat.past.failed" = "Could not read the list of sessions.";
 "chat.past.openFailed" = "Could not open the session.";
 "chat.past.end" = "End of the past session.";
+"chat.delete.one" = "Delete this session?";
+"chat.delete.all" = "Delete the sessions in this folder? (%ld)";
+"chat.delete.question" = "First question";
+"chat.delete.when" = "Started";
+"chat.delete.keeps" = "The current session and sessions in use in other windows are kept.";
+"chat.delete.undo" = "The earlier file contents used for undo are deleted too. This cannot be undone.";
+"chat.delete.stays" = "Changed files stay as they are. What was already sent to the AI service is not deleted.";
+"chat.delete.go" = "Delete";
+"chat.delete.goAll" = "Delete (%ld)";
+"chat.delete.cancel" = "Cancel";
+"chat.past.deleteAll" = "Delete all sessions in this folder";
+"chat.past.nowWhy" = "You can delete it after starting a new session.";
+"chat.past.busyWhy" = "In use in another window, so it can’t be deleted.";
+"chat.past.deleting" = "Deleting…";
+"chat.past.deleted" = "Deleted: %ld.";
+"chat.past.keptBusy" = "Kept because they are in use in another window: %ld.";
+"chat.past.notDeleted" = "Could not delete: %ld.";
+"chat.past.wasGone" = "Already deleted: %ld.";
+"chat.past.nothing" = "There are no sessions to delete.";
+"chat.past.deleteFailed" = "The session could not be deleted.";
 
 "confirm.skill" = "This runs a file that belongs to a skill. Network access is not blocked. Skill and file:";
 "connect.err.filePrivate" = "The connection file was not read because its permissions are not right. This can’t be fixed in the app. Run the following in a terminal, then open this window again.";
@@ -370,6 +409,7 @@
 "chat.ide.changeModel" = "Change model";
 "chat.ide.changes" = "Changes %ld";
 "chat.ide.checkConn" = "Check connection";
+"chat.ide.openConn" = "Open model connection";
 "chat.ide.collapseAll" = "Collapse all";
 "chat.ide.connectedTools" = "Connected tools (MCP)";
 "chat.ide.context" = "Context";
@@ -391,6 +431,7 @@
 "chat.ide.folderGone" = "Folder is gone";
 "chat.ide.groupSummary" = "Task · %ld files · %ld commands";
 "chat.ide.inputPh" = "Describe the task. @ adds a file";
+"chat.ide.atFiles" = "Files to add";
 "chat.ide.keptChanged" = "Changed since, left as is";
 "chat.ide.linkDown" = "Not connected";
 "chat.ide.linkUnknown" = "Not checked";
@@ -523,3 +564,8 @@
 "chat.ide.countItems" = "%ld items";
 "chat.ide.countItemsOne" = "%ld item";
 "chat.ide.notOpened" = "Not opened. Your text is still here.";
+"chat.ide.servers" = "Servers";
+"chat.ide.serversNote" = "They stop when you open another session or quit the app.";
+"chat.ide.update" = "Version v%@ available";
+"chat.ide.updateNow" = "Update now";
+"chat.ide.updateNote" = "A window asks before the download starts. If a session is open, it asks again before installing.";

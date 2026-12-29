@@ -8,6 +8,7 @@ use std::path::Path;
 use omk_app_core::l10n::{Lang, Strings};
 
 /// 0.7.2 에서 온 표에 남겨 둔, 이 앱이 쓰지 않는 문구. 표를 그대로 두려고 지우지 않는다.
+/// 지난 대화를 지우는 것은 화면이 아직 부르지 않는다 — 붙이면 여기서 뺀다.
 const UNUSED: &[&str] = &[];
 
 /// 문구가 아니라 웹뷰에 탭의 번호를 두는 칸의 이름.
@@ -109,6 +110,22 @@ fn every_language_has_the_same_keys_and_arguments() {
             assert_eq!(a, b, "{lang:?} {k}");
             assert!(a.iter().all(|h| !h.ends_with('?')), "{lang:?} {k}");
         }
+    }
+}
+
+/// 새 글은 한국어와 영어만 만든다 — 다른 언어에서는 키 이름이 아니라 영어로 보인다.
+#[test]
+fn a_word_not_yet_translated_is_said_in_english() {
+    let (ko, en) = (
+        Strings::for_os(Lang::Ko, false),
+        Strings::for_os(Lang::En, false),
+    );
+    assert_ne!(ko.get("chat.delete.one"), en.get("chat.delete.one"));
+    for lang in [Lang::De, Lang::Ja, Lang::ZhHans] {
+        let s = Strings::for_os(lang, false);
+        assert_eq!(s.get("chat.delete.one"), en.get("chat.delete.one"));
+        // 옮긴 것은 그 언어 그대로다.
+        assert_ne!(s.get("chat.past.busy"), en.get("chat.past.busy"));
     }
 }
 

@@ -351,3 +351,116 @@ fn the_environment_does_not_answer() {
     done(&rx);
     assert!(!bed.work("e").exists());
 }
+
+/// 떠 있는 서버를 지금 그대로 말한다. 스스로 끝나면 아무 일을 시키지 않아도 빠지고, 다른 세션을 열며 끈 것은 한 번만 말한다.
+#[test]
+fn servers_are_told_as_they_come_and_go() {
+    let bed = Bed::new("servers-now");
+    let list = || plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]}));
+    let start = |name: &str| {
+        let command =
+            format!("echo http://localhost:5173/; until [ -e {name}.end ]; do sleep 0.1; done");
+        use_tool(
+            "server",
+            json!({"action": "start", "name": name, "command": command}),
+        )
+    };
+    let (url, _) = bed.model(vec![
+        start("one"),
+        says("끝"),
+        start("two"),
+        says("끝"),
+        list(),
+        list(),
+        start("three"),
+        says("끝"),
+        list(),
+        list(),
+    ]);
+    let (engine, rx) = bed.talking(&url);
+    let up = |names: &[&str]| {
+        let names = names.iter().map(|n| (*n).to_owned()).collect();
+        Msg::Update(Update::Servers(names))
+    };
+    let run = |name: &str| {
+        engine.send("띄워".into());
+        let (id, _) = asked(&rx);
+        engine.answer(id, Answer::Yes);
+        assert!(done(&rx).contains(&up(&[name])), "{name}");
+    };
+    let gone = |m: &Msg| matches!(m, Msg::Update(Update::ServersGone(_)));
+    let told = |all: &[Msg], name: &str| {
+        let Some(Msg::Update(Update::ServersGone(line))) = all.last() else {
+            panic!("{all:?}");
+        };
+        assert_eq!(line.text, format!("앞 세션이 띄운 서버를 껐습니다: {name}"));
+    };
+
+    run("one");
+    std::fs::write(bed.work("one.end"), "").unwrap();
+    until_msg(&rx, |m| *m == up(&[]));
+
+    // 열지 못해도 앞 세션의 것은 꺼졌다.
+    run("two");
+    let mut nowhere = bed.open(&url, Start::New);
+    nowhere.folder = bed.root.join("nowhere").to_str().unwrap().into();
+    engine.open(nowhere);
+    let all = until_msg(&rx, gone);
+    assert!(all.iter().any(|m| matches!(m, Msg::Failed(_))), "{all:?}");
+    told(&all, "two");
+
+    engine.open(bed.open(&url, Start::New));
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    engine.open(bed.open(&url, Start::New));
+    let all = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    assert!(!all.iter().any(gone), "{all:?}");
+    run("three");
+    engine.open(bed.open(&url, Start::New));
+    let all = until_msg(&rx, gone);
+    assert!(all.iter().any(|m| matches!(m, Msg::Opened(_))), "{all:?}");
+    told(&all, "three");
+    // 띄운 것이 없는 세션을 닫을 때는 말하지 않는다.
+    engine.open(bed.open(&url, Start::New));
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    assert!(!closed(engine, &rx).iter().any(gone));
+}
+
+/// 떠 있는 서버의 이름도 도구의 줄과 같게 보인다 — 떠 있을 때도, 꺼졌다고 말할 때도.
+#[test]
+fn server_names_are_shown_like_the_tool_lines() {
+    const NAME: &str = "sk-test-synth";
+    let bed = Bed::new("servers-shown");
+    let command = "echo http://localhost:5173/; until [ -e one.end ]; do sleep 0.1; done";
+    let (url, _) = bed.model(vec![
+        use_tool(
+            "server",
+            json!({"action": "start", "name": NAME, "command": command}),
+        ),
+        says("끝"),
+        plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]})),
+    ]);
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    let mut open = bed.open(&url, Start::New);
+    open.hide = vec![Secret::new(NAME).unwrap()];
+    engine.open(open);
+    until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    engine.send("띄워".into());
+    let (id, _) = asked(&rx);
+    engine.answer(id, Answer::Yes);
+    let up = done(&rx).into_iter().rev().find_map(|m| match m {
+        Msg::Update(Update::Servers(up)) => Some(up),
+        _ => None,
+    });
+    let up = up.unwrap();
+    assert!(up.len() == 1 && !up[0].contains(NAME), "{up:?}");
+
+    engine.open(bed.open(&url, Start::New));
+    let all = until_msg(&rx, |m| matches!(m, Msg::Update(Update::ServersGone(_))));
+    let Some(Msg::Update(Update::ServersGone(line))) = all.last() else {
+        panic!("{all:?}");
+    };
+    assert!(
+        line.text.ends_with(&up[0]) && !line.text.contains(NAME),
+        "{line:?}"
+    );
+}

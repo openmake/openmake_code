@@ -15,6 +15,8 @@ pub const LEGACY_BUNDLE_ID: &str = "cc.openmake.companion";
 pub const LEGACY_APP_NAME: &str = "OpenMake Companion";
 /// 설정의 서버 주소를 비워 두면 쓰는 주소.
 pub const DEFAULT_SERVER: &str = "http://localhost:52416";
+/// 공개 릴리스가 있는 저장소. 서버 없이 쓰는 앱이 새 판을 묻고 받는 곳이다([`crate::update::Releases`]).
+pub const REPOSITORY: &str = "https://github.com/openmake/openmake_code";
 
 /// 업데이트 서명을 보는 공개 키(Ed25519, 16진 64자). 비어 있으면 서명을 요구하지 않고, 하나라도 있으면 그중 하나로 서명한 업데이트만 받는다.
 /// 키를 바꾸는 동안에는 옛 키와 새 키를 함께 둔다. 넣고 바꾸는 절차는 `docs/releasing.md` "업데이트 서명". `tools/release.mjs` 도 이 줄을 읽는다.

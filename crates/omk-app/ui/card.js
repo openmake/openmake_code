@@ -15,6 +15,42 @@ function tokNode(seg) {
   const k = ["com", "str", "num", "kw", "fn"].includes(seg.k) ? seg.k : "";
   return el("span", k ? "tok-" + k : "", seg.s || "");
 }
+/** 글의 토막들을 글자로 넣는다. */
+function putRuns(n, runs) {
+  for (const r of runs || []) {
+    const node = el(r.bold ? "strong" : r.code ? "code" : "span", "", r.bold && r.code ? "" : r.s || "");
+    if (r.bold && r.code) node.appendChild(el("code", "", r.s || ""));
+    n.appendChild(node);
+  }
+  return n;
+}
+/** 표. 넓으면 제 칸 안에서 옆으로 민다. */
+function tableNode(p) {
+  const cell = (tag, runs, i) => {
+    const a = (p.align || [])[i];
+    return putRuns(el(tag, a === "center" || a === "right" ? a : ""), runs);
+  };
+  const table = el("table");
+  const top = el("tr");
+  (p.head || []).forEach((runs, i) => {
+    const th = cell("th", runs, i);
+    th.setAttribute("scope", "col");
+    top.appendChild(th);
+  });
+  const head = el("thead"), body = el("tbody");
+  head.appendChild(top);
+  for (const r of p.rows || []) {
+    const tr = el("tr");
+    (r.cells || []).forEach((runs, i) => tr.appendChild(cell("td", runs, r.whole ? -1 : i)));
+    if (r.whole && tr.children[0]) tr.children[0].colSpan = (p.head || []).length;
+    body.appendChild(tr);
+  }
+  table.append(head, body);
+  const wrap = el("div", "block tbl");
+  wrap.appendChild(table);
+  reach.observe(wrap);
+  return wrap;
+}
 function partNode(p) {
   if (!p || typeof p.t !== "string") return null;
   if (p.t === "code") {
@@ -31,21 +67,32 @@ function partNode(p) {
     return wrap;
   }
   if (p.t === "rule") return el("hr");
+  if (p.t === "table") return tableNode(p);
   const tag = p.t === "h" ? (p.level <= 2 ? "h2" : "h3") : p.t === "quote" ? "blockquote" : "p";
   const n = el(tag, "block" + (p.t === "li" ? " d" + Math.min(5, Math.max(0, p.depth || 0)) : ""));
   if (p.t === "li") n.appendChild(el("span", "", (p.mark || "") + " "));
-  for (const r of p.runs || []) {
-    const node = el(r.bold ? "strong" : r.code ? "code" : "span", "", r.bold && r.code ? "" : r.s || "");
-    if (r.bold && r.code) node.appendChild(el("code", "", r.s || ""));
-    n.appendChild(node);
-  }
-  return n;
+  return putRuns(n, p.runs);
 }
 /** 에이전트의 글은 이름을 단 칸에 넣는다. 앱이 하는 말과 섞여 보이지 않는다. */
 function answerBox(parts) {
   const box = el("div", "said");
   box.append(el("div", "who", t("chat.ide.agentSaid")), parts);
   return box;
+}
+/** 줄인 답을 글줄 사이에서 자른다. 자를 자리에 걸친 줄이 있으면 그 줄의 위로 올린다. */
+function clipLines(wrap) {
+  const top = wrap.getBoundingClientRect().top;
+  // 글자만 잰다. 요소까지 재면 문단이나 코드가 통째로 한 줄이 된다.
+  const texts = document.createTreeWalker(wrap, 4);
+  const one = document.createRange();
+  const lines = [];
+  while (texts.nextNode()) {
+    one.selectNodeContents(texts.currentNode);
+    lines.push(...[...one.getClientRects()].filter((r) => r.width && r.height));
+  }
+  let cut = top + wrap.clientHeight;
+  for (let r; (r = lines.find((x) => x.top < cut - 0.5 && x.bottom > cut + 0.5 && x.top > top + 1));) cut = r.top;
+  wrap.style.setProperty("max-height", Math.floor(cut - top) + "px");
 }
 function lastAnswer(blocks) {
   const g = lastGroup(blocks);
@@ -75,7 +122,7 @@ function renderCard() {
   else if (S.ended === "failed") k = S.head && (S.head.link === "down" || S.head.link === "refused") ? "offline" : "error";
   else if (S.ended === "done") k = c.denied ? "denied" : "done";
   else if (lastAnswer(blocks)) k = "past";
-  const key = JSON.stringify([S.viewing, k, S.running.map((r) => r.id),
+  const key = JSON.stringify([S.viewing, k, ((S.view && S.view.running) || []).map((r) => r.id),
     blocks.length, last ? last.id : 0, S.answerOpen, S.todos, curKeep().todosOpen, c, S.liveState, S.changed && [S.changed.undo, S.changed.redo], openWaits(), S.head && S.head.link]);
   if (key === S.lastCardKey) return;
   S.lastCardKey = key;
@@ -90,7 +137,7 @@ function nameOf(r) {
 function paintCard(host, k, blocks, c) {
   const last = undoneNow();
   host.textContent = "";
-  if (!k) { host.hidden = true; $("live").textContent = ""; return; }
+  if (!k) { host.hidden = true; tellState("", ""); return; }
   host.hidden = false;
   host.dataset.st = k;
   const headText = t({ work: S.liveState === "stopping" ? "chat.state.stopping" : "chat.ide.stWork", open: "chat.state.opening", past: "chat.ide.stPast", wait: "chat.ide.stWait", done: "chat.ide.stDone",
@@ -156,10 +203,13 @@ function paintCard(host, k, blocks, c) {
     if (ans) {
       const wrap = answerParts(ans, 0);
       if (!S.answerOpen) wrap.classList.add("ansClip");
-      host.appendChild(answerBox(wrap));
+      const box = answerBox(wrap);
+      host.appendChild(box);
       S.cardAns = ans.id;
       if (!S.answerOpen && wrap.scrollHeight > wrap.clientHeight + 4) {
-        acts.appendChild(btn(t("chat.ide.answerAll"), "btn", () => { S.answerOpen = true; S.lastCardKey = ""; renderCard(); }));
+        // 펴는 것은 펴질 글의 이름 줄에 둔다 — 아래의 단추 줄이 두 줄이 되지 않는다.
+        box.children[0].appendChild(btn(t("chat.ide.answerAll"), "btn", () => { S.answerOpen = true; S.lastCardKey = ""; renderCard(); }));
+        clipLines(wrap);
       }
     }
     body([c.files && c.cmds ? t("chat.ide.sumBoth", c.files, c.cmds) : c.files ? t("chat.ide.sumFiles", c.files) : c.cmds ? t("chat.ide.sumCmds", c.cmds) : t("chat.ide.sumNone"),
@@ -173,12 +223,15 @@ function paintCard(host, k, blocks, c) {
     undoBtn();
   } else if (k === "error" || k === "offline") {
     const err = [...lastGroup(blocks)].reverse().find((b) => b.kind === "error");
-    if (err) { S.cardAns = err.id; const box = el("p", "sub"); box.setAttribute("role", "alert"); say(box, err); host.appendChild(box); }
+    if (err) { S.cardAns = err.id; const box = el("p", "sub"); say(box, err); host.appendChild(box); }
     const over = !!err && err.action === "new";
     if (!over || S.viewing) body(t(k !== "offline" ? "chat.ide.errWhy" : S.head.link === "refused" ? "chat.ide.refusedWhy" : "chat.ide.offWhy"));
     if (k === "offline") acts.appendChild(btn(t("chat.ide.checkConn"), "btn primary", () => invoke("chat_open_connect").catch(quiet)));
     // 이어 갈 세션이 없는 새 탭에서 "다시 해 줘"만 새 세션으로 보내지 않는다.
-    else if (!over || S.viewing) acts.appendChild(btn(t("chat.ide.retry"), "btn primary", () => sendText(t("chat.ide.retryText"))));
+    else if (!over || S.viewing) {
+      acts.appendChild(btn(t("chat.ide.retry"), "btn primary", () => sendText(t("chat.ide.retryText"))));
+      acts.appendChild(btn(t("chat.ide.openConn"), "btn", () => invoke("chat_open_connect").catch(quiet)));
+    }
     if (over) acts.appendChild(btn(t("chat.ide.newSession"), "btn", () => newTab()));
   } else if (k === "undone") {
     const files = last.files || [];
@@ -189,8 +242,26 @@ function paintCard(host, k, blocks, c) {
     }
   }
   if (acts.children.length) host.appendChild(acts);
-  const live = $("live");
-  if (live.textContent !== headText) live.textContent = headText;
+  tellState(k, headText);
+}
+/**
+ * 상태가 바뀌면 화면 읽기에 한 번 말한다. 카드를 다시 그려도, 답이 흐르는 동안에도 같은 말은 되풀이하지 않는다.
+ * 사람을 기다리는 것만 하던 말을 끊고 말한다. 같은 말이어도 새 물음이면 다시 말한다.
+ */
+function tellState(k, headText) {
+  const line = (b) => [b.text, ...(b.given || []).flatMap((g) => [g.from, g.text])].filter(Boolean).join(" ").slice(0, 300);
+  const [live, now] = [$("live"), $("liveNow")];
+  const waits = k === "wait" || (k === "open" && openWaits());
+  const last = S.view && (S.view.running || []).slice(-1)[0];
+  const what = !waits ? "" : k === "open" ? t("chat.ide.openAsks") : last ? nameOf(last).slice(0, 300) : "";
+  const asks = waits ? k + (last ? last.id : "") : "";
+  if (S.told !== asks) {
+    S.told = asks;
+    now.textContent = waits ? [headText, what].filter(Boolean).join(": ") : "";
+  }
+  const err = ["error", "offline", "work"].includes(k) && [...lastGroup(curBlocks())].reverse().find((b) => b.kind === "error");
+  const said = waits ? "" : [headText, err ? line(err) : ""].filter(Boolean).join(" ");
+  if (live.textContent !== said) live.textContent = said;
 }
 setInterval(() => {
   document.querySelectorAll("#statusCard .secs").forEach((s) => {

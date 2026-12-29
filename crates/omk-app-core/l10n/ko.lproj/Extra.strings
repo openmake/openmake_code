@@ -93,6 +93,16 @@
 "update.fetching.body" = "다 받으면 앱이 잠시 종료됐다가 다시 열립니다. 열린 세션이 있으면 먼저 묻습니다. 이 창은 닫아도 됩니다.";
 "update.ready.title" = "새 버전 v%@ 을 받았습니다";
 "update.ready.body" = "지금 설치하면 앱이 종료됩니다. 돌고 있는 세션은 멈추고, 세션이 띄워 둔 서버는 꺼집니다. 지금까지의 세션은 저장돼 있습니다.";
+"update.daily.title" = "하루에 한 번 GitHub 에서 새 버전을 확인할까요?";
+"update.daily.body" = "GitHub 에 이 컴퓨터의 IP 주소가 보입니다. 대화와 키는 보내지 않습니다. 설정에서 언제든 바꿀 수 있습니다.";
+"update.daily.yes" = "확인하기";
+"update.daily.no" = "하지 않기";
+"update.github.network" = "GitHub 에 연결하지 못했습니다";
+"update.github.moved" = "GitHub 이 알려 준 주소를 따라가지 않았습니다(https 가 아니거나 너무 여러 번 옮겨졌습니다)";
+"update.serverLeft" = "확인하는 동안 서버 설정이 바뀌어 그만두었습니다. 다시 확인하면 GitHub 에 묻습니다.";
+"update.keyUnread" = "저장된 키를 읽지 못해 서버를 쓰는지 알 수 없습니다. 그래서 GitHub 에 묻지 않았습니다. 앱을 다시 켠 뒤 확인하세요.";
+"settings.updates.daily" = "서버 없이 쓸 때 하루에 한 번 GitHub 에서 새 버전 확인";
+"settings.updates.help" = "확인하면 GitHub 에 이 컴퓨터의 IP 주소가 보입니다. 대화와 키는 보내지 않습니다. 서버 주소나 API key 를 넣으면 그 서버에서만 확인합니다.";
 "update.download.title" = "업데이트를 받지 못했습니다";
 "update.noServer.body" = "서버 주소가 기본값(%@)이라 이 컴퓨터에 물었지만 연결하지 못했습니다. 설정에서 서버 주소를 넣으세요.";
 
@@ -117,6 +127,7 @@
 "chat.changed.commands" = "명령이 바꾼 파일은 이 목록에 없습니다.";
 "chat.side.close" = "닫기";
 "chat.side.none" = "바뀐 파일이 없습니다.";
+"chat.side.several" = "이름이 똑같이 보이는 파일이 여럿이라 열지 않았습니다.";
 "chat.tool.gone" = "내용이 남아 있지 않습니다.";
 "chat.side.redo" = "다시 하기";
 "chat.undone.undo" = "파일을 되돌렸습니다";
@@ -162,6 +173,9 @@
 "connect.context.known" = "서버에서 알아낸 값은 %@ 입니다. 비워 두면 이 값을 씁니다.";
 "connect.context.unknown" = "알아내지 못해 %@ 로 씁니다. 서버의 실제 값을 알면 적으세요.";
 "connect.save" = "저장하고 쓰기";
+"connect.save.pick" = "먼저 서버를 찾아 고르세요.";
+"connect.save.test" = "먼저 연결해 보세요.";
+"connect.save.type" = "모델 이름을 적으세요.";
 "connect.nothing.intro" = "대화하려면 모델이 필요합니다. 길은 둘입니다.";
 "connect.nothing.server" = "이 PC에 모델 서버를 깝니다. 확인한 서버: Ollama, llama.cpp. 깐 뒤 “이 PC에 모델 서버가 있다”로 돌아옵니다.";
 "connect.nothing.service" = "모델 서비스에 가입해 주소와 키를 받습니다. 받은 뒤 “받은 주소와 키가 있다”로 돌아옵니다.";
@@ -175,6 +189,9 @@
 "connect.current" = "쓰는 중";
 "connect.has.none" = "키 없음";
 "connect.has.stored" = "키 있음";
+"connect.has.app" = "앱에 넣은 키";
+"connect.has.file" = "파일의 키(providers.json)";
+"connect.has.unseen" = "키는 이 연결을 쓸 때 확인합니다";
 "connect.has.env" = "키: 환경 변수 %@";
 "connect.has.needed" = "이 연결의 키를 앱에 넣으세요";
 "connect.enterKey" = "키 넣기";
@@ -211,6 +228,7 @@
 "connect.ask.cancel" = "취소";
 "connect.moved" = "읽을 수 없던 연결 파일은 ~/.openmake/%@ 로 옮겼습니다";
 "connect.moved.title" = "읽을 수 없는 연결 파일을 옮겼습니다";
+"connect.unusable" = "이 연결은 쓸 수 없습니다. 파일을 고치거나, 지우고 새로 만드세요.";
 "connect.warning.file" = "연결 파일을 읽지 못했습니다. 저장하면 지금 파일을 옆으로 옮기고 새로 씁니다.";
 "connect.note.saved" = "저장했습니다.";
 "connect.err.address" = "쓸 수 없는 주소입니다 — http:// 나 https:// 로 시작하고 빈칸·?·#·@ 없이 적으세요. 끝의 /chat/completions 는 빼세요";
@@ -275,6 +293,7 @@
 "undo.end.notRecorded" = "파일은 바꿨지만 기록하지 못했습니다: %@";
 "chat.notNow" = "답이 끝난 뒤에 할 수 있습니다.";
 "chat.otherSession" = "다른 세션이 열려 있어 하지 않았습니다.";
+"chat.servers.gone" = "앞 세션이 띄운 서버를 껐습니다: %@";
 "chat.past.loading" = "읽는 중…";
 "chat.past.noMatch" = "맞는 세션이 없습니다.";
 "chat.past.noWords" = "찾을 말을 넣어 주세요.";
@@ -285,6 +304,26 @@
 "chat.past.failed" = "세션 목록을 읽지 못했습니다.";
 "chat.past.openFailed" = "세션을 열지 못했습니다.";
 "chat.past.end" = "여기까지가 지난 세션입니다.";
+"chat.delete.one" = "이 세션을 지울까요?";
+"chat.delete.all" = "이 폴더의 세션 %ld개를 지울까요?";
+"chat.delete.question" = "첫 질문";
+"chat.delete.when" = "시작한 때";
+"chat.delete.keeps" = "지금 세션과 다른 창에서 쓰는 세션은 남깁니다.";
+"chat.delete.undo" = "되돌리기에 쓰는 앞의 내용도 지웁니다. 다시 살릴 수 없습니다.";
+"chat.delete.stays" = "바뀐 파일은 그대로 둡니다. AI 서비스로 이미 보낸 내용은 지워지지 않습니다.";
+"chat.delete.go" = "지우기";
+"chat.delete.goAll" = "%ld개 지우기";
+"chat.delete.cancel" = "취소";
+"chat.past.deleteAll" = "이 폴더의 세션 모두 지우기";
+"chat.past.nowWhy" = "새 세션을 시작한 뒤 지울 수 있습니다.";
+"chat.past.busyWhy" = "다른 창에서 쓰는 중이라 지울 수 없습니다.";
+"chat.past.deleting" = "지우는 중…";
+"chat.past.deleted" = "%ld개를 지웠습니다.";
+"chat.past.keptBusy" = "%ld개는 다른 창에서 쓰는 중이라 남겼습니다.";
+"chat.past.notDeleted" = "%ld개는 지우지 못했습니다.";
+"chat.past.wasGone" = "%ld개는 이미 지워져 있었습니다.";
+"chat.past.nothing" = "지울 세션이 없습니다.";
+"chat.past.deleteFailed" = "세션을 지우지 못했습니다.";
 
 "confirm.skill" = "스킬에 딸린 파일을 실행합니다. 네트워크는 막지 않습니다. 스킬의 이름과 파일:";
 "connect.err.filePrivate" = "연결 파일의 권한이 맞지 않아 읽지 않았습니다. 앱에서는 고칠 수 없습니다. 터미널에서 아래를 실행한 뒤 이 창을 다시 여세요.";
@@ -370,6 +409,7 @@
 "chat.ide.changeModel" = "모델 바꾸기";
 "chat.ide.changes" = "바뀐 것 %ld";
 "chat.ide.checkConn" = "연결 확인";
+"chat.ide.openConn" = "모델 연결 열기";
 "chat.ide.collapseAll" = "모두 접기";
 "chat.ide.connectedTools" = "연결한 도구(MCP)";
 "chat.ide.context" = "컨텍스트";
@@ -391,6 +431,7 @@
 "chat.ide.folderGone" = "폴더가 없어졌습니다";
 "chat.ide.groupSummary" = "시킨 일 · 파일 %ld · 명령 %ld";
 "chat.ide.inputPh" = "시킬 일을 적으세요. @ 로 파일 붙이기";
+"chat.ide.atFiles" = "붙일 파일";
 "chat.ide.keptChanged" = "그사이 바뀌어 그대로 둠";
 "chat.ide.linkDown" = "연결 안 됨";
 "chat.ide.linkUnknown" = "확인 전";
@@ -523,3 +564,8 @@
 "chat.ide.countItems" = "%ld개";
 "chat.ide.countItemsOne" = "%ld개";
 "chat.ide.notOpened" = "열지 않았습니다. 글은 그대로 있습니다.";
+"chat.ide.servers" = "서버";
+"chat.ide.serversNote" = "다른 세션을 열거나 앱을 끝내면 꺼집니다.";
+"chat.ide.update" = "새 버전 v%@";
+"chat.ide.updateNow" = "지금 업데이트";
+"chat.ide.updateNote" = "받기 전에 확인 창이 묻습니다. 열린 세션이 있으면 설치하기 전에 한 번 더 묻습니다.";

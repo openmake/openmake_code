@@ -154,7 +154,7 @@ impl Shell for TrayShell {
             label: DIALOG,
             // 무엇을 묻는지는 화면이 가져갈 때 정해진다(`dialog_current`).
             title: APP_NAME.to_owned(),
-            size: (560.0, 420.0),
+            size: (560.0, 520.0),
             min: (420.0, 240.0),
         });
         #[cfg(feature = "smoke")]
@@ -215,6 +215,10 @@ impl Shell for TrayShell {
         }
         report("tasks", r.map(drop));
         self.state().handle.tasks_visible(true);
+    }
+
+    fn settings_changed(&self) {
+        self.redraw(SETTINGS);
     }
 
     fn tasks_changed(&self) {

@@ -70,11 +70,29 @@ impl fmt::Debug for Provider {
     }
 }
 
+/// 규칙에 어긋나 쓰지 않는 연결. 다른 연결은 그대로 쓰고, 저장할 때 이것도 적힌 그대로 남긴다.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Unusable {
+    pub name: String,
+    /// 값은 없다.
+    pub why: String,
+    written: Value,
+}
+
+impl fmt::Debug for Unusable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 적힌 것에는 키가 있을 수 있다.
+        write!(f, "Unusable({:?}, {:?})", self.name, self.why)
+    }
+}
+
 /// 파일 전체.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Providers {
+    /// `unusable` 의 이름일 수도 있다.
     pub default: Option<String>,
     pub all: Vec<Provider>,
+    pub unusable: Vec<Unusable>,
 }
 
 impl Providers {
@@ -82,8 +100,25 @@ impl Providers {
         self.all.iter().find(|p| p.name == name)
     }
 
+    /// 쓰지 않는 연결이면 그 까닭.
+    pub fn why_not(&self, name: &str) -> Option<&str> {
+        let mut all = self.unusable.iter();
+        all.find(|u| u.name == name).map(|u| u.why.as_str())
+    }
+
+    /// 쓰지 않는 것까지, 있는 이름들.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let all = self.all.iter().map(|p| p.name.as_str());
+        all.chain(self.unusable.iter().map(|u| u.name.as_str()))
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.names().any(|n| n == name)
+    }
+
     /// 같은 이름이면 바꾼다.
     pub fn put(&mut self, p: Provider) {
+        self.unusable.retain(|u| u.name != p.name);
         match self.all.iter_mut().find(|old| old.name == p.name) {
             Some(old) => *old = p,
             None => self.all.push(p),
@@ -91,7 +126,7 @@ impl Providers {
     }
 
     /// 가릴 값 — 파일의 값과 환경 변수에서 읽은 값 모두(길이는 거르지 않는다 — Redactor 가 한다).
-    /// 환경 변수가 없으면 건너뛴다.
+    /// 환경 변수가 없으면 건너뛴다. 쓰지 않는 연결에 적힌 키도 든다.
     pub fn secrets(&self, env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
         let mut out = Vec::new();
         for p in &self.all {
@@ -104,6 +139,11 @@ impl Providers {
                     }
                 }
             }
+        }
+        for u in &self.unusable {
+            out.extend(keys_in(&u.written.to_string()));
+            let named = u.written.get("api_key_env").and_then(Value::as_str);
+            out.extend(named.filter(|n| valid_env_name(n)).and_then(env));
         }
         out
     }
@@ -184,6 +224,9 @@ pub fn valid_env_name(n: &str) -> bool {
         && !upper.starts_with("OPENMAKE_")
 }
 
+/// MCP 설정에서 환경 변수를 부르는 꼴. 이 파일에서는 풀지 않는다.
+const ENV_REF: &str = "{env:";
+
 /// 키 값이 아닌 것을 적었으면 그 까닭 — 키는 적지 않는다.
 fn bad_key(key: &str) -> Option<&'static str> {
     let env = |n: &str| {
@@ -195,6 +238,11 @@ fn bad_key(key: &str) -> Option<&'static str> {
         .is_some_and(|(n, v)| valid_env_name(n) && env(n) && !v.trim_matches('=').is_empty())
     {
         return Some("`이름=` 을 빼고 키 값만 적으세요");
+    }
+    if key.contains(ENV_REF) {
+        return Some(
+            "이 자리는 환경 변수를 풀지 않습니다 — api_key 를 지우고 api_key_env 에 그 이름을 적으세요",
+        );
     }
     (!key.bytes().all(|b| b.is_ascii_graphic()))
         .then_some("키에 빈칸이나 영문이 아닌 글자가 있습니다 — 키 값만 적으세요")
@@ -301,6 +349,7 @@ fn provider(name: String, v: Value) -> Result<Provider, String> {
     })
 }
 
+/// 연결 하나가 어긋나면 그것만 [`Providers::unusable`] 에 둔다. 이름이 어긋났거나 키로 보이면 그 이름을 보일 수 없어 파일 전체를 거절한다.
 pub fn parse(text: &str) -> Result<Providers, String> {
     let mut f = Fields::new(FILE, json_help::read(text)?)?;
     if let Some(version) = f.left.remove("version") {
@@ -311,7 +360,7 @@ pub fn parse(text: &str) -> Result<Providers, String> {
         }
     }
     let default = f.text("default")?;
-    let mut all = Vec::new();
+    let (mut all, mut unusable) = (Vec::new(), Vec::new());
     for (name, v) in f.inner("providers")?.left {
         if name == "openmake" {
             return Err(format!(
@@ -324,15 +373,35 @@ pub fn parse(text: &str) -> Result<Providers, String> {
                 "{FILE}.providers: 이름은 영문 소문자·숫자·-·_ 32자 이하여야 합니다"
             ));
         }
-        all.push(provider(name, v)?);
+        match provider(name.clone(), v.clone()) {
+            Ok(p) => all.push(p),
+            Err(why) if shown_name(&name) != name => return Err(why),
+            Err(why) => unusable.push(Unusable {
+                name,
+                why,
+                written: v,
+            }),
+        }
     }
     f.done()?;
-    if let Some(d) = &default
-        && !all.iter().any(|p| &p.name == d)
-    {
+    let read = Providers {
+        default,
+        all,
+        unusable,
+    };
+    if read.default.as_deref().is_some_and(|d| !read.has(d)) {
         return Err(format!("{FILE}.default: providers 에 없는 이름입니다"));
     }
-    Ok(Providers { default, all })
+    Ok(read)
+}
+
+/// 쓸 글. `name` 이 다시 읽어 쓸 수 있는 연결이 아니면 그 까닭.
+fn written(providers: &Providers, name: &str) -> Result<String, String> {
+    let text = serialize(providers);
+    match parse(&text)?.why_not(name) {
+        Some(why) => Err(why.to_owned()),
+        None => Ok(text),
+    }
 }
 
 fn serialize(providers: &Providers) -> String {
@@ -367,6 +436,9 @@ fn serialize(providers: &Providers) -> String {
             o.insert("usage_in_stream".to_owned(), json!(false));
         }
         all.insert(p.name.clone(), Value::Object(o));
+    }
+    for u in &providers.unusable {
+        all.insert(u.name.clone(), u.written.clone());
     }
     let mut top = Map::new();
     top.insert("version".to_owned(), json!(1));
@@ -412,13 +484,13 @@ pub fn keep(base: &Path, p: Provider, agreed: bool, now: i64) -> Result<Kept, Sa
             Providers::default()
         }
     };
-    if !agreed && all.get(&p.name).is_some() {
+    if !agreed && all.has(&p.name) {
         return Ok(Kept::Taken);
     }
-    all.default = Some(p.name.clone());
+    let name = p.name.clone();
+    all.default = Some(name.clone());
     all.put(p);
-    let text = serialize(&all);
-    parse(&text)?;
+    let text = written(&all, &name)?;
     let write = || replace(base, FILE, &text);
     if broken {
         return Ok(Kept::Saved(Some(aside_then(base, now, write)?)));
@@ -457,8 +529,7 @@ fn change(
     let _one = lock(base)?;
     let mut all = read()?.unwrap_or_default();
     edit(&mut all).ok_or_else(missing)?;
-    let text = serialize(&all);
-    parse(&text)?;
+    let text = written(&all, name)?;
     Ok(replace(base, FILE, &text)?)
 }
 
@@ -474,8 +545,9 @@ pub fn choose(base: &Path, name: &str) -> Result<(), Said> {
 /// 연결을 지운다. 고른 것이었으면 고른 것이 없게 된다 — 다른 연결을 대신 고르면 읽은 파일이 뜻하지 않은 곳으로 나간다.
 pub fn forget(base: &Path, name: &str) -> Result<(), Said> {
     change(base, name, |all| {
-        all.get(name)?;
+        all.has(name).then_some(())?;
         all.all.retain(|p| p.name != name);
+        all.unusable.retain(|u| u.name != name);
         if all.default.as_deref() == Some(name) {
             all.default = None;
         }
@@ -623,7 +695,8 @@ pub fn spilled(base: &Path, broken: bool) -> Vec<String> {
     out
 }
 
-/// `api_key` 뒤에 적힌 값들. `api_key_env` 의 값은 이름이라, 이름일 수 없거나 키 같을 때만 넣는다.
+/// `api_key` 뒤에 적힌 값들. `api_key_env` 의 값은 이름이라, 이름일 수 없거나 키 같을 때만 넣는다. `{env:이름}` 뿐인 것도 이름이다 — 가리면
+/// 같은 글이 든 다른 설정이 달리 보인다.
 fn keys_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for rest in text.split("api_key").skip(1) {
@@ -641,6 +714,10 @@ fn keys_in(text: &str) -> Vec<String> {
             }
         });
         let value = &value[..end.unwrap_or(value.len())];
+        let inner = value
+            .strip_prefix(ENV_REF)
+            .and_then(|v| v.strip_suffix('}'));
+        let (named, value) = inner.map_or((named, value), |name| (true, name));
         if !value.is_empty() && (!named || looks_like_key(value) || !valid_env_name(value)) {
             out.push(value.to_owned());
         }

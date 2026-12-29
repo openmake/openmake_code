@@ -137,7 +137,7 @@ function blockRow(b, num) {
     wrap.appendChild(say(el("div", "note"), b));
   } else if (b.kind === "error") {
     const box = el("div", "errorBox");
-    box.setAttribute("role", "alert");
+    // 새로 난 것은 `tellState` 가 말한다. 지난 세션의 것을 열 때마다 알리지 않는다.
     box.appendChild(el("strong", "bad", t("chat.error") + " "));
     say(box, b);
     if (b.action === "connect") box.appendChild(btn(t("chat.connect"), "btn", () => invoke("chat_open_connect").catch(quiet)));
@@ -158,13 +158,15 @@ function renderFlow() {
   }
   const col = $("flowCol");
   const waiting = curState() === "opening" || (S.viewing && !isLive() && !S.looked.has(S.viewing));
-  const setup = !blocks.length && !waiting;
+  // 앞 세션의 서버를 껐다는 한 줄은 아무것도 시키지 않은 세션에도 온다. 처음 화면은 그대로 두고 아래에 적는다.
+  const setup = !waiting && blocks.every((b) => b.kind === "note");
   document.body.dataset.first = setup ? String(setupStep()) : "";
   if (setup) {
-    if (S.rowHash.get("setup") === setupKey()) return;
+    const key = setupKey() + JSON.stringify(blocks);
+    if (S.rowHash.get("setup") === key) return;
     S.rowNodes.clear(); S.rowHash.clear();
-    S.rowHash.set("setup", setupKey());
-    keepFocus(col, () => { col.textContent = ""; renderSetup(col); });
+    S.rowHash.set("setup", key);
+    keepFocus(col, () => { col.textContent = ""; renderSetup(col); for (const b of blocks) col.appendChild(blockRow(b, 0)); });
     return;
   }
   if (S.rowHash.has("setup")) { col.textContent = ""; S.rowNodes.clear(); S.rowHash.clear(); }
@@ -214,7 +216,9 @@ function renderFlow() {
   groups.forEach((g, gi) => {
     const last = gi === groups.length - 1;
     const gid = g.q ? g.q.id : 0;
-    if (!last && !S.openGroups.has(gid)) {
+    // 첫 일보다 먼저 온 알림은 시킨 일이 아니다. 접으면 이름 없는 줄만 남는다.
+    const folds = !last && (g.q || g.items.some((b) => b.kind !== "note"));
+    if (folds && !S.openGroups.has(gid)) {
       const c = counts(g.items);
       wanted.push(nodeFor("g" + gid, "g:" + c.files + ":" + c.cmds, () => {
         const head = btn("", "groupHead", () => { S.openGroups.add(gid); renderFlow(); });
@@ -225,7 +229,7 @@ function renderFlow() {
       }));
       return;
     }
-    if (!last) wanted.push(nodeFor("f" + gid, "f", () => {
+    if (folds) wanted.push(nodeFor("f" + gid, "f", () => {
       const fold = btn("", "groupHead", () => { S.openGroups.delete(gid); renderFlow(); });
       fold.setAttribute("aria-expanded", "true");
       fold.append(el("span", "chev", "▾"), el("span", "gq", t("chat.ide.foldTask")));
@@ -248,11 +252,15 @@ function renderFlow() {
   keepFocus(col, () => {
     for (const child of [...col.children]) if (!keep.has(child)) child.remove();
     nodes.forEach((node, i) => { if (col.children[i] !== node) col.insertBefore(node, col.children[i] || null); });
+    for (const [node, at] of S.slid.splice(0)) [...node.querySelectorAll(".tbl")].forEach((b, i) => { if (at[i]) b.scrollLeft = at[i]; });
   });
 }
 function nodeFor(id, hash, make) {
   if (S.rowHash.get(id) === hash && S.rowNodes.has(id)) return S.rowNodes.get(id);
   const node = make();
+  const old = S.rowNodes.get(id);
+  // 흐르는 답은 줄을 새로 만든다. 옆으로 밀어 둔 표는 그 자리에 둔다.
+  if (old && node) S.slid.push([node, [...old.querySelectorAll(".tbl")].map((b) => b.scrollLeft)]);
   S.rowHash.set(id, hash);
   if (node) S.rowNodes.set(id, node); else S.rowNodes.delete(id);
   return node;

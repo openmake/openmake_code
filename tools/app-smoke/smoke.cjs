@@ -17,7 +17,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { FIRST_WINDOW_MS, KEY, WIN, fakeServer, l10n, launch, seed, sleep, until } = require('./lib.cjs');
+const { FIRST_WINDOW_MS, KEY, WIN, fakeReleases, fakeServer, l10n, launch, seed, sleep, until } = require('./lib.cjs');
 const { SMOKE_MARK, updateMessage, workspaceVersion } = require('../release.mjs');
 
 const EXE = process.argv[2];
@@ -84,7 +84,8 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
   const name = path.basename(folder);
   const server = await fakeServer();
   seed(home, server.url, folder);
-  const app = launch(EXE, home, { OMK_COMPANION_API_KEY: KEY });
+  const releases = await fakeReleases();
+  const app = launch(EXE, home, { OMK_COMPANION_API_KEY: KEY, OMK_SMOKE_RELEASES: releases.url });
   onFirstFail = () => diagnose(app, server);
   let ok = false;
   try {
@@ -298,7 +299,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       app.pick('Settings');
       await until('설정 값', () => app.eval('settings', `document.querySelector("#server")?.value === ${JSON.stringify(server.url)}`, 1000));
       const got = await app.invoke('settings', 'settings_get');
-      assert.deepEqual(got.ok, { server: server.url, browserEnabled: false, hasKey: true, insecureAllowed: false });
+      assert.deepEqual(got.ok, { server: server.url, browserEnabled: false, hasKey: true, insecureAllowed: false, updateCheck: false });
       assert.ok(!(await app.eval('settings', 'document.documentElement.outerHTML')).includes(KEY));
       await shot(app, 'settings');
       for (const [label, command, args] of [
@@ -404,6 +405,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       app.pick('Quit');
       assert.equal(await app.exited(20000), 0);
       assert.ok(!app.out.includes(KEY), '출력에 키가 있다');
+      assert.deepEqual(releases.asked, [], '서버를 쓰는데 공개 릴리스에 물었다');
       assert.ok(!app.out.includes('panic'), app.out);
     });
     ok = failed.length === 0;
@@ -411,6 +413,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     if (!ok) console.log(`--- 앱 출력 끝부분\n${app.log.slice(-40).join('\n')}`);
     if (app.code === undefined) app.child.kill('SIGKILL');
     server.close();
+    releases.close();
     await until('앱이 사라짐', () => !alive(app.child.pid), 5000).catch(() => {});
     // 웹뷰 도우미는 앱보다 늦게 끝나며 임시 홈에 더 쓸 수 있다. 치우지 못한 것이 시험의 결과를 바꾸지는 않는다.
     try {

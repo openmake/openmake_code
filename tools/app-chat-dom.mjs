@@ -30,7 +30,7 @@ export class Element extends Node {
       get: (_, k) => this.attrs.get(`data-${kebab(String(k))}`),
       set: (_, k, v) => { this.attrs.set(`data-${kebab(k)}`, String(v)); return true; },
     });
-    this.style = { setProperty() {}, removeProperty() {} };
+    this.style = { set: new Map(), setProperty(k, v) { this.set.set(k, String(v)); }, removeProperty(k) { this.set.delete(k); } };
     if (tag === 'textarea' || tag === 'input') this.value = '';
   }
   get children() { return this.childNodes.filter((c) => c instanceof Element); }
@@ -64,7 +64,9 @@ export class Element extends Node {
     return !e.defaultPrevented;
   }
   click() { if (!this.disabled) this.fire('click'); }
-  focus() { this.ownerDocument.activeElement = this; }
+  focus() { if (!this.disabled) this.ownerDocument.activeElement = this; }
+  /** 접힌 칸(`.pop`)은 `.on` 이 붙어야 보인다. 모양은 모르므로 이것만 안다. */
+  checkVisibility() { const pop = this.closest('.pop'); return !this.closest('[hidden]') && (!pop || pop.classList.contains('on')); }
   setSelectionRange(at) { this.selectionStart = at; }
   scrollIntoView() {}
   getBoundingClientRect() { return { top: 0 }; }

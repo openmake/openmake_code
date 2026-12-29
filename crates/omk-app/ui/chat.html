@@ -14,24 +14,27 @@
 </head>
 <body>
 <div id="app">
- <nav id="tabs" role="tablist" data-t-label="chat.ide.sessions"></nav>
- <div id="main">
+ <nav id="tabs" data-t-label="chat.ide.sessions"></nav>
+ <div id="main" role="tabpanel">
   <section id="center">
    <div id="statusCard"></div>
    <div id="live" class="sr" role="status"></div>
+   <div id="liveNow" class="sr" role="alert"></div>
    <div id="narrowToggle"></div>
-   <div id="flow" tabindex="0" data-t-label="chat.log"></div>
+   <div id="flow" role="region" tabindex="0" data-t-label="chat.log"></div>
    <button type="button" id="toBottom" hidden data-t="chat.bottom"></button>
    <div id="composer"></div>
    <header id="top">
     <span class="where" id="whereFolder"></span>
     <span class="where" id="whereModel"></span>
     <span class="where" id="whereTools"></span>
+    <span class="where" id="whereServers"></span>
     <span class="where" id="whereCtx"></span>
     <span class="where" id="whereBox"></span>
+    <span class="where" id="whereUpdate"></span>
    </header>
   </section>
-  <div class="grip" id="gripR" role="separator" aria-orientation="vertical" data-t-label="chat.ide.changesWidth"></div>
+  <div class="grip" id="gripR" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="right" aria-valuemin="25" aria-valuemax="75" aria-valuenow="48" data-t-label="chat.ide.changesWidth"></div>
   <aside id="right"></aside>
  </div>
 </div>

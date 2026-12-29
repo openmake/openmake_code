@@ -470,6 +470,174 @@ fn the_conversation_here_is_told_apart() {
     );
 }
 
+/// 모두 지울 것을 세어 묻는 데까지.
+fn counted(p: &Pc, s: &mut Sessions) -> Doomed {
+    let Step::Work(turn, job) = s.delete_all(None) else {
+        panic!("세지 않았다");
+    };
+    match s.done(turn, p.run(job)) {
+        Step::AskDelete(d) => d,
+        _ => panic!("묻지 않았다"),
+    }
+}
+
+/// 물은 뒤 폴더를 바꿔도 물은 폴더의 것만 지운다. 바꾼 폴더에 같은 id 가 있어도 그대로다.
+#[test]
+fn what_was_asked_is_what_is_deleted() {
+    let p = pc("bound");
+    let id = p.saved(0, &["질문"]);
+    let mut s = p.listed();
+    let d = counted(&p, &mut s);
+    assert_eq!((&d.ids, d.busy), (&vec![id.clone()], 0));
+    let Step::Work(_, job) = s.delete_agreed(d, None) else {
+        panic!("지우지 않았다");
+    };
+    let other = p.root.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let there = Store::new(&p.ctx.dir, other.to_str().unwrap()).unwrap();
+    fs::create_dir_all(there.dir()).unwrap();
+    let twin = there.dir().join(format!("{id}.jsonl"));
+    fs::copy(p.path(&id), &twin).unwrap();
+    let done = Reader {
+        ctx: &p.ctx,
+        folder: other.to_str().unwrap(),
+        secrets: Vec::new(),
+        env: &|_| None,
+        notes: &Quiet,
+    }
+    .run(job, |_| p.ready());
+    let Done::Deleted(Ok(done)) = done else {
+        panic!("지우기의 답이 아니다");
+    };
+    assert_eq!((done.gone, &done.ids), (1, &vec![id.clone()]));
+    assert_eq!(done.folder, Some(short("work")));
+    assert!(twin.exists() && !p.path(&id).exists());
+}
+
+/// 거두거나 폴더를 옮긴 뒤에 온 셈은 묻지 않고, 한 번 답한 물음으로 두 번 지우지 않는다. 지우는 중인 것은 거두지 못한다.
+#[test]
+fn a_deletion_taken_back_stays_taken_back() {
+    let p = pc("undelete");
+    p.saved(0, &["질문"]);
+    let mut s = p.listed();
+    for back in [Sessions::refused, |s: &mut Sessions| drop(s.moved())] {
+        let Step::Work(turn, job) = s.delete_all(None) else {
+            panic!("세지 않았다");
+        };
+        let late = p.run(job);
+        back(&mut s);
+        assert!(matches!(s.done(turn, late), Step::None));
+        assert!(!s.is_asking_delete() && !view(&s).deleting);
+    }
+    let d = counted(&p, &mut s);
+    assert!(view(&s).asking && view(&s).deleting);
+    assert!(matches!(s.delete_agreed(d.clone(), None), Step::Work(..)));
+    s.refused();
+    assert!(s.is_deleting() && !view(&s).asking);
+    assert!(matches!(s.delete_agreed(d, None), Step::None));
+}
+
+/// 세는 사이에 다른 것을 고르면 늦게 온 셈은 그 물음을 건드리지 않는다.
+#[test]
+fn a_late_count_leaves_the_next_question_alone() {
+    let p = pc("late-count");
+    let id = p.saved(0, &["질문"]);
+    let mut s = p.listed();
+    let Step::Work(turn, job) = s.delete_all(None) else {
+        panic!("세지 않았다");
+    };
+    s.refused();
+    let Step::AskDelete(d) = s.delete(&id) else {
+        panic!("묻지 않았다");
+    };
+    assert!(matches!(s.done(turn, p.run(job)), Step::None));
+    assert!(s.is_asking_delete());
+    assert!(matches!(s.delete_agreed(d, None), Step::Work(..)));
+}
+
+/// 지우는 사이에 폴더를 옮겨도 결과를 말한다. 어느 폴더의 것인지도 함께다.
+#[test]
+fn the_end_of_a_deletion_is_told_after_moving() {
+    let p = pc("delete-move");
+    let id = p.saved(0, &["질문"]);
+    let mut s = p.listed();
+    let d = counted(&p, &mut s);
+    let Step::Work(turn, job) = s.delete_agreed(d, None) else {
+        panic!("지우지 않았다");
+    };
+    let step = s.moved();
+    assert!(view(&s).deleting);
+    assert!(matches!(p.drive(&mut s, step), Step::None));
+    // 그사이 다른 창이 지웠다.
+    p.store.delete(&id).unwrap();
+    let step = s.done(turn, p.run(job));
+    assert!(matches!(p.drive(&mut s, step), Step::None));
+    let v = view(&s);
+    assert!(!v.deleting);
+    assert_eq!(
+        serde_json::to_value(v.deleted).unwrap(),
+        json!({"folder": short("work"), "ids": [id], "gone": 0, "missing": 1, "busy": 0, "failed": 0, "why": null})
+    );
+}
+
+/// 모든 폴더의 목록에서는 그 줄의 폴더에서 지운다. 폴더가 없어졌거나 읽지 못하는 것도 지운다. "모두"는 고른 폴더의 것만이다.
+#[test]
+fn a_row_is_deleted_from_its_own_folder() {
+    let p = pc("delete-far");
+    let there = p.root.join("blog");
+    fs::create_dir(&there).unwrap();
+    let store = Store::new(&p.ctx.dir, there.to_str().unwrap()).unwrap();
+    let make = || {
+        let (id, mut journal) = store.start().unwrap();
+        journal(r#"{"type":"user","n":0,"text":"저기"}"#).unwrap();
+        id
+    };
+    let (far, broken) = (make(), make());
+    let path = |id: &str| store.dir().join(format!("{id}.jsonl"));
+    fs::write(path(&broken), "깨짐").unwrap();
+    fs::remove_dir(&there).unwrap();
+    let here = p.saved(0, &["여기"]);
+    let f = fs::File::options()
+        .append(true)
+        .open(p.path(&here))
+        .unwrap();
+    f.set_modified(SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+    drop(f);
+    let mut s = Sessions::default();
+    let step = s.find("", true);
+    assert!(matches!(p.drive(&mut s, step), Step::None));
+    // 맨 앞은 고른 폴더의 것이다.
+    assert_eq!((ids(&s).len(), &ids(&s)[0]), (3, &here));
+
+    for (id, folder, title) in [(&far, Some(short("blog")), "저기"), (&broken, None, "")] {
+        let Step::AskDelete(d) = s.delete(id) else {
+            panic!("묻지 않았다");
+        };
+        assert_eq!(d.folder, folder);
+        assert_eq!(d.one.as_ref().unwrap().title, title);
+        let step = s.delete_agreed(d, None);
+        assert!(matches!(p.drive(&mut s, step), Step::None));
+        assert_eq!(view(&s).deleted.unwrap().ids, std::slice::from_ref(id));
+        assert!(!path(id).exists());
+    }
+
+    let far = make();
+    let d = counted(&p, &mut s);
+    assert_eq!((&d.ids, &d.folder), (&vec![here], &Some(short("work"))));
+    let step = s.delete_agreed(d, None);
+    assert!(matches!(p.drive(&mut s, step), Step::None));
+    assert_eq!(ids(&s), [far]);
+    // 고른 폴더에 남은 것이 없으면 묻지 않고 그렇다고 답한다.
+    let step = s.delete_all(None);
+    assert!(matches!(p.drive(&mut s, step), Step::None));
+    let none = Deleted {
+        folder: Some(short("work")),
+        ..Deleted::default()
+    };
+    assert_eq!(view(&s).deleted, Some(none));
+}
+
 /// 화면으로 가는 값의 꼴.
 #[test]
 fn what_the_screen_gets() {
@@ -479,7 +647,7 @@ fn what_the_screen_gets() {
     v["rows"][0]["when"] = json!("12/29 00:43");
     assert_eq!(
         v,
-        json!({"folder": "~/work", "opening": null, "asking": false, "opened": 0, "all": false, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
+        json!({"folder": "~/work", "opening": null, "deleting": false, "asking": false, "opened": 0, "deleted": null, "all": false, "words": "", "more": false, "loading": false, "skipped": 0, "error": null, "rows": [
             {"id": id, "folder": {"name": "work", "short": short("work")}, "title": "질문", "when": "12/29 00:43", "turns": 1, "state": "ok", "why": null, "hit": null}
         ]})
     );

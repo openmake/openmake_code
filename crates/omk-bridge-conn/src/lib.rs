@@ -7,6 +7,7 @@ pub mod connection;
 pub mod constants;
 pub mod device_id;
 pub mod endpoints;
+pub mod find_text;
 pub mod frames;
 pub mod http_get;
 pub mod js_string;

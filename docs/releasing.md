@@ -1,6 +1,13 @@
 # 릴리스와 게시
 
-릴리스(이 저장소)와 게시(서버)는 따로다. 사용자의 앱은 서버의 `GET /api/desktop/latest` 만 보므로 릴리스를 만들어도 업데이트는 나가지 않는다.
+릴리스(이 저장소)와 게시는 따로다. 태그를 달아 릴리스를 만들어도 업데이트는 나가지 않는다. 앱이 새 판을 받는 곳은 둘이다.
+
+| 앱 | 받는 곳 | 나가는 때 |
+|---|---|---|
+| OpenMake 서버를 쓰는 앱 | 그 서버의 `GET /api/desktop/latest` | [서버에 게시](#서버에-게시하기)할 때 |
+| 서버 없이 쓰는 앱(0.16.0 부터) | 이 저장소의 최신(latest) 릴리스 | [최신으로 열](#최신-릴리스로-열기) 때 |
+
+latest 는 README 의 받는 링크도 정한다. `release.yml` 은 릴리스를 latest 가 아닌 것으로 만든다.
 
 **판**은 루트 `Cargo.toml` 의 `[workspace.package] version` 한 곳에만 적는다. 앱·CLI·설치 파일이 그것을 읽고, 태그 `vX.Y.Z` 와 다르면 릴리스가 멈춘다.
 
@@ -10,6 +17,7 @@
 2. 시험 실행: `gh workflow run release.yml -R openmake/openmake_code --ref main` — 같은 파일을 만들어 실행 결과 `release-files` 로만 남긴다. 이것으로 [업데이트가 되는지 먼저 본다](#태그-전에-업데이트를-먼저-본다).
 3. 병합 커밋에 태그를 단다: `git tag vX.Y.Z <커밋> && git push origin vX.Y.Z`. `release.yml` 이 파일을 만들고 GitHub 릴리스에 올린다.
 4. 릴리스의 글은 PR 제목 목록으로 채워진다. 사용자가 읽을 글로 바꾼다: `gh release edit vX.Y.Z -R openmake/openmake_code --notes-file <파일>`.
+5. 서버에 게시해 두 OS 의 업데이트를 본 뒤 [최신으로 연다](#최신-릴리스로-열기).
 
 | 파일 | 무엇 |
 |---|---|
@@ -89,6 +97,18 @@ done > served.txt && shasum -a 256 -c served.txt
 3 은 서버 안이 아니라 밖에서 본다 — 앞단의 캐시나 프록시까지 지난 것이 사용자가 받는 것이다. `SIGNATURES.json` 은 릴리스가 앱에 묻은 공개 키와 맞춰 만든 것이라, 피드가 그것과 같으면 앱이 받는다.
 웹의 데스크톱 앱 화면이 새 판을 보이는지도 본다.
 
+## 최신 릴리스로 열기
+
+staging 과 운영에서 두 OS 의 업데이트를 확인한 뒤에 한다. 이때부터 서버 없이 쓰는 앱이 새 판을 받고, README 의 링크가 새 판을 준다.
+
+```bash
+R=openmake/openmake_code
+gh release edit vX.Y.Z -R $R --latest
+curl -fsSL https://github.com/$R/releases/latest/download/SIGNATURES.json | jq -r 'to_entries[] | "\(.value.version)  \(.key)"'
+```
+
+마지막 줄에 새 판의 이름이 나와야 한다. 열기를 잊으면 서버 없이 쓰는 앱은 새 판을 모른다. GitHub 의 화면에서 릴리스를 고치거나 새로 만들 때도 "Set as the latest release" 를 함부로 켜지 않는다.
+
 ## 업데이트 서명
 
 앱에 묻은 공개 키(`crates/omk-app-core/src/identity.rs` 의 `UPDATE_PUBLIC_KEYS`)로 업데이트의 Ed25519 서명을 본다. 서명이 없거나 틀리면 권하지도 받지도 않는다.
@@ -120,7 +140,15 @@ secret 을 넣거나 바꾼 뒤에는 릴리스를 시험 실행해 `release-fil
 
 ## 되돌리기
 
-게시하기 전에 남긴 `latest.json.before-X.Y.Z` 를 제자리에 되돌린다. 이전 설치 파일은 게시 폴더에 그대로 있고 API 를 다시 띄울 필요는 없다.
+서버의 게시와 최신 릴리스를 함께 되돌린다. **아직 받지 않은 사람**에게만 듣는다 — 앱은 높은 판으로만 올라가므로, 이미 받은 사람은 [손으로 되돌린다](#이미-받은-사람).
+
+최신 릴리스는 이전 판을 다시 latest 로 한다. 나쁜 릴리스를 지우는 것만으로 맡기지 않는다 — 그때 무엇이 latest 가 될지는 GitHub 이 정한다.
+
+```bash
+gh release edit v<이전 판> -R openmake/openmake_code --latest
+```
+
+서버는 게시하기 전에 남긴 `latest.json.before-X.Y.Z` 를 제자리에 되돌린다. 이전 설치 파일은 게시 폴더에 그대로 있고 API 를 다시 띄울 필요는 없다.
 
 ```bash
 S=https://<서버>
@@ -139,7 +167,9 @@ cp "$DESKTOP_UPDATE_DIR/OpenMake-Code-0.7.2-arm64.dmg" /tmp/ && bash scripts/pub
 cp "$DESKTOP_UPDATE_DIR/OpenMake-Companion-Setup-0.1.11.exe" /tmp/ && bash scripts/publish-desktop-windows.sh /tmp/OpenMake-Companion-Setup-0.1.11.exe
 ```
 
-되돌리면 **아직 받지 않은 사람**에게만 듣는다. 앱은 높은 판으로만 올라가므로 이미 받은 사람은 손으로 되돌린다. 새 앱은 저장 형식을 바꾸지 않아 설정·폴더·기기 id 가 이어진다.
+### 이미 받은 사람
+
+이전 판을 손으로 깐다. 새 앱은 저장 형식을 바꾸지 않아 설정·폴더·기기 id 가 이어진다.
 
 - macOS: 앱을 끝내고 이전 dmg 의 `OpenMake Code.app` 으로 응용 프로그램 폴더의 것을 덮어쓴다. 키체인 접근을 한 번 물을 수 있다.
 - Windows: 설정의 설치된 앱에서 `OpenMake Code` 를 제거한 뒤 이전 설치 파일을 돌린다. 둘을 함께 두면 같은 기기 id 로 다툰다.

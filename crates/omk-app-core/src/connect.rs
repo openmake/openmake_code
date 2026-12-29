@@ -136,6 +136,8 @@ pub struct Row {
     looked: bool,
     /// 지금 쓰는 연결.
     chosen: bool,
+    /// 파일에 잘못 적혀 쓰지 못한다 — 이름과 이것만 안다.
+    fault: Option<Told>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,10 +359,26 @@ impl Models {
                 key,
                 looked,
                 chosen,
+                fault: None,
             }
         };
+        let unusable = |u: &providers::Unusable| Row {
+            name: u.name.clone(),
+            base_url: String::new(),
+            model: None,
+            context_tokens: None,
+            key: KeyState::Unseen,
+            looked: false,
+            chosen: false,
+            fault: Some(Told {
+                text: Text::key(key!("connect.unusable")),
+                given: vec![Given::Got(Some(key!("said.from.why")), u.why.clone())],
+            }),
+        };
         Listing {
-            rows: all.all.iter().map(row).collect(),
+            rows: (all.all.iter().map(row))
+                .chain(all.unusable.iter().map(unusable))
+                .collect(),
             error: None,
         }
     }
@@ -403,7 +421,7 @@ impl Models {
                 None => (providers::Providers::default(), true),
             },
         };
-        if !new.agreed && all.get(&new.name).is_some() {
+        if !new.agreed && all.has(&new.name) {
             return Ok(Change::Taken);
         }
         let was = self.stored(&new.name);
@@ -1089,7 +1107,12 @@ impl Connect {
             }),
             note: self.note.as_ref().map(|t| s.text(t)),
             warning: self.listing.error.as_ref().map(|t| s.line(t)),
-            saved: self.listing.rows.iter().map(SavedView::from).collect(),
+            saved: (self.listing.rows.iter())
+                .map(|r| SavedView {
+                    fault: r.fault.as_ref().map(|t| s.line(t)),
+                    ..SavedView::from(r)
+                })
+                .collect(),
         }
     }
 }
@@ -1174,6 +1197,8 @@ pub struct SavedView {
     /// 보지 않아 모르면 `None`.
     pub key_from: Option<&'static str>,
     pub current: bool,
+    /// 쓰지 못하는 연결이면 그 까닭. 그 밖의 것은 이름만 맞다.
+    pub fault: Option<Line>,
 }
 
 impl From<&Row> for SavedView {
@@ -1200,6 +1225,7 @@ impl From<&Row> for SavedView {
                 _ => None,
             },
             current: r.chosen,
+            fault: None,
         }
     }
 }

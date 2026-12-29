@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use hyper::header::{HeaderName, HeaderValue};
+use omk_bridge_conn::find_text;
 use serde_json::{Map, Value};
 use url::{Host, Url};
 
@@ -355,7 +356,7 @@ fn hide<'a>(text: &str, values: impl Iterator<Item = &'a str>) -> String {
     values.dedup();
     values
         .iter()
-        .fold(text.to_owned(), |t, v| t.replace(v, REDACTED))
+        .fold(text.to_owned(), |t, v| find_text::replace(&t, v, REDACTED))
 }
 
 pub(crate) fn valid_env(name: &str) -> bool {
@@ -889,6 +890,10 @@ mod tests {
             c.servers()[0].redact("Bearer HEADKEY / HEADKEY / QUERY-1 production"),
             "[REDACTED] / [REDACTED] / [REDACTED] production"
         );
+        let c =
+            one(r#"{"type":"local","command":["srv"],"environment":{"A_TOKEN":"12|cellcell"}}"#)
+                .unwrap();
+        assert_eq!(c.redact("| 12\\|cellcell | b |"), "| [REDACTED] | b |");
     }
 
     #[test]

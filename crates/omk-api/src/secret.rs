@@ -6,6 +6,7 @@
 use std::fmt;
 
 use hyper::header::HeaderValue;
+use omk_bridge_conn::find_text;
 
 use crate::error::ApiError;
 
@@ -46,7 +47,7 @@ impl ApiKey {
         if self.0.len() < REDACT_MIN_BYTES {
             return text.to_owned();
         }
-        text.replace(&self.0, "[REDACTED]")
+        find_text::replace(text, &self.0, "[REDACTED]")
     }
 }
 
@@ -79,6 +80,7 @@ mod tests {
             assert_eq!(hide(key, &text), text);
         }
         assert_eq!(hide("sixsix", "a sixsix b"), "a [REDACTED] b");
+        assert_eq!(hide("12|sixsix", "12\\|sixsix |"), "[REDACTED] |");
     }
 
     #[test]

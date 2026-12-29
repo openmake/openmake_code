@@ -3,6 +3,7 @@
 let atFiles = null;
 let atIndex = 0;
 let atStart = -1;
+let atTurn = 0;
 let composerEls = null;
 /**
  * 엔진이 그 세션을 다 열 때까지 기다린다. 확인 창이 떠 있는 동안은 사람을 기다리는 것이라 시간을 세지 않는다.
@@ -10,6 +11,8 @@ let composerEls = null;
  */
 async function opened(target, k) {
   let quietFor = 0;
+  // 이어서 몇 번이나 묻지도 열지도 않고 있었나.
+  let nothing = 0;
   for (let left = 600; left > 0;) {
     await new Promise((r) => setTimeout(r, 100));
     // 저장하지 못하는 세션에는 번호가 없다. 여는 것을 보았거나 앞에 열린 것이 없었으면, 쉬는 상태가 열렸다는 말이다.
@@ -18,14 +21,14 @@ async function opened(target, k) {
     if (S.liveState === "none" && S.openSeen) return false;
     // 폴더를 믿는지, 서버를 켤지도 여는 동안 묻는다. 멈추기가 있어 갇히지 않는다.
     if (S.liveState === "opening" || S.liveState === "asking") { quietFor = 0; openAsks(false); continue; }
-    if (++quietFor % 10 !== 3) { left--; continue; }
+    if (++quietFor % 10 !== 3) { if (!S.openAsk) left--; continue; }
     if (target === null) { if (quietFor >= 30) return false; continue; }
     const v = await invoke("chat_sessions").catch(() => null);
     openAsks(!!(v && v.asking));
-    if (!v || v.asking) continue;
-    if (v.opening) { left -= 10; continue; }
-    // 막 열기 시작했으면 아직 상태가 오지 않았을 수 있다. 한 번 더 본다.
-    if (!v.error && quietFor < 20) continue;
+    if (!v) continue;
+    // 다 묻고 막 열기 시작했으면 "여는 중"은 `chat_view` 로 따로 오고 있다. 그 사이를 그만둔 것으로 알지 않게 한 번은 더 본다.
+    if (v.asking || v.opening) { nothing = 1; if (v.opening) left -= 10; continue; }
+    if (!v.error && ++nothing < 3) continue;
     if (v.error) k.reject = v.error;
     return false;
   }
@@ -148,7 +151,7 @@ function renderComposer() {
   const asks = S.liveState === "asking" || (S.opening !== undefined || S.liveState === "opening") && openWaits();
   composerEls.blocked = blocked;
   // 엔진은 한 번에 한 세션만 연다. 다른 세션에 보내면 앞 세션이 닫히고 그 서버도 꺼진다.
-  const stops = !blocked && !isLive() && !!S.draft.trim() && serversUp();
+  const stops = !blocked && !isLive() && !!S.draft.trim() && serversUp().length > 0;
   note.hidden = !blocked && !stops;
   if (stops) note.textContent = t("chat.ide.stopsServer", sessionTitle(S.liveId));
   if (blocked) {
@@ -197,14 +200,25 @@ async function updateAt(ta, box) {
   const q = m[1].toLowerCase();
   const list = atFiles.filter((f) => f.toLowerCase().includes(q)).slice(0, 12);
   let host = box.querySelector(".atList");
-  if (!host) { host = el("div", "atList"); box.appendChild(host); }
+  if (!host) {
+    host = el("div", "atList");
+    host.id = "atList";
+    host.setAttribute("role", "listbox");
+    host.setAttribute("aria-label", t("chat.ide.atFiles"));
+    box.appendChild(host);
+  }
   host.textContent = "";
-  host.hidden = !list.length;
+  host.hidden = false;
+  if (!list.length) { hideAt(box); atStart = at; return; }
   atIndex = 0;
+  atTurn++;
   list.forEach((f, i) => {
     const b = btn(f, "", () => { atIndex = i; pickAt(ta, box); });
     b.dataset.path = f;
     b.setAttribute("role", "option");
+    // 초점은 입력 칸에 있다. 목록이 바뀌면 번호도 바뀌어, 같은 자리의 다른 파일을 새로 읽는다.
+    b.tabIndex = -1;
+    b.id = "at-" + atTurn + "-" + i;
     host.appendChild(b);
   });
   paintAt(box);
@@ -212,10 +226,16 @@ async function updateAt(ta, box) {
 function paintAt(box) {
   const items = box.querySelectorAll(".atList button");
   items.forEach((b, i) => b.setAttribute("aria-selected", String(i === atIndex)));
+  const ta = $("input"), on = items[atIndex];
+  // 목록이 떠 있는 동안만 고르는 칸이다. 여느 때는 여러 줄을 쓰는 칸으로 읽힌다.
+  for (const [k, v] of [["role", "combobox"], ["aria-expanded", "true"], ["aria-autocomplete", "list"], ["aria-controls", "atList"], ["aria-activedescendant", on.id]]) ta.setAttribute(k, v);
+  on.scrollIntoView({ block: "nearest" });
 }
 function hideAt(box) {
   const host = box.querySelector(".atList");
   if (host) host.hidden = true;
+  const ta = $("input");
+  if (ta) for (const k of ["role", "aria-expanded", "aria-autocomplete", "aria-controls", "aria-activedescendant"]) ta.removeAttribute(k);
   atStart = -1;
 }
 function pickAt(ta, box) {

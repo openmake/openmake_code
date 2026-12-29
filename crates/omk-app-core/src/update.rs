@@ -3,6 +3,8 @@
 //! 서명([`crate::signature`])도 본다. 받는 자리와 설치 직전의
 //! 재확인은 [`crate::staging`].
 //!
+//! 서버를 쓰지 않는 앱은 같은 확인을 공개 릴리스에 대고 한다([`releases`]).
+//!
 //! - macOS: 떨어져 도는 스크립트(`replace.sh`)가 앱이 끝난 뒤 dmg 안의 앱으로 바꿔 넣고 다시 연다. 실패하면 옛 앱으로 되돌린다.
 //! - Windows: 받은 설치 프로그램을 띄우고 앱을 끝낸다.
 
@@ -11,12 +13,25 @@ use std::path::Path;
 use serde_json::Value;
 use url::Url;
 
-use crate::download::{self, Error};
+use crate::download::{self, Error, Follow};
 use crate::identity::UPDATE_PUBLIC_KEYS;
 use crate::key;
 use crate::l10n::Text;
 use crate::signature;
 use crate::staging::{self, Staged};
+
+mod releases;
+
+pub use releases::Releases;
+
+/// 새 판을 묻고 받는 곳.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Feed {
+    /// 이 주소의 OpenMake 서버. 답하지 않아도 다른 곳에 묻지 않는다.
+    Server(String),
+    /// 공개 릴리스 — 서버를 쓰지 않는 앱.
+    Releases,
+}
 
 /// 매니페스트 응답 상한.
 const MANIFEST_MAX: u64 = 1024 * 1024;
@@ -46,6 +61,19 @@ impl Os {
             Os::Mac => ("macos", "OpenMake-Code-", ".dmg"),
             Os::Windows => ("windows", "OpenMake-Companion-Setup-", ".exe"),
         }
+    }
+
+    /// 이 OS 의 앱 파일 이름인가.
+    fn names(self, file: &str) -> bool {
+        let (_, prefix, suffix) = self.contract();
+        file.strip_prefix(prefix)
+            .and_then(|f| f.strip_suffix(suffix))
+            .is_some_and(|middle| {
+                !middle.is_empty()
+                    && middle
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
+            })
     }
 }
 
@@ -78,25 +106,33 @@ const REFUSED_MAX: usize = 20;
 
 /// `payload` 는 응답의 `data`.
 pub fn decide(payload: Option<&Value>, current: &str, os: Os) -> Choice {
-    match block(payload, os) {
-        None => Choice::None,
-        Some(b) if is_newer(&b.version, current) => Choice::Update(b),
-        Some(_) => Choice::Latest,
-    }
+    let of_server = || {
+        let b = payload?.get(os.block())?;
+        block(b, b.get("file")?.as_str()?, os)
+    };
+    of_server().map_or(Choice::None, |b| judge(b, current, |_| true))
 }
 
-fn block(payload: Option<&Value>, os: Os) -> Option<UpdateBlock> {
-    let (name, prefix, suffix) = os.contract();
-    let b = payload?.get(name)?;
+/// 지금 판과 견준다. 새 판인데 `signed` 가 아니면 받지 않는다.
+fn judge(mut b: UpdateBlock, current: &str, signed: impl Fn(&UpdateBlock) -> bool) -> Choice {
+    if !is_newer(&b.version, current) {
+        return Choice::Latest;
+    }
+    if signed(&b) {
+        return Choice::Update(b);
+    }
+    // 판은 ASCII 숫자와 점뿐이라([`block`]) 자를 자리를 따지지 않는다.
+    b.version.truncate(REFUSED_MAX);
+    Choice::Refused(b.version)
+}
+
+/// `b` 의 값과 파일 이름의 꼴을 본다.
+fn block(b: &Value, file: &str, os: Os) -> Option<UpdateBlock> {
     let text = |k: &str| b.get(k).and_then(Value::as_str);
-    let (version, file, sha256) = (text("version")?, text("file")?, text("sha256")?);
+    let (version, sha256) = (text("version")?, text("sha256")?);
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    let middle = file.strip_prefix(prefix)?.strip_suffix(suffix)?;
     let ok = version.split('.').all(digits)
-        && !middle.is_empty()
-        && middle
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
+        && os.names(file)
         && sha256.len() == 64
         && sha256.bytes().all(|c| c.is_ascii_hexdigit());
     let signatures = b.get("signatures").and_then(Value::as_array);
@@ -145,7 +181,7 @@ async fn check_with(server: &str, current: &str, os: Os, keys: &[&str]) -> Resul
         return Err(Text::key(key!("update.insecure")));
     }
     let url = format!("{server}/api/desktop/latest");
-    let body = match download::to_memory(&url, MANIFEST_MAX).await {
+    let body = match download::to_memory(&url, MANIFEST_MAX, None).await {
         Ok(b) => b,
         // 배포가 없는 서버는 404 로 답한다.
         Err(Error::Status(404)) => return Ok(Choice::None),
@@ -155,14 +191,10 @@ async fn check_with(server: &str, current: &str, os: Os, keys: &[&str]) -> Resul
     };
     let v: Value =
         serde_json::from_slice(&body).map_err(|_| Text::key(key!("tasks.err.decode")))?;
-    match decide(v.get("data"), current, os) {
-        // 판은 ASCII 숫자와 점뿐이라([`block`]) 자를 자리를 따지지 않는다.
-        Choice::Update(mut b) if !signature::accepts(&b, keys) => {
-            b.version.truncate(REFUSED_MAX);
-            Ok(Choice::Refused(b.version))
-        }
-        c => Ok(c),
-    }
+    Ok(match decide(v.get("data"), current, os) {
+        Choice::Update(b) => judge(b, current, |b| signature::accepts(b, keys)),
+        c => c,
+    })
 }
 
 /// 받아서 sha256 을 맞춰 본다. `root`([`staging::root`]) 아래 새로 만든 폴더 안의 파일을 돌려준다. 맞지 않으면 지운다. `keys` 가
@@ -180,12 +212,25 @@ pub(crate) async fn fetch(
     }
     // 서명을 켜기 전에는 크기를 보지 않는다.
     let signed = b.size.filter(|_| !keys.is_empty());
-    let max = signed.map_or(FILE_MAX, |n| n.min(FILE_MAX));
+    let url = format!("{server}/api/desktop/download/{}", b.file);
+    keep(&url, None, b, root, signed, why).await
+}
+
+/// `url` 을 `root` 아래 새 폴더로 받아 대조한다. `size` 는 서명한 크기다.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+async fn keep(
+    url: &str,
+    follow: Option<Follow>,
+    b: &UpdateBlock,
+    root: &Path,
+    size: Option<u64>,
+    why: fn(Error) -> Text,
+) -> Result<Staged, Text> {
+    let max = size.map_or(FILE_MAX, |n| n.min(FILE_MAX));
     let dir = staging::fresh(root).map_err(|_| Text::key(key!("update.launch")))?;
     let path = dir.join(&b.file);
-    let url = format!("{server}/api/desktop/download/{}", b.file);
-    let got = match download::to_file(&url, &path, max).await {
-        Ok(sha256) if sha256 == b.sha256 && signed.is_none_or(|n| is_size(&path, n)) => {
+    let got = match download::to_file(url, &path, max, follow).await {
+        Ok(sha256) if sha256 == b.sha256 && size.is_none_or(|n| is_size(&path, n)) => {
             return Ok(Staged { path, sha256 });
         }
         Ok(_) => Text::key(key!("update.checksum")),
@@ -206,7 +251,8 @@ pub(crate) fn unsigned() -> Text {
 
 fn why(e: Error) -> Text {
     match e {
-        Error::Address => Text::key(key!("update.badBackend")),
+        // 서버에서 받을 때는 돌려보낸 곳을 따르지 않아 `Moved` 가 나오지 않는다.
+        Error::Address | Error::Moved => Text::key(key!("update.badBackend")),
         Error::Network => Text::key(key!("update.network")),
         Error::Status(s) => Text::with(key!("tasks.err.server"), s.to_string()),
         Error::TooLarge => Text::key(key!("update.tooLarge")),

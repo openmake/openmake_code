@@ -102,19 +102,23 @@ fn without_port(url: &str) -> bool {
 
 /// 키를 거절당했을 때의 글. `keyed` 는 키를 보냈는가다.
 ///
-/// 앱이 만든 연결은 `providers.json` 에 키 칸이 없다 — 파일을 보라고만 하면 거기서 틀린 것을 찾지 못한다. 앱이 만들었는지는 파일로 알 수 없어
-/// "앱에서 만든 연결이면"이라고 적는다. 앱처럼 파일 밖의 키를 준 쪽에는 붙이지 않는다.
+/// 앱에 넣은 키는 `providers.json` 에 없다 — 파일을 보라고만 하면 거기서 틀린 것을 찾지 못한다. 앱에 키가 있는지는 파일로 알 수 없고, 알아보려고
+/// 보관함을 열면 창이 뜬다. 그래서 "앱에 넣었다면"이라고 적는다. 파일에 없는 키를 준 쪽(앱)에는 붙이지 않는다.
 fn key_refused(p: &providers::Provider, keyed: bool) -> String {
     let said = format!(
         "키가 받아들여지지 않았습니다 — providers.json 의 {} 을 확인하세요",
         p.name
     );
-    if keyed || p.key != providers::KeySource::None {
-        return said;
-    }
-    format!(
-        "{said}\n이 연결에는 키가 적혀 있지 않습니다. 앱에서 만든 연결이면 키는 앱에만 있습니다 — openmake-code agent setup 으로 넣으세요"
-    )
+    let more = match &p.key {
+        providers::KeySource::None if keyed => return said,
+        providers::KeySource::None => "이 연결에는 키가 적혀 있지 않습니다. 앱에서 만든 연결이면 키는 앱에만 있습니다 — openmake-code agent setup 으로 넣으세요".to_owned(),
+        providers::KeySource::Value(_) => "파일에 적힌 키를 썼습니다. 앱에 새 키를 넣었다면 그 키는 앱에만 있습니다 — 터미널에서 쓸 키는 openmake-code agent setup 으로 넣으세요".to_owned(),
+        providers::KeySource::Env(name) => format!(
+            "환경 변수 {} 의 키를 썼습니다. 앱에 새 키를 넣었다면 그 키는 앱에만 있습니다 — 터미널에서 쓸 키는 그 환경 변수에 넣으세요",
+            visible::line(name)
+        ),
+    };
+    format!("{said}\n{more}")
 }
 
 /// 모델 서버의 오류를 연결에 맞는 글로 — 로그인·스코프 안내는 OpenMake 연결에서만 한다. 직접 연결은 서버마다 `code` 가 달라 상태 코드로만
@@ -811,6 +815,10 @@ impl<'a> Desk<'a> {
                         visible::line(&p.base_url),
                         visible::line(&p.key_shown())
                     ));
+                }
+                for u in &all.unusable {
+                    let (name, why) = (visible::line(&u.name), visible::line(&u.why));
+                    lines.push(format!("{name} — 쓸 수 없습니다: {why}"));
                 }
             }
             Ok(None) => {}
@@ -1581,9 +1589,9 @@ mod tests {
     use super::{key_refused, without_port};
     use crate::providers::{KeySource, Provider};
 
-    /// 키 칸이 없고 다른 데서 받은 키도 없을 때만 한 줄이 붙는다. 나머지는 전과 한 글자도 다르지 않다.
+    /// 쓴 키가 어디 것인지와, 앱에 넣은 키는 앱에만 있다는 것을 말한다. 키의 값은 말하지 않는다. 파일에 없는 키를 준 쪽(앱)의 글은 한 줄이다.
     #[test]
-    fn only_a_connection_without_a_key_is_told_where_the_key_is() {
+    fn a_refused_key_is_told_with_where_it_came_from() {
         let said = |key: KeySource, keyed| {
             let p = Provider {
                 name: "local".to_owned(),
@@ -1597,9 +1605,24 @@ mod tests {
             key_refused(&p, keyed)
         };
         let before = "키가 받아들여지지 않았습니다 — providers.json 의 local 을 확인하세요";
-        assert_eq!(said(KeySource::Value("k".to_owned()), false), before);
-        assert_eq!(said(KeySource::Env("MY_KEY".to_owned()), false), before);
         assert_eq!(said(KeySource::None, true), before);
+        // 터미널은 파일이나 환경 변수의 키를 보낸 뒤다.
+        for (key, from) in [
+            (
+                KeySource::Value("sk-in-file".to_owned()),
+                "파일에 적힌 키를",
+            ),
+            (
+                KeySource::Env("MY_KEY".to_owned()),
+                "환경 변수 MY_KEY 의 키를",
+            ),
+        ] {
+            let all = said(key, true);
+            let added = all.strip_prefix(before).unwrap_or_default();
+            assert!(added.starts_with(&format!("\n{from}")), "{all}");
+            assert!(added.contains("그 키는 앱에만 있습니다"), "{all}");
+            assert!(!all.contains("sk-in-file"), "{all}");
+        }
         let without = said(KeySource::None, false);
         let added = without.strip_prefix(before).unwrap_or_default();
         assert_eq!(

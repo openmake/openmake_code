@@ -11,6 +11,8 @@ html,body{height:100%}
 body{font:15px/1.6 var(--sans);background:var(--bg);color:var(--tx);display:flex;flex-direction:column;overflow:hidden}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 button:focus-visible,input:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
+/* 강조색으로 채운 단추에서는 글자의 색으로 두른다. */
+.btn.primary:focus-visible,#send:focus-visible{outline-color:var(--acc-tx)}
 .mono{font-family:var(--mono)}.sp{flex:1}
 #app{flex:1;display:flex;flex-direction:column;min-height:0}
 #top{flex:0 0 auto;height:52px;display:flex;align-items:center;gap:12px;padding:0 18px}
@@ -145,7 +147,7 @@ tr.skip td{color:var(--tx3);text-align:center;font-size:12px}
 }
 
 .toolTag{flex:0 0 58px;text-align:center;font-size:11.5px;font-weight:700;color:var(--tx3);background:var(--panel3);border-radius:99px;padding:2px 0}
-.row .whatWrap{min-width:0;overflow:hidden}
+.row .whatWrap{min-width:0;overflow:hidden}.row .whatWrap>.what{display:block}
 .row .easy{display:block;color:var(--tx3);font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #nowLine{display:flex;flex-direction:column;gap:6px;margin:0 0 10px}#nowLine .nowRow{display:flex;align-items:center;gap:10px;padding:9px 14px;border-radius:12px;background:var(--sel);font-size:14px;min-width:0}#nowLine .nm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#nowLine .secs{margin-left:auto;color:var(--tx2);font-variant-numeric:tabular-nums}#nowLine .toolTag{background:var(--panel2)}
 .dotOn{color:#2e8b57}.dotOff{color:var(--tx3)}
@@ -203,6 +205,7 @@ html[data-look="dev"] .summary,html[data-look="dev"] .alert{border-radius:5px;pa
 html[data-look="dev"] .btn,html[data-look="dev"] .where .pop button{border-radius:5px;padding:5px 11px;border:1px solid var(--line2);font-weight:500}
 html[data-look="dev"] #composer{padding:6px 16px 12px;border-top:1px solid var(--line)}
 html[data-look="dev"] #composer .box{border-radius:6px;padding:7px 9px;box-shadow:none;border-color:var(--line2)}
+html[data-look="dev"] #composer .box:focus-within{border-color:var(--acc)}
 html[data-look="dev"] #input{font:13px/1.5 var(--sans);min-height:20px}
 html[data-look="dev"] #send,html[data-look="dev"] #stop{border-radius:5px;padding:5px 14px}
 html[data-look="dev"] #todosLine{padding:4px 2px}html[data-look="dev"] #nowLine{gap:0;margin:0 0 6px}
@@ -217,8 +220,10 @@ html[data-look="dev"] .fileEasy{padding:7px 12px 3px;font-size:12px}
 @media (max-width:900px){html[data-look="dev"] .row .body{margin-left:0}}
 
 #tabs{flex:0 0 auto;display:flex;align-items:stretch;gap:0;padding:6px 8px 0;background:var(--panel3);border-bottom:1px solid var(--line);position:relative;min-height:40px}
+/* 탭만 담는 칸. 자라고 줄고 멈추는 폭은 탭들이 `#tabs` 에 바로 있을 때와 같다. */
+#tabList{display:flex;min-width:calc(110px*var(--n,1));max-width:calc(230px*var(--n,1));flex:var(--n,1) 1 calc(180px*var(--n,1))}
 .tab{display:flex;align-items:center;gap:7px;min-width:110px;max-width:230px;flex:1 1 180px;padding:7px 8px 7px 12px;border:1px solid transparent;border-bottom:0;border-radius:7px 7px 0 0;color:var(--tx2);position:relative}
-.tab[aria-selected="true"]{background:var(--panel);color:var(--tx);border-color:var(--line);box-shadow:0 1px 0 var(--panel)}
+.tab.on{background:var(--panel);color:var(--tx);border-color:var(--line);box-shadow:0 1px 0 var(--panel)}
 .tab .tt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;font-size:12.5px}
 .tab .st{flex:0 0 14px;text-align:center;font-size:11px}
 .tab .st.work{color:var(--acc)}
@@ -228,8 +233,8 @@ html[data-look="dev"] .fileEasy{padding:7px 12px 3px;font-size:12px}
 .tab .st.done{color:var(--ok);font-weight:800}
 .tab .x{flex:0 0 auto;color:var(--tx3);padding:1px 5px;border-radius:4px}
 .tab .x:hover{background:var(--panel3);color:var(--tx)}
-.tab .askClose{position:absolute;top:38px;left:0;z-index:45;background:var(--panel2);border:1px solid var(--line2);border-radius:7px;box-shadow:var(--shadow);padding:11px 13px;width:230px;font-size:12.5px}
-.tab .askClose button{margin:8px 6px 0 0;padding:4px 10px;border:1px solid var(--line2);border-radius:5px}
+#tabs .askClose{position:absolute;top:45px;left:0;z-index:45;background:var(--panel2);border:1px solid var(--line2);border-radius:7px;box-shadow:var(--shadow);padding:11px 13px;width:230px;font-size:12.5px}
+#tabs .askClose button{margin:8px 6px 0 0;padding:4px 10px;border:1px solid var(--line2);border-radius:5px}
 #newTab,#pastBtn,#overflowBtn{align-self:center;padding:6px 11px;border-radius:6px;color:var(--tx2);font-weight:600;white-space:nowrap}
 #newTab:hover,#pastBtn:hover,#overflowBtn:hover{background:var(--panel);color:var(--tx)}
 #pastPop{position:absolute;right:8px;top:44px;z-index:46;width:min(430px,94vw);background:var(--panel2);border:1px solid var(--line2);border-radius:8px;box-shadow:var(--shadow);padding:12px}
@@ -239,8 +244,8 @@ html[data-look="dev"] .fileEasy{padding:7px 12px 3px;font-size:12px}
 #pastPop .pastRow:hover{background:var(--sel)}
 #pastPop .pastRow .pt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pastPop .pastRow small{color:var(--tx3);white-space:nowrap}
-#center{flex:52 1 0;min-width:0}
-#right{flex:48 1 0!important;min-width:0}
+#center{flex:calc(100 - var(--right,48)) 1 0;min-width:0}
+#right{flex:var(--right,48) 1 0!important;min-width:0}
 #right.off{display:flex}
 .grip{flex:0 0 5px}
 html[data-look="dev"] .row .hd{min-height:30px;align-items:center;padding-top:3px;padding-bottom:3px}
@@ -260,7 +265,7 @@ html[data-look="dev"] .where>button small{font-family:var(--mono)}
 .noChanges{padding:26px 16px;color:var(--tx3)}
 @media (max-width:900px){
  #left{display:none}
- #center{flex:50 1 0}#right{flex:50 1 0!important;position:static;width:auto;box-shadow:none}
+ #center{flex:calc(100 - var(--right,50)) 1 0}#right{flex:var(--right,50) 1 0!important;position:static;width:auto;box-shadow:none}
  .where>button small{display:none}
  html[data-look="dev"] .where>button .lb{display:inline!important}html[data-look="dev"] .where>button{padding:0 9px}
  #flow{padding:10px}#composer{padding:6px 10px 10px}
@@ -349,6 +354,13 @@ html[data-look="dev"][data-theme="light"]{--tx3:#57606a;--ok:#116329}
 .said .answerParts h2,.said .answerParts h3{font-size:13.5px;font-weight:600;color:var(--tx2)}
 .said .answerParts pre{background:var(--panel);border:1px solid var(--line)}
 .answerParts blockquote{border-left:3px solid var(--line2);padding-left:10px;color:var(--tx2)}
+.answerParts .d1{margin-left:18px}.answerParts .d2{margin-left:36px}.answerParts .d3{margin-left:54px}.answerParts .d4{margin-left:72px}.answerParts .d5{margin-left:90px}
+/* 아래의 빈 자리는 떠서 그려지는 막대의 것이다. */
+.tbl{overflow-x:auto;margin:6px 0 0;padding-bottom:10px}
+.tbl table{border-collapse:collapse;font-size:13px;line-height:1.5}
+.tbl th,.tbl td{padding:4px 10px;border:1px solid var(--line2);text-align:left;vertical-align:top;white-space:pre-wrap;word-break:keep-all}
+.tbl th{font-weight:600;background:var(--panel)}
+.tbl .right{text-align:right}.tbl .center{text-align:center}
 .answerParts pre{font-family:var(--mono);font-size:13px;overflow:auto;background:var(--code);padding:9px 11px;border-radius:5px}
 .groupHead{width:100%;text-align:left;padding:8px 10px;border:1px solid var(--line);border-radius:6px;margin:10px 0;color:var(--tx2);min-height:28px}
 .atList{position:absolute;left:12px;right:12px;bottom:calc(100% + 6px);z-index:30;background:var(--panel2);border:1px solid var(--line2);border-radius:7px;box-shadow:var(--shadow);max-height:240px;overflow:auto}
@@ -360,6 +372,13 @@ html[data-look="dev"][data-theme="light"]{--tx3:#57606a;--ok:#116329}
 
 .tok-com{color:var(--com)}.tok-str{color:var(--str)}.tok-num{color:var(--num)}.tok-kw{color:var(--kw)}.tok-fn{color:var(--info)}
 #statusCard .ansClip{max-height:calc(8 * 1.6em);overflow:hidden}
+#statusCard .said>.who{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#statusCard .said>.who .btn{font-size:12.5px;padding:2px 9px}
+/* 좁거나 낮은 창에서는 끝난 카드가 대화의 자리를 덜 차지한다. */
+@media (max-width:1000px),(max-height:740px){
+ #statusCard .ansClip{max-height:calc(5 * 1.6em)}
+ #statusCard .acts{gap:6px}#statusCard .acts .btn{font-size:13px;padding:4px 9px}
+}
 body[data-first="0"] #composer,body[data-first="1"] #composer{display:none}
 .setup .step.on{border-color:var(--acc)}.setup .step.later{border-style:dashed}
 .setup .step p{margin-bottom:8px;color:var(--tx2)}
@@ -401,3 +420,14 @@ html[data-look="dev"] .btn.primary,html[data-look="dev"] .btn.primary:hover{back
 .toolNames .btn{margin-left:8px}
 body[data-first="3"] #center{justify-content:center}
 .brand{display:block;width:min(580px,88%);margin:0 auto 32px;fill:var(--tx)}.brand .tail{fill:var(--acc)}.mark-b{fill:#3b8fd0}.mark-k{fill:#26292e}.mark-g{fill:#93bf4f}.mark-w{fill:#fff}
+/* 지난 세션의 줄 — 여는 단추와 지우는 단추가 나란하다. */
+#pastPop .pastLine{display:flex;flex-wrap:wrap;align-items:baseline}#pastPop .pastLine>.pastRow{flex:1 1 0;width:auto;min-width:0}#pastPop .pastLine>.note{flex:1 0 100%;padding:0 8px 8px}
+#pastPop .pastDel{flex:0 0 auto;padding:9px 8px;border-radius:5px;font-size:12.5px;color:var(--tx3)}#pastPop .pastDel:hover{background:var(--sel);color:var(--tx)}#pastPop .pastDel[aria-disabled="true"],#pastPop .pastDel:disabled{opacity:.6}
+#pastPop .pastSaid:empty,#pastPop .pastFoot:empty{display:none}#pastPop .pastSaid{padding:0 8px 6px}
+#pastPop .pastFoot{display:flex;align-items:center;gap:10px;margin-top:8px;padding:10px 8px 0;border-top:1px solid var(--line)}#pastPop .pastFoot small{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx3)}
+/* 떠 있는 서버의 이름은 길 수 있다. 새 판은 줄의 끝에 둔다. */
+html[data-where="under"] #center>#top #whereServers>button small{display:inline;font-size:11.5px;max-width:180px;overflow:hidden;text-overflow:ellipsis}
+#whereUpdate:not(:empty){margin-left:auto}html[data-where="under"] #center>#top #whereUpdate>button{color:var(--info)}html[data-where="under"] #center>#top #whereUpdate .pop{left:auto;right:0}
+/* 처음 화면에 남는 알림 한 줄은 입력 칸과 폭을 맞춘다. */
+html[data-look="dev"] body[data-first="3"] #flow .row{max-width:620px;width:100%;margin:0 auto;border-bottom:0}
+html[data-look="dev"] .btn:disabled,html[data-look="dev"] .where .pop button:disabled{background:none;color:var(--tx3);opacity:.6;cursor:default}
