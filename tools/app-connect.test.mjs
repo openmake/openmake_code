@@ -94,3 +94,40 @@ test('앱의 그림은 바탕이 투명하다', () => {
   });
   assert.deepEqual(sizes, [16, 24, 32, 48, 64, 256]);
 });
+
+test('macOS 의 앱 그림은 둘레가 비어 있다', () => {
+  // 그림이 가장자리까지 차면 시스템이 두르는 네모 안에서 다른 앱보다 크게 보인다.
+  const rows = (png) => {
+    const parts = [];
+    let wide;
+    for (let i = 8; i < png.length; i += 12 + png.readUInt32BE(i)) {
+      const kind = png.toString('latin1', i + 4, i + 8);
+      if (kind === 'IHDR') wide = png.readUInt32BE(i + 8);
+      if (kind === 'IDAT') parts.push(png.subarray(i + 8, i + 8 + png.readUInt32BE(i)));
+    }
+    const raw = zlib.inflateSync(Buffer.concat(parts)), line = wide * 4 + 1;
+    const out = [];
+    for (let y = 0; y * line < raw.length; y++) {
+      const now = Buffer.from(raw.subarray(y * line + 1, (y + 1) * line)), up = out[y - 1] ?? Buffer.alloc(line - 1);
+      for (let x = 0; x < now.length; x++) {
+        const a = now[x - 4] ?? 0, b = up[x], c = x < 4 ? 0 : up[x - 4], p = a + b - c;
+        const near = [a, b, c].reduce((m, v) => (Math.abs(p - v) < Math.abs(p - m) ? v : m));
+        now[x] += [0, a, b, (a + b) >> 1, near][raw[y * line]];
+      }
+      out.push(now);
+    }
+    return out;
+  };
+  const icns = fs.readFileSync(at('icons/icon.icns'));
+  const sizes = [];
+  for (let i = 8; i < icns.length; i += icns.readUInt32BE(i + 4)) {
+    const body = icns.subarray(i + 8, i + icns.readUInt32BE(i + 4));
+    if (body.toString('latin1', 1, 4) !== 'PNG') continue;
+    const all = rows(body), n = all.length, edge = Math.floor(n * 0.05);
+    const seen = (x, y) => all[y][x * 4 + 3];
+    for (let k = 0; k < n; k++) for (const [x, y] of [[k, edge], [k, n - 1 - edge], [edge, k], [n - 1 - edge, k]]) assert.equal(seen(x, y), 0, `${n} 그림의 ${x},${y}`);
+    assert.equal(seen(n / 2, n / 2), 255);
+    sizes.push(n);
+  }
+  assert.ok(sizes.includes(128) && sizes.includes(1024), `${sizes}`);
+});
