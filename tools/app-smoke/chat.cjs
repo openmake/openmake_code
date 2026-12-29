@@ -13,7 +13,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { FIRST_WINDOW_MS, WIN, fakeReleases, launch, sleep, until } = require('./lib.cjs');
+const { FIRST_WINDOW_MS, WIN, fakeReleases, launch, saved, sleep, until } = require('./lib.cjs');
 
 const EXE = process.argv[2];
 const MODEL = 'smoke-model';
@@ -154,7 +154,16 @@ async function step(name, f) {
       await until('확인하지 않는다는 설정', () => app.eval('settings', 'document.querySelector("#updates")?.checked === false && document.querySelector("#server").value !== ""', 1000), FIRST_WINDOW_MS);
       await app.eval('settings', 'document.querySelector("#updates").click()');
       await pressIt(app, 'settings', '저장', 'document.querySelector("button[type=submit]")');
-      await until('새 판을 물음', () => releases.asked.length > 0);
+      // 묻지 않았으면 어디서 끊겼는지를 함께 말한다 — 앱이 끝났나, 저장되지 않았나, 저장하고도 묻지 않았나.
+      await until('새 판을 물음', () => releases.asked.length > 0).catch(async (e) => {
+        const at = {
+          ended: app.code ?? null,
+          updateCheck: saved(home, 'updateCheck'),
+          updateAskedAt: saved(home, 'updateAskedAt'),
+          window: app.code === undefined ? await app.eval('settings', 'JSON.stringify({ checked: updates.checked, picked, said: document.querySelector("#saved").textContent })') : null,
+        };
+        throw new Error(`${e.message} ${JSON.stringify(at)}`, { cause: e });
+      });
       assert.deepEqual(releases.asked, ['/releases/latest/download/SIGNATURES.json']);
       assert.equal(await app.eval('settings', 'document.querySelector("#updates").checked'), true);
       app.close('settings');
