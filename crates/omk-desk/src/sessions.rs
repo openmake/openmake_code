@@ -367,19 +367,28 @@ impl Store {
     }
 
     fn create(&self, id: &str) -> Result<Locked, String> {
+        self.create_when(id, || ())
+    }
+
+    /// `ready` 는 폴더를 만든 뒤, 파일을 만들기 전에 부른다.
+    fn create_when(&self, id: &str, mut ready: impl FnMut()) -> Result<Locked, String> {
         if !folder_ok(&self.base)? {
             return Err(format!("폴더가 없습니다: {}", self.base.display()));
         }
-        private_dir(&self.base.join(DIR_NAME))?;
-        private_dir(&self.dir)?;
         let path = self.file(id);
         let mut o = writer();
         o.create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let f = o
-            .open(&path)
-            .map_err(|e| failed("세션 파일을 만들지 못했습니다", &path, &e))?;
+        let mut made = || {
+            private_dir(&self.base.join(DIR_NAME))?;
+            private_dir(&self.dir)?;
+            ready();
+            o.open(&path)
+                .map_err(|e| failed("세션 파일을 만들지 못했습니다", &path, &e))
+        };
+        // 다른 창이 세션을 모두 지우며 빈 폴더를 거두는 때와 겹칠 수 있다 — 폴더부터 한 번 더 한다.
+        let f = made().or_else(|_| made())?;
         let mut f = still(lock(f, nap)?, &path)?;
         let head = Header {
             id: id.to_owned(),
@@ -546,7 +555,7 @@ impl Store {
             }
         }
         let undo = self.dir.join(format!("{id}.undo"));
-        remove_all(&undo)
+        remove_undo(&undo)
             .map_err(|e| failed("되돌리기에 쓰는 앞의 내용을 지우지 못했습니다", &undo, &e))?;
         // Windows 는 쥔 파일을 지우지 못한다. 놓은 사이에 다른 창이 열면 아래가 막힌다.
         if cfg!(windows) {
@@ -593,6 +602,15 @@ impl Store {
             let _ = fs::remove_dir(&self.dir);
         }
     }
+}
+
+/// 되돌리기의 폴더를 지운다. 조각을 먼저, 목록을 나중에 — 조각을 다 지우지 못했을 때 목록이 남아야 무엇을 되돌리지 못하는지 말할 수 있다.
+fn remove_undo(p: &Path) -> std::io::Result<()> {
+    // 링크를 따라가 남의 것을 지우지 않는다.
+    if fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+        remove_all(&p.join("blobs"))?;
+    }
+    remove_all(p)
 }
 
 /// 폴더째 지운다. 링크면 그 이름만 지운다. 없으면 할 일이 없다.
@@ -968,6 +986,43 @@ mod tests {
         assert!(s.file(&id).exists() && undo.join("blobs/b").exists());
         s.delete(&id).unwrap();
         assert!(!undo.exists());
+    }
+
+    /// 조각을 지우지 못하면 목록도 남는다 — 목록만 없으면 되돌릴 것이 처음부터 없던 대화로 보인다.
+    #[cfg(unix)]
+    #[test]
+    fn the_undo_list_goes_after_its_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("undo-order");
+        let s = store(&t, "a");
+        let (id, undo) = with_undo(&s);
+        let list = undo.join("index.jsonl");
+        fs::write(&list, "{}\n").unwrap();
+        let mode = |m| fs::set_permissions(undo.join("blobs"), fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let stuck = s.delete(&id);
+        mode(0o700).unwrap();
+        assert!(why(stuck).contains("되돌리기"));
+        assert!(list.exists());
+        s.delete(&id).unwrap();
+        assert!(!undo.exists());
+    }
+
+    /// 다른 창이 모두 지우며 빈 폴더를 거두는 사이에 만든 첫 기록도 남는다.
+    #[test]
+    fn a_first_record_survives_the_folder_being_cleared() {
+        let t = tmp("first-record");
+        let s = store(&t, "a");
+        let id = super::uuid_v4().unwrap();
+        let mut times = 0;
+        let made = s.create_when(&id, || {
+            times += 1;
+            if times == 1 {
+                fs::remove_dir(&s.dir).unwrap();
+            }
+        });
+        drop(made.unwrap());
+        assert_eq!((times, s.ids().unwrap()), (2, vec![id]));
     }
 
     /// 지우는 동안 다른 창이 열면, 그 창의 기록이 사라진 파일에 쌓인다.
