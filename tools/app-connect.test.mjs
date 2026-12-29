@@ -55,6 +55,19 @@ test('저장할 수 없는 까닭을 단추 곁에서 말한다', async () => {
   assert.equal((await connect('nothing')).status(), '');
 });
 
+test('쓰지 못하는 연결은 까닭을 말하고, 지우기만 할 수 있다', async () => {
+  const c = await connect('address');
+  await c.set({ saved: [
+    { name: 'good', model: 'm', base_url: 'http://127.0.0.1:1/v1', key: 'none', current: false, fault: null },
+    { name: 'odd', model: null, base_url: '', key: 'unseen', current: false, fault: { text: '쓸 수 없습니다.', given: [{ text: '<b>까닭</b>' }] } },
+  ] });
+  const [good, odd] = c.$('saved').children;
+  assert.deepEqual(good.querySelectorAll('button').map((b) => b.textContent), ['connect.use', 'connect.forget']);
+  assert.deepEqual(odd.querySelectorAll('button').map((b) => b.textContent), ['connect.forget']);
+  assert.ok(odd.textContent.includes('odd') && odd.textContent.includes('쓸 수 없습니다.<b>까닭</b>'), odd.textContent);
+  assert.ok(!odd.textContent.includes('connect.has.unseen'));
+});
+
 test('같은 말은 다시 넣지 않는다', async () => {
   const c = await connect('address');
   const kept = c.$('status').children[0];

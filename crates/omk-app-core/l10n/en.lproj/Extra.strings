@@ -228,6 +228,7 @@
 "connect.ask.cancel" = "Cancel";
 "connect.moved" = "The unreadable connection file was moved to ~/.openmake/%@";
 "connect.moved.title" = "The unreadable connection file was moved";
+"connect.unusable" = "This connection can’t be used. Fix the file, or delete the connection and add it again.";
 "connect.warning.file" = "Couldn’t read the connection file. Saving moves the current file aside and writes a new one.";
 "connect.note.saved" = "Saved.";
 "connect.err.address" = "This address can’t be used — start with http:// or https:// and leave out spaces, ?, # and @. Remove /chat/completions from the end";

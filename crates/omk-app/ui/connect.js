@@ -202,15 +202,19 @@ function show() {
       }
       const text = el('div', 'text');
       text.appendChild(el('strong', '', item.name || ''));
-      text.appendChild(el('span', '', item.model || ''));
-      text.appendChild(el('span', 'note', item.base_url || ''));
-      text.appendChild(el('span', 'note', keyText));
+      if (item.fault) {
+        text.appendChild(say(el('span', 'warn'), item.fault));
+      } else {
+        text.appendChild(el('span', '', item.model || ''));
+        text.appendChild(el('span', 'note', item.base_url || ''));
+        text.appendChild(el('span', 'note', keyText));
+      }
       row.appendChild(text);
       const acts = el('div', 'acts');
       row.appendChild(acts);
       if (item.current) {
         acts.appendChild(el('span', 'good', t('connect.current')));
-      } else {
+      } else if (!item.fault) {
         const use = el('button', '', t('connect.use'));
         use.type = 'button';
         use.setAttribute('aria-label', t('connect.use') + ' ' + item.name);

@@ -228,6 +228,7 @@
 "connect.ask.cancel" = "취소";
 "connect.moved" = "읽을 수 없던 연결 파일은 ~/.openmake/%@ 로 옮겼습니다";
 "connect.moved.title" = "읽을 수 없는 연결 파일을 옮겼습니다";
+"connect.unusable" = "이 연결은 쓸 수 없습니다. 파일을 고치거나, 지우고 새로 만드세요.";
 "connect.warning.file" = "연결 파일을 읽지 못했습니다. 저장하면 지금 파일을 옆으로 옮기고 새로 씁니다.";
 "connect.note.saved" = "저장했습니다.";
 "connect.err.address" = "쓸 수 없는 주소입니다 — http:// 나 https:// 로 시작하고 빈칸·?·#·@ 없이 적으세요. 끝의 /chat/completions 는 빼세요";

@@ -298,6 +298,7 @@ fn a_saved_key_is_only_in_the_store() {
             "note": "저장했습니다.", "warning": null,
             "saved": [{
                 "name": "api", "base_url": REMOTE, "model": "m1", "key": "stored", "env": null, "key_from": "app", "current": true,
+                "fault": null,
             }],
         })
     );
@@ -458,6 +459,44 @@ fn a_broken_file_moves_only_on_save() {
     assert!(moved.contains("broken/providers.json.broken-"), "{moved}");
     let v = view(&c);
     assert_eq!((v.warning, v.saved.len()), (None, 1));
+}
+
+/// 잘못 적힌 연결 하나는 그것만 쓰지 못하고 까닭을 말한다. 다른 연결은 보이고, 새로 저장해도 둘 다 남는다.
+#[test]
+fn one_wrong_connection_leaves_the_others_usable() {
+    let p = pc("one-wrong");
+    p.write(
+        r#"{"default":"good","providers":{"api":{"base_url":"http://127.0.0.1:1/v1","api_key":"{env:MY_KEY}"},"good":{"base_url":"http://127.0.0.1:2/v1"}}}"#,
+    );
+    let mut c = p.opened();
+    let v = view(&c);
+    assert_eq!(v.warning, None);
+    let [good, odd] = &v.saved[..] else {
+        panic!("{:?}", v.saved)
+    };
+    assert_eq!((good.name.as_str(), good.current), ("good", true));
+    assert_eq!((&good.fault, odd.name.as_str()), (&None, "api"));
+    let why = odd.fault.as_ref().unwrap();
+    assert!(why.given[0].text.contains("api_key_env"), "{why:?}");
+
+    tested(&mut c, REMOTE, None, &["m1"]);
+    // 그 이름도 있는 이름이다.
+    assert_eq!(view(&c).tested.unwrap().name, "api-2");
+    let s = c.save(&form("m1"));
+    assert_eq!(p.drive(&mut c, s), None);
+    assert!(p.file().contains("{env:MY_KEY}"), "{}", p.file());
+    assert!(!p.base.join("broken").exists());
+    assert_eq!(view(&c).saved.len(), 3);
+
+    // 허락 없이 그 이름을 덮지 않는다.
+    let took = p.models.save(New {
+        name: "api".to_owned(),
+        ..new_one(false, None)
+    });
+    assert_eq!(took, Ok(Change::Taken));
+    let done = p.models.run(Job::Forget("api".to_owned()));
+    assert!(matches!(done, Done::Changed(Ok(_), _)), "{done:?}");
+    assert!(!p.file().contains("MY_KEY"));
 }
 
 /// 권한만 문제인 파일은 저장해도 옮기지 않는다 — 옮긴다고 말하지 않는다.
@@ -926,6 +965,7 @@ fn names_are_made_from_where_it_connects() {
         key: KeyState::None,
         looked: true,
         chosen: false,
+        fault: None,
     };
     let found = Found {
         label: "llama.cpp",
@@ -1185,8 +1225,9 @@ fn an_env_reference_in_the_file_is_not_used_as_the_key() {
         r#"{{"default":"a","providers":{{"a":{{"base_url":"{REMOTE}","model":"m","api_key":"{{env:MY_KEY}}"}}}}}}"#
     ));
     let all = p.models.list();
-    assert!(all.rows.is_empty());
-    let Some(Given::Got(_, why)) = all.error.unwrap().given.pop() else {
+    assert_eq!((all.rows.len(), &all.error), (1, &None));
+    let fault = all.rows[0].fault.clone();
+    let Some(Given::Got(_, why)) = fault.unwrap().given.pop() else {
         panic!("까닭이 없다");
     };
     assert!(why.contains("api_key_env"), "{why}");
@@ -1266,11 +1307,10 @@ fn a_key_in_a_malformed_file_is_not_shown() {
             p.write(&text.replace("KEY", key));
             let c = p.opened();
             let shown = format!("{:?} {c:?}", view(&c));
-            // `{env:…}` 는 이름을 적는 바른 꼴이라 알림이 없다. 그 자리의 키도 실리지 않아야 한다.
-            assert!(
-                view(&c).warning.is_some() || text.contains("{env:"),
-                "{text}"
-            );
+            // 파일이든 그 안의 연결 하나든 까닭은 말한다.
+            let v = view(&c);
+            let told = v.warning.is_some() || v.saved.iter().any(|r| r.fault.is_some());
+            assert!(told, "{text}");
             assert!(!shown.contains(key), "{text}: {shown}");
         }
     }

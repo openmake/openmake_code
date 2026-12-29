@@ -816,6 +816,10 @@ impl<'a> Desk<'a> {
                         visible::line(&p.key_shown())
                     ));
                 }
+                for u in &all.unusable {
+                    let (name, why) = (visible::line(&u.name), visible::line(&u.why));
+                    lines.push(format!("{name} — 쓸 수 없습니다: {why}"));
+                }
             }
             Ok(None) => {}
             Err(why) => lines.push(format!("providers.json 을 읽지 못했습니다 — {why}")),

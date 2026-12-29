@@ -32,6 +32,17 @@ fn names(providers: &Providers) -> Vec<String> {
     providers.all.iter().map(|p| p.name.clone()).collect()
 }
 
+/// 그 이름의 연결. 쓰지 않는 것이면 그 까닭을 말한다.
+fn named(providers: &Providers, name: &str) -> Result<Link, NoLink> {
+    if let Some(p) = providers.get(name) {
+        return Ok(Link::Direct(p.clone()));
+    }
+    Err(match providers.why_not(name) {
+        Some(why) => NoLink::Broken(why.to_owned()),
+        None => NoLink::UnknownProvider(name.to_owned(), names(providers)),
+    })
+}
+
 pub fn choose(
     flag: Option<&str>,
     providers: Result<Option<Providers>, String>,
@@ -48,21 +59,18 @@ pub fn choose(
         Err(why) => return Err(NoLink::Broken(why)),
     };
     if let Some(name) = flag {
-        return match providers.get(name) {
-            Some(p) => Ok(Link::Direct(p.clone())),
-            None => Err(NoLink::UnknownProvider(name.to_owned(), names(&providers))),
-        };
+        return named(&providers, name);
     }
     if let Some(d) = &providers.default {
-        return match providers.get(d) {
-            Some(p) => Ok(Link::Direct(p.clone())),
-            // 없는 이름을 가리키는 파일은 `parse`가 이미 거절한다 — 그래도 추측하지 않는다.
-            None => Err(NoLink::UnknownProvider(d.clone(), names(&providers))),
-        };
+        // 없는 이름을 가리키는 파일은 `parse`가 이미 거절한다 — 그래도 추측하지 않는다.
+        return named(&providers, d);
     }
     match login {
         Some(config) => Ok(Link::OpenMake(config)),
-        None if providers.all.is_empty() => Err(NoLink::Nothing),
+        None if providers.all.is_empty() => Err(match providers.unusable.first() {
+            Some(u) => NoLink::Broken(u.why.clone()),
+            None => NoLink::Nothing,
+        }),
         None => Err(NoLink::NoDefault(names(&providers))),
     }
 }
@@ -161,6 +169,7 @@ mod tests {
         Ok(Some(Providers {
             default: default.map(str::to_owned),
             all: names.iter().map(|n| provider(n)).collect(),
+            ..Providers::default()
         }))
     }
 
@@ -229,6 +238,33 @@ mod tests {
             choose(None, file(None, &[]), None).err(),
             Some(NoLink::Nothing)
         );
+    }
+
+    /// 고른 연결이 쓰지 못할 것이면 다른 곳으로 붙지 않고 까닭을 말한다. 고르지 않은 것이면 막지 않는다.
+    #[test]
+    fn an_unusable_connection_stops_only_itself() {
+        let file = |default: &str| {
+            crate::providers::parse(&format!(
+                r#"{{{default}"providers":{{"bad":{{"base_url":"http://127.0.0.1:1/v1","api_key":"{{env:X}}"}},"good":{{"base_url":"http://127.0.0.1:2/v1"}}}}}}"#
+            ))
+            .map(Some)
+        };
+        let is_good = |r: Result<Link, NoLink>| r.is_ok_and(|l| l.dest().0 == "good");
+        let why = |r: Result<Link, NoLink>| match r.err() {
+            Some(NoLink::Broken(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert!(is_good(choose(None, file(r#""default":"good","#), None)));
+        assert!(is_good(choose(Some("good"), file(""), None)));
+        for r in [
+            choose(None, file(r#""default":"bad","#), login()),
+            choose(Some("bad"), file(""), login()),
+        ] {
+            let why = why(r);
+            assert!(why.contains("providers.bad.api_key"), "{why}");
+        }
+        let only = r#"{"providers":{"bad":{}}}"#;
+        why(choose(None, crate::providers::parse(only).map(Some), None));
     }
 
     #[test]

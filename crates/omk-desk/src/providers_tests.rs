@@ -42,6 +42,18 @@ fn provider(name: &str) -> Provider {
     }
 }
 
+/// 읽지 않은 까닭 — 파일이든 그 안의 연결 하나든.
+fn refused(text: &str) -> String {
+    match parse(text) {
+        Err(why) => why,
+        Ok(p) => {
+            assert!(!format!("{p:?}").contains(MARKER), "{p:?}");
+            assert!(p.all.is_empty() && p.unusable.len() == 1, "{p:?}");
+            p.unusable[0].why.clone()
+        }
+    }
+}
+
 #[test]
 fn the_documented_shape_is_read() {
     let p = parse(
@@ -187,15 +199,14 @@ fn every_rule_is_checked_without_echoing_the_key() {
         ),
     ];
     for (what, text) in bad {
-        let e = parse(text).unwrap_err();
+        let e = refused(text);
         assert!(!e.contains(MARKER), "{what}: {e}");
     }
     // 풀지 않는 글을 키로 보내지 않고, 적을 자리를 말한다.
     for key in ["{env:MY_KEY}", "x{env:MY_KEY}", "{env:MY_KEY"] {
-        let e = parse(&format!(
+        let e = refused(&format!(
             r#"{{"providers":{{"a":{{"base_url":"https://x.example/v1","api_key":"{key}"}}}}}}"#
         ));
-        let e = e.unwrap_err();
         assert!(e.contains("api_key_env") && !e.contains("MY_KEY"), "{e}");
     }
     assert_eq!(
@@ -306,6 +317,7 @@ fn a_change_touches_only_what_it_names() {
     let of = |default: Option<&str>, all: &[&Provider]| Providers {
         default: default.map(str::to_owned),
         all: all.iter().map(|p| (*p).clone()).collect(),
+        unusable: Vec::new(),
     };
 
     assert_eq!(choose(&d.0, "a"), Ok(()));
@@ -341,6 +353,81 @@ fn a_change_touches_only_what_it_names() {
     keep(&d.0, b.clone(), false, 1).unwrap();
     assert_eq!(forget(&d.0, "b"), Ok(()));
     assert_eq!(now(), of(None, &[&a]));
+}
+
+/// 연결 하나가 어긋나도 다른 연결은 쓰고, 무엇을 저장해도 그 연결의 글은 적힌 그대로 남는다.
+#[test]
+fn one_wrong_connection_neither_hides_nor_loses_the_others() {
+    let d = tmp("one-wrong");
+    let file = d.0.join("providers.json");
+    let odd =
+        r#"{"base_url":"http://127.0.0.1:1/v1","api_key":"{env:MY_KEY}","nope":[1,{"b":null}]}"#;
+    put(
+        &file,
+        &format!(
+            r#"{{"default":"odd","providers":{{"odd":{odd},"worse":"{MARKER}","a":{{"base_url":"http://127.0.0.1:2/v1","api_key":"{MARKER}"}}}}}}"#
+        ),
+    );
+    let now = || load(&d.0).unwrap().unwrap();
+    let written = || -> serde_json::Value {
+        let all: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        all["providers"].clone()
+    };
+    let odd: serde_json::Value = serde_json::from_str(odd).unwrap();
+    let kept = || {
+        let w = written();
+        assert_eq!((&w["odd"], &w["worse"]), (&odd, &MARKER.into()));
+        assert!(!d.0.join("broken").exists());
+    };
+    let all = now();
+    assert_eq!(all.all.len(), 1);
+    assert!(all.get("a").is_some() && all.get("odd").is_none());
+    assert!(all.why_not("odd").unwrap().contains("api_key_env"));
+    assert!(all.why_not("worse").is_some() && all.why_not("a").is_none());
+
+    // 다른 것을 더하고, 고르고, 바꾸고, 지운다.
+    assert_eq!(keep(&d.0, provider("b"), false, 1), Ok(Kept::Saved(None)));
+    kept();
+    assert_eq!(choose(&d.0, "a"), Ok(()));
+    kept();
+    assert_eq!(set_model(&d.0, "a", "m", None), Ok(()));
+    kept();
+    assert_eq!(forget(&d.0, "b"), Ok(()));
+    kept();
+    assert_eq!(now().default.as_deref(), Some("a"));
+    // 어긋난 것은 고르지도 바꾸지도 못한다.
+    assert!(choose(&d.0, "odd").is_err() && set_model(&d.0, "odd", "m", None).is_err());
+    kept();
+    // 같은 이름은 물어본 뒤에만 바꾸고, 지울 수 있다.
+    assert_eq!(keep(&d.0, provider("odd"), false, 1), Ok(Kept::Taken));
+    kept();
+    assert_eq!(keep(&d.0, provider("odd"), true, 1), Ok(Kept::Saved(None)));
+    assert_eq!(now().get("odd"), Some(&provider("odd")));
+    assert_eq!(forget(&d.0, "worse"), Ok(()));
+    let all = now();
+    assert_eq!((all.all.len(), all.unusable.len()), (2, 0));
+    // 새로 적은 것이 어긋나면 전처럼 쓰지 않는다.
+    let before = fs::read_to_string(&file).unwrap();
+    let mut wrong = provider("c");
+    wrong.base_url = "ftp://x.example/v1".to_owned();
+    assert!(keep(&d.0, wrong, false, 1).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+}
+
+/// 쓰지 않는 연결에 적힌 키도 가린다.
+#[test]
+fn keys_of_an_unusable_connection_are_hidden_too() {
+    let p = parse(&format!(
+        r#"{{"providers":{{"a":{{"api_key":"{MARKER}"}},"b":{{"api_key_env":"MY_KEY"}}}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(p.unusable.len(), 2);
+    let env = |n: &str| (n == "MY_KEY").then(|| "from-env".to_owned());
+    assert_eq!(p.secrets(&env), [MARKER, "from-env"]);
+    // 이름의 자리에 적은 키는 이름으로 보이지 않는다.
+    let e = parse(r#"{"providers":{"0f1e2d3c4b5a69788796a5b4c3d2e1f0":{"base_url":1}}}"#);
+    assert!(!e.unwrap_err().contains("0f1e2d"));
 }
 
 /// 바꿀 것만 있을 때는 깨진 파일을 옮기지도, 없는 파일을 만들지도 않는다.
@@ -657,7 +744,7 @@ fn what_is_moved_is_private_and_links_are_not_followed() {
 fn a_mistake_says_how_to_fix_it() {
     let at = |fields: &str| {
         let text = format!(r#"{{"providers":{{"x":{{{fields}}}}}}}"#);
-        parse(&text).unwrap_err()
+        refused(&text)
     };
     for (fields, told) in [
         (r#""base_url":"SECRET.example""#, "http:// 나 https:// 로"),
@@ -692,6 +779,6 @@ fn a_mistake_says_how_to_fix_it() {
         let text = format!(
             r#"{{"providers":{{"x":{{"base_url":"http://localhost:1/v1","api_key":"{key}"}}}}}}"#
         );
-        assert!(parse(&text).is_ok(), "{key}");
+        assert_eq!(parse(&text).unwrap().all.len(), 1, "{key}");
     }
 }
