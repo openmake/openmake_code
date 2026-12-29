@@ -114,17 +114,23 @@ async function until(what, f, ms = LIMIT_MS) {
 /** 로그인 키체인이 보이지 않게 하는 환경(macOS). */
 const ownHome = (home) => (WIN ? {} : { HOME: home, CFFIXED_USER_HOME: home });
 
+const winSettings = (home) => path.join(home, 'AppData', 'Roaming', 'openmake-companion-desktop', 'settings.json');
+
 /** 저장된 설정 대신 가짜 서버 주소와 폴더를 넣는다 — 앱이 읽는 자리에 미리 쓴다. */
 function seed(home, url, folder) {
   if (WIN) {
-    const dir = path.join(home, 'AppData', 'Roaming', 'openmake-companion-desktop');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ server: url, folders: [folder], keep: 1 }));
+    fs.mkdirSync(path.dirname(winSettings(home)), { recursive: true });
+    fs.writeFileSync(winSettings(home), JSON.stringify({ server: url, folders: [folder], keep: 1 }));
   } else {
     const domain = path.join(home, 'Library', 'Preferences', 'cc.openmake.code.isolated');
     execFileSync('/usr/bin/defaults', ['write', domain, 'server', '-string', url]);
     execFileSync('/usr/bin/defaults', ['write', domain, 'lastFolders', '-array', '-string', folder]);
   }
+}
+
+/** 앞의 시험이 남긴 설정을 지운다. 홈이 시험마다 새것이 아닌 Windows 에만 남는다. */
+function unseed(home) {
+  if (WIN) fs.rmSync(winSettings(home), { force: true });
 }
 
 /** 앱 하나 — 표준 입력으로 메뉴를 고르고 화면을 읽는다. */
@@ -191,4 +197,4 @@ function launch(exe, home, env) {
   return a;
 }
 
-module.exports = { FIRST_WINDOW_MS, KEY, WIN, fakeReleases, fakeServer, l10n, launch, seed, sleep, until };
+module.exports = { FIRST_WINDOW_MS, KEY, WIN, fakeReleases, fakeServer, l10n, launch, seed, sleep, unseed, until };

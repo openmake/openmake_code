@@ -88,7 +88,7 @@ const PLACES = {
 };
 
 async function run(old, next, dir, serverless) {
-  const { FIRST_WINDOW_MS, KEY, fakeReleases, fakeServer, l10n, launch, seed, sleep, until } = require('./lib.cjs');
+  const { FIRST_WINDOW_MS, KEY, fakeReleases, fakeServer, l10n, launch, seed, sleep, unseed, until } = require('./lib.cjs');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'omk-app-update-')));
   const place = PLACES[process.platform](root);
   const version = workspaceVersion();
@@ -104,7 +104,9 @@ async function run(old, next, dir, serverless) {
 
   const server = await fakeServer();
   const releases = await fakeReleases();
-  if (!serverless) seed(place.home, server.url, folder);
+  // Windows 는 앞의 시험과 설정을 함께 쓴다 — 거기 남은 서버 주소를 읽으면 공개 릴리스가 아니라 꺼진 서버에 묻는다.
+  if (serverless) unseed(place.home);
+  else seed(place.home, server.url, folder);
   const app = launch(place.exe, place.home, { OMK_SMOKE_RELEASES: releases.url, ...(serverless ? {} : { OMK_COMPANION_API_KEY: KEY }) });
   let ok = false;
   try {
@@ -175,6 +177,7 @@ async function run(old, next, dir, serverless) {
   } finally {
     if (!ok) {
       console.log(`--- 옛 앱 ${app.code === undefined ? '살아 있음' : `끝남(${app.code})`} · 읽지 못한 까닭 ${JSON.stringify(app.blind)}\n${app.log.slice(-25).join('\n')}`);
+      try { console.log(`--- 물음 창: ${await app.eval('dialog', 'document.body ? document.body.innerText : ""', 1000)}`); } catch (e) { console.log(`--- 물음 창: ${e.message}`); }
       console.log(`--- 서버가 받은 물음: ${[...server.calls.map((c) => c.path), ...releases.asked].slice(-12).join(' | ')}`);
       for (const [what, f] of [['판', place.version], ['프로세스', place.pids], ['설치된 앱 목록', place.listed], ['폴더', () => fs.readdirSync(path.dirname(place.exe))]]) {
         try { console.log(`--- ${what}: ${f?.()}`); } catch (e) { console.log(`--- ${what}: ${e.message}`); }
