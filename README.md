@@ -177,6 +177,11 @@ openmake-code help
 
 메뉴의 `OpenMake Code 열기 (미리 보기)…` 를 고른다. 모델을 고르고 폴더를 고르면 세션이 열린다. OpenMake 서버의 주소도 API key 도 필요 없다.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/app/04-done-dark.png">
+  <img src="docs/app/04-done-light.png" alt="끝난 세션. 맨 위에 에이전트의 답과 되돌리기 단추, 가운데에 한 일과 실패한 명령의 출력, 오른쪽에 바뀐 파일의 지운 줄과 더한 줄이 있다">
+</picture>
+
 - **허락**: 파일을 바꾸거나 명령을 실행하기 전에 확인 창이 뜬다.
   macOS 에서는 "이 대화 동안 모두"를 고르면 그 대화에서 같은 종류를 더 묻지 않는다. 화면 하나 만들기, 깨진 시험 고치기, 의존성을 더하고 빌드하기에서 각각 2번(파일 1, 명령 1) 물었다.
   **Windows 에서는 명령을 가두지 못해 명령마다 묻는다.** 같은 일에서 3~4번이고, 명령이 늘면 그만큼 는다. 두 수는 실제 모델이 아니라 정해 둔 도구 호출의 차례로 셌다.
