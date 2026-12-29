@@ -423,3 +423,20 @@ fn how_things_ended_is_read_back() {
     let odd: Vec<_> = lines.iter().map(|l| l.replace("denied", "later")).collect();
     assert_eq!(ends(&read(&odd).conversation)[0].0, None);
 }
+
+#[test]
+fn a_typed_field_with_an_origin_is_not_used() {
+    let line = format!(
+        "{HEAD}\n{{\"type\":\"user\",\"n\":0,\"text\":\"채운 글\",\"typed\":\"/mine 가\",\"origin\":{{\"kind\":\"folder\",\"path\":\"/w\",\"typed\":\"/look 가\"}}}}"
+    );
+    let back = load(line.as_bytes()).unwrap();
+    assert_eq!(back.conversation.first_question(), Some("/look 가"));
+    assert!(
+        back.notices.iter().any(|n| n.contains("typed")),
+        "{:?}",
+        back.notices
+    );
+    let line = format!("{HEAD}\n{{\"type\":\"user\",\"n\":0,\"text\":\"글\",\"typed\":7}}");
+    let back = load(line.as_bytes()).unwrap();
+    assert_eq!(back.conversation.first_question(), Some("글"));
+}

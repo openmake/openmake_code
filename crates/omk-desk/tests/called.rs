@@ -10,7 +10,7 @@ use std::sync::Arc;
 use omk_agent::{Access, Began, Change, ChangeAnswer, Event, McpAnswer, McpCall, Place, Received};
 use omk_bridge_conn::runtime::host_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
-use omk_desk::called::Filled;
+use omk_desk::called::{Called, Filled};
 use omk_desk::context::{Context, Stop};
 use omk_desk::desk::{Desk, Session, Wants};
 use omk_desk::early::Early;
@@ -242,6 +242,7 @@ fn a_called_question_is_marked_and_scoped() {
             place: Some(Place::Folder("/w".into())),
             mode: Some(Access::ReadOnly),
             shell: false,
+            skill: None,
         };
         desk.ask_called(s, f, Began::at(0), &mut Screen)
             .await
@@ -300,6 +301,7 @@ fn a_dropped_question_gives_the_access_back() {
             place: None,
             mode: Some(Access::Full),
             shell: false,
+            skill: None,
         };
         s.set_access(Access::ReadOnly);
         let mut screen = Screen;
@@ -311,4 +313,71 @@ fn a_dropped_question_gives_the_access_back() {
         desk.close().await;
     });
     server.join().unwrap();
+}
+
+#[test]
+fn called_goes_builtin_then_command_then_skill() {
+    let (url, server) = serve(vec![says("답"), says("답2")]);
+    let root = Root::new("order");
+    let home = root.0.join("home");
+    let put = |path: &str, text: &str| {
+        let file = home.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    put(".openmake/commands/look.md", "명령 글 $1\n");
+    for (id, hidden) in [("look", false), ("open", false), ("deep", true)] {
+        let mark = if hidden {
+            "disable-model-invocation: true\n"
+        } else {
+            ""
+        };
+        put(
+            &format!(".agents/skills/{id}/SKILL.md"),
+            &format!("---\nname: {id}\ndescription: {id} 설명\n{mark}---\n{id} 본문\n"),
+        );
+    }
+    open(&root, &url, async |desk, s| {
+        match desk.called(s, "/look 대문").await.unwrap() {
+            Called::Filled(f) => {
+                assert_eq!(f.skill, None);
+                assert!(f.question.contains("명령 글"), "{}", f.question);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(desk.called(s, "/open").await.unwrap(), Called::Builtin);
+        assert_eq!(
+            desk.called(s, "/none").await.unwrap(),
+            Called::Unknown("/none".into())
+        );
+        let Called::Filled(f) = desk.called(s, "/deep 대문").await.unwrap() else {
+            panic!("스킬이어야 한다");
+        };
+        assert_eq!(f.skill.as_deref(), Some("deep"));
+        desk.ask_called(s, f, Began::at(0), &mut Screen)
+            .await
+            .map_err(told)
+            .unwrap();
+        assert_eq!(s.talk.first_question(), Some("/deep 대문"));
+        // 받은 스킬이면 빼는 표시가 붙는다.
+        let f = Filled {
+            question: "받은 글".into(),
+            typed: "/deep 대문".into(),
+            place: Some(Place::Folder("/w".into())),
+            mode: None,
+            shell: false,
+            skill: Some("deep".into()),
+        };
+        desk.ask_called(s, f, Began::at(0), &mut Screen)
+            .await
+            .map_err(told)
+            .unwrap();
+        assert_eq!(s.talk.withdraw(|_| false).count, 1);
+    });
+    let seen = server.join().unwrap();
+    assert!(
+        seen[0].contains(r#""content":"/deep 대문\n\n[Skill deep from user files."#),
+        "{}",
+        seen[0]
+    );
 }

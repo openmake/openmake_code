@@ -1,5 +1,6 @@
 //! 기본 도구 밖에 켜서 쓰는 도구(todo 등)가 끼어드는 자리. 끈 도구만 있으면 지금과 같다.
 
+use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
 use omk_bridge_core::core::BridgeCore;
@@ -31,6 +32,8 @@ pub(crate) struct Extras {
     new_todos: Mutex<Option<Vec<TodoItem>>>,
     pub(crate) servers: Servers,
     skills: Vec<Skill>,
+    /// 사람이 직접 불러 모델에도 열린 숨긴 스킬.
+    called: Mutex<BTreeSet<String>>,
 }
 
 impl Extras {
@@ -40,6 +43,7 @@ impl Extras {
             new_todos: Mutex::new(None),
             servers: Servers::default(),
             skills: Vec::new(),
+            called: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -49,6 +53,54 @@ impl Extras {
 
     pub(crate) fn skills(&self) -> &[Skill] {
         &self.skills
+    }
+
+    /// 모델에 열려 있는가 — 숨긴 것은 사람이 부른 뒤에만.
+    pub(crate) fn open(&self, s: &Skill) -> bool {
+        !s.hidden
+            || self
+                .called
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&s.id)
+    }
+
+    async fn read_skill(
+        &self,
+        core: &BridgeCore,
+        found: Skill,
+        file: Option<String>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<String, Failed> {
+        // 닫힌 자리를 모르면 읽지 않는다.
+        let closed = core.closed().await;
+        let closed = closed.map_err(|e| Failed::new(Cause::Other, e))?;
+        tokio::task::spawn_blocking(move || {
+            skill::read(&found, &closed, file.as_deref(), offset, limit)
+        })
+        .await
+        .map_err(|_| Failed::new(Cause::BadCall, "skill read failed".to_owned()))?
+        .map_err(|e| Failed::new(Cause::BadCall, e))
+    }
+
+    /// 사람이 직접 부른 스킬 — 읽으면 모델에도 열린다.
+    pub(crate) async fn call_skill(&self, core: &BridgeCore, id: &str) -> Result<String, String> {
+        if !self.on.skill {
+            return Err("스킬 도구가 꺼져 있습니다".to_owned());
+        }
+        let Some(found) = self.skills.iter().find(|s| s.id == id).cloned() else {
+            return Err(format!("그런 스킬이 없습니다: {id}"));
+        };
+        let text = self
+            .read_skill(core, found, None, None, None)
+            .await
+            .map_err(|e| e.text)?;
+        self.called
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_owned());
+        Ok(text)
     }
 
     pub(crate) fn skill_place(&self, name: &str, arguments: &str) -> Option<Place> {
@@ -82,10 +134,10 @@ impl Extras {
         }
     }
 
-    /// 켜진 도구의 이름인가. skill은 모델에 보일 스킬이 있을 때만이다.
+    /// 켜진 도구의 이름인가. skill은 스킬이 하나라도 있으면 낸다 — 도중에 정의가 바뀌지 않게.
     pub(crate) fn has(&self, name: &str) -> bool {
         (self.on.todo && name == todo::TODO)
-            || (self.on.skill && name == skill::SKILL && self.skills.iter().any(|s| !s.hidden))
+            || (self.on.skill && name == skill::SKILL && !self.skills.is_empty())
             || (self.on.server && name == server::SERVER)
     }
 
@@ -110,11 +162,16 @@ impl Extras {
         if name == skill::SKILL {
             let (id, file, offset, limit) =
                 skill_call(arguments).map_err(|why| Failed::new(Cause::BadCall, why))?;
-            let Some(found) = self.skills.iter().find(|s| s.id == id).cloned() else {
+            let Some(found) = self
+                .skills
+                .iter()
+                .find(|s| s.id == id && self.open(s))
+                .cloned()
+            else {
                 let ids: Vec<&str> = self
                     .skills
                     .iter()
-                    .filter(|s| !s.hidden)
+                    .filter(|s| self.open(s))
                     .map(|s| s.id.as_str())
                     .collect();
                 return Err(Failed::new(
@@ -122,15 +179,7 @@ impl Extras {
                     format!("no skill named {id}; available: {}", ids.join(", ")),
                 ));
             };
-            // 닫힌 자리를 모르면 읽지 않는다.
-            let closed = core.closed().await;
-            let closed = closed.map_err(|e| Failed::new(Cause::Other, e))?;
-            let text = tokio::task::spawn_blocking(move || {
-                skill::read(&found, &closed, file.as_deref(), offset, limit)
-            })
-            .await
-            .map_err(|_| Failed::new(Cause::BadCall, "skill read failed".to_owned()))?
-            .map_err(|e| Failed::new(Cause::BadCall, e))?;
+            let text = self.read_skill(core, found, file, offset, limit).await?;
             return Ok(ToolResult {
                 ok: true,
                 text,

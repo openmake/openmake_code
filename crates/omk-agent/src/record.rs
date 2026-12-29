@@ -54,6 +54,8 @@ pub struct Loaded {
 pub(crate) struct Beside<'a> {
     /// 받은 글이 온 곳.
     pub(crate) from: Option<&'a Received>,
+    /// 사용자 자신의 명령이나 스킬로 부른 질문의 친 글.
+    pub(crate) typed: Option<&'a str>,
     /// 이 질문에 답하는 모델.
     pub(crate) model: Option<&'a str>,
     /// 도구가 어떻게 끝났나.
@@ -78,6 +80,8 @@ pub(crate) fn message(n: usize, m: &Message, beside: &Beside<'_>) -> String {
     };
     if let Some(from) = beside.from {
         v["origin"] = from.json();
+    } else if let Some(typed) = beside.typed {
+        v["typed"] = json!(typed);
     }
     if let Some(model) = beside.model {
         v["model"] = json!(model);
@@ -377,6 +381,8 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
             }
             if let Some(from) = f.0.remove("origin") {
                 c.restore_received(n, Received::parse(&from));
+            } else if is_question && let Some(typed) = f.text("typed") {
+                c.restore_typed(n, typed);
             }
             true
         }

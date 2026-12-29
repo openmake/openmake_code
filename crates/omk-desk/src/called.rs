@@ -31,6 +31,8 @@ pub struct Filled {
     pub mode: Option<Access>,
     /// 실행하지 않는 셸 자리가 있다.
     pub shell: bool,
+    /// 스킬이면 그 id.
+    pub skill: Option<String>,
 }
 
 /// `/이름` 꼴이면 (이름, 나머지). 이름에 `/` 가 또 있으면 경로다.
@@ -64,6 +66,7 @@ pub fn find(line: &str, commands: &[Custom]) -> Called {
             place: command.place.clone(),
             mode: command.mode,
             shell: has_shell(&command.template),
+            skill: None,
         }),
         None => Called::Unknown(line.trim().to_owned()),
     }
@@ -91,9 +94,32 @@ impl Drop for Scoped<'_> {
 }
 
 impl Desk<'_> {
-    /// 친 줄을 가른다 — 쓰는 명령은 허락받은 것까지다.
-    pub fn called(&self, line: &str) -> Called {
-        find(line, &self.gathered().commands)
+    /// 친 줄을 가른다 — 내장, 명령, 스킬 차례다.
+    pub async fn called(&self, s: &Session, line: &str) -> Result<Called, String> {
+        let found = find(line, &self.gathered().commands);
+        let Called::Unknown(typed) = found else {
+            return Ok(found);
+        };
+        let Some((name, _)) = split(&typed) else {
+            return Ok(Called::Unknown(typed));
+        };
+        let Some(skill) = self.gathered().skills.iter().find(|k| k.id == name) else {
+            return Ok(Called::Unknown(typed));
+        };
+        let (id, place) = (skill.id.clone(), skill.place.clone());
+        let text = s
+            .tools
+            .call_skill(&id)
+            .await
+            .map_err(|why| format!("스킬 {id}: {why}"))?;
+        Ok(Called::Filled(Filled {
+            question: format!("{typed}\n\n{text}"),
+            typed,
+            place,
+            mode: None,
+            shell: has_shell(&text),
+            skill: Some(id),
+        }))
     }
 
     /// 채운 글을 묻는다 — 받은 글의 표시와 이 질문만의 모드를 여기서만 정한다.
@@ -105,11 +131,13 @@ impl Desk<'_> {
         screen: &mut dyn Progress,
     ) -> Result<(), Stop> {
         let scoped = Scoped::enter(s, f.mode);
-        let from = f.place.map(|place| Received {
-            place,
-            typed: Some(f.typed),
-        });
-        scoped.s.talk.set_received(from);
+        match f.place {
+            Some(place) => scoped.s.talk.set_received(Some(Received {
+                place,
+                typed: Some(f.typed),
+            })),
+            None => scoped.s.talk.set_typed(f.typed),
+        }
         self.put(scoped.s, &f.question, began, screen).await
     }
 }
@@ -169,6 +197,7 @@ mod tests {
                 place: None,
                 mode: Some(Access::ReadOnly),
                 shell: false,
+                skill: None,
             })
         );
         assert_eq!(
@@ -179,6 +208,7 @@ mod tests {
                 place: None,
                 mode: Some(Access::ReadOnly),
                 shell: false,
+                skill: None,
             })
         );
         assert_eq!(
@@ -189,6 +219,7 @@ mod tests {
                 place: Some(Place::Folder("/w".into())),
                 mode: None,
                 shell: true,
+                skill: None,
             })
         );
     }

@@ -44,6 +44,7 @@ const HELP: &str = "명령:
   /open [주소|파일]  띄운 서버의 주소나, 이 PC 의 주소·폴더 안 파일을 연다
   /exit         끝낸다
   그 밖에 ~/.openmake/commands/<이름>.md 와, 허락한 폴더·꾸러미의 명령을 /<이름> 으로 부른다
+  설치된 스킬은 /<스킬 이름> 으로 부른다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
 pub(crate) const STOPPED: &str = "멈췄습니다 — 이어서 말하면 지금까지의 대화에 잇습니다.";
@@ -205,19 +206,37 @@ pub(crate) async fn handle(
                     omk_agent::Origin::Bundle => "꾸러미",
                     omk_agent::Origin::Project => "프로젝트",
                 };
+                let mut mark = String::new();
+                if skill.hidden {
+                    mark.push_str(", 직접 부를 때만");
+                }
+                if desk.gathered().shadowed(&skill.id) {
+                    mark.push_str(&format!(", /{} 로 부를 수 없음", visible::line(&skill.id)));
+                }
                 out::say(&format!(
-                    "{} ({origin}) — {}",
+                    "{} ({origin}{mark}) — {}",
                     visible::line(&skill.id),
                     visible::line(&skill.description)
                 ));
             }
         }
-        Input::Unknown(w) => match desk.called(w) {
-            Called::Filled(f) => {
+        Input::Unknown(w) => match desk.called(s, w).await {
+            Err(why) => out::err(&visible::line(&why)),
+            Ok(Called::Filled(f)) => {
                 if f.shell {
-                    out::err("이 명령의 !`…` 는 실행하지 않고 글자 그대로 둡니다");
+                    out::err(if f.skill.is_some() {
+                        "이 스킬의 !`…` 는 실행하지 않고 글자 그대로 둡니다"
+                    } else {
+                        "이 명령의 !`…` 는 실행하지 않고 글자 그대로 둡니다"
+                    });
                 }
-                out::say(&visible::line(&f.question));
+                match &f.skill {
+                    Some(id) => out::say(&format!(
+                        "스킬 {} 의 본문을 함께 보냅니다",
+                        visible::line(id)
+                    )),
+                    None => out::say(&visible::line(&f.question)),
+                }
                 if f.mode == Some(Access::Full) && s.opts().access == Access::ReadOnly {
                     out::err(
                         "이 명령은 계획 모드 밖에서 돕니다 — 이 질문만 고치고 실행할 수 있습니다.",
@@ -225,7 +244,7 @@ pub(crate) async fn handle(
                 }
                 desk.ask_called(s, f, Began::at(unix_now()), screen).await?;
             }
-            _ => out::err(&format!(
+            Ok(_) => out::err(&format!(
                 "모르는 명령입니다: {} — /help 로 볼 수 있습니다",
                 visible::line(w)
             )),

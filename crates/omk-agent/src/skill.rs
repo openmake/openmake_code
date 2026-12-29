@@ -206,7 +206,10 @@ pub(crate) fn definition(skills: &[Skill], budget: usize) -> Value {
             format!("- {}: {description}", s.id)
         })
         .collect();
-    let list = if full.join("\n").len() <= budget {
+    let list = if shown.is_empty() {
+        "Only the user can start the installed skills. Use this to read more of a skill they have started."
+            .to_owned()
+    } else if full.join("\n").len() <= budget {
         full.join("\n")
     } else {
         let ids: Vec<String> = shown.iter().map(|s| format!("- {}", s.id)).collect();

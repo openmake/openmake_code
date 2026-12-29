@@ -66,7 +66,12 @@ async fn kept(tools: &Tools, talk: &Conversation, at: usize) -> String {
         let this = |(asked, _): (&str, &str)| {
             serde_json::from_str::<Value>(asked).is_ok_and(|v| v["id"] == s.id.as_str())
         };
-        if talk.calls(at, SKILL).any(this) {
+        let head = format!("[Skill {} from ", s.id);
+        // 원문에서 찾는다 — 앞의 요약은 원문을 대신해, 두 번째 요약부터 이름을 잃는다.
+        let called = talk
+            .asked(at)
+            .any(|t| t.lines().any(|l| l.starts_with(&head)));
+        if (talk.calls(at, SKILL).any(this) || called) && tools.skill_open(s) {
             read.push(&s.id);
         }
     }
