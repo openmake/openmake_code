@@ -119,7 +119,7 @@ impl ToolList {
                     }
                 })
                 .collect(),
-            skills: (skills.into_iter().take(LIST_MAX))
+            skills: (skills.iter().take(LIST_MAX))
                 .map(|s| Named {
                     name: shown(tools, &s.id),
                     direct: s.hidden,

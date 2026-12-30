@@ -3,6 +3,7 @@
 use omk_agent::{Change, ChangeAnswer, McpAnswer, McpCall};
 use omk_app_core::chat::called::CalledNames;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
+use omk_desk::context::realpath;
 use omk_desk::front::{Asked, ExecMore, Front};
 use omk_desk::received::allowed_project;
 
@@ -217,18 +218,11 @@ fn a_command_of_the_folder_is_a_name_only_after_it_is_allowed() {
             "---\nagent: build\n---\n$1 을 고쳐\n",
         );
         if let Some(yes) = answer {
-            let home = bed.root.join("home").canonicalize().unwrap();
-            let work = bed.root.join("work").canonicalize().unwrap();
-            let base = home.join(".openmake");
-            let (front, home) = (Terminal(yes), home.to_str().unwrap());
-            let asked = allowed_project(
-                &base,
-                home,
-                work.to_str().unwrap(),
-                true,
-                (false, false),
-                &front,
-            );
+            let home = realpath(bed.root.join("home").to_str().unwrap()).unwrap();
+            let work = realpath(bed.root.join("work").to_str().unwrap()).unwrap();
+            let base = bed.root.join("home/.openmake");
+            let (front, home) = (Terminal(yes), &*home);
+            let asked = allowed_project(&base, home, &work, true, (false, false), &front);
             assert_eq!(bed.rt.block_on(asked).0.is_some(), known);
         }
         let (url, seen) = bed.model(vec![says("네")]);

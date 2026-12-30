@@ -344,6 +344,10 @@ test('/ 목록은 경로와 글의 가운데에서는 뜨지 않고, Esc 로 닫
     c.type(text);
     assert.equal(names(c), null, text);
   }
+  // 경로의 첫 낱말에 커서가 있어도 같다.
+  const input = c.$('#input');
+  input.value = '/re/hosts'; input.selectionStart = 3; input.fire('input');
+  assert.equal(names(c), null);
   c.type('/re');
   assert.deepEqual(names(c), ['/review']);
   c.key('Escape', { on: c.$('#input') });
@@ -382,7 +386,7 @@ test('채운 글은 접혀 있고, 펴면 글자 그대로 보인다', async (t)
   const fold = () => c.$('#flow .calledFold');
   assert.ok(c.text('#flow .asked').includes('/review 대문'));
   assert.equal(fold().getAttribute('aria-expanded'), 'false');
-  assert.equal(c.$('#flow .calledFilled'), null);
+  assert.ok(!c.$('#flow .calledFilled'));
   fold().focus();
   fold().click();
   assert.equal(c.text('#flow .calledFilled'), '<img src=x onerror="window.__hit=1"> 을 살펴봐');
@@ -393,8 +397,8 @@ test('채운 글은 접혀 있고, 펴면 글자 그대로 보인다', async (t)
   c.run('renderAll()');
   assert.ok(c.$('#flow .calledFilled'));
   fold().click();
-  assert.equal(c.$('#flow .calledFilled'), null);
-  assert.equal(c.$('#flow .calledSkill'), null);
+  assert.ok(!c.$('#flow .calledFilled'));
+  assert.ok(!c.$('#flow .calledSkill'));
 
   c.ask('/deep 자료');
   await until('스킬', () => c.$('#flow .calledSkill'));
