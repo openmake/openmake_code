@@ -51,13 +51,12 @@ fn furnished(bed: &Bed) {
         "theirs": {"type": "remote", "url": format!("https://mcp.example.com/{SECRET}")},
     }}});
     std::fs::write(bed.work("opencode.json"), theirs.to_string()).unwrap();
-    let skill = bed.root.join("home/.agents/skills/look");
-    std::fs::create_dir_all(&skill).unwrap();
-    std::fs::write(
-        skill.join("SKILL.md"),
-        "---\ndescription: 본다\n---\n본다\n",
-    )
-    .unwrap();
+    for (id, more) in [("deep", "disable-model-invocation: true\n"), ("look", "")] {
+        let skill = bed.root.join("home/.agents/skills").join(id);
+        std::fs::create_dir_all(&skill).unwrap();
+        let text = format!("---\ndescription: 본다\n{more}---\n본다\n");
+        std::fs::write(skill.join("SKILL.md"), text).unwrap();
+    }
 }
 
 fn kit(bed: &Bed, engine: &Engine, change: impl FnOnce(&mut Look)) -> ToolList {
@@ -130,9 +129,9 @@ fn the_tools_are_listed_without_what_the_settings_hold() {
     assert_eq!(
         list.skills
             .iter()
-            .map(|s| s.name.as_str())
+            .map(|s| (s.name.as_str(), s.direct))
             .collect::<Vec<_>>(),
-        ["look"]
+        [("deep", true), ("look", false)]
     );
 
     // 명령줄·주소·환경 변수와 서버가 적은 글은 어디에도 없다.

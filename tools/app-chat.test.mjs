@@ -289,10 +289,159 @@ test('파일의 @ 는 글의 처음이나 빈칸 뒤에서, 열린 세션을 볼
   await until('목록', shown);
   c.key('Enter', { on: c.$('#input') });
   assert.equal(c.$('#input').value, '고쳐 줘 @src/auth/session.ts ');
+  assert.equal(c.$('#input').selectionStart, c.$('#input').value.length, '고른 뒤 커서가 글의 끝이 아니다');
   $new(c).click();
   c.type('@sess');
   await new Promise((r) => setTimeout(r, 60));
   assert.ok(!shown());
+});
+
+/** 고르는 목록에 보이는 이름들. 목록이 없으면 `null`. */
+const names = (c) => (c.$('.atList') && !c.$('.atList').hidden ? c.all('.atList .called .nm').map((e) => e.textContent) : null);
+/** 고를 것 없이 뜬 한 줄. */
+const none = (c) => (c.$('.atList')?.hidden === false && c.$('.atList .none')?.textContent) || '';
+
+test('첫 글자로 / 를 치면 이름을 고르고, 골라도 보내지 않는다', async (t) => {
+  const c = await open(t);
+  const input = c.$('#input');
+  c.type('/');
+  assert.deepEqual(names(c), ['/review', '/git:commit', '/deep']);
+  const rows = c.all('.atList .called');
+  const said = (key) => TABLE[`chat.called.${key}`];
+  assert.equal(rows[0].textContent, `/review 바뀐 코드를 본다 <b>굵게</b> ${said('command')} ${said('from.mine')} ${said('readOnly')}`);
+  assert.equal(rows[1].textContent, `/git:commit 커밋 글을 쓴다 ${said('command')} ${said('from.folder')}`);
+  assert.equal(rows[2].textContent, `/deep 깊이 찾는다 ${said('skill')} ${said('from.bundle')} ${said('direct')}`);
+  assert.deepEqual(['role', 'aria-expanded', 'aria-controls'].map((k) => input.getAttribute(k)), ['combobox', 'true', 'atList']);
+  c.key('ArrowDown', { on: input }); c.key('ArrowDown', { on: input }); c.key('ArrowDown', { on: input });
+  assert.equal(input.getAttribute('aria-activedescendant'), rows[2].id);
+  // 앞이 맞는 것이 먼저다. 크기는 가리지 않는다.
+  c.type('/E');
+  assert.deepEqual(names(c), ['/review', '/deep']);
+  c.type('/de');
+  assert.deepEqual(names(c), ['/deep']);
+  // 조합 중의 Enter 는 고르는 것이 아니다.
+  c.key('Enter', { on: input, isComposing: true });
+  assert.equal(input.value, '/de');
+  c.key('Enter', { on: input });
+  assert.equal(input.value, '/deep ');
+  assert.equal(input.selectionStart, 6);
+  assert.equal(names(c), null);
+  assert.equal(input.getAttribute('role'), null);
+  // 낱말의 가운데에서 골라도 낱말을 통째로 바꾸고 뒤의 글은 둔다.
+  input.value = '/rev 대문'; input.selectionStart = 2; input.fire('input');
+  c.all('.atList .called')[0].click();
+  assert.equal(input.value, '/review 대문');
+  assert.equal(c.called('chat_send').length, 0, '골랐는데 보냈다');
+  c.key('Enter', { on: input });
+  await until('보냄', () => c.called('chat_send').length === 1);
+  assert.equal(c.called('chat_send')[0].text, '/review 대문');
+  await c.ended('done');
+});
+
+test('/ 목록은 경로와 글의 가운데에서는 뜨지 않고, Esc 로 닫는다', async (t) => {
+  const c = await open(t);
+  for (const text of ['/etc/hosts', '/tmp/', '고쳐 /re', '/review 대문', ' /re']) {
+    c.type(text);
+    assert.equal(names(c), null, text);
+  }
+  c.type('/re');
+  assert.deepEqual(names(c), ['/review']);
+  c.key('Escape', { on: c.$('#input') });
+  assert.equal(names(c), null);
+  // 닫은 뒤의 Enter 는 보내기다. 맞는 이름이 없을 때도 같다.
+  c.type('/없음');
+  assert.equal(none(c), TABLE['chat.called.noMatch']);
+  assert.equal(c.$('#input').getAttribute('role'), null, '고를 것이 없는데 고르는 칸이라고 했다');
+  c.key('ArrowDown', { on: c.$('#input') });
+  c.key('Enter', { on: c.$('#input') });
+  await until('보냄', () => c.called('chat_send').length === 1);
+  await c.ended('failed');
+  assert.equal(none(c), '');
+});
+
+test('세션이 열리기 전에는 이름을 보이지 않고 한 줄로 말하며, 첫 질문으로 부를 수 있다', async (t) => {
+  const c = await open(t);
+  c.type('/');
+  assert.equal(names(c).length, 3);
+  c.type('');
+  $new(c).click();
+  c.type('/re');
+  assert.deepEqual([names(c), none(c)], [[], TABLE['chat.called.before']], '앞 세션의 이름을 보였다');
+  c.type('/review 대문');
+  c.key('Enter', { on: c.$('#input') });
+  await until('보냄', () => c.called('chat_send').length === 1);
+  await c.ended('done');
+  c.type('/re');
+  assert.deepEqual(names(c), ['/review']);
+});
+
+test('채운 글은 접혀 있고, 펴면 글자 그대로 보인다', async (t) => {
+  const c = await open(t);
+  c.ask('/review 대문');
+  await c.ended('done');
+  const fold = () => c.$('#flow .calledFold');
+  assert.ok(c.text('#flow .asked').includes('/review 대문'));
+  assert.equal(fold().getAttribute('aria-expanded'), 'false');
+  assert.equal(c.$('#flow .calledFilled'), null);
+  fold().focus();
+  fold().click();
+  assert.equal(c.text('#flow .calledFilled'), '<img src=x onerror="window.__hit=1"> 을 살펴봐');
+  assert.equal(c.all('#flow img').length, 0);
+  assert.equal(fold().getAttribute('aria-expanded'), 'true');
+  assert.ok(c.document.activeElement === fold(), '펴고 나니 초점이 사라졌다');
+  // 다시 그려도 편 채로 있다.
+  c.run('renderAll()');
+  assert.ok(c.$('#flow .calledFilled'));
+  fold().click();
+  assert.equal(c.$('#flow .calledFilled'), null);
+  assert.equal(c.$('#flow .calledSkill'), null);
+
+  c.ask('/deep 자료');
+  await until('스킬', () => c.$('#flow .calledSkill'));
+  assert.ok(c.text('#flow .calledSkill').endsWith(TABLE['chat.called.skillCalled'].replace('%@', 'deep')));
+  await c.ended('done');
+  // 보통 질문에는 아무것도 붙지 않는다.
+  c.ask('그냥 짧게');
+  await c.ended('done');
+  assert.equal(c.all('#flow .calledFold').length, 0);
+});
+
+test('도구 창은 직접 부를 때만 되는 스킬도 그렇다고 적어 보인다', async (t) => {
+  const c = await open(t);
+  c.$('#whereTools button').click();
+  const pop = await until('도구 창', () => c.$('.toolsPop'));
+  assert.ok(pop.textContent.includes(`deep ${TABLE['chat.called.direct']} · release-note`), pop.textContent);
+});
+
+test('보내는 중인 글은 쓰는 중으로 알리지 않는다', async (t) => {
+  const c = await open(t);
+  const told = () => c.called('chat_view').at(-1).writing;
+  c.type('하나 짧게');
+  await until('쓰는 중', told);
+  // 답이 화면이 칸을 비우는 것보다 먼저 온다.
+  const { api } = c.SIM;
+  const send = api.chat_send;
+  let go;
+  api.chat_send = async (a) => { const got = send(a); await new Promise((r) => { go = r; }); return got; };
+  c.key('Enter', { on: c.$('#input') });
+  await until('보냄', () => go);
+  const before = c.called('chat_view').length;
+  await until('다시 봄', () => c.called('chat_view').length > before + 1);
+  assert.equal(c.$('#input').value, '하나 짧게', '받아들이기 전에 지웠다');
+  assert.equal(told(), false, '보낸 글을 쓰는 중이라고 했다');
+  // 그사이 고쳐 쓴 글은 쓰는 중이다.
+  c.type('하나 짧게 더');
+  await until('더 씀', told);
+  go();
+  await c.ended('done');
+  await until('보낸 뒤', () => !c.run('S.sending'));
+  assert.equal(c.$('#input').value, '하나 짧게 더');
+  assert.ok(await until('여전히 쓰는 중', told));
+  // 같은 글을 다시 쳐도 쓰는 중이다.
+  c.type('');
+  await until('비움', () => told() === false);
+  c.type('하나 짧게');
+  await until('같은 글', told);
 });
 
 test('띄워 둔 서버가 있으면 다른 세션에 보내기 전에 꺼진다고 말하고, 막지는 않는다', async (t) => {

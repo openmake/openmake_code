@@ -132,9 +132,9 @@ fn a_past_chat_opens_in_this_window() {
     p.app.fake.wait("talk hides");
     assert_eq!((p.opened(), p.app.chat().state), (1, Chat::Opening));
     let said = vec![
-        Said::Question("앞의 질문".into()),
+        question("앞의 질문"),
         Said::Answer("앞의 답".into()),
-        Said::Question("둘째".into()),
+        question("둘째"),
     ];
     p.app
         .talk(Msg::Past(said, "여기까지".into(), Some(Finished::Stopped)));
@@ -518,6 +518,14 @@ impl Past {
             id: Some(id.to_owned()),
             ..head()
         }));
+    }
+}
+
+fn question(text: &str) -> Said {
+    Said::Question {
+        text: text.into(),
+        filled: None,
+        skill: None,
     }
 }
 

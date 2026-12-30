@@ -1,5 +1,5 @@
 "use strict";
-// 입력 칸과 @ 파일 — 한글 조합 중 Enter 는 보내지 않는다.
+// 입력 칸과 고르는 목록(@ 파일, / 명령과 스킬) — 한글 조합 중 Enter 는 보내지 않는다.
 let atFiles = null;
 let atIndex = 0;
 let atStart = -1;
@@ -69,6 +69,7 @@ async function sendText(text) {
   // 새 탭의 것은 세션이 열리면 그 번호로 옮겨 가므로 여기서 잡아 둔다.
   const k = keepOf(target);
   S.sending = true;
+  S.sent = text;
   k.reject = "";
   renderComposer();
   let why = "";
@@ -89,6 +90,7 @@ async function sendText(text) {
     why = t("chat.sendFailed");
   } finally {
     S.sending = false;
+    S.sent = null;
     k.reject = why;
     renderAll();
     draw();
@@ -116,13 +118,15 @@ function initComposer() {
     if (e.isComposing || e.keyCode === 229) return;
     const list = box.querySelector(".atList");
     if (list && !list.hidden) {
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (e.key === "Escape") { e.preventDefault(); hideAt(box); return; }
+      const last = list.querySelectorAll("button").length - 1;
+      // 고를 것 없이 한 줄만 떠 있으면 여느 입력 칸이다. 첫 질문이 `/이름` 일 수 있다.
+      if (last >= 0 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
         e.preventDefault();
-        atIndex = Math.max(0, Math.min(list.children.length - 1, atIndex + (e.key === "ArrowDown" ? 1 : -1)));
+        atIndex = Math.max(0, Math.min(last, atIndex + (e.key === "ArrowDown" ? 1 : -1)));
         paintAt(box); return;
       }
-      if (e.key === "Enter") { e.preventDefault(); pickAt(ta, box); return; }
-      if (e.key === "Escape") { e.preventDefault(); hideAt(box); return; }
+      if (last >= 0 && e.key === "Enter") { e.preventDefault(); pickAt(ta, box); return; }
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -184,8 +188,65 @@ function renderComposer() {
   sendBtn.id = working ? "stop" : "send";
   sendBtn.disabled = blocked || curState() === "stopping" || (S.sending && !working);
 }
+/** 고르는 목록의 자리. 앞의 것은 비운다. */
+function atHost(box, label) {
+  let host = box.querySelector(".atList");
+  if (!host) {
+    host = el("div", "atList");
+    host.id = "atList";
+    host.setAttribute("role", "listbox");
+    box.appendChild(host);
+  }
+  host.setAttribute("aria-label", label);
+  host.textContent = "";
+  host.hidden = false;
+  return host;
+}
+/** `fill` 은 고르면 넣을 글이다. */
+function atItem(host, b, i, fill) {
+  b.dataset.fill = fill;
+  b.setAttribute("role", "option");
+  // 초점은 입력 칸에 있다. 목록이 바뀌면 번호도 바뀌어, 같은 자리의 다른 것을 새로 읽는다.
+  b.tabIndex = -1;
+  b.id = "at-" + atTurn + "-" + i;
+  host.appendChild(b);
+}
+const CALLED_FROM = { mine: "chat.called.from.mine", bundle: "chat.called.from.bundle", folder: "chat.called.from.folder" };
+const CALLED_MAX = 100;
+/** `/` 로 시작하는 첫 낱말을 쓰는 중이면 그 이름의 목록. 고르면 채우기만 하고, 무엇인지는 보낸 뒤에 엔진이 정한다. */
+function updateCalled(ta, box, typed) {
+  const q = typed.toLowerCase(), open = isLive() && S.liveHead;
+  const names = open ? S.called.filter((n) => n.name.includes(q)) : [];
+  const list = [...names.filter((n) => n.name.startsWith(q)), ...names.filter((n) => !n.name.startsWith(q))].slice(0, CALLED_MAX);
+  hideAt(box);
+  const host = atHost(box, t("chat.called.list"));
+  if (!list.length) {
+    // 세션을 열기 전에는 폴더를 허락받지 않았다. 이름을 미리 읽지 않는다.
+    const none = el("p", "none", t(open ? "chat.called.noMatch" : "chat.called.before"));
+    none.setAttribute("role", "status");
+    host.appendChild(none);
+    return;
+  }
+  atStart = 0;
+  atIndex = 0;
+  atTurn++;
+  list.forEach((n, i) => {
+    const b = btn("", "called", () => { atIndex = i; pickAt(ta, box); });
+    b.title = n.description;
+    const tags = [["", n.kind === "skill" ? "chat.called.skill" : "chat.called.command"], ["", CALLED_FROM[n.from]]];
+    if (n.readOnly) tags.push([" ro", "chat.called.readOnly"]);
+    if (n.direct) tags.push([" direct", "chat.called.direct"]);
+    b.append(el("span", "nm", "/" + n.name), " ", el("span", "ds", n.description));
+    for (const [more, key] of tags) b.append(" ", el("span", "calledTag" + more, t(key)));
+    atItem(host, b, i, "/" + n.name);
+  });
+  paintAt(box);
+}
 async function updateAt(ta, box) {
   const pos = ta.selectionStart;
+  // 첫 낱말에 `/` 가 또 있으면 경로다.
+  const word = ta.value.match(/^\/([^\s/]*)(?=\s|$)/);
+  if (word && pos > 0 && pos <= word[0].length) { atFiles = null; updateCalled(ta, box, ta.value.slice(1, pos)); return; }
   const before = ta.value.slice(0, pos);
   // 메일 주소의 @ 는 파일이 아니다. 파일의 이름은 열린 세션의 폴더에서만 찾을 수 있다.
   const m = isLive() && S.liveHead && before.match(/(?:^|\s)@([^\s@]*)$/);
@@ -203,28 +264,11 @@ async function updateAt(ta, box) {
   }
   const q = m[1].toLowerCase();
   const list = atFiles.filter((f) => f.toLowerCase().includes(q)).slice(0, 12);
-  let host = box.querySelector(".atList");
-  if (!host) {
-    host = el("div", "atList");
-    host.id = "atList";
-    host.setAttribute("role", "listbox");
-    host.setAttribute("aria-label", t("chat.ide.atFiles"));
-    box.appendChild(host);
-  }
-  host.textContent = "";
-  host.hidden = false;
+  const host = atHost(box, t("chat.ide.atFiles"));
   if (!list.length) { hideAt(box); atStart = at; return; }
   atIndex = 0;
   atTurn++;
-  list.forEach((f, i) => {
-    const b = btn(f, "", () => { atIndex = i; pickAt(ta, box); });
-    b.dataset.path = f;
-    b.setAttribute("role", "option");
-    // 초점은 입력 칸에 있다. 목록이 바뀌면 번호도 바뀌어, 같은 자리의 다른 파일을 새로 읽는다.
-    b.tabIndex = -1;
-    b.id = "at-" + atTurn + "-" + i;
-    host.appendChild(b);
-  });
+  list.forEach((f, i) => atItem(host, btn(f, "", () => { atIndex = i; pickAt(ta, box); }), i, "@" + f));
   paintAt(box);
 }
 function paintAt(box) {
@@ -246,12 +290,15 @@ function pickAt(ta, box) {
   const items = box.querySelectorAll(".atList button");
   const chosen = items[atIndex];
   if (!chosen || atStart < 0) return;
-  const pos = ta.selectionStart;
-  const next = ta.value.slice(0, atStart) + "@" + chosen.dataset.path + " " + ta.value.slice(pos);
+  const fill = chosen.dataset.fill;
+  // 이름은 낱말을 통째로 바꾼다. 뒤에 이미 있는 빈칸은 다시 넣지 않는다.
+  const rest = fill[0] === "/" ? ta.value.replace(/^\S* ?/, "") : ta.value.slice(ta.selectionStart);
+  const next = ta.value.slice(0, atStart) + fill + " " + rest;
+  // 닫으면 자리를 잊는다.
+  const caret = atStart + fill.length + 1;
   S.draft = next;
   ta.value = next;
   hideAt(box);
-  const caret = atStart + chosen.dataset.path.length + 2;
   ta.focus();
   ta.setSelectionRange(caret, caret);
 }

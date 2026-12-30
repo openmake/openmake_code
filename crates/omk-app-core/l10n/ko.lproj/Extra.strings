@@ -213,7 +213,7 @@
 "chat.folder.home" = "홈 폴더 전체를 엽니다. 프로젝트 폴더를 고르기를 권합니다.";
 "chat.folder.shared" = "이 폴더는 웹의 작업에도 연결돼 있습니다. 같은 파일을 함께 고치면 한쪽이 거절될 수 있습니다.";
 "chat.closed" = "세션을 돌리던 부분이 멈췄습니다. 새 세션을 여세요.";
-"chat.notSent.command" = "앱에서는 /로 시작하는 명령을 쓰지 않습니다. 창의 단추로 하세요.";
+"chat.notSent.command" = "앱에서는 이 명령을 쓰지 않습니다. 창의 단추로 하세요.";
 "chat.notSent.long" = "글이 너무 깁니다. 나누어 보내세요.";
 "chat.notSent.now" = "지금은 보낼 수 없습니다.";
 "connect.send.title" = "키를 보낼까요?";
@@ -430,7 +430,7 @@
 "chat.ide.folder" = "폴더";
 "chat.ide.folderGone" = "폴더가 없어졌습니다";
 "chat.ide.groupSummary" = "시킨 일 · 파일 %ld · 명령 %ld";
-"chat.ide.inputPh" = "시킬 일을 적으세요. @ 로 파일 붙이기";
+"chat.ide.inputPh" = "시킬 일을 적으세요. / 명령·스킬, @ 파일";
 "chat.ide.atFiles" = "붙일 파일";
 "chat.ide.keptChanged" = "그사이 바뀌어 그대로 둠";
 "chat.ide.linkDown" = "연결 안 됨";
@@ -569,3 +569,22 @@
 "chat.ide.update" = "새 버전 v%@";
 "chat.ide.updateNow" = "지금 업데이트";
 "chat.ide.updateNote" = "받기 전에 확인 창이 묻습니다. 열린 세션이 있으면 설치하기 전에 한 번 더 묻습니다.";
+
+/* 이름으로 부르는 명령과 스킬. 스킬의 이름 뒤에는 조사를 붙이지 않는다. */
+"chat.called.unknown" = "모르는 이름입니다: %@ — 경로면 /tmp/ 처럼 적으세요.";
+"chat.called.skillUnread" = "스킬을 읽지 못했습니다. 까닭:";
+"chat.called.shellCommand" = "이 명령의 !`…` 자리는 실행하지 않고 글자 그대로 보냅니다.";
+"chat.called.shellSkill" = "이 스킬의 !`…` 자리는 실행하지 않고 글자 그대로 보냅니다.";
+"chat.called.list" = "명령과 스킬";
+"chat.called.before" = "첫 질문을 보내면 보입니다";
+"chat.called.noMatch" = "맞는 이름이 없습니다";
+"chat.called.unfold" = "모델에 보낸 글 보기";
+"chat.called.fold" = "모델에 보낸 글 접기";
+"chat.called.skillCalled" = "스킬 %@ 불러옴";
+"chat.called.command" = "명령";
+"chat.called.skill" = "스킬";
+"chat.called.readOnly" = "읽기만";
+"chat.called.direct" = "직접 부를 때만";
+"chat.called.from.mine" = "내 것";
+"chat.called.from.bundle" = "꾸러미";
+"chat.called.from.folder" = "이 폴더";

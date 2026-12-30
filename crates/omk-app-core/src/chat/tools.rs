@@ -33,6 +33,9 @@ pub struct ToolList {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Named {
     pub name: String,
+    /// 모델이 스스로 부르지 못한다 — 사람이 직접 부를 때만 된다.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -93,7 +96,7 @@ impl ToolList {
     pub async fn read(look: Look) -> ToolList {
         let tools = &look.desk.tools;
         let all = servers(&look.desk);
-        let skills: Vec<_> = tools.skills().iter().filter(|s| !s.hidden).collect();
+        let skills = tools.skills();
         ToolList {
             accepted: true,
             text: None,
@@ -119,6 +122,7 @@ impl ToolList {
             skills: (skills.into_iter().take(LIST_MAX))
                 .map(|s| Named {
                     name: shown(tools, &s.id),
+                    direct: s.hidden,
                 })
                 .collect(),
         }

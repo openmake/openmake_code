@@ -4,6 +4,7 @@ use std::task::Poll;
 
 use omk_agent::{ChangePolicy, Tools};
 use omk_app_core::agent::{End, Msg};
+use omk_app_core::chat::called::{CalledName, CalledNames};
 use omk_app_core::chat::model::{Action, Block, Head, Link, Sandbox, State, Update};
 use omk_app_core::chat::tools::Count;
 use omk_app_core::chat::work::{Detail, Op};
@@ -44,7 +45,7 @@ impl App {
         all.iter().any(|l| l.starts_with("pick chat folder"))
     }
 
-    fn say(&self, text: &str) -> Option<String> {
+    pub(super) fn say(&self, text: &str) -> Option<String> {
         self.rt
             .block_on(self.handle.chat_send(text.into(), None))
             .unwrap()
@@ -105,6 +106,18 @@ pub(super) fn head() -> Head {
         context: 100,
         lines: vec!["엔진의 줄".into()],
         id: None,
+        called: CalledNames::default(),
+    }
+}
+
+fn called_name(name: &str, kind: &'static str) -> CalledName {
+    CalledName {
+        name: name.into(),
+        description: "설명".into(),
+        from: "mine",
+        kind,
+        read_only: false,
+        direct: false,
     }
 }
 
@@ -424,6 +437,60 @@ fn what_is_not_sent_says_why() {
         sent.iter().filter(|l| l.starts_with("talk send")).count(),
         1
     );
+}
+
+/// 목록을 알면 모르는 이름은 엔진에 가지 않고 까닭을 말한다. 아는 이름과 경로는 간다.
+/// 내장 이름은 목록과 상관없이 지금처럼 막는다.
+#[test]
+fn unknown_called_names_are_not_sent() {
+    let a = App::new(&["/w"], Some(KEY), |_| {});
+    a.handle.launch();
+    a.fake.wait("host1 Connect(\"/w\")");
+    a.handle.chat_folder("/c".into());
+    a.fake.wait("show chat");
+    a.talk(Msg::Opened(Head {
+        called: CalledNames {
+            list: [
+                called_name("review", "command"),
+                called_name("deep", "skill"),
+            ]
+            .into(),
+            hidden: false,
+        },
+        ..head()
+    }));
+    assert_eq!(a.chat().state, State::Idle);
+
+    let why = a.say("/없음 지금").unwrap();
+    assert!(why.contains("/없음") && why.contains("/tmp/"), "{why}");
+    assert_eq!(a.chat().state, State::Idle);
+    assert!(a.say(" /undo 지금").unwrap().contains("단추"));
+    let sent = a.fake.all();
+    assert_eq!(
+        sent.iter().filter(|l| l.starts_with("talk send")).count(),
+        0,
+        "{sent:?}"
+    );
+
+    for text in ["/review src/", "/deep 자료", "/etc/hosts 를 설명해 줘"] {
+        assert_eq!(a.say(text), None, "{text}");
+        a.fake.wait(&format!("talk send {text}"));
+        a.talk(done(End::Finished));
+        assert_eq!(a.chat().state, State::Idle);
+    }
+
+    // 목록에 싣지 못한 이름이 있으면 여기서 막지 않는다 — 엔진이 가른다.
+    a.handle.chat_new();
+    a.until("새 세션", |a| a.chat().state == State::Opening);
+    a.talk(Msg::Opened(Head {
+        called: CalledNames {
+            hidden: true,
+            ..CalledNames::default()
+        },
+        ..head()
+    }));
+    assert_eq!(a.say("/없음"), None);
+    a.fake.wait("talk send /없음");
 }
 
 #[test]

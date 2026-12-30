@@ -22,6 +22,7 @@ use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
 use omk_bridge_host::visible;
 use omk_desk::ask;
+use omk_desk::called::Called;
 use omk_desk::context::{Context, Stop};
 use omk_desk::desk::{Desk, Session, Start, Wants, hiding, known_secrets};
 use omk_desk::early::{Early, Move};
@@ -37,6 +38,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::changed;
+use crate::chat::called::{CalledNames, unknown};
 use crate::chat::changes as seen;
 use crate::chat::compare;
 use crate::chat::model::{
@@ -48,7 +50,7 @@ use crate::chat::work::{self, Blobs, Detail, Ended, Op, Tally, Touched, Works};
 use crate::dialog::{Answer, Ask, Exec};
 use crate::host::{WORKER_THREAD, install_panic_hook};
 use crate::keys::Secret;
-use crate::l10n::{Line, Strings, Text};
+use crate::l10n::{Given as Beside, Line, Strings, Text, Told as Words};
 use crate::look::Look;
 use crate::sessions::Quiet;
 use crate::{key, said, spawn};
@@ -58,6 +60,15 @@ const GATHER: Duration = Duration::from_millis(50);
 /// 대화를 닫는 상한과 그 뒤 런타임을 내리는 상한. 더해도 앱이 기다리는 시간(12초)보다 짧다.
 const CLOSE: Duration = Duration::from_secs(8);
 const SHUTDOWN: Duration = Duration::from_secs(2);
+
+/// 묻지 않고 알릴 것 — 모르는 이름과 내장 이름. 물을 것이면 `None` 이다.
+fn refused(called: &Called, text: &str, strings: &Strings) -> Option<Line> {
+    match called {
+        Called::Unknown(_) => Some(unknown(text, strings).into()),
+        Called::Builtin => Some(strings.get(key!("chat.notSent.command")).into()),
+        Called::Plain | Called::Filled(_) => None,
+    }
+}
 
 /// 엔진이 알리는 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1043,6 +1054,7 @@ async fn talk(
     let lent = Lent(look);
     look.set(Some(reader.clone()));
     let counted = Count::of(&reader.desk);
+    let called = CalledNames::of(desk.called_names(), &|t| session.tools.clean(t));
     out.send(Msg::Opened(Head {
         folder: visible::line(desk.folder()),
         name: visible::line(last_name(desk.folder())),
@@ -1061,6 +1073,7 @@ async fn talk(
         context: session.opts().context_tokens,
         lines: notes.opened(),
         id: session.id.clone(),
+        called,
     }));
     // 앞의 글이 이미 자리를 쓴다. 쓴 양은 답이 도는 동안에만 오므로, 다음 질문까지 0% 로 보이지 않게 먼저 알린다.
     if past {
@@ -1132,7 +1145,23 @@ pub(crate) fn told(
 ) -> (Vec<Said>, u64) {
     let (mut calls, mut question, mut entries) = (0, 0, Vec::new());
     let one = |t: Once<'_>| match t {
-        Once::Said(Speaker::User, text) => Said::Question(hide(text)),
+        // 친 글과 채운 글 — 채운 글도 아는 비밀을 가리고 숨은 글자를 드러낸다.
+        Once::Asked {
+            typed,
+            filled,
+            skill,
+        } => Said::Question {
+            text: hide(typed),
+            filled: filled
+                .filter(|f| *f != typed)
+                .map(|f| visible::page(&hide(f))),
+            skill: skill.map(|id| visible::line(&hide(id))),
+        },
+        Once::Said(Speaker::User, text) => Said::Question {
+            text: hide(text),
+            filled: None,
+            skill: None,
+        },
         // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
         Once::Said(Speaker::Model, text) => Said::Answer(visible::page(&hide(text))),
         Once::Called(c) => {
@@ -1237,6 +1266,13 @@ async fn close(desk: &Desk<'_>) -> bool {
     matches!(timeout(CLOSE, guarded(desk.close())).await, Ok(Some(())))
 }
 
+/// 질문 하나의 끝 — 거절한 것은 묻지 않은 것이다.
+enum Turn {
+    Done,
+    Refused,
+    Failed(Stop),
+}
+
 /// 질문을 차례로 돌린다. 다른 대화를 열거나 끝낼 때까지. `link` 는 화면에 알린 연결이다 — 달라졌을 때만 다시 알린다.
 async fn questions(
     desk: &Desk<'_>,
@@ -1291,13 +1327,65 @@ async fn questions(
         screen.changed = None;
         screen.ran_command = false;
         tell_branch(look, out, branch(&session.tools).await);
-        let turn = desk.ask(session, &text, Began::at(unix_now()), &mut screen);
+        // 판정은 언제나 여기서 한다 — 첫 질문이면 폴더를 열고 허락을 받은 뒤에야 이름을 안다. 모르는 이름과 읽지 못한 스킬은 모델에
+        // 묻지 않고 알린다.
+        let strings = &notes.strings;
+        let turn = async {
+            let begun = Began::at(unix_now());
+            let filled = match desk.called(session, &text).await {
+                Ok(Called::Plain) => None,
+                Ok(Called::Filled(f)) => Some(f),
+                Ok(other) => {
+                    if let Some(line) = refused(&other, &text, strings) {
+                        out.update(Update::Error(line, None));
+                    }
+                    return Turn::Refused;
+                }
+                Err(why) => {
+                    let line = strings.line(&Words {
+                        text: Text::key(key!("chat.called.skillUnread")),
+                        given: vec![Beside::Got(None, session.tools.clean(&why))],
+                    });
+                    out.update(Update::Error(line, None));
+                    return Turn::Refused;
+                }
+            };
+            let asked = match filled {
+                None => desk.ask(session, &text, begun, &mut screen).await,
+                Some(f) => {
+                    if f.shell {
+                        let k = if f.skill.is_some() {
+                            key!("chat.called.shellSkill")
+                        } else {
+                            key!("chat.called.shellCommand")
+                        };
+                        out.update(Update::Note(strings.get(k).into()));
+                    }
+                    // 질문 조각에는 친 글이 있고, 채운 글은 접어 보일 것으로 붙인다.
+                    out.update(Update::Filled {
+                        filled: (f.question != f.typed)
+                            .then(|| visible::page(&session.tools.clean(&f.question))),
+                        skill: f
+                            .skill
+                            .as_deref()
+                            .map(|id| visible::line(&session.tools.clean(id))),
+                    });
+                    desk.ask_called(session, f, begun, &mut screen).await
+                }
+            };
+            match asked {
+                Ok(()) => Turn::Done,
+                Err(why) => Turn::Failed(why),
+            }
+        };
         let ended = until(rx, asks, guarded(turn)).await;
         // 까닭보다 먼저 — 키를 거절당했다는 글 옆에 이어졌다고 보이지 않게.
         screen.tell_link();
         let (end, cut) = match ended {
-            Ok(Some(Ok(()))) => (End::Finished, None),
-            Ok(Some(Err(why))) => {
+            Ok(Some(Turn::Done)) => (End::Finished, None),
+            // 까닭은 앞서 `Update::Error` 로 갔다.
+            Ok(Some(Turn::Refused)) => (End::Failed, None),
+            Ok(Some(Turn::Failed(why))) => {
                 let action = matches!(&why, Stop::Named(s) if said::mends_in_connect(s.name));
                 let action = action.then_some(Action::Connect);
                 out.update(Update::Error(notes.reason(why), action));
@@ -1381,6 +1469,22 @@ mod tests {
 
     use super::*;
     use crate::l10n::Lang;
+
+    /// 모르는 이름은 경로로 적는 법까지 알리고, 내장 이름은 단추를 쓰라고 한다. 물을 것은 거절하지 않는다.
+    #[test]
+    fn unknown_and_builtin_names_are_refused_before_asking() {
+        let ko = Strings::new(Lang::Ko);
+        let unknown = refused(&Called::Unknown("/없음 a".into()), "/없음 a", &ko).unwrap();
+        assert!(unknown.text.contains("/없음"), "{unknown:?}");
+        assert!(unknown.text.contains("/tmp/"), "{unknown:?}");
+        let builtin = refused(&Called::Builtin, "/undo 지금", &ko).unwrap();
+        assert!(builtin.text.contains("단추"), "{builtin:?}");
+        assert!(refused(&Called::Plain, "/etc/hosts 를 봐줘", &ko).is_none());
+        let en = Strings::new(Lang::En);
+        let unknown = refused(&Called::Unknown("/nope".into()), "/nope", &en).unwrap();
+        assert!(unknown.text.contains("/nope") && unknown.text.contains("/tmp/"));
+        assert!(!unknown.text.contains("chat.called"), "{unknown:?}");
+    }
 
     /// 이름이 `local` 인 서버를 이 PC 라고 하지 않는다.
     #[test]
