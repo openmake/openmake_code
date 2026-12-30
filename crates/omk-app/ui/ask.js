@@ -3,6 +3,8 @@
 let atFiles = null;
 let atIndex = 0;
 let atStart = -1;
+/** 떠 있는 `/` 목록이 무엇으로 그린 것인가. 열리기 전이면 `null`, 떠 있지 않으면 `undefined`. */
+let calledFrom;
 let atTurn = 0;
 let composerEls = null;
 /**
@@ -181,6 +183,8 @@ function renderComposer() {
   ta.placeholder = t("chat.ide.inputPh");
   ta.setAttribute("aria-label", t("chat.ide.inputPh"));
   if (ta.value !== S.draft) { ta.value = S.draft; fitInput(ta); hideAt(composerEls.box); }
+  // 이름을 치는 사이에 세션이 열리거나 닫히면 목록도 따라간다. 닫아 둔 목록은 다시 열지 않는다.
+  if (calledFrom !== undefined && calledFrom !== calledNow()) updateAt(ta, composerEls.box);
   const working = isLive() && liveBusy();
   if (composerEls.working && !working) composerEls.freed = Date.now();
   composerEls.working = working;
@@ -213,16 +217,19 @@ function atItem(host, b, i, fill) {
 }
 const CALLED_FROM = { mine: "chat.called.from.mine", bundle: "chat.called.from.bundle", folder: "chat.called.from.folder" };
 const CALLED_MAX = 100;
+/** 지금 부를 수 있는 이름들. 보는 세션이 열리기 전이면 `null`. */
+function calledNow() { return isLive() && S.liveHead ? S.called : null; }
 /** `/` 로 시작하는 첫 낱말을 쓰는 중이면 그 이름의 목록. 고르면 채우기만 하고, 무엇인지는 보낸 뒤에 엔진이 정한다. */
 function updateCalled(ta, box, typed) {
-  const q = typed.toLowerCase(), open = isLive() && S.liveHead;
-  const names = open ? S.called.filter((n) => n.name.includes(q)) : [];
+  const q = typed.toLowerCase(), from = calledNow();
+  const names = (from || []).filter((n) => n.name.includes(q));
   const list = [...names.filter((n) => n.name.startsWith(q)), ...names.filter((n) => !n.name.startsWith(q))].slice(0, CALLED_MAX);
   hideAt(box);
+  calledFrom = from;
   const host = atHost(box, t("chat.called.list"));
   if (!list.length) {
     // 세션을 열기 전에는 폴더를 허락받지 않았다. 이름을 미리 읽지 않는다.
-    const none = el("p", "none", t(open ? "chat.called.noMatch" : "chat.called.before"));
+    const none = el("p", "none", t(from ? "chat.called.noMatch" : "chat.called.before"));
     none.setAttribute("role", "status");
     host.appendChild(none);
     return;
@@ -282,6 +289,7 @@ function paintAt(box) {
 function hideAt(box) {
   const host = box.querySelector(".atList");
   if (host) host.hidden = true;
+  calledFrom = undefined;
   const ta = $("input");
   if (ta) for (const k of ["role", "aria-expanded", "aria-autocomplete", "aria-controls", "aria-activedescendant"]) ta.removeAttribute(k);
   atStart = -1;

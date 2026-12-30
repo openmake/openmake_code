@@ -20,15 +20,16 @@ const MODEL = 'smoke-model';
 /** 글로만 보여야 하는 것 — HTML 로 읽히면 `__hit` 이 선다. */
 const BAD = '<img src=x onerror="window.__hit=1">';
 
-/** 가짜 모델 서버 — 정해 둔 답을 차례로 준다. `hold` 면 `release` 까지 답을 끝내지 않는다. */
+/** 가짜 모델 서버 — 정해 둔 답을 차례로 준다. `hold` 면 `release` 까지 답을 끝내지 않는다. `opens` 가 있으면 그것이 끝나야 모델의 목록을 준다. */
 async function fakeModel() {
-  const s = { asked: [], replies: [], auth: new Set(), held: 0, release: () => {} };
+  const s = { asked: [], replies: [], auth: new Set(), held: 0, release: () => {}, opens: null };
   const app = http.createServer((req, res) => {
     let body = '';
     req.on('data', (d) => { body += d; });
     req.on('end', async () => {
       s.auth.add(req.headers.authorization ?? null);
       if (req.method === 'GET' && req.url === '/v1/models') {
+        await s.opens;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ data: [{ id: MODEL, context_length: 32768 }] }));
         return;
@@ -556,6 +557,9 @@ async function step(name, f) {
       await until('모델', () => see(app, 'connect', `[...(field(${words('connect.model')})?.options ?? [])].some((o) => o.value === ${JSON.stringify(MODEL)})`));
       await press(app, 'connect', 'connect.save');
       await app.sees('chat', `✓ ${MODEL}`, FIRST_WINDOW_MS);
+      // 폴더를 고르면 세션이 열린다. 모델의 목록을 기다리게 해, 여는 사이에 이름을 친다.
+      let letOpen;
+      model.opens = new Promise((r) => { letOpen = r; });
       app.folder(work);
       const input = `field(${words('chat.ide.inputPh')})`;
       await until('입력 칸', () => see(app, 'chat', `!!${input}`), FIRST_WINDOW_MS);
@@ -563,6 +567,8 @@ async function step(name, f) {
       const typed = () => see(app, 'chat', `${input}.value`);
 
       await type(app, 'chat', 'chat.ide.inputPh', '/lo');
+      await until('여는 사이의 한 줄', () => has(app, 'chat', 'chat.called.before'));
+      letOpen();
       await until('이름 하나', () => see(app, 'chat', `all("[role=option]").length === 1 && name(all("[role=option]")[0]).includes("/look")`));
       await plain('chat');
       await see(app, 'chat', `(${input}.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })), true)`);

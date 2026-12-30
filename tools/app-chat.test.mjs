@@ -379,6 +379,26 @@ test('세션이 열리기 전에는 이름을 보이지 않고 한 줄로 말하
   assert.deepEqual(names(c), ['/review']);
 });
 
+test('이름을 치는 사이에 세션이 열리면 목록이 따라 뜬다', async (t) => {
+  const c = await open(t, 'start=');
+  const typed = (text) => { c.type(text); assert.deepEqual([names(c), none(c)], [[], TABLE['chat.called.before']]); };
+  typed('/re');
+  c.SIM.start();
+  await until('이름', () => names(c)?.length);
+  assert.deepEqual([names(c), none(c), c.$('#input').value], [['/review'], '', '/re']);
+  c.key('Enter', { on: c.$('#input') });
+  assert.equal(c.$('#input').value, '/review ');
+  assert.equal(c.called('chat_send').length, 0);
+
+  // 닫아 둔 목록은 세션이 열려도 다시 뜨지 않는다.
+  const d = await open(t, 'start=');
+  d.type('/re');
+  d.key('Escape', { on: d.$('#input') });
+  d.SIM.start();
+  await until('열림', () => d.run('!!S.liveHead'));
+  assert.equal(names(d), null);
+});
+
 test('채운 글은 접혀 있고, 펴면 글자 그대로 보인다', async (t) => {
   const c = await open(t);
   c.ask('/review 대문');
