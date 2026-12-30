@@ -315,7 +315,7 @@ fn what_was_done_is_told_in_order() {
         .told()
         .iter()
         .map(|t| match t {
-            Told::Said(_, text) => (*text).to_owned(),
+            Told::Said(_, text) | Told::Asked { typed: text, .. } => (*text).to_owned(),
             Told::Called(c) => format!("{} {} {} {:?}", c.question, c.inner, c.call.name, c.result),
         })
         .collect();
@@ -381,7 +381,7 @@ fn how_things_ended_is_read_back() {
     let ends = |c: &Conversation| -> Vec<_> {
         let of = |t: Told<'_>| match t {
             Told::Called(c) => Some((c.settled, c.finish)),
-            Told::Said(..) => None,
+            Told::Said(..) | Told::Asked { .. } => None,
         };
         c.told().into_iter().filter_map(of).collect()
     };

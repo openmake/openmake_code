@@ -1,6 +1,6 @@
 //! `/이름` 을 가르고 묻는다 — CLI 와 앱이 같은 차례로 쓴다. 화면에 찍는 글은 부르는 쪽이 낸다.
 
-use omk_agent::{Access, Began, Place, Received};
+use omk_agent::{Access, Began, Origin, Place, Received};
 
 use crate::commands::{COMMANDS, Custom, expand, has_shell};
 use crate::context::Stop;
@@ -33,6 +33,25 @@ pub struct Filled {
     pub shell: bool,
     /// 스킬이면 그 id.
     pub skill: Option<String>,
+}
+
+/// 부를 수 있는 이름 하나 — 고르는 목록이 보인다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Name {
+    pub name: String,
+    pub description: String,
+    pub origin: Origin,
+    pub kind: NameKind,
+    /// 읽기만 하는 명령이다(`agent: plan`).
+    pub read_only: bool,
+    /// 모델이 스스로 부르지 못하고 사람이 직접 부를 때만 된다.
+    pub direct: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameKind {
+    Command,
+    Skill,
 }
 
 /// `/이름` 꼴이면 (이름, 나머지). 이름에 `/` 가 또 있으면 경로다.
@@ -94,6 +113,29 @@ impl Drop for Scoped<'_> {
 }
 
 impl Desk<'_> {
+    /// 지금 부를 수 있는 이름 전부 — [`Desk::called`] 와 같은 차례라, 겹치면 명령이 이긴다. 내장 이름과 가려진 스킬은 없다.
+    pub fn called_names(&self) -> Vec<Name> {
+        let gathered = self.gathered();
+        let commands = gathered.commands.iter().map(|c| Name {
+            name: c.name.clone(),
+            description: c.description.clone(),
+            origin: c.origin,
+            kind: NameKind::Command,
+            read_only: c.mode == Some(Access::ReadOnly),
+            direct: false,
+        });
+        let skills = gathered.skills.iter().filter(|k| !gathered.shadowed(&k.id));
+        let skills = skills.map(|k| Name {
+            name: k.id.clone(),
+            description: k.description.clone(),
+            origin: k.origin,
+            kind: NameKind::Skill,
+            read_only: false,
+            direct: k.hidden,
+        });
+        commands.chain(skills).collect()
+    }
+
     /// 친 줄을 가른다 — 내장, 명령, 스킬 차례다.
     pub async fn called(&self, s: &Session, line: &str) -> Result<Called, String> {
         let found = find(line, &self.gathered().commands);

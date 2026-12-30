@@ -335,7 +335,7 @@ async fn running(tools: &Tools, at: Instant) -> String {
 fn show_past(app: &mut App, past: Vec<Told<'_>>) {
     for m in past {
         match m {
-            Told::Said(Speaker::User, q) => app.past_question(q),
+            Told::Said(Speaker::User, q) | Told::Asked { typed: q, .. } => app.past_question(q),
             Told::Said(Speaker::Model, text) => {
                 app.talk.answer(text);
                 app.talk.end_answer();

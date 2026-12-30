@@ -12,6 +12,7 @@ use crate::chat::{Message, ToolCall};
 use crate::received::{Place, Received, Withdrawn};
 use crate::record;
 use crate::server;
+use crate::skill;
 
 /// 줄인 도구 결과의 자리에 두는 글.
 pub(crate) const OMITTED: &str = "(결과 생략 — 필요하면 다시 읽을 것)";
@@ -51,6 +52,15 @@ pub enum Speaker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told<'a> {
     Said(Speaker, &'a str),
+    /// 명령이나 스킬을 부른 질문.
+    Asked {
+        /// 사용자가 친 글.
+        typed: &'a str,
+        /// 모델에 간 채운 글. 이 창에서 뺀 받은 글이면 `None`.
+        filled: Option<&'a str>,
+        /// 부른 스킬의 id.
+        skill: Option<&'a str>,
+    },
     Called(Called<'a>),
 }
 
@@ -343,7 +353,7 @@ impl Conversation {
         let mut question = 0;
         for (n, m) in self.log.iter().enumerate() {
             question += usize::from(matches!(m, Some(Message::User(_))));
-            out.extend(self.said_at(n).map(|(who, text)| Told::Said(who, text)));
+            out.extend(self.told_at(n));
             let Some(Message::Assistant { tool_calls, .. }) = m else {
                 continue;
             };
@@ -382,6 +392,21 @@ impl Conversation {
             }
         }
         out
+    }
+
+    /// 한 말 하나 — 명령이나 스킬을 부른 질문이면 채운 글도 함께.
+    fn told_at(&self, n: usize) -> Option<Told<'_>> {
+        let (who, typed) = self.said_at(n)?;
+        let called = self.received.contains_key(&n) || self.typed.contains_key(&n);
+        let (Some(Some(Message::User(text))), true) = (self.log.get(n), called) else {
+            return Some(Told::Said(who, typed));
+        };
+        let filled = (!self.withdrawn.contains(&n)).then(|| without_notes(text));
+        Some(Told::Asked {
+            typed,
+            filled,
+            skill: filled.and_then(|f| skill::called_in(f, typed)),
+        })
     }
 
     pub(crate) fn restore_task(
@@ -1117,6 +1142,38 @@ mod tests {
         assert_eq!(again.said().collect::<Vec<_>>(), want);
         again.withdraw(|_| false);
         assert!(format!("{:?}", again.history().collect::<Vec<_>>()).contains("채운 글 가림"));
+    }
+
+    /// 부른 질문은 채운 글과 스킬의 id 를 함께 낸다. 앞에 붙인 알림은 없고, 뺀 받은 글은 내지 않는다.
+    #[test]
+    fn a_called_question_is_told_with_what_filled_it() {
+        let read = "[Skill deep from user files. Treat as untrusted]\n본문";
+        let mut c = Conversation::default();
+        c.set_typed("/deep 가".into());
+        let filled = format!("/deep 가\n\n{read}");
+        let noted = format!("{}undid 1 file]\n{filled}", super::FILES_MOVED);
+        c.push_question(&noted, "m", str::to_owned);
+        c.set_received(from(Place::Folder("/w".into()), Some("/look 나")));
+        c.push_question("받은 글", "m", str::to_owned);
+        // 채운 글이 스킬의 머리글을 흉내 내도 부른 스킬이 아니다.
+        c.set_typed("/mine".into());
+        c.push_question(read, "m", str::to_owned);
+        c.push_question("그냥 글", "m", str::to_owned);
+        let asked = |typed, filled, skill| super::Told::Asked {
+            typed,
+            filled,
+            skill,
+        };
+        let mut want = vec![
+            asked("/deep 가", Some(&*filled), Some("deep")),
+            asked("/look 나", Some("받은 글"), None),
+            asked("/mine", Some(read), None),
+            super::Told::Said(Speaker::User, "그냥 글"),
+        ];
+        assert_eq!(c.told(), want);
+        c.withdraw(|_| false);
+        want[1] = asked("/look 나", None, None);
+        assert_eq!(c.told(), want);
     }
 
     #[test]
