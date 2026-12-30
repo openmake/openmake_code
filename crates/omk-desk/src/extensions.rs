@@ -124,10 +124,42 @@ pub(crate) fn gather(
     for more in received {
         out.join(more);
     }
+    let told = shadowed_notices(&out.skills, &out.commands);
+    out.notices.extend(told.into_iter().map(Said::from));
+    out
+}
+
+/// 이름이 가려져 `/{id}` 로 부를 수 없는 스킬의 알림.
+fn shadowed_notices(skills: &[Skill], commands: &[Custom]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in skills {
+        if COMMANDS
+            .iter()
+            .any(|(n, _)| n.strip_prefix('/') == Some(s.id.as_str()))
+        {
+            out.push(format!(
+                "스킬 {}: 내장 명령과 이름이 같아 /{} 로 부를 수 없습니다",
+                s.id, s.id
+            ));
+        } else if commands.iter().any(|c| c.name == s.id) {
+            out.push(format!(
+                "스킬 {}: 같은 이름의 명령이 있어 /{} 는 명령입니다",
+                s.id, s.id
+            ));
+        }
+    }
     out
 }
 
 impl Gathered {
+    /// `/{id}` 로 부를 수 없는 스킬인가.
+    pub fn shadowed(&self, id: &str) -> bool {
+        COMMANDS
+            .iter()
+            .any(|(n, _)| n.strip_prefix('/') == Some(id))
+            || self.commands.iter().any(|c| c.name == id)
+    }
+
     fn join(&mut self, more: Project) {
         for s in more.skills {
             if self.skills.iter().any(|mine| mine.id == s.id) {
@@ -672,5 +704,42 @@ mod tests {
         let other = "sh ~/.local/share/openmake-code/bundles/kit2/skills/review/a.sh";
         assert_eq!(skill_file(other, &[kit]), None);
         assert_eq!(note("ls ~/.agents/skills/reviewer"), None);
+    }
+
+    #[test]
+    fn shadowed_skills_are_told() {
+        let skill = |id: &str| Skill {
+            id: id.into(),
+            dir: PathBuf::from("/s"),
+            origin: Origin::User,
+            place: None,
+            name: None,
+            description: String::new(),
+            hidden: false,
+        };
+        let command = Custom {
+            name: "look".into(),
+            description: String::new(),
+            mode: None,
+            template: "글".into(),
+            origin: Origin::User,
+            place: None,
+        };
+        let skills = [skill("open"), skill("look"), skill("deep")];
+        let told = shadowed_notices(&skills, std::slice::from_ref(&command));
+        assert_eq!(
+            told,
+            [
+                "스킬 open: 내장 명령과 이름이 같아 /open 로 부를 수 없습니다",
+                "스킬 look: 같은 이름의 명령이 있어 /look 는 명령입니다",
+            ]
+        );
+        let gathered = Gathered {
+            skills: skills.to_vec(),
+            commands: vec![command],
+            ..Gathered::default()
+        };
+        assert!(gathered.shadowed("open") && gathered.shadowed("look"));
+        assert!(!gathered.shadowed("deep"));
     }
 }

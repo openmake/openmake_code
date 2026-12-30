@@ -9,6 +9,7 @@ use std::time::Instant;
 use omk_agent::Redactor;
 use omk_api::host_of;
 use omk_bridge_host::visible;
+use omk_desk::called::split as called_split;
 use omk_desk::commands::COMMANDS;
 use omk_desk::context::realpath;
 use omk_desk::desk::Start;
@@ -20,6 +21,7 @@ use tokio::sync::oneshot;
 use super::sessions::Found;
 use super::{Controller, Handle, Msg, Shell};
 use crate::agent::{self, End, FindKey, Open, Talk, last_name, where_it_is};
+use crate::chat::called::unknown;
 use crate::chat::compare::{Changed, Diff};
 use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State, View};
 use crate::chat::tools::ToolList;
@@ -355,7 +357,7 @@ impl<S: Shell> Controller<S> {
                 let why = self.chat_send(text, session.as_deref());
                 let _ = tx.send(Sent {
                     accepted: why.is_none(),
-                    text: why.map(|k| self.strings.get(k).to_owned()),
+                    text: why,
                 });
             }
             Say::Look(tx) => {
@@ -623,24 +625,33 @@ impl<S: Shell> Controller<S> {
         None
     }
 
-    /// 받지 않았으면 그 까닭의 문구.
-    fn chat_send(&mut self, text: String, session: Option<&str>) -> Option<&'static str> {
+    /// 받지 않았으면 그 까닭의 문구. 받지 않은 글은 화면의 입력 칸에 그대로 남는다.
+    fn chat_send(&mut self, text: String, session: Option<&str>) -> Option<String> {
+        let said = |k: &'static str| Some(self.strings.get(k).to_owned());
         if self.chat.model.is_talking() && self.chat.is_other(session) {
-            return Some(key!("chat.otherSession"));
+            return said(key!("chat.otherSession"));
         }
         let first = text.split_whitespace().next().unwrap_or("");
         if COMMANDS.iter().any(|(name, _)| *name == first) {
-            return Some(key!("chat.notSent.command"));
+            return said(key!("chat.notSent.command"));
+        }
+        // 목록을 알면 모르는 이름을 보내기 앞에 알린다. 모르면(첫 질문) 보내고, 엔진이 가른다.
+        if let Some((name, _)) = called_split(&text)
+            && self.chat.model.head().is_some_and(|h| h.called.lacks(name))
+        {
+            return Some(unknown(&text, &self.strings));
         }
         if text.len() > SEND_MAX {
-            return Some(key!("chat.notSent.long"));
+            return said(key!("chat.notSent.long"));
         }
         if self.chat.model.state() != State::Idle
             || self.model.is_stopping()
             || text.trim().is_empty()
         {
-            return Some(key!("chat.notSent.now"));
+            return said(key!("chat.notSent.now"));
         }
+        // 쓰던 글은 이제 보낸 글이다. 답이 화면이 칸을 비우는 것보다 먼저 끝나기도 한다.
+        self.daily.set_writing(false);
         self.chat_step(In::Send(text));
         None
     }

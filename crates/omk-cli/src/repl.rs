@@ -5,7 +5,7 @@
 
 use std::sync::atomic::Ordering;
 
-use omk_agent::{Access, Began, Event, Received};
+use omk_agent::{Access, Began, Event};
 use omk_bridge_host::visible;
 
 use crate::agent::{find_sessions, show_sessions};
@@ -17,6 +17,7 @@ use crate::sessions::unix_now;
 use crate::tty::Terminal;
 use crate::tty::Tty;
 use crate::{open_url, out, text, undo};
+use omk_desk::called::{self, Called};
 use omk_desk::desk::{Desk, Session, mcp_line};
 use omk_desk::front::Progress;
 
@@ -43,6 +44,7 @@ const HELP: &str = "명령:
   /open [주소|파일]  띄운 서버의 주소나, 이 PC 의 주소·폴더 안 파일을 연다
   /exit         끝낸다
   그 밖에 ~/.openmake/commands/<이름>.md 와, 허락한 폴더·꾸러미의 명령을 /<이름> 으로 부른다
+  설치된 스킬은 /<스킬 이름> 으로 부른다
 Ctrl+C 는 도는 턴을 멈춘다. 입력을 기다릴 때는 Ctrl+C 두 번이나 Ctrl+D 로 끝낸다.";
 
 pub(crate) const STOPPED: &str = "멈췄습니다 — 이어서 말하면 지금까지의 대화에 잇습니다.";
@@ -81,10 +83,10 @@ pub(crate) fn parse(line: &str) -> Input<'_> {
     if line.is_empty() {
         return Input::Empty;
     }
-    let (word, rest) = line
-        .split_once(char::is_whitespace)
-        .map_or((line, ""), |(w, r)| (w, r.trim()));
-    let name = word.strip_prefix('/').filter(|n| !n.contains('/'));
+    let (name, rest) = match called::split(line) {
+        Some((name, rest)) => (Some(name), rest),
+        None => (None, ""),
+    };
     match (name, rest) {
         (None, _) => Input::Ask(line),
         (Some("model"), "") => Input::Model(None),
@@ -151,27 +153,6 @@ fn show_models(desk: &Desk<'_>, now: &str) {
     }
 }
 
-/// 이 질문만 다른 범위로 돌린다. Ctrl+C 는 질문을 도중에 버리므로 되돌리는 일은 `Drop` 이 한다 — 계획 모드가 풀린 채로 남지 않는다.
-struct Scoped<'a> {
-    s: &'a mut Session,
-    before: Access,
-}
-
-impl<'a> Scoped<'a> {
-    fn enter(s: &'a mut Session, mode: Option<Access>) -> Scoped<'a> {
-        let before = s.opts().access;
-        let scoped = Scoped { s, before };
-        scoped.s.set_access(mode.unwrap_or(before));
-        scoped
-    }
-}
-
-impl Drop for Scoped<'_> {
-    fn drop(&mut self) {
-        self.s.set_access(self.before);
-    }
-}
-
 /// 한 줄을 처리한다. 끝낼 것이면 `true`.
 pub(crate) async fn handle(
     desk: &Desk<'_>,
@@ -179,8 +160,6 @@ pub(crate) async fn handle(
     line: &str,
     screen: &mut dyn Progress,
 ) -> Result<bool, Stop> {
-    // 앞의 질문이 보내기 전에 멈췄으면 그 표시가 남아 있다.
-    s.talk.set_received(None);
     match parse(line) {
         Input::Open(arg) => {
             let servers = s.tools.servers().await;
@@ -227,45 +206,49 @@ pub(crate) async fn handle(
                     omk_agent::Origin::Bundle => "꾸러미",
                     omk_agent::Origin::Project => "프로젝트",
                 };
+                let mut mark = String::new();
+                if skill.hidden {
+                    mark.push_str(", 직접 부를 때만");
+                }
+                if desk.gathered().shadowed(&skill.id) {
+                    mark.push_str(&format!(", /{} 로 부를 수 없음", visible::line(&skill.id)));
+                }
                 out::say(&format!(
-                    "{} ({origin}) — {}",
+                    "{} ({origin}{mark}) — {}",
                     visible::line(&skill.id),
                     visible::line(&skill.description)
                 ));
             }
         }
-        Input::Unknown(w) => {
-            let (word, rest) = w
-                .split_once(char::is_whitespace)
-                .map_or((w, ""), |(a, b)| (a, b.trim_start()));
-            let name = word.strip_prefix('/').unwrap_or(word);
-            match desk.gathered().commands.iter().find(|c| c.name == name) {
-                Some(command) => {
-                    if crate::commands::has_shell(&command.template) {
-                        out::err("이 명령의 !`…` 는 실행하지 않고 글자 그대로 둡니다");
-                    }
-                    let question = crate::commands::expand(&command.template, rest);
-                    out::say(&visible::line(&question));
-                    let from = command.place.clone().map(|place| Received {
-                        place,
-                        typed: Some(w.to_owned()),
+        Input::Unknown(w) => match desk.called(s, w).await {
+            Err(why) => out::err(&visible::line(&why)),
+            Ok(Called::Filled(f)) => {
+                if f.shell {
+                    out::err(if f.skill.is_some() {
+                        "이 스킬의 !`…` 는 실행하지 않고 글자 그대로 둡니다"
+                    } else {
+                        "이 명령의 !`…` 는 실행하지 않고 글자 그대로 둡니다"
                     });
-                    s.talk.set_received(from);
-                    let scoped = Scoped::enter(s, command.mode);
-                    if scoped.s.opts().access == Access::Full && scoped.before == Access::ReadOnly {
-                        out::err(
-                            "이 명령은 계획 모드 밖에서 돕니다 — 이 질문만 고치고 실행할 수 있습니다.",
-                        );
-                    }
-                    desk.ask(scoped.s, &question, Began::at(unix_now()), screen)
-                        .await?;
                 }
-                None => out::err(&format!(
-                    "모르는 명령입니다: {} — /help 로 볼 수 있습니다",
-                    visible::line(w)
-                )),
+                match &f.skill {
+                    Some(id) => out::say(&format!(
+                        "스킬 {} 의 본문을 함께 보냅니다",
+                        visible::line(id)
+                    )),
+                    None => out::say(&visible::line(&f.question)),
+                }
+                if f.mode == Some(Access::Full) && s.opts().access == Access::ReadOnly {
+                    out::err(
+                        "이 명령은 계획 모드 밖에서 돕니다 — 이 질문만 고치고 실행할 수 있습니다.",
+                    );
+                }
+                desk.ask_called(s, f, Began::at(unix_now()), screen).await?;
             }
-        }
+            Ok(_) => out::err(&format!(
+                "모르는 명령입니다: {} — /help 로 볼 수 있습니다",
+                visible::line(w)
+            )),
+        },
         Input::Model(None) => show_models(desk, &s.opts().model),
         Input::Model(Some(id)) => {
             desk.change_model(s, id).await?;

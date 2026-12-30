@@ -10,6 +10,16 @@
   const TOOL = { cmd: "exec", make: "write", find: "code_nav" }; // 도는 도구의 `name` 은 도구의 이름이다. 무엇에 쓰는지는 조각의 `shown` 에 있다.
   const E = { seq: 1, state: "none", id: null, head: null, blocks: [], sent: 0, next: 1, running: [], todos: [], ended: null, used: 0, n: 0,
     setup: q.get("setup") === "none" ? { model: null, name: null } : q.get("setup") === "model" ? { model: "qwen3-coder-30b", name: null } : { model: "qwen3-coder-30b", name: "todo-web", short: "~/work/todo-web" } };
+  // 부를 수 있는 이름. 세션이 열린 뒤 처음 볼 때만 준다.
+  const NAMES = q.get("names") === "none" ? [] : [
+    { name: "review", description: "바뀐 코드를 본다 <b>굵게</b>", from: "mine", kind: "command", readOnly: true, direct: false },
+    { name: "git:commit", description: "커밋 글을 쓴다", from: "folder", kind: "command", readOnly: false, direct: false },
+    { name: "deep", description: "깊이 찾는다", from: "bundle", kind: "skill", readOnly: false, direct: true }];
+  /** 부른 것이면 질문 조각에 붙는 것. */
+  const filling = (text) => {
+    const n = NAMES.find((x) => x.name === (text.match(/^\/([^\s/]+)(?=\s|$)/) || [])[1]);
+    return !n ? {} : n.kind === "skill" ? { filled: text + "\n\n[Skill " + n.name + " from bundle files.]\n본문", skill: n.name } : { filled: "<img src=x onerror=\"window.__hit=1\"> 을 살펴봐" };
+  };
   const dirty = new Map();
   const files = new Map();
   let undo = false, redo = false;
@@ -31,7 +41,7 @@
     await wait(400 * slow);
     if (E.state !== "opening") return;
     if (q.get("openfail")) { E.state = "none"; add({ kind: "error", text: "모델 서버가 답하지 않습니다.", action: "connect" }); return; }
-    E.id = id || "s" + (++E.n); E.head = Object.assign({}, HEAD, { id: E.id }); E.state = "idle";
+    E.id = id || "s" + (++E.n); E.head = Object.assign({}, HEAD, { id: E.id }); E.state = "idle"; E.opened = E.seq + 1;
     const old = past.get(E.id);
     if (old) { E.blocks = old.blocks.map((b) => ({ ...b, id: E.next++ })); for (const b of E.blocks) dirty.set(b.id, E.seq + 1); E.ended = old.ended; past.delete(E.id); }
     bump();
@@ -51,7 +61,11 @@
     const id = E.id;
     const on = () => E.id === id && E.state !== "stopping" && E.state !== "none";
     E.state = "running"; E.ended = null; E.used = 38000; files.clear(); undo = redo = false;
-    add({ kind: "question", text });
+    const asked = add({ kind: "question", text });
+    if (/^\/[^\s/]*(\s|$)/.test(text)) {
+      if (!filling(text).filled) { add({ kind: "error", text: "모르는 이름입니다: " + text }); E.ended = "failed"; E.state = "idle"; bump(); return; }
+      Object.assign(asked, filling(text)); touch(asked);
+    }
     E.todos = [{ text: "흐름 읽기", state: "done" }, { text: "고치기", state: "doing" }, { text: "시험 돌리기", state: "pending" }]; E.listed = E.seq + 1; bump();
     const run = async (op, name, ms, end, extra) => {
       const b = add(Object.assign({ kind: "tool", op, name, shown: name, state: "running", depth: 0, detail: true }, extra && extra.now));
@@ -125,7 +139,7 @@
       const fresh = all ? win : win.filter((b) => (dirty.get(b.id) || 0) > since);
       const from = all ? 1 : fresh.length ? fresh[0].id : E.next;
       return { seq: E.seq, state: E.state, waits: E.waits || undefined, head: E.head, setup: E.head ? undefined : E.setup, from, blocks: win.filter((b) => b.id >= from || all), used: E.used,
-        running: E.running, servers: E.servers && E.servers.length ? E.servers : undefined, update: E.update, todos: all || (E.listed || 0) > since ? E.todos : null, ended: E.ended, live: E.id && !q.get("noid") && E.state !== "none" ? { id: E.id, state: E.state } : undefined };
+        running: E.running, servers: E.servers && E.servers.length ? E.servers : undefined, update: E.update, todos: all || (E.listed || 0) > since ? E.todos : null, called: E.head && since < E.opened ? NAMES : undefined, ended: E.ended, live: E.id && !q.get("noid") && E.state !== "none" ? { id: E.id, state: E.state } : undefined };
     },
     chat_more: ({ before }) => E.blocks.filter((b) => b.id < before).slice(-100),
     chat_send: ({ text, session }) => { if (E.state !== "idle" || (session != null && (q.get("noid") || session !== E.id))) return { accepted: false, text: "지금은 보낼 수 없습니다." }; work(text); return { accepted: true }; },
@@ -152,7 +166,7 @@
     },
     chat_session_look: async ({ id, before }) => { await wait(120); const v = past.get(id); if (!v || v.state) return { accepted: false, id, blocks: [], more: false, todos: [], error: { text: "세션 파일을 읽지 못했습니다. 까닭:", given: [{ text: "<b>깨진 줄</b>" }] } }; const B = 2 ** 40; const b = v.blocks.filter((x) => !before || x.id + B < before).slice(-200).map((x) => ({ ...x, id: x.id + B })); return { accepted: true, id, head: HEAD, blocks: b, more: b[0].id > B + 1, todos: [], ended: v.ended }; },
     chat_tool: async ({ id }) => { await wait(80); const b = E.blocks.find((x) => x.id === id); if (b && b.change) return { accepted: true, rough: !!q.get("rough"), cut: !!q.get("rough"), rows: [{ t: "del", old: 3, s: "location.href = '/'" }, { t: "add", new: 3, s: "go(next)", code: [{ s: "go", k: "fn" }, { s: "(next)", k: "" }] }] }; return { accepted: true, output: b && b.op === "cmd" ? "src/a.ts(3,1): error TS2322\n" : "내용 " + id }; },
-    chat_tools: () => ({ accepted: true, builtin: ["chat.ide.op.read", "chat.ide.op.edit", "chat.ide.op.cmd"], mcp: q.get("tools") === "none" ? [] : [{ name: "github", state: "on", tools: ["get_issue", "create_pr"], more: false }, { name: "db", state: "failed", tools: [], more: false, why: { text: "시작하지 못했습니다.", given: [{ text: "exit 1", from: "까닭" }], guide: true } }], skills: [{ name: "release-note" }], more: false }),
+    chat_tools: () => ({ accepted: true, builtin: ["chat.ide.op.read", "chat.ide.op.edit", "chat.ide.op.cmd"], mcp: q.get("tools") === "none" ? [] : [{ name: "github", state: "on", tools: ["get_issue", "create_pr"], more: false }, { name: "db", state: "failed", tools: [], more: false, why: { text: "시작하지 못했습니다.", given: [{ text: "exit 1", from: "까닭" }], guide: true } }], skills: [{ name: "deep", direct: true }, { name: "release-note" }], more: false }),
     chat_changed: async ({ session }) => { await wait(40); return session ? { accepted: true, files: [{ path: "src/sort.ts", state: "edited", added: 3, removed: 1, outside: true }], undo: false, redo: false } : { accepted: true, files: [...files.values()].map((f) => ({ ...f })), undo, redo }; },
     chat_diff: async ({ path }) => { await wait(120); const f = files.get(path) || { added: 3, removed: 1 }; return { accepted: true, path, state: "edited", added: f.added, removed: f.removed, rough: !!q.get("rough"), cut: !!q.get("rough"), rows: [{ t: "skip", n: 17 }, { t: "same", old: 18, new: 18, s: "function back(next) {" }, { t: "del", old: 19, s: "  location.href = \"/\";", code: [{ s: "  location.href = ", k: "" }, { s: "\"/\"", k: "str" }, { s: ";", k: "" }] }, { t: "add", new: 19, s: "  go(next); // +" + f.added }, { t: "same", old: 20, new: 20, s: "}" }] }; },
     chat_undo: ({ redo: r, session }) => {

@@ -150,5 +150,13 @@ mod tests {
         let offered = commands("/re", &custom);
         assert_eq!(offered.len(), 2);
         assert_eq!(offered[1].show, "/review");
+        // 스킬도 같은 목록에 나온다(부르는 쪽이 명령 뒤에 잇는다).
+        let with_skill = vec![
+            ("review".to_owned(), "검토한다".to_owned()),
+            ("deep".to_owned(), "깊이 본다".to_owned()),
+        ];
+        let offered = commands("/de", &with_skill);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].show, "/deep");
     }
 }

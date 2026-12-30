@@ -117,6 +117,17 @@ function blockRow(b, num) {
     const asked = el("div", "asked");
     asked.appendChild(el("b", "", t("chat.ide.asked")));
     asked.appendChild(document.createTextNode(b.text || ""));
+    if (b.skill) asked.appendChild(el("div", "calledSkill", "◆ " + t("chat.called.skillCalled", b.skill)));
+    if (b.filled) {
+      const open = S.openRows.has(b.id);
+      const fold = btn((open ? "▾ " : "▸ ") + t(open ? "chat.called.fold" : "chat.called.unfold"), "calledFold", () => {
+        if (!S.openRows.delete(b.id)) S.openRows.add(b.id);
+        refold();
+      });
+      fold.setAttribute("aria-expanded", String(open));
+      asked.appendChild(fold);
+      if (open) asked.appendChild(el("div", "calledFilled", b.filled));
+    }
     wrap.appendChild(asked);
   } else if (b.kind === "answer") {
     wrap.appendChild(answerBox(answerParts(b, 0)));

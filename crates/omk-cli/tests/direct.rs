@@ -1501,6 +1501,118 @@ fn a_custom_command_changes_the_scope_for_one_question() {
     assert!(can_edit(&seen[4]));
 }
 
+/// 명령의 알림 셋은 이 차례로 이어서 나오고, 채운 글이 그대로 모델에 간다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_command_says_its_notices_in_order() {
+    let (url, server) = serve(vec![listed(&[("m", "local")]), says("끝")]);
+    let pc = direct_pc(&url);
+    put(
+        &pc,
+        ".openmake/commands/fix.md",
+        "---\nagent: build\n---\n!`date` 뒤에 $1 을 고쳐\n",
+    );
+    let mut t = pc.terminal(&["agent", "--no-tui", "--plan"]);
+    t.answer("계획> ", "/fix 대문");
+    t.until("끝");
+    t.answer("계획> ", "/plan 고쳐");
+    t.until("모르는 명령입니다: /plan 고쳐 — /help 로 볼 수 있습니다");
+    t.answer("계획> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    let notices = "/fix 대문\n이 명령의 !`…` 는 실행하지 않고 글자 그대로 둡니다\n!`date` 뒤에 대문 을 고쳐\n이 명령은 계획 모드 밖에서 돕니다 — 이 질문만 고치고 실행할 수 있습니다.\n";
+    assert!(r.out.contains(notices), "{}", r.out);
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let body: serde_json::Value =
+        serde_json::from_str(&seen[1][seen[1].find('{').unwrap()..]).unwrap();
+    let last = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        last["content"].as_str().unwrap(),
+        "!`date` 뒤에 대문 을 고쳐"
+    );
+}
+
+/// 숨긴 스킬은 직접 부를 때만 읽고, 제목과 다시 연 화면은 친 글이다. 명령과 이름이 같으면 명령이다.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_hidden_skill_is_called_by_name() {
+    let (url, server) = serve(vec![
+        listed(&[("m", "local")]),
+        says("명령의 답"),
+        asks("skill", json!({"id": "deep", "file": "more.md"})),
+        asks("skill", json!({"id": "look"})),
+        says("끝"),
+        listed(&[("m", "local")]),
+    ]);
+    let pc = direct_pc(&url);
+    put(&pc, ".openmake/commands/look.md", "명령 글\n");
+    for (id, body) in [("deep", "DEEP-BODY"), ("look", "LOOK-BODY")] {
+        put(
+            &pc,
+            &format!(".agents/skills/{id}/SKILL.md"),
+            &format!("---\ndescription: 55@@55\ndisable-model-invocation: true\n---\n{body}\n"),
+        );
+    }
+    put(&pc, ".agents/skills/deep/more.md", "MORE-TEXT\n");
+    let mut t = pc.terminal(&["agent", "--no-tui"]);
+    t.until("스킬 look: 같은 이름의 명령이 있어 /look 는 명령입니다");
+    t.answer("\n> ", "/skills");
+    t.until("deep (사용자, 직접 부를 때만) — 55@@55");
+    t.until("look (사용자, 직접 부를 때만, /look 로 부를 수 없음) — 55@@55");
+    t.answer("\n> ", "/look");
+    t.until("명령의 답");
+    t.answer("\n> ", "/deep 대문");
+    t.until("스킬 deep 의 본문을 함께 보냅니다");
+    t.until("끝");
+    t.answer("\n> ", "/exit");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(!r.out.contains("DEEP-BODY"), "{}", r.out);
+    let r = pc.run(&["agent", "sessions"]);
+    assert!(
+        r.out.contains("/look") && !r.out.contains("명령 글"),
+        "{}",
+        r.out
+    );
+
+    let mut t = pc.full_terminal(&["agent", "--continue"]);
+    t.shown("\x1b[c");
+    t.keys("\x1b[?62c");
+    t.shown("\x1b[?1049h");
+    let past = t.shown("build");
+    assert!(
+        past.contains("/deep") && !past.contains("DEEP-BODY"),
+        "{past}"
+    );
+    t.keys("/de");
+    t.shown("55@@55");
+    t.keys("\x03\x03\x03");
+    let r = t.end();
+    assert_eq!(r.code, Some(0), "{:?}", r.out);
+
+    let seen = server.join().unwrap();
+    assert!(!seen[1].contains("LOOK-BODY"), "{}", seen[1]);
+    assert!(
+        !seen[1].contains("- deep") && !seen[1].contains("- look"),
+        "{}",
+        seen[1]
+    );
+    assert!(
+        seen[2].contains("/deep 대문\\n\\n[Skill deep from user files.")
+            && seen[2].contains("DEEP-BODY"),
+        "{}",
+        seen[2]
+    );
+    assert!(seen[3].contains("MORE-TEXT"), "{}", seen[3]);
+    // 사람이 부르지 않은 것은 모델이 이름을 대도 읽지 못한다.
+    assert!(
+        seen[4].contains("no skill named look; available: deep") && !seen[4].contains("LOOK-BODY"),
+        "{}",
+        seen[4]
+    );
+}
+
 /// `{env:…}` 로 쓴 MCP 설정에는 비밀이 없다 — 모델이 본 글을 그대로 써도 사용자의 파일이 같다.
 #[test]
 fn an_mcp_setting_does_not_spoil_what_is_read_and_written() {

@@ -404,7 +404,7 @@ impl Tools {
         self.mcp.as_ref().map(|m| &*m.servers)
     }
 
-    /// 켜 둔 곁 도구. 스킬은 모델에 보일 것이 있을 때만 참이다.
+    /// 켜 둔 곁 도구. 스킬은 스킬이 하나라도 있으면 참이다.
     pub fn extras(&self) -> ExtraTools {
         self.extras.shown()
     }
@@ -469,6 +469,16 @@ impl Tools {
 
     pub fn skills(&self) -> &[crate::skill::Skill] {
         self.extras.skills()
+    }
+
+    pub(crate) fn skill_open(&self, s: &crate::skill::Skill) -> bool {
+        self.extras.open(s)
+    }
+
+    /// 사람이 직접 부른 스킬의 본문 — 읽으면 모델에도 열린다.
+    pub async fn call_skill(&self, id: &str) -> Result<String, String> {
+        let text = self.extras.call_skill(&self.core, id).await?;
+        Ok(cut(self.clean(&text)))
     }
 
     /// 이 호출이 받은 스킬을 읽는 것이면 그 온 곳.

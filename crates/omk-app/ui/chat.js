@@ -6,7 +6,7 @@ const S = {
   restored: null, liveBlocks: [], liveMore: false, liveHead: null, liveEnded: null, liveTodos: null, lastHead: null,
   opening: undefined, openFrom: null, openSeen: false, openAsk: false, openQuit: false, openWas: "none", dead: null, deadTo: 0, titles: new Map(), hidden: null, looked: new Map(), lookTurn: 0,
   blocks: [], head: null, ended: null, running: [], todos: null, busy: false, again: false,
-  follow: true, scopeAll: false, diffMode: "unified", sending: false, cardAns: -1,
+  follow: true, scopeAll: false, diffMode: "unified", sending: false, sent: null, called: [], cardAns: -1,
   sessions: [], pastData: null, pastOpen: false, pastFind: "", overflowOpen: false, closeAsk: null, popNode: null,
   narrowPane: "flow", whereOpen: null, toolsData: null, doneTabs: new Map(),
   changed: null, changedTurn: 0, toolCache: new Map(), diffCache: new Map(), diffTurn: 0, slid: [],
@@ -173,7 +173,8 @@ function renderAll() {
   renderComposer();
   renderChanges();
 }
-function isWriting() { return $("input").value.trim() !== ""; }
+/** 보내는 중인 글은 받아들여질 때까지 칸에 남아 있을 뿐 쓰는 중이 아니다. */
+function isWriting() { const text = $("input").value; return text.trim() !== "" && text !== S.sent; }
 async function draw() {
   if (S.busy) { S.again = true; return; }
   S.busy = true;
@@ -220,6 +221,8 @@ function acceptView(v, same) {
   if (v.head) S.lastHead = v.head;
   S.liveEnded = v.ended || null;
   if (v.todos !== null && v.todos !== undefined) S.liveTodos = v.todos;
+  // 세션이 열린 뒤 한 번만 온다.
+  if (v.called) S.called = v.called;
   if (oldLive !== S.liveId) {
     S.toolCache.clear();
     S.diffCache.clear();
@@ -582,7 +585,12 @@ function fillToolsPop(host) {
   }
   pop.appendChild(el("h3", "", t("chat.ide.skills")));
   pop.appendChild(el("p", "", t("chat.ide.skillNote")));
-  pop.appendChild(el("p", "", (d.skills || []).map((x) => x.name).join(" · ")));
+  const skills = el("p");
+  (d.skills || []).forEach((x, i) => {
+    skills.append((i ? " · " : "") + x.name);
+    if (x.direct) skills.append(" ", el("span", "calledTag direct", t("chat.called.direct")));
+  });
+  pop.appendChild(skills);
 }
 function renderNarrow() {
   document.body.dataset.pane = S.narrowPane;

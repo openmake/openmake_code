@@ -315,7 +315,7 @@ fn what_was_done_is_told_in_order() {
         .told()
         .iter()
         .map(|t| match t {
-            Told::Said(_, text) => (*text).to_owned(),
+            Told::Said(_, text) | Told::Asked { typed: text, .. } => (*text).to_owned(),
             Told::Called(c) => format!("{} {} {} {:?}", c.question, c.inner, c.call.name, c.result),
         })
         .collect();
@@ -381,7 +381,7 @@ fn how_things_ended_is_read_back() {
     let ends = |c: &Conversation| -> Vec<_> {
         let of = |t: Told<'_>| match t {
             Told::Called(c) => Some((c.settled, c.finish)),
-            Told::Said(..) => None,
+            Told::Said(..) | Told::Asked { .. } => None,
         };
         c.told().into_iter().filter_map(of).collect()
     };
@@ -422,4 +422,21 @@ fn how_things_ended_is_read_back() {
     assert_eq!((old.last_model(), old.last_finish()), (None, None));
     let odd: Vec<_> = lines.iter().map(|l| l.replace("denied", "later")).collect();
     assert_eq!(ends(&read(&odd).conversation)[0].0, None);
+}
+
+#[test]
+fn a_typed_field_with_an_origin_is_not_used() {
+    let line = format!(
+        "{HEAD}\n{{\"type\":\"user\",\"n\":0,\"text\":\"채운 글\",\"typed\":\"/mine 가\",\"origin\":{{\"kind\":\"folder\",\"path\":\"/w\",\"typed\":\"/look 가\"}}}}"
+    );
+    let back = load(line.as_bytes()).unwrap();
+    assert_eq!(back.conversation.first_question(), Some("/look 가"));
+    assert!(
+        back.notices.iter().any(|n| n.contains("typed")),
+        "{:?}",
+        back.notices
+    );
+    let line = format!("{HEAD}\n{{\"type\":\"user\",\"n\":0,\"text\":\"글\",\"typed\":7}}");
+    let back = load(line.as_bytes()).unwrap();
+    assert_eq!(back.conversation.first_question(), Some("글"));
 }

@@ -7,6 +7,7 @@ use omk_agent::{Finish, How};
 use serde::Serialize;
 
 use super::blocks::{self, Part};
+use super::called::{CalledName, CalledNames};
 use super::changes::UndoneFile;
 use super::tools::Count;
 use super::work::{Ended, Mcp, Op, Tally, Touched};
@@ -53,6 +54,11 @@ pub enum Update {
     Changed {
         path: String,
         kind: ChangeKind,
+    },
+    /// 방금 보낸 질문이 명령이나 스킬을 불렀다 — 모델에 간 글과 부른 스킬의 id.
+    Filled {
+        filled: Option<String>,
+        skill: Option<String>,
     },
     Note(Line),
     Error(Line, Option<Action>),
@@ -140,12 +146,21 @@ pub struct Head {
     /// 이 대화의 세션. 화면은 [`crate::sessions::State::Now`] 로 받는다.
     #[serde(skip)]
     pub id: Option<String>,
+    /// 부를 수 있는 이름. 화면은 [`View::called`] 로 받는다.
+    #[serde(skip)]
+    pub called: CalledNames,
 }
 
 /// 앞에 나눈 글 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Said {
-    Question(String),
+    Question {
+        text: String,
+        /// 명령이나 스킬을 불렀으면 모델에 간 글.
+        filled: Option<String>,
+        /// 부른 스킬의 id.
+        skill: Option<String>,
+    },
     Answer(String),
     /// 그때 부른 도구. 결과가 없으면 `end` 는 어떻게 된 것인지만 안다.
     Tool {
@@ -211,6 +226,10 @@ pub enum Block {
     Question {
         id: u64,
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filled: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        skill: Option<String>,
     },
     Answer {
         id: u64,
@@ -400,6 +419,9 @@ pub struct View {
     pub servers: Vec<String>,
     /// 할 일 목록. 화면이 본 뒤로 그대로면 `None`, 없어졌으면 빈 목록이다.
     pub todos: Option<Vec<Todo>>,
+    /// 부를 수 있는 이름. 세션이 열린 뒤 처음 볼 때만 있다 — 여는 동안에는 바뀌지 않는다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub called: Option<Vec<CalledName>>,
     /// 지금 열려 있는 세션. 없으면 자리째 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<Live>,
@@ -477,6 +499,8 @@ pub struct Model {
     todos: Vec<Todo>,
     /// 할 일 목록이 마지막으로 바뀐 때.
     listed: u64,
+    /// 준비가 끝난 때.
+    opened: u64,
     /// 무엇이든 바뀔 때마다 는다.
     seq: u64,
     /// 다음 조각의 번호. 새 대화에서도 이어 간다.
@@ -513,6 +537,7 @@ impl Model {
             used: 0,
             todos: Vec::new(),
             listed: 0,
+            opened: 0,
             seq: 0,
             next_id: 1,
             kept: Vec::new(),
@@ -730,6 +755,7 @@ impl Model {
                 }
             }
             Update::Changed { path, kind } => self.changed(path, kind),
+            Update::Filled { filled, skill } => self.fill(filled, skill),
             Update::Note(line) => {
                 self.close_answer();
                 self.add(|id| Block::Note { id, depth, line });
@@ -753,6 +779,19 @@ impl Model {
             }),
             // 하위 에이전트의 목록은 이 대화의 것이 아니다.
             Update::Task { .. } | Update::Todo(_) => {}
+        }
+    }
+
+    /// 마지막 질문에 붙인다.
+    fn fill(&mut self, now: Option<String>, id: Option<String>) {
+        let asked = self.kept.iter_mut().rev().find_map(|k| match &mut k.block {
+            Block::Question { filled, skill, .. } => Some((filled, skill, &mut k.seq)),
+            _ => None,
+        });
+        if let Some((filled, skill, seq)) = asked {
+            (*filled, *skill) = (now, id);
+            self.seq += 1;
+            *seq = self.seq;
         }
     }
 
@@ -831,7 +870,16 @@ impl Model {
                 self.ended = ended;
                 for s in said {
                     match s {
-                        Said::Question(text) => self.add(|id| Block::Question { id, text }),
+                        Said::Question {
+                            text,
+                            filled,
+                            skill,
+                        } => self.add(|id| Block::Question {
+                            id,
+                            text,
+                            filled,
+                            skill,
+                        }),
                         Said::Answer(text) => {
                             self.answer(&text);
                             self.close_answer();
@@ -859,6 +907,7 @@ impl Model {
             (Opening, In::Opened(head)) => {
                 self.head = Some(head);
                 self.enter(Idle);
+                self.opened = self.seq;
                 self.withdraw()
             }
             (Opening, In::Failed(line)) => {
@@ -884,6 +933,8 @@ impl Model {
                 self.add(|id| Block::Question {
                     id,
                     text: text.clone(),
+                    filled: Option::None,
+                    skill: Option::None,
                 });
                 vec![Out::EngineSend(text)]
             }
@@ -1031,6 +1082,9 @@ impl Model {
             running: self.now(),
             servers: self.servers.clone(),
             todos: (since == 0 || self.listed > since).then(|| self.todos.clone()),
+            called: (self.head.as_ref())
+                .filter(|_| since < self.opened)
+                .map(|h| h.called.list.to_vec()),
             live: self.live(),
             setup: None,
             update: None,
@@ -1116,6 +1170,14 @@ mod tests {
             context: 1000,
             lines: vec![],
             id: Some("s".into()),
+            called: CalledNames::default(),
+        }
+    }
+    fn question(text: &str) -> Said {
+        Said::Question {
+            text: text.into(),
+            filled: None,
+            skill: None,
         }
     }
     fn idle() -> Model {
@@ -1226,6 +1288,81 @@ mod tests {
     }
     const RESULT: Option<&str> = Some("고쳤습니다(+1 −0)");
 
+    /// 채운 글은 보낸 질문에 붙고, 이어 연 대화의 것과 같다. 도는 것이 없으면 버린다.
+    #[test]
+    fn what_was_filled_is_kept_with_the_question() {
+        let filled = || {
+            In::Update(Update::Filled {
+                filled: Some("채운 글".into()),
+                skill: Some("deep".into()),
+            })
+        };
+        let mut m = idle();
+        m.step(In::Send("/deep".into()));
+        m.step(In::Update(Update::Note("알림".into())));
+        let seq = m.view(0).seq;
+        m.step(filled());
+        let asked = |b: &Block| {
+            matches!(b, Block::Question { text, filled: Some(f), skill: Some(s), .. }
+                if text == "/deep" && f == "채운 글" && s == "deep")
+        };
+        assert!(asked(&m.view(seq).blocks[0]), "{:?}", m.view(seq).blocks);
+        let past = Model::of_past(vec![Said::Question {
+            text: "/deep".into(),
+            filled: Some("채운 글".into()),
+            skill: Some("deep".into()),
+        }]);
+        assert!(asked(&past.view(0).blocks[0]));
+
+        m.step(In::Stop);
+        let seq = m.view(0).seq;
+        m.step(filled());
+        assert_eq!(m.view(0).seq, seq);
+        let plain = serde_json::to_value(&idle_asked().view(0).blocks[0]).unwrap();
+        assert!(plain.get("filled").is_none() && plain.get("skill").is_none());
+    }
+
+    fn idle_asked() -> Model {
+        let mut m = idle();
+        m.step(In::Send("그냥".into()));
+        m
+    }
+
+    /// 이름의 목록은 세션이 열린 뒤 처음 볼 때만 싣는다 — 답이 흐르는 동안 되풀이하지 않는다.
+    #[test]
+    fn the_names_are_given_once_after_opening() {
+        let mut m = Model::new();
+        m.step(In::Open);
+        let opening = m.view(0);
+        assert_eq!(opening.called, None);
+        let name = CalledName {
+            name: "look".into(),
+            description: String::new(),
+            from: "mine",
+            kind: "command",
+            read_only: false,
+            direct: false,
+        };
+        m.step(In::Opened(Head {
+            called: CalledNames {
+                list: [name.clone()].into(),
+                hidden: false,
+            },
+            ..head()
+        }));
+        let v = m.view(opening.seq);
+        assert_eq!(v.called, Some(vec![name]));
+        assert!(
+            serde_json::to_value(&v).unwrap()["head"]
+                .get("called")
+                .is_none()
+        );
+        m.step(In::Send("안녕".into()));
+        assert_eq!(m.view(v.seq).called, None);
+        // 창을 다시 열면 처음부터 본다.
+        assert!(m.view(0).called.is_some());
+    }
+
     #[test]
     fn opens_and_sends() {
         let mut m = Model::new();
@@ -1250,7 +1387,9 @@ mod tests {
             blocks(&m),
             [Block::Question {
                 id: 1,
-                text: "안녕".into()
+                text: "안녕".into(),
+                filled: None,
+                skill: None,
             }]
         );
     }
@@ -1528,7 +1667,7 @@ mod tests {
     /// 열지 않은 대화의 번호는 열린 대화의 것과 겹치지 않는다.
     #[test]
     fn a_stored_row_has_a_number_of_its_own() {
-        let m = Model::of_past(vec![Said::Question("하나".into())]);
+        let m = Model::of_past(vec![question("하나")]);
         assert!(m.view(0).blocks.iter().all(|b| b.id() >= STORED));
         assert!(asked().view(0).blocks.iter().all(|b| b.id() < STORED));
     }
@@ -1760,11 +1899,7 @@ mod tests {
     fn a_past_talk_tells_what_it_uses_before_a_question() {
         let mut m = Model::default();
         m.step(In::Open);
-        m.step(In::Past(
-            vec![Said::Question("앞".into())],
-            "끝".into(),
-            None,
-        ));
+        m.step(In::Past(vec![question("앞")], "끝".into(), None));
         m.step(In::Opened(head()));
         let seen = m.view(0).seq;
         up(&mut m, Update::Used(12));
@@ -1970,7 +2105,7 @@ mod tests {
         let mut m = Model::new();
         m.step(In::Open);
         let said = vec![
-            Said::Question("하나".into()),
+            question("하나"),
             tool(1, 0, Ok(ok)),
             tool(2, 1, Err(ToolState::Stopped)),
             Said::Answer("답".into()),

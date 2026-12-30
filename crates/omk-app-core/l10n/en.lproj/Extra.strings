@@ -213,7 +213,7 @@
 "chat.folder.home" = "This opens your entire home folder. Choosing a project folder is recommended.";
 "chat.folder.shared" = "This folder is also connected to tasks on the web. If both edit the same file, one of them may be refused.";
 "chat.closed" = "The session stopped unexpectedly. Start a new session.";
-"chat.notSent.command" = "Commands starting with / are not used in the app. Use the buttons in the window.";
+"chat.notSent.command" = "This command is not used in the app. Use the buttons in the window.";
 "chat.notSent.long" = "The text is too long. Send it in parts.";
 "chat.notSent.now" = "You cannot send a message right now.";
 "connect.send.title" = "Send the key?";
@@ -430,7 +430,7 @@
 "chat.ide.folder" = "Folder";
 "chat.ide.folderGone" = "Folder is gone";
 "chat.ide.groupSummary" = "Task · %ld files · %ld commands";
-"chat.ide.inputPh" = "Describe the task. @ adds a file";
+"chat.ide.inputPh" = "Describe the task. / for commands and skills, @ for files";
 "chat.ide.atFiles" = "Files to add";
 "chat.ide.keptChanged" = "Changed since, left as is";
 "chat.ide.linkDown" = "Not connected";
@@ -569,3 +569,22 @@
 "chat.ide.update" = "Version v%@ available";
 "chat.ide.updateNow" = "Update now";
 "chat.ide.updateNote" = "A window asks before the download starts. If a session is open, it asks again before installing.";
+
+/* Commands and skills called by name. */
+"chat.called.unknown" = "Unknown name: %@ — for a path, write it like /tmp/.";
+"chat.called.skillUnread" = "Could not read the skill. Reason:";
+"chat.called.shellCommand" = "The !`…` parts of this command are not run. They are sent as text.";
+"chat.called.shellSkill" = "The !`…` parts of this skill are not run. They are sent as text.";
+"chat.called.list" = "Commands and skills";
+"chat.called.before" = "Shown after you send the first message";
+"chat.called.noMatch" = "No matching name";
+"chat.called.unfold" = "Show the text sent to the model";
+"chat.called.fold" = "Hide the text sent to the model";
+"chat.called.skillCalled" = "Skill called: %@";
+"chat.called.command" = "Command";
+"chat.called.skill" = "Skill";
+"chat.called.readOnly" = "Read-only";
+"chat.called.direct" = "Only when you call it";
+"chat.called.from.mine" = "Yours";
+"chat.called.from.bundle" = "Bundle";
+"chat.called.from.folder" = "This folder";

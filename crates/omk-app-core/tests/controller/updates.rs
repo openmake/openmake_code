@@ -534,10 +534,13 @@ fn quitting_before_github_answers_does_not_lose_the_day() {
 fn writing_holds_the_daily_question() {
     let a = App::serverless(Settings::default(), |_| {});
     a.handle.focused(true);
+    a.answered(End::Failed);
+    assert_eq!(a.say("질문"), None);
     a.handle.writing(true);
-    a.answered(End::Finished);
+    a.talk(done(End::Finished));
+    a.chat();
     assert_eq!(a.front(), None);
-    a.handle.writing(false);
+    // 화면이 아직 비우지 못한 보낸 글은 쓰던 글이 아니다 — 답이 화면보다 먼저 와도 묻는다.
     a.answered(End::Finished);
     assert_eq!(a.front().as_deref(), Some(DAILY));
 }

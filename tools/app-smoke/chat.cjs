@@ -20,15 +20,16 @@ const MODEL = 'smoke-model';
 /** 글로만 보여야 하는 것 — HTML 로 읽히면 `__hit` 이 선다. */
 const BAD = '<img src=x onerror="window.__hit=1">';
 
-/** 가짜 모델 서버 — 정해 둔 답을 차례로 준다. `hold` 면 `release` 까지 답을 끝내지 않는다. */
+/** 가짜 모델 서버 — 정해 둔 답을 차례로 준다. `hold` 면 `release` 까지 답을 끝내지 않는다. `opens` 가 있으면 그것이 끝나야 모델의 목록을 준다. */
 async function fakeModel() {
-  const s = { asked: [], replies: [], auth: new Set(), held: 0, release: () => {} };
+  const s = { asked: [], replies: [], auth: new Set(), held: 0, release: () => {}, opens: null };
   const app = http.createServer((req, res) => {
     let body = '';
     req.on('data', (d) => { body += d; });
     req.on('end', async () => {
       s.auth.add(req.headers.authorization ?? null);
       if (req.method === 'GET' && req.url === '/v1/models') {
+        await s.opens;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ data: [{ id: MODEL, context_length: 32768 }] }));
         return;
@@ -539,6 +540,71 @@ async function step(name, f) {
       assert.equal(releases.asked.length, 1, '하루에 한 번보다 자주 물었다');
       app.pick('Quit');
       assert.equal(await app.exited(20000), 0);
+    });
+    await step('`/` 로 고르면 채우기만 하고, 보내면 채운 글을 접어 보이며, 바로 끝난 답 뒤에도 날마다의 확인을 묻는다', async () => {
+      // 날마다의 확인은 아직 답하지 않은 사람에게만 묻는다. 그래서 집도 앱도 새것이다.
+      const fresh = path.join(root, 'fresh');
+      const commands = path.join(fresh, '.openmake', 'commands');
+      fs.mkdirSync(commands, { recursive: true });
+      fs.writeFileSync(path.join(commands, 'look.md'), `---\ndescription: 본다 ${BAD}\nagent: plan\n---\n${BAD} $1 을 살펴봐\n`);
+      app = launch(EXE, fresh, { OMK_SMOKE_RELEASES: releases.url });
+      await until('메뉴', () => app.menu.includes('Chat'), FIRST_WINDOW_MS);
+      app.pick('Chat');
+      await press(app, 'chat', 'chat.ide.findLocal');
+      await press(app, 'connect', 'connect.have.address');
+      await type(app, 'connect', 'connect.address', model.url);
+      await press(app, 'connect', 'connect.test');
+      await until('모델', () => see(app, 'connect', `[...(field(${words('connect.model')})?.options ?? [])].some((o) => o.value === ${JSON.stringify(MODEL)})`));
+      await press(app, 'connect', 'connect.save');
+      await app.sees('chat', `✓ ${MODEL}`, FIRST_WINDOW_MS);
+      // 폴더를 고르면 세션이 열린다. 모델의 목록을 기다리게 해, 여는 사이에 이름을 친다.
+      let letOpen;
+      model.opens = new Promise((r) => { letOpen = r; });
+      app.folder(work);
+      const input = `field(${words('chat.ide.inputPh')})`;
+      await until('입력 칸', () => see(app, 'chat', `!!${input}`), FIRST_WINDOW_MS);
+      const asked = model.asked.length;
+      const typed = () => see(app, 'chat', `${input}.value`);
+
+      await type(app, 'chat', 'chat.ide.inputPh', '/lo');
+      await until('여는 사이의 한 줄', () => has(app, 'chat', 'chat.called.before'));
+      letOpen();
+      await until('이름 하나', () => see(app, 'chat', `all("[role=option]").length === 1 && name(all("[role=option]")[0]).includes("/look")`));
+      await plain('chat');
+      await see(app, 'chat', `(${input}.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })), true)`);
+      await until('채움', async () => await typed() === '/look ');
+      await sleep(300);
+      assert.equal(model.asked.length, asked, '골랐는데 보냈다');
+
+      model.replies.push({ text: '살펴봤습니다' });
+      await ask('/look 대문');
+      await app.sees('chat', '살펴봤습니다');
+      assert.equal(model.asked.length, asked + 1);
+      const sent = model.asked.at(-1);
+      assert.ok(sent.messages.at(-1).content.includes(`${BAD} 대문 을 살펴봐`), JSON.stringify(sent.messages.at(-1)));
+      assert.ok(!sent.tools.some((x) => x.function.name === 'edit'), '읽기만 하는 명령에 고치는 도구를 주었다');
+      // 답이 화면이 칸을 비우는 것보다 먼저 끝난다. 그래도 첫 답 뒤에 묻는다.
+      await until('날마다의 확인', () => has(app, 'dialog', 'update.daily.title'), FIRST_WINDOW_MS);
+      await app.esc();
+
+      const filled = `${BAD} 대문 을 살펴봐`;
+      const shown = () => see(app, 'chat', `document.body.innerText.includes(${JSON.stringify(filled)})`);
+      assert.equal(await shown(), false, '채운 글이 펴져 있다');
+      await pressIt(app, 'chat', '채운 글 펴기', `all("button").find((e) => name(e).endsWith(${words('chat.called.unfold')}))`);
+      await until('채운 글', shown);
+      await plain('chat');
+      await pressIt(app, 'chat', '채운 글 접기', `all("button").find((e) => name(e).endsWith(${words('chat.called.fold')}))`);
+      await until('접힘', async () => await shown() === false);
+
+      // 새 탭은 세션이 열리기 전이라 이름을 읽지 않는다. 그래도 첫 질문으로 부를 수 있고, 모르는 이름은 모델에 가지 않는다.
+      await press(app, 'chat', 'chat.ide.newSession');
+      await type(app, 'chat', 'chat.ide.inputPh', '/lo');
+      await until('열기 전의 한 줄', () => has(app, 'chat', 'chat.called.before'));
+      assert.equal(await see(app, 'chat', 'all("[role=option]").length'), 0, '앞 세션의 이름을 보였다');
+      await ask('/없는이름');
+      await until('모르는 이름', () => has(app, 'chat', ['chat.called.unknown', '/없는이름']));
+      await until('쉼', () => !running());
+      assert.equal(model.asked.length, asked + 1, '모르는 이름을 모델에 물었다');
     });
     ok = true;
   } finally {

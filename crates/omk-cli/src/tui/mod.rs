@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use omk_agent::{Access, Event, Message, Tools};
+use omk_agent::{Access, Event, Speaker, Told, Tools};
 use omk_bridge_host::visible;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep_until;
@@ -332,21 +332,19 @@ async fn running(tools: &Tools, at: Instant) -> String {
 }
 
 /// 이어 하는 세션의 지난 대화를 싣는다. 도구 결과는 싣지 않는다.
-fn show_past<'m>(app: &mut App, past: impl Iterator<Item = &'m Message>) {
+fn show_past(app: &mut App, past: Vec<Told<'_>>) {
     for m in past {
         match m {
-            Message::User(q) => app.past_question(q),
-            Message::Assistant { text, tool_calls } => {
-                if !text.trim().is_empty() {
-                    app.talk.answer(text);
-                    app.talk.end_answer();
-                }
-                for c in tool_calls {
-                    let line = format!("\x1b[2m· {}\x1b[0m", shown::call(c));
-                    app.talk.say(&line, 0);
-                }
+            Told::Said(Speaker::User, q) | Told::Asked { typed: q, .. } => app.past_question(q),
+            Told::Said(Speaker::Model, text) => {
+                app.talk.answer(text);
+                app.talk.end_answer();
             }
-            Message::System(_) | Message::Tool { .. } => {}
+            Told::Called(c) if !c.inner => {
+                let line = format!("\x1b[2m· {}\x1b[0m", shown::call(c.call));
+                app.talk.say(&line, 0);
+            }
+            Told::Called(_) => {}
         }
     }
 }
@@ -388,8 +386,15 @@ async fn talk(desk: &Desk<'_>, s: &mut Session, (wire, msgs): Wires) -> Result<(
         .commands
         .iter()
         .map(|c| (c.name.clone(), c.description.clone()))
+        .chain(
+            desk.gathered()
+                .skills
+                .iter()
+                .filter(|k| !desk.gathered().shadowed(&k.id))
+                .map(|k| (k.id.clone(), k.description.clone())),
+        )
         .collect();
-    show_past(&mut ui.app, s.talk.history());
+    show_past(&mut ui.app, s.talk.told());
     out::err(repl::WELCOME);
     if s.opts().access == Access::ReadOnly {
         out::err(repl::PLANNING);

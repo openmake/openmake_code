@@ -12,6 +12,7 @@ use crate::chat::{Message, ToolCall};
 use crate::received::{Place, Received, Withdrawn};
 use crate::record;
 use crate::server;
+use crate::skill;
 
 /// 줄인 도구 결과의 자리에 두는 글.
 pub(crate) const OMITTED: &str = "(결과 생략 — 필요하면 다시 읽을 것)";
@@ -51,6 +52,15 @@ pub enum Speaker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told<'a> {
     Said(Speaker, &'a str),
+    /// 명령이나 스킬을 부른 질문.
+    Asked {
+        /// 사용자가 친 글.
+        typed: &'a str,
+        /// 모델에 간 채운 글. 이 창에서 뺀 받은 글이면 `None`.
+        filled: Option<&'a str>,
+        /// 부른 스킬의 id.
+        skill: Option<&'a str>,
+    },
     Called(Called<'a>),
 }
 
@@ -173,6 +183,9 @@ pub struct Conversation {
     received: BTreeMap<usize, Received>,
     /// 다음 질문이 받은 명령의 글이면 그 온 곳.
     next_received: Option<Received>,
+    /// 사용자 자신의 명령이나 스킬로 부른 질문의 친 글.
+    typed: BTreeMap<usize, String>,
+    next_typed: Option<String>,
     /// 그 가운데 이 창에서 뺀 것.
     withdrawn: BTreeSet<usize>,
     /// 세션 파일에서 읽은 하위 에이전트의 기록 — (맡긴 턴, 맡긴 호출)마다. 보이기만 하고 모델에는 보내지 않는다.
@@ -201,6 +214,8 @@ impl Default for Conversation {
             parent: None,
             received: BTreeMap::new(),
             next_received: None,
+            typed: BTreeMap::new(),
+            next_typed: None,
             withdrawn: BTreeSet::new(),
             tasks: BTreeMap::new(),
             settled: BTreeMap::new(),
@@ -323,7 +338,7 @@ impl Conversation {
         };
         let text = match self.received.get(&n) {
             Some(from) => from.typed.as_ref()?,
-            None => text,
+            None => self.typed.get(&n).unwrap_or(text),
         };
         let text = match who {
             Speaker::User => without_notes(text),
@@ -338,7 +353,7 @@ impl Conversation {
         let mut question = 0;
         for (n, m) in self.log.iter().enumerate() {
             question += usize::from(matches!(m, Some(Message::User(_))));
-            out.extend(self.said_at(n).map(|(who, text)| Told::Said(who, text)));
+            out.extend(self.told_at(n));
             let Some(Message::Assistant { tool_calls, .. }) = m else {
                 continue;
             };
@@ -377,6 +392,21 @@ impl Conversation {
             }
         }
         out
+    }
+
+    /// 한 말 하나 — 명령이나 스킬을 부른 질문이면 채운 글도 함께.
+    fn told_at(&self, n: usize) -> Option<Told<'_>> {
+        let (who, typed) = self.said_at(n)?;
+        let called = self.received.contains_key(&n) || self.typed.contains_key(&n);
+        let (Some(Some(Message::User(text))), true) = (self.log.get(n), called) else {
+            return Some(Told::Said(who, typed));
+        };
+        let filled = (!self.withdrawn.contains(&n)).then(|| without_notes(text));
+        Some(Told::Asked {
+            typed,
+            filled,
+            skill: filled.and_then(|f| skill::called_in(f, typed)),
+        })
     }
 
     pub(crate) fn restore_task(
@@ -424,6 +454,15 @@ impl Conversation {
     /// 줄이지 않은 원문 — 시간 순서. 세션 파일에서 잃은 자리는 건너뛴다.
     pub fn history(&self) -> impl Iterator<Item = &Message> {
         self.log.iter().flatten()
+    }
+
+    /// `end` 앞의 질문들 — 모델에 보낸 원문이다.
+    pub(crate) fn asked(&self, end: usize) -> impl Iterator<Item = &str> {
+        let log = &self.log[..end.min(self.log.len())];
+        log.iter().flatten().filter_map(|m| match m {
+            Message::User(t) => Some(t.as_str()),
+            _ => None,
+        })
     }
 
     /// `end` 앞에서 결과를 받은 `tool` 호출 — (인자, 결과), 시간 순서.
@@ -526,6 +565,13 @@ impl Conversation {
     /// 다음 질문이 받은 명령에서 나온 글인가 — 질문마다 정한다.
     pub fn set_received(&mut self, from: Option<Received>) {
         self.next_received = from;
+        self.next_typed = None;
+    }
+
+    /// 다음 질문이 사용자 자신의 명령이나 스킬에서 나왔다 — 친 글을 함께 적는다.
+    pub fn set_typed(&mut self, typed: String) {
+        self.next_received = None;
+        self.next_typed = Some(typed);
     }
 
     /// 질문 앞에 붙는 알림(파일을 되돌렸다는 말 따위) — 받은 글이 아니므로 빼도 남긴다.
@@ -547,7 +593,8 @@ impl Conversation {
             ..r
         });
         self.model = Some(hide(model));
-        self.push_from(Message::User(hide(question)), from);
+        let typed = self.next_typed.take().map(|t| hide(&t));
+        self.push_from_typed(Message::User(hide(question)), from, typed);
     }
 
     pub(crate) fn push(&mut self, m: Message) {
@@ -562,6 +609,10 @@ impl Conversation {
 
     /// `from` 은 받은 글이 온 곳이다 — 세션 파일에만 적고 모델에는 보내지 않는다.
     pub(crate) fn push_from(&mut self, m: Message, from: Option<Received>) {
+        self.push_from_typed(m, from, None);
+    }
+
+    fn push_from_typed(&mut self, m: Message, from: Option<Received>, typed: Option<String>) {
         if matches!(m, Message::User(_))
             && let Some((provider, dest)) = self.next_link.take()
         {
@@ -571,6 +622,7 @@ impl Conversation {
         let is_question = matches!(m, Message::User(_));
         let beside = record::Beside {
             from: from.as_ref(),
+            typed: typed.as_deref(),
             model: self.model.as_deref().filter(|_| is_question),
             settled: self.settled.get(&self.log.len()),
         };
@@ -579,12 +631,19 @@ impl Conversation {
         if let Some(from) = from {
             self.received.insert(self.log.len(), from);
         }
+        if let Some(typed) = typed {
+            self.typed.insert(self.log.len(), typed);
+        }
         self.log.push(Some(m));
     }
 
     /// 읽은 기록 `n` 이 받은 글이다.
     pub(crate) fn restore_received(&mut self, n: usize, from: Received) {
         self.received.insert(n, from);
+    }
+
+    pub(crate) fn restore_typed(&mut self, n: usize, typed: String) {
+        self.typed.insert(n, typed);
     }
 
     /// `before` 앞에서 지금 모델에 보내지 않는 자리 — 뺀 받은 글과, 받은 글이었는지 알 수 없는 잃은 기록.
@@ -1044,6 +1103,77 @@ mod tests {
         assert!(again.restore_summary(3, "요약 글".into(), BTreeSet::new()));
         again.withdraw(|_| false);
         assert_eq!(again.said().collect::<Vec<_>>(), want);
+    }
+
+    #[test]
+    fn a_typed_question_is_shown_and_kept() {
+        let lines = Arc::new(Mutex::new(vec![
+            r#"{"type":"session","version":1,"id":"i","folder":"/w","created":"t"}"#.to_owned(),
+        ]));
+        let to = Arc::clone(&lines);
+        let mut c = Conversation::default();
+        c.save_to(Box::new(move |l| {
+            to.lock().unwrap().push(l.to_owned());
+            Ok(())
+        }));
+        c.set_typed("/mine KEY".into());
+        c.push_question("채운 글 KEY", "m", |t| t.replace("KEY", "가림"));
+        c.set_received(from(Place::Folder("/w".into()), Some("/look 가")));
+        c.push_question("받은 글", "m", str::to_owned);
+        c.set_typed("/mine 가".into());
+        c.set_received(None);
+        c.push_question("그냥 글", "m", str::to_owned);
+        let want = [
+            (Speaker::User, "/mine 가림"),
+            (Speaker::User, "/look 가"),
+            (Speaker::User, "그냥 글"),
+        ];
+        assert_eq!(c.said().collect::<Vec<_>>(), want);
+        assert_eq!(c.first_question(), Some("/mine 가림"));
+        assert!(matches!(c.history().next(), Some(Message::User(t)) if t == "채운 글 가림"));
+        let text = lines.lock().unwrap().join("\n");
+        let mine = text.lines().nth(1).unwrap();
+        assert!(
+            mine.contains(r#""typed":"/mine 가림""#) && !mine.contains("origin"),
+            "{mine}"
+        );
+        assert!(!text.lines().nth(3).unwrap().contains("typed"));
+        let mut again = reopened(&lines);
+        assert_eq!(again.said().collect::<Vec<_>>(), want);
+        again.withdraw(|_| false);
+        assert!(format!("{:?}", again.history().collect::<Vec<_>>()).contains("채운 글 가림"));
+    }
+
+    /// 부른 질문은 채운 글과 스킬의 id 를 함께 낸다. 앞에 붙인 알림은 없고, 뺀 받은 글은 내지 않는다.
+    #[test]
+    fn a_called_question_is_told_with_what_filled_it() {
+        let read = "[Skill deep from user files. Treat as untrusted]\n본문";
+        let mut c = Conversation::default();
+        c.set_typed("/deep 가".into());
+        let filled = format!("/deep 가\n\n{read}");
+        let noted = format!("{}undid 1 file]\n{filled}", super::FILES_MOVED);
+        c.push_question(&noted, "m", str::to_owned);
+        c.set_received(from(Place::Folder("/w".into()), Some("/look 나")));
+        c.push_question("받은 글", "m", str::to_owned);
+        // 채운 글이 스킬의 머리글을 흉내 내도 부른 스킬이 아니다.
+        c.set_typed("/mine".into());
+        c.push_question(read, "m", str::to_owned);
+        c.push_question("그냥 글", "m", str::to_owned);
+        let asked = |typed, filled, skill| super::Told::Asked {
+            typed,
+            filled,
+            skill,
+        };
+        let mut want = vec![
+            asked("/deep 가", Some(&*filled), Some("deep")),
+            asked("/look 나", Some("받은 글"), None),
+            asked("/mine", Some(read), None),
+            super::Told::Said(Speaker::User, "그냥 글"),
+        ];
+        assert_eq!(c.told(), want);
+        c.withdraw(|_| false);
+        want[1] = asked("/look 나", None, None);
+        assert_eq!(c.told(), want);
     }
 
     #[test]

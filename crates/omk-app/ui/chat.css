@@ -431,3 +431,17 @@ html[data-where="under"] #center>#top #whereServers>button small{display:inline;
 /* 처음 화면에 남는 알림 한 줄은 입력 칸과 폭을 맞춘다. */
 html[data-look="dev"] body[data-first="3"] #flow .row{max-width:620px;width:100%;margin:0 auto;border-bottom:0}
 html[data-look="dev"] .btn:disabled,html[data-look="dev"] .where .pop button:disabled{background:none;color:var(--tx3);opacity:.6;cursor:default}
+
+/* `/이름` 을 고르는 목록 — `@` 목록과 같은 자리에 뜬다. */
+.atList .called{display:flex;gap:10px;align-items:baseline;min-height:32px;font-family:var(--sans)}
+.atList .called .nm{font-family:var(--mono);font-weight:600;min-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.atList .called .ds{flex:1;min-width:0;color:var(--tx3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.atList .none{margin:0;padding:10px 12px;color:var(--tx3);font-size:13px}
+.calledTag{flex:0 0 auto;font-size:11.5px;border:1px solid var(--line2);border-radius:99px;padding:0 7px;color:var(--tx3);white-space:nowrap}
+.calledTag.ro{color:var(--ok);border-color:var(--ok)}
+.calledTag.direct{color:var(--warn);border-color:var(--warn)}
+/* 질문 아래의 부른 스킬과 접은 채운 글. */
+.calledSkill{margin-top:4px;color:var(--tx3);font-size:13px}
+.calledFold{display:block;margin-top:4px;color:var(--info);padding:0;min-height:24px;font-size:13px;font-weight:600}
+.calledFilled{margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--code);border:1px solid var(--line);border-radius:6px;padding:8px;color:var(--tx2);font-family:var(--mono);font-size:12.5px;max-height:24em;overflow:auto}
+@media (max-width:700px){.atList .called{min-height:44px}.atList .called .nm{min-width:0}}

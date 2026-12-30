@@ -34,6 +34,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 
+#[path = "engine/called.rs"]
+mod called;
 #[cfg(target_os = "macos")]
 #[path = "engine/children.rs"]
 mod children;
@@ -720,7 +722,12 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     };
     assert!(!end.is_empty());
     assert_eq!(ended, Some(Finished::Done));
-    assert_eq!(said[0], Said::Question("만들어 줘".into()));
+    let first = Said::Question {
+        text: "만들어 줘".into(),
+        filled: None,
+        skill: None,
+    };
+    assert_eq!(said[0], first);
     assert!(
         matches!(&said[1..], [Said::Tool { .. }, Said::Answer(a)] if a.starts_with("만들었습니다.\t| ") && a.ends_with(" \\u{202e}거꾸로")
             && !a.contains("SYNTH") && !a.contains("OWN")),
