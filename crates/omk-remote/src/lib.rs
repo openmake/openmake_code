@@ -4,6 +4,7 @@
 //! 상대의 바이트는 믿지 않는다 — 크기를 먼저 보고, 받은 수로 메모리를 잡지 않는다. 하나라도 어긋나면 [`Error`] 이고, 그 연결은 끝이다.
 
 mod handshake;
+mod json;
 mod keys;
 mod message;
 mod passkey;
@@ -14,11 +15,13 @@ mod wire;
 use std::fmt;
 
 pub use handshake::{DeskWaiting, Phone, resume};
-pub use keys::Identity;
-pub use message::{ID_MAX, ToDesk, ToPhone};
-pub use passkey::{Answer, Passkey, Site, approve_challenge, enroll_challenge, unlock_challenge};
+pub use keys::{Hidden, Identity};
+pub use message::{Ask, ID_MAX, Json, ToDesk, ToPhone};
+pub use passkey::{
+    Answer, Enrollment, Passkey, Site, approve_challenge, enroll_challenge, unlock_challenge,
+};
 pub use qr::PairingQr;
-pub use session::{COUNT_MAX, Opener, Sealer, Session};
+pub use session::{COUNT_MAX, PhoneSession, Session};
 pub use wire::{FRAME_MAX, relay_drop, relay_join, relay_peer};
 
 /// 어디서 어긋났나. 상대에게도, 화면과 로그에도 까닭을 말하지 않는다 — [`fmt::Display`] 는 언제나 같은 글이다.

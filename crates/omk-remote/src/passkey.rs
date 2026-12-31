@@ -8,9 +8,10 @@ use ring::signature::{self, ECDSA_P256_SHA256_ASN1};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 
+use crate::json::Object;
 use crate::keys::{POINT, sha};
 use crate::wire::{Reader, base64url, lp};
-use crate::{Error, Result};
+use crate::{Error, ID_MAX, Result};
 
 const UP: u8 = 0x01;
 const UV: u8 = 0x04;
@@ -48,15 +49,22 @@ pub struct Passkey {
     pub backed: bool,
 }
 
-/// 인증 답의 다섯 칸. 받은 바이트 그대로다.
+/// 인증 답의 다섯 칸. 받은 바이트 그대로다. 길이의 상한을 본 것만 있다 — 밖에서 만드는 길은 [`crate::Session::hear`] 뿐이다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
-    pub id: Vec<u8>,
-    pub auth: Vec<u8>,
-    pub client: Vec<u8>,
-    pub signature: Vec<u8>,
+    pub(crate) id: Vec<u8>,
+    pub(crate) auth: Vec<u8>,
+    pub(crate) client: Vec<u8>,
+    pub(crate) signature: Vec<u8>,
     /// 오지 않았으면 비어 있다.
-    pub user: Vec<u8>,
+    pub(crate) user: Vec<u8>,
+}
+
+/// 등록 답의 두 칸. [`Answer`] 와 같이, 길이의 상한을 본 것만 있다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enrollment {
+    pub(crate) auth: Vec<u8>,
+    pub(crate) client: Vec<u8>,
 }
 
 impl Answer {
@@ -96,6 +104,10 @@ pub(crate) fn approve_said(
     shown: &[u8; 32],
     n: &[u8; 32],
 ) -> Result<Vec<u8>> {
+    // 세션 이름이 없는 요청은 없다.
+    for (ok, name) in [(!session.is_empty(), "session"), (id <= ID_MAX, "id")] {
+        ok.then_some(()).ok_or(Error::Malformed(name))?;
+    }
     let mut name = Vec::new();
     lp(&mut name, session.as_bytes())?;
     // 답은 "이번 한 번 허락" 하나뿐이다.
@@ -145,7 +157,8 @@ fn need(ok: bool, name: &'static str) -> Result<()> {
 
 fn check_client(json: &[u8], what: &str, challenge: &[u8; 32], site: &Site) -> Result<()> {
     let text = std::str::from_utf8(json).map_err(|_| Error::Passkey("client"))?;
-    let c: Client = serde_json::from_str(text).map_err(|_| Error::Passkey("client"))?;
+    let c = serde_json::from_str::<Object<Client>>(text);
+    let Object(c) = c.map_err(|_| Error::Passkey("client"))?;
     need(c.r#type == what, "type")?;
     // 읽지 않고 글자로 견준다. 너그럽게 읽으면 같은 값인 다른 글도 거절된다.
     need(c.challenge == base64url(challenge), "challenge")?;
@@ -175,12 +188,11 @@ impl Passkey {
         site: &Site,
         challenge: &[u8; 32],
         user: [u8; 16],
-        auth: &[u8],
-        client: &[u8],
+        made: &Enrollment,
     ) -> Result<Passkey> {
-        check_client(client, "webauthn.create", challenge, site)?;
+        check_client(&made.client, "webauthn.create", challenge, site)?;
         let bad = |_| Error::Passkey("credential");
-        let mut r = Reader(auth);
+        let mut r = Reader(&made.auth);
         let rp = r.array("rp").map_err(|_| Error::Passkey("rp"))?;
         let [flags] = r.array("flags").map_err(|_| Error::Passkey("flags"))?;
         let backed = check_auth(&rp, flags, site, UP | UV | AT, ED)?;

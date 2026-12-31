@@ -1,5 +1,7 @@
 //! 바이트의 꼴 — 묶음의 앞머리, 칸 읽기, base64url, 중계의 묶음.
 
+use zeroize::Zeroizing;
+
 use crate::{Error, Result};
 
 /// 묶음 하나의 상한. 앞머리까지 센다.
@@ -120,11 +122,12 @@ pub(crate) fn base64url(b: &[u8]) -> String {
 }
 
 /// 딱 `N` 바이트가 되는 글만 읽는다. `=` 를 붙인 것, 남는 비트가 0 이 아닌 것은 거절한다 — 한 값을 적는 꼴은 하나뿐이다.
-pub(crate) fn from_base64url<const N: usize>(text: &str) -> Option<[u8; N]> {
+/// 비밀을 읽는 데 쓴다. 도중에 그만두어도 읽던 것을 지운다.
+pub(crate) fn from_base64url<const N: usize>(text: &str) -> Option<Zeroizing<[u8; N]>> {
     if text.len() != (N * 8).div_ceil(6) {
         return None;
     }
-    let mut out = [0; N];
+    let mut out = Zeroizing::new([0; N]);
     let mut at = out.iter_mut();
     let (mut bits, mut have) = (0u32, 0);
     for c in text.bytes() {

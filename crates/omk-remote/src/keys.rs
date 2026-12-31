@@ -29,6 +29,28 @@ impl<const N: usize> fmt::Debug for Secret<N> {
     }
 }
 
+/// 밖에 내주는 비밀 — QR 의 글과 신원 열쇠의 보관할 꼴. 찍히지 않고, 버릴 때 지운다. 베끼는 길이 없어, 꺼내 쓴 사본을 버리는 것은 부르는
+/// 쪽의 일이다.
+pub struct Hidden<T: Zeroize>(pub(crate) Zeroizing<T>);
+
+impl<T: Zeroize> fmt::Debug for Hidden<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Hidden(..)")
+    }
+}
+
+impl Hidden<String> {
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Hidden<Vec<u8>> {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 struct Len(usize);
 
 impl KeyType for Len {
@@ -112,11 +134,11 @@ impl fmt::Debug for Identity {
 
 impl Identity {
     /// 새 열쇠와, 보관함에 둘 꼴(PKCS#8).
-    pub fn generate() -> Result<(Identity, Zeroizing<Vec<u8>>)> {
+    pub fn generate() -> Result<(Identity, Hidden<Vec<u8>>)> {
         let made =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new());
         let kept = Zeroizing::new(made.map_err(|_| Error::Crypto)?.as_ref().to_vec());
-        Ok((Identity::from_pkcs8(&kept)?, kept))
+        Ok((Identity::from_pkcs8(&kept)?, Hidden(kept)))
     }
 
     pub fn from_pkcs8(kept: &[u8]) -> Result<Identity> {

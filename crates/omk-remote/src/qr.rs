@@ -7,7 +7,7 @@ use ring::hmac;
 use zeroize::Zeroizing;
 
 use crate::handshake::{DeskWaiting, Hello, Mode, Own, answer, early};
-use crate::keys::{Identity, POINT, Secret, derive, finish_key, random, sha};
+use crate::keys::{Hidden, Identity, POINT, Secret, derive, finish_key, random, sha};
 use crate::wire::{base64url, from_base64url};
 use crate::{Error, Result};
 
@@ -53,7 +53,7 @@ impl PairingQr {
     }
 
     /// 주소의 `#` 뒤에 붙일 글. 비밀이 들어 있다 — 화면에만 그리고 남기지 않는다.
-    pub fn fragment(&self) -> Result<Zeroizing<String>> {
+    pub fn fragment(&self) -> Result<Hidden<String>> {
         let secret = self.secret.as_ref().ok_or(Error::Spent)?;
         let mut all = Zeroizing::new([0; LEN]);
         let parts = [&[VERSION][..], &self.room, &self.desk, &secret.0];
@@ -61,7 +61,7 @@ impl PairingQr {
             *to = *from;
         }
         let text = Zeroizing::new(base64url(&*all));
-        Ok(Zeroizing::new([PREFIX, text.as_str()].concat()))
+        Ok(Hidden(Zeroizing::new([PREFIX, text.as_str()].concat())))
     }
 
     /// 폰이 읽은 QR.
@@ -70,7 +70,7 @@ impl PairingQr {
         let all = fragment
             .strip_prefix(PREFIX)
             .and_then(from_base64url::<LEN>);
-        let all = Zeroizing::new(all.ok_or(bad)?);
+        let all = all.ok_or(bad)?;
         let (version, rest) = all.split_first().ok_or(bad)?;
         let (room, rest) = rest.split_first_chunk().ok_or(bad)?;
         let (desk, rest) = rest.split_first_chunk().ok_or(bad)?;

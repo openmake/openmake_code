@@ -6,8 +6,9 @@ use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use crate::keys::sha;
 use crate::wire::{FRAME_MAX, base64url, from_base64url};
 use crate::{
-    Answer, DeskWaiting, Error, ID_MAX, Identity, PairingQr, Passkey, Phone, Result, Session, Site,
-    ToDesk, ToPhone, resume,
+    Answer, Ask, DeskWaiting, Enrollment, Error, Hidden, ID_MAX, Identity, Json, PairingQr,
+    Passkey, Phone, PhoneSession, Result, Session, Site, ToDesk, ToPhone, approve_challenge,
+    resume,
 };
 
 const ROOM: [u8; 16] = [7; 16];
@@ -21,21 +22,25 @@ fn join(
     desk: ([Vec<u8>; 2], DeskWaiting),
     waiting: Phone,
     phone: &Identity,
-) -> Result<(Session, Session)> {
+) -> Result<(Session, PhoneSession)> {
     let ([hello, auth], desk) = desk;
     let (answer, there) = waiting.finish(phone, [&hello, &auth])?;
     Ok((desk.finish(&answer)?, there))
 }
 
-fn resumed() -> (Session, Session) {
+fn resumed() -> (Session, PhoneSession) {
     let (desk, phone) = (identity(), identity());
     let (hello, waiting) = Phone::resume(&ROOM, &desk.public()).unwrap();
     let answer = resume(&ROOM, &desk, &phone.public(), &hello).unwrap();
     join(answer, waiting, &phone).unwrap()
 }
 
+fn json(text: &str) -> ToPhone<'_> {
+    ToPhone::Json(Json::new(text).unwrap())
+}
+
 fn scanned(qr: &PairingQr) -> PairingQr {
-    PairingQr::parse(&qr.fragment().unwrap()).unwrap()
+    PairingQr::parse(qr.fragment().unwrap().text()).unwrap()
 }
 
 #[test]
@@ -48,13 +53,13 @@ fn both_sides_of_a_pairing_see_the_same_link() {
     assert_eq!((here.conn, here.peer), (there.conn, phone.public()));
     let digits = there.digits().unwrap();
     assert!(digits.len() == 6 && digits.bytes().all(|c| c.is_ascii_digit()));
-    assert_eq!(here.digits(), None, "PC 에는 보이지 않는다");
     assert!(here.is_digits(digits) && !here.is_digits("") && !here.is_digits(&digits[1..]));
-    for text in ["", "가", "나"] {
-        let sealed = here.sealer.seal(text.as_bytes()).unwrap();
-        assert_eq!(there.opener.open(&sealed).unwrap(), text.as_bytes());
-        let sealed = there.sealer.seal(text.as_bytes()).unwrap();
-        assert_eq!(here.opener.open(&sealed).unwrap(), text.as_bytes());
+    for text in [r#""""#, r#""가""#, r#"{"나":1}"#] {
+        let plain = [b"\x01", text.as_bytes()].concat();
+        let sealed = here.tell(&json(text)).unwrap();
+        assert_eq!(there.open(&sealed).unwrap(), plain);
+        let sealed = there.seal(&plain).unwrap();
+        assert_eq!(here.hear(&sealed), Ok(ToDesk::Json(text.into())));
     }
 }
 
@@ -62,7 +67,7 @@ fn both_sides_of_a_pairing_see_the_same_link() {
 #[test]
 fn a_resumed_link_has_no_digits() {
     let (here, there) = resumed();
-    assert_eq!((here.digits(), there.digits()), (None, None));
+    assert_eq!(there.digits(), None);
     assert!(!here.is_digits("") && !here.is_digits("000000"));
     assert_ne!(here.conn, resumed().0.conn);
 }
@@ -180,43 +185,117 @@ fn no_changed_or_cut_handshake_is_taken() {
     }
 }
 
-/// 되풀이, 건너뜀, 되돌려 보낸 것은 풀리지 않고, 한 번 어긋난 연결은 그 뒤로 아무것도 풀지 않는다.
+/// 되풀이, 건너뜀, 되돌려 보낸 것은 풀리지 않는다. 한 번 어긋난 연결은 그 뒤로 받지도 보내지도 않는다.
 #[test]
-fn a_link_ends_at_the_first_wrong_frame() {
+fn a_link_ends_both_ways_at_the_first_wrong_frame() {
     for case in ["replay", "skip", "mirror", "bit"] {
-        let (mut here, mut there) = resumed();
-        let first = here.sealer.seal(b"1").unwrap();
-        let second = here.sealer.seal(b"2").unwrap();
-        let mine = there.sealer.seal(b"3").unwrap();
-        let mut bent = first.clone();
-        *bent.last_mut().unwrap() ^= 1;
-        let bad = match case {
-            "replay" => {
-                assert_eq!(there.opener.open(&first).unwrap(), b"1");
-                &first
+        let bad = |first: &[u8], second: &[u8], mine: &[u8]| {
+            let mut bent = first.to_vec();
+            *bent.last_mut().unwrap() ^= 1;
+            match case {
+                "replay" => first.to_vec(),
+                "skip" => second.to_vec(),
+                "mirror" => mine.to_vec(),
+                _ => bent,
             }
-            "skip" => &second,
-            "mirror" => &mine,
-            _ => &bent,
         };
-        assert_eq!(there.opener.open(bad), Err(Error::Open), "{case}");
+        // 폰이 받는다.
+        let (mut here, mut there) = resumed();
+        let [first, second] = [(); 2].map(|()| here.tell(&ToPhone::Ready).unwrap());
+        let bad_one = bad(&first, &second, &there.seal(OK).unwrap());
+        if case == "replay" {
+            assert_eq!(there.open(&first).unwrap(), [0x20]);
+        }
+        assert_eq!(there.open(&bad_one), Err(Error::Open), "{case}");
         for next in [&first, &second] {
-            assert_eq!(there.opener.open(next), Err(Error::Spent), "{case}");
+            assert_eq!(there.open(next), Err(Error::Spent), "{case}");
+        }
+        assert_eq!(there.seal(OK), Err(Error::Spent), "{case}");
+        // PC 가 받는다.
+        let (mut here, mut there) = resumed();
+        let [first, second] = [(); 2].map(|()| there.seal(OK).unwrap());
+        let bad_one = bad(&first, &second, &here.tell(&ToPhone::Ready).unwrap());
+        if case == "replay" {
+            assert_eq!(here.hear(&first), Ok(ToDesk::PairedOk));
+        }
+        assert!(!here.is_closed());
+        assert_eq!(here.hear(&bad_one), Err(Error::Open), "{case}");
+        ended(&mut here, [&first, &second]);
+    }
+}
+
+/// `PAIRED_OK`.
+const OK: &[u8] = &[0x32];
+
+/// 두 방향이 모두 끝났다.
+fn ended(here: &mut Session, frames: [&[u8]; 2]) {
+    assert!(here.is_closed());
+    for _ in 0..2 {
+        assert_eq!(here.tell(&ToPhone::Ready), Err(Error::Spent));
+        for frame in frames {
+            assert_eq!(here.hear(frame), Err(Error::Spent));
         }
     }
 }
 
-/// 가장 큰 묶음은 가고, 하나 넘으면 가지 않는다. 넘긴 뒤에는 다시 잠그지 않는다 — 두 쪽의 번호가 어긋난 채로 이어지지 않는다.
+/// 풀렸어도 읽을 수 없는 글, 보낼 수 없는 것, 부르는 쪽이 끊은 것도 두 방향을 함께 끝낸다.
 #[test]
-fn a_frame_too_big_ends_the_sealer() {
-    let (mut here, mut there) = resumed();
+fn a_link_ends_both_ways_whatever_failed() {
+    for (plain, name) in [
+        (&b""[..], "kind"),
+        (b"\x20", "kind"),
+        (b"\x01", "json"),
+        (b"\x01[] []", "json"),
+        (b"\x32\0", "rest"),
+    ] {
+        let (mut here, mut there) = resumed();
+        let [bad, next] = [plain, OK].map(|p| there.seal(p).unwrap());
+        assert_eq!(here.hear(&bad), Err(Error::Malformed(name)));
+        ended(&mut here, [&bad, &next]);
+    }
+    let n = [0; 32];
+    let over = ToPhone::Result {
+        id: ID_MAX + 1,
+        n: &n,
+        taken: true,
+    };
+    let big = format!("\"{}\"", "a".repeat(FRAME_MAX));
+    for (message, e) in [(over, Error::Malformed("id")), (json(&big), Error::Size)] {
+        let (mut here, mut there) = resumed();
+        let next = there.seal(OK).unwrap();
+        assert_eq!(here.tell(&message), Err(e));
+        ended(&mut here, [&next, &next]);
+    }
+    // 여섯 자리도 끝난 연결에서는 맞지 않는다.
+    let (desk, phone) = (identity(), identity());
+    let mut qr = PairingQr::new(&desk.public()).unwrap();
+    let (hello, waiting) = Phone::pair(scanned(&qr)).unwrap();
+    let answer = qr.answer(&desk, &hello).unwrap();
+    let (mut here, mut there) = join(answer, waiting, &phone).unwrap();
+    let digits = there.digits().unwrap().to_owned();
+    let next = there.seal(OK).unwrap();
+    assert!(here.is_digits(&digits));
+    here.close();
+    ended(&mut here, [&next, &next]);
+    assert!(!here.is_digits(&digits));
+}
+
+/// 가장 큰 묶음은 가고, 하나 넘으면 가지 않는다. 넘긴 뒤에는 두 방향 모두 끝이다.
+#[test]
+fn a_frame_too_big_ends_the_link() {
     let most = FRAME_MAX - 6 - 16;
-    let sealed = here.sealer.seal(&vec![0; most]).unwrap();
+    let text = |len: usize| format!("\"{}\"", "a".repeat(len - 3));
+    let (mut here, mut there) = resumed();
+    let sealed = here.tell(&json(&text(most))).unwrap();
     assert_eq!(sealed.len(), FRAME_MAX);
-    assert_eq!(there.opener.open(&sealed).unwrap().len(), most);
-    assert_eq!(here.sealer.seal(&vec![0; most + 1]), Err(Error::Size));
-    assert_eq!(here.sealer.seal(b"1"), Err(Error::Spent));
-    assert_eq!(there.opener.open(&vec![0; FRAME_MAX + 1]), Err(Error::Size));
+    assert_eq!(there.open(&sealed).unwrap().len(), most);
+    let sealed = there.seal(&vec![0; most + 1]);
+    assert_eq!(sealed, Err(Error::Size));
+    assert_eq!(there.seal(OK), Err(Error::Spent));
+    let next = here.tell(&ToPhone::Ready).unwrap();
+    assert_eq!(there.open(&next), Err(Error::Spent));
+    assert_eq!(here.hear(&vec![0; FRAME_MAX + 1]), Err(Error::Size));
+    ended(&mut here, [&next, &next]);
 }
 
 /// 한 값을 적는 꼴은 하나뿐이다.
@@ -233,8 +312,8 @@ fn base64url_has_one_spelling() {
         assert_eq!(base64url(plain.as_bytes()), text);
     }
     assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
-    assert_eq!(from_base64url("-_8"), Some([0xfb, 0xff]));
-    assert_eq!(from_base64url("Zg"), Some(*b"f"));
+    assert_eq!(*from_base64url("-_8").unwrap(), [0xfb, 0xff]);
+    assert_eq!(*from_base64url("Zg").unwrap(), *b"f");
     // 남는 비트, `=`, 다른 글자판, 길이.
     for bad in ["Zh", "Zv", "Z", "Zg=", "Zg==", "Z ", "Z+", "ZgA", "Z가"] {
         assert_eq!(from_base64url::<1>(bad), None, "{bad}");
@@ -249,10 +328,11 @@ fn base64url_has_one_spelling() {
 #[test]
 fn a_qr_text_is_read_exactly() {
     let qr = PairingQr::new(&identity().public()).unwrap();
-    let text = qr.fragment().unwrap();
+    let kept = qr.fragment().unwrap();
+    let text = kept.text();
     assert_eq!(text.len(), 5 + 108);
     let other = format!("omk1.{}", base64url(&[2; 81]));
-    let (short, long) = (&text[..text.len() - 1], format!("{}A", *text));
+    let (short, long) = (&text[..text.len() - 1], format!("{text}A"));
     for bad in [
         "",
         "omk1.",
@@ -269,8 +349,11 @@ fn a_qr_text_is_read_exactly() {
 #[test]
 fn an_identity_comes_back_from_what_was_kept() {
     let (made, kept) = Identity::generate().unwrap();
-    assert_eq!(Identity::from_pkcs8(&kept).unwrap().public(), made.public());
-    assert!(Identity::from_pkcs8(&kept[1..]).is_err());
+    assert_eq!(
+        Identity::from_pkcs8(kept.bytes()).unwrap().public(),
+        made.public()
+    );
+    assert!(Identity::from_pkcs8(&kept.bytes()[1..]).is_err());
 }
 
 /// 서명까지 새로 하는 인증기 — 바꾼 칸 말고는 모두 맞는 답을 만든다.
@@ -287,6 +370,12 @@ fn client(what: &str, more: &str) -> String {
     format!(
         r#"{{"type":"webauthn.{what}","challenge":"{challenge}","origin":"https://desk.example"{more}}}"#
     )
+}
+
+/// 같은 값을 칸의 이름 없이 차례로 적은 것.
+fn listed(what: &str) -> String {
+    let challenge = base64url(&CHALLENGE);
+    format!(r#"["webauthn.{what}","{challenge}","https://desk.example",false,false]"#)
 }
 
 impl Authenticator {
@@ -432,6 +521,10 @@ fn an_answer_is_checked_in_every_part() {
         String::new(),
         "[]".into(),
         "null".into(),
+        // 칸의 차례가 맞는 배열.
+        listed("get"),
+        format!(r#"["webauthn.get","{right}","https://desk.example"]"#),
+        format!("[{get}]"),
         format!("{get} x"),
         format!("\u{feff}{get}"),
         client("get", r#","crossOrigin":null"#),
@@ -502,7 +595,11 @@ fn an_answer_is_checked_in_every_part() {
 fn an_enrollment_is_checked_in_every_part() {
     let a = Authenticator::new();
     let enroll = |auth: &[u8], client: &str| {
-        Passkey::enroll(&a.site, &CHALLENGE, a.passkey.user, auth, client.as_bytes())
+        let made = Enrollment {
+            auth: auth.to_vec(),
+            client: client.into(),
+        };
+        Passkey::enroll(&a.site, &CHALLENGE, a.passkey.user, &made)
     };
     let (create, on) = (client("create", ""), GOOD | 0x40);
     let good = a.enroll_data(on);
@@ -517,6 +614,7 @@ fn an_enrollment_is_checked_in_every_part() {
         );
     };
     no("type", &good, &client("get", ""));
+    no("client", &good, &listed("create"));
     no("cross", &good, &client("create", r#","crossOrigin":true"#));
     no(
         "challenge",
@@ -582,7 +680,7 @@ fn a_message_is_read_exactly() {
     for kind in [0x00, 0x02, 0x20, 0x21, 0x22, 0x23, 0x24, 0x33, 0xff] {
         no("kind", &[kind]);
     }
-    no("text", b"\x01\xff");
+    no("json", b"\x01\xff");
     no("rest", b"\x32\x00");
     no("rest", &[&[0x04][..], &[0; 41]].concat());
     no("n", &[&[0x04][..], &[0; 39]].concat());
@@ -595,17 +693,6 @@ fn a_message_is_read_exactly() {
     );
 
     let n = [0; 32];
-    let ask = |id| {
-        ToPhone::Ask {
-            id,
-            n: &n,
-            session: "",
-            shown: b"",
-        }
-        .write()
-    };
-    assert!(ask(ID_MAX).is_ok());
-    assert_eq!(ask(ID_MAX + 1), Err(Error::Malformed("id")));
     let result = |id| {
         ToPhone::Result {
             id,
@@ -616,7 +703,155 @@ fn a_message_is_read_exactly() {
     };
     assert_eq!(result(1).unwrap().last(), Some(&0));
     assert_eq!(result(ID_MAX + 1), Err(Error::Malformed("id")));
-    assert_eq!(ToPhone::Json("가").write().unwrap(), "\u{1}가".as_bytes());
+    assert_eq!(json(r#""가""#).write().unwrap(), "\u{1}\"가\"".as_bytes());
+}
+
+/// JSON 은 값 하나이고, 정수는 0 이상 2⁵³−1 이하다. 쓰기와 읽기가 같다.
+#[test]
+fn a_json_message_is_one_value_with_safe_integers() {
+    let max = ID_MAX.to_string();
+    for (text, ok) in [
+        ("{}", true),
+        (r#" [null, true, "a", {"b": [0, 1.5, -0.5, 1e3]}] "#, true),
+        (&max, true),
+        ("-0", true),
+        ("9007199254740991.0", true),
+        (r#""9007199254740992""#, true),
+        ("", false),
+        (" ", false),
+        ("가", false),
+        ("{} {}", false),
+        ("{},", false),
+        ("{", false),
+        ("\u{feff}{}", false),
+        ("NaN", false),
+        ("{'a': 1}", false),
+        (r#""\ud800""#, false),
+        ("9007199254740992", false),
+        ("-1", false),
+        ("-1.0", false),
+        ("1e20", false),
+        ("9007199254740992.0", false),
+        ("18446744073709551616", false),
+        ("1e999", false),
+        (r#"{"a": [{"id": 9007199254740992}]}"#, false),
+        (r#"{"a": [0, -1]}"#, false),
+    ] {
+        let read = ToDesk::read(&[b"\x01", text.as_bytes()].concat());
+        let bad = Error::Malformed("json");
+        let want = if ok {
+            Ok(ToDesk::Json(text.into()))
+        } else {
+            Err(bad)
+        };
+        assert_eq!(read, want, "{text}");
+        assert_eq!(Json::new(text).err(), (!ok).then_some(bad), "{text}");
+    }
+}
+
+/// 규격의 틀과 한 칸이라도 다른 물음은 만들 수 없다.
+#[test]
+fn an_ask_is_made_only_in_the_shape_of_the_spec() {
+    let n = [0; 32];
+    let made = |id, session, shown: &str| Ask::new(id, &n, session, shown.as_bytes()).err();
+    let command =
+        r#"{"text":"ls","notes":["a"],"skill":null,"folder":"/w","sandbox":true,"sandboxNote":""}"#;
+    let detail = r#"{"notes":[],"lines":["a"],"blocks":[{"mark":"+","text":"b"}]}"#;
+    let shown = |id: u64, command: &str, detail: &str| {
+        format!(
+            r#"{{"v":1,"id":{id},"title":"t","body":"b","command":{command},"detail":{detail}}}"#
+        )
+    };
+    let good = shown(7, command, "null");
+    assert_eq!(made(7, "s", &good), None);
+    assert_eq!(made(7, "s", &shown(7, "null", detail)), None);
+    assert_eq!(made(ID_MAX, "s", &shown(ID_MAX, command, "null")), None);
+    let skill = command.replace(r#""skill":null"#, r#""skill":"k""#);
+    assert_eq!(made(7, "s", &shown(7, &skill, "null")), None);
+
+    let over = shown(ID_MAX + 1, command, "null");
+    assert_eq!(made(ID_MAX + 1, "s", &over), Some(Error::Malformed("id")));
+    assert_eq!(made(7, "", &good), Some(Error::Malformed("session")));
+    let conn = [0; 32];
+    for (session, id, name) in [("", 7, "session"), ("s", ID_MAX + 1, "id")] {
+        let got = approve_challenge(&conn, session, id, &[0; 32], &n);
+        assert_eq!(got, Err(Error::Malformed(name)));
+    }
+
+    let from = |a: &str, b: &str| {
+        assert!(good.contains(a), "{a}");
+        good.replacen(a, b, 1)
+    };
+    let list = r#"["ls",["a"],null,"/w",true,""]"#;
+    let blocks = detail.replace(r#"{"mark":"+","text":"b"}"#, r#"["+","b"]"#);
+    for bad in [
+        String::new(),
+        "{}".into(),
+        "null".into(),
+        format!("{good} {good}"),
+        // 다른 물음, 다른 판.
+        shown(8, command, "null"),
+        from(r#""v":1"#, r#""v":2"#),
+        // 둘 다 찼거나 둘 다 비었다.
+        shown(7, command, detail),
+        shown(7, "null", "null"),
+        // 빠진 칸, 모르는 칸, 두 번 나온 칸, 다른 형.
+        from(r#","detail":null"#, ""),
+        from(r#""title":"t","#, ""),
+        from(r#""skill":null,"#, ""),
+        from(r#""v":1"#, r#""v":1,"more":1"#),
+        from(r#""text":"ls""#, r#""text":"ls","reach":1"#),
+        from(r#""v":1"#, r#""v":1,"v":1"#),
+        from(r#""title":"t""#, r#""title":null"#),
+        from(r#""sandbox":true"#, r#""sandbox":1"#),
+        from(r#""notes":["a"]"#, r#""notes":[1]"#),
+        from(r#""id":7"#, r#""id":"7""#),
+        shown(7, "null", detail).replace(r#""command":null,"#, ""),
+        shown(
+            7,
+            "null",
+            &detail.replace(r#""notes":[]"#, r#""notes":[],"more":1"#),
+        ),
+        shown(
+            7,
+            "null",
+            &detail.replace(r#""mark":"+""#, r#""mark":"+","more":1"#),
+        ),
+        // 칸의 차례가 맞는 배열은 어느 자리에서도 객체가 아니다.
+        format!(r#"[1,7,"t","b",{command},null]"#),
+        shown(7, list, "null"),
+        shown(7, "null", r#"[[],["a"],[]]"#),
+        shown(7, "null", &blocks),
+    ] {
+        assert_eq!(made(7, "s", &bad), Some(Error::Malformed("shown")), "{bad}");
+    }
+    let bytes = [good.as_bytes(), &[0xff]].concat();
+    assert_eq!(Ask::new(7, &n, "s", &bytes), Err(Error::Malformed("shown")));
+}
+
+/// 비밀을 쥔 형은 베낄 수 없다. 베낄 수 있게 되면 아래의 `_` 가 둘로 풀려 컴파일되지 않는다.
+#[test]
+fn nothing_that_holds_a_secret_can_be_copied() {
+    trait Once<A> {
+        const HERE: bool = true;
+    }
+    impl<T> Once<()> for T {}
+    impl<T: Clone> Once<u8> for T {}
+    macro_rules! once {
+        ($($t:ty),+) => { [$(<$t as Once<_>>::HERE),+] };
+    }
+    let all = once![
+        crate::keys::Secret<32>,
+        Hidden<String>,
+        Hidden<Vec<u8>>,
+        Identity,
+        PairingQr,
+        DeskWaiting,
+        Phone,
+        Session,
+        PhoneSession
+    ];
+    assert_eq!(all, [true; 9]);
 }
 
 /// 비밀은 어디에도 찍히지 않는다. 상대와 로그에 보이는 글에는 까닭이 없다.
@@ -631,9 +866,16 @@ fn nothing_secret_is_printed() {
     );
     let answer = qr.answer(&desk, &hello).unwrap();
     assert_eq!(format!("{:?}", answer.1), "DeskWaiting(..)");
-    let (here, _) = join(answer, waiting, &phone).unwrap();
-    let all = format!("{here:?} {:?} {:?}", here.sealer, here.opener);
-    assert_eq!(all, "Session(..) Sealer(..) Opener(..)");
+    let (here, there) = join(answer, waiting, &phone).unwrap();
+    let (kept, text) = (
+        Identity::generate().unwrap().1,
+        PairingQr::new(&desk.public()),
+    );
+    let all = format!("{here:?} {there:?} {kept:?} {:?}", text.unwrap().fragment());
+    assert_eq!(
+        all,
+        "Session(..) PhoneSession(..) Hidden(..) Ok(Hidden(..))"
+    );
     assert_eq!(format!("{:?}", crate::keys::Secret([1; 32])), "Secret(..)");
     for e in [
         Error::Binder,

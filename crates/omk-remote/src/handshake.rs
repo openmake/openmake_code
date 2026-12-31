@@ -14,7 +14,7 @@ use crate::keys::{
     Identity, POINT, Secret, derive, extract, finish_key, label, mac, prk, random, sha,
 };
 use crate::qr::{self, PairingQr};
-use crate::session::{Opener, Sealer, Session};
+use crate::session::{Lane, Lanes, PhoneSession, Session};
 use crate::wire::{HEAD, Kind, Reader, frame, parts};
 use crate::{Error, Result};
 
@@ -150,7 +150,7 @@ impl Keys {
         let finished = mac(&finish_key(self.of(side))?, &sha(&self.said));
         self.said.extend(finished);
         let plain = self.said.get(from..).ok_or(Error::Crypto)?;
-        Sealer::new(self.of(side))?.seal_as(side.kind(), plain)
+        Lane::new(self.of(side))?.seal(side.kind(), plain)
     }
 
     /// 상대의 신원을 확인한다. 차례는 풀기, 공개 키, 서명, 마침 확인이다.
@@ -160,7 +160,7 @@ impl Keys {
         auth: &[u8],
         trusted: Trusted<'_>,
     ) -> Result<[u8; POINT]> {
-        let plain = Opener::new(self.of(side))?.open_as(side.kind(), auth)?;
+        let plain = Lane::new(self.of(side))?.open(side.kind(), auth)?;
         let mut r = Reader(&plain);
         let public: [u8; POINT] = r.array("identity")?;
         let sig: [u8; 64] = r.array("signature")?;
@@ -185,8 +185,13 @@ impl Keys {
         Ok(public)
     }
 
-    /// 두 쪽을 모두 확인한 뒤에만 부른다. `t5` 는 PC 의 마침까지의 해시다.
-    fn finish(self, t5: &[u8; 32], own: Side, mode: Mode, peer: [u8; POINT]) -> Result<Session> {
+    /// 두 쪽을 모두 확인한 뒤에만 부른다. `t5` 는 PC 의 마침까지의 해시다. 돌려주는 것은 두 방향, `conn`, 여섯 자리다.
+    fn finish(
+        self,
+        t5: &[u8; 32],
+        own: Side,
+        mode: Mode,
+    ) -> Result<(Lanes, [u8; 32], Option<String>)> {
         let phone = derive(&self.master, "p ap traffic", t5)?;
         let desk = derive(&self.master, "d ap traffic", t5)?;
         let (sends, opens) = match own {
@@ -202,14 +207,7 @@ impl Keys {
             }
             Mode::Resume => None,
         };
-        Ok(Session {
-            sealer: Sealer::new(&sends)?,
-            opener: Opener::new(&opens)?,
-            conn,
-            peer,
-            digits,
-            shows: own == Side::Phone,
-        })
+        Ok((Lanes::new(&sends, &opens)?, conn, digits))
     }
 }
 
@@ -327,7 +325,13 @@ impl DeskWaiting {
             (Mode::Resume, None) => return Err(Error::Key),
         };
         let peer = self.keys.check(Side::Phone, phone_auth, trusted)?;
-        self.keys.finish(&self.t5, Side::Desk, self.mode, peer)
+        let (lanes, conn, digits) = self.keys.finish(&self.t5, Side::Desk, self.mode)?;
+        Ok(Session {
+            lanes,
+            conn,
+            peer,
+            digits,
+        })
     }
 }
 
@@ -409,15 +413,15 @@ impl Phone {
         self,
         phone: &Identity,
         [desk_hello, desk_auth]: [&[u8]; 2],
-    ) -> Result<(Vec<u8>, Session)> {
+    ) -> Result<(Vec<u8>, PhoneSession)> {
         let (_, body) = parts(desk_hello, Kind::DeskHello)?;
         let mut r = Reader(body);
         r.array::<32>("random")?;
-        let peer = r.array("point")?;
+        let once = r.array("point")?;
         r.end()?;
         let mut keys = Keys::new(
             &self.early,
-            &agree(self.own, &peer)?,
+            &agree(self.own, &once)?,
             &self.hello,
             desk_hello,
         )?;
@@ -425,9 +429,16 @@ impl Phone {
             Desk::Hash(h) => Trusted::Hash(h),
             Desk::Public(p) => Trusted::Public(p),
         };
-        let desk = keys.check(Side::Desk, desk_auth, trusted)?;
+        let peer = keys.check(Side::Desk, desk_auth, trusted)?;
         let t5 = sha(&keys.said);
         let auth = keys.prove(Side::Phone, phone)?;
-        Ok((auth, keys.finish(&t5, Side::Phone, self.mode, desk)?))
+        let (lanes, conn, digits) = keys.finish(&t5, Side::Phone, self.mode)?;
+        let made = PhoneSession {
+            lanes,
+            conn,
+            peer,
+            digits,
+        };
+        Ok((auth, made))
     }
 }

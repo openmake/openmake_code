@@ -2,7 +2,8 @@
 //!
 //! 언제 무엇을 받을 수 있는지(차례)는 부르는 쪽이 본다.
 
-use crate::passkey::{AUTH_DATA, Answer, CLIENT};
+use crate::json::{is_one, is_shown};
+use crate::passkey::{AUTH_DATA, Answer, CLIENT, Enrollment};
 use crate::wire::{Reader, lp};
 use crate::{Error, Result};
 
@@ -12,7 +13,7 @@ pub const ID_MAX: u64 = (1 << 53) - 1;
 /// 폰이 보내는 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToDesk {
-    /// UTF-8 JSON 하나. 속은 읽지 않았다.
+    /// JSON 값 하나이고 정수가 범위 안이다. 칸이 무엇인지는 보지 않았다.
     Json(String),
     Approve {
         id: u64,
@@ -31,8 +32,7 @@ pub enum ToDesk {
     },
     Enrolled {
         n: [u8; 32],
-        auth: Vec<u8>,
-        client: Vec<u8>,
+        made: Enrollment,
     },
     Unlock {
         n: [u8; 32],
@@ -47,13 +47,14 @@ fn ask_id(r: &mut Reader<'_>) -> Result<u64> {
 }
 
 impl ToDesk {
-    pub fn read(plain: &[u8]) -> Result<ToDesk> {
+    pub(crate) fn read(plain: &[u8]) -> Result<ToDesk> {
         let (kind, rest) = plain.split_first().ok_or(Error::Malformed("kind"))?;
         let mut r = Reader(rest);
         let got = match kind {
             0x01 => {
                 let text = std::str::from_utf8(std::mem::take(&mut r.0));
-                ToDesk::Json(text.map_err(|_| Error::Malformed("text"))?.to_owned())
+                let text = text.ok().filter(|t| is_one(t));
+                ToDesk::Json(text.ok_or(Error::Malformed("json"))?.to_owned())
             }
             0x03 => ToDesk::Approve {
                 id: ask_id(&mut r)?,
@@ -71,8 +72,10 @@ impl ToDesk {
             },
             0x30 => ToDesk::Enrolled {
                 n: r.array("n")?,
-                auth: r.long("auth", AUTH_DATA)?.to_vec(),
-                client: r.long("client", CLIENT)?.to_vec(),
+                made: Enrollment {
+                    auth: r.long("auth", AUTH_DATA)?.to_vec(),
+                    client: r.long("client", CLIENT)?.to_vec(),
+                },
             },
             0x31 => ToDesk::Unlock {
                 n: r.array("n")?,
@@ -86,17 +89,51 @@ impl ToDesk {
     }
 }
 
+/// 보낼 JSON. 값 하나이고 정수가 범위 안인 것만 만들 수 있다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Json<'a>(&'a str);
+
+impl Json<'_> {
+    pub fn new(text: &str) -> Result<Json<'_>> {
+        is_one(text)
+            .then_some(Json(text))
+            .ok_or(Error::Malformed("json"))
+    }
+}
+
+/// 낼 물음. 규격의 틀에 맞는 것만 만들 수 있다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask<'a> {
+    id: u64,
+    n: &'a [u8; 32],
+    session: &'a str,
+    shown: &'a [u8],
+}
+
+impl<'a> Ask<'a> {
+    /// `shown` 은 보일 것의 바이트 그대로다. 이 바이트의 해시가 허락에 들어간다. 세션 이름은 비어 있을 수 없다.
+    pub fn new(id: u64, n: &'a [u8; 32], session: &'a str, shown: &'a [u8]) -> Result<Ask<'a>> {
+        for (ok, name) in [
+            (id <= ID_MAX, "id"),
+            (!session.is_empty(), "session"),
+            (is_shown(shown, id), "shown"),
+        ] {
+            ok.then_some(()).ok_or(Error::Malformed(name))?;
+        }
+        Ok(Ask {
+            id,
+            n,
+            session,
+            shown,
+        })
+    }
+}
+
 /// PC 가 보내는 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToPhone<'a> {
-    Json(&'a str),
-    /// `shown` 은 보일 것의 바이트 그대로다. 이 바이트의 해시가 허락에 들어간다.
-    Ask {
-        id: u64,
-        n: &'a [u8; 32],
-        session: &'a str,
-        shown: &'a [u8],
-    },
+    Json(Json<'a>),
+    Ask(Ask<'a>),
     Ready,
     Locked(&'a [u8; 32]),
     Enroll {
@@ -113,24 +150,19 @@ pub enum ToPhone<'a> {
 }
 
 impl ToPhone<'_> {
-    pub fn write(&self) -> Result<Vec<u8>> {
+    pub(crate) fn write(&self) -> Result<Vec<u8>> {
         let id_of = |id: u64| match id <= ID_MAX {
             true => Ok(id.to_be_bytes()),
             false => Err(Error::Malformed("id")),
         };
         Ok(match self {
-            ToPhone::Json(text) => [&[0x01], text.as_bytes()].concat(),
-            ToPhone::Ask {
-                id,
-                n,
-                session,
-                shown,
-            } => {
+            ToPhone::Json(Json(text)) => [&[0x01], text.as_bytes()].concat(),
+            ToPhone::Ask(ask) => {
                 let mut out = vec![0x02];
-                out.extend(id_of(*id)?);
-                out.extend(*n);
-                lp(&mut out, session.as_bytes())?;
-                out.extend(*shown);
+                out.extend(id_of(ask.id)?);
+                out.extend(ask.n);
+                lp(&mut out, ask.session.as_bytes())?;
+                out.extend(ask.shown);
                 out
             }
             ToPhone::Ready => vec![0x20],

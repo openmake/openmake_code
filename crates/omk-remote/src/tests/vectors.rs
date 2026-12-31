@@ -16,10 +16,10 @@ use crate::handshake::{
 };
 use crate::keys::{Identity, Secret, derive, finish_key, mac, sha};
 use crate::passkey::{LIMITS, approve_said, enroll_said, unlock_said};
-use crate::session::{COUNT_MAX, Opener, Sealer, Session, at};
+use crate::session::{COUNT_MAX, Lane, PhoneSession, Session, at};
 use crate::wire::{Kind, base64url, body_len, frame, head, lp};
 use crate::{
-    Answer, Error, ID_MAX, PairingQr, Passkey, Site, ToDesk, ToPhone, approve_challenge,
+    Answer, Ask, Error, ID_MAX, PairingQr, Passkey, Site, ToDesk, ToPhone, approve_challenge,
     enroll_challenge, relay_drop, relay_join, relay_peer, unlock_challenge,
 };
 
@@ -103,27 +103,27 @@ impl Want {
 /// 맺은 두 쪽.
 struct Link {
     desk: Session,
-    phone: Session,
+    phone: PhoneSession,
 }
 
 impl Link {
     fn desk_says(&mut self, want: &mut Want, name: &str, message: &ToPhone<'_>) -> Vec<u8> {
         let plain = message.write().unwrap();
         want.is(&format!("{name}.plain"), &plain);
-        let sealed = self.desk.sealer.seal(&plain).unwrap();
+        let sealed = self.desk.tell(message).unwrap();
         want.is(&format!("{name}.sealed"), &sealed);
-        assert_eq!(self.phone.opener.open(&sealed), Ok(plain));
+        assert_eq!(self.phone.open(&sealed), Ok(plain));
         sealed
     }
 
     /// 폰의 것은 벡터의 속글을 잠가 견주고, PC 가 풀어 읽은 것을 돌려준다.
     fn phone_says(&mut self, want: &mut Want, name: &str) -> ToDesk {
         let plain = want.take(&format!("{name}.plain"));
-        let sealed = self.phone.sealer.seal(&plain).unwrap();
+        let sealed = self.phone.seal(&plain).unwrap();
         want.is(&format!("{name}.sealed"), &sealed);
-        let opened = self.desk.opener.open(&sealed).unwrap();
-        assert_eq!(opened, plain);
-        ToDesk::read(&opened).unwrap()
+        let heard = self.desk.hear(&sealed).unwrap();
+        assert_eq!(Ok(&heard), ToDesk::read(&plain).as_ref());
+        heard
     }
 }
 
@@ -157,7 +157,7 @@ fn shake(v: &In, want: &mut Want, name: &str) -> (Link, [Vec<u8>; 2]) {
         .concat();
         let fragment = format!("omk1.{}", base64url(&all));
         let mut qr = PairingQr::parse(&fragment).unwrap();
-        assert_eq!(*qr.fragment().unwrap(), fragment);
+        assert_eq!(qr.fragment().unwrap().text(), fragment);
         (hello, waiting) =
             Phone::pair_with(PairingQr::parse(&fragment).unwrap(), once("p")).unwrap();
         is(want, "binder", &hello[hello.len() - 32..]);
@@ -202,7 +202,7 @@ fn shake(v: &In, want: &mut Want, name: &str) -> (Link, [Vec<u8>; 2]) {
         ),
     ] {
         let kind = [Kind::DeskAuth, Kind::PhoneAuth][usize::from(who == "phone")];
-        let plain = Opener::new(traffic).unwrap().open_as(kind, auth).unwrap();
+        let plain = Lane::new(traffic).unwrap().open(kind, auth).unwrap();
         said.extend(public);
         is(want, &format!("{who}_signed"), &covered(side, &said));
         said.extend(v.get(&format!("{name}_{who}_sig")));
@@ -223,7 +223,7 @@ fn shake(v: &In, want: &mut Want, name: &str) -> (Link, [Vec<u8>; 2]) {
     if pairing {
         let digits = phone_side.digits().unwrap();
         is(want, "digits", digits.as_bytes());
-        assert!(desk_side.is_digits(digits) && desk_side.digits().is_none());
+        assert!(desk_side.is_digits(digits));
     }
     let link = Link {
         desk: desk_side,
@@ -255,17 +255,12 @@ fn every_line_of_the_vectors() {
     let (n, user) = (v.array("enroll_n"), v.array("user_id"));
     pair.desk_says(want, "enroll", &ToPhone::Enroll { n: &n, user: &user });
     want.is("enroll.message", enroll_said(&pair.desk.conn, &n).unwrap());
-    let ToDesk::Enrolled {
-        n: back,
-        auth,
-        client,
-    } = pair.phone_says(want, "enrolled")
-    else {
+    let ToDesk::Enrolled { n: back, made } = pair.phone_says(want, "enrolled") else {
         panic!("다른 갈래");
     };
     assert_eq!(back, n);
     let challenge = enroll_challenge(&pair.desk.conn, &n).unwrap();
-    let passkey = Passkey::enroll(&site, &challenge, user, &auth, &client).unwrap();
+    let passkey = Passkey::enroll(&site, &challenge, user, &made).unwrap();
     assert_eq!(
         (&passkey.id, passkey.public),
         (&v.get("cred_id"), v.array("passkey_pub"))
@@ -287,12 +282,7 @@ fn every_line_of_the_vectors() {
     back.desk_says(
         want,
         "ask",
-        &ToPhone::Ask {
-            id,
-            n: &n,
-            session: &session,
-            shown: &shown,
-        },
+        &ToPhone::Ask(Ask::new(id, &n, &session, &shown).unwrap()),
     );
     let shown = sha(&shown);
     assert_eq!(
@@ -351,12 +341,7 @@ fn every_line_of_the_vectors() {
     back.desk_says(
         want,
         "ask_next",
-        &ToPhone::Ask {
-            id,
-            n: &n,
-            session: &session,
-            shown: &shown,
-        },
+        &ToPhone::Ask(Ask::new(id, &n, &session, &shown).unwrap()),
     );
     let shown = sha(&shown);
     assert_eq!(
@@ -395,13 +380,14 @@ fn counts(want: &mut Want, traffic: &Secret<32>) {
     for n in [0, 1, 255, 256, COUNT_MAX - 1, 1 << 32, ID_MAX] {
         want.is(&format!("nonce.{n}"), at::nonce(traffic, n));
     }
-    let (mut sealer, mut opener) = at::both(traffic, COUNT_MAX - 1);
-    let last = sealer.seal(&[0x20]).unwrap();
+    let end = || at::lanes(traffic, COUNT_MAX - 1);
+    let (mut sends, mut opens) = (end(), end());
+    let last = at::seal(&mut sends, &[0x20]).unwrap();
     want.is("last.sealed", &last);
-    want.says("limit.count_max", opener.open(&last));
-    assert_eq!(sealer.seal(&[0x20]), Err(Error::Count));
+    want.says("limit.count_max", at::open(&mut opens, &last));
+    assert_eq!(at::seal(&mut sends, &[0x20]), Err(Error::Count));
     let over = want.take("over.sealed");
-    want.says("limit.count_over", opener.open(&over));
+    want.says("limit.count_over", at::open(&mut opens, &over));
 }
 
 /// 크기의 경계. 큰 입력은 벡터에 해시만 있어, 적힌 대로 만들어 먼저 해시를 견준다.
@@ -459,14 +445,14 @@ fn refusals(v: &In, want: &mut Want, good: &[u8], old: &[u8]) {
         b[i] ^= 1;
         b
     };
-    let plain = Opener::new(&d_hs)
+    let plain = Lane::new(&d_hs)
         .unwrap()
-        .open_as(Kind::DeskAuth, good)
+        .open(Kind::DeskAuth, good)
         .unwrap();
     let again = |i| {
-        Sealer::new(&d_hs)
+        Lane::new(&d_hs)
             .unwrap()
-            .seal_as(Kind::DeskAuth, &flip(&plain, i))
+            .seal(Kind::DeskAuth, &flip(&plain, i))
             .unwrap()
     };
     let desk = v.array("d_id_pub");
