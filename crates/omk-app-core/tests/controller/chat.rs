@@ -5,7 +5,7 @@ use std::task::Poll;
 use omk_agent::{ChangePolicy, Tools};
 use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::called::{CalledName, CalledNames};
-use omk_app_core::chat::model::{Action, Block, Head, Link, Sandbox, State, Update};
+use omk_app_core::chat::model::{Action, Block, Finished, Head, Link, Sandbox, State, Update};
 use omk_app_core::chat::tools::Count;
 use omk_app_core::chat::work::{Detail, Op};
 use omk_app_core::controller::{Ready, Sent};
@@ -356,11 +356,15 @@ fn the_end_is_noticed_only_when_nobody_is_looking() {
     assert_eq!(ends(End::Failed), (1, 0));
     a.handle.focused(false);
     assert_eq!(ends(End::Failed), (1, 1));
-    // 스스로 멈춘 것은 알리지 않는다.
+    // 스스로 멈춘 것과 앱이 거절한 것은 알리지 않는다.
     assert_eq!(ends(End::Stopped), (1, 1));
+    assert_eq!(ends(End::Refused), (1, 1));
+    assert_eq!(a.chat().ended, Some(Finished::Refused));
+    // 그 뒤의 진짜 오류는 알린다.
+    assert_eq!(ends(End::Failed), (1, 2));
     a.handle.focused(true);
     a.handle.chat_visible(false);
-    assert_eq!(ends(End::Finished), (2, 1));
+    assert_eq!(ends(End::Finished), (2, 2));
 
     let shown = a.count("show chat");
     a.handle.notice_clicked(chat_end(true).click);

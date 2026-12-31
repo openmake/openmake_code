@@ -276,6 +276,13 @@ test('거절은 그 세션의 탭에만 있고, 다른 탭의 실패와 멈춤�
   c.all('#tabs .tab .tt')[1].click();
   c.run('stop()');
   await until('멈춤', () => c.$('#tabs .tab .st.stop'));
+  // 앱이 거절한 질문은 끝난 답도 실패도 아니므로 표가 없다.
+  c.all('#tabs .tab .tt')[0].click();
+  c.ask('/없음');
+  await until('도는 중', () => c.run('S.liveState') === 'running');
+  c.all('#tabs .tab .tt')[1].click();
+  await until('거절', () => c.run('S.liveEnded') === 'refused' && c.run('S.liveState') === 'idle');
+  assert.equal(c.text('#tabs .tab .st'), '');
 });
 
 test('파일의 @ 는 글의 처음이나 빈칸 뒤에서, 열린 세션을 볼 때만 뜬다', async (t) => {
@@ -359,8 +366,11 @@ test('/ 목록은 경로와 글의 가운데에서는 뜨지 않고, Esc 로 닫
   c.key('ArrowDown', { on: c.$('#input') });
   c.key('Enter', { on: c.$('#input') });
   await until('보냄', () => c.called('chat_send').length === 1);
-  await c.ended('failed');
+  await until('거절', () => c.E.state === 'idle' && c.E.ended === 'refused' && c.$('#live').textContent.includes('모르는 이름입니다: /없음'));
   assert.equal(none(c), '');
+  assert.ok(c.$('#statusCard').hidden, '거절을 끝난 답이나 오류로 보였다');
+  assert.equal(c.$('#flow .errorBox'), null);
+  assert.match(c.$('#flow .note').textContent, /모르는 이름입니다/);
 });
 
 test('세션이 열리기 전에는 이름을 보이지 않고 한 줄로 말하며, 첫 질문으로 부를 수 있다', async (t) => {

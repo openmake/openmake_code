@@ -63,7 +63,7 @@
     E.state = "running"; E.ended = null; E.used = 38000; files.clear(); undo = redo = false;
     const asked = add({ kind: "question", text });
     if (/^\/[^\s/]*(\s|$)/.test(text)) {
-      if (!filling(text).filled) { add({ kind: "error", text: "모르는 이름입니다: " + text }); E.ended = "failed"; E.state = "idle"; bump(); return; }
+      if (!filling(text).filled) { bump(); await wait(80); add({ kind: "note", text: "모르는 이름입니다: " + text }); E.ended = "refused"; E.state = "idle"; bump(); return; }
       Object.assign(asked, filling(text)); touch(asked);
     }
     E.todos = [{ text: "흐름 읽기", state: "done" }, { text: "고치기", state: "doing" }, { text: "시험 돌리기", state: "pending" }]; E.listed = E.seq + 1; bump();

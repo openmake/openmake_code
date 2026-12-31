@@ -756,12 +756,13 @@ impl<S: Shell> Controller<S> {
                     end: match end {
                         End::Finished | End::Undone => Finished::Done,
                         End::Stopped => Finished::Stopped,
+                        End::Refused => Finished::Refused,
                         End::Failed => Finished::Failed,
                     },
                     ran_command,
                 });
-                // 되돌리기는 사용자가 보고 답한 것이라 끝을 알리지 않는다.
-                if !matches!(end, End::Stopped | End::Undone) {
+                // 되돌리기는 사용자가 보고 답한 것이고, 거절은 일을 시작하지 않은 것이라 끝을 알리지 않는다.
+                if !matches!(end, End::Stopped | End::Undone | End::Refused) {
                     self.chat_over(end == End::Finished);
                 }
                 if end == End::Finished {
