@@ -1102,6 +1102,23 @@ impl Model {
         })
     }
 
+    /// 마지막 질문에서 바뀐 파일의 수 — 도는 동안에는 지금까지다. 되돌렸으면 0, 다시 했으면 그 파일들이다.
+    pub fn changed_files(&self) -> usize {
+        if !self.files.is_empty() {
+            return self.files.len();
+        }
+        let last = self.kept.iter().rev().find_map(|k| match &k.block {
+            Block::Changed { files, .. } => Some(files.len()),
+            Block::Undone { redo, files, .. } => Some(if *redo { files.len() } else { 0 }),
+            Block::Question { .. } => Some(0),
+            Block::Answer { .. }
+            | Block::Tool { .. }
+            | Block::Note { .. }
+            | Block::Error { .. } => None,
+        });
+        last.unwrap_or(0)
+    }
+
     pub fn head(&self) -> Option<&Head> {
         self.head.as_ref()
     }

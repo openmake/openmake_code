@@ -11,7 +11,7 @@ use omk_app_core::chat::model::Block;
 use omk_app_core::connect::{Done, Job, Key, KeyState, Models, SaveForm, View};
 use omk_app_core::controller::{
     self, Backend, Handle, Hooks, Link, Migration, Part, Place, Ready, Saved, ServerCheck,
-    SettingsForm, Setup, Shell, check_server,
+    SettingsForm, Setup, Shell, Signals, check_server,
 };
 use omk_app_core::dialog::{ARM, Answer, Button};
 use omk_app_core::host::{HostMsg, Sink};
@@ -529,6 +529,11 @@ impl App {
     /// 보이는 창의 제목. 창이 없으면 `None`.
     fn front(&self) -> Option<String> {
         self.rt.block_on(self.handle.dialog()).map(|v| v.title)
+    }
+    /// 다른 화면이 다음으로 받는 신호. 오지 않으면 실패다.
+    fn signal(&self, signals: &mut Signals) -> Option<Vec<Part>> {
+        let next = async { tokio::time::timeout(Duration::from_secs(10), signals.next()).await };
+        self.rt.block_on(next).expect("신호가 오지 않았다")
     }
 
     fn until(&self, what: &str, f: impl Fn(&App) -> bool) {
@@ -1390,8 +1395,13 @@ fn a_connection_is_tried_asked_and_saved() {
     assert_eq!(c.app.title(), "키를 보낼까요?");
     assert_eq!(c.view().busy, Some("asking"));
     assert!(c.seen.lock().unwrap().is_empty());
+    let a = &c.app;
+    let seat = a.rt.block_on(a.handle.seat_new()).unwrap();
+    let mut signals = a.rt.block_on(a.handle.watch(seat)).unwrap();
     c.app.press(Button::Choice(0));
     let v = c.until("붙어 봄", |v| v.tested.is_some());
+    // 고른 연결은 다른 화면의 처음 화면에도 보인다.
+    assert_eq!(a.signal(&mut signals), Some(vec![Part::Work]));
     assert!(c.seen.lock().unwrap()[0].0.contains(key));
     assert!(!serde_json::to_string(&v).unwrap().contains(key));
     c.app.handle.connect_save(SaveForm {

@@ -2,7 +2,7 @@
 
 use std::task::Poll;
 
-use omk_agent::{ChangePolicy, Tools};
+use omk_agent::{ChangePolicy, Redactor, Tools};
 use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::called::{CalledName, CalledNames};
 use omk_app_core::chat::model::{
@@ -10,8 +10,8 @@ use omk_app_core::chat::model::{
 };
 use omk_app_core::chat::tools::Count;
 use omk_app_core::chat::work::{Detail, Op};
-use omk_app_core::controller::{Ready, Sent};
-use omk_app_core::dialog::{Ask, Exec, Seat};
+use omk_app_core::controller::{AwayView, Ready, Sent};
+use omk_app_core::dialog::{Ask, Exec, Reach, Seat};
 use omk_app_core::notice::chat_end;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::ConfirmKind;
@@ -695,6 +695,9 @@ fn a_put_off_update_is_checked_again_before_it_is_offered() {
     assert_eq!(a.count("talk dropped") + a.count("exit"), 0);
 }
 
+/// 대화만 아는 비밀 — 앱이 쥔 키에는 없다.
+const TALK_KEY: &str = "synthetic-talk-key";
+
 /// 임시 폴더를 읽는 손잡이. 읽기는 `on` 에서 돈다.
 fn look(dir: &Path, on: &tokio::runtime::Runtime) -> Look {
     let core = BridgeCore::new(BridgeCoreOptions {
@@ -703,8 +706,9 @@ fn look(dir: &Path, on: &tokio::runtime::Runtime) -> Look {
         on_task_end: None,
     });
     let tools = Tools::new(core.unwrap(), 5000, ChangePolicy::Allow);
+    let talk_key = Redactor::new([TALK_KEY.to_owned()]);
     let desk = omk_desk::desk::Look {
-        tools: Arc::new(on.block_on(tools).unwrap()),
+        tools: Arc::new(on.block_on(tools).unwrap().hiding(talk_key)),
         undo: Arc::new(Mutex::new(UndoStore::in_memory())),
         unused: Arc::new([]),
         subagents: false,
@@ -952,13 +956,25 @@ fn an_opening_chat_tells_when_it_waits_for_an_answer() {
     assert_eq!(waits(), is("asking", None));
 }
 
+/// 엔진이 무엇을 가려야 하는지 아는 대화.
+fn seen_from_away() -> App {
+    App::chatting(|w| {
+        let on = tokio::runtime::Runtime::new().unwrap();
+        w.look = Some(look(&std::env::temp_dir(), &on));
+    })
+}
+
 /// 멀리서도 답할 수 있는 물음 — 가둔 명령.
 fn runs(id: u64) -> Msg {
+    runs_this(id, "ls")
+}
+
+fn runs_this(id: u64, command: &str) -> Msg {
     Msg::Ask {
         id,
         subagent: None,
         ask: Ask::Exec(Exec {
-            command: "ls".into(),
+            command: command.into(),
             task_id: None,
             base: "/c".into(),
             sandbox: true,
@@ -979,7 +995,11 @@ fn wrote(path: &str) -> Update {
     }
 }
 
-/// 책상 창이 닫혀 있어도, 조각을 가져간 다른 화면이 있으면 신호가 간다. 없으면 지금까지처럼 가지 않는다.
+fn seat_new(a: &App) -> Seat {
+    a.rt.block_on(a.handle.seat_new()).unwrap()
+}
+
+/// 책상 창이 닫혀 있어도, 다른 화면이 있으면 신호가 간다. 없으면 지금까지처럼 가지 않는다.
 #[test]
 fn a_signal_goes_out_even_when_the_desk_window_is_closed() {
     let a = App::chatting(|_| {});
@@ -990,7 +1010,8 @@ fn a_signal_goes_out_even_when_the_desk_window_is_closed() {
     a.fake.wait("dialog true");
     assert_eq!(a.count("chat changed"), quiet, "아무도 보지 않는다");
 
-    let pieces = a.rt.block_on(a.handle.asks(Seat::Away(1)));
+    let seat = seat_new(&a);
+    let pieces = a.rt.block_on(a.handle.asks(seat));
     assert_eq!(pieces.len(), 1);
     a.talk(Msg::Update(Update::Text("이어서".into())));
     assert!(a.count("chat changed") > quiet, "신호가 가지 않았다");
@@ -1004,7 +1025,8 @@ fn a_signal_goes_out_even_when_the_desk_window_is_closed() {
 #[test]
 fn the_files_signal_goes_out_only_when_files_changed() {
     let a = App::chatting(|_| {});
-    a.rt.block_on(a.handle.asks(Seat::Away(1)));
+    let seat = seat_new(&a);
+    a.rt.block_on(a.handle.asks(seat));
     assert_eq!(a.say("고쳐 줘"), None);
     a.talk(Msg::Update(Update::Text("보겠습니다".into())));
     assert_eq!(a.count("changed Files"), 0);
@@ -1049,8 +1071,9 @@ fn the_desk_redraws_once_for_each_step() {
 }
 
 /// 조각을 묻고 받기 전에 그만둔 화면. `late` 면 조율 스레드가 조각을 건넨 뒤에 그만둔다.
-fn gives_up(a: &App, seats: std::ops::Range<u64>, late: bool) -> Seat {
-    for seat in seats.map(Seat::Away) {
+fn gives_up(a: &App, late: bool) -> Seat {
+    for _ in 0..50 {
+        let seat = seat_new(a);
         let mut asking = std::pin::pin!(a.handle.asks(seat));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         // 조율 스레드가 먼저 답했으면 이미 받은 것이다 — 다른 자리로 다시 한다.
@@ -1067,15 +1090,17 @@ fn gives_up(a: &App, seats: std::ops::Range<u64>, late: bool) -> Seat {
 /// 받는 쪽이 사라진 조회로는 [`ARM`] 이 흐르지 않는다 — 다시 물어 받은 때부터 센다.
 #[test]
 fn a_lost_reply_does_not_start_the_half_second() {
-    let a = App::chatting(|_| {});
+    let a = seen_from_away();
     assert_eq!(a.say("고쳐 줘"), None);
     for (ask, late) in [(1, false), (2, true)] {
         a.talk(runs(ask));
-        let seat = gives_up(&a, ask * 100..ask * 100 + 50, late);
+        let seat = gives_up(&a, late);
         std::thread::sleep(ARM);
         let piece = a.rt.block_on(a.handle.asks(seat)).remove(0);
         assert_eq!(u128::from(piece.arm_ms), ARM.as_millis(), "{late}");
         let say = || a.rt.block_on(a.handle.ask_answer(seat, piece.id, true));
+        assert!(!say(), "그렸다고 알리기 전에는 거절: {late}");
+        a.handle.asks_seen(seat, vec![piece.id]);
         assert!(!say(), "너무 이르다: {late}");
         std::thread::sleep(ARM);
         assert!(say(), "{late}");
@@ -1086,9 +1111,13 @@ fn a_lost_reply_does_not_start_the_half_second() {
 /// 멀리서 온 답은 엔진까지 가고 책상의 창을 닫는다. 두 번째 답과 멈춘 뒤의 답은 버린다.
 #[test]
 fn an_answer_from_away_reaches_the_engine_once() {
-    let a = App::chatting(|_| {});
-    let seat = Seat::Away(1);
-    let piece = |a: &App| a.rt.block_on(a.handle.asks(seat)).remove(0).id;
+    let a = seen_from_away();
+    let seat = seat_new(&a);
+    let piece = |a: &App| {
+        let id = a.rt.block_on(a.handle.asks(seat)).remove(0).id;
+        a.handle.asks_seen(seat, vec![id]);
+        id
+    };
     let say = |a: &App, id, yes| a.rt.block_on(a.handle.ask_answer(seat, id, yes));
     assert_eq!(a.say("고쳐 줘"), None);
     a.talk(runs(1));
@@ -1126,4 +1155,151 @@ fn asking_for_another_session_is_refused() {
     assert!(view(Some("다른-세션")).is_none() && more(Some("다른-세션")).is_none());
     assert!(view(None).is_some() && more(None).is_some());
     assert!(view(Some("s1")).is_some() && more(Some("s1")).is_some());
+}
+
+/// 떠난 자리에는 신호가 가지 않고, 답이 거절되고, 같은 번호가 다시 나오지 않는다.
+#[test]
+fn a_left_seat_gets_no_signal_and_no_answer() {
+    let a = seen_from_away();
+    assert_eq!(a.say("고쳐 줘"), None);
+    let seat = seat_new(&a);
+    let mut signals = a.rt.block_on(a.handle.watch(seat)).unwrap();
+    a.talk(runs(1));
+    let first = a.signal(&mut signals).unwrap();
+    assert!(first.contains(&Part::Asks), "{first:?}");
+    let id = a.rt.block_on(a.handle.asks(seat)).remove(0).id;
+    a.handle.asks_seen(seat, vec![id]);
+    std::thread::sleep(ARM);
+    a.handle.seat_left(seat);
+    let say = |seat| a.rt.block_on(a.handle.ask_answer(seat, id, true));
+    assert!(!say(seat), "떠난 자리의 답");
+    let desk = a.count("chat changed");
+    a.talk(Msg::Update(Update::Text("이어서".into())));
+    assert_eq!(a.signal(&mut signals), None);
+    assert_eq!(a.count("chat changed"), desk, "아무도 보지 않는다");
+
+    let next = seat_new(&a);
+    assert_ne!(next, seat);
+    // 떠난 자리, 준 적 없는 자리, 책상은 어느 길로도 받지 못한다.
+    let id = a.rt.block_on(a.handle.asks(next)).remove(0).id;
+    for seat in [seat, Seat::Away(9999), Seat::Desk] {
+        assert!(a.rt.block_on(a.handle.asks(seat)).is_empty());
+        assert!(a.rt.block_on(a.handle.watch(seat)).is_none());
+        a.handle.asks_seen(seat, vec![id]);
+        std::thread::sleep(ARM);
+        assert!(!say(seat));
+    }
+}
+
+/// 다른 화면이 신호를 읽지 않아도 조율은 멈추지 않고, 책상은 그대로 다시 그린다.
+#[test]
+fn a_seat_that_never_reads_does_not_hold_up_the_desk() {
+    let a = App::chatting(|_| {});
+    a.handle.chat_visible(true);
+    assert_eq!(a.say("고쳐 줘"), None);
+    let mut signals = a.rt.block_on(a.handle.watch(seat_new(&a))).unwrap();
+    a.chat();
+    let desk = a.count("chat changed");
+    for _ in 0..500 {
+        a.talk(Msg::Update(Update::Text("글".into())));
+    }
+    assert_eq!(a.count("chat changed"), desk + 500);
+    assert_eq!(a.signal(&mut signals), Some(vec![Part::Work]));
+}
+
+/// 대화가 아는 비밀이 든 물음은 다른 화면에 글이 나가지 않는다. 무엇을 가려야 하는지 모를 때도 그렇다.
+#[test]
+fn an_ask_with_a_secret_of_the_talk_stays_at_the_desk() {
+    let a = seen_from_away();
+    a.handle.chat_new();
+    a.until("새 대화", |a| a.chat().state == State::Opening);
+    a.talk(Msg::Opened(Head {
+        id: Some("s1".into()),
+        ..head()
+    }));
+    assert_eq!(a.say(&format!("{TALK_KEY} 로 해 줘")), None);
+    a.talk(runs_this(1, &format!("curl -H {TALK_KEY}")));
+    a.talk(runs_this(2, &format!("curl -H {KEY}")));
+    a.talk(runs(3));
+    let seat = seat_new(&a);
+    let reach = || {
+        let pieces = a.rt.block_on(a.handle.asks(seat));
+        let text = serde_json::to_string(&pieces).unwrap();
+        assert!(!text.contains(TALK_KEY) && !text.contains(KEY), "{text}");
+        pieces.iter().map(|p| p.reach).collect::<Vec<_>>()
+    };
+    use Reach::{Anywhere, DeskOnly};
+    assert_eq!(reach(), [DeskOnly, DeskOnly, Anywhere]);
+    let see = || a.rt.block_on(a.handle.away_chat(seat, "s1".into(), 0));
+    let text = see().unwrap().blocks.to_string();
+    assert!(
+        text.contains("로 해 줘") && !text.contains(TALK_KEY),
+        "{text}"
+    );
+    a.fake.lock().look = None;
+    assert_eq!(reach(), [DeskOnly; 3]);
+    assert!(see().is_none());
+}
+
+/// 다른 화면이 보는 대화에는 폴더의 경로, 모델, 호스트, 띄운 서버, 새 판이 없다. 세션의 이름을 대지 않으면 주지 않는다.
+#[test]
+fn the_away_view_carries_only_the_talk() {
+    let a = seen_from_away();
+    a.handle.chat_new();
+    a.until("새 대화", |a| a.chat().state == State::Opening);
+    a.talk(Msg::Opened(Head {
+        id: Some("s1".into()),
+        folder: "/비밀/폴더".into(),
+        name: "폴더".into(),
+        short: "~/비밀/폴더".into(),
+        branch: Some("비밀가지".into()),
+        provider: "비밀연결".into(),
+        model: "비밀모델".into(),
+        host: "비밀호스트".into(),
+        ..head()
+    }));
+    let seat = seat_new(&a);
+    let see = |seat, session: &str, since| {
+        a.rt.block_on(a.handle.away_chat(seat, session.into(), since))
+    };
+    assert!(see(seat, "", 0).is_none() && see(seat, "s2", 0).is_none());
+    assert!(see(Seat::Desk, "s1", 0).is_none() && see(Seat::Away(9999), "s1", 0).is_none());
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.talk(Msg::Update(Update::Servers(vec!["비밀서버".into()])));
+    a.talk(Msg::Update(wrote("a.rs")));
+    a.talk(Msg::Update(wrote("a.rs")));
+    a.talk(Msg::Update(wrote("b.rs")));
+    let view = see(seat, "s1", 0).unwrap();
+    assert_eq!(view.title.as_deref(), Some("폴더"));
+    assert_eq!((view.changed_files, view.can_stop), (2, true));
+    let seq = view.seq;
+    a.talk(done(End::Finished));
+    let view = see(seat, "s1", 0).unwrap();
+    assert_eq!((view.changed_files, view.can_stop), (2, false));
+    let json = serde_json::to_value(&view).unwrap();
+    let keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let mut want = [
+        "seq",
+        "from",
+        "state",
+        "title",
+        "blocks",
+        "changedFiles",
+        "canStop",
+    ];
+    want.sort_unstable();
+    assert_eq!(keys, want);
+    assert!(!json.to_string().contains("비밀"), "{json}");
+    let count = |v: &AwayView| v.blocks.as_array().unwrap().len();
+    // 이어 받으면 새 조각만 온다. 화면은 `from` 부터 버리고 잇는다.
+    let more = see(seat, "s1", seq).unwrap();
+    assert!(more.from > view.from && count(&more) < count(&view));
+    assert_eq!(more.changed_files, 2);
+    a.handle.seat_left(seat);
+    assert!(see(seat, "s1", 0).is_none(), "떠난 자리");
 }

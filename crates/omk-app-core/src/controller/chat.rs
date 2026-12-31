@@ -16,6 +16,7 @@ use omk_desk::desk::Start;
 use omk_desk::early::Move;
 use omk_desk::providers::{self, Provider};
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::oneshot;
 
 use super::sessions::Found;
@@ -27,7 +28,7 @@ use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State
 use crate::chat::tools::ToolList;
 use crate::chat::work::Work;
 use crate::connect::{CLI_GUIDE, Key, KeyState};
-use crate::dialog::{Answer, Message};
+use crate::dialog::{Answer, Hide, Message, Seat, hidden};
 use crate::key;
 use crate::keys::Secret;
 use crate::l10n::{Line, Strings, Text};
@@ -35,9 +36,50 @@ use crate::look::{Look, Lost};
 use crate::notice::{self, CHAT_ASKS, CHAT_END};
 use crate::sessions::{Got, Part};
 
+/// 다른 화면에 주는 대화. [`View`] 에서 하나씩 옮긴다 — `View` 에 새 칸이 생겨도 저절로 나가지 않는다.
+/// 폴더의 경로, 모델, 호스트, 띄운 서버, 새 판, 부를 수 있는 이름은 싣지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwayView {
+    pub seq: u64,
+    /// 화면은 가진 조각 가운데 번호가 이것 이상인 것을 버리고 `blocks` 를 잇는다.
+    pub from: u64,
+    pub state: State,
+    /// 폴더의 끝 이름.
+    pub title: Option<String>,
+    /// 대화 조각([`Block`])의 글을 가린 것.
+    pub blocks: Value,
+    /// 마지막 질문에서 바뀐 파일의 수.
+    pub changed_files: usize,
+    pub can_stop: bool,
+}
+
+impl AwayView {
+    /// 무엇을 가려야 하는지 모르면 `None`.
+    fn of(view: View, changed_files: usize, hide: Hide<'_>) -> Option<AwayView> {
+        Some(AwayView {
+            seq: view.seq,
+            from: view.from,
+            state: view.state,
+            title: match view.head {
+                Some(h) => Some(hide(&h.name)?),
+                None => None,
+            },
+            blocks: hidden(&serde_json::to_value(&view.blocks).ok()?, hide)?,
+            changed_files,
+            can_stop: match view.state {
+                State::Opening | State::Running | State::Asking => true,
+                State::None | State::Idle | State::Stopping => false,
+            },
+        })
+    }
+}
+
 /// 대화 창에서 온 말과 엔진·일꾼의 말.
 pub(super) enum Say {
     View(Option<String>, u64, oneshot::Sender<Option<View>>),
+    /// 다른 화면은 세션의 이름을 꼭 댄다.
+    AwayView(Seat, String, u64, oneshot::Sender<Option<AwayView>>),
     More(Option<String>, u64, oneshot::Sender<Option<Vec<Block>>>),
     /// 뒤의 글은 화면이 보고 있는 세션이다. 열린 세션과 다르면 하지 않는다. 없으면 가리지 않는다([`Say::Undo`]·[`Say::Stop`] 도 같다).
     Send(String, Option<String>, oneshot::Sender<Sent>),
@@ -118,8 +160,6 @@ pub(super) struct Chat {
     /// 물음이 있다고 알림을 냈다.
     noticed: bool,
     visible: bool,
-    /// 조각을 가져간 다른 화면들 — 책상 창이 닫혀 있어도 신호를 보낸다.
-    pub(super) away: BTreeSet<u64>,
     /// 이 앱의 창이 앞에 있다.
     focused: bool,
     /// 첫 실행 이전이 끝나기 전에 메뉴에서 골랐다.
@@ -140,7 +180,6 @@ impl Chat {
             asks: BTreeSet::new(),
             noticed: false,
             visible: false,
-            away: BTreeSet::new(),
             focused: false,
             early: false,
         }
@@ -177,6 +216,13 @@ impl Handle {
     /// `since` 는 앞서 받은 값의 `seq`. 처음이면 0. `session` 을 주면 그 세션이 열려 있을 때만 보낸다.
     pub async fn chat(&self, since: u64, session: Option<String>) -> Option<View> {
         self.ask(|tx| Msg::Chat(Say::View(session, since, tx)))
+            .await
+            .flatten()
+    }
+
+    /// 다른 화면이 보는 대화. 열린 세션의 이름이 아니거나, 준 적 없거나 떠난 자리면 `None`. `since` 는 [`Handle::chat`] 과 같다.
+    pub async fn away_chat(&self, seat: Seat, session: String, since: u64) -> Option<AwayView> {
+        self.ask(|tx| Msg::Chat(Say::AwayView(seat, session, since, tx)))
             .await
             .flatten()
     }
@@ -368,6 +414,16 @@ impl<S: Shell> Controller<S> {
                     let _ = tx.send(Some(v));
                 }
             }
+            Say::AwayView(seat, session, since, tx) => {
+                let known = self.seats.has(seat) && !self.chat.is_other(Some(&session));
+                let mut got = None;
+                if known {
+                    let mut v = self.chat.model.view(since);
+                    self.explain(&mut v.blocks);
+                    got = AwayView::of(v, self.chat.model.changed_files(), &self.hiding());
+                }
+                let _ = tx.send(got);
+            }
             Say::More(session, before, tx) => {
                 if self.chat.is_other(session.as_deref()) {
                     let _ = tx.send(None);
@@ -411,7 +467,7 @@ impl<S: Shell> Controller<S> {
                 self.chat.visible = on;
                 if on {
                     self.shell.remove_notice(CHAT_END);
-                    self.shell.changed(&[super::Part::Work]);
+                    self.changed(&[super::Part::Work]);
                 }
             }
             Say::Writing(on) => self.daily.set_writing(on),
@@ -460,7 +516,7 @@ impl<S: Shell> Controller<S> {
 
     /// 처음 화면이 있는 대화 창을 보인다.
     fn chat_first(&self) {
-        self.shell.changed(&[super::Part::Sessions]);
+        self.changed(&[super::Part::Sessions]);
         self.shell.show_chat();
     }
 
@@ -493,7 +549,7 @@ impl<S: Shell> Controller<S> {
         if self.chat.model.state() != State::None {
             let text = self.strings.get(key!("chat.connection.later"));
             self.chat.model.remark(text);
-            self.shell.changed(&[super::Part::Work]);
+            self.changed(&[super::Part::Work]);
         }
     }
 
@@ -574,7 +630,7 @@ impl<S: Shell> Controller<S> {
         let (provider, home, shared) = match r {
             Ready::NoFolder => {
                 self.chat.lost |= folder == self.chat.folder;
-                self.shell.changed(&[super::Part::Sessions]);
+                self.changed(&[super::Part::Sessions]);
                 return match by {
                     By::Window => self.chat_first(),
                     By::Folder | By::Chat => self.chat_pick_folder(),
@@ -707,7 +763,7 @@ impl<S: Shell> Controller<S> {
             self.shell.remove_notice(CHAT_ASKS);
         }
         // 보는 화면이 하나라도 있으면 알린다 — 책상 창이 닫혀 있어도 다른 화면이 보고 있을 수 있다.
-        if self.chat.visible || !self.chat.away.is_empty() {
+        if self.chat.visible || !self.seats.is_empty() {
             let mut parts = vec![super::Part::Work];
             if files {
                 parts.push(super::Part::Files);
@@ -715,7 +771,7 @@ impl<S: Shell> Controller<S> {
             if asks {
                 parts.push(super::Part::Asks);
             }
-            self.shell.changed(&parts);
+            self.changed(&parts);
         }
     }
 
