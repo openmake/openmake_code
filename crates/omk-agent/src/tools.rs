@@ -358,6 +358,7 @@ impl Tools {
 
     /// 차례를 시작한다 — 돌려준 것을 버릴 때까지 `seat` 의 차례다. 부르지 않으면 책상의 차례다. 다른 화면이 시킨 차례가 하나라도 도는 동안
     /// 명령과 파일 변경의 "모두 허용"을 듣지 않는다. 하위 에이전트도 같은 도구를 쓰므로 같다.
+    #[must_use = "버리는 순간 차례가 끝난다"]
     pub fn begin_turn(&self, seat: TurnSeat) -> TurnGuard {
         self.core.turn().begin(seat)
     }
