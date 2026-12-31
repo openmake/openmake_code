@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use omk_agent::{
     Began, Cause, Change, ChangeAnswer, Commands, Conversation, Event, Finish, McpAnswer, McpCall,
-    Reach, Reached, Speaker, TodoItem, Told as Once, ToolCall, Tools, exit_code,
+    Reach, Reached, Speaker, TodoItem, Told as Once, ToolCall, Tools, Whole, exit_code,
 };
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
@@ -94,6 +94,10 @@ pub enum Msg {
         end: End,
         /// 이 질문에서 명령을 부른 적이 있다.
         ran_command: bool,
+        /// 모델이 이 질문의 답을 끝까지 말했나. `end` 가 [`End::Finished`] 가 아니면 뜻이 없다.
+        whole: Whole,
+        /// 앞의 끝 뒤로 보낸 답의 글([`Update::Text`])의 바이트 수. 받는 쪽이 빠짐없이 받았는지 이것으로 안다.
+        said: usize,
     },
     /// 스레드가 끝났다. 언제나 마지막이다.
     Closed,
@@ -219,6 +223,7 @@ impl Engine {
         let out = Arc::new(Out(Mutex::new(Gate {
             sink: Some(sink),
             text: String::new(),
+            said: 0,
         })));
         let asks = Arc::new(Asks {
             waits: Mutex::default(),
@@ -304,6 +309,8 @@ struct Gate {
     /// 닫으면 없다 — 버려진 태스크의 늦은 말이 끝 뒤에 가지 않는다.
     sink: Option<Sink>,
     text: String,
+    /// 마지막 [`Msg::Done`] 뒤로 보낸 글의 바이트 수.
+    said: usize,
 }
 
 impl Out {
@@ -327,6 +334,21 @@ impl Out {
         self.gate().text.push_str(t);
     }
 
+    /// 모은 글을 다 보내고, 보낸 만큼을 적어 끝을 알린다.
+    fn done(&self, end: End, ran_command: bool, whole: Whole) {
+        let mut g = self.gate();
+        g.flush();
+        let said = std::mem::take(&mut g.said);
+        if let Some(s) = &g.sink {
+            s(Msg::Done {
+                end,
+                ran_command,
+                whole,
+                said,
+            });
+        }
+    }
+
     fn close(&self) {
         self.send(Msg::Closed);
         self.gate().sink = None;
@@ -339,6 +361,7 @@ impl Gate {
             return;
         }
         let text = visible::page(&std::mem::take(&mut self.text));
+        self.said += text.len();
         if let Some(s) = &self.sink {
             s(Msg::Update(Update::Text(text)));
         }
@@ -746,6 +769,7 @@ impl Screen<'_> {
                     op: Op::of(&c.name),
                     name: visible::name_plain(&c.name),
                     shown: line(c, &|t| self.look.desk.tools.clean(t)),
+                    whole: whole(c, &|t| self.look.desk.tools.clean(t)),
                     since: now_ms(),
                 }
             }
@@ -1151,7 +1175,7 @@ pub(crate) fn told(
     clean: &dyn Fn(&str) -> String,
 ) -> (Vec<Said>, u64) {
     let (mut calls, mut question, mut entries) = (0, 0, Vec::new());
-    let one = |t: Once<'_>| match t {
+    let one = |(t, finish): (Once<'_>, Option<Finish>)| match t {
         // 친 글과 채운 글 — 채운 글도 아는 비밀을 가리고 숨은 글자를 드러낸다.
         Once::Asked {
             typed,
@@ -1170,7 +1194,9 @@ pub(crate) fn told(
             skill: None,
         },
         // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
-        Once::Said(Speaker::Model, text) => Said::Answer(visible::page(&hide(text))),
+        Once::Said(Speaker::Model, text) => {
+            Said::Answer(visible::page(&hide(text)), finish.map(Finished::from))
+        }
         Once::Called(c) => {
             if c.question != question {
                 question = c.question;
@@ -1197,11 +1223,12 @@ pub(crate) fn told(
                 op: Op::of(name),
                 name: visible::name_plain(name),
                 shown: line(c.call, clean),
+                whole: whole(c.call, clean),
                 end,
             }
         }
     };
-    let said = talk.told().into_iter().map(one).collect();
+    let said = talk.told_with_finish().into_iter().map(one).collect();
     (said, calls)
 }
 
@@ -1211,9 +1238,23 @@ fn line(c: &ToolCall, clean: &dyn Fn(&str) -> String) -> String {
         arguments: clean(&c.arguments),
         ..c.clone()
     };
-    let args = shown::args(&call);
+    line_of(Op::of(&c.name), shown::args(&call))
+}
+
+/// 다른 화면에 보일 인자의 자르지 않은 글. 이스케이프를 푼 뒤에 가린다 — 이스케이프된 채로는 비밀이 비밀로 보이지 않고, 풀기 전에 가리면
+/// JSON 이 깨질 수 있다.
+fn whole(c: &ToolCall, clean: &dyn Fn(&str) -> String) -> String {
+    clean(&shown::whole(c))
+}
+
+/// [`whole`] 을 가린 글로 만든 도구의 줄. 가린 뒤에 자르므로 비밀의 앞부분만 남지 않는다.
+pub(crate) fn away_line(op: Op, hidden: &str) -> String {
+    line_of(op, shown::cut(hidden))
+}
+
+fn line_of(op: Op, args: String) -> String {
     // `grep`·`files` 는 모델이 고르는 말이다. 무엇을 찾는지만 보인다.
-    let args = match Op::of(&c.name) {
+    let args = match op {
         Op::Find => match args.split_once(' ').unwrap_or((&args, "")) {
             // 폴더 전체의 파일을 찾는 것이다. 찾는 말이 `.` 인 `grep` 과 다르다.
             ("files", ".") => "",
@@ -1275,7 +1316,7 @@ async fn close(desk: &Desk<'_>) -> bool {
 
 /// 질문 하나의 끝 — 거절한 것과 스킬을 읽지 못한 것은 묻지 않은 것이다.
 enum Turn {
-    Done,
+    Done(Whole),
     Refused,
     Unread,
     Failed(Stop),
@@ -1321,10 +1362,7 @@ async fn questions(
                 let Some((end, cut)) = undo_files(session, notes, asks, redo, rx).await else {
                     return Cut::End;
                 };
-                out.send(Msg::Done {
-                    end,
-                    ran_command: false,
-                });
+                out.done(end, false, Whole::Unknown);
                 match cut {
                     Some(cut) => return cut,
                     None => continue,
@@ -1389,15 +1427,19 @@ async fn questions(
                 }
             };
             match asked {
-                Ok(()) => Turn::Done,
+                Ok(whole) => Turn::Done(whole),
                 Err(why) => Turn::Failed(why),
             }
         };
         let ended = until(rx, asks, guarded(turn)).await;
         // 까닭보다 먼저 — 키를 거절당했다는 글 옆에 이어졌다고 보이지 않게.
         screen.tell_link();
+        let mut whole = Whole::Unknown;
         let (end, cut) = match ended {
-            Ok(Some(Turn::Done)) => (End::Finished, None),
+            Ok(Some(Turn::Done(all))) => {
+                whole = all;
+                (End::Finished, None)
+            }
             // 까닭은 앞서 `Update::Error` 로 갔다.
             Ok(Some(Turn::Refused)) => (End::Refused, None),
             Ok(Some(Turn::Unread)) => (End::Failed, None),
@@ -1413,10 +1455,7 @@ async fn questions(
             Err(cut) => (End::Stopped, Some(cut)),
         };
         tell_branch(look, out, branch(&session.tools).await);
-        out.send(Msg::Done {
-            end,
-            ran_command: screen.ran_command,
-        });
+        out.done(end, screen.ran_command, whole);
         if let Some(cut) = cut {
             return cut;
         }
@@ -1510,12 +1549,45 @@ mod tests {
         assert_eq!(where_it_is(Some("api.example".into())), "api.example");
     }
 
+    /// 끝은 모아 둔 글을 다 보낸 뒤에 가고, 그것까지 센 수를 싣는다. 다음 차례의 수에 넘어가지 않는다.
+    #[test]
+    fn the_end_counts_the_text_still_held() {
+        let heard = Arc::<Mutex<Vec<Msg>>>::default();
+        let to = Arc::clone(&heard);
+        let out = Out(Mutex::new(Gate {
+            sink: Some(Box::new(move |m| to.lock().unwrap().push(m))),
+            text: String::new(),
+            said: 0,
+        }));
+        let done = |said| Msg::Done {
+            end: End::Stopped,
+            ran_command: false,
+            whole: Whole::Unknown,
+            said,
+        };
+        let text = |t: &str| Msg::Update(Update::Text(t.into()));
+        out.text("보낸 것");
+        out.update(Update::TurnEnd);
+        out.text("모은 것");
+        out.done(End::Stopped, false, Whole::Unknown);
+        out.done(End::Stopped, false, Whole::Unknown);
+        let want = [
+            text("보낸 것"),
+            Msg::Update(Update::TurnEnd),
+            text("모은 것"),
+            done("보낸 것모은 것".len()),
+            done(0),
+        ];
+        assert_eq!(*heard.lock().unwrap(), want);
+    }
+
     #[test]
     fn terminal_words_do_not_reach_the_app() {
         let told = Told {
             out: Arc::new(Out(Mutex::new(Gate {
                 sink: None,
                 text: String::new(),
+                said: 0,
             }))),
             strings: Strings::new(Lang::En),
             opening: Mutex::new(Some(Vec::new())),
@@ -1543,6 +1615,7 @@ mod tests {
             out: Arc::new(Out(Mutex::new(Gate {
                 sink: None,
                 text: String::new(),
+                said: 0,
             }))),
             strings: Strings::new(Lang::En),
             opening: Mutex::new(Some(Vec::new())),
@@ -1586,6 +1659,7 @@ mod tests {
                 out: Arc::new(Out(Mutex::new(Gate {
                     sink: Some(sink),
                     text: String::new(),
+                    said: 0,
                 }))),
             }),
             abandoned: String::new(),

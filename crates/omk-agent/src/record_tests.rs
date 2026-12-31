@@ -424,6 +424,55 @@ fn how_things_ended_is_read_back() {
     assert_eq!(ends(&read(&odd).conversation)[0].0, None);
 }
 
+/// 파일이 온전하지 않으면 답이 든 질문의 끝을 믿지 않는다. 적힌 끝은 그대로 읽는다.
+#[test]
+fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
+    use crate::conversation::{Finish, Speaker, Told};
+    const Q0: &str = r#"{"type":"user","n":0,"text":"하나"}"#;
+    const A0: &str = r#"{"type":"assistant","n":1,"text":"끝난 답","tool_calls":[]}"#;
+    const DONE: &str = r#"{"type":"end","how":"done"}"#;
+    const Q1: &str = r#"{"type":"user","n":2,"text":"둘"}"#;
+    const A1: &str = r#"{"type":"assistant","n":3,"text":"끊긴 답","tool_calls":[]}"#;
+    const STOPPED: &str = r#"{"type":"end","how":"stopped"}"#;
+    let ends = |lines: &[&str]| {
+        let back = opened(lines);
+        let told = back.conversation.told_with_finish().into_iter();
+        let ends: Vec<_> = told
+            .filter(|(t, _)| matches!(t, Told::Said(Speaker::Model, _)))
+            .map(|(_, end)| end)
+            .collect();
+        (ends, back.conversation.last_finish(), back.notices.len())
+    };
+    let (done, stopped) = (Some(Finish::Done), Some(Finish::Stopped));
+    let all = [Q0, A0, DONE, Q1, A1, STOPPED];
+    assert_eq!(ends(&all), (vec![done, stopped], stopped, 0));
+    assert_eq!(ends(&all[..5]), (vec![done, None], None, 0));
+    // 다음 질문의 줄을 잃었다 — 앞 질문의 끝이 그 답에 붙지 않는다.
+    assert_eq!(ends(&[Q0, A0, DONE, A1]), (vec![None, None], done, 1));
+    for odd in [
+        "{\"type\":\"us",
+        r#"{"type":"새 것"}"#,
+        r#"{"type":"end","how":"done","새 칸":1}"#,
+    ] {
+        let (ends, _, notices) = ends(&[&all[..], &[odd]].concat());
+        assert_eq!((ends, notices), (vec![None, None], 1), "{odd}");
+    }
+    // 알릴 것이 없어도, 끝의 줄 뒤에 온 답이나 끝이 둘인 질문은 믿지 않는다.
+    let later = r#"{"type":"assistant","n":2,"text":"뒤의 답","tool_calls":[]}"#;
+    assert_eq!(ends(&[Q0, A0, DONE, later]), (vec![done, None], done, 0));
+    let twice = [Q0, A0, STOPPED, DONE];
+    assert_eq!(ends(&twice), (vec![None], done, 0));
+    // 책상에 보일 호출의 끝은 적힌 대로다.
+    let call = r#"{"type":"assistant","n":1,"text":"","tool_calls":[{"id":"c","name":"read","arguments":"{}"}]}"#;
+    let back = opened(&[Q0, call, STOPPED, "{"]);
+    let told = back.conversation.told_with_finish();
+    let called = told.iter().find_map(|(t, end)| match t {
+        Told::Called(c) => Some((c.finish, *end)),
+        _ => None,
+    });
+    assert_eq!(called, Some((stopped, None)));
+}
+
 #[test]
 fn a_typed_field_with_an_origin_is_not_used() {
     let line = format!(

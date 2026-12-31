@@ -289,13 +289,18 @@ impl OpenAiResponse {
         }
     }
 
-    /// 본문 전체를 JSON 하나로 읽는다.
-    pub async fn json(mut self) -> Result<Value, ApiError> {
+    /// 본문 전체.
+    pub async fn bytes(mut self) -> Result<Vec<u8>, ApiError> {
         let mut all = Vec::new();
         while let Some(b) = self.chunk().await? {
             all.extend_from_slice(&b);
         }
-        serde_json::from_slice(&all).map_err(|_| ApiError::Decode)
+        Ok(all)
+    }
+
+    /// 본문 전체를 JSON 하나로 읽는다.
+    pub async fn json(self) -> Result<Value, ApiError> {
+        serde_json::from_slice(&self.bytes().await?).map_err(|_| ApiError::Decode)
     }
 }
 

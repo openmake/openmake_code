@@ -40,6 +40,7 @@ mod server_url;
 mod skill;
 mod spec;
 mod sse;
+mod strict;
 mod todo;
 mod told_count;
 mod tools;
@@ -52,7 +53,8 @@ pub use change::{
     told_change,
 };
 pub use chat::{
-    ChatClient, Completion, Message, Model, Reach, Reached, ToolCall, external_provider, find_model,
+    ChatClient, Completion, Message, Model, Reach, Reached, Tally, ToolCall, Whole,
+    external_provider, find_model,
 };
 pub use compact::Compacted;
 pub use conversation::{

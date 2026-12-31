@@ -194,8 +194,10 @@ pub struct Conversation {
     settled: BTreeMap<usize, Settled>,
     /// 마지막 질문에 답한 모델.
     model: Option<String>,
-    /// 파일에 적힌 질문마다의 끝.
-    finishes: BTreeMap<usize, Finish>,
+    /// 파일에 적힌 질문마다의 끝과, 그 줄 앞까지 있던 기록의 수.
+    finishes: BTreeMap<usize, (Finish, usize)>,
+    /// 파일이 온전하지 않아, 끝의 줄이 어느 질문의 것인지 믿지 못한다.
+    doubtful: bool,
 }
 
 impl Default for Conversation {
@@ -221,6 +223,7 @@ impl Default for Conversation {
             settled: BTreeMap::new(),
             model: None,
             finishes: BTreeMap::new(),
+            doubtful: false,
         }
     }
 }
@@ -349,27 +352,38 @@ impl Conversation {
 
     /// 한 말([`Conversation::said`])과 그 사이의 도구 호출. 하위 에이전트의 호출은 맡긴 호출 바로 뒤에 온다.
     pub fn told(&self) -> Vec<Told<'_>> {
+        let each = self.told_with_finish().into_iter();
+        each.map(|(told, _)| told).collect()
+    }
+
+    /// [`Conversation::told`] 과, 그것이 든 질문의 끝. 도중에 꺼졌거나 옛 판이 썼으면 모른다. 파일이 온전하지 않으면 아무 끝도 믿지 않는다 —
+    /// 질문의 줄을 잃으면 앞 질문의 끝이 뒤의 답에 붙는다. [`Called::finish`] 는 적힌 대로다.
+    pub fn told_with_finish(&self) -> Vec<(Told<'_>, Option<Finish>)> {
         let mut out = Vec::new();
         let mut question = 0;
         for (n, m) in self.log.iter().enumerate() {
             question += usize::from(matches!(m, Some(Message::User(_))));
-            out.extend(self.told_at(n));
+            let ended = self.finishes.get(&question).copied();
+            let finish = ended.map(|(how, _)| how);
+            let sure = ended.filter(|(_, before)| !self.doubtful && n < *before);
+            let sure = sure.map(|(how, _)| how);
+            out.extend(self.told_at(n).map(|told| (told, sure)));
             let Some(Message::Assistant { tool_calls, .. }) = m else {
                 continue;
             };
             for call in tool_calls {
                 let after = (n + 1..self.log.len())
                     .filter_map(|i| Some((self.log[i].as_ref()?, self.settled.get(&i).cloned())));
-                let finish = self.finishes.get(&question).copied();
                 let (result, settled) = result_of(after, &call.id);
-                out.push(Told::Called(Called {
+                let called = Told::Called(Called {
                     question,
                     inner: false,
                     call,
                     result,
                     settled,
                     finish,
-                }));
+                });
+                out.push((called, sure));
                 let inner = self.tasks.get(&(n, call.id.clone()));
                 let inner = inner.map_or(&[][..], Vec::as_slice);
                 for (i, (m, _)) in inner.iter().enumerate() {
@@ -379,14 +393,15 @@ impl Conversation {
                     out.extend(tool_calls.iter().map(|call| {
                         let after = inner[i + 1..].iter().map(|(m, s)| (m, s.clone()));
                         let (result, settled) = result_of(after, &call.id);
-                        Told::Called(Called {
+                        let called = Told::Called(Called {
                             question,
                             inner: true,
                             call,
                             result,
                             settled,
                             finish,
-                        })
+                        });
+                        (called, sure)
                     }));
                 }
             }
@@ -430,7 +445,15 @@ impl Conversation {
 
     pub(crate) fn restore_end(&mut self, how: Option<Finish>) {
         let question = self.questions();
-        self.finishes.extend(how.map(|how| (question, how)));
+        // 질문 하나에 끝이 둘이면 어느 것이 그 질문의 것인지 모른다.
+        self.doubtful |= self.finishes.contains_key(&question);
+        let before = self.log.len();
+        self.finishes
+            .extend(how.map(|how| (question, (how, before))));
+    }
+
+    pub(crate) fn doubt_ends(&mut self) {
+        self.doubtful = true;
     }
 
     /// 마지막 질문에 답한 모델. 옛 판이 쓴 질문이면 모른다.
@@ -440,7 +463,8 @@ impl Conversation {
 
     /// 파일에 적힌 마지막 질문의 끝. 도는 중이거나 도중에 꺼졌거나 옛 판이 썼으면 모른다.
     pub fn last_finish(&self) -> Option<Finish> {
-        self.finishes.get(&self.questions()).copied()
+        let (how, _) = self.finishes.get(&self.questions())?;
+        Some(*how)
     }
 
     /// 이제 도는 질문의 끝을 적을 것. 버리면 적힌다.

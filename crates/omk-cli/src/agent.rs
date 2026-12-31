@@ -163,7 +163,7 @@ pub(crate) async fn agent(
             let mut screen = Screen::default();
             stoppable(desk.ask(&mut session, q, began, &mut screen))
                 .await
-                .map(|()| 0)
+                .map(|_| 0)
         }
         None => match full {
             Some(wires) => tui::run(&desk, session, wires).await,

@@ -10,8 +10,8 @@ use std::time::Duration;
 use omk_agent::{
     Access, AgentError, AgentOptions, Asker, Began, ChangePolicy, ChatClient, Compacted,
     Conversation, Event, Finish, McpGrant, McpPolicy, McpServers, McpState, McpStatus, Model,
-    Reached, Redactor, Tools, Withdrawn, compact, external_provider, find_model, instructions,
-    overhead, run, usage,
+    Reached, Redactor, Tools, Whole, Withdrawn, compact, external_provider, find_model,
+    instructions, overhead, run, usage,
 };
 use omk_api::{ApiError, ApiKey, OpenAiClient, Reason, RequestLimits};
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmFn, KeptSandbox};
@@ -1249,14 +1249,14 @@ impl<'a> Desk<'a> {
         Ok((Some(id), talk))
     }
 
-    /// 질문 하나 — 알릴 것은 `screen` 이 찍는다. `began` 은 사용자가 이 질문을 시작한 때다.
+    /// 질문 하나 — 알릴 것은 `screen` 이 찍는다. `began` 은 사용자가 이 질문을 시작한 때다. 답이 온전한지를 돌려준다.
     pub async fn ask(
         &self,
         s: &mut Session,
         question: &str,
         began: Began,
         screen: &mut dyn Progress,
-    ) -> Result<(), Stop> {
+    ) -> Result<Whole, Stop> {
         // 앞의 질문이 대화에 적히기 전에 멈추면 표시가 남는다.
         s.talk.set_received(None);
         self.put(s, question, began, screen).await
@@ -1269,7 +1269,7 @@ impl<'a> Desk<'a> {
         question: &str,
         began: Began,
         screen: &mut dyn Progress,
-    ) -> Result<(), Stop> {
+    ) -> Result<Whole, Stop> {
         // 도중에 버려지면 `round` 도 버려지며 중단으로 남는다.
         let mut round = match &self.around {
             Some(a) => {
@@ -1331,7 +1331,7 @@ impl<'a> Desk<'a> {
             let why = done.why_empty.unwrap_or("모델이 빈 답을 돌려주었습니다");
             return Err(why.to_owned().into());
         }
-        Ok(())
+        Ok(done.whole)
     }
 }
 

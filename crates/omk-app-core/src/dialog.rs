@@ -28,7 +28,8 @@ use crate::update::UpdateBlock;
 mod away;
 mod early;
 
-pub use away::Piece;
+pub(crate) use away::hidden;
+pub use away::{Asks, Hide, Piece};
 
 pub use early::FactView;
 
@@ -99,7 +100,8 @@ pub enum Reach {
     DeskOnly,
 }
 
-/// 물음을 보는 화면 — 책상과, 멀리 있는 화면마다 따로 센다.
+/// 물음을 보는 화면 — 책상과, 멀리 있는 화면마다 따로 센다. 번호를 아는 것이 곧 그 자리다.
+/// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Seat {
     Desk,
@@ -192,6 +194,8 @@ struct Item {
     kind: Kind,
     /// 화면마다 이 창을 처음 가져간 때.
     shown: Vec<(Seat, Instant)>,
+    /// 다른 화면마다 조각을 어떤 꼴로 냈는가 — 낸 것만 받았다고 적고, `Anywhere` 로 낸 것만 답을 받는다.
+    sent: Vec<(Seat, Reach)>,
 }
 
 impl Item {
@@ -205,6 +209,23 @@ impl Item {
         }
         self.shown.push((seat, now));
         now
+    }
+
+    fn sent_as(&self, seat: Seat) -> Option<Reach> {
+        self.sent.iter().find(|(s, _)| *s == seat).map(|(_, r)| *r)
+    }
+
+    /// 앞에 낸 것과 꼴이 다르면 받은 때를 지운다 — 새 조각을 그린 때부터 다시 센다.
+    fn mark_sent(&mut self, seat: Seat, reach: Reach) {
+        if self.sent_as(seat) != Some(reach) {
+            self.forget(seat);
+            self.sent.push((seat, reach));
+        }
+    }
+
+    fn forget(&mut self, seat: Seat) {
+        self.shown.retain(|(s, _)| *s != seat);
+        self.sent.retain(|(s, _)| *s != seat);
     }
 
     fn is_fetching(&self) -> bool {
@@ -369,10 +390,12 @@ impl Dialogs {
             id: self.seq,
             kind,
             shown: Vec::new(),
+            sent: Vec::new(),
         };
         if let Some(i) = at {
             // 물러난 것은 다시 보일 때부터 [`ARM`] 을 센다.
             self.queue[i].shown.clear();
+            self.queue[i].sent.clear();
             self.queue.insert(i, item);
         } else {
             self.queue.push_back(item);

@@ -5,6 +5,7 @@
 use serde::Serialize;
 
 use crate::code::{self, Line, View};
+use crate::dialog::Hide;
 
 /// 코드 울타리의 언어 이름으로 받는 길이.
 const LANG_MAX: usize = 32;
@@ -407,6 +408,75 @@ impl<'a> Lines<'a> {
         self.next_if(|_| true);
         Some(found)
     }
+}
+
+/// 이어진 글이 여럿으로 끊긴 것을 가린다. 끊긴 자리에 걸친 값은 앞의 글에 가린 것을 남기고 뒤의 글에서 뺀다. 무엇을 가려야 하는지 모르면 `None`.
+/// 돌려준 것을 모두 이으면 `texts` 를 이어서 가린 것과 언제나 같다 — 끊긴 자리 때문에 더 나가는 글자가 없다.
+pub(crate) fn hide_across(texts: &[&str], hide: Hide<'_>) -> Option<Vec<String>> {
+    let all = texts.concat();
+    let mut rest = all.as_str();
+    let mut hidden = hide(rest)?;
+    let mut out = Vec::with_capacity(texts.len());
+    let mut end = 0;
+    for text in texts {
+        end += text.len();
+        // 앞의 글이 여기까지 가져갔으면 0 이다.
+        let mut at = end.saturating_sub(all.len() - rest.len());
+        // 따로 가려도 이어서 가린 것과 같은 첫 자리에서 끊는다. 글의 끝은 언제나 그렇다.
+        loop {
+            let (head, tail) = rest.split_at_checked(at)?;
+            let (head, tail_hidden) = (hide(head)?, hide(tail)?);
+            if hidden.strip_prefix(head.as_str()) == Some(tail_hidden.as_str()) {
+                out.push(head);
+                (rest, hidden) = (tail, tail_hidden);
+                break;
+            }
+            at += tail.chars().next()?.len_utf8();
+        }
+    }
+    Some(out)
+}
+
+/// 가린 글을 나눈다. 꾸밈의 표시가 빠지며 이어진 것도 한 번 더 가린다. 무엇을 가려야 하는지 모르면 `None`.
+pub(crate) fn split_hidden(hidden: &str, hide: Hide<'_>) -> Option<Vec<Part>> {
+    let mut parts = split(hidden);
+    for part in &mut parts {
+        match part {
+            Part::P { runs }
+            | Part::H { runs, .. }
+            | Part::Li { runs, .. }
+            | Part::Quote { runs } => {
+                hide_runs(runs, hide)?;
+            }
+            Part::Code { text, lines, .. } => {
+                let hidden = hide(text)?;
+                if hidden != *text {
+                    (*text, *lines) = (hidden, None);
+                }
+            }
+            Part::Table { head, rows, .. } => {
+                for cell in head
+                    .iter_mut()
+                    .chain(rows.iter_mut().flat_map(|r| &mut r.cells))
+                {
+                    hide_runs(cell, hide)?;
+                }
+            }
+            Part::Rule => {}
+        }
+    }
+    Some(parts)
+}
+
+/// 꾸밈의 표시가 빠지며 비로소 이어진 비밀을 가린다. 그런 줄은 꾸밈 없이 둔다.
+fn hide_runs(runs: &mut Vec<Run>, hide: Hide<'_>) -> Option<()> {
+    let text: String = runs.iter().map(|r| r.s.as_str()).collect();
+    let hidden = hide(&text)?;
+    if hidden != text {
+        runs.clear();
+        push_run(runs, &hidden, false, false);
+    }
+    Some(())
 }
 
 /// 나눈 조각과, 더 만들어도 되는 수.
@@ -1161,5 +1231,93 @@ mod tests {
             split(&format!("** ` {}", unit.repeat(MIB / unit.len())));
         }
         assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
+    }
+
+    /// 여러 토막에 걸친 비밀은 토막을 이어 붙여도 나오지 않는다.
+    #[test]
+    fn a_secret_across_pieces_is_hidden() {
+        const KEY: &str = "ab-cd*ef|gh`ij";
+        const WORD: &str = "synthetic-key-1";
+        let hide = |t: &str| Some(t.replace(KEY, "[가림]").replace(WORD, "[가림]"));
+        let joined = |parts: &[Part]| -> String {
+            let run = |runs: &[Run]| runs.iter().map(|r| r.s.as_str()).collect::<String>();
+            let cells = |c: &[Vec<Run>]| c.iter().map(|c| run(c)).collect::<String>();
+            let one = |p: &Part| match p {
+                Part::P { runs } | Part::Quote { runs } => run(runs),
+                Part::H { runs, .. } | Part::Li { runs, .. } => run(runs),
+                Part::Code { text, lines, .. } => {
+                    let painted = serde_json::to_value(lines).unwrap();
+                    let line = |l: &serde_json::Value| -> String {
+                        let all = l.as_array().unwrap().iter();
+                        all.map(|t| t["s"].as_str().unwrap()).collect()
+                    };
+                    let lines = painted.as_array().into_iter().flatten().map(line);
+                    format!("{text}\n{}", lines.collect::<Vec<_>>().join("\n"))
+                }
+                Part::Table { head, rows, .. } => {
+                    cells(head) + &rows.iter().map(|r| cells(&r.cells)).collect::<String>()
+                }
+                Part::Rule => String::new(),
+            };
+            parts.iter().map(one).collect::<Vec<_>>().join("\n")
+        };
+        for text in [
+            format!("```rust\nlet k = {WORD};\n```\n"),
+            format!("앞 {KEY} 뒤 `x`\n"),
+            format!("# {KEY}\n"),
+            format!("- {KEY}\n"),
+            format!("> {KEY}\n"),
+            format!("| a | b |\n|---|---|\n| {KEY} | x |\n"),
+            // 표시가 빠져야 비로소 이어지는 것.
+            "synth**etic-key**-1 끝\n".to_owned(),
+            "> synth**etic-key**-1 끝\n".to_owned(),
+            "| a | b |\n|---|---|\n| synth**etic**-key-1 | x |\n".to_owned(),
+        ] {
+            let parts = split_hidden(&hide(&text).unwrap(), &hide).unwrap();
+            let shown = joined(&parts);
+            assert!(shown.contains("[가림]"), "{text:?} {shown}");
+            assert!(
+                !shown.contains(WORD) && !shown.contains("cd"),
+                "{text:?} {shown}"
+            );
+        }
+        // 가릴 것이 없으면 책상과 같다 — 색도 그대로다.
+        let text = "앞 **굵게** `코드`\n```rust\nlet a = 1;\n```\n끝";
+        assert_eq!(split_hidden(text, &hide), Some(split(text)));
+        assert_eq!(split_hidden(text, &|_| None), None);
+    }
+
+    /// 끊긴 자리에 걸친 비밀은 어느 쪽에도 남지 않는다. 걸친 것이 없으면 따로 가린 것과 같다.
+    #[test]
+    fn a_secret_across_broken_answers_is_hidden() {
+        const KEYS: [&str; 2] = ["가짜 열쇠 값", "synthetic-key-1"];
+        let hide = |t: &str| {
+            Some(
+                KEYS.iter()
+                    .fold(t.to_owned(), |t, k| t.replace(k, "[가림]")),
+            )
+        };
+        let whole = format!("앞 {} 가운데 {} {} 끝", KEYS[0], KEYS[1], KEYS[0]);
+        let cuts: Vec<usize> = whole.char_indices().map(|(at, _)| at).collect();
+        for (i, a) in cuts.iter().enumerate() {
+            for b in &cuts[i..] {
+                let texts = [&whole[..*a], &whole[*a..*b], &whole[*b..]];
+                let got = hide_across(&texts, &hide).unwrap();
+                assert_eq!(got.len(), 3);
+                assert_eq!(
+                    got.concat(),
+                    "앞 [가림] 가운데 [가림] [가림] 끝",
+                    "{texts:?}"
+                );
+            }
+        }
+        let got = hide_across(&["앞 가짜 ", "열쇠", " 값 뒤", "끝"], &hide);
+        assert_eq!(got.unwrap(), ["앞 [가림]", "", " 뒤", "끝"]);
+        assert_eq!(
+            hide_across(&["가", "", "나"], &hide).unwrap(),
+            ["가", "", "나"]
+        );
+        assert_eq!(hide_across(&[], &hide), Some(vec![]));
+        assert_eq!(hide_across(&["가"], &|_| None), None);
     }
 }

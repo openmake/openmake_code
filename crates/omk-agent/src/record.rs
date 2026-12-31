@@ -435,9 +435,13 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, String> {
         }
     }
     notes.strays = conversation.strays();
+    let notices = notes.told();
+    if !notices.is_empty() {
+        conversation.doubt_ends();
+    }
     Ok(Loaded {
         header,
         conversation,
-        notices: notes.told(),
+        notices,
     })
 }

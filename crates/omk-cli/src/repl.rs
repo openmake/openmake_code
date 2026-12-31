@@ -328,7 +328,9 @@ pub(crate) async fn handle(
             }
         }
         Input::Provider => out::say(&desk.provider_lines()),
-        Input::Ask(q) => desk.ask(s, q, Began::at(unix_now()), screen).await?,
+        Input::Ask(q) => {
+            desk.ask(s, q, Began::at(unix_now()), screen).await?;
+        }
     }
     Ok(false)
 }

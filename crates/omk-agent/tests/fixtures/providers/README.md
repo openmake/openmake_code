@@ -7,6 +7,16 @@
 | `llamacpp-*.sse` | llama.cpp `llama-server` b10964 | 2026-12-27 |
 | `ollama-*.sse` | Ollama 0.40.26 | 2026-12-27 |
 
+아래는 실제로 받은 것이 아니다. 공개된 규격이나 서버의 코드에 적힌 칸으로 만들었다(2027-01-01). 실제 응답을 받으면 바꾼다.
+
+| 파일 | 꼴을 옮긴 곳 |
+|---|---|
+| `openmake-tool.sse` | openmake_llm 의 `openai-compat-raw.ts`(앱이 늘 부르는 길) |
+| `openai-tool.sse` | openai-python 의 `chat_completion_chunk.py`, `completion_usage.py` |
+| `vllm-tool.sse` | vLLM 의 `chat_completion/protocol.py` 와 그것이 쓰는 형 |
+| `openrouter-reasoning.sse` | OpenRouter API 문서의 응답 형 |
+| `groq-text.sse` | groq-python 의 `chat_completion_chunk.py` |
+
 ## 서버마다 다른 것
 
 | | llama.cpp | Ollama |

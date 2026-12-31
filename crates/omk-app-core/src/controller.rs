@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use omk_agent::Redactor;
 use omk_bridge_conn::endpoints::{is_plain_remote_http, normalize_server_address};
 use omk_bridge_host::command::Command;
 use omk_desk::providers::Provider;
@@ -17,7 +18,7 @@ use url::Url;
 
 use crate::agent::{self, FindKey, Talk};
 use crate::connect::{self as models, Connect};
-use crate::dialog::{self, Button, Message, Piece, Seat, Then};
+use crate::dialog::{self, Asks, Button, Message, Reach, Seat, Then};
 use crate::host::{HostMsg, Sink, WORKER_THREAD};
 use crate::identity::DEFAULT_SERVER;
 use crate::key;
@@ -43,10 +44,13 @@ const UPDATE_LOOK: Duration = Duration::from_secs(60 * 60);
 mod chat;
 mod connect;
 mod files;
+mod seats;
 mod sessions;
 mod updates;
 
-pub use chat::{Ready, Sent};
+pub use chat::{AwayView, Ready, Sent};
+use seats::Fresh;
+pub use seats::Signals;
 
 /// 대화의 어느 부분이 바뀌었는가 — 화면마다 필요한 것만 다시 읽게 한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,8 +309,13 @@ enum Msg {
     Host(u64, HostMsg),
     Dialog(oneshot::Sender<Option<dialog::View>>),
     Answer(u64, Button, oneshot::Sender<bool>),
-    Asks(Seat, oneshot::Sender<Vec<Piece>>),
-    /// 화면이 조각을 받은 때.
+    SeatNew(oneshot::Sender<Fresh>),
+    SeatLeft(Seat),
+    Watch(Seat, oneshot::Sender<Option<Signals>>),
+    Asks(Seat, oneshot::Sender<Asks>),
+    /// 화면이 받은 조각.
+    Taken(Seat, Vec<(u64, Reach)>),
+    /// 화면이 조각을 그렸다고 알린 때.
     Handed(Seat, Vec<u64>, Instant),
     AskAnswer(Seat, u64, bool, oneshot::Sender<bool>),
     Closed(Option<u64>),
@@ -373,15 +382,38 @@ impl Handle {
         self.ask(|tx| Msg::Answer(id, b, tx)).await.unwrap_or(false)
     }
 
-    /// 다른 화면이 볼 물음 조각들. 부른 화면은 보는 화면으로 적힌다.
-    pub async fn asks(&self, seat: Seat) -> Vec<Piece> {
-        let pieces = self.ask(|tx| Msg::Asks(seat, tx)).await.unwrap_or_default();
-        // 받은 뒤에 알린다 — 도중에 그만둔 조회는 여기까지 오지 않는다.
-        if !pieces.is_empty() {
-            let ids = pieces.iter().map(|p| p.id).collect();
-            self.send(Msg::Handed(seat, ids, Instant::now()));
-        }
-        pieces
+    /// 다른 화면의 자리를 하나 만든다. 번호는 난수이고 앱이 켜져 있는 동안 되쓰지 않는다. 화면이 끊기면 [`Handle::seat_left`] 를 부른다.
+    /// 기다리다 그만두면 자리도 거둔다. 난수를 얻지 못하면 `None`.
+    /// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
+    pub async fn seat_new(&self) -> Option<Seat> {
+        self.ask(Msg::SeatNew).await?.take()
+    }
+
+    /// 자리가 떠났다 — 신호가 끝나고, 그 뒤의 답은 거절된다.
+    pub fn seat_left(&self, seat: Seat) {
+        self.send(Msg::SeatLeft(seat));
+    }
+
+    /// 이 자리가 받을 신호 — 부른 뒤에 바뀐 것부터 온다. 준 적 없거나 떠난 자리면 `None`.
+    /// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
+    pub async fn watch(&self, seat: Seat) -> Option<Signals> {
+        self.ask(|tx| Msg::Watch(seat, tx)).await.flatten()
+    }
+
+    /// 다른 화면이 볼 물음 조각들. 끝까지 기다려 받은 것만 그 자리에 낸 것이 된다 — 기다리다 그만두면 그 조각에는 답하지 못한다.
+    /// 그렸다고 알릴 때 [`Handle::asks_seen`] 을 부른다. 0.5초는 그때부터 센다.
+    /// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
+    pub async fn asks(&self, seat: Seat) -> Asks {
+        let asks = self.ask(|tx| Msg::Asks(seat, tx)).await.unwrap_or_default();
+        // 여기부터 돌려주기까지는 멈추는 곳이 없다.
+        let taken = asks.pieces.iter().map(|p| (p.id, p.reach)).collect();
+        self.send(Msg::Taken(seat, taken));
+        asks
+    }
+
+    /// 다른 화면이 조각을 그렸다고 알린다.
+    pub fn asks_seen(&self, seat: Seat, ids: Vec<u64>) {
+        self.send(Msg::Handed(seat, ids, Instant::now()));
     }
 
     /// 다른 화면의 답. 받아들였으면 참.
@@ -500,6 +532,8 @@ struct Controller<S> {
     connect: Connect,
     sessions: Sessions,
     hosts: BTreeMap<u64, Box<dyn Link>>,
+    /// 다른 화면들. 하나라도 있으면 책상 창이 닫혀 있어도 신호를 보낸다.
+    seats: seats::Seats,
     /// 이전이 끝나기 전에 고른 폴더 — 끝난 뒤 연결한다. `None` 이면 이전이 끝났다.
     early: Option<Vec<String>>,
     /// 도는 읽기와, 그 사이 다시 물었는지 — 같은 것을 겹쳐 보내면 늦게 온 옛 답이 새 답을 덮는다.
@@ -545,6 +579,7 @@ impl<S: Shell> Controller<S> {
             connect: Connect::default(),
             sessions: Sessions::default(),
             hosts: BTreeMap::new(),
+            seats: seats::Seats::default(),
             early: Some(Vec::new()),
             loading: Vec::new(),
             update_at: None,
@@ -599,7 +634,7 @@ impl<S: Shell> Controller<S> {
                 _ => self.found.clone(),
             };
             if self.model.set_update(found) {
-                self.shell.changed(&[Part::Work]);
+                self.changed(&[Part::Work]);
             }
             self.model.set_chatting(self.chat.is_busy());
             let effects = self.model.take_effects();
@@ -612,6 +647,20 @@ impl<S: Shell> Controller<S> {
                 self.apply(e);
             }
         }
+    }
+
+    /// 대화의 신호를 책상과 다른 화면들에 보낸다. 책상에는 부를 때마다 한 번이다.
+    fn changed(&self, parts: &[Part]) {
+        self.shell.changed(parts);
+        self.seats.signal(parts);
+    }
+
+    /// 다른 화면에 나갈 글을 가린다 — 열린 대화가 아는 비밀과 앱이 쥔 키. 열린 대화가 없으면 무엇을 가려야 하는지 모른다.
+    fn hiding(&mut self) -> impl Fn(&str) -> Option<String> + use<S> {
+        let look = self.chat_reader().ok();
+        let held = self.chat_hide();
+        let held = Redactor::new(held.iter().map(|k| k.expose().to_owned()));
+        move |text| Some(held.hide(&look.as_ref()?.desk.tools.clean(text)))
     }
 
     fn handle(&mut self, m: Msg) {
@@ -639,15 +688,46 @@ impl<S: Shell> Controller<S> {
             Msg::Answer(id, b, tx) => {
                 let _ = tx.send(self.model.answer(id, b, now));
             }
-            Msg::Asks(seat, tx) => {
-                if let Seat::Away(n) = seat {
-                    self.chat.away.insert(n);
+            Msg::SeatNew(tx) => {
+                if let Some(seat) = self.seats.add() {
+                    // 받는 쪽이 이미 없으면 여기서 버려져 자리를 거둔다.
+                    let _ = tx.send(Fresh::new(seat, Handle(self.tx.clone())));
                 }
-                let _ = tx.send(self.model.dialogs().pieces(seat, &self.strings, now));
             }
-            Msg::Handed(seat, ids, at) => self.model.dialogs().handed(seat, &ids, at),
+            Msg::SeatLeft(seat) => {
+                if self.seats.has(seat) {
+                    self.seats.leave(seat);
+                    self.model.dialogs().forget_seat(seat);
+                }
+            }
+            Msg::Watch(seat, tx) => {
+                let _ = tx.send(self.seats.watch(seat));
+            }
+            Msg::Asks(seat, tx) => {
+                let mut asks = Asks::default();
+                if self.seats.has(seat) {
+                    let hide = self.hiding();
+                    asks = (self.model.dialogs()).pieces(seat, &self.strings, now, &hide);
+                }
+                let _ = tx.send(asks);
+            }
+            Msg::Taken(seat, pieces) => {
+                if self.seats.has(seat) {
+                    self.model.dialogs().sent(seat, &pieces);
+                }
+            }
+            Msg::Handed(seat, ids, at) => {
+                if self.seats.has(seat) {
+                    self.model.dialogs().handed(seat, &ids, at);
+                }
+            }
             Msg::AskAnswer(seat, id, yes, tx) => {
-                let _ = tx.send(self.model.answer_away(seat, id, yes, now));
+                let mut taken = false;
+                if self.seats.has(seat) {
+                    let hide = self.hiding();
+                    taken = (self.model).answer_away(seat, id, yes, now, &self.strings, &hide);
+                }
+                let _ = tx.send(taken);
             }
             Msg::Closed(Some(id)) => {
                 self.model.answer(id, Button::Close, now);

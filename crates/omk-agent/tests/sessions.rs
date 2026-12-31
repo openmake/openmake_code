@@ -6,8 +6,8 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use omk_agent::{
-    AgentError, AgentOptions, Conversation, Event, ExtraTools, Header, Message, Tools, compact,
-    load, run, usage,
+    AgentError, AgentOptions, Conversation, Event, ExtraTools, Header, Message, Tools, Whole,
+    compact, load, run, usage,
 };
 use serde_json::{Value, json};
 use support::*;
@@ -357,6 +357,68 @@ fn asked_compaction_needs_something_old() {
             .unwrap()
             .unwrap();
         assert!(done.summarized && done.after < done.before);
+    });
+}
+
+/// 저절로 한 요약도 그 질문에서 모델이 한 말이다 — 끊겼거나 모르면 뒤의 답이 정상이어도 온전하지 않다. 요약은 앞처럼 쓴다.
+#[test]
+fn a_question_is_as_whole_as_its_summary() {
+    let t = folder();
+    block(async {
+        let tools = tools(&t).await;
+        for (finish, want) in [
+            ("stop", Whole::Yes),
+            ("length", Whole::Cut),
+            ("모르는 말", Whole::Unknown),
+        ] {
+            let ends = |text: &str, finish| {
+                sse(&[delta(json!({"content": text}), Some(finish))], true, 4096)
+            };
+            let long = "설명 ".repeat(1500);
+            let mut replies: Vec<Reply> = (0..5).map(|_| says(&long)).collect();
+            replies.extend([
+                ends("요약함", finish),
+                ends("마지막", "stop"),
+                ends("다음", "stop"),
+            ]);
+            let (url, _) = serve(replies).await;
+            let mut talk = Conversation::default();
+            for i in 0..5 {
+                let (r, _) = ask(&url, &tools, 24_000, &mut talk, &format!("질문{i}")).await;
+                r.unwrap();
+            }
+            let client = chat(&url, 1 << 20);
+            let mut summarized = false;
+            let mut note = |e: Event<'_>| {
+                if let Event::Compacted(c) = e {
+                    summarized |= c.summarized;
+                }
+            };
+            let r = run(
+                &client,
+                &tools,
+                &opts(12_000),
+                &mut talk,
+                "질문5",
+                &mut note,
+            )
+            .await;
+            let r = r.unwrap();
+            assert_eq!((r.answer.as_str(), r.whole), ("마지막", want), "{finish}");
+            assert!(summarized, "{finish}");
+            // 다음 질문의 것은 새로 센다.
+            let r = run(
+                &client,
+                &tools,
+                &opts(1 << 20),
+                &mut talk,
+                "질문6",
+                &mut |_| {},
+            )
+            .await;
+            let r = r.unwrap();
+            assert_eq!((r.answer.as_str(), r.whole), ("다음", Whole::Yes));
+        }
     });
 }
 

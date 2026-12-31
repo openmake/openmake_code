@@ -2335,6 +2335,7 @@ dependencies = [
  "omk-bridge-core",
  "omk-fake-model",
  "omk-mcp",
+ "serde",
  "serde_json",
  "tokio",
 ]

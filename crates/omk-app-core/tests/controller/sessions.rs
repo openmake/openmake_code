@@ -133,7 +133,7 @@ fn a_past_chat_opens_in_this_window() {
     assert_eq!((p.opened(), p.app.chat().state), (1, Chat::Opening));
     let said = vec![
         question("앞의 질문"),
-        Said::Answer("앞의 답".into()),
+        Said::Answer("앞의 답".into(), Some(Finished::Done)),
         question("둘째"),
     ];
     p.app
@@ -336,6 +336,8 @@ fn what_changed_while_asking_is_seen_again() {
     p.app.talk(Msg::Done {
         end: omk_app_core::agent::End::Finished,
         ran_command: false,
+        whole: omk_agent::Whole::Yes,
+        said: 0,
     });
 
     p.app.handle.sessions_open(id.clone());
