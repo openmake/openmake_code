@@ -383,10 +383,10 @@ fn an_identity_comes_back_from_what_was_kept() {
 }
 
 /// 서명까지 새로 하는 인증기 — 바꾼 칸 말고는 모두 맞는 답을 만든다.
-struct Authenticator {
+pub(super) struct Authenticator {
     key: EcdsaKeyPair,
-    site: Site,
-    passkey: Passkey,
+    pub(super) site: Site,
+    pub(super) passkey: Passkey,
 }
 
 const CHALLENGE: [u8; 32] = [9; 32];
@@ -405,7 +405,7 @@ fn listed(what: &str) -> String {
 }
 
 impl Authenticator {
-    fn new() -> Authenticator {
+    pub(super) fn new() -> Authenticator {
         let (alg, rng) = (&ECDSA_P256_SHA256_ASN1_SIGNING, SystemRandom::new());
         let kept = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
         let key = EcdsaKeyPair::from_pkcs8(alg, kept.as_ref(), &rng).unwrap();
@@ -424,11 +424,11 @@ impl Authenticator {
         }
     }
 
-    fn auth(&self, flags: u8) -> Vec<u8> {
+    pub(super) fn auth(&self, flags: u8) -> Vec<u8> {
         [&sha(self.site.rp_id.as_bytes())[..], &[flags, 0, 0, 0, 1]].concat()
     }
 
-    fn answer(&self, auth: Vec<u8>, client: String) -> Answer {
+    pub(super) fn answer(&self, auth: Vec<u8>, client: String) -> Answer {
         let said = [&auth[..], &sha(client.as_bytes())].concat();
         Answer {
             id: self.passkey.id.clone(),
@@ -461,7 +461,7 @@ impl Authenticator {
 }
 
 /// UP, UV, BE, BS.
-const GOOD: u8 = 0x1d;
+pub(super) const GOOD: u8 = 0x1d;
 
 #[test]
 fn an_answer_is_checked_in_every_part() {

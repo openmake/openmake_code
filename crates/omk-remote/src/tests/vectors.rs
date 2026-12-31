@@ -369,7 +369,7 @@ fn every_line_of_the_vectors() {
 
     refusals(&v, want, &desk_auth, &old_auth);
 
-    // 허락의 상태는 이 크레이트의 것이 아니다. 그 밖에 보지 않은 줄이 없다.
+    // 허락의 상태는 `approvals.rs` 가 본다. 그 밖에 보지 않은 줄이 없다.
     let left: Vec<_> = want.0.keys().filter(|k| !k.starts_with("state.")).collect();
     assert!(left.is_empty(), "{left:?}");
     assert_eq!((all, want.0.len()), (141, 24));
