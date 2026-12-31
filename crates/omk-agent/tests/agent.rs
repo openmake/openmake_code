@@ -32,6 +32,7 @@ fn one_round_of_tool_calls() {
             answer: "1.2.3 입니다".into(),
             turns: 2,
             cut_off: false,
+            whole: omk_agent::Whole::Yes,
             why_empty: None,
         }
     );

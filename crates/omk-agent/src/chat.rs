@@ -76,7 +76,26 @@ pub struct Completion {
     pub thought: bool,
 }
 
+/// 모델이 답을 끝까지 말했나 — 서버가 준 `finish_reason` 으로만 안다. 뒤의 것일수록 믿지 못한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Whole {
+    Yes,
+    /// 까닭을 주지 않았거나 모르는 말이다.
+    Unknown,
+    /// 길이 상한이나 서버의 거르기에 도중에 끊겼다.
+    Cut,
+}
+
 impl Completion {
+    pub fn whole(&self) -> Whole {
+        match self.finish_reason.as_deref() {
+            Some("stop") => Whole::Yes,
+            Some("tool_calls") if !self.tool_calls.is_empty() => Whole::Yes,
+            Some("length" | "max_tokens" | "content_filter") => Whole::Cut,
+            _ => Whole::Unknown,
+        }
+    }
+
     /// 답도 부르기도 없으면 그 까닭 — 모르면 `None`.
     pub fn why_empty(&self) -> Option<&'static str> {
         match self.finish_reason.as_deref() {

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use omk_agent::{
     Began, Cause, Change, ChangeAnswer, Commands, Conversation, Event, Finish, McpAnswer, McpCall,
-    Reach, Reached, Speaker, TodoItem, Told as Once, ToolCall, Tools, exit_code,
+    Reach, Reached, Speaker, TodoItem, Told as Once, ToolCall, Tools, Whole, exit_code,
 };
 use omk_bridge_conn::runtime::named_runtime;
 use omk_bridge_core::exec::{ConfirmAnswer, ConfirmRequest};
@@ -94,6 +94,8 @@ pub enum Msg {
         end: End,
         /// 이 질문에서 명령을 부른 적이 있다.
         ran_command: bool,
+        /// 모델이 이 질문의 답을 끝까지 말했나. `end` 가 [`End::Finished`] 가 아니면 뜻이 없다.
+        whole: Whole,
     },
     /// 스레드가 끝났다. 언제나 마지막이다.
     Closed,
@@ -1172,13 +1174,7 @@ pub(crate) fn told(
         },
         // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
         Once::Said(Speaker::Model, text) => {
-            let text = visible::page(&hide(text));
-            match finish {
-                Some(Finish::Done) => Said::Answer(text),
-                Some(Finish::Stopped) => Said::Unfinished(text, Some(Finished::Stopped)),
-                Some(Finish::Failed) => Said::Unfinished(text, Some(Finished::Failed)),
-                None => Said::Unfinished(text, None),
-            }
+            Said::Answer(visible::page(&hide(text)), finish.map(Finished::from))
         }
         Once::Called(c) => {
             if c.question != question {
@@ -1299,7 +1295,7 @@ async fn close(desk: &Desk<'_>) -> bool {
 
 /// 질문 하나의 끝 — 거절한 것과 스킬을 읽지 못한 것은 묻지 않은 것이다.
 enum Turn {
-    Done,
+    Done(Whole),
     Refused,
     Unread,
     Failed(Stop),
@@ -1348,6 +1344,7 @@ async fn questions(
                 out.send(Msg::Done {
                     end,
                     ran_command: false,
+                    whole: Whole::Unknown,
                 });
                 match cut {
                     Some(cut) => return cut,
@@ -1413,15 +1410,19 @@ async fn questions(
                 }
             };
             match asked {
-                Ok(()) => Turn::Done,
+                Ok(whole) => Turn::Done(whole),
                 Err(why) => Turn::Failed(why),
             }
         };
         let ended = until(rx, asks, guarded(turn)).await;
         // 까닭보다 먼저 — 키를 거절당했다는 글 옆에 이어졌다고 보이지 않게.
         screen.tell_link();
+        let mut whole = Whole::Unknown;
         let (end, cut) = match ended {
-            Ok(Some(Turn::Done)) => (End::Finished, None),
+            Ok(Some(Turn::Done(all))) => {
+                whole = all;
+                (End::Finished, None)
+            }
             // 까닭은 앞서 `Update::Error` 로 갔다.
             Ok(Some(Turn::Refused)) => (End::Refused, None),
             Ok(Some(Turn::Unread)) => (End::Failed, None),
@@ -1440,6 +1441,7 @@ async fn questions(
         out.send(Msg::Done {
             end,
             ran_command: screen.ran_command,
+            whole,
         });
         if let Some(cut) = cut {
             return cut;

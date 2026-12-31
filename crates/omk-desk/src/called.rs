@@ -1,6 +1,6 @@
 //! `/이름` 을 가르고 묻는다 — CLI 와 앱이 같은 차례로 쓴다. 화면에 찍는 글은 부르는 쪽이 낸다.
 
-use omk_agent::{Access, Began, Origin, Place, Received};
+use omk_agent::{Access, Began, Origin, Place, Received, Whole};
 
 use crate::commands::{COMMANDS, Custom, expand, has_shell};
 use crate::context::Stop;
@@ -171,7 +171,7 @@ impl Desk<'_> {
         f: Filled,
         began: Began,
         screen: &mut dyn Progress,
-    ) -> Result<(), Stop> {
+    ) -> Result<Whole, Stop> {
         let scoped = Scoped::enter(s, f.mode);
         match f.place {
             Some(place) => scoped.s.talk.set_received(Some(Received {

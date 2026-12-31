@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use omk_agent::{AgentError, AgentOptions, ChatClient, Conversation, Outcome, run};
+use omk_agent::{AgentError, AgentOptions, ChatClient, Conversation, Outcome, Whole, run};
 use omk_api::{OpenAiClient, RequestLimits};
 use serde_json::{Value, json};
 use support::*;
@@ -352,6 +352,41 @@ fn an_empty_answer_says_why() {
         assert_eq!(r.why_empty.is_some(), why.is_some(), "{d}");
         assert!(r.why_empty.unwrap_or("").contains(why.unwrap_or("")), "{d}");
         assert_eq!(r.cut_off, finish == "length");
+    }
+}
+
+/// 답이 온전한지는 서버가 준 까닭으로만 안다. 한 말 가운데 하나라도 끊겼으면 질문 전체가 그렇다.
+#[test]
+fn an_answer_is_whole_only_when_the_server_says_so() {
+    let says = |text: &str, finish| stream(event(json!({"content": text}), Some(finish)));
+    for (finish, want) in [
+        ("stop", Whole::Yes),
+        ("length", Whole::Cut),
+        ("max_tokens", Whole::Cut),
+        ("content_filter", Whole::Cut),
+        ("tool_calls", Whole::Unknown),
+        ("모르는 말", Whole::Unknown),
+    ] {
+        let (r, _, _) = direct(vec![says("답", finish)]);
+        assert_eq!(r.unwrap().whole, want, "{finish}");
+    }
+    let (r, _, _) = direct(vec![stream(format!(
+        "{}{DONE}",
+        event(json!({"content": "답"}), None)
+    ))]);
+    assert_eq!(r.unwrap().whole, Whole::Unknown);
+
+    for (text, finish, want) in [
+        ("먼저 봅니다", "tool_calls", Whole::Yes),
+        ("먼저 봅", "length", Whole::Cut),
+        // 말이 없으면 끊긴 것도 없다.
+        ("", "length", Whole::Yes),
+    ] {
+        let calls = [call("c1", "없는__도구", json!({}))];
+        let d = json!({"content": text, "tool_calls": calls});
+        let (r, _, _) = direct(vec![stream(event(d, Some(finish))), says("끝", "stop")]);
+        let r = r.unwrap();
+        assert_eq!((r.whole, r.cut_off), (want, false), "{text} {finish}");
     }
 }
 

@@ -3,7 +3,7 @@
 //!
 //! 글은 이미 보이는 꼴을 지났다. 엔진의 타입에 기대지 않는다 — 바꿔 주는 일은 엔진을 돌리는 쪽이 한다.
 
-use omk_agent::{Finish, How};
+use omk_agent::{Finish, How, Whole};
 use serde::Serialize;
 
 use super::blocks::{self, Part};
@@ -163,9 +163,8 @@ pub enum Said {
         /// 부른 스킬의 id.
         skill: Option<String>,
     },
-    Answer(String),
-    /// 정상으로 끝나지 않은 차례의 답과 그 끝. 끝을 확인할 수 없으면 `None` — 도중에 꺼졌거나 옛 판이 썼다.
-    Unfinished(String, Option<Finished>),
+    /// 답과 그 차례의 끝. 끝을 확인할 수 없으면 `None` — 도중에 꺼졌거나, 옛 판이 썼거나, 파일이 온전하지 않다.
+    Answer(String, Option<Finished>),
     /// 그때 부른 도구. 결과가 없으면 `end` 는 어떻게 된 것인지만 안다.
     Tool {
         call: u64,
@@ -201,6 +200,8 @@ pub enum In {
     Done {
         end: Finished,
         ran_command: bool,
+        /// 답이 온전한가.
+        whole: Whole,
     },
     /// 엔진 스레드가 끝났다.
     Closed,
@@ -513,17 +514,30 @@ pub(crate) enum Over {
     Done,
     Stopped,
     Failed,
-    /// 저장된 대화에 끝이 적혀 있지 않다.
+    /// 모델의 길이 상한 따위로 답이 도중에 끊겼다. 책상에는 정상 끝이다.
+    Cut,
+    /// 답이 온전한지 확인할 수 없다.
     Unknown,
 }
 
-impl From<Option<Finished>> for Over {
-    fn from(end: Option<Finished>) -> Over {
+impl Over {
+    /// 도는 것을 본 차례.
+    fn of(end: Finished, whole: Whole) -> Over {
+        match (end, whole) {
+            (Finished::Done, Whole::Yes) => Over::Done,
+            (Finished::Done, Whole::Cut) => Over::Cut,
+            (Finished::Done, Whole::Unknown) => Over::Unknown,
+            (Finished::Stopped, _) => Over::Stopped,
+            (Finished::Refused | Finished::Failed, _) => Over::Failed,
+        }
+    }
+
+    /// 저장된 차례. 파일에는 답이 길이 상한에 잘렸는지가 없어, 정상으로 끝났다고 적혀 있어도 답이 온전한지 모른다.
+    fn past(end: Option<Finished>) -> Over {
         match end {
-            Some(Finished::Done) => Over::Done,
             Some(Finished::Stopped) => Over::Stopped,
             Some(Finished::Refused | Finished::Failed) => Over::Failed,
-            None => Over::Unknown,
+            Some(Finished::Done) | None => Over::Unknown,
         }
     }
 }
@@ -969,8 +983,7 @@ impl Model {
                             filled,
                             skill,
                         }),
-                        Said::Answer(text) => self.past_answer(&text, Over::Done),
-                        Said::Unfinished(text, end) => self.past_answer(&text, end.into()),
+                        Said::Answer(text, end) => self.past_answer(&text, Over::past(end)),
                         Said::Tool {
                             call,
                             depth,
@@ -1083,14 +1096,21 @@ impl Model {
                 vec![Out::EngineStop, Out::WithdrawAll]
             }
             (None | Idle | Stopping, In::Ask(n)) => vec![Out::Refuse(n)],
-            (Running | Asking | Stopping, In::Done { end, ran_command }) if self.head.is_some() => {
+            (
+                Running | Asking | Stopping,
+                In::Done {
+                    end,
+                    ran_command,
+                    whole,
+                },
+            ) if self.head.is_some() => {
                 self.settle(match end {
                     Finished::Stopped => ToolState::Stopped,
                     _ => ToolState::Failed,
                 });
                 self.finish(end);
                 self.enter(Idle);
-                self.turn_over(Some(end).into());
+                self.turn_over(Over::of(end, whole));
                 self.show_changed(ran_command);
                 let mut out = self.withdraw();
                 out.push(Out::Ended {
@@ -1104,6 +1124,7 @@ impl Model {
                 if self.head.is_some() {
                     self.finish(Finished::Failed);
                 }
+                self.turn_over(Over::Failed);
                 self.enter(None);
                 // 명령을 실행했는지 듣지 못했다 — 실행했다고 본다.
                 self.show_changed(true);
@@ -1356,6 +1377,7 @@ mod tests {
                 false => Finished::Failed,
             },
             ran_command: true,
+            whole: Whole::Yes,
         }
     }
     fn answer(id: u64, open: bool, s: &str) -> Block {
@@ -1704,6 +1726,7 @@ mod tests {
         m.step(In::Done {
             end: Finished::Stopped,
             ran_command: false,
+            whole: Whole::Yes,
         });
         assert_eq!(now(&m), serde_json::json!([]));
     }
@@ -1714,6 +1737,7 @@ mod tests {
         let end = |end| In::Done {
             end,
             ran_command: false,
+            whole: Whole::Yes,
         };
         let told = |m: &Model| {
             serde_json::to_value(m.view(0))
@@ -1761,6 +1785,7 @@ mod tests {
                 In::Done {
                     end: Finished::Stopped,
                     ran_command: false,
+                    whole: Whole::Yes,
                 },
                 ToolState::Stopped,
             ),
@@ -2224,7 +2249,7 @@ mod tests {
             question("하나"),
             tool(1, 0, Ok(ok)),
             tool(2, 1, Err(ToolState::Stopped)),
-            Said::Answer("답".into()),
+            Said::Answer("답".into(), Some(Finished::Done)),
         ];
         m.step(In::Past(said, "여기까지".into(), None));
         m.step(In::Opened(head()));
@@ -2290,6 +2315,7 @@ mod tests {
         m.step(In::Done {
             end: Finished::Done,
             ran_command: false,
+            whole: Whole::Yes,
         });
         assert_eq!(m.view(0).todos, Some(list(&["다"])));
 
@@ -2341,11 +2367,13 @@ mod tests {
                 filled: None,
                 skill: None,
             },
-            Said::Answer("옛 답".into()),
+            Said::Answer("옛 답".into(), Some(Finished::Done)),
         ];
         m.step(In::Past(said, String::new(), None));
         m.step(In::Opened(head()));
-        assert_eq!(m.told(0), [vec![], vec![(2, "옛 답")]]);
+        // 파일은 답이 온전한지 말해 주지 않는다.
+        assert_eq!(m.told(0), [vec![], vec![]]);
+        assert_eq!(m.over(2), Some(Over::Unknown));
         m.step(In::Send("질문".into()));
         let question = m.next_id - 1;
         m.step(In::Update(text("가")));
@@ -2357,6 +2385,7 @@ mod tests {
         m.step(In::Done {
             end: Finished::Done,
             ran_command: false,
+            whole: Whole::Yes,
         });
         let (desk, away) = (m.view(seen), m.away_view(seen));
         assert_eq!((desk.from, desk.blocks), (question + 4, vec![]));
@@ -2370,7 +2399,9 @@ mod tests {
         m.step(In::Send("다시".into()));
         let question = m.next_id - 1;
         m.step(In::Update(text("다")));
+        assert_eq!(m.over(question + 1), None);
         m.step(In::Closed);
+        assert_eq!(m.over(question + 1), Some(Over::Failed));
         assert_eq!(m.told(question), [vec![], vec![]]);
     }
 }

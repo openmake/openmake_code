@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use omk_agent::ChangeTold;
+use omk_agent::{ChangeTold, Whole};
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
 use omk_app_core::chat::changes::{FileState, UndoneState};
 use omk_app_core::chat::compare::{Changed, Diff, Line as Row};
@@ -249,6 +249,7 @@ fn stopped(ran_command: bool) -> Msg {
     Msg::Done {
         end: End::Stopped,
         ran_command,
+        whole: Whole::Unknown,
     }
 }
 
@@ -453,7 +454,8 @@ fn an_answer_comes_in_gathered_pieces() {
         all.last(),
         Some(&Msg::Done {
             end: End::Finished,
-            ran_command: false
+            ran_command: false,
+            whole: Whole::Yes,
         })
     );
     assert_eq!(closed(engine, &rx), [Msg::Closed]);
@@ -729,7 +731,7 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     };
     assert_eq!(said[0], first);
     assert!(
-        matches!(&said[1..], [Said::Tool { .. }, Said::Answer(a)] if a.starts_with("만들었습니다.\t| ") && a.ends_with(" \\u{202e}거꾸로")
+        matches!(&said[1..], [Said::Tool { .. }, Said::Answer(a, _)] if a.starts_with("만들었습니다.\t| ") && a.ends_with(" \\u{202e}거꾸로")
             && !a.contains("SYNTH") && !a.contains("OWN")),
         "{said:?}"
     );
@@ -1280,7 +1282,7 @@ fn a_running_line_reads_like_the_line_opened_again() {
 }
 
 /// 다른 화면에 갈 인자는 JSON 의 이스케이프를 푼 뒤에 가린다 — 도는 중에도, 다시 열어도 같다.
-/// 끝이 적히지 않은 차례의 답은 끝나지 않은 답으로 되살아난다.
+/// 끝이 적히지 않은 차례의 답은 끝을 모르는 답으로 되살아난다. 질문의 줄까지 잃으면 앞의 답도 그렇다.
 #[test]
 fn an_escaped_key_is_hidden_and_a_crashed_turn_is_unfinished() {
     const KEY: &str = "SYNTH \"열쇠\" \\ 값";
@@ -1337,9 +1339,10 @@ fn an_escaped_key_is_hidden_and_a_crashed_turn_is_unfinished() {
         }
         (tools, answers)
     };
+    let done = Some(Finished::Done);
     let answers = vec![
-        Said::Answer("끝난 답".into()),
-        Said::Answer("끊긴 답".into()),
+        Said::Answer("끝난 답".into(), done),
+        Said::Answer("끊긴 답".into(), done),
     ];
     assert_eq!(again(), (running.clone(), answers));
 
@@ -1356,10 +1359,54 @@ fn an_escaped_key_is_hidden_and_a_crashed_turn_is_unfinished() {
     lines.remove(last);
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
     let answers = vec![
-        Said::Answer("끝난 답".into()),
-        Said::Unfinished("끊긴 답".into(), None),
+        Said::Answer("끝난 답".into(), done),
+        Said::Answer("끊긴 답".into(), None),
+    ];
+    assert_eq!(again(), (running.clone(), answers));
+
+    // 둘째 질문의 줄도 잃었다 — 첫 질문의 정상 끝이 끊긴 답의 것이 되지 않는다.
+    let question = lines.iter().rposition(|l| l.contains("\"user\"")).unwrap();
+    lines.remove(question);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let answers = vec![
+        Said::Answer("끝난 답".into(), None),
+        Said::Answer("끊긴 답".into(), None),
     ];
     assert_eq!(again(), (running, answers));
+}
+
+/// 길이 상한에 잘린 답은 책상에는 정상 끝이고, 온전하지 않다는 것이 함께 간다. 파일에는 남지 않는다.
+#[test]
+fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
+    let bed = Bed::new("cut-by-limit");
+    let part = delta(json!({"content": "열쇠는 SYN"}), Some("length"));
+    let (url, _) = bed.model(vec![sse(&[part], true, 4096), says("온전")]);
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(bed.open(&url, Start::New));
+    let Msg::Opened(head) = next(&rx) else {
+        panic!("열리지 않았다");
+    };
+    for want in [Whole::Cut, Whole::Yes] {
+        engine.send("알려 줘".into());
+        let all = done(&rx);
+        let last = Msg::Done {
+            end: End::Finished,
+            ran_command: false,
+            whole: want,
+        };
+        assert_eq!(all.last(), Some(&last));
+    }
+    engine.open(bed.open(&url, Start::Id(head.id.unwrap())));
+    let past = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+    let past = past.into_iter().find_map(|m| match m {
+        Msg::Past(said, ..) => Some(said),
+        _ => None,
+    });
+    let ends = past.unwrap().into_iter().filter_map(|s| match s {
+        Said::Answer(_, end) => Some(end),
+        _ => None,
+    });
+    assert_eq!(ends.collect::<Vec<_>>(), [Some(Finished::Done); 2]);
 }
 
 /// 다른 이름으로 불러 고쳐도 바뀐 것의 이름은 하나다 — 그 이름으로 비교를 연다. 링크를 지운 것은 링크의 이름이다.
