@@ -5,13 +5,16 @@ use std::task::Poll;
 use omk_agent::{ChangePolicy, Tools};
 use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::called::{CalledName, CalledNames};
-use omk_app_core::chat::model::{Action, Block, Finished, Head, Link, Sandbox, State, Update};
+use omk_app_core::chat::model::{
+    Action, Block, ChangeKind, Finished, Head, Link, Sandbox, State, Update,
+};
 use omk_app_core::chat::tools::Count;
 use omk_app_core::chat::work::{Detail, Op};
 use omk_app_core::controller::{Ready, Sent};
-use omk_app_core::dialog::Ask;
+use omk_app_core::dialog::{Ask, Exec, Seat};
 use omk_app_core::notice::chat_end;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
+use omk_bridge_core::exec::ConfirmKind;
 use omk_desk::early::{Early, From, Move};
 use omk_desk::undo_store::UndoStore;
 use serde_json::{Value, json};
@@ -31,7 +34,7 @@ impl App {
 
     /// 조율 스레드가 앞서 보낸 것을 모두 처리한 뒤의 값.
     pub(super) fn chat(&self) -> omk_app_core::chat::model::View {
-        self.rt.block_on(self.handle.chat(0)).unwrap()
+        self.rt.block_on(self.handle.chat(0, None)).unwrap()
     }
 
     /// 화면이 받는 꼴 그대로의 `setup`. 자리가 없으면 `Null`.
@@ -179,7 +182,7 @@ fn from_the_menu_to_an_answer() {
     let v = a.chat();
     assert_eq!(v.state, State::Idle);
     assert!(matches!(&v.blocks[0], Block::Question { text, .. } if text == "고쳐 줘"));
-    assert!(a.rt.block_on(a.handle.chat_more(v.from + 1)).unwrap() == v.blocks[..1]);
+    assert!(a.rt.block_on(a.handle.chat_more(v.from + 1, None)).unwrap() == v.blocks[..1]);
 
     // 열려 있으면 메뉴는 그 창을 보일 뿐이다.
     a.handle.pick(Pick::Chat);
@@ -947,4 +950,180 @@ fn an_opening_chat_tells_when_it_waits_for_an_answer() {
     assert_eq!(a.say("해 줘"), None);
     a.talk(asks(4));
     assert_eq!(waits(), is("asking", None));
+}
+
+/// 멀리서도 답할 수 있는 물음 — 가둔 명령.
+fn runs(id: u64) -> Msg {
+    Msg::Ask {
+        id,
+        subagent: None,
+        ask: Ask::Exec(Exec {
+            command: "ls".into(),
+            task_id: None,
+            base: "/c".into(),
+            sandbox: true,
+            kind: ConfirmKind::Exec,
+            long: false,
+            skill: None,
+        }),
+    }
+}
+
+fn wrote(path: &str) -> Update {
+    Update::Changed {
+        path: path.into(),
+        kind: ChangeKind::Edit {
+            added: 1,
+            removed: 0,
+        },
+    }
+}
+
+/// 책상 창이 닫혀 있어도, 조각을 가져간 다른 화면이 있으면 신호가 간다. 없으면 지금까지처럼 가지 않는다.
+#[test]
+fn a_signal_goes_out_even_when_the_desk_window_is_closed() {
+    let a = App::chatting(|_| {});
+    assert_eq!(a.say("고쳐 줘"), None);
+    let quiet = a.count("chat changed");
+    a.talk(Msg::Update(Update::Text("보겠습니다".into())));
+    a.talk(runs(1));
+    a.fake.wait("dialog true");
+    assert_eq!(a.count("chat changed"), quiet, "아무도 보지 않는다");
+
+    let pieces = a.rt.block_on(a.handle.asks(Seat::Away(1)));
+    assert_eq!(pieces.len(), 1);
+    a.talk(Msg::Update(Update::Text("이어서".into())));
+    assert!(a.count("chat changed") > quiet, "신호가 가지 않았다");
+    let (files, asks) = (a.count("changed Files"), a.count("changed Asks"));
+    a.talk(runs(2));
+    assert_eq!(a.count("changed Asks"), asks + 1);
+    assert_eq!(a.count("changed Files"), files);
+}
+
+/// 파일 신호는 도구가 파일을 바꿨을 때(하위 에이전트의 것까지)와 되돌리기가 끝났을 때만 간다.
+#[test]
+fn the_files_signal_goes_out_only_when_files_changed() {
+    let a = App::chatting(|_| {});
+    a.rt.block_on(a.handle.asks(Seat::Away(1)));
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.talk(Msg::Update(Update::Text("보겠습니다".into())));
+    assert_eq!(a.count("changed Files"), 0);
+    a.talk(Msg::Update(wrote("a.rs")));
+    assert_eq!(a.count("changed Files"), 1);
+    a.talk(Msg::Update(Update::Task {
+        name: "t".into(),
+        inner: Box::new(wrote("b.rs")),
+    }));
+    assert_eq!(a.count("changed Files"), 2);
+    a.talk(done(End::Finished));
+    assert_eq!(a.count("changed Files"), 2);
+    a.talk(done(End::Undone));
+    assert_eq!(a.count("changed Files"), 3);
+}
+
+/// 함께 바뀐 갈래는 한 번에 온다 — 책상은 한 걸음에 한 번만 다시 그린다.
+#[test]
+fn the_desk_redraws_once_for_each_step() {
+    let a = App::chatting(|_| {});
+    a.handle.chat_visible(true);
+    assert_eq!(a.say("고쳐 줘"), None);
+    let once = |what: &str, act: &dyn Fn()| {
+        a.chat();
+        let before = a.count("chat changed");
+        act();
+        a.chat();
+        assert_eq!(a.count("chat changed"), before + 1, "{what}");
+    };
+    once("글", &|| a.talk(Msg::Update(Update::Text("네".into()))));
+    once("파일", &|| a.talk(Msg::Update(wrote("a.rs"))));
+    once("물음", &|| a.talk(runs(1)));
+    once("거둠", &|| a.talk(Msg::Withdrawn(1)));
+    once("다시 물음", &|| a.talk(runs(2)));
+    once("답", &|| {
+        a.press(Button::Deny);
+        a.fake.wait("talk answer 2 No");
+    });
+    once("되돌리기", &|| a.talk(done(End::Undone)));
+    assert_eq!(a.count("changed Asks"), 4);
+    assert_eq!(a.count("changed Files"), 2);
+}
+
+/// 조각을 묻고 받기 전에 그만둔 화면. `late` 면 조율 스레드가 조각을 건넨 뒤에 그만둔다.
+fn gives_up(a: &App, seats: std::ops::Range<u64>, late: bool) -> Seat {
+    for seat in seats.map(Seat::Away) {
+        let mut asking = std::pin::pin!(a.handle.asks(seat));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // 조율 스레드가 먼저 답했으면 이미 받은 것이다 — 다른 자리로 다시 한다.
+        if asking.as_mut().poll(&mut cx).is_pending() {
+            if late {
+                a.chat();
+            }
+            return seat;
+        }
+    }
+    panic!("번번이 먼저 받았다");
+}
+
+/// 받는 쪽이 사라진 조회로는 [`ARM`] 이 흐르지 않는다 — 다시 물어 받은 때부터 센다.
+#[test]
+fn a_lost_reply_does_not_start_the_half_second() {
+    let a = App::chatting(|_| {});
+    assert_eq!(a.say("고쳐 줘"), None);
+    for (ask, late) in [(1, false), (2, true)] {
+        a.talk(runs(ask));
+        let seat = gives_up(&a, ask * 100..ask * 100 + 50, late);
+        std::thread::sleep(ARM);
+        let piece = a.rt.block_on(a.handle.asks(seat)).remove(0);
+        assert_eq!(u128::from(piece.arm_ms), ARM.as_millis(), "{late}");
+        let say = || a.rt.block_on(a.handle.ask_answer(seat, piece.id, true));
+        assert!(!say(), "너무 이르다: {late}");
+        std::thread::sleep(ARM);
+        assert!(say(), "{late}");
+        a.fake.wait(&format!("talk answer {ask} Yes"));
+    }
+}
+
+/// 멀리서 온 답은 엔진까지 가고 책상의 창을 닫는다. 두 번째 답과 멈춘 뒤의 답은 버린다.
+#[test]
+fn an_answer_from_away_reaches_the_engine_once() {
+    let a = App::chatting(|_| {});
+    let seat = Seat::Away(1);
+    let piece = |a: &App| a.rt.block_on(a.handle.asks(seat)).remove(0).id;
+    let say = |a: &App, id, yes| a.rt.block_on(a.handle.ask_answer(seat, id, yes));
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.talk(runs(1));
+    a.fake.wait("dialog true");
+    let id = piece(&a);
+    assert!(!say(&a, id, true), "너무 이르다");
+    std::thread::sleep(ARM);
+    assert!(say(&a, id, true));
+    a.fake.wait("talk answer 1 Yes");
+    a.fake.wait("dialog false");
+    assert!(!say(&a, id, false), "한 번만");
+    assert_eq!(a.chat().state, State::Running);
+
+    a.talk(runs(2));
+    let id = piece(&a);
+    std::thread::sleep(ARM);
+    a.handle.chat_stop(None);
+    assert!(!say(&a, id, true), "멈춘 뒤의 답");
+    a.fake.wait("talk answer 2 No");
+    assert_eq!(a.count("talk answer 2 Yes"), 0);
+}
+
+/// 다른 세션 이름으로 `chat`·`chat_more` 를 물으면 거절하고, 열린 세션의 이름이면 준다.
+#[test]
+fn asking_for_another_session_is_refused() {
+    let a = App::chatting(|_| {});
+    a.handle.chat_new();
+    a.until("새 대화", |a| a.chat().state == State::Opening);
+    a.talk(Msg::Opened(Head {
+        id: Some("s1".into()),
+        ..head()
+    }));
+    let view = |s: Option<&str>| a.rt.block_on(a.handle.chat(0, s.map(str::to_owned)));
+    let more = |s: Option<&str>| a.rt.block_on(a.handle.chat_more(1, s.map(str::to_owned)));
+    assert!(view(Some("다른-세션")).is_none() && more(Some("다른-세션")).is_none());
+    assert!(view(None).is_some() && more(None).is_some());
+    assert!(view(Some("s1")).is_some() && more(Some("s1")).is_some());
 }

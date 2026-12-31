@@ -30,7 +30,7 @@ pub(super) enum Say {
     Done(u64, Box<Done>),
 }
 
-/// 결과는 모두 [`Handle::sessions_view`] 의 값으로 온다 — 바뀌면 [`Shell::chat_changed`] 가 불린다.
+/// 결과는 모두 [`Handle::sessions_view`] 의 값으로 온다 — 바뀌면 [`Shell::changed`] 가 불린다.
 /// 펴 볼 것이 어디에 있나.
 pub(super) enum Found {
     /// 이 창에 열린 대화 — 읽는 손잡이와 그 조각의 호출 번호. 따로 물으면 그사이 열린 다른 대화의 것과 섞인다. 읽을 수 없으면 까닭(화면의 언어).
@@ -209,7 +209,7 @@ impl<S: Shell> Controller<S> {
             || self.sessions.is_asking_delete() && !asks.asks(|t| matches!(t, Then::Delete(_)));
         if gone {
             self.sessions.refused();
-            self.shell.chat_changed();
+            self.shell.changed(&[super::Part::Sessions]);
         }
     }
 
@@ -302,7 +302,7 @@ impl<S: Shell> Controller<S> {
                 self.chat_ready(By::Chat, folder, ready, Start::Id(id), agreed);
             }
         }
-        self.shell.chat_changed();
+        self.shell.changed(&[super::Part::Sessions]);
     }
 }
 

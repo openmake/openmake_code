@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::agent::{self, FindKey, Talk};
 use crate::connect::{self as models, Connect};
-use crate::dialog::{self, Button, Message, Then};
+use crate::dialog::{self, Button, Message, Piece, Seat, Then};
 use crate::host::{HostMsg, Sink, WORKER_THREAD};
 use crate::identity::DEFAULT_SERVER;
 use crate::key;
@@ -48,6 +48,15 @@ mod updates;
 
 pub use chat::{Ready, Sent};
 
+/// 대화의 어느 부분이 바뀌었는가 — 화면마다 필요한 것만 다시 읽게 한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Sessions,
+    Work,
+    Files,
+    Asks,
+}
+
 /// 화면 쪽. 부르는 스레드를 막지 않아야 한다.
 pub trait Shell: Send + 'static {
     fn menu(&self, m: Menu);
@@ -61,8 +70,8 @@ pub trait Shell: Send + 'static {
     fn tasks_changed(&self);
     /// 이 PC 의 대화 창을 앞으로 — 없으면 만든다.
     fn show_chat(&self);
-    /// 대화가 바뀌었다 — 화면이 [`Handle::chat`] 으로 다시 읽는다.
-    fn chat_changed(&self);
+    /// 대화의 이 부분들이 바뀌었다 — 화면이 다시 읽는다. 함께 바뀐 것은 한 번에 온다.
+    fn changed(&self, parts: &[Part]);
     /// 모델 연결 창을 앞으로 — 없으면 만든다.
     fn show_connect(&self);
     /// 떠 있는 확인 창을 앞으로 가져온다 — 사용자가 찾을 때만 부른다.
@@ -296,6 +305,10 @@ enum Msg {
     Host(u64, HostMsg),
     Dialog(oneshot::Sender<Option<dialog::View>>),
     Answer(u64, Button, oneshot::Sender<bool>),
+    Asks(Seat, oneshot::Sender<Vec<Piece>>),
+    /// 화면이 조각을 받은 때.
+    Handed(Seat, Vec<u64>, Instant),
+    AskAnswer(Seat, u64, bool, oneshot::Sender<bool>),
     Closed(Option<u64>),
     Settings(oneshot::Sender<SettingsView>),
     Save(SettingsForm, oneshot::Sender<Saved>),
@@ -358,6 +371,24 @@ impl Handle {
     /// 받아들였으면 참.
     pub async fn answer(&self, id: u64, b: Button) -> bool {
         self.ask(|tx| Msg::Answer(id, b, tx)).await.unwrap_or(false)
+    }
+
+    /// 다른 화면이 볼 물음 조각들. 부른 화면은 보는 화면으로 적힌다.
+    pub async fn asks(&self, seat: Seat) -> Vec<Piece> {
+        let pieces = self.ask(|tx| Msg::Asks(seat, tx)).await.unwrap_or_default();
+        // 받은 뒤에 알린다 — 도중에 그만둔 조회는 여기까지 오지 않는다.
+        if !pieces.is_empty() {
+            let ids = pieces.iter().map(|p| p.id).collect();
+            self.send(Msg::Handed(seat, ids, Instant::now()));
+        }
+        pieces
+    }
+
+    /// 다른 화면의 답. 받아들였으면 참.
+    pub async fn ask_answer(&self, seat: Seat, id: u64, yes: bool) -> bool {
+        self.ask(|tx| Msg::AskAnswer(seat, id, yes, tx))
+            .await
+            .unwrap_or(false)
     }
 
     /// 창이 닫혔다(제목 줄의 닫기, 창을 못 띄움) — 거부·닫기와 같다. 창이 아직 아무것도 보인 적이 없으면 `None`: 맨 앞의 것을 닫는다.
@@ -568,7 +599,7 @@ impl<S: Shell> Controller<S> {
                 _ => self.found.clone(),
             };
             if self.model.set_update(found) {
-                self.shell.chat_changed();
+                self.shell.changed(&[Part::Work]);
             }
             self.model.set_chatting(self.chat.is_busy());
             let effects = self.model.take_effects();
@@ -607,6 +638,16 @@ impl<S: Shell> Controller<S> {
             }
             Msg::Answer(id, b, tx) => {
                 let _ = tx.send(self.model.answer(id, b, now));
+            }
+            Msg::Asks(seat, tx) => {
+                if let Seat::Away(n) = seat {
+                    self.chat.away.insert(n);
+                }
+                let _ = tx.send(self.model.dialogs().pieces(seat, &self.strings, now));
+            }
+            Msg::Handed(seat, ids, at) => self.model.dialogs().handed(seat, &ids, at),
+            Msg::AskAnswer(seat, id, yes, tx) => {
+                let _ = tx.send(self.model.answer_away(seat, id, yes, now));
             }
             Msg::Closed(Some(id)) => {
                 self.model.answer(id, Button::Close, now);

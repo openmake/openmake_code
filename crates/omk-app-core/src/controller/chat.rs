@@ -23,7 +23,7 @@ use super::{Controller, Handle, Msg, Shell};
 use crate::agent::{self, End, FindKey, Open, Talk, last_name, where_it_is};
 use crate::chat::called::unknown;
 use crate::chat::compare::{Changed, Diff};
-use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State, View};
+use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State, Update, View};
 use crate::chat::tools::ToolList;
 use crate::chat::work::Work;
 use crate::connect::{CLI_GUIDE, Key, KeyState};
@@ -37,8 +37,8 @@ use crate::sessions::{Got, Part};
 
 /// 대화 창에서 온 말과 엔진·일꾼의 말.
 pub(super) enum Say {
-    View(u64, oneshot::Sender<View>),
-    More(u64, oneshot::Sender<Vec<Block>>),
+    View(Option<String>, u64, oneshot::Sender<Option<View>>),
+    More(Option<String>, u64, oneshot::Sender<Option<Vec<Block>>>),
     /// 뒤의 글은 화면이 보고 있는 세션이다. 열린 세션과 다르면 하지 않는다. 없으면 가리지 않는다([`Say::Undo`]·[`Say::Stop`] 도 같다).
     Send(String, Option<String>, oneshot::Sender<Sent>),
     /// 열린 대화를 읽는 손잡이, 또는 없는 까닭(화면의 언어).
@@ -118,6 +118,8 @@ pub(super) struct Chat {
     /// 물음이 있다고 알림을 냈다.
     noticed: bool,
     visible: bool,
+    /// 조각을 가져간 다른 화면들 — 책상 창이 닫혀 있어도 신호를 보낸다.
+    pub(super) away: BTreeSet<u64>,
     /// 이 앱의 창이 앞에 있다.
     focused: bool,
     /// 첫 실행 이전이 끝나기 전에 메뉴에서 골랐다.
@@ -138,6 +140,7 @@ impl Chat {
             asks: BTreeSet::new(),
             noticed: false,
             visible: false,
+            away: BTreeSet::new(),
             focused: false,
             early: false,
         }
@@ -164,21 +167,25 @@ impl Chat {
     }
 }
 
-/// 바뀐 것은 [`Shell::chat_changed`] 로 알린다. 화면은 [`Handle::chat`] 으로 다시 읽는다.
+/// 바뀐 것은 [`Shell::changed`] 로 알린다. 화면은 [`Handle::chat`] 으로 다시 읽는다.
 impl Handle {
     /// 칸에 쓰던 글이 있는지만 받는다 — 글은 받지 않는다. 쓰는 중에는 묻는 창이 끼어들지 않는다.
     pub fn writing(&self, on: bool) {
         self.send(Msg::Chat(Say::Writing(on)));
     }
 
-    /// `since` 는 앞서 받은 값의 `seq`. 처음이면 0.
-    pub async fn chat(&self, since: u64) -> Option<View> {
-        self.ask(|tx| Msg::Chat(Say::View(since, tx))).await
+    /// `since` 는 앞서 받은 값의 `seq`. 처음이면 0. `session` 을 주면 그 세션이 열려 있을 때만 보낸다.
+    pub async fn chat(&self, since: u64, session: Option<String>) -> Option<View> {
+        self.ask(|tx| Msg::Chat(Say::View(session, since, tx)))
+            .await
+            .flatten()
     }
 
-    /// 번호가 `before` 보다 작은 옛 조각.
-    pub async fn chat_more(&self, before: u64) -> Option<Vec<Block>> {
-        self.ask(|tx| Msg::Chat(Say::More(before, tx))).await
+    /// 번호가 `before` 보다 작은 옛 조각. `session` 규칙은 [`Handle::chat`] 과 같다.
+    pub async fn chat_more(&self, before: u64, session: Option<String>) -> Option<Vec<Block>> {
+        self.ask(|tx| Msg::Chat(Say::More(session, before, tx)))
+            .await
+            .flatten()
     }
 
     /// `session` 을 주면 그 세션이 열려 있을 때만 보낸다.
@@ -338,20 +345,37 @@ fn to_send(strings: &Strings, k: Key) -> Result<Option<Secret>, String> {
     }
 }
 
+/// 도구가 파일을 바꿨다 — 하위 에이전트가 바꾼 것은 한 겹 싸여 온다.
+fn wrote(u: &Update) -> bool {
+    match u {
+        Update::Changed { .. } => true,
+        Update::Task { inner, .. } => wrote(inner),
+        _ => false,
+    }
+}
+
 impl<S: Shell> Controller<S> {
     pub(super) fn chat_said(&mut self, m: Say, now: Instant) {
         match m {
-            Say::View(since, tx) => {
-                let mut v = self.chat.model.view(since);
-                self.explain(&mut v.blocks);
-                v.setup = v.head.is_none().then(|| self.chat_setup());
-                v.update = self.new_version();
-                let _ = tx.send(v);
+            Say::View(session, since, tx) => {
+                if self.chat.is_other(session.as_deref()) {
+                    let _ = tx.send(None);
+                } else {
+                    let mut v = self.chat.model.view(since);
+                    self.explain(&mut v.blocks);
+                    v.setup = v.head.is_none().then(|| self.chat_setup());
+                    v.update = self.new_version();
+                    let _ = tx.send(Some(v));
+                }
             }
-            Say::More(before, tx) => {
-                let mut blocks = self.chat.model.more(before);
-                self.explain(&mut blocks);
-                let _ = tx.send(blocks);
+            Say::More(session, before, tx) => {
+                if self.chat.is_other(session.as_deref()) {
+                    let _ = tx.send(None);
+                } else {
+                    let mut blocks = self.chat.model.more(before);
+                    self.explain(&mut blocks);
+                    let _ = tx.send(Some(blocks));
+                }
             }
             Say::Send(text, session, tx) => {
                 let why = self.chat_send(text, session.as_deref());
@@ -387,7 +411,7 @@ impl<S: Shell> Controller<S> {
                 self.chat.visible = on;
                 if on {
                     self.shell.remove_notice(CHAT_END);
-                    self.shell.chat_changed();
+                    self.shell.changed(&[super::Part::Work]);
                 }
             }
             Say::Writing(on) => self.daily.set_writing(on),
@@ -436,7 +460,7 @@ impl<S: Shell> Controller<S> {
 
     /// 처음 화면이 있는 대화 창을 보인다.
     fn chat_first(&self) {
-        self.shell.chat_changed();
+        self.shell.changed(&[super::Part::Sessions]);
         self.shell.show_chat();
     }
 
@@ -469,7 +493,7 @@ impl<S: Shell> Controller<S> {
         if self.chat.model.state() != State::None {
             let text = self.strings.get(key!("chat.connection.later"));
             self.chat.model.remark(text);
-            self.shell.chat_changed();
+            self.shell.changed(&[super::Part::Work]);
         }
     }
 
@@ -550,7 +574,7 @@ impl<S: Shell> Controller<S> {
         let (provider, home, shared) = match r {
             Ready::NoFolder => {
                 self.chat.lost |= folder == self.chat.folder;
-                self.shell.chat_changed();
+                self.shell.changed(&[super::Part::Sessions]);
                 return match by {
                     By::Window => self.chat_first(),
                     By::Folder | By::Chat => self.chat_pick_folder(),
@@ -657,6 +681,13 @@ impl<S: Shell> Controller<S> {
     }
 
     fn chat_step(&mut self, i: In) {
+        let files = matches!(&i, In::Update(u) if wrote(u));
+        self.chat_step_wrote(i, files);
+    }
+
+    /// `files` 는 이 걸음에 파일이 바뀌었는가. 함께 바뀐 갈래는 한 번에 알린다 — 책상은 한 번만 다시 그린다.
+    fn chat_step_wrote(&mut self, i: In, files: bool) {
+        let asks = matches!(i, In::Ask(_) | In::Answered(_) | In::Withdrawn(_));
         for o in self.chat.model.step(i) {
             match o {
                 Out::EngineOpen => self.engine_open(),
@@ -675,8 +706,16 @@ impl<S: Shell> Controller<S> {
         if self.chat.asks.is_empty() && std::mem::take(&mut self.chat.noticed) {
             self.shell.remove_notice(CHAT_ASKS);
         }
-        if self.chat.visible {
-            self.shell.chat_changed();
+        // 보는 화면이 하나라도 있으면 알린다 — 책상 창이 닫혀 있어도 다른 화면이 보고 있을 수 있다.
+        if self.chat.visible || !self.chat.away.is_empty() {
+            let mut parts = vec![super::Part::Work];
+            if files {
+                parts.push(super::Part::Files);
+            }
+            if asks {
+                parts.push(super::Part::Asks);
+            }
+            self.shell.changed(&parts);
         }
     }
 
@@ -752,7 +791,7 @@ impl<S: Shell> Controller<S> {
                 self.chat_step(In::Withdrawn(id));
             }
             agent::Msg::Done { end, ran_command } => {
-                self.chat_step(In::Done {
+                let done = In::Done {
                     end: match end {
                         End::Finished | End::Undone => Finished::Done,
                         End::Stopped => Finished::Stopped,
@@ -760,7 +799,8 @@ impl<S: Shell> Controller<S> {
                         End::Failed => Finished::Failed,
                     },
                     ran_command,
-                });
+                };
+                self.chat_step_wrote(done, end == End::Undone);
                 // 되돌리기는 사용자가 보고 답한 것이고, 거절은 일을 시작하지 않은 것이라 끝을 알리지 않는다.
                 if !matches!(end, End::Stopped | End::Undone | End::Refused) {
                     self.chat_over(end == End::Finished);

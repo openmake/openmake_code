@@ -621,3 +621,4 @@
 "said.skillPrivate" = "스킬을 읽지 못했습니다 — 자격증명 파일은 읽지 않습니다. 스킬:";
 "said.from.command" = "명령";
 "said.from.key" = "키";
+"confirm.deskOnly" = "PC 에서 답하세요";

@@ -10,8 +10,8 @@ use omk_app_core::agent::{self, FindKey, Talk};
 use omk_app_core::chat::model::Block;
 use omk_app_core::connect::{Done, Job, Key, KeyState, Models, SaveForm, View};
 use omk_app_core::controller::{
-    self, Backend, Handle, Hooks, Link, Migration, Place, Ready, Saved, ServerCheck, SettingsForm,
-    Setup, Shell, check_server,
+    self, Backend, Handle, Hooks, Link, Migration, Part, Place, Ready, Saved, ServerCheck,
+    SettingsForm, Setup, Shell, check_server,
 };
 use omk_app_core::dialog::{ARM, Answer, Button};
 use omk_app_core::host::{HostMsg, Sink};
@@ -156,8 +156,12 @@ impl Shell for Fake {
     fn show_chat(&self) {
         self.log("show chat");
     }
-    fn chat_changed(&self) {
+    fn changed(&self, parts: &[Part]) {
+        // 책상은 부를 때마다 한 번 다시 그린다.
         self.log("chat changed");
+        for part in parts {
+            self.log(format!("changed {part:?}"));
+        }
     }
     fn show_connect(&self) {
         self.log("show connect");
@@ -1445,7 +1449,7 @@ fn a_saved_connection_opens_the_conversation() {
     // 고르기만 해도 알린다. 같은 말을 잇달아 하지 않는다.
     h.connect_use("again".into());
     c.until("고름", |v| v.busy.is_none());
-    let v = c.app.rt.block_on(h.chat(0)).unwrap();
+    let v = c.app.rt.block_on(h.chat(0, None)).unwrap();
     assert!(
         matches!(&v.blocks[..], [Block::Note { line, .. }] if line.text.contains("새 세션")),
         "{:?}",
@@ -1468,7 +1472,7 @@ fn choosing_a_connection_tells_the_open_conversation() {
     });
     c.until("저장", |v| v.saved.len() == 1);
     let notes = || {
-        let v = c.app.rt.block_on(h.chat(0)).unwrap();
+        let v = c.app.rt.block_on(h.chat(0, None)).unwrap();
         v.blocks.len()
     };
     // 열린 대화가 없으면 알릴 곳이 없다.
