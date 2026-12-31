@@ -1,5 +1,8 @@
 //! SSE 해석 — `data:` 줄만 쓴다. 조각 경계가 줄이나 글자 한가운데여도 된다.
 
+/// 답의 조각이라는 것 말고 다른 말이 없는 이벤트의 이름. 앞의 둘은 이름이 없는 것과 같다.
+const EVENTS: &[&[u8]] = &[b"", b"message", b"chat.completion.chunk"];
+
 #[derive(Default)]
 pub(crate) struct Events {
     /// 아직 끝나지 않은 줄.
@@ -7,7 +10,8 @@ pub(crate) struct Events {
     data: Vec<u8>,
     has_data: bool,
     started: bool,
-    /// 버린 것이 답일 수 있다 — LF 가 뒤따르지 않는 CR(줄의 끝으로 치는 서버면 뒤의 줄이 앞줄에 붙었다)이나 모르는 줄을 보았다.
+    /// 버린 것이 답일 수 있다 — LF 가 뒤따르지 않는 CR(줄의 끝으로 치는 서버면 뒤의 줄이 앞줄에 붙었다)이나 모르는 줄을 보았다. 이벤트의
+    /// 이름이 모르는 것이어도 그렇다(`error` 따위로 답이 그쳤다고 할 수 있다).
     pub(crate) lost: bool,
 }
 
@@ -55,8 +59,13 @@ impl Events {
                 .extend_from_slice(v.strip_prefix(b" ").unwrap_or(v));
         } else {
             // 주석과, 이벤트의 이름표를 적는 줄이다. 이름이 무엇이든 `data` 는 읽는다.
-            let name = line.split(|b| *b == b':').next().unwrap_or(line);
-            self.lost |= ![&b""[..], b"event", b"id", b"retry"].contains(&name);
+            let mut two = line.splitn(2, |b| *b == b':');
+            let name = two.next().unwrap_or(line);
+            let v = two.next().unwrap_or_default().trim_ascii();
+            self.lost |= match name {
+                b"event" => !EVENTS.contains(&v),
+                _ => ![&b""[..], b"id", b"retry"].contains(&name),
+            };
         }
     }
 }
@@ -107,7 +116,12 @@ mod tests {
         for (line, lost) in [
             (": 주석", false),
             (":", false),
-            ("event: 모르는 이름", false),
+            ("event: message", false),
+            ("event:", false),
+            ("event", false),
+            ("event:chat.completion.chunk", false),
+            ("event: error", true),
+            ("event: 모르는 이름", true),
             ("id: 7", false),
             ("id", false),
             ("retry: 10", false),

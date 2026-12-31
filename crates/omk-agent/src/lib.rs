@@ -19,6 +19,7 @@ mod chat;
 mod compact;
 mod conversation;
 mod diff;
+mod ending;
 mod evidence;
 mod extras;
 mod frontmatter;

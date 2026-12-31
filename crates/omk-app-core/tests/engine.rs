@@ -1437,6 +1437,9 @@ fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
     let part = delta(json!({"content": "열쇠는 SYN"}), Some("length"));
     let again = [part.clone(), delta(json!({}), Some("stop"))];
     let calls = json!({"tool_calls": [call("c1", "없는__도구", json!({"x": 1}))]});
+    // 끝에 대한 두 말이 어긋난다.
+    let mut torn = delta(json!({"content": "온전"}), Some("stop"));
+    torn["choices"][0]["native_finish_reason"] = json!("MAX_TOKENS");
     let said = |t: &str| delta(json!({"content": t}), None);
     let lone_cr = format!(
         "data: {}\n\n: ping\rdata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
@@ -1454,6 +1457,7 @@ fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
         says("온전"),
         // 줄을 CR 만으로 나눠 뒤의 글을 읽지 못했다.
         lone_cr,
+        sse(&[torn], true, 4096),
         says("온전"),
     ]);
     let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
@@ -1467,6 +1471,7 @@ fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
         (Whole::Cut, cut),
         (Whole::Cut, "온전"),
         (Whole::Unknown, "온전"),
+        (Whole::Cut, "온전"),
         (Whole::Yes, "온전"),
     ] {
         engine.send("알려 줘".into());
@@ -1489,7 +1494,7 @@ fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
         Said::Answer(_, end) => Some(end),
         _ => None,
     });
-    assert_eq!(ends.collect::<Vec<_>>(), [Some(Finished::Done); 5]);
+    assert_eq!(ends.collect::<Vec<_>>(), [Some(Finished::Done); 6]);
 }
 
 /// 다른 이름으로 불러 고쳐도 바뀐 것의 이름은 하나다 — 그 이름으로 비교를 연다. 링크를 지운 것은 링크의 이름이다.

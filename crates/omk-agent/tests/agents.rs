@@ -334,6 +334,11 @@ fn a_question_is_as_whole_as_its_subagents() {
         let calls = json!({"tool_calls": [call("l", "list", json!({}))]});
         sse(&[delta(calls, Some(finish))], true, 4096)
     };
+    let but = |native| {
+        let mut one = delta(json!({"content": "찾"}), Some("stop"));
+        one["choices"][0]["native_finish_reason"] = json!(native);
+        sse(&[one], true, 4096)
+    };
     let mut busy = plain("429 X", &json!({"error": {"message": "잦다"}}));
     busy.head = busy.head.replacen("\r\n", "\r\nRetry-After: 1\r\n", 1);
     let broken = plain("500 X", &json!({"error": {"message": "고장"}}));
@@ -344,6 +349,10 @@ fn a_question_is_as_whole_as_its_subagents() {
             (vec![ends("찾음", "stop")], Whole::Yes),
             (vec![ends("찾", "length")], Whole::Cut),
             (vec![ends("찾음", "모르는 말")], Whole::Unknown),
+            // 끝에 대한 두 말이 어긋난다.
+            (vec![but("STOP")], Whole::Yes),
+            (vec![but("MAX_TOKENS")], Whole::Cut),
+            (vec![but("모르는 말")], Whole::Unknown),
             // 하위 에이전트의 마지막 말이 아니어도.
             (vec![list("length"), ends("찾음", "stop")], Whole::Cut),
             (

@@ -7,6 +7,7 @@ use std::time::Duration;
 use omk_api::{ApiError, OpenAiClient, OpenAiResponse};
 use serde_json::{Value, json};
 
+use crate::ending::ending;
 use crate::leftover::may_answer;
 use crate::probe::{
     context_from_llamacpp_props, context_from_lmstudio_models, context_from_ollama_ps,
@@ -130,40 +131,50 @@ struct Building {
     indexes: Vec<Option<u64>>,
     /// 끝난 까닭들 가운데 가장 믿지 못할 것. 아직 듣지 못했으면 없다.
     ended: Option<Whole>,
+    /// 끝났다고 했다 — 어느 칸으로든.
+    over: bool,
     /// 도구를 부르며 끝났다고 했다.
     to_call: bool,
 }
 
 impl Building {
-    /// 끝난 까닭을 더한다. 앞의 것을 덮지 않는다 — `length` 뒤에 `stop` 을 또 보내는 서버가 있다.
+    /// `finish_reason` 을 더한다. 앞의 것을 덮지 않는다 — `length` 뒤에 `stop` 을 또 보내는 서버가 있다. 온전하다는 말은 이 칸의 이 둘뿐이고,
+    /// 어떻게 끊겼는지는 [`Building::judge`] 가 듣는다.
     fn end(&mut self, reason: &Value) {
-        let whole = match reason.as_str() {
-            None if reason.is_null() => return,
-            Some("") => return,
-            Some("stop") => Whole::Yes,
-            Some("tool_calls") => {
-                self.to_call = true;
-                Whole::Yes
-            }
-            Some("length" | "max_tokens" | "content_filter") => Whole::Cut,
-            _ => Whole::Unknown,
-        };
-        self.worsen(whole);
+        match reason.as_str() {
+            None if reason.is_null() => {}
+            Some("") => {}
+            Some("stop" | "tool_calls") => self.worsen(Whole::Yes),
+            _ => self.worsen(Whole::Unknown),
+        }
+    }
+
+    /// 응답 하나에서 답으로 읽지 않는 것을 본다 — 버린 것이 답일 수 있는지, 끝에 대해 무엇을 말하는지.
+    fn judge(&mut self, raw: &[u8], v: &Value, said: &str) {
+        if may_answer(raw, v, said) {
+            self.worsen(Whole::Unknown);
+        }
+        let e = ending(v, said);
+        // 다른 칸이 잘 끝났다고 해도 `finish_reason` 을 대신하지 않는다.
+        if e.whole != Whole::Yes {
+            self.worsen(e.whole);
+        }
+        self.over |= e.over;
+        self.to_call |= e.to_call;
     }
 
     fn worsen(&mut self, whole: Whole) {
         self.ended = Some(self.ended.map_or(whole, |e| e.max(whole)));
     }
 
-    /// 스트림의 `delta` 를 더한다. 새 글을 돌려준다.
-    fn add(&mut self, delta: &Value) -> String {
-        let ended = self.ended.is_some();
+    /// 스트림의 `delta` 를 더한다. 새 글을 돌려준다. `over` 는 앞 조각까지에서 끝났다고 했는지다.
+    fn add(&mut self, delta: &Value, over: bool) -> String {
         let more = delta["tool_calls"]
             .as_array()
             .is_some_and(|c| !c.is_empty());
         let text = self.add_parts(delta);
         // 끝났다고 한 뒤에 또 왔다 — 그 끝은 여기까지의 것이 아니다.
-        if ended && (more || !text.is_empty()) {
+        if over && (more || !text.is_empty()) {
             self.worsen(Whole::Unknown);
         }
         text
@@ -563,9 +574,7 @@ impl ChatClient {
             let raw = res.bytes().await?;
             let v: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::Decode)?;
             let mut b = Building::default();
-            if may_answer(&raw, &v, "message") {
-                b.worsen(Whole::Unknown);
-            }
+            b.judge(&raw, &v, "message");
             let choice = self.choice(&v)?.ok_or(ApiError::Decode)?;
             if !choice["message"].is_object() {
                 return Err(ApiError::Decode);
@@ -666,9 +675,8 @@ impl ChatClient {
             return Ok(true);
         }
         let v: Value = serde_json::from_slice(data).map_err(|_| ApiError::Decode)?;
-        if may_answer(data, &v, "delta") {
-            b.worsen(Whole::Unknown);
-        }
+        let over = b.over;
+        b.judge(data, &v, "delta");
         let choice = self.choice(&v)?;
         if let Some(n) = used(&v) {
             b.done.used_tokens = n;
@@ -676,7 +684,7 @@ impl ChatClient {
         let Some(choice) = choice else {
             return Ok(false);
         };
-        let text = b.add(&choice["delta"]);
+        let text = b.add(&choice["delta"], over);
         if !text.is_empty() {
             on_text(&text);
         }

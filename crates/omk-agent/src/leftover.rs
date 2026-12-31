@@ -4,10 +4,10 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-/// 맨 바깥에서 답이 아닌 칸 — 응답의 이름표와 셈, 길이를 숨기는 채움(`obfuscation`). `choices` 와 `error` 는 따로 읽는다.
-const TOP: &[&str] = &[
-    "choices",
-    "error",
+use crate::ending::NAMES;
+
+/// 이름표 — 응답을 가리키는 글이나 수 하나, 길이를 숨기는 채움(`obfuscation`).
+const LABELS: &[&str] = &[
     "id",
     "object",
     "created",
@@ -15,23 +15,23 @@ const TOP: &[&str] = &[
     "provider",
     "system_fingerprint",
     "service_tier",
-    "usage",
-    "x_groq",
     "obfuscation",
-    "prompt_filter_results",
 ];
-/// 선택지에서 답이 아닌 칸 — 끝난 까닭과 걸러내기의 등급.
-const CHOICE: &[&str] = &[
-    "index",
-    "finish_reason",
-    "native_finish_reason",
-    "stop_reason",
-    "content_filter_results",
+/// 셈 — 수만 든다. 토큰의 수와 번호, 걸린 시간, 난수의 씨.
+const COUNTS: &[&str] = &[
+    "usage",
+    "usage_breakdown",
+    "timings",
+    "time_info",
+    "stats",
+    "seed",
+    "token_id",
+    "token_ids",
+    "prompt_token_ids",
 ];
-/// 글을 싣는 자리의 아는 칸 — 앞의 셋은 읽고, 나머지는 말한 이와 생각이다.
+/// 글을 싣는 자리의 아는 칸 — 앞의 둘은 읽고, 나머지는 말한 이와 생각이다.
 const SAID: &[&str] = &[
     "content",
-    "refusal",
     "tool_calls",
     "role",
     "reasoning_content",
@@ -42,7 +42,8 @@ const CALL: &[&str] = &["id", "index", "type", "function"];
 const FUNCTION: &[&str] = &["name", "arguments"];
 const TEXT: &[&str] = &["type", "text"];
 
-/// 응답 하나(`raw` 를 읽은 것이 `v`)에서 읽지 않은 것이 답일 수 있나. `said` 는 글을 읽은 칸이다(스트림이면 `delta`, 아니면 `message`).
+/// 응답 하나(`raw` 를 읽은 것이 `v`)에서 읽지 않은 것이 답이거나, 답이 덜 왔다는 말일 수 있나. `said` 는 글을 읽은 칸이다(스트림이면
+/// `delta`, 아니면 `message`). 끝을 말하는 칸([`NAMES`])은 [`crate::ending`] 이 듣는다.
 pub(crate) fn may_answer(raw: &[u8], v: &Value, said: &str) -> bool {
     let choices = &v["choices"];
     let choice = &choices[0];
@@ -52,37 +53,58 @@ pub(crate) fn may_answer(raw: &[u8], v: &Value, said: &str) -> bool {
         let f = &c["function"];
         odd(c, CALL) || odd(f, FUNCTION) || !is_said(&f["name"])
     };
+    let odd_place = |v: &Value, known: &[&[&str]]| {
+        odd(v, &[&known.concat(), COUNTS].concat()) || COUNTS.iter().any(|k| !is_count(&v[*k]))
+    };
     named_twice(raw)
-        || odd(v, TOP)
+        || odd_place(v, &[LABELS, NAMES, &["choices", "error", "x_groq"]])
+        || LABELS.iter().any(|k| !is_label(&v[*k]))
+        // Groq 은 답을 그친 까닭을 여기의 `error` 에 적는다.
+        || odd_place(&v["x_groq"], &[&["id"]])
         || !is_list(choices)
         || items(choices).len() > 1
-        || odd(choice, &[CHOICE, &[said]].concat())
+        || odd_place(choice, &[NAMES, &["index", said]])
         // 둘째 선택지의 글이 첫째의 것에 섞인다.
         || !(choice["index"].is_null() || choice["index"] == 0)
-        || odd(part, SAID)
-        || !is_said(&part["refusal"])
+        || odd_place(part, &[NAMES, SAID])
         || items(&part["content"]).iter().any(|p| odd(p, TEXT))
         || !is_list(calls)
         || items(calls).iter().any(odd_call)
 }
 
-/// 객체가 아니거나, 모르는 칸에 글이 있다. 수와 참·거짓은 답의 글이 아니다.
+/// 객체가 아니거나, 모르는 칸에 값이 있다. 참·거짓이나 수 하나로도 답이 덜 왔다고 할 수 있다.
 fn odd(v: &Value, known: &[&str]) -> bool {
     match v {
         Value::Null => false,
         Value::Object(m) => m
             .iter()
-            .any(|(k, v)| !known.contains(&k.as_str()) && has_text(v)),
+            .any(|(k, v)| !known.contains(&k.as_str()) && !is_empty(v)),
         _ => true,
     }
 }
 
-fn has_text(v: &Value) -> bool {
+/// 아무 말도 없다.
+pub(crate) fn is_empty(v: &Value) -> bool {
     match v {
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => a.iter().any(has_text),
-        Value::Object(m) => m.values().any(has_text),
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.iter().all(is_empty),
+        Value::Object(m) => m.values().all(is_empty),
         _ => false,
+    }
+}
+
+fn is_label(v: &Value) -> bool {
+    v.is_null() || v.is_string() || v.is_number()
+}
+
+fn is_count(v: &Value) -> bool {
+    match v {
+        Value::Number(_) => true,
+        Value::Array(a) => a.iter().all(is_count),
+        // OpenRouter 는 쓰는 이의 키로 불렀는지를 셈에 섞어 적는다.
+        Value::Object(m) => m.iter().all(|(k, v)| k == "is_byok" || is_count(v)),
+        _ => is_empty(v),
     }
 }
 
@@ -151,10 +173,11 @@ mod tests {
                 json!({}),
                 json!({"choices": [], "usage": {"total_tokens": 3}}),
                 json!({"id": "x", "object": "o", "created": 1, "model": "m", "provider": "p", "system_fingerprint": "f",
-                    "service_tier": "default", "x_groq": {"id": "r"}, "obfuscation": "a1b2", "error": null,
+                    "service_tier": "default", "x_groq": {"id": "r", "usage": {"total_tokens": 1}}, "obfuscation": "a1b2", "error": null,
                     "prompt_filter_results": [{"severity": "safe"}],
-                    "timings": {"predicted_ms": 1.5}, "stats": {}, "new": [null, "", true, {"a": 0}],
-                    "choices": [{"index": 0, "finish_reason": "stop", "native_finish_reason": "STOP", "stop_reason": "</s>",
+                    "timings": {"predicted_ms": 1.5}, "stats": {}, "new": [null, "", {"a": []}], "truncated": false,
+                    "usage": {"total_tokens": 3, "is_byok": false, "cost_details": {"a": null, "b": [0.5]}},
+                    "choices": [{"index": 0, "finish_reason": "stop", "native_finish_reason": "STOP", "stop_reason": 7,
                         "content_filter_results": {"hate": {"severity": "safe"}}, "logprobs": null, "token_ids": [1],
                         said: {"role": "assistant", "content": [{"type": "text", "text": "답", "annotations": []}], "refusal": null,
                             "reasoning_content": "생각", "reasoning": "생각", "reasoning_details": [{"text": "생각"}],
@@ -174,6 +197,21 @@ mod tests {
             json!(["답"]),
             json!({"response": "답"}),
             json!({"message": {"content": "답"}}),
+            // 참·거짓과 수로도 덜 왔다고 할 수 있다.
+            json!({"partial": true}),
+            json!({"complete": false}),
+            json!({"code": 2}),
+            json!({"model": {"a": 1}}),
+            json!({"usage": "답"}),
+            json!({"usage": {"note": "답"}}),
+            json!({"timings": {"over": true}}),
+            json!({"x_groq": {"id": "r", "error": "그쳤다"}}),
+            json!({"x_groq": {"id": "r", "finish_reason": "length"}}),
+            json!({"x_groq": "답"}),
+            json!({"choices": [{"token_ids": ["답"]}]}),
+            json!({"choices": [{"error": {"code": 502}}]}),
+            said(json!({"partial": true})),
+            said(json!({"token_id": "답"})),
             json!({"choices": {"delta": {"content": "답"}}}),
             json!({"choices": ["답"]}),
             json!({"choices": [{"delta": {"content": "답"}}, {"delta": {"content": "또"}}]}),
@@ -183,7 +221,6 @@ mod tests {
             json!({"choices": [{"delta": "답"}]}),
             said(json!({"artifacts": [{"content": "답"}]})),
             said(json!({"function_call": {"name": "f", "arguments": "{}"}})),
-            said(json!({"refusal": ["답"]})),
             said(json!({"content": [{"type": "text", "text": "답", "more": "또"}]})),
             said(json!({"tool_calls": {"function": {"name": "f"}}})),
             said(json!({"tool_calls": ["답"]})),

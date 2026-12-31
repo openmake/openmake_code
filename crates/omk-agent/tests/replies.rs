@@ -366,6 +366,9 @@ fn an_answer_is_whole_only_when_the_server_says_so() {
         ("content_filter", Whole::Cut),
         ("tool_calls", Whole::Unknown),
         ("모르는 말", Whole::Unknown),
+        // 다른 칸에서는 잘 끝났다는 말이어도 이 칸에서는 두 말뿐이다.
+        ("STOP", Whole::Unknown),
+        ("end_turn", Whole::Unknown),
     ] {
         let (r, _, _) = direct(vec![says("답", finish)]);
         assert_eq!(r.unwrap().whole, want, "{finish}");
@@ -454,7 +457,11 @@ fn what_was_dropped_unread_is_not_whole() {
     for (body, want) in [
         (format!("{said}: ping\r\n{end}{DONE}"), yes),
         (format!("{said}{end}{DONE}").replace('\n', "\r\n"), yes),
-        (format!("{said}event: x\nid: 1\nretry: 5\n{end}{DONE}"), yes),
+        (
+            format!("{said}event: message\nid: 1\nretry: 5\n{end}{DONE}"),
+            yes,
+        ),
+        (format!("{said}event: x\n{end}{DONE}"), unknown),
         (format!("{said}: ping\r{more}{end}{DONE}"), unknown),
         (
             format!("{said}: ping\r{more}{end}{DONE}").replace("\n\n", "\r\n\n"),
@@ -504,6 +511,90 @@ fn what_was_dropped_unread_is_not_whole() {
         let body = [said.as_bytes(), bad, end.as_bytes()].concat();
         let r = direct(vec![reply("200 OK", "text/event-stream", body, 4096)]).0;
         assert_eq!(format!("{:?}", r.unwrap_err()), "Api(Decode)");
+    }
+}
+
+/// `finish_reason` 이 잘 끝났다고 해도, 끝에 대한 다른 말이 어긋나면 온전하다고 하지 않는다. 책상이 받는 것은 앞과 같다.
+#[test]
+fn an_end_that_contradicts_itself_is_not_whole() {
+    let (yes, cut, unknown) = (Whole::Yes, Whole::Cut, Whole::Unknown);
+    let filter = |on: bool| json!({"hate": {"filtered": on, "severity": "low"}});
+    for (name, v, want) in [
+        ("native_finish_reason", json!("STOP"), yes),
+        ("native_finish_reason", json!("end_turn"), yes),
+        ("native_finish_reason", json!("MAX_TOKENS"), cut),
+        ("native_finish_reason", json!("모르는 말"), unknown),
+        // 도구를 불렀다는데 온 것이 없다.
+        ("native_finish_reason", json!("tool_use"), unknown),
+        ("stop_reason", json!(128_009), yes),
+        ("stop_reason", json!("max_tokens"), cut),
+        ("finish_details", json!({"type": "stop"}), yes),
+        ("finish_details", json!({"type": "max_tokens"}), cut),
+        ("incomplete_details", json!(null), yes),
+        (
+            "incomplete_details",
+            json!({"reason": "max_output_tokens"}),
+            cut,
+        ),
+        ("content_filter_results", filter(false), yes),
+        ("content_filter_results", filter(true), cut),
+        ("prompt_filter_results", json!([filter(true)]), cut),
+        ("truncated", json!(false), yes),
+        ("truncated", json!(true), cut),
+    ] {
+        let mut one = json!({"index": 0, "delta": {"content": "답"}, "finish_reason": "stop"});
+        one[name] = v.clone();
+        let stop = event(json!({}), Some("stop"));
+        let mut bodies = vec![stream(format!(
+            "data: {}\n\n{DONE}",
+            json!({"choices": [one.clone()]})
+        ))];
+        // 글이 없는 조각과, 선택지가 없는 조각에 따로 실려도.
+        one["delta"] = json!({});
+        let said = event(json!({"content": "답"}), None);
+        for apart in [
+            json!({"choices": [one.clone()]}),
+            json!({"choices": [], name: v}),
+        ] {
+            bodies.push(stream(format!("{said}data: {apart}\n\n{stop}{DONE}")));
+        }
+        one["message"] = json!({"content": "답"});
+        one["delta"] = json!(null);
+        bodies.push(plain("200 OK", &json!({"choices": [one]})));
+        for (n, body) in bodies.into_iter().enumerate() {
+            let r = direct(vec![body]).0.unwrap();
+            let got = (r.answer.as_str(), r.whole, r.cut_off);
+            assert_eq!(got, ("답", want, false), "{name} {v} {n}");
+        }
+    }
+    let refused = json!({"content": "답", "refusal": "못 한다"});
+    let choice = json!({"message": refused, "finish_reason": "stop"});
+    for body in [
+        stream(event(refused.clone(), Some("stop"))),
+        plain("200 OK", &json!({"choices": [choice]})),
+    ] {
+        let r = direct(vec![body]).0.unwrap();
+        assert_eq!((r.answer.as_str(), r.whole), ("답못 한다", unknown));
+    }
+}
+
+/// 다른 칸은 `finish_reason` 을 대신하지 못하고, 다른 칸이 끝났다고 한 뒤에 글이 또 오면 그 끝을 믿지 않는다.
+#[test]
+fn another_reason_does_not_stand_in_for_the_first() {
+    let native = |d: Value| {
+        let one = json!({"index": 0, "delta": d, "native_finish_reason": "stop"});
+        format!("data: {}\n\n", json!({"choices": [one]}))
+    };
+    let end = event(json!({}), Some("stop"));
+    let more = event(json!({"content": "더"}), None);
+    let first = native(json!({"content": "답"}));
+    for (body, text, want) in [
+        (format!("{first}{DONE}"), "답", Whole::Unknown),
+        (format!("{first}{end}{DONE}"), "답", Whole::Yes),
+        (format!("{first}{more}{end}{DONE}"), "답더", Whole::Unknown),
+    ] {
+        let r = direct(vec![stream(body.clone())]).0.unwrap();
+        assert_eq!((r.answer.as_str(), r.whole), (text, want), "{body}");
     }
 }
 
