@@ -1,6 +1,6 @@
 //! 이 PC 의 대화를 조율 스레드에 잇는다 — 화면의 말, 상태기계([`crate::chat::model`]), 엔진([`crate::agent`]), 확인 창의 답.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -48,7 +48,7 @@ pub struct AwayView {
     pub state: State,
     /// 폴더의 끝 이름.
     pub title: Option<String>,
-    /// 대화 조각([`Block`])의 글을 가린 것.
+    /// 대화 조각([`Block`])의 글을 가린 것. 답의 `open` 은 그 차례가 아직 돈다는 뜻이고, 그동안 글(`parts`)은 비어 있다.
     pub blocks: Value,
     /// 마지막 질문에서 바뀐 파일의 수.
     pub changed_files: usize,
@@ -58,10 +58,18 @@ pub struct AwayView {
 impl AwayView {
     /// `view` 는 `model` 의 것. 무엇을 가려야 하는지 모르면 `None`.
     fn of(mut view: View, model: &Model, hide: Hide<'_>) -> Option<AwayView> {
-        // 답은 꾸밈과 색으로 나뉘어 있다 — 토막마다 가리면 여러 토막에 걸친 비밀이 남는다.
+        // 도는 차례의 답은 글 없이 자리만 준다 — 반쯤 온 비밀은 아직 비밀로 보이지 않는다.
+        // 끝난 차례의 답은 모두 이어 놓고 가린 뒤에 나눈다. 알림이 답을 끊기도 하고, 꾸밈과 색이 토막을 내기도 한다.
+        let mut told = BTreeMap::new();
+        for turn in model.told(view.from) {
+            let (ids, texts): (Vec<u64>, Vec<&str>) = turn.into_iter().unzip();
+            told.extend(ids.into_iter().zip(blocks::hide_across(&texts, hide)?));
+        }
         for block in &mut view.blocks {
             if let Block::Answer { id, open, parts } = block {
-                *parts = blocks::split_hidden(model.raw(*id)?, *open, hide)?;
+                let text = told.get(id);
+                *open = text.is_none();
+                *parts = blocks::split_hidden(text.map_or("", String::as_str), hide)?;
             }
         }
         Some(AwayView {
@@ -426,7 +434,7 @@ impl<S: Shell> Controller<S> {
                 let known = self.seats.has(seat) && !self.chat.is_other(Some(&session));
                 let mut got = None;
                 if known {
-                    let mut v = self.chat.model.view(since);
+                    let mut v = self.chat.model.away_view(since);
                     self.explain(&mut v.blocks);
                     let hide = self.hiding();
                     got = AwayView::of(v, &self.chat.model, &hide);

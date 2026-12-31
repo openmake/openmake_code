@@ -410,14 +410,36 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// 원문을 가리고 나서 나눈다 — 꾸밈이나 색의 토막에 걸친 비밀이 이어 붙이면 되살아나지 않는다. 무엇을 가려야 하는지 모르면 `None`.
-/// 답이 흘러오는 중이면(`open`) 끝의 아스키 낱말은 아직 내지 않는다 — 비밀의 앞부분만 와 있을 수 있다.
-pub(crate) fn split_hidden(raw: &str, open: bool, hide: Hide<'_>) -> Option<Vec<Part>> {
-    let raw = match open {
-        true => raw.trim_end_matches(|c: char| c.is_ascii_graphic()),
-        false => raw,
-    };
-    let mut parts = split(&hide(raw)?);
+/// 이어진 글이 여럿으로 끊긴 것을 가린다. 끊긴 자리에 걸친 값은 앞의 글에 가린 것을 남기고 뒤의 글에서 뺀다. 무엇을 가려야 하는지 모르면 `None`.
+/// 돌려준 것을 모두 이으면 `texts` 를 이어서 가린 것과 언제나 같다 — 끊긴 자리 때문에 더 나가는 글자가 없다.
+pub(crate) fn hide_across(texts: &[&str], hide: Hide<'_>) -> Option<Vec<String>> {
+    let all = texts.concat();
+    let mut rest = all.as_str();
+    let mut hidden = hide(rest)?;
+    let mut out = Vec::with_capacity(texts.len());
+    let mut end = 0;
+    for text in texts {
+        end += text.len();
+        // 앞의 글이 여기까지 가져갔으면 0 이다.
+        let mut at = end.saturating_sub(all.len() - rest.len());
+        // 따로 가려도 이어서 가린 것과 같은 첫 자리에서 끊는다. 글의 끝은 언제나 그렇다.
+        loop {
+            let (head, tail) = rest.split_at_checked(at)?;
+            let (head, tail_hidden) = (hide(head)?, hide(tail)?);
+            if hidden.strip_prefix(head.as_str()) == Some(tail_hidden.as_str()) {
+                out.push(head);
+                (rest, hidden) = (tail, tail_hidden);
+                break;
+            }
+            at += tail.chars().next()?.len_utf8();
+        }
+    }
+    Some(out)
+}
+
+/// 가린 글을 나눈다. 꾸밈의 표시가 빠지며 이어진 것도 한 번 더 가린다. 무엇을 가려야 하는지 모르면 `None`.
+pub(crate) fn split_hidden(hidden: &str, hide: Hide<'_>) -> Option<Vec<Part>> {
+    let mut parts = split(hidden);
     for part in &mut parts {
         match part {
             Part::P { runs }
@@ -1251,7 +1273,7 @@ mod tests {
             "> synth**etic-key**-1 끝\n".to_owned(),
             "| a | b |\n|---|---|\n| synth**etic**-key-1 | x |\n".to_owned(),
         ] {
-            let parts = split_hidden(&text, false, &hide).unwrap();
+            let parts = split_hidden(&hide(&text).unwrap(), &hide).unwrap();
             let shown = joined(&parts);
             assert!(shown.contains("[가림]"), "{text:?} {shown}");
             assert!(
@@ -1261,23 +1283,41 @@ mod tests {
         }
         // 가릴 것이 없으면 책상과 같다 — 색도 그대로다.
         let text = "앞 **굵게** `코드`\n```rust\nlet a = 1;\n```\n끝";
-        assert_eq!(split_hidden(text, false, &hide), Some(split(text)));
-        assert_eq!(split_hidden(text, false, &|_| None), None);
+        assert_eq!(split_hidden(text, &hide), Some(split(text)));
+        assert_eq!(split_hidden(text, &|_| None), None);
     }
 
-    /// 흘러오는 답에서 비밀의 앞부분이 먼저 나가지 않는다. 답이 닫히면 모두 나온다.
+    /// 끊긴 자리에 걸친 비밀은 어느 쪽에도 남지 않는다. 걸친 것이 없으면 따로 가린 것과 같다.
     #[test]
-    fn the_start_of_a_secret_waits_while_the_answer_is_open() {
-        const WORD: &str = "synthetic-key-1";
-        let hide = |t: &str| Some(t.replace(WORD, "[가림]"));
-        let shown = |text: &str, open| {
-            serde_json::to_string(&split_hidden(text, open, &hide).unwrap()).unwrap()
+    fn a_secret_across_broken_answers_is_hidden() {
+        const KEYS: [&str; 2] = ["가짜 열쇠 값", "synthetic-key-1"];
+        let hide = |t: &str| {
+            Some(
+                KEYS.iter()
+                    .fold(t.to_owned(), |t, k| t.replace(k, "[가림]")),
+            )
         };
-        let whole = format!("열쇠는 {WORD} 입니다");
-        for (end, _) in whole.char_indices() {
-            assert!(!shown(&whole[..end], true).contains("sy"), "{end}");
+        let whole = format!("앞 {} 가운데 {} {} 끝", KEYS[0], KEYS[1], KEYS[0]);
+        let cuts: Vec<usize> = whole.char_indices().map(|(at, _)| at).collect();
+        for (i, a) in cuts.iter().enumerate() {
+            for b in &cuts[i..] {
+                let texts = [&whole[..*a], &whole[*a..*b], &whole[*b..]];
+                let got = hide_across(&texts, &hide).unwrap();
+                assert_eq!(got.len(), 3);
+                assert_eq!(
+                    got.concat(),
+                    "앞 [가림] 가운데 [가림] [가림] 끝",
+                    "{texts:?}"
+                );
+            }
         }
-        assert!(shown(&whole, true).contains("[가림] 입니다"));
-        assert!(shown("끝은 done", false).contains("done"));
+        let got = hide_across(&["앞 가짜 ", "열쇠", " 값 뒤", "끝"], &hide);
+        assert_eq!(got.unwrap(), ["앞 [가림]", "", " 뒤", "끝"]);
+        assert_eq!(
+            hide_across(&["가", "", "나"], &hide).unwrap(),
+            ["가", "", "나"]
+        );
+        assert_eq!(hide_across(&[], &hide), Some(vec![]));
+        assert_eq!(hide_across(&["가"], &|_| None), None);
     }
 }

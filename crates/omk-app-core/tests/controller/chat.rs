@@ -697,6 +697,8 @@ fn a_put_off_update_is_checked_again_before_it_is_offered() {
 
 /// 대화만 아는 비밀 — 앱이 쥔 키에는 없다.
 const TALK_KEY: &str = "synthetic-talk-key";
+/// 빈칸과 아스키 밖 글자가 든 것.
+const WIDE_KEY: &str = "가짜 열쇠 synthetic 값";
 
 /// 임시 폴더를 읽는 손잡이. 읽기는 `on` 에서 돈다.
 fn look(dir: &Path, on: &tokio::runtime::Runtime) -> Look {
@@ -706,7 +708,7 @@ fn look(dir: &Path, on: &tokio::runtime::Runtime) -> Look {
         on_task_end: None,
     });
     let tools = Tools::new(core.unwrap(), 5000, ChangePolicy::Allow);
-    let talk_key = Redactor::new([TALK_KEY.to_owned()]);
+    let talk_key = Redactor::new([TALK_KEY, WIDE_KEY].map(str::to_owned));
     let desk = omk_desk::desk::Look {
         tools: Arc::new(on.block_on(tools).unwrap().hiding(talk_key)),
         undo: Arc::new(Mutex::new(UndoStore::in_memory())),
@@ -1170,38 +1172,204 @@ fn a_left_seat_does_not_get_what_it_had_not_read() {
     assert_eq!(a.signal(&mut signals), None);
 }
 
+/// 다른 화면 — 받은 것을 규칙대로 잇는다: `from` 부터 버리고 `blocks` 를 붙인다.
+struct Phone {
+    seat: Seat,
+    since: u64,
+    blocks: Vec<serde_json::Value>,
+}
+
+impl Phone {
+    /// 세션 `s1` 을 열고 자리를 얻는다.
+    fn new(a: &App) -> Phone {
+        a.handle.chat_new();
+        a.until("새 대화", |a| a.chat().state == State::Opening);
+        a.talk(Msg::Opened(Head {
+            id: Some("s1".into()),
+            ..head()
+        }));
+        Phone {
+            seat: seat_new(a),
+            since: 0,
+            blocks: vec![],
+        }
+    }
+
+    /// 새로 볼 것이 있었는가.
+    fn read(&mut self, a: &App) -> bool {
+        let got = a.handle.away_chat(self.seat, "s1".into(), self.since);
+        let Some(got) = a.rt.block_on(got) else {
+            return false;
+        };
+        self.blocks.retain(|b| b["id"].as_u64().unwrap() < got.from);
+        self.blocks.extend(got.blocks.as_array().unwrap().clone());
+        self.since = got.seq;
+        // 이어 받은 것은 처음부터 받은 것과 언제나 같다.
+        let whole = a.handle.away_chat(self.seat, "s1".into(), 0);
+        let whole = a.rt.block_on(whole).unwrap();
+        assert_eq!(whole.blocks.as_array().unwrap(), &self.blocks);
+        true
+    }
+
+    /// 답마다 열려 있는가와 글. 토막의 경계는 없앤다.
+    fn answers(&self) -> Vec<(bool, String)> {
+        let all = self.blocks.iter().filter(|b| b["kind"] == "answer");
+        all.map(|b| (b["open"].as_bool().unwrap(), answer_text(b)))
+            .collect()
+    }
+}
+
+fn answer_text(block: &serde_json::Value) -> String {
+    let parts = block["parts"].as_array().unwrap().iter();
+    let runs = parts.filter_map(|p| p["runs"].as_array()).flatten();
+    runs.map(|r| r["s"].as_str().unwrap()).collect()
+}
+
+fn text(s: &str) -> Msg {
+    Msg::Update(Update::Text(s.into()))
+}
+
 /// 꾸밈의 토막에 걸친 비밀은 다른 화면에서 이어 붙여도 나오지 않는다. 책상은 그대로 본다.
 #[test]
 fn a_secret_across_painted_pieces_does_not_leave() {
     let a = seen_from_away();
+    let mut phone = Phone::new(&a);
+    assert_eq!(a.say("고쳐 줘"), None);
+    let (start, end) = TALK_KEY.split_at(5);
+    a.talk(text(&format!("앞 {start}**{end}** 끝\n")));
+    a.talk(done(End::Finished));
+    let desk = serde_json::to_value(a.chat().blocks).unwrap();
+    assert!(answer_text(&desk[1]).contains(TALK_KEY));
+    assert!(!desk.to_string().contains(TALK_KEY), "토막에 걸친다");
+    assert!(phone.read(&a));
+    let [(false, shown)] = &phone.answers()[..] else {
+        panic!("{:?}", phone.answers());
+    };
+    assert!(
+        shown.starts_with("앞 ") && !shown.contains(end) && shown.contains("끝"),
+        "{shown}"
+    );
+}
+
+/// 도는 차례의 답은 다른 화면에 한 글자도 나가지 않는다. 자리는 보이고, 도구의 줄은 바로 온다. 차례가 끝나거나 멈추면 가린 글이 온다.
+/// 알림이 답을 끊어도 걸친 비밀이 나가지 않는다. 책상은 처음부터 끝까지 원문을 본다.
+#[test]
+fn an_answer_leaves_when_its_turn_ends() {
+    for key in [TALK_KEY, WIDE_KEY] {
+        for stop in [false, true] {
+            let a = seen_from_away();
+            let mut phone = Phone::new(&a);
+            // 앞 차례의 답은 다음 차례가 도는 동안에도 보인다.
+            assert_eq!(a.say("먼저"), None);
+            a.talk(text("앞 차례"));
+            a.talk(done(End::Finished));
+            assert!(phone.read(&a));
+            let before = (false, "앞 차례".to_owned());
+            assert_eq!(phone.answers(), std::slice::from_ref(&before));
+
+            assert_eq!(a.say("고쳐 줘"), None);
+            let whole = format!("열쇠는 {key} 입니다");
+            let cut = "열쇠는 ".len() + key.find(' ').map_or(4, |at| at + 1);
+            let mut desk = String::new();
+            for (at, c) in whole.char_indices() {
+                if at == cut {
+                    a.talk(Msg::Update(Update::Note("알림".into())));
+                }
+                a.talk(text(&c.to_string()));
+                desk.push(c);
+                assert!(phone.read(&a));
+                let mut want = vec![before.clone(), (true, String::new())];
+                if at >= cut {
+                    want.push((true, String::new()));
+                }
+                assert_eq!(phone.answers(), want);
+                let seen = serde_json::to_value(a.chat().blocks).unwrap();
+                let seen = seen.as_array().unwrap().iter().skip(3);
+                let seen: String = seen
+                    .filter(|b| b["kind"] == "answer")
+                    .map(answer_text)
+                    .collect();
+                // 블록의 앞뒤 빈칸은 나누며 빠진다.
+                assert_eq!(seen.replace(' ', ""), desk.replace(' ', ""));
+            }
+            a.talk(Msg::Update(Update::ToolStart {
+                call: 1,
+                op: omk_app_core::chat::work::Op::Cmd,
+                name: "Bash".into(),
+                shown: "ls".into(),
+                since: 1,
+            }));
+            assert!(phone.read(&a));
+            assert_eq!(phone.blocks.last().unwrap()["kind"], "tool");
+            if stop {
+                a.handle.chat_stop(None);
+                a.until("멈추는 중", |a| a.chat().state == State::Stopping);
+                assert!(phone.read(&a));
+                assert_eq!(phone.answers()[1], (true, String::new()));
+            }
+            a.talk(done(if stop { End::Stopped } else { End::Finished }));
+            assert!(phone.read(&a));
+            let shown = phone.answers();
+            assert_eq!(shown[0], before);
+            assert_eq!(shown[1], (false, "열쇠는 [REDACTED]".into()));
+            assert_eq!((shown[2].0, shown[2].1.trim()), (false, "입니다"));
+            assert_eq!(shown.len(), 3);
+        }
+    }
+}
+
+/// 엔진이 끝나 버리면 무엇을 가려야 하는지 아는 이가 없다. 그 차례의 답은 끝내 나가지 않는다.
+#[test]
+fn an_answer_cut_by_a_crash_never_leaves() {
+    let a = seen_from_away();
+    let mut phone = Phone::new(&a);
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.talk(text("열쇠는 "));
+    assert!(phone.read(&a));
+    a.talk(text(TALK_KEY));
+    a.talk(Msg::Closed);
+    a.until("끝남", |a| a.chat().state == State::None);
+    assert!(!phone.read(&a));
+    assert_eq!(phone.answers(), [(true, String::new())]);
+    let desk = serde_json::to_string(&a.chat().blocks).unwrap();
+    assert!(desk.contains(TALK_KEY));
+    // 다음 대화를 열어도 앞의 것은 오지 않는다.
     a.handle.chat_new();
     a.until("새 대화", |a| a.chat().state == State::Opening);
     a.talk(Msg::Opened(Head {
         id: Some("s1".into()),
         ..head()
     }));
-    assert_eq!(a.say("고쳐 줘"), None);
-    let seat = seat_new(&a);
-    // 답의 글을 토막의 경계 없이 잇는다.
-    let answer = |v: &serde_json::Value| -> String {
-        let all = v.as_array().unwrap().iter();
-        let parts = all.filter_map(|b| b["parts"].as_array()).flatten();
-        let runs = parts.filter_map(|p| p["runs"].as_array()).flatten();
-        runs.map(|r| r["s"].as_str().unwrap()).collect()
-    };
-    let (start, end) = TALK_KEY.split_at(5);
-    a.talk(Msg::Update(Update::Text(format!(
-        "앞 {start}**{end}** 끝\n"
-    ))));
-    let desk = serde_json::to_value(a.chat().blocks).unwrap();
-    assert!(answer(&desk).contains(TALK_KEY));
-    assert!(!desk.to_string().contains(TALK_KEY), "토막에 걸친다");
-    let away = a.rt.block_on(a.handle.away_chat(seat, "s1".into(), 0));
-    let shown = answer(&away.unwrap().blocks);
-    assert!(
-        shown.starts_with("앞 ") && !shown.contains(end) && shown.contains("끝"),
-        "{shown}"
-    );
+    assert!(phone.read(&a));
+    assert_eq!(phone.answers(), []);
+}
+
+/// 떠나기보다 먼저 줄에 선 답은 받고, 뒤에 선 답은 받지 않는다.
+#[test]
+fn an_answer_and_a_leave_are_heard_in_order() {
+    for answer_first in [true, false] {
+        let a = seen_from_away();
+        assert_eq!(a.say("고쳐 줘"), None);
+        let seat = seat_new(&a);
+        a.talk(runs(1));
+        a.fake.wait("dialog true");
+        let id = a.rt.block_on(a.handle.asks(seat)).pieces.remove(0).id;
+        a.handle.asks_seen(seat, vec![id]);
+        std::thread::sleep(ARM);
+        let taken = a.rt.block_on(async {
+            let say = a.handle.ask_answer(seat, id, true);
+            let leave = async { a.handle.seat_left(seat) };
+            // 적은 차례대로 줄에 선다.
+            if answer_first {
+                tokio::join!(biased; say, leave).0
+            } else {
+                tokio::join!(biased; leave, say).1
+            }
+        });
+        assert_eq!(taken, answer_first);
+        let state = a.chat().state;
+        assert_eq!(state == State::Running, answer_first, "{state:?}");
+    }
 }
 
 /// 멀리서 온 답은 엔진까지 가고 책상의 창을 닫는다. 두 번째 답과 멈춘 뒤의 답은 버린다.

@@ -494,6 +494,8 @@ struct Kept {
     seq: u64,
     /// 답의 원문. 다른 것은 비어 있다.
     raw: String,
+    /// 답의 글이 다른 화면에 나가도 되게 된 때(`seq`) — 그 차례가 끝난 때다. 아직이면 0.
+    told: u64,
 }
 
 pub struct Model {
@@ -596,6 +598,7 @@ impl Model {
             block: make(self.next_id),
             seq: self.seq,
             raw: String::new(),
+            told: 0,
         });
         self.next_id += 1;
     }
@@ -805,6 +808,7 @@ impl Model {
             },
             seq,
             raw,
+            ..
         }) = self.kept.last_mut()
         {
             raw.push_str(text);
@@ -824,10 +828,32 @@ impl Model {
         }
     }
 
-    /// 답 `id` 의 나누기 전 글.
-    pub(crate) fn raw(&self, id: u64) -> Option<&str> {
-        let at = self.kept.binary_search_by_key(&id, |k| k.block.id()).ok()?;
-        self.kept.get(at).map(|k| k.raw.as_str())
+    /// 차례가 끝났다 — 그 답의 글이 다른 화면에도 나간다. 엔진이 끝나 버린 차례는 부르지 않는다.
+    fn tell(&mut self) {
+        for k in &mut self.kept {
+            if k.told == 0 && matches!(k.block, Block::Answer { .. }) {
+                k.told = self.seq;
+            }
+        }
+    }
+
+    /// 끝난 차례의 답 — 번호와 나누기 전 글을 차례마다 모은다. 조각 `from` 이 든 차례부터다.
+    pub(crate) fn told(&self, from: u64) -> Vec<Vec<(u64, &str)>> {
+        let is_question = |k: &Kept| matches!(k.block, Block::Question { .. });
+        let at = self.kept.partition_point(|k| k.block.id() <= from);
+        let (before, _) = self.kept.split_at(at);
+        let start = before.iter().rposition(is_question).unwrap_or(0);
+        let mut turns = vec![vec![]];
+        for k in self.kept.iter().skip(start) {
+            if is_question(k) {
+                turns.push(vec![]);
+            } else if k.told > 0
+                && let Some(turn) = turns.last_mut()
+            {
+                turn.push((k.block.id(), k.raw.as_str()));
+            }
+        }
+        turns
     }
 
     /// 파일마다 한 줄로 모은다. 질문이 끝날 때 보인다.
@@ -914,6 +940,7 @@ impl Model {
                     depth: 0,
                     line: end.into(),
                 });
+                self.tell();
                 vec![]
             }
             (Opening, In::Opened(head)) => {
@@ -1014,6 +1041,7 @@ impl Model {
                 });
                 self.finish(end);
                 self.enter(Idle);
+                self.tell();
                 self.show_changed(ran_command);
                 let mut out = self.withdraw();
                 out.push(Out::Ended {
@@ -1070,12 +1098,17 @@ impl Model {
 
     /// `since` 뒤로 바뀐 것. 화면은 가진 조각 가운데 번호가 `from` 이상인 것을 버리고 `blocks` 를 잇는다.
     pub fn view(&self, since: u64) -> View {
+        self.view_of(since, |k| k.seq > since)
+    }
+
+    /// 다른 화면의 것 — 차례가 끝나 글이 나가게 된 답도 바뀐 것이다.
+    pub(crate) fn away_view(&self, since: u64) -> View {
+        self.view_of(since, |k| k.seq.max(k.told) > since)
+    }
+
+    fn view_of(&self, since: u64, is_new: impl Fn(&Kept) -> bool) -> View {
         let window = self.kept.len().saturating_sub(WINDOW);
-        let first = self
-            .kept
-            .iter()
-            .position(|k| k.seq > since)
-            .unwrap_or(self.kept.len());
+        let first = self.kept.iter().position(is_new).unwrap_or(self.kept.len());
         let start = first.max(window);
         let from = if since > 0 && (since < self.cleared || first < window) {
             // 앞 대화를 보고 있거나 사이가 창을 벗어나 다 줄 수 없다 — 가진 것을 모두 버리게 한다.
@@ -2242,5 +2275,49 @@ mod tests {
             "{:?}",
             v.blocks
         );
+    }
+
+    /// 차례가 끝나면 그 답이 다른 화면에만 다시 간다. 책상이 받는 것은 그대로다.
+    #[test]
+    fn a_finished_turn_is_told_again_only_to_other_screens() {
+        let mut m = Model::new();
+        m.step(In::Open);
+        let said = vec![
+            Said::Question {
+                text: "옛".into(),
+                filled: None,
+                skill: None,
+            },
+            Said::Answer("옛 답".into()),
+        ];
+        m.step(In::Past(said, String::new(), None));
+        m.step(In::Opened(head()));
+        assert_eq!(m.told(0), [vec![], vec![(2, "옛 답")]]);
+        m.step(In::Send("질문".into()));
+        let question = m.next_id - 1;
+        m.step(In::Update(text("가")));
+        m.step(In::Update(Update::Note("알림".into())));
+        m.step(In::Update(text("나")));
+        m.step(In::Update(Update::TurnEnd));
+        let seen = m.view(0).seq;
+        assert_eq!(m.told(question), [vec![], vec![]]);
+        m.step(In::Done {
+            end: Finished::Done,
+            ran_command: false,
+        });
+        let (desk, away) = (m.view(seen), m.away_view(seen));
+        assert_eq!((desk.from, desk.blocks), (question + 4, vec![]));
+        assert_eq!((away.from, away.blocks.len()), (question + 1, 3));
+        // 가운데부터 보아도 그 차례의 답을 모두 준다.
+        let want = [vec![], vec![(question + 1, "가"), (question + 3, "나")]];
+        assert_eq!(m.told(question + 3), want);
+        assert_eq!(m.away_view(away.seq).blocks, []);
+
+        // 엔진이 끝나 버린 차례의 답은 내지 않는다.
+        m.step(In::Send("다시".into()));
+        let question = m.next_id - 1;
+        m.step(In::Update(text("다")));
+        m.step(In::Closed);
+        assert_eq!(m.told(question), [vec![], vec![]]);
     }
 }
