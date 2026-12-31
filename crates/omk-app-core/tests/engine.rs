@@ -1324,13 +1324,17 @@ fn an_escaped_key_is_hidden_and_a_crashed_turn_is_unfinished() {
             "a".to_owned()
         ]
     );
+    // Windows 는 열린 대화의 파일을 남이 고치지 못하게 쥔다. 엔진을 닫고 고친다.
+    closed(engine, &rx);
     let again = || {
+        let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
         engine.open(open(Start::Id(id.clone())));
         let past = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
         let past = past.into_iter().find_map(|m| match m {
             Msg::Past(said, ..) => Some(said),
             _ => None,
         });
+        closed(engine, &rx);
         let (mut tools, mut answers) = (vec![], vec![]);
         for said in past.unwrap() {
             match said {
