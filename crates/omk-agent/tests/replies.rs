@@ -628,6 +628,7 @@ fn the_shape_of_each_server_is_whole() {
         .filter(|f| f.extension().is_some_and(|e| e == "sse"))
         .collect();
     assert_eq!(files.len(), 10);
+    let mut own = 0;
     for file in files {
         let body = std::fs::read_to_string(&file).unwrap();
         let more = body.replacen("data: {", "data: {\"more\": null, ", 1);
@@ -635,7 +636,15 @@ fn the_shape_of_each_server_is_whole() {
             let r = direct(vec![stream(body), says("끝")]).0.unwrap();
             assert_eq!((r.answer.is_empty(), r.whole), (false, want), "{file:?}");
         }
+        // 우리 서버의 것은 우리 서버로 붙어서도 본다.
+        if file.file_name().is_some_and(|n| n == "openmake-tool.sse") {
+            let body = std::fs::read_to_string(&file).unwrap();
+            let r = go(vec![stream(body), says("끝")], 5, true).0.unwrap();
+            assert_eq!((r.answer.as_str(), r.whole), ("끝", Whole::Yes));
+            own += 1;
+        }
     }
+    assert_eq!(own, 1);
 }
 
 /// 책상은 `index` 없는 조각을 짐작해 잇는다. 그 짐작에 묻혀 사라진 것이 있으면 온전하지 않다.
@@ -812,6 +821,37 @@ fn empty_arguments_from_openmake_are_not_known_to_be_whole() {
         let replies = || vec![asks(&[call("c1", "없는__도구", args.clone())]), says("끝")];
         assert_eq!(go(replies(), 5, false).0.unwrap().whole, own, "{args}");
         assert_eq!(direct(replies()).0.unwrap().whole, straight, "{args}");
+    }
+}
+
+/// 꼭 주어야 하는 칸이 없는 도구는 `{}` 로 부르는 것이 정상이다. OpenMake 서버여도 온전하다.
+#[test]
+fn a_tool_that_needs_nothing_may_be_called_with_nothing() {
+    let tool = |name: &str, required: Value| {
+        let given = json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": required});
+        json!({"type": "function", "function": {"name": name, "parameters": given}})
+    };
+    let tools = [tool("list", json!([])), tool("read", json!(["path"]))];
+    for (name, want) in [
+        ("list", Whole::Yes),
+        ("read", Whole::Unknown),
+        ("other", Whole::Unknown),
+    ] {
+        let calls = json!([{"index": 0, "id": "c", "type": "function", "function": {"name": name, "arguments": "{}"}}]);
+        let streamed = event(json!({"tool_calls": calls}), Some("tool_calls"));
+        let message = json!({"content": null, "tool_calls": calls});
+        let whole = json!({"choices": [{"message": message, "finish_reason": "tool_calls"}]});
+        for body in [stream(streamed), plain("200 OK", &whole)] {
+            let got = block(async {
+                let (url, _seen) = serve(vec![body]).await;
+                let tally = omk_agent::Tally::default();
+                let asked = [omk_agent::Message::User("질문".into())];
+                chat(&url, 1 << 20)
+                    .complete("m", &asked, &tools, true, &mut |_| {}, &tally)
+                    .await
+            });
+            assert_eq!(got.unwrap().whole, want, "{name}");
+        }
     }
 }
 

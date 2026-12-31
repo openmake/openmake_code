@@ -11,7 +11,7 @@
 
 | 파일 | 꼴을 옮긴 곳 |
 |---|---|
-| `openmake-tool.sse` | openmake_llm 의 `OpenAICompatService.ts` |
+| `openmake-tool.sse` | openmake_llm 의 `openai-compat-raw.ts`(앱이 늘 부르는 길) |
 | `openai-tool.sse` | openai-python 의 `chat_completion_chunk.py`, `completion_usage.py` |
 | `vllm-tool.sse` | vLLM 의 `chat_completion/protocol.py` 와 그것이 쓰는 형 |
 | `openrouter-reasoning.sse` | OpenRouter API 문서의 응답 형 |

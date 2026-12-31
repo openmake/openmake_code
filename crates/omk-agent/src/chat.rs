@@ -133,6 +133,14 @@ struct Building {
 }
 
 impl Building {
+    /// `tools` 는 모델에 준 도구의 정의다.
+    fn new(tools: &[Value]) -> Building {
+        Building {
+            strict: Strict::new(tools),
+            ..Building::default()
+        }
+    }
+
     /// 스트림의 `delta` 를 더한다. 새 글을 돌려준다.
     fn add(&mut self, delta: &Value) -> String {
         // 한 조각에 이름이 있는 것이 여럿이면 서로 다른 부르기다.
@@ -500,11 +508,11 @@ impl ChatClient {
             .reached
             .after(self.http.chat_completions(&body).await)?;
         if res.is_event_stream() {
-            self.read_stream(res, on_text).await
+            self.read_stream(res, Building::new(tools), on_text).await
         } else {
             let raw = res.bytes().await?;
             let v: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::Decode)?;
-            let mut b = Building::default();
+            let mut b = Building::new(tools);
             b.strict.read(&raw, false);
             let choice = self.choice(&v)?.ok_or(ApiError::Decode)?;
             if !choice["message"].is_object() {
@@ -536,9 +544,13 @@ impl ChatClient {
     async fn read_stream(
         &self,
         mut res: OpenAiResponse,
+        b: Building,
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Completion, ApiError> {
-        let mut reading = Reading::default();
+        let mut reading = Reading {
+            b,
+            ..Reading::default()
+        };
         loop {
             let chunk = res.chunk().await.map_err(|e| match e {
                 ApiError::Network => ApiError::Cut,

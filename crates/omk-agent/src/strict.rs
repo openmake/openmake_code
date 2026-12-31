@@ -27,9 +27,29 @@ pub(crate) struct Strict {
     has_text: bool,
     /// 부르기와 그 자리(`index`).
     calls: Vec<(Option<u64>, ToolCall)>,
+    /// 응답의 이름 — 스트림의 조각은 모두 한 응답의 것이어야 한다. Groq 은 요청의 이름을 따로 적는다. `created` 와 `model` 은 도중에 바꿔 적는
+    /// 서버가 있어(OpenMake 도 그렇다) 보지 않는다.
+    id: String,
+    groq_id: String,
+    /// 꼭 주어야 하는 칸이 없는 도구 — `{}` 로 부르는 것이 정상이다.
+    bare: HashSet<String>,
 }
 
 impl Strict {
+    /// `tools` 는 모델에 준 도구의 정의다.
+    pub(crate) fn new(tools: &[Value]) -> Strict {
+        let name = |t: &Value| t["function"]["name"].as_str().map(str::to_owned);
+        let (bare, other): (Vec<&Value>, _) = tools.iter().partition(|t| needs_nothing(t));
+        let mut bare: HashSet<String> = bare.into_iter().filter_map(name).collect();
+        for name in other.into_iter().filter_map(name) {
+            bare.remove(&name);
+        }
+        Strict {
+            bare,
+            ..Strict::default()
+        }
+    }
+
     pub(crate) fn worsen(&mut self, whole: Whole) {
         self.ended = Some(self.ended.map_or(whole, |e| e.max(whole)));
     }
@@ -50,6 +70,11 @@ impl Strict {
     fn add(&mut self, r: Reply, stream: bool) -> Option<()> {
         let over = self.over;
         self.hear(&r.end());
+        // 다른 응답의 끝은 이 답의 끝이 아니다.
+        let groq_id = r.x_groq.and_then(|Object(g)| g.id);
+        if !one(&mut self.id, r.id.map(|l| l.0)) || !one(&mut self.groq_id, groq_id.map(|l| l.0)) {
+            return None;
+        }
         let mut choices = r.choices?;
         let Some(Object(c)) = choices.pop() else {
             // 스트림은 사용량만 실은 조각을 보낸다.
@@ -81,8 +106,11 @@ impl Strict {
         self.has_text |= said.content.is_some();
         let text = said.content.map_or_else(String::new, Content::text);
         let calls = said.tool_calls.unwrap_or_default();
+        let thoughts = [said.reasoning, said.reasoning_content];
+        let thought = thoughts.iter().flatten().any(|t| !t.is_empty())
+            || said.reasoning_details.is_some_and(|d| !d.is_empty());
         // 끝났다고 한 뒤에 또 왔다 — 그 끝은 여기까지의 것이 아니다.
-        if over && !(text.is_empty() && calls.is_empty()) {
+        if over && (thought || !text.is_empty() || !calls.is_empty()) {
             return None;
         }
         self.text.push_str(&text);
@@ -128,7 +156,8 @@ impl Strict {
         let calls = || self.calls.iter().map(|(_, c)| c);
         let mut ids = HashSet::new();
         let sound = calls().all(|c| {
-            !c.id.is_empty() && ids.insert(&c.id) && !c.name.is_empty() && is_given(c, direct)
+            let empty_ok = direct || self.bare.contains(&c.name);
+            !c.id.is_empty() && ids.insert(&c.id) && !c.name.is_empty() && is_given(c, empty_ok)
         });
         let none = self.calls.is_empty() && (self.to_call || !self.has_text);
         // 책상이 다르게 모은 것을 온전하다고 하지 않는다.
@@ -140,7 +169,7 @@ impl Strict {
     }
 }
 
-/// 한 부르기에 하나뿐인 것. 조각마다 다시 보내도 되지만, 다른 것이 오면 거짓이다.
+/// 하나뿐인 것. 조각마다 다시 보내도 되지만, 다른 것이 오면 거짓이다.
 fn one(slot: &mut String, more: Option<String>) -> bool {
     let more = more.unwrap_or_default();
     if slot.is_empty() {
@@ -150,10 +179,32 @@ fn one(slot: &mut String, more: Option<String>) -> bool {
     more.is_empty() || *slot == more
 }
 
-/// 온전한 인자가 왔나. OpenMake 서버는 길이 상한에 잘린 인자를 `{}` 로 바꾸고 `tool_calls` 로 끝났다고 하므로, 빈 인자는 잘린 것일 수 있다.
-fn is_given(call: &ToolCall, direct: bool) -> bool {
+/// 온전한 인자가 왔나. OpenMake 서버의 1.205.0 앞 판은 길이 상한에 잘린 인자를 `{}` 로 바꾸고 `tool_calls` 로 끝났다고 하므로, 빈 인자는
+/// 잘린 것일 수 있다(`empty_ok` 가 거짓).
+fn is_given(call: &ToolCall, empty_ok: bool) -> bool {
     let read = serde_json::from_str::<Value>(&call.arguments).ok();
-    read.is_some_and(|v| v.as_object().is_some_and(|o| direct || !o.is_empty()))
+    read.is_some_and(|v| v.as_object().is_some_and(|o| empty_ok || !o.is_empty()))
+}
+
+/// 꼭 주어야 하는 칸이 없는 도구인가 — `{}` 로 부르는 것이 정상이다. 다른 데서 칸을 요구할 수 있는 정의(`anyOf` 따위)는 아니라고 한다.
+fn needs_nothing(tool: &Value) -> bool {
+    const KNOWN: &[&str] = &[
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "$schema",
+        "title",
+        "description",
+    ];
+    let given = &tool["function"]["parameters"];
+    let required = &given["required"];
+    let known = |m: &serde_json::Map<String, Value>| m.keys().all(|k| KNOWN.contains(&k.as_str()));
+    given.as_object().is_some_and(known)
+        && given["type"] == "object"
+        && required
+            .as_array()
+            .map_or(required.is_null(), Vec::is_empty)
 }
 
 /// JSON 객체로 온 것만. derive 한 형은 칸의 차례가 맞는 배열도 받는다.
@@ -199,13 +250,13 @@ impl<'de> Deserialize<'de> for Nothing {
 /// 이름표 하나의 상한(바이트). 이보다 길면 이름이 아니라 글이다 — 모델의 이름이 파일의 경로인 서버가 있다.
 const LABEL_MAX: usize = 512;
 
-struct Label;
+struct Label(String);
 
 impl<'de> Deserialize<'de> for Label {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         (s.len() <= LABEL_MAX)
-            .then_some(Label)
+            .then_some(Label(s))
             .ok_or_else(|| Error::custom("이름표가 길다"))
     }
 }
@@ -336,16 +387,19 @@ struct Judged {
     details: Option<Nothing>,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
-enum Severity {
-    #[serde(rename = "safe", alias = "Safe")]
-    Safe,
-    #[serde(rename = "low", alias = "Low")]
-    Low,
-    #[serde(rename = "medium", alias = "Medium")]
-    Medium,
-    #[serde(rename = "high", alias = "High")]
-    High,
+/// 아는 등급만 읽힌다.
+struct Severity {
+    is_safe: bool,
+}
+
+impl<'de> Deserialize<'de> for Severity {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match String::deserialize(d)?.to_ascii_lowercase().as_str() {
+            "safe" => Ok(Severity { is_safe: true }),
+            "low" | "medium" | "high" => Ok(Severity { is_safe: false }),
+            _ => Err(Error::custom("모르는 등급")),
+        }
+    }
 }
 
 impl TryFrom<Judged> for Verdict {
@@ -361,7 +415,8 @@ impl TryFrom<Judged> for Verdict {
             return Err("모르는 판정");
         }
         match j.severity {
-            Some(Severity::Safe) => Ok(Verdict(Whole::Yes)),
+            // 등급이 무엇이든 걸러내지 않았다고 했으면 그것이 판정이다.
+            Some(s) if s.is_safe || j.filtered.is_some() => Ok(Verdict(Whole::Yes)),
             Some(_) => Ok(Verdict(Whole::Unknown)),
             None if j.filtered.or(j.detected).is_some() => Ok(Verdict(Whole::Yes)),
             None => Err("판정이 없다"),
@@ -902,6 +957,7 @@ mod tests {
         let call = |v: Value| json!({"delta": {"tool_calls": [v]}});
         let first = call(json!({"index": 0, "id": "a", "function": {"name": "f"}}));
         let text = json!({"delta": {"content": "답"}});
+        let end = json!({"finish_reason": "stop"});
         for (one, two, want) in [
             (
                 &first,
@@ -932,6 +988,23 @@ mod tests {
             (&json!({"finish_reason": "stop"}), text.clone(), Unknown),
             (&json!({"finish_reason": "stop"}), first.clone(), Unknown),
             (&json!({"stop_reason": 7}), text.clone(), Unknown),
+            // 생각도 답과 같다.
+            (&end, json!({"delta": {"reasoning": "생각"}}), Unknown),
+            (
+                &end,
+                json!({"delta": {"reasoning_content": "생각"}}),
+                Unknown,
+            ),
+            (
+                &end,
+                json!({"delta": {"reasoning_details": [{"text": "생각"}]}}),
+                Unknown,
+            ),
+            (
+                &end,
+                json!({"delta": {"reasoning": "", "reasoning_content": null, "reasoning_details": []}}),
+                Yes,
+            ),
             (&json!({"stop_reason": "stop"}), text.clone(), Unknown),
             (&json!({"stop_reason": ""}), text.clone(), Yes),
         ] {
@@ -940,6 +1013,82 @@ mod tests {
                 s.read(json!({"choices": [c]}).to_string().as_bytes(), true);
             }
             assert_eq!(s.ended.unwrap_or(Yes), want, "{one} {two}");
+        }
+    }
+
+    /// 스트림 하나는 응답 하나다. 이름이 바뀌면 뒤의 끝이 앞의 답의 것이 아니다.
+    #[test]
+    fn a_stream_is_one_answer() {
+        let groq = |id: Value| json!({"x_groq": {"id": id}});
+        for (one, two, want) in [
+            (json!({"id": "a"}), json!({"id": "a"}), Yes),
+            (json!({"id": "a"}), json!({"id": "b"}), Unknown),
+            (json!({"id": "a"}), json!({}), Yes),
+            (json!({}), json!({"id": "a"}), Yes),
+            // Azure 의 첫 조각은 이름이 빈 글이다.
+            (json!({"id": ""}), json!({"id": "a"}), Yes),
+            (groq(json!("r")), groq(json!("r")), Yes),
+            (groq(json!("r")), groq(json!("s")), Unknown),
+            // 도중에 바꿔 적는 서버가 있다.
+            (
+                json!({"model": "m", "created": 1}),
+                json!({"model": "n", "created": 2}),
+                Yes,
+            ),
+        ] {
+            let mut s = Strict::default();
+            for (v, c) in [
+                (&one, json!({"delta": {"content": "답"}})),
+                (&two, json!({"finish_reason": "stop"})),
+            ] {
+                let mut v = v.clone();
+                v["choices"] = json!([c]);
+                s.read(v.to_string().as_bytes(), true);
+            }
+            assert_eq!(s.ended, Some(want), "{one} {two}");
+        }
+        // 사이에 이름 없는 조각이 끼어도 앞의 이름을 잊지 않는다.
+        let mut s = Strict::default();
+        for v in [
+            json!({"id": "a", "choices": []}),
+            json!({"choices": []}),
+            json!({"id": "b", "choices": []}),
+        ] {
+            s.read(v.to_string().as_bytes(), true);
+        }
+        assert_eq!(s.ended, Some(Unknown));
+    }
+
+    /// `{}` 로 불러도 되는 도구.
+    #[test]
+    fn a_tool_that_needs_nothing_is_known_by_its_definition() {
+        let bare = json!({"type": "object", "properties": {}});
+        let with = |k: &str, v: Value| {
+            let mut p = bare.clone();
+            p[k] = v;
+            p
+        };
+        for (p, want) in [
+            (bare.clone(), true),
+            (json!({"type": "object"}), true),
+            (with("required", json!([])), true),
+            (with("properties", json!({"a": {"type": "string"}})), true),
+            (with("additionalProperties", json!(false)), true),
+            (with("required", json!(["a"])), false),
+            (with("required", json!("a")), false),
+            // 다른 데서 칸을 요구할 수 있다.
+            (with("anyOf", json!([{"required": ["a"]}])), false),
+            (with("minProperties", json!(1)), false),
+            (with("type", json!("string")), false),
+            (json!({}), false),
+            (json!(null), false),
+        ] {
+            let tool =
+                |p: &Value| json!({"type": "function", "function": {"name": "f", "parameters": p}});
+            assert_eq!(Strict::new(&[tool(&p)]).bare.contains("f"), want, "{p}");
+            // 같은 이름이 둘이면 둘 다 그래야 한다.
+            let two = [tool(&with("required", json!(["a"]))), tool(&p)];
+            assert!(Strict::new(&two).bare.is_empty(), "{p}");
         }
     }
 
@@ -1051,8 +1200,23 @@ mod tests {
             (json!({"hate": {"filtered": false, "truncated": true}}), Cut),
             (json!({"hate": {"filtered": false, "blocked": true}}), Cut),
             (json!({"hate": {"filtered": false, "detected": true}}), Cut),
+            // 걸러내지 않았다고 했으면 아는 등급은 무엇이든 된다.
+            (json!({"hate": {"filtered": false, "severity": "low"}}), Yes),
             (
-                json!({"hate": {"filtered": false, "severity": "low"}}),
+                json!({"hate": {"filtered": false, "severity": "MEDIUM"}}),
+                Yes,
+            ),
+            (
+                json!({"hate": {"filtered": false, "severity": "High"}}),
+                Yes,
+            ),
+            (json!({"hate": {"filtered": true, "severity": "low"}}), Cut),
+            (
+                json!({"hate": {"filtered": false, "severity": "모름"}}),
+                Unknown,
+            ),
+            (
+                json!({"hate": {"detected": false, "severity": "low"}}),
                 Unknown,
             ),
             (json!({"hate": {"severity": "medium"}}), Unknown),
