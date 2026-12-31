@@ -25,7 +25,9 @@ use crate::agent::{self, End, FindKey, Open, Talk, last_name, where_it_is};
 use crate::chat::blocks;
 use crate::chat::called::unknown;
 use crate::chat::compare::{Changed, Diff};
-use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State, Update, View};
+use crate::chat::model::{
+    Block, Finished, In, Model, Out, Over, SEND_MAX, Setup, State, Update, View,
+};
 use crate::chat::tools::ToolList;
 use crate::chat::work::Work;
 use crate::connect::{CLI_GUIDE, Key, KeyState};
@@ -49,6 +51,7 @@ pub struct AwayView {
     /// 폴더의 끝 이름.
     pub title: Option<String>,
     /// 대화 조각([`Block`])의 글을 가린 것. 답의 `open` 은 그 차례가 아직 돈다는 뜻이고, 그동안 글(`parts`)은 비어 있다.
+    /// 정상으로 끝나지 않은 차례의 답에는 글 대신 `held` 가 있다 — `stopped`·`failed`·`unknown`. 그 글은 PC 에서만 본다.
     pub blocks: Value,
     /// 마지막 질문에서 바뀐 파일의 수.
     pub changed_files: usize,
@@ -59,17 +62,34 @@ impl AwayView {
     /// `view` 는 `model` 의 것. 무엇을 가려야 하는지 모르면 `None`.
     fn of(mut view: View, model: &Model, hide: Hide<'_>) -> Option<AwayView> {
         // 도는 차례의 답은 글 없이 자리만 준다 — 반쯤 온 비밀은 아직 비밀로 보이지 않는다.
-        // 끝난 차례의 답은 모두 이어 놓고 가린 뒤에 나눈다. 알림이 답을 끊기도 하고, 꾸밈과 색이 토막을 내기도 한다.
+        // 정상으로 끝난 차례의 답은 모두 이어 놓고 가린 뒤에 나눈다. 알림이 답을 끊기도 하고, 꾸밈과 색이 토막을 내기도 한다.
         let mut told = BTreeMap::new();
         for turn in model.told(view.from) {
             let (ids, texts): (Vec<u64>, Vec<&str>) = turn.into_iter().unzip();
             told.extend(ids.into_iter().zip(blocks::hide_across(&texts, hide)?));
         }
+        let mut held = BTreeMap::new();
         for block in &mut view.blocks {
-            if let Block::Answer { id, open, parts } = block {
-                let text = told.get(id);
-                *open = text.is_none();
-                *parts = blocks::split_hidden(text.map_or("", String::as_str), hide)?;
+            match block {
+                Block::Answer { id, open, parts } => {
+                    let over = model.over(*id);
+                    *open = over.is_none();
+                    let text = told.get(id).map_or("", String::as_str);
+                    *parts = blocks::split_hidden(text, hide)?;
+                    held.extend(over.filter(|o| *o != Over::Done).map(|o| (*id, o)));
+                }
+                // 가린 뒤에 자른다. 책상의 줄은 자른 뒤라, 끝에 걸친 비밀의 앞부분이 남아 있을 수 있다.
+                Block::Tool {
+                    op, shown, whole, ..
+                } => *shown = agent::away_line(*op, &hide(whole)?),
+                _ => {}
+            }
+        }
+        let mut blocks = hidden(&serde_json::to_value(&view.blocks).ok()?, hide)?;
+        for block in blocks.as_array_mut()? {
+            let over = block["id"].as_u64().and_then(|id| held.get(&id));
+            if let Some(over) = over {
+                block["held"] = serde_json::to_value(over).ok()?;
             }
         }
         Some(AwayView {
@@ -80,7 +100,7 @@ impl AwayView {
                 Some(h) => Some(hide(&h.name)?),
                 None => None,
             },
-            blocks: hidden(&serde_json::to_value(&view.blocks).ok()?, hide)?,
+            blocks,
             changed_files: model.changed_files(),
             can_stop: match view.state {
                 State::Opening | State::Running | State::Asking => true,

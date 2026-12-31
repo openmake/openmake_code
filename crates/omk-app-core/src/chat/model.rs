@@ -43,6 +43,8 @@ pub enum Update {
         op: Op,
         name: String,
         shown: String,
+        /// 다른 화면이 가린 뒤에 자를, 자르지 않은 인자.
+        whole: String,
         /// 시작한 때(1970년부터의 밀리초).
         since: u64,
     },
@@ -162,6 +164,8 @@ pub enum Said {
         skill: Option<String>,
     },
     Answer(String),
+    /// 정상으로 끝나지 않은 차례의 답과 그 끝. 끝을 확인할 수 없으면 `None` — 도중에 꺼졌거나 옛 판이 썼다.
+    Unfinished(String, Option<Finished>),
     /// 그때 부른 도구. 결과가 없으면 `end` 는 어떻게 된 것인지만 안다.
     Tool {
         call: u64,
@@ -169,6 +173,7 @@ pub enum Said {
         op: Op,
         name: String,
         shown: String,
+        whole: String,
         end: Result<Ended, ToolState>,
     },
 }
@@ -263,6 +268,9 @@ pub enum Block {
         /// 엔진이 센 호출의 번호.
         #[serde(skip)]
         call: u64,
+        /// 자르지 않은 인자. 다른 화면의 `shown` 은 이것을 가린 뒤에 자른 것이다.
+        #[serde(skip)]
+        whole: String,
     },
     Changed {
         id: u64,
@@ -494,8 +502,30 @@ struct Kept {
     seq: u64,
     /// 답의 원문. 다른 것은 비어 있다.
     raw: String,
-    /// 답의 글이 다른 화면에 나가도 되게 된 때(`seq`) — 그 차례가 끝난 때다. 아직이면 0.
-    told: u64,
+    /// 답이 든 차례의 끝과 그때(`seq`). 도는 중이면 없다.
+    over: Option<(Over, u64)>,
+}
+
+/// 답이 든 차례가 어떻게 끝났나 — 다른 화면에는 정상으로 끝난 차례의 답만 나간다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Over {
+    Done,
+    Stopped,
+    Failed,
+    /// 저장된 대화에 끝이 적혀 있지 않다.
+    Unknown,
+}
+
+impl From<Option<Finished>> for Over {
+    fn from(end: Option<Finished>) -> Over {
+        match end {
+            Some(Finished::Done) => Over::Done,
+            Some(Finished::Stopped) => Over::Stopped,
+            Some(Finished::Refused | Finished::Failed) => Over::Failed,
+            None => Over::Unknown,
+        }
+    }
 }
 
 pub struct Model {
@@ -598,7 +628,7 @@ impl Model {
             block: make(self.next_id),
             seq: self.seq,
             raw: String::new(),
-            told: 0,
+            over: None,
         });
         self.next_id += 1;
     }
@@ -618,7 +648,14 @@ impl Model {
         }
     }
 
-    fn add_tool(&mut self, call: u64, depth: u8, op: Op, name: String, shown: String) {
+    fn add_tool(
+        &mut self,
+        (call, depth): (u64, u8),
+        op: Op,
+        name: String,
+        shown: String,
+        whole: String,
+    ) {
         let mcp = Mcp::of(op, &name);
         self.add(|id| Block::Tool {
             id,
@@ -635,6 +672,7 @@ impl Model {
             change: None,
             detail: false,
             call,
+            whole,
         });
     }
 
@@ -747,11 +785,12 @@ impl Model {
                 op,
                 name,
                 shown,
+                whole,
                 since,
             } => {
                 self.close_answer();
                 self.running.push(((call, depth), self.kept.len(), since));
-                self.add_tool(call, depth, op, name, shown);
+                self.add_tool((call, depth), op, name, shown, whole);
             }
             Update::ToolEnd { call, end } => {
                 let found = self.running.iter().rposition(|(k, ..)| *k == (call, depth));
@@ -828,16 +867,28 @@ impl Model {
         }
     }
 
-    /// 차례가 끝났다 — 그 답의 글이 다른 화면에도 나간다. 엔진이 끝나 버린 차례는 부르지 않는다.
-    fn tell(&mut self) {
+    /// 차례가 끝났다. 정상으로 끝났으면 그 답의 글이 다른 화면에도 나가고, 아니면 어떻게 끝났는지만 나간다 — 반쯤 온 비밀은 비밀로 보이지 않는다.
+    fn turn_over(&mut self, over: Over) {
         for k in &mut self.kept {
-            if k.told == 0 && matches!(k.block, Block::Answer { .. }) {
-                k.told = self.seq;
+            if k.over.is_none() && matches!(k.block, Block::Answer { .. }) {
+                k.over = Some((over, self.seq));
             }
         }
     }
 
-    /// 끝난 차례의 답 — 번호와 나누기 전 글을 차례마다 모은다. 조각 `from` 이 든 차례부터다.
+    fn past_answer(&mut self, text: &str, over: Over) {
+        self.answer(text);
+        self.close_answer();
+        self.turn_over(over);
+    }
+
+    /// 조각 `id` 가 답이면 그 차례의 끝.
+    pub(crate) fn over(&self, id: u64) -> Option<Over> {
+        let at = self.kept.binary_search_by_key(&id, |k| k.block.id()).ok()?;
+        Some(self.kept.get(at)?.over?.0)
+    }
+
+    /// 정상으로 끝난 차례의 답 — 번호와 나누기 전 글을 차례마다 모은다. 조각 `from` 이 든 차례부터다.
     pub(crate) fn told(&self, from: u64) -> Vec<Vec<(u64, &str)>> {
         let is_question = |k: &Kept| matches!(k.block, Block::Question { .. });
         let at = self.kept.partition_point(|k| k.block.id() <= from);
@@ -847,7 +898,7 @@ impl Model {
         for k in self.kept.iter().skip(start) {
             if is_question(k) {
                 turns.push(vec![]);
-            } else if k.told > 0
+            } else if matches!(k.over, Some((Over::Done, _)))
                 && let Some(turn) = turns.last_mut()
             {
                 turn.push((k.block.id(), k.raw.as_str()));
@@ -918,19 +969,18 @@ impl Model {
                             filled,
                             skill,
                         }),
-                        Said::Answer(text) => {
-                            self.answer(&text);
-                            self.close_answer();
-                        }
+                        Said::Answer(text) => self.past_answer(&text, Over::Done),
+                        Said::Unfinished(text, end) => self.past_answer(&text, end.into()),
                         Said::Tool {
                             call,
                             depth,
                             op,
                             name,
                             shown,
+                            whole,
                             end,
                         } => {
-                            self.add_tool(call, depth, op, name, shown);
+                            self.add_tool((call, depth), op, name, shown, whole);
                             self.end_tool(self.kept.len() - 1, end);
                         }
                     }
@@ -940,7 +990,6 @@ impl Model {
                     depth: 0,
                     line: end.into(),
                 });
-                self.tell();
                 vec![]
             }
             (Opening, In::Opened(head)) => {
@@ -1041,7 +1090,7 @@ impl Model {
                 });
                 self.finish(end);
                 self.enter(Idle);
-                self.tell();
+                self.turn_over(Some(end).into());
                 self.show_changed(ran_command);
                 let mut out = self.withdraw();
                 out.push(Out::Ended {
@@ -1101,9 +1150,9 @@ impl Model {
         self.view_of(since, |k| k.seq > since)
     }
 
-    /// 다른 화면의 것 — 차례가 끝나 글이 나가게 된 답도 바뀐 것이다.
+    /// 다른 화면의 것 — 차례가 끝난 답도 바뀐 것이다.
     pub(crate) fn away_view(&self, since: u64) -> View {
-        self.view_of(since, |k| k.seq.max(k.told) > since)
+        self.view_of(since, |k| k.seq.max(k.over.map_or(0, |(_, at)| at)) > since)
     }
 
     fn view_of(&self, since: u64, is_new: impl Fn(&Kept) -> bool) -> View {
@@ -1271,6 +1320,7 @@ mod tests {
             op: Op::Edit,
             name: "write".into(),
             shown: "a.txt".into(),
+            whole: String::new(),
             since: 7,
         }
     }
@@ -1336,6 +1386,7 @@ mod tests {
             change: None,
             detail: false,
             call: 0,
+            whole: String::new(),
         }
     }
     /// 호출의 번호는 따로 본다.
@@ -1620,6 +1671,7 @@ mod tests {
             op: Op::Mcp,
             name: "notes__find__all".into(),
             shown: String::new(),
+            whole: String::new(),
             since,
         };
         let inner = |u| Update::Task {
@@ -2158,6 +2210,7 @@ mod tests {
             op: Op::Cmd,
             name: "exec".into(),
             shown: "ls".into(),
+            whole: String::new(),
             end,
         };
         let ok = Ended {

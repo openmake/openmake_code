@@ -349,27 +349,34 @@ impl Conversation {
 
     /// 한 말([`Conversation::said`])과 그 사이의 도구 호출. 하위 에이전트의 호출은 맡긴 호출 바로 뒤에 온다.
     pub fn told(&self) -> Vec<Told<'_>> {
+        let each = self.told_with_finish().into_iter();
+        each.map(|(told, _)| told).collect()
+    }
+
+    /// [`Conversation::told`] 과, 그것이 든 질문의 끝. 도중에 꺼졌거나 옛 판이 썼으면 모른다.
+    pub fn told_with_finish(&self) -> Vec<(Told<'_>, Option<Finish>)> {
         let mut out = Vec::new();
         let mut question = 0;
         for (n, m) in self.log.iter().enumerate() {
             question += usize::from(matches!(m, Some(Message::User(_))));
-            out.extend(self.told_at(n));
+            let finish = self.finishes.get(&question).copied();
+            out.extend(self.told_at(n).map(|told| (told, finish)));
             let Some(Message::Assistant { tool_calls, .. }) = m else {
                 continue;
             };
             for call in tool_calls {
                 let after = (n + 1..self.log.len())
                     .filter_map(|i| Some((self.log[i].as_ref()?, self.settled.get(&i).cloned())));
-                let finish = self.finishes.get(&question).copied();
                 let (result, settled) = result_of(after, &call.id);
-                out.push(Told::Called(Called {
+                let called = Told::Called(Called {
                     question,
                     inner: false,
                     call,
                     result,
                     settled,
                     finish,
-                }));
+                });
+                out.push((called, finish));
                 let inner = self.tasks.get(&(n, call.id.clone()));
                 let inner = inner.map_or(&[][..], Vec::as_slice);
                 for (i, (m, _)) in inner.iter().enumerate() {
@@ -379,14 +386,15 @@ impl Conversation {
                     out.extend(tool_calls.iter().map(|call| {
                         let after = inner[i + 1..].iter().map(|(m, s)| (m, s.clone()));
                         let (result, settled) = result_of(after, &call.id);
-                        Told::Called(Called {
+                        let called = Told::Called(Called {
                             question,
                             inner: true,
                             call,
                             result,
                             settled,
                             finish,
-                        })
+                        });
+                        (called, finish)
                     }));
                 }
             }

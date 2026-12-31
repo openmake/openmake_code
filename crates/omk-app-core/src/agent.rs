@@ -746,6 +746,7 @@ impl Screen<'_> {
                     op: Op::of(&c.name),
                     name: visible::name_plain(&c.name),
                     shown: line(c, &|t| self.look.desk.tools.clean(t)),
+                    whole: whole(c, &|t| self.look.desk.tools.clean(t)),
                     since: now_ms(),
                 }
             }
@@ -1151,7 +1152,7 @@ pub(crate) fn told(
     clean: &dyn Fn(&str) -> String,
 ) -> (Vec<Said>, u64) {
     let (mut calls, mut question, mut entries) = (0, 0, Vec::new());
-    let one = |t: Once<'_>| match t {
+    let one = |(t, finish): (Once<'_>, Option<Finish>)| match t {
         // 친 글과 채운 글 — 채운 글도 아는 비밀을 가리고 숨은 글자를 드러낸다.
         Once::Asked {
             typed,
@@ -1170,7 +1171,15 @@ pub(crate) fn told(
             skill: None,
         },
         // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
-        Once::Said(Speaker::Model, text) => Said::Answer(visible::page(&hide(text))),
+        Once::Said(Speaker::Model, text) => {
+            let text = visible::page(&hide(text));
+            match finish {
+                Some(Finish::Done) => Said::Answer(text),
+                Some(Finish::Stopped) => Said::Unfinished(text, Some(Finished::Stopped)),
+                Some(Finish::Failed) => Said::Unfinished(text, Some(Finished::Failed)),
+                None => Said::Unfinished(text, None),
+            }
+        }
         Once::Called(c) => {
             if c.question != question {
                 question = c.question;
@@ -1197,11 +1206,12 @@ pub(crate) fn told(
                 op: Op::of(name),
                 name: visible::name_plain(name),
                 shown: line(c.call, clean),
+                whole: whole(c.call, clean),
                 end,
             }
         }
     };
-    let said = talk.told().into_iter().map(one).collect();
+    let said = talk.told_with_finish().into_iter().map(one).collect();
     (said, calls)
 }
 
@@ -1211,9 +1221,23 @@ fn line(c: &ToolCall, clean: &dyn Fn(&str) -> String) -> String {
         arguments: clean(&c.arguments),
         ..c.clone()
     };
-    let args = shown::args(&call);
+    line_of(Op::of(&c.name), shown::args(&call))
+}
+
+/// 다른 화면에 보일 인자의 자르지 않은 글. 이스케이프를 푼 뒤에 가린다 — 이스케이프된 채로는 비밀이 비밀로 보이지 않고, 풀기 전에 가리면
+/// JSON 이 깨질 수 있다.
+fn whole(c: &ToolCall, clean: &dyn Fn(&str) -> String) -> String {
+    clean(&shown::whole(c))
+}
+
+/// [`whole`] 을 가린 글로 만든 도구의 줄. 가린 뒤에 자르므로 비밀의 앞부분만 남지 않는다.
+pub(crate) fn away_line(op: Op, hidden: &str) -> String {
+    line_of(op, shown::cut(hidden))
+}
+
+fn line_of(op: Op, args: String) -> String {
     // `grep`·`files` 는 모델이 고르는 말이다. 무엇을 찾는지만 보인다.
-    let args = match Op::of(&c.name) {
+    let args = match op {
         Op::Find => match args.split_once(' ').unwrap_or((&args, "")) {
             // 폴더 전체의 파일을 찾는 것이다. 찾는 말이 `.` 인 `grep` 과 다르다.
             ("files", ".") => "",

@@ -6,7 +6,7 @@ use omk_agent::{ChangePolicy, Redactor, Tools};
 use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::called::{CalledName, CalledNames};
 use omk_app_core::chat::model::{
-    Action, Block, ChangeKind, Finished, Head, Link, Sandbox, State, Update,
+    Action, Block, ChangeKind, Finished, Head, Link, Said, Sandbox, State, Update,
 };
 use omk_app_core::chat::tools::Count;
 use omk_app_core::chat::work::{Detail, Op};
@@ -809,6 +809,7 @@ fn a_line_is_opened_from_its_own_chat() {
             op: Op::Read,
             name: "read".into(),
             shown: "a.txt".into(),
+            whole: "a.txt".into(),
             since: 0,
         }));
         let blocks = a.chat().blocks;
@@ -1217,6 +1218,12 @@ impl Phone {
         all.map(|b| (b["open"].as_bool().unwrap(), answer_text(b)))
             .collect()
     }
+
+    /// 답마다 글이 나가지 않는 까닭.
+    fn held(&self) -> Vec<Option<&str>> {
+        let all = self.blocks.iter().filter(|b| b["kind"] == "answer");
+        all.map(|b| b["held"].as_str()).collect()
+    }
 }
 
 fn answer_text(block: &serde_json::Value) -> String {
@@ -1251,7 +1258,7 @@ fn a_secret_across_painted_pieces_does_not_leave() {
     );
 }
 
-/// 도는 차례의 답은 다른 화면에 한 글자도 나가지 않는다. 자리는 보이고, 도구의 줄은 바로 온다. 차례가 끝나거나 멈추면 가린 글이 온다.
+/// 도는 차례의 답은 다른 화면에 한 글자도 나가지 않는다. 자리는 보이고, 도구의 줄은 바로 온다. 차례가 정상으로 끝나면 가린 글이 온다. 멈추면 오지 않는다.
 /// 알림이 답을 끊어도 걸친 비밀이 나가지 않는다. 책상은 처음부터 끝까지 원문을 본다.
 #[test]
 fn an_answer_leaves_when_its_turn_ends() {
@@ -1297,6 +1304,7 @@ fn an_answer_leaves_when_its_turn_ends() {
                 op: omk_app_core::chat::work::Op::Cmd,
                 name: "Bash".into(),
                 shown: "ls".into(),
+                whole: "ls".into(),
                 since: 1,
             }));
             assert!(phone.read(&a));
@@ -1310,10 +1318,121 @@ fn an_answer_leaves_when_its_turn_ends() {
             a.talk(done(if stop { End::Stopped } else { End::Finished }));
             assert!(phone.read(&a));
             let shown = phone.answers();
-            assert_eq!(shown[0], before);
-            assert_eq!(shown[1], (false, "열쇠는 [REDACTED]".into()));
-            assert_eq!((shown[2].0, shown[2].1.trim()), (false, "입니다"));
             assert_eq!(shown.len(), 3);
+            assert_eq!(shown[0], before);
+            if stop {
+                assert_eq!(shown[1..], [(false, String::new()), (false, String::new())]);
+                assert_eq!(phone.held(), [None, Some("stopped"), Some("stopped")]);
+            } else {
+                assert_eq!(shown[1], (false, "열쇠는 [REDACTED]".into()));
+                assert_eq!((shown[2].0, shown[2].1.trim()), (false, "입니다"));
+                assert_eq!(phone.held(), [None; 3]);
+            }
+        }
+    }
+}
+
+/// 비밀의 어느 글자에서 멈추거나 실패해도 그 답은 나가지 않는다. 책상에는 받은 데까지 그대로 있다.
+#[test]
+fn an_answer_cut_inside_a_secret_never_leaves() {
+    let a = seen_from_away();
+    let mut phone = Phone::new(&a);
+    let mut held = vec![];
+    for key in [TALK_KEY, WIDE_KEY] {
+        for (at, c) in key.char_indices() {
+            let part = &key[..at + c.len_utf8()];
+            for (end, why) in [(End::Stopped, "stopped"), (End::Failed, "failed")] {
+                assert_eq!(a.say("고쳐 줘"), None);
+                a.talk(text(part));
+                if end == End::Stopped {
+                    a.handle.chat_stop(None);
+                    a.until("멈추는 중", |a| a.chat().state == State::Stopping);
+                }
+                a.talk(done(end));
+                assert!(phone.read(&a));
+                held.push(Some(why));
+                assert_eq!(phone.held(), held);
+                let empty = |(open, text): &(bool, String)| !open && text.is_empty();
+                assert!(phone.answers().iter().all(empty), "{part}");
+                let desk = serde_json::to_value(a.chat().blocks).unwrap();
+                let mut desk = desk.as_array().unwrap().iter().rev();
+                let last = desk.find(|b| b["kind"] == "answer").unwrap();
+                assert_eq!(answer_text(last).trim_end(), part.trim_end());
+            }
+        }
+    }
+}
+
+/// 되살린 대화도 같다 — 정상으로 끝난 차례의 답만 나간다. 끝이 적혀 있지 않은 것은 나가지 않는다.
+#[test]
+fn a_talk_opened_again_gives_only_finished_answers() {
+    let a = seen_from_away();
+    let mut phone = Phone::new(&a);
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.talk(text("도는 중"));
+    a.talk(Msg::Closed);
+    a.until("끝남", |a| a.chat().state == State::None);
+    a.handle.chat_new();
+    a.until("다시 여는 중", |a| a.chat().state == State::Opening);
+    let ask = || Said::Question {
+        text: "질문".into(),
+        filled: None,
+        skill: None,
+    };
+    let part = &TALK_KEY[..9];
+    let said = vec![
+        ask(),
+        Said::Answer(format!("끝난 답 {TALK_KEY}")),
+        ask(),
+        Said::Unfinished(part.into(), Some(Finished::Stopped)),
+        ask(),
+        Said::Unfinished(part.into(), Some(Finished::Failed)),
+        ask(),
+        Said::Unfinished(part.into(), None),
+    ];
+    a.talk(Msg::Past(said, "여기까지".into(), None));
+    a.talk(Msg::Opened(Head {
+        id: Some("s1".into()),
+        ..head()
+    }));
+    assert!(phone.read(&a));
+    let want = [None, Some("stopped"), Some("failed"), Some("unknown")];
+    assert_eq!(phone.held(), want);
+    let shown = phone.answers();
+    assert_eq!(shown[0], (false, "끝난 답 [REDACTED]".into()));
+    assert!(shown[1..].iter().all(|(_, text)| text.is_empty()));
+    let desk = serde_json::to_string(&a.chat().blocks).unwrap();
+    assert_eq!(desk.matches(part).count(), 4, "책상은 모두 본다");
+    assert!(!desk.contains("held"));
+}
+
+/// 도구의 인자는 가린 뒤에 자른다 — 보이는 끝에 걸친 비밀의 앞부분이 남지 않는다. 책상의 줄은 그대로다.
+#[test]
+fn a_secret_at_the_cut_of_a_tool_line_does_not_leave() {
+    let a = seen_from_away();
+    let mut phone = Phone::new(&a);
+    assert_eq!(a.say("고쳐 줘"), None);
+    for (call, key) in [TALK_KEY, WIDE_KEY].into_iter().enumerate() {
+        for (at, _) in key.char_indices().skip(1) {
+            let left = 160 - key[..at].chars().count();
+            let whole = format!("{}{key}뒤", "가".repeat(left));
+            let cut: String = whole.chars().take(160).collect();
+            a.talk(Msg::Update(Update::ToolStart {
+                call: call as u64,
+                op: omk_app_core::chat::work::Op::Cmd,
+                name: "exec".into(),
+                shown: cut.clone(),
+                whole,
+                since: 1,
+            }));
+            assert!(phone.read(&a));
+            let last = phone.blocks.last().unwrap();
+            let shown = last["shown"].as_str().unwrap();
+            let tail = shown.trim_start_matches('가');
+            assert!("[REDACTED]뒤".starts_with(tail), "{tail}");
+            assert_eq!(shown.chars().count() - tail.chars().count(), left);
+            let desk = serde_json::to_value(a.chat().blocks).unwrap();
+            assert_eq!(desk.as_array().unwrap().last().unwrap()["shown"], cut);
         }
     }
 }

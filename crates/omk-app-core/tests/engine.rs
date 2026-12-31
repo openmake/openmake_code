@@ -1279,6 +1279,89 @@ fn a_running_line_reads_like_the_line_opened_again() {
     assert_eq!(running, again);
 }
 
+/// 다른 화면에 갈 인자는 JSON 의 이스케이프를 푼 뒤에 가린다 — 도는 중에도, 다시 열어도 같다.
+/// 끝이 적히지 않은 차례의 답은 끝나지 않은 답으로 되살아난다.
+#[test]
+fn an_escaped_key_is_hidden_and_a_crashed_turn_is_unfinished() {
+    const KEY: &str = "SYNTH \"열쇠\" \\ 값";
+    let bed = Bed::new("escaped-key");
+    let pad = "가".repeat(150);
+    let (url, _) = bed.model(vec![
+        use_tool("없는__도구", json!({"x": [format!("{pad}{KEY}"), 1, null]})),
+        use_tool("read", json!({"path": format!("{pad}{KEY}")})),
+        says("끝난 답"),
+        use_tool("read", json!({"path": "a"})),
+        says("끊긴 답"),
+    ]);
+    let open = |start| {
+        let mut open = bed.open(&url, start);
+        open.hide = vec![Secret::new(KEY).unwrap()];
+        open
+    };
+    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+    engine.open(open(Start::New));
+    let Msg::Opened(head) = next(&rx) else {
+        panic!("열리지 않았다");
+    };
+    let id = head.id.unwrap();
+    let mut running = vec![];
+    for _ in 0..2 {
+        engine.send("찾아 줘".into());
+        running.extend(done(&rx).into_iter().filter_map(|m| match m {
+            Msg::Update(Update::ToolStart { whole, .. }) => Some(whole),
+            _ => None,
+        }));
+    }
+    assert_eq!(
+        running,
+        [
+            format!("{{\"x\":[\"{pad}[REDACTED]\",1,null]}}"),
+            format!("{pad}[REDACTED]"),
+            "a".to_owned()
+        ]
+    );
+    let again = || {
+        engine.open(open(Start::Id(id.clone())));
+        let past = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+        let past = past.into_iter().find_map(|m| match m {
+            Msg::Past(said, ..) => Some(said),
+            _ => None,
+        });
+        let (mut tools, mut answers) = (vec![], vec![]);
+        for said in past.unwrap() {
+            match said {
+                Said::Tool { whole, .. } => tools.push(whole),
+                Said::Question { .. } => {}
+                other => answers.push(other),
+            }
+        }
+        (tools, answers)
+    };
+    let answers = vec![
+        Said::Answer("끝난 답".into()),
+        Said::Answer("끊긴 답".into()),
+    ];
+    assert_eq!(again(), (running.clone(), answers));
+
+    // 앱이 끝을 적지 못하고 꺼진 것 — 마지막 끝의 줄이 없다.
+    let store = Store::new(
+        &bed.root.join("home/.openmake"),
+        bed.root.join("work").to_str().unwrap(),
+    )
+    .unwrap();
+    let file = store.dir().join(format!("{id}.jsonl"));
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    let last = lines.iter().rposition(|l| l.contains("\"end\"")).unwrap();
+    lines.remove(last);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let answers = vec![
+        Said::Answer("끝난 답".into()),
+        Said::Unfinished("끊긴 답".into(), None),
+    ];
+    assert_eq!(again(), (running, answers));
+}
+
 /// 다른 이름으로 불러 고쳐도 바뀐 것의 이름은 하나다 — 그 이름으로 비교를 연다. 링크를 지운 것은 링크의 이름이다.
 #[cfg(unix)]
 #[test]
