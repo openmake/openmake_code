@@ -386,7 +386,9 @@ fn an_answer_is_whole_only_when_the_server_says_so() {
         ("", "length", Whole::Cut),
         ("", "모르는 말", Whole::Unknown),
     ] {
-        let calls = [call("c1", "없는__도구", json!({}))];
+        let mut call = call("c1", "없는__도구", json!({}));
+        call["index"] = 0.into();
+        let calls = [call];
         let d = json!({"content": text, "tool_calls": calls});
         let (r, _, _) = direct(vec![stream(event(d, Some(finish))), says("끝", "stop")]);
         let r = r.unwrap();
@@ -557,7 +559,7 @@ fn an_end_that_contradicts_itself_is_not_whole() {
         ),
         (
             "prompt_filter_results",
-            json!([beside("truncated", json!(true))]),
+            json!([{"content_filter_results": beside("truncated", json!(true))}]),
             cut,
         ),
         ("usage", json!({"total_tokens": 1, "is_byok": false}), yes),
@@ -566,7 +568,18 @@ fn an_end_that_contradicts_itself_is_not_whole() {
             json!({"total_tokens": 1, "is_byok": "더"}),
             unknown,
         ),
-        ("prompt_filter_results", json!([filter(true)]), cut),
+        (
+            "prompt_filter_results",
+            json!([{"prompt_index": 0, "content_filter_results": filter(true)}]),
+            cut,
+        ),
+        // 판정 없이 번호만 남은 갈래.
+        (
+            "content_filter_results",
+            json!({"hate": {"filtered": null, "prompt_index": 0}}),
+            unknown,
+        ),
+        ("finish_details", json!("stop"), unknown),
         ("truncated", json!(false), yes),
         ("truncated", json!(true), cut),
     ] {
@@ -606,6 +619,87 @@ fn an_end_that_contradicts_itself_is_not_whole() {
     }
 }
 
+/// 서버마다의 꼴(`fixtures/providers`)은 온전하다. 모르는 칸이 하나 더 오면, 비었어도 온전하다고 하지 않는다.
+#[test]
+fn the_shape_of_each_server_is_whole() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/providers");
+    let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+    let files: Vec<_> = files
+        .filter(|f| f.extension().is_some_and(|e| e == "sse"))
+        .collect();
+    assert_eq!(files.len(), 10);
+    for file in files {
+        let body = std::fs::read_to_string(&file).unwrap();
+        let more = body.replacen("data: {", "data: {\"more\": null, ", 1);
+        for (body, want) in [(body, Whole::Yes), (more, Whole::Unknown)] {
+            let r = direct(vec![stream(body), says("끝")]).0.unwrap();
+            assert_eq!((r.answer.is_empty(), r.whole), (false, want), "{file:?}");
+        }
+    }
+}
+
+/// 책상은 `index` 없는 조각을 짐작해 잇는다. 그 짐작에 묻혀 사라진 것이 있으면 온전하지 않다.
+#[test]
+fn a_call_the_desk_joined_by_guess_is_not_whole() {
+    let x = "{\"x\":1}";
+    let f = |index, id, name, arguments| one(index, id, name, arguments);
+    for (pieces, want) in [
+        (vec![f(Some(0), Some("a"), Some("f"), x)], Whole::Yes),
+        (
+            vec![
+                f(Some(0), Some("a"), Some("f"), "{\"x\""),
+                f(Some(0), None, None, ":1}"),
+            ],
+            Whole::Yes,
+        ),
+        // 두 부르기가 하나로 합쳐진다.
+        (
+            vec![
+                f(None, Some("a"), Some("f"), ""),
+                f(None, Some("b"), None, x),
+            ],
+            Whole::Unknown,
+        ),
+        (
+            vec![
+                f(Some(0), Some("a"), Some("f"), ""),
+                f(Some(0), Some("b"), None, x),
+            ],
+            Whole::Unknown,
+        ),
+        (
+            vec![
+                f(Some(0), Some("a"), Some("f"), ""),
+                f(Some(1), Some("b"), None, x),
+            ],
+            Whole::Unknown,
+        ),
+        (
+            vec![
+                f(Some(0), Some("a"), Some("f"), ""),
+                f(Some(0), None, Some("g"), x),
+            ],
+            Whole::Unknown,
+        ),
+        (vec![f(None, Some("a"), Some("f"), x)], Whole::Unknown),
+    ] {
+        // 한 조각에 함께 오든 나뉘어 오든 같다.
+        let together = event(
+            json!({"content": "앞", "tool_calls": pieces}),
+            Some("tool_calls"),
+        );
+        let apart: String = pieces
+            .iter()
+            .map(|p| event(json!({"tool_calls": [p]}), None))
+            .collect();
+        let apart = format!("{apart}{}", event(json!({}), Some("tool_calls")));
+        for body in [together, apart] {
+            let r = direct(vec![stream(body), says("끝")]).0.unwrap();
+            assert_eq!((r.answer.as_str(), r.whole), ("끝", want), "{pieces:?}");
+        }
+    }
+}
+
 /// 갖출 것이 빠진 부르기는 뒤에서 지어 채운다. 그 말은 온전하지 않고, 뒤의 답이 정상으로 끝나도 그렇다. 책상이 받는 것은 앞과 같다.
 #[test]
 fn a_call_that_was_filled_in_is_not_whole() {
@@ -621,9 +715,14 @@ fn a_call_that_was_filled_in_is_not_whole() {
         (json!([good]), yes),
         (json!([good, but("/id", json!("d"))]), yes),
         (json!([but("/type", json!(null))]), yes),
-        // 인자를 글이 아니라 JSON 으로 주는 것과, 비었다고 분명히 적은 것.
-        (json!([but("/function/arguments", json!({"x": 1}))]), yes),
+        // 비었다고 분명히 적은 것.
         (json!([but("/function/arguments", json!("{}"))]), yes),
+        // 인자를 글이 아니라 JSON 으로 주는 것은 책상만 읽는다.
+        (
+            json!([but("/function/arguments", json!({"x": 1}))]),
+            unknown,
+        ),
+        (json!([but("/type", json!(""))]), unknown),
         // 이름
         (
             json!([{"id": "c", "function": {"arguments": "{\"x\":1}"}}]),
@@ -647,6 +746,12 @@ fn a_call_that_was_filled_in_is_not_whole() {
     ] {
         let said = json!({"content": "앞", "tool_calls": calls});
         let choice = json!({"message": said, "finish_reason": "tool_calls"});
+        // 스트림의 부르기에는 자리가 있어야 한다.
+        let mut said = said.clone();
+        let each = said["tool_calls"].as_array_mut().unwrap().iter_mut();
+        for (i, c) in each.enumerate().filter(|(_, c)| c.is_object()) {
+            c["index"] = i.into();
+        }
         for first in [
             stream(event(said.clone(), Some("tool_calls"))),
             plain("200 OK", &json!({"choices": [choice]})),

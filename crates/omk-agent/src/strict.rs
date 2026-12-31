@@ -1,0 +1,1109 @@
+//! 답이 온전히 왔는지를 정하는 읽기. 책상의 읽기([`crate::chat`])는 서버마다 다른 꼴을 너그럽게 받는다. 여기서는 받은 것을 아는 꼴로만 한 번
+//! 더 읽어, 모르는 칸이나 모르는 말이 하나라도 있으면 온전하다고 하지 않는다. 다른 화면에 답을 줄지에만 쓴다.
+//!
+//! 꼴은 OpenAI 의 chat completions 와, 거기에 OpenMake·vLLM·OpenRouter·Groq·llama.cpp 따위가 더하는 칸이다.
+
+use std::collections::HashSet;
+use std::marker::PhantomData;
+
+use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, Error, MapAccess, Visitor};
+use serde_json::Value;
+
+use crate::chat::{Completion, ToolCall, Whole};
+
+/// 모으는 중인 턴 — 스트림이면 응답이 여럿이다.
+#[derive(Default)]
+pub(crate) struct Strict {
+    /// 들은 것 가운데 가장 믿지 못할 것. 끝났다는 말을 아직 듣지 못했으면 없다.
+    ended: Option<Whole>,
+    /// 끝났다고 했다 — 어느 칸으로든.
+    over: bool,
+    /// 도구를 부르며 끝났다고 했다.
+    to_call: bool,
+    text: String,
+    /// 답의 글을 싣는 칸이 왔다. 글이 비었어도 온 것이다.
+    has_text: bool,
+    /// 부르기와 그 자리(`index`).
+    calls: Vec<(Option<u64>, ToolCall)>,
+}
+
+impl Strict {
+    pub(crate) fn worsen(&mut self, whole: Whole) {
+        self.ended = Some(self.ended.map_or(whole, |e| e.max(whole)));
+    }
+
+    /// 응답 하나를 더한다. 스트림이면 글을 `delta` 에서, 아니면 `message` 에서 읽는다.
+    pub(crate) fn read(&mut self, data: &[u8], stream: bool) {
+        let read = serde_json::from_slice::<Object<Reply>>(data);
+        if read
+            .ok()
+            .and_then(|Object(r)| self.add(r, stream))
+            .is_none()
+        {
+            self.worsen(Whole::Unknown);
+        }
+    }
+
+    /// 꼴은 맞아도 뜻이 맞지 않으면 `None`.
+    fn add(&mut self, r: Reply, stream: bool) -> Option<()> {
+        let over = self.over;
+        self.hear(&r.end());
+        let mut choices = r.choices?;
+        let Some(Object(c)) = choices.pop() else {
+            // 스트림은 사용량만 실은 조각을 보낸다.
+            return stream.then_some(());
+        };
+        self.hear(&c.end());
+        // 온전하다는 말은 이 칸의 이 둘뿐이다. 다른 칸이 잘 끝났다고 해도 대신하지 않는다.
+        match c.finish_reason {
+            Some(Word::Said { exact: true, .. }) => self.worsen(Whole::Yes),
+            Some(Word::Said { .. }) => self.worsen(Whole::Unknown),
+            _ => {}
+        }
+        // 둘째 선택지의 글이 첫째의 것에 섞인다.
+        if !choices.is_empty() || c.index.is_some_and(|i| i != 0) {
+            return None;
+        }
+        let (said, other) = if stream {
+            (c.delta, c.message)
+        } else {
+            (c.message, c.delta)
+        };
+        if other.is_some() {
+            return None;
+        }
+        let Some(Object(said)) = said else {
+            return stream.then_some(());
+        };
+        self.hear(&said.end());
+        self.has_text |= said.content.is_some();
+        let text = said.content.map_or_else(String::new, Content::text);
+        let calls = said.tool_calls.unwrap_or_default();
+        // 끝났다고 한 뒤에 또 왔다 — 그 끝은 여기까지의 것이 아니다.
+        if over && !(text.is_empty() && calls.is_empty()) {
+            return None;
+        }
+        self.text.push_str(&text);
+        for Object(call) in calls {
+            self.add_call(call, stream)?;
+        }
+        Some(())
+    }
+
+    fn hear(&mut self, e: &End) {
+        if e.whole != Whole::Yes {
+            self.worsen(e.whole);
+        }
+        self.over |= e.over;
+        self.to_call |= e.to_call;
+    }
+
+    /// 스트림의 조각은 같은 `index` 끼리만 잇는다. 어디에 이을지 짐작하지 않는다.
+    fn add_call(&mut self, call: Call, stream: bool) -> Option<()> {
+        let index = if stream { Some(call.index?) } else { None };
+        let at = self.calls.iter().position(|(i, _)| stream && *i == index);
+        let at = at.unwrap_or_else(|| {
+            let (id, name, arguments) = Default::default();
+            self.calls.push((
+                index,
+                ToolCall {
+                    id,
+                    name,
+                    arguments,
+                },
+            ));
+            self.calls.len() - 1
+        });
+        let (_, slot) = self.calls.get_mut(at)?;
+        let Object(f) = call.function.unwrap_or_default();
+        slot.arguments
+            .push_str(f.arguments.as_deref().unwrap_or(""));
+        (one(&mut slot.id, call.id) && one(&mut slot.name, f.name)).then_some(())
+    }
+
+    /// 다 모은 뒤의 판정. `done` 은 책상이 모은 것이다 — 빠진 것을 채우기 전에 본다. `direct` 가 거짓이면 OpenMake 서버다.
+    pub(crate) fn whole(mut self, done: &Completion, direct: bool) -> Whole {
+        let calls = || self.calls.iter().map(|(_, c)| c);
+        let mut ids = HashSet::new();
+        let sound = calls().all(|c| {
+            !c.id.is_empty() && ids.insert(&c.id) && !c.name.is_empty() && is_given(c, direct)
+        });
+        let none = self.calls.is_empty() && (self.to_call || !self.has_text);
+        // 책상이 다르게 모은 것을 온전하다고 하지 않는다.
+        let same = self.text == done.text && calls().eq(&done.tool_calls);
+        if !sound || none || !same {
+            self.worsen(Whole::Unknown);
+        }
+        self.ended.unwrap_or_default()
+    }
+}
+
+/// 한 부르기에 하나뿐인 것. 조각마다 다시 보내도 되지만, 다른 것이 오면 거짓이다.
+fn one(slot: &mut String, more: Option<String>) -> bool {
+    let more = more.unwrap_or_default();
+    if slot.is_empty() {
+        *slot = more;
+        return true;
+    }
+    more.is_empty() || *slot == more
+}
+
+/// 온전한 인자가 왔나. OpenMake 서버는 길이 상한에 잘린 인자를 `{}` 로 바꾸고 `tool_calls` 로 끝났다고 하므로, 빈 인자는 잘린 것일 수 있다.
+fn is_given(call: &ToolCall, direct: bool) -> bool {
+    let read = serde_json::from_str::<Value>(&call.arguments).ok();
+    read.is_some_and(|v| v.as_object().is_some_and(|o| direct || !o.is_empty()))
+}
+
+/// JSON 객체로 온 것만. derive 한 형은 칸의 차례가 맞는 배열도 받는다.
+#[derive(Default)]
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Fields<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = T;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("객체")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, m: M) -> Result<T, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(m))
+            }
+        }
+        d.deserialize_map(Fields(PhantomData)).map(Object)
+    }
+}
+
+/// 아는 칸이지만 비어 있어야 하는 것 — 부르지 않은 기능의 칸을 빈 채로 보내는 서버가 있다.
+struct Nothing;
+
+impl<'de> Deserialize<'de> for Nothing {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let empty = match Value::deserialize(d)? {
+            Value::Null => true,
+            Value::String(s) => s.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Object(m) => m.is_empty(),
+            _ => false,
+        };
+        empty
+            .then_some(Nothing)
+            .ok_or_else(|| Error::custom("비어 있지 않다"))
+    }
+}
+
+/// 이름표 하나의 상한(바이트). 이보다 길면 이름이 아니라 글이다 — 모델의 이름이 파일의 경로인 서버가 있다.
+const LABEL_MAX: usize = 512;
+
+struct Label;
+
+impl<'de> Deserialize<'de> for Label {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        (s.len() <= LABEL_MAX)
+            .then_some(Label)
+            .ok_or_else(|| Error::custom("이름표가 길다"))
+    }
+}
+
+/// 도구를 부르며 끝났다는 말.
+const CALLED: &[&str] = &["toolcalls", "toolcall", "tooluse"];
+/// 말을 다 하고 끝났다는 말 — OpenAI·Gemini 의 `stop`, OpenAI 새 API 의 `completed`, Anthropic 의 `end_turn`·`stop_sequence`,
+/// Cohere 의 `COMPLETE`, 끝을 뜻하는 토큰을 만난 `eos`·`eos_token`.
+const ENDED: &[&str] = &[
+    "stop",
+    "completed",
+    "endturn",
+    "stopsequence",
+    "complete",
+    "eos",
+    "eostoken",
+];
+/// 길이 상한에 닿았거나 서버가 걸러 냈다는 말.
+const CUT: &[&str] = &[
+    "length",
+    "maxtokens",
+    "maxoutputtokens",
+    "maxlength",
+    "modellength",
+    "modelcontextwindowexceeded",
+    "incomplete",
+    "truncated",
+    "contentfilter",
+    "contentfiltered",
+    "guardrailintervened",
+    "refusal",
+    "safety",
+    "recitation",
+    "blocklist",
+    "prohibitedcontent",
+    "spii",
+];
+
+/// 끝난 까닭 한 마디. 아는 말만 읽힌다. 서버마다 대소문자와 띄우는 글자가 다르다.
+#[derive(Clone, Copy)]
+enum Word {
+    /// 빈 글 — 아직 끝나지 않았다.
+    None,
+    /// 다 말했다. `exact` 는 OpenAI 의 `stop`·`tool_calls` 그대로인지다.
+    Said {
+        exact: bool,
+        to_call: bool,
+    },
+    Cut,
+}
+
+impl<'de> Deserialize<'de> for Word {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let said = String::deserialize(d)?;
+        let mut word = said.to_ascii_lowercase();
+        word.retain(|c| !matches!(c, '_' | '-' | ' '));
+        let word = word.as_str();
+        let to_call = CALLED.contains(&word);
+        if said.is_empty() {
+            Ok(Word::None)
+        } else if CUT.contains(&word) {
+            Ok(Word::Cut)
+        } else if to_call || ENDED.contains(&word) {
+            let exact = said == "stop" || said == "tool_calls";
+            Ok(Word::Said { exact, to_call })
+        } else {
+            Err(Error::custom("모르는 말"))
+        }
+    }
+}
+
+/// vLLM 은 멈추게 한 토큰의 번호를 적는다.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stop {
+    Token(#[allow(dead_code, reason = "꼴만 본다")] u64),
+    Word(Word),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code, reason = "꼴만 본다")]
+struct Details {
+    r#type: Word,
+    /// 멈추게 한 글이나 토큰.
+    stop: Option<String>,
+    stop_tokens: Option<Vec<u64>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Incomplete {
+    reason: Word,
+}
+
+/// 걸러내기의 결과 — 판정 하나이거나 갈래마다의 판정이다.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Filter {
+    One(Object<Verdict>),
+    Each(Object<Kinds>),
+}
+
+impl Filter {
+    fn whole(&self) -> Whole {
+        match self {
+            Filter::One(Object(v)) => v.0,
+            Filter::Each(Object(k)) => k.whole(),
+        }
+    }
+}
+
+/// 갈래 하나의 판정. 판정하는 칸이 하나는 있어야 읽힌다.
+#[derive(Deserialize)]
+#[serde(try_from = "Judged")]
+struct Verdict(Whole);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code, reason = "꼴만 본다")]
+struct Judged {
+    filtered: Option<bool>,
+    detected: Option<bool>,
+    severity: Option<Severity>,
+    truncated: Option<bool>,
+    blocked: Option<bool>,
+    /// 금지어 목록마다의 결과.
+    details: Option<Nothing>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+enum Severity {
+    #[serde(rename = "safe", alias = "Safe")]
+    Safe,
+    #[serde(rename = "low", alias = "Low")]
+    Low,
+    #[serde(rename = "medium", alias = "Medium")]
+    Medium,
+    #[serde(rename = "high", alias = "High")]
+    High,
+}
+
+impl TryFrom<Judged> for Verdict {
+    type Error = &'static str;
+
+    fn try_from(j: Judged) -> Result<Self, Self::Error> {
+        let took = [j.filtered, j.detected, j.truncated, j.blocked];
+        if took.contains(&Some(true)) {
+            return Ok(Verdict(Whole::Cut));
+        }
+        // 이 둘은 걸러냈을 때만 아는 말이다.
+        if j.truncated.is_some() || j.blocked.is_some() {
+            return Err("모르는 판정");
+        }
+        match j.severity {
+            Some(Severity::Safe) => Ok(Verdict(Whole::Yes)),
+            Some(_) => Ok(Verdict(Whole::Unknown)),
+            None if j.filtered.or(j.detected).is_some() => Ok(Verdict(Whole::Yes)),
+            None => Err("판정이 없다"),
+        }
+    }
+}
+
+macro_rules! kinds {
+    ($($kind:ident)*) => {
+        /// Azure 가 거르는 갈래. 없거나 `null` 이면 재지 않은 것이다.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Kinds {
+            $($kind: Option<Object<Verdict>>,)*
+        }
+
+        impl Kinds {
+            fn whole(&self) -> Whole {
+                let all = [$(&self.$kind),*];
+                let all = all.into_iter().flatten().map(|Object(v)| v.0);
+                all.max().unwrap_or(Whole::Yes)
+            }
+        }
+    };
+}
+kinds! {
+    hate self_harm sexual violence profanity jailbreak indirect_attack
+    protected_material_text protected_material_code custom_blocklists ungrounded_material
+}
+
+/// 물은 글마다의 걸러내기.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code, reason = "꼴만 본다")]
+struct Asked {
+    prompt_index: Option<u64>,
+    content_filter_results: Filter,
+}
+
+/// 응답의 한 자리가 끝에 대해 한 말.
+struct End {
+    /// 들은 것 가운데 가장 믿지 못할 것. 말이 없으면 `Yes` 지만, 그것만으로 답이 온전한 것은 아니다.
+    whole: Whole,
+    over: bool,
+    to_call: bool,
+}
+
+impl End {
+    fn hear(&mut self, word: Word) {
+        self.over |= !matches!(word, Word::None);
+        match word {
+            Word::None => {}
+            Word::Said { to_call, .. } => self.to_call |= to_call,
+            Word::Cut => self.whole = Whole::Cut,
+        }
+    }
+}
+
+/// 맨 바깥, 선택지, 글 자리의 형. 끝을 말하는 칸은 셋 가운데 어디에 있든 듣는다.
+macro_rules! place {
+    ($(#[$doc:meta])* $name:ident { $($(#[$about:meta])* $field:ident: $is:ty,)* }) => {
+        $(#[$doc])*
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code, reason = "꼴만 본다")]
+        struct $name {
+            $($(#[$about])* $field: Option<$is>,)*
+            finish_reason: Option<Word>,
+            native_finish_reason: Option<Word>,
+            stop_reason: Option<Stop>,
+            finish_details: Option<Object<Details>>,
+            incomplete_details: Option<Object<Incomplete>>,
+            content_filter_results: Option<Filter>,
+            prompt_filter_results: Option<Vec<Object<Asked>>>,
+            // 거절하는 글은 답에 이어 붙는다. 앞의 답이 어디서 멎었는지 모른다.
+            refusal: Option<Nothing>,
+            truncated: Option<bool>,
+        }
+
+        impl $name {
+            fn end(&self) -> End {
+                let mut e = End { whole: Whole::Yes, over: false, to_call: false };
+                let words = [self.finish_reason, self.native_finish_reason];
+                words.into_iter().flatten().for_each(|w| e.hear(w));
+                match self.stop_reason {
+                    Some(Stop::Token(_)) => e.over = true,
+                    Some(Stop::Word(w)) => e.hear(w),
+                    None => {}
+                }
+                if let Some(Object(d)) = &self.finish_details {
+                    e.hear(d.r#type);
+                    if matches!(d.r#type, Word::None) {
+                        e.whole = e.whole.max(Whole::Unknown);
+                    }
+                }
+                // 이것이 있다는 것부터가 다 하지 못했다는 말이다.
+                if let Some(Object(i)) = &self.incomplete_details {
+                    e.hear(i.reason);
+                    e.whole = e.whole.max(Whole::Unknown);
+                }
+                let asked = self.prompt_filter_results.iter().flatten();
+                let asked = asked.map(|Object(a)| &a.content_filter_results);
+                for f in asked.chain(&self.content_filter_results) {
+                    e.whole = e.whole.max(f.whole());
+                }
+                if self.truncated == Some(true) {
+                    e.whole = Whole::Cut;
+                }
+                e
+            }
+        }
+    };
+}
+
+place! {
+    /// 응답 하나 — 스트림의 `data` 하나이거나 본문 전체.
+    Reply {
+        id: Label,
+        object: Label,
+        created: f64,
+        model: Label,
+        choices: Vec<Object<Choice>>,
+        usage: Object<Usage>,
+        system_fingerprint: Label,
+        service_tier: Label,
+        /// 길이를 숨기는 채움.
+        obfuscation: Label,
+        /// 있으면 책상이 실패로 읽는다.
+        error: Nothing,
+        moderation: Nothing,
+        // OpenRouter
+        provider: Label,
+        // vLLM
+        prompt_logprobs: Nothing,
+        prompt_token_ids: Vec<u64>,
+        prompt_text: Nothing,
+        kv_transfer_params: Nothing,
+        ec_transfer_params: Nothing,
+        metrics: Nothing,
+        // Groq
+        x_groq: Object<Groq>,
+        usage_breakdown: Nothing,
+        // llama.cpp, LM Studio, Cerebras
+        timings: Object<Timings>,
+        stats: Nothing,
+        time_info: Object<Times>,
+    }
+}
+
+place! {
+    Choice {
+        index: u64,
+        delta: Object<Said>,
+        message: Object<Said>,
+        logprobs: Nothing,
+        // OpenRouter
+        error: Nothing,
+        // vLLM
+        token_ids: Vec<u64>,
+        routed_experts: Nothing,
+        weight_versions: Nothing,
+        // Moonshot, Together
+        usage: Object<Usage>,
+        seed: f64,
+    }
+}
+
+place! {
+    /// 글을 싣는 자리.
+    Said {
+        role: Role,
+        content: Content,
+        tool_calls: Vec<Object<Call>>,
+        reasoning: String,
+        reasoning_content: String,
+        // OpenRouter
+        reasoning_details: Vec<Object<Thought>>,
+        annotations: Nothing,
+        audio: Nothing,
+        function_call: Nothing,
+        // OpenMake — 답의 글이 아닌 산출물이다.
+        artifacts: Nothing,
+        // Groq
+        executed_tools: Nothing,
+        // Together
+        token_id: u64,
+    }
+}
+
+#[derive(Deserialize)]
+enum Role {
+    #[serde(rename = "assistant", alias = "")]
+    Assistant,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Content {
+    Text(String),
+    Pieces(Vec<Object<Piece>>),
+}
+
+impl Content {
+    fn text(self) -> String {
+        match self {
+            Content::Text(t) => t,
+            Content::Pieces(p) => p.into_iter().map(|Object(p)| p.text).collect(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code, reason = "꼴만 본다")]
+struct Piece {
+    r#type: Option<PieceKind>,
+    text: String,
+    annotations: Option<Nothing>,
+}
+
+#[derive(Deserialize)]
+enum PieceKind {
+    #[serde(rename = "text")]
+    Text,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code, reason = "꼴만 본다")]
+struct Call {
+    index: Option<u64>,
+    id: Option<String>,
+    r#type: Option<CallKind>,
+    function: Option<Object<Function>>,
+}
+
+#[derive(Deserialize)]
+enum CallKind {
+    #[serde(rename = "function")]
+    Function,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Function {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+/// 생각의 조각.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code, reason = "꼴만 본다")]
+struct Thought {
+    r#type: Option<Label>,
+    text: Option<String>,
+    summary: Option<String>,
+    data: Option<String>,
+    signature: Option<String>,
+    id: Option<String>,
+    format: Option<Label>,
+    index: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code, reason = "꼴만 본다")]
+struct Groq {
+    id: Option<Label>,
+    seed: Option<f64>,
+    usage: Option<Object<Usage>>,
+    usage_breakdown: Option<Nothing>,
+    debug: Option<Nothing>,
+    /// 답을 그친 까닭.
+    error: Option<Nothing>,
+}
+
+/// 셈만 드는 형 — 칸마다 수 하나다.
+macro_rules! counts {
+    ($(#[$doc:meta])* $name:ident { $($count:ident)* $(; $($field:ident: $is:ty)*)? }) => {
+        $(#[$doc])*
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code, reason = "꼴만 본다")]
+        struct $name {
+            $($count: Option<f64>,)*
+            $($($field: Option<$is>,)*)?
+        }
+    };
+}
+
+counts! {
+    /// 뒤의 두 줄은 Groq 의 걸린 시간과, DeepSeek·Moonshot·xAI 가 더하는 셈이다.
+    Usage {
+        prompt_tokens completion_tokens total_tokens cost
+        queue_time prompt_time completion_time total_time
+        prompt_cache_hit_tokens prompt_cache_miss_tokens cached_tokens num_sources_used cost_in_usd_ticks;
+        is_byok: bool
+        prompt_tokens_details: Object<PromptTokens>
+        completion_tokens_details: Object<CompletionTokens>
+        cost_details: Object<Cost>
+        server_tool_use: Object<ToolUse>
+        server_tool_use_details: Object<ToolUse>
+        deferred_tools_details: Object<Deferred>
+    }
+}
+counts! {
+    PromptTokens {
+        cached_tokens cache_write_tokens created_cache_tokens audio_tokens video_tokens image_tokens text_tokens;
+        multimodal_tokens: Nothing
+    }
+}
+counts! {
+    CompletionTokens {
+        reasoning_tokens audio_tokens image_tokens text_tokens
+        accepted_prediction_tokens rejected_prediction_tokens
+    }
+}
+counts! {
+    Cost {
+        upstream_inference_cost upstream_inference_prompt_cost
+        upstream_inference_completions_cost server_tool_cost
+    }
+}
+counts! { ToolUse { tool_calls_requested tool_calls_executed web_search_requests } }
+counts! { Deferred { turns prompt_tokens completion_tokens total_tokens } }
+counts! {
+    Timings {
+        cache_n prompt_n prompt_ms prompt_per_token_ms prompt_per_second
+        predicted_n predicted_ms predicted_per_token_ms predicted_per_second draft_n draft_n_accepted
+    }
+}
+counts! { Times { queue_time prompt_time completion_time total_time created } }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use serde_json::{Value, json};
+
+    use super::Strict;
+    use crate::chat::Whole::{self, Cut, Unknown, Yes};
+    use crate::chat::{Completion, ToolCall};
+
+    /// 응답 하나를 읽고 들은 것. 끝났다는 말이 없으면 `Yes` 로 친다.
+    fn told(raw: &str, stream: bool) -> Whole {
+        let mut s = Strict::default();
+        s.read(raw.as_bytes(), stream);
+        s.ended.unwrap_or(Yes)
+    }
+
+    fn said(v: &Value) -> Value {
+        json!({"choices": [{"index": 0, "delta": v}]})
+    }
+
+    /// 맨 바깥, 선택지, 글 자리에서 들은 것.
+    fn heard(name: &str, v: &Value) -> [Whole; 3] {
+        let one = json!({name: v});
+        let mut top = one.clone();
+        top["choices"] = json!([]);
+        [top, json!({"choices": [one]}), said(&one)].map(|v| told(&v.to_string(), true))
+    }
+
+    /// 책상이 모은 것과 글자 하나라도 다르면 온전하지 않다.
+    #[test]
+    fn what_the_desk_gathered_otherwise_is_not_whole() {
+        let one = |id: &str, name: &str, arguments: &str| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        };
+        let raw = json!({"choices": [{"finish_reason": "tool_calls", "delta": {"content": "답", "tool_calls": [
+            {"index": 0, "id": "a", "function": {"name": "f", "arguments": "{\"x\":1}"}},
+            {"index": 1, "id": "b", "function": {"name": "g", "arguments": "{\"x\":1}"}}]}}]});
+        let (a, b) = (one("a", "f", "{\"x\":1}"), one("b", "g", "{\"x\":1}"));
+        for (text, calls, want) in [
+            ("답", vec![a.clone(), b.clone()], Yes),
+            ("답 ", vec![a.clone(), b.clone()], Unknown),
+            ("답", vec![b.clone(), a.clone()], Unknown),
+            ("답", vec![a.clone()], Unknown),
+            ("답", vec![a.clone(), one("c", "g", "{\"x\":1}")], Unknown),
+            ("답", vec![a.clone(), one("b", "f", "{\"x\":1}")], Unknown),
+            ("답", vec![a.clone(), one("b", "g", "{\"x\": 1}")], Unknown),
+        ] {
+            let mut s = Strict::default();
+            s.read(raw.to_string().as_bytes(), true);
+            let done = Completion {
+                text: text.into(),
+                tool_calls: calls,
+                ..Completion::default()
+            };
+            assert_eq!(s.whole(&done, true), want, "{done:?}");
+        }
+    }
+
+    /// 아는 칸을 모두 채운 응답. 안에 든 어느 객체에든 모르는 칸을 하나 더하면, 값이 비었어도 읽히지 않는다.
+    #[test]
+    fn a_field_not_known_is_told_wherever_it_is() {
+        fn objects(v: &Value, at: &str, out: &mut Vec<String>) {
+            match v {
+                Value::Object(m) => {
+                    out.push(at.to_owned());
+                    m.iter()
+                        .for_each(|(k, v)| objects(v, &format!("{at}/{k}"), out));
+                }
+                Value::Array(a) => {
+                    let each = a.iter().enumerate();
+                    each.for_each(|(i, v)| objects(v, &format!("{at}/{i}"), out));
+                }
+                _ => {}
+            }
+        }
+        let safe = json!({"hate": {"filtered": false, "severity": "safe"}, "jailbreak": {"filtered": false, "detected": false},
+            "custom_blocklists": {"filtered": false, "details": []}, "sexual": null});
+        let usage = json!({"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3, "cost": 0.5, "is_byok": false,
+            "prompt_tokens_details": {"cached_tokens": 0, "multimodal_tokens": null}, "completion_tokens_details": {"reasoning_tokens": 0},
+            "cost_details": {"upstream_inference_cost": null, "upstream_inference_prompt_cost": 0.1}, "server_tool_use": {"web_search_requests": 0},
+            "server_tool_use_details": {"tool_calls_executed": 0}, "deferred_tools_details": {"turns": 1}});
+        for (stream, place) in [(true, "delta"), (false, "message")] {
+            let thought = json!({"type": "reasoning.text", "text": "생각", "signature": null, "format": "x", "index": 0});
+            let call = json!({"id": "c", "index": 0, "type": "function", "function": {"name": "f", "arguments": "{}"}});
+            let part = json!({"role": "assistant", "content": [{"type": "text", "text": "답", "annotations": []}], "refusal": null,
+                "reasoning": "생각", "reasoning_content": "생각", "reasoning_details": [thought], "tool_calls": [call],
+                "function_call": null, "annotations": [], "audio": null, "artifacts": []});
+            let details = json!({"type": "stop", "stop_tokens": [7], "stop": "x"});
+            let choice = json!({"index": 0, "finish_reason": "stop", "native_finish_reason": "STOP", "stop_reason": 7, "logprobs": null,
+                "token_ids": [1], "finish_details": details, "content_filter_results": safe, "usage": {"total_tokens": 1}, place: part});
+            let groq = json!({"id": "r", "seed": 1, "usage": {"total_tokens": 1}, "error": null});
+            let asked = json!({"prompt_index": 0, "content_filter_results": safe});
+            let v = json!({"id": "x", "object": "o", "created": 1, "model": "m", "provider": "p", "system_fingerprint": "f".repeat(512),
+                "service_tier": "default", "obfuscation": "a1", "error": null, "prompt_logprobs": null, "stats": {}, "truncated": false,
+                "prompt_filter_results": [asked], "prompt_token_ids": [1], "usage": usage, "x_groq": groq,
+                "timings": {"predicted_ms": 1.5}, "time_info": {"created": 1}, "choices": [choice]});
+            assert_eq!(told(&v.to_string(), stream), Yes);
+            // 글을 읽는 칸이 바뀌면 글을 버린 것이다.
+            assert_eq!(told(&v.to_string(), !stream), Unknown);
+            let mut all = Vec::new();
+            objects(&v, "", &mut all);
+            assert!(all.len() > 25, "{all:?}");
+            // `stats` 는 비었을 때만 아는 칸이다.
+            for at in all {
+                for more in [json!(1), json!(true), json!("답")] {
+                    let mut v = v.clone();
+                    v.pointer_mut(&at).unwrap()["more"] = more;
+                    assert_eq!(told(&v.to_string(), stream), Unknown, "{at}");
+                }
+            }
+            let mut v = v;
+            v["more"] = json!(null);
+            assert_eq!(told(&v.to_string(), stream), Unknown);
+        }
+    }
+
+    /// 아는 칸이라도 형이 다르거나, 있어야 하는 것이 없으면 읽히지 않는다.
+    #[test]
+    fn a_shape_not_known_is_told() {
+        let call = |c: Value| said(&json!({"tool_calls": [c]}));
+        for v in [
+            json!("답"),
+            json!(["답"]),
+            json!(null),
+            json!({}),
+            json!({"usage": {"total_tokens": 1}}),
+            json!({"choices": null}),
+            json!({"choices": [null]}),
+            json!({"choices": ["답"]}),
+            json!({"choices": {"delta": {"content": "답"}}}),
+            // 칸의 차례가 맞는 배열은 객체가 아니다.
+            call(json!({"index": 0, "function": ["f", "{}"]})),
+            json!({"choices": [], "incomplete_details": ["max_tokens"]}),
+            json!({"choices": [], "incomplete_details": {"reason": "max_tokens", "more": null}}),
+            json!({"response": "답", "choices": []}),
+            json!({"model": {"a": 1}, "choices": []}),
+            json!({"id": "답".repeat(171), "choices": []}),
+            json!({"usage": "답", "choices": []}),
+            json!({"usage": {"is_byok": "답"}, "choices": []}),
+            json!({"usage": {"total_tokens": true}, "choices": []}),
+            json!({"error": "그쳤다", "choices": []}),
+            json!({"stats": {"stop_reason": "x"}, "choices": []}),
+            json!({"x_groq": {"id": "r", "error": "그쳤다"}, "choices": []}),
+            json!({"x_groq": "답", "choices": []}),
+            json!({"choices": [{"delta": {"content": "답"}}, {"delta": {"content": "또"}}]}),
+            json!({"choices": [{"index": 1, "delta": {"content": "답"}}]}),
+            json!({"choices": [{"text": "답"}]}),
+            json!({"choices": [{"message": {"content": "답"}}]}),
+            json!({"choices": [{"delta": "답"}]}),
+            json!({"choices": [{"error": {"code": 502}}]}),
+            json!({"choices": [{"logprobs": {"content": [{"token": "답"}]}}]}),
+            json!({"choices": [{"token_ids": ["답"]}]}),
+            said(&json!({"role": "tool", "content": "답"})),
+            said(&json!({"role": {"truncated": true}})),
+            said(&json!({"reasoning": {"truncated": true}})),
+            said(&json!({"reasoning_content": ["생각"]})),
+            said(&json!({"reasoning_details": "생각"})),
+            said(&json!({"reasoning_details": [null]})),
+            said(&json!({"reasoning_details": [{"text": {"truncated": true}}]})),
+            said(&json!({"content": {"text": "답"}})),
+            said(&json!({"content": [null]})),
+            said(&json!({"content": [{"type": "text"}]})),
+            said(&json!({"content": [{"type": "새 것", "text": "답"}]})),
+            said(&json!({"artifacts": [{"content": "답"}]})),
+            said(&json!({"executed_tools": [{"output": "답"}]})),
+            said(&json!({"annotations": [{"type": "url_citation"}]})),
+            said(&json!({"function_call": {"name": "f", "arguments": "{}"}})),
+            said(&json!({"tool_calls": {"function": {"name": "f"}}})),
+            said(&json!({"tool_calls": [null]})),
+            said(&json!({"tool_calls": ["답"]})),
+            call(json!({"function": {"name": "f"}})),
+            call(json!({"index": -1, "function": {"name": "f"}})),
+            call(json!({"index": 0, "id": 1})),
+            call(json!({"index": 0, "type": ""})),
+            call(json!({"index": 0, "type": "새 것"})),
+            call(json!({"index": 0, "function": "답"})),
+            call(json!({"index": 0, "function": {"name": ["f"]}})),
+            call(json!({"index": 0, "function": {"arguments": {"x": 1}}})),
+        ] {
+            assert_eq!(told(&v.to_string(), true), Unknown, "{v}");
+        }
+        for raw in [
+            r#"{"choices": [], "choices": []}"#,
+            r#"{"choices": [{"delta": {"content": "답", "content": ""}}]}"#,
+            r#"{"choices": [{"delta": {"content": "답", "\u0063ontent": ""}}]}"#,
+            r#"{"usage": {"total_tokens": 1, "total_tokens": 1}, "choices": []}"#,
+            r#"{"choices": []} {}"#,
+            r#"{"choices": ["#,
+        ] {
+            assert_eq!(told(raw, true), Unknown, "{raw}");
+        }
+        // 스트림이 아닌 답에는 선택지와 글을 싣는 자리가 있어야 한다.
+        for v in [json!({"choices": []}), json!({"choices": [{"index": 0}]})] {
+            assert_eq!(told(&v.to_string(), true), Yes, "{v}");
+            assert_eq!(told(&v.to_string(), false), Unknown, "{v}");
+        }
+    }
+
+    /// 조각 둘이 서로 어긋난다 — 한 부르기에 이름이나 `id` 가 둘이거나, 끝났다고 한 뒤에 또 왔다.
+    #[test]
+    fn pieces_that_disagree_are_told() {
+        let call = |v: Value| json!({"delta": {"tool_calls": [v]}});
+        let first = call(json!({"index": 0, "id": "a", "function": {"name": "f"}}));
+        let text = json!({"delta": {"content": "답"}});
+        for (one, two, want) in [
+            (
+                &first,
+                call(json!({"index": 0, "function": {"arguments": "{}"}})),
+                Yes,
+            ),
+            (
+                &first,
+                call(json!({"index": 0, "id": "a", "function": {"name": "f"}})),
+                Yes,
+            ),
+            (
+                &first,
+                call(json!({"index": 1, "id": "b", "function": {"name": "g"}})),
+                Yes,
+            ),
+            (&first, call(json!({"index": 0, "id": "b"})), Unknown),
+            (
+                &first,
+                call(json!({"index": 0, "function": {"name": "g"}})),
+                Unknown,
+            ),
+            (
+                &json!({"finish_reason": "stop"}),
+                json!({"delta": {"content": ""}}),
+                Yes,
+            ),
+            (&json!({"finish_reason": "stop"}), text.clone(), Unknown),
+            (&json!({"finish_reason": "stop"}), first.clone(), Unknown),
+            (&json!({"stop_reason": 7}), text.clone(), Unknown),
+            (&json!({"stop_reason": "stop"}), text.clone(), Unknown),
+            (&json!({"stop_reason": ""}), text.clone(), Yes),
+        ] {
+            let mut s = Strict::default();
+            for c in [one, &two] {
+                s.read(json!({"choices": [c]}).to_string().as_bytes(), true);
+            }
+            assert_eq!(s.ended.unwrap_or(Yes), want, "{one} {two}");
+        }
+    }
+
+    #[test]
+    fn the_end_is_told_in_words_that_are_known() {
+        for (words, want) in [
+            (
+                "stop STOP tool_calls tool-calls TOOL_CALL tool_use completed end_turn stop_sequence COMPLETE eos eos_token",
+                Yes,
+            ),
+            (
+                "length max_tokens MAX_TOKENS max_output_tokens max_length model_length model_context_window_exceeded incomplete \
+                 truncated content_filter content-filter content_filtered guardrail_intervened refusal SAFETY RECITATION BLOCKLIST \
+                 PROHIBITED_CONTENT SPII",
+                Cut,
+            ),
+            ("function_call error stopped 모르는-말 </s>", Unknown),
+        ] {
+            for word in words.split_whitespace() {
+                for name in ["native_finish_reason", "stop_reason"] {
+                    assert_eq!(heard(name, &json!(word)), [want; 3], "{name} {word}");
+                }
+                assert_eq!(
+                    heard("finish_details", &json!({"type": word})),
+                    [want; 3],
+                    "{word}"
+                );
+                let why = json!({"reason": word});
+                let want = want.max(Unknown);
+                assert_eq!(heard("incomplete_details", &why), [want; 3], "{word}");
+                // 선택지의 `finish_reason` 은 두 말만 온전하다고 한다.
+                let exact = ["stop", "tool_calls"].contains(&word);
+                let want = if exact { Yes } else { want };
+                assert_eq!(heard("finish_reason", &json!(word))[1], want, "{word}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_tells_of_the_end_is_heard_wherever_it_is() {
+        for (name, v, want) in [
+            ("stop_reason", json!(128_009), Yes),
+            ("stop_reason", json!(-1), Unknown),
+            ("finish_reason", json!(1), Unknown),
+            ("native_finish_reason", json!(["stop"]), Unknown),
+            ("native_finish_reason", json!({}), Unknown),
+            // 글 하나로 온 것은 아는 꼴이 아니다.
+            ("finish_details", json!("stop"), Unknown),
+            ("finish_details", json!({}), Unknown),
+            ("finish_details", json!({"type": null}), Unknown),
+            ("finish_details", json!({"type": ""}), Unknown),
+            ("finish_details", json!({"stop": "x"}), Unknown),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": {"truncated": true}}),
+                Unknown,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop_tokens": [7, "x"]}),
+                Unknown,
+            ),
+            ("incomplete_details", json!({}), Unknown),
+            ("incomplete_details", json!({"reason": null}), Unknown),
+            ("incomplete_details", json!("x"), Unknown),
+            ("refusal", json!("싫다"), Unknown),
+            ("refusal", json!(""), Yes),
+            ("truncated", json!(true), Cut),
+            ("truncated", json!(false), Yes),
+            ("truncated", json!(1), Unknown),
+        ] {
+            assert_eq!(heard(name, &v), [want; 3], "{name} {v}");
+        }
+        for name in [
+            "finish_reason",
+            "native_finish_reason",
+            "stop_reason",
+            "finish_details",
+            "incomplete_details",
+            "content_filter_results",
+            "prompt_filter_results",
+            "refusal",
+            "truncated",
+        ] {
+            assert_eq!(heard(name, &json!(null)), [Yes; 3], "{name}");
+        }
+        for name in ["finish_reason", "native_finish_reason", "stop_reason"] {
+            assert_eq!(heard(name, &json!("")), [Yes; 3], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_filter_is_let_go_only_when_it_took_nothing() {
+        for (v, want) in [
+            (json!({}), Yes),
+            (json!({"hate": null}), Yes),
+            (json!({"filtered": false}), Yes),
+            (json!({"hate": {"severity": "Safe"}}), Yes),
+            (json!({"hate": {"filtered": null, "severity": "safe"}}), Yes),
+            (
+                json!({"jailbreak": {"filtered": false, "detected": false}}),
+                Yes,
+            ),
+            (json!({"filtered": true}), Cut),
+            (
+                json!({"hate": {"filtered": false}, "sexual": {"filtered": true, "severity": "high"}}),
+                Cut,
+            ),
+            (json!({"hate": {"filtered": false, "truncated": true}}), Cut),
+            (json!({"hate": {"filtered": false, "blocked": true}}), Cut),
+            (json!({"hate": {"filtered": false, "detected": true}}), Cut),
+            (
+                json!({"hate": {"filtered": false, "severity": "low"}}),
+                Unknown,
+            ),
+            (json!({"hate": {"severity": "medium"}}), Unknown),
+            (json!({"hate": {"severity": "high"}}), Unknown),
+            (json!({"hate": {"severity": "모름"}}), Unknown),
+            // 판정이 없다.
+            (json!({"hate": {}}), Unknown),
+            (json!({"hate": {"filtered": null}}), Unknown),
+            (
+                json!({"hate": {"filtered": null, "prompt_index": 0}}),
+                Unknown,
+            ),
+            (json!({"hate": {"details": []}}), Unknown),
+            (
+                json!({"hate": {"filtered": false}, "violence": {"severity": null}}),
+                Unknown,
+            ),
+            // 형이 다르거나 모르는 말이다.
+            (json!({"hate": false}), Unknown),
+            (json!({"hate": {"filtered": "no"}}), Unknown),
+            (json!({"hate": {"filtered": {"filtered": false}}}), Unknown),
+            (json!({"hate": {"filtered": false, "error": "x"}}), Unknown),
+            (
+                json!({"hate": {"filtered": false, "truncated": false}}),
+                Unknown,
+            ),
+            (
+                json!({"hate": {"filtered": false, "blocked": false}}),
+                Unknown,
+            ),
+            (
+                json!({"custom_blocklists": {"filtered": false, "details": [{"id": "x"}]}}),
+                Unknown,
+            ),
+            (json!({"새 갈래": {"filtered": false}}), Unknown),
+            (json!({"error": {"code": "x"}}), Unknown),
+            (json!({"filtered": false, "hate": null}), Unknown),
+            (json!("safe"), Unknown),
+            (json!([]), Unknown),
+        ] {
+            assert_eq!(heard("content_filter_results", &v), [want; 3], "{v}");
+            let each = json!([{"prompt_index": 0, "content_filter_results": v}]);
+            assert_eq!(heard("prompt_filter_results", &each), [want; 3], "{v}");
+        }
+        for v in [
+            json!([{"prompt_index": 0}]),
+            json!([null]),
+            json!({"hate": {"filtered": false}}),
+        ] {
+            assert_eq!(heard("prompt_filter_results", &v), [Unknown; 3], "{v}");
+        }
+        assert_eq!(heard("prompt_filter_results", &json!([])), [Yes; 3]);
+    }
+}

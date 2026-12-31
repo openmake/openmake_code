@@ -1,6 +1,5 @@
 //! chat completions 요청·응답 — 스트리밍과 비스트리밍을 같은 [`Completion`] 으로 모은다.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -8,13 +7,12 @@ use std::time::Duration;
 use omk_api::{ApiError, OpenAiClient, OpenAiResponse};
 use serde_json::{Value, json};
 
-use crate::ending::ending;
-use crate::leftover::may_answer;
 use crate::probe::{
     context_from_llamacpp_props, context_from_lmstudio_models, context_from_ollama_ps,
 };
 use crate::redact::Redactor;
 use crate::sse::Events;
+use crate::strict::Strict;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
@@ -99,7 +97,7 @@ impl Tally {
 }
 
 /// 모델이 말을 끝까지 했나 — 다른 화면에 답을 줄지에만 쓴다. 뒤의 것일수록 믿지 못하고, 겹치면 뒤의 것이 이긴다.
-/// 온전하다는 것은 [`Building::done`] 만 정한다.
+/// 온전하다는 것은 [`Strict`] 만 정한다.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Whole {
     Yes,
@@ -130,60 +128,13 @@ impl Completion {
 struct Building {
     done: Completion,
     indexes: Vec<Option<u64>>,
-    /// 끝난 까닭들 가운데 가장 믿지 못할 것. 아직 듣지 못했으면 없다.
-    ended: Option<Whole>,
-    /// 끝났다고 했다 — 어느 칸으로든.
-    over: bool,
-    /// 도구를 부르며 끝났다고 했다.
-    to_call: bool,
-    /// 답의 글을 싣는 칸이 왔다. 글이 비었어도 온 것이다.
-    has_text: bool,
+    /// 같은 응답을 엄격하게 한 번 더 읽은 것 — 온전한지는 이것이 정한다.
+    strict: Strict,
 }
 
 impl Building {
-    /// `finish_reason` 을 더한다. 앞의 것을 덮지 않는다 — `length` 뒤에 `stop` 을 또 보내는 서버가 있다. 온전하다는 말은 이 칸의 이 둘뿐이고,
-    /// 어떻게 끊겼는지는 [`Building::judge`] 가 듣는다.
-    fn end(&mut self, reason: &Value) {
-        match reason.as_str() {
-            None if reason.is_null() => {}
-            Some("") => {}
-            Some("stop" | "tool_calls") => self.worsen(Whole::Yes),
-            _ => self.worsen(Whole::Unknown),
-        }
-    }
-
-    /// 응답 하나에서 답으로 읽지 않는 것을 본다 — 버린 것이 답일 수 있는지, 끝에 대해 무엇을 말하는지.
-    fn judge(&mut self, raw: &[u8], v: &Value, said: &str) {
-        if may_answer(raw, v, said) {
-            self.worsen(Whole::Unknown);
-        }
-        let e = ending(v, said);
-        // 다른 칸이 잘 끝났다고 해도 `finish_reason` 을 대신하지 않는다.
-        if e.whole != Whole::Yes {
-            self.worsen(e.whole);
-        }
-        self.over |= e.over;
-        self.to_call |= e.to_call;
-    }
-
-    fn worsen(&mut self, whole: Whole) {
-        self.ended = Some(self.ended.map_or(whole, |e| e.max(whole)));
-    }
-
-    /// 스트림의 `delta` 를 더한다. 새 글을 돌려준다. `over` 는 앞 조각까지에서 끝났다고 했는지다.
-    fn add(&mut self, delta: &Value, over: bool) -> String {
-        let more = delta["tool_calls"]
-            .as_array()
-            .is_some_and(|c| !c.is_empty());
-        let text = self.add_parts(delta);
-        // 끝났다고 한 뒤에 또 왔다 — 그 끝은 여기까지의 것이 아니다.
-        if over && (more || !text.is_empty()) {
-            self.worsen(Whole::Unknown);
-        }
-        text
-    }
-
-    fn add_parts(&mut self, delta: &Value) -> String {
+    /// 스트림의 `delta` 를 더한다. 새 글을 돌려준다.
+    fn add(&mut self, delta: &Value) -> String {
         // 한 조각에 이름이 있는 것이 여럿이면 서로 다른 부르기다.
         let before = self.done.tool_calls.len();
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
@@ -204,10 +155,6 @@ impl Building {
     }
 
     fn add_text(&mut self, part: &Value) -> String {
-        if !is_text(&part["content"]) {
-            self.worsen(Whole::Unknown);
-        }
-        self.has_text |= !part["content"].is_null();
         let mut text = written(&part["content"]);
         // 거절하는 글을 따로 주는 서버가 있다.
         text.push_str(part["refusal"].as_str().unwrap_or(""));
@@ -219,25 +166,13 @@ impl Building {
     }
 
     /// 다 온 것 — 인자를 비워 보내는 서버가 있다. 인자가 없는 도구를 부른 것이다(필요한 인자가 있으면 돌지 않는다).
-    ///
-    /// 갖출 것이 빠져 뒤에서 지어 채울 부르기(`id`, 이름, 인자)는 온전하지 않다. 글도 부르기도 오지 않은 답도 그렇다.
     fn done(mut self, direct: bool) -> Completion {
-        let calls = &self.done.tool_calls;
-        let mut ids = HashSet::new();
-        // 겹친 `id` 는 새로 준다.
-        let sound = calls.iter().all(|c| {
-            !c.id.is_empty() && ids.insert(&c.id) && !c.name.is_empty() && given(c, direct)
-        });
-        let none = calls.is_empty() && (self.to_call || !self.has_text);
-        if !sound || none {
-            self.worsen(Whole::Unknown);
-        }
+        self.done.whole = self.strict.whole(&self.done, direct);
         for c in &mut self.done.tool_calls {
             if c.arguments.trim().is_empty() {
                 c.arguments = "{}".to_owned();
             }
         }
-        self.done.whole = self.ended.unwrap_or_default();
         self.done
     }
 
@@ -306,12 +241,6 @@ impl Building {
     }
 }
 
-/// 온전한 인자가 왔나. `direct` 가 거짓이면 OpenMake 서버다 — 길이 상한에 잘린 인자를 `{}` 로 바꾸고 `tool_calls` 로 끝났다고 하므로, 빈
-/// 인자는 잘린 것일 수 있다.
-fn given(call: &ToolCall, direct: bool) -> bool {
-    object(&call.arguments).is_some_and(|v| direct || v.as_object().is_some_and(|o| !o.is_empty()))
-}
-
 /// 조각의 이름과 인자. 인자를 글이 아니라 JSON 그대로 주는 서버가 있다.
 fn parts(call: &Value) -> (&str, String) {
     let f = &call["function"];
@@ -330,15 +259,6 @@ fn written(content: &Value) -> String {
     content
         .as_str()
         .map_or_else(|| texts.collect(), str::to_owned)
-}
-
-/// 글로 다 옮길 수 있는 `content` 인가 — 모르는 것이 섞였으면 [`written`] 이 빠뜨린다.
-fn is_text(content: &Value) -> bool {
-    match content {
-        Value::Null | Value::String(_) => true,
-        Value::Array(parts) => parts.iter().all(|p| p["text"].is_string()),
-        _ => false,
-    }
 }
 
 /// 온전한 JSON 객체인가.
@@ -585,7 +505,7 @@ impl ChatClient {
             let raw = res.bytes().await?;
             let v: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::Decode)?;
             let mut b = Building::default();
-            b.judge(&raw, &v, "message");
+            b.strict.read(&raw, false);
             let choice = self.choice(&v)?.ok_or(ApiError::Decode)?;
             if !choice["message"].is_object() {
                 return Err(ApiError::Decode);
@@ -595,7 +515,6 @@ impl ChatClient {
                 on_text(&text);
             }
             b.done.finish_reason = choice["finish_reason"].as_str().map(str::to_owned);
-            b.end(&choice["finish_reason"]);
             b.done.used_tokens = used(&v).unwrap_or(0);
             Ok(b.done(self.http.is_direct()))
         }
@@ -642,13 +561,13 @@ impl ChatClient {
     ) -> Result<bool, ApiError> {
         let mut events = r.events.push(chunk).into_iter();
         if r.events.lost {
-            r.b.worsen(Whole::Unknown);
+            r.b.strict.worsen(Whole::Unknown);
         }
         while let Some(data) = events.next() {
             if self.read_event(&data, &mut r.b, on_text)? {
                 // 끝이라고 한 뒤에 또 왔다.
                 if events.next().is_some() || r.events.half() {
-                    r.b.worsen(Whole::Unknown);
+                    r.b.strict.worsen(Whole::Unknown);
                 }
                 return Ok(true);
             }
@@ -666,7 +585,7 @@ impl ChatClient {
         let some = left.is_some();
         let rest = left.filter(|d| d == DONE || serde_json::from_slice::<Value>(d).is_ok());
         if r.events.lost || (some && rest.is_none()) {
-            r.b.worsen(Whole::Unknown);
+            r.b.strict.worsen(Whole::Unknown);
         }
         let done = match rest {
             Some(data) => self.read_event(&data, &mut r.b, on_text)?,
@@ -686,8 +605,7 @@ impl ChatClient {
             return Ok(true);
         }
         let v: Value = serde_json::from_slice(data).map_err(|_| ApiError::Decode)?;
-        let over = b.over;
-        b.judge(data, &v, "delta");
+        b.strict.read(data, true);
         let choice = self.choice(&v)?;
         if let Some(n) = used(&v) {
             b.done.used_tokens = n;
@@ -695,14 +613,13 @@ impl ChatClient {
         let Some(choice) = choice else {
             return Ok(false);
         };
-        let text = b.add(&choice["delta"], over);
+        let text = b.add(&choice["delta"]);
         if !text.is_empty() {
             on_text(&text);
         }
         if let Some(f) = choice["finish_reason"].as_str() {
             b.done.finish_reason = Some(f.to_owned());
         }
-        b.end(&choice["finish_reason"]);
         Ok(false)
     }
 
@@ -750,7 +667,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{ChatClient, Completion, Reach, Reached, Reading};
+    use super::{ChatClient, Completion, Reach, Reached, Reading, Whole};
     use crate::redact::Redactor;
 
     #[test]
@@ -942,7 +859,10 @@ mod tests {
             if rand.below(2) == 0 {
                 body.push_str(&format!("data: [DONE]{newline}{newline}"));
             }
-            let got = read(&client, body.as_bytes(), &mut rand);
+            let mut got = read(&client, body.as_bytes(), &mut rand);
+            // 책상은 `index` 없는 조각도 잇지만, 짐작한 것이라 온전하다고 하지 않는다.
+            let whole = if indexed { Whole::Yes } else { Whole::Unknown };
+            assert_eq!(std::mem::take(&mut got.whole), whole, "{round}: {body}");
             let first = want.get_or_insert_with(|| got.clone());
             assert_eq!(&got, first, "{round}: {body}");
         }
