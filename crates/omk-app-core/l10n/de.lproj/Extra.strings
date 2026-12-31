@@ -186,7 +186,7 @@
 "chat.folder.private" = "In .openmake und .git sind keine Unterhaltungen möglich. Wählen Sie einen anderen Ordner.";
 "chat.folder.home" = "Damit wird Ihr gesamter Benutzerordner geöffnet. Empfohlen wird ein Projektordner.";
 "chat.folder.shared" = "Dieser Ordner ist auch mit Aufgaben im Web verbunden. Wenn beide dieselbe Datei bearbeiten, kann eine Änderung abgelehnt werden.";
-"chat.notSent.command" = "Befehle mit / werden in der App nicht verwendet. Nutzen Sie die Schaltflächen im Fenster.";
+"chat.notSent.command" = "Dieser Befehl wird in der App nicht verwendet. Nutzen Sie die Schaltflächen im Fenster.";
 "chat.notSent.long" = "Der Text ist zu lang. Senden Sie ihn in Teilen.";
 "chat.notSent.now" = "Sie können gerade nichts senden.";
 "connect.send.title" = "Schlüssel senden?";

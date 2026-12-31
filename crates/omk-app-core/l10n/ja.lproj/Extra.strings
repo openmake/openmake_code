@@ -186,7 +186,7 @@
 "chat.folder.private" = ".openmake と .git の中では会話できません。別のフォルダを選んでください。";
 "chat.folder.home" = "ホームフォルダ全体を開きます。プロジェクトのフォルダを選ぶことをおすすめします。";
 "chat.folder.shared" = "このフォルダは Web のタスクにも接続されています。同じファイルを同時に編集すると、一方が拒否されることがあります。";
-"chat.notSent.command" = "アプリでは / で始まるコマンドを使いません。ウインドウのボタンを使ってください。";
+"chat.notSent.command" = "このコマンドはアプリでは使いません。ウインドウのボタンを使ってください。";
 "chat.notSent.long" = "文章が長すぎます。分けて送ってください。";
 "chat.notSent.now" = "今は送信できません。";
 "connect.send.title" = "キーを送信しますか？";
