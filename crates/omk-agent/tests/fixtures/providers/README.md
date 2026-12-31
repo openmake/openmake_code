@@ -7,15 +7,29 @@
 | `llamacpp-*.sse` | llama.cpp `llama-server` b10964 | 2026-12-27 |
 | `ollama-*.sse` | Ollama 0.40.26 | 2026-12-27 |
 
-아래는 실제로 받은 것이 아니다. 공개된 규격이나 서버의 코드에 적힌 칸으로 만들었다(2027-01-01). 실제 응답을 받으면 바꾼다.
+| `openmake-*` | openmake_llm v1.232.8 뒤의 `dev`. 실제 라우터와 클라이언트를 가짜 모델 서버에 붙여, `X-OpenMake-Raw: 1` 로 받은 바이트 | 2027-01-01 |
+
+아래는 서버의 공개 문서에 실린 본보기 응답이다(2027-01-01 에 봄). 같은 규칙으로 글과 id 를 바꿨다.
+
+| 파일 | 실린 곳 |
+|---|---|
+| `openai-text.sse` | OpenAI API 명세(`openai-openapi`)의 chat completions 스트림 본보기. `obfuscation` 은 같은 명세의 조각 본보기에서 |
+| `openai-tool.json` | 같은 명세의 도구 호출 본보기 |
+| `openrouter-text.sse` | OpenRouter 의 Streaming 문서 "The final usage chunk". 문서가 `...` 로 줄인 칸은 같은 쪽의 다른 조각에서 |
+| `openrouter-reasoning.json` | OpenRouter 의 API 개요에 실린 실제 출력. 문서가 줄인 사용량은 같은 쪽의 다른 본보기에서 |
+| `cut/openrouter-error.sse` | OpenRouter 의 Streaming 문서, 도중에 난 오류 |
+| `groq-text.json` | Groq API 문서의 본보기 응답 |
+
+아래는 온전한 본보기를 찾지 못해, 공개된 규격이나 서버의 코드에 적힌 칸으로 만들었다(2027-01-01). 실제 응답을 받으면 바꾼다.
 
 | 파일 | 꼴을 옮긴 곳 |
 |---|---|
-| `openmake-tool.sse` | openmake_llm 의 `openai-compat-raw.ts`(앱이 늘 부르는 길) |
 | `openai-tool.sse` | openai-python 의 `chat_completion_chunk.py`, `completion_usage.py` |
-| `vllm-tool.sse` | vLLM 의 `chat_completion/protocol.py` 와 그것이 쓰는 형 |
+| `vllm-tool.sse`, `vllm-stop.sse` | vLLM 의 `chat_completion/protocol.py`, `serving.py`. `vllm-stop.sse` 의 첫 조각은 Reasoning Outputs 문서의 본보기 |
 | `openrouter-reasoning.sse` | OpenRouter API 문서의 응답 형 |
 | `groq-text.sse` | groq-python 의 `chat_completion_chunk.py` |
+
+`cut/` 는 답이 온전하지 않은 본보기다.
 
 ## 서버마다 다른 것
 

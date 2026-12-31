@@ -1,0 +1,30 @@
+{
+  "id": "chatcmpl-0",
+  "object": "chat.completion",
+  "created": 0,
+  "model": "m",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "안녕"
+      },
+      "logprobs": null,
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "queue_time": 0.037493756,
+    "prompt_tokens": 18,
+    "prompt_time": 0.000680594,
+    "completion_tokens": 556,
+    "completion_time": 0.463333333,
+    "total_tokens": 574,
+    "total_time": 0.464013927
+  },
+  "system_fingerprint": "fp_0",
+  "x_groq": {
+    "id": "req_0"
+  }
+}

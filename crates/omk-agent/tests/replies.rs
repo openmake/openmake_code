@@ -619,32 +619,69 @@ fn an_end_that_contradicts_itself_is_not_whole() {
     }
 }
 
+/// 서버의 본보기 응답 하나 — `.sse` 는 스트림, `.json` 은 한 번에 온 것이다.
+fn sample(kind: &str, body: String) -> Reply {
+    match kind {
+        "sse" => stream(body),
+        _ => reply("200 OK", "application/json", body.into_bytes(), 4096),
+    }
+}
+
+/// `fixtures/providers` 아래의 본보기 — 이름, 꼴, 본문.
+fn samples(under: &str) -> Vec<(String, String, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/providers");
+    let files = std::fs::read_dir(dir.join(under)).unwrap();
+    let files = files.filter_map(|f| {
+        let f = f.unwrap();
+        let name = f.file_name().into_string().unwrap();
+        let kind = name.rsplit_once('.')?.1.to_owned();
+        ["sse", "json"].contains(&kind.as_str()).then(|| {
+            let body = std::fs::read_to_string(f.path()).unwrap();
+            (name, kind, body)
+        })
+    });
+    files.collect()
+}
+
 /// 서버마다의 꼴(`fixtures/providers`)은 온전하다. 모르는 칸이 하나 더 오면, 비었어도 온전하다고 하지 않는다.
 #[test]
 fn the_shape_of_each_server_is_whole() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/providers");
-    let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
-    let files: Vec<_> = files
-        .filter(|f| f.extension().is_some_and(|e| e == "sse"))
-        .collect();
-    assert_eq!(files.len(), 10);
+    let files = samples("");
+    assert_eq!(files.len(), 18);
     let mut own = 0;
-    for file in files {
-        let body = std::fs::read_to_string(&file).unwrap();
-        let more = body.replacen("data: {", "data: {\"more\": null, ", 1);
-        for (body, want) in [(body, Whole::Yes), (more, Whole::Unknown)] {
-            let r = direct(vec![stream(body), says("끝")]).0.unwrap();
-            assert_eq!((r.answer.is_empty(), r.whole), (false, want), "{file:?}");
+    for (file, kind, body) in files {
+        let more = body.replacen('{', "{\"more\": null, ", 1);
+        for (body, want) in [(body.clone(), Whole::Yes), (more, Whole::Unknown)] {
+            let r = direct(vec![sample(&kind, body), says("끝")]).0.unwrap();
+            assert_eq!((r.answer.is_empty(), r.whole), (false, want), "{file}");
         }
         // 우리 서버의 것은 우리 서버로 붙어서도 본다.
-        if file.file_name().is_some_and(|n| n == "openmake-tool.sse") {
-            let body = std::fs::read_to_string(&file).unwrap();
-            let r = go(vec![stream(body), says("끝")], 5, true).0.unwrap();
-            assert_eq!((r.answer.as_str(), r.whole), ("끝", Whole::Yes));
+        if file.starts_with("openmake-") {
+            let r = go(vec![sample(&kind, body), says("끝")], 5, true)
+                .0
+                .unwrap();
+            assert_eq!(
+                (r.answer.is_empty(), r.whole),
+                (false, Whole::Yes),
+                "{file}"
+            );
             own += 1;
         }
     }
-    assert_eq!(own, 1);
+    assert_eq!(own, 3);
+}
+
+/// 도중에 끊긴 본보기(`fixtures/providers/cut`)는 온전하다고 하지 않는다.
+#[test]
+fn the_shape_of_a_broken_end_is_not_whole() {
+    let files = samples("cut");
+    assert_eq!(files.len(), 2);
+    for (file, kind, body) in files {
+        let r = direct(vec![sample(&kind, body)]).0;
+        let whole = r.ok().map(|r| r.whole);
+        let want = (!file.contains("error")).then_some(Whole::Cut);
+        assert_eq!(whole, want, "{file}");
+    }
 }
 
 /// 책상은 `index` 없는 조각을 짐작해 잇는다. 그 짐작에 묻혀 사라진 것이 있으면 온전하지 않다.
