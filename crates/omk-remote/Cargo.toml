@@ -1,0 +1,18 @@
+[package]
+name = "omk-remote"
+description = "폰 화면과 PC 사이의 암호·전송 핵심 — 짝짓기·맺기·묶음 잠그기·패스키 확인. 네트워크와 앱에 닿지 않는다"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ring = "0.17.14"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# 다 쓴 비밀을 메모리에서 지운다. TLS 가 이미 쓰는 크레이트다.
+zeroize = "1.9.1"
+
+[lints]
+workspace = true
