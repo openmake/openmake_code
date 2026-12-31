@@ -64,20 +64,27 @@ pub(crate) fn may_answer(raw: &[u8], v: &Value, said: &str) -> bool {
     let calls = &part["tool_calls"];
     let odd_call = |c: &Value| {
         let f = &c["function"];
-        odd(c, CALL)
+        // `null` 은 부르기가 아니다.
+        !c.is_object()
+            || odd(c, CALL)
             || ["id", "index", "type"].iter().any(|k| !is_label(&c[*k]))
+            || !(c["type"].is_null() || c["type"] == "" || c["type"] == "function")
             || odd(f, FUNCTION)
             || !is_said(&f["name"])
     };
     let odd_text = |p: &Value| odd(p, TEXT) || !(p["type"].is_null() || p["type"] == "text");
     let details = &part["reasoning_details"];
-    let odd_thought =
-        |t: &Value| odd(t, THOUGHT) || THOUGHT.iter().any(|k| !is_said(&t[*k]) && !t[*k].is_u64());
+    let odd_thought = |t: &Value| {
+        !t.is_object()
+            || odd(t, THOUGHT)
+            || THOUGHT.iter().any(|k| !is_said(&t[*k]) && !t[*k].is_u64())
+    };
 
     let odd_place = |v: &Value, known: &[&[&str]]| {
         odd(v, &[&known.concat(), COUNTS].concat()) || COUNTS.iter().any(|k| !is_count(&v[*k]))
     };
     named_twice(raw)
+        || !v.is_object()
         || odd_place(v, &[LABELS, NAMES, &["choices", "error", "x_groq"]])
         || LABELS.iter().any(|k| !is_label(&v[*k]))
         // Groq 은 답을 그친 까닭을 여기의 `error` 에 적는다.
@@ -85,6 +92,7 @@ pub(crate) fn may_answer(raw: &[u8], v: &Value, said: &str) -> bool {
         || !is_label(&v["x_groq"]["id"])
         || !is_list(choices)
         || items(choices).len() > 1
+        || items(choices).iter().any(|c| !c.is_object())
         || odd_place(choice, &[NAMES, &["index", said]])
         // 둘째 선택지의 글이 첫째의 것에 섞인다.
         || !(choice["index"].is_null() || choice["index"] == 0)
@@ -228,6 +236,13 @@ mod tests {
         for v in [
             json!("답"),
             json!(["답"]),
+            // 있어야 하는 것이 `null` 이다.
+            json!(null),
+            json!({"choices": [null]}),
+            said(json!({"tool_calls": [null]})),
+            said(json!({"tool_calls": [{"function": {"name": "f"}}, null]})),
+            said(json!({"tool_calls": [{"type": "새 것", "function": {"name": "f"}}]})),
+            said(json!({"reasoning_details": [null]})),
             json!({"response": "답"}),
             json!({"message": {"content": "답"}}),
             // 참·거짓과 수로도 덜 왔다고 할 수 있다.

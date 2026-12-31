@@ -606,6 +606,77 @@ fn an_end_that_contradicts_itself_is_not_whole() {
     }
 }
 
+/// 갖출 것이 빠진 부르기는 뒤에서 지어 채운다. 그 말은 온전하지 않고, 뒤의 답이 정상으로 끝나도 그렇다. 책상이 받는 것은 앞과 같다.
+#[test]
+fn a_call_that_was_filled_in_is_not_whole() {
+    let (yes, unknown) = (Whole::Yes, Whole::Unknown);
+    let good =
+        json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": "{\"x\":1}"}});
+    let but = |at: &str, v: Value| {
+        let mut c = good.clone();
+        *c.pointer_mut(at).unwrap() = v;
+        c
+    };
+    for (calls, want) in [
+        (json!([good]), yes),
+        (json!([good, but("/id", json!("d"))]), yes),
+        (json!([but("/type", json!(null))]), yes),
+        // 인자를 글이 아니라 JSON 으로 주는 것과, 비었다고 분명히 적은 것.
+        (json!([but("/function/arguments", json!({"x": 1}))]), yes),
+        (json!([but("/function/arguments", json!("{}"))]), yes),
+        // 이름
+        (
+            json!([{"id": "c", "function": {"arguments": "{\"x\":1}"}}]),
+            unknown,
+        ),
+        (json!([but("/function/name", json!(null))]), unknown),
+        (json!([but("/function/name", json!(" "))]), unknown),
+        // 인자
+        (json!([{"id": "c", "function": {"name": "f"}}]), unknown),
+        (json!([but("/function/arguments", json!(null))]), unknown),
+        (json!([but("/function/arguments", json!(""))]), unknown),
+        (json!([but("/function/arguments", json!("[1]"))]), unknown),
+        // `id`
+        (json!([but("/id", json!(null))]), unknown),
+        (json!([but("/id", json!(""))]), unknown),
+        (json!([good, but("/function/name", json!("g"))]), unknown),
+        // 부르기가 아닌 것
+        (json!([null]), unknown),
+        (json!([good, null]), unknown),
+        (json!([{"id": "c", "function": null}]), unknown),
+    ] {
+        let said = json!({"content": "앞", "tool_calls": calls});
+        let choice = json!({"message": said, "finish_reason": "tool_calls"});
+        for first in [
+            stream(event(said.clone(), Some("tool_calls"))),
+            plain("200 OK", &json!({"choices": [choice]})),
+        ] {
+            let r = direct(vec![first, says("끝")]).0.unwrap();
+            assert_eq!((r.answer.as_str(), r.whole), ("끝", want), "{calls}");
+        }
+    }
+}
+
+/// 글을 싣는 칸도 부르기도 오지 않은 답은 온전하지 않다. 비었다고 적은 것은 온 것이다.
+#[test]
+fn an_answer_that_never_came_is_not_whole() {
+    for (said, want) in [
+        (json!({"content": ""}), Whole::Yes),
+        (json!({"content": null}), Whole::Unknown),
+        (json!({"role": "assistant"}), Whole::Unknown),
+        (json!({"reasoning": "생각"}), Whole::Unknown),
+    ] {
+        let choice = json!({"message": said, "finish_reason": "stop"});
+        for body in [
+            stream(event(said.clone(), Some("stop"))),
+            plain("200 OK", &json!({"choices": [choice]})),
+        ] {
+            let r = direct(vec![body]).0.unwrap();
+            assert_eq!((r.answer.as_str(), r.whole), ("", want), "{said}");
+        }
+    }
+}
+
 /// 다른 칸은 `finish_reason` 을 대신하지 못하고, 다른 칸이 끝났다고 한 뒤에 글이 또 오면 그 끝을 믿지 않는다.
 #[test]
 fn another_reason_does_not_stand_in_for_the_first() {

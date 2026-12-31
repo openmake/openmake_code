@@ -19,6 +19,8 @@ pub(crate) const NAMES: &[&str] = &[
     "truncated",
 ];
 
+/// 걸러내기의 결과.
+const RESULTS: &[&str] = &["content_filter_results", "prompt_filter_results"];
 /// 도구를 부르며 끝났다는 말.
 const CALLED: &[&str] = &["toolcalls", "toolcall", "tooluse"];
 /// 말을 다 하고 끝났다는 말 — OpenAI·Gemini 의 `stop`, OpenAI 새 API 의 `completed`, Anthropic 의 `end_turn`·`stop_sequence`,
@@ -74,7 +76,8 @@ pub(crate) fn ending(v: &Value, said: &str) -> Ending {
     for place in [v, choice, &choice[said]] {
         for name in NAMES {
             let v = &place[*name];
-            if !is_empty(v) {
+            // 속이 `null` 뿐인 객체는 말이 없는 것이 아니다 — 있어야 할 말이 빠졌다.
+            if !is_blank(v) {
                 e.whole = e.whole.max(e.hear(name, v));
             }
         }
@@ -85,7 +88,7 @@ pub(crate) fn ending(v: &Value, said: &str) -> Ending {
 impl Ending {
     fn hear(&mut self, name: &str, v: &Value) -> Whole {
         match name {
-            "content_filter_results" | "prompt_filter_results" => filtered(name, v),
+            _ if RESULTS.contains(&name) => filtered(name, v),
             // 거절하는 글은 답에 이어 붙는다. 앞의 답이 어디서 멎었는지 모른다.
             "refusal" => Whole::Unknown,
             "truncated" => cut_if(v),
@@ -142,11 +145,23 @@ fn cut_if(v: &Value) -> Whole {
     }
 }
 
-/// 걸러내기의 결과를 칸마다 본다. 걸러내지 않았다고 아는 칸만 지나가고, 하나가 괜찮다고 해서 곁의 것을 믿지 않는다.
+/// 말이 없다. 속은 보지 않는다.
+fn is_blank(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(m) => m.is_empty(),
+        _ => false,
+    }
+}
+
+/// 걸러내기의 결과를 칸마다 본다. 걸러내지 않았다고 아는 칸만 지나가고, 하나가 괜찮다고 해서 곁의 것을 믿지 않는다. 갈래에
+/// 판정이 하나도 없으면 모르는 것이다.
 fn filtered(name: &str, v: &Value) -> Whole {
     let worst = |all: &mut dyn Iterator<Item = Whole>| all.max().unwrap_or(Whole::Yes);
     match (name, v) {
-        _ if is_empty(v) => Whole::Yes,
+        (_, Value::Null) => Whole::Yes,
         ("filtered" | "detected" | "truncated" | "blocked", Value::Bool(true)) => Whole::Cut,
         ("filtered" | "detected", Value::Bool(false)) => Whole::Yes,
         ("severity", Value::String(s)) if s.eq_ignore_ascii_case("safe") => Whole::Yes,
@@ -155,10 +170,12 @@ fn filtered(name: &str, v: &Value) -> Whole {
         ("filtered" | "detected" | "truncated" | "blocked" | "severity" | "prompt_index", _) => {
             Whole::Unknown
         }
+        _ if !RESULTS.contains(&name) && is_empty(v) && v.is_object() => Whole::Unknown,
+        _ if is_blank(v) => Whole::Yes,
         // 갈래 하나, 또는 갈래들.
         (_, Value::Object(m)) => worst(&mut m.iter().map(|(k, v)| filtered(k, v))),
         (_, Value::Array(a)) => {
-            let all = worst(&mut a.iter().map(|v| filtered("", v)));
+            let all = worst(&mut a.iter().map(|v| filtered(name, v)));
             // 목록인 것은 `prompt_filter_results` 뿐이다.
             if name == "prompt_filter_results" {
                 all
@@ -284,11 +301,17 @@ mod tests {
             ("truncated", json!(true), Cut, false),
             ("truncated", json!(false), Yes, false),
             ("truncated", json!(1), Unknown, false),
+            // 칸은 왔는데 있어야 할 말이 없다.
+            ("native_finish_reason", json!({"a": null}), Unknown, true),
+            ("finish_details", json!({"type": null}), Unknown, true),
+            ("incomplete_details", json!({"reason": null}), Unknown, true),
+            ("refusal", json!([null]), Unknown, false),
+            ("truncated", json!({"a": null}), Unknown, false),
         ] {
             assert_eq!(heard(name, &v), [(want, over, false); 3], "{name} {v}");
         }
         for name in super::NAMES {
-            for v in [json!(null), json!(""), json!([]), json!({"a": null})] {
+            for v in [json!(null), json!(""), json!([]), json!({})] {
                 assert_eq!(heard(name, &v), [(Yes, false, false); 3], "{name} {v}");
             }
         }
@@ -306,7 +329,15 @@ mod tests {
                 json!({"jailbreak": {"filtered": false, "detected": false}}),
                 Yes,
             ),
-            (json!({"filtered": false, "hate": {}, "more": null}), Yes),
+            (json!({"filtered": false, "hate": null, "lists": []}), Yes),
+            (json!({"hate": {"filtered": null, "severity": "safe"}}), Yes),
+            (json!({"hate": {}}), Unknown),
+            (json!({"hate": {"filtered": null}}), Unknown),
+            (
+                json!({"hate": {"filtered": false}, "violence": {"severity": null}}),
+                Unknown,
+            ),
+            (json!({"hate": {"filtered": ""}}), Unknown),
             (
                 json!({"a": {"filtered": false}, "b": {"filtered": true}}),
                 Cut,
@@ -358,5 +389,8 @@ mod tests {
             let want = want.max(Unknown);
             assert_eq!(heard(name, &each), [(want, false, false); 3], "{each}");
         }
+        let none = json!([{"prompt_index": 0, "content_filter_results": {}}]);
+        let name = "prompt_filter_results";
+        assert_eq!(heard(name, &none), [(Yes, false, false); 3]);
     }
 }

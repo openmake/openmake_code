@@ -334,6 +334,14 @@ fn a_question_is_as_whole_as_its_subagents() {
         let calls = json!({"tool_calls": [call("l", "list", json!({}))]});
         sse(&[delta(calls, Some(finish))], true, 4096)
     };
+    let nameless = || {
+        let calls = json!([{"id": "l", "function": {"arguments": "{\"x\":1}"}}]);
+        let one = delta(
+            json!({"content": "앞", "tool_calls": calls}),
+            Some("tool_calls"),
+        );
+        sse(&[one], true, 4096)
+    };
     let but = |native| {
         let mut one = delta(json!({"content": "찾"}), Some("stop"));
         one["choices"][0]["native_finish_reason"] = json!(native);
@@ -359,6 +367,8 @@ fn a_question_is_as_whole_as_its_subagents() {
                 vec![list("모르는 말"), ends("찾음", "stop")],
                 Whole::Unknown,
             ),
+            // 이름을 지어 채운 부르기.
+            (vec![nameless(), ends("찾음", "stop")], Whole::Unknown),
             // 답이 시작되기 전의 거절은 말이 아니다.
             (vec![busy, ends("찾음", "stop")], Whole::Yes),
             // 오다 끊긴 것일 수 있다.

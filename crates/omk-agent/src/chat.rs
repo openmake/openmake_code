@@ -1,5 +1,6 @@
 //! chat completions 요청·응답 — 스트리밍과 비스트리밍을 같은 [`Completion`] 으로 모은다.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -135,6 +136,8 @@ struct Building {
     over: bool,
     /// 도구를 부르며 끝났다고 했다.
     to_call: bool,
+    /// 답의 글을 싣는 칸이 왔다. 글이 비었어도 온 것이다.
+    has_text: bool,
 }
 
 impl Building {
@@ -204,6 +207,7 @@ impl Building {
         if !is_text(&part["content"]) {
             self.worsen(Whole::Unknown);
         }
+        self.has_text |= !part["content"].is_null();
         let mut text = written(&part["content"]);
         // 거절하는 글을 따로 주는 서버가 있다.
         text.push_str(part["refusal"].as_str().unwrap_or(""));
@@ -216,21 +220,22 @@ impl Building {
 
     /// 다 온 것 — 인자를 비워 보내는 서버가 있다. 인자가 없는 도구를 부른 것이다(필요한 인자가 있으면 돌지 않는다).
     ///
-    /// `direct` 가 거짓이면 OpenMake 서버다 — 길이 상한에 잘린 인자를 `{}` 로 바꾸고 `tool_calls` 로 끝났다고 하므로, 빈 인자는 잘린 것일 수 있다.
+    /// 갖출 것이 빠져 뒤에서 지어 채울 부르기(`id`, 이름, 인자)는 온전하지 않다. 글도 부르기도 오지 않은 답도 그렇다.
     fn done(mut self, direct: bool) -> Completion {
+        let calls = &self.done.tool_calls;
+        let mut ids = HashSet::new();
+        // 겹친 `id` 는 새로 준다.
+        let sound = calls.iter().all(|c| {
+            !c.id.is_empty() && ids.insert(&c.id) && !c.name.is_empty() && given(c, direct)
+        });
+        let none = calls.is_empty() && (self.to_call || !self.has_text);
+        if !sound || none {
+            self.worsen(Whole::Unknown);
+        }
         for c in &mut self.done.tool_calls {
             if c.arguments.trim().is_empty() {
                 c.arguments = "{}".to_owned();
             }
-        }
-        let calls = &self.done.tool_calls;
-        let sound = |c: &ToolCall| {
-            object(&c.arguments)
-                .and_then(|v| v.as_object().map(|o| direct || !o.is_empty()))
-                .unwrap_or(false)
-        };
-        if !calls.iter().all(sound) || (self.to_call && calls.is_empty()) {
-            self.worsen(Whole::Unknown);
         }
         self.done.whole = self.ended.unwrap_or_default();
         self.done
@@ -299,6 +304,12 @@ impl Building {
         }
         slot.arguments.push_str(&more);
     }
+}
+
+/// 온전한 인자가 왔나. `direct` 가 거짓이면 OpenMake 서버다 — 길이 상한에 잘린 인자를 `{}` 로 바꾸고 `tool_calls` 로 끝났다고 하므로, 빈
+/// 인자는 잘린 것일 수 있다.
+fn given(call: &ToolCall, direct: bool) -> bool {
+    object(&call.arguments).is_some_and(|v| direct || v.as_object().is_some_and(|o| !o.is_empty()))
 }
 
 /// 조각의 이름과 인자. 인자를 글이 아니라 JSON 그대로 주는 서버가 있다.
