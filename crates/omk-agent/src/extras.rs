@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::agents::Access;
 use crate::received::Place;
 use crate::server::{self, Servers};
-use crate::skill::{self, Skill};
+use crate::skill::{self, Skill, SkillWhy};
 use crate::spec::not_run;
 use crate::todo::{self, TodoItem};
 use crate::tools::{Cause, Failed, ToolResult};
@@ -72,7 +72,7 @@ impl Extras {
         file: Option<String>,
         offset: Option<usize>,
         limit: Option<usize>,
-    ) -> Result<String, Failed> {
+    ) -> Result<Result<String, SkillWhy>, Failed> {
         // 닫힌 자리를 모르면 읽지 않는다.
         let closed = core.closed().await;
         let closed = closed.map_err(|e| Failed::new(Cause::Other, e))?;
@@ -80,22 +80,21 @@ impl Extras {
             skill::read(&found, &closed, file.as_deref(), offset, limit)
         })
         .await
-        .map_err(|_| Failed::new(Cause::BadCall, "skill read failed".to_owned()))?
-        .map_err(|e| Failed::new(Cause::BadCall, e))
+        .map_err(|_| Failed::new(Cause::BadCall, "skill read failed".to_owned()))
     }
 
     /// 사람이 직접 부른 스킬 — 읽으면 모델에도 열린다.
-    pub(crate) async fn call_skill(&self, core: &BridgeCore, id: &str) -> Result<String, String> {
+    pub(crate) async fn call_skill(&self, core: &BridgeCore, id: &str) -> Result<String, SkillWhy> {
         if !self.on.skill {
-            return Err("스킬 도구가 꺼져 있습니다".to_owned());
+            return Err(SkillWhy::Other("스킬 도구가 꺼져 있습니다".to_owned()));
         }
         let Some(found) = self.skills.iter().find(|s| s.id == id).cloned() else {
-            return Err(format!("그런 스킬이 없습니다: {id}"));
+            return Err(SkillWhy::Other(format!("그런 스킬이 없습니다: {id}")));
         };
         let text = self
             .read_skill(core, found, None, None, None)
             .await
-            .map_err(|e| e.text)?;
+            .map_err(|e| SkillWhy::Other(e.text))??;
         self.called
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -180,6 +179,7 @@ impl Extras {
                 ));
             };
             let text = self.read_skill(core, found, file, offset, limit).await?;
+            let text = text.map_err(|why| Failed::new(Cause::BadCall, why.to_string()))?;
             return Ok(ToolResult {
                 ok: true,
                 text,

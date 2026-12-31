@@ -364,6 +364,8 @@ pub enum Finished {
     Done,
     /// 사용자가 멈췄다.
     Stopped,
+    /// 앱이 묻지 않고 거절했다. 화면은 끝난 답도 오류도 보이지 않는다.
+    Refused,
     Failed,
 }
 
@@ -1610,6 +1612,7 @@ mod tests {
         for (how, word) in [
             (Finished::Done, "done"),
             (Finished::Stopped, "stopped"),
+            (Finished::Refused, "refused"),
             (Finished::Failed, "failed"),
         ] {
             let mut m = asked();

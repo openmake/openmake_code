@@ -5,6 +5,8 @@ let atIndex = 0;
 let atStart = -1;
 /** 떠 있는 `/` 목록이 무엇으로 그린 것인가. 열리기 전이면 `null`, 떠 있지 않으면 `undefined`. */
 let calledFrom;
+/** 떠 있는 `@` 목록이 무엇으로 그린 것인가. 열리기 전이면 `null`, 떠 있지 않으면 `undefined`. */
+let atFrom;
 let atTurn = 0;
 let composerEls = null;
 /**
@@ -119,6 +121,8 @@ function initComposer() {
   ta.addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     const list = box.querySelector(".atList");
+    // 세션이 열리기를 기다리는 @ 목록도 Esc 로 닫아 둔다. 보이는 것이 없으므로 Esc 의 다른 일은 막지 않는다.
+    if (e.key === "Escape" && atFrom === null) atFrom = undefined;
     if (list && !list.hidden) {
       if (e.key === "Escape") { e.preventDefault(); hideAt(box); return; }
       const last = list.querySelectorAll("button").length - 1;
@@ -185,6 +189,8 @@ function renderComposer() {
   if (ta.value !== S.draft) { ta.value = S.draft; fitInput(ta); hideAt(composerEls.box); }
   // 이름을 치는 사이에 세션이 열리거나 닫히면 목록도 따라간다. 닫아 둔 목록은 다시 열지 않는다.
   if (calledFrom !== undefined && calledFrom !== calledNow()) updateAt(ta, composerEls.box);
+  // 보내는 중인 글은 곧 비워진다. 받아들여지지 않아 남으면 그때 다시 본다.
+  else if (atFrom !== undefined && !S.sending && atFrom !== atNow()) updateAt(ta, composerEls.box);
   const working = isLive() && liveBusy();
   if (composerEls.working && !working) composerEls.freed = Date.now();
   composerEls.working = working;
@@ -219,6 +225,8 @@ const CALLED_FROM = { mine: "chat.called.from.mine", bundle: "chat.called.from.b
 const CALLED_MAX = 100;
 /** 지금 부를 수 있는 이름들. 보는 세션이 열리기 전이면 `null`. */
 function calledNow() { return isLive() && S.liveHead ? S.called : null; }
+/** 지금 파일 이름을 물을 수 있는 세션. 열리기 전이면 `null`, 저장하지 못해 번호가 없는 세션이면 빈 글. */
+function atNow() { return isLive() && S.liveHead ? S.liveId || "" : null; }
 /** `/` 로 시작하는 첫 낱말을 쓰는 중이면 그 이름의 목록. 고르면 채우기만 하고, 무엇인지는 보낸 뒤에 엔진이 정한다. */
 function updateCalled(ta, box, typed) {
   const q = typed.toLowerCase(), from = calledNow();
@@ -256,8 +264,12 @@ async function updateAt(ta, box) {
   if (word && pos > 0 && pos <= word[0].length) { atFiles = null; updateCalled(ta, box, ta.value.slice(1, pos)); return; }
   const before = ta.value.slice(0, pos);
   // 메일 주소의 @ 는 파일이 아니다. 파일의 이름은 열린 세션의 폴더에서만 찾을 수 있다.
-  const m = isLive() && S.liveHead && before.match(/(?:^|\s)@([^\s@]*)$/);
+  const m = before.match(/(?:^|\s)@([^\s@]*)$/);
   if (!m) { hideAt(box); return; }
+  // 세션이 열리는 사이에 친 @ 는 열리면 다시 그린다. Esc 로 닫은 것은 atFrom 이 undefined 라 다시 열지 않는다.
+  const from = atNow();
+  if (from === null) { hideAt(box); atFrom = null; return; }
+  atFrom = from;
   const at = pos - m[1].length - 1;
   const where = S.viewing;
   if (at !== atStart) atFiles = null;
@@ -290,6 +302,7 @@ function hideAt(box) {
   const host = box.querySelector(".atList");
   if (host) host.hidden = true;
   calledFrom = undefined;
+  atFrom = undefined;
   const ta = $("input");
   if (ta) for (const k of ["role", "aria-expanded", "aria-autocomplete", "aria-controls", "aria-activedescendant"]) ta.removeAttribute(k);
   atStart = -1;

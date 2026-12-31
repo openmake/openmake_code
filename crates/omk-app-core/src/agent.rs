@@ -26,7 +26,9 @@ use omk_desk::called::Called;
 use omk_desk::context::{Context, Stop};
 use omk_desk::desk::{Desk, Session, Start, Wants, hiding, known_secrets};
 use omk_desk::early::{Early, Move};
-use omk_desk::front::{Asked, ExecMore, Front, Given, Level, Note, Notes, Progress};
+use omk_desk::front::{
+    Asked, ExecMore, Front, Given, Level, Note, Notes, Progress, Said as Notice,
+};
 use omk_desk::link::Link;
 use omk_desk::providers::{self, Provider};
 use omk_desk::undo_store::UndoStore;
@@ -102,6 +104,8 @@ pub enum End {
     Finished,
     /// 질문이 아니라 되돌리기가 끝났다 — 했든 하지 않았든.
     Undone,
+    /// 앱이 스스로 거절했다 — 모르는 이름, 앱에서 쓰지 않는 명령. 까닭은 앞서 [`Update::Note`] 로 갔다.
+    Refused,
     /// 까닭은 앞서 [`Update::Error`] 로 갔다.
     Failed,
     /// 사용자가 멈췄다.
@@ -1266,10 +1270,11 @@ async fn close(desk: &Desk<'_>) -> bool {
     matches!(timeout(CLOSE, guarded(desk.close())).await, Ok(Some(())))
 }
 
-/// 질문 하나의 끝 — 거절한 것은 묻지 않은 것이다.
+/// 질문 하나의 끝 — 거절한 것과 스킬을 읽지 못한 것은 묻지 않은 것이다.
 enum Turn {
     Done,
     Refused,
+    Unread,
     Failed(Stop),
 }
 
@@ -1337,17 +1342,24 @@ async fn questions(
                 Ok(Called::Filled(f)) => Some(f),
                 Ok(other) => {
                     if let Some(line) = refused(&other, &text, strings) {
-                        out.update(Update::Error(line, None));
+                        out.update(Update::Note(line));
                     }
                     return Turn::Refused;
                 }
                 Err(why) => {
-                    let line = strings.line(&Words {
+                    let clean = |t: &String| session.tools.clean(t);
+                    let why = Notice {
+                        given: why.given.iter().map(clean).collect(),
+                        text: clean(&why.text),
+                        ..why
+                    };
+                    let words = said::told(&why).unwrap_or_else(|| Words {
                         text: Text::key(key!("chat.called.skillUnread")),
-                        given: vec![Beside::Got(None, session.tools.clean(&why))],
+                        given: vec![Beside::Got(None, why.text)],
                     });
+                    let line = strings.line(&words);
                     out.update(Update::Error(line, None));
-                    return Turn::Refused;
+                    return Turn::Unread;
                 }
             };
             let asked = match filled {
@@ -1384,7 +1396,8 @@ async fn questions(
         let (end, cut) = match ended {
             Ok(Some(Turn::Done)) => (End::Finished, None),
             // 까닭은 앞서 `Update::Error` 로 갔다.
-            Ok(Some(Turn::Refused)) => (End::Failed, None),
+            Ok(Some(Turn::Refused)) => (End::Refused, None),
+            Ok(Some(Turn::Unread)) => (End::Failed, None),
             Ok(Some(Turn::Failed(why))) => {
                 let action = matches!(&why, Stop::Named(s) if said::mends_in_connect(s.name));
                 let action = action.then_some(Action::Connect);
@@ -1465,10 +1478,10 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use omk_desk::front::Said;
 
     use super::*;
     use crate::l10n::Lang;
+    use omk_desk::front::Said;
 
     /// 모르는 이름은 경로로 적는 법까지 알리고, 내장 이름은 단추를 쓰라고 한다. 물을 것은 거절하지 않는다.
     #[test]

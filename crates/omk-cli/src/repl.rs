@@ -221,7 +221,7 @@ pub(crate) async fn handle(
             }
         }
         Input::Unknown(w) => match desk.called(s, w).await {
-            Err(why) => out::err(&visible::line(&why)),
+            Err(why) => out::err(&visible::line(&why.text)),
             Ok(Called::Filled(f)) => {
                 if f.shell {
                     out::err(if f.skill.is_some() {

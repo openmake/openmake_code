@@ -53,6 +53,13 @@ fn error(all: &[Msg]) -> Option<&Line> {
     })
 }
 
+fn note(all: &[Msg]) -> Option<&Line> {
+    all.iter().find_map(|m| match m {
+        Msg::Update(Update::Note(line)) => Some(line),
+        _ => None,
+    })
+}
+
 fn filled(all: &[Msg]) -> Option<(Option<&str>, Option<&str>)> {
     all.iter().find_map(|m| match m {
         Msg::Update(Update::Filled { filled, skill }) => {
@@ -62,9 +69,10 @@ fn filled(all: &[Msg]) -> Option<(Option<&str>, Option<&str>)> {
     })
 }
 
-fn failed() -> Msg {
+/// 묻지 않고 끝난 턴.
+fn unasked(end: End) -> Msg {
     Msg::Done {
-        end: End::Failed,
+        end,
         ran_command: false,
     }
 }
@@ -107,9 +115,10 @@ fn a_called_name_is_filled_and_an_unknown_one_never_reaches_the_model() {
     for (text, says) in [("/없음 지금", "/tmp/"), ("/undo", "단추")] {
         engine.send(text.into());
         let all = done(&rx);
-        let why = &error(&all).unwrap().text;
+        let why = &note(&all).unwrap().text;
         assert!(why.contains(says), "{why}");
-        assert_eq!(all.last(), Some(&failed()));
+        assert_eq!(error(&all), None);
+        assert_eq!(all.last(), Some(&unasked(End::Refused)));
     }
     assert!(sent(&seen).is_empty());
 
@@ -125,9 +134,8 @@ fn a_called_name_is_filled_and_an_unknown_one_never_reaches_the_model() {
     // 셸 자리는 실행하지 않고, 그렇다고 말한다.
     engine.send("/run".into());
     let all = done(&rx);
-    let note =
-        |m: &Msg| matches!(m, Msg::Update(Update::Note(l)) if l.text.contains("실행하지 않고"));
-    assert!(all.iter().any(note), "{all:?}");
+    let told = note(&all).unwrap();
+    assert!(told.text.contains("실행하지 않고"), "{all:?}");
     engine.send(" /deep 대문 ".into());
     let (text, skill) = filled(&done(&rx))
         .map(|(t, s)| (t.unwrap().to_owned(), s.map(str::to_owned)))
@@ -232,7 +240,8 @@ fn a_command_of_the_folder_is_a_name_only_after_it_is_allowed() {
         engine.send("/theirs 대문".into());
         let all = done(&rx);
         assert_eq!(filled(&all).is_some(), known, "{all:?}");
-        assert_eq!(error(&all).is_some(), !known, "{all:?}");
+        assert_eq!(note(&all).is_some(), !known, "{all:?}");
+        assert_eq!(error(&all), None);
         assert_eq!(sent(&seen).len(), usize::from(known));
         closed(engine, &rx);
     }
@@ -250,10 +259,12 @@ fn a_skill_that_cannot_be_read_is_told() {
     let all = done(&rx);
     let line = error(&all).unwrap();
     assert!(
-        line.text.contains("스킬을 읽지 못했습니다") && line.given.len() == 1,
+        line.text.contains("스킬을 읽지 못했습니다") && line.text.contains("SKILL.md 가 없습니다"),
         "{line:?}"
     );
-    assert_eq!(all.last(), Some(&failed()));
+    let given: Vec<&str> = line.given.iter().map(|g| &*g.text).collect();
+    assert_eq!(given, ["deep"]);
+    assert_eq!(all.last(), Some(&unasked(End::Failed)));
     assert!(sent(&seen).is_empty());
     closed(engine, &rx);
 }

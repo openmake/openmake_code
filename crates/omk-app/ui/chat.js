@@ -255,7 +255,7 @@ function acceptView(v, same) {
   else if (S.opening === undefined && wasLive && !died && oldLive !== S.liveId) S.viewing = S.liveId;
   if (bare && S.viewing !== oldLive) setTabs(openTabs().filter((x) => x !== oldLive));
   if (S.liveId && S.viewing !== S.liveId && oldLive === S.liveId && oldState !== "idle" && oldState !== "opening" &&
-      S.liveState === "idle") S.doneTabs.set(S.liveId, S.liveEnded === "failed" ? "fail" : S.liveEnded === "stopped" ? "stop" : "done");
+      S.liveState === "idle" && S.liveEnded !== "refused") S.doneTabs.set(S.liveId, S.liveEnded === "failed" ? "fail" : S.liveEnded === "stopped" ? "stop" : "done");
   let touched = false;
   for (const b of got) {
     if (b.kind === "tool" && b.change && b.change.path) { touched = true; staleDiff(b.change.path); }

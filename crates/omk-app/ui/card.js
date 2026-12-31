@@ -260,7 +260,9 @@ function tellState(k, headText) {
     now.textContent = waits ? [headText, what].filter(Boolean).join(": ") : "";
   }
   const err = ["error", "offline", "work"].includes(k) && [...lastGroup(curBlocks())].reverse().find((b) => b.kind === "error");
-  const said = waits ? "" : [headText, err ? line(err) : ""].filter(Boolean).join(" ");
+  // 앱이 거절한 질문은 카드가 없다. 까닭은 안내 줄에 있으므로 그것을 말한다.
+  const no = !k && S.ended === "refused" && [...lastGroup(curBlocks())].reverse().find((b) => b.kind === "note");
+  const said = waits ? "" : [headText, err ? line(err) : no ? line(no) : ""].filter(Boolean).join(" ");
   if (live.textContent !== said) live.textContent = said;
 }
 setInterval(() => {

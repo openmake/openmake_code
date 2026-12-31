@@ -174,6 +174,56 @@ pub fn told(said: &Said) -> Option<Told> {
             all().chain([to_open()]).collect(),
         ),
         "extension_more" => (Text::with(key!("said.extensionMore"), nth(0)), vec![]),
+        // 읽지 못한 명령과 스킬. 문장의 끝이 값의 이름을 말한다.
+        "command_too_many" => (Text::with(key!("said.commandTooMany"), nth(0)), vec![]),
+        "command_ignored_key" => (
+            Text::key(key!("said.commandIgnoredKey")),
+            named(&[key!("said.from.command"), key!("said.from.key")]),
+        ),
+        "skill_too_many" => (Text::with(key!("said.skillTooMany"), nth(0)), vec![]),
+        "command_bad_name" => (Text::key(key!("said.commandBadName")), all().collect()),
+        "command_builtin" => (Text::key(key!("said.commandBuiltin")), all().collect()),
+        "command_front_open" => (Text::key(key!("said.commandFrontOpen")), all().collect()),
+        "command_front_big" => (Text::key(key!("said.commandFrontBig")), all().collect()),
+        "command_description_skipped" => (
+            Text::key(key!("said.commandDescriptionSkipped")),
+            all().collect(),
+        ),
+        "command_agent_not_plan_build" => (
+            Text::key(key!("said.commandAgentNotPlanBuild")),
+            all().collect(),
+        ),
+        "command_agent_line_unread" => (
+            Text::key(key!("said.commandAgentLineUnread")),
+            all().collect(),
+        ),
+        "command_build_not_mine" => (Text::key(key!("said.commandBuildNotMine")), all().collect()),
+        "command_empty_template" => (
+            Text::key(key!("said.commandEmptyTemplate")),
+            all().collect(),
+        ),
+        "command_unreadable" => (Text::key(key!("said.commandUnreadable")), all().collect()),
+        "command_link" => (Text::key(key!("said.commandLink")), all().collect()),
+        "command_not_file" => (Text::key(key!("said.commandNotFile")), all().collect()),
+        "command_too_big" => (Text::key(key!("said.commandTooBig")), all().collect()),
+        "command_not_utf8" => (Text::key(key!("said.commandNotUtf8")), all().collect()),
+        "skill_linked" => (Text::key(key!("said.skillLinked")), all().collect()),
+        "skill_bad_name" => (Text::key(key!("said.skillBadName")), all().collect()),
+        "skill_twice" => (Text::key(key!("said.skillTwice")), all().collect()),
+        "skill_no_folder" => (Text::key(key!("said.skillNoFolder")), all().collect()),
+        "skill_no_file" => (Text::key(key!("said.skillNoFile")), all().collect()),
+        "skill_unreadable" => (Text::key(key!("said.skillUnreadable")), all().collect()),
+        "skill_not_file" => (Text::key(key!("said.skillNotFile")), all().collect()),
+        "skill_too_big" => (Text::key(key!("said.skillTooBig")), all().collect()),
+        "skill_not_utf8" => (Text::key(key!("said.skillNotUtf8")), all().collect()),
+        "skill_front_open" => (Text::key(key!("said.skillFrontOpen")), all().collect()),
+        "skill_front_big" => (Text::key(key!("said.skillFrontBig")), all().collect()),
+        "skill_description_unread" => (
+            Text::key(key!("said.skillDescriptionUnread")),
+            all().collect(),
+        ),
+        "skill_no_description" => (Text::key(key!("said.skillNoDescription")), all().collect()),
+        "skill_private" => (Text::key(key!("said.skillPrivate")), all().collect()),
         // 연결 파일.
         "file_private" => (
             Text::key(key!("connect.err.filePrivate")),
@@ -305,6 +355,38 @@ mod tests {
         ];
         needs_cli(&mut none, &s);
         assert_eq!(none.len(), 2);
+    }
+
+    /// 읽지 못한 명령·스킬의 까닭은 화면의 언어로 나온다 — 터미널의 한국어 글을 그대로 붙이지 않는다.
+    #[test]
+    fn why_a_command_or_a_skill_was_not_read_follows_the_language() {
+        const TERMINAL: &str = "명령 x: 터미널의 글";
+        let source = include_str!("said.rs").split("#[cfg(test)]").next();
+        let names: Vec<&str> = (source.unwrap_or_default().split('"').skip(1).step_by(2))
+            .filter(|s| s.starts_with("command_") || s.starts_with("skill_"))
+            .collect();
+        assert_eq!(names.len(), 31, "{names:?}");
+        let hangul = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
+        for name in names {
+            let said = Said::new(name, &["7", "model"], TERMINAL);
+            let (ko, en) = (
+                line(&said, &Strings::new(Lang::Ko)),
+                line(&said, &Strings::new(Lang::En)),
+            );
+            assert!(
+                hangul(&ko.text) && !ko.text.contains(TERMINAL),
+                "{name}: {ko:?}"
+            );
+            assert!(!hangul(&en.text), "{name}: {en:?}");
+            for l in [ko, en] {
+                let beside: Vec<&str> = l.given.iter().map(|g| &*g.text).collect();
+                assert!(
+                    l.text.contains('7') || beside.contains(&"7"),
+                    "{name}: {l:?}"
+                );
+                assert!(!beside.contains(&TERMINAL), "{name}");
+            }
+        }
     }
 
     /// 꾸러미의 폴더와 대화의 폴더는 다른 곳이다. 한 알림에서 같은 이름으로 부르지 않는다.

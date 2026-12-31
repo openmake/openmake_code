@@ -186,6 +186,8 @@ fn every_name_the_app_words_is_said_by_the_engine() {
     assert!(names.len() > 40, "{names:?}");
     let mut engine = Vec::new();
     files(&root.join("../omk-desk/src"), &["rs"], &mut engine);
+    // 스킬을 읽지 못한 까닭은 엔진(omk-agent)이 이름을 붙인다.
+    files(&root.join("../omk-agent/src"), &["rs"], &mut engine);
     for name in names {
         let quoted = format!("\"{name}\"");
         assert!(

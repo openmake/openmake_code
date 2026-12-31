@@ -606,6 +606,18 @@ async function step(name, f) {
       await until('쉼', () => !running());
       assert.equal(model.asked.length, asked + 1, '모르는 이름을 모델에 물었다');
     });
+    await step('세션을 여는 사이에 친 `@` 는 열리면 파일 목록을 보인다', async () => {
+      await press(app, 'chat', 'chat.ide.newSession');
+      let letOpen;
+      model.opens = new Promise((r) => { letOpen = r; });
+      app.folder(work);
+      const options = () => see(app, 'chat', 'all("[role=option]").length');
+      await type(app, 'chat', 'chat.ide.inputPh', '@a.rs');
+      await sleep(500);
+      assert.equal(await options(), 0, '열리기 전에 목록을 보였다');
+      letOpen();
+      await until('파일 하나', () => see(app, 'chat', 'all("[role=option]").some((e) => name(e).includes("a.rs"))'));
+    });
     ok = true;
   } finally {
     if (!ok) console.log(`--- 앱 출력 끝부분\n${app.log.slice(-40).join('\n')}\n창을 못 읽은 수 ${JSON.stringify(app.blind)}`);

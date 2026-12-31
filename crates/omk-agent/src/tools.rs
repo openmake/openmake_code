@@ -476,7 +476,7 @@ impl Tools {
     }
 
     /// 사람이 직접 부른 스킬의 본문 — 읽으면 모델에도 열린다.
-    pub async fn call_skill(&self, id: &str) -> Result<String, String> {
+    pub async fn call_skill(&self, id: &str) -> Result<String, crate::skill::SkillWhy> {
         let text = self.extras.call_skill(&self.core, id).await?;
         Ok(cut(self.clean(&text)))
     }

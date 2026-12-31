@@ -276,6 +276,13 @@ test('거절은 그 세션의 탭에만 있고, 다른 탭의 실패와 멈춤�
   c.all('#tabs .tab .tt')[1].click();
   c.run('stop()');
   await until('멈춤', () => c.$('#tabs .tab .st.stop'));
+  // 앱이 거절한 질문은 끝난 답도 실패도 아니므로 표가 없다.
+  c.all('#tabs .tab .tt')[0].click();
+  c.ask('/없음');
+  await until('도는 중', () => c.run('S.liveState') === 'running');
+  c.all('#tabs .tab .tt')[1].click();
+  await until('거절', () => c.run('S.liveEnded') === 'refused' && c.run('S.liveState') === 'idle');
+  assert.equal(c.text('#tabs .tab .st'), '');
 });
 
 test('파일의 @ 는 글의 처음이나 빈칸 뒤에서, 열린 세션을 볼 때만 뜬다', async (t) => {
@@ -359,8 +366,11 @@ test('/ 목록은 경로와 글의 가운데에서는 뜨지 않고, Esc 로 닫
   c.key('ArrowDown', { on: c.$('#input') });
   c.key('Enter', { on: c.$('#input') });
   await until('보냄', () => c.called('chat_send').length === 1);
-  await c.ended('failed');
+  await until('거절', () => c.E.state === 'idle' && c.E.ended === 'refused' && c.$('#live').textContent.includes('모르는 이름입니다: /없음'));
   assert.equal(none(c), '');
+  assert.ok(c.$('#statusCard').hidden, '거절을 끝난 답이나 오류로 보였다');
+  assert.equal(c.$('#flow .errorBox'), null);
+  assert.match(c.$('#flow .note').textContent, /모르는 이름입니다/);
 });
 
 test('세션이 열리기 전에는 이름을 보이지 않고 한 줄로 말하며, 첫 질문으로 부를 수 있다', async (t) => {
@@ -397,6 +407,66 @@ test('이름을 치는 사이에 세션이 열리면 목록이 따라 뜬다', a
   d.SIM.start();
   await until('열림', () => d.run('!!S.liveHead'));
   assert.equal(names(d), null);
+});
+
+test('@ 를 치는 사이에 세션이 열리면 파일 목록이 따라 뜬다', async (t) => {
+  const shown = (c) => !!c.$('.atList') && !c.$('.atList').hidden;
+  const settle = () => new Promise((r) => setTimeout(r, 60));
+  const opened = async (text, before = () => {}) => {
+    const c = await open(t, 'start=');
+    c.type(text);
+    await settle();
+    assert.equal(shown(c), false, '열리기 전에 목록이 떴다');
+    before(c);
+    c.SIM.start();
+    await until('열림', () => c.run('!!S.liveHead'));
+    await settle();
+    return c;
+  };
+  const c = await opened('고쳐 줘 @sess');
+  assert.equal(shown(c), true);
+  assert.equal(c.$('#input').value, '고쳐 줘 @sess');
+  c.key('Enter', { on: c.$('#input') });
+  assert.equal(c.$('#input').value, '고쳐 줘 @src/auth/session.ts ');
+  assert.equal(c.called('chat_send').length, 0);
+
+  // 메일 주소의 @ 는 파일이 아니다. 닫아 둔 목록과 지운 글의 목록은 세션이 열려도 뜨지 않는다.
+  for (const [text, before] of [
+    ['메일은 name@example.com'],
+    ['고쳐 줘 @sess', (e) => e.key('Escape', { on: e.$('#input') })],
+    ['고쳐 줘 @sess', (e) => e.type('고쳐 줘')],
+  ]) {
+    const d = await opened(text, before);
+    assert.equal(shown(d), false, text);
+    assert.equal(d.called('files_find').length, 0, text);
+  }
+});
+
+test('저장하지 못하는 세션에서도 @ 목록은 한 번만 뜨고, 고르던 자리를 지킨다', async (t) => {
+  const c = await open(t, 'noid=1&start=');
+  c.type('고쳐 줘 @src');
+  c.SIM.start();
+  await until('목록', () => c.all('.atList button').length === 2);
+  c.key('ArrowDown', { on: c.$('#input') });
+  const at = () => c.all('.atList button').findIndex((b) => b.getAttribute('aria-selected') === 'true');
+  assert.equal(at(), 1);
+  // 화면은 세션의 머리말을 받을 때마다 새로 만든다.
+  c.run('S.liveHead = { ...S.liveHead }; renderComposer()');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(at(), 1);
+  assert.equal(c.called('files_find').length, 1);
+});
+
+test('첫 질문의 끝이 @글 이어도, 보내며 세션이 열릴 때 빈 칸에 목록이 뜨지 않는다', async (t) => {
+  const c = await open(t, 'start=');
+  c.type('고쳐 줘 @sess');
+  c.key('Enter', { on: c.$('#input') });
+  await until('보냄', () => c.called('chat_send').length === 1);
+  await until('비움', () => c.$('#input').value === '');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(!c.$('.atList') || c.$('.atList').hidden);
+  assert.equal(c.called('files_find').length, 0);
+  await c.ended('done');
 });
 
 test('채운 글은 접혀 있고, 펴면 글자 그대로 보인다', async (t) => {

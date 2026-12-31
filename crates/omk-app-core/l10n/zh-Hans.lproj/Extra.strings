@@ -186,7 +186,7 @@
 "chat.folder.private" = "不能在 .openmake 或 .git 中进行对话。请选择其他文件夹。";
 "chat.folder.home" = "这会打开整个个人文件夹。建议选择项目文件夹。";
 "chat.folder.shared" = "此文件夹也已连接到网页上的任务。如果同时修改同一文件，其中一方可能会被拒绝。";
-"chat.notSent.command" = "应用中不使用以 / 开头的命令。请使用窗口中的按钮。";
+"chat.notSent.command" = "应用中不使用此命令。请使用窗口中的按钮。";
 "chat.notSent.long" = "文字太长。请分段发送。";
 "chat.notSent.now" = "现在无法发送。";
 "connect.send.title" = "要发送密钥吗？";

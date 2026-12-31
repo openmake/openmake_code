@@ -61,7 +61,7 @@ pub use conversation::{
 pub use diff::{Diff as LineDiff, DiffLine, diff as line_diff};
 pub use evidence::{Asked, Began, Clock, Evidence, EvidenceSink};
 pub use extras::ExtraTools;
-pub use frontmatter::{FRONTMATTER_MAX, Frontmatter, split_frontmatter};
+pub use frontmatter::{FRONTMATTER_MAX, Frontmatter, Unparsed, split_frontmatter};
 pub use guidance::{GUIDANCE_ITEM_MAX_BYTES, Guidance, GuidanceSlot};
 pub use guide::{GUIDE_MAX_BYTES, Guide, instructions};
 pub use mask::{Mask, model_name};
@@ -75,7 +75,7 @@ pub use redact::Redactor;
 pub use run::{AgentError, AgentOptions, Event, Outcome, compact, overhead, run, usage};
 pub use server::{ServerEvent, ServerHook, ServerStatus};
 pub use server_url::{FoundUrl, find_urls, is_exposed};
-pub use skill::{Origin, Skill, scan_skills};
+pub use skill::{Origin, Skill, SkillNotice, SkillWhy, scan_skills};
 pub use todo::{TodoItem, TodoState};
 pub use told_count::{ToldCount, told_count};
 pub use tools::{Cause, Commands, ToolResult, Tools, exit_code, was_rejected};
