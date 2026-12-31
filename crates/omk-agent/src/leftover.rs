@@ -38,6 +38,19 @@ const SAID: &[&str] = &[
     "reasoning",
     "reasoning_details",
 ];
+/// 생각의 조각 하나의 칸.
+const THOUGHT: &[&str] = &[
+    "type",
+    "text",
+    "summary",
+    "data",
+    "signature",
+    "id",
+    "format",
+    "index",
+];
+/// 이름표 하나의 상한(바이트). 이보다 길면 이름이 아니라 글이다 — 모델의 이름이 파일의 경로인 서버가 있다.
+const LABEL_MAX: usize = 512;
 const CALL: &[&str] = &["id", "index", "type", "function"];
 const FUNCTION: &[&str] = &["name", "arguments"];
 const TEXT: &[&str] = &["type", "text"];
@@ -51,8 +64,16 @@ pub(crate) fn may_answer(raw: &[u8], v: &Value, said: &str) -> bool {
     let calls = &part["tool_calls"];
     let odd_call = |c: &Value| {
         let f = &c["function"];
-        odd(c, CALL) || odd(f, FUNCTION) || !is_said(&f["name"])
+        odd(c, CALL)
+            || ["id", "index", "type"].iter().any(|k| !is_label(&c[*k]))
+            || odd(f, FUNCTION)
+            || !is_said(&f["name"])
     };
+    let odd_text = |p: &Value| odd(p, TEXT) || !(p["type"].is_null() || p["type"] == "text");
+    let details = &part["reasoning_details"];
+    let odd_thought =
+        |t: &Value| odd(t, THOUGHT) || THOUGHT.iter().any(|k| !is_said(&t[*k]) && !t[*k].is_u64());
+
     let odd_place = |v: &Value, known: &[&[&str]]| {
         odd(v, &[&known.concat(), COUNTS].concat()) || COUNTS.iter().any(|k| !is_count(&v[*k]))
     };
@@ -61,13 +82,19 @@ pub(crate) fn may_answer(raw: &[u8], v: &Value, said: &str) -> bool {
         || LABELS.iter().any(|k| !is_label(&v[*k]))
         // Groq 은 답을 그친 까닭을 여기의 `error` 에 적는다.
         || odd_place(&v["x_groq"], &[&["id"]])
+        || !is_label(&v["x_groq"]["id"])
         || !is_list(choices)
         || items(choices).len() > 1
         || odd_place(choice, &[NAMES, &["index", said]])
         // 둘째 선택지의 글이 첫째의 것에 섞인다.
         || !(choice["index"].is_null() || choice["index"] == 0)
         || odd_place(part, &[NAMES, SAID])
-        || items(&part["content"]).iter().any(|p| odd(p, TEXT))
+        || !is_label(&part["role"])
+        || !is_said(&part["reasoning_content"])
+        || !is_said(&part["reasoning"])
+        || !is_list(details)
+        || items(details).iter().any(odd_thought)
+        || items(&part["content"]).iter().any(odd_text)
         || !is_list(calls)
         || items(calls).iter().any(odd_call)
 }
@@ -95,15 +122,21 @@ pub(crate) fn is_empty(v: &Value) -> bool {
 }
 
 fn is_label(v: &Value) -> bool {
-    v.is_null() || v.is_string() || v.is_number()
+    match v {
+        Value::String(s) => s.len() <= LABEL_MAX,
+        _ => v.is_null() || v.is_number(),
+    }
 }
 
 fn is_count(v: &Value) -> bool {
     match v {
         Value::Number(_) => true,
         Value::Array(a) => a.iter().all(is_count),
-        // OpenRouter 는 쓰는 이의 키로 불렀는지를 셈에 섞어 적는다.
-        Value::Object(m) => m.iter().all(|(k, v)| k == "is_byok" || is_count(v)),
+        Value::Object(m) => m.iter().all(|(k, v)| match k.as_str() {
+            // OpenRouter 는 쓰는 이의 키로 불렀는지를 셈에 섞어 적는다.
+            "is_byok" => v.is_null() || v.is_boolean(),
+            k => is_count(v) && (is_empty(v) || !NAMES.contains(&k)),
+        }),
         _ => is_empty(v),
     }
 }
@@ -172,7 +205,7 @@ mod tests {
             for v in [
                 json!({}),
                 json!({"choices": [], "usage": {"total_tokens": 3}}),
-                json!({"id": "x", "object": "o", "created": 1, "model": "m", "provider": "p", "system_fingerprint": "f",
+                json!({"id": "x", "object": "o", "created": 1, "model": "m", "provider": "p", "system_fingerprint": "f".repeat(512),
                     "service_tier": "default", "x_groq": {"id": "r", "usage": {"total_tokens": 1}}, "obfuscation": "a1b2", "error": null,
                     "prompt_filter_results": [{"severity": "safe"}],
                     "timings": {"predicted_ms": 1.5}, "stats": {}, "new": [null, "", {"a": []}], "truncated": false,
@@ -180,7 +213,7 @@ mod tests {
                     "choices": [{"index": 0, "finish_reason": "stop", "native_finish_reason": "STOP", "stop_reason": 7,
                         "content_filter_results": {"hate": {"severity": "safe"}}, "logprobs": null, "token_ids": [1],
                         said: {"role": "assistant", "content": [{"type": "text", "text": "답", "annotations": []}], "refusal": null,
-                            "reasoning_content": "생각", "reasoning": "생각", "reasoning_details": [{"text": "생각"}],
+                            "reasoning_content": "생각", "reasoning": "생각", "reasoning_details": [{"type": "reasoning.text", "text": "생각", "signature": null, "index": 0}],
                             "function_call": null, "tool_calls": [call]}}]}),
             ] {
                 assert!(!lost(&v, said), "{v}");
@@ -207,7 +240,24 @@ mod tests {
             json!({"timings": {"over": true}}),
             json!({"x_groq": {"id": "r", "error": "그쳤다"}}),
             json!({"x_groq": {"id": "r", "finish_reason": "length"}}),
+            json!({"x_groq": {"id": {"error": "그쳤다"}}}),
+            json!({"x_groq": {"id": true}}),
             json!({"x_groq": "답"}),
+            json!({"usage": {"is_byok": "답"}}),
+            json!({"usage": {"is_byok": {"truncated": true}}}),
+            json!({"usage": {"truncated": 1}}),
+            json!({"id": "답".repeat(171)}),
+            json!({"id": true}),
+            said(json!({"role": {"truncated": true}})),
+            said(json!({"reasoning": {"truncated": true}})),
+            said(json!({"reasoning_content": ["생각"]})),
+            said(json!({"reasoning_details": "생각"})),
+            said(json!({"reasoning_details": [{"text": "생각", "truncated": true}]})),
+            said(json!({"reasoning_details": [{"text": {"truncated": true}}]})),
+            said(json!({"content": [{"type": "새 것", "text": "답"}]})),
+            said(json!({"tool_calls": [{"id": {"a": 1}, "function": {"name": "f"}}]})),
+            said(json!({"tool_calls": [{"type": true, "function": {"name": "f"}}]})),
+            said(json!({"tool_calls": [{"index": [1], "function": {"name": "f"}}]})),
             json!({"choices": [{"token_ids": ["답"]}]}),
             json!({"choices": [{"error": {"code": 502}}]}),
             said(json!({"partial": true})),

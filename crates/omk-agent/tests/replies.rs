@@ -518,7 +518,8 @@ fn what_was_dropped_unread_is_not_whole() {
 #[test]
 fn an_end_that_contradicts_itself_is_not_whole() {
     let (yes, cut, unknown) = (Whole::Yes, Whole::Cut, Whole::Unknown);
-    let filter = |on: bool| json!({"hate": {"filtered": on, "severity": "low"}});
+    let filter = |on: bool| json!({"hate": {"filtered": on, "severity": "safe"}});
+    let beside = |name: &str, v: Value| json!({"filtered": false, name: v});
     for (name, v, want) in [
         ("native_finish_reason", json!("STOP"), yes),
         ("native_finish_reason", json!("end_turn"), yes),
@@ -538,6 +539,33 @@ fn an_end_that_contradicts_itself_is_not_whole() {
         ),
         ("content_filter_results", filter(false), yes),
         ("content_filter_results", filter(true), cut),
+        // 하나가 괜찮다고 해도 곁의 것을 본다.
+        (
+            "content_filter_results",
+            beside("truncated", json!(true)),
+            cut,
+        ),
+        (
+            "content_filter_results",
+            json!({"hate": beside("truncated", json!(true))}),
+            cut,
+        ),
+        (
+            "content_filter_results",
+            beside("모르는 칸", json!(1)),
+            unknown,
+        ),
+        (
+            "prompt_filter_results",
+            json!([beside("truncated", json!(true))]),
+            cut,
+        ),
+        ("usage", json!({"total_tokens": 1, "is_byok": false}), yes),
+        (
+            "usage",
+            json!({"total_tokens": 1, "is_byok": "더"}),
+            unknown,
+        ),
         ("prompt_filter_results", json!([filter(true)]), cut),
         ("truncated", json!(false), yes),
         ("truncated", json!(true), cut),

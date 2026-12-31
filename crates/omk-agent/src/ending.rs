@@ -85,7 +85,7 @@ pub(crate) fn ending(v: &Value, said: &str) -> Ending {
 impl Ending {
     fn hear(&mut self, name: &str, v: &Value) -> Whole {
         match name {
-            "content_filter_results" | "prompt_filter_results" => filtered(v),
+            "content_filter_results" | "prompt_filter_results" => filtered(name, v),
             // 거절하는 글은 답에 이어 붙는다. 앞의 답이 어디서 멎었는지 모른다.
             "refusal" => Whole::Unknown,
             "truncated" => cut_if(v),
@@ -95,8 +95,14 @@ impl Ending {
                 Whole::Yes
             }
             "finish_details" if v.is_object() => {
-                let known = ["type", "stop", "stop_tokens"];
-                let more = |(k, v): (&String, &Value)| !known.contains(&k.as_str()) && !is_empty(v);
+                let known = |(k, v): (&String, &Value)| match k.as_str() {
+                    "type" => true,
+                    // 멈추게 한 글이나 토큰.
+                    "stop" => v.is_string(),
+                    "stop_tokens" => v.as_array().is_some_and(|a| a.iter().all(Value::is_u64)),
+                    _ => false,
+                };
+                let more = |(k, v)| !is_empty(v) && !known((k, v));
                 let more = v.as_object().is_some_and(|m| m.iter().any(more));
                 let whole = self.word(&v["type"]);
                 if more {
@@ -136,26 +142,32 @@ fn cut_if(v: &Value) -> Whole {
     }
 }
 
-/// 걸러내기의 결과. 등급이 어떻든 `filtered` 가 거짓이면 걸러내지 않은 것이다. 그 말이 없으면 `safe` 만 믿는다.
-fn filtered(v: &Value) -> Whole {
-    let Value::Object(m) = v else {
-        return match v {
-            _ if is_empty(v) => Whole::Yes,
-            Value::Array(a) => a.iter().map(filtered).max().unwrap_or(Whole::Yes),
-            _ => Whole::Unknown,
-        };
-    };
-    let told = m.get("filtered").filter(|f| !f.is_null());
-    let each = m.iter().map(|(k, v)| match k.as_str() {
-        "filtered" if !v.is_null() => cut_if(v),
-        "error" if !is_empty(v) => Whole::Unknown,
-        "prompt_index" => Whole::Yes,
-        "severity" if v == "safe" => Whole::Yes,
-        "detected" if v == false => Whole::Yes,
-        _ if told.is_some() && !v.is_object() && !v.is_array() => Whole::Yes,
-        _ => filtered(v),
-    });
-    each.max().unwrap_or(Whole::Yes)
+/// 걸러내기의 결과를 칸마다 본다. 걸러내지 않았다고 아는 칸만 지나가고, 하나가 괜찮다고 해서 곁의 것을 믿지 않는다.
+fn filtered(name: &str, v: &Value) -> Whole {
+    let worst = |all: &mut dyn Iterator<Item = Whole>| all.max().unwrap_or(Whole::Yes);
+    match (name, v) {
+        _ if is_empty(v) => Whole::Yes,
+        ("filtered" | "detected" | "truncated" | "blocked", Value::Bool(true)) => Whole::Cut,
+        ("filtered" | "detected", Value::Bool(false)) => Whole::Yes,
+        ("severity", Value::String(s)) if s.eq_ignore_ascii_case("safe") => Whole::Yes,
+        // 몇째 글의 것인지.
+        ("prompt_index", v) if v.is_u64() => Whole::Yes,
+        ("filtered" | "detected" | "truncated" | "blocked" | "severity" | "prompt_index", _) => {
+            Whole::Unknown
+        }
+        // 갈래 하나, 또는 갈래들.
+        (_, Value::Object(m)) => worst(&mut m.iter().map(|(k, v)| filtered(k, v))),
+        (_, Value::Array(a)) => {
+            let all = worst(&mut a.iter().map(|v| filtered("", v)));
+            // 목록인 것은 `prompt_filter_results` 뿐이다.
+            if name == "prompt_filter_results" {
+                all
+            } else {
+                all.max(Whole::Unknown)
+            }
+        }
+        _ => Whole::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -243,6 +255,18 @@ mod tests {
                 true,
             ),
             (
+                "finish_details",
+                json!({"type": "stop", "stop": {"truncated": true}}),
+                Unknown,
+                true,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop_tokens": [7, "x"]}),
+                Unknown,
+                true,
+            ),
+            (
                 "incomplete_details",
                 json!({"reason": "max_output_tokens"}),
                 Cut,
@@ -273,49 +297,66 @@ mod tests {
     #[test]
     fn a_filter_is_let_go_only_when_it_took_nothing() {
         for (v, want) in [
-            (json!({"hate": {"filtered": false, "severity": "low"}}), Yes),
-            (json!({"hate": {"severity": "safe"}}), Yes),
             (
-                json!({"jailbreak": {"filtered": false, "detected": true}}),
+                json!({"hate": {"filtered": false, "severity": "safe"}}),
                 Yes,
             ),
-            (json!({"jailbreak": {"detected": false}}), Yes),
+            (json!({"hate": {"severity": "Safe"}}), Yes),
             (
-                json!([{"prompt_index": 0, "content_filter_results": {"hate": {"filtered": false}}}]),
+                json!({"jailbreak": {"filtered": false, "detected": false}}),
                 Yes,
             ),
-            (
-                json!({"lists": {"filtered": false, "details": [{"filtered": false, "id": "a"}]}}),
-                Yes,
-            ),
+            (json!({"filtered": false, "hate": {}, "more": null}), Yes),
             (
                 json!({"a": {"filtered": false}, "b": {"filtered": true}}),
                 Cut,
             ),
-            (
-                json!([{"content_filter_results": {"a": {"filtered": true}}}]),
-                Cut,
-            ),
-            (
-                json!({"lists": {"filtered": false, "details": [{"filtered": true}]}}),
-                Cut,
-            ),
             (json!({"filtered": true}), Cut),
-            (json!({"hate": {"filtered": "yes"}}), Unknown),
-            (json!({"hate": {"severity": "high"}}), Unknown),
+            // 하나가 괜찮다고 해서 곁의 것을 믿지 않는다.
+            (json!({"filtered": false, "truncated": true}), Cut),
+            (json!({"filtered": false, "blocked": true}), Cut),
+            (json!({"hate": {"filtered": false, "truncated": true}}), Cut),
+            (json!({"hate": {"filtered": false, "detected": true}}), Cut),
             (
-                json!({"hate": {"filtered": null, "severity": "low"}}),
+                json!({"hate": {"filtered": false, "severity": "low"}}),
                 Unknown,
             ),
-            (json!({"jailbreak": {"detected": true}}), Unknown),
-            (json!({"hate": true}), Unknown),
-            (json!({"error": {"code": "x"}}), Unknown),
             (json!({"hate": {"filtered": false, "error": "x"}}), Unknown),
+            (
+                json!({"hate": {"filtered": false, "partial": true}}),
+                Unknown,
+            ),
+            (json!({"hate": {"filtered": false, "left": 3}}), Unknown),
+            (json!({"filtered": false, "truncated": false}), Unknown),
+            (json!({"filtered": false, "blocked": false}), Unknown),
+            (json!({"filtered": false, "note": "x"}), Unknown),
+            (json!({"hate": {"filtered": "no"}}), Unknown),
+            (json!({"hate": {"filtered": {"filtered": false}}}), Unknown),
+            (json!({"hate": {"severity": {"filtered": false}}}), Unknown),
+            (json!({"hate": {"severity": "high"}}), Unknown),
+            (json!({"hate": {"prompt_index": "x"}}), Unknown),
+            (json!({"hate": false}), Unknown),
+            (json!({"error": {"code": "x"}}), Unknown),
+            (
+                json!({"lists": {"details": [{"filtered": false}]}}),
+                Unknown,
+            ),
+            (json!({"lists": {"details": [{"filtered": true}]}}), Cut),
             (json!("safe"), Unknown),
         ] {
             for name in ["content_filter_results", "prompt_filter_results"] {
                 assert_eq!(heard(name, &v), [(want, false, false); 3], "{name} {v}");
             }
+        }
+        // 물은 글마다의 결과는 목록으로 온다.
+        let hate = |on: bool| json!({"hate": {"filtered": on, "severity": "safe"}});
+        for (on, want) in [(false, Yes), (true, Cut)] {
+            let each = json!([{"prompt_index": 0, "content_filter_results": hate(on)}]);
+            let name = "prompt_filter_results";
+            assert_eq!(heard(name, &each), [(want, false, false); 3], "{each}");
+            let name = "content_filter_results";
+            let want = want.max(Unknown);
+            assert_eq!(heard(name, &each), [(want, false, false); 3], "{each}");
         }
     }
 }
