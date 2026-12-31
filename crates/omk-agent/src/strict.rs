@@ -296,7 +296,7 @@ const CUT: &[&str] = &[
 ];
 
 /// 끝난 까닭 한 마디. 아는 말만 읽힌다. 서버마다 대소문자와 띄우는 글자가 다르다.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Word {
     /// 빈 글 — 아직 끝나지 않았다.
     None,
@@ -328,12 +328,19 @@ impl<'de> Deserialize<'de> for Word {
     }
 }
 
-/// vLLM 은 멈추게 한 토큰의 번호를 적는다.
+/// vLLM 은 멈추게 한 것을 적는다 — 토큰의 번호이거나 정지 글이다. 다른 서버는 끝난 까닭을 적는다.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Stop {
     Token(#[allow(dead_code, reason = "꼴만 본다")] u64),
     Word(Word),
+    Text(Label),
+}
+
+/// 모르는 까닭일 수 있는 글인가. `</s>` 나 빈 줄 같은 정지 글에는 글자와 숫자 말고도 다른 것이 있다.
+fn is_like_a_word(s: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ');
+    s.chars().all(part)
 }
 
 #[derive(Deserialize)]
@@ -501,9 +508,16 @@ macro_rules! place {
                 let mut e = End { whole: Whole::Yes, over: false, to_call: false };
                 let words = [self.finish_reason, self.native_finish_reason];
                 words.into_iter().flatten().for_each(|w| e.hear(w));
-                match self.stop_reason {
+                match &self.stop_reason {
                     Some(Stop::Token(_)) => e.over = true,
-                    Some(Stop::Word(w)) => e.hear(w),
+                    Some(Stop::Word(w)) => e.hear(*w),
+                    // 정지 글에 걸린 것이라는 말은 같은 자리의 `stop` 이 한다.
+                    Some(Stop::Text(Label(text))) => {
+                        let stopped = Word::Said { exact: true, to_call: false };
+                        if self.finish_reason != Some(stopped) || is_like_a_word(text) {
+                            e.whole = e.whole.max(Whole::Unknown);
+                        }
+                    }
                     None => {}
                 }
                 if let Some(Object(d)) = &self.finish_details {
@@ -1125,6 +1139,47 @@ mod tests {
                 assert_eq!(heard("finish_reason", &json!(word))[1], want, "{word}");
             }
         }
+    }
+
+    /// vLLM 이 적는 정지 글은 같은 자리에서 `stop` 으로 끝났다고 했을 때만 지나간다.
+    #[test]
+    fn a_text_that_stopped_the_answer_needs_a_stop_beside_it() {
+        let at = |reason: Value, stop: &str| {
+            let end = json!({"index": 0, "finish_reason": reason, "stop_reason": stop,
+                "delta": {"content": "답"}});
+            told(&json!({"choices": [end]}).to_string(), true)
+        };
+        let long = "<".repeat(513);
+        for text in ["</s>", "<|im_end|>", "\n\n", "질문:", "###"] {
+            assert_eq!(at(json!("stop"), text), Yes, "{text}");
+            for other in [
+                json!("STOP"),
+                json!("tool_calls"),
+                json!("end_turn"),
+                json!(""),
+                json!(null),
+            ] {
+                assert_eq!(at(other.clone(), text), Unknown, "{other} {text}");
+            }
+            assert_eq!(at(json!("length"), text), Cut, "{text}");
+        }
+        // 모르는 까닭일 수 있거나 정지 글이라기에는 길다.
+        for text in [
+            "pause_turn",
+            "OTHER",
+            "timed out",
+            "v1.2-x",
+            "모르는 말",
+            &long,
+        ] {
+            assert_eq!(at(json!("stop"), text), Unknown, "{text}");
+        }
+        // 잘렸다는 말은 `stop` 이 함께 와도 잘린 것이다.
+        assert_eq!(at(json!("stop"), "max_tokens"), Cut);
+        // 다른 자리의 `stop` 은 대신하지 않는다.
+        let apart = json!({"stop_reason": "</s>", "choices": [
+            {"index": 0, "finish_reason": "stop", "delta": {"content": "답"}}]});
+        assert_eq!(told(&apart.to_string(), true), Unknown);
     }
 
     #[test]
