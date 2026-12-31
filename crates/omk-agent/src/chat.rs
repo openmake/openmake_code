@@ -7,6 +7,7 @@ use std::time::Duration;
 use omk_api::{ApiError, OpenAiClient, OpenAiResponse};
 use serde_json::{Value, json};
 
+use crate::leftover::may_answer;
 use crate::probe::{
     context_from_llamacpp_props, context_from_lmstudio_models, context_from_ollama_ps,
 };
@@ -559,8 +560,12 @@ impl ChatClient {
         if res.is_event_stream() {
             self.read_stream(res, on_text).await
         } else {
-            let v = res.json().await?;
+            let raw = res.bytes().await?;
+            let v: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::Decode)?;
             let mut b = Building::default();
+            if may_answer(&raw, &v, "message") {
+                b.worsen(Whole::Unknown);
+            }
             let choice = self.choice(&v)?.ok_or(ApiError::Decode)?;
             if !choice["message"].is_object() {
                 return Err(ApiError::Decode);
@@ -615,8 +620,16 @@ impl ChatClient {
         chunk: &[u8],
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<bool, ApiError> {
-        for data in r.events.push(chunk) {
+        let mut events = r.events.push(chunk).into_iter();
+        if r.events.lost {
+            r.b.worsen(Whole::Unknown);
+        }
+        while let Some(data) = events.next() {
             if self.read_event(&data, &mut r.b, on_text)? {
+                // 끝이라고 한 뒤에 또 왔다.
+                if events.next().is_some() || r.events.half() {
+                    r.b.worsen(Whole::Unknown);
+                }
                 return Ok(true);
             }
         }
@@ -632,7 +645,7 @@ impl ChatClient {
         let left = r.events.rest();
         let some = left.is_some();
         let rest = left.filter(|d| d == DONE || serde_json::from_slice::<Value>(d).is_ok());
-        if some && rest.is_none() {
+        if r.events.lost || (some && rest.is_none()) {
             r.b.worsen(Whole::Unknown);
         }
         let done = match rest {
@@ -653,6 +666,9 @@ impl ChatClient {
             return Ok(true);
         }
         let v: Value = serde_json::from_slice(data).map_err(|_| ApiError::Decode)?;
+        if may_answer(data, &v, "delta") {
+            b.worsen(Whole::Unknown);
+        }
         let choice = self.choice(&v)?;
         if let Some(n) = used(&v) {
             b.done.used_tokens = n;

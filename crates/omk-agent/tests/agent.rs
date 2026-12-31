@@ -772,6 +772,8 @@ fn chunks_of_real_servers_are_read() {
             assert_eq!((shown.as_str(), done.text.as_str()), (text, text));
             assert_eq!(done.tool_calls, calls);
             assert_eq!(done.finish_reason.as_deref(), Some(finish));
+            // 실제 서버가 주는 칸은 모두 뜻을 안다.
+            assert_eq!(done.whole, omk_agent::Whole::Yes);
             assert!(done.used_tokens > 0);
         }
     });

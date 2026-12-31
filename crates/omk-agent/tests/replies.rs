@@ -441,6 +441,72 @@ fn what_was_not_read_is_not_whole() {
     assert_eq!(r.unwrap().whole, Whole::Unknown);
 }
 
+/// 읽지 않고 버린 것이 답일 수 있으면 온전하다고 하지 않는다. 책상이 받는 글은 앞과 같다.
+#[test]
+fn what_was_dropped_unread_is_not_whole() {
+    let one = |d: Value| event(d, None);
+    let (said, end) = (
+        one(json!({"content": "답"})),
+        event(json!({}), Some("stop")),
+    );
+    let more = one(json!({"content": "더"}));
+    let (yes, unknown) = (Whole::Yes, Whole::Unknown);
+    for (body, want) in [
+        (format!("{said}: ping\r\n{end}{DONE}"), yes),
+        (format!("{said}{end}{DONE}").replace('\n', "\r\n"), yes),
+        (format!("{said}event: x\nid: 1\nretry: 5\n{end}{DONE}"), yes),
+        (format!("{said}: ping\r{more}{end}{DONE}"), unknown),
+        (
+            format!("{said}: ping\r{more}{end}{DONE}").replace("\n\n", "\r\n\n"),
+            unknown,
+        ),
+        (format!("{said}{end}data: [DONE]\r"), unknown),
+        (format!("{said}dat: {{}}\n{end}{DONE}"), unknown),
+        (format!("{said}{end}{DONE}{more}"), unknown),
+        (format!("{said}{end}{DONE}data: {{"), unknown),
+        (
+            format!("{said}data: {{\"response\": \"더\"}}\n\n{end}{DONE}"),
+            unknown,
+        ),
+        (format!("{said}data: \"더\"\n\n{end}{DONE}"), unknown),
+        (
+            format!(
+                "{said}{}{end}{DONE}",
+                one(json!({"artifacts": [{"content": "더"}]}))
+            ),
+            unknown,
+        ),
+        (
+            format!(
+                "{said}data: {{\"choices\": [{{\"delta\": {{\"content\": \"더\", \"content\": \"\"}}}}]}}\n\n{end}{DONE}"
+            ),
+            unknown,
+        ),
+    ] {
+        let r = direct(vec![stream(body.clone())]).0.unwrap();
+        assert_eq!((r.answer.as_str(), r.whole), ("답", want), "{body:?}");
+    }
+    let choice = json!({"message": {"content": "답"}, "finish_reason": "stop"});
+    for (body, want) in [
+        (json!({"choices": [choice]}), yes),
+        (json!({"choices": [choice, choice]}), unknown),
+        (json!({"choices": [choice], "output": "더"}), unknown),
+    ] {
+        let r = direct(vec![plain("200 OK", &body)]).0.unwrap();
+        assert_eq!((r.answer.as_str(), r.whole), ("답", want), "{body}");
+    }
+    // 풀리지 않는 것은 버리지 않고 실패로 끝낸다 — 깨진 글자를 바꿔 넣지도 않는다.
+    for bad in [
+        &b"data: {\"choices\"\n\n"[..],
+        b"data: {\"choices\": [{\"delta\": {\"content\": \"\xff\"}}]}\n\n",
+        b"data:\n\n",
+    ] {
+        let body = [said.as_bytes(), bad, end.as_bytes()].concat();
+        let r = direct(vec![reply("200 OK", "text/event-stream", body, 4096)]).0;
+        assert_eq!(format!("{:?}", r.unwrap_err()), "Api(Decode)");
+    }
+}
+
 /// OpenMake 서버는 잘린 인자를 `{}` 로 바꿔 준다 — 빈 인자의 부르기는 온전한지 모른다. 직접 연결한 서버의 것은 온 그대로다.
 #[test]
 fn empty_arguments_from_openmake_are_not_known_to_be_whole() {
