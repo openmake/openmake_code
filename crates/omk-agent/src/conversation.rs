@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::agents::BUILD_PROMPT;
-use crate::chat::{Message, ToolCall};
+use crate::chat::{Message, ToolCall, Whole};
 use crate::received::{Place, Received, Withdrawn};
 use crate::record;
 use crate::server;
@@ -101,7 +101,8 @@ pub enum How {
 /// 질문 하나가 어떻게 끝났나.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Finish {
-    Done,
+    /// 답이 있다. 온전한지는 따로다. 파일에 판정이 없거나 그때의 기록이 지금과 다르면 모른다.
+    Done(Whole),
     /// 사용자가 멈췄다.
     Stopped,
     Failed,
@@ -110,24 +111,27 @@ pub enum Finish {
 /// 도는 질문 하나의 끝을 적는다 — 버려져도 적으므로, 멈춘 질문도 파일에 멈춘 것으로 남는다.
 pub struct Ending {
     journal: Arc<Mutex<Option<Journal>>>,
-    how: Option<Finish>,
+    /// 끝과, 그때까지의 기록의 수.
+    how: Option<(Finish, usize)>,
 }
 
 impl Ending {
-    pub fn set(&mut self, how: Finish) {
-        self.how = Some(how);
+    /// 질문을 끝낸 `talk` 에 적는다.
+    pub fn set(&mut self, how: Finish, talk: &Conversation) {
+        self.how = Some((how, talk.len()));
     }
 }
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        let how = self.how.unwrap_or(match std::thread::panicking() {
+        let left = || match std::thread::panicking() {
             true => Finish::Failed,
             false => Finish::Stopped,
-        });
+        };
+        let (how, n) = self.how.unwrap_or_else(|| (left(), 0));
         let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(j) = &mut *journal
-            && let Err(e) = j(&record::end(how))
+            && let Err(e) = j(&record::end(how, n))
         {
             // 반쯤 쓴 줄 뒤에 잇지 않는다. 까닭은 다음에 쓸 때 알린다.
             *journal = Some(Box::new(move |_| Err(e.clone())));

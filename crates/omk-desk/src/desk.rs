@@ -1307,12 +1307,11 @@ impl<'a> Desk<'a> {
             },
         )
         .await;
-        let answered = matches!(&done, Ok(d) if !d.answer.trim().is_empty());
-        ending.set(if answered {
-            Finish::Done
-        } else {
-            Finish::Failed
-        });
+        let how = match &done {
+            Ok(d) if !d.answer.trim().is_empty() => Finish::Done(d.whole),
+            _ => Finish::Failed,
+        };
+        ending.set(how, &s.talk);
         drop(ending);
         if let Some(r) = &mut round {
             r.end(&done);

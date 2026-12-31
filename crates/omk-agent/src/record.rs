@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
-use crate::chat::{Message, ToolCall};
+use crate::chat::{Message, ToolCall, Whole};
 use crate::conversation::{Conversation, Finish, How, Settled};
 use crate::received::Received;
 use crate::todo::{ITEMS_MAX, TEXT_MAX, TodoItem, TodoState};
@@ -103,13 +103,27 @@ pub(crate) fn message(n: usize, m: &Message, beside: &Beside<'_>) -> String {
 }
 
 /// 질문 하나의 끝. 옛 판은 모르는 종류라고 알리고 건너뛴다.
-pub(crate) fn end(how: Finish) -> String {
-    let how = match how {
-        Finish::Done => "done",
-        Finish::Stopped => "stopped",
-        Finish::Failed => "failed",
+///
+/// 답이 있으면 온전한지(`answer`)와 그때까지의 기록의 수(`n`)를 함께 적는다. 0.16.6 까지의 판은 두 칸을 쓰지 않는다고 알리고 끝은 그대로 읽는다.
+pub(crate) fn end(how: Finish, n: usize) -> String {
+    let answer = match how {
+        Finish::Done(Whole::Yes) => "whole",
+        Finish::Done(Whole::Cut) => "cut",
+        Finish::Done(Whole::Unknown) => "unknown",
+        Finish::Stopped => return json!({"type": "end", "how": "stopped"}).to_string(),
+        Finish::Failed => return json!({"type": "end", "how": "failed"}).to_string(),
     };
-    json!({"type": "end", "how": how}).to_string()
+    json!({"type": "end", "how": "done", "answer": answer, "n": n}).to_string()
+}
+
+/// 답이 온전했나. `len` 은 지금까지 읽은 기록의 수 — 적을 때와 다르면 그 답의 판정인지 모른다.
+fn whole(f: &mut Fields, len: usize) -> Whole {
+    let (answer, n) = (f.text("answer"), f.number("n"));
+    match answer.as_deref() {
+        Some("whole") if n == Some(len) => Whole::Yes,
+        Some("cut") if n == Some(len) => Whole::Cut,
+        _ => Whole::Unknown,
+    }
 }
 
 /// 도구의 끝. 적혀 있지 않거나 모르는 말이면 `None` — 짐작하지 않는다.
@@ -348,7 +362,7 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
         "end" => {
             // 모르는 말이면 끝을 모르는 것으로 둔다.
             c.restore_end(match f.text("how")?.as_str() {
-                "done" => Some(Finish::Done),
+                "done" => Some(Finish::Done(whole(&mut f, c.len()))),
                 "stopped" => Some(Finish::Stopped),
                 "failed" => Some(Finish::Failed),
                 _ => None,

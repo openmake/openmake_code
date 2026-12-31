@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
-use crate::chat::{Message, ToolCall};
+use crate::chat::{Message, ToolCall, Whole};
 use crate::conversation::Conversation;
 use crate::received::{Place, Received, Withdrawn};
 use crate::record::{Header, Loaded, load};
@@ -368,7 +368,7 @@ fn how_things_ended_is_read_back() {
     let mut ending = c.ending();
     c.push(call("a"));
     c.push_result(result.clone(), None, settled.clone());
-    ending.set(Finish::Done);
+    ending.set(Finish::Done(Whole::Yes), &c);
     drop(ending);
     c.push_question("둘", "m2", str::to_owned);
     // 도는 중에 버려졌다.
@@ -391,7 +391,7 @@ fn how_things_ended_is_read_back() {
     assert_eq!(
         ends(&l.conversation),
         [
-            (Some(settled), Some(Finish::Done)),
+            (Some(settled), Some(Finish::Done(Whole::Yes))),
             (None, Some(Finish::Stopped))
         ]
     );
@@ -430,7 +430,7 @@ fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
     use crate::conversation::{Finish, Speaker, Told};
     const Q0: &str = r#"{"type":"user","n":0,"text":"하나"}"#;
     const A0: &str = r#"{"type":"assistant","n":1,"text":"끝난 답","tool_calls":[]}"#;
-    const DONE: &str = r#"{"type":"end","how":"done"}"#;
+    const DONE: &str = r#"{"type":"end","how":"done","answer":"whole","n":2}"#;
     const Q1: &str = r#"{"type":"user","n":2,"text":"둘"}"#;
     const A1: &str = r#"{"type":"assistant","n":3,"text":"끊긴 답","tool_calls":[]}"#;
     const STOPPED: &str = r#"{"type":"end","how":"stopped"}"#;
@@ -443,7 +443,8 @@ fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
             .collect();
         (ends, back.conversation.last_finish(), back.notices.len())
     };
-    let (done, stopped) = (Some(Finish::Done), Some(Finish::Stopped));
+    let done = Some(Finish::Done(Whole::Yes));
+    let stopped = Some(Finish::Stopped);
     let all = [Q0, A0, DONE, Q1, A1, STOPPED];
     assert_eq!(ends(&all), (vec![done, stopped], stopped, 0));
     assert_eq!(ends(&all[..5]), (vec![done, None], None, 0));
@@ -453,6 +454,7 @@ fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
         "{\"type\":\"us",
         r#"{"type":"새 것"}"#,
         r#"{"type":"end","how":"done","새 칸":1}"#,
+        r#"{"type":"end","how":"stopped","answer":"whole","n":4}"#,
     ] {
         let (ends, _, notices) = ends(&[&all[..], &[odd]].concat());
         assert_eq!((ends, notices), (vec![None, None], 1), "{odd}");
@@ -462,6 +464,22 @@ fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
     assert_eq!(ends(&[Q0, A0, DONE, later]), (vec![done, None], done, 0));
     let twice = [Q0, A0, STOPPED, DONE];
     assert_eq!(ends(&twice), (vec![None], done, 0));
+    // 판정이 없거나(0.16.6 까지의 판), 모르는 말이거나, 적을 때와 기록의 수가 다르면 온전한지 모른다. 알릴 것은 아니다.
+    for (end, want) in [
+        (r#","answer":"cut","n":2"#, Whole::Cut),
+        (r#","answer":"unknown","n":2"#, Whole::Unknown),
+        ("", Whole::Unknown),
+        (r#","answer":"whole""#, Whole::Unknown),
+        (r#","answer":"later","n":2"#, Whole::Unknown),
+        (r#","answer":"whole","n":1"#, Whole::Unknown),
+        (r#","answer":"whole","n":3"#, Whole::Unknown),
+        (r#","answer":"cut","n":3"#, Whole::Unknown),
+        (r#","answer":true,"n":2"#, Whole::Unknown),
+    ] {
+        let line = format!(r#"{{"type":"end","how":"done"{end}}}"#);
+        let want = Some(Finish::Done(want));
+        assert_eq!(ends(&[Q0, A0, &line]), (vec![want], want, 0), "{end}");
+    }
     // 책상에 보일 호출의 끝은 적힌 대로다.
     let call = r#"{"type":"assistant","n":1,"text":"","tool_calls":[{"id":"c","name":"read","arguments":"{}"}]}"#;
     let back = opened(&[Q0, call, STOPPED, "{"]);

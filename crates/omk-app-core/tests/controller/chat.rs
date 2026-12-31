@@ -2,7 +2,7 @@
 
 use std::task::Poll;
 
-use omk_agent::{ChangePolicy, Redactor, Tools, Whole};
+use omk_agent::{ChangePolicy, Finish, Redactor, Tools, Whole};
 use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::called::{CalledName, CalledNames};
 use omk_app_core::chat::model::{
@@ -1473,9 +1473,9 @@ fn an_answer_the_screen_did_not_hear_in_full_never_leaves() {
     }
 }
 
-/// 되살린 대화의 답은 나가지 않는다 — 정상으로 끝났다고 적혀 있어도 길이 상한에 잘렸는지는 파일에 없다. 새로 묻는 것부터 나간다.
+/// 되살린 대화의 답은 온전했다고 적힌 것만 나간다. 도중에 끊겼거나 모르는 것은 어떻게 끝났는지만 나간다.
 #[test]
-fn a_talk_opened_again_gives_no_answers_it_cannot_vouch_for() {
+fn a_talk_opened_again_gives_only_answers_the_file_vouches_for() {
     let a = seen_from_away();
     let mut phone = Phone::new(&a);
     assert_eq!(a.say("고쳐 줘"), None);
@@ -1490,15 +1490,20 @@ fn a_talk_opened_again_gives_no_answers_it_cannot_vouch_for() {
         skill: None,
     };
     let part = &TALK_KEY[..9];
+    let done_as = |whole| Some(Finish::Done(whole));
     let said = vec![
         ask(),
-        Said::Answer(format!("잘린 답 {part}"), Some(Finished::Done)),
+        Said::Answer(format!("모르는 답 {part}"), done_as(Whole::Unknown)),
         ask(),
-        Said::Answer(part.into(), Some(Finished::Stopped)),
+        Said::Answer(part.into(), Some(Finish::Stopped)),
         ask(),
-        Said::Answer(part.into(), Some(Finished::Failed)),
+        Said::Answer(part.into(), Some(Finish::Failed)),
         ask(),
         Said::Answer(part.into(), None),
+        ask(),
+        Said::Answer(format!("잘린 답 {part}"), done_as(Whole::Cut)),
+        ask(),
+        Said::Answer(format!("온전한 답 {TALK_KEY}"), done_as(Whole::Yes)),
     ];
     a.talk(Msg::Past(said, "여기까지".into(), None));
     a.talk(Msg::Opened(Head {
@@ -1506,18 +1511,20 @@ fn a_talk_opened_again_gives_no_answers_it_cannot_vouch_for() {
         ..head()
     }));
     assert!(phone.read(&a));
-    let want = ["unknown", "stopped", "failed", "unknown"].map(Some);
-    assert_eq!(phone.held(), want);
-    assert_eq!(phone.answers(), vec![(false, String::new()); 4]);
+    let held = ["unknown", "stopped", "failed", "unknown", "cut"].map(Some);
+    assert_eq!(phone.held(), [&held[..], &[None]].concat());
+    let mut answers = vec![(false, String::new()); 5];
+    answers.push((false, "온전한 답 [REDACTED]".into()));
+    assert_eq!(phone.answers(), answers);
     let desk = serde_json::to_string(&a.chat().blocks).unwrap();
-    assert_eq!(desk.matches(part).count(), 4, "책상은 모두 본다");
+    assert_eq!(desk.matches(part).count(), 6, "책상은 모두 본다");
     assert!(!desk.contains("held"));
 
     assert_eq!(a.say("고쳐 줘"), None);
     a.talk(text("새 답"));
     a.talk(done(End::Finished));
     assert!(phone.read(&a));
-    assert_eq!(phone.answers()[4..], [(false, "새 답".into())]);
+    assert_eq!(phone.answers()[6..], [(false, "새 답".into())]);
 }
 
 /// 도구의 인자는 가린 뒤에 자른다 — 보이는 끝에 걸친 비밀의 앞부분이 남지 않는다. 책상의 줄은 그대로다.

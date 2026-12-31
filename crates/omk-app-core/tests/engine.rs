@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use omk_agent::{ChangeTold, Whole};
+use omk_agent::{ChangeTold, Finish, Whole};
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
 use omk_app_core::chat::changes::{FileState, UndoneState};
 use omk_app_core::chat::compare::{Changed, Diff, Line as Row};
@@ -1345,7 +1345,7 @@ fn an_escaped_key_is_hidden_and_a_crashed_turn_is_unfinished() {
         }
         (tools, answers)
     };
-    let done = Some(Finished::Done);
+    let done = Some(Finish::Done(Whole::Yes));
     let answers = vec![
         Said::Answer("끝난 답".into(), done),
         Said::Answer("끊긴 답".into(), done),
@@ -1470,14 +1470,15 @@ fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
         panic!("열리지 않았다");
     };
     let cut = "열쇠는 SYN";
-    for (want, said) in [
+    let turns = [
         (Whole::Cut, cut),
         (Whole::Cut, cut),
         (Whole::Cut, "온전"),
         (Whole::Unknown, "온전"),
         (Whole::Cut, "온전"),
         (Whole::Yes, "온전"),
-    ] {
+    ];
+    for (want, said) in turns {
         engine.send("알려 줘".into());
         let all = done(&rx);
         let last = Msg::Done {
@@ -1498,7 +1499,9 @@ fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
         Said::Answer(_, end) => Some(end),
         _ => None,
     });
-    assert_eq!(ends.collect::<Vec<_>>(), [Some(Finished::Done); 6]);
+    // 다시 열어도 그때의 판정 그대로다.
+    let wants = turns.map(|(want, _)| Some(Finish::Done(want)));
+    assert_eq!(ends.collect::<Vec<_>>(), wants);
 }
 
 /// 다른 이름으로 불러 고쳐도 바뀐 것의 이름은 하나다 — 그 이름으로 비교를 연다. 링크를 지운 것은 링크의 이름이다.

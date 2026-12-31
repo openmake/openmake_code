@@ -96,6 +96,7 @@
 | `trim` | `before` — `n` 이 이보다 작은 도구 결과를 줄였다 |
 | `summary` | `before`, `text` — `n` 이 이보다 작은 기록을 요약이 대신한다 |
 | `task` | `turn`(맡긴 `assistant` 의 `n`), `call_id`, `agent`, `entry` — 하위 에이전트의 기록 한 줄(위의 꼴). 이어 할 때 대화에 넣지 않는다. 이 종류를 모르는 옛 판은 건너뛰고 알린다 |
+| `end` | `how`(`done`·`stopped`·`failed`) — 질문 하나의 끝. `done` 이면 `answer`(`whole`·`cut`·`unknown`: 답이 온전한가)와 `n`(그때까지의 기록의 수). `n` 이 읽은 수와 다르거나 두 칸이 없으면 `unknown` 으로 본다. 두 칸을 모르는 옛 판은 쓰지 않는다고 알리고 연다 |
 
 `n` 은 0부터 세는 기록 번호다. 줄이 깨져도 뒤 기록의 번호와 `before` 가 어긋나지 않는다. 옛 판이 잘못 읽을 변경이면 `version` 을 올린다.
 

@@ -1194,9 +1194,7 @@ pub(crate) fn told(
             skill: None,
         },
         // 흐르는 답과 같게 — 숨은 글자와 글 방향 문자를 드러낸다.
-        Once::Said(Speaker::Model, text) => {
-            Said::Answer(visible::page(&hide(text)), finish.map(Finished::from))
-        }
+        Once::Said(Speaker::Model, text) => Said::Answer(visible::page(&hide(text)), finish),
         Once::Called(c) => {
             if c.question != question {
                 question = c.question;
