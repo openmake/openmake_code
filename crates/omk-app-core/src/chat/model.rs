@@ -492,6 +492,8 @@ pub const STORED: u64 = 1 << 40;
 struct Kept {
     block: Block,
     seq: u64,
+    /// 답의 원문. 다른 것은 비어 있다.
+    raw: String,
 }
 
 pub struct Model {
@@ -510,8 +512,6 @@ pub struct Model {
     kept: Vec<Kept>,
     /// 지금 대화를 열며 비운 때 — 그 전을 본 화면은 가진 것을 버려야 한다.
     cleared: u64,
-    /// 열린 답의 원문.
-    raw: String,
     /// 답을 기다리는 물음의 번호. 준비 중에도 온다.
     waiting: Vec<u64>,
     /// 이 질문에서 바뀐 파일.
@@ -544,7 +544,6 @@ impl Model {
             next_id: 1,
             kept: Vec::new(),
             cleared: 0,
-            raw: String::new(),
             waiting: Vec::new(),
             files: Vec::new(),
             running: Vec::new(),
@@ -596,6 +595,7 @@ impl Model {
         self.kept.push(Kept {
             block: make(self.next_id),
             seq: self.seq,
+            raw: String::new(),
         });
         self.next_id += 1;
     }
@@ -605,6 +605,7 @@ impl Model {
         if let Some(Kept {
             block: Block::Answer { open, .. },
             seq,
+            ..
         }) = self.kept.last_mut()
             && *open
         {
@@ -612,7 +613,6 @@ impl Model {
             self.seq += 1;
             *seq = self.seq;
         }
-        self.raw.clear();
     }
 
     fn add_tool(&mut self, call: u64, depth: u8, op: Op, name: String, shown: String) {
@@ -659,6 +659,7 @@ impl Model {
                     ..
                 },
             seq,
+            ..
         }) = self.kept.get_mut(at)
         {
             let told = end.is_ok();
@@ -803,21 +804,30 @@ impl Model {
                 open: true, parts, ..
             },
             seq,
+            raw,
         }) = self.kept.last_mut()
         {
-            self.raw.push_str(text);
-            *parts = blocks::split(&self.raw);
+            raw.push_str(text);
+            *parts = blocks::split(raw);
             self.seq += 1;
             *seq = self.seq;
             return;
         }
-        text.clone_into(&mut self.raw);
         let parts = blocks::split(text);
         self.add(|id| Block::Answer {
             id,
             open: true,
             parts,
         });
+        if let Some(k) = self.kept.last_mut() {
+            text.clone_into(&mut k.raw);
+        }
+    }
+
+    /// 답 `id` 의 나누기 전 글.
+    pub(crate) fn raw(&self, id: u64) -> Option<&str> {
+        let at = self.kept.binary_search_by_key(&id, |k| k.block.id()).ok()?;
+        self.kept.get(at).map(|k| k.raw.as_str())
     }
 
     /// 파일마다 한 줄로 모은다. 질문이 끝날 때 보인다.

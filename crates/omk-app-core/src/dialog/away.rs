@@ -3,6 +3,7 @@
 
 use std::time::Instant;
 
+use omk_agent::{Change, ChangeKind, DiffLine};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -28,18 +29,34 @@ pub struct Piece {
     pub arm_ms: u64,
 }
 
+/// 다른 화면이 볼 물음들.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asks {
+    pub pieces: Vec<Piece>,
+    /// 무엇을 가려야 하는지 몰라 내지 않은 물음의 수. 화면은 "PC 에서 확인하세요"만 보인다.
+    pub untold: usize,
+}
+
 /// 다른 화면에 나갈 글을 가린다. 무엇을 가려야 하는지 알 수 없으면 `None` — 그 글은 내보내지 않는다.
 pub type Hide<'a> = &'a dyn Fn(&str) -> Option<String>;
 
+/// 물음 하나의 보일 것 — 명령이거나 파일 고침이다.
+type Shown = (Option<CommandView>, Option<DetailView>);
+
 /// 다른 화면에서도 답할 수 있는 물음이면 그 화면이 보일 것 전부. 가리면(`hide`) 한 글자라도 달라지는 물음은 책상에서만 답한다 —
-/// 가린 글을 보이고 허락받지 않고, 키를 내보내지도 않는다.
-fn open(
-    c: &Confirm,
-    s: &Strings,
-    hide: Hide<'_>,
-) -> Option<(Option<CommandView>, Option<DetailView>)> {
+/// 가린 글을 보이고 허락받지 않고, 키를 내보내지도 않는다. 책상에서만 답하면 안쪽이, 무엇을 가려야 하는지 모르면 바깥쪽이 `None` 이다.
+fn open(c: &Confirm, s: &Strings, hide: Hide<'_>) -> Option<Option<Shown>> {
+    // 물음의 글을 볼 것 없이 갈래로 정해지는 것도, 가릴 것을 모르면 내지 않는다.
+    hide("")?;
     if c.ask.reach() != Reach::Anywhere {
-        return None;
+        return Some(None);
+    }
+    // 보이는 글은 숨은 글자를 바꿔 적고 줄마다 표시를 붙인다 — 바꾸기 전의 글에서도 찾는다.
+    for text in raw(&c.ask) {
+        if hide(&text)? != text {
+            return Some(None);
+        }
     }
     let shown = match &c.ask {
         Ask::Exec(e) => {
@@ -47,10 +64,6 @@ fn open(
             view.notes.push(s.get(key!("confirm.offline")).to_owned());
             view.sandbox_note = s.get(key!("confirm.sandboxOffline")).to_owned();
             view.all_hint = None;
-            // 보이는 글은 숨은 글자를 바꿔 적는다 — 명령의 원문도 견준다.
-            if hide(&e.command)? != e.command {
-                return None;
-            }
             (Some(view), None)
         }
         Ask::Change(change) => {
@@ -58,11 +71,44 @@ fn open(
             view.all_hint = None;
             (None, Some(view))
         }
-        Ask::Mcp(_) | Ask::Early(_) | Ask::Undo { .. } => return None,
+        Ask::Mcp(_) | Ask::Early(_) | Ask::Undo { .. } => return Some(None),
     };
     // 나갈 글을 통째로 훑는다 — 보이는 칸이 늘어도 빠지지 않는다.
     let all = serde_json::to_value(&shown).ok()?;
-    (hidden(&all, hide)? == all).then_some(shown)
+    Some((hidden(&all, hide)? == all).then_some(shown))
+}
+
+/// 보이는 꼴로 바꾸기 전의 글. 파일 고침은 앞뒤의 글을 줄바꿈으로 이어, 여러 줄에 걸친 것도 찾는다.
+fn raw(ask: &Ask) -> Vec<String> {
+    match ask {
+        Ask::Exec(e) => vec![e.command.clone(), e.base.clone()],
+        Ask::Change(Change { path, real, what }) => {
+            let mut all = vec![path.clone()];
+            all.extend(real.clone());
+            match what {
+                ChangeKind::New(text) => all.push(text.clone()),
+                ChangeKind::Edit(diff) => {
+                    let (mut old, mut new) = (Vec::new(), Vec::new());
+                    for line in &diff.lines {
+                        match line {
+                            DiffLine::Same(l) => {
+                                old.push(l.as_str());
+                                new.push(l.as_str());
+                            }
+                            DiffLine::Removed(l) => old.push(l),
+                            DiffLine::Added(l) => new.push(l),
+                            DiffLine::Skipped(_) => {}
+                        }
+                    }
+                    all.extend([old.join("\n"), new.join("\n")]);
+                }
+                ChangeKind::Delete(_) | ChangeKind::Unlink => {}
+            }
+            all
+        }
+        // 책상에서만 답한다 — 글을 내지 않는다.
+        Ask::Mcp(_) | Ask::Early(_) | Ask::Undo { .. } => Vec::new(),
+    }
 }
 
 /// 안의 글을 모두 가린 것. 가릴 것을 알 수 없으면 `None`.
@@ -80,30 +126,35 @@ pub(crate) fn hidden(v: &Value, hide: Hide<'_>) -> Option<Value> {
 
 impl Dialogs {
     /// 대화가 물은 확인을 모두 조각으로 낸다(줄의 맨 앞이 아니어도). 서버 작업의 물음은 나오지 않는다.
-    /// 받은 때는 여기서 적지 않는다 — 화면이 그리고 나서 [`Dialogs::handed`] 로 적는다.
+    /// 냈다고는 적지 않는다 — 화면이 받은 뒤 [`Dialogs::sent`] 로, 그린 뒤 [`Dialogs::handed`] 로 적는다.
     /// 책상에는 내지 않는다 — 화면에 뜨지 않은 물음의 [`ARM`] 이 책상에서 흐르기 시작한다.
-    /// `hide` 는 대화 글과 같은 가리기다.
-    pub fn pieces(&mut self, seat: Seat, s: &Strings, now: Instant, hide: Hide<'_>) -> Vec<Piece> {
-        let mut out = Vec::new();
+    /// `hide` 는 대화 글과 같은 가리기다. 무엇을 가려야 하는지 모르면 번호도 제목도 내지 않고 수만 센다.
+    pub fn pieces(&self, seat: Seat, s: &Strings, now: Instant, hide: Hide<'_>) -> Asks {
+        let mut out = Asks::default();
         if seat == Seat::Desk {
             return out;
         }
-        for item in &mut self.queue {
+        for item in &self.queue {
             let Kind::Confirm(c) = &item.kind else {
                 continue;
             };
             if !matches!(c.asker, Asker::Chat(_)) {
                 continue;
             }
+            let Some(shown) = open(c, s, hide) else {
+                out.untold += 1;
+                continue;
+            };
             let title = s.get(words(c).title).to_owned();
-            let (reach, body, (command, detail)) = match open(c, s, hide) {
+            let (reach, body, (command, detail)) = match shown {
                 Some(shown) => (Reach::Anywhere, key!("confirm.fromChat"), shown),
                 None => (Reach::DeskOnly, key!("confirm.deskOnly"), (None, None)),
             };
-            item.mark_sent(seat, reach);
-            let shown = item.shown_at(seat).unwrap_or(now);
+            // 앞에 낸 것과 꼴이 다르면 새로 그린 때부터 센다.
+            let same = item.sent_as(seat) == Some(reach);
+            let shown = item.shown_at(seat).filter(|_| same).unwrap_or(now);
             let left = ARM.saturating_sub(now.saturating_duration_since(shown));
-            out.push(Piece {
+            out.pieces.push(Piece {
                 id: item.id,
                 reach,
                 title,
@@ -114,6 +165,18 @@ impl Dialogs {
             });
         }
         out
+    }
+
+    /// 다른 화면이 조각을 받았다 — 이 뒤로만 그 자리가 그렸다고 하거나 답할 수 있다. 받기 전에 그만둔 조회는 여기에 오지 않는다.
+    pub fn sent(&mut self, seat: Seat, pieces: &[(u64, Reach)]) {
+        if seat == Seat::Desk {
+            return;
+        }
+        for item in &mut self.queue {
+            if let Some((_, reach)) = pieces.iter().find(|(id, _)| *id == item.id) {
+                item.mark_sent(seat, *reach);
+            }
+        }
     }
 
     /// 다른 화면이 조각 `ids` 를 `at` 에 그렸다 — 답은 처음 그린 때부터 [`ARM`] 이 지나야 받는다. 이 자리에 낸 적 없는 번호는 버린다.
@@ -158,7 +221,7 @@ impl Dialogs {
                     .shown_at(seat)
                     .is_some_and(|t| now.saturating_duration_since(t) >= ARM)
                 && matches!(&item.kind, Kind::Confirm(c)
-                    if matches!(c.asker, Asker::Chat(_)) && open(c, s, hide).is_some())
+                    if matches!(c.asker, Asker::Chat(_)) && open(c, s, hide).flatten().is_some())
         })?;
         let item = self.queue.remove(at)?;
         let Kind::Confirm(c) = item.kind else {
@@ -190,7 +253,7 @@ mod tests {
 
     use super::super::Answer;
     use super::super::{Ask, Asker, Button, Confirm, Dialogs, Exec, Kind, Outcome, Reach, Seat};
-    use super::{ARM, Piece};
+    use super::{ARM, Asks, Hide, Piece};
     use crate::l10n::{Lang, Strings};
 
     fn ko() -> Strings {
@@ -206,9 +269,17 @@ mod tests {
         d.answer_away(seat, id, yes, t, &ko(), &plain)
     }
 
-    /// 화면이 조각을 묻고 받았다.
+    /// 화면이 조각을 묻고 받았다. 아직 그리지 않았다.
+    fn got(d: &mut Dialogs, seat: Seat, t: Instant, hide: Hide<'_>) -> Vec<Piece> {
+        let pieces = d.pieces(seat, &ko(), t, hide).pieces;
+        let sent: Vec<_> = pieces.iter().map(|p| (p.id, p.reach)).collect();
+        d.sent(seat, &sent);
+        pieces
+    }
+
+    /// 화면이 조각을 묻고 받아 그렸다.
     fn take(d: &mut Dialogs, seat: Seat, t: Instant) -> Vec<Piece> {
-        let pieces = d.pieces(seat, &ko(), t, &plain);
+        let pieces = got(d, seat, t, &plain);
         let ids: Vec<u64> = pieces.iter().map(|p| p.id).collect();
         d.handed(seat, &ids, t);
         pieces
@@ -324,7 +395,7 @@ mod tests {
         let mut d = Dialogs::default();
         d.push(chat(exec(ConfirmKind::Exec, true, false)));
         let t = Instant::now();
-        let id = d.pieces(seat, &ko(), t, &plain)[0].id;
+        let id = got(&mut d, seat, t, &plain)[0].id;
         assert_eq!(say(&mut d, seat, id, true, t + ARM), None);
         assert_eq!(take(&mut d, seat, t + ARM)[0].arm_ms, arm);
         assert_eq!(say(&mut d, seat, id, true, t + ARM + ARM / 2), None);
@@ -344,7 +415,8 @@ mod tests {
         let t = Instant::now();
         let away = take(&mut d, Seat::Away(1), t);
         assert_eq!(away.len(), 2, "맨 앞이 아니어도 나온다");
-        assert_eq!(d.pieces(Seat::Desk, &ko(), t, &plain), []);
+        assert_eq!(d.pieces(Seat::Desk, &ko(), t, &plain), Asks::default());
+        d.sent(Seat::Desk, &[(away[0].id, Reach::Anywhere)]);
         d.handed(Seat::Desk, &[away[0].id], t);
         assert_eq!(d.answer(away[0].id, Button::Run, t + ARM), None);
         // 책상의 창에 떴어도 이 길로는 답하지 못한다.
@@ -446,7 +518,7 @@ mod tests {
         d.handed(seat, &[1], t);
         assert_eq!(say(&mut d, seat, 1, true, t + ARM), None);
         // 낸 뒤 받았다고 한 때부터 0.5초를 센다.
-        let id = d.pieces(seat, &ko(), t, &plain)[0].id;
+        let id = got(&mut d, seat, t, &plain)[0].id;
         d.handed(seat, &[id], t + ARM);
         assert_eq!(say(&mut d, seat, id, true, t + ARM + ARM / 2), None);
         assert!(say(&mut d, seat, id, true, t + ARM * 2).is_some());
@@ -495,7 +567,7 @@ mod tests {
         ] {
             let mut d = Dialogs::default();
             d.push(chat(ask));
-            let piece = d.pieces(seat, &ko(), t, &hide).remove(0);
+            let piece = got(&mut d, seat, t, &hide).remove(0);
             assert_eq!(piece.reach, Reach::DeskOnly);
             assert!(piece.command.is_none() && piece.detail.is_none());
             assert!(!format!("{piece:?}").contains("열쇠"));
@@ -527,20 +599,93 @@ mod tests {
         let mut d = Dialogs::default();
         d.push(chat(Ask::Exec(e)));
         let hide = |x: &str| Some(x.replace(key, "***"));
-        let piece = d
-            .pieces(Seat::Away(1), &ko(), Instant::now(), &hide)
-            .remove(0);
+        let piece = got(&mut d, Seat::Away(1), Instant::now(), &hide).remove(0);
         assert_eq!(piece.reach, Reach::DeskOnly);
     }
 
-    /// 무엇을 가려야 하는지 모르면 글을 내지 않는다.
+    /// 파일 고침도 보이는 꼴로 바꾸기 전의 글에서 찾는다 — 숨은 글자가 든 것과, 여러 줄에 걸친 것.
+    #[test]
+    fn a_key_in_the_raw_change_is_found() {
+        let edit = |lines: Vec<DiffLine>| ChangeKind::Edit(lines.into());
+        let (odd, long) = ("열\u{200b}쇠", "첫 줄\n둘째 줄");
+        let same = || DiffLine::Same("첫 줄".into());
+        for (path, real, what, key) in [
+            ("a.rs", None, edit(vec![DiffLine::Added(odd.into())]), odd),
+            ("a.rs", None, edit(vec![DiffLine::Removed(odd.into())]), odd),
+            (
+                "a.rs",
+                None,
+                edit(vec![same(), DiffLine::Added("둘째 줄".into())]),
+                long,
+            ),
+            (
+                "a.rs",
+                None,
+                edit(vec![same(), DiffLine::Removed("둘째 줄".into())]),
+                long,
+            ),
+            ("a.rs", None, ChangeKind::New(format!("앞\n{long}\n")), long),
+            (odd, None, ChangeKind::Delete(1), odd),
+            ("a.rs", Some(odd), ChangeKind::Unlink, odd),
+        ] {
+            let mut d = Dialogs::default();
+            d.push(chat(Ask::Change(Change {
+                path: path.into(),
+                real: real.map(str::to_owned),
+                what: what.clone(),
+            })));
+            let t = Instant::now();
+            assert_eq!(
+                got(&mut d, Seat::Away(1), t, &plain)[0].reach,
+                Reach::Anywhere
+            );
+            let hide = |x: &str| Some(x.replace(key, "***"));
+            let piece = got(&mut d, Seat::Away(1), t, &hide).remove(0);
+            assert_eq!(piece.reach, Reach::DeskOnly, "{what:?}");
+        }
+    }
+
+    /// 무엇을 가려야 하는지 모르면 번호도 제목도 내지 않는다 — 있다는 수만 안다. 책상에서만 답하는 물음도 같다.
     #[test]
     fn not_knowing_what_to_hide_shows_nothing() {
         let mut d = Dialogs::default();
         d.push(chat(change()));
-        let pieces = d.pieces(Seat::Away(1), &ko(), Instant::now(), &|_| None);
-        assert_eq!(pieces[0].reach, Reach::DeskOnly);
-        assert!(pieces[0].detail.is_none());
+        for ask in desk_only_asks() {
+            d.push(chat(ask));
+        }
+        let (seat, t) = (Seat::Away(1), Instant::now());
+        let all = 1 + desk_only_asks().len();
+        let asks = d.pieces(seat, &ko(), t, &|_| None);
+        let want = Asks {
+            pieces: Vec::new(),
+            untold: all,
+        };
+        assert_eq!(asks, want);
+        let asks = d.pieces(seat, &ko(), t, &plain);
+        assert_eq!((asks.pieces.len(), asks.untold), (all, 0));
+        // 앞서 받아 그린 것도, 모르는 동안에는 답을 받지 않는다.
+        let id = take(&mut d, seat, t)[0].id;
+        assert_eq!(
+            d.answer_away(seat, id, true, t + ARM, &ko(), &|_| None),
+            None
+        );
+        assert!(say(&mut d, seat, id, true, t + ARM).is_some());
+    }
+
+    /// 조각을 만들기만 하고 건네지 못했으면, 번호를 알아도 그렸다고 하거나 답하지 못한다.
+    #[test]
+    fn a_piece_that_was_not_taken_takes_no_answer() {
+        let mut d = Dialogs::default();
+        d.push(chat(change()));
+        let (seat, t) = (Seat::Away(1), Instant::now());
+        let id = d.pieces(seat, &ko(), t, &plain).pieces[0].id;
+        d.handed(seat, &[id], t);
+        assert_eq!(say(&mut d, seat, id, true, t + ARM), None);
+        // 다른 자리가 받은 것은 이 자리의 것이 아니다.
+        take(&mut d, Seat::Away(2), t);
+        d.handed(seat, &[id], t);
+        assert_eq!(say(&mut d, seat, id, true, t + ARM), None);
+        assert!(say(&mut d, Seat::Away(2), id, true, t + ARM).is_some());
     }
 
     /// 낸 뒤에 가릴 것이 생기면 그 답은 받지 않는다.
@@ -552,10 +697,7 @@ mod tests {
         let id = take(&mut d, seat, t)[0].id;
         let hide = |x: &str| Some(x.replace("값", "***"));
         assert_eq!(d.answer_away(seat, id, true, t + ARM, &ko(), &hide), None);
-        assert_eq!(
-            d.pieces(seat, &ko(), t + ARM, &hide)[0].reach,
-            Reach::DeskOnly
-        );
+        assert_eq!(got(&mut d, seat, t + ARM, &hide)[0].reach, Reach::DeskOnly);
         assert!(!d.is_empty(), "책상에서 답한다");
     }
 }

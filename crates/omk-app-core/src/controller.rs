@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::agent::{self, FindKey, Talk};
 use crate::connect::{self as models, Connect};
-use crate::dialog::{self, Button, Message, Piece, Seat, Then};
+use crate::dialog::{self, Asks, Button, Message, Reach, Seat, Then};
 use crate::host::{HostMsg, Sink, WORKER_THREAD};
 use crate::identity::DEFAULT_SERVER;
 use crate::key;
@@ -49,6 +49,7 @@ mod sessions;
 mod updates;
 
 pub use chat::{AwayView, Ready, Sent};
+use seats::Fresh;
 pub use seats::Signals;
 
 /// 대화의 어느 부분이 바뀌었는가 — 화면마다 필요한 것만 다시 읽게 한다.
@@ -308,10 +309,12 @@ enum Msg {
     Host(u64, HostMsg),
     Dialog(oneshot::Sender<Option<dialog::View>>),
     Answer(u64, Button, oneshot::Sender<bool>),
-    SeatNew(oneshot::Sender<Seat>),
+    SeatNew(oneshot::Sender<Fresh>),
     SeatLeft(Seat),
     Watch(Seat, oneshot::Sender<Option<Signals>>),
-    Asks(Seat, oneshot::Sender<Vec<Piece>>),
+    Asks(Seat, oneshot::Sender<Asks>),
+    /// 화면이 받은 조각.
+    Taken(Seat, Vec<(u64, Reach)>),
     /// 화면이 조각을 그렸다고 알린 때.
     Handed(Seat, Vec<u64>, Instant),
     AskAnswer(Seat, u64, bool, oneshot::Sender<bool>),
@@ -379,10 +382,11 @@ impl Handle {
         self.ask(|tx| Msg::Answer(id, b, tx)).await.unwrap_or(false)
     }
 
-    /// 다른 화면의 자리를 하나 만든다. 번호는 앱이 켜져 있는 동안 되쓰지 않는다. 화면이 끊기면 [`Handle::seat_left`] 를 부른다.
-    /// 기다리다 그만두면 돌려줄 이 없는 자리가 남는다 — 끝까지 기다린다.
+    /// 다른 화면의 자리를 하나 만든다. 번호는 난수이고 앱이 켜져 있는 동안 되쓰지 않는다. 화면이 끊기면 [`Handle::seat_left`] 를 부른다.
+    /// 기다리다 그만두면 자리도 거둔다. 난수를 얻지 못하면 `None`.
+    /// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
     pub async fn seat_new(&self) -> Option<Seat> {
-        self.ask(Msg::SeatNew).await
+        self.ask(Msg::SeatNew).await?.take()
     }
 
     /// 자리가 떠났다 — 신호가 끝나고, 그 뒤의 답은 거절된다.
@@ -391,14 +395,20 @@ impl Handle {
     }
 
     /// 이 자리가 받을 신호 — 부른 뒤에 바뀐 것부터 온다. 준 적 없거나 떠난 자리면 `None`.
+    /// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
     pub async fn watch(&self, seat: Seat) -> Option<Signals> {
         self.ask(|tx| Msg::Watch(seat, tx)).await.flatten()
     }
 
-    /// 다른 화면이 볼 물음 조각들. 조각만 주고, 받았다고 적지 않는다 —
+    /// 다른 화면이 볼 물음 조각들. 끝까지 기다려 받은 것만 그 자리에 낸 것이 된다 — 기다리다 그만두면 그 조각에는 답하지 못한다.
     /// 그렸다고 알릴 때 [`Handle::asks_seen`] 을 부른다. 0.5초는 그때부터 센다.
-    pub async fn asks(&self, seat: Seat) -> Vec<Piece> {
-        self.ask(|tx| Msg::Asks(seat, tx)).await.unwrap_or_default()
+    /// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
+    pub async fn asks(&self, seat: Seat) -> Asks {
+        let asks = self.ask(|tx| Msg::Asks(seat, tx)).await.unwrap_or_default();
+        // 여기부터 돌려주기까지는 멈추는 곳이 없다.
+        let taken = asks.pieces.iter().map(|p| (p.id, p.reach)).collect();
+        self.send(Msg::Taken(seat, taken));
+        asks
     }
 
     /// 다른 화면이 조각을 그렸다고 알린다.
@@ -679,7 +689,10 @@ impl<S: Shell> Controller<S> {
                 let _ = tx.send(self.model.answer(id, b, now));
             }
             Msg::SeatNew(tx) => {
-                let _ = tx.send(self.seats.add());
+                if let Some(seat) = self.seats.add() {
+                    // 받는 쪽이 이미 없으면 여기서 버려져 자리를 거둔다.
+                    let _ = tx.send(Fresh::new(seat, Handle(self.tx.clone())));
+                }
             }
             Msg::SeatLeft(seat) => {
                 if self.seats.has(seat) {
@@ -691,12 +704,17 @@ impl<S: Shell> Controller<S> {
                 let _ = tx.send(self.seats.watch(seat));
             }
             Msg::Asks(seat, tx) => {
-                let mut pieces = Vec::new();
+                let mut asks = Asks::default();
                 if self.seats.has(seat) {
                     let hide = self.hiding();
-                    pieces = (self.model.dialogs()).pieces(seat, &self.strings, now, &hide);
+                    asks = (self.model.dialogs()).pieces(seat, &self.strings, now, &hide);
                 }
-                let _ = tx.send(pieces);
+                let _ = tx.send(asks);
+            }
+            Msg::Taken(seat, pieces) => {
+                if self.seats.has(seat) {
+                    self.model.dialogs().sent(seat, &pieces);
+                }
             }
             Msg::Handed(seat, ids, at) => {
                 if self.seats.has(seat) {

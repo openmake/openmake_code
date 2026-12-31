@@ -22,6 +22,7 @@ use tokio::sync::oneshot;
 use super::sessions::Found;
 use super::{Controller, Handle, Msg, Shell};
 use crate::agent::{self, End, FindKey, Open, Talk, last_name, where_it_is};
+use crate::chat::blocks;
 use crate::chat::called::unknown;
 use crate::chat::compare::{Changed, Diff};
 use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State, Update, View};
@@ -55,8 +56,14 @@ pub struct AwayView {
 }
 
 impl AwayView {
-    /// 무엇을 가려야 하는지 모르면 `None`.
-    fn of(view: View, changed_files: usize, hide: Hide<'_>) -> Option<AwayView> {
+    /// `view` 는 `model` 의 것. 무엇을 가려야 하는지 모르면 `None`.
+    fn of(mut view: View, model: &Model, hide: Hide<'_>) -> Option<AwayView> {
+        // 답은 꾸밈과 색으로 나뉘어 있다 — 토막마다 가리면 여러 토막에 걸친 비밀이 남는다.
+        for block in &mut view.blocks {
+            if let Block::Answer { id, open, parts } = block {
+                *parts = blocks::split_hidden(model.raw(*id)?, *open, hide)?;
+            }
+        }
         Some(AwayView {
             seq: view.seq,
             from: view.from,
@@ -66,7 +73,7 @@ impl AwayView {
                 None => None,
             },
             blocks: hidden(&serde_json::to_value(&view.blocks).ok()?, hide)?,
-            changed_files,
+            changed_files: model.changed_files(),
             can_stop: match view.state {
                 State::Opening | State::Running | State::Asking => true,
                 State::None | State::Idle | State::Stopping => false,
@@ -221,6 +228,7 @@ impl Handle {
     }
 
     /// 다른 화면이 보는 대화. 열린 세션의 이름이 아니거나, 준 적 없거나 떠난 자리면 `None`. `since` 는 [`Handle::chat`] 과 같다.
+    /// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
     pub async fn away_chat(&self, seat: Seat, session: String, since: u64) -> Option<AwayView> {
         self.ask(|tx| Msg::Chat(Say::AwayView(seat, session, since, tx)))
             .await
@@ -420,7 +428,8 @@ impl<S: Shell> Controller<S> {
                 if known {
                     let mut v = self.chat.model.view(since);
                     self.explain(&mut v.blocks);
-                    got = AwayView::of(v, self.chat.model.changed_files(), &self.hiding());
+                    let hide = self.hiding();
+                    got = AwayView::of(v, &self.chat.model, &hide);
                 }
                 let _ = tx.send(got);
             }

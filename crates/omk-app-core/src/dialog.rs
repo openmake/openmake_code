@@ -29,7 +29,7 @@ mod away;
 mod early;
 
 pub(crate) use away::hidden;
-pub use away::{Hide, Piece};
+pub use away::{Asks, Hide, Piece};
 
 pub use early::FactView;
 
@@ -100,7 +100,8 @@ pub enum Reach {
     DeskOnly,
 }
 
-/// 물음을 보는 화면 — 책상과, 멀리 있는 화면마다 따로 센다.
+/// 물음을 보는 화면 — 책상과, 멀리 있는 화면마다 따로 센다. 번호를 아는 것이 곧 그 자리다.
+/// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Seat {
     Desk,

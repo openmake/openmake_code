@@ -5,6 +5,7 @@
 use serde::Serialize;
 
 use crate::code::{self, Line, View};
+use crate::dialog::Hide;
 
 /// 코드 울타리의 언어 이름으로 받는 길이.
 const LANG_MAX: usize = 32;
@@ -407,6 +408,53 @@ impl<'a> Lines<'a> {
         self.next_if(|_| true);
         Some(found)
     }
+}
+
+/// 원문을 가리고 나서 나눈다 — 꾸밈이나 색의 토막에 걸친 비밀이 이어 붙이면 되살아나지 않는다. 무엇을 가려야 하는지 모르면 `None`.
+/// 답이 흘러오는 중이면(`open`) 끝의 아스키 낱말은 아직 내지 않는다 — 비밀의 앞부분만 와 있을 수 있다.
+pub(crate) fn split_hidden(raw: &str, open: bool, hide: Hide<'_>) -> Option<Vec<Part>> {
+    let raw = match open {
+        true => raw.trim_end_matches(|c: char| c.is_ascii_graphic()),
+        false => raw,
+    };
+    let mut parts = split(&hide(raw)?);
+    for part in &mut parts {
+        match part {
+            Part::P { runs }
+            | Part::H { runs, .. }
+            | Part::Li { runs, .. }
+            | Part::Quote { runs } => {
+                hide_runs(runs, hide)?;
+            }
+            Part::Code { text, lines, .. } => {
+                let hidden = hide(text)?;
+                if hidden != *text {
+                    (*text, *lines) = (hidden, None);
+                }
+            }
+            Part::Table { head, rows, .. } => {
+                for cell in head
+                    .iter_mut()
+                    .chain(rows.iter_mut().flat_map(|r| &mut r.cells))
+                {
+                    hide_runs(cell, hide)?;
+                }
+            }
+            Part::Rule => {}
+        }
+    }
+    Some(parts)
+}
+
+/// 꾸밈의 표시가 빠지며 비로소 이어진 비밀을 가린다. 그런 줄은 꾸밈 없이 둔다.
+fn hide_runs(runs: &mut Vec<Run>, hide: Hide<'_>) -> Option<()> {
+    let text: String = runs.iter().map(|r| r.s.as_str()).collect();
+    let hidden = hide(&text)?;
+    if hidden != text {
+        runs.clear();
+        push_run(runs, &hidden, false, false);
+    }
+    Some(())
 }
 
 /// 나눈 조각과, 더 만들어도 되는 수.
@@ -1161,5 +1209,75 @@ mod tests {
             split(&format!("** ` {}", unit.repeat(MIB / unit.len())));
         }
         assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
+    }
+
+    /// 여러 토막에 걸친 비밀은 토막을 이어 붙여도 나오지 않는다.
+    #[test]
+    fn a_secret_across_pieces_is_hidden() {
+        const KEY: &str = "ab-cd*ef|gh`ij";
+        const WORD: &str = "synthetic-key-1";
+        let hide = |t: &str| Some(t.replace(KEY, "[가림]").replace(WORD, "[가림]"));
+        let joined = |parts: &[Part]| -> String {
+            let run = |runs: &[Run]| runs.iter().map(|r| r.s.as_str()).collect::<String>();
+            let cells = |c: &[Vec<Run>]| c.iter().map(|c| run(c)).collect::<String>();
+            let one = |p: &Part| match p {
+                Part::P { runs } | Part::Quote { runs } => run(runs),
+                Part::H { runs, .. } | Part::Li { runs, .. } => run(runs),
+                Part::Code { text, lines, .. } => {
+                    let painted = serde_json::to_value(lines).unwrap();
+                    let line = |l: &serde_json::Value| -> String {
+                        let all = l.as_array().unwrap().iter();
+                        all.map(|t| t["s"].as_str().unwrap()).collect()
+                    };
+                    let lines = painted.as_array().into_iter().flatten().map(line);
+                    format!("{text}\n{}", lines.collect::<Vec<_>>().join("\n"))
+                }
+                Part::Table { head, rows, .. } => {
+                    cells(head) + &rows.iter().map(|r| cells(&r.cells)).collect::<String>()
+                }
+                Part::Rule => String::new(),
+            };
+            parts.iter().map(one).collect::<Vec<_>>().join("\n")
+        };
+        for text in [
+            format!("```rust\nlet k = {WORD};\n```\n"),
+            format!("앞 {KEY} 뒤 `x`\n"),
+            format!("# {KEY}\n"),
+            format!("- {KEY}\n"),
+            format!("> {KEY}\n"),
+            format!("| a | b |\n|---|---|\n| {KEY} | x |\n"),
+            // 표시가 빠져야 비로소 이어지는 것.
+            "synth**etic-key**-1 끝\n".to_owned(),
+            "> synth**etic-key**-1 끝\n".to_owned(),
+            "| a | b |\n|---|---|\n| synth**etic**-key-1 | x |\n".to_owned(),
+        ] {
+            let parts = split_hidden(&text, false, &hide).unwrap();
+            let shown = joined(&parts);
+            assert!(shown.contains("[가림]"), "{text:?} {shown}");
+            assert!(
+                !shown.contains(WORD) && !shown.contains("cd"),
+                "{text:?} {shown}"
+            );
+        }
+        // 가릴 것이 없으면 책상과 같다 — 색도 그대로다.
+        let text = "앞 **굵게** `코드`\n```rust\nlet a = 1;\n```\n끝";
+        assert_eq!(split_hidden(text, false, &hide), Some(split(text)));
+        assert_eq!(split_hidden(text, false, &|_| None), None);
+    }
+
+    /// 흘러오는 답에서 비밀의 앞부분이 먼저 나가지 않는다. 답이 닫히면 모두 나온다.
+    #[test]
+    fn the_start_of_a_secret_waits_while_the_answer_is_open() {
+        const WORD: &str = "synthetic-key-1";
+        let hide = |t: &str| Some(t.replace(WORD, "[가림]"));
+        let shown = |text: &str, open| {
+            serde_json::to_string(&split_hidden(text, open, &hide).unwrap()).unwrap()
+        };
+        let whole = format!("열쇠는 {WORD} 입니다");
+        for (end, _) in whole.char_indices() {
+            assert!(!shown(&whole[..end], true).contains("sy"), "{end}");
+        }
+        assert!(shown(&whole, true).contains("[가림] 입니다"));
+        assert!(shown("끝은 done", false).contains("done"));
     }
 }
