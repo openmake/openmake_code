@@ -12,7 +12,7 @@ use crate::{Error, Result};
 /// 연결마다, 방향마다 나르는 묶음의 수. 번호는 0 부터 이것에서 하나 뺀 것까지다.
 pub const COUNT_MAX: u64 = 1 << 20;
 
-/// 한 방향의 열쇠와 다음 번호. 번호를 잡는 길은 [`Lane::take`] 하나다. 어긋난 뒤에 이어 쓰지 않게 하는 것은 쥔 쪽의 일이다.
+/// 한 방향의 열쇠와 다음 번호. 어긋난 뒤에 이어 쓰지 않게 하는 것은 쥔 쪽의 일이다.
 pub(crate) struct Lane {
     key: LessSafeKey,
     iv: Secret<12>,
@@ -31,14 +31,12 @@ impl Lane {
         })
     }
 
-    /// 다음 번호를 잡고 하나 올린다. 잡은 것은 되돌리지 않는다.
-    fn take(&mut self) -> Result<Nonce> {
-        let n = self.next;
-        if n >= COUNT_MAX {
+    /// 지금 번호의 nonce. 번호가 상한에 닿았으면 없다. 번호를 올리는 것은 부른 쪽이다.
+    fn now(&self) -> Result<Nonce> {
+        if self.next >= COUNT_MAX {
             return Err(Error::Count);
         }
-        self.next = n + 1;
-        Ok(Nonce::assume_unique_for_key(self.nonce(n)))
+        Ok(Nonce::assume_unique_for_key(self.nonce(self.next)))
     }
 
     fn nonce(&self, n: u64) -> [u8; 12] {
@@ -49,10 +47,11 @@ impl Lane {
         out
     }
 
-    /// 잡은 번호로 잠근다.
+    /// 번호를 잡고, 하나 올리고, 잡은 번호로 잠근다. 잠그지 못해도 번호를 되돌리지 않는다.
     pub(crate) fn seal(&mut self, kind: Kind, plain: &[u8]) -> Result<Vec<u8>> {
         let head = head(kind, plain.len().checked_add(TAG).ok_or(Error::Size)?)?;
-        let nonce = self.take()?;
+        let nonce = self.now()?;
+        self.next += 1;
         let mut out = Vec::with_capacity(HEAD + plain.len() + TAG);
         out.extend(head);
         out.extend(plain);
@@ -64,13 +63,15 @@ impl Lane {
         Ok(out)
     }
 
+    /// 지금 번호로 푼다. 풀린 뒤에만 번호를 하나 올린다.
     pub(crate) fn open(&mut self, kind: Kind, frame: &[u8]) -> Result<Vec<u8>> {
         let (head, body) = parts(frame, kind)?;
         // 번호가 상한에 닿았으면 풀어 보지 않는다.
-        let nonce = self.take()?;
+        let nonce = self.now()?;
         let mut body = body.to_vec();
         let plain = self.key.open_in_place(nonce, Aad::from(head), &mut body);
         let len = plain.map_err(|_| Error::Open)?.len();
+        self.next += 1;
         body.truncate(len);
         Ok(body)
     }
@@ -85,10 +86,11 @@ struct Both {
 }
 
 impl Lanes {
-    pub(crate) fn new(sends: &Secret<32>, opens: &Secret<32>) -> Result<Lanes> {
+    /// 방향마다의 `key`·`iv` 를 만들고, 넘겨받은 둘은 버린다.
+    pub(crate) fn new(sends: Secret<32>, opens: Secret<32>) -> Result<Lanes> {
         Ok(Lanes(Some(Both {
-            sends: Lane::new(sends)?,
-            opens: Lane::new(opens)?,
+            sends: Lane::new(&sends)?,
+            opens: Lane::new(&opens)?,
         })))
     }
 
@@ -200,7 +202,7 @@ pub(crate) mod at {
 
     /// 두 방향이 같은 열쇠와 같은 번호를 쓴다 — 스스로 잠근 것을 푼다.
     pub(crate) fn lanes(traffic: &Secret<32>, n: u64) -> Lanes {
-        let mut lanes = Lanes::new(traffic, traffic).unwrap();
+        let mut lanes = Lanes::new(Secret(traffic.0), Secret(traffic.0)).unwrap();
         let both = lanes.0.as_mut().unwrap();
         (both.sends.next, both.opens.next) = (n, n);
         lanes

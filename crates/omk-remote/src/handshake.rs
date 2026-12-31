@@ -108,7 +108,7 @@ impl<'a> Hello<'a> {
     }
 }
 
-/// 맺는 동안의 열쇠와 주고받은 글.
+/// 맺는 동안의 열쇠와 주고받은 글. 마침을 주고받으면 [`Keys::done`] 으로 끝낸다.
 pub(crate) struct Keys {
     pub(crate) phone: Secret<32>,
     pub(crate) desk: Secret<32>,
@@ -117,15 +117,17 @@ pub(crate) struct Keys {
 }
 
 impl Keys {
+    /// 앞의 두 비밀은 여기서 마지막으로 쓴다. 넘겨받아 `hs` 를 만들고 바로 버린다.
     pub(crate) fn new(
-        early: &Prk,
-        agreed: &Secret<32>,
+        early: Prk,
+        agreed: Secret<32>,
         hello: &[u8],
         desk_hello: &[u8],
     ) -> Result<Keys> {
         let said = [hello, desk_hello].concat();
         let (t2, none) = (sha(&said), sha(&[]));
-        let hs = extract(&derive(early, "derived", &none)?.0, &agreed.0);
+        let hs = extract(&derive(&early, "derived", &none)?.0, &agreed.0);
+        drop((early, agreed));
         Ok(Keys {
             phone: derive(&hs, "p hs traffic", &t2)?,
             desk: derive(&hs, "d hs traffic", &t2)?,
@@ -185,30 +187,63 @@ impl Keys {
         Ok(public)
     }
 
-    /// 두 쪽을 모두 확인한 뒤에만 부른다. `t5` 는 PC 의 마침까지의 해시다. 돌려주는 것은 두 방향, `conn`, 여섯 자리다.
+    /// 폰의 마침을 보내거나 확인한 뒤에 부른다. 맺는 동안의 두 열쇠를 여기서 버린다.
+    fn done(self) -> Done {
+        Done {
+            master: self.master,
+            said: self.said,
+        }
+    }
+}
+
+/// 두 쪽을 모두 확인한 뒤에 남는 것.
+struct Done {
+    master: Prk,
+    said: Vec<u8>,
+}
+
+impl Done {
+    /// `t5` 는 PC 의 마침까지의 해시다. 돌려주는 것은 두 방향, `conn`, 여섯 자리다.
     fn finish(
         self,
         t5: &[u8; 32],
         own: Side,
         mode: Mode,
     ) -> Result<(Lanes, [u8; 32], Option<String>)> {
-        let phone = derive(&self.master, "p ap traffic", t5)?;
-        let desk = derive(&self.master, "d ap traffic", t5)?;
+        let Done { master, said } = self;
+        let conn = sha(&said);
+        let (phone, desk, full) = last(master, t5, &conn, mode)?;
+        let digits = full.map(six).transpose()?;
         let (sends, opens) = match own {
             Side::Desk => (desk, phone),
             Side::Phone => (phone, desk),
         };
-        let conn = sha(&self.said);
-        let digits = match mode {
-            Mode::Pair => {
-                let full = derive(&self.master, "res master", &conn)?;
-                let n: Secret<8> = label(&prk(&full), "pair digits", &[])?;
-                Some(format!("{:06}", u64::from_be_bytes(n.0) % 1_000_000))
-            }
-            Mode::Resume => None,
-        };
-        Ok((Lanes::new(&sends, &opens)?, conn, digits))
+        Ok((Lanes::new(sends, opens)?, conn, digits))
     }
+}
+
+/// `master` 를 마지막으로 쓴다 — `p_ap`, `d_ap`, 짝짓기면 `full`. 넘겨받아 여기서 버린다.
+fn last(
+    master: Prk,
+    t5: &[u8; 32],
+    conn: &[u8; 32],
+    mode: Mode,
+) -> Result<(Secret<32>, Secret<32>, Option<Secret<32>>)> {
+    let full = match mode {
+        Mode::Pair => Some(derive(&master, "res master", conn)?),
+        Mode::Resume => None,
+    };
+    Ok((
+        derive(&master, "p ap traffic", t5)?,
+        derive(&master, "d ap traffic", t5)?,
+        full,
+    ))
+}
+
+/// 짝짓기에서 견줄 여섯 자리. `full` 은 여기서 버린다.
+fn six(full: Secret<32>) -> Result<String> {
+    let n: Secret<8> = label(&prk(&full), "pair digits", &[])?;
+    Ok(format!("{:06}", u64::from_be_bytes(n.0) % 1_000_000))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,7 +321,7 @@ pub(crate) fn resume_with(
         Mode::Resume,
         desk,
         Some(*phone),
-        &early(None),
+        early(None),
         hello,
         &read,
         own,
@@ -298,13 +333,13 @@ pub(crate) fn answer(
     mode: Mode,
     desk: &Identity,
     phone: Option<[u8; POINT]>,
-    early: &Prk,
+    early: Prk,
     hello: &[u8],
     read: &Hello<'_>,
     own: Own,
 ) -> Result<([Vec<u8>; 2], DeskWaiting)> {
     let desk_hello = frame(Kind::DeskHello, &[&own.random, &own.public])?;
-    let mut keys = Keys::new(early, &agree(own.key, &read.peer)?, hello, &desk_hello)?;
+    let mut keys = Keys::new(early, agree(own.key, &read.peer)?, hello, &desk_hello)?;
     let auth = keys.prove(Side::Desk, desk)?;
     let t5 = sha(&keys.said);
     let waiting = DeskWaiting {
@@ -325,7 +360,7 @@ impl DeskWaiting {
             (Mode::Resume, None) => return Err(Error::Key),
         };
         let peer = self.keys.check(Side::Phone, phone_auth, trusted)?;
-        let (lanes, conn, digits) = self.keys.finish(&self.t5, Side::Desk, self.mode)?;
+        let (lanes, conn, digits) = self.keys.done().finish(&self.t5, Side::Desk, self.mode)?;
         Ok(Session {
             lanes,
             conn,
@@ -419,12 +454,7 @@ impl Phone {
         r.array::<32>("random")?;
         let once = r.array("point")?;
         r.end()?;
-        let mut keys = Keys::new(
-            &self.early,
-            &agree(self.own, &once)?,
-            &self.hello,
-            desk_hello,
-        )?;
+        let mut keys = Keys::new(self.early, agree(self.own, &once)?, &self.hello, desk_hello)?;
         let trusted = match &self.desk {
             Desk::Hash(h) => Trusted::Hash(h),
             Desk::Public(p) => Trusted::Public(p),
@@ -432,7 +462,7 @@ impl Phone {
         let peer = keys.check(Side::Desk, desk_auth, trusted)?;
         let t5 = sha(&keys.said);
         let auth = keys.prove(Side::Phone, phone)?;
-        let (lanes, conn, digits) = keys.finish(&t5, Side::Phone, self.mode)?;
+        let (lanes, conn, digits) = keys.done().finish(&t5, Side::Phone, self.mode)?;
         let made = PhoneSession {
             lanes,
             conn,

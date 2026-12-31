@@ -112,7 +112,7 @@ impl PairingQr {
         if sha(&desk.public()) != self.desk {
             return Err(Error::Key);
         }
-        answer(Mode::Pair, desk, None, &early, hello, &read, own)
+        answer(Mode::Pair, desk, None, early, hello, &read, own)
     }
 }
 

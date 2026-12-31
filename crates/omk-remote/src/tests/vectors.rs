@@ -187,7 +187,7 @@ fn shake(v: &In, want: &mut Want, name: &str) -> (Link, [Vec<u8>; 2]) {
     // 가운데 값
     let agreed = agree(v.own(&own("p_eph")), &v.array(&own("d_eph_pub"))).unwrap();
     is(want, "ecdhe", &agreed.0);
-    let keys = Keys::new(&early(psk.as_ref()), &agreed, &hello, &desk_hello).unwrap();
+    let keys = Keys::new(early(psk.as_ref()), agreed, &hello, &desk_hello).unwrap();
     is(want, "p_hs", &keys.phone.0);
     is(want, "d_hs", &keys.desk.0);
     let mut said = keys.said.clone();
@@ -375,6 +375,19 @@ fn every_line_of_the_vectors() {
     assert_eq!((all, want.0.len()), (141, 24));
 }
 
+/// 받는 쪽의 번호는 풀린 뒤에만 오른다. 보내는 쪽은 잠글 때마다 오른다.
+#[test]
+fn a_number_goes_up_only_when_a_frame_opens() {
+    let traffic = Secret([3; 32]);
+    let (mut sends, mut opens) = (Lane::new(&traffic).unwrap(), Lane::new(&traffic).unwrap());
+    let mut seal = |plain: &[u8]| sends.seal(Kind::Sealed, plain).unwrap();
+    let (first, second) = (seal(b"1"), seal(b"2"));
+    assert_eq!(opens.open(Kind::Sealed, &second), Err(Error::Open));
+    assert_eq!(opens.open(Kind::Sealed, &first).unwrap(), b"1");
+    assert_eq!(opens.open(Kind::Sealed, &first), Err(Error::Open));
+    assert_eq!(opens.open(Kind::Sealed, &second).unwrap(), b"2");
+}
+
 /// 번호와 그 상한. 받는 쪽은 상한에 닿으면 풀어 보지 않는다.
 fn counts(want: &mut Want, traffic: &Secret<32>) {
     for n in [0, 1, 255, 256, COUNT_MAX - 1, 1 << 32, ID_MAX] {
@@ -466,7 +479,7 @@ fn refusals(v: &In, want: &mut Want, good: &[u8], old: &[u8]) {
         ("replayed", old.to_vec(), desk),
     ] {
         let agreed = agree(v.own("resume_p_eph"), &v.array("resume_d_eph_pub")).unwrap();
-        let mut keys = Keys::new(&early(None), &agreed, &hello, &desk_hello).unwrap();
+        let mut keys = Keys::new(early(None), agreed, &hello, &desk_hello).unwrap();
         if name == "transcript" {
             keys.said = flip(&keys.said, 10);
         }
