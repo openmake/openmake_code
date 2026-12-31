@@ -622,3 +622,5 @@
 "said.from.command" = "명령";
 "said.from.key" = "키";
 "confirm.deskOnly" = "PC 에서 답하세요";
+"confirm.offline" = "네트워크 없이 돕니다";
+"confirm.sandboxOffline" = "OS 샌드박스 적용: 폴더 밖 쓰기, 비밀 파일(.ssh/.aws 등) 읽기, 네트워크는 차단됩니다. 그 외 읽기는 허용됩니다.";

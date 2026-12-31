@@ -11,6 +11,7 @@ use omk_bridge_core::diagnostics::Unchecked;
 use omk_bridge_core::exec::REJECTED;
 use omk_bridge_core::git_trust;
 use omk_bridge_core::msg::{BridgeMsg, BridgeResult, CodeNavResult, ToolOutput};
+use omk_bridge_core::turn::{TurnGuard, TurnSeat};
 use serde_json::{Map, Value, json};
 
 use crate::agents::{Access, Asker};
@@ -345,14 +346,21 @@ impl Tools {
             return Err(core.blocked().unwrap_or_else(refused));
         }
         Ok(Tools {
+            changes: Changes::new(changes, core.turn().clone()),
             core,
             check_timeout: Duration::from_millis(check_timeout_ms),
-            changes: Changes::new(changes),
             asker: Asker::default(),
             mcp: None,
             extras: Extras::default(),
             secrets: Redactor::default(),
         })
+    }
+
+    /// 차례를 시작한다 — 돌려준 것을 버릴 때까지 `seat` 의 차례다. 부르지 않으면 책상의 차례다. 다른 화면이 시킨 차례가 하나라도 도는 동안
+    /// 명령과 파일 변경의 "모두 허용"을 듣지 않는다. 하위 에이전트도 같은 도구를 쓰므로 같다.
+    #[must_use = "버리는 순간 차례가 끝난다"]
+    pub fn begin_turn(&self, seat: TurnSeat) -> TurnGuard {
+        self.core.turn().begin(seat)
     }
 
     /// Linux 에서 셸 명령을 bwrap 으로 가두는가 — 도구를 만들 때 띄워 보고 안다.

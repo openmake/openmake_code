@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use omk_bridge_core::constants::{CACHE_SUBPATHS, EXEC_TIMEOUT_MS};
@@ -17,6 +18,7 @@ use omk_bridge_core::sandbox::sandbox_profile;
 use omk_bridge_core::test_runner;
 use omk_bridge_core::timed_fs::FsGate;
 use omk_bridge_core::tool_env::{ToolEnv, ToolSandbox};
+use omk_bridge_core::turn::TurnSeat;
 use serde_json::json;
 use support::runtime;
 
@@ -95,10 +97,36 @@ fn core_with_answer(w: &Work, answer: ConfirmAnswer) -> BridgeCore {
     core_inner(w, true, answer)
 }
 
+/// 확인마다 `answers` 를 차례로 답하고, 물은 횟수를 센다. 다 쓰면 거부다.
+fn core_answering(
+    w: &Work,
+    sandbox: bool,
+    answers: &[ConfirmAnswer],
+) -> (BridgeCore, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (n, answers) = (Arc::clone(&asked), answers.to_vec());
+    let next = move || {
+        let at = n.fetch_add(1, Ordering::SeqCst);
+        answers.get(at).copied().unwrap_or(ConfirmAnswer::No)
+    };
+    (core_with(w, sandbox, next), asked)
+}
+
 fn core_inner(w: &Work, sandbox: bool, answer: ConfirmAnswer) -> BridgeCore {
+    core_with(w, sandbox, move || answer)
+}
+
+fn core_with(
+    w: &Work,
+    sandbox: bool,
+    answer: impl Fn() -> ConfirmAnswer + Send + Sync + 'static,
+) -> BridgeCore {
     let home = w.join("home");
     let host = ExecHost {
-        confirm: Box::new(move |_| Box::pin(async move { answer })),
+        confirm: Box::new(move |_| {
+            let answer = answer();
+            Box::pin(async move { answer })
+        }),
         env: vec![
             (
                 "PATH".to_owned(),
@@ -382,4 +410,110 @@ fn unspawnable_tool_is_refused_with_its_name() {
         r,
         json!({"ok": false, "error": "샌드박스 안에서 실행 파일을 띄우지 못해 실행을 거부했습니다(tsc).", "exitCode": 126})
     );
+}
+
+const OFFLINE_REFUSED: &str =
+    "네트워크를 끊고 실행할 수 없어 실행하지 않았습니다. 이 PC 의 화면에서 허락해야 합니다.";
+
+fn exec_in_task(c: &BridgeCore, command: &str) -> serde_json::Value {
+    let msg = json!({"kind": "exec", "command": command, "taskId": "t"});
+    runtime()
+        .block_on(c.handle_exec(&BridgeMsg::from_json(&msg)))
+        .to_json()
+}
+
+/// 네트워크 없이 하라는 허락은 그 명령 한 번이고, 로컬 TCP 와 유닉스 소켓에도 붙지 못한다. 파일은 책상의 허락과 같이 쓴다.
+#[test]
+fn an_offline_approval_runs_once_without_the_network() {
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    // 소켓을 여는 경로는 104자보다 짧아야 한다.
+    let path = format!("/tmp/omk-offline-{}", std::process::id());
+    let _ = std::fs::remove_file(&path);
+    let unix = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let w = Work::new();
+    let answers = [
+        ConfirmAnswer::YesOffline,
+        ConfirmAnswer::Yes,
+        ConfirmAnswer::YesOffline,
+    ];
+    let (c, asked) = core_answering(&w, true, &answers);
+    let reach = format!(
+        "(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo tcp; /usr/bin/perl -MIO::Socket::UNIX -e 'exit !IO::Socket::UNIX->new(Peer => shift)' {path} && echo unix; echo x > made && echo wrote"
+    );
+    let offline = exec_in_task(&c, &reach);
+    assert_eq!(offline["stdout"], "wrote\n", "{offline}");
+    assert_eq!(offline["stderr"], "", "성공한 명령에는 붙이지 않는다");
+    assert!(tcp.accept().is_err(), "연결이 들어왔다");
+    let desk = exec_in_task(&c, &reach);
+    assert_eq!(desk["stdout"], "tcp\nunix\nwrote\n", "대조: {desk}");
+    let failed = exec_in_task(&c, "echo why >&2; exit 3");
+    assert_eq!(failed["exitCode"], 3);
+    let told = failed["stderr"].as_str().unwrap();
+    assert!(
+        told.starts_with("why\n[다른 화면에서 허락해 네트워크 없이"),
+        "{told}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 3, "기억하지 않는다");
+    drop(unix);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// 네트워크를 끊을 수 없으면 네트워크를 켠 채로 돌리지 않는다 — 샌드박스를 껐을 때, 프로파일을 만들지 못했을 때, 명령이 아닌 물음.
+#[test]
+fn what_cannot_run_offline_does_not_run() {
+    let w = Work::new();
+    std::fs::write(w.join("root/tsconfig.json"), "{}").unwrap();
+    w.tool("root/node_modules/.bin/tsc", "tsc", "");
+    let (off, _) = core_answering(&w, false, &[ConfirmAnswer::YesOffline; 2]);
+    let r = exec_in_task(&off, "echo x > ran");
+    assert_eq!(
+        (&r["ok"], &r["error"]),
+        (&json!(false), &json!(OFFLINE_REFUSED)),
+        "{r}"
+    );
+    let check = json!({"kind": "lsp_diagnostics", "paths": ["a.ts"]});
+    let r = runtime()
+        .block_on(off.handle_exec(&BridgeMsg::from_json(&check)))
+        .to_json();
+    assert!(r.to_string().contains(OFFLINE_REFUSED), "{r}");
+    assert!(!w.exists("root/inside-tsc"), "도구가 돌았다");
+    std::fs::remove_dir_all(w.join("home")).unwrap();
+    let (broken, _) = core_answering(&w, true, &[ConfirmAnswer::YesOffline]);
+    let r = exec_in_task(&broken, "echo x > ran");
+    assert_eq!(
+        (&r["ok"], &r["error"]),
+        (&json!(false), &json!(OFFLINE_REFUSED)),
+        "{r}"
+    );
+    assert!(!w.exists("root/ran"));
+}
+
+/// 책상에서 "모두 허용"을 켜 두어도 다른 화면이 시킨 차례에서는 다시 묻는다. 지우지 않으므로 그 뒤 책상의 차례는 묻지 않는다.
+#[test]
+fn an_away_turn_asks_again_even_when_all_is_on() {
+    let w = Work::new();
+    let answers = [
+        ConfirmAnswer::All,
+        ConfirmAnswer::YesOffline,
+        ConfirmAnswer::No,
+    ];
+    let (c, asked) = core_answering(&w, true, &answers);
+    let go = |want: usize| {
+        let r = exec_in_task(&c, "echo ran");
+        assert_eq!(asked.load(Ordering::SeqCst), want, "{r}");
+        r["ok"] == json!(true)
+    };
+    let desk = c.turn().begin(TurnSeat::Desk);
+    assert!(go(1) && go(1));
+    drop(desk);
+    // 겹친 차례 가운데 앞의 것이 먼저 끝나도 뒤의 것은 아직 돈다.
+    let first = c.turn().begin(TurnSeat::Away);
+    let turn = c.turn().begin(TurnSeat::Away);
+    drop(first);
+    assert!(go(2));
+    assert!(!go(3), "허락한 것을 기억하지 않는다");
+    drop(turn);
+    assert!(go(3));
 }

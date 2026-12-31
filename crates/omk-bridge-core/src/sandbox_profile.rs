@@ -381,6 +381,19 @@ pub fn build_sandbox_profile_with(
     profile(root, git, protect, home, read, mode)
 }
 
+/// 네트워크 없이 도는 명령의 프로파일 — exec 프로파일([`build_sandbox_profile_with`])에 네트워크를 막는 줄만 더한다.
+pub fn build_offline_profile(
+    root: &str,
+    git: Option<&GitPaths>,
+    protect: &[GitPaths],
+    home: &str,
+    read: &ToolRead,
+    cache: &str,
+) -> String {
+    let cache = [cache.to_owned()];
+    profile(root, git, protect, home, read, Mode::Offline(&cache))
+}
+
 /// 상주 서버용 프로파일(`server_sandbox`) — exec 프로파일에서 전용 캐시 대신 `open` 의 읽기·쓰기를 연다. 자격 파일은 `open` 안이어도
 /// 읽지도 쓰지도 못한다. `received` 는 남이 준 서버다 — 도구의 자격 파일도 그렇고, 유닉스 소켓으로 밖에서 도는 tmux·docker 에게 시키지
 /// 못한다. `read` 는 `top` 과 `links` 만 쓴다.
@@ -409,6 +422,8 @@ pub(crate) fn build_server_profile(
 #[derive(Clone, Copy)]
 enum Mode<'a> {
     Exec(&'a [String]),
+    /// 네트워크만 더 끊은 exec.
+    Offline(&'a [String]),
     Tool(&'a [String]),
     /// 둘째는 남이 준 서버인가 — 도구의 자격 파일까지 닫는다.
     Server(&'a [String], bool),
@@ -422,7 +437,7 @@ fn profile(
     read: &ToolRead,
     mode: Mode<'_>,
 ) -> String {
-    let (Mode::Exec(open) | Mode::Tool(open) | Mode::Server(open, _)) = mode;
+    let (Mode::Exec(open) | Mode::Offline(open) | Mode::Tool(open) | Mode::Server(open, _)) = mode;
     let tool = matches!(mode, Mode::Tool(_));
     let server = matches!(mode, Mode::Server(..));
     let git = git.filter(|g| !g.git_dir.is_empty());
@@ -533,6 +548,8 @@ fn profile(
         let tool_secret = subs(&tool_secret);
         lines.push(format!("(deny file-read* file-write* {tool_secret})"));
         lines.push(format!("(deny file-read-metadata {secret} {tool_secret})"));
+    }
+    if tool || matches!(mode, Mode::Offline(_)) {
         lines.push("(deny network*)".to_owned());
     }
     lines.extend(protect.iter().filter_map(git_deny_line));
@@ -567,7 +584,9 @@ fn git_deny_line(p: &GitPaths) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::build_sandbox_profile;
+    use super::{
+        ToolRead, build_offline_profile, build_sandbox_profile, build_sandbox_profile_with,
+    };
     use crate::git_trust::GitPaths;
 
     fn git(g: &str, c: &str) -> GitPaths {
@@ -607,6 +626,24 @@ mod tests {
                 r#"(deny file-write* (subpath "/work/repo/.git/hooks") (literal "/work/repo/.git/config") (literal "/work/repo/.git") (literal "/work/repo/.git/commondir") (literal "/work/repo/.git/config.worktree"))"#
             );
             assert_eq!(p.contains("(deny network*)"), tool);
+        }
+    }
+
+    /// 네트워크 없이 도는 명령의 프로파일은 exec 프로파일에 한 줄만 더한 것이고, 끝 금지 줄은 그대로 맨 끝이다.
+    #[test]
+    fn the_offline_text_is_the_exec_text_and_one_line() {
+        let g = git("/work/repo/.git", "/work/repo/.git");
+        for git in [None, Some(&g)] {
+            let protect = git.map(std::slice::from_ref).unwrap_or_default();
+            let read = ToolRead::default();
+            let of = |tool| {
+                build_sandbox_profile_with("/work/repo", git, protect, "/h", tool, &read, "/c")
+            };
+            let offline = build_offline_profile("/work/repo", git, protect, "/h", &read, "/c");
+            assert_eq!(offline.replacen("(deny network*)\n", "", 1), of(false));
+            if git.is_some() {
+                assert_eq!(offline.lines().last(), of(false).lines().last());
+            }
         }
     }
 }

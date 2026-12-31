@@ -1079,7 +1079,7 @@ fn a_lost_reply_does_not_start_the_half_second() {
         assert!(!say(), "너무 이르다: {late}");
         std::thread::sleep(ARM);
         assert!(say(), "{late}");
-        a.fake.wait(&format!("talk answer {ask} Yes"));
+        a.fake.wait(&format!("talk answer {ask} YesOffline"));
     }
 }
 
@@ -1097,7 +1097,7 @@ fn an_answer_from_away_reaches_the_engine_once() {
     assert!(!say(&a, id, true), "너무 이르다");
     std::thread::sleep(ARM);
     assert!(say(&a, id, true));
-    a.fake.wait("talk answer 1 Yes");
+    a.fake.wait("talk answer 1 YesOffline");
     a.fake.wait("dialog false");
     assert!(!say(&a, id, false), "한 번만");
     assert_eq!(a.chat().state, State::Running);
@@ -1108,7 +1108,7 @@ fn an_answer_from_away_reaches_the_engine_once() {
     a.handle.chat_stop(None);
     assert!(!say(&a, id, true), "멈춘 뒤의 답");
     a.fake.wait("talk answer 2 No");
-    assert_eq!(a.count("talk answer 2 Yes"), 0);
+    assert_eq!(a.count("talk answer 2 YesOffline"), 0);
 }
 
 /// 다른 세션 이름으로 `chat`·`chat_more` 를 물으면 거절하고, 열린 세션의 이름이면 준다.

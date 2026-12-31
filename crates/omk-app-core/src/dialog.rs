@@ -269,6 +269,8 @@ fn dismissed(m: &Message) -> Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Yes,
+    /// 이번 한 번, 네트워크 없이 — 다른 화면에서 명령을 허락할 때만 낸다.
+    YesOffline,
     All,
     No,
 }
@@ -277,6 +279,7 @@ impl From<Answer> for ConfirmAnswer {
     fn from(a: Answer) -> ConfirmAnswer {
         match a {
             Answer::Yes => ConfirmAnswer::Yes,
+            Answer::YesOffline => ConfirmAnswer::YesOffline,
             Answer::All => ConfirmAnswer::All,
             Answer::No => ConfirmAnswer::No,
         }

@@ -10,6 +10,7 @@ use omk_agent::{
     Subagent, Tools, instructions, load, overhead, run,
 };
 use omk_bridge_core::exec::ConfirmAnswer;
+use omk_bridge_core::turn::TurnSeat;
 use serde_json::{Value, json};
 use support::*;
 
@@ -549,4 +550,71 @@ mod mcp {
             assert!(!r.ok && r.text.contains("이미 끝냈습니다"));
         });
     }
+}
+
+/// 다른 화면이 시킨 차례에서는 "모두 허용"을 켜 두어도 하위 에이전트까지 다시 묻는다. 차례가 어떻게 끝나든 그 뒤 책상의 차례는 묻지 않는다.
+#[test]
+fn an_away_turn_hears_no_all_not_even_in_a_subagent() {
+    let t = folder();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    // 처음은 모두 허용, `멈춤.txt` 에는 답하지 않는다.
+    let policy = ChangePolicy::Ask(Box::new(move |c| {
+        let mut seen = seen.lock().unwrap();
+        seen.push(c.path.clone());
+        let first = seen.len() == 1;
+        Box::pin(async move {
+            if c.path == "멈춤.txt" {
+                std::future::pending::<()>().await;
+            }
+            if first {
+                ChangeAnswer::All
+            } else {
+                ChangeAnswer::Yes
+            }
+        })
+    }));
+    let write = |p: &str| asks(&[call("w", "write", json!({"path": p, "content": "x"}))]);
+    block(async {
+        let tools = Tools::new(core(&t), 5000, policy).await.unwrap();
+        let mut talk = Conversation::default();
+        let o = opts();
+        let (first, ..) = ask(
+            &tools,
+            &o,
+            &mut talk,
+            vec![write("1.txt"), write("2.txt"), says("끝")],
+        )
+        .await;
+        assert!(first.is_ok());
+        assert_eq!(*asked.lock().unwrap(), ["1.txt"]);
+
+        let turn = tools.begin_turn(TurnSeat::Away);
+        let replies = vec![
+            write("3.txt"),
+            task("general", "고쳐"),
+            write("4.txt"),
+            says("고침"),
+            says("끝"),
+        ];
+        let (away, ..) = ask(&tools, &o, &mut talk, replies).await;
+        assert!(away.is_ok());
+        drop(turn);
+        assert_eq!(*asked.lock().unwrap(), ["1.txt", "3.txt", "4.txt"]);
+
+        // 답을 기다리다 멈춘 차례.
+        let stopped = async {
+            let _turn = tools.begin_turn(TurnSeat::Away);
+            ask(&tools, &o, &mut talk, vec![write("멈춤.txt")]).await
+        };
+        let limit = std::time::Duration::from_millis(500);
+        assert!(tokio::time::timeout(limit, stopped).await.is_err());
+        assert_eq!(asked.lock().unwrap().len(), 4);
+
+        let mut talk = Conversation::default();
+        let (desk, ..) = ask(&tools, &o, &mut talk, vec![write("5.txt"), says("끝")]).await;
+        assert!(desk.is_ok());
+        assert_eq!(asked.lock().unwrap().len(), 4, "책상의 차례는 묻지 않는다");
+    });
+    assert!(t.0.join("w/5.txt").exists());
 }
