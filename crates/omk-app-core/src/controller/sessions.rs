@@ -209,7 +209,7 @@ impl<S: Shell> Controller<S> {
             || self.sessions.is_asking_delete() && !asks.asks(|t| matches!(t, Then::Delete(_)));
         if gone {
             self.sessions.refused();
-            self.shell.changed(super::Part::Sessions);
+            self.shell.changed(&[super::Part::Sessions]);
         }
     }
 
@@ -302,7 +302,7 @@ impl<S: Shell> Controller<S> {
                 self.chat_ready(By::Chat, folder, ready, Start::Id(id), agreed);
             }
         }
-        self.shell.changed(super::Part::Sessions);
+        self.shell.changed(&[super::Part::Sessions]);
     }
 }
 

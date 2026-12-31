@@ -411,7 +411,7 @@ impl<S: Shell> Controller<S> {
                 self.chat.visible = on;
                 if on {
                     self.shell.remove_notice(CHAT_END);
-                    self.shell.changed(super::Part::Work);
+                    self.shell.changed(&[super::Part::Work]);
                 }
             }
             Say::Writing(on) => self.daily.set_writing(on),
@@ -460,7 +460,7 @@ impl<S: Shell> Controller<S> {
 
     /// 처음 화면이 있는 대화 창을 보인다.
     fn chat_first(&self) {
-        self.shell.changed(super::Part::Sessions);
+        self.shell.changed(&[super::Part::Sessions]);
         self.shell.show_chat();
     }
 
@@ -493,7 +493,7 @@ impl<S: Shell> Controller<S> {
         if self.chat.model.state() != State::None {
             let text = self.strings.get(key!("chat.connection.later"));
             self.chat.model.remark(text);
-            self.shell.changed(super::Part::Work);
+            self.shell.changed(&[super::Part::Work]);
         }
     }
 
@@ -574,7 +574,7 @@ impl<S: Shell> Controller<S> {
         let (provider, home, shared) = match r {
             Ready::NoFolder => {
                 self.chat.lost |= folder == self.chat.folder;
-                self.shell.changed(super::Part::Sessions);
+                self.shell.changed(&[super::Part::Sessions]);
                 return match by {
                     By::Window => self.chat_first(),
                     By::Folder | By::Chat => self.chat_pick_folder(),
@@ -682,6 +682,11 @@ impl<S: Shell> Controller<S> {
 
     fn chat_step(&mut self, i: In) {
         let files = matches!(&i, In::Update(u) if wrote(u));
+        self.chat_step_wrote(i, files);
+    }
+
+    /// `files` 는 이 걸음에 파일이 바뀌었는가. 함께 바뀐 갈래는 한 번에 알린다 — 책상은 한 번만 다시 그린다.
+    fn chat_step_wrote(&mut self, i: In, files: bool) {
         let asks = matches!(i, In::Ask(_) | In::Answered(_) | In::Withdrawn(_));
         for o in self.chat.model.step(i) {
             match o {
@@ -701,19 +706,16 @@ impl<S: Shell> Controller<S> {
         if self.chat.asks.is_empty() && std::mem::take(&mut self.chat.noticed) {
             self.shell.remove_notice(CHAT_ASKS);
         }
-        self.chat_tell(super::Part::Work);
-        if files {
-            self.chat_tell(super::Part::Files);
-        }
-        if asks {
-            self.chat_tell(super::Part::Asks);
-        }
-    }
-
-    /// 보는 화면이 하나라도 있으면 알린다 — 책상 창이 닫혀 있어도 다른 화면이 보고 있을 수 있다.
-    fn chat_tell(&self, part: super::Part) {
+        // 보는 화면이 하나라도 있으면 알린다 — 책상 창이 닫혀 있어도 다른 화면이 보고 있을 수 있다.
         if self.chat.visible || !self.chat.away.is_empty() {
-            self.shell.changed(part);
+            let mut parts = vec![super::Part::Work];
+            if files {
+                parts.push(super::Part::Files);
+            }
+            if asks {
+                parts.push(super::Part::Asks);
+            }
+            self.shell.changed(&parts);
         }
     }
 
@@ -789,7 +791,7 @@ impl<S: Shell> Controller<S> {
                 self.chat_step(In::Withdrawn(id));
             }
             agent::Msg::Done { end, ran_command } => {
-                self.chat_step(In::Done {
+                let done = In::Done {
                     end: match end {
                         End::Finished | End::Undone => Finished::Done,
                         End::Stopped => Finished::Stopped,
@@ -797,13 +799,11 @@ impl<S: Shell> Controller<S> {
                         End::Failed => Finished::Failed,
                     },
                     ran_command,
-                });
+                };
+                self.chat_step_wrote(done, end == End::Undone);
                 // 되돌리기는 사용자가 보고 답한 것이고, 거절은 일을 시작하지 않은 것이라 끝을 알리지 않는다.
                 if !matches!(end, End::Stopped | End::Undone | End::Refused) {
                     self.chat_over(end == End::Finished);
-                }
-                if end == End::Undone {
-                    self.chat_tell(super::Part::Files);
                 }
                 if end == End::Finished {
                     self.offer_daily(self.chat.is_away());

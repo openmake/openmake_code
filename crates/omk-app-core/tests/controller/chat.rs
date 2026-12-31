@@ -1021,6 +1021,68 @@ fn the_files_signal_goes_out_only_when_files_changed() {
     assert_eq!(a.count("changed Files"), 3);
 }
 
+/// 함께 바뀐 갈래는 한 번에 온다 — 책상은 한 걸음에 한 번만 다시 그린다.
+#[test]
+fn the_desk_redraws_once_for_each_step() {
+    let a = App::chatting(|_| {});
+    a.handle.chat_visible(true);
+    assert_eq!(a.say("고쳐 줘"), None);
+    let once = |what: &str, act: &dyn Fn()| {
+        a.chat();
+        let before = a.count("chat changed");
+        act();
+        a.chat();
+        assert_eq!(a.count("chat changed"), before + 1, "{what}");
+    };
+    once("글", &|| a.talk(Msg::Update(Update::Text("네".into()))));
+    once("파일", &|| a.talk(Msg::Update(wrote("a.rs"))));
+    once("물음", &|| a.talk(runs(1)));
+    once("거둠", &|| a.talk(Msg::Withdrawn(1)));
+    once("다시 물음", &|| a.talk(runs(2)));
+    once("답", &|| {
+        a.press(Button::Deny);
+        a.fake.wait("talk answer 2 No");
+    });
+    once("되돌리기", &|| a.talk(done(End::Undone)));
+    assert_eq!(a.count("changed Asks"), 4);
+    assert_eq!(a.count("changed Files"), 2);
+}
+
+/// 조각을 묻고 받기 전에 그만둔 화면. `late` 면 조율 스레드가 조각을 건넨 뒤에 그만둔다.
+fn gives_up(a: &App, seats: std::ops::Range<u64>, late: bool) -> Seat {
+    for seat in seats.map(Seat::Away) {
+        let mut asking = std::pin::pin!(a.handle.asks(seat));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // 조율 스레드가 먼저 답했으면 이미 받은 것이다 — 다른 자리로 다시 한다.
+        if asking.as_mut().poll(&mut cx).is_pending() {
+            if late {
+                a.chat();
+            }
+            return seat;
+        }
+    }
+    panic!("번번이 먼저 받았다");
+}
+
+/// 받는 쪽이 사라진 조회로는 [`ARM`] 이 흐르지 않는다 — 다시 물어 받은 때부터 센다.
+#[test]
+fn a_lost_reply_does_not_start_the_half_second() {
+    let a = App::chatting(|_| {});
+    assert_eq!(a.say("고쳐 줘"), None);
+    for (ask, late) in [(1, false), (2, true)] {
+        a.talk(runs(ask));
+        let seat = gives_up(&a, ask * 100..ask * 100 + 50, late);
+        std::thread::sleep(ARM);
+        let piece = a.rt.block_on(a.handle.asks(seat)).remove(0);
+        assert_eq!(u128::from(piece.arm_ms), ARM.as_millis(), "{late}");
+        let say = || a.rt.block_on(a.handle.ask_answer(seat, piece.id, true));
+        assert!(!say(), "너무 이르다: {late}");
+        std::thread::sleep(ARM);
+        assert!(say(), "{late}");
+        a.fake.wait(&format!("talk answer {ask} Yes"));
+    }
+}
+
 /// 멀리서 온 답은 엔진까지 가고 책상의 창을 닫는다. 두 번째 답과 멈춘 뒤의 답은 버린다.
 #[test]
 fn an_answer_from_away_reaches_the_engine_once() {

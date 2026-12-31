@@ -108,6 +108,7 @@ pub enum Seat {
 
 impl Ask {
     /// 갈래를 모두 적는다 — 새 종류가 생기면 컴파일이 멈춰 여기서 정하게 한다.
+    /// 가둔 명령은 네트워크를 쓸 수 있다 — 멀리서 허락을 열기 전에 정한다.
     pub fn reach(&self) -> Reach {
         match self {
             Ask::Exec(e) => match e.kind {

@@ -250,8 +250,8 @@ impl Shell for TrayShell {
         state.handle.chat_visible(shown);
     }
 
-    fn changed(&self, _part: Part) {
-        // 책상 화면은 네 갈래 모두 지금처럼 대화 창을 다시 그린다.
+    fn changed(&self, _parts: &[Part]) {
+        // 책상 화면은 어느 갈래든 대화 창을 한 번 다시 그린다.
         self.redraw(CHAT);
     }
 

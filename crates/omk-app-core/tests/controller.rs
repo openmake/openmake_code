@@ -156,9 +156,12 @@ impl Shell for Fake {
     fn show_chat(&self) {
         self.log("show chat");
     }
-    fn changed(&self, part: Part) {
+    fn changed(&self, parts: &[Part]) {
+        // 책상은 부를 때마다 한 번 다시 그린다.
         self.log("chat changed");
-        self.log(format!("changed {part:?}"));
+        for part in parts {
+            self.log(format!("changed {part:?}"));
+        }
     }
     fn show_connect(&self) {
         self.log("show connect");

@@ -70,8 +70,8 @@ pub trait Shell: Send + 'static {
     fn tasks_changed(&self);
     /// 이 PC 의 대화 창을 앞으로 — 없으면 만든다.
     fn show_chat(&self);
-    /// 대화의 한 부분이 바뀌었다 — 화면이 다시 읽는다.
-    fn changed(&self, part: Part);
+    /// 대화의 이 부분들이 바뀌었다 — 화면이 다시 읽는다. 함께 바뀐 것은 한 번에 온다.
+    fn changed(&self, parts: &[Part]);
     /// 모델 연결 창을 앞으로 — 없으면 만든다.
     fn show_connect(&self);
     /// 떠 있는 확인 창을 앞으로 가져온다 — 사용자가 찾을 때만 부른다.
@@ -306,6 +306,8 @@ enum Msg {
     Dialog(oneshot::Sender<Option<dialog::View>>),
     Answer(u64, Button, oneshot::Sender<bool>),
     Asks(Seat, oneshot::Sender<Vec<Piece>>),
+    /// 화면이 조각을 받은 때.
+    Handed(Seat, Vec<u64>, Instant),
     AskAnswer(Seat, u64, bool, oneshot::Sender<bool>),
     Closed(Option<u64>),
     Settings(oneshot::Sender<SettingsView>),
@@ -373,7 +375,13 @@ impl Handle {
 
     /// 다른 화면이 볼 물음 조각들. 부른 화면은 보는 화면으로 적힌다.
     pub async fn asks(&self, seat: Seat) -> Vec<Piece> {
-        self.ask(|tx| Msg::Asks(seat, tx)).await.unwrap_or_default()
+        let pieces = self.ask(|tx| Msg::Asks(seat, tx)).await.unwrap_or_default();
+        // 받은 뒤에 알린다 — 도중에 그만둔 조회는 여기까지 오지 않는다.
+        if !pieces.is_empty() {
+            let ids = pieces.iter().map(|p| p.id).collect();
+            self.send(Msg::Handed(seat, ids, Instant::now()));
+        }
+        pieces
     }
 
     /// 다른 화면의 답. 받아들였으면 참.
@@ -591,7 +599,7 @@ impl<S: Shell> Controller<S> {
                 _ => self.found.clone(),
             };
             if self.model.set_update(found) {
-                self.shell.changed(Part::Work);
+                self.shell.changed(&[Part::Work]);
             }
             self.model.set_chatting(self.chat.is_busy());
             let effects = self.model.take_effects();
@@ -637,6 +645,7 @@ impl<S: Shell> Controller<S> {
                 }
                 let _ = tx.send(self.model.dialogs().pieces(seat, &self.strings, now));
             }
+            Msg::Handed(seat, ids, at) => self.model.dialogs().handed(seat, &ids, at),
             Msg::AskAnswer(seat, id, yes, tx) => {
                 let _ = tx.send(self.model.answer_away(seat, id, yes, now));
             }
