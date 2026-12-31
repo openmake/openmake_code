@@ -1364,6 +1364,8 @@ fn an_answer_cut_inside_a_secret_never_leaves() {
                 assert_eq!(phone.held(), held);
                 let empty = |(open, text): &(bool, String)| !open && text.is_empty();
                 assert!(phone.answers().iter().all(empty), "{part}");
+                let mut away = phone.blocks.iter().filter(|b| b["kind"] == "answer");
+                assert!(away.all(|b| b["parts"] == json!([])));
                 let desk = serde_json::to_value(a.chat().blocks).unwrap();
                 let mut desk = desk.as_array().unwrap().iter().rev();
                 let last = desk.find(|b| b["kind"] == "answer").unwrap();

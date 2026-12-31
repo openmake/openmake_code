@@ -80,7 +80,7 @@ pub struct Outcome {
     pub turns: usize,
     /// 모델의 길이 상한에 걸려 답이 잘렸다.
     pub cut_off: bool,
-    /// 이 질문에서 한 말이 모두 온전한가 — 가장 믿지 못할 것을 따른다.
+    /// 이 질문에서 한 말이 도구만 부른 것까지 모두 온전한가 — 가장 믿지 못할 것을 따른다.
     pub whole: Whole,
     /// 답이 비었으면 그 까닭 — 모르면 `None`.
     pub why_empty: Option<&'static str>,
@@ -386,7 +386,7 @@ async fn turns(
     }
     talk.push_question(question, &opts.model, |t| me.hide(t));
     let mut failures = Failures::default();
-    let mut whole = Whole::Yes;
+    let mut whole: Option<Whole> = None;
     for turn in 1..=opts.max_steps {
         // 도는 동안에도 서버가 끄거나 바꿀 수 있다.
         let now = me.guidance();
@@ -401,9 +401,7 @@ async fn turns(
         compact::squeeze(client, me.tools, opts, base, talk, false, on_event).await?;
         let mut done = again::call(client, opts, &talk.messages(), &defs, true, on_event).await?;
         on_event(Event::TurnEnd);
-        if !done.text.is_empty() {
-            whole = whole.max(done.whole());
-        }
+        whole = whole.max(Some(done.whole));
         if done.tool_calls.is_empty() {
             // 빈 답은 남기지 않는다 — 빈 assistant 메시지를 받지 않는 서버가 있다.
             if !done.text.trim().is_empty() {
@@ -420,7 +418,7 @@ async fn turns(
                 answer: done.text,
                 turns: turn,
                 cut_off: done.finish_reason.as_deref() == Some("length"),
-                whole,
+                whole: whole.unwrap_or_default(),
             });
         }
         // 마지막 턴의 도구는 결과를 볼 모델이 없다 — 실행하지 않는다.

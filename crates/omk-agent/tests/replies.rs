@@ -379,14 +379,78 @@ fn an_answer_is_whole_only_when_the_server_says_so() {
     for (text, finish, want) in [
         ("먼저 봅니다", "tool_calls", Whole::Yes),
         ("먼저 봅", "length", Whole::Cut),
-        // 말이 없으면 끊긴 것도 없다.
-        ("", "length", Whole::Yes),
+        ("", "tool_calls", Whole::Yes),
+        ("", "length", Whole::Cut),
+        ("", "모르는 말", Whole::Unknown),
     ] {
         let calls = [call("c1", "없는__도구", json!({}))];
         let d = json!({"content": text, "tool_calls": calls});
         let (r, _, _) = direct(vec![stream(event(d, Some(finish))), says("끝", "stop")]);
         let r = r.unwrap();
+        // 책상이 알리는 잘림은 마지막 말의 것이다.
         assert_eq!((r.whole, r.cut_off), (want, false), "{text} {finish}");
+    }
+}
+
+/// 까닭을 여럿 주면 가장 믿지 못할 것이 남는다. 책상이 쓰는 까닭은 앞처럼 마지막 것이다.
+#[test]
+fn the_worst_reason_of_a_stream_wins() {
+    let (none, some) = (json!({}), json!({"content": "답"}));
+    let (yes, cut, unknown) = (Whole::Yes, Whole::Cut, Whole::Unknown);
+    for (events, want) in [
+        (vec![(&some, "length"), (&none, "stop")], cut),
+        (vec![(&some, "stop"), (&none, "length")], cut),
+        (vec![(&some, "length"), (&none, "모르는 말")], cut),
+        (vec![(&some, "모르는 말"), (&none, "stop")], unknown),
+        (vec![(&some, "stop"), (&none, "stop")], yes),
+        (vec![(&some, ""), (&none, "stop")], yes),
+        // 끝났다고 한 뒤에 글이 또 왔다.
+        (vec![(&some, "stop"), (&some, "stop")], unknown),
+    ] {
+        let body: String = events
+            .iter()
+            .map(|(d, finish)| event((*d).clone(), Some(finish)))
+            .collect();
+        let (r, _, _) = direct(vec![stream(format!("{body}{DONE}"))]);
+        let r = r.unwrap();
+        let last = events.last().unwrap().1;
+        assert_eq!((r.whole, r.cut_off), (want, last == "length"), "{events:?}");
+    }
+}
+
+/// 다 읽지 못한 것이 있으면 `stop` 이어도 온전하다고 하지 않는다.
+#[test]
+fn what_was_not_read_is_not_whole() {
+    let stop = |d| event(d, Some("stop"));
+    let odd =
+        json!([{"type": "text", "text": "앞"}, {"type": "새 것"}, {"type": "text", "text": "뒤"}]);
+    let said = json!([{"type": "text", "text": "앞"}, {"type": "text", "text": "뒤"}]);
+    for (body, want) in [
+        (stop(json!({"content": said})), Whole::Yes),
+        (stop(json!({"content": odd})), Whole::Unknown),
+        (
+            format!("{}data: {{\"choices\": [", stop(json!({"content": "답"}))),
+            Whole::Unknown,
+        ),
+    ] {
+        let (r, _, _) = direct(vec![stream(body.clone())]);
+        assert_eq!(r.unwrap().whole, want, "{body}");
+    }
+    let number = json!({"choices": [{"message": {"content": "답"}, "finish_reason": 1}]});
+    let (r, _, _) = direct(vec![plain("200 OK", &number)]);
+    assert_eq!(r.unwrap().whole, Whole::Unknown);
+}
+
+/// OpenMake 서버는 잘린 인자를 `{}` 로 바꿔 준다 — 빈 인자의 부르기는 온전한지 모른다. 직접 연결한 서버의 것은 온 그대로다.
+#[test]
+fn empty_arguments_from_openmake_are_not_known_to_be_whole() {
+    for (args, own, straight) in [
+        (json!({}), Whole::Unknown, Whole::Yes),
+        (json!({"a": 1}), Whole::Yes, Whole::Yes),
+    ] {
+        let replies = || vec![asks(&[call("c1", "없는__도구", args.clone())]), says("끝")];
+        assert_eq!(go(replies(), 5, false).0.unwrap().whole, own, "{args}");
+        assert_eq!(direct(replies()).0.unwrap().whole, straight, "{args}");
     }
 }
 

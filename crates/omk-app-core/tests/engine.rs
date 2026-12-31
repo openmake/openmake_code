@@ -1380,13 +1380,23 @@ fn an_escaped_key_is_hidden_and_a_crashed_turn_is_unfinished() {
 fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
     let bed = Bed::new("cut-by-limit");
     let part = delta(json!({"content": "열쇠는 SYN"}), Some("length"));
-    let (url, _) = bed.model(vec![sse(&[part], true, 4096), says("온전")]);
+    let again = [part.clone(), delta(json!({}), Some("stop"))];
+    let calls = json!({"tool_calls": [call("c1", "없는__도구", json!({"x": 1}))]});
+    let (url, _) = bed.model(vec![
+        sse(&[part], true, 4096),
+        // 잘렸다고 한 뒤에 끝났다고 또 보낸다.
+        sse(&again, true, 4096),
+        // 도구만 부르다 잘린 뒤의 정상 답.
+        sse(&[delta(calls, Some("length"))], true, 4096),
+        says("온전"),
+        says("온전"),
+    ]);
     let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
     engine.open(bed.open(&url, Start::New));
     let Msg::Opened(head) = next(&rx) else {
         panic!("열리지 않았다");
     };
-    for want in [Whole::Cut, Whole::Yes] {
+    for want in [Whole::Cut, Whole::Cut, Whole::Cut, Whole::Yes] {
         engine.send("알려 줘".into());
         let all = done(&rx);
         let last = Msg::Done {
@@ -1406,7 +1416,7 @@ fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
         Said::Answer(_, end) => Some(end),
         _ => None,
     });
-    assert_eq!(ends.collect::<Vec<_>>(), [Some(Finished::Done); 2]);
+    assert_eq!(ends.collect::<Vec<_>>(), [Some(Finished::Done); 4]);
 }
 
 /// 다른 이름으로 불러 고쳐도 바뀐 것의 이름은 하나다 — 그 이름으로 비교를 연다. 링크를 지운 것은 링크의 이름이다.

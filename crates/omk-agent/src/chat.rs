@@ -68,34 +68,29 @@ impl Message {
 pub struct Completion {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
-    /// 서버가 준 `finish_reason`(`stop`·`tool_calls`·`length`).
+    /// 서버가 준 `finish_reason`(`stop`·`tool_calls`·`length`). 여럿이면 마지막 것이다.
     pub finish_reason: Option<String>,
+    /// 준 까닭 모두와 온 것의 꼴로 정한다.
+    pub whole: Whole,
     /// 서버가 센 토큰 수(보낸 것 + 답) — 주지 않았으면 0.
     pub used_tokens: u64,
     /// 답 말고 생각 글이 왔다(`reasoning_content`·`reasoning`).
     pub thought: bool,
 }
 
-/// 모델이 답을 끝까지 말했나 — 서버가 준 `finish_reason` 으로만 안다. 뒤의 것일수록 믿지 못한다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// 모델이 말을 끝까지 했나 — 다른 화면에 답을 줄지에만 쓴다. 뒤의 것일수록 믿지 못하고, 겹치면 뒤의 것이 이긴다.
+/// 온전하다는 것은 [`Building::done`] 만 정한다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Whole {
     Yes,
-    /// 까닭을 주지 않았거나 모르는 말이다.
+    /// 온전하다고 확인하지 못했다.
+    #[default]
     Unknown,
     /// 길이 상한이나 서버의 거르기에 도중에 끊겼다.
     Cut,
 }
 
 impl Completion {
-    pub fn whole(&self) -> Whole {
-        match self.finish_reason.as_deref() {
-            Some("stop") => Whole::Yes,
-            Some("tool_calls") if !self.tool_calls.is_empty() => Whole::Yes,
-            Some("length" | "max_tokens" | "content_filter") => Whole::Cut,
-            _ => Whole::Unknown,
-        }
-    }
-
     /// 답도 부르기도 없으면 그 까닭 — 모르면 `None`.
     pub fn why_empty(&self) -> Option<&'static str> {
         match self.finish_reason.as_deref() {
@@ -115,11 +110,48 @@ impl Completion {
 struct Building {
     done: Completion,
     indexes: Vec<Option<u64>>,
+    /// 끝난 까닭들 가운데 가장 믿지 못할 것. 아직 듣지 못했으면 없다.
+    ended: Option<Whole>,
+    /// 도구를 부르며 끝났다고 했다.
+    to_call: bool,
 }
 
 impl Building {
+    /// 끝난 까닭을 더한다. 앞의 것을 덮지 않는다 — `length` 뒤에 `stop` 을 또 보내는 서버가 있다.
+    fn end(&mut self, reason: &Value) {
+        let whole = match reason.as_str() {
+            None if reason.is_null() => return,
+            Some("") => return,
+            Some("stop") => Whole::Yes,
+            Some("tool_calls") => {
+                self.to_call = true;
+                Whole::Yes
+            }
+            Some("length" | "max_tokens" | "content_filter") => Whole::Cut,
+            _ => Whole::Unknown,
+        };
+        self.worsen(whole);
+    }
+
+    fn worsen(&mut self, whole: Whole) {
+        self.ended = Some(self.ended.map_or(whole, |e| e.max(whole)));
+    }
+
     /// 스트림의 `delta` 를 더한다. 새 글을 돌려준다.
     fn add(&mut self, delta: &Value) -> String {
+        let ended = self.ended.is_some();
+        let more = delta["tool_calls"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty());
+        let text = self.add_parts(delta);
+        // 끝났다고 한 뒤에 또 왔다 — 그 끝은 여기까지의 것이 아니다.
+        if ended && (more || !text.is_empty()) {
+            self.worsen(Whole::Unknown);
+        }
+        text
+    }
+
+    fn add_parts(&mut self, delta: &Value) -> String {
         // 한 조각에 이름이 있는 것이 여럿이면 서로 다른 부르기다.
         let before = self.done.tool_calls.len();
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
@@ -140,6 +172,9 @@ impl Building {
     }
 
     fn add_text(&mut self, part: &Value) -> String {
+        if !is_text(&part["content"]) {
+            self.worsen(Whole::Unknown);
+        }
         let mut text = written(&part["content"]);
         // 거절하는 글을 따로 주는 서버가 있다.
         text.push_str(part["refusal"].as_str().unwrap_or(""));
@@ -151,12 +186,24 @@ impl Building {
     }
 
     /// 다 온 것 — 인자를 비워 보내는 서버가 있다. 인자가 없는 도구를 부른 것이다(필요한 인자가 있으면 돌지 않는다).
-    fn done(mut self) -> Completion {
+    ///
+    /// `direct` 가 거짓이면 OpenMake 서버다 — 길이 상한에 잘린 인자를 `{}` 로 바꾸고 `tool_calls` 로 끝났다고 하므로, 빈 인자는 잘린 것일 수 있다.
+    fn done(mut self, direct: bool) -> Completion {
         for c in &mut self.done.tool_calls {
             if c.arguments.trim().is_empty() {
                 c.arguments = "{}".to_owned();
             }
         }
+        let calls = &self.done.tool_calls;
+        let sound = |c: &ToolCall| {
+            object(&c.arguments)
+                .and_then(|v| v.as_object().map(|o| direct || !o.is_empty()))
+                .unwrap_or(false)
+        };
+        if !calls.iter().all(sound) || (self.to_call && calls.is_empty()) {
+            self.worsen(Whole::Unknown);
+        }
+        self.done.whole = self.ended.unwrap_or_default();
         self.done
     }
 
@@ -243,6 +290,15 @@ fn written(content: &Value) -> String {
     content
         .as_str()
         .map_or_else(|| texts.collect(), str::to_owned)
+}
+
+/// 글로 다 옮길 수 있는 `content` 인가 — 모르는 것이 섞였으면 [`written`] 이 빠뜨린다.
+fn is_text(content: &Value) -> bool {
+    match content {
+        Value::Null | Value::String(_) => true,
+        Value::Array(parts) => parts.iter().all(|p| p["text"].is_string()),
+        _ => false,
+    }
 }
 
 /// 온전한 JSON 객체인가.
@@ -489,8 +545,9 @@ impl ChatClient {
                 on_text(&text);
             }
             b.done.finish_reason = choice["finish_reason"].as_str().map(str::to_owned);
+            b.end(&choice["finish_reason"]);
             b.done.used_tokens = used(&v).unwrap_or(0);
-            Ok(b.done())
+            Ok(b.done(self.http.is_direct()))
         }
     }
 
@@ -547,10 +604,12 @@ impl ChatClient {
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Completion, ApiError> {
         // 끊겨서 반만 온 이벤트면 읽지 못한다 — 끝났다는 표시가 없는 것으로 본다.
-        let rest = r
-            .events
-            .rest()
-            .filter(|d| d == DONE || serde_json::from_slice::<Value>(d).is_ok());
+        let left = r.events.rest();
+        let some = left.is_some();
+        let rest = left.filter(|d| d == DONE || serde_json::from_slice::<Value>(d).is_ok());
+        if some && rest.is_none() {
+            r.b.worsen(Whole::Unknown);
+        }
         let done = match rest {
             Some(data) => self.read_event(&data, &mut r.b, on_text)?,
             None => false,
@@ -583,6 +642,7 @@ impl ChatClient {
         if let Some(f) = choice["finish_reason"].as_str() {
             b.done.finish_reason = Some(f.to_owned());
         }
+        b.end(&choice["finish_reason"]);
         Ok(false)
     }
 
@@ -593,7 +653,7 @@ impl ChatClient {
         let whole = (!b.done.text.is_empty() || !calls.is_empty())
             && calls.iter().all(|c| is_object(&c.arguments));
         if b.done.finish_reason.is_some() || (done && whole && self.http.is_direct()) {
-            Ok(b.done())
+            Ok(b.done(self.http.is_direct()))
         } else {
             Err(ApiError::Cut)
         }
