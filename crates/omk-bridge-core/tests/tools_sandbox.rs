@@ -505,7 +505,9 @@ fn an_away_turn_asks_again_even_when_all_is_on() {
         assert_eq!(asked.load(Ordering::SeqCst), want, "{r}");
         r["ok"] == json!(true)
     };
+    let desk = c.turn().begin(TurnSeat::Desk);
     assert!(go(1) && go(1));
+    drop(desk);
     // 겹친 차례 가운데 앞의 것이 먼저 끝나도 뒤의 것은 아직 돈다.
     let first = c.turn().begin(TurnSeat::Away);
     let turn = c.turn().begin(TurnSeat::Away);

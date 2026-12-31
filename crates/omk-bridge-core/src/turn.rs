@@ -72,6 +72,15 @@ mod tests {
     }
 
     #[test]
+    fn a_desk_turn_alone_hears_all() {
+        let turn = Turn::default();
+        let desk = turn.begin(TurnSeat::Desk);
+        assert!(turn.hears_all());
+        drop(desk);
+        assert!(turn.hears_all());
+    }
+
+    #[test]
     fn a_turn_that_panics_is_counted_out() {
         let turn = Turn::default();
         let still = turn.begin(TurnSeat::Away);
