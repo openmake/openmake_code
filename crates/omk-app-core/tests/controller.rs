@@ -72,6 +72,8 @@ struct World {
     /// 앱을 켤 때 저장돼 있던 대화 폴더.
     last_folder: String,
     talk: Option<agent::Sink>,
+    /// 가짜 엔진이 마지막 끝 뒤로 보낸 답의 글의 바이트 수.
+    said: usize,
     /// 엔진이 내주는 읽기 손잡이.
     look: Option<Look>,
     /// 엔진이 키를 찾는 길.

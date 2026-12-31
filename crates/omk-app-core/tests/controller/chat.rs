@@ -28,8 +28,16 @@ const ASKS: &str = "notify chat-asks 확인이 필요합니다";
 pub(super) const READY: &str = "새 버전 v0.9.0 을 받았습니다";
 
 impl App {
-    pub(super) fn talk(&self, m: Msg) {
-        self.fake.lock().talk.as_ref().unwrap()(m);
+    /// 엔진처럼 보낸 글을 센다. 끝의 `said` 는 거기에 더할 것 — 가는 길에 잃은 글이다.
+    pub(super) fn talk(&self, mut m: Msg) {
+        let mut w = self.fake.lock();
+        match &mut m {
+            Msg::Update(Update::Text(t)) => w.said += t.len(),
+            Msg::Done { said, .. } => *said += std::mem::take(&mut w.said),
+            Msg::Closed => w.said = 0,
+            _ => {}
+        }
+        w.talk.as_ref().unwrap()(m);
     }
 
     /// 조율 스레드가 앞서 보낸 것을 모두 처리한 뒤의 값.
@@ -129,6 +137,7 @@ pub(super) fn done(end: End) -> Msg {
         end,
         ran_command: false,
         whole: Whole::Yes,
+        said: 0,
     }
 }
 
@@ -1358,6 +1367,7 @@ fn an_answer_cut_inside_a_secret_never_leaves() {
                     end,
                     ran_command: false,
                     whole,
+                    said: 0,
                 });
                 assert!(phone.read(&a));
                 held.push(Some(why));
@@ -1372,6 +1382,53 @@ fn an_answer_cut_inside_a_secret_never_leaves() {
                 assert_eq!(answer_text(last).trim_end(), part.trim_end());
             }
         }
+    }
+}
+
+/// 멈춤을 누른 뒤에 온 글은 조각이 버린다. 그사이에 엔진이 정상으로 끝냈어도 앞부분만 남은 답은 나가지 않는다. 책상에는 정상 끝이다.
+/// 누르지 않았어도 다 받지 못했으면 나가지 않는다.
+#[test]
+fn an_answer_the_screen_did_not_hear_in_full_never_leaves() {
+    for (stop, why) in [(true, "stopped"), (false, "unknown")] {
+        let a = seen_from_away();
+        let mut phone = Phone::new(&a);
+        let mut held = vec![];
+        for key in [TALK_KEY, WIDE_KEY] {
+            for (at, _) in key.char_indices().skip(1).chain([(key.len(), ' ')]) {
+                let (part, rest) = key.split_at(at);
+                assert_eq!(a.say("고쳐 줘"), None);
+                a.talk(text(part));
+                if stop {
+                    a.handle.chat_stop(None);
+                    a.until("멈추는 중", |a| a.chat().state == State::Stopping);
+                    if !rest.is_empty() {
+                        a.talk(text(rest));
+                    }
+                }
+                a.talk(Msg::Done {
+                    end: End::Finished,
+                    ran_command: false,
+                    whole: Whole::Yes,
+                    said: if stop { 0 } else { rest.len().max(1) },
+                });
+                assert!(phone.read(&a));
+                held.push(Some(why));
+                assert_eq!(phone.held(), held);
+                let mut away = phone.blocks.iter().filter(|b| b["kind"] == "answer");
+                assert!(away.all(|b| b["parts"] == json!([])), "{part}");
+                let desk = serde_json::to_value(a.chat()).unwrap();
+                assert_eq!(
+                    (&desk["state"], &desk["ended"]),
+                    (&json!("idle"), &json!("done"))
+                );
+            }
+        }
+        // 다음 차례는 다시 나간다.
+        assert_eq!(a.say("고쳐 줘"), None);
+        a.talk(text("새 답"));
+        a.talk(done(End::Finished));
+        assert!(phone.read(&a));
+        assert_eq!(phone.answers().last(), Some(&(false, "새 답".into())));
     }
 }
 

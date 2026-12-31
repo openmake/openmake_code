@@ -250,6 +250,7 @@ fn stopped(ran_command: bool) -> Msg {
         end: End::Stopped,
         ran_command,
         whole: Whole::Unknown,
+        said: 0,
     }
 }
 
@@ -456,6 +457,7 @@ fn an_answer_comes_in_gathered_pieces() {
             end: End::Finished,
             ran_command: false,
             whole: Whole::Yes,
+            said: want.len(),
         })
     );
     assert_eq!(closed(engine, &rx), [Msg::Closed]);
@@ -1396,13 +1398,20 @@ fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
     let Msg::Opened(head) = next(&rx) else {
         panic!("열리지 않았다");
     };
-    for want in [Whole::Cut, Whole::Cut, Whole::Cut, Whole::Yes] {
+    let cut = "열쇠는 SYN";
+    for (want, said) in [
+        (Whole::Cut, cut),
+        (Whole::Cut, cut),
+        (Whole::Cut, "온전"),
+        (Whole::Yes, "온전"),
+    ] {
         engine.send("알려 줘".into());
         let all = done(&rx);
         let last = Msg::Done {
             end: End::Finished,
             ran_command: false,
             whole: want,
+            said: said.len(),
         };
         assert_eq!(all.last(), Some(&last));
     }

@@ -337,6 +337,7 @@ fn what_changed_while_asking_is_seen_again() {
         end: omk_app_core::agent::End::Finished,
         ran_command: false,
         whole: omk_agent::Whole::Yes,
+        said: 0,
     });
 
     p.app.handle.sessions_open(id.clone());

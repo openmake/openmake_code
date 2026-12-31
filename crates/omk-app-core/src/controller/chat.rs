@@ -51,7 +51,7 @@ pub struct AwayView {
     /// 폴더의 끝 이름.
     pub title: Option<String>,
     /// 대화 조각([`Block`])의 글을 가린 것. 답의 `open` 은 그 차례가 아직 돈다는 뜻이고, 그동안 글(`parts`)은 비어 있다.
-    /// 정상으로 끝나지 않은 차례의 답에는 글 대신 `held` 가 있다 — `stopped`·`failed`·`cut`(길이 상한 따위로 끊김)·`unknown`(온전한지 모름).
+    /// 정상으로 끝나지 않은 차례의 답에는 글 대신 `held` 가 있다 — `stopped`·`failed`·`cut`(길이 상한 따위로 끊김)·`unknown`(온전한지 모르거나 다 받지 못함).
     /// 다시 연 대화의 답은 모두 그렇다. 그 글은 PC 에서만 본다.
     pub blocks: Value,
     /// 마지막 질문에서 바뀐 파일의 수.
@@ -888,6 +888,7 @@ impl<S: Shell> Controller<S> {
                 end,
                 ran_command,
                 whole,
+                said,
             } => {
                 let done = In::Done {
                     end: match end {
@@ -898,6 +899,7 @@ impl<S: Shell> Controller<S> {
                     },
                     ran_command,
                     whole,
+                    said,
                 };
                 self.chat_step_wrote(done, end == End::Undone);
                 // 되돌리기는 사용자가 보고 답한 것이고, 거절은 일을 시작하지 않은 것이라 끝을 알리지 않는다.

@@ -96,6 +96,8 @@ pub enum Msg {
         ran_command: bool,
         /// 모델이 이 질문의 답을 끝까지 말했나. `end` 가 [`End::Finished`] 가 아니면 뜻이 없다.
         whole: Whole,
+        /// 앞의 끝 뒤로 보낸 답의 글([`Update::Text`])의 바이트 수. 받는 쪽이 빠짐없이 받았는지 이것으로 안다.
+        said: usize,
     },
     /// 스레드가 끝났다. 언제나 마지막이다.
     Closed,
@@ -221,6 +223,7 @@ impl Engine {
         let out = Arc::new(Out(Mutex::new(Gate {
             sink: Some(sink),
             text: String::new(),
+            said: 0,
         })));
         let asks = Arc::new(Asks {
             waits: Mutex::default(),
@@ -306,6 +309,8 @@ struct Gate {
     /// 닫으면 없다 — 버려진 태스크의 늦은 말이 끝 뒤에 가지 않는다.
     sink: Option<Sink>,
     text: String,
+    /// 마지막 [`Msg::Done`] 뒤로 보낸 글의 바이트 수.
+    said: usize,
 }
 
 impl Out {
@@ -329,6 +334,21 @@ impl Out {
         self.gate().text.push_str(t);
     }
 
+    /// 모은 글을 다 보내고, 보낸 만큼을 적어 끝을 알린다.
+    fn done(&self, end: End, ran_command: bool, whole: Whole) {
+        let mut g = self.gate();
+        g.flush();
+        let said = std::mem::take(&mut g.said);
+        if let Some(s) = &g.sink {
+            s(Msg::Done {
+                end,
+                ran_command,
+                whole,
+                said,
+            });
+        }
+    }
+
     fn close(&self) {
         self.send(Msg::Closed);
         self.gate().sink = None;
@@ -341,6 +361,7 @@ impl Gate {
             return;
         }
         let text = visible::page(&std::mem::take(&mut self.text));
+        self.said += text.len();
         if let Some(s) = &self.sink {
             s(Msg::Update(Update::Text(text)));
         }
@@ -1341,11 +1362,7 @@ async fn questions(
                 let Some((end, cut)) = undo_files(session, notes, asks, redo, rx).await else {
                     return Cut::End;
                 };
-                out.send(Msg::Done {
-                    end,
-                    ran_command: false,
-                    whole: Whole::Unknown,
-                });
+                out.done(end, false, Whole::Unknown);
                 match cut {
                     Some(cut) => return cut,
                     None => continue,
@@ -1438,11 +1455,7 @@ async fn questions(
             Err(cut) => (End::Stopped, Some(cut)),
         };
         tell_branch(look, out, branch(&session.tools).await);
-        out.send(Msg::Done {
-            end,
-            ran_command: screen.ran_command,
-            whole,
-        });
+        out.done(end, screen.ran_command, whole);
         if let Some(cut) = cut {
             return cut;
         }
@@ -1536,12 +1549,45 @@ mod tests {
         assert_eq!(where_it_is(Some("api.example".into())), "api.example");
     }
 
+    /// 끝은 모아 둔 글을 다 보낸 뒤에 가고, 그것까지 센 수를 싣는다. 다음 차례의 수에 넘어가지 않는다.
+    #[test]
+    fn the_end_counts_the_text_still_held() {
+        let heard = Arc::<Mutex<Vec<Msg>>>::default();
+        let to = Arc::clone(&heard);
+        let out = Out(Mutex::new(Gate {
+            sink: Some(Box::new(move |m| to.lock().unwrap().push(m))),
+            text: String::new(),
+            said: 0,
+        }));
+        let done = |said| Msg::Done {
+            end: End::Stopped,
+            ran_command: false,
+            whole: Whole::Unknown,
+            said,
+        };
+        let text = |t: &str| Msg::Update(Update::Text(t.into()));
+        out.text("보낸 것");
+        out.update(Update::TurnEnd);
+        out.text("모은 것");
+        out.done(End::Stopped, false, Whole::Unknown);
+        out.done(End::Stopped, false, Whole::Unknown);
+        let want = [
+            text("보낸 것"),
+            Msg::Update(Update::TurnEnd),
+            text("모은 것"),
+            done("보낸 것모은 것".len()),
+            done(0),
+        ];
+        assert_eq!(*heard.lock().unwrap(), want);
+    }
+
     #[test]
     fn terminal_words_do_not_reach_the_app() {
         let told = Told {
             out: Arc::new(Out(Mutex::new(Gate {
                 sink: None,
                 text: String::new(),
+                said: 0,
             }))),
             strings: Strings::new(Lang::En),
             opening: Mutex::new(Some(Vec::new())),
@@ -1569,6 +1615,7 @@ mod tests {
             out: Arc::new(Out(Mutex::new(Gate {
                 sink: None,
                 text: String::new(),
+                said: 0,
             }))),
             strings: Strings::new(Lang::En),
             opening: Mutex::new(Some(Vec::new())),
@@ -1612,6 +1659,7 @@ mod tests {
                 out: Arc::new(Out(Mutex::new(Gate {
                     sink: Some(sink),
                     text: String::new(),
+                    said: 0,
                 }))),
             }),
             abandoned: String::new(),

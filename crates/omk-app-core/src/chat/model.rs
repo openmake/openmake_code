@@ -200,8 +200,10 @@ pub enum In {
     Done {
         end: Finished,
         ran_command: bool,
-        /// 답이 온전한가.
+        /// 모델의 답이 온전한가.
         whole: Whole,
+        /// 엔진이 이 질문에서 보낸 답의 글의 바이트 수.
+        said: usize,
     },
     /// 엔진 스레드가 끝났다.
     Closed,
@@ -521,12 +523,12 @@ pub(crate) enum Over {
 }
 
 impl Over {
-    /// 도는 것을 본 차례.
-    fn of(end: Finished, whole: Whole) -> Over {
+    /// 도는 것을 본 차례. `heard` 는 엔진이 보낸 글을 조각이 빠짐없이 받았는가 — 모델의 답이 온전해도 받은 것이 모자라면 온전하지 않다.
+    fn of(end: Finished, whole: Whole, heard: bool) -> Over {
         match (end, whole) {
-            (Finished::Done, Whole::Yes) => Over::Done,
+            (Finished::Done, Whole::Yes) if heard => Over::Done,
             (Finished::Done, Whole::Cut) => Over::Cut,
-            (Finished::Done, Whole::Unknown) => Over::Unknown,
+            (Finished::Done, _) => Over::Unknown,
             (Finished::Stopped, _) => Over::Stopped,
             (Finished::Refused | Finished::Failed, _) => Over::Failed,
         }
@@ -569,6 +571,8 @@ pub struct Model {
     ended: Option<Finished>,
     /// 도는 것이 질문이 아니라 되돌리기다.
     undoing: bool,
+    /// 마지막 끝 뒤로 답의 조각에 담은 글의 바이트 수.
+    heard: usize,
 }
 
 impl Default for Model {
@@ -596,6 +600,7 @@ impl Model {
             servers: Vec::new(),
             ended: None,
             undoing: false,
+            heard: 0,
         }
     }
 
@@ -765,7 +770,10 @@ impl Model {
     fn update(&mut self, update: Update, depth: u8) {
         match update {
             Update::Text(_) | Update::TurnEnd | Update::Used(_) if depth > 0 => {}
-            Update::Text(text) => self.answer(&text),
+            Update::Text(text) => {
+                self.heard += text.len();
+                self.answer(&text);
+            }
             Update::TurnEnd => self.close_answer(),
             Update::Used(n) => {
                 self.used = n;
@@ -957,6 +965,7 @@ impl Model {
         match (self.state, input) {
             (None | Idle, In::Open) => {
                 self.kept.clear();
+                self.heard = 0;
                 self.files.clear();
                 self.running.clear();
                 self.head = Option::None;
@@ -1102,15 +1111,22 @@ impl Model {
                     end,
                     ran_command,
                     whole,
+                    said,
                 },
             ) if self.head.is_some() => {
+                let heard = std::mem::take(&mut self.heard) == said;
+                // 멈춤을 누른 뒤에 온 글은 버렸다. 그사이에 정상으로 끝났어도 이 조각은 그 답이 아니다.
+                let over = match self.state {
+                    Stopping => Over::Stopped,
+                    _ => Over::of(end, whole, heard),
+                };
                 self.settle(match end {
                     Finished::Stopped => ToolState::Stopped,
                     _ => ToolState::Failed,
                 });
                 self.finish(end);
                 self.enter(Idle);
-                self.turn_over(Over::of(end, whole));
+                self.turn_over(over);
                 self.show_changed(ran_command);
                 let mut out = self.withdraw();
                 out.push(Out::Ended {
@@ -1378,6 +1394,7 @@ mod tests {
             },
             ran_command: true,
             whole: Whole::Yes,
+            said: 0,
         }
     }
     fn answer(id: u64, open: bool, s: &str) -> Block {
@@ -1727,6 +1744,7 @@ mod tests {
             end: Finished::Stopped,
             ran_command: false,
             whole: Whole::Yes,
+            said: 0,
         });
         assert_eq!(now(&m), serde_json::json!([]));
     }
@@ -1738,6 +1756,7 @@ mod tests {
             end,
             ran_command: false,
             whole: Whole::Yes,
+            said: 0,
         };
         let told = |m: &Model| {
             serde_json::to_value(m.view(0))
@@ -1786,6 +1805,7 @@ mod tests {
                     end: Finished::Stopped,
                     ran_command: false,
                     whole: Whole::Yes,
+                    said: 0,
                 },
                 ToolState::Stopped,
             ),
@@ -2316,6 +2336,7 @@ mod tests {
             end: Finished::Done,
             ran_command: false,
             whole: Whole::Yes,
+            said: 0,
         });
         assert_eq!(m.view(0).todos, Some(list(&["다"])));
 
@@ -2386,6 +2407,7 @@ mod tests {
             end: Finished::Done,
             ran_command: false,
             whole: Whole::Yes,
+            said: "가나".len(),
         });
         let (desk, away) = (m.view(seen), m.away_view(seen));
         assert_eq!((desk.from, desk.blocks), (question + 4, vec![]));
@@ -2403,5 +2425,65 @@ mod tests {
         m.step(In::Closed);
         assert_eq!(m.over(question + 1), Some(Over::Failed));
         assert_eq!(m.told(question), [vec![], vec![]]);
+    }
+
+    /// 조각이 버린 글이 있으면 모델의 답이 온전해도 그 차례는 온전하지 않다. 버리는 자리마다 본다.
+    #[test]
+    fn a_turn_that_lost_any_text_is_not_whole() {
+        let lose = |m: &mut Model, at: State| {
+            m.step(In::Update(text("잃은 글")));
+            assert_eq!(m.state(), at);
+        };
+        let turn = |m: &mut Model, end, stop: bool, said: usize| {
+            m.step(In::Send("질문".into()));
+            m.step(In::Update(text("앞")));
+            let id = m.next_id - 1;
+            if stop {
+                m.step(In::Stop);
+                lose(m, State::Stopping);
+            }
+            m.step(In::Done {
+                end,
+                ran_command: false,
+                whole: Whole::Yes,
+                said,
+            });
+            m.over(id).unwrap()
+        };
+        let (one, lost) = ("앞".len(), "잃은 글".len());
+        let mut m = Model::new();
+        lose(&mut m, State::None);
+        m.step(In::Open);
+        lose(&mut m, State::Opening);
+        m.step(In::Opened(head()));
+        // 여는 중에 버린 것은 엔진이 센 수에 남아 있다.
+        assert_eq!(
+            turn(&mut m, Finished::Done, false, one + lost),
+            Over::Unknown
+        );
+        assert_eq!(turn(&mut m, Finished::Done, false, one), Over::Done);
+        // 쉬는 중에 온 것.
+        lose(&mut m, State::Idle);
+        assert_eq!(
+            turn(&mut m, Finished::Done, false, one + lost),
+            Over::Unknown
+        );
+        assert_eq!(turn(&mut m, Finished::Done, false, one), Over::Done);
+        // 멈추는 중에 온 것. 어떻게 끝났든, 버린 글이 없다고 해도 멈춘 차례다.
+        for end in [Finished::Done, Finished::Stopped, Finished::Failed] {
+            assert_eq!(turn(&mut m, end, true, one + lost), Over::Stopped);
+            assert_eq!(turn(&mut m, end, true, one), Over::Stopped);
+        }
+        // 보냈다는 것보다 많이 받은 것도 믿지 않는다.
+        assert_eq!(turn(&mut m, Finished::Done, false, 1), Over::Unknown);
+        // 앞의 것은 다음 차례에 넘어가지 않는다.
+        assert_eq!(turn(&mut m, Finished::Done, false, one), Over::Done);
+        // 새 대화로 넘어가며 버린 것도 그렇다.
+        m.step(In::Send("질문".into()));
+        m.step(In::Update(text("앞")));
+        m.step(In::Closed);
+        m.step(In::Open);
+        m.step(In::Opened(head()));
+        assert_eq!(turn(&mut m, Finished::Done, false, one), Over::Done);
     }
 }

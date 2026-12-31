@@ -75,6 +75,7 @@ fn unasked(end: End) -> Msg {
         end,
         ran_command: false,
         whole: Whole::Unknown,
+        said: 0,
     }
 }
 
