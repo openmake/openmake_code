@@ -88,14 +88,15 @@ impl PairingQr {
     /// PC 가 폰의 첫 묶음을 받았다. 바인더부터 본다 — 맞으면 이 QR 은 그 자리에서 다 쓴 것이고, 틀린 것이 10번이면 버린다.
     /// 돌려주는 것은 보낼 묶음 둘(차례대로)과, 폰의 답을 기다리는 상태다.
     pub fn answer(&mut self, desk: &Identity, hello: &[u8]) -> Result<([Vec<u8>; 2], DeskWaiting)> {
-        self.answer_with(desk, hello, Own::new()?)
+        self.answer_with(desk, hello, Own::new)
     }
 
+    /// `own` 은 QR 을 다 쓴 뒤에 부른다 — 임시 열쇠를 만들지 못해도 틀린 바인더는 세어지고, 맞은 QR 은 다시 쓰이지 않는다.
     pub(crate) fn answer_with(
         &mut self,
         desk: &Identity,
         hello: &[u8],
-        own: Own,
+        own: impl FnOnce() -> Result<Own>,
     ) -> Result<([Vec<u8>; 2], DeskWaiting)> {
         let secret = self.secret.as_ref().ok_or(Error::Spent)?;
         let read = Hello::read(hello, Mode::Pair, &self.room)?;
@@ -112,7 +113,7 @@ impl PairingQr {
         if sha(&desk.public()) != self.desk {
             return Err(Error::Key);
         }
-        answer(Mode::Pair, desk, None, early, hello, &read, own)
+        answer(Mode::Pair, desk, None, early, hello, &read, own()?)
     }
 }
 

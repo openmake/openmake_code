@@ -107,6 +107,32 @@ fn a_qr_is_used_once() {
     assert_eq!(qr.answer(&desk, &good).err(), Some(Error::Spent));
 }
 
+/// 임시 열쇠를 만들지 못해도 틀린 바인더는 세고, 맞은 QR 은 이미 쓴 것이다.
+#[test]
+fn a_qr_is_used_up_before_a_key_is_made() {
+    let desk = identity();
+    let mut qr = PairingQr::new(&desk.public()).unwrap();
+    let (good, _) = Phone::pair(scanned(&qr)).unwrap();
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let mut answer = |hello: &[u8]| qr.answer_with(&desk, hello, || Err(Error::Crypto)).err();
+    for _ in 0..9 {
+        assert_eq!(answer(&bad), Some(Error::Binder));
+    }
+    assert_eq!(answer(&good), Some(Error::Crypto));
+    assert_eq!(answer(&good), Some(Error::Spent));
+    assert!(qr.is_spent());
+
+    let mut qr = PairingQr::new(&desk.public()).unwrap();
+    let (mut bad, _) = Phone::pair(scanned(&qr)).unwrap();
+    *bad.last_mut().unwrap() ^= 1;
+    for _ in 0..10 {
+        let got = qr.answer_with(&desk, &bad, || Err(Error::Crypto));
+        assert_eq!(got.err(), Some(Error::Binder));
+    }
+    assert!(qr.is_spent());
+}
+
 /// 다른 신원으로는 답하지 않는다. QR 의 해시와 다른 PC 에는 폰이 제 신원을 보내지 않는다.
 #[test]
 fn a_phone_meets_only_the_desk_of_its_qr() {

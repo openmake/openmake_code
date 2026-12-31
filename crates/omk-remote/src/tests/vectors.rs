@@ -161,7 +161,7 @@ fn shake(v: &In, want: &mut Want, name: &str) -> (Link, [Vec<u8>; 2]) {
         (hello, waiting) =
             Phone::pair_with(PairingQr::parse(&fragment).unwrap(), once("p")).unwrap();
         is(want, "binder", &hello[hello.len() - 32..]);
-        sent = qr.answer_with(&desk, &hello, once("d")).unwrap();
+        sent = qr.answer_with(&desk, &hello, || Ok(once("d"))).unwrap();
         assert!(qr.is_spent());
         psk = Some(Secret(v.array("psk")));
     } else {
