@@ -7,7 +7,7 @@ use omk_bridge_core::closed::Closed;
 use omk_bridge_core::realpath;
 use serde_json::{Value, json};
 
-use crate::frontmatter::{Frontmatter, split_frontmatter};
+use crate::frontmatter::{Frontmatter, Unparsed, split_frontmatter};
 use crate::paths::private_path;
 use crate::received::Place;
 
@@ -70,10 +70,115 @@ fn one_line(text: &str) -> String {
         .to_owned()
 }
 
-/// 폴더들을 앞에서부터 본다 — 같은 id는 먼저 나온 것이 이긴다. 둘째는 알릴 글.
-pub fn scan_skills(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<String>) {
+/// 스킬을 쓰지 못하는 까닭. 글(`Display`)은 터미널의 것이고, 다른 화면은 이름([`SkillWhy::name`])으로 제 문구를 고른다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillWhy {
+    /// 폴더의 항목이 상한을 넘었다.
+    TooMany(usize),
+    Linked,
+    BadName,
+    /// 같은 id 가 앞에 있다. 진 것과 이긴 것이 온 곳이다.
+    Twice(Origin, Origin),
+    NoFolder,
+    NoFile,
+    Unreadable,
+    NotFile,
+    TooBig,
+    NotUtf8,
+    Frontmatter(Unparsed),
+    DescriptionUnread,
+    NoDescription,
+    /// 폴더 안에 읽을 수 있는 그 파일이 없다.
+    Missing,
+    Private,
+    /// 따로 부를 일이 없는 까닭의 글.
+    Other(String),
+}
+
+impl SkillWhy {
+    /// 화면이 문구를 고르는 이름. 없으면 비었다.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SkillWhy::TooMany(_) => "skill_too_many",
+            SkillWhy::Linked => "skill_linked",
+            SkillWhy::BadName => "skill_bad_name",
+            SkillWhy::Twice(..) => "skill_twice",
+            SkillWhy::NoFolder => "skill_no_folder",
+            SkillWhy::NoFile | SkillWhy::Missing => "skill_no_file",
+            SkillWhy::Unreadable => "skill_unreadable",
+            SkillWhy::NotFile => "skill_not_file",
+            SkillWhy::TooBig => "skill_too_big",
+            SkillWhy::NotUtf8 => "skill_not_utf8",
+            SkillWhy::Frontmatter(Unparsed::NotClosed) => "skill_front_open",
+            SkillWhy::Frontmatter(Unparsed::TooBig) => "skill_front_big",
+            SkillWhy::DescriptionUnread => "skill_description_unread",
+            SkillWhy::NoDescription => "skill_no_description",
+            SkillWhy::Private => "skill_private",
+            SkillWhy::Other(_) => "",
+        }
+    }
+}
+
+impl std::fmt::Display for SkillWhy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SkillWhy::TooMany(max) => {
+                write!(f, "스킬 폴더의 항목이 {max}개를 넘어 앞의 것만 봅니다")
+            }
+            SkillWhy::Linked => f.write_str("프로젝트의 링크 폴더는 쓰지 않습니다"),
+            SkillWhy::BadName => f.write_str("이름이 규칙에 어긋나 쓰지 않습니다"),
+            SkillWhy::Twice(lost, won) => {
+                let (lost, won) = (lost.shown(), won.shown());
+                write!(f, "{lost} 의 것은 쓰지 않습니다({won} 의 것이 있습니다)")
+            }
+            SkillWhy::NoFolder => f.write_str("폴더를 읽지 못했습니다"),
+            SkillWhy::NoFile => f.write_str("SKILL.md 가 없습니다"),
+            SkillWhy::Unreadable => f.write_str("파일을 읽지 못했습니다"),
+            SkillWhy::NotFile => f.write_str("파일이 아닙니다"),
+            SkillWhy::TooBig => write!(f, "파일이 너무 큽니다(상한 {FILE_MAX} bytes)"),
+            SkillWhy::NotUtf8 => f.write_str("UTF-8 글이 아닙니다"),
+            SkillWhy::Frontmatter(e) => write!(f, "프론트매터를 읽지 못했습니다: {e}"),
+            SkillWhy::DescriptionUnread => {
+                f.write_str("description 의 꼴을 읽지 못합니다(한 줄·따옴표·`>`·`|` 만 읽습니다)")
+            }
+            SkillWhy::NoDescription => f.write_str("description 이 없습니다"),
+            SkillWhy::Missing => f.write_str("스킬 폴더 안에 읽을 수 있는 그 파일이 없습니다"),
+            SkillWhy::Private => f.write_str("자격증명 파일은 읽을 수 없습니다"),
+            SkillWhy::Other(text) => f.write_str(text),
+        }
+    }
+}
+
+/// 스킬을 모으며 알릴 것 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillNotice {
+    /// 스킬의 폴더 이름. 폴더 전체의 일이면 없다.
+    pub id: Option<String>,
+    pub why: SkillWhy,
+}
+
+impl std::fmt::Display for SkillNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use SkillWhy::{NotFile, NotUtf8, TooBig, Unreadable};
+        let SkillNotice { id, why } = self;
+        if let Some(id) = id {
+            write!(f, "스킬 {id}: ")?;
+        }
+        if matches!(why, Unreadable | NotFile | TooBig | NotUtf8) {
+            f.write_str("SKILL.md — ")?;
+        }
+        write!(f, "{why}")
+    }
+}
+
+/// 폴더들을 앞에서부터 본다 — 같은 id는 먼저 나온 것이 이긴다. 둘째는 알릴 것.
+pub fn scan_skills(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<SkillNotice>) {
     let mut skills: Vec<Skill> = Vec::new();
     let mut notices = Vec::new();
+    let notice = |id: &str, why| SkillNotice {
+        id: Some(id.to_owned()),
+        why,
+    };
     for (root, origin) in dirs {
         let Ok(entries) = std::fs::read_dir(root) else {
             continue;
@@ -81,9 +186,10 @@ pub fn scan_skills(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<String>) {
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         if entries.len() > ENTRIES_MAX {
-            notices.push(format!(
-                "스킬 폴더의 항목이 {ENTRIES_MAX}개를 넘어 앞의 것만 봅니다"
-            ));
+            notices.push(SkillNotice {
+                id: None,
+                why: SkillWhy::TooMany(ENTRIES_MAX),
+            });
             entries.truncate(ENTRIES_MAX);
         }
         for entry in entries {
@@ -92,14 +198,14 @@ pub fn scan_skills(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<String>) {
             let is_link =
                 std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
             if *origin == Origin::Project && is_link {
-                notices.push(format!("스킬 {id}: 프로젝트의 링크 폴더는 쓰지 않습니다"));
+                notices.push(notice(&id, SkillWhy::Linked));
                 continue;
             }
             if !path.is_dir() {
                 continue;
             }
             if !valid_id(&id) {
-                notices.push(format!("스킬 {id}: 이름이 규칙에 어긋나 쓰지 않습니다"));
+                notices.push(notice(&id, SkillWhy::BadName));
                 continue;
             }
             match load_one(&id, &path, *origin) {
@@ -109,16 +215,12 @@ pub fn scan_skills(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<String>) {
                         if winner.dir == skill.dir {
                             continue;
                         }
-                        notices.push(format!(
-                            "스킬 {id}: {} 의 것은 쓰지 않습니다({} 의 것이 있습니다)",
-                            origin.shown(),
-                            winner.origin.shown()
-                        ));
+                        notices.push(notice(&id, SkillWhy::Twice(*origin, winner.origin)));
                     } else {
                         skills.push(skill);
                     }
                 }
-                Err(why) => notices.push(format!("스킬 {id}: {why}")),
+                Err(why) => notices.push(notice(&id, why)),
             }
         }
     }
@@ -126,25 +228,21 @@ pub fn scan_skills(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<String>) {
     (skills, notices)
 }
 
-fn load_one(id: &str, dir: &Path, origin: Origin) -> Result<Skill, String> {
-    let real_dir =
-        PathBuf::from(realpath::native(dir).map_err(|_| "폴더를 읽지 못했습니다".to_owned())?);
+fn load_one(id: &str, dir: &Path, origin: Origin) -> Result<Skill, SkillWhy> {
+    let real_dir = PathBuf::from(realpath::native(dir).map_err(|_| SkillWhy::NoFolder)?);
     // SKILL.md 자신이 폴더 밖이나 자격증명 파일을 가리키는 링크이면 버린다.
-    let file = inside(&real_dir, Path::new("SKILL.md")).ok_or("SKILL.md 가 없습니다")?;
-    let text = read_text(&file).map_err(|e| format!("SKILL.md — {e}"))?;
-    let (front, skipped) =
-        split_frontmatter(&text).map_err(|e| format!("프론트매터를 읽지 못했습니다: {e}"))?;
+    let file = inside(&real_dir, Path::new("SKILL.md")).ok_or(SkillWhy::NoFile)?;
+    let text = read_text(&file)?;
+    let (front, skipped) = split_frontmatter(&text).map_err(SkillWhy::Frontmatter)?;
     if skipped.iter().any(|k| k == "description") {
-        return Err(
-            "description 의 꼴을 읽지 못합니다(한 줄·따옴표·`>`·`|` 만 읽습니다)".to_owned(),
-        );
+        return Err(SkillWhy::DescriptionUnread);
     }
     let description = front
         .fields
         .get("description")
         .map(|d| one_line(d))
         .filter(|d| !d.is_empty())
-        .ok_or("description 이 없습니다")?;
+        .ok_or(SkillWhy::NoDescription)?;
     Ok(Skill {
         id: id.to_owned(),
         dir: real_dir,
@@ -181,19 +279,19 @@ fn shown_folder(dir: &Path) -> Option<&str> {
 }
 
 /// 일반 파일의 UTF-8 글. FIFO·장치는 열면 멈출 수 있어 열기 전에 거르고, 읽는 동안에도 상한을 센다.
-fn read_text(path: &Path) -> Result<String, String> {
-    let unreadable = |_| "파일을 읽지 못했습니다".to_owned();
+fn read_text(path: &Path) -> Result<String, SkillWhy> {
+    let unreadable = |_| SkillWhy::Unreadable;
     if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
-        return Err("파일이 아닙니다".to_owned());
+        return Err(SkillWhy::NotFile);
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(FILE_MAX + 1).read_to_end(&mut bytes))
         .map_err(unreadable)?;
     if bytes.len() as u64 > FILE_MAX {
-        return Err(format!("파일이 너무 큽니다(상한 {FILE_MAX} bytes)"));
+        return Err(SkillWhy::TooBig);
     }
-    String::from_utf8(bytes).map_err(|_| "UTF-8 글이 아닙니다".to_owned())
+    String::from_utf8(bytes).map_err(|_| SkillWhy::NotUtf8)
 }
 
 /// 목록을 설명에 넣은 정의. 설명까지 넣은 목록이 `budget` 바이트를 넘으면 id만 낸다.
@@ -268,20 +366,22 @@ pub(crate) fn read(
     file: Option<&str>,
     offset: Option<usize>,
     limit: Option<usize>,
-) -> Result<String, String> {
+) -> Result<String, SkillWhy> {
     let rel = Path::new(file.unwrap_or("SKILL.md"));
     if !rel
         .components()
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
     {
-        return Err("스킬 폴더 안의 상대 경로만 읽을 수 있습니다".to_owned());
+        return Err(SkillWhy::Other(
+            "스킬 폴더 안의 상대 경로만 읽을 수 있습니다".to_owned(),
+        ));
     }
     if private_path(rel) {
-        return Err("자격증명 파일은 읽을 수 없습니다".to_owned());
+        return Err(SkillWhy::Private);
     }
-    let path = inside(&skill.dir, rel).ok_or("스킬 폴더 안에 읽을 수 있는 그 파일이 없습니다")?;
+    let path = inside(&skill.dir, rel).ok_or(SkillWhy::Missing)?;
     if !path.to_str().is_some_and(|p| !closed.is_secret(p)) {
-        return Err("자격증명 파일은 읽을 수 없습니다".to_owned());
+        return Err(SkillWhy::Private);
     }
     let text = read_text(&path)?;
     let body = if file.is_none() {
@@ -292,7 +392,10 @@ pub(crate) fn read(
     let lines: Vec<&str> = body.lines().collect();
     let start = offset.unwrap_or(1).saturating_sub(1);
     if start > 0 && start >= lines.len() {
-        return Err(format!("파일은 {}줄까지입니다", lines.len()));
+        return Err(SkillWhy::Other(format!(
+            "파일은 {}줄까지입니다",
+            lines.len()
+        )));
     }
     let end = start
         .saturating_add(limit.unwrap_or(usize::MAX))
@@ -334,6 +437,12 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    /// 알릴 것을 터미널의 글로.
+    fn scan_told(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<String>) {
+        let (skills, notices) = scan_skills(dirs);
+        (skills, notices.iter().map(ToString::to_string).collect())
+    }
+
     struct Tmp(PathBuf);
     impl Drop for Tmp {
         fn drop(&mut self) {
@@ -366,7 +475,7 @@ mod tests {
         make(&b, "review", "다른 검토", "");
         make(&b, "secret", "숨긴 것", "disable-model-invocation: true\n");
         make(&b, "Bad Id", "x", "");
-        let (skills, notices) = scan_skills(&[(a, Origin::User), (b, Origin::Project)]);
+        let (skills, notices) = scan_told(&[(a, Origin::User), (b, Origin::Project)]);
         assert_eq!(skills.len(), 2);
         assert_eq!(skills[0].description, "검토한다");
         assert!(
@@ -450,7 +559,7 @@ mod tests {
             &format!("x: {}\n", "x".repeat(FILE_MAX as usize)),
         );
         std::fs::create_dir_all(t.0.join("dir/SKILL.md")).unwrap();
-        let (skills, notices) = scan_skills(&[(t.0.clone(), Origin::User)]);
+        let (skills, notices) = scan_told(&[(t.0.clone(), Origin::User)]);
         assert!(skills.is_empty(), "{skills:?}");
         for (id, why) in [
             ("empty", "SKILL.md 가 없습니다"),
@@ -554,14 +663,13 @@ mod tests {
         make(&user, "review", "검토", "");
         std::fs::create_dir_all(&project).unwrap();
         symlink(user.join("review"), project.join("review")).unwrap();
-        let (skills, notices) = scan_skills(&[(project.clone(), Origin::Project)]);
+        let (skills, notices) = scan_told(&[(project.clone(), Origin::Project)]);
         assert!(
             skills.is_empty() && notices[0].contains("링크"),
             "{notices:?}"
         );
         // 사용자의 링크는 받는다 — 같은 스킬을 두 번 가리켜도 알리지 않는다.
-        let (skills, notices) =
-            scan_skills(&[(user.clone(), Origin::User), (project, Origin::User)]);
+        let (skills, notices) = scan_told(&[(user.clone(), Origin::User), (project, Origin::User)]);
         assert_eq!((skills.len(), notices.len()), (1, 0), "{notices:?}");
 
         let dir = user.join("review");

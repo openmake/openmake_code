@@ -3,8 +3,10 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use omk_agent::{Access, Origin, Place, split_frontmatter};
+use omk_agent::{Access, Origin, Place, Unparsed, split_frontmatter};
 use omk_bridge_host::visible;
+
+use crate::front::Said;
 
 pub const FILE_MAX: u64 = 64 * 1024;
 /// 프로그램의 명령과 짧은 설명 — CLI 의 `HELP` 와 같은 것이어야 한다(시험이 본다). 사용자 명령은 이 이름을 쓰지 못한다.
@@ -55,26 +57,106 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+/// 명령을 읽지 못한 까닭 — 종류와 인자만 준다. 글(`Display`)은 터미널의 것이고, 다른 화면은 이름([`Why::name`])으로 제 문구를 고른다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// 명령이 상한을 넘었다. 인자는 상한이다.
+    TooMany(usize),
+    BadName,
+    Builtin,
+    Frontmatter(Unparsed),
+    /// 읽지 않는 프론트매터 키. 인자는 키 이름이다.
+    IgnoredKey(&'static str),
+    DescriptionSkipped,
+    AgentNotPlanBuild,
+    AgentLineUnread,
+    BuildNotMine,
+    EmptyTemplate,
+    Unreadable,
+    Link,
+    NotFile,
+    TooBig,
+    NotUtf8,
+}
+
+impl Why {
+    /// 화면이 문구를 고르는 이름.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Why::TooMany(_) => "command_too_many",
+            Why::BadName => "command_bad_name",
+            Why::Builtin => "command_builtin",
+            Why::Frontmatter(Unparsed::NotClosed) => "command_front_open",
+            Why::Frontmatter(Unparsed::TooBig) => "command_front_big",
+            Why::IgnoredKey(_) => "command_ignored_key",
+            Why::DescriptionSkipped => "command_description_skipped",
+            Why::AgentNotPlanBuild => "command_agent_not_plan_build",
+            Why::AgentLineUnread => "command_agent_line_unread",
+            Why::BuildNotMine => "command_build_not_mine",
+            Why::EmptyTemplate => "command_empty_template",
+            Why::Unreadable => "command_unreadable",
+            Why::Link => "command_link",
+            Why::NotFile => "command_not_file",
+            Why::TooBig => "command_too_big",
+            Why::NotUtf8 => "command_not_utf8",
+        }
+    }
+
+    /// 알릴 말. 규칙에 어긋난 이름은 파일 이름 그대로라, 글에는 보이는 꼴로 넣는다.
+    fn said(&self, command: &str) -> Said {
+        let text = format!("명령 {}: {self}", visible::line(command));
+        match self {
+            Why::TooMany(max) => Said::new(self.name(), &[&max.to_string()], self.to_string()),
+            Why::IgnoredKey(key) => Said::new(self.name(), &[command, key], text),
+            _ => Said::new(self.name(), &[command], text),
+        }
+    }
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Why::TooMany(max) => return write!(f, "명령이 {max}개를 넘어 앞의 것만 봅니다"),
+            Why::Frontmatter(e) => {
+                return write!(f, "프론트매터를 읽지 못해 쓰지 않습니다 — {e}");
+            }
+            Why::IgnoredKey(key) => return write!(f, "{key} 는 읽지 않습니다"),
+            Why::BadName => "이름이 규칙에 어긋나 쓰지 않습니다",
+            Why::Builtin => "내장 명령과 같아 쓰지 않습니다",
+            Why::DescriptionSkipped => "description 의 꼴을 읽지 못해 건너뜁니다",
+            Why::AgentNotPlanBuild => "agent 가 plan·build 가 아니라 쓰지 않습니다",
+            Why::AgentLineUnread => {
+                "agent 를 적은 줄을 읽지 못해 쓰지 않습니다 — 줄 맨 앞에 소문자로 agent: 라고 적습니다"
+            }
+            Why::BuildNotMine => "사용자의 것이 아니어서 agent: build 를 읽지 않습니다",
+            Why::EmptyTemplate => "보낼 글이 없어 쓰지 않습니다",
+            Why::Unreadable => "읽지 못해 쓰지 않습니다",
+            Why::Link => "링크는 따라가지 않습니다",
+            Why::NotFile => "파일이 아니라 쓰지 않습니다",
+            Why::TooBig => "파일이 너무 커서 쓰지 않습니다",
+            Why::NotUtf8 => "UTF-8 글이 아니라 쓰지 않습니다",
+        })
+    }
+}
+
 /// 폴더의 `*.md` — 깊이 2까지. `builtin`은 내장 명령의 이름들. 둘째는 알릴 글.
-pub fn load(dir: &Path, origin: Origin, builtin: &[&str]) -> (Vec<Custom>, Vec<String>) {
+pub fn load(dir: &Path, origin: Origin, builtin: &[&str]) -> (Vec<Custom>, Vec<Said>) {
     let mut out = Vec::new();
     let mut notices = Vec::new();
     let mut files = Vec::new();
     collect(dir, None, &mut files);
     files.sort();
     if files.len() > COMMANDS_MAX {
-        notices.push(format!("명령이 {COMMANDS_MAX}개를 넘어 앞의 것만 봅니다"));
+        notices.push(Why::TooMany(COMMANDS_MAX).said(""));
         files.truncate(COMMANDS_MAX);
     }
     for (name, path) in files {
-        // 규칙에 어긋난 이름은 파일 이름 그대로다 — 알릴 때는 보이는 꼴로.
-        let shown = visible::line(&name);
         match load_one(&name, &path, origin, builtin) {
             Ok((command, told)) => {
-                notices.extend(told.iter().map(|t| format!("명령 {shown}: {t}")));
+                notices.extend(told.iter().map(|t| t.said(&name)));
                 out.push(command);
             }
-            Err(why) => notices.push(format!("명령 {shown}: {why}")),
+            Err(why) => notices.push(why.said(&name)),
         }
     }
     (out, notices)
@@ -86,35 +168,30 @@ fn load_one(
     path: &Path,
     origin: Origin,
     builtin: &[&str],
-) -> Result<(Custom, Vec<String>), String> {
+) -> Result<(Custom, Vec<Why>), Why> {
     if !name.split(':').all(valid_name) {
-        return Err("이름이 규칙에 어긋나 쓰지 않습니다".to_owned());
+        return Err(Why::BadName);
     }
     if builtin.contains(&name) {
-        return Err("내장 명령과 같아 쓰지 않습니다".to_owned());
+        return Err(Why::Builtin);
     }
     let text = read_text(path)?;
-    let (front, skipped) = split_frontmatter(&text)
-        .map_err(|e| format!("프론트매터를 읽지 못해 쓰지 않습니다 — {e}"))?;
+    let (front, skipped) = split_frontmatter(&text).map_err(Why::Frontmatter)?;
     let mut told = Vec::new();
     for key in ["model", "subagent", "subtask"] {
         if front.fields.contains_key(key) || skipped.iter().any(|k| k == key) {
-            told.push(format!("{key} 는 읽지 않습니다"));
+            told.push(Why::IgnoredKey(key));
         }
     }
     if skipped.iter().any(|k| k == "description") {
-        told.push("description 의 꼴을 읽지 못해 건너뜁니다".to_owned());
+        told.push(Why::DescriptionSkipped);
     }
     // 읽지 못한 것을 없는 것으로 보면, 읽기만 하려던 명령이 고칠 수 있는 채로 돈다.
-    let unread_agent = || "agent 가 plan·build 가 아니라 쓰지 않습니다".to_owned();
     if skipped.iter().any(|k| k == "agent") {
-        return Err(unread_agent());
+        return Err(Why::AgentNotPlanBuild);
     }
     if front.unread("agent") {
-        return Err(
-            "agent 를 적은 줄을 읽지 못해 쓰지 않습니다 — 줄 맨 앞에 소문자로 agent: 라고 적습니다"
-                .to_owned(),
-        );
+        return Err(Why::AgentLineUnread);
     }
     let mode = match front.fields.get("agent").map(|v| v.trim()) {
         None => None,
@@ -122,14 +199,14 @@ fn load_one(
         Some("build") if origin == Origin::User => Some(Access::Full),
         // 받은 저장소의 글이 모드를 넓히지 못한다(D16).
         Some("build") => {
-            told.push("사용자의 것이 아니어서 agent: build 를 읽지 않습니다".to_owned());
+            told.push(Why::BuildNotMine);
             None
         }
-        Some(_) => return Err(unread_agent()),
+        Some(_) => return Err(Why::AgentNotPlanBuild),
     };
     let template = front.body.trim().to_owned();
     if template.is_empty() {
-        return Err("보낼 글이 없어 쓰지 않습니다".to_owned());
+        return Err(Why::EmptyTemplate);
     }
     let given = front.fields.get("description").map(|d| one_line(d));
     let description = match given.filter(|d| !d.is_empty()) {
@@ -159,23 +236,23 @@ pub fn one_line(text: &str) -> String {
 }
 
 /// 일반 파일만 — 링크는 따라가지 않고, FIFO·장치는 열지 않는다(멈출 수 있다). 읽는 동안에도 상한을 센다.
-pub fn read_text(path: &Path) -> Result<String, String> {
-    let unreadable = |_| "읽지 못해 쓰지 않습니다".to_owned();
+pub fn read_text(path: &Path) -> Result<String, Why> {
+    let unreadable = |_| Why::Unreadable;
     let meta = std::fs::symlink_metadata(path).map_err(unreadable)?;
     if meta.file_type().is_symlink() {
-        return Err("링크는 따라가지 않습니다".to_owned());
+        return Err(Why::Link);
     }
     if !meta.is_file() {
-        return Err("파일이 아니라 쓰지 않습니다".to_owned());
+        return Err(Why::NotFile);
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(FILE_MAX + 1).read_to_end(&mut bytes))
         .map_err(unreadable)?;
     if bytes.len() as u64 > FILE_MAX {
-        return Err("파일이 너무 커서 쓰지 않습니다".to_owned());
+        return Err(Why::TooBig);
     }
-    String::from_utf8(bytes).map_err(|_| "UTF-8 글이 아니라 쓰지 않습니다".to_owned())
+    String::from_utf8(bytes).map_err(|_| Why::NotUtf8)
 }
 
 /// `x.md` 의 이름 `x`. 대문자가 섞인 확장자(`x.MD`)는 이름 그대로다 — 점이 있어 규칙에 어긋난다고 알리게 된다.
@@ -387,6 +464,7 @@ mod tests {
             ],
         );
         let (commands, notices) = load(&t.0, Origin::Project, &["help"]);
+        let notices: Vec<&str> = notices.iter().map(|n| n.text.as_str()).collect();
         assert_eq!(names(&commands), ["git:commit", "look", "noted", "review"]);
         assert_eq!(commands[0].description, "커밋해");
         assert_eq!(commands[1].mode, Some(Access::ReadOnly));
@@ -417,6 +495,9 @@ mod tests {
             );
         }
         assert_eq!(notices.len(), 14, "{notices:?}");
+        let (_, said) = load(&t.0, Origin::Project, &["help"]);
+        let bad = said.iter().find(|n| n.name == "command_bad_name").unwrap();
+        assert_eq!(bad.given, ["Bad"]);
         let (commands, _) = load(&t.0, Origin::Bundle, &["help"]);
         assert_eq!(commands[3].mode, None);
         let (commands, _) = load(&t.0, Origin::User, &["help"]);
@@ -432,6 +513,7 @@ mod tests {
         symlink(t.0.join("sub"), t.0.join("folder")).unwrap();
         let (commands, notices) = load(&t.0, Origin::User, &[]);
         assert_eq!(names(&commands), ["sub:a"]);
+        let notices: Vec<&str> = notices.iter().map(|n| n.text.as_str()).collect();
         assert_eq!(
             notices,
             [

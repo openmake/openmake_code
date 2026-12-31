@@ -259,9 +259,11 @@ fn a_skill_that_cannot_be_read_is_told() {
     let all = done(&rx);
     let line = error(&all).unwrap();
     assert!(
-        line.text.contains("스킬을 읽지 못했습니다") && line.given.len() == 1,
+        line.text.contains("스킬을 읽지 못했습니다") && line.text.contains("SKILL.md 가 없습니다"),
         "{line:?}"
     );
+    let given: Vec<&str> = line.given.iter().map(|g| &*g.text).collect();
+    assert_eq!(given, ["deep"]);
     assert_eq!(all.last(), Some(&unasked(End::Failed)));
     assert!(sent(&seen).is_empty());
     closed(engine, &rx);

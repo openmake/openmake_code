@@ -5,7 +5,7 @@ use omk_agent::{Access, Began, Origin, Place, Received};
 use crate::commands::{COMMANDS, Custom, expand, has_shell};
 use crate::context::Stop;
 use crate::desk::{Desk, Session};
-use crate::front::Progress;
+use crate::front::{Progress, Said};
 
 /// 친 줄 하나가 무엇인가.
 #[derive(Debug, PartialEq, Eq)]
@@ -136,8 +136,8 @@ impl Desk<'_> {
         commands.chain(skills).collect()
     }
 
-    /// 친 줄을 가른다 — 내장, 명령, 스킬 차례다.
-    pub async fn called(&self, s: &Session, line: &str) -> Result<Called, String> {
+    /// 친 줄을 가른다 — 내장, 명령, 스킬 차례다. 스킬을 읽지 못하면 그 까닭이다.
+    pub async fn called(&self, s: &Session, line: &str) -> Result<Called, Said> {
         let found = find(line, &self.gathered().commands);
         let Called::Unknown(typed) = found else {
             return Ok(found);
@@ -153,7 +153,7 @@ impl Desk<'_> {
             .tools
             .call_skill(&id)
             .await
-            .map_err(|why| format!("스킬 {id}: {why}"))?;
+            .map_err(|why| Said::new(why.name(), &[&id], format!("스킬 {id}: {why}")))?;
         Ok(Called::Filled(Filled {
             question: format!("{typed}\n\n{text}"),
             typed,

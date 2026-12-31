@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills, split_frontmatter};
+use omk_agent::{Access, Origin, Place, Skill, SkillNotice, SkillWhy, Subagent, split_frontmatter};
 
 use crate::agent_config::{inside, valid_agent_name};
 use crate::commands::COMMANDS;
@@ -89,7 +89,7 @@ pub(crate) fn gather(
     }
     let (skills, told) = scan_skills(&skill_dirs);
     out.skills = skills;
-    out.notices = told.into_iter().map(Said::from).collect();
+    out.notices = told;
     out.skills.retain(|s| {
         let mine = !inside(&s.dir, folder);
         if !mine {
@@ -114,7 +114,7 @@ pub(crate) fn gather(
     if commands_mine {
         let (commands, told) = load_commands(&command_dir, Origin::User);
         out.commands = commands;
-        out.notices.extend(told.into_iter().map(Said::from));
+        out.notices.extend(told);
     }
     if agents_mine {
         let (agents, told) = load_agents(&agent_dir);
@@ -185,8 +185,23 @@ fn same_name(kind: &str, name: &str) -> String {
     format!("{kind} {name}: 같은 이름이 이미 있어 받은 것은 쓰지 않습니다")
 }
 
+/// 폴더들의 스킬과 알릴 말.
+pub(crate) fn scan_skills(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<Said>) {
+    let (skills, notices) = omk_agent::scan_skills(dirs);
+    (skills, notices.iter().map(skill_said).collect())
+}
+
+fn skill_said(notice: &SkillNotice) -> Said {
+    let max = match notice.why {
+        SkillWhy::TooMany(max) => Some(max.to_string()),
+        _ => None,
+    };
+    let given = max.as_deref().or(notice.id.as_deref());
+    Said::new(notice.why.name(), given.as_slice(), notice.to_string())
+}
+
 /// 폴더의 명령 — 내장 명령의 이름은 쓰지 못한다.
-pub fn load_commands(dir: &Path, origin: Origin) -> (Vec<Custom>, Vec<String>) {
+pub fn load_commands(dir: &Path, origin: Origin) -> (Vec<Custom>, Vec<Said>) {
     let builtin = COMMANDS.map(|(name, _)| name.trim_start_matches('/'));
     commands::load(dir, origin, &builtin)
 }
@@ -223,7 +238,8 @@ pub fn load_agents(dir: &Path) -> (Vec<Subagent>, Vec<String>) {
         files.truncate(AGENTS_MAX);
     }
     for (name, path) in files {
-        match commands::read_text(&path).and_then(|text| agent_from(&name, &text)) {
+        let text = commands::read_text(&path).map_err(|why| why.to_string());
+        match text.and_then(|text| agent_from(&name, &text)) {
             Ok((agent, unread)) => {
                 if !unread.is_empty() {
                     notices.push(format!(
@@ -245,7 +261,7 @@ fn agent_from(name: &str, text: &str) -> Result<(Subagent, Vec<String>), String>
     if !valid_agent_name(name) {
         return Err("이름이 규칙에 어긋나 쓰지 않습니다".to_owned());
     }
-    let (front, mut unread) = split_frontmatter(text)?;
+    let (front, mut unread) = split_frontmatter(text).map_err(|e| e.to_string())?;
     // 적었는데 읽지 못한 값을 없는 것으로 보면 뜻이 달라진다.
     if let Some(k) = unread.iter().find(|k| KEYS.contains(&k.as_str())) {
         return Err(format!("{k} 의 꼴을 읽지 못합니다"));
@@ -409,6 +425,45 @@ mod tests {
         assert!(!shown(&Plain, &forged).replace("\n  │ ", "").contains("  "));
         assert!(shown(&Plain, &"가".repeat(5000)).chars().count() < 400);
         assert_eq!(shown(&Plain, "보통 알림"), "주의: 보통 알림");
+    }
+
+    /// 스킬의 까닭은 이름과 값으로 나가고, 터미널의 글은 종전 그대로다.
+    #[test]
+    fn a_skill_notice_has_a_name_and_keeps_the_terminal_text() {
+        let id = || Some("deep".to_owned());
+        let told = |id, why| skill_said(&SkillNotice { id, why });
+        for (id, why, name, given, text) in [
+            (
+                None,
+                SkillWhy::TooMany(1000),
+                "skill_too_many",
+                "1000",
+                "스킬 폴더의 항목이 1000개를 넘어 앞의 것만 봅니다",
+            ),
+            (
+                id(),
+                SkillWhy::NoFile,
+                "skill_no_file",
+                "deep",
+                "스킬 deep: SKILL.md 가 없습니다",
+            ),
+            (
+                id(),
+                SkillWhy::NotUtf8,
+                "skill_not_utf8",
+                "deep",
+                "스킬 deep: SKILL.md — UTF-8 글이 아닙니다",
+            ),
+            (
+                id(),
+                SkillWhy::Twice(Origin::Project, Origin::User),
+                "skill_twice",
+                "deep",
+                "스킬 deep: 프로젝트 의 것은 쓰지 않습니다(사용자 의 것이 있습니다)",
+            ),
+        ] {
+            assert_eq!(told(id, why), Said::new(name, &[given], text));
+        }
     }
 
     #[test]

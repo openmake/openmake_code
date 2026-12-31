@@ -26,7 +26,9 @@ use omk_desk::called::Called;
 use omk_desk::context::{Context, Stop};
 use omk_desk::desk::{Desk, Session, Start, Wants, hiding, known_secrets};
 use omk_desk::early::{Early, Move};
-use omk_desk::front::{Asked, ExecMore, Front, Given, Level, Note, Notes, Progress};
+use omk_desk::front::{
+    Asked, ExecMore, Front, Given, Level, Note, Notes, Progress, Said as Notice,
+};
 use omk_desk::link::Link;
 use omk_desk::providers::{self, Provider};
 use omk_desk::undo_store::UndoStore;
@@ -1345,10 +1347,17 @@ async fn questions(
                     return Turn::Refused;
                 }
                 Err(why) => {
-                    let line = strings.line(&Words {
+                    let clean = |t: &String| session.tools.clean(t);
+                    let why = Notice {
+                        given: why.given.iter().map(clean).collect(),
+                        text: clean(&why.text),
+                        ..why
+                    };
+                    let words = said::told(&why).unwrap_or_else(|| Words {
                         text: Text::key(key!("chat.called.skillUnread")),
-                        given: vec![Beside::Got(None, session.tools.clean(&why))],
+                        given: vec![Beside::Got(None, why.text)],
                     });
+                    let line = strings.line(&words);
                     out.update(Update::Error(line, None));
                     return Turn::Unread;
                 }
@@ -1469,10 +1478,10 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use omk_desk::front::Said;
 
     use super::*;
     use crate::l10n::Lang;
+    use omk_desk::front::Said;
 
     /// 모르는 이름은 경로로 적는 법까지 알리고, 내장 이름은 단추를 쓰라고 한다. 물을 것은 거절하지 않는다.
     #[test]

@@ -43,9 +43,25 @@ fn starts_with_a_key(rest: &str) -> bool {
     })
 }
 
+/// 프론트매터를 읽지 못한 까닭.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unparsed {
+    NotClosed,
+    TooBig,
+}
+
+impl std::fmt::Display for Unparsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Unparsed::NotClosed => "프론트매터가 닫히지 않았습니다",
+            Unparsed::TooBig => "프론트매터가 너무 큽니다",
+        })
+    }
+}
+
 /// 첫 줄이(빈 줄은 건너뛴다) `---`면 다음 `---`까지를 `키: 값`으로 읽는다. 없으면 fields가 비고 body가 전문이다.
 /// 둘째는 읽지 못해 건너뛴 키의 이름(값은 없다).
-pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), String> {
+pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), Unparsed> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut start = text;
     while let Some(("", rest)) = first_line(start).filter(|_| !start.is_empty()) {
@@ -78,11 +94,11 @@ pub fn split_frontmatter(text: &str) -> Result<(Frontmatter, Vec<String>), Strin
         at += chunk.len();
     }
     let Some(head_end) = head_end else {
-        return Err("프론트매터가 닫히지 않았습니다".to_owned());
+        return Err(Unparsed::NotClosed);
     };
     let head = &rest[..head_end];
     if head.len() > FRONTMATTER_MAX {
-        return Err("프론트매터가 너무 큽니다".to_owned());
+        return Err(Unparsed::TooBig);
     }
     let lines: Vec<&str> = head.lines().collect();
     let mut fields = BTreeMap::new();

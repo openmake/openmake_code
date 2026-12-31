@@ -240,8 +240,7 @@ async fn offer(
     let digest = trust::tree_digest(incoming)?;
     let (found, mut notices) = received::bundle(incoming);
     let (servers, unused) = mcp_servers(incoming)?;
-    notices.extend(unused);
-    let notices: Vec<_> = notices.into_iter().map(Said::from).collect();
+    notices.extend(unused.into_iter().map(Said::from));
     crate::extensions::tell(&crate::front::Printed, &notices);
     let mut w = Window::sized(window::size());
     w.say(&format!(

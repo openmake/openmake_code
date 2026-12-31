@@ -4,12 +4,12 @@
 
 use std::path::Path;
 
-use omk_agent::{Access, Origin, Place, Skill, Subagent, scan_skills};
+use omk_agent::{Access, Origin, Place, Skill, Subagent};
 
 use crate::agent_config::inside;
 use crate::commands::Custom;
 use crate::early::{Early, Extensions, Listed};
-use crate::extensions::{load_agents, load_commands};
+use crate::extensions::{load_agents, load_commands, scan_skills};
 use crate::front::{Front, Said};
 use crate::kits;
 use crate::received_mcp;
@@ -72,14 +72,14 @@ fn linked(path: &Path) -> bool {
 }
 
 /// 작업 폴더 루트의 프로젝트 확장. 어느 층이든 링크면 쓰지 않는다 — 폴더 밖의 글을 이 폴더의 것이라고 묻게 된다. 둘째는 알릴 글.
-pub(crate) fn project(folder: &str, skills_on: bool) -> (Project, Vec<String>) {
+pub(crate) fn project(folder: &str, skills_on: bool) -> (Project, Vec<Said>) {
     let root = Path::new(folder);
-    let mut notices = Vec::new();
+    let mut notices: Vec<Said> = Vec::new();
     let mut usable = |top: &str, name: &str| {
         let (top_dir, dir) = (root.join(top), root.join(top).join(name));
         let link = linked(&top_dir) || linked(&dir);
         if link && dir.exists() {
-            notices.push(format!("{top}/{name}: 링크라서 쓰지 않습니다"));
+            notices.push(format!("{top}/{name}: 링크라서 쓰지 않습니다").into());
         }
         (!link).then_some(dir)
     };
@@ -101,13 +101,12 @@ pub(crate) fn project(folder: &str, skills_on: bool) -> (Project, Vec<String>) {
     if let Some(dir) = agents {
         let (found, told) = received_agents(&dir);
         out.agents = found;
-        notices.extend(told);
+        notices.extend(told.into_iter().map(Said::from));
     }
     for old in ["skill", "command", "agent"] {
         if (old != "skill" || skills_on) && root.join(".opencode").join(old).is_dir() {
-            notices.push(format!(
-                ".opencode/{old} 는 읽지 않습니다 — .opencode/{old}s 에 둡니다"
-            ));
+            let told = format!(".opencode/{old} 는 읽지 않습니다 — .opencode/{old}s 에 둡니다");
+            notices.push(told.into());
         }
     }
     for a in &mut out.agents {
@@ -118,12 +117,12 @@ pub(crate) fn project(folder: &str, skills_on: bool) -> (Project, Vec<String>) {
 }
 
 /// 꾸러미 폴더 하나의 것. 둘째는 알릴 글.
-pub fn bundle(dir: &Path) -> (Project, Vec<String>) {
+pub fn bundle(dir: &Path) -> (Project, Vec<Said>) {
     let (skills, mut notices) = scan_skills(&[(dir.join("skills"), Origin::Bundle)]);
     let (commands, told) = load_commands(&dir.join("commands"), Origin::Bundle);
     notices.extend(told);
     let (mut agents, told) = received_agents(&dir.join("agents"));
-    notices.extend(told);
+    notices.extend(told.into_iter().map(Said::from));
     for a in &mut agents {
         a.prompt.insert_str(0, BUNDLE_AGENT_HEAD);
     }
@@ -222,7 +221,7 @@ fn bundles(store: &Path, trust: &Trust) -> (Vec<Project>, Vec<Said>) {
             continue;
         }
         let (mut found, told) = bundle(&dir);
-        notices.extend(told.into_iter().map(Said::from));
+        notices.extend(told);
         let mcp = dir.join("mcp.json");
         if mcp.is_file() {
             match received_mcp::bounded(&mcp) {
@@ -349,8 +348,7 @@ pub async fn allowed_project(
     (auto, auto_edit): (bool, bool),
     front: &dyn Front,
 ) -> (Option<Project>, Vec<Said>) {
-    let (found, told) = project(folder, skills_on);
-    let mut notices: Vec<Said> = told.into_iter().map(Said::from).collect();
+    let (found, mut notices) = project(folder, skills_on);
     let not_read = |head: &str, why: &str| {
         Said::new(
             "folder_trust",
@@ -471,7 +469,10 @@ mod tests {
         std::fs::write(work.join(".opencode/agents/look.md"), agent).unwrap();
         let (p, notices) = project(work.to_str().unwrap(), true);
         assert!(p.skills.is_empty(), "링크 너머의 스킬");
-        assert!(notices.iter().any(|n| n.contains("링크")), "{notices:?}");
+        assert!(
+            notices.iter().any(|n| n.text.contains("링크")),
+            "{notices:?}"
+        );
         assert_eq!(p.agents.len(), 1, "{notices:?}");
         assert!(p.agents[0].prompt.starts_with(PROJECT_AGENT_HEAD));
 
@@ -588,7 +589,7 @@ mod tests {
             let names: Vec<_> = found.agents.iter().map(|a| a.name.as_str()).collect();
             assert_eq!(names, ["a", "b"]);
             assert_eq!(told.len(), 2, "{told:?}");
-            assert!(told[0].starts_with("에이전트 c: model"), "{told:?}");
+            assert!(told[0].text.starts_with("에이전트 c: model"), "{told:?}");
         }
     }
 
@@ -603,7 +604,10 @@ mod tests {
         let (found, told) = of(true);
         assert!(found.is_empty());
         assert_eq!(told.len(), 3, "{told:?}");
-        assert!(told[1].contains(".opencode/command ") && told[1].contains(".opencode/commands"));
+        assert!(
+            told[1].text.contains(".opencode/command ")
+                && told[1].text.contains(".opencode/commands")
+        );
         assert_eq!(of(false).1.len(), 2);
     }
 
