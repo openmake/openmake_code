@@ -9,9 +9,10 @@ use omk_app_core::chat::model::{Action, Block, Finished, Head, Link, Sandbox, St
 use omk_app_core::chat::tools::Count;
 use omk_app_core::chat::work::{Detail, Op};
 use omk_app_core::controller::{Ready, Sent};
-use omk_app_core::dialog::Ask;
+use omk_app_core::dialog::{Ask, Exec, Seat};
 use omk_app_core::notice::chat_end;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
+use omk_bridge_core::exec::ConfirmKind;
 use omk_desk::early::{Early, From, Move};
 use omk_desk::undo_store::UndoStore;
 use serde_json::{Value, json};
@@ -947,4 +948,49 @@ fn an_opening_chat_tells_when_it_waits_for_an_answer() {
     assert_eq!(a.say("해 줘"), None);
     a.talk(asks(4));
     assert_eq!(waits(), is("asking", None));
+}
+
+/// 멀리서도 답할 수 있는 물음 — 가둔 명령.
+fn runs(id: u64) -> Msg {
+    Msg::Ask {
+        id,
+        subagent: None,
+        ask: Ask::Exec(Exec {
+            command: "ls".into(),
+            task_id: None,
+            base: "/c".into(),
+            sandbox: true,
+            kind: ConfirmKind::Exec,
+            long: false,
+            skill: None,
+        }),
+    }
+}
+
+/// 멀리서 온 답은 엔진까지 가고 책상의 창을 닫는다. 두 번째 답과 멈춘 뒤의 답은 버린다.
+#[test]
+fn an_answer_from_away_reaches_the_engine_once() {
+    let a = App::chatting(|_| {});
+    let seat = Seat::Away(1);
+    let piece = |a: &App| a.rt.block_on(a.handle.asks(seat)).remove(0).id;
+    let say = |a: &App, id, yes| a.rt.block_on(a.handle.ask_answer(seat, id, yes));
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.talk(runs(1));
+    a.fake.wait("dialog true");
+    let id = piece(&a);
+    assert!(!say(&a, id, true), "너무 이르다");
+    std::thread::sleep(ARM);
+    assert!(say(&a, id, true));
+    a.fake.wait("talk answer 1 Yes");
+    a.fake.wait("dialog false");
+    assert!(!say(&a, id, false), "한 번만");
+    assert_eq!(a.chat().state, State::Running);
+
+    a.talk(runs(2));
+    let id = piece(&a);
+    std::thread::sleep(ARM);
+    a.handle.chat_stop(None);
+    assert!(!say(&a, id, true), "멈춘 뒤의 답");
+    a.fake.wait("talk answer 2 No");
+    assert_eq!(a.count("talk answer 2 Yes"), 0);
 }

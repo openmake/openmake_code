@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::agent::{self, FindKey, Talk};
 use crate::connect::{self as models, Connect};
-use crate::dialog::{self, Button, Message, Then};
+use crate::dialog::{self, Button, Message, Piece, Seat, Then};
 use crate::host::{HostMsg, Sink, WORKER_THREAD};
 use crate::identity::DEFAULT_SERVER;
 use crate::key;
@@ -296,6 +296,8 @@ enum Msg {
     Host(u64, HostMsg),
     Dialog(oneshot::Sender<Option<dialog::View>>),
     Answer(u64, Button, oneshot::Sender<bool>),
+    Asks(Seat, oneshot::Sender<Vec<Piece>>),
+    AskAnswer(Seat, u64, bool, oneshot::Sender<bool>),
     Closed(Option<u64>),
     Settings(oneshot::Sender<SettingsView>),
     Save(SettingsForm, oneshot::Sender<Saved>),
@@ -358,6 +360,18 @@ impl Handle {
     /// 받아들였으면 참.
     pub async fn answer(&self, id: u64, b: Button) -> bool {
         self.ask(|tx| Msg::Answer(id, b, tx)).await.unwrap_or(false)
+    }
+
+    /// 다른 화면이 볼 물음 조각들.
+    pub async fn asks(&self, seat: Seat) -> Vec<Piece> {
+        self.ask(|tx| Msg::Asks(seat, tx)).await.unwrap_or_default()
+    }
+
+    /// 다른 화면의 답. 받아들였으면 참.
+    pub async fn ask_answer(&self, seat: Seat, id: u64, yes: bool) -> bool {
+        self.ask(|tx| Msg::AskAnswer(seat, id, yes, tx))
+            .await
+            .unwrap_or(false)
     }
 
     /// 창이 닫혔다(제목 줄의 닫기, 창을 못 띄움) — 거부·닫기와 같다. 창이 아직 아무것도 보인 적이 없으면 `None`: 맨 앞의 것을 닫는다.
@@ -607,6 +621,12 @@ impl<S: Shell> Controller<S> {
             }
             Msg::Answer(id, b, tx) => {
                 let _ = tx.send(self.model.answer(id, b, now));
+            }
+            Msg::Asks(seat, tx) => {
+                let _ = tx.send(self.model.dialogs().pieces(seat, &self.strings, now));
+            }
+            Msg::AskAnswer(seat, id, yes, tx) => {
+                let _ = tx.send(self.model.answer_away(seat, id, yes, now));
             }
             Msg::Closed(Some(id)) => {
                 self.model.answer(id, Button::Close, now);
