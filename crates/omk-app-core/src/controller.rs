@@ -48,6 +48,15 @@ mod updates;
 
 pub use chat::{Ready, Sent};
 
+/// 대화의 어느 부분이 바뀌었는가 — 화면마다 필요한 것만 다시 읽게 한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Sessions,
+    Work,
+    Files,
+    Asks,
+}
+
 /// 화면 쪽. 부르는 스레드를 막지 않아야 한다.
 pub trait Shell: Send + 'static {
     fn menu(&self, m: Menu);
@@ -61,8 +70,8 @@ pub trait Shell: Send + 'static {
     fn tasks_changed(&self);
     /// 이 PC 의 대화 창을 앞으로 — 없으면 만든다.
     fn show_chat(&self);
-    /// 대화가 바뀌었다 — 화면이 [`Handle::chat`] 으로 다시 읽는다.
-    fn chat_changed(&self);
+    /// 대화의 한 부분이 바뀌었다 — 화면이 다시 읽는다.
+    fn changed(&self, part: Part);
     /// 모델 연결 창을 앞으로 — 없으면 만든다.
     fn show_connect(&self);
     /// 떠 있는 확인 창을 앞으로 가져온다 — 사용자가 찾을 때만 부른다.
@@ -362,7 +371,7 @@ impl Handle {
         self.ask(|tx| Msg::Answer(id, b, tx)).await.unwrap_or(false)
     }
 
-    /// 다른 화면이 볼 물음 조각들.
+    /// 다른 화면이 볼 물음 조각들. 부른 화면은 보는 화면으로 적힌다.
     pub async fn asks(&self, seat: Seat) -> Vec<Piece> {
         self.ask(|tx| Msg::Asks(seat, tx)).await.unwrap_or_default()
     }
@@ -582,7 +591,7 @@ impl<S: Shell> Controller<S> {
                 _ => self.found.clone(),
             };
             if self.model.set_update(found) {
-                self.shell.chat_changed();
+                self.shell.changed(Part::Work);
             }
             self.model.set_chatting(self.chat.is_busy());
             let effects = self.model.take_effects();
@@ -623,6 +632,9 @@ impl<S: Shell> Controller<S> {
                 let _ = tx.send(self.model.answer(id, b, now));
             }
             Msg::Asks(seat, tx) => {
+                if let Seat::Away(n) = seat {
+                    self.chat.away.insert(n);
+                }
                 let _ = tx.send(self.model.dialogs().pieces(seat, &self.strings, now));
             }
             Msg::AskAnswer(seat, id, yes, tx) => {

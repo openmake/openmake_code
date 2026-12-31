@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use omk_app_core::controller::{Handle, Shell};
+use omk_app_core::controller::{Handle, Part, Shell};
 use omk_app_core::identity::APP_NAME;
 use omk_app_core::key;
 use omk_app_core::menu::Menu;
@@ -250,7 +250,8 @@ impl Shell for TrayShell {
         state.handle.chat_visible(shown);
     }
 
-    fn chat_changed(&self) {
+    fn changed(&self, _part: Part) {
+        // 책상 화면은 네 갈래 모두 지금처럼 대화 창을 다시 그린다.
         self.redraw(CHAT);
     }
 

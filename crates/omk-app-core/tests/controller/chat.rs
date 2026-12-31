@@ -5,7 +5,9 @@ use std::task::Poll;
 use omk_agent::{ChangePolicy, Tools};
 use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::called::{CalledName, CalledNames};
-use omk_app_core::chat::model::{Action, Block, Finished, Head, Link, Sandbox, State, Update};
+use omk_app_core::chat::model::{
+    Action, Block, ChangeKind, Finished, Head, Link, Sandbox, State, Update,
+};
 use omk_app_core::chat::tools::Count;
 use omk_app_core::chat::work::{Detail, Op};
 use omk_app_core::controller::{Ready, Sent};
@@ -32,7 +34,7 @@ impl App {
 
     /// 조율 스레드가 앞서 보낸 것을 모두 처리한 뒤의 값.
     pub(super) fn chat(&self) -> omk_app_core::chat::model::View {
-        self.rt.block_on(self.handle.chat(0)).unwrap()
+        self.rt.block_on(self.handle.chat(0, None)).unwrap()
     }
 
     /// 화면이 받는 꼴 그대로의 `setup`. 자리가 없으면 `Null`.
@@ -180,7 +182,7 @@ fn from_the_menu_to_an_answer() {
     let v = a.chat();
     assert_eq!(v.state, State::Idle);
     assert!(matches!(&v.blocks[0], Block::Question { text, .. } if text == "고쳐 줘"));
-    assert!(a.rt.block_on(a.handle.chat_more(v.from + 1)).unwrap() == v.blocks[..1]);
+    assert!(a.rt.block_on(a.handle.chat_more(v.from + 1, None)).unwrap() == v.blocks[..1]);
 
     // 열려 있으면 메뉴는 그 창을 보일 뿐이다.
     a.handle.pick(Pick::Chat);
@@ -967,6 +969,58 @@ fn runs(id: u64) -> Msg {
     }
 }
 
+fn wrote(path: &str) -> Update {
+    Update::Changed {
+        path: path.into(),
+        kind: ChangeKind::Edit {
+            added: 1,
+            removed: 0,
+        },
+    }
+}
+
+/// 책상 창이 닫혀 있어도, 조각을 가져간 다른 화면이 있으면 신호가 간다. 없으면 지금까지처럼 가지 않는다.
+#[test]
+fn a_signal_goes_out_even_when_the_desk_window_is_closed() {
+    let a = App::chatting(|_| {});
+    assert_eq!(a.say("고쳐 줘"), None);
+    let quiet = a.count("chat changed");
+    a.talk(Msg::Update(Update::Text("보겠습니다".into())));
+    a.talk(runs(1));
+    a.fake.wait("dialog true");
+    assert_eq!(a.count("chat changed"), quiet, "아무도 보지 않는다");
+
+    let pieces = a.rt.block_on(a.handle.asks(Seat::Away(1)));
+    assert_eq!(pieces.len(), 1);
+    a.talk(Msg::Update(Update::Text("이어서".into())));
+    assert!(a.count("chat changed") > quiet, "신호가 가지 않았다");
+    let (files, asks) = (a.count("changed Files"), a.count("changed Asks"));
+    a.talk(runs(2));
+    assert_eq!(a.count("changed Asks"), asks + 1);
+    assert_eq!(a.count("changed Files"), files);
+}
+
+/// 파일 신호는 도구가 파일을 바꿨을 때(하위 에이전트의 것까지)와 되돌리기가 끝났을 때만 간다.
+#[test]
+fn the_files_signal_goes_out_only_when_files_changed() {
+    let a = App::chatting(|_| {});
+    a.rt.block_on(a.handle.asks(Seat::Away(1)));
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.talk(Msg::Update(Update::Text("보겠습니다".into())));
+    assert_eq!(a.count("changed Files"), 0);
+    a.talk(Msg::Update(wrote("a.rs")));
+    assert_eq!(a.count("changed Files"), 1);
+    a.talk(Msg::Update(Update::Task {
+        name: "t".into(),
+        inner: Box::new(wrote("b.rs")),
+    }));
+    assert_eq!(a.count("changed Files"), 2);
+    a.talk(done(End::Finished));
+    assert_eq!(a.count("changed Files"), 2);
+    a.talk(done(End::Undone));
+    assert_eq!(a.count("changed Files"), 3);
+}
+
 /// 멀리서 온 답은 엔진까지 가고 책상의 창을 닫는다. 두 번째 답과 멈춘 뒤의 답은 버린다.
 #[test]
 fn an_answer_from_away_reaches_the_engine_once() {
@@ -993,4 +1047,21 @@ fn an_answer_from_away_reaches_the_engine_once() {
     assert!(!say(&a, id, true), "멈춘 뒤의 답");
     a.fake.wait("talk answer 2 No");
     assert_eq!(a.count("talk answer 2 Yes"), 0);
+}
+
+/// 다른 세션 이름으로 `chat`·`chat_more` 를 물으면 거절하고, 열린 세션의 이름이면 준다.
+#[test]
+fn asking_for_another_session_is_refused() {
+    let a = App::chatting(|_| {});
+    a.handle.chat_new();
+    a.until("새 대화", |a| a.chat().state == State::Opening);
+    a.talk(Msg::Opened(Head {
+        id: Some("s1".into()),
+        ..head()
+    }));
+    let view = |s: Option<&str>| a.rt.block_on(a.handle.chat(0, s.map(str::to_owned)));
+    let more = |s: Option<&str>| a.rt.block_on(a.handle.chat_more(1, s.map(str::to_owned)));
+    assert!(view(Some("다른-세션")).is_none() && more(Some("다른-세션")).is_none());
+    assert!(view(None).is_some() && more(None).is_some());
+    assert!(view(Some("s1")).is_some() && more(Some("s1")).is_some());
 }

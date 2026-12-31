@@ -190,7 +190,7 @@ struct Since {
 async fn chat_view(view: Webview, a: Since) -> Reply<chat::View> {
     let handle = &view.state::<App>().handle;
     handle.writing(a.writing);
-    handle.chat(a.since).await.ok_or(())
+    handle.chat(a.since, None).await.ok_or(())
 }
 
 #[derive(Deserialize)]
@@ -200,7 +200,7 @@ struct Before {
 
 async fn chat_more(view: Webview, a: Before) -> Reply<Vec<chat::Block>> {
     let app = view.state::<App>();
-    app.handle.chat_more(a.before).await.ok_or(())
+    app.handle.chat_more(a.before, None).await.ok_or(())
 }
 
 #[derive(Deserialize)]
