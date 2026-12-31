@@ -45,10 +45,13 @@ use crate::sandbox_profile::ReadScope;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{ToolEnv, ToolSandbox};
 use crate::tool_gate::{ToolCommand, confirm_text, upload_confirm_text};
+use crate::turn::Turn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAnswer {
     Yes,
+    /// 이번 한 번, 네트워크 없이 — 다른 화면에서 명령을 허락하면 온다. 명령에만 있는 답이라 다른 물음에 오면 거절한다.
+    YesOffline,
     All,
     No,
     /// 답이 아니다 — 묻던 요청이 사라져([`ConfirmRequest::gone`]) 묻는 쪽이 물음을 거뒀다. 실행하지 않고 만료와 같은 값으로 답한다.
@@ -102,8 +105,8 @@ enum Gate {
     Withdrawn,
     /// 묻지 않고 지나갔다(일괄 승인·자동 승인).
     Unasked,
-    /// 사용자가 허용했다 — 이 값을 버리면 [`ConfirmRequest::settled`] 가 닫힌다.
-    Allowed(oneshot::Sender<()>),
+    /// 사용자가 허용했다 — 이 값을 버리면 [`ConfirmRequest::settled`] 가 닫힌다. 둘째는 네트워크 없이 도는가.
+    Allowed(oneshot::Sender<()>, bool),
 }
 
 /// exec·worktree 를 처리하는 호스트가 주는 것.
@@ -135,6 +138,11 @@ pub const REJECTED: &str = "사용자가 명령 실행을 거부했습니다";
 const UPLOAD_REJECTED: &str = "사용자가 파일 업로드를 거부했습니다";
 /// `command` 가 JS 거짓 값이면 차단 검사·확인 창 앞에서 이 문구로 거절한다(TS `EXEC_NO_COMMAND_ERROR` 와 같은 글자).
 const NO_COMMAND: &str = "실행할 명령이 없습니다";
+/// 네트워크를 끊을 수 없을 때(가두지 않는 PC, 준비하지 못한 프로파일, 명령이 아닌 물음) — 네트워크를 켠 채로는 돌리지 않는다.
+const OFFLINE_UNAVAILABLE: &str =
+    "네트워크를 끊고 실행할 수 없어 실행하지 않았습니다. 이 PC 의 화면에서 허락해야 합니다.";
+/// 네트워크 없이 돌아 실패한 명령의 stderr 끝에 붙인다 — 모델이 같은 것을 되풀이하지 않게.
+const OFFLINE_NOTICE: &str = "[다른 화면에서 허락해 네트워크 없이 실행했습니다 — 네트워크가 필요한 명령이면 되풀이하지 말고, 이 PC 의 화면에서 허락해야 한다고 사용자에게 알리세요]";
 pub(crate) const FAIL_CLOSED: &str = "exec 샌드박스 프로파일을 준비하지 못해 실행을 거부했습니다(폴더 재연결 필요). 비격리 실행이 필요하면 OMK_BRIDGE_SANDBOX=0 으로 실행하세요.";
 const EXIT_REFUSED: i32 = 126;
 /// 계속 도는 명령의 출력에서 들고 있을 끝부분(bytes).
@@ -170,6 +178,10 @@ pub(crate) struct ExecState {
     profile: Mutex<Option<String>>,
     /// 확인 없이 뜨는 자식(worktree git·tsc·py_compile·pytest 탐지)용 도구 프로파일 텍스트 — exec 프로파일 + 네트워크 차단(D-1).
     tool_profile: Mutex<Option<String>>,
+    /// 네트워크 없이 도는 명령의 프로파일 텍스트 — exec 프로파일 + 네트워크 차단.
+    offline_profile: Mutex<Option<String>>,
+    /// 지금 차례를 누가 시켰는가 — 코어가 얹을 때 자기 칸으로 바꾼다.
+    pub(crate) turn: Turn,
     /// 도구 프로파일이 홈에서 읽기를 여는 범위 — 프로파일을 만들 때 쓴 값(진단 실행 전 훑기, 설계 2026-11-16 D-22).
     tool_scope: Mutex<Option<ReadScope>>,
     /// 연결 때 믿기로 한 git 디렉터리(`git_trust`) — 없으면 git 없음(쓰기 허용 줄 없음, worktree 거절).
@@ -243,6 +255,8 @@ impl ExecState {
             path_cache: tokio::sync::Mutex::new(None),
             profile: Mutex::new(None),
             tool_profile: Mutex::new(None),
+            offline_profile: Mutex::new(None),
+            turn: Turn::default(),
             tool_scope: Mutex::new(None),
             git: Mutex::new(None),
             protect: Mutex::new(Vec::new()),
@@ -400,6 +414,7 @@ impl ExecState {
         *lock(&self.closed) = Some(closed);
         *lock(&self.profile) = built.as_ref().map(|b| b.exec.clone());
         *lock(&self.tool_profile) = built.as_ref().map(|b| b.tool.clone());
+        *lock(&self.offline_profile) = built.as_ref().map(|b| b.offline.clone());
         *lock(&self.tool_scope) = built.map(|b| b.scope);
         self.late.store(unprepared, Ordering::SeqCst);
     }
@@ -551,11 +566,15 @@ impl ExecState {
         base: &str,
         file: String,
         args: Vec<String>,
+        offline: bool,
     ) -> Result<(String, Vec<String>), String> {
         let Some(b) = lock(&self.kept.of.bwrap).clone()? else {
+            if offline {
+                return Err(OFFLINE_UNAVAILABLE.to_owned());
+            }
             return Ok((file, args));
         };
-        let mut all = b.args(base).map_err(|e| match e.raw_os_error() {
+        let mut all = b.args(base, offline).map_err(|e| match e.raw_os_error() {
             Some(_) => node_error::format(&e, "mkdir", None),
             None => e.to_string(),
         })?;
@@ -570,7 +589,11 @@ impl ExecState {
         _base: &str,
         file: String,
         args: Vec<String>,
+        offline: bool,
     ) -> Result<(String, Vec<String>), String> {
+        if offline {
+            return Err(OFFLINE_UNAVAILABLE.to_owned());
+        }
         Ok((file, args))
     }
 
@@ -586,7 +609,8 @@ impl ExecState {
         if self.host.auto_approve_all {
             return Gate::Unasked;
         }
-        if task_id.is_some_and(|t| lock(&self.auto_tasks).contains(t)) {
+        // 다른 화면이 시킨 차례에서는 듣지 않는다. 지우지도 않으므로 다음 책상의 차례는 전처럼 묻지 않는다.
+        if self.turn.hears_all() && task_id.is_some_and(|t| lock(&self.auto_tasks).contains(t)) {
             return Gate::Unasked;
         }
         let (deciding, settled) = oneshot::channel();
@@ -611,10 +635,10 @@ impl ExecState {
             (ConfirmAnswer::All, _)
                 if !bulk_approval_allowed(self.host.platform, self.host.sandbox_enabled) =>
             {
-                Gate::Allowed(deciding)
+                Gate::Allowed(deciding, false)
             }
             // 계속 도는 명령은 매번 묻는다 — 등록하지 않는다.
-            (ConfirmAnswer::All, _) if long => Gate::Allowed(deciding),
+            (ConfirmAnswer::All, _) if long => Gate::Allowed(deciding, false),
             (ConfirmAnswer::All, Some(t)) => {
                 // 기다리는 동안 취소됐으면 등록하지 않는다 — 회수(task_end·해제)가 이미 지나가, 같은 작업 번호로 재개된 작업이 묻지 않고
                 // 실행하게 된다. 취소 표시는 언제나 회수보다 먼저 서므로 집합의 자물쇠 안에서 보면 그 사이로 새지 않는다.
@@ -624,12 +648,13 @@ impl ExecState {
                     drop(tasks);
                     self.changed();
                 }
-                Gate::Allowed(deciding)
+                Gate::Allowed(deciding, false)
             }
             // 'all' 인데 작업이 없으면 TS 는 거부로 끝난다(`ans === 'yes'` 만 남는다) — 그대로 옮긴다.
             (ConfirmAnswer::All, None) | (ConfirmAnswer::No, _) => Gate::Refused,
             (ConfirmAnswer::Withdrawn, _) => Gate::Withdrawn,
-            (ConfirmAnswer::Yes, _) => Gate::Allowed(deciding),
+            (ConfirmAnswer::Yes, _) => Gate::Allowed(deciding, false),
+            (ConfirmAnswer::YesOffline, _) => Gate::Allowed(deciding, true),
         }
     }
 
@@ -671,13 +696,13 @@ pub(crate) struct Asking<'a> {
 }
 
 impl ExecState {
-    /// 띄우기 직전의 확인 — 허용이면 `None`, 아니면 서버로 돌려줄 응답.
+    /// 띄우기 직전의 확인 — 허용이면 `(None, 네트워크 없이 도는가)`, 아니면 서버로 돌려줄 응답. 명령이 아닌 것은 둘째가 언제나 거짓이다.
     async fn approve(
         &self,
         command: &str,
         kind: ConfirmKind,
         a: &Asking<'_>,
-    ) -> Option<BridgeResult> {
+    ) -> (Option<BridgeResult>, bool) {
         // 업로드는 언제나 따로 묻는다 — 셸 명령에 준 일괄 승인이 파일을 웹사이트에 올리는 허락은 아니다.
         let task_id = a
             .msg
@@ -685,12 +710,18 @@ impl ExecState {
             .as_deref()
             .filter(|_| kind != ConfirmKind::Upload);
         let answer = self.confirm(command, task_id, a.base, a.ticket, kind, a.long);
-        let deciding = match answer.await {
-            Gate::Refused if kind == ConfirmKind::Upload => return Some(refused(UPLOAD_REJECTED)),
-            Gate::Refused => return Some(refused(REJECTED)),
-            Gate::Withdrawn => return Some(abandoned()),
-            Gate::Unasked => None,
-            Gate::Allowed(d) => Some(d),
+        let (deciding, offline) = match answer.await {
+            Gate::Refused if kind == ConfirmKind::Upload => {
+                return (Some(refused(UPLOAD_REJECTED)), false);
+            }
+            Gate::Refused => return (Some(refused(REJECTED)), false),
+            Gate::Withdrawn => return (Some(abandoned()), false),
+            Gate::Unasked => (None, false),
+            // 도구와 업로드에는 네트워크를 끊고 하는 길이 없다.
+            Gate::Allowed(_, true) if kind != ConfirmKind::Exec => {
+                return (Some(refused(OFFLINE_UNAVAILABLE)), false);
+            }
+            Gate::Allowed(d, offline) => (Some(d), offline),
         };
         // 확인 창이 떠 있는 동안 서버가 이 요청을 포기했을 수 있다 — 취소와 도착 때의 만료 조건을 보고 같은 응답으로 거절한다. 묻지 않고
         // 지나온 경로도 가르지 않는다. 만료만 됐으면 'all' 의 일괄 승인은 남는다: 거절하는 것은 이 명령뿐이다(TS 와 같다).
@@ -706,7 +737,7 @@ impl ExecState {
         ) {
             f(error);
         }
-        gone
+        (gone, offline)
     }
 
     /// 도구 자식의 확인 — 샌드박스가 꺼졌고 띄울 것이 있을 때만 exec 와 같은 확인을 한 번 거친다(`tool_gate`). 켜져 있으면 도구
@@ -722,6 +753,7 @@ impl ExecState {
         }
         self.approve(&confirm_text(title, commands), ConfirmKind::Tool, a)
             .await
+            .0
     }
 
     /// 파일을 웹사이트에 올리기 전의 확인 — 사이트와 실제 경로를 보인다. 허용이 아니면 그 사유. 호스트가 없는 코어는 거부로 본다.
@@ -734,7 +766,7 @@ impl ExecState {
         let refused = match state {
             Some(st) => {
                 let text = upload_confirm_text(host, paths);
-                st.approve(&text, ConfirmKind::Upload, a).await
+                st.approve(&text, ConfirmKind::Upload, a).await.0
             }
             None => Some(refused(UPLOAD_REJECTED)),
         };
@@ -749,6 +781,8 @@ struct Cleared<'a> {
     args: Vec<String>,
     env: BTreeMap<String, String>,
     verbatim: bool,
+    /// 네트워크 없이 돈다.
+    offline: bool,
 }
 
 /// 명령을 띄우기 전의 관문 — 순서: (폴더는 코어가 먼저) → 명령 유무 → 차단 → 확인 → 취소·만료 재확인 → fail-closed → PATH → 감싸기.
@@ -775,12 +809,18 @@ async fn clear<'a>(
     }
     // 전용 캐시는 묻기 전에 갖춘다 — 허용과 실행 사이에 기다림을 두지 않는다.
     let cache_env = st.ready_cache().await;
-    if let Some(answer) = st.approve(command, ConfirmKind::Exec, asking).await {
+    let (answer, offline) = st.approve(command, ConfirmKind::Exec, asking).await;
+    if let Some(answer) = answer {
         return no(answer);
     }
-    let profile = lock(&st.profile).clone();
+    let (kept, missing) = if offline {
+        (&st.offline_profile, OFFLINE_UNAVAILABLE)
+    } else {
+        (&st.profile, FAIL_CLOSED)
+    };
+    let profile = lock(kept).clone();
     if st.host.sandbox_enabled && profile.is_none() {
-        return no(refused(FAIL_CLOSED));
+        return no(refused(missing));
     }
     let path = st.exec_path(root).await;
     let h = &st.host;
@@ -798,7 +838,7 @@ async fn clear<'a>(
                 .find(|(k, _)| k.eq_ignore_ascii_case("ComSpec"))
                 .map(|(_, v)| v.as_str());
             let sh = shell_invocation(command, h.platform, com_spec);
-            st.in_bwrap(base, sh.file, sh.args)?
+            st.in_bwrap(base, sh.file, sh.args, offline)?
         }
     };
     // Node 는 인자에 NUL 이 있으면 띄우기 전에 던진다(확인은 이미 받았다 — TS 순서 그대로). 명령은 늘 마지막 인자다.
@@ -821,6 +861,7 @@ async fn clear<'a>(
         args,
         env,
         verbatim,
+        offline,
     }))
 }
 
@@ -871,6 +912,12 @@ pub(crate) async fn run_exec(
         }
         stderr.push_str(&why);
         stderr.push('\n');
+    }
+    if c.offline && exit_code != 0 {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(OFFLINE_NOTICE);
     }
     Ok(BridgeResult {
         stdout: Some(out.stdout),

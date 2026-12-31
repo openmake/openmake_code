@@ -35,6 +35,7 @@ use crate::test_runner;
 use crate::timed_fs::FsGate;
 use crate::tool_env::{NO_HOST, tool_failure};
 use crate::tool_gate::{DIAG_CONFIRM_TITLE, TEST_RUNNER_CONFIRM_TITLE};
+use crate::turn::Turn;
 use crate::worktree;
 
 #[path = "core_browser.rs"]
@@ -72,6 +73,7 @@ pub struct BridgeCore {
     timeouts: ToolTimeouts,
     on_task_end: Option<TaskEndHook>,
     exec: Option<Arc<ExecState>>,
+    turn: Turn,
     pending: PendingExecs,
     on_exec_abandoned: Option<Arc<ExecAbandonedFn>>,
     /// 전용 프로필 브라우저 — 프로필이 없거나 Chrome 이 없으면 없다
@@ -122,6 +124,7 @@ impl BridgeCore {
             },
             on_task_end: opts.on_task_end,
             exec: None,
+            turn: Turn::default(),
             pending: PendingExecs::default(),
             on_exec_abandoned: None,
             browser: None,
@@ -131,8 +134,15 @@ impl BridgeCore {
     /// exec·worktree 를 처리하는 호스트를 얹는다(D-33·D-37). 없으면 exec 는 거부, worktree 는 거절한다.
     /// `BridgeCoreOptions` 는 그대로 두고 얹는다 — 병행 PR 의 구조체 리터럴이 어느 쪽이 먼저 머지돼도 컴파일된다(§10-3).
     pub fn with_exec_host(mut self, host: ExecHost) -> BridgeCore {
-        self.exec = Some(Arc::new(ExecState::new(host)));
+        let mut exec = ExecState::new(host);
+        exec.turn = self.turn.clone();
+        self.exec = Some(Arc::new(exec));
         self
+    }
+
+    /// 지금 차례의 칸 — 명령의 관문이 보는 것과 같은 칸이다.
+    pub fn turn(&self) -> &Turn {
+        &self.turn
     }
 
     /// 같은 폴더의 앞 코어가 정한 샌드박스를 잇는다 — `with_exec_host` 다음에 부른다. 코어마다 같은 값을 준다.

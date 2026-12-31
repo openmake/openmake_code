@@ -528,7 +528,8 @@ impl Front for Window {
         self.ask(subagent, Ask::Change(change), |a| match a {
             Answer::Yes => ChangeAnswer::Yes,
             Answer::All => ChangeAnswer::All,
-            Answer::No => ChangeAnswer::No,
+            // 네트워크 없이 하라는 답은 명령에만 있다.
+            Answer::YesOffline | Answer::No => ChangeAnswer::No,
         })
     }
 
@@ -536,7 +537,7 @@ impl Front for Window {
         self.ask(subagent, Ask::Mcp(call), |a| match a {
             Answer::Yes => McpAnswer::Yes,
             Answer::All => McpAnswer::Always,
-            Answer::No => McpAnswer::No,
+            Answer::YesOffline | Answer::No => McpAnswer::No,
         })
     }
 
@@ -552,7 +553,9 @@ impl Front for Window {
         if what.told(SCREEN).is_none() {
             return Box::pin(async { None });
         }
-        self.ask(None, Ask::Early(what), |a| Some(a != Answer::No))
+        self.ask(None, Ask::Early(what), |a| {
+            Some(matches!(a, Answer::Yes | Answer::All))
+        })
     }
 
     fn abandoned(&self, _: &str) {

@@ -16,8 +16,8 @@ use crate::platform::Platform;
 #[cfg(not(windows))]
 use crate::sandbox_profile::within;
 use crate::sandbox_profile::{
-    ReadScope, SecretLinks, ToolRead, build_sandbox_profile, build_sandbox_profile_with,
-    link_followable, tool_read_scope,
+    ReadScope, SecretLinks, ToolRead, build_offline_profile, build_sandbox_profile,
+    build_sandbox_profile_with, link_followable, tool_read_scope,
 };
 
 /// macOS 에서만, `OMK_BRIDGE_SANDBOX` 가 정확히 `"0"` 일 때만 끈다. 코어는 환경을 읽지 않는다 — 호스트가 이것으로 채운다.
@@ -96,6 +96,8 @@ pub struct ReadInputs {
 pub struct Profiles {
     pub exec: String,
     pub tool: String,
+    /// 네트워크 없이 도는 명령용.
+    pub offline: String,
     pub scope: ReadScope,
 }
 
@@ -543,6 +545,7 @@ pub fn sandbox_profiles(
     let text = |tool| build_sandbox_profile_with(root, git, protect, &home, tool, &read, cache);
     Some(Profiles {
         exec: text(false),
+        offline: build_offline_profile(root, git, protect, &home, &read, cache),
         tool: text(true),
         scope: tool_read_scope(root, git, &home, &read),
     })

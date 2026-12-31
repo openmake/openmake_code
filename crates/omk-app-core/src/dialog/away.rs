@@ -63,6 +63,10 @@ impl Dialogs {
                         _ => None,
                     };
                     if let Some(command) = &mut command {
+                        command
+                            .notes
+                            .push(s.get(key!("confirm.offline")).to_owned());
+                        command.sandbox_note = s.get(key!("confirm.sandboxOffline")).to_owned();
                         command.all_hint = None;
                     }
                     let mut detail = match &c.ask {
@@ -121,9 +125,17 @@ impl Dialogs {
         let Kind::Confirm(c) = item.kind else {
             return None;
         };
+        // 명령은 언제나 네트워크 없이 한 번이다.
+        let answer = match (&c.ask, yes) {
+            (Ask::Exec(_), true) => Answer::YesOffline,
+            (Ask::Change(_), true) => Answer::Yes,
+            // 뒤의 셋은 `DeskOnly` 라 여기까지 오지 않는다. 와도 허락이 되지 않는다.
+            (Ask::Exec(_) | Ask::Change(_), false)
+            | (Ask::Mcp(_) | Ask::Early(_) | Ask::Undo { .. }, _) => Answer::No,
+        };
         Some(Outcome::Confirm {
             asker: c.asker,
-            answer: if yes { Answer::Yes } else { Answer::No },
+            answer,
         })
     }
 }
@@ -222,7 +234,7 @@ mod tests {
         // 멀리서 먼저 답하면 책상의 답은 받지 않는다.
         assert_eq!(
             d.answer_away(Seat::Away(1), away, true, t + ARM),
-            said(Answer::Yes)
+            said(Answer::YesOffline)
         );
         assert_eq!(d.answer(desk, Button::Run, t + ARM), None);
         assert!(d.is_empty());
@@ -271,7 +283,7 @@ mod tests {
         assert_eq!(take(&mut d, seat, t + ARM + ARM / 2)[0].arm_ms, arm / 2);
         assert_eq!(
             d.answer_away(seat, id, true, t + ARM * 2),
-            said(Answer::Yes)
+            said(Answer::YesOffline)
         );
     }
 
@@ -343,6 +355,9 @@ mod tests {
             if let Some(command) = &piece.command {
                 assert!(command.text.contains("비밀 명령"));
                 assert_eq!(command.all_hint, None);
+                // 책상의 창은 네트워크가 된다고 말한다. 여기서 허락하면 되지 않는다.
+                assert_eq!(command.notes, ["네트워크 없이 돕니다"]);
+                assert!(command.sandbox && command.sandbox_note.contains("네트워크는 차단"));
             }
             if let Some(detail) = &piece.detail {
                 assert_eq!(detail.all_hint, None);

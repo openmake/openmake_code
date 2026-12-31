@@ -11,7 +11,7 @@ mod support;
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -99,6 +99,8 @@ struct Bridge {
     core: BridgeCore,
     folder: String,
     asked: Arc<Mutex<Vec<bool>>>,
+    /// 켜면 네트워크 없이 허락한다.
+    offline: Arc<AtomicBool>,
 }
 
 impl Bridge {
@@ -122,6 +124,8 @@ impl Bridge {
     ) -> Bridge {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&asked);
+        let offline = Arc::new(AtomicBool::new(false));
+        let off = Arc::clone(&offline);
         let mut env = vec![
             ("PATH", "/usr/bin:/bin"),
             ("HOME", home.0.as_str()),
@@ -131,7 +135,12 @@ impl Bridge {
         let host = ExecHost {
             confirm: Box::new(move |r| {
                 seen.lock().unwrap().push(r.confined);
-                Box::pin(async { ConfirmAnswer::Yes })
+                let answer = if off.load(Ordering::SeqCst) {
+                    ConfirmAnswer::YesOffline
+                } else {
+                    ConfirmAnswer::Yes
+                };
+                Box::pin(async move { answer })
             }),
             env: env
                 .into_iter()
@@ -157,6 +166,7 @@ impl Bridge {
             core,
             folder: folder.to_owned(),
             asked,
+            offline,
         }
     }
     fn exec(&self, command: &str) -> Value {
@@ -1523,7 +1533,7 @@ fn the_shell_ends_with_bwrap_even_when_its_death_signal_was_lost() {
     let looked = runtime().block_on(linux_sandbox::find(&home.0, Some(spec)));
     assert_eq!(looked.works, Ok(true));
     let bwrap = looked.found.unwrap();
-    let args = bwrap.args(&root).unwrap();
+    let args = bwrap.args(&root, false).unwrap();
     let end = args.iter().position(|a| a == "--").unwrap() + 1;
     let (mounts, again) = args.split_at(end);
     assert!(
@@ -1781,4 +1791,35 @@ fn a_long_command_is_confined_and_ends_with_its_handle() {
             assert_eq!(pids.iter().map(|p| dies(*p)).collect::<Vec<_>>(), [true; 2]);
         });
     }
+}
+
+/// 네트워크 없이 허락한 명령은 로컬 TCP 와 열려 있던 유닉스 소켓에 붙지 못한다. 가두지 못하는 연결에서는 돌지 않는다.
+#[test]
+fn an_offline_approval_has_no_network() {
+    let home = Home::new();
+    let Some((confined, free)) = pair(&home, &home.root()) else {
+        return;
+    };
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let short = Home(format!("/tmp/omk-off-{}", std::process::id()));
+    let _ = std::fs::remove_file(&short.0);
+    std::os::unix::fs::symlink(&home.0, &short.0).unwrap();
+    let _open = std::os::unix::net::UnixListener::bind(format!("{}/s", short.0)).unwrap();
+    let reach = format!(
+        "bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}' 2>/dev/null && echo tcp; [ -S '{}' ] && echo unix; echo x > made && echo wrote",
+        home.at("s")
+    );
+    assert_eq!(
+        confined.stdout(&reach),
+        "tcp\nunix\nwrote\n",
+        "대조: 책상의 허락"
+    );
+    confined.offline.store(true, Ordering::SeqCst);
+    assert_eq!(confined.stdout(&reach), "wrote\n");
+    free.offline.store(true, Ordering::SeqCst);
+    let r = free.exec("echo x > ran");
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(std::fs::metadata(format!("{}/ran", home.root())).is_err());
+    let _ = std::fs::remove_file(&short.0);
 }
