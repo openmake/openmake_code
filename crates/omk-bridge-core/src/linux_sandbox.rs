@@ -330,22 +330,6 @@ pub fn bwrap_args(spec: &LinuxSandboxSpec, seen: &Seen, cwd: &str) -> std::io::R
     Ok(start_in(cwd, args))
 }
 
-/// 네트워크 없이 도는 명령의 인자 — [`bwrap_args`] 에 네트워크 네임스페이스를 더 나눈다. 경로로 여는 유닉스 소켓은 그것으로 막히지 않아
-/// (밖에서 도는 docker 에게 시킬 수 있다) 지금 열려 있는 것을 덮는다([`cover_sockets`] 의 한계 그대로다).
-fn offline_args(spec: &LinuxSandboxSpec, seen: &Seen, cwd: &str) -> std::io::Result<Vec<String>> {
-    let tmp = owned(&["--bind", &shared_tmp(&spec.cache)?, "/tmp"]);
-    let table = open_sockets();
-    let more = owned(&["--unshare-net"]);
-    let args = all_args(&more, spec, seen, &tmp, &[], SECRET_SUBPATHS, &table);
-    Ok(start_in(cwd, args))
-}
-
-/// 읽지 못하면 빈 글이다 — 덮지 않을 뿐 가둔 것은 그대로다.
-fn open_sockets() -> String {
-    let table = std::fs::read(SOCKETS).unwrap_or_default();
-    String::from_utf8_lossy(&table).into_owned()
-}
-
 /// 상주 서버(MCP)를 띄울 때의 인자 — 정책은 exec 와 같고 세 가지가 다르다. `spec.cache` 는 그 서버의 전용 폴더다.
 ///
 /// - `open` 을 읽기·쓰기로 더 연다(자격 파일은 그 안이어도 덮는다).
@@ -364,11 +348,13 @@ pub(crate) fn server_args(
     let more = if received { TOOL_SECRET_SUBPATHS } else { &[] };
     let secrets = [SECRET_SUBPATHS, more].concat();
     let tmp = owned(&["--tmpfs", "/tmp"]);
+    // 읽지 못하면 덮지 않는다 — 가둔 것은 그대로다.
     let table = if received {
-        open_sockets()
+        std::fs::read(SOCKETS).unwrap_or_default()
     } else {
-        String::new()
+        Vec::new()
     };
+    let table = String::from_utf8_lossy(&table);
     let args = all_args(&own_pids(), spec, seen, &tmp, open, &secrets, &table);
     start_in(cwd, args)
 }
@@ -663,7 +649,7 @@ impl Bwrap {
             Some(why) => Err(refuse(why)),
             None => {
                 let made = make_private(&self.spec.cache);
-                let full = made.and_then(|()| self.args(&self.spec.root, false));
+                let full = made.and_then(|()| self.args(&self.spec.root));
                 confines(&self.bin, Some(full), bare_args(&[]), &mut record, "exec").await
             }
         };
@@ -692,15 +678,13 @@ impl Bwrap {
     }
 
     /// 띄울 파일 앞에 붙이는 인자 — 명령마다 새로 만든다(그 사이 생긴 비밀 자리도 덮게).
-    /// `offline` 이면 네트워크를 끊는다.
-    pub fn args(&self, cwd: &str, offline: bool) -> std::io::Result<Vec<String>> {
+    pub fn args(&self, cwd: &str) -> std::io::Result<Vec<String>> {
         self.seen.look_again(&self.spec.home, &self.spec.root);
         // 연결한 폴더가 그 사이 비밀 자리가 되었으면 까닭을 말한다 — 덮기만 하면 빈 폴더로 보인다.
         if let Some(why) = self.seen.once_secret(&self.spec) {
             return Err(std::io::Error::other(why));
         }
-        let args = if offline { offline_args } else { bwrap_args };
-        let mut out = args(&self.spec, &self.seen, cwd)?;
+        let mut out = bwrap_args(&self.spec, &self.seen, cwd)?;
         out.extend(self.die.iter().cloned());
         Ok(out)
     }
@@ -710,7 +694,7 @@ impl Bwrap {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{Bwrap, LinuxSandboxSpec, Record, Seen, bwrap_args, confines};
+    use super::{LinuxSandboxSpec, Record, Seen, bwrap_args, confines};
     use crate::git_trust::GitPaths;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -793,26 +777,6 @@ mod tests {
     }
     fn first(args: &[String], p: &str) -> usize {
         args.iter().position(|a| a == p).unwrap()
-    }
-
-    /// 네트워크를 끊는 인자는 `--` 앞에 있어야 bwrap 의 것이다. 보통의 명령은 붙지 않는다.
-    #[test]
-    fn offline_args_unshare_the_network() {
-        let l = Lab::new("offline");
-        let b = Bwrap {
-            bin: "bwrap".into(),
-            spec: l.0.clone(),
-            seen: see(&l.0),
-            die: Vec::new(),
-        };
-        let plain = b.args(&l.0.root, false).unwrap();
-        assert_eq!(plain, bwrap_args(&l.0, &b.seen, &l.0.root).unwrap());
-        assert!(!plain.iter().any(|a| a == "--unshare-net"), "{plain:?}");
-        let offline = b.args(&l.0.root, true).unwrap();
-        assert!(
-            first(&offline, "--unshare-net") < first(&offline, "--"),
-            "{offline:?}"
-        );
     }
 
     /// 비밀 자리는 연결 폴더 뒤에서 덮는다 — 심링크면 가리키는 곳을.

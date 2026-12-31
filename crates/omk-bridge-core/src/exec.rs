@@ -138,7 +138,7 @@ pub const REJECTED: &str = "사용자가 명령 실행을 거부했습니다";
 const UPLOAD_REJECTED: &str = "사용자가 파일 업로드를 거부했습니다";
 /// `command` 가 JS 거짓 값이면 차단 검사·확인 창 앞에서 이 문구로 거절한다(TS `EXEC_NO_COMMAND_ERROR` 와 같은 글자).
 const NO_COMMAND: &str = "실행할 명령이 없습니다";
-/// 네트워크를 끊을 수 없을 때(가두지 않는 PC, 준비하지 못한 프로파일, 명령이 아닌 물음) — 네트워크를 켠 채로는 돌리지 않는다.
+/// 네트워크를 끊을 수 없을 때(Linux·Windows, 샌드박스를 끈 macOS, 준비하지 못한 프로파일, 명령이 아닌 물음) — 네트워크를 켠 채로는 돌리지 않는다.
 const OFFLINE_UNAVAILABLE: &str =
     "네트워크를 끊고 실행할 수 없어 실행하지 않았습니다. 이 PC 의 화면에서 허락해야 합니다.";
 /// 네트워크 없이 돌아 실패한 명령의 stderr 끝에 붙인다 — 모델이 같은 것을 되풀이하지 않게.
@@ -180,7 +180,7 @@ pub(crate) struct ExecState {
     tool_profile: Mutex<Option<String>>,
     /// 네트워크 없이 도는 명령의 프로파일 텍스트 — exec 프로파일 + 네트워크 차단.
     offline_profile: Mutex<Option<String>>,
-    /// 지금 차례를 누가 시켰는가 — 코어가 얹을 때 자기 칸으로 바꾼다.
+    /// 다른 화면이 시킨 차례가 도는가 — 코어가 얹을 때 자기 칸으로 바꾼다.
     pub(crate) turn: Turn,
     /// 도구 프로파일이 홈에서 읽기를 여는 범위 — 프로파일을 만들 때 쓴 값(진단 실행 전 훑기, 설계 2026-11-16 D-22).
     tool_scope: Mutex<Option<ReadScope>>,
@@ -566,15 +566,11 @@ impl ExecState {
         base: &str,
         file: String,
         args: Vec<String>,
-        offline: bool,
     ) -> Result<(String, Vec<String>), String> {
         let Some(b) = lock(&self.kept.of.bwrap).clone()? else {
-            if offline {
-                return Err(OFFLINE_UNAVAILABLE.to_owned());
-            }
             return Ok((file, args));
         };
-        let mut all = b.args(base, offline).map_err(|e| match e.raw_os_error() {
+        let mut all = b.args(base).map_err(|e| match e.raw_os_error() {
             Some(_) => node_error::format(&e, "mkdir", None),
             None => e.to_string(),
         })?;
@@ -589,11 +585,7 @@ impl ExecState {
         _base: &str,
         file: String,
         args: Vec<String>,
-        offline: bool,
     ) -> Result<(String, Vec<String>), String> {
-        if offline {
-            return Err(OFFLINE_UNAVAILABLE.to_owned());
-        }
         Ok((file, args))
     }
 
@@ -813,6 +805,11 @@ async fn clear<'a>(
     if let Some(answer) = answer {
         return no(answer);
     }
+    // 네트워크를 끊는 샌드박스는 macOS 의 것뿐이다. bwrap 이 도는 Linux 에서도 돌리지 않는다: 네트워크 네임스페이스를 나눠도 경로로 여는
+    // 유닉스 소켓은 남아, 그 너머의 데몬에게 통신을 시킬 수 있다.
+    if offline && !st.host.sandbox_enabled {
+        return no(refused(OFFLINE_UNAVAILABLE));
+    }
     let (kept, missing) = if offline {
         (&st.offline_profile, OFFLINE_UNAVAILABLE)
     } else {
@@ -838,7 +835,7 @@ async fn clear<'a>(
                 .find(|(k, _)| k.eq_ignore_ascii_case("ComSpec"))
                 .map(|(_, v)| v.as_str());
             let sh = shell_invocation(command, h.platform, com_spec);
-            st.in_bwrap(base, sh.file, sh.args, offline)?
+            st.in_bwrap(base, sh.file, sh.args)?
         }
     };
     // Node 는 인자에 NUL 이 있으면 띄우기 전에 던진다(확인은 이미 받았다 — TS 순서 그대로). 명령은 늘 마지막 인자다.

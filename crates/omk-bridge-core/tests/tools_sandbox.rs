@@ -506,7 +506,10 @@ fn an_away_turn_asks_again_even_when_all_is_on() {
         r["ok"] == json!(true)
     };
     assert!(go(1) && go(1));
+    // 겹친 차례 가운데 앞의 것이 먼저 끝나도 뒤의 것은 아직 돈다.
+    let first = c.turn().begin(TurnSeat::Away);
     let turn = c.turn().begin(TurnSeat::Away);
+    drop(first);
     assert!(go(2));
     assert!(!go(3), "허락한 것을 기억하지 않는다");
     drop(turn);
