@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use omk_agent::{
     Access, AgentOptions, Asker, ChangeAnswer, ChangePolicy, Conversation, Event, Guide, Header,
-    Subagent, Tools, instructions, load, overhead, run,
+    Subagent, Tools, Whole, instructions, load, overhead, run,
 };
 use omk_bridge_core::exec::ConfirmAnswer;
 use omk_bridge_core::turn::TurnSeat;
@@ -322,6 +322,53 @@ fn a_general_subagent_asks_as_itself() {
                 ("own.txt".to_owned(), None)
             ]
         );
+    });
+}
+
+/// 하위 에이전트의 말도 이 질문의 것이다 — 하나라도 끊겼거나 모르면 부모가 정상으로 끝나도 온전하지 않다.
+#[test]
+fn a_question_is_as_whole_as_its_subagents() {
+    let ends =
+        |text: &str, finish| sse(&[delta(json!({"content": text}), Some(finish))], true, 4096);
+    let list = |finish| {
+        let calls = json!({"tool_calls": [call("l", "list", json!({}))]});
+        sse(&[delta(calls, Some(finish))], true, 4096)
+    };
+    let mut busy = plain("429 X", &json!({"error": {"message": "잦다"}}));
+    busy.head = busy.head.replacen("\r\n", "\r\nRetry-After: 1\r\n", 1);
+    let broken = plain("500 X", &json!({"error": {"message": "고장"}}));
+    let t = folder();
+    block(async {
+        let tools = tools(&t).await;
+        for (child, want) in [
+            (vec![ends("찾음", "stop")], Whole::Yes),
+            (vec![ends("찾", "length")], Whole::Cut),
+            (vec![ends("찾음", "모르는 말")], Whole::Unknown),
+            // 하위 에이전트의 마지막 말이 아니어도.
+            (vec![list("length"), ends("찾음", "stop")], Whole::Cut),
+            (
+                vec![list("모르는 말"), ends("찾음", "stop")],
+                Whole::Unknown,
+            ),
+            // 답이 시작되기 전의 거절은 말이 아니다.
+            (vec![busy, ends("찾음", "stop")], Whole::Yes),
+            // 오다 끊긴 것일 수 있다.
+            (vec![broken], Whole::Unknown),
+        ] {
+            let replies = [vec![task("explore", "x")], child, vec![ends("끝", "stop")]];
+            let replies = replies.into_iter().flatten().collect();
+            let (url, seen) = serve(replies).await;
+            let (client, mut talk) = (chat(&url, 1 << 20), Conversation::default());
+            let r = run(&client, &tools, &opts(), &mut talk, "질문", &mut |_| {}).await;
+            let r = r.unwrap();
+            let asked = seen.lock().unwrap().len();
+            assert_eq!((r.answer.as_str(), r.whole), ("끝", want), "{asked}");
+            // 다음 질문의 것은 새로 센다.
+            let (url, _) = serve(vec![ends("끝", "stop")]).await;
+            let client = chat(&url, 1 << 20);
+            let r = run(&client, &tools, &opts(), &mut talk, "질문", &mut |_| {}).await;
+            assert_eq!(r.unwrap().whole, Whole::Yes);
+        }
     });
 }
 

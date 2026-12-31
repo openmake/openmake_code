@@ -1,7 +1,7 @@
 //! chat completions 요청·응답 — 스트리밍과 비스트리밍을 같은 [`Completion`] 으로 모은다.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use omk_api::{ApiError, OpenAiClient, OpenAiResponse};
@@ -76,6 +76,23 @@ pub struct Completion {
     pub used_tokens: u64,
     /// 답 말고 생각 글이 왔다(`reasoning_content`·`reasoning`).
     pub thought: bool,
+}
+
+/// 한 질문에서 부른 모델이 모두 말을 끝까지 했나 — 하위 에이전트와 요약까지 한 벌을 함께 쓴다. 가장 믿지 못할 것이 남는다.
+#[derive(Debug, Default)]
+pub struct Tally(Mutex<Option<Whole>>);
+
+impl Tally {
+    fn add(&self, whole: Whole) {
+        let mut worst = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *worst = (*worst).max(Some(whole));
+    }
+
+    /// 부른 적이 없으면 모른다.
+    pub(crate) fn worst(&self) -> Whole {
+        let worst = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        worst.unwrap_or_default()
+    }
 }
 
 /// 모델이 말을 끝까지 했나 — 다른 화면에 답을 줄지에만 쓴다. 뒤의 것일수록 믿지 못하고, 겹치면 뒤의 것이 이긴다.
@@ -498,6 +515,7 @@ impl ChatClient {
     }
 
     /// 한 턴. `on_text` 는 글이 오는 대로 받는다(비스트리밍이면 한 번). `tools` 가 비면 도구 없이 부른다.
+    /// 모델을 부르는 길은 이것 하나고, 답이 온전했는지를 여기서 `tally` 에 더한다.
     pub async fn complete(
         &self,
         model: &str,
@@ -505,9 +523,16 @@ impl ChatClient {
         tools: &[Value],
         stream: bool,
         on_text: &mut (dyn FnMut(&str) + Send),
+        tally: &Tally,
     ) -> Result<Completion, ApiError> {
-        let asked = self.ask(model, messages, tools, stream, on_text);
-        self.reached.after(asked.await)
+        let asked = self.ask(model, messages, tools, stream, on_text).await;
+        match &asked {
+            Ok(done) => tally.add(done.whole),
+            // 너무 잦다는 거절은 답이 시작되기 전에 온다. 다른 실패는 답이 오다 끊긴 것일 수 있다.
+            Err(e) if e.retry_in().is_some() => {}
+            Err(_) => tally.add(Whole::Unknown),
+        }
+        self.reached.after(asked)
     }
 
     async fn ask(

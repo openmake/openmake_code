@@ -52,8 +52,8 @@ pub use change::{
     told_change,
 };
 pub use chat::{
-    ChatClient, Completion, Message, Model, Reach, Reached, ToolCall, Whole, external_provider,
-    find_model,
+    ChatClient, Completion, Message, Model, Reach, Reached, Tally, ToolCall, Whole,
+    external_provider, find_model,
 };
 pub use compact::Compacted;
 pub use conversation::{

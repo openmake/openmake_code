@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -1375,6 +1375,59 @@ fn an_escaped_key_is_hidden_and_a_crashed_turn_is_unfinished() {
         Said::Answer("끊긴 답".into(), None),
     ];
     assert_eq!(again(), (running, answers));
+}
+
+/// 하위 에이전트나 저절로 한 요약의 말이 끊겼거나 모르면, 뒤의 답이 정상이어도 온전하지 않다는 것이 함께 간다. 책상에는 정상 끝이다.
+#[test]
+fn a_cut_subagent_or_summary_is_told_with_the_end() {
+    for (finish, want) in [
+        ("stop", Whole::Yes),
+        ("length", Whole::Cut),
+        ("모르는 말", Whole::Unknown),
+    ] {
+        let bed = Bed::new("cut-inside");
+        let ends = |t: &str, finish| sse(&[delta(json!({"content": t}), Some(finish))], true, 4096);
+        let summaries = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&summaries);
+        let long = "설명 ".repeat(1500);
+        let url = overlap::answering(move |body| {
+            if body.is_empty() {
+                let m = json!({"id": "m", "context_length": 24_000});
+                plain("200 OK", &json!({"object": "list", "data": [m]}))
+            } else if body.contains("You compress the earlier part") {
+                count.fetch_add(1, Ordering::SeqCst);
+                ends("요약", finish)
+            } else if body.contains("You are a subagent") {
+                ends("찾음", finish)
+            } else if body.contains("맡겨") && !body.contains("찾음") {
+                use_tool("task", json!({"agent": "explore", "prompt": "찾아"}))
+            } else {
+                ends(&long, "stop")
+            }
+        });
+        let (engine, rx) = bed.talking(&url);
+        let ask = |q: &str| {
+            engine.send(q.into());
+            match done(&rx).pop() {
+                Some(Msg::Done { end, whole, .. }) => (end, whole),
+                m => panic!("{m:?}"),
+            }
+        };
+        let mut plain = 0;
+        // 요약할 만큼 쌓일 때까지.
+        while summaries.load(Ordering::SeqCst) == 0 {
+            let got = ask("알려 줘");
+            let summed = summaries.load(Ordering::SeqCst) > 0;
+            let want = if summed { want } else { Whole::Yes };
+            assert_eq!(got, (End::Finished, want), "{finish} {plain}");
+            plain += 1;
+            assert!(plain < 30, "요약하지 않는다");
+        }
+        assert!(plain > 1);
+        engine.open(bed.open(&url, Start::New));
+        until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+        assert_eq!(ask("맡겨 줘"), (End::Finished, want), "{finish}");
+    }
 }
 
 /// 길이 상한에 잘린 답은 책상에는 정상 끝이고, 온전하지 않다는 것이 함께 간다. 파일에는 남지 않는다.

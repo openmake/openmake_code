@@ -1385,6 +1385,47 @@ fn an_answer_cut_inside_a_secret_never_leaves() {
     }
 }
 
+/// 하위 에이전트나 요약이 끊겼거나 모르면 이 답이 정상으로 끝나도 나가지 않는다. 책상에는 답이 다 있고 정상 끝이다.
+#[test]
+fn an_answer_after_a_cut_subagent_or_summary_never_leaves() {
+    let inside: [fn() -> Update; 2] = [
+        || Update::Task {
+            name: "explore".into(),
+            inner: Box::new(Update::Note("찾는 중".into())),
+        },
+        || Update::Note("앞부분을 요약합니다".into()),
+    ];
+    for update in inside {
+        for (whole, why) in [(Whole::Cut, "cut"), (Whole::Unknown, "unknown")] {
+            let a = seen_from_away();
+            let mut phone = Phone::new(&a);
+            assert_eq!(a.say("고쳐 줘"), None);
+            a.talk(Msg::Update(update()));
+            let part = &TALK_KEY[..TALK_KEY.len() - 1];
+            a.talk(text(part));
+            a.talk(Msg::Done {
+                end: End::Finished,
+                ran_command: false,
+                whole,
+                said: 0,
+            });
+            assert!(phone.read(&a));
+            assert_eq!(phone.held(), [Some(why)]);
+            let answer = phone.blocks.iter().find(|b| b["kind"] == "answer").unwrap();
+            assert_eq!(answer["parts"], json!([]));
+            assert!(!json!(phone.blocks).to_string().contains(part));
+            let desk = serde_json::to_value(a.chat()).unwrap();
+            assert_eq!(
+                (&desk["state"], &desk["ended"]),
+                (&json!("idle"), &json!("done"))
+            );
+            let blocks = desk["blocks"].as_array().unwrap();
+            let last = blocks.iter().rev().find(|b| b["kind"] == "answer").unwrap();
+            assert_eq!(answer_text(last).trim_end(), part);
+        }
+    }
+}
+
 /// 멈춤을 누른 뒤에 온 글은 조각이 버린다. 그사이에 엔진이 정상으로 끝냈어도 앞부분만 남은 답은 나가지 않는다. 책상에는 정상 끝이다.
 /// 누르지 않았어도 다 받지 못했으면 나가지 않는다.
 #[test]
