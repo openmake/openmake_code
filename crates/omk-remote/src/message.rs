@@ -13,7 +13,7 @@ pub const ID_MAX: u64 = (1 << 53) - 1;
 /// 폰이 보내는 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToDesk {
-    /// JSON 값 하나이고 정수가 범위 안이다. 칸이 무엇인지는 보지 않았다.
+    /// JSON 값 하나이고 수는 모두 숫자로만 적은 0 이상 [`ID_MAX`] 이하의 정수다. 칸이 무엇인지는 보지 않았다.
     Json(String),
     Approve {
         id: u64,
@@ -89,7 +89,7 @@ impl ToDesk {
     }
 }
 
-/// 보낼 JSON. 값 하나이고 정수가 범위 안인 것만 만들 수 있다.
+/// 보낼 JSON. 받는 것과 같은 것만 만들 수 있다 — 값 하나이고 수는 모두 숫자로만 적은 0 이상 [`ID_MAX`] 이하의 정수다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Json<'a>(&'a str);
 
