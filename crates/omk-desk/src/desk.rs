@@ -1144,7 +1144,7 @@ impl<'a> Desk<'a> {
                     self.notes.warned(Said::new("session", &[&n], text));
                 }
                 let mut talk = loaded.conversation;
-                talk.save_to(journal);
+                talk.save_to(&loaded.header.id, journal);
                 self.notes.info(
                     "resumed",
                     &format!("세션 {id} 을 이어 합니다(질문 {}개).", talk.questions()),
@@ -1243,7 +1243,7 @@ impl<'a> Desk<'a> {
     fn fresh(&self) -> Result<(Option<String>, Conversation), String> {
         let (id, journal) = self.store.start()?;
         let mut talk = Conversation::default();
-        talk.save_to(journal);
+        talk.save_to(&id, journal);
         let (provider, dest) = self.link.dest();
         talk.set_link(&provider, &dest);
         Ok((Some(id), talk))

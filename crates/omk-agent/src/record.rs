@@ -104,24 +104,37 @@ pub(crate) fn message(n: usize, m: &Message, beside: &Beside<'_>) -> String {
     v.to_string()
 }
 
-/// 첫 줄 뒤에 적힌 줄 모두를 차례대로 이은 해시. 끝의 줄이 그 앞의 기록에 대한 것인지 알아본다.
+/// 세션의 이름과, 첫 줄 뒤에 적힌 줄 모두를 차례대로 이은 해시. 끝의 줄이 이 세션의 그 앞의 기록에 대한 것인지 알아본다.
 ///
 /// 우연히 어긋난 것을 찾는 것이지, 파일을 고칠 수 있는 사람을 막는 것이 아니다 — 열쇠가 없어 누구나 다시 셀 수 있다.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Chain(String);
+pub(crate) struct Chain {
+    session: String,
+    lines: String,
+}
 
 impl Chain {
+    pub(crate) fn name(&mut self, session: &str) {
+        session.clone_into(&mut self.session);
+    }
+
     pub(crate) fn add(&mut self, line: &[u8]) {
-        let mut all = std::mem::take(&mut self.0).into_bytes();
+        let mut all = std::mem::take(&mut self.lines).into_bytes();
         all.push(b'\n');
         all.extend_from_slice(line);
-        self.0 = sha256_hex(&all);
+        self.lines = sha256_hex(&all);
+    }
+
+    /// 답이 있는 끝(`done`)의 봉인 — 판정과 기록의 수까지 묶는다. 한 칸만 바뀌어도 달라진다.
+    fn seal(&self, answer: &str, n: usize) -> String {
+        let all = json!([self.session, self.lines, "done", answer, n]);
+        sha256_hex(all.to_string().as_bytes())
     }
 }
 
 /// 질문 하나의 끝. 옛 판은 모르는 종류라고 알리고 건너뛴다.
 ///
-/// 답이 있으면 온전한지(`answer`), 그때까지의 기록의 수(`n`), 앞에 적힌 줄의 해시(`of`)를 함께 적는다. 0.16.6 까지의 판은 세 칸을 쓰지 않는다고 알리고 끝은 그대로 읽는다.
+/// 답이 있으면 온전한지(`answer`), 그때까지의 기록의 수(`n`), 그것들과 세션과 앞에 적힌 줄의 해시(`of`)를 함께 적는다. 0.16.6 까지의 판은 세 칸을 쓰지 않는다고 알리고 끝은 그대로 읽는다.
 pub(crate) fn end(how: Finish, n: usize, before: &Chain) -> String {
     let answer = match how {
         Finish::Done(Whole::Yes) => "whole",
@@ -130,16 +143,19 @@ pub(crate) fn end(how: Finish, n: usize, before: &Chain) -> String {
         Finish::Stopped => return json!({"type": "end", "how": "stopped"}).to_string(),
         Finish::Failed => return json!({"type": "end", "how": "failed"}).to_string(),
     };
-    json!({"type": "end", "how": "done", "answer": answer, "n": n, "of": before.0}).to_string()
+    json!({"type": "end", "how": "done", "answer": answer, "n": n, "of": before.seal(answer, n)})
+        .to_string()
 }
 
-/// 답이 온전했나. `len` 과 `before` 는 지금까지 읽은 기록의 수와 줄의 해시 — 적을 때와 다르면 그 답의 판정인지 모른다.
+/// 답이 온전했나. `len` 과 `before` 는 지금까지 읽은 기록의 수와 줄의 해시 — 이것으로 다시 센 것이 적힌 것과 다르면 그 답의 판정인지 모른다.
 fn whole(f: &mut Fields, len: usize, before: &Chain) -> Whole {
     let (answer, n, of) = (f.text("answer"), f.number("n"), f.text("of"));
-    let same = n == Some(len) && of.as_ref() == Some(&before.0);
-    match answer.as_deref() {
-        Some("whole") if same => Whole::Yes,
-        Some("cut") if same => Whole::Cut,
+    let Some(answer) = answer.filter(|a| n == Some(len) && of == Some(before.seal(a, len))) else {
+        return Whole::Unknown;
+    };
+    match answer.as_str() {
+        "whole" => Whole::Yes,
+        "cut" => Whole::Cut,
         _ => Whole::Unknown,
     }
 }
@@ -483,6 +499,7 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, String> {
     let header = header(lines.next().unwrap_or_default(), &mut notes)?;
     let mut conversation = Conversation::default();
     let mut chain = Chain::default();
+    chain.name(&header.id);
     for (i, line) in lines.enumerate().filter(|(_, line)| !line.is_empty()) {
         let read = apply(line, &chain, &mut conversation, &mut notes);
         chain.add(line);

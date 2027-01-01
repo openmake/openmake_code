@@ -529,9 +529,22 @@ fn an_end_that_contradicts_itself_is_not_whole() {
         ("native_finish_reason", json!("모르는 말"), unknown),
         // 도구를 불렀다는데 온 것이 없다.
         ("native_finish_reason", json!("tool_use"), unknown),
-        ("stop_reason", json!(128_009), yes),
+        ("stop_reason", json!(128_009), unknown),
+        ("stop_reason", json!("</s>"), unknown),
+        ("stop_reason", json!(""), yes),
+        ("stop_reason", json!(null), yes),
         ("stop_reason", json!("max_tokens"), cut),
         ("finish_details", json!({"type": "stop"}), yes),
+        (
+            "finish_details",
+            json!({"type": "stop", "stop": "x"}),
+            unknown,
+        ),
+        (
+            "finish_details",
+            json!({"type": "stop", "stop_tokens": [7]}),
+            unknown,
+        ),
         ("finish_details", json!({"type": "max_tokens"}), cut),
         ("incomplete_details", json!(null), yes),
         (
@@ -675,7 +688,7 @@ fn the_shape_of_each_server_is_whole() {
 #[test]
 fn the_shape_of_a_broken_end_is_not_whole() {
     let files = samples("cut");
-    assert_eq!(files.len(), 3);
+    assert_eq!(files.len(), 4);
     for (file, kind, body) in files {
         let r = direct(vec![sample(&kind, body)]).0;
         let whole = r.ok().map(|r| r.whole);

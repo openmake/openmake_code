@@ -37,10 +37,13 @@ fn written(p: &mut Pick) -> Vec<Vec<u8>> {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let to = Arc::clone(&lines);
     let mut c = Conversation::default();
-    c.save_to(Box::new(move |l| {
-        to.lock().unwrap().push(l.as_bytes().to_vec());
-        Ok(())
-    }));
+    c.save_to(
+        "i",
+        Box::new(move |l| {
+            to.lock().unwrap().push(l.as_bytes().to_vec());
+            Ok(())
+        }),
+    );
     c.set_link("l", "http://127.0.0.1/v1");
     let mut mixed = false;
     for q in 0..1 + p.below(4) {
@@ -208,10 +211,13 @@ fn a_damaged_file_never_breaks_the_request_or_brings_back_withdrawn_text() {
         // 이어 쓴 것도 다시 열면 같다.
         let more = Arc::new(Mutex::new(Vec::new()));
         let to = Arc::clone(&more);
-        c.save_to(Box::new(move |l| {
-            to.lock().unwrap().push(l.as_bytes().to_vec());
-            Ok(())
-        }));
+        c.save_to(
+            "i",
+            Box::new(move |l| {
+                to.lock().unwrap().push(l.as_bytes().to_vec());
+                Ok(())
+            }),
+        );
         c.push_question("이어서", "m", str::to_owned);
         let summed = p.below(2) == 0;
         if summed {
@@ -343,10 +349,13 @@ fn how_things_ended_is_read_back() {
     let lines = Arc::new(Mutex::new(vec![HEAD.to_owned()]));
     let to = Arc::clone(&lines);
     let mut c = Conversation::default();
-    c.save_to(Box::new(move |l| {
-        to.lock().unwrap().push(l.to_owned());
-        Ok(())
-    }));
+    c.save_to(
+        "i",
+        Box::new(move |l| {
+            to.lock().unwrap().push(l.to_owned());
+            Ok(())
+        }),
+    );
     let settled = Settled {
         how: How::Denied,
         ms: Some(12),
@@ -431,10 +440,13 @@ fn a_session_that_goes_on_counts_from_the_start_of_the_file() {
     let lines = Arc::new(Mutex::new(vec![HEAD.to_owned()]));
     let ask = |c: &mut Conversation, answer: &str| {
         let to = Arc::clone(&lines);
-        c.save_to(Box::new(move |l| {
-            to.lock().unwrap().push(l.to_owned());
-            Ok(())
-        }));
+        c.save_to(
+            "i",
+            Box::new(move |l| {
+                to.lock().unwrap().push(l.to_owned());
+                Ok(())
+            }),
+        );
         c.push_question("질문", "m", str::to_owned);
         let mut ending = c.ending();
         c.push(Message::Assistant {
@@ -471,6 +483,7 @@ fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
     /// 앞의 줄이 `before` 일 때 앱이 적는 끝.
     fn after(before: &[&str], n: usize, whole: Whole) -> String {
         let mut chain = Chain::default();
+        chain.name("i");
         before.iter().for_each(|l| chain.add(l.as_bytes()));
         end(Finish::Done(whole), n, &chain)
     }
@@ -518,17 +531,27 @@ fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
     // 판정이 없거나(0.16.6 까지의 판), 모르는 말이거나, 적을 때와 기록의 수가 다르면 온전한지 모른다. 알릴 것은 아니다.
     let cut = after(&[Q0, A0], 2, Whole::Cut);
     assert_eq!(ends(&[Q0, A0, &cut]).1, Some(Finish::Done(Whole::Cut)));
-    let of = sealed.split_once(r#""of":"#).unwrap().1;
-    let of = of.split(['"']).nth(1).unwrap();
-    let with = |rest: &str| format!(r#"{rest},"of":"{of}""#);
+    // 판정과 수까지 봉인에 든다 — 봉인을 둔 채 한 칸만 바꾼 것은 그 봉인의 판정이 아니다.
+    let with = |answer: &str, n: usize, of: Whole| {
+        let line = after(&[Q0, A0], 2, of);
+        let of = line.split_once(r#""of":""#).unwrap().1;
+        let of = of.split('"').next().unwrap();
+        format!(r#","answer":"{answer}","n":{n},"of":"{of}""#)
+    };
     for (end, want) in [
-        (&*with(r#","answer":"whole","n":2"#), Whole::Yes),
-        (&*with(r#","answer":"cut","n":2"#), Whole::Cut),
-        (&*with(r#","answer":"unknown","n":2"#), Whole::Unknown),
-        (&*with(r#","answer":"later","n":2"#), Whole::Unknown),
-        (&*with(r#","answer":"whole","n":1"#), Whole::Unknown),
-        (&*with(r#","answer":"cut","n":3"#), Whole::Unknown),
-        (&*with(r#","answer":"whole""#), Whole::Unknown),
+        (&*with("whole", 2, Whole::Yes), Whole::Yes),
+        (&*with("cut", 2, Whole::Cut), Whole::Cut),
+        (&*with("unknown", 2, Whole::Unknown), Whole::Unknown),
+        (&*with("whole", 2, Whole::Cut), Whole::Unknown),
+        (&*with("whole", 2, Whole::Unknown), Whole::Unknown),
+        (&*with("cut", 2, Whole::Yes), Whole::Unknown),
+        (&*with("later", 2, Whole::Yes), Whole::Unknown),
+        (&*with("whole", 1, Whole::Yes), Whole::Unknown),
+        (&*with("cut", 3, Whole::Cut), Whole::Unknown),
+        (
+            &*with("whole", 2, Whole::Yes).replace(r#","n":2"#, ""),
+            Whole::Unknown,
+        ),
         // 앞의 기록의 해시가 없거나 다르다.
         (r#","answer":"whole","n":2"#, Whole::Unknown),
         (r#","answer":"cut","n":2"#, Whole::Unknown),
@@ -549,6 +572,15 @@ fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
     let unsure = Some(Finish::Done(Whole::Unknown));
     for lines in [[Q0, other, sealed], [asked, A0, sealed], [Q0, A0, &strange]] {
         assert_eq!(ends(&lines), (vec![unsure], unsure, 0), "{lines:?}");
+    }
+    // 머리만 다른 세션에 줄을 통째로 옮겨도 그 세션의 끝이 아니다.
+    for (head, want) in [
+        (HEAD.to_owned(), done),
+        (HEAD.replace(r#""id":"i""#, r#""id":"j""#), unsure),
+    ] {
+        let back = load([&head, Q0, A0, sealed].join("\n").as_bytes()).unwrap();
+        assert!(back.notices.is_empty());
+        assert_eq!(back.conversation.last_finish(), want, "{head}");
     }
     // 앞 판이 사이에 적은 질문은 모르는 것이고, 그 뒤에 이 판이 적은 것은 안다. 한 줄이라도 빠지거나 바뀌면 그 뒤는 모두 모른다.
     let old = r#"{"type":"end","how":"done"}"#;

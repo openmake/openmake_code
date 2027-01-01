@@ -36,7 +36,7 @@ pub type Journal = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
 #[derive(Default)]
 struct Pen {
     journal: Option<Journal>,
-    /// 파일에 적힌 줄 모두의 해시. 이어 쓰는 세션이면 읽은 줄에서 이어진다.
+    /// 세션의 이름과 파일에 적힌 줄 모두의 해시. 이어 쓰는 세션이면 읽은 줄에서 이어진다.
     chain: Chain,
 }
 
@@ -304,9 +304,12 @@ fn without_notes(mut text: &str) -> &str {
 }
 
 impl Conversation {
-    /// 이제부터 더하는 기록을 `journal` 로도 보낸다. 한 번 실패하면 그 뒤로는 보내지 않는다 — 반쯤 쓴 줄 뒤에 잇지 않게.
-    pub fn save_to(&mut self, journal: Journal) {
-        self.pen().journal = Some(journal);
+    /// 이제부터 더하는 기록을 `journal` 로도 보낸다. `session` 은 그 파일의 머리에 적힌 이름이다. 한 번 실패하면 그 뒤로는 보내지 않는다 —
+    /// 반쯤 쓴 줄 뒤에 잇지 않게.
+    pub fn save_to(&mut self, session: &str, journal: Journal) {
+        let mut pen = self.pen();
+        pen.chain.name(session);
+        pen.journal = Some(journal);
     }
 
     fn pen(&self) -> std::sync::MutexGuard<'_, Pen> {
@@ -1094,10 +1097,13 @@ mod tests {
     fn saving_stops_after_a_failure_and_says_so_once() {
         let mut c = Conversation::default();
         let (tx, rx) = std::sync::mpsc::channel();
-        c.save_to(Box::new(move |l| {
-            tx.send(l.to_owned()).unwrap();
-            Err("디스크".to_owned())
-        }));
+        c.save_to(
+            "i",
+            Box::new(move |l| {
+                tx.send(l.to_owned()).unwrap();
+                Err("디스크".to_owned())
+            }),
+        );
         c.push(user("가"));
         c.push(user("나"));
         assert_eq!(rx.iter().count(), 1);
@@ -1125,10 +1131,13 @@ mod tests {
         ]));
         let to = Arc::clone(&lines);
         let mut c = Conversation::default();
-        c.save_to(Box::new(move |l| {
-            to.lock().unwrap().push(l.to_owned());
-            Ok(())
-        }));
+        c.save_to(
+            "i",
+            Box::new(move |l| {
+                to.lock().unwrap().push(l.to_owned());
+                Ok(())
+            }),
+        );
         c.set_received(from(Place::Folder("/w".into()), Some("/look KEY")));
         c.keep_note("[되돌림]");
         c.push_question("폴더 명령 KEY", "m", |t| t.replace("KEY", "가림"));
@@ -1168,10 +1177,13 @@ mod tests {
         ]));
         let to = Arc::clone(&lines);
         let mut c = Conversation::default();
-        c.save_to(Box::new(move |l| {
-            to.lock().unwrap().push(l.to_owned());
-            Ok(())
-        }));
+        c.save_to(
+            "i",
+            Box::new(move |l| {
+                to.lock().unwrap().push(l.to_owned());
+                Ok(())
+            }),
+        );
         c.set_typed("/mine KEY".into());
         c.push_question("채운 글 KEY", "m", |t| t.replace("KEY", "가림"));
         c.set_received(from(Place::Folder("/w".into()), Some("/look 가")));
@@ -1322,10 +1334,13 @@ mod tests {
         assert!(now.contains("폴더 스킬") && now.contains("내 스킬"));
 
         let to = Arc::clone(&lines);
-        back.save_to(Box::new(move |l| {
-            to.lock().unwrap().push(l.to_owned());
-            Ok(())
-        }));
+        back.save_to(
+            "i",
+            Box::new(move |l| {
+                to.lock().unwrap().push(l.to_owned());
+                Ok(())
+            }),
+        );
         back.summarize(6, "꾸러미는 뺌".into());
         let mut again = reopened(&lines);
         assert!(!again.withdraw(folder).summary);

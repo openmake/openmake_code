@@ -32,11 +32,14 @@ fn saved() -> (Conversation, Lines) {
 
 fn save_to(talk: &mut Conversation, lines: &Lines) {
     let sink = Arc::clone(lines);
-    talk.save_to(Box::new(move |l| {
-        assert!(!l.contains('\n'));
-        sink.lock().unwrap().push(l.to_owned());
-        Ok(())
-    }));
+    talk.save_to(
+        &header().id,
+        Box::new(move |l| {
+            assert!(!l.contains('\n'));
+            sink.lock().unwrap().push(l.to_owned());
+            Ok(())
+        }),
+    );
 }
 
 fn file(lines: &Lines) -> String {

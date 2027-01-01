@@ -327,24 +327,14 @@ impl<'de> Deserialize<'de> for Word {
     }
 }
 
-/// vLLM 은 멈추게 한 것을 적는다 — 토큰의 번호이거나 정지 글이다. 다른 서버는 끝난 까닭을 적는다.
-///
-/// 정지 글은 무슨 글이든 될 수 있고, 그것에 걸리면 글이 거기서 잘린다. 그래서 글은 잘렸다는 말로만 읽는다.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Stop {
-    Token(#[allow(dead_code, reason = "꼴만 본다")] u64),
-    Word(Word),
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code, reason = "꼴만 본다")]
 struct Details {
     r#type: Word,
-    /// 멈추게 한 글이나 토큰.
-    stop: Option<String>,
-    stop_tokens: Option<Vec<u64>>,
+    // 멈추게 한 글이나 토큰. 있으면 글이 거기서 잘렸을 수 있다.
+    stop: Option<Nothing>,
+    stop_tokens: Option<Nothing>,
 }
 
 #[derive(Deserialize)]
@@ -487,7 +477,9 @@ macro_rules! place {
             $($(#[$about])* $field: Option<$is>,)*
             finish_reason: Option<Word>,
             native_finish_reason: Option<Word>,
-            stop_reason: Option<Stop>,
+            // vLLM 은 멈추게 한 정지 글이나 토큰의 번호를 적고, 모델이 스스로 끝냈으면 비운다. 번호만으로는 끝의 토큰인지 정해 준 정지
+            // 토큰인지 모르므로 읽지 않는다. 다른 서버는 끝난 까닭을 적는데 정지 글과 가를 수 없어, 잘렸다는 말로만 읽는다.
+            stop_reason: Option<Word>,
             finish_details: Option<Object<Details>>,
             incomplete_details: Option<Object<Incomplete>>,
             content_filter_results: Option<Filter>,
@@ -502,15 +494,11 @@ macro_rules! place {
                 let mut e = End { whole: Whole::Yes, over: false, to_call: false };
                 let words = [self.finish_reason, self.native_finish_reason];
                 words.into_iter().flatten().for_each(|w| e.hear(w));
-                match self.stop_reason {
-                    Some(Stop::Token(_)) => e.over = true,
-                    Some(Stop::Word(w)) => {
-                        e.hear(w);
-                        if matches!(w, Word::Said { .. }) {
-                            e.whole = e.whole.max(Whole::Unknown);
-                        }
+                if let Some(w) = self.stop_reason {
+                    e.hear(w);
+                    if matches!(w, Word::Said { .. }) {
+                        e.whole = e.whole.max(Whole::Unknown);
                     }
-                    None => {}
                 }
                 if let Some(Object(d)) = &self.finish_details {
                     e.hear(d.r#type);
@@ -846,8 +834,8 @@ mod tests {
             let part = json!({"role": "assistant", "content": [{"type": "text", "text": "답", "annotations": []}], "refusal": null,
                 "reasoning": "생각", "reasoning_content": "생각", "reasoning_details": [thought], "tool_calls": [call],
                 "function_call": null, "annotations": [], "audio": null, "artifacts": []});
-            let details = json!({"type": "stop", "stop_tokens": [7], "stop": "x"});
-            let choice = json!({"index": 0, "finish_reason": "stop", "native_finish_reason": "STOP", "stop_reason": 7, "logprobs": null,
+            let details = json!({"type": "stop", "stop_tokens": [], "stop": null});
+            let choice = json!({"index": 0, "finish_reason": "stop", "native_finish_reason": "STOP", "stop_reason": null, "logprobs": null,
                 "token_ids": [1], "finish_details": details, "content_filter_results": safe, "usage": {"total_tokens": 1}, place: part});
             let groq = json!({"id": "r", "seed": 1, "usage": {"total_tokens": 1}, "error": null});
             let asked = json!({"prompt_index": 0, "content_filter_results": safe});
@@ -1175,15 +1163,35 @@ mod tests {
         for text in ["length", "max_tokens", "MAX_TOKENS"] {
             assert_eq!(at(json!("stop"), text), Cut, "{text}");
         }
-        let apart = json!({"stop_reason": "</s>", "choices": [
-            {"index": 0, "finish_reason": "stop", "delta": {"content": "답"}}]});
-        assert_eq!(told(&apart.to_string(), true), Unknown);
+        // 어느 자리의 어느 칸에 적혀 있든 같다. 비어 있으면 멈추게 한 것이 없다는 말이다.
+        for (name, v, want) in [
+            ("stop_reason", json!("</s>"), Unknown),
+            ("stop_reason", json!(7), Unknown),
+            ("stop_reason", json!(""), Yes),
+            ("stop_reason", json!(null), Yes),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": "x"}),
+                Unknown,
+            ),
+            ("finish_details", json!({"type": "stop", "stop": null}), Yes),
+            ("matched_stop", json!("x"), Unknown),
+        ] {
+            for at in ["", "/choices/0", "/choices/0/delta"] {
+                let mut r = json!({"choices": [
+                    {"index": 0, "finish_reason": "stop", "delta": {"content": "답"}}]});
+                r.pointer_mut(at).unwrap()[name] = v.clone();
+                assert_eq!(told(&r.to_string(), true), want, "{at} {name} {v}");
+            }
+        }
     }
 
     #[test]
     fn what_tells_of_the_end_is_heard_wherever_it_is() {
         for (name, v, want) in [
-            ("stop_reason", json!(128_009), Yes),
+            // 번호만으로는 끝의 토큰인지 정해 준 정지 토큰인지 모른다.
+            ("stop_reason", json!(128_009), Unknown),
+            ("stop_reason", json!(0), Unknown),
             ("stop_reason", json!(-1), Unknown),
             ("finish_reason", json!(1), Unknown),
             ("native_finish_reason", json!(["stop"]), Unknown),
@@ -1199,6 +1207,25 @@ mod tests {
                 json!({"type": "stop", "stop": {"truncated": true}}),
                 Unknown,
             ),
+            ("finish_details", json!({"type": "stop"}), Yes),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": "", "stop_tokens": []}),
+                Yes,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": "x"}),
+                Unknown,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop_tokens": [7]}),
+                Unknown,
+            ),
+            // SGLang 이 멈추게 한 것을 적는 칸. 아는 칸이 아니다.
+            ("matched_stop", json!(7), Unknown),
+            ("matched_stop", json!("x"), Unknown),
             (
                 "finish_details",
                 json!({"type": "stop", "stop_tokens": [7, "x"]}),

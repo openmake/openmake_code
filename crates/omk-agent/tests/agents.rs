@@ -176,10 +176,13 @@ fn a_subagent_starts_fresh_and_only_its_last_words_come_back() {
         o.subagents[0].prompt = "간단히".into();
         let mut talk = Conversation::default();
         let sink = Arc::clone(&lines);
-        talk.save_to(Box::new(move |l| {
-            sink.lock().unwrap().push(l.to_owned());
-            Ok(())
-        }));
+        talk.save_to(
+            "i",
+            Box::new(move |l| {
+                sink.lock().unwrap().push(l.to_owned());
+                Ok(())
+            }),
+        );
         let (r, log, seen) = ask(
             &tools,
             &o,
@@ -258,10 +261,13 @@ fn two_tasks_of_one_turn_are_recorded_under_that_turn() {
         let tools = tools(&t).await;
         let mut talk = Conversation::default();
         let sink = Arc::clone(&lines);
-        talk.save_to(Box::new(move |l| {
-            sink.lock().unwrap().push(serde_json::from_str(l).unwrap());
-            Ok(())
-        }));
+        talk.save_to(
+            "i",
+            Box::new(move |l| {
+                sink.lock().unwrap().push(serde_json::from_str(l).unwrap());
+                Ok(())
+            }),
+        );
         let one = |id: &str| call(id, "task", json!({"agent": "explore", "prompt": id}));
         let replies = vec![
             asks(&[one("A"), one("B")]),
