@@ -1272,12 +1272,15 @@ fn a_busy_talk_sends_few_signals() {
             let mut phone = bed.ready(&paired).await;
             phone.json("now").await;
             let before = bed.relay.count(0x10);
+            let began = Instant::now();
             for _ in 0..200 {
                 app.writes("네 ");
                 tokio::time::sleep(MS).await;
             }
             let signals = bed.relay.count(0x10) - before;
-            assert!((1..=4).contains(&signals), "{signals}");
+            // 1ms 를 쉬라고 해도 더 오래 쉬는 OS 가 있다. 걸린 만큼만 나가는지 본다.
+            let most = began.elapsed().as_millis() / 200 + 2;
+            assert!((1..=most).contains(&(signals as u128)), "{signals}/{most}");
         },
     );
 }
