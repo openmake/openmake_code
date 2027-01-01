@@ -3,7 +3,7 @@
 //!
 //! 글은 이미 보이는 꼴을 지났다. 엔진의 타입에 기대지 않는다 — 바꿔 주는 일은 엔진을 돌리는 쪽이 한다.
 
-use omk_agent::{Finish, How, Whole};
+use omk_agent::{Finish, Halt, How, Whole};
 use serde::Serialize;
 
 use super::blocks::{self, Part};
@@ -310,6 +310,10 @@ pub enum Action {
     Connect,
     /// 새 대화를 연다.
     New,
+    /// 횟수의 상한에 닿아 멈췄다 — 이어서 하면 된다.
+    Resume,
+    /// 되풀이하다 멈췄다 — 같은 일을 다시 맡긴다.
+    Retry,
 }
 
 /// 이미 일어난 일인가 — 멈춘 뒤에 와도 사실이라 버리지 않는다. 엔진은 파일을 쓴 뒤에 알린다.
@@ -378,6 +382,10 @@ pub enum Finished {
     /// 앱이 묻지 않고 거절했다. 화면은 끝난 답도 오류도 보이지 않는다.
     Refused,
     Failed,
+    /// 저장된 차례가 횟수의 상한에 닿아 멈췄다. 도는 것을 본 차례면 [`Finished::Failed`] 와 까닭의 [`Action::Resume`] 이 온다.
+    Limit,
+    /// 저장된 차례가 되풀이하다 멈췄다. 도는 것을 본 차례면 [`Finished::Failed`] 와 [`Action::Retry`] 가 온다.
+    Loop,
 }
 
 impl From<Finish> for Finished {
@@ -386,6 +394,8 @@ impl From<Finish> for Finished {
             Finish::Done(_) => Finished::Done,
             Finish::Stopped => Finished::Stopped,
             Finish::Failed => Finished::Failed,
+            Finish::Halted(Halt::StepLimit) => Finished::Limit,
+            Finish::Halted(Halt::SameFailure | Halt::SameResult) => Finished::Loop,
         }
     }
 }
@@ -530,7 +540,9 @@ impl Over {
             (Finished::Done, Whole::Cut) => Over::Cut,
             (Finished::Done, _) => Over::Unknown,
             (Finished::Stopped, _) => Over::Stopped,
-            (Finished::Refused | Finished::Failed, _) => Over::Failed,
+            (Finished::Refused | Finished::Failed | Finished::Limit | Finished::Loop, _) => {
+                Over::Failed
+            }
         }
     }
 
@@ -539,7 +551,7 @@ impl Over {
         match end {
             Some(Finish::Done(whole)) => Over::of(Finished::Done, whole, true),
             Some(Finish::Stopped) => Over::Stopped,
-            Some(Finish::Failed) => Over::Failed,
+            Some(Finish::Failed | Finish::Halted(_)) => Over::Failed,
             None => Over::Unknown,
         }
     }

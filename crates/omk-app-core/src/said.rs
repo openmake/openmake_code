@@ -3,6 +3,7 @@
 
 use omk_desk::front::Said;
 
+use crate::chat::model::Action;
 use crate::key;
 use crate::l10n::{Given, Line, Strings, Text, Told};
 
@@ -14,8 +15,17 @@ pub fn leaves_this_pc(name: &str) -> bool {
     )
 }
 
+/// 이 이름으로 멈췄을 때 사용자가 할 일.
+pub fn action(name: &str) -> Option<Action> {
+    match name {
+        "step_limit" => Some(Action::Resume),
+        "same_failure" | "same_result" => Some(Action::Retry),
+        _ => mends_in_connect(name).then_some(Action::Connect),
+    }
+}
+
 /// 이 이름으로 멈췄으면 모델 연결 창에서 고칠 수 있다.
-pub fn mends_in_connect(name: &str) -> bool {
+fn mends_in_connect(name: &str) -> bool {
     [
         "link",
         "key",
@@ -295,6 +305,15 @@ mod tests {
     }
 
     /// 받은 값은 문장에 섞이지 않고, 숨은 글자가 드러난다.
+    #[test]
+    fn what_to_do_follows_why_it_stopped() {
+        assert_eq!(action("step_limit"), Some(Action::Resume));
+        assert_eq!(action("same_failure"), Some(Action::Retry));
+        assert_eq!(action("same_result"), Some(Action::Retry));
+        assert_eq!(action("key"), Some(Action::Connect));
+        assert_eq!(action("없는 이름"), None);
+    }
+
     #[test]
     fn given_values_stay_beside_the_words() {
         let en = Strings::new(Lang::En);

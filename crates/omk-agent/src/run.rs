@@ -15,7 +15,7 @@ use crate::agents::{self, Access, Subagent};
 use crate::change::Change;
 use crate::chat::{ChatClient, Message, Tally, ToolCall, Whole, is_object};
 use crate::compact::{self, Compacted};
-use crate::conversation::{Conversation, How, Settled, text_tokens};
+use crate::conversation::{Conversation, Halt, How, Settled, text_tokens};
 use crate::extras::MAIN_ONLY;
 use crate::guidance::{Guidance, GuidanceSlot};
 use crate::repeat::{self, Repeat, Repeats};
@@ -99,6 +99,18 @@ pub enum AgentError {
         what: String,
         times: usize,
     },
+}
+
+impl AgentError {
+    /// 엔진이 스스로 멈춘 것이면 그 까닭.
+    pub fn halt(&self) -> Option<Halt> {
+        match self {
+            AgentError::Api(_) => None,
+            AgentError::StepLimit(_) => Some(Halt::StepLimit),
+            AgentError::SameFailure { .. } => Some(Halt::SameFailure),
+            AgentError::SameResult { .. } => Some(Halt::SameResult),
+        }
+    }
 }
 
 impl From<ApiError> for AgentError {

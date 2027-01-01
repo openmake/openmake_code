@@ -105,6 +105,13 @@ function fillInput(text) {
   const input = $("input");
   if (input) { input.focus(); input.setSelectionRange(text.length, text.length); }
 }
+/** 마지막 차례의 오류. */
+const lastError = (blocks) => [...lastGroup(blocks)].reverse().find((b) => b.kind === "error");
+/** 답을 못 받은 것이 아니라 엔진이 스스로 멈췄나 — 상한이면 "limit", 되풀이면 "loop". */
+function halted(blocks) {
+  const err = lastError(blocks);
+  return err ? { resume: "limit", retry: "loop" }[err.action] : null;
+}
 function renderCard() {
   const host = $("statusCard");
   const blocks = curBlocks();
@@ -119,7 +126,9 @@ function renderCard() {
   else if (!blocks.length) k = null;
   else if (undone) k = "undone";
   else if (S.ended === "stopped") k = "stopped";
-  else if (S.ended === "failed") k = S.head && (S.head.link === "down" || S.head.link === "refused") ? "offline" : "error";
+  else if (S.ended === "failed") k = S.head && (S.head.link === "down" || S.head.link === "refused") ? "offline" : halted(blocks) || "error";
+  // 다시 연 세션에는 오류의 글이 없고 까닭만 있다.
+  else if (S.ended === "limit" || S.ended === "loop") k = S.ended;
   else if (S.ended === "done") k = c.denied ? "denied" : "done";
   else if (lastAnswer(blocks)) k = "past";
   const key = JSON.stringify([S.viewing, k, ((S.view && S.view.running) || []).map((r) => r.id),
@@ -141,7 +150,7 @@ function paintCard(host, k, blocks, c) {
   host.hidden = false;
   host.dataset.st = k;
   const headText = t({ work: S.liveState === "stopping" ? "chat.state.stopping" : "chat.ide.stWork", open: "chat.state.opening", past: "chat.ide.stPast", wait: "chat.ide.stWait", done: "chat.ide.stDone",
-    denied: "chat.ide.stDone", stopped: "chat.ide.stStop", error: "chat.ide.stErr",
+    denied: "chat.ide.stDone", stopped: "chat.ide.stStop", limit: "chat.ide.stStop", loop: "chat.ide.stStop", error: "chat.ide.stErr",
     offline: "chat.ide.stOff", undone: "chat.ide.stUndo" }[k]);
   const top = el("div", "top1");
   top.appendChild(el("h2", "", headText));
@@ -152,6 +161,11 @@ function paintCard(host, k, blocks, c) {
     if (S.changed && S.changed.undo && c.files) {
       acts.appendChild(btn(t("chat.ide.undoFiles", c.files), "btn", () => act("chat_undo", { redo: false })));
     }
+  };
+  const why = () => {
+    const err = lastError(blocks);
+    if (err) { S.cardAns = err.id; const box = el("p", "sub"); say(box, err); host.appendChild(box); }
+    return err;
   };
   if (k === "work") {
     if (S.todos && S.todos.length) {
@@ -217,20 +231,20 @@ function paintCard(host, k, blocks, c) {
     acts.appendChild(btn(t("chat.ide.runSee"), "btn", () => fillInput(t("chat.ide.runSeeText"))));
     acts.appendChild(btn(t("chat.ide.moreFix"), "btn", () => fillInput(t("chat.ide.moreFixText"))));
     undoBtn();
-  } else if (k === "stopped") {
-    body(t("chat.ide.keptSoFar", c.files));
+  } else if (k === "stopped" || k === "limit") {
+    if (k === "limit" && !why()) body(t("chat.stepLimit"));
+    if (k !== "limit" || c.files) body(t("chat.ide.keptSoFar", c.files));
     acts.appendChild(btn(t("chat.ide.resume"), "btn primary", () => sendText(t("chat.ide.resumeText"))));
     undoBtn();
-  } else if (k === "error" || k === "offline") {
-    const err = [...lastGroup(blocks)].reverse().find((b) => b.kind === "error");
-    if (err) { S.cardAns = err.id; const box = el("p", "sub"); say(box, err); host.appendChild(box); }
+  } else if (k === "error" || k === "offline" || k === "loop") {
+    const err = why();
     const over = !!err && err.action === "new";
     if (!over || S.viewing) body(t(k !== "offline" ? "chat.ide.errWhy" : S.head.link === "refused" ? "chat.ide.refusedWhy" : "chat.ide.offWhy"));
     if (k === "offline") acts.appendChild(btn(t("chat.ide.checkConn"), "btn primary", () => invoke("chat_open_connect").catch(quiet)));
     // 이어 갈 세션이 없는 새 탭에서 "다시 해 줘"만 새 세션으로 보내지 않는다.
     else if (!over || S.viewing) {
       acts.appendChild(btn(t("chat.ide.retry"), "btn primary", () => sendText(t("chat.ide.retryText"))));
-      acts.appendChild(btn(t("chat.ide.openConn"), "btn", () => invoke("chat_open_connect").catch(quiet)));
+      if (k !== "loop") acts.appendChild(btn(t("chat.ide.openConn"), "btn", () => invoke("chat_open_connect").catch(quiet)));
     }
     if (over) acts.appendChild(btn(t("chat.ide.newSession"), "btn", () => newTab()));
   } else if (k === "undone") {
@@ -259,7 +273,7 @@ function tellState(k, headText) {
     S.told = asks;
     now.textContent = waits ? [headText, what].filter(Boolean).join(": ") : "";
   }
-  const err = ["error", "offline", "work"].includes(k) && [...lastGroup(curBlocks())].reverse().find((b) => b.kind === "error");
+  const err = ["error", "offline", "limit", "loop", "work"].includes(k) && lastError(curBlocks());
   // 앱이 거절한 질문은 카드가 없다. 까닭은 안내 줄에 있으므로 그것을 말한다.
   const no = !k && S.ended === "refused" && [...lastGroup(curBlocks())].reverse().find((b) => b.kind === "note");
   const said = waits ? "" : [headText, err ? line(err) : no ? line(no) : ""].filter(Boolean).join(" ");
