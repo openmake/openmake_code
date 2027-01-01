@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use omk_bridge_core::closed::Closed;
-use omk_bridge_core::turn::Turn;
 
 use crate::diff::{Diff, diff, stat};
 use crate::paths::{FILE_MAX_BYTES, Spot, locate_file};
@@ -81,18 +80,15 @@ pub enum ChangePolicy {
 pub(crate) struct Changes {
     policy: ChangePolicy,
     all: AtomicBool,
-    /// 명령의 관문과 같은 칸이다.
-    turn: Turn,
     log: Mutex<Option<ChangeLog>>,
     last: Mutex<Option<Change>>,
 }
 
 impl Changes {
-    pub(crate) fn new(policy: ChangePolicy, turn: Turn) -> Changes {
+    pub(crate) fn new(policy: ChangePolicy) -> Changes {
         Changes {
             policy,
             all: AtomicBool::new(false),
-            turn,
             log: Mutex::new(None),
             last: Mutex::new(None),
         }
@@ -102,10 +98,7 @@ impl Changes {
         let ask = match &self.policy {
             ChangePolicy::Allow => return Ok(()),
             ChangePolicy::Refuse(why) => return Err(Failed::new(Cause::Denied, why.clone())),
-            // 다른 화면이 시킨 차례에서는 듣지 않는다(지우지도 않는다).
-            ChangePolicy::Ask(_) if self.turn.hears_all() && self.all.load(Ordering::SeqCst) => {
-                return Ok(());
-            }
+            ChangePolicy::Ask(_) if self.all.load(Ordering::SeqCst) => return Ok(()),
             ChangePolicy::Ask(ask) => ask,
         };
         match ask(change).await {

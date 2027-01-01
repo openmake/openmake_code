@@ -5,7 +5,7 @@ use std::time::Duration;
 use omk_api::ApiError;
 use serde_json::Value;
 
-use crate::chat::{ChatClient, Completion, Message, Tally};
+use crate::chat::{ChatClient, Completion, Message};
 use crate::run::{AgentOptions, Event};
 
 /// 기다려 줄 가장 긴 시간(초) — 서버의 API 키 한도는 1분마다 풀린다. 더 오래 걸리면 기다리지 않고 알린다.
@@ -20,24 +20,16 @@ pub(crate) async fn call(
     messages: &[Message],
     tools: &[Value],
     say: bool,
-    tally: &Tally,
     on_event: &mut (dyn FnMut(Event<'_>) + Send),
 ) -> Result<Completion, ApiError> {
     let mut waits = 0;
     loop {
         let done = client
-            .complete(
-                &opts.model,
-                messages,
-                tools,
-                opts.stream,
-                &mut |t| {
-                    if say {
-                        on_event(Event::Text(t));
-                    }
-                },
-                tally,
-            )
+            .complete(&opts.model, messages, tools, opts.stream, &mut |t| {
+                if say {
+                    on_event(Event::Text(t));
+                }
+            })
             .await;
         let wait = match &done {
             Err(e) if waits < WAITS => e.retry_in().filter(|s| *s <= WAIT_MAX),

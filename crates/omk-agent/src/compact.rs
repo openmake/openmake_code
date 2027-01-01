@@ -4,9 +4,9 @@
 use serde_json::Value;
 
 use crate::again;
-use crate::chat::Message;
+use crate::chat::{ChatClient, Message};
 use crate::conversation::{Conversation, text_tokens, tokens_of};
-use crate::run::{AgentError, AgentOptions, Event, Runner, tell_save_error};
+use crate::run::{AgentError, AgentOptions, Event, tell_save_error};
 use crate::skill::SKILL;
 use crate::tools::{Tools, cut_middle};
 
@@ -93,18 +93,13 @@ async fn kept(tools: &Tools, talk: &Conversation, at: usize) -> String {
 }
 
 async fn summarize(
-    me: &Runner<'_>,
+    client: &ChatClient,
+    tools: &Tools,
+    opts: &AgentOptions,
     talk: &mut Conversation,
     at: usize,
     on_event: &mut (dyn FnMut(Event<'_>) + Send),
 ) -> Result<bool, AgentError> {
-    let Runner {
-        client,
-        tools,
-        opts,
-        tally,
-        ..
-    } = *me;
     on_event(Event::Summarizing);
     let old = talk.messages_before(at);
     #[allow(
@@ -118,7 +113,7 @@ async fn summarize(
         Message::System(PROMPT.to_owned()),
         Message::User(transcript(&old, max_bytes)),
     ];
-    let done = again::call(client, opts, &ask, &[], false, tally, on_event).await?;
+    let done = again::call(client, opts, &ask, &[], false, on_event).await?;
     let text = client.redact(done.text.trim());
     if text.is_empty() || text_tokens(&text) >= tokens_of(&old) {
         return Ok(false);
@@ -131,13 +126,15 @@ async fn summarize(
 /// `asked` 가 아니면 임계를 넘었을 때만 압축한다. `base` 는 도구 정의의 토큰 수. 줄일 것이 없으면 `None`. 도중에 버리면 요약은 적용되지
 /// 않는다.
 pub(crate) async fn squeeze(
-    me: &Runner<'_>,
+    client: &ChatClient,
+    tools: &Tools,
+    opts: &AgentOptions,
     base: usize,
     talk: &mut Conversation,
     asked: bool,
     on_event: &mut (dyn FnMut(Event<'_>) + Send),
 ) -> Result<Option<Compacted>, AgentError> {
-    let limit = limit(me.opts);
+    let limit = limit(opts);
     let before = talk.tokens(base);
     if !asked && before <= limit {
         return Ok(None);
@@ -148,7 +145,7 @@ pub(crate) async fn squeeze(
         // 앞부분이 작으면 요약해도 줄지 않는다 — 턴마다 요약을 되풀이하지 않게.
         let worth = || tokens_of(&talk.messages_before(at)) >= limit / 4;
         if talk.can_summarize(at) && (asked || (talk.tokens(base) > limit && worth())) {
-            summarized = summarize(me, talk, at, on_event).await?;
+            summarized = summarize(client, tools, opts, talk, at, on_event).await?;
         }
     }
     if talk.tokens(base) > limit {

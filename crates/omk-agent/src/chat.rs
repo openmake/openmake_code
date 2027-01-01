@@ -1,7 +1,7 @@
 //! chat completions 요청·응답 — 스트리밍과 비스트리밍을 같은 [`Completion`] 으로 모은다.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use omk_api::{ApiError, OpenAiClient, OpenAiResponse};
@@ -12,7 +12,6 @@ use crate::probe::{
 };
 use crate::redact::Redactor;
 use crate::sse::Events;
-use crate::strict::Strict;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
@@ -69,43 +68,12 @@ impl Message {
 pub struct Completion {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
-    /// 서버가 준 `finish_reason`(`stop`·`tool_calls`·`length`). 여럿이면 마지막 것이다.
+    /// 서버가 준 `finish_reason`(`stop`·`tool_calls`·`length`).
     pub finish_reason: Option<String>,
-    /// 준 까닭 모두와 온 것의 꼴로 정한다.
-    pub whole: Whole,
     /// 서버가 센 토큰 수(보낸 것 + 답) — 주지 않았으면 0.
     pub used_tokens: u64,
     /// 답 말고 생각 글이 왔다(`reasoning_content`·`reasoning`).
     pub thought: bool,
-}
-
-/// 한 질문에서 부른 모델이 모두 말을 끝까지 했나 — 하위 에이전트와 요약까지 한 벌을 함께 쓴다. 가장 믿지 못할 것이 남는다.
-#[derive(Debug, Default)]
-pub struct Tally(Mutex<Option<Whole>>);
-
-impl Tally {
-    fn add(&self, whole: Whole) {
-        let mut worst = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *worst = (*worst).max(Some(whole));
-    }
-
-    /// 부른 적이 없으면 모른다.
-    pub(crate) fn worst(&self) -> Whole {
-        let worst = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        worst.unwrap_or_default()
-    }
-}
-
-/// 모델이 말을 끝까지 했나 — 다른 화면에 답을 줄지에만 쓴다. 뒤의 것일수록 믿지 못하고, 겹치면 뒤의 것이 이긴다.
-/// 온전하다는 것은 [`Strict`] 만 정한다.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Whole {
-    Yes,
-    /// 온전하다고 확인하지 못했다.
-    #[default]
-    Unknown,
-    /// 길이 상한이나 서버의 거르기에 도중에 끊겼다.
-    Cut,
 }
 
 impl Completion {
@@ -128,19 +96,9 @@ impl Completion {
 struct Building {
     done: Completion,
     indexes: Vec<Option<u64>>,
-    /// 같은 응답을 엄격하게 한 번 더 읽은 것 — 온전한지는 이것이 정한다.
-    strict: Strict,
 }
 
 impl Building {
-    /// `tools` 는 모델에 준 도구의 정의다.
-    fn new(tools: &[Value]) -> Building {
-        Building {
-            strict: Strict::new(tools),
-            ..Building::default()
-        }
-    }
-
     /// 스트림의 `delta` 를 더한다. 새 글을 돌려준다.
     fn add(&mut self, delta: &Value) -> String {
         // 한 조각에 이름이 있는 것이 여럿이면 서로 다른 부르기다.
@@ -174,8 +132,7 @@ impl Building {
     }
 
     /// 다 온 것 — 인자를 비워 보내는 서버가 있다. 인자가 없는 도구를 부른 것이다(필요한 인자가 있으면 돌지 않는다).
-    fn done(mut self, direct: bool) -> Completion {
-        self.done.whole = self.strict.whole(&self.done, direct);
+    fn done(mut self) -> Completion {
         for c in &mut self.done.tool_calls {
             if c.arguments.trim().is_empty() {
                 c.arguments = "{}".to_owned();
@@ -492,7 +449,6 @@ impl ChatClient {
     }
 
     /// 한 턴. `on_text` 는 글이 오는 대로 받는다(비스트리밍이면 한 번). `tools` 가 비면 도구 없이 부른다.
-    /// 모델을 부르는 길은 이것 하나고, 답이 온전했는지를 여기서 `tally` 에 더한다.
     pub async fn complete(
         &self,
         model: &str,
@@ -500,16 +456,9 @@ impl ChatClient {
         tools: &[Value],
         stream: bool,
         on_text: &mut (dyn FnMut(&str) + Send),
-        tally: &Tally,
     ) -> Result<Completion, ApiError> {
-        let asked = self.ask(model, messages, tools, stream, on_text).await;
-        match &asked {
-            Ok(done) => tally.add(done.whole),
-            // 너무 잦다는 거절은 답이 시작되기 전에 온다. 다른 실패는 답이 오다 끊긴 것일 수 있다.
-            Err(e) if e.retry_in().is_some() => {}
-            Err(_) => tally.add(Whole::Unknown),
-        }
-        self.reached.after(asked)
+        let asked = self.ask(model, messages, tools, stream, on_text);
+        self.reached.after(asked.await)
     }
 
     async fn ask(
@@ -538,12 +487,10 @@ impl ChatClient {
             .reached
             .after(self.http.chat_completions(&body).await)?;
         if res.is_event_stream() {
-            self.read_stream(res, Building::new(tools), on_text).await
+            self.read_stream(res, on_text).await
         } else {
-            let raw = res.bytes().await?;
-            let v: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::Decode)?;
-            let mut b = Building::new(tools);
-            b.strict.read(&raw, false);
+            let v = res.json().await?;
+            let mut b = Building::default();
             let choice = self.choice(&v)?.ok_or(ApiError::Decode)?;
             if !choice["message"].is_object() {
                 return Err(ApiError::Decode);
@@ -554,7 +501,7 @@ impl ChatClient {
             }
             b.done.finish_reason = choice["finish_reason"].as_str().map(str::to_owned);
             b.done.used_tokens = used(&v).unwrap_or(0);
-            Ok(b.done(self.http.is_direct()))
+            Ok(b.done())
         }
     }
 
@@ -574,13 +521,9 @@ impl ChatClient {
     async fn read_stream(
         &self,
         mut res: OpenAiResponse,
-        b: Building,
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Completion, ApiError> {
-        let mut reading = Reading {
-            b,
-            ..Reading::default()
-        };
+        let mut reading = Reading::default();
         loop {
             let chunk = res.chunk().await.map_err(|e| match e {
                 ApiError::Network => ApiError::Cut,
@@ -601,16 +544,8 @@ impl ChatClient {
         chunk: &[u8],
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<bool, ApiError> {
-        let mut events = r.events.push(chunk).into_iter();
-        if r.events.lost {
-            r.b.strict.worsen(Whole::Unknown);
-        }
-        while let Some(data) = events.next() {
+        for data in r.events.push(chunk) {
             if self.read_event(&data, &mut r.b, on_text)? {
-                // 끝이라고 한 뒤에 또 왔다.
-                if events.next().is_some() || r.events.half() {
-                    r.b.strict.worsen(Whole::Unknown);
-                }
                 return Ok(true);
             }
         }
@@ -623,12 +558,10 @@ impl ChatClient {
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Completion, ApiError> {
         // 끊겨서 반만 온 이벤트면 읽지 못한다 — 끝났다는 표시가 없는 것으로 본다.
-        let left = r.events.rest();
-        let some = left.is_some();
-        let rest = left.filter(|d| d == DONE || serde_json::from_slice::<Value>(d).is_ok());
-        if r.events.lost || (some && rest.is_none()) {
-            r.b.strict.worsen(Whole::Unknown);
-        }
+        let rest = r
+            .events
+            .rest()
+            .filter(|d| d == DONE || serde_json::from_slice::<Value>(d).is_ok());
         let done = match rest {
             Some(data) => self.read_event(&data, &mut r.b, on_text)?,
             None => false,
@@ -647,7 +580,6 @@ impl ChatClient {
             return Ok(true);
         }
         let v: Value = serde_json::from_slice(data).map_err(|_| ApiError::Decode)?;
-        b.strict.read(data, true);
         let choice = self.choice(&v)?;
         if let Some(n) = used(&v) {
             b.done.used_tokens = n;
@@ -672,7 +604,7 @@ impl ChatClient {
         let whole = (!b.done.text.is_empty() || !calls.is_empty())
             && calls.iter().all(|c| is_object(&c.arguments));
         if b.done.finish_reason.is_some() || (done && whole && self.http.is_direct()) {
-            Ok(b.done(self.http.is_direct()))
+            Ok(b.done())
         } else {
             Err(ApiError::Cut)
         }
@@ -709,7 +641,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{ChatClient, Completion, Reach, Reached, Reading, Whole};
+    use super::{ChatClient, Completion, Reach, Reached, Reading};
     use crate::redact::Redactor;
 
     #[test]
@@ -901,10 +833,7 @@ mod tests {
             if rand.below(2) == 0 {
                 body.push_str(&format!("data: [DONE]{newline}{newline}"));
             }
-            let mut got = read(&client, body.as_bytes(), &mut rand);
-            // 책상은 `index` 없는 조각도 잇지만, 짐작한 것이라 온전하다고 하지 않는다.
-            let whole = if indexed { Whole::Yes } else { Whole::Unknown };
-            assert_eq!(std::mem::take(&mut got.whole), whole, "{round}: {body}");
+            let got = read(&client, body.as_bytes(), &mut rand);
             let first = want.get_or_insert_with(|| got.clone());
             assert_eq!(&got, first, "{round}: {body}");
         }

@@ -1,6 +1,6 @@
 //! 이 PC 의 대화를 조율 스레드에 잇는다 — 화면의 말, 상태기계([`crate::chat::model`]), 엔진([`crate::agent`]), 확인 창의 답.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -16,22 +16,18 @@ use omk_desk::desk::Start;
 use omk_desk::early::Move;
 use omk_desk::providers::{self, Provider};
 use serde::Serialize;
-use serde_json::Value;
 use tokio::sync::oneshot;
 
 use super::sessions::Found;
 use super::{Controller, Handle, Msg, Shell};
 use crate::agent::{self, End, FindKey, Open, Talk, last_name, where_it_is};
-use crate::chat::blocks;
 use crate::chat::called::unknown;
 use crate::chat::compare::{Changed, Diff};
-use crate::chat::model::{
-    Block, Finished, In, Model, Out, Over, SEND_MAX, Setup, State, Update, View,
-};
+use crate::chat::model::{Block, Finished, In, Model, Out, SEND_MAX, Setup, State, View};
 use crate::chat::tools::ToolList;
 use crate::chat::work::Work;
 use crate::connect::{CLI_GUIDE, Key, KeyState};
-use crate::dialog::{Answer, Hide, Message, Seat, hidden};
+use crate::dialog::{Answer, Message};
 use crate::key;
 use crate::keys::Secret;
 use crate::l10n::{Line, Strings, Text};
@@ -39,93 +35,10 @@ use crate::look::{Look, Lost};
 use crate::notice::{self, CHAT_ASKS, CHAT_END};
 use crate::sessions::{Got, Part};
 
-/// 다른 화면에 주는 대화. [`View`] 에서 하나씩 옮긴다 — `View` 에 새 칸이 생겨도 저절로 나가지 않는다.
-/// 폴더의 경로, 모델, 호스트, 띄운 서버, 새 판, 부를 수 있는 이름은 싣지 않는다.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AwayView {
-    pub seq: u64,
-    /// 화면은 가진 조각 가운데 번호가 이것 이상인 것을 버리고 `blocks` 를 잇는다.
-    pub from: u64,
-    pub state: State,
-    /// 폴더의 끝 이름.
-    pub title: Option<String>,
-    /// 대화 조각([`Block`])의 글을 가린 것. 답의 `open` 은 그 차례가 아직 돈다는 뜻이고, 그동안 글(`parts`)은 비어 있다.
-    /// 정상으로 끝나지 않은 차례의 답에는 글 대신 `held` 가 있다 — `stopped`·`failed`·`cut`(길이 상한 따위로 끊김)·`unknown`(온전한지 모르거나 다 받지 못함).
-    /// 다시 연 대화의 답은 모두 그렇다. 그 글은 PC 에서만 본다.
-    /// 수는 모두 0 이상의 정수다. 명령의 종료 코드(`code`)가 음수면 그 칸이 없다.
-    pub blocks: Value,
-    /// 마지막 질문에서 바뀐 파일의 수.
-    pub changed_files: usize,
-    pub can_stop: bool,
-}
-
-impl AwayView {
-    /// `view` 는 `model` 의 것. 무엇을 가려야 하는지 모르면 `None`.
-    fn of(mut view: View, model: &Model, hide: Hide<'_>) -> Option<AwayView> {
-        // 도는 차례의 답은 글 없이 자리만 준다 — 반쯤 온 비밀은 아직 비밀로 보이지 않는다.
-        // 정상으로 끝난 차례의 답은 모두 이어 놓고 가린 뒤에 나눈다. 알림이 답을 끊기도 하고, 꾸밈과 색이 토막을 내기도 한다.
-        let mut told = BTreeMap::new();
-        for turn in model.told(view.from) {
-            let (ids, texts): (Vec<u64>, Vec<&str>) = turn.into_iter().unzip();
-            told.extend(ids.into_iter().zip(blocks::hide_across(&texts, hide)?));
-        }
-        let mut held = BTreeMap::new();
-        for block in &mut view.blocks {
-            match block {
-                Block::Answer { id, open, parts } => {
-                    let over = model.over(*id);
-                    *open = over.is_none();
-                    let text = told.get(id).map_or("", String::as_str);
-                    *parts = blocks::split_hidden(text, hide)?;
-                    held.extend(over.filter(|o| *o != Over::Done).map(|o| (*id, o)));
-                }
-                // 가린 뒤에 자른다. 책상의 줄은 자른 뒤라, 끝에 걸친 비밀의 앞부분이 남아 있을 수 있다.
-                Block::Tool {
-                    op,
-                    shown,
-                    whole,
-                    code,
-                    ..
-                } => {
-                    *shown = agent::away_line(*op, &hide(whole)?);
-                    // 다른 화면으로 가는 수는 0 이상이다. Windows 에서 죽은 명령의 코드는 음수로 읽힌다 — 실패한 것은 `state` 로 안다.
-                    *code = code.filter(|c| *c >= 0);
-                }
-                _ => {}
-            }
-        }
-        let mut blocks = hidden(&serde_json::to_value(&view.blocks).ok()?, hide)?;
-        for block in blocks.as_array_mut()? {
-            let over = block["id"].as_u64().and_then(|id| held.get(&id));
-            if let Some(over) = over {
-                block["held"] = serde_json::to_value(over).ok()?;
-            }
-        }
-        Some(AwayView {
-            seq: view.seq,
-            from: view.from,
-            state: view.state,
-            title: match view.head {
-                Some(h) => Some(hide(&h.name)?),
-                None => None,
-            },
-            blocks,
-            changed_files: model.changed_files(),
-            can_stop: match view.state {
-                State::Opening | State::Running | State::Asking => true,
-                State::None | State::Idle | State::Stopping => false,
-            },
-        })
-    }
-}
-
 /// 대화 창에서 온 말과 엔진·일꾼의 말.
 pub(super) enum Say {
-    View(Option<String>, u64, oneshot::Sender<Option<View>>),
-    /// 다른 화면은 세션의 이름을 꼭 댄다.
-    AwayView(Seat, String, u64, oneshot::Sender<Option<AwayView>>),
-    More(Option<String>, u64, oneshot::Sender<Option<Vec<Block>>>),
+    View(u64, oneshot::Sender<View>),
+    More(u64, oneshot::Sender<Vec<Block>>),
     /// 뒤의 글은 화면이 보고 있는 세션이다. 열린 세션과 다르면 하지 않는다. 없으면 가리지 않는다([`Say::Undo`]·[`Say::Stop`] 도 같다).
     Send(String, Option<String>, oneshot::Sender<Sent>),
     /// 열린 대화를 읽는 손잡이, 또는 없는 까닭(화면의 언어).
@@ -251,33 +164,21 @@ impl Chat {
     }
 }
 
-/// 바뀐 것은 [`Shell::changed`] 로 알린다. 화면은 [`Handle::chat`] 으로 다시 읽는다.
+/// 바뀐 것은 [`Shell::chat_changed`] 로 알린다. 화면은 [`Handle::chat`] 으로 다시 읽는다.
 impl Handle {
     /// 칸에 쓰던 글이 있는지만 받는다 — 글은 받지 않는다. 쓰는 중에는 묻는 창이 끼어들지 않는다.
     pub fn writing(&self, on: bool) {
         self.send(Msg::Chat(Say::Writing(on)));
     }
 
-    /// `since` 는 앞서 받은 값의 `seq`. 처음이면 0. `session` 을 주면 그 세션이 열려 있을 때만 보낸다.
-    pub async fn chat(&self, since: u64, session: Option<String>) -> Option<View> {
-        self.ask(|tx| Msg::Chat(Say::View(session, since, tx)))
-            .await
-            .flatten()
+    /// `since` 는 앞서 받은 값의 `seq`. 처음이면 0.
+    pub async fn chat(&self, since: u64) -> Option<View> {
+        self.ask(|tx| Msg::Chat(Say::View(since, tx))).await
     }
 
-    /// 다른 화면이 보는 대화. 열린 세션의 이름이 아니거나, 준 적 없거나 떠난 자리면 `None`. `since` 는 [`Handle::chat`] 과 같다.
-    /// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
-    pub async fn away_chat(&self, seat: Seat, session: String, since: u64) -> Option<AwayView> {
-        self.ask(|tx| Msg::Chat(Say::AwayView(seat, session, since, tx)))
-            .await
-            .flatten()
-    }
-
-    /// 번호가 `before` 보다 작은 옛 조각. `session` 규칙은 [`Handle::chat`] 과 같다.
-    pub async fn chat_more(&self, before: u64, session: Option<String>) -> Option<Vec<Block>> {
-        self.ask(|tx| Msg::Chat(Say::More(session, before, tx)))
-            .await
-            .flatten()
+    /// 번호가 `before` 보다 작은 옛 조각.
+    pub async fn chat_more(&self, before: u64) -> Option<Vec<Block>> {
+        self.ask(|tx| Msg::Chat(Say::More(before, tx))).await
     }
 
     /// `session` 을 주면 그 세션이 열려 있을 때만 보낸다.
@@ -437,48 +338,20 @@ fn to_send(strings: &Strings, k: Key) -> Result<Option<Secret>, String> {
     }
 }
 
-/// 도구가 파일을 바꿨다 — 하위 에이전트가 바꾼 것은 한 겹 싸여 온다.
-fn wrote(u: &Update) -> bool {
-    match u {
-        Update::Changed { .. } => true,
-        Update::Task { inner, .. } => wrote(inner),
-        _ => false,
-    }
-}
-
 impl<S: Shell> Controller<S> {
     pub(super) fn chat_said(&mut self, m: Say, now: Instant) {
         match m {
-            Say::View(session, since, tx) => {
-                if self.chat.is_other(session.as_deref()) {
-                    let _ = tx.send(None);
-                } else {
-                    let mut v = self.chat.model.view(since);
-                    self.explain(&mut v.blocks);
-                    v.setup = v.head.is_none().then(|| self.chat_setup());
-                    v.update = self.new_version();
-                    let _ = tx.send(Some(v));
-                }
+            Say::View(since, tx) => {
+                let mut v = self.chat.model.view(since);
+                self.explain(&mut v.blocks);
+                v.setup = v.head.is_none().then(|| self.chat_setup());
+                v.update = self.new_version();
+                let _ = tx.send(v);
             }
-            Say::AwayView(seat, session, since, tx) => {
-                let known = self.seats.has(seat) && !self.chat.is_other(Some(&session));
-                let mut got = None;
-                if known {
-                    let mut v = self.chat.model.away_view(since);
-                    self.explain(&mut v.blocks);
-                    let hide = self.hiding();
-                    got = AwayView::of(v, &self.chat.model, &hide);
-                }
-                let _ = tx.send(got);
-            }
-            Say::More(session, before, tx) => {
-                if self.chat.is_other(session.as_deref()) {
-                    let _ = tx.send(None);
-                } else {
-                    let mut blocks = self.chat.model.more(before);
-                    self.explain(&mut blocks);
-                    let _ = tx.send(Some(blocks));
-                }
+            Say::More(before, tx) => {
+                let mut blocks = self.chat.model.more(before);
+                self.explain(&mut blocks);
+                let _ = tx.send(blocks);
             }
             Say::Send(text, session, tx) => {
                 let why = self.chat_send(text, session.as_deref());
@@ -514,7 +387,7 @@ impl<S: Shell> Controller<S> {
                 self.chat.visible = on;
                 if on {
                     self.shell.remove_notice(CHAT_END);
-                    self.changed(&[super::Part::Work]);
+                    self.shell.chat_changed();
                 }
             }
             Say::Writing(on) => self.daily.set_writing(on),
@@ -563,7 +436,7 @@ impl<S: Shell> Controller<S> {
 
     /// 처음 화면이 있는 대화 창을 보인다.
     fn chat_first(&self) {
-        self.changed(&[super::Part::Sessions]);
+        self.shell.chat_changed();
         self.shell.show_chat();
     }
 
@@ -596,7 +469,7 @@ impl<S: Shell> Controller<S> {
         if self.chat.model.state() != State::None {
             let text = self.strings.get(key!("chat.connection.later"));
             self.chat.model.remark(text);
-            self.changed(&[super::Part::Work]);
+            self.shell.chat_changed();
         }
     }
 
@@ -677,7 +550,7 @@ impl<S: Shell> Controller<S> {
         let (provider, home, shared) = match r {
             Ready::NoFolder => {
                 self.chat.lost |= folder == self.chat.folder;
-                self.changed(&[super::Part::Sessions]);
+                self.shell.chat_changed();
                 return match by {
                     By::Window => self.chat_first(),
                     By::Folder | By::Chat => self.chat_pick_folder(),
@@ -784,13 +657,6 @@ impl<S: Shell> Controller<S> {
     }
 
     fn chat_step(&mut self, i: In) {
-        let files = matches!(&i, In::Update(u) if wrote(u));
-        self.chat_step_wrote(i, files);
-    }
-
-    /// `files` 는 이 걸음에 파일이 바뀌었는가. 함께 바뀐 갈래는 한 번에 알린다 — 책상은 한 번만 다시 그린다.
-    fn chat_step_wrote(&mut self, i: In, files: bool) {
-        let asks = matches!(i, In::Ask(_) | In::Answered(_) | In::Withdrawn(_));
         for o in self.chat.model.step(i) {
             match o {
                 Out::EngineOpen => self.engine_open(),
@@ -809,16 +675,8 @@ impl<S: Shell> Controller<S> {
         if self.chat.asks.is_empty() && std::mem::take(&mut self.chat.noticed) {
             self.shell.remove_notice(CHAT_ASKS);
         }
-        // 보는 화면이 하나라도 있으면 알린다 — 책상 창이 닫혀 있어도 다른 화면이 보고 있을 수 있다.
-        if self.chat.visible || !self.seats.is_empty() {
-            let mut parts = vec![super::Part::Work];
-            if files {
-                parts.push(super::Part::Files);
-            }
-            if asks {
-                parts.push(super::Part::Asks);
-            }
-            self.changed(&parts);
+        if self.chat.visible {
+            self.shell.chat_changed();
         }
     }
 
@@ -893,13 +751,8 @@ impl<S: Shell> Controller<S> {
                 self.model.chat_withdrew(id);
                 self.chat_step(In::Withdrawn(id));
             }
-            agent::Msg::Done {
-                end,
-                ran_command,
-                whole,
-                said,
-            } => {
-                let done = In::Done {
+            agent::Msg::Done { end, ran_command } => {
+                self.chat_step(In::Done {
                     end: match end {
                         End::Finished | End::Undone => Finished::Done,
                         End::Stopped => Finished::Stopped,
@@ -907,10 +760,7 @@ impl<S: Shell> Controller<S> {
                         End::Failed => Finished::Failed,
                     },
                     ran_command,
-                    whole,
-                    said,
-                };
-                self.chat_step_wrote(done, end == End::Undone);
+                });
                 // 되돌리기는 사용자가 보고 답한 것이고, 거절은 일을 시작하지 않은 것이라 끝을 알리지 않는다.
                 if !matches!(end, End::Stopped | End::Undone | End::Refused) {
                     self.chat_over(end == End::Finished);

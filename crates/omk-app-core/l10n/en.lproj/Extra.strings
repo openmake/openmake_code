@@ -622,6 +622,3 @@
 "said.skillPrivate" = "Could not read the skill: credential files are not read. Skill:";
 "said.from.command" = "Command";
 "said.from.key" = "Key";
-"confirm.deskOnly" = "Answer this on your computer";
-"confirm.offline" = "Runs without network access";
-"confirm.sandboxOffline" = "OS sandbox on: writes outside the folder, reads of secret files (.ssh/.aws, etc.), and network access are blocked. Other reads are allowed.";

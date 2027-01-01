@@ -14,11 +14,11 @@ use omk_bridge_host::command::Command;
 use omk_bridge_host::event::Event;
 
 use crate::dialog::{
-    Answer, Ask, Asker, Button, Confirm, Dialogs, Exec, Hide, Kind, Message, Outcome, Seat, Then,
+    Answer, Ask, Asker, Button, Confirm, Dialogs, Exec, Kind, Message, Outcome, Then,
 };
 use crate::identity::DEFAULT_SERVER;
 use crate::key;
-use crate::l10n::{Strings, Text};
+use crate::l10n::Text;
 use crate::notice::{self, Notice};
 use crate::settings::Settings;
 use crate::{menu, status};
@@ -555,33 +555,6 @@ impl Model {
     /// 화면의 답. 받아들였으면 참.
     pub fn answer(&mut self, id: u64, button: Button, now: Instant) -> bool {
         let o = self.dialogs.answer(id, button, now);
-        self.finish(o)
-    }
-
-    /// 다른 화면의 답. 받은 뒤는 책상의 답과 같은 길을 탄다 — 줄에서 빠지고 창이 닫히거나 다음 것을 보인다.
-    pub fn answer_away(
-        &mut self,
-        seat: Seat,
-        id: u64,
-        yes: bool,
-        now: Instant,
-        s: &Strings,
-        hide: Hide<'_>,
-    ) -> bool {
-        let o = self.dialogs.answer_away(seat, id, yes, now, s, hide);
-        self.finish(o)
-    }
-
-    /// 낸 것과 그린 때를 스스로 쥔 화면의 답. 그 밖은 [`Model::answer_away`] 와 같다.
-    pub fn answer_drawn(
-        &mut self,
-        id: u64,
-        yes: bool,
-        waited: Duration,
-        s: &Strings,
-        hide: Hide<'_>,
-    ) -> bool {
-        let o = self.dialogs.answer_drawn(id, yes, waited, s, hide);
         self.finish(o)
     }
 

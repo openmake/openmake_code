@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::again;
 use crate::agents::{self, Access, Subagent};
 use crate::change::Change;
-use crate::chat::{ChatClient, Message, Tally, ToolCall, Whole, is_object};
+use crate::chat::{ChatClient, Message, ToolCall, is_object};
 use crate::compact::{self, Compacted};
 use crate::conversation::{Conversation, Halt, How, Settled, text_tokens};
 use crate::extras::MAIN_ONLY;
@@ -78,8 +78,6 @@ pub struct Outcome {
     pub turns: usize,
     /// 모델의 길이 상한에 걸려 답이 잘렸다.
     pub cut_off: bool,
-    /// 이 질문에서 모델이 한 말이 도구만 부른 것, 하위 에이전트와 요약의 것까지 모두 온전한가 — 가장 믿지 못할 것을 따른다.
-    pub whole: Whole,
     /// 답이 비었으면 그 까닭 — 모르면 `None`.
     pub why_empty: Option<&'static str>,
 }
@@ -171,13 +169,11 @@ pub(crate) fn tell_save_error(
 }
 
 /// 한 루프가 쓰는 것 한 벌.
-pub(crate) struct Runner<'a> {
-    pub(crate) client: &'a ChatClient,
-    pub(crate) tools: &'a Tools,
-    pub(crate) opts: &'a AgentOptions,
+struct Runner<'a> {
+    client: &'a ChatClient,
+    tools: &'a Tools,
+    opts: &'a AgentOptions,
     sub: Option<&'a Subagent>,
-    /// 이 질문의 것 — 하위 에이전트도 같은 것을 쓴다.
-    pub(crate) tally: &'a Tally,
 }
 
 type Running<'a> = Pin<Box<dyn Future<Output = Result<Outcome, AgentError>> + Send + 'a>>;
@@ -294,7 +290,6 @@ pub fn overhead(client: &ChatClient, tools: &Tools, opts: &AgentOptions) -> usiz
         tools,
         opts,
         sub: None,
-        tally: &Tally::default(),
     };
     tokens_of_definitions(&me.definitions()) + text_tokens(&me.system(me.guidance().as_deref()))
 }
@@ -311,7 +306,6 @@ pub fn usage(
         tools,
         opts,
         sub: None,
-        tally: &Tally::default(),
     };
     talk.set_system(me.system(me.guidance().as_deref()));
     talk.tokens(tokens_of_definitions(&me.definitions()))
@@ -330,11 +324,10 @@ pub async fn compact(
         tools,
         opts,
         sub: None,
-        tally: &Tally::default(),
     };
     talk.set_system(me.system(me.guidance().as_deref()));
     let base = tokens_of_definitions(&me.definitions());
-    compact::squeeze(&me, base, talk, true, on_event).await
+    compact::squeeze(client, tools, opts, base, talk, true, on_event).await
 }
 
 /// 질문 하나를 끝까지 돌리며 `talk` 에 잇는다. 도중에 버리면 모델 호출은 끊기고 실행 중인 명령은 그룹째 끝난다. 그때까지의 기록은 `talk` 에
@@ -352,7 +345,6 @@ pub async fn run(
         tools,
         opts,
         sub: None,
-        tally: &Tally::default(),
     };
     drive(&me, talk, question, on_event).await
 }
@@ -394,17 +386,8 @@ async fn turns(
             }
         }
         tell_save_error(talk, on_event);
-        compact::squeeze(me, base, talk, false, on_event).await?;
-        let mut done = again::call(
-            client,
-            opts,
-            &talk.messages(),
-            &defs,
-            true,
-            me.tally,
-            on_event,
-        )
-        .await?;
+        compact::squeeze(client, me.tools, opts, base, talk, false, on_event).await?;
+        let mut done = again::call(client, opts, &talk.messages(), &defs, true, on_event).await?;
         on_event(Event::TurnEnd);
         if done.tool_calls.is_empty() {
             // 빈 답은 남기지 않는다 — 빈 assistant 메시지를 받지 않는 서버가 있다.
@@ -422,7 +405,6 @@ async fn turns(
                 answer: done.text,
                 turns: turn,
                 cut_off: done.finish_reason.as_deref() == Some("length"),
-                whole: me.tally.worst(),
             });
         }
         // 마지막 턴의 도구는 결과를 볼 모델이 없다 — 실행하지 않는다.

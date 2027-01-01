@@ -32,7 +32,6 @@ fn one_round_of_tool_calls() {
             answer: "1.2.3 입니다".into(),
             turns: 2,
             cut_off: false,
-            whole: omk_agent::Whole::Yes,
             why_empty: None,
         }
     );
@@ -461,39 +460,14 @@ fn redirects_are_not_followed_and_size_is_limited() {
         let c = chat(&url, 1000);
         let mut sink = |_: &str| {};
         let e = c
-            .complete(
-                "m",
-                &[],
-                &[],
-                false,
-                &mut sink,
-                &omk_agent::Tally::default(),
-            )
+            .complete("m", &[], &[], false, &mut sink)
             .await
             .unwrap_err();
         assert_eq!(e.status(), Some(307));
         assert_eq!(seen.lock().unwrap().len(), 1);
-        assert!(
-            c.complete(
-                "m",
-                &[],
-                &[],
-                false,
-                &mut sink,
-                &omk_agent::Tally::default()
-            )
-            .await
-            .is_ok()
-        );
+        assert!(c.complete("m", &[], &[], false, &mut sink).await.is_ok());
         let e = c
-            .complete(
-                "m",
-                &[],
-                &[],
-                false,
-                &mut sink,
-                &omk_agent::Tally::default(),
-            )
+            .complete("m", &[], &[], false, &mut sink)
             .await
             .unwrap_err();
         assert_eq!(format!("{e:?}"), "ResponseTooLarge");
@@ -573,48 +547,20 @@ fn stream_usage_option_only_for_direct() {
         let messages = [Message::User("질문".into())];
         let mut sink = |_: &str| {};
         let done = direct(true)
-            .complete(
-                "m",
-                &messages,
-                &[],
-                true,
-                &mut sink,
-                &omk_agent::Tally::default(),
-            )
+            .complete("m", &messages, &[], true, &mut sink)
             .await
             .unwrap();
         assert_eq!(done.used_tokens, 7);
         direct(false)
-            .complete(
-                "m",
-                &messages,
-                &[],
-                true,
-                &mut sink,
-                &omk_agent::Tally::default(),
-            )
+            .complete("m", &messages, &[], true, &mut sink)
             .await
             .unwrap();
         chat(&url, 1 << 20)
-            .complete(
-                "m",
-                &messages,
-                &[],
-                true,
-                &mut sink,
-                &omk_agent::Tally::default(),
-            )
+            .complete("m", &messages, &[], true, &mut sink)
             .await
             .unwrap();
         direct(true)
-            .complete(
-                "m",
-                &messages,
-                &[],
-                false,
-                &mut sink,
-                &omk_agent::Tally::default(),
-            )
+            .complete("m", &messages, &[], false, &mut sink)
             .await
             .unwrap();
         let seen = seen.lock().unwrap().clone();
@@ -684,14 +630,7 @@ fn tool_call_pieces_of_three_shapes_agree() {
         for _ in 0..3 {
             let mut sink = |_: &str| {};
             let done = client
-                .complete(
-                    "m",
-                    &messages,
-                    &[],
-                    true,
-                    &mut sink,
-                    &omk_agent::Tally::default(),
-                )
+                .complete("m", &messages, &[], true, &mut sink)
                 .await
                 .unwrap();
             assert_eq!(done.tool_calls, want);
@@ -759,21 +698,12 @@ fn chunks_of_real_servers_are_read() {
             let mut sink = |t: &str| shown.push_str(t);
             let messages = [Message::User("질문".into())];
             let done = client
-                .complete(
-                    "m",
-                    &messages,
-                    &[],
-                    true,
-                    &mut sink,
-                    &omk_agent::Tally::default(),
-                )
+                .complete("m", &messages, &[], true, &mut sink)
                 .await
                 .unwrap();
             assert_eq!((shown.as_str(), done.text.as_str()), (text, text));
             assert_eq!(done.tool_calls, calls);
             assert_eq!(done.finish_reason.as_deref(), Some(finish));
-            // 실제 서버가 주는 칸은 모두 뜻을 안다.
-            assert_eq!(done.whole, omk_agent::Whole::Yes);
             assert!(done.used_tokens > 0);
         }
     });

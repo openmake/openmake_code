@@ -10,8 +10,8 @@ use omk_app_core::agent::{self, FindKey, Talk};
 use omk_app_core::chat::model::Block;
 use omk_app_core::connect::{Done, Job, Key, KeyState, Models, SaveForm, View};
 use omk_app_core::controller::{
-    self, Backend, Handle, Hooks, Link, Migration, Part, Place, Ready, Saved, ServerCheck,
-    SettingsForm, Setup, Shell, Signals, check_server,
+    self, Backend, Handle, Hooks, Link, Migration, Place, Ready, Saved, ServerCheck, SettingsForm,
+    Setup, Shell, check_server,
 };
 use omk_app_core::dialog::{ARM, Answer, Button};
 use omk_app_core::host::{HostMsg, Sink};
@@ -72,8 +72,6 @@ struct World {
     /// 앱을 켤 때 저장돼 있던 대화 폴더.
     last_folder: String,
     talk: Option<agent::Sink>,
-    /// 가짜 엔진이 마지막 끝 뒤로 보낸 답의 글의 바이트 수.
-    said: usize,
     /// 엔진이 내주는 읽기 손잡이.
     look: Option<Look>,
     /// 엔진이 키를 찾는 길.
@@ -158,12 +156,8 @@ impl Shell for Fake {
     fn show_chat(&self) {
         self.log("show chat");
     }
-    fn changed(&self, parts: &[Part]) {
-        // 책상은 부를 때마다 한 번 다시 그린다.
+    fn chat_changed(&self) {
         self.log("chat changed");
-        for part in parts {
-            self.log(format!("changed {part:?}"));
-        }
     }
     fn show_connect(&self) {
         self.log("show connect");
@@ -531,11 +525,6 @@ impl App {
     /// 보이는 창의 제목. 창이 없으면 `None`.
     fn front(&self) -> Option<String> {
         self.rt.block_on(self.handle.dialog()).map(|v| v.title)
-    }
-    /// 다른 화면이 다음으로 받는 신호. 오지 않으면 실패다.
-    fn signal(&self, signals: &mut Signals) -> Option<Vec<Part>> {
-        let next = async { tokio::time::timeout(Duration::from_secs(10), signals.next()).await };
-        self.rt.block_on(next).expect("신호가 오지 않았다")
     }
 
     fn until(&self, what: &str, f: impl Fn(&App) -> bool) {
@@ -1397,13 +1386,8 @@ fn a_connection_is_tried_asked_and_saved() {
     assert_eq!(c.app.title(), "키를 보낼까요?");
     assert_eq!(c.view().busy, Some("asking"));
     assert!(c.seen.lock().unwrap().is_empty());
-    let a = &c.app;
-    let seat = a.rt.block_on(a.handle.seat_new()).unwrap();
-    let mut signals = a.rt.block_on(a.handle.watch(seat)).unwrap();
     c.app.press(Button::Choice(0));
     let v = c.until("붙어 봄", |v| v.tested.is_some());
-    // 고른 연결은 다른 화면의 처음 화면에도 보인다.
-    assert_eq!(a.signal(&mut signals), Some(vec![Part::Work]));
     assert!(c.seen.lock().unwrap()[0].0.contains(key));
     assert!(!serde_json::to_string(&v).unwrap().contains(key));
     c.app.handle.connect_save(SaveForm {
@@ -1461,7 +1445,7 @@ fn a_saved_connection_opens_the_conversation() {
     // 고르기만 해도 알린다. 같은 말을 잇달아 하지 않는다.
     h.connect_use("again".into());
     c.until("고름", |v| v.busy.is_none());
-    let v = c.app.rt.block_on(h.chat(0, None)).unwrap();
+    let v = c.app.rt.block_on(h.chat(0)).unwrap();
     assert!(
         matches!(&v.blocks[..], [Block::Note { line, .. }] if line.text.contains("새 세션")),
         "{:?}",
@@ -1484,7 +1468,7 @@ fn choosing_a_connection_tells_the_open_conversation() {
     });
     c.until("저장", |v| v.saved.len() == 1);
     let notes = || {
-        let v = c.app.rt.block_on(h.chat(0, None)).unwrap();
+        let v = c.app.rt.block_on(h.chat(0)).unwrap();
         v.blocks.len()
     };
     // 열린 대화가 없으면 알릴 곳이 없다.

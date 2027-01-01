@@ -39,7 +39,6 @@ mod scoped_file;
 pub mod server_sandbox;
 pub mod shown;
 pub mod timed_fs;
-pub mod turn;
 pub mod worktree;
 mod worktree_diff;
 pub mod worktree_status;

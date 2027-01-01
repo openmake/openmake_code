@@ -114,7 +114,7 @@ impl<S: Shell> Controller<S> {
             Say::Forget(name) => self.connect.forget(&name),
             Say::Done(turn, d) => {
                 // 처음 화면은 고른 연결을 보인다.
-                self.changed(&[super::Part::Work]);
+                self.shell.chat_changed();
                 self.connect.done(turn, d)
             }
         };
