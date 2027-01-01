@@ -11,7 +11,7 @@ use omk_app_core::chat::model::{
 };
 use omk_app_core::chat::tools::Count;
 use omk_app_core::chat::work::{Detail, Op};
-use omk_app_core::controller::{AwayView, Ready, Sent};
+use omk_app_core::controller::{AwayLine, AwayView, Ready, Sent};
 use omk_app_core::dialog::{Ask, Asks, Exec, Reach, Seat};
 use omk_app_core::notice::chat_end;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
@@ -1766,6 +1766,74 @@ fn an_answer_and_a_leave_are_heard_in_order() {
 }
 
 /// 멀리서 온 답은 엔진까지 가고 책상의 창을 닫는다. 두 번째 답과 멈춘 뒤의 답은 버린다.
+#[test]
+fn a_step_on_the_line_sees_and_answers_at_once() {
+    let a = seen_from_away();
+    let seat = seat_new(&a);
+    assert_eq!(a.say("고쳐 줘"), None);
+    for m in [runs(1), asks(2), runs(3)] {
+        a.talk(m);
+    }
+    let soon = ARM - Duration::from_millis(1);
+    let did = a.rt.block_on(a.handle.on_line(seat, move |line| {
+        let ids =
+            |line: &AwayLine<'_>| -> Vec<u64> { line.asks().pieces.iter().map(|p| p.id).collect() };
+        let all = ids(line);
+        let [one, two, three] = all[..] else {
+            panic!("{all:?}");
+        };
+        let said = [
+            // 그린 지 얼마 안 됐다, 책상에서만 답한다, 받는다, 이미 답했다, 거절한다.
+            line.answer(one, true, soon),
+            line.answer(two, true, ARM),
+            line.answer(two, false, ARM),
+            line.answer(one, true, ARM),
+            line.answer(one, false, ARM),
+            line.answer(three, false, ARM),
+        ];
+        (said, ids(line) == [two])
+    }));
+    let (said, left) = did.unwrap();
+    assert_eq!(said, [false, false, false, true, false, true]);
+    assert!(left);
+    a.fake.wait("talk answer 3 No");
+    assert_eq!(a.count("talk answer 1 YesOffline"), 1);
+}
+
+/// 떠난 자리이거나, 차례가 오기 전에 그만두었으면 하지 않는다.
+#[test]
+fn a_step_given_up_on_is_not_taken() {
+    let a = seen_from_away();
+    let seat = seat_new(&a);
+    assert_eq!(a.say("고쳐 줘"), None);
+    a.talk(runs(1));
+    // 조율 스레드를 붙잡아 둔다.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let answer = |line: &mut AwayLine<'_>| {
+        let id = line.asks().pieces[0].id;
+        line.answer(id, true, ARM)
+    };
+    a.rt.block_on(async {
+        let mut busy = std::pin::pin!(a.handle.on_line(seat, move |_| wait.recv().unwrap()));
+        let mut given_up = Box::pin(a.handle.on_line(seat, answer));
+        std::future::poll_fn(|cx| {
+            assert!(busy.as_mut().poll(cx).is_pending());
+            assert!(given_up.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(given_up);
+        go.send(()).unwrap();
+        busy.await.unwrap();
+    });
+    assert_eq!(a.count("talk answer 1 YesOffline"), 0);
+
+    a.handle.seat_left(seat);
+    assert_eq!(a.rt.block_on(a.handle.on_line(seat, answer)), None);
+    assert_eq!(a.rt.block_on(a.handle.on_line(Seat::Desk, answer)), None);
+    assert_eq!(a.count("talk answer 1 YesOffline"), 0);
+}
+
 #[test]
 fn an_answer_from_away_reaches_the_engine_once() {
     let a = seen_from_away();

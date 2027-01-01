@@ -44,11 +44,13 @@ const UPDATE_LOOK: Duration = Duration::from_secs(60 * 60);
 mod chat;
 mod connect;
 mod files;
+mod line;
 mod seats;
 mod sessions;
 mod updates;
 
 pub use chat::{AwayView, Ready, Sent};
+pub use line::AwayLine;
 use seats::Fresh;
 pub use seats::Signals;
 
@@ -318,6 +320,7 @@ enum Msg {
     /// 화면이 조각을 그렸다고 알린 때.
     Handed(Seat, Vec<u64>, Instant),
     AskAnswer(Seat, u64, bool, oneshot::Sender<bool>),
+    Line(Seat, line::Step),
     Closed(Option<u64>),
     Settings(oneshot::Sender<SettingsView>),
     Save(SettingsForm, oneshot::Sender<Saved>),
@@ -728,6 +731,21 @@ impl<S: Shell> Controller<S> {
                     taken = (self.model).answer_away(seat, id, yes, now, &self.strings, &hide);
                 }
                 let _ = tx.send(taken);
+            }
+            Msg::Line(seat, step) => {
+                if self.seats.has(seat) {
+                    let hide = self.hiding();
+                    let session = self.chat.session().map(str::to_owned);
+                    let asks = (self.model.dialogs()).pieces(seat, &self.strings, now, &hide);
+                    let (model, strings) = (&mut self.model, &self.strings);
+                    let mut answer =
+                        |id, yes, waited| model.answer_drawn(id, yes, waited, strings, &hide);
+                    step(&mut AwayLine {
+                        session,
+                        asks,
+                        answer: &mut answer,
+                    });
+                }
             }
             Msg::Closed(Some(id)) => {
                 self.model.answer(id, Button::Close, now);

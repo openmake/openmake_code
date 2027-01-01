@@ -15,7 +15,9 @@ mod wire;
 
 use std::fmt;
 
-pub use approvals::{Approvals, Check, Checked, ENDED_MAX, Line, Now, Out, Questions, Shown};
+pub use approvals::{
+    Approvals, Check, Checked, ENDED_MAX, Line, Now, Out, Questions, Shown, is_due,
+};
 pub use handshake::{DeskWaiting, Phone, resume};
 pub use keys::{Hidden, Identity};
 pub use message::{Ask, ID_MAX, Json, ToDesk, ToPhone};

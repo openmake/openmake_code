@@ -85,7 +85,7 @@ impl PairingQr {
         })
     }
 
-    /// PC 가 폰의 첫 묶음을 받았다. 바인더부터 본다 — 맞으면 이 QR 은 그 자리에서 다 쓴 것이고, 틀린 것이 10번이면 버린다.
+    /// PC 가 폰의 첫 묶음을 받았다. 바인더부터 본다 — 맞으면 이 QR 은 그 자리에서 다 쓴 것이고, 틀리거나 꼴이 어긋난 것이 10번이면 버린다.
     /// 돌려주는 것은 보낼 묶음 둘(차례대로)과, 폰의 답을 기다리는 상태다.
     pub fn answer(&mut self, desk: &Identity, hello: &[u8]) -> Result<([Vec<u8>; 2], DeskWaiting)> {
         self.answer_with(desk, hello, Own::new)
@@ -99,16 +99,14 @@ impl PairingQr {
         own: impl FnOnce() -> Result<Own>,
     ) -> Result<([Vec<u8>; 2], DeskWaiting)> {
         let secret = self.secret.as_ref().ok_or(Error::Spent)?;
-        let read = Hello::read(hello, Mode::Pair, &self.room)?;
         let early = early(Some(secret));
-        if check_binder(&early, hello, read.binder).is_err() {
-            self.wrong += 1;
-            if self.wrong >= WRONG_MAX {
-                self.secret = None;
-            }
-            return Err(Error::Binder);
+        let read = Hello::read(hello, Mode::Pair, &self.room)
+            .and_then(|read| check_binder(&early, hello, read.binder).map(|()| read));
+        self.wrong += u8::from(read.is_err());
+        if read.is_ok() || self.wrong >= WRONG_MAX {
+            self.secret = None;
         }
-        self.secret = None;
+        let read = read?;
         // 띄운 QR 의 것이 아닌 신원으로는 답하지 않는다.
         if sha(&desk.public()) != self.desk {
             return Err(Error::Key);
