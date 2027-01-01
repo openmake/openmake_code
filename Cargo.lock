@@ -2445,6 +2445,7 @@ dependencies = [
  "tokio",
  "url",
  "winapi-util",
+ "winsafe",
 ]
 
 [[package]]

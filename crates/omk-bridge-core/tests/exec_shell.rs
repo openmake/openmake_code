@@ -200,3 +200,21 @@ fn a_background_child_does_not_hold_the_answer() {
     }
     panic!("{seen:?}");
 }
+
+/// UTF-8 이 아닌 글도 읽을 수 있는 꼴로 온다 — 어느 글자인지는 이 PC 의 코드 페이지에 달렸다.
+#[cfg(windows)]
+#[test]
+fn text_that_is_not_utf8_is_not_lost() {
+    let tmp = TmpDir::new();
+    let c = core(&tmp, EXEC_TIMEOUT_MS);
+    let r = exec(&c, "chcp 949>nul & echo ok 가1>&2 & echo ok 나& exit /b 3");
+    assert_eq!(r["exitCode"], json!(3));
+    for stream in ["stderr", "stdout"] {
+        let said = r[stream].as_str().unwrap();
+        assert!(said.starts_with("ok "), "{stream}: {said}");
+        assert!(
+            !said.contains('\u{FFFD}') && said.trim() != "ok",
+            "{stream}: {said}"
+        );
+    }
+}

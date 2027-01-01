@@ -33,6 +33,8 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "fs",
 # 다운로드 저장의 하드링크·바꿔 치기 검사 — 링크 수·볼륨 일련번호·파일 인덱스(안정판 std 는 읽지 못한다). tauri 아래(walkdir)로
 # 이미 잠금 파일에 있던 판이다.
 winapi-util = "0.1.11"
+# 명령의 글을 이 PC 의 코드 페이지로 푼다 — std 에는 없고 직접 부르면 unsafe 다. omk-app-core 가 쓰는 판이다.
+winsafe = { version = "0.0.29", features = ["kernel"] }
 
 [dev-dependencies]
 # 가짜 CDP 시나리오의 멈춘 시계(PR-1.6 D-73), 실제 Chrome 시험의 루프백 페이지 서버(net).
