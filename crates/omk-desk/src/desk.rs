@@ -1314,7 +1314,8 @@ impl<'a> Desk<'a> {
         .await;
         let how = match &done {
             Ok(d) if !d.answer.trim().is_empty() => Finish::Done(d.whole),
-            _ => Finish::Failed,
+            Ok(_) => Finish::Failed,
+            Err(e) => e.halt().map_or(Finish::Failed, Finish::Halted),
         };
         ending.set(how, &s.talk);
         drop(ending);

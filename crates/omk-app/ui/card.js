@@ -127,6 +127,8 @@ function renderCard() {
   else if (undone) k = "undone";
   else if (S.ended === "stopped") k = "stopped";
   else if (S.ended === "failed") k = S.head && (S.head.link === "down" || S.head.link === "refused") ? "offline" : halted(blocks) || "error";
+  // 다시 연 세션에는 오류의 글이 없고 까닭만 있다.
+  else if (S.ended === "limit" || S.ended === "loop") k = S.ended;
   else if (S.ended === "done") k = c.denied ? "denied" : "done";
   else if (lastAnswer(blocks)) k = "past";
   const key = JSON.stringify([S.viewing, k, ((S.view && S.view.running) || []).map((r) => r.id),
@@ -230,7 +232,7 @@ function paintCard(host, k, blocks, c) {
     acts.appendChild(btn(t("chat.ide.moreFix"), "btn", () => fillInput(t("chat.ide.moreFixText"))));
     undoBtn();
   } else if (k === "stopped" || k === "limit") {
-    if (k === "limit") why();
+    if (k === "limit" && !why()) body(t("chat.stepLimit"));
     if (k !== "limit" || c.files) body(t("chat.ide.keptSoFar", c.files));
     acts.appendChild(btn(t("chat.ide.resume"), "btn primary", () => sendText(t("chat.ide.resumeText"))));
     undoBtn();

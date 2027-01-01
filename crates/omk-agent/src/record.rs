@@ -9,7 +9,7 @@ use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 
 use crate::chat::{Message, ToolCall, Whole};
-use crate::conversation::{Conversation, Finish, How, Settled};
+use crate::conversation::{Conversation, Finish, Halt, How, Settled};
 use crate::received::Received;
 use crate::todo::{ITEMS_MAX, TEXT_MAX, TodoItem, TodoState};
 
@@ -142,6 +142,8 @@ pub(crate) fn end(how: Finish, n: usize, before: &Chain) -> String {
         Finish::Done(Whole::Unknown) => "unknown",
         Finish::Stopped => return json!({"type": "end", "how": "stopped"}).to_string(),
         Finish::Failed => return json!({"type": "end", "how": "failed"}).to_string(),
+        // 모르는 `how` 는 끝을 모르는 것으로 읽힌다. 칸을 더하면 그 줄을 읽지 못하는 판이 있다.
+        Finish::Halted(why) => return json!({"type": "end", "how": why.name()}).to_string(),
     };
     json!({"type": "end", "how": "done", "answer": answer, "n": n, "of": before.seal(answer, n)})
         .to_string()
@@ -424,7 +426,7 @@ fn apply(line: &[u8], before: &Chain, c: &mut Conversation, notes: &mut Notes) -
                 "done" => Some(Finish::Done(whole(&mut f, c.len(), before))),
                 "stopped" => Some(Finish::Stopped),
                 "failed" => Some(Finish::Failed),
-                _ => None,
+                how => Halt::named(how).map(Finish::Halted),
             });
             true
         }

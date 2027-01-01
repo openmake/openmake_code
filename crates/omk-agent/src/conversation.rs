@@ -135,6 +135,36 @@ pub enum Finish {
     /// 사용자가 멈췄다.
     Stopped,
     Failed,
+    /// 엔진이 스스로 멈췄다.
+    Halted(Halt),
+}
+
+/// 엔진이 스스로 멈춘 까닭.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Halt {
+    /// 모델을 부르는 횟수의 상한에 닿았다.
+    StepLimit,
+    /// 같은 호출이 잇달아 실패했다.
+    SameFailure,
+    /// 이미 본 결과만 잇달아 나왔다.
+    SameResult,
+}
+
+impl Halt {
+    const ALL: [Halt; 3] = [Halt::StepLimit, Halt::SameFailure, Halt::SameResult];
+
+    /// 세션 파일에 적는 이름.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Halt::StepLimit => "step_limit",
+            Halt::SameFailure => "same_failure",
+            Halt::SameResult => "same_result",
+        }
+    }
+
+    pub(crate) fn named(name: &str) -> Option<Halt> {
+        Halt::ALL.into_iter().find(|h| h.name() == name)
+    }
 }
 
 /// 도는 질문 하나의 끝을 적는다 — 버려져도 적으므로, 멈춘 질문도 파일에 멈춘 것으로 남는다.

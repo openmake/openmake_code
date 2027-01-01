@@ -1214,7 +1214,7 @@ pub(crate) fn told(
             });
             let end = end.ok_or(match c.finish {
                 Some(Finish::Stopped) => ToolState::Stopped,
-                Some(Finish::Failed) => ToolState::Failed,
+                Some(Finish::Failed | Finish::Halted(_)) => ToolState::Failed,
                 _ => ToolState::Unknown,
             });
             Said::Tool {

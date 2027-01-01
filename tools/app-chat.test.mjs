@@ -958,6 +958,20 @@ test('스스로 멈춘 일은 모델 탓으로 말하지 않는다', async (t) =
   }
 });
 
+test('다시 연 세션도 스스로 멈춘 것이면 그렇다고 한다', async (t) => {
+  const c = await open(t);
+  await c.past('할 일 목록 정렬');
+  await until('읽음', () => c.text('#statusCard').includes('정렬 기준'));
+  for (const [ended, why, first] of [['limit', 'chat.stepLimit', 'chat.ide.resume'], ['loop', 'chat.ide.errWhy', 'chat.ide.retry']]) {
+    c.run(`S.ended = ${JSON.stringify(ended)}; S.lastCardKey = ''; renderCard();`);
+    assert.equal(c.text('#statusCard h2'), TABLE['chat.ide.stStop']);
+    assert.ok(c.text('#statusCard').includes(TABLE[why]), c.text('#statusCard'));
+    const acts = c.all('#statusCard .acts .btn').map((x) => x.textContent);
+    assert.equal(acts[0], TABLE[first]);
+    assert.ok(!acts.includes(TABLE['chat.ide.openConn']), acts.join(' / '));
+  }
+});
+
 test('창을 다시 열어도 탭이 남고, 남기는 것은 세션의 번호뿐이다', async (t) => {
   const c = await open(t);
   await c.past('할 일 목록 정렬');

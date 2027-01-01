@@ -474,7 +474,7 @@ fn a_session_that_goes_on_counts_from_the_start_of_the_file() {
 /// 파일이 온전하지 않으면 답이 든 질문의 끝을 믿지 않는다. 적힌 끝은 그대로 읽는다.
 #[test]
 fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
-    use crate::conversation::{Finish, Speaker, Told};
+    use crate::conversation::{Finish, Halt, Speaker, Told};
     const Q0: &str = r#"{"type":"user","n":0,"text":"하나"}"#;
     const A0: &str = r#"{"type":"assistant","n":1,"text":"끝난 답","tool_calls":[]}"#;
     const Q1: &str = r#"{"type":"user","n":2,"text":"둘"}"#;
@@ -520,6 +520,18 @@ fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
     // 알릴 것이 없어도, 끝의 줄 뒤에 온 답이나 끝이 둘인 질문은 믿지 않는다.
     let later = r#"{"type":"assistant","n":2,"text":"뒤의 답","tool_calls":[]}"#;
     assert_eq!(ends(&[Q0, A0, sealed, later]), (vec![done, None], done, 0));
+    // 스스로 멈춘 끝에는 까닭이 있다.
+    for (why, name) in [
+        (Halt::StepLimit, "step_limit"),
+        (Halt::SameFailure, "same_failure"),
+        (Halt::SameResult, "same_result"),
+    ] {
+        let line = end(Finish::Halted(why), 4, &Chain::default());
+        assert_eq!(line, format!(r#"{{"how":"{name}","type":"end"}}"#));
+        let halted = Some(Finish::Halted(why));
+        let lines = [Q0, A0, sealed, Q1, A1, &line];
+        assert_eq!(ends(&lines), (vec![done, halted], halted, 0));
+    }
     // 모르는 말로 적힌 끝도 끝이다. 해시가 맞아도 둘이면 믿지 않는다.
     let odd = r#"{"type":"end","how":"later"}"#;
     for first in [STOPPED, odd, sealed] {

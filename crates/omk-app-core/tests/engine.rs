@@ -1456,7 +1456,8 @@ fn a_question_may_call_the_model_two_hundred_times() {
         std::fs::write(bed.work("a.txt"), lines).unwrap();
         // 같은 결과가 이어지면 그것으로 먼저 멈춘다.
         let read = |n| use_tool("read", json!({"path": "a.txt", "offset": n, "limit": 1}));
-        let (url, seen) = bed.model((1..=most + 1).map(read).collect());
+        let list = plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]}));
+        let (url, seen) = bed.model((1..=most).map(read).chain([list]).collect());
         let (engine, rx) = bed.talking(&url);
         let before = seen.lock().unwrap().len();
         engine.send("끝까지".into());
@@ -1468,6 +1469,17 @@ fn a_question_may_call_the_model_two_hundred_times() {
         });
         let text = Strings::new(Lang::Ko).get("chat.stepLimit").to_owned();
         assert_eq!(why, Some((text.as_str(), Some(Action::Resume))));
+        closed(engine, &rx);
+
+        // 다시 열어도 까닭을 안다.
+        let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
+        engine.open(bed.open(&url, Start::Last));
+        let all = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
+        let ended = all.iter().find_map(|m| match m {
+            Msg::Past(_, _, ended) => *ended,
+            _ => None,
+        });
+        assert_eq!(ended, Some(Finished::Limit));
         closed(engine, &rx);
     }
 }
