@@ -2524,6 +2524,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "omk-link"
+version = "0.16.9"
+dependencies = [
+ "futures-util",
+ "log",
+ "omk-agent",
+ "omk-app-core",
+ "omk-bridge-conn",
+ "omk-bridge-core",
+ "omk-bridge-host",
+ "omk-desk",
+ "omk-remote",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "omk-mcp"
 version = "0.16.9"
 dependencies = [

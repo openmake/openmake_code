@@ -588,7 +588,7 @@ impl<S: PartialEq> Approvals<S> {
 }
 
 /// 잠글 때인가. 시계가 조금 뒤로 간 것은 맞춘 것으로 보고, 많이 갔으면 얼마나 지났는지 모르므로 잠근다.
-fn is_due(used: SystemTime, wall: SystemTime) -> bool {
+pub fn is_due(used: SystemTime, wall: SystemTime) -> bool {
     match wall.duration_since(used) {
         Ok(idle) => idle >= IDLE_MAX,
         Err(back) => back.duration() > BACK_MAX,

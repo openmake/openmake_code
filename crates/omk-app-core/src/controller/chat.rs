@@ -53,6 +53,7 @@ pub struct AwayView {
     /// 대화 조각([`Block`])의 글을 가린 것. 답의 `open` 은 그 차례가 아직 돈다는 뜻이고, 그동안 글(`parts`)은 비어 있다.
     /// 정상으로 끝나지 않은 차례의 답에는 글 대신 `held` 가 있다 — `stopped`·`failed`·`cut`(길이 상한 따위로 끊김)·`unknown`(온전한지 모르거나 다 받지 못함).
     /// 다시 연 대화의 답은 모두 그렇다. 그 글은 PC 에서만 본다.
+    /// 수는 모두 0 이상의 정수다. 명령의 종료 코드(`code`)가 음수면 그 칸이 없다.
     pub blocks: Value,
     /// 마지막 질문에서 바뀐 파일의 수.
     pub changed_files: usize,
@@ -81,8 +82,16 @@ impl AwayView {
                 }
                 // 가린 뒤에 자른다. 책상의 줄은 자른 뒤라, 끝에 걸친 비밀의 앞부분이 남아 있을 수 있다.
                 Block::Tool {
-                    op, shown, whole, ..
-                } => *shown = agent::away_line(*op, &hide(whole)?),
+                    op,
+                    shown,
+                    whole,
+                    code,
+                    ..
+                } => {
+                    *shown = agent::away_line(*op, &hide(whole)?);
+                    // 다른 화면으로 가는 수는 0 이상이다. Windows 에서 죽은 명령의 코드는 음수로 읽힌다 — 실패한 것은 `state` 로 안다.
+                    *code = code.filter(|c| *c >= 0);
+                }
                 _ => {}
             }
         }

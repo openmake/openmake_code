@@ -1,7 +1,7 @@
 //! 물음을 조각으로 — 다른 화면(같은 사용자의 두 번째 화면)이 같은 물음을 보고 답할 수 있게 하는 이음매.
 //! 이 단계에서는 새 화면이 없다. 시험만 부른다. 책상 화면의 동작과 글은 바뀌지 않는다.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use omk_agent::{Change, ChangeKind, DiffLine};
 use serde::Serialize;
@@ -214,12 +214,27 @@ impl Dialogs {
         if seat == Seat::Desk {
             return None;
         }
+        let item = self.queue.iter().find(|item| item.id == id)?;
+        let drawn = item
+            .shown_at(seat)
+            .filter(|_| item.sent_as(seat) == Some(Reach::Anywhere))?;
+        self.answer_drawn(id, yes, now.saturating_duration_since(drawn), s, hide)
+    }
+
+    /// 무엇을 냈고 언제 그렸는지를 스스로 쥔 화면의 답. 그린 지 `waited` 가 지났다. 나머지 규칙은 [`Dialogs::answer_away`] 와 같다.
+    pub fn answer_drawn(
+        &mut self,
+        id: u64,
+        yes: bool,
+        waited: Duration,
+        s: &Strings,
+        hide: Hide<'_>,
+    ) -> Option<Outcome> {
+        if waited < ARM {
+            return None;
+        }
         let at = self.queue.iter().position(|item| {
             item.id == id
-                && item.sent_as(seat) == Some(Reach::Anywhere)
-                && item
-                    .shown_at(seat)
-                    .is_some_and(|t| now.saturating_duration_since(t) >= ARM)
                 && matches!(&item.kind, Kind::Confirm(c)
                     if matches!(c.asker, Asker::Chat(_)) && open(c, s, hide).flatten().is_some())
         })?;

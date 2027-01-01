@@ -1,6 +1,6 @@
 //! 다른 화면의 자리 — 번호를 내주고, 자리마다 대화의 신호를 보낸다.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::watch;
@@ -83,11 +83,15 @@ fn random() -> Option<u64> {
     Some(u64::from_ne_bytes(b))
 }
 
+/// 되쓰지 않으려고 기억하는 번호의 수.
+const GIVEN_MAX: usize = 1024;
+
 /// 지금 있는 자리들.
 #[derive(Default)]
 pub(super) struct Seats {
-    /// 내준 적 있는 번호 — 앱이 켜져 있는 동안 되쓰지 않는다.
-    given: BTreeSet<u64>,
+    /// 가까이 내준 번호들. 떠난 자리로 늦게 온 것이 새 자리로 가지 않게 되쓰지 않는다. 더 앞의 것은 잊는다 — 64비트 난수라 다시
+    /// 나올 일이 거의 없다.
+    given: VecDeque<u64>,
     now: BTreeMap<u64, watch::Sender<Sent>>,
 }
 
@@ -100,10 +104,14 @@ impl Seats {
     fn add_with(&mut self, mut draw: impl FnMut() -> Option<u64>) -> Option<Seat> {
         let n = loop {
             let n = draw()?;
-            if self.given.insert(n) {
+            if !self.given.contains(&n) && !self.now.contains_key(&n) {
                 break n;
             }
         };
+        self.given.push_back(n);
+        if self.given.len() > GIVEN_MAX {
+            self.given.pop_front();
+        }
         self.now.insert(n, watch::Sender::default());
         Some(Seat::Away(n))
     }
@@ -150,7 +158,7 @@ impl Seats {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{PARTS, Part, Seats};
+    use super::{GIVEN_MAX, PARTS, Part, Seats};
     use crate::dialog::Seat;
 
     fn now<T>(f: impl Future<Output = T>) -> Option<T> {
@@ -225,6 +233,23 @@ mod tests {
         assert_eq!(add(), Some(Seat::Away(u64::MAX)));
         assert_eq!(add(), Some(Seat::Away(0)));
         assert_eq!(add(), None);
+    }
+
+    /// 아무리 여러 번 붙어도 기억하는 것은 늘지 않는다. 가까운 것과 아직 앉아 있는 것은 되쓰지 않는다.
+    #[test]
+    fn coming_back_again_and_again_does_not_pile_up() {
+        let mut seats = Seats::default();
+        let first = seats.add_with(|| Some(0)).unwrap();
+        for n in 1..=3 * GIVEN_MAX as u64 {
+            let seat = seats.add_with(|| Some(n)).unwrap();
+            seats.leave(seat);
+        }
+        assert_eq!((seats.given.len(), seats.now.len()), (GIVEN_MAX, 1));
+        let last = 3 * GIVEN_MAX as u64;
+        let mut drawn = [0, last, last - GIVEN_MAX as u64 + 1, last + 1].into_iter();
+        let next = seats.add_with(|| drawn.next());
+        assert_eq!(next, Some(Seat::Away(last + 1)));
+        assert!(seats.has(first));
     }
 
     /// 번호는 차례로 오르지 않는다.

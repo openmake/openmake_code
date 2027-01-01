@@ -572,6 +572,19 @@ impl Model {
         self.finish(o)
     }
 
+    /// 낸 것과 그린 때를 스스로 쥔 화면의 답. 그 밖은 [`Model::answer_away`] 와 같다.
+    pub fn answer_drawn(
+        &mut self,
+        id: u64,
+        yes: bool,
+        waited: Duration,
+        s: &Strings,
+        hide: Hide<'_>,
+    ) -> bool {
+        let o = self.dialogs.answer_drawn(id, yes, waited, s, hide);
+        self.finish(o)
+    }
+
     /// 창이 내용을 보이지 못하고 끝났다.
     pub fn close_front(&mut self) {
         let o = self.dialogs.close_front();

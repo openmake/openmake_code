@@ -72,7 +72,7 @@ fn a_resumed_link_has_no_digits() {
     assert_ne!(here.conn, resumed().0.conn);
 }
 
-/// 바인더가 맞으면 QR 은 그 자리에서 다 쓴 것이다. 틀린 것은 10번까지 태우지 않는다.
+/// 바인더가 맞으면 QR 은 그 자리에서 다 쓴 것이다. 틀리거나 꼴이 다른 것은 10번까지 태우지 않는다.
 #[test]
 fn a_qr_is_used_once() {
     let desk = identity();
@@ -80,14 +80,14 @@ fn a_qr_is_used_once() {
     let (good, _) = Phone::pair(scanned(&qr)).unwrap();
     let mut bad = good.clone();
     *bad.last_mut().unwrap() ^= 1;
-    // 꼴이 다른 것은 세지 않는다.
-    for _ in 0..20 {
-        assert!(matches!(
-            qr.answer(&desk, &good[1..]),
-            Err(Error::Malformed(_))
-        ));
+    let odd = |qr: &mut PairingQr| {
+        let got = qr.answer(&desk, &good[1..]);
+        assert!(matches!(got, Err(Error::Malformed(_))));
+    };
+    for _ in 0..5 {
+        odd(&mut qr);
     }
-    for _ in 0..9 {
+    for _ in 0..4 {
         assert_eq!(qr.answer(&desk, &bad).err(), Some(Error::Binder));
     }
     assert!(!qr.is_spent());
@@ -95,6 +95,13 @@ fn a_qr_is_used_once() {
     assert!(qr.is_spent());
     assert_eq!(qr.answer(&desk, &good).err(), Some(Error::Spent));
     assert_eq!(qr.fragment().err(), Some(Error::Spent));
+
+    let mut qr = PairingQr::new(&desk.public()).unwrap();
+    for _ in 0..10 {
+        assert!(!qr.is_spent());
+        odd(&mut qr);
+    }
+    assert!(qr.is_spent());
 
     let mut qr = PairingQr::new(&desk.public()).unwrap();
     let (mut bad, _) = Phone::pair(scanned(&qr)).unwrap();
@@ -793,15 +800,86 @@ fn a_json_message_is_one_value_with_safe_integers() {
         (r#"{"a": [{"id": 9007199254740992}]}"#, false),
         (r#"{"a": [0, -1]}"#, false),
     ] {
-        let read = ToDesk::read(&[b"\x01", text.as_bytes()].concat());
-        let bad = Error::Malformed("json");
-        let want = if ok {
-            Ok(ToDesk::Json(text.into()))
-        } else {
-            Err(bad)
-        };
-        assert_eq!(read, want, "{text}");
-        assert_eq!(Json::new(text).err(), (!ok).then_some(bad), "{text}");
+        json_is(text, ok);
+    }
+}
+
+/// 받을 때와 보낼 때 모두 `ok` 대로다.
+fn json_is(text: &str, ok: bool) {
+    let bad = Error::Malformed("json");
+    let read = ToDesk::read(&[b"\x01", text.as_bytes()].concat());
+    let want = if ok {
+        Ok(ToDesk::Json(text.into()))
+    } else {
+        Err(bad)
+    };
+    let head: String = text.chars().take(40).collect();
+    assert_eq!(read, want, "{head}");
+    assert_eq!(Json::new(text).err(), (!ok).then_some(bad), "{head}");
+}
+
+/// 두 쪽의 시험이 함께 쓰는 수의 글(규격 11.1). 폰 쪽의 `remote-core.test.ts` 와 같은 목록이다.
+#[test]
+fn both_sides_take_and_refuse_the_same_numbers() {
+    let refused = [
+        "1.0",
+        "1.5",
+        "-0.5",
+        "1e3",
+        "-0",
+        "-1",
+        "9007199254740992",
+        "-10",
+        "-9007199254740991",
+        "-1.5",
+        "-1.0",
+        "1E3",
+        "0e0",
+        "1e-3",
+        "1e999",
+        "0.0",
+        "-0.0",
+        "9007199254740991.0",
+        "18446744073709551616",
+    ];
+    let taken = ["0", "1", "10", "9007199254740991"];
+    for (all, ok) in [(&refused[..], false), (&taken[..], true)] {
+        for n in all {
+            json_is(n, ok);
+            json_is(&format!("[0,{n}]"), ok);
+            json_is(&format!(r#"{{"a":[{{"b":{n}}}]}}"#), ok);
+        }
+    }
+    for n in ["-01", "+1", "-", ".5", "1."] {
+        json_is(n, false);
+    }
+}
+
+/// 묻힌 깊이는 127 까지다. 읽은 값에 남지 않는 칸과 칸의 이름도 본다.
+#[test]
+fn depth_names_and_covered_values_are_checked_too() {
+    let nested = |open: &str, inner: &str, close: &str, n: usize| {
+        [&open.repeat(n), inner, &close.repeat(n)].concat()
+    };
+    for (n, ok) in [(127, true), (128, false)] {
+        json_is(&nested("[", "", "]", n), ok);
+        json_is(&nested(r#"{"a":"#, "1", "}", n), ok);
+    }
+    // 깊이는 이어진 수가 아니다.
+    json_is(&format!("[{}]", vec!["[]"; 200].join(",")), true);
+    for (text, ok) in [
+        ("[[],[[]]]", true),
+        (r#"{"a":1,"a":2}"#, true),
+        (r#"{"a":-1,"a":1}"#, false),
+        (r#"{"a":"\ud800","a":1}"#, false),
+        (r#"{"\ud83d":1}"#, false),
+        (r#""\ud83d""#, false),
+        (r#""\ud83d\ude00""#, true),
+        (r#""[[\"{-1""#, true),
+        (r#"{"-1":"1e20"}"#, true),
+        (r#""\\""#, true),
+    ] {
+        json_is(text, ok);
     }
 }
 
