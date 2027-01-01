@@ -205,6 +205,8 @@ fn a_background_child_does_not_hold_the_answer() {
 #[cfg(windows)]
 #[test]
 fn text_that_is_not_utf8_is_not_lost() {
+    use std::os::windows::process::CommandExt;
+
     let tmp = TmpDir::new();
     let c = core(&tmp, EXEC_TIMEOUT_MS);
     // 949 의 "가"와 "나". `type` 은 파일의 바이트를 그대로 낸다.
@@ -213,10 +215,18 @@ fn text_that_is_not_utf8_is_not_lost() {
     }
     let r = exec(&c, "type a.txt 1>&2 & type b.txt & exit /b 3");
     assert_eq!(r["exitCode"], json!(3));
-    // 한국어 Windows 의 페이지(949)와 영어·서유럽의 것(437·850).
-    for (stream, korean, western) in [("stderr", "ok 가", "ok ░í"), ("stdout", "ok 나", "ok │¬")]
-    {
-        let said = r[stream].as_str().unwrap().trim_end();
-        assert!([korean, western].contains(&said), "{stream}: {said}");
-    }
+    // 새 콘솔(CREATE_NO_WINDOW)의 페이지가 이 PC 의 기본값이다.
+    let chcp = std::process::Command::new("chcp.com")
+        .creation_flags(0x0800_0000)
+        .output()
+        .unwrap();
+    let digits = chcp.stdout.iter().filter(|b| b.is_ascii_digit());
+    let page: String = digits.map(|b| char::from(*b)).collect();
+    let want = match page.as_str() {
+        "949" => ["ok 가", "ok 나"],
+        "437" | "850" => ["ok ░í", "ok │¬"],
+        _ => return,
+    };
+    let said = ["stderr", "stdout"].map(|s| r[s].as_str().unwrap().trim_end());
+    assert_eq!(said, want, "{page}");
 }
