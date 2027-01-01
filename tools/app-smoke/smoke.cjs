@@ -160,7 +160,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     await step('허용하면 실행되고 창이 닫힌다', async () => {
       // 창이 아직 없으면 null 이다 — 그 글로 단추를 찾으면 창이 떠도 끝까지 못 찾는다.
       const label = await until('단추의 글', () => app.eval('dialog', 'document.querySelector("footer button")?.textContent', 1000));
-      await until('허용 단추', () => app.click('dialog', label));
+      await app.click('dialog', label);
       const r = await run;
       assert.equal(r.exitCode, 0);
       assert.ok(r.stdout.includes('smoke-out'), r.stdout);
@@ -205,7 +205,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
         assert.equal(answered, false, '사람의 답 없이 끝났다');
         assert.equal(await app.eval('dialog', 'document.activeElement.tagName'), 'BODY', '초점이 단추에 있다');
         const deny = await app.eval('dialog', '[...document.querySelectorAll("footer button")].at(-1).textContent');
-        assert.equal(await app.click('dialog', deny), true);
+        await app.click('dialog', deny);
         assert.notEqual((await asked).exitCode, 0);
         await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
       }
@@ -232,7 +232,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
         await sleep(1200);
         assert.equal(answered, false, `${how}: 둘째가 사람의 답 없이 끝났다`);
         const label = await app.eval('dialog', 'document.querySelector("footer button").textContent');
-        await until('허용 단추', () => app.click('dialog', label));
+        await app.click('dialog', label);
         assert.equal((await second).exitCode, 0, how);
         await until('창 닫힘', async () => (await app.eval('dialog', '1', 1000)) === null);
       }
@@ -261,7 +261,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
         await app.sees('dialog', 'echo a1');
         const labels = await app.eval('dialog', 'JSON.stringify([...document.querySelectorAll("footer button")].map((b) => b.textContent))');
         assert.equal(labels.length, 3, labels);
-        await until('모두 허용', () => app.click('dialog', labels[1]));
+        await app.click('dialog', labels[1]);
         await first;
         assert.equal((await server.exec(name, { kind: 'exec', command: 'echo a2', taskId: task })).exitCode, 0);
         await until('메뉴 항목', () => app.menu.includes('ClearAutoApprove'));
@@ -354,7 +354,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
       const p = server.exec(name, { kind: 'exec', command });
       await app.sees('dialog', WIN ? 'set' : '/dev/fd');
       const label = await app.eval('dialog', 'document.querySelector("footer button").textContent');
-      await until('허용 단추', () => app.click('dialog', label));
+      await app.click('dialog', label);
       const r = await p;
       assert.ok(!r.stdout.includes(KEY), '자식 환경에 키가 있다');
       if (!WIN) {

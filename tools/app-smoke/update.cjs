@@ -137,7 +137,7 @@ async function run(old, next, dir, serverless) {
       assert.equal(downloads(), n, '묻기 전에 받았다');
       // 보인 지 0.5초가 안 된 답은 버려진다 — 받으러 올 때까지 누른다.
       await until('받으러 옴', async () => {
-        for (const t of l10n('update.install')) await app.click('dialog', t);
+        await app.eval('dialog', `[...document.querySelectorAll("button")].find((b) => !b.disabled && ${JSON.stringify(l10n('update.install'))}.includes(b.textContent))?.click()`);
         return downloads() > n;
       });
     };
