@@ -25,11 +25,11 @@
 | 파일 | 꼴을 옮긴 곳 |
 |---|---|
 | `openai-tool.sse` | openai-python 의 `chat_completion_chunk.py`, `completion_usage.py` |
-| `vllm-tool.sse`, `vllm-stop.sse` | vLLM 의 `chat_completion/protocol.py`, `serving.py`. `vllm-stop.sse` 의 첫 조각은 Reasoning Outputs 문서의 본보기 |
+| `vllm-tool.sse`, `cut/vllm-stop.sse` | vLLM 의 `chat_completion/protocol.py`, `serving.py`. `cut/vllm-stop.sse` 의 첫 조각은 Reasoning Outputs 문서의 본보기 |
 | `openrouter-reasoning.sse` | OpenRouter API 문서의 응답 형 |
 | `groq-text.sse` | groq-python 의 `chat_completion_chunk.py` |
 
-`cut/` 는 답이 온전하지 않은 본보기다.
+`cut/` 는 답이 온전하지 않거나, 온전한지 알 수 없는 본보기다. `vllm-stop.sse` 는 정지 글에 걸린 답이라 글이 거기서 잘렸을 수 있다.
 
 ## 서버마다 다른 것
 

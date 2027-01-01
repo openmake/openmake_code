@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::agents::BUILD_PROMPT;
 use crate::chat::{Message, ToolCall, Whole};
 use crate::received::{Place, Received, Withdrawn};
-use crate::record;
+use crate::record::{self, Chain};
 use crate::server;
 use crate::skill;
 
@@ -31,6 +31,35 @@ const SCALE_MIN: f64 = 0.5;
 
 /// 기록 한 줄을 디스크에 덧붙이는 쪽 — 줄바꿈은 들어 있지 않다.
 pub type Journal = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
+
+/// 기록을 디스크로 보내는 길. 대화, 그 아래 하위 에이전트, 끝을 적는 쪽이 하나를 함께 쓴다.
+#[derive(Default)]
+struct Pen {
+    journal: Option<Journal>,
+    /// 파일에 적힌 줄 모두의 해시. 이어 쓰는 세션이면 읽은 줄에서 이어진다.
+    chain: Chain,
+}
+
+impl Pen {
+    /// 실패하면 그 뒤로는 적지 않는다 — 반쯤 쓴 줄 뒤에 잇지 않게.
+    fn write(&mut self, line: &str) -> Result<(), String> {
+        let Some(j) = &mut self.journal else {
+            return Ok(());
+        };
+        if let Err(e) = j(line) {
+            self.journal = None;
+            return Err(e);
+        }
+        self.chain.add(line.as_bytes());
+        Ok(())
+    }
+}
+
+type Shared = Arc<Mutex<Pen>>;
+
+fn held(pen: &Shared) -> std::sync::MutexGuard<'_, Pen> {
+    pen.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Summary {
@@ -110,7 +139,7 @@ pub enum Finish {
 
 /// 도는 질문 하나의 끝을 적는다 — 버려져도 적으므로, 멈춘 질문도 파일에 멈춘 것으로 남는다.
 pub struct Ending {
-    journal: Arc<Mutex<Option<Journal>>>,
+    pen: Shared,
     /// 끝과, 그때까지의 기록의 수.
     how: Option<(Finish, usize)>,
 }
@@ -129,12 +158,11 @@ impl Drop for Ending {
             false => Finish::Stopped,
         };
         let (how, n) = self.how.unwrap_or_else(|| (left(), 0));
-        let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(j) = &mut *journal
-            && let Err(e) = j(&record::end(how, n))
-        {
-            // 반쯤 쓴 줄 뒤에 잇지 않는다. 까닭은 다음에 쓸 때 알린다.
-            *journal = Some(Box::new(move |_| Err(e.clone())));
+        let mut pen = held(&self.pen);
+        let line = record::end(how, n, &pen.chain);
+        if let Err(e) = pen.write(&line) {
+            // 까닭은 다음에 쓸 때 알린다.
+            pen.journal = Some(Box::new(move |_| Err(e.clone())));
         }
     }
 }
@@ -180,7 +208,7 @@ pub struct Conversation {
     /// 서버가 준 사용량 ÷ 글자 수 어림.
     scale: f64,
     /// 하위 에이전트의 대화와 나눠 갖는다 — 한쪽이 쓰다 실패하면 양쪽 다 멈춘다.
-    journal: Arc<Mutex<Option<Journal>>>,
+    pen: Shared,
     save_error: Option<String>,
     parent: Option<Parent>,
     /// 받은 글이 든 기록의 번호.
@@ -199,7 +227,7 @@ pub struct Conversation {
     /// 마지막 질문에 답한 모델.
     model: Option<String>,
     /// 파일에 적힌 질문마다의 끝과, 그 줄 앞까지 있던 기록의 수.
-    finishes: BTreeMap<usize, (Finish, usize)>,
+    finishes: BTreeMap<usize, (Option<Finish>, usize)>,
     /// 파일이 온전하지 않아, 끝의 줄이 어느 질문의 것인지 믿지 못한다.
     doubtful: bool,
 }
@@ -215,7 +243,7 @@ impl Default for Conversation {
             next_link: None,
             todos: Vec::new(),
             scale: 1.0,
-            journal: Arc::default(),
+            pen: Arc::default(),
             save_error: None,
             parent: None,
             received: BTreeMap::new(),
@@ -278,17 +306,22 @@ fn without_notes(mut text: &str) -> &str {
 impl Conversation {
     /// 이제부터 더하는 기록을 `journal` 로도 보낸다. 한 번 실패하면 그 뒤로는 보내지 않는다 — 반쯤 쓴 줄 뒤에 잇지 않게.
     pub fn save_to(&mut self, journal: Journal) {
-        *self.journal() = Some(journal);
+        self.pen().journal = Some(journal);
     }
 
-    fn journal(&self) -> std::sync::MutexGuard<'_, Option<Journal>> {
-        self.journal.lock().unwrap_or_else(PoisonError::into_inner)
+    fn pen(&self) -> std::sync::MutexGuard<'_, Pen> {
+        held(&self.pen)
+    }
+
+    /// 파일에서 읽은 줄들의 해시. 이 뒤로 적는 것이 이어 센다.
+    pub(crate) fn restore_chain(&mut self, chain: Chain) {
+        self.pen().chain = chain;
     }
 
     /// 하위 에이전트의 새 대화 — 기록은 물려받지 않고, 저장은 이 대화의 파일에 별도 종류(`task`)로 한다.
     pub(crate) fn child(&self, turn: usize, call_id: &str, agent: &str) -> Conversation {
         Conversation {
-            journal: Arc::clone(&self.journal),
+            pen: Arc::clone(&self.pen),
             parent: Some(Parent {
                 turn,
                 call_id: call_id.to_owned(),
@@ -312,7 +345,7 @@ impl Conversation {
 
     /// 더하는 기록이 저장되고 있는가.
     pub fn is_saving(&self) -> bool {
-        self.journal().is_some()
+        self.pen().journal.is_some()
     }
 
     /// 저장에 실패한 까닭 — 한 번만 돌려준다.
@@ -368,9 +401,9 @@ impl Conversation {
         for (n, m) in self.log.iter().enumerate() {
             question += usize::from(matches!(m, Some(Message::User(_))));
             let ended = self.finishes.get(&question).copied();
-            let finish = ended.map(|(how, _)| how);
+            let finish = ended.and_then(|(how, _)| how);
             let sure = ended.filter(|(_, before)| !self.doubtful && n < *before);
-            let sure = sure.map(|(how, _)| how);
+            let sure = sure.and_then(|(how, _)| how);
             out.extend(self.told_at(n).map(|told| (told, sure)));
             let Some(Message::Assistant { tool_calls, .. }) = m else {
                 continue;
@@ -449,11 +482,10 @@ impl Conversation {
 
     pub(crate) fn restore_end(&mut self, how: Option<Finish>) {
         let question = self.questions();
-        // 질문 하나에 끝이 둘이면 어느 것이 그 질문의 것인지 모른다.
+        // 질문 하나에 끝이 둘이면 어느 것이 그 질문의 것인지 모른다. 모르는 말로 적힌 끝도 끝이다.
         self.doubtful |= self.finishes.contains_key(&question);
         let before = self.log.len();
-        self.finishes
-            .extend(how.map(|how| (question, (how, before))));
+        self.finishes.insert(question, (how, before));
     }
 
     pub(crate) fn doubt_ends(&mut self) {
@@ -468,13 +500,13 @@ impl Conversation {
     /// 파일에 적힌 마지막 질문의 끝. 도는 중이거나 도중에 꺼졌거나 옛 판이 썼으면 모른다.
     pub fn last_finish(&self) -> Option<Finish> {
         let (how, _) = self.finishes.get(&self.questions())?;
-        Some(*how)
+        *how
     }
 
     /// 이제 도는 질문의 끝을 적을 것. 버리면 적힌다.
     pub fn ending(&self) -> Ending {
         Ending {
-            journal: Arc::clone(&self.journal),
+            pen: Arc::clone(&self.pen),
             how: None,
         }
     }
@@ -545,12 +577,8 @@ impl Conversation {
             .as_ref()
             .map(|p| record::task(p.turn, &p.call_id, &p.agent, line));
         let line = wrapped.as_deref().unwrap_or(line);
-        let mut journal = self.journal();
-        if let Some(j) = &mut *journal
-            && let Err(e) = j(line)
-        {
-            *journal = None;
-            drop(journal);
+        let wrote = self.pen().write(line);
+        if let Err(e) = wrote {
             self.save_error = Some(e);
         }
     }

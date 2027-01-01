@@ -8,7 +8,7 @@ use serde_json::json;
 use crate::chat::{Message, ToolCall, Whole};
 use crate::conversation::Conversation;
 use crate::received::{Place, Received, Withdrawn};
-use crate::record::{Header, Loaded, load};
+use crate::record::{Chain, Header, Loaded, end, load};
 
 const HEAD: &str = r#"{"type":"session","version":1,"id":"i","folder":"/w","created":"t"}"#;
 /// 받은 글에만 있는 말.
@@ -424,16 +424,58 @@ fn how_things_ended_is_read_back() {
     assert_eq!(ends(&read(&odd).conversation)[0].0, None);
 }
 
+/// 이어 쓰는 세션의 끝도 파일의 처음부터 센다.
+#[test]
+fn a_session_that_goes_on_counts_from_the_start_of_the_file() {
+    use crate::conversation::{Finish, Speaker, Told};
+    let lines = Arc::new(Mutex::new(vec![HEAD.to_owned()]));
+    let ask = |c: &mut Conversation, answer: &str| {
+        let to = Arc::clone(&lines);
+        c.save_to(Box::new(move |l| {
+            to.lock().unwrap().push(l.to_owned());
+            Ok(())
+        }));
+        c.push_question("질문", "m", str::to_owned);
+        let mut ending = c.ending();
+        c.push(Message::Assistant {
+            text: answer.into(),
+            tool_calls: Vec::new(),
+        });
+        ending.set(Finish::Done(Whole::Yes), c);
+    };
+    let read = || load(lines.lock().unwrap().join("\n").as_bytes()).unwrap();
+    ask(&mut Conversation::default(), "하나");
+    for (n, answer) in ["둘", "셋"].into_iter().enumerate() {
+        let mut back = read().conversation;
+        ask(&mut back, answer);
+        let back = read().conversation;
+        let ends: Vec<_> = back
+            .told_with_finish()
+            .into_iter()
+            .filter(|(t, _)| matches!(t, Told::Said(Speaker::Model, _)))
+            .map(|(_, end)| end)
+            .collect();
+        assert_eq!(ends, vec![Some(Finish::Done(Whole::Yes)); n + 2]);
+    }
+}
+
 /// 파일이 온전하지 않으면 답이 든 질문의 끝을 믿지 않는다. 적힌 끝은 그대로 읽는다.
 #[test]
 fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
     use crate::conversation::{Finish, Speaker, Told};
     const Q0: &str = r#"{"type":"user","n":0,"text":"하나"}"#;
     const A0: &str = r#"{"type":"assistant","n":1,"text":"끝난 답","tool_calls":[]}"#;
-    const DONE: &str = r#"{"type":"end","how":"done","answer":"whole","n":2}"#;
     const Q1: &str = r#"{"type":"user","n":2,"text":"둘"}"#;
     const A1: &str = r#"{"type":"assistant","n":3,"text":"끊긴 답","tool_calls":[]}"#;
     const STOPPED: &str = r#"{"type":"end","how":"stopped"}"#;
+    /// 앞의 줄이 `before` 일 때 앱이 적는 끝.
+    fn after(before: &[&str], n: usize, whole: Whole) -> String {
+        let mut chain = Chain::default();
+        before.iter().for_each(|l| chain.add(l.as_bytes()));
+        end(Finish::Done(whole), n, &chain)
+    }
+    let sealed = after(&[Q0, A0], 2, Whole::Yes);
+    let sealed = sealed.as_str();
     let ends = |lines: &[&str]| {
         let back = opened(lines);
         let told = back.conversation.told_with_finish().into_iter();
@@ -445,41 +487,80 @@ fn the_end_of_an_answer_is_trusted_only_in_a_whole_file() {
     };
     let done = Some(Finish::Done(Whole::Yes));
     let stopped = Some(Finish::Stopped);
-    let all = [Q0, A0, DONE, Q1, A1, STOPPED];
+    let all = [Q0, A0, sealed, Q1, A1, STOPPED];
     assert_eq!(ends(&all), (vec![done, stopped], stopped, 0));
     assert_eq!(ends(&all[..5]), (vec![done, None], None, 0));
     // 다음 질문의 줄을 잃었다 — 앞 질문의 끝이 그 답에 붙지 않는다.
-    assert_eq!(ends(&[Q0, A0, DONE, A1]), (vec![None, None], done, 1));
+    assert_eq!(ends(&[Q0, A0, sealed, A1]), (vec![None, None], done, 1));
     for odd in [
         "{\"type\":\"us",
         r#"{"type":"새 것"}"#,
         r#"{"type":"end","how":"done","새 칸":1}"#,
         r#"{"type":"end","how":"stopped","answer":"whole","n":4}"#,
+        // 같은 칸이 두 번이면 읽지 않는다.
+        r#"{"type":"end","how":"later","how":"done"}"#,
+        r#"{"type":"새 것","type":"end","how":"stopped"}"#,
     ] {
         let (ends, _, notices) = ends(&[&all[..], &[odd]].concat());
         assert_eq!((ends, notices), (vec![None, None], 1), "{odd}");
     }
     // 알릴 것이 없어도, 끝의 줄 뒤에 온 답이나 끝이 둘인 질문은 믿지 않는다.
     let later = r#"{"type":"assistant","n":2,"text":"뒤의 답","tool_calls":[]}"#;
-    assert_eq!(ends(&[Q0, A0, DONE, later]), (vec![done, None], done, 0));
-    let twice = [Q0, A0, STOPPED, DONE];
-    assert_eq!(ends(&twice), (vec![None], done, 0));
+    assert_eq!(ends(&[Q0, A0, sealed, later]), (vec![done, None], done, 0));
+    // 모르는 말로 적힌 끝도 끝이다. 해시가 맞아도 둘이면 믿지 않는다.
+    let odd = r#"{"type":"end","how":"later"}"#;
+    for first in [STOPPED, odd, sealed] {
+        let second = after(&[Q0, A0, first], 2, Whole::Yes);
+        assert_eq!(ends(&[Q0, A0, first, &second]), (vec![None], done, 0));
+    }
+    let both = [Q0, A0, sealed, odd];
+    assert_eq!(ends(&both), (vec![None], None, 0));
     // 판정이 없거나(0.16.6 까지의 판), 모르는 말이거나, 적을 때와 기록의 수가 다르면 온전한지 모른다. 알릴 것은 아니다.
+    let cut = after(&[Q0, A0], 2, Whole::Cut);
+    assert_eq!(ends(&[Q0, A0, &cut]).1, Some(Finish::Done(Whole::Cut)));
+    let of = sealed.split_once(r#""of":"#).unwrap().1;
+    let of = of.split(['"']).nth(1).unwrap();
+    let with = |rest: &str| format!(r#"{rest},"of":"{of}""#);
     for (end, want) in [
-        (r#","answer":"cut","n":2"#, Whole::Cut),
-        (r#","answer":"unknown","n":2"#, Whole::Unknown),
+        (&*with(r#","answer":"whole","n":2"#), Whole::Yes),
+        (&*with(r#","answer":"cut","n":2"#), Whole::Cut),
+        (&*with(r#","answer":"unknown","n":2"#), Whole::Unknown),
+        (&*with(r#","answer":"later","n":2"#), Whole::Unknown),
+        (&*with(r#","answer":"whole","n":1"#), Whole::Unknown),
+        (&*with(r#","answer":"cut","n":3"#), Whole::Unknown),
+        (&*with(r#","answer":"whole""#), Whole::Unknown),
+        // 앞의 기록의 해시가 없거나 다르다.
+        (r#","answer":"whole","n":2"#, Whole::Unknown),
+        (r#","answer":"cut","n":2"#, Whole::Unknown),
+        (r#","answer":"whole","n":2,"of":"""#, Whole::Unknown),
+        (r#","answer":"whole","n":2,"of":7"#, Whole::Unknown),
         ("", Whole::Unknown),
         (r#","answer":"whole""#, Whole::Unknown),
-        (r#","answer":"later","n":2"#, Whole::Unknown),
-        (r#","answer":"whole","n":1"#, Whole::Unknown),
-        (r#","answer":"whole","n":3"#, Whole::Unknown),
-        (r#","answer":"cut","n":3"#, Whole::Unknown),
         (r#","answer":true,"n":2"#, Whole::Unknown),
     ] {
         let line = format!(r#"{{"type":"end","how":"done"{end}}}"#);
         let want = Some(Finish::Done(want));
         assert_eq!(ends(&[Q0, A0, &line]), (vec![want], want, 0), "{end}");
     }
+    // 앞의 기록이 적을 때와 다르면 수가 같아도 그 답의 판정이 아니다 — 답이 바뀌었거나, 질문이 바뀌었거나, 다른 세션의 끝이다.
+    let other = r#"{"type":"assistant","n":1,"text":"끝난 ","tool_calls":[]}"#;
+    let asked = r#"{"type":"user","n":0,"text":"다른 질문"}"#;
+    let strange = after(&[asked, other], 2, Whole::Yes);
+    let unsure = Some(Finish::Done(Whole::Unknown));
+    for lines in [[Q0, other, sealed], [asked, A0, sealed], [Q0, A0, &strange]] {
+        assert_eq!(ends(&lines), (vec![unsure], unsure, 0), "{lines:?}");
+    }
+    // 앞 판이 사이에 적은 질문은 모르는 것이고, 그 뒤에 이 판이 적은 것은 안다. 한 줄이라도 빠지거나 바뀌면 그 뒤는 모두 모른다.
+    let old = r#"{"type":"end","how":"done"}"#;
+    let q2 = r#"{"type":"user","n":4,"text":"셋"}"#;
+    let a2 = r#"{"type":"assistant","n":5,"text":"또 끝난 답","tool_calls":[]}"#;
+    let before = [Q0, A0, sealed, Q1, A1, old, q2, a2];
+    let last = after(&before, 6, Whole::Yes);
+    let mixed = [&before[..], &[&last]].concat();
+    assert_eq!(ends(&mixed), (vec![done, unsure, done], done, 0));
+    let mut lost = mixed.clone();
+    lost[5] = STOPPED;
+    assert_eq!(ends(&lost), (vec![done, stopped, unsure], unsure, 0));
     // 책상에 보일 호출의 끝은 적힌 대로다.
     let call = r#"{"type":"assistant","n":1,"text":"","tool_calls":[{"id":"c","name":"read","arguments":"{}"}]}"#;
     let back = opened(&[Q0, call, STOPPED, "{"]);

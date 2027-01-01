@@ -647,7 +647,7 @@ fn samples(under: &str) -> Vec<(String, String, String)> {
 #[test]
 fn the_shape_of_each_server_is_whole() {
     let files = samples("");
-    assert_eq!(files.len(), 18);
+    assert_eq!(files.len(), 17);
     let mut own = 0;
     for (file, kind, body) in files {
         let more = body.replacen('{', "{\"more\": null, ", 1);
@@ -675,11 +675,15 @@ fn the_shape_of_each_server_is_whole() {
 #[test]
 fn the_shape_of_a_broken_end_is_not_whole() {
     let files = samples("cut");
-    assert_eq!(files.len(), 2);
+    assert_eq!(files.len(), 3);
     for (file, kind, body) in files {
         let r = direct(vec![sample(&kind, body)]).0;
         let whole = r.ok().map(|r| r.whole);
-        let want = (!file.contains("error")).then_some(Whole::Cut);
+        let want = match file.as_str() {
+            f if f.contains("error") => None,
+            f if f.contains("stop") => Some(Whole::Unknown),
+            _ => Some(Whole::Cut),
+        };
         assert_eq!(whole, want, "{file}");
     }
 }

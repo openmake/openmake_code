@@ -2,7 +2,7 @@
 
 use std::task::Poll;
 
-use omk_agent::{ChangePolicy, Finish, Redactor, Tools, Whole};
+use omk_agent::{ChangePolicy, Finish, Redactor, Speaker, Told, Tools, Whole};
 use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::called::{CalledName, CalledNames};
 use omk_app_core::chat::model::{
@@ -13,9 +13,11 @@ use omk_app_core::chat::work::{Detail, Op};
 use omk_app_core::controller::{AwayView, Ready, Sent};
 use omk_app_core::dialog::{Ask, Asks, Exec, Reach, Seat};
 use omk_app_core::notice::chat_end;
+use omk_bridge_conn::sha256_hex;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::ConfirmKind;
 use omk_desk::early::{Early, From, Move};
+use omk_desk::sessions::Store;
 use omk_desk::undo_store::UndoStore;
 use serde_json::{Value, json};
 
@@ -1525,6 +1527,75 @@ fn a_talk_opened_again_gives_only_answers_the_file_vouches_for() {
     a.talk(done(End::Finished));
     assert!(phone.read(&a));
     assert_eq!(phone.answers()[6..], [(false, "새 답".into())]);
+}
+
+/// 디스크의 세션 파일에서 다른 화면까지 — 끝의 줄이 그 앞의 기록에 대한 것일 때만 글이 나간다. 책상에는 모두 보인다.
+#[test]
+fn only_an_end_that_fits_the_file_lets_an_answer_out() {
+    let root = std::env::temp_dir().join(format!("omk-end-{}", std::process::id()));
+    let (base, work) = (root.join("home"), root.join("work"));
+    for dir in [&base, &work] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let store = Store::new(&base, work.to_str().unwrap()).unwrap();
+    let q = json!({"type": "user", "n": 0, "text": "질문"}).to_string();
+    let answer = |text: &str| json!({"type": "assistant", "n": 1, "text": text, "tool_calls": []});
+    let (a, cut) = (answer("끝난 답").to_string(), answer("끝난").to_string());
+    // 적는 쪽과 따로 센다.
+    let end = |before: &[&str]| {
+        let chain = |of: String, l: &&str| sha256_hex(format!("{of}\n{l}").as_bytes());
+        let of = before.iter().fold(String::new(), chain);
+        json!({"type": "end", "how": "done", "answer": "whole", "n": 2, "of": of}).to_string()
+    };
+    let good = end(&[&q, &a]);
+    let later = r#"{"type":"end","how":"later"}"#;
+    let after = end(&[&q, &a, later]);
+    let twice = good.replace("\"how\"", "\"how\":\"later\",\"how\"");
+    for (lines, held) in [
+        (vec![&*q, &a, &good], None),
+        // 같은 번호의 다른 답, 다른 세션의 끝, 모르는 끝 뒤의 끝, 같은 칸이 두 번 나온 끝, 앞 판의 끝.
+        (vec![&q, &cut, &good], Some("unknown")),
+        (vec![&q, &a, &end(&[&q, &cut])], Some("unknown")),
+        (vec![&q, &a, later, &after], Some("unknown")),
+        (vec![&q, &a, &twice], Some("unknown")),
+        (
+            vec![&q, &a, r#"{"type":"end","how":"done"}"#],
+            Some("unknown"),
+        ),
+    ] {
+        let (id, mut journal) = store.start().unwrap();
+        lines.iter().for_each(|l| journal(l).unwrap());
+        drop(journal);
+        let (back, _) = store.resume(&id).unwrap();
+        let told = back.conversation.told_with_finish().into_iter();
+        let said = told.map(|(t, finish)| match t {
+            Told::Said(Speaker::Model, text) => Said::Answer(text.into(), finish),
+            _ => Said::Question {
+                text: "질문".into(),
+                filled: None,
+                skill: None,
+            },
+        });
+        let said: Vec<_> = said.collect();
+        let text = lines[1].split('"').find(|t| t.starts_with("끝난")).unwrap();
+
+        let app = seen_from_away();
+        let mut phone = Phone::new(&app);
+        app.handle.chat_new();
+        app.until("다시 여는 중", |a| a.chat().state == State::Opening);
+        app.talk(Msg::Past(said, "여기까지".into(), None));
+        app.talk(Msg::Opened(Head {
+            id: Some("s1".into()),
+            ..head()
+        }));
+        assert!(phone.read(&app));
+        assert_eq!(phone.held(), [held], "{lines:?}");
+        let shown = if held.is_none() { text } else { "" };
+        assert_eq!(phone.answers(), [(false, shown.into())], "{lines:?}");
+        let desk = serde_json::to_string(&app.chat().blocks).unwrap();
+        assert!(desk.contains(text), "책상은 모두 본다");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// 도구의 인자는 가린 뒤에 자른다 — 보이는 끝에 걸친 비밀의 앞부분이 남지 않는다. 책상의 줄은 그대로다.
