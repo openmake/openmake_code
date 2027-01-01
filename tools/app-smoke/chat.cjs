@@ -78,7 +78,7 @@ const type = (app, label, w, text) => until(`${label} 의 칸 ${w}`, () => see(a
  * 사람이 누를 수 있게 되면 누른다 — 보이고, 막히지 않았을 때다. 화면의 스크립트는 `defer` 라 단추보다 늦게 온다. 접힌 칸 안의
  * 단추를 그 전에 누르면 받을 곳이 없어 사라진다.
  */
-const pressIt = (app, label, what, js) => until(`${label} 의 ${what}`, () => see(app, label, `(() => { const b = ${js}; if (!b || b.disabled || b.getAttribute("aria-disabled")) return false; b.click(); return true; })()`));
+const pressIt = (app, label, what, js) => app.press(label, what, `(() => { ${EYES} return ${js}; })()`);
 const press = (app, label, w) => pressIt(app, label, `단추 ${w}`, `button(${words(w)})`);
 /** 그 창에 이 글이 보이는가. 답하지 못한 창은 `null` 이다. */
 const has = (app, label, w) => see(app, label, `document.body.innerText.includes(${words(w)})`);

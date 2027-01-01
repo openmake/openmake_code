@@ -5,14 +5,13 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const readline = require('node:readline');
+const { LIMIT_MS, pressed, sleep, until } = require('./press.cjs');
 const { WebSocketServer } = require('../helper-harness/node_modules/ws');
 
 const WIN = process.platform === 'win32';
 const KEY = 'omk_live_smoke_key';
-const LIMIT_MS = 20000;
 /** 웹뷰의 첫 기동. 새 Windows 러너에서는 보통 6~12초지만 열에 하나쯤 18~34초가 걸렸다 — 창은 늦게라도 뜨고 물음은 그대로다. */
 const FIRST_WINDOW_MS = 60000;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const TASKS = [
   { id: 'smoke-task-1', status: 'running', goal: '<img src=x onerror=alert(1)> 목표', folder_rel: 'web', created_at: '2026-12-22T01:00:00.000Z', updated_at: '2026-12-22T01:02:03.000Z',
@@ -101,15 +100,7 @@ async function fakeReleases() {
   return s;
 }
 
-async function until(what, f, ms = LIMIT_MS) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = await f();
-    if (v) return v;
-    if (Date.now() > end) throw new Error(`기다리다 끝남: ${what}`);
-    await sleep(50);
-  }
-}
+const BLIND = ['none', 'failed', 'silent'];
 
 /** 로그인 키체인이 보이지 않게 하는 환경(macOS). */
 const ownHome = (home) => (WIN ? {} : { HOME: home, CFFIXED_USER_HOME: home });
@@ -173,16 +164,18 @@ function launch(exe, home, env) {
   a.size = (label, w, h) => say(`size ${label} ${w} ${h}`);
   a.theme = (label, name) => say(`theme ${label} ${name}`);
   a.state = () => say('state');
-  /** 창에서 식을 하나 돌린다. 창이 없으면 null. 페이지가 바뀌는 순간의 물음은 답이 사라지므로 되풀이해 묻는 쪽은 짧게 기다린다. */
-  a.eval = async (label, js, ms = 5000) => {
+  const ask = async (label, js, ms) => {
     const id = ++seq;
     const got = new Promise((resolve) => { waiting.set(id, resolve); });
     say(`eval ${id} ${label} ${js.replace(/\s*\n\s*/g, ' ')}`); // 앱은 한 줄에 하나씩 읽는다. 그래서 `//` 주석은 넣지 않는다
     const r = await Promise.race([got, sleep(ms).then(() => 'silent')]);
-    if (['none', 'failed', 'silent'].includes(r)) {
-      a.blind[r] = (a.blind[r] ?? 0) + 1;
-      return null;
-    }
+    if (BLIND.includes(r)) a.blind[r] = (a.blind[r] ?? 0) + 1;
+    return r;
+  };
+  /** 창에서 식을 하나 돌린다. 창이 없으면 null. 페이지가 바뀌는 순간의 물음은 답이 사라지므로 되풀이해 묻는 쪽은 짧게 기다린다. */
+  a.eval = async (label, js, ms = 5000) => {
+    const r = await ask(label, js, ms);
+    if (BLIND.includes(r)) return null;
     const v = r === '' ? null : JSON.parse(r);
     return typeof v === 'string' && /^[[{"]/.test(v) ? JSON.parse(v) : v;
   };
@@ -197,7 +190,10 @@ function launch(exe, home, env) {
     const t = await a.eval('dialog', 'document.body ? document.body.innerText : ""', 1000);
     return typeof t !== 'string' || !t.includes(text);
   });
-  a.click = (label, text) => a.eval(label, `(() => { const b = [...document.querySelectorAll("button")].find((b) => b.textContent === ${JSON.stringify(text)}); if (!b || b.disabled) return false; b.click(); return true; })()`);
+  /** 그 단추가 눌릴 때까지. `find` 는 창 안에서 단추를 찾는 식이다. */
+  a.press = (label, what, find) => pressed(`${label} 의 ${what}`, find, (js) => ask(label, js, 1000));
+  /** 그 글이 적힌 단추가 눌릴 때까지. */
+  a.click = (label, text) => a.press(label, `단추 "${text}"`, `[...document.querySelectorAll("button")].find((b) => b.textContent === ${JSON.stringify(text)})`);
   /** 그 창에서 명령을 직접 부른다 — 화면을 거치지 않은 부름. */
   a.invoke = async (label, command, args = {}) => {
     const slot = `__r${Math.random().toString(36).slice(2)}`;
