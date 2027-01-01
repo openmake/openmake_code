@@ -3,13 +3,14 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use omk_bridge_core::platform::Platform;
 use serde_json::{Map, Value};
 
 use crate::guidance::Guidance;
 use crate::run::AgentOptions;
 use crate::spec;
 
-pub(crate) const BUILD_PROMPT: &str = include_str!("prompt.md");
+const BUILD_PROMPT: &str = include_str!("prompt.md");
 const PLAN_PROMPT: &str = include_str!("plan.md");
 const EXPLORE_PROMPT: &str = include_str!("explore.md");
 /// 하위 에이전트의 프롬프트 뒤에 붙는 글.
@@ -145,6 +146,35 @@ impl Drop for Entered {
     }
 }
 
+/// 이 프로그램이 도는 곳.
+const HERE: Platform = if cfg!(windows) {
+    Platform::Win32
+} else if cfg!(target_os = "macos") {
+    Platform::Darwin
+} else {
+    Platform::Linux
+};
+
+/// `exec` 를 어디에서 무엇이 돌리는가 — [`omk_bridge_core::platform::shell_invocation`] 과 같아야 한다.
+fn shell_note(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Win32 => {
+            "\n\nThis computer runs Windows. `exec` runs the command with cmd.exe, so write cmd syntax. Unix tools such as head, grep, sed and cat may be missing. Long output is shortened for you, so do not add `| head`."
+        }
+        Platform::Darwin => {
+            "\n\nThis computer runs macOS. `exec` runs the command with /bin/bash. Long output is shortened for you, so do not add `| head`."
+        }
+        Platform::Linux => {
+            "\n\nThis computer runs Linux. `exec` runs the command with /bin/bash. Long output is shortened for you, so do not add `| head`."
+        }
+    }
+}
+
+/// 명령까지 돌릴 수 있는 루프의 기본 지시문.
+pub(crate) fn build_prompt() -> String {
+    format!("{BUILD_PROMPT}{}", shell_note(HERE))
+}
+
 /// 한 루프의 시스템 프롬프트. 지침은 맨 끝이다 — 지침 글이 자기 끝을 흉내 내도 그 뒤에 오는 우리 글이 없다. 서버의 지침은 그 앞이다(한 줄에
 /// 하나라 구획을 흉내 내지 못한다).
 pub(crate) fn system(
@@ -155,11 +185,10 @@ pub(crate) fn system(
 ) -> String {
     let access = sub.map_or(opts.access, |s| s.access);
     let mut text = match (sub, access) {
-        (_, Access::Full) => BUILD_PROMPT,
-        (None, Access::ReadOnly) => PLAN_PROMPT,
-        (Some(_), Access::ReadOnly) => EXPLORE_PROMPT,
-    }
-    .to_owned();
+        (_, Access::Full) => build_prompt(),
+        (None, Access::ReadOnly) => PLAN_PROMPT.to_owned(),
+        (Some(_), Access::ReadOnly) => EXPLORE_PROMPT.to_owned(),
+    };
     if !extra.is_empty() {
         text.push_str("\n\n");
         text.push_str(extra);
@@ -206,4 +235,29 @@ pub(crate) fn parse_task<'k>(
         format!("없는 하위 에이전트입니다 — 있는 것: {}", names.join(", "))
     })?;
     Ok((kind, spec::text(&args, "prompt").to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use omk_bridge_core::platform::shell_invocation;
+
+    use super::*;
+
+    #[test]
+    fn the_model_is_told_which_shell_runs_its_commands() {
+        for p in [Platform::Win32, Platform::Darwin, Platform::Linux] {
+            let shell = shell_invocation("", p, None).file;
+            assert!(shell_note(p).contains(&format!("with {shell}")), "{p:?}");
+        }
+        let opts = |access| AgentOptions {
+            access,
+            ..AgentOptions::default()
+        };
+        let told = |access| system(&opts(access), None, None, "extra").contains(shell_note(HERE));
+        assert!(told(Access::Full));
+        // 계획 모드에는 `exec` 가 없다.
+        assert!(!told(Access::ReadOnly));
+    }
 }

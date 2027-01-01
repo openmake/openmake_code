@@ -242,7 +242,10 @@ impl Asked<'_> {
             // 답을 냈다는 뜻이다 — 그 답이 맞는지는 모른다.
             Ok(_) => (Success, "answered"),
             Err(AgentError::StepLimit(_)) => (Failure, "step_limit"),
-            Err(AgentError::SameFailure { .. }) => (Failure, "same_failure"),
+            // 계약의 까닭에는 되풀이가 이것 하나다.
+            Err(AgentError::SameFailure { .. } | AgentError::SameResult { .. }) => {
+                (Failure, "same_failure")
+            }
             Err(AgentError::Api(ApiError::Timeout)) => (Timeout, "api_error"),
             Err(AgentError::Api(_)) => (Failure, "api_error"),
         };

@@ -392,13 +392,16 @@ fn the_head_tells_where_and_whether_it_is_linked() {
         head: String::new(),
         parts: vec![],
     };
-    let (url, _) = bed.rt.block_on(model(vec![cut, says("왔다")]));
+    // 어떤 서버인지 모른 채로는 부르지 않고 목록을 다시 묻는다.
+    let listed = plain("200 OK", &json!({"data": [{"id": "m"}]}));
+    let (url, seen) = bed.rt.block_on(model(vec![cut, listed, says("왔다")]));
     let (engine, rx, head) = opened(&bed, &url);
     assert_eq!(head.link, Link::Down);
     engine.send("안녕".into());
     let all = done(&rx);
     assert_eq!(links(&all), [Link::Ok]);
     assert_eq!(all[0], Msg::Update(Update::Link(Link::Ok)), "{all:?}");
+    assert_eq!(seen.lock().unwrap().len(), 3);
 }
 
 /// 폴더의 `.git` 이 되가리키지 않는 남의 저장소면 그 가지를 읽지 않는다.

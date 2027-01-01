@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::read::Notice;
 use crate::redact::REDACTED;
+use crate::repeat::without_hint;
 use crate::spec::{CODE_NAV, LIMIT, LINE_NUMBERS, LIST, OFFSET, READ, text};
 use crate::tools::{EMPTY_FOLDER, NOT_FOUND, PARTLY, RESULT_MAX_BYTES, is_cut, is_skipped};
 
@@ -22,6 +23,7 @@ pub enum ToldCount {
 /// 성공한 호출의 결과 글에서 센다. 셀 것이 없는 도구이거나 셀 수 없으면 `None`.
 pub fn told_count(tool: &str, arguments: &str, told: &str) -> Option<ToldCount> {
     let args: Map<String, Value> = serde_json::from_str(arguments).ok()?;
+    let told = without_hint(told);
     if is_cut(told) {
         return None;
     }
@@ -34,7 +36,7 @@ pub fn told_count(tool: &str, arguments: &str, told: &str) -> Option<ToldCount> 
     }
 }
 
-/// 한 줄에 하나씩 적은 결과. `none` 은 없다는 말이다.
+/// 한 줄에 하나씩 적은 결과. `none` 은 없다는 말의 앞이다 — 뒤의 글이 다른 판이 남긴 세션도 있다.
 fn rows(told: &str, none: &str) -> Option<usize> {
     let mut rows = told.split('\n').peekable();
     // 일부만 나왔으면 모두 몇인지 모른다.
@@ -43,7 +45,7 @@ fn rows(told: &str, none: &str) -> Option<usize> {
     }
     rows.next_if(|l| is_skipped(l));
     let n = rows.clone().count();
-    let empty = rows.next_if_eq(&none).is_some() && n == 1;
+    let empty = rows.next_if(|l| l.starts_with(none)).is_some() && n == 1;
     Some(if empty { 0 } else { n })
 }
 
@@ -176,6 +178,8 @@ mod tests {
             (CODE_NAV, files, "a (3줄)\nb (4줄)", Some(Items(2))),
             (LIST, "{}", "a\nb/\nc", Some(Items(3))),
             (LIST, "{}", "(빈 폴더)", Some(Items(0))),
+            (LIST, "{}", "(빈 폴더) 다음에 할 것", Some(Items(0))),
+            (LIST, "{}", "a\nb\n\n(되풀이) 앞에서 본 것", Some(Items(2))),
             (LIST, "{}", "(자격증명 항목 1개 건너뜀)\na", Some(Items(1))),
             (LIST, "[]", "a", None),
             ("exec", "{}", "종료 코드: 0", None),

@@ -173,8 +173,14 @@ pub(crate) fn cut_middle(text: &str, max: usize) -> String {
 }
 
 /// 결과가 하나도 없다는 말과, 일부만 나왔다는 말.
+/// 찾은 것이 없다는 말의 앞.
 pub(crate) const NOT_FOUND: &str = "(결과 없음)";
 pub(crate) const EMPTY_FOLDER: &str = "(빈 폴더)";
+/// 없다고만 하면 같은 것을 다시 묻는 모델이 있다 — 다음에 할 것까지 말한다.
+const NOT_FOUND_NEXT: &str =
+    "같은 것을 다시 찾아도 같습니다. 다르게 찾거나, 새로 만들 것이면 바로 만드세요.";
+const EMPTY_FOLDER_NEXT: &str =
+    "이 폴더에는 아직 아무것도 없습니다. 다시 볼 것 없이, 만들 것이 있으면 바로 파일을 만드세요.";
 pub(crate) const PARTLY: &str = "(상한에 걸려 일부만 나옴)";
 
 const SKIPPED: (&str, &str) = ("(자격증명 항목 ", "개 건너뜀)");
@@ -207,7 +213,7 @@ fn nav_text(r: &CodeNavResult) -> String {
         }
     };
     if lines.is_empty() {
-        lines.push(NOT_FOUND.to_owned());
+        lines.push(format!("{NOT_FOUND} {NOT_FOUND_NEXT}"));
     }
     // 알림은 앞에 둔다 — 뒤에 두면 크기 상한에 잘린다.
     if skipped > 0 {
@@ -287,6 +293,11 @@ const EXIT: &str = "종료 코드: ";
 /// `exec` 의 결과 글에 적힌 종료 코드. 돌지 않은 명령(거절)의 글에는 없다.
 pub fn exit_code(text: &str) -> Option<i32> {
     text.lines().next()?.strip_prefix(EXIT)?.trim().parse().ok()
+}
+
+/// `exec` 의 결과 글에 적힌 오류 글.
+pub(crate) fn stderr_of(text: &str) -> Option<&str> {
+    Some(text.rsplit_once("\n--- stderr ---\n")?.1)
 }
 
 /// 명령 결과 — 종료 코드가 0 이 아니면 실패다.
@@ -597,7 +608,7 @@ impl Tools {
                 lines.insert(0, skipped_text(*n));
             }
             if lines.is_empty() {
-                EMPTY_FOLDER.to_owned()
+                format!("{EMPTY_FOLDER} {EMPTY_FOLDER_NEXT}")
             } else {
                 lines.join("\n")
             }

@@ -6,6 +6,7 @@
 //! - 응답을 조각으로 받는다(SSE). 시간·크기 상한은 요청 하나 전체에 건다.
 //! - 실패 본문이 두 꼴이다 — 인증·스코프는 표준 envelope, 라우트는 OpenAI 꼴(`{error:{message,type,code?}}`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use http_body_util::BodyExt;
@@ -30,6 +31,8 @@ pub struct OpenAiClient {
     key: Option<ApiKey>,
     /// 직접 연결(OpenAI 호환 서버)인가 — 아니면 OpenMake 방언이다.
     direct: bool,
+    /// 직접 연결한 서버가 [`RAW_HEADER`] 를 아는가.
+    raw: AtomicBool,
     transport: Transport,
 }
 
@@ -86,12 +89,13 @@ impl OpenAiClient {
             base,
             key: Some(key),
             direct: false,
+            raw: AtomicBool::new(false),
             transport: Transport::new(limits)?,
         })
     }
 
     /// OpenAI 호환 서버에 직접 붙는다 — `<base>/models`·`<base>/chat/completions` 로 보내고,
-    /// 키가 있으면 `Authorization: Bearer` 만 싣는다. 평문 http 규칙은 [`OpenAiClient::new`] 와 같다.
+    /// 키가 있으면 `Authorization: Bearer` 를 싣는다. 원본 호출 모드는 [`OpenAiClient::set_raw`] 로 켠다. 평문 http 규칙은 [`OpenAiClient::new`] 와 같다.
     pub fn direct(
         base_url: &str,
         key: Option<ApiKey>,
@@ -103,12 +107,18 @@ impl OpenAiClient {
             base,
             key,
             direct: true,
+            raw: AtomicBool::new(false),
             transport: Transport::new(limits)?.connect_within(CONNECT_MAX),
         })
     }
 
     pub fn is_direct(&self) -> bool {
         self.direct
+    }
+
+    /// 직접 연결한 서버를 원본 호출 모드로 부를지 — OpenMake 서버면 켠다. 켜지 않으면 서버가 마지막 질문 뒤의 도구 차례를 모델에 주지 않는다.
+    pub fn set_raw(&self, on: bool) {
+        self.raw.store(on, Ordering::Relaxed);
     }
 
     /// `scheme://호스트[:포트]` — 키를 보내기 전의 확인 글에 쓴다.
@@ -216,12 +226,12 @@ impl OpenAiClient {
             }
         } else if let Some(key) = &self.key {
             headers.push((HeaderName::from_static(API_KEY_HEADER), key.header_value()));
-            if json_body.is_some() {
-                headers.push((
-                    HeaderName::from_static(RAW_HEADER),
-                    HeaderValue::from_static("1"),
-                ));
-            }
+        }
+        if json_body.is_some() && (!self.direct || self.raw.load(Ordering::Relaxed)) {
+            headers.push((
+                HeaderName::from_static(RAW_HEADER),
+                HeaderValue::from_static("1"),
+            ));
         }
         let limits = self.transport.limits();
         let body_max = body_max.min(limits.body_max_bytes);

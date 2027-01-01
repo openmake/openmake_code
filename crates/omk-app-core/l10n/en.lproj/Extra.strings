@@ -359,6 +359,7 @@
 "said.noModel" = "Couldn’t find out which model to use. Choose this connection’s model in the Model connection window.";
 "said.manyModels" = "This server has several models. Choose the one to use in the Model connection window.";
 "said.sameFailure" = "Stopped because the same tool call failed %ld times in a row. Try asking for a different approach. Tool:";
+"said.sameResult" = "Stopped because the same results came back %ld times in a row. Try asking for a different approach. Tool:";
 "said.cutOff" = "The answer was cut off at the model’s length limit. Ask it to go on, and it continues.";
 "said.notMoved" = "The conversation was not opened because you chose not to send it to another server.";
 "said.sessionBusy" = "This conversation is in use in another window or terminal. Close it there, then open it again.";

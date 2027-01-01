@@ -80,7 +80,8 @@ pub enum SkillWhy {
     /// 같은 id 가 앞에 있다. 진 것과 이긴 것이 온 곳이다.
     Twice(Origin, Origin),
     NoFolder,
-    NoFile,
+    /// 이 폴더에 `SKILL.md` 가 없다.
+    NoFile(PathBuf),
     Unreadable,
     NotFile,
     TooBig,
@@ -104,7 +105,7 @@ impl SkillWhy {
             SkillWhy::BadName => "skill_bad_name",
             SkillWhy::Twice(..) => "skill_twice",
             SkillWhy::NoFolder => "skill_no_folder",
-            SkillWhy::NoFile | SkillWhy::Missing => "skill_no_file",
+            SkillWhy::NoFile(_) | SkillWhy::Missing => "skill_no_file",
             SkillWhy::Unreadable => "skill_unreadable",
             SkillWhy::NotFile => "skill_not_file",
             SkillWhy::TooBig => "skill_too_big",
@@ -132,7 +133,7 @@ impl std::fmt::Display for SkillWhy {
                 write!(f, "{lost} 의 것은 쓰지 않습니다({won} 의 것이 있습니다)")
             }
             SkillWhy::NoFolder => f.write_str("폴더를 읽지 못했습니다"),
-            SkillWhy::NoFile => f.write_str("SKILL.md 가 없습니다"),
+            SkillWhy::NoFile(dir) => write!(f, "SKILL.md 가 없습니다 — {}", dir.display()),
             SkillWhy::Unreadable => f.write_str("파일을 읽지 못했습니다"),
             SkillWhy::NotFile => f.write_str("파일이 아닙니다"),
             SkillWhy::TooBig => write!(f, "파일이 너무 큽니다(상한 {FILE_MAX} bytes)"),
@@ -183,7 +184,11 @@ pub fn scan_skills(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<SkillNotice>)
         let Ok(entries) = std::fs::read_dir(root) else {
             continue;
         };
-        let mut entries: Vec<_> = entries.flatten().collect();
+        // 점으로 시작하는 것은 스킬이 아니라 다른 프로그램이 둔 것이다(`.trash` 따위).
+        let mut entries: Vec<_> = entries
+            .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
         entries.sort_by_key(|e| e.file_name());
         if entries.len() > ENTRIES_MAX {
             notices.push(SkillNotice {
@@ -231,7 +236,8 @@ pub fn scan_skills(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<SkillNotice>)
 fn load_one(id: &str, dir: &Path, origin: Origin) -> Result<Skill, SkillWhy> {
     let real_dir = PathBuf::from(realpath::native(dir).map_err(|_| SkillWhy::NoFolder)?);
     // SKILL.md 자신이 폴더 밖이나 자격증명 파일을 가리키는 링크이면 버린다.
-    let file = inside(&real_dir, Path::new("SKILL.md")).ok_or(SkillWhy::NoFile)?;
+    let file =
+        inside(&real_dir, Path::new("SKILL.md")).ok_or_else(|| SkillWhy::NoFile(dir.to_owned()))?;
     let text = read_text(&file)?;
     let (front, skipped) = split_frontmatter(&text).map_err(SkillWhy::Frontmatter)?;
     if skipped.iter().any(|k| k == "description") {
@@ -571,6 +577,22 @@ mod tests {
             let head = format!("스킬 {id}: ");
             let n = notices.iter().find(|n| n.starts_with(&head)).unwrap();
             assert!(n.contains(why), "{n}");
+        }
+        let empty = t.0.join("empty");
+        let told = |n: &&String| n.ends_with(&*empty.to_string_lossy());
+        assert_eq!(notices.iter().filter(told).count(), 1, "{notices:?}");
+    }
+
+    #[test]
+    fn folders_that_start_with_a_dot_are_passed_over() {
+        let t = tmp("dot");
+        make(&t.0, "kept", "쓰는 것", "");
+        make(&t.0, ".hidden", "숨긴 것", "");
+        std::fs::create_dir_all(t.0.join(".trash/old")).unwrap();
+        for origin in [Origin::User, Origin::Project] {
+            let (skills, notices) = scan_told(&[(t.0.clone(), origin)]);
+            let ids: Vec<&str> = skills.iter().map(|s| s.id.as_str()).collect();
+            assert_eq!((ids, notices), (vec!["kept"], vec![]));
         }
     }
 

@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::task::JoinHandle;
 
+use crate::console;
+
 /// 자식의 stdin. Node `execFile` 은 쓰지 않는 파이프를 연 채로 두고(입력을 기다리는 명령은 시간 초과까지 멈춘다),
 /// `execFileSync` 는 바로 닫는다.
 pub enum Stdin {
@@ -75,6 +77,8 @@ pub struct ProcOutput {
     /// stdout 의 바이트 그대로 — 글(`stdout`)은 UTF-8 이 아닌 바이트를 다른 글자로 바꾼다.
     pub stdout_bytes: Vec<u8>,
     pub stderr: String,
+    /// stderr 의 바이트 그대로([`ProcOutput::stdout_bytes`] 와 같다).
+    pub stderr_bytes: Vec<u8>,
     pub end: ProcEnd,
 }
 
@@ -246,6 +250,7 @@ pub async fn run(spec: ProcSpec) -> ProcOutput {
                 stdout: String::new(),
                 stdout_bytes: Vec::new(),
                 stderr: String::new(),
+                stderr_bytes: Vec::new(),
                 end: ProcEnd::SpawnFailed(e),
             };
         }
@@ -302,11 +307,12 @@ pub async fn run(spec: ProcSpec) -> ProcOutput {
     };
     group.0 = None;
     drop(held_stdin);
-    let stdout_bytes = out.bytes(max);
+    let (stdout_bytes, stderr_bytes) = (out.bytes(max), err.bytes(max));
     ProcOutput {
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stdout_bytes,
-        stderr: String::from_utf8_lossy(&err.bytes(max)).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        stderr_bytes,
         end,
     }
 }
@@ -389,7 +395,7 @@ impl LongChild {
                 }
             }
         };
-        String::from_utf8_lossy(&bytes[from..]).into_owned()
+        console::text(&bytes[from..])
     }
 
     /// 끝났으면 종료 코드(신호로 끝났으면 1). 끝나기 직전의 출력까지 읽은 뒤에 알린다 — 그래서 [`OUTPUT_WAIT`] 만큼 늦을 수 있다.

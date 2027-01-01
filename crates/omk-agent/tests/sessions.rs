@@ -131,10 +131,6 @@ fn usage_and_history_are_told() {
     });
 }
 
-fn read_big(id: &str) -> Reply {
-    asks(&[call(id, "read", json!({"path": "big.txt"}))])
-}
-
 fn big_folder() -> Tmp {
     let t = folder();
     std::fs::write(t.0.join("w/big.txt"), "abcdefg\n".repeat(1000)).unwrap();
@@ -195,7 +191,13 @@ fn old_results_are_dropped_first() {
     block(async {
         let tools = tools(&t).await;
         let (mut talk, lines) = saved();
-        let mut replies: Vec<Reply> = (0..7).map(|i| read_big(&format!("c{i}"))).collect();
+        let mut replies: Vec<Reply> = (0..7)
+            .map(|i| {
+                // 같은 호출의 되풀이로 멈추지 않게 인자를 달리한다.
+                let args = json!({"path": "big.txt", "limit": 90_000 + i});
+                asks(&[call(&format!("c{i}"), "read", args)])
+            })
+            .collect();
         replies.push(says("끝"));
         let (url, seen) = serve(replies).await;
         // 결과 하나가 2000 토큰쯤이다.
@@ -304,7 +306,7 @@ fn usage_from_the_server_decides() {
             let mut talk = Conversation::default();
             let mut replies = Vec::new();
             for i in 0..6 {
-                let m = json!({"role": "assistant", "content": "", "tool_calls": [call(&format!("c{i}"), "read", json!({"path": "big.txt"}))]});
+                let m = json!({"role": "assistant", "content": "", "tool_calls": [call(&format!("c{i}"), "read", json!({"path": "big.txt", "limit": 90_000 + i}))]});
                 replies.push(plain(
                     "200 OK",
                     &json!({"choices": [{"message": m, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": used - 1, "completion_tokens": 1}}),

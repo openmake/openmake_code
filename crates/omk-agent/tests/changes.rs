@@ -412,7 +412,7 @@ fn the_same_failure_three_times_in_a_row_stops() {
     let good = || bad("c", json!({"path": "a.txt"}));
     let (r, _, seen) = go((0..9).map(|_| asks(&[miss()])).collect(), 9, false);
     let e = r.unwrap_err();
-    assert!(matches!(&e, AgentError::SameFailure { tool, times: 3 } if tool == "read"));
+    assert!(matches!(&e, AgentError::SameFailure { what, times: 3 } if what.starts_with("read ")));
     assert_eq!(seen.len(), 3);
     // 사이에 다른 호출이 끼면 잇단 것이 아니다.
     for between in [other(), good()] {
@@ -423,6 +423,61 @@ fn the_same_failure_three_times_in_a_row_stops() {
             .collect();
         replies.push(says("끝"));
         assert_eq!(go(replies, 9, false).0.unwrap().turns, 6);
+    }
+}
+
+/// 성공해도 같은 결과만 이어지면 말해 주고, 그래도 이어지면 멈춘다.
+#[test]
+fn the_same_result_over_and_over_stops() {
+    let again = || asks(&[call("a", "read", json!({"path": "a.txt"}))]);
+    let (r, _, seen) = go((0..20).map(|_| again()).collect(), 20, false);
+    let e = r.unwrap_err();
+    assert!(
+        matches!(&e, AgentError::SameResult { times: 6, .. }),
+        "{e:?}"
+    );
+    assert!(e.to_string().ends_with(r#"read {"path":"a.txt"}"#), "{e}");
+    assert_eq!(seen.len(), 6);
+    let m = seen[5].1["messages"].as_array().unwrap();
+    let results: Vec<&str> = (m.iter().filter(|m| m["role"] == "tool"))
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(results[..2], ["판 1.2.3\n"; 2]);
+    for hinted in &results[2..] {
+        assert!(hinted.starts_with("판 1.2.3\n") && hinted.contains("같은 결과입니다"));
+    }
+}
+
+/// 빈 폴더를 두 도구로 함께 거듭 보아도 그렇다. 답에는 다음에 할 것이 있다.
+#[test]
+fn looking_at_an_empty_folder_again_and_again_stops() {
+    let t = folder();
+    std::fs::create_dir(t.0.join("w/new")).unwrap();
+    let look = || {
+        asks(&[
+            call("a", "list", json!({"path": "new"})),
+            call("b", "code_nav", json!({"op": "files", "path": "new"})),
+        ])
+    };
+    let (r, _, seen) = block(async {
+        go_with(
+            &tools(&t).await,
+            (0..20).map(|_| look()).collect(),
+            20,
+            false,
+        )
+        .await
+    });
+    let e = r.unwrap_err();
+    assert!(
+        matches!(&e, AgentError::SameResult { times: 6, .. }),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains(" · code_nav "), "{e}");
+    let m = &seen[1].1["messages"];
+    for (i, none) in [(3, "(빈 폴더) "), (4, "(결과 없음) ")] {
+        let said = m[i]["content"].as_str().unwrap();
+        assert!(said.starts_with(none) && said.contains("바로"), "{said}");
     }
 }
 

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::agents::BUILD_PROMPT;
+use crate::agents::build_prompt;
 use crate::chat::{Message, ToolCall, Whole};
 use crate::received::{Place, Received, Withdrawn};
 use crate::record::{self, Chain};
@@ -235,7 +235,7 @@ pub struct Conversation {
 impl Default for Conversation {
     fn default() -> Conversation {
         Conversation {
-            system: BUILD_PROMPT.to_owned(),
+            system: build_prompt(),
             log: Vec::new(),
             trimmed: 0,
             summary: None,

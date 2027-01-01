@@ -22,6 +22,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::oneshot;
 
 use crate::closed::Closed;
+use crate::console;
 use crate::constants::{
     CLOSED_UNKNOWN_ERROR, EXEC_CACHE_DIR_ENV, ExecStop, MAX_BUFFER, SANDBOX_BIN, exec_stop_notice,
 };
@@ -895,7 +896,8 @@ pub(crate) async fn run_exec(
         ProcEnd::Overflow => Some(ExecStop::Overflow),
         _ => None,
     };
-    let mut stderr = out.stderr;
+    let stdout = console::text(&out.stdout_bytes);
+    let mut stderr = console::text(&out.stderr_bytes);
     if let Some(kind) = stop {
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
@@ -917,7 +919,7 @@ pub(crate) async fn run_exec(
         stderr.push_str(OFFLINE_NOTICE);
     }
     Ok(BridgeResult {
-        stdout: Some(out.stdout),
+        stdout: Some(stdout),
         stderr: Some(stderr),
         exit_code: Some(exit_code),
         timed_out: (stop == Some(ExecStop::TimedOut)).then_some(true),

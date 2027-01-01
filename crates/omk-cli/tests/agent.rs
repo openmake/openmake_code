@@ -215,7 +215,8 @@ fn steps_and_repeated_failures_are_limited() {
     server.join().unwrap();
     assert_eq!(r.code, Some(1));
     assert!(
-        r.err.contains("같은 read 호출이 잇달아 3번 실패해"),
+        r.err
+            .contains("같은 호출이 잇달아 3번 실패해 멈췄습니다: read {"),
         "{}",
         r.err
     );
@@ -977,6 +978,10 @@ fn the_openmake_request_body_stays_the_same() {
     assert_eq!(r.code, Some(0), "{}", r.err);
     let seen = server.join().unwrap();
     let body = seen[1].split_once("\r\n\r\n").unwrap().1;
+    // OS 와 셸을 알리는 문단은 OS 마다 다르다 — 그것을 뺀 나머지가 같아야 한다.
+    let (front, rest) = body.split_once("\\n\\nThis computer runs ").unwrap();
+    let (_, rest) = rest.split_once("do not add `| head`.").unwrap();
+    let body = format!("{front}{rest}");
     assert_eq!(
         sha256_hex(body.replace(&pc.work_str(), "<폴더>").as_bytes()),
         "699bd6585355d54737e25938ff5d2f1374467dbec4755e4cfbaae4160d58035c",

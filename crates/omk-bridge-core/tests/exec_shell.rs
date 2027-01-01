@@ -200,3 +200,23 @@ fn a_background_child_does_not_hold_the_answer() {
     }
     panic!("{seen:?}");
 }
+
+/// UTF-8 이 아닌 글도 읽을 수 있는 꼴로 온다 — 어느 글자인지는 이 PC 의 코드 페이지에 달렸다.
+#[cfg(windows)]
+#[test]
+fn text_that_is_not_utf8_is_not_lost() {
+    let tmp = TmpDir::new();
+    let c = core(&tmp, EXEC_TIMEOUT_MS);
+    // 949 의 "가"와 "나". `type` 은 파일의 바이트를 그대로 낸다.
+    for (name, bytes) in [("a.txt", b"ok \xB0\xA1\r\n"), ("b.txt", b"ok \xB3\xAA\r\n")] {
+        std::fs::write(std::path::Path::new(c.folder_root()).join(name), bytes).unwrap();
+    }
+    let r = exec(&c, "type a.txt 1>&2 & type b.txt & exit /b 3");
+    assert_eq!(r["exitCode"], json!(3));
+    // 한국어 Windows 의 페이지(949)와 영어·서유럽의 것(437·850).
+    for (stream, korean, western) in [("stderr", "ok 가", "ok ░í"), ("stdout", "ok 나", "ok │¬")]
+    {
+        let said = r[stream].as_str().unwrap().trim_end();
+        assert!([korean, western].contains(&said), "{stream}: {said}");
+    }
+}

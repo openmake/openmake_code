@@ -1,6 +1,6 @@
 //! chat completions 요청·응답 — 스트리밍과 비스트리밍을 같은 [`Completion`] 으로 모은다.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -369,11 +369,16 @@ impl Reached {
     }
 }
 
+/// 서버가 무엇인지 다시 물을 때 기다리는 상한.
+const ASK_AGAIN_MAX: Duration = Duration::from_secs(5);
+
 pub struct ChatClient {
     http: OpenAiClient,
     reached: Reached,
     usage_in_stream: bool,
     more: Redactor,
+    /// 직접 연결한 서버가 무엇인지 물었지만 답을 받지 못했다 — 다음에 부를 때 다시 묻는다.
+    unsure: AtomicBool,
 }
 
 impl ChatClient {
@@ -383,6 +388,7 @@ impl ChatClient {
             reached: Reached::default(),
             usage_in_stream: true,
             more: Redactor::default(),
+            unsure: AtomicBool::new(false),
         }
     }
 
@@ -447,8 +453,7 @@ impl ChatClient {
 
     /// 쓸 수 있는 모델 — 서버가 준 순서.
     pub async fn models(&self) -> Result<Vec<Model>, ApiError> {
-        let asked = async { self.http.models().await?.json().await };
-        let v = self.reached.after(asked.await)?;
+        let v = self.reached.after(self.listed().await)?;
         let list = v["data"].as_array().ok_or(ApiError::Decode)?;
         Ok(list
             .iter()
@@ -463,6 +468,27 @@ impl ChatClient {
                 })
             })
             .collect())
+    }
+
+    /// 모델 목록의 본문. 직접 연결이면 그 답으로 OpenMake 서버인지도 알아본다 — 다른 곳도 `/api/v1` 로 끝나는 주소를 써서 주소로는 알 수 없다.
+    async fn listed(&self) -> Result<Value, ApiError> {
+        let asked = async { self.http.models().await?.json().await };
+        let r = asked.await;
+        if self.http.is_direct() {
+            let ours = |m: &Value| m["id"].is_string() && m["owned_by"] == "openmake";
+            let openmake = |v: &Value| v["data"].as_array().is_some_and(|l| l.iter().any(ours));
+            // 목록이 없다거나 주지 않겠다는 답은 답이다.
+            let unsure = match &r {
+                Ok(_) | Err(ApiError::Decode) => false,
+                Err(e) => e.status().is_none_or(|s| s >= 500 || s == 429),
+            };
+            self.unsure.store(unsure, Ordering::Relaxed);
+            // 잠깐 답하지 못한 것으로 앞서 알아본 것을 버리지 않는다.
+            if !unsure {
+                self.http.set_raw(r.as_ref().is_ok_and(openmake));
+            }
+        }
+        r
     }
 
     /// 한 턴. `on_text` 는 글이 오는 대로 받는다(비스트리밍이면 한 번). `tools` 가 비면 도구 없이 부른다.
@@ -502,6 +528,10 @@ impl ChatClient {
         if !tools.is_empty() {
             body["tools"] = tools.into();
             body["tool_choice"] = "auto".into();
+        }
+        if self.unsure.load(Ordering::Relaxed) {
+            // 이번에도 모르면 모르는 대로 부른다.
+            let _ = tokio::time::timeout(ASK_AGAIN_MAX, self.listed()).await;
         }
         // 답이 시작되면 바로 안다 — 끝까지 기다리지 않는다.
         let res = self

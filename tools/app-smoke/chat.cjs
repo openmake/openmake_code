@@ -261,9 +261,10 @@ async function step(name, f) {
       await until('쉼', () => !running());
     });
     await step('"맨 아래로"는 어느 폭에서도 줄의 이름과 결과를 가리지 않고, 누르면 끝으로 간다', async () => {
-      const long = 'src/an_unusually_long_file_name_that_reaches_the_middle_of_the_row.rs';
-      fs.writeFileSync(path.join(work, long), '// 하나\n');
-      model.replies.push(...Array.from({ length: 12 }, () => ({ call: ['read', { path: long }] })), { text: '여러 번 읽었습니다' });
+      // 같은 것만 되풀이해 읽으면 멈춘다 — 줄마다 다른 파일이다.
+      const long = Array.from({ length: 12 }, (_, i) => `src/an_unusually_long_file_name_that_reaches_the_middle_of_the_row_${i}.rs`);
+      long.forEach((f, i) => fs.writeFileSync(path.join(work, f), `// ${i}\n`));
+      model.replies.push(...long.map((f) => ({ call: ['read', { path: f }] })), { text: '여러 번 읽었습니다' });
       await ask('여러 번 읽어 줘');
       await app.sees('chat', '여러 번 읽었습니다');
       await until('쉼', () => !running());

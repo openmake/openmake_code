@@ -1,6 +1,8 @@
 //! 확장 모으기 — 사용자의 스킬·명령·하위 에이전트에, 허락받은 것([`crate::received`])을 잇는다.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use omk_agent::{Access, Origin, Place, Skill, SkillNotice, SkillWhy, Subagent, split_frontmatter};
 
@@ -34,9 +36,20 @@ pub struct Gathered {
 
 /// 알린다 — 많으면 앞의 것과 남은 수만.
 pub fn tell(notes: &dyn Notes, notices: &[Said]) {
-    for said in shortened(notices) {
+    let notices: Vec<Said> = notices.iter().filter(|n| first_time(n)).cloned().collect();
+    for said in shortened(&notices) {
         notes.warned(said.told(|line| shown(notes, &line)));
     }
+}
+
+/// 다시 알릴 것인가 — `SKILL.md` 가 없는 폴더는 대화를 열 때마다 말하지 않고, 이 프로그램이 도는 동안 한 번만 말한다.
+fn first_time(notice: &Said) -> bool {
+    static TOLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if notice.name != "skill_no_file" {
+        return true;
+    }
+    let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    told.insert(notice.text.clone())
 }
 
 /// 받은 글이 적은 이름이 섞인다 — 빈칸으로 줄을 밀어 프로그램의 말처럼 보이게 하거나 화면을 채우지 못하게 한다.
@@ -192,11 +205,12 @@ pub(crate) fn scan_skills(dirs: &[(PathBuf, Origin)]) -> (Vec<Skill>, Vec<Said>)
 }
 
 fn skill_said(notice: &SkillNotice) -> Said {
-    let max = match notice.why {
+    let more = match &notice.why {
         SkillWhy::TooMany(max) => Some(max.to_string()),
+        SkillWhy::NoFile(dir) => Some(dir.display().to_string()),
         _ => None,
     };
-    let given = max.as_deref().or(notice.id.as_deref());
+    let given = more.as_deref().or(notice.id.as_deref());
     Said::new(notice.why.name(), given.as_slice(), notice.to_string())
 }
 
@@ -442,10 +456,10 @@ mod tests {
             ),
             (
                 id(),
-                SkillWhy::NoFile,
+                SkillWhy::NoFile("/skills/deep".into()),
                 "skill_no_file",
-                "deep",
-                "스킬 deep: SKILL.md 가 없습니다",
+                "/skills/deep",
+                "스킬 deep: SKILL.md 가 없습니다 — /skills/deep",
             ),
             (
                 id(),
@@ -674,6 +688,23 @@ mod tests {
         // 작업 폴더에서 상대 경로로 적은 것도 알린다.
         let file = skill_file("sh ./.claude/skills/review/a.sh", &g.skills).unwrap();
         assert_eq!(file.path, "./.claude/skills/review/a.sh");
+    }
+
+    #[test]
+    fn a_folder_without_a_skill_is_told_once() {
+        let at = |dir: &str| {
+            skill_said(&SkillNotice {
+                id: Some("synced".to_owned()),
+                why: SkillWhy::NoFile(dir.into()),
+            })
+        };
+        assert!(first_time(&at("/told-once/a/synced")));
+        assert!(!first_time(&at("/told-once/a/synced")));
+        // 다른 곳의 같은 이름은 다른 폴더다.
+        assert!(first_time(&at("/told-once/b/synced")));
+        // 그 밖의 알림은 그때마다 한다.
+        let other = Said::from("스킬 synced: 다른 말".to_owned());
+        assert!(first_time(&other) && first_time(&other));
     }
 
     #[test]
