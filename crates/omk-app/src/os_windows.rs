@@ -1,8 +1,9 @@
 //! Windows — 알림, 열기, 한 번만 띄우기, 신호.
 
 use std::fs::{File, TryLockError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use omk_app_core::com::with_com_kept;
 use omk_app_core::controller::Handle;
 use omk_app_core::controller::real::LegacyApp;
 use omk_app_core::identity::{BUNDLE_ID, Identity};
@@ -72,5 +73,11 @@ pub fn open(target: &str) {
 }
 
 pub fn activate() {}
+
+/// 폴더 고르기 창. 제 스레드에서 떠서 부른 쪽을 막지 않는다.
+pub fn pick_folder(prompt: String) -> impl Future<Output = Option<PathBuf>> + Send {
+    let picked = with_com_kept(|| rfd::FileDialog::new().set_title(prompt).pick_folder());
+    async { picked.await.flatten() }
+}
 
 pub fn trash(_: &Path) {}

@@ -339,10 +339,10 @@ impl TrayShell {
         // 창은 주 스레드에서 만들고, 고르기를 기다리는 것은 비동기다.
         let r = self.app.run_on_main_thread(move || {
             os::activate();
-            let picked = rfd::AsyncFileDialog::new().set_title(prompt).pick_folder();
+            let picked = os::pick_folder(prompt);
             tauri::async_runtime::spawn(async move {
                 if let Some(f) = picked.await
-                    && let Some(p) = f.path().to_str()
+                    && let Some(p) = f.to_str()
                 {
                     to(&handle, p.to_owned());
                 }

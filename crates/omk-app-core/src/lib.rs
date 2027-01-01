@@ -12,6 +12,8 @@ pub mod agent;
 pub mod changed;
 pub mod chat;
 pub mod code;
+#[cfg(windows)]
+pub mod com;
 pub mod connect;
 pub mod controller;
 pub mod dialog;

@@ -49,12 +49,20 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 # 자격 증명 관리자.
 keyring-core = "1.1.0"
 windows-native-keyring-store = "1.1.0"
+# COM 을 켠다 — std 에는 없고 직접 부르면 unsafe 다.
+winsafe = { version = "0.0.29", features = ["ole"] }
+# 쉬는 스레드의 창 메시지를 돌린다. Tauri 로 이미 트리에 있는 판이다.
+webview2-com = "0.39.1"
 
 [dev-dependencies]
 omk-fake-model = { path = "../omk-fake-model" }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "io-util", "rt-multi-thread", "macros", "sync"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# 폴더 고르기 창을 띄우지 않고 만들어 본다.
+winsafe = { version = "0.0.29", features = ["shell"] }
 
 [lints]
 workspace = true
