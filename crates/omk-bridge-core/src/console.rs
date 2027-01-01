@@ -1,9 +1,9 @@
 //! 명령이 낸 바이트를 글로 — Windows 의 `cmd` 와 적지 않은 프로그램은 UTF-8 이 아니라 그 PC 의 코드 페이지로 쓴다.
 
-/// 읽지 못한 바이트를 `\xNN` 으로 적는 수. 이보다 많으면 글이 아니다 — 네 배로 늘리지 않는다.
+/// 읽지 못한 바이트를 `\xNN` 으로 적는 수. 넘으면 글이 아니다 — 그 뒤의 것은 네 배로 늘리지 않고 `\u{FFFD}` 로 둔다.
 const SPELLED_MAX: usize = 4096;
 
-/// 명령이 낸 글. Windows 가 아니면 UTF-8 로만 읽는다.
+/// 명령이 낸 글. Windows 가 아니면 UTF-8 로만 읽는다. 코드 페이지는 콘솔의 기본값(OEM)으로 본다 — 사용자나 명령이 `chcp` 로 바꾼 것은 UTF-8 만 알아본다.
 pub(crate) fn text(bytes: &[u8]) -> String {
     #[cfg(windows)]
     return read(bytes, &in_page(winsafe::co::CP::OEMCP));
@@ -26,69 +26,57 @@ fn in_page(page: winsafe::co::CP) -> impl Fn(&[u8]) -> Option<String> {
 fn read(bytes: &[u8], paged: &dyn Fn(&[u8]) -> Option<String>) -> String {
     let mut out = String::with_capacity(bytes.len());
     let mut spelled = 0;
+    // 한 글자에 두 바이트를 쓰는 페이지면 글자의 첫 바이트만으로는 풀리지 않는다.
+    let two = paged(&[0xE2]).is_none();
     for line in bytes.split_inclusive(|b| *b == b'\n') {
-        match std::str::from_utf8(line) {
-            Ok(s) => out.push_str(s),
-            Err(_) => spelled += push_line(&mut out, line, paged),
-        }
-        if spelled > SPELLED_MAX {
-            return String::from_utf8_lossy(bytes).into_owned();
+        if let Ok(s) = std::str::from_utf8(line) {
+            out.push_str(s);
+        } else if let Some(s) = paged(line).filter(|_| two) {
+            // 줄째로 먼저 본다 — 이런 페이지의 이어진 두 글자 안에는 UTF-8 한 글자와 같은 바이트가 흔하다.
+            out.push_str(&s);
+        } else {
+            push_mixed(&mut out, line, paged, &mut spelled);
         }
     }
     out
 }
 
-/// UTF-8 로 다 읽히지 않는 줄 하나를 붙이고, 읽지 못한 바이트의 수를 돌려준다. 세 바이트가 넘는 UTF-8 글자는 그대로 둔다 — 두 바이트짜리는
-/// 코드 페이지의 글자이기 쉽다.
-fn push_line(out: &mut String, line: &[u8], paged: &dyn Fn(&[u8]) -> Option<String>) -> usize {
-    let mut spelled = 0;
-    let (mut from, mut at) = (0, 0);
-    while at < line.len() {
-        match long_char(&line[at..]) {
-            Some(c) => {
-                spelled += push_paged(out, &line[from..at], paged);
-                out.push(c);
-                at += c.len_utf8();
-                from = at;
+/// 두 가지가 섞였거나 읽지 못하는 바이트가 든 줄 — 글자의 첫 바이트에서만 견주며 앞에서부터 읽는다. 세 바이트가 넘는 UTF-8 글자가 코드 페이지보다
+/// 먼저고, 두 바이트짜리는 코드 페이지의 글자이기 쉬워 나중이다.
+fn push_mixed(
+    out: &mut String,
+    mut line: &[u8],
+    paged: &dyn Fn(&[u8]) -> Option<String>,
+    spelled: &mut usize,
+) {
+    while let [b, ..] = *line {
+        let utf8 = utf8_char(line);
+        let in_page = || (1..=2).find_map(|n| Some((n, paged(line.get(..n)?)?)));
+        let read = if let Some(c) = utf8.filter(|c| c.len_utf8() != 2) {
+            out.push(c);
+            c.len_utf8()
+        } else if let Some((n, s)) = in_page() {
+            out.push_str(&s);
+            n
+        } else if let Some(c) = utf8 {
+            out.push(c);
+            c.len_utf8()
+        } else {
+            *spelled += 1;
+            match *spelled <= SPELLED_MAX {
+                true => out.push_str(&format!("\\x{b:02X}")),
+                false => out.push(char::REPLACEMENT_CHARACTER),
             }
-            None => at += 1,
-        }
+            1
+        };
+        line = &line[read..];
     }
-    spelled + push_paged(out, &line[from..], paged)
 }
 
-/// 맨 앞의 세 바이트가 넘는 UTF-8 글자.
-fn long_char(bytes: &[u8]) -> Option<char> {
+/// 맨 앞의 UTF-8 글자.
+fn utf8_char(bytes: &[u8]) -> Option<char> {
     let head = bytes.get(..4).unwrap_or(bytes);
-    let c = head.utf8_chunks().next()?.valid().chars().next()?;
-    (c.len_utf8() > 2).then_some(c)
-}
-
-/// 코드 페이지로 풀어 붙인다. 풀리지 않으면 UTF-8 이 아닌 바이트를 `\xNN` 으로 적고 그 수를 돌려준다.
-fn push_paged(out: &mut String, bytes: &[u8], paged: &dyn Fn(&[u8]) -> Option<String>) -> usize {
-    if bytes.is_ascii() {
-        out.extend(bytes.iter().map(|b| char::from(*b)));
-        return 0;
-    }
-    // 상한에서 잘린 출력은 글자의 반쪽으로 끝날 수 있다.
-    let most = &bytes[..bytes.len() - 1];
-    let (rest, mut spelled) = if let Some(s) = paged(bytes) {
-        out.push_str(&s);
-        return 0;
-    } else if let Some(s) = paged(most).filter(|_| !most.is_empty()) {
-        out.push_str(&s);
-        (&bytes[most.len()..], 0)
-    } else {
-        (bytes, 0)
-    };
-    for chunk in rest.utf8_chunks() {
-        out.push_str(chunk.valid());
-        for b in chunk.invalid() {
-            spelled += 1;
-            out.push_str(&format!("\\x{b:02X}"));
-        }
-    }
-    spelled
+    head.utf8_chunks().next()?.valid().chars().next()
 }
 
 #[cfg(test)]
@@ -130,6 +118,34 @@ mod tests {
         assert_eq!(read(SAID, &korean), MEANT);
     }
 
+    /// 두 글자에 걸친 `\xEA\xB8\xA6` 은 UTF-8 한 글자와 같은 바이트다.
+    #[test]
+    fn two_letters_are_not_taken_for_one_of_utf8() {
+        let korean = |bytes: &[u8]| match bytes {
+            b"\xBA\xEA\xB8\xA6" => Some("브를".to_owned()),
+            b"\xBA\xEA" => Some("브".to_owned()),
+            b"\xB8\xA6" => Some("를".to_owned()),
+            b"\xE9\xA9\xB0\xA1" => Some("要가".to_owned()),
+            _ => None,
+        };
+        assert_eq!(read(b"\xBA\xEA\xB8\xA6", &korean), "브를");
+        // 첫 바이트부터 UTF-8 과 같기도 하다(한자).
+        assert_eq!(read(b"\xE9\xA9\xB0\xA1", &korean), "要가");
+        // 읽지 못하는 바이트가 든 줄에서도 그렇다.
+        assert_eq!(read(b"\xBA\xEA\xB8\xA6\xFF", &korean), "브를\\xFF");
+        assert_eq!(read("✓ ".as_bytes(), &korean), "✓ ");
+    }
+
+    /// 한 바이트가 한 글자인 페이지는 무엇이든 풀린다 — 긴 UTF-8 글자를 먼저 지킨다.
+    #[test]
+    fn a_page_of_single_bytes_does_not_swallow_utf8() {
+        let latin = |bytes: &[u8]| Some(bytes.iter().map(|b| char::from(*b)).collect::<String>());
+        assert_eq!(read("✓ caf\u{e9} 🙂\n".as_bytes(), &latin), "✓ café 🙂\n");
+        assert_eq!(read(b"\xE2\x9C\x93 caf\xE9\n", &latin), "✓ café\n");
+        // 같은 줄의 두 바이트 글자는 어느 쪽인지 알 수 없어 페이지의 것으로 본다.
+        assert_eq!(read(b"\xC3\xA9 \xE9", &latin), "Ã© é");
+    }
+
     #[test]
     fn utf8_stays_as_it_is_even_beside_the_other() {
         for s in ["", "plain\n", "한글 é ✓ 🙂\n", "\u{FFFD}"] {
@@ -146,9 +162,14 @@ mod tests {
         assert_eq!(read(b"\xC2\xA1\xFF", &none), "¡\\xFF");
         // 잘려 반쪽만 남은 글자.
         assert_eq!(read(b"\xB0\xA1\xB0", &korean), "가\\xB0");
-        // 글이 아닌 것은 늘리지 않는다.
-        let binary = vec![0xFF; SPELLED_MAX + 1];
-        assert_eq!(read(&binary, &none).chars().count(), binary.len());
+        // 글이 아닌 것은 다 늘리지 않는다. 읽은 것은 그 앞뒤의 것도 남는다.
+        for (more, wide) in [(0, 0), (1, 1), (100, 100)] {
+            let mut bytes = SAID.to_vec();
+            bytes.extend(vec![0xFF; SPELLED_MAX + more]);
+            bytes.extend(SAID);
+            let spelled = "\\xFF".repeat(SPELLED_MAX) + &"\u{FFFD}".repeat(wide);
+            assert_eq!(read(&bytes, &korean), format!("{MEANT}{spelled}{MEANT}"));
+        }
     }
 
     /// 진짜 `cmd` 가 코드 페이지 949 에서 낸 바이트가 위의 것과 같다.
@@ -178,6 +199,10 @@ mod tests {
         let said = b"\x90\x81\xA6\x81 \x99\xA1\x93e \xB6A\xA6\x81 \xA1w\x9Dw";
         assert_eq!(read(said, &page), "내부 또는 외부 명령");
         assert_eq!(read("한글\n".as_bytes(), &page), "한글\n");
+        assert_eq!(
+            read(&["✓ ".as_bytes(), said, b"\xFF"].concat(), &page),
+            "✓ 내부 또는 외부 명령\\xFF"
+        );
         // 그 페이지에 없는 바이트.
         assert_eq!(read(b"a\xFF", &page), "a\\xFF");
     }

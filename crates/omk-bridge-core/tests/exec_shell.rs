@@ -213,12 +213,10 @@ fn text_that_is_not_utf8_is_not_lost() {
     }
     let r = exec(&c, "type a.txt 1>&2 & type b.txt & exit /b 3");
     assert_eq!(r["exitCode"], json!(3));
-    for stream in ["stderr", "stdout"] {
-        let said = r[stream].as_str().unwrap();
-        assert!(said.starts_with("ok "), "{stream}: {said}");
-        assert!(
-            !said.contains('\u{FFFD}') && said.trim() != "ok",
-            "{stream}: {said}"
-        );
+    // 한국어 Windows 의 페이지(949)와 영어·서유럽의 것(437·850).
+    for (stream, korean, western) in [("stderr", "ok 가", "ok ░í"), ("stdout", "ok 나", "ok │¬")]
+    {
+        let said = r[stream].as_str().unwrap().trim_end();
+        assert!([korean, western].contains(&said), "{stream}: {said}");
     }
 }
