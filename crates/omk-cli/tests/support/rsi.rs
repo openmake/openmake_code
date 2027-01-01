@@ -123,7 +123,12 @@ impl Fake {
     fn answer(&self, mut s: TcpStream) {
         let Some(q) = request(&mut s) else { return };
         let line = q.line.clone();
-        self.state.lock().unwrap().seen.push(q.clone());
+        // 받은 것을 본 쪽이 `wait` 를 바로 바꿀 수 있다 — 받은 때의 것을 따른다.
+        let wait = {
+            let mut s = self.state.lock().unwrap();
+            s.seen.push(q.clone());
+            s.wait.clone()
+        };
         let mut tag = String::new();
         let reply = if line == "GET /api/v1/models" {
             let (slow, models) = {
@@ -169,7 +174,6 @@ impl Fake {
                     .or(s.rsi.clone().map(old))
             }
         } else {
-            let wait = self.state.lock().unwrap().wait.clone();
             if let Some(done) = wait {
                 until("RSI 요청의 끝", || done());
             }
