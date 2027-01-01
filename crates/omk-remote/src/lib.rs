@@ -1,8 +1,9 @@
-//! 폰 화면과 PC 사이의 암호와 전송 — 짝짓기, 맺기, 묶음 잠그기, 패스키 확인.
+//! 폰 화면과 PC 사이의 암호와 전송 — 짝짓기, 맺기, 묶음 잠그기, 패스키 확인, 허락의 상태.
 //!
 //! 순수한 라이브러리다. 소켓도 시계도 보관함도 쓰지 않는다. 언제까지 기다릴지(QR 2분, 맺기 10초), 누구의 물음인지, 무엇을 돌릴지는 부르는 쪽의 일이다.
 //! 상대의 바이트는 믿지 않는다 — 크기를 먼저 보고, 받은 수로 메모리를 잡지 않는다. 하나라도 어긋나면 [`Error`] 이고, 그 연결은 끝이다.
 
+mod approvals;
 mod handshake;
 mod json;
 mod keys;
@@ -14,6 +15,7 @@ mod wire;
 
 use std::fmt;
 
+pub use approvals::{Approvals, Check, Checked, ENDED_MAX, Line, Now, Out, Questions, Shown};
 pub use handshake::{DeskWaiting, Phone, resume};
 pub use keys::{Hidden, Identity};
 pub use message::{Ask, ID_MAX, Json, ToDesk, ToPhone};

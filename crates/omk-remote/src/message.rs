@@ -1,6 +1,6 @@
 //! 묶음의 속글. 첫 바이트가 갈래다. 길이가 정해진 것은 딱 맞아야 하고, 남는 바이트가 있으면 거절한다.
 //!
-//! 언제 무엇을 받을 수 있는지(차례)는 부르는 쪽이 본다.
+//! 언제 무엇을 받을 수 있는지(차례)는 여기서 보지 않는다. 다시 이은 연결은 [`crate::Approvals`] 가, 짝짓는 연결은 부르는 쪽이 본다.
 
 use crate::json::{is_one, is_shown};
 use crate::passkey::{AUTH_DATA, Answer, CLIENT, Enrollment};
