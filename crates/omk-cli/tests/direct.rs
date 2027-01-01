@@ -195,6 +195,7 @@ fn a_direct_openmake_server_gets_the_whole_conversation() {
     let read = || asks("read", json!({"path": "a.txt"}));
     let busy = || (503, "application/json", "{}".to_owned());
     let gone = || (404, "application/json", "{}".to_owned());
+    let odd = |body: &str| (200, "application/json", body.to_owned());
     let ours = || listed(&[("hasa:x", "hasa"), ("m", "openmake")]);
     for (replies, asked_again, raw) in [
         (vec![ours(), read(), says("끝")], 0, true),
@@ -203,9 +204,34 @@ fn a_direct_openmake_server_gets_the_whole_conversation() {
         // 목록이 없는 서버는 OpenMake 가 아니다. 다시 묻지 않는다.
         (vec![gone(), read(), says("끝")], 0, false),
         (vec![listed(&[("m", "vllm")]), read(), says("끝")], 0, false),
+        // 목록이 아닌 답과 이름 없는 모델로는 알아볼 수 없다.
+        (
+            vec![odd(r#"{"object":"list""#), read(), says("끝")],
+            0,
+            false,
+        ),
+        (
+            vec![
+                odd(r#"{"object":"list","data":"openmake"}"#),
+                read(),
+                says("끝"),
+            ],
+            0,
+            false,
+        ),
+        (
+            vec![
+                odd(r#"{"object":"list","data":[{"owned_by":"openmake"},7]}"#),
+                read(),
+                says("끝"),
+            ],
+            0,
+            false,
+        ),
     ] {
         let (url, server) = serve(replies);
-        let pc = Pc::new();
+        let (login, login_url) = quiet();
+        let pc = Pc::logged_in(&login_url);
         std::fs::write(pc.work.join("a.txt"), "값 7").unwrap();
         providers(
             &pc,
@@ -216,6 +242,13 @@ fn a_direct_openmake_server_gets_the_whole_conversation() {
         let r = pc.run(&["agent", "질문", "--model", "m"]);
         assert_eq!((r.code, r.out.as_str()), (Some(0), "끝\n"), "{}", r.err);
         let seen = server.join().unwrap();
+        // 원본 호출 모드에서도 로그인 키는 가지 않는다.
+        for asked in &seen {
+            let asked = asked.to_lowercase();
+            assert!(!asked.contains("x-api-key"), "{asked}");
+            assert!(!asked.contains(&support::KEY.to_lowercase()), "{asked}");
+        }
+        assert_untouched(&login);
         let (lists, calls) = seen.split_at(1 + asked_again);
         assert!(lists.iter().all(|a| a.starts_with("GET /api/v1/models ")));
         assert_eq!(calls.len(), 2);

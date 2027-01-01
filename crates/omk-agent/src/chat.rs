@@ -475,7 +475,7 @@ impl ChatClient {
         let asked = async { self.http.models().await?.json().await };
         let r = asked.await;
         if self.http.is_direct() {
-            let ours = |m: &Value| m["owned_by"] == "openmake";
+            let ours = |m: &Value| m["id"].is_string() && m["owned_by"] == "openmake";
             let openmake = |v: &Value| v["data"].as_array().is_some_and(|l| l.iter().any(ours));
             // 목록이 없다거나 주지 않겠다는 답은 답이다.
             let unsure = match &r {
