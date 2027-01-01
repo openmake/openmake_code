@@ -11,8 +11,8 @@ use crate::tools::{Cause, ToolResult, stderr_of};
 const SAME_CALL_MAX: usize = 3;
 /// 인자는 달라도 같은 도구가 같은 글로 잇달아 실패한 수.
 const SAME_REASON_MAX: usize = 5;
-/// 비슷한 실패가 이어진 수 — 같은 호출인데 글이 다르거나, 같은 도구의 오류 글(stderr)만 같다. 이만큼이면 말해 주고, 이만큼이면 멈춘다. 글이
-/// 바뀌면 새로 알게 되는 것이 있을 수 있어 더 기다린다.
+/// 비슷한 실패가 이어진 수 — 같은 도구의 글이나 오류 글(stderr)이 같다. 이만큼이면 말해 주고, 이만큼이면 멈춘다. 글이 바뀌면 새로 알게 되는 것이 있을
+/// 수 있어 더 기다린다. 같은 호출이라도 오류가 그때마다 다르면 지켜보는 것일 수 있어 말해 주기만 한다.
 const ALIKE_HINT: usize = 3;
 const ALIKE_MAX: usize = 8;
 /// 새로 알게 된 것이 없는 응답이 이어진 수. 모델이 한 번에 부른 것을 묶어 하나로 센다. 처음의 것은 세지 않는다 — 같은 묶음이면 세 번째에 말해 주고
@@ -42,6 +42,8 @@ pub(crate) struct Repeats {
     same_call: usize,
     same_reason: usize,
     alike: usize,
+    /// 같은 호출이 글이 어떻든 잇달아 실패한 수.
+    again: usize,
     /// 호출마다 마지막 결과와 그것을 본 응답. 결과가 앞의 것과 다르면 그 사이에 무엇이 바뀐 것이다 — 전에 본 꼴로 돌아왔어도 그렇다.
     seen: Vec<(Call, String, usize)>,
     /// 지금이 몇 번째 응답인가.
@@ -59,23 +61,30 @@ impl Repeats {
         let args = serde_json::from_str(&call.arguments)
             .unwrap_or_else(|_| Value::String(call.arguments.clone()));
         let this = (call.name.clone(), args);
-        let limit = self.count_failures(&this, r);
-        self.called = true;
-        match self.seen.iter_mut().find(|(call, ..)| *call == this) {
-            Some((_, text, at)) => {
-                self.fresh |= *text != r.text;
-                text.clone_from(&r.text);
-                *at = self.now;
-            }
+        let known = self.seen.iter().position(|(call, ..)| *call == this);
+        let new = match known.and_then(|i| self.seen.get(i)) {
+            Some((_, text, _)) => *text != r.text,
+            // 인자만 바꿔 같은 까닭으로 실패한 것은 새로운 것이 아니다.
             None => {
-                self.fresh = true;
-                self.seen.push((this, r.text.clone(), self.now));
+                r.ok || !tells_why(r)
+                    || !self
+                        .seen
+                        .iter()
+                        .any(|(c, text, _)| c.0 == this.0 && *text == r.text)
             }
+        };
+        let limit = self.count_failures(&this, r, new);
+        self.called = true;
+        self.fresh |= new;
+        let last = (this, r.text.clone(), self.now);
+        match known.and_then(|i| self.seen.get_mut(i)) {
+            Some(kept) => *kept = last,
+            None => self.seen.push(last),
         }
+        let n = self.alike.max(self.again);
         if let Some(times) = limit {
             Repeat::Failed(times)
-        } else if self.alike >= ALIKE_HINT {
-            let n = self.alike;
+        } else if !r.ok && n >= ALIKE_HINT {
             Repeat::Hint(format!(
                 "{MARK}비슷한 실패가 {n}번 이어졌습니다 — 그대로나 인자만 바꿔 다시 부르지 말고 다른 길을 찾거나 지금 아는 것으로 답하세요"
             ))
@@ -103,28 +112,26 @@ impl Repeats {
     }
 
     /// 멈춰야 하면 잇달아 실패한 수.
-    fn count_failures(&mut self, call: &Call, r: &ToolResult) -> Option<usize> {
+    fn count_failures(&mut self, call: &Call, r: &ToolResult, new: bool) -> Option<usize> {
         if r.ok {
-            self.failed = None;
-            (self.same_call, self.same_reason, self.alike) = (0, 0, 0);
+            (self.same_call, self.same_reason, self.again) = (0, 0, 0);
+            // 이미 본 것을 다시 본 것은 비슷한 실패를 끊지 않는다.
+            if new {
+                (self.failed, self.alike) = (None, 0);
+            }
             return None;
         }
         let before = self.failed.replace((call.clone(), r.text.clone()));
         let why = tells_why(r);
-        let (same_call, same_reason, alike) = before.map_or((false, false, false), |(c, t)| {
-            let (again, text) = (c == *call, t == r.text);
-            let tool = c.0 == call.0 && why;
+        let (again, text, tool, error) = before.map_or((false, false, false, false), |(c, t)| {
             let error = stderr_of(&t).is_some_and(|e| stderr_of(&r.text) == Some(e));
-            (
-                again && text,
-                tool && text,
-                again || tool && (text || error),
-            )
+            (c == *call, t == r.text, c.0 == call.0 && why, error)
         });
         let next = |times: usize, same: bool| if same { times + 1 } else { 1 };
-        self.same_call = next(self.same_call, same_call);
-        self.same_reason = next(self.same_reason, same_reason);
-        self.alike = next(self.alike, alike);
+        self.same_call = next(self.same_call, again && text);
+        self.same_reason = next(self.same_reason, tool && text);
+        self.alike = next(self.alike, tool && (text || error));
+        self.again = next(self.again, again);
         [
             (self.same_call, SAME_CALL_MAX),
             (self.same_reason, SAME_REASON_MAX),
@@ -337,14 +344,64 @@ mod tests {
         // 오류 글이 없으면 출력이 까닭이다.
         let calls = (0..20).map(|i| vec![(head(i), noisy(i, ""))]);
         assert_eq!(told_and_stopped(calls), (0, 0));
-        // 같은 호출이 그때마다 다르게 실패한다.
+        // 같은 호출이 그때마다 다르게 실패한다 — 지켜보는 것일 수 있다.
         let calls = (0..20).map(|i| vec![(head(1), noisy(i, ""))]);
-        assert_eq!(told_and_stopped(calls), (3, 8));
+        assert_eq!(told_and_stopped(calls), (3, 0));
+        let calls = (0..20).map(|i| {
+            let waiting = format!("종료 코드: 1\n--- stderr ---\n{i}개 남음");
+            vec![(head(1), why(&waiting))]
+        });
+        assert_eq!(told_and_stopped(calls), (3, 0));
         // 까닭이 없는 실패와 사용자의 거절은 호출마다 다른 것이다.
         let silent = (0..9).map(|i| vec![(head(i), why("종료 코드: 1"))]);
         assert_eq!(told_and_stopped(silent), (0, 0));
         let refused = (0..9).map(|i| vec![(head(i), failed("거부했습니다", Cause::Rejected))]);
         assert_eq!(told_and_stopped(refused), (0, 0));
+    }
+
+    /// 이미 본 성공을 곁들여도 비슷한 실패는 이어진 것이다.
+    #[test]
+    fn an_old_result_beside_the_same_failure() {
+        let head = |i: usize| call("exec", &format!("[{i}]"));
+        let error = |out: &str| {
+            let text = format!("종료 코드: 1{out}\n--- stderr ---\n없는 명령");
+            failed(&text, Cause::Exit(1))
+        };
+        let same = |i: usize| vec![empty(), (head(i), error(""))];
+        assert_eq!(told_and_stopped((0..20).map(same)), (3, 6));
+        let noisy = |i: usize| (head(i), error(&format!("\n--- stdout ---\n{i}")));
+        let calls = (0..20).map(|i| vec![empty(), noisy(i)]);
+        assert_eq!(told_and_stopped(calls), (3, 8));
+        // 처음 본 성공은 새로운 것이라 그 뒤부터 센다.
+        let calls = (0..20).map(|i| vec![noisy(i), empty()]);
+        assert_eq!(told_and_stopped(calls), (4, 9));
+        // 두 가지 실패를 번갈아 해도 새로운 것은 없다.
+        let other = |i: usize| {
+            (
+                call("read", &format!("[{i}]")),
+                failed("종료 코드: 1\n없음", Cause::Exit(1)),
+            )
+        };
+        let calls = (0..20).map(|i| vec![(head(i), error("")), other(i)]);
+        assert_eq!(told_and_stopped(calls).1, 6);
+        // 곁들인 것이 새로우면 나아가고 있다.
+        let calls = (0..20).map(|i| {
+            let new = (call("list", &format!("[{i}]")), done("파일"));
+            vec![new, (head(i), error(""))]
+        });
+        assert_eq!(told_and_stopped(calls), (0, 0));
+    }
+
+    /// 말은 실패한 결과에만 붙는다.
+    #[test]
+    fn an_old_result_is_not_called_a_failure() {
+        let mut repeats = Repeats::default();
+        let error = failed("종료 코드: 1\n없는 명령", Cause::Exit(1));
+        repeats.note(&empty().0, &empty().1);
+        for i in 0..4 {
+            repeats.note(&call("exec", &format!("[{i}]")), &error);
+        }
+        assert_eq!(repeats.note(&empty().0, &empty().1), Repeat::No);
     }
 
     #[test]
