@@ -1,6 +1,6 @@
 //! macOS — 알림, 열기, 옛 앱, 신호.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -122,6 +122,12 @@ pub fn activate() {
         #[allow(deprecated)]
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
+}
+
+/// 폴더 고르기 창. 주 스레드에서 부르고, 고르기는 비동기로 기다린다.
+pub fn pick_folder(prompt: String) -> impl Future<Output = Option<PathBuf>> + Send {
+    let picked = rfd::AsyncFileDialog::new().set_title(prompt).pick_folder();
+    async { picked.await.map(PathBuf::from) }
 }
 
 pub fn trash(path: &Path) {
