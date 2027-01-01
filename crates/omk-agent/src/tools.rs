@@ -295,6 +295,11 @@ pub fn exit_code(text: &str) -> Option<i32> {
     text.lines().next()?.strip_prefix(EXIT)?.trim().parse().ok()
 }
 
+/// `exec` 의 결과 글에 적힌 오류 글.
+pub(crate) fn stderr_of(text: &str) -> Option<&str> {
+    Some(text.rsplit_once("\n--- stderr ---\n")?.1)
+}
+
 /// 명령 결과 — 종료 코드가 0 이 아니면 실패다.
 fn exec_result(r: &BridgeResult, clean: &dyn Fn(&str) -> String) -> ToolResult {
     let code = r.exit_code.unwrap_or(1);
