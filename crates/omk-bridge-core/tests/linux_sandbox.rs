@@ -11,7 +11,7 @@ mod support;
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -99,8 +99,6 @@ struct Bridge {
     core: BridgeCore,
     folder: String,
     asked: Arc<Mutex<Vec<bool>>>,
-    /// 켜면 네트워크 없이 허락한다.
-    offline: Arc<AtomicBool>,
 }
 
 impl Bridge {
@@ -124,8 +122,6 @@ impl Bridge {
     ) -> Bridge {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&asked);
-        let offline = Arc::new(AtomicBool::new(false));
-        let off = Arc::clone(&offline);
         let mut env = vec![
             ("PATH", "/usr/bin:/bin"),
             ("HOME", home.0.as_str()),
@@ -135,12 +131,7 @@ impl Bridge {
         let host = ExecHost {
             confirm: Box::new(move |r| {
                 seen.lock().unwrap().push(r.confined);
-                let answer = if off.load(Ordering::SeqCst) {
-                    ConfirmAnswer::YesOffline
-                } else {
-                    ConfirmAnswer::Yes
-                };
-                Box::pin(async move { answer })
+                Box::pin(async { ConfirmAnswer::Yes })
             }),
             env: env
                 .into_iter()
@@ -166,7 +157,6 @@ impl Bridge {
             core,
             folder: folder.to_owned(),
             asked,
-            offline,
         }
     }
     fn exec(&self, command: &str) -> Value {
@@ -1790,20 +1780,5 @@ fn a_long_command_is_confined_and_ends_with_its_handle() {
             drop(child);
             assert_eq!(pids.iter().map(|p| dies(*p)).collect::<Vec<_>>(), [true; 2]);
         });
-    }
-}
-
-/// 네트워크 없이 하라는 허락은 bwrap 이 돌아도 듣지 않는다 — 열려 있는 유닉스 소켓까지 막지 못한다.
-#[test]
-fn an_offline_approval_does_not_run() {
-    let home = Home::new();
-    let root = home.root();
-    for opt_out in [false, true] {
-        let b = Bridge::new(&home, &root, opt_out, EXEC_TIMEOUT_MS);
-        b.offline.store(true, Ordering::SeqCst);
-        let r = b.exec("echo x > ran");
-        assert_eq!(r["ok"], json!(false), "{r}");
-        assert_eq!(b.asked.lock().unwrap().len(), 1, "묻고 나서 거절한다");
-        assert!(std::fs::metadata(format!("{root}/ran")).is_err());
     }
 }

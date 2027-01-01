@@ -4,11 +4,9 @@
 
 use std::collections::BTreeSet;
 
-use omk_bridge_conn::sha256_hex;
-use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 
-use crate::chat::{Message, ToolCall, Whole};
+use crate::chat::{Message, ToolCall};
 use crate::conversation::{Conversation, Finish, Halt, How, Settled};
 use crate::received::Received;
 use crate::todo::{ITEMS_MAX, TEXT_MAX, TodoItem, TodoState};
@@ -104,62 +102,16 @@ pub(crate) fn message(n: usize, m: &Message, beside: &Beside<'_>) -> String {
     v.to_string()
 }
 
-/// 세션의 이름과, 첫 줄 뒤에 적힌 줄 모두를 차례대로 이은 해시. 끝의 줄이 이 세션의 그 앞의 기록에 대한 것인지 알아본다.
-///
-/// 우연히 어긋난 것을 찾는 것이지, 파일을 고칠 수 있는 사람을 막는 것이 아니다 — 열쇠가 없어 누구나 다시 셀 수 있다.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Chain {
-    session: String,
-    lines: String,
-}
-
-impl Chain {
-    pub(crate) fn name(&mut self, session: &str) {
-        session.clone_into(&mut self.session);
-    }
-
-    pub(crate) fn add(&mut self, line: &[u8]) {
-        let mut all = std::mem::take(&mut self.lines).into_bytes();
-        all.push(b'\n');
-        all.extend_from_slice(line);
-        self.lines = sha256_hex(&all);
-    }
-
-    /// 답이 있는 끝(`done`)의 봉인 — 판정과 기록의 수까지 묶는다. 한 칸만 바뀌어도 달라진다.
-    fn seal(&self, answer: &str, n: usize) -> String {
-        let all = json!([self.session, self.lines, "done", answer, n]);
-        sha256_hex(all.to_string().as_bytes())
-    }
-}
-
 /// 질문 하나의 끝. 옛 판은 모르는 종류라고 알리고 건너뛴다.
-///
-/// 답이 있으면 온전한지(`answer`), 그때까지의 기록의 수(`n`), 그것들과 세션과 앞에 적힌 줄의 해시(`of`)를 함께 적는다. 0.16.6 까지의 판은 세 칸을 쓰지 않는다고 알리고 끝은 그대로 읽는다.
-pub(crate) fn end(how: Finish, n: usize, before: &Chain) -> String {
-    let answer = match how {
-        Finish::Done(Whole::Yes) => "whole",
-        Finish::Done(Whole::Cut) => "cut",
-        Finish::Done(Whole::Unknown) => "unknown",
-        Finish::Stopped => return json!({"type": "end", "how": "stopped"}).to_string(),
-        Finish::Failed => return json!({"type": "end", "how": "failed"}).to_string(),
+pub(crate) fn end(how: Finish) -> String {
+    let how = match how {
+        Finish::Done => "done",
+        Finish::Stopped => "stopped",
+        Finish::Failed => "failed",
         // 모르는 `how` 는 끝을 모르는 것으로 읽힌다. 칸을 더하면 그 줄을 읽지 못하는 판이 있다.
-        Finish::Halted(why) => return json!({"type": "end", "how": why.name()}).to_string(),
+        Finish::Halted(why) => why.name(),
     };
-    json!({"type": "end", "how": "done", "answer": answer, "n": n, "of": before.seal(answer, n)})
-        .to_string()
-}
-
-/// 답이 온전했나. `len` 과 `before` 는 지금까지 읽은 기록의 수와 줄의 해시 — 이것으로 다시 센 것이 적힌 것과 다르면 그 답의 판정인지 모른다.
-fn whole(f: &mut Fields, len: usize, before: &Chain) -> Whole {
-    let (answer, n, of) = (f.text("answer"), f.number("n"), f.text("of"));
-    let Some(answer) = answer.filter(|a| n == Some(len) && of == Some(before.seal(a, len))) else {
-        return Whole::Unknown;
-    };
-    match answer.as_str() {
-        "whole" => Whole::Yes,
-        "cut" => Whole::Cut,
-        _ => Whole::Unknown,
-    }
+    json!({"type": "end", "how": how}).to_string()
 }
 
 /// 도구의 끝. 적혀 있지 않거나 모르는 말이면 `None` — 짐작하지 않는다.
@@ -219,34 +171,9 @@ pub(crate) fn task(turn: usize, call_id: &str, agent: &str, entry: &str) -> Stri
 /// 꺼낸 필드는 지운다 — 남는 것이 모르는 필드다.
 struct Fields(Map<String, Value>);
 
-/// 같은 칸이 두 번 나오면 어느 것이 맞는지 모르므로 읽지 않는다.
-impl<'de> Deserialize<'de> for Fields {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Once;
-        impl<'de> Visitor<'de> for Once {
-            type Value = Fields;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("칸이 한 번씩만 나오는 객체")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
-                let mut fields = Map::new();
-                while let Some((k, v)) = map.next_entry::<String, Value>()? {
-                    if fields.insert(k, v).is_some() {
-                        return Err(Error::custom("두 번 나온 칸"));
-                    }
-                }
-                Ok(Fields(fields))
-            }
-        }
-        d.deserialize_map(Once)
-    }
-}
-
 impl Fields {
     fn parse(line: &[u8]) -> Option<Fields> {
-        serde_json::from_slice(line).ok()
+        serde_json::from_slice(line).ok().map(Fields)
     }
 
     fn text(&mut self, k: &str) -> Option<String> {
@@ -359,7 +286,7 @@ fn inner(entry: Map<String, Value>) -> Option<(Message, Option<Settled>)> {
 const LINK: &[u8] = br#""type":"link""#;
 
 /// 기록 한 줄. 꼴이 다르면 `None`.
-fn apply(line: &[u8], before: &Chain, c: &mut Conversation, notes: &mut Notes) -> Option<()> {
+fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
     let mut f = Fields::parse(line)?;
     let kind = f.text("type")?;
     let done = match kind.as_str() {
@@ -421,9 +348,13 @@ fn apply(line: &[u8], before: &Chain, c: &mut Conversation, notes: &mut Notes) -
             true
         }
         "end" => {
+            // 0.16.7 부터 0.16.9 까지의 판이 함께 적은 칸이다. 쓰지 않으므로 알리지도 않는다.
+            for name in ["answer", "n", "of"] {
+                f.0.remove(name);
+            }
             // 모르는 말이면 끝을 모르는 것으로 둔다.
             c.restore_end(match f.text("how")?.as_str() {
-                "done" => Some(Finish::Done(whole(&mut f, c.len(), before))),
+                "done" => Some(Finish::Done),
                 "stopped" => Some(Finish::Stopped),
                 "failed" => Some(Finish::Failed),
                 how => Halt::named(how).map(Finish::Halted),
@@ -500,12 +431,8 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, String> {
     let mut lines = bytes.split(|b| *b == b'\n');
     let header = header(lines.next().unwrap_or_default(), &mut notes)?;
     let mut conversation = Conversation::default();
-    let mut chain = Chain::default();
-    chain.name(&header.id);
-    for (i, line) in lines.enumerate().filter(|(_, line)| !line.is_empty()) {
-        let read = apply(line, &chain, &mut conversation, &mut notes);
-        chain.add(line);
-        if read.is_none() {
+    for (i, line) in lines.enumerate() {
+        if !line.is_empty() && apply(line, &mut conversation, &mut notes).is_none() {
             notes.broken.push(i + 2);
             // 그 앞에 적힌 곳은 마지막으로 붙은 곳이 아니다.
             if line.windows(LINK.len()).any(|w| w == LINK) {
@@ -513,15 +440,10 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, String> {
             }
         }
     }
-    conversation.restore_chain(chain);
     notes.strays = conversation.strays();
-    let notices = notes.told();
-    if !notices.is_empty() {
-        conversation.doubt_ends();
-    }
     Ok(Loaded {
         header,
         conversation,
-        notices,
+        notices: notes.told(),
     })
 }

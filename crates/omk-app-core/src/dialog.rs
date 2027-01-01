@@ -25,11 +25,7 @@ use crate::l10n::{Given, Line, Strings, Text, Told};
 use crate::sessions::Doomed;
 use crate::update::UpdateBlock;
 
-mod away;
 mod early;
-
-pub(crate) use away::hidden;
-pub use away::{Asks, Hide, Piece};
 
 pub use early::FactView;
 
@@ -92,40 +88,7 @@ pub struct Exec {
     pub skill: Option<SkillFile>,
 }
 
-/// 어디에서 답할 수 있는가 — 다른 화면(같은 사용자의 두 번째 화면)이 답해도 되는 물음인가.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Reach {
-    Anywhere,
-    DeskOnly,
-}
-
-/// 물음을 보는 화면 — 책상과, 멀리 있는 화면마다 따로 센다. 번호를 아는 것이 곧 그 자리다.
-/// 자리 값은 연결 계층이 쥔다 — 상대가 보낸 값으로 받지 않는다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Seat {
-    Desk,
-    Away(u64),
-}
-
 impl Ask {
-    /// 갈래를 모두 적는다 — 새 종류가 생기면 컴파일이 멈춰 여기서 정하게 한다.
-    /// 가둔 명령은 네트워크를 쓸 수 있다 — 멀리서 허락을 열기 전에 정한다.
-    pub fn reach(&self) -> Reach {
-        match self {
-            Ask::Exec(e) => match e.kind {
-                ConfirmKind::Exec if e.sandbox && !e.long => Reach::Anywhere,
-                ConfirmKind::Exec => Reach::DeskOnly,
-                ConfirmKind::Tool => Reach::DeskOnly,
-                ConfirmKind::Upload => Reach::DeskOnly,
-            },
-            Ask::Change(_) => Reach::Anywhere,
-            Ask::Mcp(_) => Reach::DeskOnly,
-            Ask::Early(_) => Reach::DeskOnly,
-            Ask::Undo { .. } => Reach::DeskOnly,
-        }
-    }
-
     /// "모두"를 내놓는가. 명령은 Windows 에 샌드박스가 없어 거기서는 언제나 거짓이다.
     pub fn offers_all(&self) -> bool {
         match self {
@@ -192,42 +155,11 @@ pub enum Kind {
 struct Item {
     id: u64,
     kind: Kind,
-    /// 화면마다 이 창을 처음 가져간 때.
-    shown: Vec<(Seat, Instant)>,
-    /// 다른 화면마다 조각을 어떤 꼴로 냈는가 — 낸 것만 받았다고 적고, `Anywhere` 로 낸 것만 답을 받는다.
-    sent: Vec<(Seat, Reach)>,
+    /// 화면이 이 창을 처음 가져간 때.
+    shown: Option<Instant>,
 }
 
 impl Item {
-    fn shown_at(&self, seat: Seat) -> Option<Instant> {
-        self.shown.iter().find(|(s, _)| *s == seat).map(|(_, t)| *t)
-    }
-
-    fn mark_shown(&mut self, seat: Seat, now: Instant) -> Instant {
-        if let Some(t) = self.shown_at(seat) {
-            return t;
-        }
-        self.shown.push((seat, now));
-        now
-    }
-
-    fn sent_as(&self, seat: Seat) -> Option<Reach> {
-        self.sent.iter().find(|(s, _)| *s == seat).map(|(_, r)| *r)
-    }
-
-    /// 앞에 낸 것과 꼴이 다르면 받은 때를 지운다 — 새 조각을 그린 때부터 다시 센다.
-    fn mark_sent(&mut self, seat: Seat, reach: Reach) {
-        if self.sent_as(seat) != Some(reach) {
-            self.forget(seat);
-            self.sent.push((seat, reach));
-        }
-    }
-
-    fn forget(&mut self, seat: Seat) {
-        self.shown.retain(|(s, _)| *s != seat);
-        self.sent.retain(|(s, _)| *s != seat);
-    }
-
     fn is_fetching(&self) -> bool {
         matches!(&self.kind, Kind::Message(m) if m.then == Then::Fetching)
     }
@@ -290,8 +222,6 @@ fn dismissed(m: &Message) -> Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Yes,
-    /// 이번 한 번, 네트워크 없이 — 다른 화면에서 명령을 허락할 때만 낸다.
-    YesOffline,
     All,
     No,
 }
@@ -300,7 +230,6 @@ impl From<Answer> for ConfirmAnswer {
     fn from(a: Answer) -> ConfirmAnswer {
         match a {
             Answer::Yes => ConfirmAnswer::Yes,
-            Answer::YesOffline => ConfirmAnswer::YesOffline,
             Answer::All => ConfirmAnswer::All,
             Answer::No => ConfirmAnswer::No,
         }
@@ -389,13 +318,11 @@ impl Dialogs {
         let item = Item {
             id: self.seq,
             kind,
-            shown: Vec::new(),
-            sent: Vec::new(),
+            shown: None,
         };
         if let Some(i) = at {
             // 물러난 것은 다시 보일 때부터 [`ARM`] 을 센다.
-            self.queue[i].shown.clear();
-            self.queue[i].sent.clear();
+            self.queue[i].shown = None;
             self.queue.insert(i, item);
         } else {
             self.queue.push_back(item);
@@ -439,7 +366,7 @@ impl Dialogs {
     /// 화면이 지금 창을 가져간다 — 이때부터 [`ARM`] 을 센다.
     pub fn view(&mut self, s: &Strings, now: Instant) -> Option<View> {
         let item = self.queue.front_mut()?;
-        let shown = item.mark_shown(Seat::Desk, now);
+        let shown = *item.shown.get_or_insert(now);
         let left = ARM.saturating_sub(now.saturating_duration_since(shown));
         let arm_ms = u64::try_from(left.as_millis()).unwrap_or(0);
         let button = |id: &str, label: String, arms: bool| ButtonView {
@@ -529,7 +456,7 @@ impl Dialogs {
             return None;
         }
         let armed = front
-            .shown_at(Seat::Desk)
+            .shown
             .is_some_and(|t| now.saturating_duration_since(t) >= ARM);
         if !armed {
             return None;

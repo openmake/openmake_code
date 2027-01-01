@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::PathBuf;
 
-use omk_agent::{Finish, Whole};
 use omk_app_core::agent::Msg;
 use omk_app_core::chat::compare::Diff;
 use omk_app_core::chat::model::{Finished, Said, State as Chat};
@@ -134,7 +133,7 @@ fn a_past_chat_opens_in_this_window() {
     assert_eq!((p.opened(), p.app.chat().state), (1, Chat::Opening));
     let said = vec![
         question("앞의 질문"),
-        Said::Answer("앞의 답".into(), Some(Finish::Done(Whole::Yes))),
+        Said::Answer("앞의 답".into()),
         question("둘째"),
     ];
     p.app
@@ -337,8 +336,6 @@ fn what_changed_while_asking_is_seen_again() {
     p.app.talk(Msg::Done {
         end: omk_app_core::agent::End::Finished,
         ran_command: false,
-        whole: omk_agent::Whole::Yes,
-        said: 0,
     });
 
     p.app.handle.sessions_open(id.clone());

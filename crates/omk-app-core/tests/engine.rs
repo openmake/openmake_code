@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use omk_agent::{ChangeTold, Finish, Whole};
+use omk_agent::ChangeTold;
 use omk_app_core::agent::{Args, End, Engine, FindKey, Msg, Open, Sink};
 use omk_app_core::chat::changes::{FileState, UndoneState};
 use omk_app_core::chat::compare::{Changed, Diff, Line as Row};
@@ -28,7 +28,7 @@ use omk_desk::early::{Early, From, Move};
 use omk_desk::providers::{KeySource, Provider};
 use omk_desk::sessions::Store;
 use omk_desk::undo_store::UndoStore;
-use omk_fake_model::{Reply, Seen, asks, call, delta, plain, reply, says, serve as model, sse};
+use omk_fake_model::{Reply, Seen, asks, call, delta, plain, says, serve as model, sse};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -249,8 +249,6 @@ fn stopped(ran_command: bool) -> Msg {
     Msg::Done {
         end: End::Stopped,
         ran_command,
-        whole: Whole::Unknown,
-        said: 0,
     }
 }
 
@@ -458,9 +456,7 @@ fn an_answer_comes_in_gathered_pieces() {
         all.last(),
         Some(&Msg::Done {
             end: End::Finished,
-            ran_command: false,
-            whole: Whole::Yes,
-            said: want.len(),
+            ran_command: false
         })
     );
     assert_eq!(closed(engine, &rx), [Msg::Closed]);
@@ -736,7 +732,7 @@ fn a_past_chat_comes_back_with_what_it_changed() {
     };
     assert_eq!(said[0], first);
     assert!(
-        matches!(&said[1..], [Said::Tool { .. }, Said::Answer(a, _)] if a.starts_with("만들었습니다.\t| ") && a.ends_with(" \\u{202e}거꾸로")
+        matches!(&said[1..], [Said::Tool { .. }, Said::Answer(a)] if a.starts_with("만들었습니다.\t| ") && a.ends_with(" \\u{202e}거꾸로")
             && !a.contains("SYNTH") && !a.contains("OWN")),
         "{said:?}"
     );
@@ -1286,157 +1282,6 @@ fn a_running_line_reads_like_the_line_opened_again() {
     assert_eq!(running, again);
 }
 
-/// 다른 화면에 갈 인자는 JSON 의 이스케이프를 푼 뒤에 가린다 — 도는 중에도, 다시 열어도 같다.
-/// 끝이 적히지 않은 차례의 답은 끝을 모르는 답으로 되살아난다. 질문의 줄까지 잃으면 앞의 답도 그렇다.
-#[test]
-fn an_escaped_key_is_hidden_and_a_crashed_turn_is_unfinished() {
-    const KEY: &str = "SYNTH \"열쇠\" \\ 값";
-    let bed = Bed::new("escaped-key");
-    let pad = "가".repeat(150);
-    let (url, _) = bed.model(vec![
-        use_tool("없는__도구", json!({"x": [format!("{pad}{KEY}"), 1, null]})),
-        use_tool("read", json!({"path": format!("{pad}{KEY}")})),
-        says("끝난 답"),
-        use_tool("read", json!({"path": "a"})),
-        says("끊긴 답"),
-    ]);
-    let open = |start| {
-        let mut open = bed.open(&url, start);
-        open.hide = vec![Secret::new(KEY).unwrap()];
-        open
-    };
-    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
-    engine.open(open(Start::New));
-    let Msg::Opened(head) = next(&rx) else {
-        panic!("열리지 않았다");
-    };
-    let id = head.id.unwrap();
-    let mut running = vec![];
-    for _ in 0..2 {
-        engine.send("찾아 줘".into());
-        running.extend(done(&rx).into_iter().filter_map(|m| match m {
-            Msg::Update(Update::ToolStart { whole, .. }) => Some(whole),
-            _ => None,
-        }));
-    }
-    assert_eq!(
-        running,
-        [
-            format!("{{\"x\":[\"{pad}[REDACTED]\",1,null]}}"),
-            format!("{pad}[REDACTED]"),
-            "a".to_owned()
-        ]
-    );
-    // Windows 는 열린 대화의 파일을 남이 고치지 못하게 쥔다. 엔진을 닫고 고친다.
-    closed(engine, &rx);
-    let again = || {
-        let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
-        engine.open(open(Start::Id(id.clone())));
-        let past = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
-        let past = past.into_iter().find_map(|m| match m {
-            Msg::Past(said, ..) => Some(said),
-            _ => None,
-        });
-        closed(engine, &rx);
-        let (mut tools, mut answers) = (vec![], vec![]);
-        for said in past.unwrap() {
-            match said {
-                Said::Tool { whole, .. } => tools.push(whole),
-                Said::Question { .. } => {}
-                other => answers.push(other),
-            }
-        }
-        (tools, answers)
-    };
-    let done = Some(Finish::Done(Whole::Yes));
-    let answers = vec![
-        Said::Answer("끝난 답".into(), done),
-        Said::Answer("끊긴 답".into(), done),
-    ];
-    assert_eq!(again(), (running.clone(), answers));
-
-    // 앱이 끝을 적지 못하고 꺼진 것 — 마지막 끝의 줄이 없다.
-    let store = Store::new(
-        &bed.root.join("home/.openmake"),
-        bed.root.join("work").to_str().unwrap(),
-    )
-    .unwrap();
-    let file = store.dir().join(format!("{id}.jsonl"));
-    let text = std::fs::read_to_string(&file).unwrap();
-    let mut lines: Vec<&str> = text.lines().collect();
-    let last = lines.iter().rposition(|l| l.contains("\"end\"")).unwrap();
-    lines.remove(last);
-    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
-    let answers = vec![
-        Said::Answer("끝난 답".into(), done),
-        Said::Answer("끊긴 답".into(), None),
-    ];
-    assert_eq!(again(), (running.clone(), answers));
-
-    // 둘째 질문의 줄도 잃었다 — 첫 질문의 정상 끝이 끊긴 답의 것이 되지 않는다.
-    let question = lines.iter().rposition(|l| l.contains("\"user\"")).unwrap();
-    lines.remove(question);
-    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
-    let answers = vec![
-        Said::Answer("끝난 답".into(), None),
-        Said::Answer("끊긴 답".into(), None),
-    ];
-    assert_eq!(again(), (running, answers));
-}
-
-/// 하위 에이전트나 저절로 한 요약의 말이 끊겼거나 모르면, 뒤의 답이 정상이어도 온전하지 않다는 것이 함께 간다. 책상에는 정상 끝이다.
-#[test]
-fn a_cut_subagent_or_summary_is_told_with_the_end() {
-    for (finish, want) in [
-        ("stop", Whole::Yes),
-        ("length", Whole::Cut),
-        ("모르는 말", Whole::Unknown),
-    ] {
-        let bed = Bed::new("cut-inside");
-        let ends = |t: &str, finish| sse(&[delta(json!({"content": t}), Some(finish))], true, 4096);
-        let summaries = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&summaries);
-        let long = "설명 ".repeat(1500);
-        let url = overlap::answering(move |body| {
-            if body.is_empty() {
-                let m = json!({"id": "m", "context_length": 24_000});
-                plain("200 OK", &json!({"object": "list", "data": [m]}))
-            } else if body.contains("You compress the earlier part") {
-                count.fetch_add(1, Ordering::SeqCst);
-                ends("요약", finish)
-            } else if body.contains("You are a subagent") {
-                ends("찾음", finish)
-            } else if body.contains("맡겨") && !body.contains("찾음") {
-                use_tool("task", json!({"agent": "explore", "prompt": "찾아"}))
-            } else {
-                ends(&long, "stop")
-            }
-        });
-        let (engine, rx) = bed.talking(&url);
-        let ask = |q: &str| {
-            engine.send(q.into());
-            match done(&rx).pop() {
-                Some(Msg::Done { end, whole, .. }) => (end, whole),
-                m => panic!("{m:?}"),
-            }
-        };
-        let mut plain = 0;
-        // 요약할 만큼 쌓일 때까지.
-        while summaries.load(Ordering::SeqCst) == 0 {
-            let got = ask("알려 줘");
-            let summed = summaries.load(Ordering::SeqCst) > 0;
-            let want = if summed { want } else { Whole::Yes };
-            assert_eq!(got, (End::Finished, want), "{finish} {plain}");
-            plain += 1;
-            assert!(plain < 30, "요약하지 않는다");
-        }
-        assert!(plain > 1);
-        engine.open(bed.open(&url, Start::New));
-        until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
-        assert_eq!(ask("맡겨 줘"), (End::Finished, want), "{finish}");
-    }
-}
-
 /// 앱의 상한은 200번이다 — 마지막 턴의 도구는 돌리지 않고, 이어서 하라고 알린다. 설정이 있으면 그것을 따른다.
 #[test]
 fn a_question_may_call_the_model_two_hundred_times() {
@@ -1482,76 +1327,6 @@ fn a_question_may_call_the_model_two_hundred_times() {
         assert_eq!(ended, Some(Finished::Limit));
         closed(engine, &rx);
     }
-}
-
-/// 길이 상한에 잘린 답은 책상에는 정상 끝이고, 온전하지 않다는 것이 함께 간다. 파일에는 남지 않는다.
-#[test]
-fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
-    let bed = Bed::new("cut-by-limit");
-    let part = delta(json!({"content": "열쇠는 SYN"}), Some("length"));
-    let again = [part.clone(), delta(json!({}), Some("stop"))];
-    let calls = json!({"tool_calls": [call("c1", "없는__도구", json!({"x": 1}))]});
-    // 끝에 대한 두 말이 어긋난다.
-    let mut torn = delta(json!({"content": "온전"}), Some("stop"));
-    torn["choices"][0]["native_finish_reason"] = json!("MAX_TOKENS");
-    let said = |t: &str| delta(json!({"content": t}), None);
-    let lone_cr = format!(
-        "data: {}\n\n: ping\rdata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-        said("온전"),
-        said("또"),
-        delta(json!({}), Some("stop"))
-    );
-    let lone_cr = reply("200 OK", "text/event-stream", lone_cr.into_bytes(), 4096);
-    let (url, _) = bed.model(vec![
-        sse(&[part], true, 4096),
-        // 잘렸다고 한 뒤에 끝났다고 또 보낸다.
-        sse(&again, true, 4096),
-        // 도구만 부르다 잘린 뒤의 정상 답.
-        sse(&[delta(calls, Some("length"))], true, 4096),
-        says("온전"),
-        // 줄을 CR 만으로 나눠 뒤의 글을 읽지 못했다.
-        lone_cr,
-        sse(&[torn], true, 4096),
-        says("온전"),
-    ]);
-    let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
-    engine.open(bed.open(&url, Start::New));
-    let Msg::Opened(head) = next(&rx) else {
-        panic!("열리지 않았다");
-    };
-    let cut = "열쇠는 SYN";
-    let turns = [
-        (Whole::Cut, cut),
-        (Whole::Cut, cut),
-        (Whole::Cut, "온전"),
-        (Whole::Unknown, "온전"),
-        (Whole::Cut, "온전"),
-        (Whole::Yes, "온전"),
-    ];
-    for (want, said) in turns {
-        engine.send("알려 줘".into());
-        let all = done(&rx);
-        let last = Msg::Done {
-            end: End::Finished,
-            ran_command: false,
-            whole: want,
-            said: said.len(),
-        };
-        assert_eq!(all.last(), Some(&last));
-    }
-    engine.open(bed.open(&url, Start::Id(head.id.unwrap())));
-    let past = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
-    let past = past.into_iter().find_map(|m| match m {
-        Msg::Past(said, ..) => Some(said),
-        _ => None,
-    });
-    let ends = past.unwrap().into_iter().filter_map(|s| match s {
-        Said::Answer(_, end) => Some(end),
-        _ => None,
-    });
-    // 다시 열어도 그때의 판정 그대로다.
-    let wants = turns.map(|(want, _)| Some(Finish::Done(want)));
-    assert_eq!(ends.collect::<Vec<_>>(), wants);
 }
 
 /// 다른 이름으로 불러 고쳐도 바뀐 것의 이름은 하나다 — 그 이름으로 비교를 연다. 링크를 지운 것은 링크의 이름이다.

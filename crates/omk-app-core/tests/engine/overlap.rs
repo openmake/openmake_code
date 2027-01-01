@@ -25,18 +25,27 @@ fn body(s: &mut std::net::TcpStream) -> Option<String> {
     }
 }
 
-/// 요청의 본문을 보고 답하는 모델. 목록을 묻는 것은 본문이 비었다. 끊긴 요청은 넘어간다.
-pub(super) fn answering(reply: impl Fn(&str) -> Reply + Send + Sync + 'static) -> String {
+/// 물을 도구만 끝없이 부르는 모델 — 파일, 명령, 하위 에이전트(그 안에서는 파일)를 돌아가며. 끊긴 요청은 넘어간다.
+fn endless() -> String {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
-    let reply = Arc::new(reply);
+    let count = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for s in l.incoming() {
-            let reply = Arc::clone(&reply);
+            let count = Arc::clone(&count);
             std::thread::spawn(move || {
                 let mut s = s.unwrap();
                 let Some(body) = body(&mut s) else { return };
-                let reply = reply(&body);
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let reply = if body.is_empty() {
+                    plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]}))
+                } else if n % 3 == 0 || body.contains("You are a subagent") {
+                    use_tool("write", json!({"path": format!("f{n}"), "content": "x\n"}))
+                } else if n % 3 == 1 {
+                    use_tool("exec", json!({"command": "echo x"}))
+                } else {
+                    use_tool("task", json!({"agent": "general", "prompt": "해"}))
+                };
                 let _ = s.write_all(reply.head.as_bytes());
                 for p in reply.parts {
                     let _ = s.write_all(&p);
@@ -45,23 +54,6 @@ pub(super) fn answering(reply: impl Fn(&str) -> Reply + Send + Sync + 'static) -
         }
     });
     url
-}
-
-/// 물을 도구만 끝없이 부르는 모델 — 파일, 명령, 하위 에이전트(그 안에서는 파일)를 돌아가며.
-fn endless() -> String {
-    let count = AtomicUsize::new(0);
-    answering(move |body| {
-        let n = count.fetch_add(1, Ordering::SeqCst);
-        if body.is_empty() {
-            plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]}))
-        } else if n % 3 == 0 || body.contains("You are a subagent") {
-            use_tool("write", json!({"path": format!("f{n}"), "content": "x\n"}))
-        } else if n % 3 == 1 {
-            use_tool("exec", json!({"command": "echo x"}))
-        } else {
-            use_tool("task", json!({"agent": "general", "prompt": "해"}))
-        }
-    })
 }
 
 /// 세 스레드가 마구 겹쳐 불러도 다음 질문이 묻고, 허락하면 이어 간다. 거두지 않은 창도 없다.

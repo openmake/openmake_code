@@ -25,56 +25,7 @@ pub fn is_change(c: &ToolCall) -> bool {
 
 /// 핵심 인자. 파일의 내용은 싣지 않는다.
 pub fn args(c: &ToolCall) -> String {
-    cut(&key_args(c))
-}
-
-/// 자르지 않은 핵심 인자. JSON 의 이스케이프를 모두 풀어, 가릴 값을 적힌 그대로 찾을 수 있다. 보이는 꼴이 아니다 — 가린 뒤에 [`cut`] 한다.
-pub fn whole(c: &ToolCall) -> String {
-    match serde_json::from_str::<Value>(&c.arguments) {
-        Ok(v) if v.is_object() && is_mcp(c) => {
-            let mut out = String::new();
-            unescaped(&v, &mut out);
-            out
-        }
-        _ => key_args(c),
-    }
-}
-
-/// 한 줄로 자르고 보이는 꼴로 바꾼다.
-pub fn cut(args: &str) -> String {
-    visible::line(&head16(args, SHOWN))
-}
-
-/// JSON 과 닮은 글 — 문자열을 이스케이프하지 않는다.
-fn unescaped(v: &Value, out: &mut String) {
-    let between = |out: &mut String, i: usize| out.push_str(if i > 0 { "," } else { "" });
-    match v {
-        Value::String(s) => {
-            out.push('"');
-            out.push_str(s);
-            out.push('"');
-        }
-        Value::Array(all) => {
-            out.push('[');
-            for (i, v) in all.iter().enumerate() {
-                between(out, i);
-                unescaped(v, out);
-            }
-            out.push(']');
-        }
-        Value::Object(all) => {
-            out.push('{');
-            for (i, (k, v)) in all.iter().enumerate() {
-                between(out, i);
-                out.push('"');
-                out.push_str(k);
-                out.push_str("\":");
-                unescaped(v, out);
-            }
-            out.push('}');
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => out.push_str(&v.to_string()),
-    }
+    visible::line(&head16(&key_args(c), SHOWN))
 }
 
 /// 도구 이름과 핵심 인자.
@@ -120,26 +71,6 @@ mod tests {
             id: "1".into(),
             name: name.into(),
             arguments: arguments.into(),
-        }
-    }
-
-    #[test]
-    fn whole_arguments_are_unescaped_and_uncut() {
-        let long = "가".repeat(1000);
-        for (name, arguments, want) in [
-            (
-                "s__t",
-                r#"{"a \"b\"":["c\\d\u0065",1,null,{"x":true}]}"#.to_owned(),
-                r#"{"a "b"":["c\de",1,null,{"x":true}]}"#.to_owned(),
-            ),
-            (
-                "exec",
-                format!(r#"{{"command":"{long}\n"}}"#),
-                format!("{long}\n"),
-            ),
-            ("s__t", "{".to_owned(), "(깨진 인자)".to_owned()),
-        ] {
-            assert_eq!(whole(&tool(name, &arguments)), want);
         }
     }
 

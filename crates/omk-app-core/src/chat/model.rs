@@ -3,7 +3,7 @@
 //!
 //! 글은 이미 보이는 꼴을 지났다. 엔진의 타입에 기대지 않는다 — 바꿔 주는 일은 엔진을 돌리는 쪽이 한다.
 
-use omk_agent::{Finish, Halt, How, Whole};
+use omk_agent::{Finish, Halt, How};
 use serde::Serialize;
 
 use super::blocks::{self, Part};
@@ -43,8 +43,6 @@ pub enum Update {
         op: Op,
         name: String,
         shown: String,
-        /// 다른 화면이 가린 뒤에 자를, 자르지 않은 인자.
-        whole: String,
         /// 시작한 때(1970년부터의 밀리초).
         since: u64,
     },
@@ -163,8 +161,7 @@ pub enum Said {
         /// 부른 스킬의 id.
         skill: Option<String>,
     },
-    /// 답과 그 차례의 끝. 끝을 확인할 수 없으면 `None` — 도중에 꺼졌거나, 옛 판이 썼거나, 파일이 온전하지 않다.
-    Answer(String, Option<Finish>),
+    Answer(String),
     /// 그때 부른 도구. 결과가 없으면 `end` 는 어떻게 된 것인지만 안다.
     Tool {
         call: u64,
@@ -172,7 +169,6 @@ pub enum Said {
         op: Op,
         name: String,
         shown: String,
-        whole: String,
         end: Result<Ended, ToolState>,
     },
 }
@@ -200,10 +196,6 @@ pub enum In {
     Done {
         end: Finished,
         ran_command: bool,
-        /// 모델의 답이 온전한가.
-        whole: Whole,
-        /// 엔진이 이 질문에서 보낸 답의 글의 바이트 수.
-        said: usize,
     },
     /// 엔진 스레드가 끝났다.
     Closed,
@@ -271,9 +263,6 @@ pub enum Block {
         /// 엔진이 센 호출의 번호.
         #[serde(skip)]
         call: u64,
-        /// 자르지 않은 인자. 다른 화면의 `shown` 은 이것을 가린 뒤에 자른 것이다.
-        #[serde(skip)]
-        whole: String,
     },
     Changed {
         id: u64,
@@ -391,7 +380,7 @@ pub enum Finished {
 impl From<Finish> for Finished {
     fn from(how: Finish) -> Finished {
         match how {
-            Finish::Done(_) => Finished::Done,
+            Finish::Done => Finished::Done,
             Finish::Stopped => Finished::Stopped,
             Finish::Failed => Finished::Failed,
             Finish::Halted(Halt::StepLimit) => Finished::Limit,
@@ -513,48 +502,6 @@ pub const STORED: u64 = 1 << 40;
 struct Kept {
     block: Block,
     seq: u64,
-    /// 답의 원문. 다른 것은 비어 있다.
-    raw: String,
-    /// 답이 든 차례의 끝과 그때(`seq`). 도는 중이면 없다.
-    over: Option<(Over, u64)>,
-}
-
-/// 답이 든 차례가 어떻게 끝났나 — 다른 화면에는 정상으로 끝난 차례의 답만 나간다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Over {
-    Done,
-    Stopped,
-    Failed,
-    /// 모델의 길이 상한 따위로 답이 도중에 끊겼다. 책상에는 정상 끝이다.
-    Cut,
-    /// 답이 온전한지 확인할 수 없다.
-    Unknown,
-}
-
-impl Over {
-    /// 도는 것을 본 차례. `heard` 는 엔진이 보낸 글을 조각이 빠짐없이 받았는가 — 모델의 답이 온전해도 받은 것이 모자라면 온전하지 않다.
-    fn of(end: Finished, whole: Whole, heard: bool) -> Over {
-        match (end, whole) {
-            (Finished::Done, Whole::Yes) if heard => Over::Done,
-            (Finished::Done, Whole::Cut) => Over::Cut,
-            (Finished::Done, _) => Over::Unknown,
-            (Finished::Stopped, _) => Over::Stopped,
-            (Finished::Refused | Finished::Failed | Finished::Limit | Finished::Loop, _) => {
-                Over::Failed
-            }
-        }
-    }
-
-    /// 저장된 차례. 글은 파일에서 읽은 그대로라 받다가 빠뜨린 것이 없다.
-    fn past(end: Option<Finish>) -> Over {
-        match end {
-            Some(Finish::Done(whole)) => Over::of(Finished::Done, whole, true),
-            Some(Finish::Stopped) => Over::Stopped,
-            Some(Finish::Failed | Finish::Halted(_)) => Over::Failed,
-            None => Over::Unknown,
-        }
-    }
 }
 
 pub struct Model {
@@ -573,6 +520,8 @@ pub struct Model {
     kept: Vec<Kept>,
     /// 지금 대화를 열며 비운 때 — 그 전을 본 화면은 가진 것을 버려야 한다.
     cleared: u64,
+    /// 열린 답의 원문.
+    raw: String,
     /// 답을 기다리는 물음의 번호. 준비 중에도 온다.
     waiting: Vec<u64>,
     /// 이 질문에서 바뀐 파일.
@@ -584,8 +533,6 @@ pub struct Model {
     ended: Option<Finished>,
     /// 도는 것이 질문이 아니라 되돌리기다.
     undoing: bool,
-    /// 마지막 끝 뒤로 답의 조각에 담은 글의 바이트 수.
-    heard: usize,
 }
 
 impl Default for Model {
@@ -607,13 +554,13 @@ impl Model {
             next_id: 1,
             kept: Vec::new(),
             cleared: 0,
+            raw: String::new(),
             waiting: Vec::new(),
             files: Vec::new(),
             running: Vec::new(),
             servers: Vec::new(),
             ended: None,
             undoing: false,
-            heard: 0,
         }
     }
 
@@ -659,8 +606,6 @@ impl Model {
         self.kept.push(Kept {
             block: make(self.next_id),
             seq: self.seq,
-            raw: String::new(),
-            over: None,
         });
         self.next_id += 1;
     }
@@ -670,7 +615,6 @@ impl Model {
         if let Some(Kept {
             block: Block::Answer { open, .. },
             seq,
-            ..
         }) = self.kept.last_mut()
             && *open
         {
@@ -678,16 +622,10 @@ impl Model {
             self.seq += 1;
             *seq = self.seq;
         }
+        self.raw.clear();
     }
 
-    fn add_tool(
-        &mut self,
-        (call, depth): (u64, u8),
-        op: Op,
-        name: String,
-        shown: String,
-        whole: String,
-    ) {
+    fn add_tool(&mut self, call: u64, depth: u8, op: Op, name: String, shown: String) {
         let mcp = Mcp::of(op, &name);
         self.add(|id| Block::Tool {
             id,
@@ -704,7 +642,6 @@ impl Model {
             change: None,
             detail: false,
             call,
-            whole,
         });
     }
 
@@ -732,7 +669,6 @@ impl Model {
                     ..
                 },
             seq,
-            ..
         }) = self.kept.get_mut(at)
         {
             let told = end.is_ok();
@@ -783,10 +719,7 @@ impl Model {
     fn update(&mut self, update: Update, depth: u8) {
         match update {
             Update::Text(_) | Update::TurnEnd | Update::Used(_) if depth > 0 => {}
-            Update::Text(text) => {
-                self.heard += text.len();
-                self.answer(&text);
-            }
+            Update::Text(text) => self.answer(&text),
             Update::TurnEnd => self.close_answer(),
             Update::Used(n) => {
                 self.used = n;
@@ -820,12 +753,11 @@ impl Model {
                 op,
                 name,
                 shown,
-                whole,
                 since,
             } => {
                 self.close_answer();
                 self.running.push(((call, depth), self.kept.len(), since));
-                self.add_tool((call, depth), op, name, shown, whole);
+                self.add_tool(call, depth, op, name, shown);
             }
             Update::ToolEnd { call, end } => {
                 let found = self.running.iter().rposition(|(k, ..)| *k == (call, depth));
@@ -881,65 +813,21 @@ impl Model {
                 open: true, parts, ..
             },
             seq,
-            raw,
-            ..
         }) = self.kept.last_mut()
         {
-            raw.push_str(text);
-            *parts = blocks::split(raw);
+            self.raw.push_str(text);
+            *parts = blocks::split(&self.raw);
             self.seq += 1;
             *seq = self.seq;
             return;
         }
+        text.clone_into(&mut self.raw);
         let parts = blocks::split(text);
         self.add(|id| Block::Answer {
             id,
             open: true,
             parts,
         });
-        if let Some(k) = self.kept.last_mut() {
-            text.clone_into(&mut k.raw);
-        }
-    }
-
-    /// 차례가 끝났다. 정상으로 끝났으면 그 답의 글이 다른 화면에도 나가고, 아니면 어떻게 끝났는지만 나간다 — 반쯤 온 비밀은 비밀로 보이지 않는다.
-    fn turn_over(&mut self, over: Over) {
-        for k in &mut self.kept {
-            if k.over.is_none() && matches!(k.block, Block::Answer { .. }) {
-                k.over = Some((over, self.seq));
-            }
-        }
-    }
-
-    fn past_answer(&mut self, text: &str, over: Over) {
-        self.answer(text);
-        self.close_answer();
-        self.turn_over(over);
-    }
-
-    /// 조각 `id` 가 답이면 그 차례의 끝.
-    pub(crate) fn over(&self, id: u64) -> Option<Over> {
-        let at = self.kept.binary_search_by_key(&id, |k| k.block.id()).ok()?;
-        Some(self.kept.get(at)?.over?.0)
-    }
-
-    /// 정상으로 끝난 차례의 답 — 번호와 나누기 전 글을 차례마다 모은다. 조각 `from` 이 든 차례부터다.
-    pub(crate) fn told(&self, from: u64) -> Vec<Vec<(u64, &str)>> {
-        let is_question = |k: &Kept| matches!(k.block, Block::Question { .. });
-        let at = self.kept.partition_point(|k| k.block.id() <= from);
-        let (before, _) = self.kept.split_at(at);
-        let start = before.iter().rposition(is_question).unwrap_or(0);
-        let mut turns = vec![vec![]];
-        for k in self.kept.iter().skip(start) {
-            if is_question(k) {
-                turns.push(vec![]);
-            } else if matches!(k.over, Some((Over::Done, _)))
-                && let Some(turn) = turns.last_mut()
-            {
-                turn.push((k.block.id(), k.raw.as_str()));
-            }
-        }
-        turns
     }
 
     /// 파일마다 한 줄로 모은다. 질문이 끝날 때 보인다.
@@ -978,7 +866,6 @@ impl Model {
         match (self.state, input) {
             (None | Idle, In::Open) => {
                 self.kept.clear();
-                self.heard = 0;
                 self.files.clear();
                 self.running.clear();
                 self.head = Option::None;
@@ -1005,17 +892,19 @@ impl Model {
                             filled,
                             skill,
                         }),
-                        Said::Answer(text, end) => self.past_answer(&text, Over::past(end)),
+                        Said::Answer(text) => {
+                            self.answer(&text);
+                            self.close_answer();
+                        }
                         Said::Tool {
                             call,
                             depth,
                             op,
                             name,
                             shown,
-                            whole,
                             end,
                         } => {
-                            self.add_tool((call, depth), op, name, shown, whole);
+                            self.add_tool(call, depth, op, name, shown);
                             self.end_tool(self.kept.len() - 1, end);
                         }
                     }
@@ -1118,28 +1007,13 @@ impl Model {
                 vec![Out::EngineStop, Out::WithdrawAll]
             }
             (None | Idle | Stopping, In::Ask(n)) => vec![Out::Refuse(n)],
-            (
-                Running | Asking | Stopping,
-                In::Done {
-                    end,
-                    ran_command,
-                    whole,
-                    said,
-                },
-            ) if self.head.is_some() => {
-                let heard = std::mem::take(&mut self.heard) == said;
-                // 멈춤을 누른 뒤에 온 글은 버렸다. 그사이에 정상으로 끝났어도 이 조각은 그 답이 아니다.
-                let over = match self.state {
-                    Stopping => Over::Stopped,
-                    _ => Over::of(end, whole, heard),
-                };
+            (Running | Asking | Stopping, In::Done { end, ran_command }) if self.head.is_some() => {
                 self.settle(match end {
                     Finished::Stopped => ToolState::Stopped,
                     _ => ToolState::Failed,
                 });
                 self.finish(end);
                 self.enter(Idle);
-                self.turn_over(over);
                 self.show_changed(ran_command);
                 let mut out = self.withdraw();
                 out.push(Out::Ended {
@@ -1153,7 +1027,6 @@ impl Model {
                 if self.head.is_some() {
                     self.finish(Finished::Failed);
                 }
-                self.turn_over(Over::Failed);
                 self.enter(None);
                 // 명령을 실행했는지 듣지 못했다 — 실행했다고 본다.
                 self.show_changed(true);
@@ -1197,17 +1070,12 @@ impl Model {
 
     /// `since` 뒤로 바뀐 것. 화면은 가진 조각 가운데 번호가 `from` 이상인 것을 버리고 `blocks` 를 잇는다.
     pub fn view(&self, since: u64) -> View {
-        self.view_of(since, |k| k.seq > since)
-    }
-
-    /// 다른 화면의 것 — 차례가 끝난 답도 바뀐 것이다.
-    pub(crate) fn away_view(&self, since: u64) -> View {
-        self.view_of(since, |k| k.seq.max(k.over.map_or(0, |(_, at)| at)) > since)
-    }
-
-    fn view_of(&self, since: u64, is_new: impl Fn(&Kept) -> bool) -> View {
         let window = self.kept.len().saturating_sub(WINDOW);
-        let first = self.kept.iter().position(is_new).unwrap_or(self.kept.len());
+        let first = self
+            .kept
+            .iter()
+            .position(|k| k.seq > since)
+            .unwrap_or(self.kept.len());
         let start = first.max(window);
         let from = if since > 0 && (since < self.cleared || first < window) {
             // 앞 대화를 보고 있거나 사이가 창을 벗어나 다 줄 수 없다 — 가진 것을 모두 버리게 한다.
@@ -1242,23 +1110,6 @@ impl Model {
             id: id.to_owned(),
             state: self.state,
         })
-    }
-
-    /// 마지막 질문에서 바뀐 파일의 수 — 도는 동안에는 지금까지다. 되돌렸으면 0, 다시 했으면 그 파일들이다.
-    pub fn changed_files(&self) -> usize {
-        if !self.files.is_empty() {
-            return self.files.len();
-        }
-        let last = self.kept.iter().rev().find_map(|k| match &k.block {
-            Block::Changed { files, .. } => Some(files.len()),
-            Block::Undone { redo, files, .. } => Some(if *redo { files.len() } else { 0 }),
-            Block::Question { .. } => Some(0),
-            Block::Answer { .. }
-            | Block::Tool { .. }
-            | Block::Note { .. }
-            | Block::Error { .. } => None,
-        });
-        last.unwrap_or(0)
     }
 
     pub fn head(&self) -> Option<&Head> {
@@ -1370,7 +1221,6 @@ mod tests {
             op: Op::Edit,
             name: "write".into(),
             shown: "a.txt".into(),
-            whole: String::new(),
             since: 7,
         }
     }
@@ -1406,8 +1256,6 @@ mod tests {
                 false => Finished::Failed,
             },
             ran_command: true,
-            whole: Whole::Yes,
-            said: 0,
         }
     }
     fn answer(id: u64, open: bool, s: &str) -> Block {
@@ -1438,7 +1286,6 @@ mod tests {
             change: None,
             detail: false,
             call: 0,
-            whole: String::new(),
         }
     }
     /// 호출의 번호는 따로 본다.
@@ -1723,7 +1570,6 @@ mod tests {
             op: Op::Mcp,
             name: "notes__find__all".into(),
             shown: String::new(),
-            whole: String::new(),
             since,
         };
         let inner = |u| Update::Task {
@@ -1756,8 +1602,6 @@ mod tests {
         m.step(In::Done {
             end: Finished::Stopped,
             ran_command: false,
-            whole: Whole::Yes,
-            said: 0,
         });
         assert_eq!(now(&m), serde_json::json!([]));
     }
@@ -1768,8 +1612,6 @@ mod tests {
         let end = |end| In::Done {
             end,
             ran_command: false,
-            whole: Whole::Yes,
-            said: 0,
         };
         let told = |m: &Model| {
             serde_json::to_value(m.view(0))
@@ -1817,8 +1659,6 @@ mod tests {
                 In::Done {
                     end: Finished::Stopped,
                     ran_command: false,
-                    whole: Whole::Yes,
-                    said: 0,
                 },
                 ToolState::Stopped,
             ),
@@ -2268,7 +2108,6 @@ mod tests {
             op: Op::Cmd,
             name: "exec".into(),
             shown: "ls".into(),
-            whole: String::new(),
             end,
         };
         let ok = Ended {
@@ -2282,7 +2121,7 @@ mod tests {
             question("하나"),
             tool(1, 0, Ok(ok)),
             tool(2, 1, Err(ToolState::Stopped)),
-            Said::Answer("답".into(), Some(Finish::Done(Whole::Yes))),
+            Said::Answer("답".into()),
         ];
         m.step(In::Past(said, "여기까지".into(), None));
         m.step(In::Opened(head()));
@@ -2348,8 +2187,6 @@ mod tests {
         m.step(In::Done {
             end: Finished::Done,
             ran_command: false,
-            whole: Whole::Yes,
-            said: 0,
         });
         assert_eq!(m.view(0).todos, Some(list(&["다"])));
 
@@ -2388,115 +2225,5 @@ mod tests {
             "{:?}",
             v.blocks
         );
-    }
-
-    /// 차례가 끝나면 그 답이 다른 화면에만 다시 간다. 책상이 받는 것은 그대로다.
-    #[test]
-    fn a_finished_turn_is_told_again_only_to_other_screens() {
-        let mut m = Model::new();
-        m.step(In::Open);
-        let said = vec![
-            Said::Question {
-                text: "옛".into(),
-                filled: None,
-                skill: None,
-            },
-            Said::Answer("옛 답".into(), Some(Finish::Done(Whole::Unknown))),
-        ];
-        m.step(In::Past(said, String::new(), None));
-        m.step(In::Opened(head()));
-        // 파일에 답이 온전하다는 말이 없었다.
-        assert_eq!(m.told(0), [vec![], vec![]]);
-        assert_eq!(m.over(2), Some(Over::Unknown));
-        m.step(In::Send("질문".into()));
-        let question = m.next_id - 1;
-        m.step(In::Update(text("가")));
-        m.step(In::Update(Update::Note("알림".into())));
-        m.step(In::Update(text("나")));
-        m.step(In::Update(Update::TurnEnd));
-        let seen = m.view(0).seq;
-        assert_eq!(m.told(question), [vec![], vec![]]);
-        m.step(In::Done {
-            end: Finished::Done,
-            ran_command: false,
-            whole: Whole::Yes,
-            said: "가나".len(),
-        });
-        let (desk, away) = (m.view(seen), m.away_view(seen));
-        assert_eq!((desk.from, desk.blocks), (question + 4, vec![]));
-        assert_eq!((away.from, away.blocks.len()), (question + 1, 3));
-        // 가운데부터 보아도 그 차례의 답을 모두 준다.
-        let want = [vec![], vec![(question + 1, "가"), (question + 3, "나")]];
-        assert_eq!(m.told(question + 3), want);
-        assert_eq!(m.away_view(away.seq).blocks, []);
-
-        // 엔진이 끝나 버린 차례의 답은 내지 않는다.
-        m.step(In::Send("다시".into()));
-        let question = m.next_id - 1;
-        m.step(In::Update(text("다")));
-        assert_eq!(m.over(question + 1), None);
-        m.step(In::Closed);
-        assert_eq!(m.over(question + 1), Some(Over::Failed));
-        assert_eq!(m.told(question), [vec![], vec![]]);
-    }
-
-    /// 조각이 버린 글이 있으면 모델의 답이 온전해도 그 차례는 온전하지 않다. 버리는 자리마다 본다.
-    #[test]
-    fn a_turn_that_lost_any_text_is_not_whole() {
-        let lose = |m: &mut Model, at: State| {
-            m.step(In::Update(text("잃은 글")));
-            assert_eq!(m.state(), at);
-        };
-        let turn = |m: &mut Model, end, stop: bool, said: usize| {
-            m.step(In::Send("질문".into()));
-            m.step(In::Update(text("앞")));
-            let id = m.next_id - 1;
-            if stop {
-                m.step(In::Stop);
-                lose(m, State::Stopping);
-            }
-            m.step(In::Done {
-                end,
-                ran_command: false,
-                whole: Whole::Yes,
-                said,
-            });
-            m.over(id).unwrap()
-        };
-        let (one, lost) = ("앞".len(), "잃은 글".len());
-        let mut m = Model::new();
-        lose(&mut m, State::None);
-        m.step(In::Open);
-        lose(&mut m, State::Opening);
-        m.step(In::Opened(head()));
-        // 여는 중에 버린 것은 엔진이 센 수에 남아 있다.
-        assert_eq!(
-            turn(&mut m, Finished::Done, false, one + lost),
-            Over::Unknown
-        );
-        assert_eq!(turn(&mut m, Finished::Done, false, one), Over::Done);
-        // 쉬는 중에 온 것.
-        lose(&mut m, State::Idle);
-        assert_eq!(
-            turn(&mut m, Finished::Done, false, one + lost),
-            Over::Unknown
-        );
-        assert_eq!(turn(&mut m, Finished::Done, false, one), Over::Done);
-        // 멈추는 중에 온 것. 어떻게 끝났든, 버린 글이 없다고 해도 멈춘 차례다.
-        for end in [Finished::Done, Finished::Stopped, Finished::Failed] {
-            assert_eq!(turn(&mut m, end, true, one + lost), Over::Stopped);
-            assert_eq!(turn(&mut m, end, true, one), Over::Stopped);
-        }
-        // 보냈다는 것보다 많이 받은 것도 믿지 않는다.
-        assert_eq!(turn(&mut m, Finished::Done, false, 1), Over::Unknown);
-        // 앞의 것은 다음 차례에 넘어가지 않는다.
-        assert_eq!(turn(&mut m, Finished::Done, false, one), Over::Done);
-        // 새 대화로 넘어가며 버린 것도 그렇다.
-        m.step(In::Send("질문".into()));
-        m.step(In::Update(text("앞")));
-        m.step(In::Closed);
-        m.step(In::Open);
-        m.step(In::Opened(head()));
-        assert_eq!(turn(&mut m, Finished::Done, false, one), Over::Done);
     }
 }
