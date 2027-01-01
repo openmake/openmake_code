@@ -213,8 +213,8 @@ struct Object<T>(T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields<T>(PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+        struct Read<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Read<T> {
             type Value = T;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -225,24 +225,45 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
                 T::deserialize(MapAccessDeserializer::new(m))
             }
         }
-        d.deserialize_map(Fields(PhantomData)).map(Object)
+        d.deserialize_map(Read(PhantomData)).map(Object)
     }
 }
 
-/// 아는 칸이지만 비어 있어야 하는 것 — 부르지 않은 기능의 칸을 빈 채로 보내는 서버가 있다.
-struct Nothing;
+/// 아는 칸이지만 비어 있어야 하는 것 — 부르지 않은 기능의 칸을 빈 채로 보내는 서버가 있다. `T` 는 그 칸의 자료형이다. 비었어도 형이 다르면
+/// 읽히지 않는다.
+struct Nothing<T>(PhantomData<T>);
 
-impl<'de> Deserialize<'de> for Nothing {
+/// JSON 의 배열과 객체.
+type List = Vec<Value>;
+type Fields = serde_json::Map<String, Value>;
+
+trait Hollow {
+    fn is_hollow(&self) -> bool;
+}
+
+impl Hollow for String {
+    fn is_hollow(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+impl Hollow for List {
+    fn is_hollow(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+impl Hollow for Fields {
+    fn is_hollow(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+impl<'de, T: Deserialize<'de> + Hollow> Deserialize<'de> for Nothing<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let empty = match Value::deserialize(d)? {
-            Value::Null => true,
-            Value::String(s) => s.is_empty(),
-            Value::Array(a) => a.is_empty(),
-            Value::Object(m) => m.is_empty(),
-            _ => false,
-        };
-        empty
-            .then_some(Nothing)
+        T::deserialize(d)?
+            .is_hollow()
+            .then_some(Nothing(PhantomData))
             .ok_or_else(|| Error::custom("비어 있지 않다"))
     }
 }
@@ -262,19 +283,19 @@ impl<'de> Deserialize<'de> for Label {
 }
 
 /// 도구를 부르며 끝났다는 말.
-const CALLED: &[&str] = &["toolcalls", "toolcall", "tooluse"];
-/// 말을 다 하고 끝났다는 말 — OpenAI·Gemini 의 `stop`, OpenAI 새 API 의 `completed`, Anthropic 의 `end_turn`·`stop_sequence`,
-/// Cohere 의 `COMPLETE`, 끝을 뜻하는 토큰을 만난 `eos`·`eos_token`.
+const CALLED: &[&str] = &["tool_calls", "tool_use", "TOOL_CALL"];
+/// 말을 다 하고 끝났다는 말 — OpenAI 의 `stop`, Gemini 의 `STOP`, OpenAI 새 API 의 `completed`, Anthropic 의 `end_turn`, Cohere 의
+/// `COMPLETE`, 끝을 뜻하는 토큰을 만난 `eos`·`eos_token`. 정지 글에 걸린 `stop_sequence` 는 글이 잘렸을 수 있어 넣지 않는다.
 const ENDED: &[&str] = &[
     "stop",
+    "STOP",
     "completed",
-    "endturn",
-    "stopsequence",
-    "complete",
+    "end_turn",
+    "COMPLETE",
     "eos",
-    "eostoken",
+    "eos_token",
 ];
-/// 길이 상한에 닿았거나 서버가 걸러 냈다는 말.
+/// 길이 상한에 닿았거나 서버가 걸러 냈다는 말. 어차피 온전하지 않으므로 대소문자와 띄우는 글자는 가리지 않는다.
 const CUT: &[&str] = &[
     "length",
     "maxtokens",
@@ -295,7 +316,7 @@ const CUT: &[&str] = &[
     "spii",
 ];
 
-/// 끝난 까닭 한 마디. 아는 말만 읽힌다. 서버마다 대소문자와 띄우는 글자가 다르다.
+/// 끝난 까닭 한 마디. 아는 말만 읽힌다. 다 말했다는 말은 적힌 글자 그대로여야 한다.
 #[derive(Clone, Copy)]
 enum Word {
     /// 빈 글 — 아직 끝나지 않았다.
@@ -311,15 +332,14 @@ enum Word {
 impl<'de> Deserialize<'de> for Word {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let said = String::deserialize(d)?;
-        let mut word = said.to_ascii_lowercase();
-        word.retain(|c| !matches!(c, '_' | '-' | ' '));
-        let word = word.as_str();
-        let to_call = CALLED.contains(&word);
+        let mut plain = said.to_ascii_lowercase();
+        plain.retain(|c| !matches!(c, '_' | '-' | ' '));
+        let to_call = CALLED.contains(&&*said);
         if said.is_empty() {
             Ok(Word::None)
-        } else if CUT.contains(&word) {
+        } else if CUT.contains(&&*plain) {
             Ok(Word::Cut)
-        } else if to_call || ENDED.contains(&word) {
+        } else if to_call || ENDED.contains(&&*said) {
             let exact = said == "stop" || said == "tool_calls";
             Ok(Word::Said { exact, to_call })
         } else {
@@ -328,22 +348,14 @@ impl<'de> Deserialize<'de> for Word {
     }
 }
 
-/// vLLM 은 멈추게 한 토큰의 번호를 적는다.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Stop {
-    Token(#[allow(dead_code, reason = "꼴만 본다")] u64),
-    Word(Word),
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code, reason = "꼴만 본다")]
 struct Details {
     r#type: Word,
-    /// 멈추게 한 글이나 토큰.
-    stop: Option<String>,
-    stop_tokens: Option<Vec<u64>>,
+    // 멈추게 한 글이나 토큰. 있으면 글이 거기서 잘렸을 수 있다.
+    stop: Option<Nothing<String>>,
+    stop_tokens: Option<Nothing<List>>,
 }
 
 #[derive(Deserialize)]
@@ -384,7 +396,7 @@ struct Judged {
     truncated: Option<bool>,
     blocked: Option<bool>,
     /// 금지어 목록마다의 결과.
-    details: Option<Nothing>,
+    details: Option<Nothing<List>>,
 }
 
 /// 아는 등급만 읽힌다.
@@ -486,13 +498,15 @@ macro_rules! place {
             $($(#[$about])* $field: Option<$is>,)*
             finish_reason: Option<Word>,
             native_finish_reason: Option<Word>,
-            stop_reason: Option<Stop>,
+            // vLLM 은 멈추게 한 정지 글이나 토큰의 번호를 적고, 모델이 스스로 끝냈으면 비운다. 번호만으로는 끝의 토큰인지 정해 준 정지
+            // 토큰인지 모르므로 읽지 않는다. 다른 서버는 끝난 까닭을 적는데 정지 글과 가를 수 없어, 잘렸다는 말로만 읽는다.
+            stop_reason: Option<Word>,
             finish_details: Option<Object<Details>>,
             incomplete_details: Option<Object<Incomplete>>,
             content_filter_results: Option<Filter>,
             prompt_filter_results: Option<Vec<Object<Asked>>>,
             // 거절하는 글은 답에 이어 붙는다. 앞의 답이 어디서 멎었는지 모른다.
-            refusal: Option<Nothing>,
+            refusal: Option<Nothing<String>>,
             truncated: Option<bool>,
         }
 
@@ -501,10 +515,11 @@ macro_rules! place {
                 let mut e = End { whole: Whole::Yes, over: false, to_call: false };
                 let words = [self.finish_reason, self.native_finish_reason];
                 words.into_iter().flatten().for_each(|w| e.hear(w));
-                match self.stop_reason {
-                    Some(Stop::Token(_)) => e.over = true,
-                    Some(Stop::Word(w)) => e.hear(w),
-                    None => {}
+                if let Some(w) = self.stop_reason {
+                    e.hear(w);
+                    if matches!(w, Word::Said { .. }) {
+                        e.whole = e.whole.max(Whole::Unknown);
+                    }
                 }
                 if let Some(Object(d)) = &self.finish_details {
                     e.hear(d.r#type);
@@ -544,24 +559,24 @@ place! {
         service_tier: Label,
         /// 길이를 숨기는 채움.
         obfuscation: Label,
-        /// 있으면 책상이 실패로 읽는다.
-        error: Nothing,
-        moderation: Nothing,
+        /// `null` 이 아니면 책상이 실패로 읽는다.
+        error: (),
+        moderation: Nothing<Fields>,
         // OpenRouter
         provider: Label,
         // vLLM
-        prompt_logprobs: Nothing,
+        prompt_logprobs: Nothing<List>,
         prompt_token_ids: Vec<u64>,
-        prompt_text: Nothing,
-        kv_transfer_params: Nothing,
-        ec_transfer_params: Nothing,
-        metrics: Nothing,
+        prompt_text: Nothing<String>,
+        kv_transfer_params: Nothing<Fields>,
+        ec_transfer_params: Nothing<Fields>,
+        metrics: Nothing<Fields>,
         // Groq
         x_groq: Object<Groq>,
-        usage_breakdown: Nothing,
+        usage_breakdown: Nothing<Fields>,
         // llama.cpp, LM Studio, Cerebras
         timings: Object<Timings>,
-        stats: Nothing,
+        stats: Nothing<Fields>,
         time_info: Object<Times>,
     }
 }
@@ -571,13 +586,13 @@ place! {
         index: u64,
         delta: Object<Said>,
         message: Object<Said>,
-        logprobs: Nothing,
+        logprobs: Nothing<Fields>,
         // OpenRouter
-        error: Nothing,
+        error: (),
         // vLLM
         token_ids: Vec<u64>,
-        routed_experts: Nothing,
-        weight_versions: Nothing,
+        routed_experts: Nothing<String>,
+        weight_versions: Nothing<List>,
         // Moonshot, Together
         usage: Object<Usage>,
         seed: f64,
@@ -594,13 +609,13 @@ place! {
         reasoning_content: String,
         // OpenRouter
         reasoning_details: Vec<Object<Thought>>,
-        annotations: Nothing,
-        audio: Nothing,
-        function_call: Nothing,
+        annotations: Nothing<List>,
+        audio: Nothing<Fields>,
+        function_call: Nothing<Fields>,
         // OpenMake — 답의 글이 아닌 산출물이다.
-        artifacts: Nothing,
+        artifacts: Nothing<List>,
         // Groq
-        executed_tools: Nothing,
+        executed_tools: Nothing<List>,
         // Together
         token_id: u64,
     }
@@ -634,7 +649,7 @@ impl Content {
 struct Piece {
     r#type: Option<PieceKind>,
     text: String,
-    annotations: Option<Nothing>,
+    annotations: Option<Nothing<List>>,
 }
 
 #[derive(Deserialize)]
@@ -688,10 +703,10 @@ struct Groq {
     id: Option<Label>,
     seed: Option<f64>,
     usage: Option<Object<Usage>>,
-    usage_breakdown: Option<Nothing>,
-    debug: Option<Nothing>,
+    usage_breakdown: Option<Nothing<Fields>>,
+    debug: Option<Nothing<Fields>>,
     /// 답을 그친 까닭.
-    error: Option<Nothing>,
+    error: Option<()>,
 }
 
 /// 셈만 드는 형 — 칸마다 수 하나다.
@@ -726,7 +741,7 @@ counts! {
 counts! {
     PromptTokens {
         cached_tokens cache_write_tokens created_cache_tokens audio_tokens video_tokens image_tokens text_tokens;
-        multimodal_tokens: Nothing
+        multimodal_tokens: Nothing<Fields>
     }
 }
 counts! {
@@ -840,8 +855,8 @@ mod tests {
             let part = json!({"role": "assistant", "content": [{"type": "text", "text": "답", "annotations": []}], "refusal": null,
                 "reasoning": "생각", "reasoning_content": "생각", "reasoning_details": [thought], "tool_calls": [call],
                 "function_call": null, "annotations": [], "audio": null, "artifacts": []});
-            let details = json!({"type": "stop", "stop_tokens": [7], "stop": "x"});
-            let choice = json!({"index": 0, "finish_reason": "stop", "native_finish_reason": "STOP", "stop_reason": 7, "logprobs": null,
+            let details = json!({"type": "stop", "stop_tokens": [], "stop": null});
+            let choice = json!({"index": 0, "finish_reason": "stop", "native_finish_reason": "STOP", "stop_reason": null, "logprobs": null,
                 "token_ids": [1], "finish_details": details, "content_filter_results": safe, "usage": {"total_tokens": 1}, place: part});
             let groq = json!({"id": "r", "seed": 1, "usage": {"total_tokens": 1}, "error": null});
             let asked = json!({"prompt_index": 0, "content_filter_results": safe});
@@ -866,6 +881,66 @@ mod tests {
             let mut v = v;
             v["more"] = json!(null);
             assert_eq!(told(&v.to_string(), stream), Unknown);
+        }
+    }
+
+    /// 비어 있어야 하는 칸은 제 형으로 비었을 때만 아는 것이다.
+    #[test]
+    fn an_empty_field_still_has_its_own_shape() {
+        let (text, list, fields) = (json!(""), json!([]), json!({}));
+        let top = |k: &str, v: &Value| json!({"choices": [], k: v});
+        let choice = |k: &str, v: &Value| json!({"choices": [{k: v}]});
+        let part = |k: &str, v: &Value| said(&json!({k: v}));
+        let piece = |k: &str, v: &Value| said(&json!({"content": [{"text": "답", k: v}]}));
+        let groq = |k: &str, v: &Value| json!({"choices": [], "x_groq": {k: v}});
+        let tokens =
+            |k: &str, v: &Value| json!({"choices": [], "usage": {"prompt_tokens_details": {k: v}}});
+        let filter = |k: &str, v: &Value| json!({"choices": [], "content_filter_results": {"custom_blocklists": {"filtered": false, k: v}}});
+        let end =
+            |k: &str, v: &Value| json!({"choices": [], "finish_details": {"type": "stop", k: v}});
+        type Make<'a> = &'a dyn Fn(&str, &Value) -> Value;
+        let all: [(Make, &[&str], Option<&Value>); 20] = [
+            (&end, &["stop"], Some(&text)),
+            (&end, &["stop_tokens"], Some(&list)),
+            (&filter, &["details"], Some(&list)),
+            (&top, &["refusal", "prompt_text"], Some(&text)),
+            (&top, &["prompt_logprobs"], Some(&list)),
+            (&top, &["moderation", "metrics", "stats"], Some(&fields)),
+            (
+                &top,
+                &["kv_transfer_params", "ec_transfer_params"],
+                Some(&fields),
+            ),
+            (&top, &["usage_breakdown"], Some(&fields)),
+            (&top, &["error"], None),
+            (&choice, &["refusal", "routed_experts"], Some(&text)),
+            (&choice, &["weight_versions"], Some(&list)),
+            (&choice, &["logprobs"], Some(&fields)),
+            (&choice, &["error"], None),
+            (&part, &["refusal"], Some(&text)),
+            (
+                &part,
+                &["annotations", "artifacts", "executed_tools"],
+                Some(&list),
+            ),
+            (&part, &["audio", "function_call"], Some(&fields)),
+            (&piece, &["annotations"], Some(&list)),
+            (&groq, &["usage_breakdown", "debug"], Some(&fields)),
+            (&groq, &["error"], None),
+            (&tokens, &["multimodal_tokens"], Some(&fields)),
+        ];
+        for (make, names, own) in all {
+            for name in names {
+                let hear = |v: &Value| told(&make(name, v).to_string(), true);
+                assert_eq!(hear(&json!(null)), Yes, "{name}");
+                for v in [&text, &list, &fields] {
+                    let want = if own == Some(v) { Yes } else { Unknown };
+                    assert_eq!(hear(v), want, "{name} {v}");
+                }
+                for v in [json!(0), json!(false)] {
+                    assert_eq!(hear(&v), Unknown, "{name} {v}");
+                }
+            }
         }
     }
 
@@ -1096,7 +1171,7 @@ mod tests {
     fn the_end_is_told_in_words_that_are_known() {
         for (words, want) in [
             (
-                "stop STOP tool_calls tool-calls TOOL_CALL tool_use completed end_turn stop_sequence COMPLETE eos eos_token",
+                "stop STOP tool_calls TOOL_CALL tool_use completed end_turn COMPLETE eos eos_token",
                 Yes,
             ),
             (
@@ -1105,12 +1180,17 @@ mod tests {
                  PROHIBITED_CONTENT SPII",
                 Cut,
             ),
-            ("function_call error stopped 모르는-말 </s>", Unknown),
+            (
+                "function_call error stopped 모르는-말 </s> stop_sequence tool-calls Stop s-t-o-p stop! stop: END_TURN end-turn \
+                 complete COMPLETED EOS eos-token",
+                Unknown,
+            ),
         ] {
             for word in words.split_whitespace() {
-                for name in ["native_finish_reason", "stop_reason"] {
-                    assert_eq!(heard(name, &json!(word)), [want; 3], "{name} {word}");
-                }
+                let name = "native_finish_reason";
+                assert_eq!(heard(name, &json!(word)), [want; 3], "{name} {word}");
+                let stop = want.max(Unknown);
+                assert_eq!(heard("stop_reason", &json!(word)), [stop; 3], "{word}");
                 assert_eq!(
                     heard("finish_details", &json!({"type": word})),
                     [want; 3],
@@ -1127,10 +1207,72 @@ mod tests {
         }
     }
 
+    /// 정지 글에 걸린 답은 글이 거기서 잘렸을 수 있다. 무엇에 멎었다고 적었든 온전하다고 하지 않는다.
+    #[test]
+    fn an_answer_stopped_by_a_text_is_not_vouched_for() {
+        let at = |reason: Value, stop: &str| {
+            let end = json!({"index": 0, "finish_reason": reason, "stop_reason": stop,
+                "delta": {"content": "답"}});
+            told(&json!({"choices": [end]}).to_string(), true)
+        };
+        let long = "<".repeat(513);
+        for text in [
+            "</s>",
+            "<|im_end|>",
+            "\n\n",
+            "질문:",
+            "###",
+            "stop",
+            "eos",
+            "end_turn",
+            "tool_calls",
+            "pause_turn",
+            "OTHER",
+            "timed out",
+            "max_tokens: 4096",
+            "max_tokens!",
+            " ",
+            &long,
+        ] {
+            for reason in ["stop", "tool_calls", "STOP", "end_turn", ""] {
+                assert_eq!(at(json!(reason), text), Unknown, "{reason} {text}");
+            }
+            // 다른 데서 잘렸다고 했는데 칸을 읽지 못하면 모르는 것이고, 읽으면 잘린 것이다. 어느 쪽도 온전하지 않다.
+            assert_ne!(at(json!("length"), text), Yes, "{text}");
+        }
+        // 잘렸다는 말은 `stop` 이 함께 있어도 잘린 것이다.
+        for text in ["length", "max_tokens", "MAX_TOKENS"] {
+            assert_eq!(at(json!("stop"), text), Cut, "{text}");
+        }
+        // 어느 자리의 어느 칸에 적혀 있든 같다. 비어 있으면 멈추게 한 것이 없다는 말이다.
+        for (name, v, want) in [
+            ("stop_reason", json!("</s>"), Unknown),
+            ("stop_reason", json!(7), Unknown),
+            ("stop_reason", json!(""), Yes),
+            ("stop_reason", json!(null), Yes),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": "x"}),
+                Unknown,
+            ),
+            ("finish_details", json!({"type": "stop", "stop": null}), Yes),
+            ("matched_stop", json!("x"), Unknown),
+        ] {
+            for at in ["", "/choices/0", "/choices/0/delta"] {
+                let mut r = json!({"choices": [
+                    {"index": 0, "finish_reason": "stop", "delta": {"content": "답"}}]});
+                r.pointer_mut(at).unwrap()[name] = v.clone();
+                assert_eq!(told(&r.to_string(), true), want, "{at} {name} {v}");
+            }
+        }
+    }
+
     #[test]
     fn what_tells_of_the_end_is_heard_wherever_it_is() {
         for (name, v, want) in [
-            ("stop_reason", json!(128_009), Yes),
+            // 번호만으로는 끝의 토큰인지 정해 준 정지 토큰인지 모른다.
+            ("stop_reason", json!(128_009), Unknown),
+            ("stop_reason", json!(0), Unknown),
             ("stop_reason", json!(-1), Unknown),
             ("finish_reason", json!(1), Unknown),
             ("native_finish_reason", json!(["stop"]), Unknown),
@@ -1146,6 +1288,50 @@ mod tests {
                 json!({"type": "stop", "stop": {"truncated": true}}),
                 Unknown,
             ),
+            ("finish_details", json!({"type": "stop"}), Yes),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": "", "stop_tokens": []}),
+                Yes,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": "x"}),
+                Unknown,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop_tokens": [7]}),
+                Unknown,
+            ),
+            // 비었어도 그 칸의 형이 아니면 아는 꼴이 아니다.
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": {}}),
+                Unknown,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": []}),
+                Unknown,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop_tokens": {}}),
+                Unknown,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop_tokens": ""}),
+                Unknown,
+            ),
+            ("refusal", json!([]), Unknown),
+            ("refusal", json!({}), Unknown),
+            ("stop_reason", json!([]), Unknown),
+            ("stop_reason", json!({}), Unknown),
+            // SGLang 이 멈추게 한 것을 적는 칸. 아는 칸이 아니다.
+            ("matched_stop", json!(7), Unknown),
+            ("matched_stop", json!("x"), Unknown),
             (
                 "finish_details",
                 json!({"type": "stop", "stop_tokens": [7, "x"]}),

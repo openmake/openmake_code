@@ -1,0 +1,48 @@
+{
+  "id": "gen-0",
+  "object": "chat.completion",
+  "created": 0,
+  "model": "m",
+  "provider": "p",
+  "system_fingerprint": null,
+  "service_tier": "default",
+  "choices": [
+    {
+      "index": 0,
+      "logprobs": null,
+      "finish_reason": "stop",
+      "native_finish_reason": "completed",
+      "message": {
+        "role": "assistant",
+        "content": "안녕",
+        "refusal": null,
+        "reasoning": "생각",
+        "reasoning_details": [
+          {
+            "type": "reasoning.summary",
+            "summary": "생각",
+            "index": 0
+          },
+          {
+            "type": "reasoning.encrypted",
+            "data": "AAAA",
+            "id": "rs_0",
+            "index": 1
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 10,
+    "completion_tokens": 4,
+    "total_tokens": 14,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "cost": 0.00014
+  }
+}

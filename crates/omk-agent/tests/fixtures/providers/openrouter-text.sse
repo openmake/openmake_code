@@ -1,0 +1,10 @@
+: OPENROUTER PROCESSING
+
+data: {"id":"gen-0","object":"chat.completion.chunk","created":0,"model":"m","provider":"p","choices":[{"index":0,"delta":{"content":"안녕","role":"assistant"},"finish_reason":null}]}
+
+data: {"id":"gen-0","object":"chat.completion.chunk","created":0,"model":"m","provider":"p","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"stop"}]}
+
+data: {"id":"gen-0","object":"chat.completion.chunk","created":0,"model":"m","provider":"p","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0},"cost":0.00014}}
+
+data: [DONE]
+

@@ -164,7 +164,7 @@ pub enum Said {
         skill: Option<String>,
     },
     /// 답과 그 차례의 끝. 끝을 확인할 수 없으면 `None` — 도중에 꺼졌거나, 옛 판이 썼거나, 파일이 온전하지 않다.
-    Answer(String, Option<Finished>),
+    Answer(String, Option<Finish>),
     /// 그때 부른 도구. 결과가 없으면 `end` 는 어떻게 된 것인지만 안다.
     Tool {
         call: u64,
@@ -383,7 +383,7 @@ pub enum Finished {
 impl From<Finish> for Finished {
     fn from(how: Finish) -> Finished {
         match how {
-            Finish::Done => Finished::Done,
+            Finish::Done(_) => Finished::Done,
             Finish::Stopped => Finished::Stopped,
             Finish::Failed => Finished::Failed,
         }
@@ -534,12 +534,13 @@ impl Over {
         }
     }
 
-    /// 저장된 차례. 파일에는 답이 길이 상한에 잘렸는지가 없어, 정상으로 끝났다고 적혀 있어도 답이 온전한지 모른다.
-    fn past(end: Option<Finished>) -> Over {
+    /// 저장된 차례. 글은 파일에서 읽은 그대로라 받다가 빠뜨린 것이 없다.
+    fn past(end: Option<Finish>) -> Over {
         match end {
-            Some(Finished::Stopped) => Over::Stopped,
-            Some(Finished::Refused | Finished::Failed) => Over::Failed,
-            Some(Finished::Done) | None => Over::Unknown,
+            Some(Finish::Done(whole)) => Over::of(Finished::Done, whole, true),
+            Some(Finish::Stopped) => Over::Stopped,
+            Some(Finish::Failed) => Over::Failed,
+            None => Over::Unknown,
         }
     }
 }
@@ -2269,7 +2270,7 @@ mod tests {
             question("하나"),
             tool(1, 0, Ok(ok)),
             tool(2, 1, Err(ToolState::Stopped)),
-            Said::Answer("답".into(), Some(Finished::Done)),
+            Said::Answer("답".into(), Some(Finish::Done(Whole::Yes))),
         ];
         m.step(In::Past(said, "여기까지".into(), None));
         m.step(In::Opened(head()));
@@ -2388,11 +2389,11 @@ mod tests {
                 filled: None,
                 skill: None,
             },
-            Said::Answer("옛 답".into(), Some(Finished::Done)),
+            Said::Answer("옛 답".into(), Some(Finish::Done(Whole::Unknown))),
         ];
         m.step(In::Past(said, String::new(), None));
         m.step(In::Opened(head()));
-        // 파일은 답이 온전한지 말해 주지 않는다.
+        // 파일에 답이 온전하다는 말이 없었다.
         assert_eq!(m.told(0), [vec![], vec![]]);
         assert_eq!(m.over(2), Some(Over::Unknown));
         m.step(In::Send("질문".into()));

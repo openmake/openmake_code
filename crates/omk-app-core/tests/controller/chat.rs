@@ -1,8 +1,9 @@
 //! 이 PC 의 대화 — 메뉴에서 답까지, 알림, 멈추기, 종료와 업데이트의 차례. 엔진은 가짜다.
 
+use std::sync::mpsc::{Receiver, channel};
 use std::task::Poll;
 
-use omk_agent::{ChangePolicy, Redactor, Tools, Whole};
+use omk_agent::{ChangePolicy, Finish, Redactor, Tools, Whole};
 use omk_app_core::agent::{End, Msg};
 use omk_app_core::chat::called::{CalledName, CalledNames};
 use omk_app_core::chat::model::{
@@ -16,7 +17,9 @@ use omk_app_core::notice::chat_end;
 use omk_bridge_core::core::{BridgeCore, BridgeCoreOptions};
 use omk_bridge_core::exec::ConfirmKind;
 use omk_desk::early::{Early, From, Move};
+use omk_desk::sessions::Store;
 use omk_desk::undo_store::UndoStore;
+use omk_fake_model::{delta, plain, says, serve, sse};
 use serde_json::{Value, json};
 
 use super::*;
@@ -1473,9 +1476,9 @@ fn an_answer_the_screen_did_not_hear_in_full_never_leaves() {
     }
 }
 
-/// 되살린 대화의 답은 나가지 않는다 — 정상으로 끝났다고 적혀 있어도 길이 상한에 잘렸는지는 파일에 없다. 새로 묻는 것부터 나간다.
+/// 되살린 대화의 답은 온전했다고 적힌 것만 나간다. 도중에 끊겼거나 모르는 것은 어떻게 끝났는지만 나간다.
 #[test]
-fn a_talk_opened_again_gives_no_answers_it_cannot_vouch_for() {
+fn a_talk_opened_again_gives_only_answers_the_file_vouches_for() {
     let a = seen_from_away();
     let mut phone = Phone::new(&a);
     assert_eq!(a.say("고쳐 줘"), None);
@@ -1490,15 +1493,20 @@ fn a_talk_opened_again_gives_no_answers_it_cannot_vouch_for() {
         skill: None,
     };
     let part = &TALK_KEY[..9];
+    let done_as = |whole| Some(Finish::Done(whole));
     let said = vec![
         ask(),
-        Said::Answer(format!("잘린 답 {part}"), Some(Finished::Done)),
+        Said::Answer(format!("모르는 답 {part}"), done_as(Whole::Unknown)),
         ask(),
-        Said::Answer(part.into(), Some(Finished::Stopped)),
+        Said::Answer(part.into(), Some(Finish::Stopped)),
         ask(),
-        Said::Answer(part.into(), Some(Finished::Failed)),
+        Said::Answer(part.into(), Some(Finish::Failed)),
         ask(),
         Said::Answer(part.into(), None),
+        ask(),
+        Said::Answer(format!("잘린 답 {part}"), done_as(Whole::Cut)),
+        ask(),
+        Said::Answer(format!("온전한 답 {TALK_KEY}"), done_as(Whole::Yes)),
     ];
     a.talk(Msg::Past(said, "여기까지".into(), None));
     a.talk(Msg::Opened(Head {
@@ -1506,18 +1514,170 @@ fn a_talk_opened_again_gives_no_answers_it_cannot_vouch_for() {
         ..head()
     }));
     assert!(phone.read(&a));
-    let want = ["unknown", "stopped", "failed", "unknown"].map(Some);
-    assert_eq!(phone.held(), want);
-    assert_eq!(phone.answers(), vec![(false, String::new()); 4]);
+    let held = ["unknown", "stopped", "failed", "unknown", "cut"].map(Some);
+    assert_eq!(phone.held(), [&held[..], &[None]].concat());
+    let mut answers = vec![(false, String::new()); 5];
+    answers.push((false, "온전한 답 [REDACTED]".into()));
+    assert_eq!(phone.answers(), answers);
     let desk = serde_json::to_string(&a.chat().blocks).unwrap();
-    assert_eq!(desk.matches(part).count(), 4, "책상은 모두 본다");
+    assert_eq!(desk.matches(part).count(), 6, "책상은 모두 본다");
     assert!(!desk.contains("held"));
 
     assert_eq!(a.say("고쳐 줘"), None);
     a.talk(text("새 답"));
     a.talk(done(End::Finished));
     assert!(phone.read(&a));
-    assert_eq!(phone.answers()[4..], [(false, "새 답".into())]);
+    assert_eq!(phone.answers()[6..], [(false, "새 답".into())]);
+}
+
+/// 디스크의 세션 파일에서 다른 화면까지 — 적는 것도 되살리는 것도 진짜 엔진이다. 끝의 줄이 이 세션의 그 앞의 기록에 대한 것일 때만 글이
+/// 나간다. 책상에는 모두 보인다.
+#[test]
+fn only_an_end_that_fits_the_file_lets_an_answer_out() {
+    let root = std::env::temp_dir().join(format!("omk-end-{}", std::process::id()));
+    let (base, work) = (root.join("home/.openmake"), root.join("work"));
+    for dir in [&base, &work] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let folder = work.to_str().unwrap().to_owned();
+    let on = tokio::runtime::Runtime::new().unwrap();
+    let list = || plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]}));
+    let part = delta(json!({"content": "잘린 답"}), Some("length"));
+    let all = says(&format!("끝난 답 {TALK_KEY}"));
+    let mut replies = vec![list(), sse(&[part], true, 4096), all];
+    replies.extend((0..8).map(|_| list()));
+    let (url, _) = on.block_on(serve(replies));
+    let until = |rx: &Receiver<Msg>, last: fn(&Msg) -> bool| {
+        let mut all = vec![];
+        while !all.last().is_some_and(last) {
+            all.push(rx.recv_timeout(Duration::from_secs(20)).unwrap());
+        }
+        all
+    };
+    let open = |start, hide| {
+        let (tx, rx) = channel();
+        let args = agent::Args {
+            ctx: Context {
+                dir: base.clone(),
+                home: root.join("home").to_str().unwrap().to_owned(),
+                insecure_http: false,
+            },
+            strings: Strings::new(Lang::Ko),
+            key: Arc::new(|_| Ok(None)),
+        };
+        let sink = Box::new(move |m| tx.send(m).unwrap_or(()));
+        let engine = agent::Engine::start(args, sink).unwrap();
+        engine.open(agent::Open {
+            folder: folder.clone(),
+            provider: Provider {
+                name: "local".into(),
+                base_url: format!("{url}/v1"),
+                key: KeySource::None,
+                model: Some("m".into()),
+                context_tokens: Some(32_768),
+                models: BTreeMap::new(),
+                usage_in_stream: true,
+            },
+            start,
+            hide,
+            agreed: None,
+        });
+        let opened = until(&rx, |m| matches!(m, Msg::Opened(_)));
+        (engine, rx, opened)
+    };
+    let close = |engine: agent::Engine, rx| {
+        drop(engine);
+        until(&rx, |m| *m == Msg::Closed);
+    };
+
+    let (engine, rx, opened) = open(Start::New, vec![]);
+    let Some(Msg::Opened(Head { id: Some(id), .. })) = opened.last() else {
+        panic!("{opened:?}");
+    };
+    for _ in 0..2 {
+        engine.send("질문".into());
+        until(&rx, |m| matches!(m, Msg::Done { .. }));
+    }
+    close(engine, rx);
+    let store = Store::new(&base, &folder).unwrap();
+    let file = |id: &str| store.dir().join(format!("{id}.jsonl"));
+    let text = std::fs::read_to_string(file(id)).unwrap();
+    let (before, last) = text.trim_end().rsplit_once('\n').unwrap();
+    assert!(last.contains(r#""answer":"whole""#), "{last}");
+    // 머리의 이름만 다른 세션.
+    let other = format!("{}{}", &id[..35], if id.ends_with('0') { 1 } else { 0 });
+    let swap = |from: &str, to: &str| {
+        assert_eq!(text.matches(from).count(), 1, "{from}");
+        text.replace(from, to)
+    };
+    let (cut, unknown) = (Some("cut"), Some("unknown"));
+    for (id, text, held) in [
+        (id, text.clone(), [cut, None]),
+        (
+            id,
+            swap(r#""answer":"cut""#, r#""answer":"whole""#),
+            [unknown; 2],
+        ),
+        (
+            id,
+            swap(r#""answer":"whole""#, r#""answer":"cut""#),
+            [cut, unknown],
+        ),
+        (id, swap("끝난 답", "끝난"), [cut, unknown]),
+        (&other, swap(id, &other), [unknown; 2]),
+        // 끝이 둘인 질문이나 읽지 못한 줄이 있으면 파일의 판정을 모두 믿지 않는다. 마지막은 앞 판의 끝이다.
+        (
+            id,
+            format!("{before}\n{{\"type\":\"end\",\"how\":\"later\"}}\n{last}\n"),
+            [unknown; 2],
+        ),
+        (
+            id,
+            format!(
+                "{before}\n{}\n",
+                last.replace("\"how\"", "\"how\":\"later\",\"how\"")
+            ),
+            [unknown; 2],
+        ),
+        (
+            id,
+            format!("{before}\n{{\"type\":\"end\",\"how\":\"done\"}}\n"),
+            [cut, unknown],
+        ),
+    ] {
+        std::fs::write(file(id), &text).unwrap();
+        // 저장한 뒤에 알게 된 비밀.
+        let hide = vec![Secret::new(TALK_KEY).unwrap()];
+        let (engine, rx, told) = open(Start::Id(id.clone()), hide);
+
+        let app = seen_from_away();
+        let mut phone = Phone::new(&app);
+        app.handle.chat_new();
+        app.until("다시 여는 중", |a| a.chat().state == State::Opening);
+        app.fake.lock().look = engine.look();
+        for m in told {
+            app.talk(match m {
+                Msg::Opened(h) => Msg::Opened(Head {
+                    id: Some("s1".into()),
+                    ..h
+                }),
+                m => m,
+            });
+        }
+        assert!(phone.read(&app));
+        assert_eq!(phone.held(), held, "{text}");
+        let shown = match held[1] {
+            None => "끝난 답 [REDACTED]",
+            Some(_) => "",
+        };
+        let want = [(false, String::new()), (false, shown.into())];
+        assert_eq!(phone.answers(), want, "{text}");
+        let desk = serde_json::to_string(&app.chat().blocks).unwrap();
+        assert!(desk.contains("잘린 답") && desk.contains("끝난"));
+        assert!(!desk.contains(TALK_KEY));
+        close(engine, rx);
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// 도구의 인자는 가린 뒤에 자른다 — 보이는 끝에 걸친 비밀의 앞부분이 남지 않는다. 책상의 줄은 그대로다.
