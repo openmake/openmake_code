@@ -15,6 +15,8 @@ pub(super) enum What {
 #[must_use = "확인하지 않으면 그 물음은 답을 기다린 채로 남는다"]
 pub struct Check {
     pub(super) what: What,
+    /// 맡긴 연결.
+    pub(super) conn: [u8; 32],
     pub(super) n: [u8; 32],
     /// 만들지 못했으면 틀린 것으로 끝난다.
     pub(super) challenge: Option<[u8; 32]>,
@@ -34,6 +36,7 @@ impl fmt::Debug for Check {
 #[derive(Debug)]
 pub struct Checked {
     pub(super) what: What,
+    pub(super) conn: [u8; 32],
     pub(super) n: [u8; 32],
     pub(super) good: bool,
 }
@@ -47,6 +50,7 @@ impl Check {
         });
         Checked {
             what: self.what,
+            conn: self.conn,
             n: self.n,
             good,
         }

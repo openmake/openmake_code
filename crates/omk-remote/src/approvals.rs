@@ -136,8 +136,6 @@ struct Row<S> {
 struct Lock {
     /// 기다리는 `n`. 답이 오면 지운다.
     n: Option<[u8; 32]>,
-    /// 확인하고 있는 것. 이번에 잠긴 동안의 것만 풀 수 있다.
-    checking: HashSet<[u8; 32]>,
     /// 잠긴 동안 나갔어야 할 `RESULT` — 가장 최근 것 하나.
     held: Option<Out>,
 }
@@ -159,6 +157,8 @@ pub struct Approvals<S> {
     ended: HashSet<[u8; 32]>,
     link: Link,
     wrong: u32,
+    /// 풀기를 확인하는 중인 것과, 맞으면 풀 수 있는지. 이번에 잠긴 동안의 것만 푼다. 풀 수 없게 된 것도 틀리면 센다.
+    unlocking: HashMap<[u8; 32], bool>,
     wrong_unlocks: u32,
     used: SystemTime,
     fresh: Fresh,
@@ -202,6 +202,7 @@ impl<S: PartialEq> Approvals<S> {
             ended: HashSet::new(),
             link: Link::Open,
             wrong: 0,
+            unlocking: HashMap::new(),
             wrong_unlocks: 0,
             used,
             fresh,
@@ -238,6 +239,8 @@ impl<S: PartialEq> Approvals<S> {
         line: &mut impl Line<Seen = S>,
     ) -> Vec<Out> {
         self.step(now, |a, out| match checked.what {
+            // 다른 연결에서 맡긴 확인이다.
+            _ if checked.conn != a.conn => {}
             What::Approve => a.approve_checked(out, checked, now, line),
             What::Unlock => a.unlock_checked(out, checked, now, line),
         })
@@ -276,6 +279,7 @@ impl<S: PartialEq> Approvals<S> {
         self.link = Link::Closed;
         self.rows.clear();
         self.ended.clear();
+        self.unlocking.clear();
     }
 
     /// 보관함에 적을, 마지막으로 쓴 때.
@@ -357,11 +361,12 @@ impl<S: PartialEq> Approvals<S> {
         }
     }
 
-    /// 받지 않은 뒤 다시 낸다. 그 물음에 살아 있는 `n` 이 있으면 내지 않는다 — 내면 뒤따른 허락을 취소하게 된다.
+    /// 받지 않은 뒤 다시 낸다. 그 물음에 살아 있는 `n` 이 있으면 내지 않는다 — 내면 뒤따른 허락을 취소하게 된다. 끝난 것이 너무 많아
+    /// 곧 끊을 연결에도 내지 않는다.
     fn again(&mut self, out: &mut Vec<Out>, id: u64, line: &impl Line<Seen = S>) {
         let mut rows = self.rows.values();
         let live = rows.any(|r| r.id == id && !matches!(r.at, At::Cancelled));
-        if matches!(self.link, Link::Open) && !live {
+        if matches!(self.link, Link::Open) && !live && self.ended.len() <= ENDED_MAX {
             self.issue(out, id, line);
         }
     }
@@ -441,6 +446,7 @@ impl<S: PartialEq> Approvals<S> {
     fn check(&self, what: What, n: [u8; 32], challenge: Option<[u8; 32]>, answer: Answer) -> Out {
         Out::Check(Box::new(Check {
             what,
+            conn: self.conn,
             n,
             challenge,
             answer,
@@ -515,7 +521,6 @@ impl<S: PartialEq> Approvals<S> {
         self.revoke(|_| true);
         self.link = Link::Locked(Lock {
             n: None,
-            checking: HashSet::new(),
             held: None,
         });
         self.ask_unlock(out);
@@ -535,19 +540,20 @@ impl<S: PartialEq> Approvals<S> {
             return self.end_link(out);
         };
         if lock.n != Some(n) {
-            return self.wrong_unlock(out);
+            return self.wrong_unlock(out, true);
         }
         lock.n = None;
-        lock.checking.insert(n);
+        self.unlocking.insert(n, true);
         let challenge = unlock_challenge(&self.conn, &n).ok();
         out.push(self.check(What::Unlock, n, challenge, answer));
     }
 
-    fn wrong_unlock(&mut self, out: &mut Vec<Out>) {
+    /// 틀린 풀기를 센다. 이번에 잠긴 동안의 것이면 새 `n` 으로 다시 기다리고, 그사이에 풀린 것이면 세기만 한다.
+    fn wrong_unlock(&mut self, out: &mut Vec<Out>, again: bool) {
         self.wrong_unlocks += 1;
         if self.wrong_unlocks >= WRONG_MAX {
             self.end_link(out);
-        } else {
+        } else if again {
             self.ask_unlock(out);
         }
     }
@@ -559,17 +565,21 @@ impl<S: PartialEq> Approvals<S> {
         now: Now,
         line: &impl Line<Seen = S>,
     ) {
+        let Some(opens) = self.unlocking.remove(&n) else {
+            return;
+        };
+        if !good {
+            return self.wrong_unlock(out, opens);
+        }
         let Link::Locked(lock) = &mut self.link else {
             return;
         };
-        if !lock.checking.remove(&n) {
+        if !opens {
             return;
-        }
-        if !good {
-            return self.wrong_unlock(out);
         }
         let held = lock.held.take();
         self.link = Link::Open;
+        self.unlocking.values_mut().for_each(|opens| *opens = false);
         self.used = now.wall;
         out.push(Out::Ready);
         out.extend(held);
@@ -622,9 +632,10 @@ impl Check {
 #[cfg(test)]
 impl Checked {
     /// 서명 없이 상태만 보는 시험에 쓴다.
-    pub(crate) fn fixed(n: [u8; 32], good: bool) -> Checked {
+    pub(crate) fn fixed(conn: [u8; 32], n: [u8; 32], good: bool) -> Checked {
         Checked {
             what: What::Approve,
+            conn,
             n,
             good,
         }

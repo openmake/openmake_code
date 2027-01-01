@@ -189,7 +189,10 @@ impl Bed {
                 self.asks.insert(*n, (*id, sha(shown), session.clone()));
                 format!("ASK({},{k})", name(*id))
             }
-            (_, Out::Result { n, taken, .. }) => {
+            (_, Out::Result { id, n, taken }) => {
+                if let Some((asked, ..)) = self.asks.get(n) {
+                    assert_eq!(id, asked, "RESULT 의 번호는 그 `n` 을 낸 물음의 것이다");
+                }
                 let k = key_of(&self.names, n);
                 format!("RESULT({k},{})", u8::from(*taken))
             }
@@ -432,6 +435,106 @@ fn a_link_that_ended_too_many_is_closed() {
     assert_eq!(bed.deny("하나 더"), "RESULT(?,0),CLOSE");
     assert_eq!(bed.ask(1), "-");
     assert_eq!(bed.lock(), "-");
+
+    // 다시 낼 물음이 있어도 내지 않고 끊는다 — 그리기 전의 답, 틀린 서명, 엔진이 받지 않은 거절.
+    type Last = fn(&mut Bed) -> String;
+    let lasts: [(Last, &str); 3] = [
+        (|bed| bed.deny("n1"), "RESULT(n1,0),CLOSE"),
+        (
+            |bed| {
+                bed.drawn("n1");
+                bed.pass(500 * MS);
+                assert_eq!(bed.approve("n1", false), "-");
+                bed.checked("n1")
+            },
+            "RESULT(n1,0),CLOSE",
+        ),
+        (
+            |bed| {
+                bed.drawn("n1");
+                bed.deny("n1")
+            },
+            "RESULT(n1,0),CLOSE",
+        ),
+    ];
+    for (last, want) in lasts {
+        let mut bed = Bed::new();
+        assert_eq!(bed.ask(1), "ASK(a,n1)");
+        for i in 0..ENDED_MAX {
+            bed.deny(&format!("없는 {i}"));
+        }
+        assert_eq!(last(&mut bed), want);
+
+        // 한도에 닿기까지는 다시 낸다.
+        let mut bed = Bed::new();
+        assert_eq!(bed.ask(1), "ASK(a,n1)");
+        for i in 1..ENDED_MAX {
+            bed.deny(&format!("없는 {i}"));
+        }
+        assert_eq!(last(&mut bed), "RESULT(n1,0),ASK(a,n2)");
+    }
+}
+
+/// `RESULT` 는 낸 물음의 번호로 답한다. 낸 적이 없는 `n` 이면 폰이 적은 번호 그대로다.
+#[test]
+fn a_result_names_the_question() {
+    let mut bed = Bed::new();
+    bed.ask(1);
+    bed.ask(2);
+    let n = bed.n("n2");
+    let mut deny = |id, n| {
+        let out = bed.a.hear(ToDesk::Deny { id, n }, bed.now, &mut bed.desk);
+        match out.first() {
+            Some(Out::Result {
+                id,
+                n: to,
+                taken: false,
+            }) if *to == n => *id,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(deny(1, n), 2);
+    assert_eq!(deny(77, [9; 32]), 77);
+}
+
+/// 다른 연결에서 맡긴 확인은 `n` 이 같아도 쓰지 않는다.
+#[test]
+fn a_check_of_another_link_is_dropped() {
+    let phone = Rc::new(Authenticator::new());
+    let link = |conn| {
+        let (mut bed, _) = Bed::begin(&[], Duration::ZERO, Rc::clone(&phone));
+        let (key, site) = (phone.passkey.clone(), phone.site.clone());
+        let mut i = 0;
+        let same = Box::new(move || {
+            i += 1;
+            Ok([i; 32])
+        });
+        let wall = bed.now.wall;
+        bed.a = Approvals::start_with(conn, key, site, wall, bed.now, &bed.desk, same).0;
+        bed
+    };
+    let (mut one, mut two) = (link(CONN), link([5; 32]));
+    for bed in [&mut one, &mut two] {
+        bed.drawn_ask();
+        // 둘째 연결에는 첫째 연결의 것에 한 서명이라 맞지 않는다.
+        assert_eq!(bed.approve("n1", true), "-");
+    }
+    assert_eq!(one.n("n1"), two.n("n1"));
+    let good = one.checks.remove(&one.n("n1")).unwrap().run();
+    let out = two.a.checked(good, two.now, &mut two.desk);
+    assert_eq!(two.told(out), "-");
+    assert_eq!(two.checked("n1"), "RESULT(n1,0),ASK(a,n2)");
+
+    // 풀기도 같다.
+    let (mut one, mut two) = (link(CONN), link([5; 32]));
+    for bed in [&mut one, &mut two] {
+        assert_eq!(bed.lock(), "LOCKED(k1)");
+        assert_eq!(bed.try_unlock("k1", true), "-");
+    }
+    let good = one.checks.remove(&one.n("k1")).unwrap().run();
+    let out = two.a.checked(good, two.now, &mut two.desk);
+    assert_eq!(two.told(out), "-");
+    assert_eq!(two.checked("k1"), "LOCKED(k2)");
 }
 
 /// 12시간이 되거나, 시계가 5분을 넘게 뒤로 가면 잠긴다. 때를 알리지 않아도 다음 일이 먼저 본다.
@@ -531,6 +634,31 @@ fn an_unlock_is_checked_and_counted() {
     assert_eq!(bed.lock(), "LOCKED(k3)");
     assert_eq!(bed.checked("k2"), "-");
     assert_eq!(bed.unlock("k3"), "READY");
+
+    // 뒤의 것이 틀리면 앞의 것이 이미 풀었어도 센다 — 열린 동안에도, 다시 잠긴 동안에도. 기다리던 `n` 은 그대로다.
+    for (again, fails) in [(false, 4), (false, 3), (true, 4), (true, 3)] {
+        let mut bed = Bed::new();
+        bed.lock();
+        for i in 1..fails {
+            assert_eq!(bed.unlock("없는 것"), format!("LOCKED(k{})", i + 1));
+        }
+        let (first, late) = (format!("k{fails}"), format!("k{}", fails + 1));
+        assert_eq!(bed.try_unlock(&first, true), "-");
+        assert_eq!(bed.try_unlock(&first, true), format!("LOCKED({late})"));
+        assert_eq!(bed.try_unlock(&late, false), "-");
+        assert_eq!(bed.checked(&first), "READY");
+        let next = format!("k{}", fails + 2);
+        if again {
+            assert_eq!(bed.lock(), format!("LOCKED({next})"));
+        }
+        let want = if fails == 4 { "CLOSE" } else { "-" };
+        assert_eq!(bed.checked(&late), want);
+        match (again, fails) {
+            (_, 4) => assert_eq!(bed.ask(1), "-"),
+            (true, _) => assert_eq!(bed.unlock(&next), "READY"),
+            (false, _) => assert_eq!(bed.ask(1), "ASK(a,n1)"),
+        }
+    }
 }
 
 /// 잠긴 동안에는 풀기 말고는 버린다. 열린 동안에는 지금 올 수 없는 것이 끊는다.
@@ -660,9 +788,9 @@ fn no_order_of_events_runs_what_was_not_allowed() {
                 (Some(m), _) => bed.a.hear(m, now, line),
                 (_, 2 | 7) => {
                     allowed.push(n);
-                    bed.a.checked(Checked::fixed(n, true), now, line)
+                    bed.a.checked(Checked::fixed(CONN, n, true), now, line)
                 }
-                (_, 3) => bed.a.checked(Checked::fixed(n, false), now, line),
+                (_, 3) => bed.a.checked(Checked::fixed(CONN, n, false), now, line),
                 (_, 4) => {
                     line.line.iter_mut().for_each(|(_, seen)| *seen += 1);
                     bed.a.asked(1, now, line)
