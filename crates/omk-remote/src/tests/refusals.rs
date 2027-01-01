@@ -732,16 +732,46 @@ fn a_message_is_read_exactly() {
     assert_eq!(json(r#""가""#).write().unwrap(), "\u{1}\"가\"".as_bytes());
 }
 
-/// JSON 은 값 하나이고, 정수는 0 이상 2⁵³−1 이하다. 쓰기와 읽기가 같다.
+/// JSON 은 값 하나이고, 수는 숫자로만 적은 0 이상 2⁵³−1 이하의 정수다. 쓰기와 읽기가 같다. 거절하는 글은 폰 쪽의 시험과 같다.
 #[test]
 fn a_json_message_is_one_value_with_safe_integers() {
     let max = ID_MAX.to_string();
     for (text, ok) in [
         ("{}", true),
-        (r#" [null, true, "a", {"b": [0, 1.5, -0.5, 1e3]}] "#, true),
+        (r#" [null, true, "a", {"b": [0, 12, 1000]}] "#, true),
+        ("0", true),
+        ("[1,2]", true),
         (&max, true),
-        ("-0", true),
-        ("9007199254740991.0", true),
+        // 글 안의 것은 수가 아니다.
+        (
+            r#"{"1.5": "-0", "a\\": "\"1e3", "b": "\\\\", "c": 1}"#,
+            true,
+        ),
+        (
+            r#"{"1.5": "-0", "a\\": "\"1e3", "b": "\\\\", "c": 1.5}"#,
+            false,
+        ),
+        ("-0", false),
+        ("1.0", false),
+        ("1.5", false),
+        ("-1.5", false),
+        ("-0.5", false),
+        ("1e3", false),
+        ("1E3", false),
+        ("1e+3", false),
+        ("1e-3", false),
+        ("0e0", false),
+        ("5e-324", false),
+        ("-10.000000000000001", false),
+        ("9007199254740991.0", false),
+        (r#"{"a":[0,1.0]}"#, false),
+        (r#"{"a":1.5,"a":1}"#, false),
+        ("01", false),
+        ("1 2", false),
+        ("[1,]", false),
+        ("9007199254740993", false),
+        ("1e400", false),
+        (r#"{"a":[{"b":-3}]}"#, false),
         (r#""9007199254740992""#, true),
         ("", false),
         (" ", false),
@@ -832,6 +862,10 @@ fn an_ask_is_made_only_in_the_shape_of_the_spec() {
         from(r#""sandbox":true"#, r#""sandbox":1"#),
         from(r#""notes":["a"]"#, r#""notes":[1]"#),
         from(r#""id":7"#, r#""id":"7""#),
+        // 값이 같아도 정수 표기가 아니다.
+        from(r#""id":7"#, r#""id":7.0"#),
+        from(r#""id":7"#, r#""id":7e0"#),
+        from(r#""v":1"#, r#""v":1.0"#),
         shown(7, "null", detail).replace(r#""command":null,"#, ""),
         shown(
             7,
@@ -851,6 +885,10 @@ fn an_ask_is_made_only_in_the_shape_of_the_spec() {
     ] {
         assert_eq!(made(7, "s", &bad), Some(Error::Malformed("shown")), "{bad}");
     }
+    let zero = shown(0, command, "null");
+    assert_eq!(made(0, "s", &zero), None);
+    let zero = zero.replace(r#""id":0"#, r#""id":-0"#);
+    assert_eq!(made(0, "s", &zero), Some(Error::Malformed("shown")));
     let bytes = [good.as_bytes(), &[0xff]].concat();
     assert_eq!(Ask::new(7, &n, "s", &bytes), Err(Error::Malformed("shown")));
 }

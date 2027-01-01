@@ -28,9 +28,51 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
-/// JSON 값 하나인가. 정수는 0 이상 [`ID_MAX`] 이하여야 한다 — 넘으면 JavaScript 의 수가 말없이 다른 값이 된다.
+/// JSON 값 하나이고 수가 모두 정수 표기인가.
 pub(crate) fn is_one(text: &str) -> bool {
-    serde_json::from_str::<One>(text).is_ok()
+    serde_json::from_str::<One>(text).is_ok() && is_all_digits(text)
+}
+
+/// JSON 인 글의 수가 모두 숫자로만 적은 0 이상 [`ID_MAX`] 이하의 정수인가. 소수점, 지수, `-` 는 안 된다 — 폰 쪽도 같은 것만 받는다.
+///
+/// 읽은 값이 아니라 글에서 본다. `1.0` 과 `-0` 은 읽고 나면 정수와 가릴 수 없고, 수를 어떻게 읽는지는 `serde_json` 의 기능에 따라 달라진다.
+fn is_all_digits(json: &str) -> bool {
+    let in_number = |b: &u8| b.is_ascii_digit() || b"+-.eE".contains(b);
+    let mut rest = json.as_bytes();
+    while let Some((&b, after)) = rest.split_first() {
+        rest = match b {
+            b'"' => after_string(after),
+            b'-' | b'0'..=b'9' => {
+                let len = rest.iter().take_while(|b| in_number(b)).count();
+                let (number, after) = rest.split_at(len);
+                if !is_plain(number) {
+                    return false;
+                }
+                after
+            }
+            _ => after,
+        };
+    }
+    true
+}
+
+/// 여는 따옴표 다음부터 본다. 닫는 따옴표의 뒤.
+fn after_string(mut rest: &[u8]) -> &[u8] {
+    loop {
+        rest = match rest {
+            [b'\\', _, after @ ..] => after,
+            [b'"', after @ ..] => return after,
+            [_, after @ ..] => after,
+            [] => return rest,
+        };
+    }
+}
+
+/// `u64` 로 읽히는 것은 숫자뿐이다 — JSON 의 수는 `+` 로 시작하지 않는다.
+fn is_plain(number: &[u8]) -> bool {
+    let n = std::str::from_utf8(number).ok();
+    n.and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|n| n <= ID_MAX)
 }
 
 struct One;
@@ -42,10 +84,6 @@ impl<'de> Deserialize<'de> for One {
 }
 
 struct Any;
-
-fn need<E: serde::de::Error>(ok: bool) -> Result<One, E> {
-    ok.then_some(One).ok_or_else(|| E::custom("정수의 범위"))
-}
 
 impl<'de> Visitor<'de> for Any {
     type Value = One;
@@ -66,17 +104,17 @@ impl<'de> Visitor<'de> for Any {
         Ok(One)
     }
 
-    fn visit_u64<E: serde::de::Error>(self, n: u64) -> Result<One, E> {
-        need(n <= ID_MAX)
+    // 수는 `is_all_digits` 가 글에서 본다.
+    fn visit_u64<E>(self, _: u64) -> Result<One, E> {
+        Ok(One)
     }
 
-    fn visit_i64<E: serde::de::Error>(self, n: i64) -> Result<One, E> {
-        need(u64::try_from(n).is_ok_and(|n| n <= ID_MAX))
+    fn visit_i64<E>(self, _: i64) -> Result<One, E> {
+        Ok(One)
     }
 
-    /// `1e20` 처럼 적은 정수도 정수다. 소수는 정수의 칸이 아니다.
-    fn visit_f64<E: serde::de::Error>(self, n: f64) -> Result<One, E> {
-        need(n.fract() != 0.0 || (0.0..=ID_MAX as f64).contains(&n))
+    fn visit_f64<E>(self, _: f64) -> Result<One, E> {
+        Ok(One)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut all: A) -> Result<One, A::Error> {
