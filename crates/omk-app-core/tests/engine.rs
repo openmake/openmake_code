@@ -1437,6 +1437,41 @@ fn a_cut_subagent_or_summary_is_told_with_the_end() {
     }
 }
 
+/// 앱의 상한은 200번이다 — 마지막 턴의 도구는 돌리지 않고, 이어서 하라고 알린다. 설정이 있으면 그것을 따른다.
+#[test]
+fn a_question_may_call_the_model_two_hundred_times() {
+    for (tag, config, most) in [
+        ("steps", None, 200),
+        ("steps-set", Some(r#"{"max_steps": 3}"#), 3),
+    ] {
+        let bed = Bed::new(tag);
+        if let Some(config) = config {
+            let file = bed.root.join("home/.openmake/agent.json");
+            std::fs::write(&file, config).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+        }
+        let lines: String = (1..=300).map(|n| format!("줄 {n}\n")).collect();
+        std::fs::write(bed.work("a.txt"), lines).unwrap();
+        // 같은 결과가 이어지면 그것으로 먼저 멈춘다.
+        let read = |n| use_tool("read", json!({"path": "a.txt", "offset": n, "limit": 1}));
+        let (url, seen) = bed.model((1..=most + 1).map(read).collect());
+        let (engine, rx) = bed.talking(&url);
+        let before = seen.lock().unwrap().len();
+        engine.send("끝까지".into());
+        let all = done(&rx);
+        assert_eq!(seen.lock().unwrap().len() - before, most);
+        let why = all.iter().find_map(|m| match m {
+            Msg::Update(Update::Error(why, action)) => Some((why.text.as_str(), *action)),
+            _ => None,
+        });
+        let text = Strings::new(Lang::Ko).get("chat.stepLimit").to_owned();
+        assert_eq!(why, Some((text.as_str(), Some(Action::Resume))));
+        closed(engine, &rx);
+    }
+}
+
 /// 길이 상한에 잘린 답은 책상에는 정상 끝이고, 온전하지 않다는 것이 함께 간다. 파일에는 남지 않는다.
 #[test]
 fn an_answer_cut_by_the_limit_is_finished_but_not_whole() {
