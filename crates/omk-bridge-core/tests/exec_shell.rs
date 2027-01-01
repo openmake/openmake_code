@@ -207,7 +207,11 @@ fn a_background_child_does_not_hold_the_answer() {
 fn text_that_is_not_utf8_is_not_lost() {
     let tmp = TmpDir::new();
     let c = core(&tmp, EXEC_TIMEOUT_MS);
-    let r = exec(&c, "chcp 949>nul & echo ok 가1>&2 & echo ok 나& exit /b 3");
+    // 949 의 "가"와 "나". `type` 은 파일의 바이트를 그대로 낸다.
+    for (name, bytes) in [("a.txt", b"ok \xB0\xA1\r\n"), ("b.txt", b"ok \xB3\xAA\r\n")] {
+        std::fs::write(std::path::Path::new(c.folder_root()).join(name), bytes).unwrap();
+    }
+    let r = exec(&c, "type a.txt 1>&2 & type b.txt & exit /b 3");
     assert_eq!(r["exitCode"], json!(3));
     for stream in ["stderr", "stdout"] {
         let said = r[stream].as_str().unwrap();

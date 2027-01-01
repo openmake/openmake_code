@@ -157,11 +157,17 @@ mod tests {
     fn korean_cmd_writes_these_bytes() {
         use std::os::windows::process::CommandExt;
 
+        // 함께 도는 시험과 콘솔을 나누지 않는다(CREATE_NO_WINDOW). 쓰는 `cmd` 는 페이지가 바뀐 뒤에 뜬다.
         let out = std::process::Command::new("cmd.exe")
-            .raw_arg(format!("/d /s /c \"chcp 949>nul & echo {}\"", MEANT.trim()))
+            .raw_arg(format!(
+                "/d /s /c \"chcp 949 & chcp & cmd /d /c echo {}\"",
+                MEANT.trim()
+            ))
+            .creation_flags(0x0800_0000)
             .output()
             .unwrap();
-        assert_eq!(out.stdout.trim_ascii(), SAID.trim_ascii());
+        let said = out.stdout.trim_ascii();
+        assert!(said.ends_with(SAID.trim_ascii()), "{}", said.escape_ascii());
     }
 
     /// Windows 가 두 바이트 글자를 푼다 — 이름으로 고를 수 있는 한국어 페이지는 1361 이다.
