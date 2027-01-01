@@ -106,6 +106,8 @@ openmake-code agent setup
 | llama.cpp (`llama-server`) | b10964 | 파일을 읽고 고치고 명령을 돌리는 데까지 확인했다. 없는 모델 이름을 적어도 올려 둔 모델이 답한다 |
 | Ollama | 0.40.26 | 연결·스트리밍·도구 호출을 확인했다. 아주 작은 모델(0.6B)은 도구를 부르지 않고 글로 적어 파일이 만들어지지 않는다 — 도구 호출을 지원하는 더 큰 모델로 바꾼다 |
 
+OpenMake 서버의 `/api/v1` 에도 이렇게 붙을 수 있다. `GET /models` 에 `owned_by` 가 `openmake` 인 모델이 있으면 요청에 `X-OpenMake-Raw: 1` 을 실어, 대화와 도구의 차례를 그대로 모델에 주게 한다. 알아볼 수 없으면 싣지 않는다.
+
 다른 서버도 `GET /models` 와 스트리밍 `POST /chat/completions` 가 OpenAI 와 같으면 붙지만 확인하지 않았다. LM Studio 와 vLLM 도 찾기만 하고 실제로 붙여 보지는 않았다.
 
 #### 대화형

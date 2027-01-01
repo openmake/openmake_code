@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use support::agent::{asks, listed, says, serve};
 use support::{Pc, Run};
@@ -173,6 +173,7 @@ fn direct_talks_only_to_the_compatible_server_and_keeps_queues_unless_off() {
                 "{asked}"
             );
             assert!(!asked.contains("x-api-key"), "{asked}");
+            // OpenMake 가 아닌 서버에는 보내지 않는다.
             assert!(!asked.contains("x-openmake-raw"), "{asked}");
             // 로그인 키는 어떤 꼴로도 나가지 않는다.
             assert!(!asked.contains(&support::KEY.to_lowercase()), "{asked}");
@@ -185,6 +186,51 @@ fn direct_talks_only_to_the_compatible_server_and_keeps_queues_unless_off() {
         } else {
             assert_eq!(listing(&evidence), Vec::<String>::new());
         }
+    }
+}
+
+/// 저장해 둔 직접 연결이 OpenMake 서버면 도구의 차례까지 모델에 가게 부른다.
+#[test]
+fn a_direct_openmake_server_gets_the_whole_conversation() {
+    let read = || asks("read", json!({"path": "a.txt"}));
+    let busy = || (503, "application/json", "{}".to_owned());
+    let gone = || (404, "application/json", "{}".to_owned());
+    let ours = || listed(&[("hasa:x", "hasa"), ("m", "openmake")]);
+    for (replies, asked_again, raw) in [
+        (vec![ours(), read(), says("끝")], 0, true),
+        // 처음에 답하지 못한 서버에는 부르기 전에 다시 묻는다.
+        (vec![busy(), ours(), read(), says("끝")], 1, true),
+        // 목록이 없는 서버는 OpenMake 가 아니다. 다시 묻지 않는다.
+        (vec![gone(), read(), says("끝")], 0, false),
+        (vec![listed(&[("m", "vllm")]), read(), says("끝")], 0, false),
+    ] {
+        let (url, server) = serve(replies);
+        let pc = Pc::new();
+        std::fs::write(pc.work.join("a.txt"), "값 7").unwrap();
+        providers(
+            &pc,
+            &format!(
+                r#"{{"default":"local","providers":{{"local":{{"base_url":"{url}/api/v1","model":"m","context_tokens":32768}}}}}}"#
+            ),
+        );
+        let r = pc.run(&["agent", "질문", "--model", "m"]);
+        assert_eq!((r.code, r.out.as_str()), (Some(0), "끝\n"), "{}", r.err);
+        let seen = server.join().unwrap();
+        let (lists, calls) = seen.split_at(1 + asked_again);
+        assert!(lists.iter().all(|a| a.starts_with("GET /api/v1/models ")));
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert!(call.starts_with("POST /api/v1/chat/completions "), "{call}");
+            let head = call.split_once("\r\n\r\n").unwrap().0.to_lowercase();
+            assert_eq!(head.contains("x-openmake-raw: 1"), raw, "{head}");
+        }
+        let body = calls[1].split_once("\r\n\r\n").unwrap().1;
+        let body: Value = serde_json::from_str(body).unwrap();
+        let m = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = m.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+        assert_eq!(m[2]["tool_calls"][0]["id"], m[3]["tool_call_id"]);
+        assert_eq!(m[3]["content"], "값 7");
     }
 }
 
