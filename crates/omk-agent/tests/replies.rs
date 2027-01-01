@@ -545,6 +545,21 @@ fn an_end_that_contradicts_itself_is_not_whole() {
             json!({"type": "stop", "stop_tokens": [7]}),
             unknown,
         ),
+        (
+            "finish_details",
+            json!({"type": "stop", "stop": "", "stop_tokens": []}),
+            yes,
+        ),
+        (
+            "finish_details",
+            json!({"type": "stop", "stop": {}, "stop_tokens": ""}),
+            unknown,
+        ),
+        (
+            "finish_details",
+            json!({"type": "stop", "stop": [], "stop_tokens": {}}),
+            unknown,
+        ),
         ("finish_details", json!({"type": "max_tokens"}), cut),
         ("incomplete_details", json!(null), yes),
         (

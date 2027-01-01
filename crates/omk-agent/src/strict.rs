@@ -213,8 +213,8 @@ struct Object<T>(T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields<T>(PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+        struct Read<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Read<T> {
             type Value = T;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -225,24 +225,45 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
                 T::deserialize(MapAccessDeserializer::new(m))
             }
         }
-        d.deserialize_map(Fields(PhantomData)).map(Object)
+        d.deserialize_map(Read(PhantomData)).map(Object)
     }
 }
 
-/// 아는 칸이지만 비어 있어야 하는 것 — 부르지 않은 기능의 칸을 빈 채로 보내는 서버가 있다.
-struct Nothing;
+/// 아는 칸이지만 비어 있어야 하는 것 — 부르지 않은 기능의 칸을 빈 채로 보내는 서버가 있다. `T` 는 그 칸의 자료형이다. 비었어도 형이 다르면
+/// 읽히지 않는다.
+struct Nothing<T>(PhantomData<T>);
 
-impl<'de> Deserialize<'de> for Nothing {
+/// JSON 의 배열과 객체.
+type List = Vec<Value>;
+type Fields = serde_json::Map<String, Value>;
+
+trait Hollow {
+    fn is_hollow(&self) -> bool;
+}
+
+impl Hollow for String {
+    fn is_hollow(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+impl Hollow for List {
+    fn is_hollow(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+impl Hollow for Fields {
+    fn is_hollow(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+impl<'de, T: Deserialize<'de> + Hollow> Deserialize<'de> for Nothing<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let empty = match Value::deserialize(d)? {
-            Value::Null => true,
-            Value::String(s) => s.is_empty(),
-            Value::Array(a) => a.is_empty(),
-            Value::Object(m) => m.is_empty(),
-            _ => false,
-        };
-        empty
-            .then_some(Nothing)
+        T::deserialize(d)?
+            .is_hollow()
+            .then_some(Nothing(PhantomData))
             .ok_or_else(|| Error::custom("비어 있지 않다"))
     }
 }
@@ -333,8 +354,8 @@ impl<'de> Deserialize<'de> for Word {
 struct Details {
     r#type: Word,
     // 멈추게 한 글이나 토큰. 있으면 글이 거기서 잘렸을 수 있다.
-    stop: Option<Nothing>,
-    stop_tokens: Option<Nothing>,
+    stop: Option<Nothing<String>>,
+    stop_tokens: Option<Nothing<List>>,
 }
 
 #[derive(Deserialize)]
@@ -375,7 +396,7 @@ struct Judged {
     truncated: Option<bool>,
     blocked: Option<bool>,
     /// 금지어 목록마다의 결과.
-    details: Option<Nothing>,
+    details: Option<Nothing<List>>,
 }
 
 /// 아는 등급만 읽힌다.
@@ -485,7 +506,7 @@ macro_rules! place {
             content_filter_results: Option<Filter>,
             prompt_filter_results: Option<Vec<Object<Asked>>>,
             // 거절하는 글은 답에 이어 붙는다. 앞의 답이 어디서 멎었는지 모른다.
-            refusal: Option<Nothing>,
+            refusal: Option<Nothing<String>>,
             truncated: Option<bool>,
         }
 
@@ -538,24 +559,24 @@ place! {
         service_tier: Label,
         /// 길이를 숨기는 채움.
         obfuscation: Label,
-        /// 있으면 책상이 실패로 읽는다.
-        error: Nothing,
-        moderation: Nothing,
+        /// `null` 이 아니면 책상이 실패로 읽는다.
+        error: (),
+        moderation: Nothing<Fields>,
         // OpenRouter
         provider: Label,
         // vLLM
-        prompt_logprobs: Nothing,
+        prompt_logprobs: Nothing<List>,
         prompt_token_ids: Vec<u64>,
-        prompt_text: Nothing,
-        kv_transfer_params: Nothing,
-        ec_transfer_params: Nothing,
-        metrics: Nothing,
+        prompt_text: Nothing<String>,
+        kv_transfer_params: Nothing<Fields>,
+        ec_transfer_params: Nothing<Fields>,
+        metrics: Nothing<Fields>,
         // Groq
         x_groq: Object<Groq>,
-        usage_breakdown: Nothing,
+        usage_breakdown: Nothing<Fields>,
         // llama.cpp, LM Studio, Cerebras
         timings: Object<Timings>,
-        stats: Nothing,
+        stats: Nothing<Fields>,
         time_info: Object<Times>,
     }
 }
@@ -565,13 +586,13 @@ place! {
         index: u64,
         delta: Object<Said>,
         message: Object<Said>,
-        logprobs: Nothing,
+        logprobs: Nothing<Fields>,
         // OpenRouter
-        error: Nothing,
+        error: (),
         // vLLM
         token_ids: Vec<u64>,
-        routed_experts: Nothing,
-        weight_versions: Nothing,
+        routed_experts: Nothing<String>,
+        weight_versions: Nothing<List>,
         // Moonshot, Together
         usage: Object<Usage>,
         seed: f64,
@@ -588,13 +609,13 @@ place! {
         reasoning_content: String,
         // OpenRouter
         reasoning_details: Vec<Object<Thought>>,
-        annotations: Nothing,
-        audio: Nothing,
-        function_call: Nothing,
+        annotations: Nothing<List>,
+        audio: Nothing<Fields>,
+        function_call: Nothing<Fields>,
         // OpenMake — 답의 글이 아닌 산출물이다.
-        artifacts: Nothing,
+        artifacts: Nothing<List>,
         // Groq
-        executed_tools: Nothing,
+        executed_tools: Nothing<List>,
         // Together
         token_id: u64,
     }
@@ -628,7 +649,7 @@ impl Content {
 struct Piece {
     r#type: Option<PieceKind>,
     text: String,
-    annotations: Option<Nothing>,
+    annotations: Option<Nothing<List>>,
 }
 
 #[derive(Deserialize)]
@@ -682,10 +703,10 @@ struct Groq {
     id: Option<Label>,
     seed: Option<f64>,
     usage: Option<Object<Usage>>,
-    usage_breakdown: Option<Nothing>,
-    debug: Option<Nothing>,
+    usage_breakdown: Option<Nothing<Fields>>,
+    debug: Option<Nothing<Fields>>,
     /// 답을 그친 까닭.
-    error: Option<Nothing>,
+    error: Option<()>,
 }
 
 /// 셈만 드는 형 — 칸마다 수 하나다.
@@ -720,7 +741,7 @@ counts! {
 counts! {
     PromptTokens {
         cached_tokens cache_write_tokens created_cache_tokens audio_tokens video_tokens image_tokens text_tokens;
-        multimodal_tokens: Nothing
+        multimodal_tokens: Nothing<Fields>
     }
 }
 counts! {
@@ -860,6 +881,66 @@ mod tests {
             let mut v = v;
             v["more"] = json!(null);
             assert_eq!(told(&v.to_string(), stream), Unknown);
+        }
+    }
+
+    /// 비어 있어야 하는 칸은 제 형으로 비었을 때만 아는 것이다.
+    #[test]
+    fn an_empty_field_still_has_its_own_shape() {
+        let (text, list, fields) = (json!(""), json!([]), json!({}));
+        let top = |k: &str, v: &Value| json!({"choices": [], k: v});
+        let choice = |k: &str, v: &Value| json!({"choices": [{k: v}]});
+        let part = |k: &str, v: &Value| said(&json!({k: v}));
+        let piece = |k: &str, v: &Value| said(&json!({"content": [{"text": "답", k: v}]}));
+        let groq = |k: &str, v: &Value| json!({"choices": [], "x_groq": {k: v}});
+        let tokens =
+            |k: &str, v: &Value| json!({"choices": [], "usage": {"prompt_tokens_details": {k: v}}});
+        let filter = |k: &str, v: &Value| json!({"choices": [], "content_filter_results": {"custom_blocklists": {"filtered": false, k: v}}});
+        let end =
+            |k: &str, v: &Value| json!({"choices": [], "finish_details": {"type": "stop", k: v}});
+        type Make<'a> = &'a dyn Fn(&str, &Value) -> Value;
+        let all: [(Make, &[&str], Option<&Value>); 20] = [
+            (&end, &["stop"], Some(&text)),
+            (&end, &["stop_tokens"], Some(&list)),
+            (&filter, &["details"], Some(&list)),
+            (&top, &["refusal", "prompt_text"], Some(&text)),
+            (&top, &["prompt_logprobs"], Some(&list)),
+            (&top, &["moderation", "metrics", "stats"], Some(&fields)),
+            (
+                &top,
+                &["kv_transfer_params", "ec_transfer_params"],
+                Some(&fields),
+            ),
+            (&top, &["usage_breakdown"], Some(&fields)),
+            (&top, &["error"], None),
+            (&choice, &["refusal", "routed_experts"], Some(&text)),
+            (&choice, &["weight_versions"], Some(&list)),
+            (&choice, &["logprobs"], Some(&fields)),
+            (&choice, &["error"], None),
+            (&part, &["refusal"], Some(&text)),
+            (
+                &part,
+                &["annotations", "artifacts", "executed_tools"],
+                Some(&list),
+            ),
+            (&part, &["audio", "function_call"], Some(&fields)),
+            (&piece, &["annotations"], Some(&list)),
+            (&groq, &["usage_breakdown", "debug"], Some(&fields)),
+            (&groq, &["error"], None),
+            (&tokens, &["multimodal_tokens"], Some(&fields)),
+        ];
+        for (make, names, own) in all {
+            for name in names {
+                let hear = |v: &Value| told(&make(name, v).to_string(), true);
+                assert_eq!(hear(&json!(null)), Yes, "{name}");
+                for v in [&text, &list, &fields] {
+                    let want = if own == Some(v) { Yes } else { Unknown };
+                    assert_eq!(hear(v), want, "{name} {v}");
+                }
+                for v in [json!(0), json!(false)] {
+                    assert_eq!(hear(&v), Unknown, "{name} {v}");
+                }
+            }
         }
     }
 
@@ -1223,6 +1304,31 @@ mod tests {
                 json!({"type": "stop", "stop_tokens": [7]}),
                 Unknown,
             ),
+            // 비었어도 그 칸의 형이 아니면 아는 꼴이 아니다.
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": {}}),
+                Unknown,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop": []}),
+                Unknown,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop_tokens": {}}),
+                Unknown,
+            ),
+            (
+                "finish_details",
+                json!({"type": "stop", "stop_tokens": ""}),
+                Unknown,
+            ),
+            ("refusal", json!([]), Unknown),
+            ("refusal", json!({}), Unknown),
+            ("stop_reason", json!([]), Unknown),
+            ("stop_reason", json!({}), Unknown),
             // SGLang 이 멈추게 한 것을 적는 칸. 아는 칸이 아니다.
             ("matched_stop", json!(7), Unknown),
             ("matched_stop", json!("x"), Unknown),
