@@ -668,8 +668,11 @@ impl<'a> Desk<'a> {
                 &[],
                 format!("{text} — 더 돌리려면 --max-steps 를 늘리세요"),
             ),
-            AgentError::SameFailure { tool, times } => {
-                Said::new("same_failure", &[&tool, &times.to_string()], text)
+            AgentError::SameFailure { what, times } => {
+                Said::new("same_failure", &[&what, &times.to_string()], text)
+            }
+            AgentError::SameResult { what, times } => {
+                Said::new("same_result", &[&what, &times.to_string()], text)
             }
         })
     }

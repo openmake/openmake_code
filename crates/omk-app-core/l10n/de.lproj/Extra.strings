@@ -296,6 +296,7 @@
 "said.noModel" = "Es konnte nicht festgestellt werden, welches Modell zu verwenden ist. Wählen Sie das Modell dieser Verbindung im Fenster Modellverbindung.";
 "said.manyModels" = "Dieser Server hat mehrere Modelle. Wählen Sie im Fenster Modellverbindung das zu verwendende Modell.";
 "said.sameFailure" = "Angehalten, weil derselbe Werkzeugaufruf %ld-mal hintereinander fehlgeschlagen ist. Bitten Sie um einen anderen Weg. Werkzeug:";
+"said.sameResult" = "Angehalten, weil %ld-mal hintereinander nur dieselben Ergebnisse kamen. Bitten Sie um einen anderen Weg. Werkzeug:";
 "said.cutOff" = "Die Antwort wurde an der Längengrenze des Modells abgeschnitten. Bitten Sie um Fortsetzung, dann geht es weiter.";
 "said.notMoved" = "Die Unterhaltung wurde nicht geöffnet, weil Sie sie nicht an einen anderen Server senden wollten.";
 "said.sessionBusy" = "Diese Unterhaltung wird in einem anderen Fenster oder Terminal verwendet. Schließen Sie sie dort und öffnen Sie sie erneut.";

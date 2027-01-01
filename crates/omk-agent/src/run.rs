@@ -18,15 +18,13 @@ use crate::compact::{self, Compacted};
 use crate::conversation::{Conversation, How, Settled, text_tokens};
 use crate::extras::MAIN_ONLY;
 use crate::guidance::{Guidance, GuidanceSlot};
+use crate::repeat::{self, Repeat, Repeats};
 use crate::spec::TASK;
 use crate::todo::{TODO, TodoItem};
 use crate::tools::{Cause, ToolResult, Tools};
 
 /// 한 턴에 실행하는 도구 호출 수 — 넘는 것은 실행하지 않고 그렇게 알린다.
 const CALLS_PER_TURN_MAX: usize = 8;
-
-/// 같은 도구를 같은 인자로 불러 잇달아 이만큼 실패하면 멈춘다.
-const SAME_FAILURES_MAX: usize = 3;
 
 #[derive(Debug, Clone, Default)]
 pub struct AgentOptions {
@@ -91,9 +89,14 @@ pub enum AgentError {
     Api(ApiError),
     /// 상한까지 불렀는데 모델이 계속 도구를 부른다.
     StepLimit(usize),
-    /// 같은 호출이 잇달아 실패했다 — 도구 이름은 모델이 준 글이다.
+    /// 같은 호출이 잇달아 실패했다. `what` 은 그 호출 한 줄이다 — 모델이 준 글이고, 키는 가렸다.
     SameFailure {
-        tool: String,
+        what: String,
+        times: usize,
+    },
+    /// 이미 본 결과만 잇달아 나왔다.
+    SameResult {
+        what: String,
         times: usize,
     },
 }
@@ -111,8 +114,11 @@ impl fmt::Display for AgentError {
             AgentError::StepLimit(n) => {
                 write!(f, "모델을 {n}번 불렀지만 끝나지 않아 멈췄습니다")
             }
-            AgentError::SameFailure { tool, times } => {
-                write!(f, "같은 {tool} 호출이 잇달아 {times}번 실패해 멈췄습니다")
+            AgentError::SameFailure { what, times } => {
+                write!(f, "같은 호출이 잇달아 {times}번 실패해 멈췄습니다: {what}")
+            }
+            AgentError::SameResult { what, times } => {
+                write!(f, "같은 결과만 잇달아 {times}번 나와 멈췄습니다: {what}")
             }
         }
     }
@@ -140,33 +146,6 @@ fn sendable(call: &ToolCall) -> ToolCall {
             "{}".to_owned()
         },
         ..call.clone()
-    }
-}
-
-/// 잇달아 실패한 같은 호출 세기.
-#[derive(Default)]
-struct Failures {
-    last: Option<(String, Value)>,
-    times: usize,
-}
-
-impl Failures {
-    fn note(&mut self, call: &ToolCall, ok: bool) -> usize {
-        if ok {
-            *self = Failures::default();
-            return 0;
-        }
-        // 띄어쓰기만 다른 인자는 같은 것이다.
-        let args = serde_json::from_str(&call.arguments)
-            .unwrap_or_else(|_| Value::String(call.arguments.clone()));
-        let this = Some((call.name.clone(), args));
-        if self.last == this {
-            self.times += 1;
-        } else {
-            self.last = this;
-            self.times = 1;
-        }
-        self.times
     }
 }
 
@@ -391,7 +370,7 @@ async fn turns(
         on_event(Event::Guided(g));
     }
     talk.push_question(question, &opts.model, |t| me.hide(t));
-    let mut failures = Failures::default();
+    let mut repeats = Repeats::default();
     for turn in 1..=opts.max_steps {
         // 도는 동안에도 서버가 끄거나 바꿀 수 있다.
         let now = me.guidance();
@@ -469,7 +448,7 @@ async fn turns(
             let _ = me.tools.take_todos();
             on_event(Event::ToolStart(call));
             let (began, before) = (Instant::now(), me.tools.asker.waits());
-            let mut same = 0;
+            let mut repeat = Repeat::No;
             let result = if cut_off {
                 ToolResult::failed(
                     Cause::BadCall,
@@ -501,7 +480,7 @@ async fn turns(
                     r.cause = Some(Cause::Rejected);
                 }
                 r.text = me.hide(&r.text);
-                same = failures.note(call, r.ok);
+                repeat = repeats.note(call, &r);
                 r
             };
             let change = me.tools.take_change();
@@ -529,17 +508,28 @@ async fn turns(
             };
             on_event(Event::ToolEnd(call, &result));
             let from = me.tools.received(call).filter(|_| result.ok);
+            let mut content = result.text;
+            if let Repeat::Hint(hint) = &repeat {
+                content.push_str(hint);
+            }
             let m = Message::Tool {
                 call_id: call.id.clone(),
-                content: result.text,
+                content,
             };
             talk.push_result(m, from, settled);
-            if same >= SAME_FAILURES_MAX {
+            if let Repeat::Failed(times) = repeat {
                 return Err(AgentError::SameFailure {
-                    tool: call.name.clone(),
-                    times: same,
+                    what: repeat::shown(&[stored(call)]),
+                    times,
                 });
             }
+        }
+        if let Some(times) = repeats.answered() {
+            let calls: Vec<ToolCall> = done.tool_calls.iter().map(stored).collect();
+            return Err(AgentError::SameResult {
+                what: repeat::shown(&calls),
+                times,
+            });
         }
     }
     Err(AgentError::StepLimit(opts.max_steps))

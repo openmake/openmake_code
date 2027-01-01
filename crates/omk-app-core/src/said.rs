@@ -123,6 +123,10 @@ pub fn told(said: &Said) -> Option<Told> {
             Text::with(key!("said.sameFailure"), nth(1)),
             vec![Given::Got(None, nth(0))],
         ),
+        "same_result" => (
+            Text::with(key!("said.sameResult"), nth(1)),
+            vec![Given::Got(None, nth(0))],
+        ),
         "cut_off" => (Text::key(key!("said.cutOff")), vec![]),
         // 저장한 대화.
         "not_moved" => (Text::key(key!("said.notMoved")), vec![]),

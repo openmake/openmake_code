@@ -34,6 +34,7 @@ mod record;
 #[cfg(test)]
 mod record_tests;
 mod redact;
+mod repeat;
 mod run;
 mod server;
 mod server_url;
