@@ -1282,53 +1282,6 @@ fn a_running_line_reads_like_the_line_opened_again() {
     assert_eq!(running, again);
 }
 
-/// 앱의 상한은 200번이다 — 마지막 턴의 도구는 돌리지 않고, 이어서 하라고 알린다. 설정이 있으면 그것을 따른다.
-#[test]
-fn a_question_may_call_the_model_two_hundred_times() {
-    for (tag, config, most) in [
-        ("steps", None, 200),
-        ("steps-set", Some(r#"{"max_steps": 3}"#), 3),
-    ] {
-        let bed = Bed::new(tag);
-        if let Some(config) = config {
-            let file = bed.root.join("home/.openmake/agent.json");
-            std::fs::write(&file, config).unwrap();
-            #[cfg(unix)]
-            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-                .unwrap();
-        }
-        let lines: String = (1..=300).map(|n| format!("줄 {n}\n")).collect();
-        std::fs::write(bed.work("a.txt"), lines).unwrap();
-        // 같은 결과가 이어지면 그것으로 먼저 멈춘다.
-        let read = |n| use_tool("read", json!({"path": "a.txt", "offset": n, "limit": 1}));
-        let list = plain("200 OK", &json!({"object": "list", "data": [{"id": "m"}]}));
-        let (url, seen) = bed.model((1..=most).map(read).chain([list]).collect());
-        let (engine, rx) = bed.talking(&url);
-        let before = seen.lock().unwrap().len();
-        engine.send("끝까지".into());
-        let all = done(&rx);
-        assert_eq!(seen.lock().unwrap().len() - before, most);
-        let why = all.iter().find_map(|m| match m {
-            Msg::Update(Update::Error(why, action)) => Some((why.text.as_str(), *action)),
-            _ => None,
-        });
-        let text = Strings::new(Lang::Ko).get("chat.stepLimit").to_owned();
-        assert_eq!(why, Some((text.as_str(), Some(Action::Resume))));
-        closed(engine, &rx);
-
-        // 다시 열어도 까닭을 안다.
-        let (engine, rx) = bed.start(Arc::new(|_| Ok(None)));
-        engine.open(bed.open(&url, Start::Last));
-        let all = until_msg(&rx, |m| matches!(m, Msg::Opened(_)));
-        let ended = all.iter().find_map(|m| match m {
-            Msg::Past(_, _, ended) => *ended,
-            _ => None,
-        });
-        assert_eq!(ended, Some(Finished::Limit));
-        closed(engine, &rx);
-    }
-}
-
 /// 다른 이름으로 불러 고쳐도 바뀐 것의 이름은 하나다 — 그 이름으로 비교를 연다. 링크를 지운 것은 링크의 이름이다.
 #[cfg(unix)]
 #[test]

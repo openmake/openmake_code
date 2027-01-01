@@ -8,7 +8,7 @@ use serde_json::json;
 use crate::chat::{Message, ToolCall};
 use crate::conversation::Conversation;
 use crate::received::{Place, Received, Withdrawn};
-use crate::record::{Header, Loaded, end, load};
+use crate::record::{Header, Loaded, load};
 
 const HEAD: &str = r#"{"type":"session","version":1,"id":"i","folder":"/w","created":"t"}"#;
 /// 받은 글에만 있는 말.
@@ -454,23 +454,4 @@ fn the_ends_that_0_16_7_to_0_16_9_wrote_are_read_quietly() {
     }
     let odd = opened(&[Q0, A1, &plain.replace('}', r#","later":1}"#)]);
     assert_eq!(odd.notices.len(), 1);
-}
-
-/// 스스로 멈춘 끝에는 까닭이 있다. 모르는 말이면 알림 없이 끝을 모르는 것으로 둔다.
-#[test]
-fn why_it_halted_is_read_back() {
-    use crate::conversation::{Finish, Halt};
-    for (why, name) in [
-        (Halt::StepLimit, "step_limit"),
-        (Halt::SameFailure, "same_failure"),
-        (Halt::SameResult, "same_result"),
-    ] {
-        let line = end(Finish::Halted(why));
-        assert_eq!(line, format!(r#"{{"how":"{name}","type":"end"}}"#));
-        let got = opened(&[Q0, A1, &line]);
-        assert_eq!(got.conversation.last_finish(), Some(Finish::Halted(why)));
-    }
-    let later = opened(&[Q0, A1, r#"{"type":"end","how":"later"}"#]);
-    assert_eq!(later.conversation.last_finish(), None);
-    assert_eq!(later.notices, [""; 0]);
 }

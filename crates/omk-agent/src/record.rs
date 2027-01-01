@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 
 use crate::chat::{Message, ToolCall};
-use crate::conversation::{Conversation, Finish, Halt, How, Settled};
+use crate::conversation::{Conversation, Finish, How, Settled};
 use crate::received::Received;
 use crate::todo::{ITEMS_MAX, TEXT_MAX, TodoItem, TodoState};
 
@@ -108,8 +108,6 @@ pub(crate) fn end(how: Finish) -> String {
         Finish::Done => "done",
         Finish::Stopped => "stopped",
         Finish::Failed => "failed",
-        // 모르는 `how` 는 끝을 모르는 것으로 읽힌다. 칸을 더하면 그 줄을 읽지 못하는 판이 있다.
-        Finish::Halted(why) => why.name(),
     };
     json!({"type": "end", "how": how}).to_string()
 }
@@ -357,7 +355,7 @@ fn apply(line: &[u8], c: &mut Conversation, notes: &mut Notes) -> Option<()> {
                 "done" => Some(Finish::Done),
                 "stopped" => Some(Finish::Stopped),
                 "failed" => Some(Finish::Failed),
-                how => Halt::named(how).map(Finish::Halted),
+                _ => None,
             });
             true
         }

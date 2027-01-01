@@ -938,40 +938,6 @@ test('실패와 멈춤을 끝났다고 하지 않는다', async (t) => {
   await until('멈춤', () => c.text('#live') === TABLE['chat.ide.stStop']);
 });
 
-test('스스로 멈춘 일은 모델 탓으로 말하지 않는다', async (t) => {
-  const c = await open(t);
-  const acts = () => c.all('#statusCard .acts .btn').map((x) => x.textContent);
-  for (const [word, why, first, sent] of [
-    ['상한', '모델을 여러 번 불렀지만 끝나지 않아 멈췄습니다.', 'chat.ide.resume', 'chat.ide.resumeText'],
-    ['되풀이', '같은 결과만 잇달아 나와 멈췄습니다.', 'chat.ide.retry', 'chat.ide.retryText'],
-  ]) {
-    c.ask(word);
-    await c.ended('failed');
-    await until(word, () => c.text('#live') === `${TABLE['chat.ide.stStop']} ${why}`);
-    assert.equal(c.text('#statusCard h2'), TABLE['chat.ide.stStop']);
-    assert.ok(c.text('#statusCard').includes(why));
-    assert.equal(acts()[0], TABLE[first]);
-    assert.ok(!acts().includes(TABLE['chat.ide.openConn']), acts().join(' / '));
-    c.button(TABLE[first], '#statusCard').click();
-    await until('보냄', () => c.text('#flow').includes(TABLE[sent]));
-    await c.ended('done');
-  }
-});
-
-test('다시 연 세션도 스스로 멈춘 것이면 그렇다고 한다', async (t) => {
-  const c = await open(t);
-  await c.past('할 일 목록 정렬');
-  await until('읽음', () => c.text('#statusCard').includes('정렬 기준'));
-  for (const [ended, why, first] of [['limit', 'chat.stepLimit', 'chat.ide.resume'], ['loop', 'chat.ide.errWhy', 'chat.ide.retry']]) {
-    c.run(`S.ended = ${JSON.stringify(ended)}; S.lastCardKey = ''; renderCard();`);
-    assert.equal(c.text('#statusCard h2'), TABLE['chat.ide.stStop']);
-    assert.ok(c.text('#statusCard').includes(TABLE[why]), c.text('#statusCard'));
-    const acts = c.all('#statusCard .acts .btn').map((x) => x.textContent);
-    assert.equal(acts[0], TABLE[first]);
-    assert.ok(!acts.includes(TABLE['chat.ide.openConn']), acts.join(' / '));
-  }
-});
-
 test('창을 다시 열어도 탭이 남고, 남기는 것은 세션의 번호뿐이다', async (t) => {
   const c = await open(t);
   await c.past('할 일 목록 정렬');

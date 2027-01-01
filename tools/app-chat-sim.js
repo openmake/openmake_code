@@ -85,9 +85,6 @@
     setFile("src/auth/session.ts", 14, 6); bump();
     if (!(await run("make", "src/auth/redirect.ts", 200, { state: "done", change: { path: "src/auth/redirect.ts", added: 38, removed: 0 } }))) return stopped();
     setFile("src/auth/redirect.ts", 38, 0, "new"); bump();
-    for (const [word, why, action] of [["상한", "모델을 여러 번 불렀지만 끝나지 않아 멈췄습니다.", "resume"], ["되풀이", "같은 결과만 잇달아 나와 멈췄습니다.", "retry"]]) {
-      if (text.includes(word)) { add({ kind: "error", text: why, action }); return finish("failed"); }
-    }
     if (text.includes("오류")) { E.head = Object.assign({}, E.head, { link: text.includes("끊김") ? "down" : "ok" }); add({ kind: "error", text: "모델 서버가 500 을 답했습니다.", action: "connect" }); return finish("failed"); }
     if (text.includes("허락")) {
       const b = add({ kind: "tool", op: "cmd", name: "npm install zod", shown: "npm install zod", state: "running", depth: 0, detail: false });

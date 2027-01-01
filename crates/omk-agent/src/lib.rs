@@ -57,7 +57,7 @@ pub use chat::{
 };
 pub use compact::Compacted;
 pub use conversation::{
-    Called, Conversation, Ending, FILES_MOVED, Finish, Halt, How, Journal, Settled, Speaker, Told,
+    Called, Conversation, Ending, FILES_MOVED, Finish, How, Journal, Settled, Speaker, Told,
 };
 pub use diff::{Diff as LineDiff, DiffLine, diff as line_diff};
 pub use evidence::{Asked, Began, Clock, Evidence, EvidenceSink};

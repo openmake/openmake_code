@@ -319,7 +319,7 @@ html[data-look="dev"][data-theme="light"] .toolTag.github{color:#6639ba}
 #statusCard .todoBtn{color:var(--tx2);font-size:13px;padding:2px 6px}#statusCard .todoBox{margin-top:6px;padding-top:6px;border-top:1px solid var(--line);font-size:13px}
 #statusCard[data-st="wait"]{border-left-color:var(--warn)}#statusCard[data-st="done"],#statusCard[data-st="denied"]{border-left-color:var(--ok)}
 #statusCard[data-st="error"],#statusCard[data-st="offline"]{border-left-color:var(--bad)}#statusCard[data-st="error"]>.top1 h2,#statusCard[data-st="offline"]>.top1 h2{color:var(--bad)}
-#statusCard[data-st="stopped"],#statusCard[data-st="limit"],#statusCard[data-st="loop"],#statusCard[data-st="undone"]{border-left-color:var(--line2)}
+#statusCard[data-st="stopped"],#statusCard[data-st="undone"]{border-left-color:var(--line2)}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .where>button .st.off{background:var(--bad)!important}.badge.keep{color:var(--warn)}
 .setup .step p{margin-bottom:8px;color:var(--tx2)}.setup .step .ok{margin:0;color:var(--ok)}.setup .step.on{border-color:var(--acc)}.setup .step.later{border-style:dashed}
@@ -385,7 +385,7 @@ body[data-first="0"] #composer,body[data-first="1"] #composer{display:none}
 #statusCard[data-st="wait"]{border-left-color:var(--warn)}
 #statusCard[data-st="done"],#statusCard[data-st="denied"]{border-left-color:var(--ok)}
 #statusCard[data-st="error"],#statusCard[data-st="offline"]{border-left-color:var(--bad)}
-#statusCard[data-st="stopped"],#statusCard[data-st="limit"],#statusCard[data-st="loop"],#statusCard[data-st="undone"]{border-left-color:var(--line2)}
+#statusCard[data-st="stopped"],#statusCard[data-st="undone"]{border-left-color:var(--line2)}
 
 [hidden]{display:none!important}
 .tabPop{position:absolute;right:8px;top:44px;z-index:46;width:min(430px,94vw);background:var(--panel2);border:1px solid var(--line2);border-radius:8px;box-shadow:var(--shadow);padding:10px}

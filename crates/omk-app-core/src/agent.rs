@@ -44,7 +44,8 @@ use crate::chat::called::{CalledNames, unknown};
 use crate::chat::changes as seen;
 use crate::chat::compare;
 use crate::chat::model::{
-    ChangeKind, Finished, Head, Link as Linked, Said, Sandbox, Todo, TodoState, ToolState, Update,
+    Action, ChangeKind, Finished, Head, Link as Linked, Said, Sandbox, Todo, TodoState, ToolState,
+    Update,
 };
 use crate::chat::tools::Count;
 use crate::chat::work::{self, Blobs, Detail, Ended, Op, Tally, Touched, Works};
@@ -61,8 +62,6 @@ const GATHER: Duration = Duration::from_millis(50);
 /// 대화를 닫는 상한과 그 뒤 런타임을 내리는 상한. 더해도 앱이 기다리는 시간(12초)보다 짧다.
 const CLOSE: Duration = Duration::from_secs(8);
 const SHUTDOWN: Duration = Duration::from_secs(2);
-/// 질문 하나에 모델을 부르는 횟수의 상한. 보는 사람이 멈출 수 있어 터미널보다 길다.
-const MAX_STEPS: usize = 200;
 
 /// 묻지 않고 알릴 것 — 모르는 이름과 내장 이름. 물을 것이면 `None` 이다.
 fn refused(called: &Called, text: &str, strings: &Strings) -> Option<Line> {
@@ -1001,7 +1000,6 @@ async fn talk(
         // 앱의 대화는 언제나 묻고 언제나 가둔다 — 환경 변수로 바뀌지 않는다.
         auto_approve: false,
         sandbox: true,
-        max_steps: MAX_STEPS,
         around: None,
     };
     let provider = visible::line(&open.provider.name);
@@ -1187,7 +1185,7 @@ pub(crate) fn told(
             });
             let end = end.ok_or(match c.finish {
                 Some(Finish::Stopped) => ToolState::Stopped,
-                Some(Finish::Failed | Finish::Halted(_)) => ToolState::Failed,
+                Some(Finish::Failed) => ToolState::Failed,
                 _ => ToolState::Unknown,
             });
             Said::Tool {
@@ -1401,10 +1399,8 @@ async fn questions(
             Ok(Some(Turn::Refused)) => (End::Refused, None),
             Ok(Some(Turn::Unread)) => (End::Failed, None),
             Ok(Some(Turn::Failed(why))) => {
-                let action = match &why {
-                    Stop::Named(s) => said::action(s.name),
-                    _ => None,
-                };
+                let action = matches!(&why, Stop::Named(s) if said::mends_in_connect(s.name));
+                let action = action.then_some(Action::Connect);
                 out.update(Update::Error(notes.reason(why), action));
                 (End::Failed, None)
             }

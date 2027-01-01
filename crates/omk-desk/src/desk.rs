@@ -38,6 +38,7 @@ use crate::{
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// 모델 응답 하나의 상한(bytes) — SSE 껍데기까지 센다.
 const RESPONSE_MAX: usize = 16 * 1024 * 1024;
+const MAX_STEPS: usize = 50;
 /// 서버가 모델의 컨텍스트 크기를 주지 않을 때 — openmake_llm 의 기본값(`DEFAULT_NUM_CTX`)과 같다.
 pub const CONTEXT_DEFAULT: usize = 32_768;
 const NOT_A_TERMINAL: &str = "표준 입력이 터미널이 아니라 물을 수 없어 파일 변경을 거절했습니다(--auto-edit 를 주면 묻지 않고 고칩니다)";
@@ -227,7 +228,6 @@ pub struct Desk<'a> {
     /// 키를 보내는가 — 거절당했을 때의 글이 달라진다.
     keyed: bool,
     args: Wants,
-    max_steps: usize,
     settings: Settings,
     mcp: Arc<McpServers>,
     /// 띄우지 않은 MCP 서버.
@@ -383,7 +383,6 @@ impl<'a> Desk<'a> {
             env,
             auto_approve,
             sandbox,
-            max_steps,
             mut around,
         } = given;
         let url = match &link {
@@ -528,7 +527,6 @@ impl<'a> Desk<'a> {
             env,
             auto_approve,
             confine: sandbox,
-            max_steps,
             around,
             told_unconfined: AtomicBool::new(false),
             folder,
@@ -790,7 +788,7 @@ impl<'a> Desk<'a> {
                 .args
                 .max_steps
                 .or(self.settings.max_steps)
-                .unwrap_or(self.max_steps),
+                .unwrap_or(MAX_STEPS),
             stream: true,
             access: if self.args.plan {
                 Access::ReadOnly
@@ -1312,12 +1310,12 @@ impl<'a> Desk<'a> {
             },
         )
         .await;
-        let how = match &done {
-            Ok(d) if !d.answer.trim().is_empty() => Finish::Done,
-            Ok(_) => Finish::Failed,
-            Err(e) => e.halt().map_or(Finish::Failed, Finish::Halted),
-        };
-        ending.set(how);
+        let answered = matches!(&done, Ok(d) if !d.answer.trim().is_empty());
+        ending.set(if answered {
+            Finish::Done
+        } else {
+            Finish::Failed
+        });
         drop(ending);
         if let Some(r) = &mut round {
             r.end(&done);
