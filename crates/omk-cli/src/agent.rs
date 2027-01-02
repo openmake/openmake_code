@@ -28,9 +28,6 @@ use crate::setup;
 use crate::tty::{self, Tty};
 use crate::{out, repl, tui, update_notice};
 
-/// `--max-steps` 도 설정도 없을 때.
-const MAX_STEPS: usize = 50;
-
 pub(crate) fn var(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
@@ -147,7 +144,6 @@ pub(crate) async fn agent(
         env: Box::new(var),
         auto_approve: auto_approve_from_env(var("OMK_BRIDGE_AUTO_APPROVE").as_deref()),
         sandbox: var("OMK_BRIDGE_SANDBOX").as_deref() != Some("0"),
-        max_steps: MAX_STEPS,
         around: Some(Box::new(Rounds::new(&ctx.dir))),
     };
     match &link {

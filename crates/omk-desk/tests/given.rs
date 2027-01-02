@@ -120,7 +120,6 @@ fn given(app: &Arc<App>, key: Option<&'static str>) -> Given {
         env: Box::new(|_| None),
         auto_approve: false,
         sandbox: true,
-        max_steps: 50,
         around: None,
     }
 }

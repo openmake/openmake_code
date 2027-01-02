@@ -143,8 +143,6 @@ pub struct Given {
     pub auto_approve: bool,
     /// 셸 명령과 로컬 MCP 서버를 가두는가 — 가둘 수 있는 OS 에서만 뜻이 있다.
     pub sandbox: bool,
-    /// 질문 하나에 모델을 부르는 횟수의 상한. 이번에 고른 것([`crate::Wants`])과 설정이 먼저다.
-    pub max_steps: usize,
     pub around: Option<Box<dyn Around>>,
 }
 

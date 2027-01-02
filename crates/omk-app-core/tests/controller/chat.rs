@@ -815,6 +815,8 @@ fn a_line_is_opened_from_its_own_chat() {
             Poll::Ready(got) => Some(got),
             Poll::Pending => None,
         };
+        // 가짜 엔진의 `look` 은 하나뿐이다. 뒤에 선 물음의 답이 왔으면 조율이 첫 물음에도 답했다.
+        a.chat();
         a.fake.lock().look = Some(with("새 대화"));
         a.handle.chat_new();
         a.until("새 대화", |a| a.count("talk open /c p") == 3);
